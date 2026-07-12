@@ -3,7 +3,14 @@ import smalllang.compiler.semantic.type_check as typeCheck
 import smalllang.compiler.ast as ast
 
 main {
-    ["identity<T> value: T -> T => value\nuse: -> Int => identity(1 + 2)\nmain { }", ~] => sources!
+    [
+        """
+        identity<T> value: T -> T => value
+        use: -> Int => identity(1 + 2)
+        main { }
+        """,
+        ~
+    ] => sources!
     sources! -> expressionTypes.infer => inferred!
     sources! -> typeCheck.analyze => errors!
     sources![0] -> ast.lower => nodes!
