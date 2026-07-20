@@ -1,20 +1,24 @@
-# A live readonly reference blocks mutation of its mutable owner.
+# A branch-selected readonly reference locks every possible mutable owner.
 struct Pair {
     first: Int
 }
 
-first pair: ref Pair -> ref Int {
+choose condition: Bool, left: ref Pair, right: ref Pair -> ref Pair {
+    condition -> if {
+        left -> return
+    }
+    right
+}
+
+read pair: ref Pair -> Int {
     pair.first
 }
 
-read value: ref Int -> Int {
-    value
-}
-
 main {
-    Pair { first: 41 } => pair!
-    pair! -> first => borrowed
-    42 => pair!.first
+    Pair { first: 41 } => left!
+    Pair { first: 51 } => right!
+    choose(true, left!, right!) => borrowed
+    52 => right!.first
     borrowed -> read => observed
     "$(observed)" -> println
 }
