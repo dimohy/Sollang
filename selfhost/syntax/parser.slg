@@ -9,14 +9,14 @@ import sys.file as file
 # carries 1 for acceptance or 0 for rejection. Backtracking rewinds the logical
 # event depth, so abandoned alternatives never escape the parser.
 public struct ParseEvent {
-    kind: Int
-    value: Int
-    tokenIndex: Int
+    public kind: Int
+    public value: Int
+    public tokenIndex: Int
 }
 
 public struct ParseRequest {
-    source: Text
-    startRule: Int
+    public source: Text
+    public startRule: Int
 }
 
 # Executes the generated parser bytecode without embedding grammar-specific
@@ -70,25 +70,26 @@ public parseRuleEvents request: ParseRequest -> [ParseEvent; ~] {
     1 => eventDepth!
 
     running! -> while {
-        (tokenIndex! < (tokens -> len) and tokens[tokenIndex!].kind >= grammar.triviaIdWhitespace())
+        tokenIndex! < (tokens -> len) and tokens[tokenIndex!].kind >= grammar.triviaIdWhitespace()
             -> while {
-            tokens[tokenIndex!].kind => triviaKind
-            triviaKind == grammar.tokenIdInvalid() -> if {
-                true => invalidSeen!
-                firstInvalidToken! < 0 -> if {
-                    tokenIndex! => firstInvalidToken!
+                tokens[tokenIndex!].kind => triviaKind
+                triviaKind == grammar.tokenIdInvalid()
+                    -> if {
+                        true => invalidSeen!
+                        firstInvalidToken! < 0 -> if {
+                            tokenIndex! => firstInvalidToken!
+                        }
+                    }
+                ParseEvent { kind: 2, value: triviaKind, tokenIndex: tokenIndex! } => triviaEvent
+                eventDepth! < (events! -> len) -> if {
+                    triviaEvent => events![eventDepth!]
                 }
+                eventDepth! >= (events! -> len) -> if {
+                    events! -> push(triviaEvent)
+                }
+                eventDepth! + 1 => eventDepth!
+                tokenIndex! + 1 => tokenIndex!
             }
-            ParseEvent { kind: 2, value: triviaKind, tokenIndex: tokenIndex! } => triviaEvent
-            eventDepth! < (events! -> len) -> if {
-                triviaEvent => events![eventDepth!]
-            }
-            eventDepth! >= (events! -> len) -> if {
-                events! -> push(triviaEvent)
-            }
-            eventDepth! + 1 => eventDepth!
-            tokenIndex! + 1 => tokenIndex!
-        }
         tokenIndex! > furthestToken! -> if {
             tokenIndex! => furthestToken!
         }
@@ -139,8 +140,8 @@ public parseRuleEvents request: ParseRequest -> [ParseEvent; ~] {
                         tokenExpectedIndex! < expectedCount! -> while {
                             expectedCodes![tokenExpectedIndex!] == expectedKind
                                 -> if {
-                                true => tokenExpectedExists!
-                            }
+                                    true => tokenExpectedExists!
+                                }
                             tokenExpectedIndex! + 1 => tokenExpectedIndex!
                         }
                         not tokenExpectedExists! -> if {
@@ -184,79 +185,63 @@ public parseRuleEvents request: ParseRequest -> [ParseEvent; ~] {
                     UIntSize(expectedText -> len) => expectedTextLength
                     tokenTextLength == expectedTextLength => keywordMatches!
                     UIntSize(0) => keywordByte!
-                    (keywordMatches! and keywordByte! < tokenTextLength)
+                    keywordMatches! and keywordByte! < tokenTextLength
                         -> while {
-                        tokenText -> byte(keywordByte!) => actualByte
-                        expectedText -> byte(keywordByte!) => expectedByte
-                        actualByte != expectedByte -> if {
-                            false => keywordMatches!
+                            tokenText -> byte(keywordByte!) => actualByte
+                            expectedText -> byte(keywordByte!) => expectedByte
+                            actualByte != expectedByte -> if {
+                                false => keywordMatches!
+                            }
+                            keywordByte! + 1 => keywordByte!
                         }
-                        keywordByte! + 1 => keywordByte!
-                    }
                     token.kind == expectedKind and keywordMatches!
                         -> if {
-                        ParseEvent { kind: 2, value: expectedKind, tokenIndex: tokenIndex! } => keywordEvent
-                        eventDepth! < (events! -> len) -> if {
-                            keywordEvent => events![eventDepth!]
-                        }
-                        eventDepth! >= (events! -> len) -> if {
-                            events! -> push(keywordEvent)
-                        }
-                        eventDepth! + 1 => eventDepth!
-                        tokenIndex! + 1 => tokenIndex!
-                        pc! + 3 => pc!
-                    } else {
-                        0 - keywordIndex - 1 => expectedKeywordCode
-                        tokenIndex! > expectedAtToken! -> if {
-                            tokenIndex! => expectedAtToken!
-                            0 => expectedCount!
-                        }
-                        tokenIndex! == expectedAtToken! -> if {
-                            false => keywordExpectedExists!
-                            0 => keywordExpectedIndex!
-                            keywordExpectedIndex! < expectedCount! -> while {
-                                expectedCodes![keywordExpectedIndex!] == expectedKeywordCode
-                                    -> if {
-                                    true => keywordExpectedExists!
-                                }
-                                keywordExpectedIndex! + 1 => keywordExpectedIndex!
+                            ParseEvent { kind: 2, value: expectedKind, tokenIndex: tokenIndex! } => keywordEvent
+                            eventDepth! < (events! -> len) -> if {
+                                keywordEvent => events![eventDepth!]
                             }
-                            not keywordExpectedExists! -> if {
-                                expectedCount! < (expectedCodes! -> len) -> if {
-                                    expectedKeywordCode => expectedCodes![expectedCount!]
-                                }
-                                expectedCount! >= (expectedCodes! -> len) -> if {
-                                    expectedCodes! -> push(expectedKeywordCode)
-                                }
-                                expectedCount! + 1 => expectedCount!
+                            eventDepth! >= (events! -> len) -> if {
+                                events! -> push(keywordEvent)
                             }
-                        }
-                        0 => keywordFailedFromDepth!
-                        choiceDepth! > 0 -> if { choiceCallDepths![choiceDepth! - 1] + 1 => keywordFailedFromDepth! }
-                        keywordFailedFromDepth! => keywordFailedDepth!
-                        keywordFailedDepth! <= callDepth! -> while {
-                            activeRules![keywordFailedDepth!] => keywordFailedRule
-                            activeRuleStarts![keywordFailedDepth!] => keywordFailedToken
-                            keywordFailedRule * failureCacheWidth! + keywordFailedToken => keywordFailedSlot
-                            keywordFailedToken => failedRuleTokens![keywordFailedSlot]
-                            keywordFailedDepth! + 1 => keywordFailedDepth!
-                        }
-                        choiceDepth! > 0 -> if {
-                            choiceDepth! - 1 => choiceDepth!
-                            choicePcs![choiceDepth!] => pc!
-                            choiceTokens![choiceDepth!] => tokenIndex!
-                            choiceCallDepths![choiceDepth!] => callDepth!
-                            choiceEventDepths![choiceDepth!] => eventDepth!
+                            eventDepth! + 1 => eventDepth!
+                            tokenIndex! + 1 => tokenIndex!
+                            pc! + 3 => pc!
                         } else {
-                            false => running!
-                        }
-                    }
-                } else {
-                    opcode == 3 -> if {
-                        program[pc! + 1] => rule
-                        rule * failureCacheWidth! + tokenIndex! => failureSlot
-                        failedRuleTokens![failureSlot] == tokenIndex!
-                            -> if {
+                            0 - keywordIndex - 1 => expectedKeywordCode
+                            tokenIndex! > expectedAtToken! -> if {
+                                tokenIndex! => expectedAtToken!
+                                0 => expectedCount!
+                            }
+                            tokenIndex! == expectedAtToken! -> if {
+                                false => keywordExpectedExists!
+                                0 => keywordExpectedIndex!
+                                keywordExpectedIndex! < expectedCount! -> while {
+                                    expectedCodes![keywordExpectedIndex!] == expectedKeywordCode
+                                        -> if {
+                                            true => keywordExpectedExists!
+                                        }
+                                    keywordExpectedIndex! + 1 => keywordExpectedIndex!
+                                }
+                                not keywordExpectedExists! -> if {
+                                    expectedCount! < (expectedCodes! -> len) -> if {
+                                        expectedKeywordCode => expectedCodes![expectedCount!]
+                                    }
+                                    expectedCount! >= (expectedCodes! -> len) -> if {
+                                        expectedCodes! -> push(expectedKeywordCode)
+                                    }
+                                    expectedCount! + 1 => expectedCount!
+                                }
+                            }
+                            0 => keywordFailedFromDepth!
+                            choiceDepth! > 0 -> if { choiceCallDepths![choiceDepth! - 1] + 1 => keywordFailedFromDepth! }
+                            keywordFailedFromDepth! => keywordFailedDepth!
+                            keywordFailedDepth! <= callDepth! -> while {
+                                activeRules![keywordFailedDepth!] => keywordFailedRule
+                                activeRuleStarts![keywordFailedDepth!] => keywordFailedToken
+                                keywordFailedRule * failureCacheWidth! + keywordFailedToken => keywordFailedSlot
+                                keywordFailedToken => failedRuleTokens![keywordFailedSlot]
+                                keywordFailedDepth! + 1 => keywordFailedDepth!
+                            }
                             choiceDepth! > 0 -> if {
                                 choiceDepth! - 1 => choiceDepth!
                                 choicePcs![choiceDepth!] => pc!
@@ -264,44 +249,60 @@ public parseRuleEvents request: ParseRequest -> [ParseEvent; ~] {
                                 choiceCallDepths![choiceDepth!] => callDepth!
                                 choiceEventDepths![choiceDepth!] => eventDepth!
                             } else {
-                                0 => failedDepth!
-                                failedDepth! <= callDepth! -> while {
-                                    activeRules![failedDepth!] => failedRule
-                                    activeRuleStarts![failedDepth!] => failedToken
-                                    failedRule * failureCacheWidth! + failedToken => failedSlot
-                                    failedToken => failedRuleTokens![failedSlot]
-                                    failedDepth! + 1 => failedDepth!
-                                }
                                 false => running!
                             }
-                        } else {
-                            returnPcs! -> len => returnCount
-                            callDepth! < returnCount -> if {
-                                pc! + 2 => returnPcs![callDepth!]
-                            }
-                            callDepth! >= returnCount -> if {
-                                returnPcs! -> push(pc! + 2)
-                            }
-                            callDepth! + 1 => callDepth!
-                            activeRules! -> len => activeRuleCount
-                            callDepth! < activeRuleCount -> if {
-                                rule => activeRules![callDepth!]
-                                tokenIndex! => activeRuleStarts![callDepth!]
-                            }
-                            callDepth! >= activeRuleCount -> if {
-                                activeRules! -> push(rule)
-                                activeRuleStarts! -> push(tokenIndex!)
-                            }
-                            ParseEvent { kind: 0, value: rule, tokenIndex: tokenIndex! } => enterEvent
-                            eventDepth! < (events! -> len) -> if {
-                                enterEvent => events![eventDepth!]
-                            }
-                            eventDepth! >= (events! -> len) -> if {
-                                events! -> push(enterEvent)
-                            }
-                            eventDepth! + 1 => eventDepth!
-                            ruleOffsets[rule] => pc!
                         }
+                } else {
+                    opcode == 3 -> if {
+                        program[pc! + 1] => rule
+                        rule * failureCacheWidth! + tokenIndex! => failureSlot
+                        failedRuleTokens![failureSlot] == tokenIndex!
+                            -> if {
+                                choiceDepth! > 0 -> if {
+                                    choiceDepth! - 1 => choiceDepth!
+                                    choicePcs![choiceDepth!] => pc!
+                                    choiceTokens![choiceDepth!] => tokenIndex!
+                                    choiceCallDepths![choiceDepth!] => callDepth!
+                                    choiceEventDepths![choiceDepth!] => eventDepth!
+                                } else {
+                                    0 => failedDepth!
+                                    failedDepth! <= callDepth! -> while {
+                                        activeRules![failedDepth!] => failedRule
+                                        activeRuleStarts![failedDepth!] => failedToken
+                                        failedRule * failureCacheWidth! + failedToken => failedSlot
+                                        failedToken => failedRuleTokens![failedSlot]
+                                        failedDepth! + 1 => failedDepth!
+                                    }
+                                    false => running!
+                                }
+                            } else {
+                                returnPcs! -> len => returnCount
+                                callDepth! < returnCount -> if {
+                                    pc! + 2 => returnPcs![callDepth!]
+                                }
+                                callDepth! >= returnCount -> if {
+                                    returnPcs! -> push(pc! + 2)
+                                }
+                                callDepth! + 1 => callDepth!
+                                activeRules! -> len => activeRuleCount
+                                callDepth! < activeRuleCount -> if {
+                                    rule => activeRules![callDepth!]
+                                    tokenIndex! => activeRuleStarts![callDepth!]
+                                }
+                                callDepth! >= activeRuleCount -> if {
+                                    activeRules! -> push(rule)
+                                    activeRuleStarts! -> push(tokenIndex!)
+                                }
+                                ParseEvent { kind: 0, value: rule, tokenIndex: tokenIndex! } => enterEvent
+                                eventDepth! < (events! -> len) -> if {
+                                    enterEvent => events![eventDepth!]
+                                }
+                                eventDepth! >= (events! -> len) -> if {
+                                    events! -> push(enterEvent)
+                                }
+                                eventDepth! + 1 => eventDepth!
+                                ruleOffsets[rule] => pc!
+                            }
                     } else {
                         opcode == 4 -> if {
                             choicePcs! -> len => choiceCount
@@ -342,8 +343,8 @@ public parseRuleEvents request: ParseRequest -> [ParseEvent; ~] {
                                                 lookaheadExpectedIndex! < expectedCount! -> while {
                                                     expectedCodes![lookaheadExpectedIndex!] == expectedKind
                                                         -> if {
-                                                        true => lookaheadExpectedExists!
-                                                    }
+                                                            true => lookaheadExpectedExists!
+                                                        }
                                                     lookaheadExpectedIndex! + 1 => lookaheadExpectedIndex!
                                                 }
                                                 not lookaheadExpectedExists! -> if {
@@ -386,15 +387,15 @@ public parseRuleEvents request: ParseRequest -> [ParseEvent; ~] {
                                             UIntSize(rejectedText -> len) => rejectedTextLength
                                             rejectedTokenLength == rejectedTextLength => rejectedKeywordMatches!
                                             UIntSize(0) => rejectedKeywordByte!
-                                            (rejectedKeywordMatches! and rejectedKeywordByte! < rejectedTokenLength)
+                                            rejectedKeywordMatches! and rejectedKeywordByte! < rejectedTokenLength
                                                 -> while {
-                                                rejectedTokenText -> byte(rejectedKeywordByte!) => rejectedActualByte
-                                                rejectedText -> byte(rejectedKeywordByte!) => rejectedExpectedByte
-                                                rejectedActualByte != rejectedExpectedByte -> if {
-                                                    false => rejectedKeywordMatches!
+                                                    rejectedTokenText -> byte(rejectedKeywordByte!) => rejectedActualByte
+                                                    rejectedText -> byte(rejectedKeywordByte!) => rejectedExpectedByte
+                                                    rejectedActualByte != rejectedExpectedByte -> if {
+                                                        false => rejectedKeywordMatches!
+                                                    }
+                                                    rejectedKeywordByte! + 1 => rejectedKeywordByte!
                                                 }
-                                                rejectedKeywordByte! + 1 => rejectedKeywordByte!
-                                            }
                                             not rejectedKeywordMatches! -> if {
                                                 pc! + 2 => pc!
                                             } else {
@@ -431,7 +432,7 @@ public parseRuleEvents request: ParseRequest -> [ParseEvent; ~] {
         }
     }
 
-    (not accepted! and not invalidSeen!) -> if {
+    not accepted! and not invalidSeen! -> if {
         0 => expectedEventIndex!
         expectedEventIndex! < expectedCount! -> while {
             ParseEvent {
@@ -454,10 +455,10 @@ public parseRuleEvents request: ParseRequest -> [ParseEvent; ~] {
         furthestToken! => recoveryStart!
         firstInvalidToken! >= 0 -> if { firstInvalidToken! => recoveryStart! }
         recoveryStart! => recoveryEnd!
-        (recoveryEnd! < (tokens -> len) and tokens[recoveryEnd!].kind != grammar.tokenIdNewLine() and tokens[recoveryEnd!].kind != grammar.tokenIdRightBrace() and tokens[recoveryEnd!].kind != grammar.tokenIdEnd())
+        recoveryEnd! < (tokens -> len) and tokens[recoveryEnd!].kind != grammar.tokenIdNewLine() and tokens[recoveryEnd!].kind != grammar.tokenIdRightBrace() and tokens[recoveryEnd!].kind != grammar.tokenIdEnd()
             -> while {
-            recoveryEnd! + 1 => recoveryEnd!
-        }
+                recoveryEnd! + 1 => recoveryEnd!
+            }
         ParseEvent { kind: 5, value: recoveryEnd!, tokenIndex: recoveryStart! } => errorRangeEvent
         eventDepth! < (events! -> len) -> if {
             errorRangeEvent => events![eventDepth!]
