@@ -2,30 +2,26 @@ import { chromium } from "playwright-core";
 import { mkdir, readFile } from "node:fs/promises";
 
 const baseUrl = process.env.SOLLANG_PLAYGROUND_URL ?? "http://127.0.0.1:3210";
+async function readExpectedOutput(relativePath) {
+  const text = await readFile(new URL(relativePath, import.meta.url), "utf8");
+  return text.replace(/\r\n/g, "\n");
+}
+
 const implicitTableSource = await readFile(
   new URL("./Sollang.ExampleTests/Fixtures/browser-stage2-implicit-main-multiplication-table.slg", import.meta.url),
   "utf8"
 );
-const implicitTableOutput = await readFile(
-  new URL("./Sollang.ExampleTests/Fixtures/browser-stage2-implicit-main-multiplication-table.stdout.txt", import.meta.url),
-  "utf8"
-);
+const implicitTableOutput = await readExpectedOutput("./Sollang.ExampleTests/Fixtures/browser-stage2-implicit-main-multiplication-table.stdout.txt");
 const implicitDefaultEachSource = await readFile(
   new URL("../examples/regression/846-implicit-main-default-each-print.slg", import.meta.url),
   "utf8"
 );
-const implicitDefaultEachOutput = await readFile(
-  new URL("../examples/regression/expected/846-implicit-main-default-each-print.stdout.txt", import.meta.url),
-  "utf8"
-);
+const implicitDefaultEachOutput = await readExpectedOutput("../examples/regression/expected/846-implicit-main-default-each-print.stdout.txt");
 const inclusiveAndHalfOpenEachSource = await readFile(
   new URL("../examples/regression/847-inclusive-and-half-open-each.slg", import.meta.url),
   "utf8"
 );
-const inclusiveAndHalfOpenEachOutput = await readFile(
-  new URL("../examples/regression/expected/847-inclusive-and-half-open-each.stdout.txt", import.meta.url),
-  "utf8"
-);
+const inclusiveAndHalfOpenEachOutput = await readExpectedOutput("../examples/regression/expected/847-inclusive-and-half-open-each.stdout.txt");
 const barePrintlnSource = await readFile(
   new URL("../examples/regression/diagnostics/848-bare-println-expression.slg", import.meta.url),
   "utf8"
@@ -38,10 +34,7 @@ const printlnCallTableSource = await readFile(
   new URL("../examples/regression/575-multiplication-table.slg", import.meta.url),
   "utf8"
 );
-const printlnCallTableOutput = await readFile(
-  new URL("../examples/regression/expected/575-multiplication-table.stdout.txt", import.meta.url),
-  "utf8"
-);
+const printlnCallTableOutput = await readExpectedOutput("../examples/regression/expected/575-multiplication-table.stdout.txt");
 const browser = await chromium.launch({
   executablePath: "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe",
   headless: true
@@ -75,7 +68,8 @@ try {
   const expectedSampleIds = [
     "hello", "main-block", "arithmetic", "input", "flow", "local-functions",
     "loop", "when", "each-repeat", "custom-block", "fold", "containers",
-    "immutable-containers", "compile-time-collections", "key-only-set", "struct",
+    "immutable-containers", "compile-time-collections", "deque-stack-queue",
+    "dictionary-map", "binary-heap", "key-only-set", "struct",
     "mutable-method", "enum", "traits-generics", "numeric-widths",
     "associated-types", "value-generics", "result-propagation", "async-await",
     "dynamic-trait", "effects", "readonly-references", "ownership",
@@ -99,6 +93,9 @@ try {
     containers: "count = 3, sum = 6",
     "immutable-containers": "immutable values count = 3, sum = 14",
     "compile-time-collections": "collection count = 5, sum = 15",
+    "deque-stack-queue": "stack top=30, popped=30,20, remaining=1\nqueue dequeued=100, remaining=1",
+    "dictionary-map": "alice=100, bob=200, charlie=300, count=3\naliceDuplicate=false\ncharlieAdded=true",
+    "binary-heap": "peek=50, order=50,30,20,10, remaining=0",
     "key-only-set": "first=true duplicate=false\nbefore=true removed=true total=10",
     struct: "Distance squared = 25",
     "mutable-method": "counter = 42",
@@ -108,7 +105,6 @@ try {
     "associated-types": "Associated-type source = 42",
     "value-generics": "value-generic input = 7",
     "result-propagation": "matched result value = 42",
-    "async-await": "Async values = 36, 42",
     "dynamic-trait": "dynamic sounds = 11, 22",
     effects: "Effect sets are checked transitively.",
     "readonly-references": "Readonly-reference value = 41",
@@ -129,6 +125,7 @@ try {
     "stream-concat-latest": "concat=1\nconcat=2\nconcat=4\nconcat=5\nlatest=1+10\nlatest=2+10\nlatest=2+11\nlatest=2+12"
   };
   const expectedSampleDiagnostics = {
+    "async-await": "async functions are unavailable on the current target",
     "flow-parallel-branch": "parallel execution is unavailable on wasm32-browser because the target does not provide a compute worker pool"
   };
   if (JSON.stringify(sampleIds) !== JSON.stringify(expectedSampleIds)) {
@@ -370,6 +367,16 @@ try {
   await page.waitForFunction(() =>
     document.querySelector(".terminal pre")?.textContent?.includes("unterminated string literal")
   , undefined, { timeout: 120_000 });
+
+  await page.locator(".monaco-editor .view-lines").click();
+  await page.keyboard.press(process.platform === "darwin" ? "Meta+A" : "Control+A");
+  await page.keyboard.insertText('main {\n    "한" -> slice(1, 1) -> println\n}');
+  await page.getByRole("button", { name: /^Run/ }).click();
+  await page.waitForFunction(() =>
+    document.querySelector(".terminal pre")?.textContent?.trim()
+      === "browser program panic: main:text_slice_start_utf8_boundary"
+  , undefined, { timeout: 120_000 });
+  await page.locator(".result-error").waitFor();
 
   await page.locator(".monaco-editor .view-lines").click();
   await page.keyboard.press(process.platform === "darwin" ? "Meta+A" : "Control+A");

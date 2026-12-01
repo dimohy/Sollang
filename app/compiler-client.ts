@@ -11,6 +11,7 @@ export type CompilerResult = {
 const decoder = new TextDecoder("utf-8");
 const encoder = new TextEncoder();
 const basePath = process.env.NEXT_PUBLIC_BASE_PATH ?? "";
+const compilerAssetVersion = "0.5-preview.20261202";
 const assetUrl = (path: string) => `${basePath}${path}`;
 let stage2BytesPromise: Promise<ArrayBuffer> | undefined;
 type StandardLibrarySource = {
@@ -36,7 +37,7 @@ const importToolFactory = (url: string) =>
   (new Function("url", "return import(url)") as (value: string) => Promise<{ default: ToolFactory }>)(url);
 
 export function preloadStage2(locale: Locale = "en"): Promise<ArrayBuffer> {
-  stage2BytesPromise ??= fetch(assetUrl("/sollangc-stage2-0.4.260817.wasm")).then(response => {
+  stage2BytesPromise ??= fetch(assetUrl(`/sollangc-stage2-${compilerAssetVersion}.wasm`)).then(response => {
     if (!response.ok) {
       throw new Error(copy[locale].loadStage2Failed(response.status));
     }
@@ -46,7 +47,7 @@ export function preloadStage2(locale: Locale = "en"): Promise<ArrayBuffer> {
 }
 
 function loadStandardLibrary(locale: Locale): Promise<StandardLibrarySource[]> {
-  standardLibraryPromise ??= fetch(assetUrl("/stdlib-0.4.260817.json")).then(async response => {
+  standardLibraryPromise ??= fetch(assetUrl(`/stdlib-${compilerAssetVersion}.json`)).then(async response => {
     if (!response.ok) {
       throw new Error(copy[locale].loadStdlibFailed(response.status));
     }
@@ -64,18 +65,27 @@ function selectStandardLibrary(
   source: string,
   library: StandardLibrarySource[]
 ): StandardLibrarySource[] {
-  const byNamespace = new Map(library.map(entry => [entry.namespace, entry]));
+  const byNamespace = new Map<string, StandardLibrarySource[]>();
+  for (const entry of library) {
+    const fragments = byNamespace.get(entry.namespace) ?? [];
+    fragments.push(entry);
+    byNamespace.set(entry.namespace, fragments);
+  }
   const selected: StandardLibrarySource[] = [];
   const visited = new Set<string>();
-  const pending = importedNamespaces(source);
+  // Load the implicit aliases, the predeclared directory entry type,
+  // and the qualified error type declared by sys.runtime.secureRandomBytes.
+  // These namespaces are required even when the user source has no imports.
+  const pending = ["sys.io", "sys.random", "sys.file", "sys.runtime", "sys.directory", "std.crypto.random", ...importedNamespaces(source)];
   while (pending.length > 0) {
     const namespace = pending.shift()!;
     if (visited.has(namespace)) continue;
     visited.add(namespace);
-    const entry = byNamespace.get(namespace);
-    if (!entry) continue;
-    selected.push(entry);
-    pending.push(...importedNamespaces(entry.source));
+    const fragments = byNamespace.get(namespace) ?? [];
+    for (const entry of fragments) {
+      selected.push(entry);
+      pending.push(...importedNamespaces(entry.source));
+    }
   }
   return selected;
 }
@@ -92,11 +102,29 @@ function loadToolBinary(url: string, locale: Locale): Promise<ArrayBuffer> {
   return pending;
 }
 
+class BrowserExit {
+  constructor(readonly code: number) {}
+}
+
+function exitBrowserProgram(code: number): never {
+  throw new BrowserExit(code);
+}
+
+function startBrowserProgram(instance: WebAssembly.Instance): number {
+  try {
+    return (instance.exports.sollang_start as () => number)();
+  } catch (error) {
+    if (error instanceof BrowserExit) return error.code;
+    throw error;
+  }
+}
+
 async function compileWithStage2(source: string, locale: Locale): Promise<string> {
   const library = selectStandardLibrary(source, await loadStandardLibrary(locale));
-  const sourceBuffers = [source, ...library.map(entry => entry.source)]
+  const sourceBuffers = [String(library.length), ...library.map(entry => entry.source), source]
     .map(value => encoder.encode(value));
   const outputChunks: Uint8Array[] = [];
+  const diagnosticChunks: Uint8Array[] = [];
   let memory: WebAssembly.Memory;
   let heapCursor = 0;
   const sourcePointers: number[] = [];
@@ -139,15 +167,21 @@ async function compileWithStage2(source: string, locale: Locale): Promise<string
 
   const imports = {
     env: {
+      exit: exitBrowserProgram,
       sollang_browser_alloc: allocate,
       sollang_browser_realloc: reallocate,
       sollang_browser_now_millis: () => BigInt(Math.trunc(performance.now())),
+      sollang_browser_utc_now_millis: () => BigInt(Date.now()),
       sollang_browser_source_count: () => sourceBuffers.length,
       sollang_browser_source_pointer: (index: number) => sourcePointers[index],
       sollang_browser_source_length: (index: number) => sourceBuffers[index].byteLength,
       sollang_browser_read: () => 0,
       sollang_browser_write: (pointer: number, length: number) => {
         outputChunks.push(new Uint8Array(memory.buffer.slice(pointer, pointer + length)));
+        return 1;
+      },
+      sollang_browser_eprint: (pointer: number, length: number) => {
+        diagnosticChunks.push(new Uint8Array(memory.buffer.slice(pointer, pointer + length)));
         return 1;
       },
       sollang_browser_panic: (pointer: number, length: number) => {
@@ -168,12 +202,20 @@ async function compileWithStage2(source: string, locale: Locale): Promise<string
     sourcePointers.push(pointer);
     new Uint8Array(memory.buffer, pointer, buffer.byteLength).set(buffer);
   }
-  const exitCode = (instance.exports.sollang_start as () => number)();
+  const exitCode = startBrowserProgram(instance);
   const llvm = outputChunks.map(chunk => decoder.decode(chunk, { stream: true })).join("")
     + decoder.decode();
+  const diagnosticDecoder = new TextDecoder();
+  const diagnostics = diagnosticChunks
+    .map(chunk => diagnosticDecoder.decode(chunk, { stream: true })).join("")
+    + diagnosticDecoder.decode();
 
   if (exitCode !== 0 || !llvm.includes('target triple = "wasm32-unknown-unknown-wasm"')) {
-    throw new Error(formatCompilerDiagnostic(source, llvm.trim() || `Stage2 compiler exited ${exitCode}`, locale));
+    throw new Error(formatCompilerDiagnostic(
+      source,
+      diagnostics.trim() || llvm.trim() || `Stage2 compiler exited ${exitCode}`,
+      locale
+    ));
   }
   return llvm;
 }
@@ -268,9 +310,13 @@ function formatCompilerDiagnostic(source: string, raw: string, locale: Locale): 
     .filter(line => line && !line.startsWith("sollang browser compilation failed"));
   const locationPattern = /\(source 0, byte (\d+), length (\d+)\)/;
   const errorLine = lines.find(line => line.includes("semantic error")) ?? lines[0] ?? raw;
-  const location = errorLine.match(locationPattern);
-  const prefix = location ? `${sourceLocation(source, Number(location[1]))}: ` : "";
-  const unknownInterpolation = errorLine.match(/unknown interpolation binding '([^']+)'/);
+  const byteLocation = errorLine.match(locationPattern);
+  const userLocation = errorLine.match(/at (\d+):(\d+): \[module '<main>'\]/);
+  const prefix = byteLocation
+    ? `${sourceLocation(source, Number(byteLocation[1]))}: `
+    : userLocation ? `main.slg:${userLocation[1]}:${userLocation[2]}: ` : "";
+  const unknownInterpolation = errorLine.match(/unknown interpolation binding '([^']+)'/)
+    ?? errorLine.match(/unknown binding '([^']+)'; use '\$\([^)]+\)[^']*' to mark the interpolation boundary/);
   if (unknownInterpolation) {
     const unknownName = unknownInterpolation[1];
     const knownBinding = bindingNames(source)
@@ -281,7 +327,7 @@ function formatCompilerDiagnostic(source: string, raw: string, locale: Locale): 
       : text.interpolationHint;
     return `${prefix}${text.unknownInterpolation(unknownName)}\n${hint}`;
   }
-  const unresolvedCall = errorLine.match(/unresolved call target '([^']+)'/);
+  const unresolvedCall = errorLine.match(/(?:unresolved call target|unknown value-flow target) '([^']+)'/);
   if (unresolvedCall) {
     return `${prefix}${text.unknownCall(unresolvedCall[1])}\n${text.callHint}`;
   }
@@ -334,14 +380,17 @@ async function executeWasm(wasm: Uint8Array, input: string): Promise<string> {
   };
   const write = (pointer: number, length: number) => {
     chunks.push(new Uint8Array(memory.buffer.slice(pointer, pointer + length)));
+    return 1;
   };
   const wasmBuffer = new Uint8Array(wasm.byteLength);
   wasmBuffer.set(wasm);
   const module = await WebAssembly.compile(wasmBuffer.buffer);
   const instance = await WebAssembly.instantiate(module, {
     env: {
+      exit: exitBrowserProgram,
       sollang_write: write,
       sollang_browser_write: write,
+      sollang_browser_eprint: write,
       sollang_browser_alloc: allocate,
       sollang_browser_realloc: reallocate,
       sollang_browser_free() {},
@@ -363,13 +412,20 @@ async function executeWasm(wasm: Uint8Array, input: string): Promise<string> {
       },
       sollang_browser_now_millis() {
         return BigInt(Math.trunc(performance.now()));
+      },
+      sollang_browser_utc_now_millis() {
+        return BigInt(Date.now());
+      },
+      sollang_browser_panic(pointer: number, length: number) {
+        const message = decoder.decode(new Uint8Array(memory.buffer, pointer, length));
+        throw new Error(`browser program panic: ${message}`);
       }
     }
   });
   memory = instance.exports.memory as WebAssembly.Memory;
   const heapBase = instance.exports.__heap_base as WebAssembly.Global | undefined;
   heapCursor = heapBase ? Number(heapBase.value) : memory.buffer.byteLength;
-  const exitCode = (instance.exports.sollang_start as () => number)();
+  const exitCode = startBrowserProgram(instance);
   if (exitCode !== 0) {
     throw new Error(`program exited ${exitCode}`);
   }
