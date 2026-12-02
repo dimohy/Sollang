@@ -2,23 +2,24 @@ namespace sollang.compiler.cst
 
 import sollang.compiler.lexer as lexer
 import sollang.compiler.parser as parser
+import sollang.compiler.syntax as syntax
 import syntax.generated.slg as grammar
 import sys.file as file
 
 # Flat green nodes use stable array indexes instead of pointers. Parent links
 # and token ranges make the tree traversable without per-node heap allocation.
 public struct GreenNode {
-    ruleId: Int
-    parent: Int
-    firstToken: Int
-    tokenCount: Int
-    start: UIntSize
-    length: UIntSize
+    public ruleId: Int
+    public parent: Int
+    public firstToken: Int
+    public tokenCount: Int
+    public start: UIntSize
+    public length: UIntSize
 }
 
 public struct BuildRequest {
-    source: Text
-    startRule: Int
+    public source: Text
+    public startRule: Int
 }
 
 public buildRule request: BuildRequest -> [GreenNode; ~] {
@@ -27,7 +28,12 @@ public buildRule request: BuildRequest -> [GreenNode; ~] {
     parser.ParseRequest {
         source: source
         startRule: request.startRule
-    } -> parser.parseRuleEvents => events
+    } -> parser.parsePreparedRuleEvents(tokens) => events
+    request -> buildPreparedRule(tokens, events)
+}
+
+public buildPreparedRule request: BuildRequest, tokens: ref [syntax.SyntaxToken; ~], events: ref [parser.ParseEvent; ~] -> [GreenNode; ~] {
+    request.source => source
     [GreenNode; ~] => nodes!
     [Int; ~] => nodeStack!
     0 => stackDepth!
@@ -113,21 +119,25 @@ public buildRule request: BuildRequest -> [GreenNode; ~] {
                         errorTokenCount > 0 -> if {
                             tokens[event.tokenIndex].kind == grammar.tokenIdInvalid()
                                 -> if {
-                                true => rangeAlreadyCounted!
-                            }
+                                    true => rangeAlreadyCounted!
+                                }
                         }
-                        (not rangeAlreadyCounted! and errorParent! >= 0)
+                        not rangeAlreadyCounted! and errorParent! >= 0
                             -> if {
-                            errorParent! => affectedNode!
-                            affectedNode! >= 0 -> while {
-                                affectedNode! => currentAffectedNode
-                                nodes![affectedNode!] => affected!
-                                affected!.tokenCount + errorTokenCount => affected!.tokenCount
-                                errorStart! + errorLength! - affected!.start => affected!.length
-                                affected!.parent => affectedNode!
-                                affected! => nodes![currentAffectedNode]
+                                errorParent! => affectedNode!
+                                affectedNode! >= 0 -> while {
+                                    affectedNode! => currentAffectedNode
+                                    nodes![affectedNode!] => affected!
+                                    affected!.firstToken < 0 and errorTokenCount > 0
+                                        -> if {
+                                            event.tokenIndex => affected!.firstToken
+                                        }
+                                    affected!.tokenCount + errorTokenCount => affected!.tokenCount
+                                    errorStart! + errorLength! - affected!.start => affected!.length
+                                    affected!.parent => affectedNode!
+                                    affected! => nodes![currentAffectedNode]
+                                }
                             }
-                        }
                     }
                 }
             }
@@ -141,7 +151,7 @@ public buildRule request: BuildRequest -> [GreenNode; ~] {
         nodes![0] => root!
         0 => root!.firstToken
         tokens -> len => root!.tokenCount
-        UIntSize(0) => root!.start
+        0 => root!.start
         source -> len => root!.length
         root! => nodes![0]
     }

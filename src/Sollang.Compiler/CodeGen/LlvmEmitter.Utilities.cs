@@ -72,6 +72,18 @@ internal sealed partial class LlvmEmitter
             || TryResolveFunction(call.Path, out function);
     }
 
+    private bool TryResolveFlowTargetFunction(
+        FlowTarget target,
+        BoundType? sourceType,
+        out BoundFunction function)
+    {
+        var path = string.Join('.', target.Path);
+        return (sourceType is { } receiverType
+                && TryResolveInstanceMethod(receiverType, path, out function!))
+            || _program.ResolvedGenericCalls.TryGetValue(target, out function!)
+            || TryResolveFunction(target.Path, out function!);
+    }
+
     private static IReadOnlyDictionary<string, BoundFunction> CreateFunctionScope(
         IReadOnlyDictionary<string, BoundFunction> parentFunctions,
         IReadOnlyDictionary<string, BoundFunction> localFunctions)
@@ -103,6 +115,11 @@ internal sealed partial class LlvmEmitter
             ? local
             : throw new SollangException($"unknown runtime binding '{name}' while emitting '{_currentFunction?.Name ?? "main"}'");
 
+        if (_readonlyCaptureBorrowPointers.TryGetValue(name, out var capturePointer))
+        {
+            var referenceType = _program.Types.GetOrAddReference(value.Type);
+            return LoadReference(new RuntimeReference(referenceType, value.Type, capturePointer));
+        }
         if (_mutableStructSlots.TryGetValue(name, out var pointer))
         {
             var loaded = NextTemp("mutable_struct");
@@ -127,6 +144,10 @@ internal sealed partial class LlvmEmitter
         var blockFunctionLocals = CaptureLocals();
         var blockFunctionFunctions = _currentFunctions;
         var blockFunction = _currentFunction;
+        var producerSnapshots = _asyncScopeSnapshots.ToArray();
+        var producerLoops = _loopContexts.ToArray();
+        RuntimeCallbackLoopBoundary? callbackBoundary = null;
+        var preserveProducer = _activeAsyncCfg is not null;
         RestoreLocals(invocation.CallerLocals);
         var callbackOuterLocals = CaptureLocals();
         _locals[invocation.ItemName] = value;
@@ -146,13 +167,44 @@ internal sealed partial class LlvmEmitter
             : CaptureLocals();
         _currentFunctions = invocation.CallerFunctions;
         _currentFunction = invocation.CallerFunction;
+        if (!invocation.OwnsItem)
+        {
+            var authority = invocation.LoopAuthority
+                ?? throw new SollangException("block callback has no lexical loop authority");
+            callbackBoundary = new RuntimeCallbackLoopBoundary(
+                authority, blockFunctionLocals, producerSnapshots,
+                invocation.CallerLocals, invocation.CallerAsyncScopes ?? []);
+            _callbackLoopBoundaries.Push(callbackBoundary);
+            _loopContexts.Clear();
+            foreach (var loop in authority.Loops.Reverse()) _loopContexts.Push(loop);
+        }
         var adjustedLoopContext = false;
         if (invocation.OwnsItem && _loopContexts.TryPeek(out var activeLoop))
         {
-            _loopContexts.Push(activeLoop with { OuterScope = callbackOuterLocals });
+            var callbackLoop = activeLoop with { OuterScope = callbackOuterLocals };
+            _loopContexts.Push(callbackLoop);
             adjustedLoopContext = true;
+            if (activeLoop.StreamSourceCallerDepth >= 0)
+            {
+                var sourceCallers = _streamProducerCallers
+                    .Take(_streamProducerCallers.Count - activeLoop.StreamSourceCallerDepth);
+                callbackBoundary = new RuntimeCallbackLoopBoundary(
+                    new RuntimeCallbackLoopAuthority(
+                        [callbackLoop], invocation.LoopAuthority?.HiddenScopes ?? []),
+                    blockFunctionLocals,
+                    producerSnapshots.Concat(sourceCallers).ToArray(),
+                    invocation.CallerLocals, invocation.CallerAsyncScopes ?? []);
+                _callbackLoopBoundaries.Push(callbackBoundary);
+            }
         }
         RuntimeValue result = RuntimeUnit.Instance;
+        if (preserveProducer)
+        {
+            _asyncHiddenScopes.Push(new AsyncHiddenScope(blockFunctionLocals, producerSnapshots));
+            _asyncScopeSnapshots.Clear();
+            foreach (var scope in (invocation.CallerAsyncScopes ?? []).Reverse())
+                _asyncScopeSnapshots.Push(scope);
+        }
         try
         {
             if (invocation.ResultType == BoundType.Unit)
@@ -172,19 +224,39 @@ internal sealed partial class LlvmEmitter
                 }
 
                 EmitStatements(invocation.Body.Take(invocation.Body.Count - 1).ToArray());
-                result = EmitExpression(callbackResult.Expression);
-                EnsureRuntimeType(result, invocation.ResultType, "block callback");
-                var transferredOwnerName = IsOwnedContainerRuntimeValue(result)
-                    ? GetBlockResultTransferredOwnerName(callbackResult.Expression)
-                    : null;
-                DropOwnedLocalsCreatedSince(
-                    yieldedBlockLocals,
-                    transferredOwnerName,
-                    callbackResult.Expression);
+                if (!_currentBlockTerminated)
+                {
+                    result = EmitExpression(callbackResult.Expression);
+                    EnsureRuntimeType(result, invocation.ResultType, "block callback");
+                    var transferredOwnerName = IsOwnedContainerRuntimeValue(result)
+                        ? GetBlockResultTransferredOwnerName(callbackResult.Expression)
+                        : null;
+                    DropOwnedLocalsCreatedSince(
+                        yieldedBlockLocals,
+                        transferredOwnerName,
+                        callbackResult.Expression);
+                }
             }
         }
         finally
         {
+            if (callbackBoundary is not null)
+            {
+                if (!ReferenceEquals(_callbackLoopBoundaries.Pop(), callbackBoundary))
+                    throw new SollangException("block callback lexical boundary stack diverged");
+                if (!invocation.OwnsItem)
+                {
+                    _loopContexts.Clear();
+                    foreach (var loop in producerLoops.Reverse()) _loopContexts.Push(loop);
+                }
+            }
+            if (preserveProducer)
+            {
+                _asyncHiddenScopes.Pop();
+                _asyncScopeSnapshots.Clear();
+                foreach (var scope in producerSnapshots.Reverse())
+                    _asyncScopeSnapshots.Push(scope);
+            }
             if (adjustedLoopContext)
             {
                 _loopContexts.Pop();
@@ -205,27 +277,70 @@ internal sealed partial class LlvmEmitter
                 _ = EmitYield(value, [], consumer.Invocation);
                 return;
             case RuntimeStreamStage stage:
-                EmitUserBlockFunctionCall(
-                    stage.Call with { ResultName = null, ResultIsSynthetic = false },
-                    stage.Function,
-                    stage.Next,
-                    streamedArgument: value,
-                    callSite: stage.CallSite,
-                    streamedAdditionalArguments: stage.AdditionalArguments);
+                var preserveStageArguments = stage.AdditionalArgumentNames is { Count: > 0 };
+                if (preserveStageArguments)
+                    _asyncHiddenScopes.Push(new AsyncHiddenScope(stage.CallSite.Locals, []));
+                try
+                {
+                    EmitUserBlockFunctionCall(
+                        stage.Call with { ResultName = null, ResultIsSynthetic = false },
+                        stage.Function,
+                        stage.Next,
+                        streamedArgument: value,
+                        callSite: stage.CallSite,
+                        streamedAdditionalArguments: ResolveAsyncStreamArguments(
+                            stage.CallSite, stage.AdditionalArguments, stage.AdditionalArgumentNames));
+                }
+                finally
+                {
+                    if (preserveStageArguments)
+                        _asyncHiddenScopes.Pop();
+                }
                 return;
             case RuntimeUserStreamStage stage:
                 EmitUserStreamStage(value, stage);
                 return;
             case RuntimeStreamTerminalStage terminal:
-                EmitUserBlockFunctionCall(
-                    terminal.Call with { ResultName = null, ResultIsSynthetic = false },
-                    terminal.Function,
-                    streamedArgument: value,
-                    callSite: terminal.CallSite,
-                    streamedAdditionalArguments: terminal.AdditionalArguments);
+                var preserveTerminalArguments = terminal.AdditionalArgumentNames is { Count: > 0 };
+                if (preserveTerminalArguments)
+                    _asyncHiddenScopes.Push(new AsyncHiddenScope(terminal.CallSite.Locals, []));
+                try
+                {
+                    EmitUserBlockFunctionCall(
+                        terminal.Call with { ResultName = null, ResultIsSynthetic = false },
+                        terminal.Function,
+                        streamedArgument: value,
+                        callSite: terminal.CallSite,
+                        streamedAdditionalArguments: ResolveAsyncStreamArguments(
+                            terminal.CallSite, terminal.AdditionalArguments, terminal.AdditionalArgumentNames));
+                }
+                finally
+                {
+                    if (preserveTerminalArguments)
+                        _asyncHiddenScopes.Pop();
+                }
                 return;
             default:
                 throw new SollangException("unknown runtime stream sink");
+        }
+    }
+
+    private IReadOnlyList<RuntimeValue> ResolveAsyncStreamArguments(
+        RuntimeStreamCallSite callSite,
+        IReadOnlyList<RuntimeValue> arguments,
+        IReadOnlyList<string>? names)
+    {
+        if (names is null)
+            return arguments;
+        var current = CaptureLocals();
+        try
+        {
+            RestoreLocals(callSite.Locals);
+            return names.Select(ResolveLocal).ToArray();
+        }
+        finally
+        {
+            RestoreLocals(current);
         }
     }
 
@@ -236,6 +351,15 @@ internal sealed partial class LlvmEmitter
         var previousFunction = _currentFunction;
         var previousFunctions = _currentFunctions;
         var previousContinuation = _currentStreamContinuation;
+        var callerAsyncScopes = _asyncScopeSnapshots.ToArray();
+        var preserveCaller = _activeAsyncCfg is not null;
+        if (preserveCaller)
+        {
+            _asyncHiddenScopes.Push(new AsyncHiddenScope(returnLocals, callerAsyncScopes));
+            _asyncScopeSnapshots.Clear();
+            _asyncScopeSnapshots.Push(stage.StateLocals);
+        }
+        _streamProducerCallers.Push(returnLocals);
         try
         {
             RestoreLocals(stage.StateLocals);
@@ -259,7 +383,9 @@ internal sealed partial class LlvmEmitter
                     stage.CallSite.Functions,
                     stage.CallSite.Function,
                     stage.Function.BlockResultType ?? BoundType.Unit,
-                    OwnsItem: false);
+                    OwnsItem: false,
+                    CallerAsyncScopes: stage.CallSite.AsyncScopes,
+                    LoopAuthority: stage.CallSite.LoopAuthority);
             }
             _currentFunction = stage.Function;
             _currentFunctions = CreateFunctionScope(stage.CallSite.Functions, stage.Function.LocalFunctions);
@@ -275,6 +401,14 @@ internal sealed partial class LlvmEmitter
         }
         finally
         {
+            _streamProducerCallers.Pop();
+            if (preserveCaller)
+            {
+                _asyncHiddenScopes.Pop();
+                _asyncScopeSnapshots.Clear();
+                foreach (var scope in callerAsyncScopes.Reverse())
+                    _asyncScopeSnapshots.Push(scope);
+            }
             _currentBlockInvocation = previousInvocation;
             _currentFunction = previousFunction;
             _currentFunctions = previousFunctions;
@@ -290,20 +424,30 @@ internal sealed partial class LlvmEmitter
             new HashSet<string>(_mutableLocals, StringComparer.Ordinal),
             new HashSet<string>(_borrowedMutableLocals, StringComparer.Ordinal),
             new HashSet<string>(_borrowedOwnedLocals, StringComparer.Ordinal),
+            _movedOwnedStructFields.ToDictionary(
+                static item => item.Key,
+                static item => new HashSet<string>(item.Value, StringComparer.Ordinal),
+                StringComparer.Ordinal),
             new Dictionary<string, MutableContainerSlot>(_mutableContainerSlots, StringComparer.Ordinal),
             new Dictionary<string, string>(_mutableStructSlots, StringComparer.Ordinal),
             new Dictionary<string, string>(_mutableScalarSlots, StringComparer.Ordinal),
             new Dictionary<string, string>(_readonlyCaptureBorrowPointers, StringComparer.Ordinal),
-            new Dictionary<RuntimeValue, string>(_readonlyValueSlots));
+            new Dictionary<RuntimeValue, string>(_readonlyValueSlots, ReferenceEqualityComparer.Instance),
+            new Dictionary<string, string>(_borrowedOwnedTransferFlags, StringComparer.Ordinal),
+            [.. _terminatingOwnedCleanupObligations]);
     }
 
     private void ClearLocalState()
     {
         _currentHoistedAllocas = null;
+        _currentAsyncDiagnosticHeader = "null";
         _locals.Clear();
         _mutableLocals.Clear();
         _borrowedMutableLocals.Clear();
         _borrowedOwnedLocals.Clear();
+        _terminatingOwnedCleanupObligations.Clear();
+        _nextOwnedCleanupBindingId = 0;
+        _movedOwnedStructFields.Clear();
         _mutableContainerSlots.Clear();
         _mutableStructSlots.Clear();
         _mutableScalarSlots.Clear();
@@ -396,6 +540,20 @@ internal sealed partial class LlvmEmitter
             _borrowedOwnedLocals.Add(name);
         }
 
+        _borrowedOwnedTransferFlags.Clear();
+        foreach (var (name, pointer) in scope.BorrowedOwnedTransferFlags)
+        {
+            _borrowedOwnedTransferFlags.Add(name, pointer);
+        }
+
+        _movedOwnedStructFields.Clear();
+        foreach (var (name, fields) in scope.MovedOwnedStructFields)
+        {
+            _movedOwnedStructFields.Add(
+                name,
+                new HashSet<string>(fields, StringComparer.Ordinal));
+        }
+
         _mutableContainerSlots.Clear();
         foreach (var (name, slot) in scope.MutableContainerSlots)
         {
@@ -425,6 +583,9 @@ internal sealed partial class LlvmEmitter
         {
             _readonlyValueSlots.Add(value, pointer);
         }
+
+        _terminatingOwnedCleanupObligations.Clear();
+        _terminatingOwnedCleanupObligations.AddRange(scope.TerminatingOwnedCleanupObligations);
     }
 
     private static LocalScope KeepLocalsInScope(LocalScope scope, IEnumerable<string> names)
@@ -433,12 +594,18 @@ internal sealed partial class LlvmEmitter
         var retainedLocals = scope.Locals
             .Where(local => retainedNames.Contains(local.Key))
             .ToDictionary(static local => local.Key, static local => local.Value, StringComparer.Ordinal);
-        var retainedValues = retainedLocals.Values.ToHashSet();
+        var retainedValues = retainedLocals.Values.ToHashSet<RuntimeValue>(ReferenceEqualityComparer.Instance);
         return new LocalScope(
             retainedLocals,
             scope.MutableLocals.Where(retainedNames.Contains).ToHashSet(StringComparer.Ordinal),
             scope.BorrowedMutableLocals.Where(retainedNames.Contains).ToHashSet(StringComparer.Ordinal),
             scope.BorrowedOwnedLocals.Where(retainedNames.Contains).ToHashSet(StringComparer.Ordinal),
+            scope.MovedOwnedStructFields
+                .Where(item => retainedNames.Contains(item.Key))
+                .ToDictionary(
+                    static item => item.Key,
+                    static item => new HashSet<string>(item.Value, StringComparer.Ordinal),
+                    StringComparer.Ordinal),
             scope.MutableContainerSlots
                 .Where(slot => retainedNames.Contains(slot.Key))
                 .ToDictionary(static slot => slot.Key, static slot => slot.Value, StringComparer.Ordinal),
@@ -453,7 +620,49 @@ internal sealed partial class LlvmEmitter
                 .ToDictionary(static pointer => pointer.Key, static pointer => pointer.Value, StringComparer.Ordinal),
             scope.ReadonlyValueSlots
                 .Where(slot => retainedValues.Contains(slot.Key))
-                .ToDictionary(static slot => slot.Key, static slot => slot.Value));
+                .ToDictionary(static slot => slot.Key, static slot => slot.Value, scope.ReadonlyValueSlots.Comparer),
+            scope.BorrowedOwnedTransferFlags
+                .Where(flag => retainedNames.Contains(flag.Key))
+                .ToDictionary(static flag => flag.Key, static flag => flag.Value, StringComparer.Ordinal),
+            scope.TerminatingOwnedCleanupObligations
+                .Where(obligation => obligation.BindingName is null
+                    || retainedNames.Contains(obligation.BindingName))
+                .ToList());
+    }
+
+    private static void RestoreAsyncShadowedBinding(
+        LocalScope target, LocalScope protectedBinding, string name, string? sourceName = null)
+    {
+        sourceName ??= name;
+        static void CopySet(HashSet<string> targetSet, HashSet<string> sourceSet, string key, string sourceKey)
+        {
+            if (sourceSet.Contains(sourceKey)) targetSet.Add(key);
+            else targetSet.Remove(key);
+        }
+        static void CopyMap<T>(Dictionary<string, T> targetMap, Dictionary<string, T> sourceMap, string key, string sourceKey)
+        {
+            if (sourceMap.TryGetValue(sourceKey, out var value)) targetMap[key] = value;
+            else targetMap.Remove(key);
+        }
+        CopyMap(target.Locals, protectedBinding.Locals, name, sourceName);
+        CopySet(target.MutableLocals, protectedBinding.MutableLocals, name, sourceName);
+        CopySet(target.BorrowedMutableLocals, protectedBinding.BorrowedMutableLocals, name, sourceName);
+        CopySet(target.BorrowedOwnedLocals, protectedBinding.BorrowedOwnedLocals, name, sourceName);
+        CopyMap(target.MutableScalarSlots, protectedBinding.MutableScalarSlots, name, sourceName);
+        CopyMap(target.MutableStructSlots, protectedBinding.MutableStructSlots, name, sourceName);
+        CopyMap(target.MutableContainerSlots, protectedBinding.MutableContainerSlots, name, sourceName);
+        CopyMap(target.ReadonlyCaptureBorrowPointers, protectedBinding.ReadonlyCaptureBorrowPointers, name, sourceName);
+        CopyMap(target.BorrowedOwnedTransferFlags, protectedBinding.BorrowedOwnedTransferFlags, name, sourceName);
+        if (protectedBinding.MovedOwnedStructFields.TryGetValue(sourceName, out var fields))
+            target.MovedOwnedStructFields[name] = new HashSet<string>(fields, StringComparer.Ordinal);
+        else
+            target.MovedOwnedStructFields.Remove(name);
+        foreach (var (value, pointer) in protectedBinding.ReadonlyValueSlots)
+            target.ReadonlyValueSlots[value] = pointer;
+        target.TerminatingOwnedCleanupObligations.RemoveAll(obligation => obligation.BindingName == name);
+        target.TerminatingOwnedCleanupObligations.AddRange(protectedBinding.TerminatingOwnedCleanupObligations
+            .Where(obligation => obligation.BindingName == sourceName)
+            .Select(obligation => obligation with { BindingName = name }));
     }
 
     private void DropOwnedLocals(
@@ -462,6 +671,10 @@ internal sealed partial class LlvmEmitter
     {
         foreach (var (name, storedValue) in _locals.Reverse())
         {
+            // Match payload locals are views. Their obligations below own
+            // cleanup, including the siblings of a projected return value.
+            if (_borrowedOwnedLocals.Contains(name))
+                continue;
             if (string.Equals(name, transferredOwnerName, StringComparison.Ordinal))
             {
                 if (TryDropTransferredOwnerSiblings(name, storedValue, transferredExpression))
@@ -473,13 +686,19 @@ internal sealed partial class LlvmEmitter
             }
             DropOwnedLocal(name, storedValue);
         }
+        foreach (var obligation in _terminatingOwnedCleanupObligations.AsEnumerable().Reverse())
+        {
+            DropTerminatingOwnedCleanupObligation(obligation);
+        }
     }
 
     private void DropOwnedLocalsCreatedSince(
         LocalScope outerScope,
         string? transferredOwnerName,
-        Expression? transferredExpression = null)
+        Expression? transferredExpression = null,
+        List<(LocalScope Scope, string Name)>? droppedBindings = null)
     {
+        var cleanupScope = droppedBindings is null ? null : CaptureLocals();
         foreach (var (name, storedValue) in _locals.Reverse())
         {
             if (outerScope.Locals.ContainsKey(name))
@@ -498,6 +717,10 @@ internal sealed partial class LlvmEmitter
             }
 
             DropOwnedLocal(name, storedValue);
+            if (cleanupScope is not null
+                && !cleanupScope.BorrowedMutableLocals.Contains(name)
+                && !cleanupScope.BorrowedOwnedLocals.Contains(name))
+                droppedBindings!.Add((cleanupScope, name));
         }
     }
 
@@ -508,7 +731,7 @@ internal sealed partial class LlvmEmitter
     {
         if (transferredExpression is null
             || !_program.Types.IsStruct(storedValue.Type)
-            || GetTransferredOwnedStructFieldName(
+            || GetTransferredOwnedStructFieldPath(
                 transferredExpression,
                 ownerName,
                 storedValue.Type) is not { } transferredFieldName)
@@ -519,7 +742,10 @@ internal sealed partial class LlvmEmitter
         var owner = _mutableStructSlots.TryGetValue(ownerName, out var structPointer)
             ? LoadMutableStruct(storedValue, structPointer)
             : storedValue;
-        DropOwnedStructFieldsExcept((RuntimeStruct)owner, transferredFieldName);
+        DropOwnedStructFieldsExceptMoved(
+            ownerName,
+            (RuntimeStruct)owner,
+            transferredFieldName);
         EndMutableContainerSlotLifetime(ownerName);
         return true;
     }
@@ -534,8 +760,48 @@ internal sealed partial class LlvmEmitter
         var value = _mutableStructSlots.TryGetValue(name, out var structPointer)
             ? LoadMutableStruct(storedValue, structPointer)
             : LoadMutableContainer(name, storedValue);
-        DropOwnedRuntimeValue(value);
+        if (value is RuntimeStruct structure
+            && _movedOwnedStructFields.ContainsKey(name))
+        {
+            DropOwnedStructFieldsExceptMoved(name, structure);
+        }
+        else
+        {
+            DropOwnedRuntimeValue(value);
+        }
         EndMutableContainerSlotLifetime(name);
+    }
+
+    private void DropTerminatingOwnedCleanupObligation(TerminatingOwnedCleanupObligation obligation)
+    {
+        if (obligation.ExcludedProjectedField is { } excludedField
+            && obligation.Value is RuntimeStruct projectedOwner)
+        {
+            DropOwnedStructFieldsExcept(projectedOwner, excludedField);
+            return;
+        }
+        // Early return/break/continue must honor the same projected transfers
+        // as an arm's ordinary exit. The payload's retained flag alone only
+        // distinguishes a whole move; sibling fields still need cleanup.
+        if (obligation.BindingName is { } bindingName
+            && obligation.Value is RuntimeStruct payload
+            && _movedOwnedStructFields.TryGetValue(bindingName, out var movedFields)
+            && movedFields.Count > 0)
+        {
+            var transferredPaths = movedFields.Select(static path =>
+                (IReadOnlyList<string>)path.Split('.')).ToArray();
+            if (obligation.RetainedFlag is { } payloadRetainedFlag)
+                DropOwnedStructFieldsExceptTransferredIfRetained(payloadRetainedFlag, payload, transferredPaths);
+            else
+                DropOwnedStructFieldsExceptTransferred(payload, transferredPaths);
+            return;
+        }
+        if (obligation.RetainedFlag is { } retainedFlag)
+        {
+            DropOwnedRuntimeValueIfRetained(retainedFlag, obligation.Value);
+            return;
+        }
+        DropOwnedRuntimeValue(obligation.Value);
     }
 
     private RuntimeValue LoadMutableStruct(RuntimeValue storedValue, string pointer)
@@ -547,7 +813,8 @@ internal sealed partial class LlvmEmitter
 
     private void DropOwnedRuntimeValue(RuntimeValue value)
     {
-        if (IsCustomOwnedType(value.Type))
+        if (IsCustomOwnedType(value.Type)
+            && value is not (RuntimeStaticIntArray or RuntimeStaticTextArray or RuntimeStaticInlineArray or RuntimeSourceText))
         {
             var materialized = MaterializeAggregateValue(value);
             EmitOwnedDropCall(value.Type, materialized.ValueName);
@@ -557,18 +824,7 @@ internal sealed partial class LlvmEmitter
         switch (value)
         {
             case RuntimeProducerStream stream:
-                var hasDrop = NextTemp("stream_has_drop");
-                EmitCompare(hasDrop, "ne", "ptr", stream.DropName, "null");
-                var dropLabel = NextLabel("stream_drop");
-                var doneLabel = NextLabel("stream_drop_done");
-                EmitConditionalBranch(hasDrop, dropLabel, doneLabel);
-                EmitFunctionLine();
-                EmitLabel(dropLabel);
-                EmitIndirectCall(target: null, "void", stream.DropName, $"ptr {stream.ContextName}");
-                EmitBranch(doneLabel);
-                EmitFunctionLine();
-                EmitLabel(doneLabel);
-                _currentBlockLabel = doneLabel;
+                EmitProducerStreamLifecycle(stream, destroy: true);
                 break;
             case RuntimeTask task:
                 EmitAwaitTask(task, discardResult: true);
@@ -609,6 +865,26 @@ internal sealed partial class LlvmEmitter
                 break;
         }
 
+    }
+
+    // Producers keep the three-word handle, but their lifecycle callback
+    // separates cancellation from reclamation. A join must retire its borrowers
+    // before it finally destroys the input handles.
+    private void EmitProducerStreamLifecycle(RuntimeProducerStream stream, bool destroy)
+    {
+        var hasDrop = NextTemp("stream_has_drop");
+        EmitCompare(hasDrop, "ne", "ptr", stream.DropName, "null");
+        var dropLabel = NextLabel("stream_drop");
+        var doneLabel = NextLabel("stream_drop_done");
+        EmitConditionalBranch(hasDrop, dropLabel, doneLabel);
+        EmitFunctionLine();
+        EmitLabel(dropLabel);
+        var arguments = $"ptr {stream.ContextName}, i1 {(destroy ? "true" : "false")}";
+        EmitIndirectCall(target: null, "void", stream.DropName, arguments);
+        EmitBranch(doneLabel);
+        EmitFunctionLine();
+        EmitLabel(doneLabel);
+        _currentBlockLabel = doneLabel;
     }
 
     private void DropStaticInlineArrayElements(RuntimeStaticInlineArray array)
@@ -709,14 +985,149 @@ internal sealed partial class LlvmEmitter
 
     private void RemoveLocal(string name)
     {
+        if (_borrowedOwnedTransferFlags.TryGetValue(name, out var transferFlag))
+        {
+            EmitStore("i1", "false", transferFlag, 1);
+        }
         EndMutableContainerSlotLifetime(name);
         _locals.Remove(name);
         _mutableLocals.Remove(name);
         _borrowedMutableLocals.Remove(name);
         _borrowedOwnedLocals.Remove(name);
+        _movedOwnedStructFields.Remove(name);
         _mutableContainerSlots.Remove(name);
         _mutableStructSlots.Remove(name);
         _mutableScalarSlots.Remove(name);
+    }
+
+    private void MarkMovedOwnedStructField(string ownerName, string fieldName)
+    {
+        if (_locals.TryGetValue(ownerName, out var ownerValue)
+            && ownerValue is RuntimeStruct owner)
+        {
+            var movedPaths = _movedOwnedStructFields.TryGetValue(ownerName, out var existingFields)
+                ? existingFields
+                    .Append(fieldName)
+                    .Select(static path => (IReadOnlyList<string>)path.Split('.'))
+                    .ToArray()
+                : [(IReadOnlyList<string>)fieldName.Split('.')];
+            if (OwnedProjectionPathsCoverStorage(owner.Type, movedPaths))
+            {
+                if (_borrowedOwnedTransferFlags.TryGetValue(ownerName, out var transferFlag))
+                {
+                    EmitStore("i1", "false", transferFlag, 1);
+                }
+            }
+        }
+        if (!_movedOwnedStructFields.TryGetValue(ownerName, out var fields))
+        {
+            fields = new HashSet<string>(StringComparer.Ordinal);
+            _movedOwnedStructFields.Add(ownerName, fields);
+        }
+        fields.Add(fieldName);
+    }
+
+    private bool IsMovedOwnedStructField(string ownerName, string fieldName) =>
+        _movedOwnedStructFields.TryGetValue(ownerName, out var fields)
+        && fields.Contains(fieldName);
+
+    private bool IsMovedOwnedStructPath(string ownerName, IReadOnlyList<string> fieldPath, bool allowMovedDescendant)
+    {
+        if (!_movedOwnedStructFields.TryGetValue(ownerName, out var movedPaths))
+        {
+            return false;
+        }
+        return movedPaths.Any(path =>
+        {
+            var moved = path.Split('.');
+            var common = Math.Min(moved.Length, fieldPath.Count);
+            if (!moved.Take(common).SequenceEqual(fieldPath.Take(common), StringComparer.Ordinal))
+            {
+                return false;
+            }
+            return moved.Length <= fieldPath.Count || !allowMovedDescendant;
+        });
+    }
+
+    private void RepairMovedOwnedStructField(string ownerName, string fieldName)
+    {
+        if (!_movedOwnedStructFields.TryGetValue(ownerName, out var fields))
+        {
+            return;
+        }
+        fields.Remove(fieldName);
+        if (fields.Count == 0)
+        {
+            _movedOwnedStructFields.Remove(ownerName);
+        }
+    }
+
+    private void DropOwnedStructFieldsExceptMoved(
+        string ownerName,
+        RuntimeStruct owner,
+        params string[] additionallyExcludedFieldPaths)
+    {
+        var transferredPaths = _movedOwnedStructFields.TryGetValue(ownerName, out var movedFields)
+            ? movedFields.Select(static path => (IReadOnlyList<string>)path.Split('.')).ToList()
+            : [];
+        transferredPaths.AddRange(additionallyExcludedFieldPaths.Select(static path =>
+            (IReadOnlyList<string>)path.Split('.')));
+        DropOwnedStructFieldsExceptTransferred(owner, transferredPaths);
+    }
+
+    private void DropOwnedStructFieldsExceptMovedAndTransferred(
+        string ownerName,
+        RuntimeStruct owner,
+        IReadOnlyList<IReadOnlyList<string>> transferredPaths)
+    {
+        var combinedPaths = _movedOwnedStructFields.TryGetValue(ownerName, out var movedFields)
+            ? movedFields.Select(static path => (IReadOnlyList<string>)path.Split('.')).ToList()
+            : [];
+        combinedPaths.AddRange(transferredPaths);
+        DropOwnedStructFieldsExceptTransferred(owner, combinedPaths);
+    }
+
+    private void DropOwnedStructFieldsExceptTransferred(
+        RuntimeStruct owner,
+        IReadOnlyList<IReadOnlyList<string>> transferredPaths,
+        IReadOnlySet<string>? excludedFieldNames = null)
+    {
+        var definition = _program.Types.GetStruct(owner.Type);
+        var llvmType = LlvmStructType(owner.Type);
+        foreach (var field in definition.Fields.Where(field =>
+                     (excludedFieldNames is null || !excludedFieldNames.Contains(field.Name))
+                     && _program.Types.ContainsOwnedStorage(field.Type)))
+        {
+            var matchingPaths = transferredPaths
+                .Where(path => path.Count > 0 && string.Equals(path[0], field.Name, StringComparison.Ordinal))
+                .ToArray();
+            if (matchingPaths.Any(path => path.Count == 1))
+            {
+                continue;
+            }
+
+            var value = NextTemp("drop_untransferred_field");
+            EmitAssign(
+                value,
+                $"extractvalue {llvmType} {owner.ValueName}, {field.Index.ToString(CultureInfo.InvariantCulture)}");
+            if (matchingPaths.Length == 0)
+            {
+                EmitOwnedDropCall(field.Type, value);
+                continue;
+            }
+            if (!_program.Types.IsStruct(field.Type))
+            {
+                throw new SollangException(
+                    $"owned projection transfer path descends through non-struct field '{definition.Name}.{field.Name}'");
+            }
+
+            var nestedPaths = matchingPaths
+                .Select(path => (IReadOnlyList<string>)path.Skip(1).ToArray())
+                .ToArray();
+            DropOwnedStructFieldsExceptTransferred(
+                new RuntimeStruct(field.Type, value),
+                nestedPaths);
+        }
     }
 
     private void CreateMutableContainerSlot(BindingStatement binding, RuntimeValue value)
@@ -729,7 +1140,13 @@ internal sealed partial class LlvmEmitter
         };
         if (!RequiresHeapAllocation(value) && !isInlineBoundedContainer)
         {
-            if (value is not (RuntimeInt or RuntimeFloat or RuntimeBool or RuntimeText))
+            // Copyable enums are mutable values too. Keeping only their initial
+            // SSA value loses rebindings when branch/loop scopes are restored.
+            // Owned enums retain their separate transfer/drop policy.
+            var isCopyableEnum = value is RuntimeEnum
+                && !_program.Types.ContainsOwnedStorage(value.Type);
+            if (value is not (RuntimeInt or RuntimeFloat or RuntimeBool or RuntimeText)
+                && !isCopyableEnum)
             {
                 return;
             }
@@ -796,6 +1213,9 @@ internal sealed partial class LlvmEmitter
 
         return value switch
         {
+            RuntimeStaticIntArray array => array with { PointerName = pointer, LengthName = length },
+            RuntimeStaticTextArray array => array with { PointerName = pointer, LengthName = length },
+            RuntimeStaticInlineArray array => array with { PointerName = pointer, LengthName = length },
             RuntimeDynamicIntArray => new RuntimeDynamicIntArray(pointer, length, capacity),
             RuntimeDynamicInlineArray array => array with
             {
@@ -824,6 +1244,21 @@ internal sealed partial class LlvmEmitter
 
         switch (value)
         {
+            case RuntimeStaticIntArray array:
+                EmitStore("ptr", array.PointerName, slot.PointerAddress, 8);
+                EmitStore("i64", array.LengthName, slot.LengthAddress, 8);
+                EmitStore("i64", array.AllocatedLength.ToString(CultureInfo.InvariantCulture), slot.CapacityAddress, 8);
+                break;
+            case RuntimeStaticTextArray array:
+                EmitStore("ptr", array.PointerName, slot.PointerAddress, 8);
+                EmitStore("i64", array.LengthName, slot.LengthAddress, 8);
+                EmitStore("i64", array.AllocatedLength.ToString(CultureInfo.InvariantCulture), slot.CapacityAddress, 8);
+                break;
+            case RuntimeStaticInlineArray array:
+                EmitStore("ptr", array.PointerName, slot.PointerAddress, 8);
+                EmitStore("i64", array.LengthName, slot.LengthAddress, 8);
+                EmitStore("i64", array.AllocatedLength.ToString(CultureInfo.InvariantCulture), slot.CapacityAddress, 8);
+                break;
             case RuntimeDynamicIntArray array:
                 EmitStore("ptr", array.PointerName, slot.PointerAddress, 8);
                 EmitStore("i64", array.LengthName, slot.LengthAddress, 8);
@@ -864,14 +1299,23 @@ internal sealed partial class LlvmEmitter
             return null;
         }
 
-        if (flow.Source is not NameExpression name)
+        // await/cancel consume the value entering that target. Only a first
+        // target consumes this flow's source; a later target may consume a
+        // Task produced from a borrowed property such as an array's length.
+        var consumesSourceTask = flow.Targets[0].Path.Count == 1
+            && flow.Targets[0].Path[0] is "await" or "cancel";
+        if (consumesSourceTask
+            && TryGetOwnedFieldProjection(flow.Source, out var projectedOwnerName, out _))
         {
-            return null;
+            return projectedOwnerName;
         }
 
-        if (flow.Targets.Any(target =>
-                target.Path.Count == 1
-                && target.Path[0] is "await" or "cancel"))
+        if (flow.Source is not NameExpression name)
+        {
+            return GetMoveConsumingContainerSourceName(flow.Source);
+        }
+
+        if (consumesSourceTask)
         {
             return name.Name;
         }
@@ -896,10 +1340,8 @@ internal sealed partial class LlvmEmitter
         return expression switch
         {
             NameExpression => false,
-            FieldAccessExpression { Source: NameExpression owner }
-                => !_locals.ContainsKey(owner.Name)
-                    && !_mutableLocals.Contains(owner.Name),
             FieldAccessExpression field => IsAnonymousOwnedExpression(field.Source),
+            IndexExpression index => IsAnonymousOwnedExpression(index.Source),
             _ => true
         };
     }
@@ -970,9 +1412,7 @@ internal sealed partial class LlvmEmitter
 
         if (expression is FlowExpression flow
             && flow.Source is NameExpression sourceName
-            && flow.Targets.Any(target =>
-                TryResolveFunction(target.Path, out var targetFunction)
-                && FunctionConsumesOwnedHeapInput(targetFunction)))
+            && FlowTransfersOwnerName(flow, sourceName.Name, _locals.GetValueOrDefault(sourceName.Name)?.Type))
         {
             return sourceName.Name;
         }
@@ -1004,22 +1444,28 @@ internal sealed partial class LlvmEmitter
         return null;
     }
 
-    private string? GetTransferredOwnedStructFieldName(
+    private string? GetTransferredOwnedStructFieldPath(
         Expression expression,
         string ownerName,
         BoundType ownerType)
     {
-        if (expression is FieldAccessExpression
-            {
-                Source: NameExpression fieldOwner,
-                FieldName: var fieldName
-            }
-            && string.Equals(fieldOwner.Name, ownerName, StringComparison.Ordinal)
-            && _program.Types.GetStruct(ownerType).Fields.FirstOrDefault(field =>
-                string.Equals(field.Name, fieldName, StringComparison.Ordinal)) is { } field
-            && _program.Types.ContainsOwnedStorage(field.Type))
+        if (TryGetOwnedFieldProjection(expression, out var fieldOwner, out var fieldPath)
+            && string.Equals(fieldOwner, ownerName, StringComparison.Ordinal))
         {
-            return fieldName;
+            var projectedType = ownerType;
+            foreach (var fieldName in fieldPath)
+            {
+                if (!_program.Types.IsStruct(projectedType)
+                    || _program.Types.GetStruct(projectedType).Fields.FirstOrDefault(field =>
+                        string.Equals(field.Name, fieldName, StringComparison.Ordinal)) is not { } field)
+                {
+                    return null;
+                }
+                projectedType = field.Type;
+            }
+            return _program.Types.ContainsOwnedStorage(projectedType)
+                ? string.Join('.', fieldPath)
+                : null;
         }
 
         if (expression is CallExpression enumConstructor
@@ -1029,12 +1475,12 @@ internal sealed partial class LlvmEmitter
                 out var enumType)
             && _program.Types.IsEnum(enumType))
         {
-            return CommonTransferredFieldName(enumConstructor.Arguments, ownerName, ownerType);
+            return CommonTransferredFieldPath(enumConstructor.Arguments, ownerName, ownerType);
         }
 
         if (expression is StructLiteralExpression structure)
         {
-            return CommonTransferredFieldName(
+            return CommonTransferredFieldPath(
                 structure.Fields.Select(static initializer => initializer.Value),
                 ownerName,
                 ownerType);
@@ -1043,10 +1489,10 @@ internal sealed partial class LlvmEmitter
         if (expression is IfExpression conditional && conditional.Else is not null)
         {
             var thenField = conditional.Then.Value is { } thenValue
-                ? GetTransferredOwnedStructFieldName(thenValue, ownerName, ownerType)
+                ? GetTransferredOwnedStructFieldPath(thenValue, ownerName, ownerType)
                 : null;
             var elseField = conditional.Else.Value is { } elseValue
-                ? GetTransferredOwnedStructFieldName(elseValue, ownerName, ownerType)
+                ? GetTransferredOwnedStructFieldPath(elseValue, ownerName, ownerType)
                 : null;
             return thenField is not null
                 && string.Equals(thenField, elseField, StringComparison.Ordinal)
@@ -1064,7 +1510,7 @@ internal sealed partial class LlvmEmitter
                 return null;
             }
             var fields = branches.Select(branch =>
-                    GetTransferredOwnedStructFieldName(branch.Value!, ownerName, ownerType))
+                    GetTransferredOwnedStructFieldPath(branch.Value!, ownerName, ownerType))
                 .ToArray();
             return fields[0] is { } firstField
                 && fields.All(field => string.Equals(field, firstField, StringComparison.Ordinal))
@@ -1075,7 +1521,7 @@ internal sealed partial class LlvmEmitter
         return null;
     }
 
-    private string? CommonTransferredFieldName(
+    private string? CommonTransferredFieldPath(
         IEnumerable<Expression> expressions,
         string ownerName,
         BoundType ownerType)
@@ -1083,7 +1529,7 @@ internal sealed partial class LlvmEmitter
         string? common = null;
         foreach (var expression in expressions)
         {
-            var fieldName = GetTransferredOwnedStructFieldName(expression, ownerName, ownerType);
+            var fieldName = GetTransferredOwnedStructFieldPath(expression, ownerName, ownerType);
             if (fieldName is null)
             {
                 continue;
@@ -1136,16 +1582,8 @@ internal sealed partial class LlvmEmitter
 
         if (isResult
             && expression is FieldAccessExpression
-            {
-                Source: NameExpression fieldOwner,
-                FieldName: var fieldName
-            }
-            && string.Equals(fieldOwner.Name, ownerName, StringComparison.Ordinal)
             && ownerType is { } knownOwnerType
-            && _program.Types.IsStruct(knownOwnerType)
-            && _program.Types.GetStruct(knownOwnerType).Fields.FirstOrDefault(
-                field => string.Equals(field.Name, fieldName, StringComparison.Ordinal)) is { } transferredField
-            && _program.Types.ContainsOwnedStorage(transferredField.Type))
+            && GetTransferredOwnedStructFieldPath(expression, ownerName, knownOwnerType) is not null)
         {
             return true;
         }
@@ -1167,6 +1605,7 @@ internal sealed partial class LlvmEmitter
             if (structure.Fields.Any(initializer =>
                 definition.Fields.First(field => field.Name == initializer.Name) is { Type: var fieldType }
                 && _program.Types.ContainsOwnedStorage(fieldType)
+                && !CopiesFixedStorageField(initializer.Value, fieldType)
                 && TransfersOwnerName(initializer.Value, ownerName, isResult: true, ownerType: ownerType)))
             {
                 return true;
@@ -1191,33 +1630,158 @@ internal sealed partial class LlvmEmitter
 
         if (expression is CallExpression call
             && TryResolveCalledFunction(call, out var callFunction)
-            && FunctionConsumesOwnedHeapInput(callFunction)
-            && call.Arguments.Count == 1
-            && call.Arguments[0] is NameExpression argumentName
-            && argumentName.Name == ownerName)
+            && CallTransfersOwnerName(call, callFunction, ownerName))
+        {
+            return true;
+        }
+
+        if (expression is TryExpression attempt
+            && TransfersOwnerName(
+                attempt.Value,
+                ownerName,
+                isResult: false,
+                ownerType: ownerType))
         {
             return true;
         }
 
         if (expression is FlowExpression flow
-            && flow.Source is NameExpression sourceName
-            && sourceName.Name == ownerName
-            && flow.Targets.Any(target =>
-                TryResolveFunction(target.Path, out var targetFunction)
-                && FunctionConsumesOwnedHeapInput(targetFunction)))
+            && FlowTransfersOwnerName(flow, ownerName, ownerType))
+        {
+            return true;
+        }
+
+        if (expression is EnumMatchExpression
+            {
+                Subject: NameExpression enumSubject
+            } ownedEnumMatch
+            && string.Equals(enumSubject.Name, ownerName, StringComparison.Ordinal)
+            && ownerType is { } knownEnumType
+            && _program.Types.IsEnum(knownEnumType)
+            && ownedEnumMatch.Arms.Any(arm =>
+                arm.Condition is EnumPatternExpression { BindingName: { } bindingName } pattern
+                && _program.Types.GetEnum(knownEnumType).Variants.First(
+                    variant => variant.Name == pattern.VariantName).PayloadType is { } payloadType
+                && _program.Types.ContainsOwnedStorage(payloadType)
+                && TransfersOwnerName(
+                    arm.Body,
+                    bindingName,
+                    payloadType)))
+        {
+            return true;
+        }
+
+        if (expression is EnumMatchExpression enumMatch
+            && TransfersOwnerName(
+                enumMatch.Subject,
+                ownerName,
+                isResult: false,
+                ownerType: ownerType))
+        {
+            return true;
+        }
+
+        if (expression is WhenExpression { Subject: { } whenSubject }
+            && TransfersOwnerName(
+                whenSubject,
+                ownerName,
+                isResult: false,
+                ownerType: ownerType))
         {
             return true;
         }
 
         if (expression is IfExpression conditional && conditional.Else is not null)
         {
-            return TransfersOwnerName(conditional.Then, ownerName, ownerType)
-                && TransfersOwnerName(conditional.Else, ownerName, ownerType);
+            return Shared.FunctionTypeBindingPolicy.OwnershipAlternativesTransfer(
+                TransfersOwnerName(conditional.Then, ownerName, ownerType),
+                TransfersOwnerName(conditional.Else, ownerName, ownerType));
         }
 
         return expression is WhenExpression whenExpression
-            && TransfersOwnerName(whenExpression.Else, ownerName, ownerType)
-            && whenExpression.Arms.All(arm => TransfersOwnerName(arm.Body, ownerName, ownerType));
+            && Shared.FunctionTypeBindingPolicy.OwnershipAlternativesTransfer(
+                TransfersOwnerName(whenExpression.Else, ownerName, ownerType),
+                whenExpression.Arms.All(arm => TransfersOwnerName(arm.Body, ownerName, ownerType)));
+    }
+
+    private bool FlowTransfersOwnerName(
+        FlowExpression flow,
+        string ownerName,
+        BoundType? ownerType)
+    {
+        BoundType? currentType = flow.Source is NameExpression sourceName
+            ? _locals.TryGetValue(sourceName.Name, out var sourceValue)
+                ? sourceValue.Type
+                : string.Equals(sourceName.Name, ownerName, StringComparison.Ordinal)
+                    ? ownerType
+                    : null
+            : null;
+        var currentIsOwner = flow.Source is NameExpression ownerSource
+            && string.Equals(ownerSource.Name, ownerName, StringComparison.Ordinal);
+
+        foreach (var target in flow.Targets)
+        {
+            if (!TryResolveFlowTargetFunction(target, currentType, out var function))
+            {
+                currentType = null;
+                currentIsOwner = false;
+                continue;
+            }
+
+            if (currentIsOwner && FunctionConsumesOwnedHeapInput(function))
+            {
+                return true;
+            }
+
+            var parameters = function.AdditionalParameters ?? [];
+            if (parameters.Count == target.Arguments.Count)
+            {
+                for (var index = 0; index < parameters.Count; index++)
+                {
+                    if (parameters[index].Ownership == BoundFunctionInputOwnership.Move
+                        && TransfersOwnerName(
+                            target.Arguments[index],
+                            ownerName,
+                            isResult: true,
+                            ownerType: ownerType))
+                    {
+                        return true;
+                    }
+                }
+            }
+
+            currentType = function.ReturnType;
+            currentIsOwner = false;
+        }
+
+        return false;
+    }
+
+    private static bool CallTransfersOwnerName(
+        CallExpression call,
+        BoundFunction function,
+        string ownerName)
+    {
+        var parameters = function.AdditionalParameters ?? [];
+        var additionalArgumentOffset = call.Arguments.Count == parameters.Count ? 0 : 1;
+        if (FunctionConsumesOwnedHeapInput(function)
+            && additionalArgumentOffset == 1
+            && call.Arguments[0] is NameExpression inputName
+            && string.Equals(inputName.Name, ownerName, StringComparison.Ordinal))
+        {
+            return true;
+        }
+
+        for (var index = 0; index < parameters.Count; index++)
+        {
+            if (parameters[index].Ownership == BoundFunctionInputOwnership.Move
+                && call.Arguments[additionalArgumentOffset + index] is NameExpression argumentName
+                && string.Equals(argumentName.Name, ownerName, StringComparison.Ordinal))
+            {
+                return true;
+            }
+        }
+        return false;
     }
 
     private bool TransfersOwnerName(BlockBody body, string ownerName, BoundType? ownerType = null)
@@ -1322,31 +1886,22 @@ internal sealed partial class LlvmEmitter
             : throw new SollangException($"codegen error at {expression.Line}:{expression.Column}: integer literal is out of range");
     }
 
-    private static int DictionaryCapacityForLength(int length)
+    private static long DictionaryCapacityForLength(int length)
     {
         return IntDictionaryLayout.CapacityForLength(length);
     }
 
-    private static string SymbolForFunction(string name)
-    {
-        return "@sollang_fn_" + string.Concat(name.Select(static c => char.IsLetterOrDigit(c) || c == '_' ? c : '_'));
-    }
-
     private static string SymbolForFunction(BoundFunction function)
     {
-        var baseSymbol = SymbolForFunction(CanonicalFunctionName(function));
-        var module = string.Concat(function.ModuleName.Select(
-            static c => char.IsLetterOrDigit(c) || c == '_' ? c : '_'));
-        return function.IsLocal
-            ? $"{baseSymbol}_local_m{module}_{function.Line.ToString(CultureInfo.InvariantCulture)}_{function.Column.ToString(CultureInfo.InvariantCulture)}"
-            : baseSymbol;
+        var symbol = Shared.FunctionSymbolIdentity.Create(
+            function.ModuleName, function.Name, function.IsLocal, function.Line, function.Column).Symbol;
+        return symbol.Any(static c => c > 0x7F)
+            ? $"@\"{EscapeLlvmBytes(Encoding.UTF8.GetBytes(symbol))}\""
+            : "@" + symbol;
     }
 
     private static string CanonicalFunctionName(BoundFunction function) =>
-        function.ModuleName.Length == 0
-        || function.Name.StartsWith(function.ModuleName + ".", StringComparison.Ordinal)
-            ? function.Name
-            : function.ModuleName + "." + function.Name;
+        Shared.FunctionSymbolIdentity.CanonicalName(function.ModuleName, function.Name);
 
     private string NextTemp(string prefix)
     {
@@ -1387,6 +1942,9 @@ internal sealed partial class LlvmEmitter
     private sealed record RuntimeFormattedText(IReadOnlyList<RuntimeFormattedTextSegment> Segments)
         : RuntimeValue(BoundType.Text);
 
+    private sealed record RuntimeTextChoice(string TagName, IReadOnlyList<RuntimeValue> Alternatives)
+        : RuntimeValue(BoundType.Text);
+
     private abstract record RuntimeFormattedTextSegment;
 
     private sealed record RuntimeFormattedTextLiteral(RuntimeText Text) : RuntimeFormattedTextSegment;
@@ -1408,7 +1966,8 @@ internal sealed partial class LlvmEmitter
         BoundType ResultType,
         string HandleName,
         string ContextName,
-        BoundFunction? RuntimeFunction = null)
+        BoundFunction? RuntimeFunction = null,
+        string? DiagnosticHeaderName = null)
         : RuntimeValue(TaskType);
 
     private sealed record RuntimeProducerStream(
@@ -1449,15 +2008,17 @@ internal sealed partial class LlvmEmitter
         string PointerName,
         string LengthName,
         int AllocatedLength,
-        RuntimeContainerStorage Storage = RuntimeContainerStorage.Stack)
-        : RuntimeValue(BoundType.StaticIntArray);
+        RuntimeContainerStorage Storage = RuntimeContainerStorage.Stack,
+        BoundType? ArrayType = null)
+        : RuntimeValue(ArrayType ?? BoundType.StaticIntArray);
 
     private sealed record RuntimeStaticTextArray(
         string PointerName,
         string LengthName,
         int AllocatedLength,
-        RuntimeContainerStorage Storage = RuntimeContainerStorage.Heap)
-        : RuntimeValue(BoundType.StaticTextArray);
+        RuntimeContainerStorage Storage = RuntimeContainerStorage.Heap,
+        BoundType? ArrayType = null)
+        : RuntimeValue(ArrayType ?? BoundType.StaticTextArray);
 
     private sealed record RuntimeStaticInlineArray(
         BoundType ArrayType,
@@ -1569,18 +2130,31 @@ internal sealed partial class LlvmEmitter
         HashSet<string> MutableLocals,
         HashSet<string> BorrowedMutableLocals,
         HashSet<string> BorrowedOwnedLocals,
+        Dictionary<string, HashSet<string>> MovedOwnedStructFields,
         Dictionary<string, MutableContainerSlot> MutableContainerSlots,
         Dictionary<string, string> MutableStructSlots,
         Dictionary<string, string> MutableScalarSlots,
         Dictionary<string, string> ReadonlyCaptureBorrowPointers,
-        Dictionary<RuntimeValue, string> ReadonlyValueSlots);
+        Dictionary<RuntimeValue, string> ReadonlyValueSlots,
+        Dictionary<string, string> BorrowedOwnedTransferFlags,
+        List<TerminatingOwnedCleanupObligation> TerminatingOwnedCleanupObligations);
+
+    private sealed record TerminatingOwnedCleanupObligation(
+        long BindingId,
+        string? BindingName,
+        RuntimeValue Value,
+        string? RetainedFlag,
+        string? ExcludedProjectedField);
 
     private sealed record LoopContext(
         string ContinueLabel,
         string BreakLabel,
         LocalScope OuterScope,
         List<(LocalScope Scope, string Label)>? ContinueEdges,
-        List<(LocalScope Scope, string Label)>? BreakEdges);
+        List<(LocalScope Scope, string Label)>? BreakEdges,
+        Action<LoopControlKind, string>? CaptureContinuationEdge = null,
+        int StreamSourceCallerDepth = -1,
+        LocalScope? StreamSourceSurvivor = null);
 
     private sealed record RuntimeBlockInvocation(
         string ItemName,
@@ -1590,12 +2164,91 @@ internal sealed partial class LlvmEmitter
         IReadOnlyDictionary<string, BoundFunction> CallerFunctions,
         BoundFunction? CallerFunction,
         BoundType ResultType,
-        bool OwnsItem);
+        bool OwnsItem,
+        IReadOnlyList<LocalScope>? CallerAsyncScopes = null,
+        RuntimeCallbackLoopAuthority? LoopAuthority = null);
 
     private sealed record RuntimeStreamCallSite(
         LocalScope Locals,
         IReadOnlyDictionary<string, BoundFunction> Functions,
-        BoundFunction? Function);
+        BoundFunction? Function,
+        IReadOnlyList<LocalScope>? AsyncScopes = null,
+        RuntimeCallbackLoopAuthority? LoopAuthority = null);
+
+    private sealed record RuntimeCallbackLoopAuthority(
+        IReadOnlyList<LoopContext> Loops,
+        IReadOnlyList<AsyncHiddenScope> HiddenScopes);
+
+    private sealed record RuntimeCallbackLoopBoundary(
+        RuntimeCallbackLoopAuthority Authority,
+        LocalScope ProducerLocals,
+        IReadOnlyList<LocalScope> ProducerSnapshots,
+        LocalScope CallerLocals,
+        IReadOnlyList<LocalScope> CallerSnapshots);
+
+    private readonly Stack<RuntimeCallbackLoopBoundary> _callbackLoopBoundaries = new();
+    private readonly Stack<LocalScope> _streamProducerCallers = new();
+
+    private RuntimeCallbackLoopAuthority CaptureCallbackLoopAuthority() =>
+        new(_loopContexts.ToArray(), _asyncHiddenScopes.ToArray());
+
+    private void DropAbandonedCallbackProducerScopes(
+        LoopContext target, IReadOnlyList<(LocalScope Scope, string Name)> callbackDroppedBindings)
+    {
+        var boundaries = _callbackLoopBoundaries.TakeWhile(boundary =>
+            boundary.Authority.Loops.Any(loop => ReferenceEquals(loop, target))).ToArray();
+        if (boundaries.Length == 0) return;
+
+        var active = CaptureLocals();
+        var retainedHidden = boundaries[^1].Authority.HiddenScopes;
+        var scopes = boundaries.SelectMany(boundary =>
+                new[] { boundary.ProducerLocals }.Concat(boundary.ProducerSnapshots))
+            .Concat(_asyncHiddenScopes
+                .Where(hidden => !retainedHidden.Any(retained => ReferenceEquals(retained, hidden)))
+                .SelectMany(hidden => new[] { hidden.Scope }.Concat(hidden.Mirrors)))
+            .Distinct<LocalScope>(ReferenceEqualityComparer.Instance).ToArray();
+        var survivor = target.StreamSourceSurvivor ?? target.OuterScope;
+        var dropped = new List<(LocalScope Scope, string Name)>();
+        var obligations = new List<TerminatingOwnedCleanupObligation>();
+        try
+        {
+            foreach (var scope in scopes)
+            {
+                RestoreLocals(scope);
+                foreach (var (name, value) in scope.Locals.Reverse())
+                {
+                    if (scope.BorrowedMutableLocals.Contains(name) || scope.BorrowedOwnedLocals.Contains(name))
+                        continue;
+                    if (survivor.Locals.Keys.Any(survivorName =>
+                            AsyncScopeSharesBinding(scope, name, survivor, survivorName))
+                        || callbackDroppedBindings.Any(binding =>
+                            AsyncScopeSharesBinding(scope, name, binding.Scope, binding.Name))
+                        || dropped.Any(binding => AsyncScopeSharesBinding(scope, name, binding.Scope, binding.Name)))
+                        continue;
+                    DropOwnedLocal(name, value);
+                    dropped.Add((scope, name));
+                }
+                foreach (var obligation in scope.TerminatingOwnedCleanupObligations.AsEnumerable().Reverse())
+                {
+                    static bool SameObligation(TerminatingOwnedCleanupObligation left,
+                        TerminatingOwnedCleanupObligation right) =>
+                        left.BindingId == right.BindingId
+                        && left.ExcludedProjectedField == right.ExcludedProjectedField
+                        && left.RetainedFlag == right.RetainedFlag;
+                    if (survivor.TerminatingOwnedCleanupObligations.Any(
+                            other => SameObligation(obligation, other))
+                        || obligations.Any(other => SameObligation(obligation, other)))
+                        continue;
+                    DropTerminatingOwnedCleanupObligation(obligation);
+                    obligations.Add(obligation);
+                }
+            }
+        }
+        finally
+        {
+            RestoreLocals(active);
+        }
+    }
 
     private abstract record RuntimeStreamSink;
 
@@ -1606,7 +2259,8 @@ internal sealed partial class LlvmEmitter
         BoundFunction Function,
         RuntimeStreamSink Next,
         RuntimeStreamCallSite CallSite,
-        IReadOnlyList<RuntimeValue> AdditionalArguments) : RuntimeStreamSink;
+        IReadOnlyList<RuntimeValue> AdditionalArguments,
+        IReadOnlyList<string>? AdditionalArgumentNames = null) : RuntimeStreamSink;
 
     private sealed record RuntimeUserStreamStage(
         BlockFunctionCallStatement Call,
@@ -1621,6 +2275,7 @@ internal sealed partial class LlvmEmitter
         BlockFunctionCallStatement Call,
         BoundFunction Function,
         RuntimeStreamCallSite CallSite,
-        IReadOnlyList<RuntimeValue> AdditionalArguments) : RuntimeStreamSink;
+        IReadOnlyList<RuntimeValue> AdditionalArguments,
+        IReadOnlyList<string>? AdditionalArgumentNames = null) : RuntimeStreamSink;
 }
 

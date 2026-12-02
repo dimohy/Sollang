@@ -1,12 +1,15 @@
 using Sollang.Compiler.Diagnostics;
 using Sollang.Compiler.Lexing;
 using Sollang.Compiler.Syntax;
+using System.Text;
 
 namespace Sollang.Compiler.Parsing;
 
 internal static class StringLiteralParser
 {
-    public static IReadOnlyList<StringSegment> ParseStringSegments(Token token)
+    public static IReadOnlyList<StringSegment> ParseStringSegments(
+        Token token,
+        Func<string, Token, Expression> parseExpression)
     {
         if (token.IsRawString)
         {
@@ -66,7 +69,7 @@ internal static class StringLiteralParser
             }
 
             segments.Add(new InterpolationSegment(
-                ParseInterpolationExpression(expressionText, token),
+                ParseInterpolationExpression(expressionText, token, AtStringOffset(token, i + 2), parseExpression),
                 IsParenthesized: true));
             i = close;
             start = i + 1;
@@ -186,6 +189,11 @@ internal static class StringLiteralParser
         for (var i = start; i < text.Length; i++)
         {
             var c = text[i];
+            if (c == '\'')
+            {
+                i = FindCharacterInterpolationClose(text, i + 1, token);
+                continue;
+            }
             if (c == '"')
             {
                 i = FindStringClose(text, i + 1, token);
@@ -213,6 +221,24 @@ internal static class StringLiteralParser
         throw ErrorAt(token, "unterminated interpolation expression in string literal");
     }
 
+    private static int FindCharacterInterpolationClose(string text, int start, Token token)
+    {
+        for (var i = start; i < text.Length; i++)
+        {
+            if (text[i] == '\\' && i + 1 < text.Length)
+            {
+                i++;
+                continue;
+            }
+            if (text[i] == '\'')
+            {
+                return i;
+            }
+        }
+
+        throw ErrorAt(token, "unterminated interpolation expression in string literal");
+    }
+
     private static int FindStringClose(string text, int start, Token token)
     {
         for (var i = start; i < text.Length; i++)
@@ -226,16 +252,36 @@ internal static class StringLiteralParser
         throw ErrorAt(token, "unterminated string literal inside interpolation expression");
     }
 
-    private static Expression ParseInterpolationExpression(string text, Token token)
+    private static Expression ParseInterpolationExpression(
+        string text,
+        Token token,
+        Token origin,
+        Func<string, Token, Expression> parseExpression)
     {
         try
         {
-            return new Parser(new Lexer(text).Lex()).ParseExpressionFragment();
+            return parseExpression(text, origin);
         }
         catch (SollangException ex)
         {
             throw ErrorAt(token, $"invalid interpolation expression '$({text})': {ex.Message}");
         }
+    }
+
+    private static Token AtStringOffset(Token token, int offset)
+    {
+        var prefix = token.Text.AsSpan(0, offset);
+        var lineBreaks = prefix.Count('\n');
+        var lastLineBreak = prefix.LastIndexOf('\n');
+        return token with
+        {
+            ByteOffset = token.ByteOffset < 0 ? -1
+                : token.ByteOffset + 1 + Encoding.UTF8.GetByteCount(prefix),
+            SourceLine = (token.SourceLine > 0 ? token.SourceLine : token.Line) + lineBreaks,
+            SourceColumn = lastLineBreak < 0
+                ? (token.SourceColumn > 0 ? token.SourceColumn : token.Column) + 1 + offset
+                : offset - lastLineBreak
+        };
     }
 
     private static bool IsIdentifierStart(char c)

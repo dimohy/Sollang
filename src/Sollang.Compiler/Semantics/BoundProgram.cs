@@ -8,12 +8,16 @@ internal sealed record BoundProgram(
     IReadOnlyDictionary<string, BoundTraitDefinition> Traits,
     IReadOnlyDictionary<string, BoundFunction> Functions,
     IReadOnlyDictionary<object, BoundFunction> ResolvedGenericCalls,
+    IReadOnlyDictionary<Expression, BoundType> ContextualNumericTypes,
+    IReadOnlyDictionary<string, BoundType> StableContextualNumericTypes,
+    IReadOnlyDictionary<object, ContainerIntrinsicKind> ContainerIntrinsics,
     IReadOnlyDictionary<object, BoundDynTraitConversion> DynTraitConversions,
     IReadOnlyDictionary<object, BoundDynTraitDispatch> DynTraitDispatches,
     IReadOnlyList<Statement> MainStatements,
     IReadOnlyDictionary<string, BoundType> MainBindings,
     IReadOnlyDictionary<BoundFunction, IReadOnlyDictionary<string, BoundType>> FunctionBindings,
     IReadOnlyDictionary<BoundFunction, IReadOnlyDictionary<string, BoundType>> FunctionCapturedBindings,
+    IReadOnlyDictionary<BoundFunction, IReadOnlyDictionary<string, BoundType>> FunctionTypeNames,
     StackFramePlan MainStackFrame,
     IReadOnlyDictionary<BoundFunction, StackFramePlan> FunctionStackFrames,
     IReadOnlyDictionary<BoundFunction, string> StableFunctionIdentities,
@@ -29,13 +33,22 @@ internal sealed record BoundProgram(
     IReadOnlyDictionary<Statement, BoundStreamJoinPipeline> StreamJoinConsumers,
     IReadOnlyDictionary<StreamJoinExpression, BoundStreamJoin> StreamJoins,
     IReadOnlyDictionary<BranchExpression, BoundParallelBranch> ParallelBranches,
+    IReadOnlyDictionary<object, BoundAsyncSuspensionLocation> AsyncSuspensionLocations,
     IReadOnlyList<SemanticWarning> Warnings);
+
+internal sealed record BoundAsyncSuspensionLocation(
+    BoundFunction Function,
+    int ByteOffset,
+    int Line,
+    int Column);
 
 internal sealed record BoundParallelBranch(
     TypeId SourceType,
     TypeId ResultType,
-    IReadOnlyList<IReadOnlyList<BoundFunction>> ArmTargets,
+    IReadOnlyList<IReadOnlyList<BoundParallelBranchTarget>> ArmTargets,
     IReadOnlyDictionary<string, TypeId> Captures);
+
+internal sealed record BoundParallelBranchTarget(BoundFunction? Function);
 
 internal sealed record BoundStreamJoinPipeline(
     StreamJoinExpression Expression,
@@ -138,7 +151,13 @@ internal sealed record BoundFunction(
     NativeErrorConvention NativeError = NativeErrorConvention.Direct,
     BoundType? NativeSuccessType = null,
     IReadOnlyList<GenericParameterDeclaration>? GenericParameters = null,
-    IReadOnlyDictionary<string, BoundType>? SpecializedGenericTypes = null);
+    IReadOnlyDictionary<string, BoundType>? SpecializedGenericTypes = null,
+    string? DeclarationName = null)
+{
+    public BoundFunction? LexicalParent { get; set; }
+
+    public bool IsVisibleFrom(string moduleName) => IsLocal || IsPublic || ModuleName == moduleName;
+}
 
 internal sealed record BoundFunctionParameter(
     string Name,
@@ -148,13 +167,27 @@ internal sealed record BoundFunctionParameter(
     int Column,
     string? TypeTemplate = null);
 
+internal sealed record BoundTraitImplementation(
+    string TraitName,
+    TypeId ReceiverType,
+    IReadOnlyDictionary<string, TypeId> ImplAssociatedTypes,
+    string ModuleName,
+    int Line,
+    int Column);
+
 internal sealed record BoundTraitMethod(
     string Name,
     BoundFunctionInputOwnership SelfOwnership,
     TypeId? ReturnType,
-    string? ReturnAssociatedTypeName,
+    string? ReturnAssociatedTypeSyntax,
     int Line,
-    int Column);
+    int Column,
+    IReadOnlyList<BoundTraitParameter> AdditionalParameters);
+
+internal sealed record BoundTraitParameter(
+    BoundFunctionInputOwnership Ownership,
+    TypeId? Type,
+    string? AssociatedTypeSyntax);
 
 internal sealed record BoundTraitAssociatedType(string Name, int Line, int Column);
 
@@ -174,12 +207,18 @@ internal enum BoundFunctionInputOwnership
     MutableBorrow
 }
 
+internal enum ContainerIntrinsicKind
+{
+    ArrayExchange
+}
+
 internal enum BoundFunctionKind
 {
     User,
     UserBlock,
     RuntimePrint,
     RuntimePrintLine,
+    RuntimePrintError,
     RuntimePrintErrorLine,
     RuntimeFlushStandardOutput,
     RuntimeReadInt,
@@ -193,6 +232,8 @@ internal enum BoundFunctionKind
     RuntimeClosestInt,
     RuntimeCloseIntReader,
     RuntimeNowMillis,
+    RuntimeUtcNowMillis,
+    RuntimeMonotonicSuspendPolicy,
     RuntimeSleep,
     RuntimeArguments,
     RuntimeEnvironment,
@@ -203,6 +244,13 @@ internal enum BoundFunctionKind
     RuntimeParallelPeakWorkers,
     RuntimeRunProcess,
     RuntimeRunProcessToFile,
+    RuntimeCollectProcess,
+    RuntimeSpawnProcess,
+    RuntimeWaitProcess,
+    RuntimePollChildProcess,
+    RuntimeKillChildProcess,
+    RuntimeChildProcessId,
+    RuntimeProcessIdValue,
     RuntimeExitProcess,
     RuntimeBorrowSourceText,
     RuntimeBorrowSourceBytes,
@@ -224,25 +272,70 @@ internal enum BoundFunctionKind
     RuntimeCreateDirectory,
     RuntimeWriteScalarAt,
     RuntimeWriteScalarAtAsync,
+    RuntimeReadBytesAt,
+    RuntimeWriteBytesAt,
+    RuntimeReadBytesAtAsync,
+    RuntimeWriteBytesAtAsync,
     RuntimeSyncFileAsync,
     RuntimeSyncFile,
     RuntimeAtomicReplaceFile,
+    RuntimeCreateExclusiveFile,
+    RuntimeRemoveFile,
     RuntimeSocketListen,
     RuntimeSocketAccept,
+    RuntimeSocketTryClone,
     RuntimeSocketConnect,
     RuntimeSocketReceive,
+    RuntimeSocketReceiveAppend,
+    RuntimeSocketReceiveVectored,
+    RuntimeSocketPeek,
     RuntimeSocketSend,
+    RuntimeSocketSendRange,
+    RuntimeSocketSendVectored,
     RuntimeSocketSendText,
     RuntimeSocketShutdown,
     RuntimeSocketBindDatagram,
     RuntimeSocketLocalPort,
+    RuntimeSocketLocalEndpoint,
+    RuntimeSocketRemoteEndpoint,
+    RuntimeSocketSetNoDelay,
+    RuntimeSocketNoDelay,
+    RuntimeSocketSetKeepAlive,
+    RuntimeSocketKeepAlive,
+    RuntimeSocketSetLinger,
+    RuntimeSocketLinger,
+    RuntimeSocketSetReadTimeout,
+    RuntimeSocketReadTimeout,
+    RuntimeSocketSetWriteTimeout,
+    RuntimeSocketWriteTimeout,
     RuntimeSocketSendTo,
     RuntimeSocketReceiveFrom,
+    RuntimeSocketPeekFrom,
+    RuntimeSocketClose,
+    RuntimeSocketSetNonblocking,
+    RuntimeSocketPoll,
+    RuntimeSocketReactorWait,
+    RuntimeSocketCompletionCreate,
+    RuntimeSocketCompletionRegisterStream,
+    RuntimeSocketCompletionRemoveStream,
+    RuntimeSocketCompletionSubmit,
+    RuntimeSocketCompletionCancel,
+    RuntimeSocketCompletionDequeue,
+    RuntimeSocketCompletionClose,
+    RuntimeDiagnosticSessionStart,
+    RuntimeDiagnosticSessionTrack,
+    RuntimeDiagnosticSessionSnapshot,
+    RuntimeDiagnosticSessionClose,
+    RuntimeDnsLookup,
     RuntimeRangeStream,
     RuntimeMouseEvents,
-    Native
+    Native,
+    RuntimePathAbsolute
 }
 
+[Shared.SelfHostPolicy("sollang.compiler.semantic.reference_type_ids",
+    "selfhost/semantic/reference_type_ids.slg",
+    "src/Sollang.Compiler/Semantics/BoundProgram.cs", Region = "TypeId")]
 internal enum TypeId
 {
     Unit,
@@ -277,7 +370,7 @@ internal enum TypeId
     File,
     FileWriter,
     SourceText,
-    RunToFileRequest,
+    ProcessCommand,
     AtomicReplaceRequest,
     Path,
     PathStyle,
@@ -301,7 +394,13 @@ internal enum TypeId
     FirstUserDefined = 1024
 }
 
-internal sealed record BoundStructField(string Name, TypeId Type, int Index, int Line, int Column);
+internal sealed record BoundStructField(
+    string Name,
+    TypeId Type,
+    int Index,
+    int Line,
+    int Column,
+    bool IsPublic = false);
 
 internal sealed record BoundStructDefinition(
     TypeId Id,
@@ -315,7 +414,8 @@ internal sealed record BoundStructDefinition(
     bool IsAbi = false,
     ComInterfaceMetadata? ComInterface = null,
     NativeHandleMetadata? NativeHandle = null,
-    bool IsProduct = false)
+    bool IsProduct = false,
+    IReadOnlyList<string?>? ProductLabels = null)
 {
     public BoundStructField GetField(string name)
     {
@@ -398,8 +498,11 @@ internal sealed record BoundBitSetDefinition(
     int Size,
     int Alignment);
 
-internal sealed class TypeDefinitionTable
+internal sealed partial class TypeDefinitionTable
 {
+    internal const int StaticArrayDescriptorSize = 16;
+    internal const int StaticArrayDescriptorAlignment = 8;
+
     private readonly Dictionary<string, TypeId> _names;
     private readonly Dictionary<TypeId, BoundStructDefinition> _structs;
     private readonly Dictionary<TypeId, BoundEnumDefinition> _enums;
@@ -444,6 +547,9 @@ internal sealed class TypeDefinitionTable
     private readonly Dictionary<TypeId, TypeId> _eventStreamValues = [];
     private readonly Dictionary<string, TypeId> _productsByShape = new(StringComparer.Ordinal);
     private int _nextParametricTypeId;
+    internal long TypeGraphRevision { get; private set; }
+
+    private void RecordTypeGraphMutation() => TypeGraphRevision = checked(TypeGraphRevision + 1);
     private readonly int _pointerSize;
 
     public TypeDefinitionTable(
@@ -452,27 +558,56 @@ internal sealed class TypeDefinitionTable
         IReadOnlyDictionary<TypeId, BoundEnumDefinition> enums,
         IReadOnlyDictionary<TypeId, BoundBoxDefinition> boxes,
         IReadOnlyDictionary<TypeId, BoundReferenceDefinition> references,
-        int pointerSize)
+        int pointerSize,
+        IReadOnlyDictionary<TypeId, TypeId>? declaredOptions = null,
+        IReadOnlyDictionary<TypeId, (TypeId Ok, TypeId Error)>? declaredResults = null,
+        IReadOnlyDictionary<string, TypeId>? declaredProducts = null)
     {
         _names = new Dictionary<string, TypeId>(names, StringComparer.Ordinal);
-        _structs = new Dictionary<TypeId, BoundStructDefinition>(structs);
-        _enums = new Dictionary<TypeId, BoundEnumDefinition>(enums);
+        _structs = structs.ToDictionary(static pair => pair.Key, static pair => pair.Value with
+        { Fields = Array.AsReadOnly(pair.Value.Fields.ToArray()) });
+        _enums = enums.ToDictionary(static pair => pair.Key, static pair => pair.Value with
+        { Variants = Array.AsReadOnly(pair.Value.Variants.ToArray()) });
         _boxes = new Dictionary<TypeId, BoundBoxDefinition>(boxes);
         _references = new Dictionary<TypeId, BoundReferenceDefinition>(references);
         _referencesByElement = references.Values.ToDictionary(
             static reference => reference.ElementType,
             static reference => reference.Id);
         _pointerSize = pointerSize;
+        if (declaredOptions is not null)
+        {
+            foreach (var (id, value) in declaredOptions)
+            {
+                RegisterOptionShape(id, value, _enums[id].Name);
+            }
+        }
+        if (declaredResults is not null)
+        {
+            foreach (var (id, shape) in declaredResults)
+            {
+                RegisterResultShape(id, shape.Ok, shape.Error, _enums[id].Name);
+            }
+        }
+        if (declaredProducts is not null)
+        {
+            foreach (var (shape, id) in declaredProducts)
+            {
+                _productsByShape.Add(shape, id);
+            }
+        }
         foreach (var definition in _enums.Values.Where(static definition =>
-                     definition.Name is "sys.directory.RawResult" or "sys.directory.ReadResult"))
+                     IsRuntimeResultAlias(definition.Name)))
         {
             var ok = definition.Variants.First(static variant => variant.Name == "Ok").PayloadType!.Value;
             var error = definition.Variants.First(static variant => variant.Name == "Err").PayloadType!.Value;
             _resultsByTypes.TryAdd((ok, error), definition.Id);
             _resultTypes.TryAdd(definition.Id, (ok, error));
         }
-        _tasksByValue.Add(TypeId.Int, TypeId.TaskInt);
-        _taskValues.Add(TypeId.TaskInt, TypeId.Int);
+        foreach (var (value, task) in BuiltinTypeDefinitions.PredeclaredTasks())
+        {
+            _tasksByValue.Add(value, task);
+            _taskValues.Add(task, value);
+        }
         _nextParametricTypeId = _names.Values
             .Concat(_boxes.Keys)
             .Concat(_references.Keys)
@@ -507,12 +642,31 @@ internal sealed class TypeDefinitionTable
 
     public bool TryResolve(string name, out TypeId type) => _names.TryGetValue(name, out type);
 
+    public bool TryResolveInModule(string name, string? moduleName, out TypeId type)
+    {
+        if (!name.Contains('.') && !string.IsNullOrEmpty(moduleName)
+            && _names.TryGetValue(moduleName + "." + name, out type))
+        {
+            return true;
+        }
+        return TryResolve(name, out type);
+    }
+
     public void AddAlias(string name, TypeId type) => _names.TryAdd(name, type);
 
     public bool IsStruct(TypeId type) => _structs.ContainsKey(type);
 
     public bool IsProduct(TypeId type) =>
         _structs.TryGetValue(type, out var definition) && definition.IsProduct;
+
+    public IReadOnlyList<string?> GetProductLabels(TypeId type)
+    {
+        var product = GetStruct(type);
+        if (!product.IsProduct || product.ProductLabels is not { } labels
+            || labels.Count != product.Fields.Count)
+            throw new InvalidOperationException("product type is missing matching label metadata");
+        return labels;
+    }
 
     public TypeId GetOrAddProduct(
         IReadOnlyList<(string? Label, TypeId Type)> fields,
@@ -525,11 +679,7 @@ internal sealed class TypeDefinitionTable
             throw new ArgumentException("product types require at least two fields", nameof(fields));
         }
 
-        var shape = string.Join('|', fields.Select(static field =>
-        {
-            var label = field.Label ?? string.Empty;
-            return $"{label.Length}:{label}:{(int)field.Type}";
-        }));
+        var shape = ProductShape(fields);
         if (_productsByShape.TryGetValue(shape, out var existing))
         {
             _names.TryAdd(displayName, existing);
@@ -540,12 +690,21 @@ internal sealed class TypeDefinitionTable
         var boundFields = fields.Select((field, index) => new BoundStructField(
             field.Label ?? $"_{index}", field.Type, index, line, column)).ToArray();
         _structs.Add(id, new BoundStructDefinition(
-            id, displayName, boundFields, line, column,
-            ModuleName: string.Empty, IsPublic: true, IsProduct: true));
+            id, displayName, Array.AsReadOnly(boundFields), line, column,
+            ModuleName: string.Empty, IsPublic: true, IsProduct: true,
+            ProductLabels: Array.AsReadOnly(fields.Select(static field => field.Label).ToArray())));
+        RecordTypeGraphMutation();
         _productsByShape.Add(shape, id);
         _names.TryAdd(displayName, id);
         return id;
     }
+
+    internal static string ProductShape(IReadOnlyList<(string? Label, TypeId Type)> fields) =>
+        string.Join('|', fields.Select(static field =>
+        {
+            var label = field.Label ?? string.Empty;
+            return $"{label.Length}:{label}:{(int)field.Type}";
+        }));
 
     public bool IsEnum(TypeId type) => _enums.ContainsKey(type);
 
@@ -585,6 +744,7 @@ internal sealed class TypeDefinitionTable
 
         var id = AllocateParametricTypeId();
         _references.Add(id, new BoundReferenceDefinition(id, elementType));
+        RecordTypeGraphMutation();
         _referencesByElement.Add(elementType, id);
         return id;
     }
@@ -625,8 +785,9 @@ internal sealed class TypeDefinitionTable
 
         var id = AllocateParametricTypeId();
         var size = InlineSizeOf(elementType);
-        var alignment = Math.Min(Math.Max(size, 1), 8);
+        var alignment = AlignmentOf(elementType);
         _staticArrays.Add(id, new BoundStaticArrayDefinition(id, elementType, size, alignment));
+        RecordTypeGraphMutation();
         _staticArraysByElement.Add(elementType, id);
         return id;
     }
@@ -653,8 +814,9 @@ internal sealed class TypeDefinitionTable
 
         var id = AllocateParametricTypeId();
         var size = InlineSizeOf(elementType);
-        var alignment = Math.Min(Math.Max(size, 1), 8);
+        var alignment = AlignmentOf(elementType);
         _staticArrays.Add(id, new BoundStaticArrayDefinition(id, elementType, size, alignment, length));
+        RecordTypeGraphMutation();
         _fixedStaticArraysByShape.Add((elementType, length), id);
         return id;
     }
@@ -669,6 +831,11 @@ internal sealed class TypeDefinitionTable
 
     public void RegisterStaticArrays(
         IReadOnlyDictionary<TypeId, (TypeId ElementType, int? Length)> definitions)
+        => RegisterStaticArrayIdentities(definitions, deferElementLayout: false);
+
+    private void RegisterStaticArrayIdentities(
+        IReadOnlyDictionary<TypeId, (TypeId ElementType, int? Length)> definitions,
+        bool deferElementLayout)
     {
         foreach (var (id, shape) in definitions)
         {
@@ -697,11 +864,12 @@ internal sealed class TypeDefinitionTable
                     $"cannot register static array type id '{(int)id}' because that id is already in use");
             }
 
-            var size = InlineSizeOf(shape.ElementType);
-            var alignment = Math.Min(Math.Max(size, 1), 8);
+            var size = deferElementLayout ? 0 : InlineSizeOf(shape.ElementType);
+            var alignment = deferElementLayout ? 1 : AlignmentOf(shape.ElementType);
             _staticArrays.Add(
                 id,
                 new BoundStaticArrayDefinition(id, shape.ElementType, size, alignment, shape.Length));
+            RecordTypeGraphMutation();
             if (shape.Length is { } fixedLength)
             {
                 _fixedStaticArraysByShape.Add((shape.ElementType, fixedLength), id);
@@ -757,6 +925,9 @@ internal sealed class TypeDefinitionTable
     public bool TryGetStaticArrayForElement(TypeId elementType, out TypeId arrayType) =>
         _staticArraysByElement.TryGetValue(elementType, out arrayType);
 
+    public bool TryGetFixedStaticArrayForShape(TypeId elementType, int length, out TypeId arrayType) =>
+        _fixedStaticArraysByShape.TryGetValue((elementType, length), out arrayType);
+
     public TypeId GetOrAddDynamicArray(TypeId elementType)
     {
         if (_dynamicArraysByElement.TryGetValue(elementType, out var existing))
@@ -766,8 +937,9 @@ internal sealed class TypeDefinitionTable
 
         var id = AllocateParametricTypeId();
         var size = InlineSizeOf(elementType);
-        var alignment = Math.Min(Math.Max(size, 1), 8);
+        var alignment = AlignmentOf(elementType);
         _dynamicArrays.Add(id, new BoundDynamicArrayDefinition(id, elementType, size, alignment));
+        RecordTypeGraphMutation();
         _dynamicArraysByElement.Add(elementType, id);
         return id;
     }
@@ -784,13 +956,19 @@ internal sealed class TypeDefinitionTable
         }
 
         var size = InlineSizeOf(elementType);
-        var alignment = Math.Min(Math.Max(size, 1), 8);
+        var alignment = AlignmentOf(elementType);
         _dynamicArrays.Add(id, new BoundDynamicArrayDefinition(id, elementType, size, alignment));
+        RecordTypeGraphMutation();
         _dynamicArraysByElement.Add(elementType, id);
         _nextParametricTypeId = Math.Max(_nextParametricTypeId, (int)id + 1);
     }
 
     public void RegisterDynamicArrays(IReadOnlyDictionary<TypeId, TypeId> definitions)
+        => RegisterDynamicArrayIdentities(definitions, deferElementLayout: false);
+
+    private void RegisterDynamicArrayIdentities(
+        IReadOnlyDictionary<TypeId, TypeId> definitions,
+        bool deferElementLayout)
     {
         // Declare every recursive container identity before measuring element
         // layouts. An element struct may itself contain another predeclared
@@ -809,14 +987,18 @@ internal sealed class TypeDefinitionTable
             }
 
             _dynamicArrays.Add(id, new BoundDynamicArrayDefinition(id, elementType, 0, 1));
+            RecordTypeGraphMutation();
             _dynamicArraysByElement.Add(elementType, id);
             _nextParametricTypeId = Math.Max(_nextParametricTypeId, (int)id + 1);
         }
 
+        if (deferElementLayout)
+            return;
+
         foreach (var (id, elementType) in definitions)
         {
             var size = InlineSizeOf(elementType);
-            var alignment = Math.Min(Math.Max(size, 1), 8);
+            var alignment = AlignmentOf(elementType);
             _dynamicArrays[id] = new BoundDynamicArrayDefinition(
                 id, elementType, size, alignment);
         }
@@ -828,13 +1010,13 @@ internal sealed class TypeDefinitionTable
         foreach (var (id, shape) in definitions)
         {
             var elementSize = InlineSizeOf(shape.ElementType);
-            var elementAlignment = Math.Min(Math.Max(elementSize, 1), 8);
-            var dataOffset = AlignUp(8, elementAlignment);
-            var alignment = Math.Max(8, elementAlignment);
-            var size = AlignUp(checked(dataOffset + checked(elementSize * shape.Capacity)), alignment);
+            var elementAlignment = AlignmentOf(shape.ElementType);
+            var (dataOffset, size, alignment) = BoundedArrayStorageLayout(
+                elementSize, elementAlignment, shape.Capacity);
             _boundedArrays.Add(id, new BoundBoundedArrayDefinition(
                 id, shape.ElementType, shape.Capacity, elementSize, elementAlignment,
                 dataOffset, size, alignment));
+            RecordTypeGraphMutation();
             _boundedArraysByShape.Add((shape.ElementType, shape.Capacity), id);
             _nextParametricTypeId = Math.Max(_nextParametricTypeId, (int)id + 1);
         }
@@ -847,21 +1029,12 @@ internal sealed class TypeDefinitionTable
         {
             var heapDictionaryType = GetOrAddDictionary(shape.KeyType, shape.ValueType);
             var layout = _dictionaries[heapDictionaryType];
-            var minimumBuckets = checked((shape.MaxEntries * 8 + 6) / 7);
-            var bucketCapacity = 16;
-            while (bucketCapacity < minimumBuckets)
-            {
-                bucketCapacity = checked(bucketCapacity * 2);
-            }
-            var entriesOffset = AlignUp(checked(bucketCapacity + 16),
-                Math.Max(layout.KeyAlignment, layout.ValueAlignment));
-            var alignment = Math.Max(8, Math.Max(layout.KeyAlignment, layout.ValueAlignment));
-            var storageSize = AlignUp(
-                checked(entriesOffset + checked(bucketCapacity * layout.EntryStride)), alignment);
-            var size = AlignUp(checked(8 + storageSize), alignment);
+            var (bucketCapacity, entriesOffset, storageSize, size, alignment) = BoundedDictionaryStorageLayout(
+                shape.MaxEntries, layout.EntryStride, Math.Max(layout.KeyAlignment, layout.ValueAlignment));
             _boundedDictionaries.Add(id, new BoundBoundedDictionaryDefinition(
                 id, shape.KeyType, shape.ValueType, shape.MaxEntries, bucketCapacity,
                 ControlsOffset: 0, entriesOffset, storageSize, size, alignment, layout));
+            RecordTypeGraphMutation();
             _boundedDictionariesByShape.Add(
                 (shape.KeyType, shape.ValueType, shape.MaxEntries), id);
             _nextParametricTypeId = Math.Max(_nextParametricTypeId, (int)id + 1);
@@ -883,16 +1056,36 @@ internal sealed class TypeDefinitionTable
         }
 
         var elementSize = InlineSizeOf(elementType);
-        var elementAlignment = Math.Min(Math.Max(elementSize, 1), 8);
-        var dataOffset = AlignUp(8, elementAlignment);
-        var alignment = Math.Max(8, elementAlignment);
-        var size = AlignUp(checked(dataOffset + checked(elementSize * capacity)), alignment);
+        var elementAlignment = AlignmentOf(elementType);
+        var (dataOffset, size, alignment) = BoundedArrayStorageLayout(
+            elementSize, elementAlignment, capacity);
         var id = AllocateParametricTypeId();
         _boundedArrays.Add(id, new BoundBoundedArrayDefinition(
             id, elementType, capacity, elementSize, elementAlignment,
             dataOffset, size, alignment));
+        RecordTypeGraphMutation();
         _boundedArraysByShape.Add((elementType, capacity), id);
         return id;
+    }
+
+    private static (int DataOffset, int Size, int Alignment) BoundedArrayStorageLayout(
+        int elementSize, int elementAlignment, int capacity)
+    {
+        if (capacity <= 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(capacity), "bounded array capacity must be positive");
+        }
+        try
+        {
+            var dataOffset = AlignUp(8, elementAlignment);
+            var alignment = Math.Max(8, elementAlignment);
+            var size = AlignUp(checked(dataOffset + checked(elementSize * capacity)), alignment);
+            return (dataOffset, size, alignment);
+        }
+        catch (OverflowException)
+        {
+            throw new SollangException("bounded array storage layout exceeds the Int32 size limit");
+        }
     }
 
     public BoundBoundedArrayDefinition GetBoundedArray(TypeId type) =>
@@ -907,19 +1100,26 @@ internal sealed class TypeDefinitionTable
             return existing;
         }
 
-        var keySize = InlineSizeOf(keyType);
-        var keyAlignment = Math.Min(Math.Max(keySize, 1), 8);
-        var valueSize = InlineSizeOf(valueType);
-        var valueAlignment = Math.Min(Math.Max(valueSize, 1), 8);
-        var valueOffset = AlignUp(keySize, valueAlignment);
-        var entryAlignment = Math.Max(keyAlignment, valueAlignment);
-        var stride = AlignUp(checked(valueOffset + valueSize), entryAlignment);
+        var layout = DictionaryEntryLayout(keyType, valueType);
         var id = AllocateParametricTypeId();
         _dictionaries.Add(id, new BoundDictionaryDefinition(
-            id, keyType, valueType, keySize, keyAlignment,
-            valueOffset, valueSize, valueAlignment, stride));
+            id, keyType, valueType, layout.KeySize, layout.KeyAlignment,
+            layout.ValueOffset, layout.ValueSize, layout.ValueAlignment, layout.EntryStride));
+        RecordTypeGraphMutation();
         _dictionariesByTypes.Add((keyType, valueType), id);
         return id;
+    }
+
+    private (int KeySize, int KeyAlignment, int ValueOffset, int ValueSize, int ValueAlignment, int EntryStride)
+        DictionaryEntryLayout(TypeId keyType, TypeId valueType)
+    {
+        var keySize = InlineSizeOf(keyType);
+        var keyAlignment = AlignmentOf(keyType);
+        var valueSize = InlineSizeOf(valueType);
+        var valueAlignment = AlignmentOf(valueType);
+        var valueOffset = AlignUp(keySize, valueAlignment);
+        var stride = AlignUp(checked(valueOffset + valueSize), Math.Max(keyAlignment, valueAlignment));
+        return (keySize, keyAlignment, valueOffset, valueSize, valueAlignment, stride);
     }
 
     public TypeId GetOrAddBoundedDictionary(TypeId keyType, TypeId valueType, int maxEntries)
@@ -935,24 +1135,43 @@ internal sealed class TypeDefinitionTable
 
         var heapDictionaryType = GetOrAddDictionary(keyType, valueType);
         var layout = _dictionaries[heapDictionaryType];
-        var minimumBuckets = checked((maxEntries * 8 + 6) / 7);
-        var bucketCapacity = 16;
-        while (bucketCapacity < minimumBuckets)
-        {
-            bucketCapacity = checked(bucketCapacity * 2);
-        }
+        var (bucketCapacity, entriesOffset, storageSize, size, alignment) = BoundedDictionaryStorageLayout(
+            maxEntries, layout.EntryStride, Math.Max(layout.KeyAlignment, layout.ValueAlignment));
         var controlsOffset = 0;
-        var entriesOffset = AlignUp(checked(bucketCapacity + 16),
-            Math.Max(layout.KeyAlignment, layout.ValueAlignment));
-        var alignment = Math.Max(8, Math.Max(layout.KeyAlignment, layout.ValueAlignment));
-        var storageSize = AlignUp(checked(entriesOffset + checked(bucketCapacity * layout.EntryStride)), alignment);
-        var size = AlignUp(checked(8 + storageSize), alignment);
         var id = AllocateParametricTypeId();
         _boundedDictionaries.Add(id, new BoundBoundedDictionaryDefinition(
             id, keyType, valueType, maxEntries, bucketCapacity,
             controlsOffset, entriesOffset, storageSize, size, alignment, layout));
+        RecordTypeGraphMutation();
         _boundedDictionariesByShape.Add((keyType, valueType, maxEntries), id);
         return id;
+    }
+
+    private static (int BucketCapacity, int EntriesOffset, int StorageSize, int Size, int Alignment)
+        BoundedDictionaryStorageLayout(int maxEntries, int entryStride, int entryAlignment)
+    {
+        if (maxEntries <= 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(maxEntries), "bounded dictionary capacity must be positive");
+        }
+        try
+        {
+            var minimumBuckets = checked((int)(((long)maxEntries * 8 + 6) / 7));
+            var bucketCapacity = 16;
+            while (bucketCapacity < minimumBuckets)
+            {
+                bucketCapacity = checked(bucketCapacity * 2);
+            }
+            var entriesOffset = AlignUp(checked(bucketCapacity + 16), entryAlignment);
+            var alignment = Math.Max(8, entryAlignment);
+            var storageSize = AlignUp(checked(entriesOffset + checked(bucketCapacity * entryStride)), alignment);
+            var size = AlignUp(checked(8 + storageSize), alignment);
+            return (bucketCapacity, entriesOffset, storageSize, size, alignment);
+        }
+        catch (OverflowException)
+        {
+            throw new SollangException("bounded dictionary storage layout exceeds the Int32 size limit");
+        }
     }
 
     public BoundBoundedDictionaryDefinition GetBoundedDictionary(TypeId type) =>
@@ -970,6 +1189,25 @@ internal sealed class TypeDefinitionTable
                 ? bounded.Layout
                 : throw new KeyNotFoundException($"type id '{(int)type}' is not a dictionary");
 
+    public void RegisterBitSets(IReadOnlyDictionary<TypeId, int> definitions)
+    {
+        foreach (var (id, bitCount) in definitions)
+        {
+            RegisterBitSet(id, bitCount);
+            _nextParametricTypeId = Math.Max(_nextParametricTypeId, (int)id + 1);
+        }
+    }
+
+    private void RegisterBitSet(TypeId id, int bitCount)
+    {
+        var wordCount = checked((int)((bitCount + 63L) / 64));
+        _bitSets.Add(id, new BoundBitSetDefinition(id, bitCount, wordCount,
+            checked(wordCount * 8), Alignment: 8));
+        _bitSetsByBitCount.Add(bitCount, id);
+        _names.TryAdd($"BitSet<{bitCount}>", id);
+        RecordTypeGraphMutation();
+    }
+
     public TypeId GetOrAddBitSet(int bitCount)
     {
         if (bitCount <= 0)
@@ -980,12 +1218,8 @@ internal sealed class TypeDefinitionTable
         {
             return existing;
         }
-        var wordCount = checked((bitCount + 63) / 64);
         var id = AllocateParametricTypeId();
-        _bitSets.Add(id, new BoundBitSetDefinition(id, bitCount, wordCount,
-            checked(wordCount * 8), Alignment: 8));
-        _bitSetsByBitCount.Add(bitCount, id);
-        _names.TryAdd($"BitSet<{bitCount}>", id);
+        RegisterBitSet(id, bitCount);
         return id;
     }
 
@@ -1002,8 +1236,9 @@ internal sealed class TypeDefinitionTable
         }
         var id = AllocateParametricTypeId();
         var size = InlineSizeOf(elementType);
-        var alignment = Math.Min(Math.Max(size, 1), 8);
+        var alignment = AlignmentOf(elementType);
         _dynamicArrays.Add(id, new BoundDynamicArrayDefinition(id, elementType, size, alignment));
+        RecordTypeGraphMutation();
         _binaryHeaps.Add(id, elementType);
         _binaryHeapsByElement.Add(elementType, id);
         _names.TryAdd($"BinaryHeap<{DisplayTypeName(elementType)}>", id);
@@ -1023,8 +1258,9 @@ internal sealed class TypeDefinitionTable
         }
         var id = AllocateParametricTypeId();
         var size = InlineSizeOf(elementType);
-        var alignment = Math.Min(Math.Max(size, 1), 8);
+        var alignment = AlignmentOf(elementType);
         _dynamicArrays.Add(id, new BoundDynamicArrayDefinition(id, elementType, size, alignment));
+        RecordTypeGraphMutation();
         _deques.Add(id, elementType);
         _dequesByElement.Add(elementType, id);
         _names.TryAdd($"Deque<{DisplayTypeName(elementType)}>", id);
@@ -1043,13 +1279,14 @@ internal sealed class TypeDefinitionTable
             return existing;
         }
         var keySize = InlineSizeOf(elementType);
-        var keyAlignment = Math.Min(Math.Max(keySize, 1), 8);
+        var keyAlignment = AlignmentOf(elementType);
         var id = AllocateParametricTypeId();
         _dictionaries.Add(id, new BoundDictionaryDefinition(
             id, elementType, BoundType.Unit,
             keySize, keyAlignment,
             ValueOffset: keySize, ValueSize: 0, ValueAlignment: 1,
             EntryStride: AlignUp(keySize, keyAlignment)));
+        RecordTypeGraphMutation();
         _sets.Add(id, elementType);
         _setsByElement.Add(elementType, id);
         _names.TryAdd($"Set<{DisplayTypeName(elementType)}>", id);
@@ -1061,8 +1298,13 @@ internal sealed class TypeDefinitionTable
             ? elementType
             : throw new KeyNotFoundException($"type id '{(int)type}' is not a Set");
 
-    private string DisplayTypeName(TypeId type) =>
+    internal string DisplayTypeName(TypeId type) =>
         _names.FirstOrDefault(item => item.Value == type).Key ?? ((int)type).ToString();
+
+    private static readonly HashSet<string> RuntimeResultAliasNames = new(
+        Shared.TypeNamePolicy.RuntimeResultAliasNames().Split('|'), StringComparer.Ordinal);
+
+    internal static bool IsRuntimeResultAlias(string name) => RuntimeResultAliasNames.Contains(name);
 
     public TypeId GetOrAddOption(TypeId valueType, string displayName)
     {
@@ -1073,14 +1315,26 @@ internal sealed class TypeDefinitionTable
         }
         var id = AllocateParametricTypeId();
         var payloadWords = (InlineSizeOf(valueType) + 7) / 8;
-        _enums.Add(id, new BoundEnumDefinition(id, displayName, [
-            new BoundEnumVariant("None", null, 0, 0, 0),
-            new BoundEnumVariant("Some", valueType, 1, 0, 0)
-        ], payloadWords, 0, 0, ModuleName: "", IsPublic: true));
+        _enums.Add(id, CreateOptionDefinition(id, valueType, displayName, payloadWords));
+        RecordTypeGraphMutation();
+        RegisterOptionShape(id, valueType, displayName);
+        return id;
+    }
+
+    private static readonly string[] OptionVariantNames = Shared.TypeNamePolicy.OptionVariantNames().Split('|');
+
+    internal static BoundEnumDefinition CreateOptionDefinition(
+        TypeId id, TypeId valueType, string displayName, int payloadWords) =>
+        new(id, displayName, Array.AsReadOnly<BoundEnumVariant>([
+            new BoundEnumVariant(OptionVariantNames[0], null, 0, 0, 0),
+            new BoundEnumVariant(OptionVariantNames[1], valueType, 1, 0, 0)
+        ]), payloadWords, 0, 0, ModuleName: "", IsPublic: true);
+
+    private void RegisterOptionShape(TypeId id, TypeId valueType, string displayName)
+    {
         _optionsByValue.Add(valueType, id);
         _optionValues.Add(id, valueType);
         _names.TryAdd(displayName, id);
-        return id;
     }
 
     public TypeId GetOrAddResult(TypeId okType, TypeId errorType, string displayName)
@@ -1092,14 +1346,26 @@ internal sealed class TypeDefinitionTable
         }
         var id = AllocateParametricTypeId();
         var payloadWords = (Math.Max(InlineSizeOf(okType), InlineSizeOf(errorType)) + 7) / 8;
-        _enums.Add(id, new BoundEnumDefinition(id, displayName, [
-            new BoundEnumVariant("Ok", okType, 0, 0, 0),
-            new BoundEnumVariant("Err", errorType, 1, 0, 0)
-        ], payloadWords, 0, 0, ModuleName: "", IsPublic: true));
+        _enums.Add(id, CreateResultDefinition(id, okType, errorType, displayName, payloadWords));
+        RecordTypeGraphMutation();
+        RegisterResultShape(id, okType, errorType, displayName);
+        return id;
+    }
+
+    private static readonly string[] ResultVariantNames = Shared.TypeNamePolicy.ResultVariantNames().Split('|');
+
+    internal static BoundEnumDefinition CreateResultDefinition(
+        TypeId id, TypeId okType, TypeId errorType, string displayName, int payloadWords) =>
+        new(id, displayName, Array.AsReadOnly<BoundEnumVariant>([
+            new BoundEnumVariant(ResultVariantNames[0], okType, 0, 0, 0),
+            new BoundEnumVariant(ResultVariantNames[1], errorType, 1, 0, 0)
+        ]), payloadWords, 0, 0, ModuleName: "", IsPublic: true);
+
+    private void RegisterResultShape(TypeId id, TypeId okType, TypeId errorType, string displayName)
+    {
         _resultsByTypes.Add((okType, errorType), id);
         _resultTypes.Add(id, (okType, errorType));
         _names.TryAdd(displayName, id);
-        return id;
     }
 
     public bool TryGetOptionValue(TypeId type, out TypeId valueType) =>
@@ -1136,6 +1402,7 @@ internal sealed class TypeDefinitionTable
         var id = AllocateParametricTypeId();
         _streamsByValue.Add(valueType, id);
         _streamValues.Add(id, valueType);
+        RecordTypeGraphMutation();
         return id;
     }
 
@@ -1154,6 +1421,7 @@ internal sealed class TypeDefinitionTable
         var id = AllocateParametricTypeId();
         _eventStreamsByValue.Add(valueType, id);
         _eventStreamValues.Add(id, valueType);
+        RecordTypeGraphMutation();
         return id;
     }
 
@@ -1162,6 +1430,40 @@ internal sealed class TypeDefinitionTable
     public bool TryGetEventStreamValue(TypeId type, out TypeId valueType) =>
         _eventStreamValues.TryGetValue(type, out valueType);
 
+    public bool IsCopyableFixedArray(TypeId type)
+    {
+        return IsStaticArray(type)
+            && GetStaticArray(type).FixedLength is not null
+            && !ContainsOwnedStorage(GetStaticArray(type).ElementType);
+    }
+
+    // Copyable value semantics are independent of descriptor backing ownership.
+    // Keep ContainsOwnedStorage authoritative for allocation and drop planning.
+    public bool RequiresFixedStorageCopy(TypeId type) =>
+        RequiresFixedStorageCopy(type, new HashSet<TypeId>());
+
+    private bool RequiresFixedStorageCopy(TypeId type, HashSet<TypeId> visiting)
+    {
+        if (IsCopyableFixedArray(type)) return true;
+        if (!_structs.TryGetValue(type, out var structure)
+            || structure.ComInterface is not null || structure.NativeHandle is not null
+            || !visiting.Add(type)) return false;
+        try
+        {
+            var copiesStorage = false;
+            foreach (var field in structure.Fields)
+            {
+                if (!ContainsOwnedStorage(field.Type)) continue;
+                if (!RequiresFixedStorageCopy(field.Type, visiting)) return false;
+                copiesStorage = true;
+            }
+            return copiesStorage;
+        }
+        finally
+        {
+            visiting.Remove(type);
+        }
+    }
     public bool ContainsOwnedStorage(TypeId type)
     {
         return ContainsOwnedStorage(type, new HashSet<TypeId>());
@@ -1188,7 +1490,7 @@ internal sealed class TypeDefinitionTable
             return true;
         }
         if (_structs.TryGetValue(type, out var nativeOwner)
-            && nativeOwner.Name is "sys.socket.TcpListener" or "sys.socket.TcpStream" or "sys.socket.UdpSocket")
+            && nativeOwner.Name is "std.net.socket.TcpListener" or "std.net.socket.TcpStream" or "std.net.socket.UdpSocket" or "std.net.socket.CompletionReactor" or "std.async.diagnostics.DiagnosticSession" or "sys.process.Child")
         {
             return true;
         }
@@ -1240,12 +1542,29 @@ internal sealed class TypeDefinitionTable
             : throw new KeyNotFoundException($"type id '{(int)type}' is not a box");
     }
 
+    public void FinalizeDeclaredBoxLayouts()
+    {
+        foreach (var (id, definition) in _boxes.ToArray())
+        {
+            _boxes[id] = definition with
+            {
+                Size = InlineSizeOf(definition.ElementType),
+                Alignment = AlignmentOf(definition.ElementType)
+            };
+        }
+        if (_boxes.Count > 0)
+            RecordTypeGraphMutation();
+    }
+
     public BoundReferenceDefinition GetReference(TypeId type)
     {
         return _references.TryGetValue(type, out var definition)
             ? definition
             : throw new KeyNotFoundException($"type id '{(int)type}' is not a reference");
     }
+
+    public TypeId ReadValueType(TypeId type) =>
+        _references.TryGetValue(type, out var reference) ? reference.ElementType : type;
 
     public TypeId GetOrAddSlice(TypeId elementType)
     {
@@ -1260,6 +1579,7 @@ internal sealed class TypeDefinitionTable
 
         var id = AllocateParametricTypeId();
         _slices.Add(id, new BoundSliceDefinition(id, elementType));
+        RecordTypeGraphMutation();
         _slicesByElement.Add(elementType, id);
         return id;
     }
@@ -1311,9 +1631,9 @@ internal sealed class TypeDefinitionTable
         {
             return 24;
         }
-        if (IsStaticArray(type))
+        if (IsStaticArray(type) || IsSlice(type))
         {
-            return checked(_pointerSize * 2);
+            return StaticArrayDescriptorSize;
         }
         if (_boxes.ContainsKey(type) || _references.ContainsKey(type))
         {
@@ -1366,7 +1686,8 @@ internal sealed class TypeDefinitionTable
             TypeId.MappedBytes or TypeId.MutableMappedBytes => 40,
             _ when IsTask(type) => 16,
             _ when IsStream(type) || IsEventStream(type) => checked(_pointerSize * 3),
-            TypeId.GenericParameter or TypeId.SecondaryGenericParameter or TypeId.TertiaryGenericParameter => 8,
+            TypeId.GenericParameter or TypeId.SecondaryGenericParameter or TypeId.TertiaryGenericParameter =>
+                checked((int)Shared.FunctionTypeBindingPolicy.GenericParameterInlineSize()),
             _ => throw new InvalidOperationException($"type {type} has no inline size")
         };
     }
@@ -1385,9 +1706,9 @@ internal sealed class TypeDefinitionTable
         {
             return boundedArray.Alignment;
         }
-        if (IsStaticArray(type))
+        if (IsStaticArray(type) || IsSlice(type))
         {
-            return _pointerSize;
+            return StaticArrayDescriptorAlignment;
         }
         if (_structs.TryGetValue(type, out var structure))
         {

@@ -9,9 +9,9 @@ struct ResolvedPath {
 resolveAbsolutePath value: Text -> ResolvedPath {
     path.nativeStyle() => style
     path.fromText(value, style) => candidate
-    candidate -> path.normalizeConfined -> when {
+    candidate -> normalizeConfined -> when {
         Ok(normalized) {
-            path.pathText(normalized) => normalizedText
+            normalized -> pathText => normalizedText
             path.fromText(normalizedText, style) => resolved
             ResolvedPath { valid: true, value: resolved }
         }
@@ -23,7 +23,7 @@ resolveAbsolutePath value: Text -> ResolvedPath {
 }
 
 printResolved resolved: ResolvedPath -> Unit {
-    path.pathText(resolved.value) -> println
+    resolved.value -> pathText -> println
 }
 
 main {
@@ -32,10 +32,13 @@ main {
 
     path.nativeStyle() => style
     path.fromText(".", style) => currentRequest
-    currentRequest -> path.query -> when {
+    currentRequest -> query -> when {
         Ok(currentInfo) {
-            path.pathText(currentInfo.canonical) -> resolveAbsolutePath => absolute
-            absolute.valid -> println
+            # Runtime canonical paths may use a trusted Windows extended
+            # namespace that public normalizeConfined intentionally rejects.
+            # Keep the canonical Path owned and validate its returned payload.
+            currentInfo.canonical -> byteCount => canonicalLength
+            canonicalLength > 0 -> println
         }
         Err(_) {
             false -> println

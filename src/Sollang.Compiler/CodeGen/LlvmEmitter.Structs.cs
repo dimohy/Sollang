@@ -2,12 +2,17 @@ using System.Globalization;
 using System.Text;
 using Sollang.Compiler.Diagnostics;
 using Sollang.Compiler.Semantics;
+using Sollang.Compiler.Shared;
 using Sollang.Compiler.Syntax;
 
 namespace Sollang.Compiler.CodeGen;
 
 internal sealed partial class LlvmEmitter
 {
+    private readonly HashSet<Expression> _accountedOwnedStructLiterals =
+        new(ReferenceEqualityComparer.Instance);
+    private int _ownedStructLiteralDepth;
+
     private string EmitStructTypeDefinitions()
     {
         if (_program.Types.Structs.Count == 0 && _program.Types.Enums.Count == 0
@@ -43,7 +48,8 @@ internal sealed partial class LlvmEmitter
                 .AppendLine(" x i64] }");
         }
         foreach (var definition in _program.Types.Structs
-                     .Where(definition => ShouldEmitTypeDefinition(definition.Id))
+                     .Where(definition => ShouldEmitTypeDefinition(definition.Id)
+                         && IsConcreteTypeDefinition(definition.Id))
                      .OrderBy(static definition => definition.Id))
         {
             var fields = string.Join(", ", definition.Fields.Select(field => LlvmType(field.Type)));
@@ -54,7 +60,8 @@ internal sealed partial class LlvmEmitter
         }
 
         foreach (var definition in _program.Types.Enums
-                     .Where(definition => ShouldEmitTypeDefinition(definition.Id))
+                     .Where(definition => ShouldEmitTypeDefinition(definition.Id)
+                         && IsConcreteTypeDefinition(definition.Id))
                      .OrderBy(static definition => definition.Id))
         {
             builder.Append(LlvmEnumType(definition.Id))
@@ -73,7 +80,44 @@ internal sealed partial class LlvmEmitter
             or TypeId.DirectoryEntry
             or TypeId.DynamicDirectoryEntryArray
             or TypeId.DirectoryRawResult
-            or TypeId.DirectoryReadResult);
+            or TypeId.DirectoryReadResult)
+        || IsDropTypeReachable(type);
+
+    private bool IsConcreteTypeDefinition(TypeId type) =>
+        IsConcreteTypeDefinition(type, new HashSet<TypeId>());
+
+    private bool IsConcreteTypeDefinition(TypeId type, ISet<TypeId> visiting)
+    {
+        if (type is TypeId.GenericParameter
+            or TypeId.SecondaryGenericParameter
+            or TypeId.TertiaryGenericParameter)
+        {
+            return false;
+        }
+        if (!visiting.Add(type))
+        {
+            return true;
+        }
+        try
+        {
+            if (_program.Types.IsStruct(type))
+            {
+                return _program.Types.GetStruct(type).Fields.All(field =>
+                    IsConcreteTypeDefinition(field.Type, visiting));
+            }
+            if (_program.Types.IsEnum(type))
+            {
+                return _program.Types.GetEnum(type).Variants.All(variant =>
+                    variant.PayloadType is not { } payload
+                    || IsConcreteTypeDefinition(payload, visiting));
+            }
+            return true;
+        }
+        finally
+        {
+            visiting.Remove(type);
+        }
+    }
 
     private static string LlvmBoundedArrayType(TypeId type) => $"%sollang.bounded_array.t{(int)type}";
 
@@ -83,77 +127,244 @@ internal sealed partial class LlvmEmitter
 
     private RuntimeStruct EmitStructLiteralExpression(StructLiteralExpression expression)
     {
+        _ownedStructLiteralDepth++;
+        try
+        {
+            return EmitStructLiteralExpressionCore(expression);
+        }
+        finally
+        {
+            _ownedStructLiteralDepth--;
+        }
+    }
+
+    private RuntimeStruct EmitStructLiteralExpressionCore(StructLiteralExpression expression)
+    {
         if (!_program.Types.TryResolve(expression.TypeName, out var type) || !_program.Types.IsStruct(type))
         {
             throw new SollangException($"unknown runtime struct type '{expression.TypeName}'");
         }
 
         var definition = _program.Types.GetStruct(type);
-        var initializers = expression.Fields.ToDictionary(static field => field.Name, StringComparer.Ordinal);
-        var projectedTransfers = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
-        var aggregate = "poison";
-        foreach (var field in definition.Fields)
+        var fieldsByName = definition.Fields.ToDictionary(static field => field.Name, StringComparer.Ordinal);
+        var values = EmitPreservedExpressionValues(expression.Fields, initializer =>
         {
-            var value = EmitFunctionArgumentExpression(initializers[field.Name].Value, field.Type);
+            var field = fieldsByName[initializer.Name];
+            var value = EmitFunctionArgumentExpression(initializer.Value, field.Type);
+            var copiesFixedValue = CopiesFixedStorageField(initializer.Value, field.Type);
+            if (copiesFixedValue)
+            {
+                value = CopyFixedStorageValue(value);
+            }
             EnsureRuntimeType(value, field.Type, $"{definition.Name}.{field.Name}");
+            return value;
+        }, initializer => OwnsPendingExpressionValue(initializer.Value, fieldsByName[initializer.Name].Type));
+        var aggregate = "poison";
+        for (var index = 0; index < expression.Fields.Count; index++)
+        {
+            var field = fieldsByName[expression.Fields[index].Name];
+            var value = values[index];
             var materialized = MaterializeAggregateValue(value);
             var next = NextTemp("struct_init");
             EmitAssign(
                 next,
                 $"insertvalue {LlvmStructType(type)} {aggregate}, {materialized.TypeName} {materialized.ValueName}, {field.Index.ToString(CultureInfo.InvariantCulture)}");
             aggregate = next;
-            if (!RegisterOwnedFieldProjectionTransfer(
-                    initializers[field.Name].Value,
-                    field.Type,
-                    projectedTransfers))
-            {
-                RemoveOwnedLiteralSources(initializers[field.Name].Value, field.Type);
-            }
         }
-        foreach (var (ownerName, transferredFields) in projectedTransfers)
+        if (_ownedStructLiteralDepth == 1)
         {
-            var owner = (RuntimeStruct)_locals[ownerName];
-            DropOwnedStructFieldsExcept(owner, transferredFields.ToArray());
-            RemoveLocal(ownerName);
+            AccountOwnedStructLiteralSources(expression, type);
+            _accountedOwnedStructLiterals.Add(expression);
         }
 
         return new RuntimeStruct(type, aggregate);
     }
 
+    private void AccountOwnedStructLiteralSources(Expression expression, BoundType expectedType)
+    {
+        var wholeOwners = new HashSet<string>(StringComparer.Ordinal);
+        var projectedTransfers = new Dictionary<string, List<IReadOnlyList<string>>>(StringComparer.Ordinal);
+        CollectOwnedLiteralTransfers(expression, expectedType, wholeOwners, projectedTransfers);
+        foreach (var ownerName in wholeOwners)
+        {
+            RemoveLocal(ownerName);
+        }
+        foreach (var (ownerName, transferredPaths) in projectedTransfers)
+        {
+            if (!_locals.TryGetValue(ownerName, out var ownerValue) || ownerValue is not RuntimeStruct)
+            {
+                continue;
+            }
+            RecordOwnedFieldProjectionTransfers(ownerName, transferredPaths);
+        }
+    }
+
+    private void CollectOwnedLiteralTransfers(
+        Expression expression,
+        BoundType expectedType,
+        ISet<string> wholeOwners,
+        IDictionary<string, List<IReadOnlyList<string>>> projectedTransfers)
+    {
+        if (!_program.Types.ContainsOwnedStorage(expectedType))
+        {
+            return;
+        }
+        if (expression is NameExpression name
+            && _locals.TryGetValue(name.Name, out var source)
+            && source.Type == expectedType)
+        {
+            wholeOwners.Add(name.Name);
+            return;
+        }
+        if (RegisterOwnedFieldProjectionTransfer(expression, expectedType, projectedTransfers))
+        {
+            return;
+        }
+        if (_program.Types.IsDynamicArray(expectedType)
+            && expression is ArrayLiteralExpression array)
+        {
+            var elementType = _program.Types.GetDynamicArray(expectedType).ElementType;
+            foreach (var element in array.Elements)
+            {
+                CollectOwnedLiteralTransfers(element, elementType, wholeOwners, projectedTransfers);
+            }
+            return;
+        }
+        if (_program.Types.IsDictionary(expectedType)
+            && expression is DictionaryLiteralExpression dictionary)
+        {
+            var definition = _program.Types.GetDictionary(expectedType);
+            foreach (var entry in dictionary.Entries)
+            {
+                CollectOwnedLiteralTransfers(entry.Key, definition.KeyType, wholeOwners, projectedTransfers);
+                CollectOwnedLiteralTransfers(entry.Value, definition.ValueType, wholeOwners, projectedTransfers);
+            }
+            return;
+        }
+        if (!_program.Types.IsStruct(expectedType))
+        {
+            return;
+        }
+
+        IReadOnlyDictionary<string, Expression>? initializers = expression switch
+        {
+            StructLiteralExpression structure => structure.Fields.ToDictionary(
+                static field => field.Name,
+                static field => field.Value,
+                StringComparer.Ordinal),
+            ProductExpression product => product.Elements
+                .Select((element, index) => (Name: element.Label ?? $"_{index}", element.Value))
+                .ToDictionary(static element => element.Name, static element => element.Value, StringComparer.Ordinal),
+            DictionaryLiteralExpression contextual => contextual.Entries.ToDictionary(
+                entry => ((NameExpression)entry.Key).Name,
+                static entry => entry.Value,
+                StringComparer.Ordinal),
+            _ => null
+        };
+        if (initializers is null)
+        {
+            return;
+        }
+        foreach (var field in _program.Types.GetStruct(expectedType).Fields)
+        {
+            if (initializers.TryGetValue(field.Name, out var initializer)
+                && !CopiesFixedStorageField(initializer, field.Type))
+            {
+                CollectOwnedLiteralTransfers(initializer, field.Type, wholeOwners, projectedTransfers);
+            }
+        }
+    }
+
     private bool RegisterOwnedFieldProjectionTransfer(
         Expression expression,
         BoundType expectedType,
-        IDictionary<string, HashSet<string>> projectedTransfers)
+        IDictionary<string, List<IReadOnlyList<string>>> projectedTransfers)
     {
         if (!_program.Types.ContainsOwnedStorage(expectedType)
-            || expression is not FieldAccessExpression
-            {
-                Source: NameExpression ownerName,
-                FieldName: var fieldName
-            }
-            || _mutableLocals.Contains(ownerName.Name)
-            || !_locals.TryGetValue(ownerName.Name, out var ownerValue)
+            || !TryGetOwnedFieldProjection(expression, out var ownerName, out var fieldPath)
+            || !_locals.TryGetValue(ownerName, out var ownerValue)
             || ownerValue is not RuntimeStruct owner
             || !_program.Types.IsStruct(owner.Type)
-            || _program.Types.GetStruct(owner.Type).Fields.FirstOrDefault(field =>
-                string.Equals(field.Name, fieldName, StringComparison.Ordinal)) is not { } sourceField
-            || sourceField.Type != expectedType)
+            || !OwnedFieldProjectionTypeMatches(owner.Type, fieldPath, expectedType))
         {
             return false;
         }
 
-        if (!projectedTransfers.TryGetValue(ownerName.Name, out var fields))
+        if (IsMovedOwnedStructPath(ownerName, fieldPath, allowMovedDescendant: false))
         {
-            fields = new HashSet<string>(StringComparer.Ordinal);
-            projectedTransfers.Add(ownerName.Name, fields);
+            throw new SollangException($"owned field '{ownerName}.{string.Join('.', fieldPath)}' overlaps an already moved field");
         }
-        fields.Add(fieldName);
+
+        if (!projectedTransfers.TryGetValue(ownerName, out var paths))
+        {
+            paths = [];
+            projectedTransfers.Add(ownerName, paths);
+        }
+        paths.Add(fieldPath);
         return true;
+    }
+
+    private static bool TryGetOwnedFieldProjection(
+        Expression expression,
+        out string ownerName,
+        out IReadOnlyList<string> fieldPath)
+    {
+        var fields = new Stack<string>();
+        var current = expression;
+        while (current is FieldAccessExpression field)
+        {
+            fields.Push(field.FieldName);
+            current = field.Source;
+        }
+
+        if (current is not NameExpression owner || fields.Count == 0)
+        {
+            ownerName = string.Empty;
+            fieldPath = [];
+            return false;
+        }
+
+        ownerName = owner.Name;
+        fieldPath = fields.ToArray();
+        return true;
+    }
+
+    private bool OwnedFieldProjectionTypeMatches(
+        BoundType ownerType,
+        IReadOnlyList<string> fieldPath,
+        BoundType expectedType)
+    {
+        var currentType = ownerType;
+        foreach (var fieldName in fieldPath)
+        {
+            if (!_program.Types.IsStruct(currentType)
+                || _program.Types.GetStruct(currentType).Fields.FirstOrDefault(field =>
+                    string.Equals(field.Name, fieldName, StringComparison.Ordinal)) is not { } field)
+            {
+                return false;
+            }
+            currentType = field.Type;
+        }
+        return currentType == expectedType;
     }
 
     private RuntimeStruct EmitProductExpression(ProductExpression expression)
     {
-        var values = expression.Elements.Select(element => EmitExpression(element.Value)).ToArray();
+        _ownedStructLiteralDepth++;
+        try
+        {
+            return EmitProductExpressionCore(expression);
+        }
+        finally
+        {
+            _ownedStructLiteralDepth--;
+        }
+    }
+
+    private RuntimeStruct EmitProductExpressionCore(ProductExpression expression)
+    {
+        var values = EmitPreservedExpressionValues(expression.Elements, element => EmitExpression(element.Value),
+            element => OwnsPendingExpressionValue(element.Value));
         var definition = _program.Types.Structs.SingleOrDefault(candidate =>
             candidate.IsProduct
             && candidate.Fields.Count == values.Length
@@ -168,6 +379,11 @@ internal sealed partial class LlvmEmitter
         {
             var field = definition.Fields[index];
             var value = values[index];
+            var copiesFixedValue = CopiesFixedStorageField(expression.Elements[index].Value, field.Type);
+            if (copiesFixedValue)
+            {
+                value = CopyFixedStorageValue(value);
+            }
             EnsureRuntimeType(value, field.Type, $"{definition.Name}.{field.Name}");
             var materialized = MaterializeAggregateValue(value);
             var next = NextTemp("product_init");
@@ -175,9 +391,12 @@ internal sealed partial class LlvmEmitter
                 next,
                 $"insertvalue {LlvmStructType(definition.Id)} {aggregate}, {materialized.TypeName} {materialized.ValueName}, {index.ToString(CultureInfo.InvariantCulture)}");
             aggregate = next;
-            RemoveOwnedLiteralSources(expression.Elements[index].Value, field.Type);
         }
-
+        if (_ownedStructLiteralDepth == 1)
+        {
+            AccountOwnedStructLiteralSources(expression, definition.Id);
+            _accountedOwnedStructLiterals.Add(expression);
+        }
         return new RuntimeStruct(definition.Id, aggregate);
     }
 
@@ -185,29 +404,109 @@ internal sealed partial class LlvmEmitter
         DictionaryLiteralExpression expression,
         BoundType type)
     {
-        var definition = _program.Types.GetStruct(type);
-        var initializers = expression.Entries.ToDictionary(
-            entry => ((NameExpression)entry.Key).Name,
-            StringComparer.Ordinal);
-        var aggregate = "poison";
-        foreach (var field in definition.Fields)
+        _ownedStructLiteralDepth++;
+        try
         {
-            var initializer = initializers[field.Name].Value;
+            return EmitContextualStructLiteralCore(expression, type);
+        }
+        finally
+        {
+            _ownedStructLiteralDepth--;
+        }
+    }
+
+    private RuntimeStruct EmitContextualStructLiteralCore(
+        DictionaryLiteralExpression expression,
+        BoundType type)
+    {
+        var definition = _program.Types.GetStruct(type);
+        var fieldsByName = definition.Fields.ToDictionary(static field => field.Name, StringComparer.Ordinal);
+        var values = EmitPreservedExpressionValues(expression.Entries, entry =>
+        {
+            var field = fieldsByName[((NameExpression)entry.Key).Name];
+            var initializer = entry.Value;
             var value = EmitFunctionArgumentExpression(initializer, field.Type);
+            var copiesFixedValue = CopiesFixedStorageField(initializer, field.Type);
+            if (copiesFixedValue)
+            {
+                value = CopyFixedStorageValue(value);
+            }
             EnsureRuntimeType(value, field.Type, $"{definition.Name}.{field.Name}");
+            return value;
+        }, entry => OwnsPendingExpressionValue(entry.Value, fieldsByName[((NameExpression)entry.Key).Name].Type));
+        var aggregate = "poison";
+        for (var index = 0; index < expression.Entries.Count; index++)
+        {
+            var entry = expression.Entries[index];
+            var field = fieldsByName[((NameExpression)entry.Key).Name];
+            var value = values[index];
             var materialized = MaterializeAggregateValue(value);
             var next = NextTemp("contextual_struct_init");
             EmitAssign(next,
                 $"insertvalue {LlvmStructType(type)} {aggregate}, {materialized.TypeName} {materialized.ValueName}, {field.Index.ToString(CultureInfo.InvariantCulture)}");
             aggregate = next;
-            RemoveOwnedLiteralSources(initializer, field.Type);
+        }
+        if (_ownedStructLiteralDepth == 1)
+        {
+            AccountOwnedStructLiteralSources(expression, type);
+            _accountedOwnedStructLiterals.Add(expression);
         }
         return new RuntimeStruct(type, aggregate);
+    }
+
+    private bool CopiesFixedStorageField(Expression expression, BoundType type) =>
+        _program.Types.RequiresFixedStorageCopy(type)
+        && (expression is NameExpression
+            || IsBorrowedFixedStorageFieldProjection(expression, type)
+            || RegisterOwnedFieldProjectionTransfer(expression, type,
+                new Dictionary<string, List<IReadOnlyList<string>>>(StringComparer.Ordinal)));
+
+    private bool IsBorrowedFixedStorageFieldProjection(Expression expression, BoundType expectedType) =>
+        TryGetOwnedFieldProjection(expression, out var ownerName, out var fieldPath)
+        && _locals.TryGetValue(ownerName, out var ownerValue)
+        && ownerValue is RuntimeReference reference
+        && _program.Types.IsStruct(reference.ElementType)
+        && OwnedFieldProjectionTypeMatches(reference.ElementType, fieldPath, expectedType);
+
+    private RuntimeValue CopyFixedStorageValue(RuntimeValue value)
+    {
+        if (_program.Types.IsCopyableFixedArray(value.Type))
+            return PrepareStaticArrayBlockResult(value, copyExistingValue: true);
+        if (value is not RuntimeStruct structure
+            || !_program.Types.RequiresFixedStorageCopy(value.Type))
+            throw new SollangException($"value {value.Type} has no supported fixed-storage copy contract");
+        var aggregate = structure.ValueName;
+        foreach (var field in _program.Types.GetStruct(value.Type).Fields)
+        {
+            if (!_program.Types.RequiresFixedStorageCopy(field.Type)) continue;
+            var extracted = NextTemp("copy_field");
+            EmitAssign(extracted, $"extractvalue {LlvmStructType(value.Type)} {aggregate}, {field.Index.ToString(CultureInfo.InvariantCulture)}");
+            var copy = CopyFixedStorageValue(DematerializeAggregateValue(field.Type, extracted));
+            var materialized = MaterializeAggregateValue(copy);
+            var next = NextTemp("copy_struct");
+            EmitAssign(next, $"insertvalue {LlvmStructType(value.Type)} {aggregate}, {materialized.TypeName} {materialized.ValueName}, {field.Index.ToString(CultureInfo.InvariantCulture)}");
+            aggregate = next;
+        }
+        return new RuntimeStruct(value.Type, aggregate);
+    }
+
+    private RuntimeValue PrepareBorrowedFixedStorageReturn(Expression expression, RuntimeValue value)
+    {
+        if (!_program.Types.RequiresFixedStorageCopy(value.Type)) return value;
+        var owner = expression is NameExpression name ? name.Name
+            : TryGetOwnedFieldProjection(expression, out var fieldOwner, out _) ? fieldOwner : null;
+        return owner is not null && _borrowedOwnedLocals.Contains(owner)
+            ? CopyFixedStorageValue(value) : value;
     }
 
     private void RemoveOwnedLiteralSources(Expression expression, BoundType expectedType)
     {
         if (!_program.Types.ContainsOwnedStorage(expectedType))
+        {
+            return;
+        }
+
+        if (_accountedOwnedStructLiterals.Contains(expression))
         {
             return;
         }
@@ -229,10 +528,16 @@ internal sealed partial class LlvmEmitter
             return;
         }
 
-        if (_program.Types.IsDynamicArray(expectedType)
-            && expression is ArrayLiteralExpression array)
+        if (expression is ArrayLiteralExpression array
+            && (_program.Types.IsDynamicArray(expectedType)
+                || _program.Types.IsStaticArray(expectedType)
+                || _program.Types.IsBoundedArray(expectedType)))
         {
-            var elementType = _program.Types.GetDynamicArray(expectedType).ElementType;
+            var elementType = _program.Types.IsDynamicArray(expectedType)
+                ? _program.Types.GetDynamicArray(expectedType).ElementType
+                : _program.Types.IsStaticArray(expectedType)
+                    ? _program.Types.GetStaticArray(expectedType).ElementType
+                    : _program.Types.GetBoundedArray(expectedType).ElementType;
             foreach (var element in array.Elements)
             {
                 RemoveOwnedLiteralSources(element, elementType);
@@ -283,7 +588,8 @@ internal sealed partial class LlvmEmitter
 
         foreach (var field in definition.Fields)
         {
-            if (initializers.TryGetValue(field.Name, out var value))
+            if (initializers.TryGetValue(field.Name, out var value)
+                && !CopiesFixedStorageField(value, field.Type))
             {
                 RemoveOwnedLiteralSources(value, field.Type);
             }
@@ -292,22 +598,69 @@ internal sealed partial class LlvmEmitter
 
     private bool ConsumeOwnedFieldProjection(Expression expression, BoundType expectedType)
     {
-        var projectedTransfers = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
+        var projectedTransfers = new Dictionary<string, List<IReadOnlyList<string>>>(StringComparer.Ordinal);
         if (!RegisterOwnedFieldProjectionTransfer(expression, expectedType, projectedTransfers))
         {
             return false;
         }
 
-        foreach (var (ownerName, transferredFields) in projectedTransfers)
+        foreach (var (ownerName, transferredPaths) in projectedTransfers)
         {
-            var owner = (RuntimeStruct)_locals[ownerName];
-            DropOwnedStructFieldsExcept(owner, transferredFields.ToArray());
-            RemoveLocal(ownerName);
+            RecordOwnedFieldProjectionTransfers(ownerName, transferredPaths);
         }
         return true;
     }
 
-    private RuntimeValue EmitFieldAccessExpression(FieldAccessExpression expression)
+    private void RecordOwnedFieldProjectionTransfers(
+        string ownerName,
+        IReadOnlyList<IReadOnlyList<string>> transferredPaths)
+    {
+        // A projected move leaves independent fields live. Their cleanup stays
+        // with the owner's scope; the moved paths exclude transferred storage.
+        foreach (var path in transferredPaths)
+        {
+            MarkMovedOwnedStructField(ownerName, string.Join('.', path));
+        }
+    }
+
+    private bool OwnedProjectionPathsCoverStorage(
+        BoundType ownerType,
+        IReadOnlyList<IReadOnlyList<string>> transferredPaths) =>
+        OwnedProjectionPathsCoverStorage(ownerType, [], transferredPaths, new HashSet<BoundType>());
+
+    private bool OwnedProjectionPathsCoverStorage(
+        BoundType type,
+        IReadOnlyList<string> prefix,
+        IReadOnlyList<IReadOnlyList<string>> transferredPaths,
+        ISet<BoundType> visiting)
+    {
+        if (transferredPaths.Any(path => path.SequenceEqual(prefix, StringComparer.Ordinal)))
+        {
+            return true;
+        }
+        if (!_program.Types.IsStruct(type) || !visiting.Add(type))
+        {
+            return false;
+        }
+        try
+        {
+            var ownedFields = _program.Types.GetStruct(type).Fields
+                .Where(field => _program.Types.ContainsOwnedStorage(field.Type))
+                .ToArray();
+            return ownedFields.Length > 0
+                && ownedFields.All(field => OwnedProjectionPathsCoverStorage(
+                    field.Type,
+                    prefix.Append(field.Name).ToArray(),
+                    transferredPaths,
+                    visiting));
+        }
+        finally
+        {
+            visiting.Remove(type);
+        }
+    }
+
+    private RuntimeValue EmitFieldAccessExpression(FieldAccessExpression expression, bool asProjectionSource = false)
     {
         if (TryEmitPayloadlessEnumVariant(expression, out var enumValue))
         {
@@ -330,7 +683,17 @@ internal sealed partial class LlvmEmitter
             return EmitFunctionCall(associated, argument: null);
         }
 
-        var source = EmitExpression(expression.Source);
+        if (TryGetOwnedFieldProjection(expression, out var movedOwnerName, out var movedFieldPath)
+            && IsMovedOwnedStructPath(movedOwnerName, movedFieldPath, allowMovedDescendant: asProjectionSource))
+        {
+            throw new SollangException($"owned field '{movedOwnerName}.{string.Join('.', movedFieldPath)}' overlaps an already moved field");
+        }
+        var source = expression.Source switch
+        {
+            NameExpression ownerPlace => EmitNameExpression(ownerPlace, allowPartialOwner: true),
+            FieldAccessExpression parentField => EmitFieldAccessExpression(parentField, asProjectionSource: true),
+            _ => EmitExpression(expression.Source)
+        };
         if (source is RuntimeReference reference)
         {
             source = LoadReference(reference);
@@ -363,7 +726,14 @@ internal sealed partial class LlvmEmitter
         EmitAssign(
             extracted,
             $"extractvalue {LlvmStructType(value.Type)} {value.ValueName}, {field.Index.ToString(CultureInfo.InvariantCulture)}");
-        return DematerializeAggregateValue(field.Type, extracted);
+        var projected = DematerializeAggregateValue(field.Type, extracted);
+        if (IsAnonymousOwnedExpression(expression.Source)
+            && IsOwnedContainerRuntimeValue(source))
+        {
+            _anonymousProjectionOwners[expression] =
+                _anonymousProjectionOwners.GetValueOrDefault(expression.Source) ?? source;
+        }
+        return projected;
     }
 
     private RuntimeValue LoadReference(RuntimeReference reference)
@@ -460,8 +830,13 @@ internal sealed partial class LlvmEmitter
     private RuntimeReference EmitReferenceIndexPlace(IndexExpression expression)
     {
         var source = EmitExpression(expression.Source);
+        if (source is RuntimeReference reference)
+            source = LoadReference(reference);
+        if (source is RuntimeIntDictionaryView dictionaryView)
+            source = new RuntimeIntDictionary(
+                dictionaryView.PointerName, dictionaryView.LengthName, dictionaryView.CapacityName);
         var indexSize = string.Empty;
-        if (source is not RuntimeInlineDictionary)
+        if (source is not RuntimeInlineDictionary and not RuntimeIntDictionary)
         {
             var index = EmitIntExpression(expression.Index);
             indexSize = EmitIntAsSize(index, "ref_index_size");
@@ -548,6 +923,13 @@ internal sealed partial class LlvmEmitter
                     elementType = _program.Types.GetReference(elementType).ElementType;
                 }
                 break;
+            case RuntimeIntDictionary dictionary:
+                elementType = BoundType.Int;
+                var integerKey = EmitIntExpression(expression.Index);
+                var integerSlot = EmitDictionaryFindSlot(dictionary, integerKey.ValueName);
+                EmitTrapUnless(integerSlot.FoundName, "ref_dictionary_missing");
+                pointer = EmitDictionaryValueSlot(dictionary, integerSlot.SlotName);
+                break;
             default:
                 throw new SollangException("reference indexing currently requires an array, dictionary, or IntSlice place");
         }
@@ -586,6 +968,8 @@ internal sealed partial class LlvmEmitter
     {
         return value switch
         {
+            RuntimeUnit => (LlvmValueType(BoundType.Unit), FunctionValueAbiPolicy.UnitValueLiteral()),
+            RuntimeArguments arguments => ("i64", arguments.LengthName),
             RuntimeInt integer => (LlvmType(integer.Type), integer.ValueName),
             RuntimeFloat floating => (LlvmType(floating.Type), floating.ValueName),
             RuntimeBool boolean => ("i1", boolean.ValueName),
@@ -601,6 +985,9 @@ internal sealed partial class LlvmEmitter
             RuntimeBox box => ("ptr", box.PointerName),
             RuntimeReference reference => ("ptr", reference.PointerName),
             RuntimeDynTrait dyn => ("%sollang.dyn", BuildDynTraitAggregate(dyn)),
+            RuntimeArena arena => (
+                "%sollang.dynamic_int_array",
+                BuildDynamicArrayAggregate(arena.PointerName, arena.UsedName, arena.CapacityName)),
             RuntimeDynamicIntArray array => (
                 "%sollang.dynamic_int_array",
                 BuildDynamicArrayAggregate(array.PointerName, array.LengthName, array.CapacityName)),
@@ -667,6 +1054,10 @@ internal sealed partial class LlvmEmitter
 
     private RuntimeValue DematerializeAggregateValue(BoundType type, string valueName)
     {
+        if (type == BoundType.Arguments)
+        {
+            return new RuntimeArguments(valueName);
+        }
         if (type == BoundType.Unit)
         {
             return RuntimeUnit.Instance;
@@ -726,6 +1117,11 @@ internal sealed partial class LlvmEmitter
             var drop = NextTemp("stream_drop");
             EmitAssign(drop, $"extractvalue {llvmType} {valueName}, 2");
             return new RuntimeProducerStream(type, streamElementType, context, next, drop, isEvent);
+        }
+        if (type == BoundType.Arena)
+        {
+            var (pointer, used, capacity) = ExtractDynamicArrayAggregate(valueName);
+            return new RuntimeArena(pointer, used, capacity);
         }
         if (type == BoundType.DynamicIntArray)
         {
@@ -816,6 +1212,14 @@ internal sealed partial class LlvmEmitter
             var (pointer, length, capacity) = ExtractDictionaryAggregate(valueName);
             return new RuntimeInlineDictionary(
                 type, definition.KeyType, definition.ValueType, pointer, length, capacity);
+        }
+        if (_program.Types.TryGetTaskValue(type, out var taskResultType))
+        {
+            var handle = NextTemp("task_field_handle");
+            EmitAssign(handle, $"extractvalue %sollang.task {valueName}, 0");
+            var context = NextTemp("task_field_context");
+            EmitAssign(context, $"extractvalue %sollang.task {valueName}, 1");
+            return new RuntimeTask(type, null, taskResultType, handle, context);
         }
         if (IsIntegerType(type))
         {
@@ -986,8 +1390,16 @@ internal sealed partial class LlvmEmitter
         return (pointer, length, capacity);
     }
 
+    private string LlvmValueType(BoundType type) =>
+        type == BoundType.Unit ? FunctionValueAbiPolicy.UnitValueLlvmType() : LlvmType(type);
+
     private string LlvmType(BoundType type)
     {
+        // Arguments copies only its count; element storage belongs to the process runtime.
+        if (type == BoundType.Arguments)
+        {
+            return "i64";
+        }
         if (_program.Types.IsBitSet(type))
         {
             return LlvmBitSetType(type);

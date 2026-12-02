@@ -1,0 +1,82 @@
+namespace sollang.compiler.llvm.codegen_cache_keys
+
+import sollang.compiler.llvm.codegen_cache_key_policy as plans
+import sollang.compiler.semantic.type_ids as typeIds
+
+public integerLayoutField value: Int -> Field {
+    Arena(0) => storage!
+    "$value" -> materialize(storage!) => text
+    text -> textField
+}
+
+public registeredTypeRule category: plans.KeyPart -> Result<plans.KeyRule, TypeUniverseError> => category -> typeUniverseRecordRule(-1)
+
+public captureRecordError error: TypeUniverseError -> TypeUniverseCaptureError => TypeUniverseCaptureError.Record(error)
+
+# Read the committed semantic arena. Coordinates remain the current compiler's
+# ABI identities; source-local ordinals and compatibility diagnostic IDs cannot
+# replace either the reference identity or its registered element identity.
+# Signature records use an identity space beyond concrete arena coordinates.
+# Generic role aliases are shared across declarations; concrete identities stay intact.
+# Signature maps describe stable source entries. Runtime preparation may extend
+# either view with unrelated entries; every referenced mapping must still exist.
+metadataSignatureEntry signatureIds: ref [Int; ~], typeId: Int -> Int {
+    typeId < 0 or typeId >= (signatureIds -> len)
+        -> if { -1 -> return }
+    signatureIds[typeId]
+}
+
+public metadataSignatureIdentity types: ref [typeIds.SemanticType; ~], signatureIds: ref [Int; ~], typeId: Int -> Int {
+    typeId < 0 -> if { -1 -> return }
+    typeId >= (types -> len) -> if { -2 -> return }
+    not types[typeId].containsParameter -> if { typeId -> return }
+    signatureIds -> metadataSignatureEntry(typeId) => signature
+    signature < 0 -> if { -2 -> return }
+    types[typeId].kind == 1 and types[typeId].origin == 3
+        -> if {
+            signature < 512 or signature > 514 -> if { -2 -> return }
+            (types -> len) + signature - 512 -> return
+        }
+    signature < 1024 -> if { -2 -> return }
+    (types -> len) + 3 + signature
+}
+
+public appendReferenceTypeUniverseRecord records: mut TypeUniverseRecords, types: ref [typeIds.SemanticType; ~], typeId: Int -> Result<Unit, TypeUniverseCaptureError> {
+    [Int; ~] => signatureIds
+    records -> appendMetadataSignatureReferenceRecord(types, typeId, signatureIds)
+}
+
+public appendMetadataSignatureReferenceRecord records: mut TypeUniverseRecords, types: ref [typeIds.SemanticType; ~], typeId: Int, signatureIds: ref [Int; ~] -> Result<Unit, TypeUniverseCaptureError> {
+    typeId < 0 or typeId >= (types -> len) -> if { Result<Unit, TypeUniverseCaptureError>.Err(TypeUniverseCaptureError.InvalidType) -> return }
+    types[typeId] => type
+    type.kind != 8 or type.status != 0 or (type.containsParameter and (signatureIds -> len) != (types -> len)) or type.first < 0 or type.first >= (types -> len)
+        -> if { Result<Unit, TypeUniverseCaptureError>.Err(TypeUniverseCaptureError.InvalidType) -> return }
+    types[type.first].status != 0 -> if { Result<Unit, TypeUniverseCaptureError>.Err(TypeUniverseCaptureError.InvalidType) -> return }
+    types -> metadataSignatureIdentity(signatureIds, typeId) => recordIdentity
+    types -> metadataSignatureIdentity(signatureIds, type.first) => elementIdentity
+    recordIdentity < 0 or elementIdentity < 0 -> if { Result<Unit, TypeUniverseCaptureError>.Err(TypeUniverseCaptureError.InvalidType) -> return }
+    recordIdentity -> integerLayoutField => identity
+    elementIdentity -> integerLayoutField => element
+    [Binding { part: plans.KeyPart.TypeId, fields: [identity,; ~] }, Binding { part: plans.KeyPart.TypeElement, fields: [element,; ~] }; ~] => bindings
+    records -> appendTypeUniverseRecord(plans.KeyPart.TypeReferences, recordIdentity, -1, bindings) -> when {
+        Err(error) { Result<Unit, TypeUniverseCaptureError>.Err(TypeUniverseCaptureError.Record(error)) -> return }
+        Ok {}
+    }
+    Result<Unit, TypeUniverseCaptureError>.Ok
+}
+
+public appendReferenceTypeUniverse records: mut TypeUniverseRecords, types: ref [typeIds.SemanticType; ~] -> Result<Unit, TypeUniverseCaptureError> {
+    0 => index!
+    index! < (types -> len) -> while {
+        types[index!] => type
+        type.kind == 8 and type.status == 0 and not type.containsParameter
+            -> if {
+                records -> appendReferenceTypeUniverseRecord(types, index!) -> when {
+                    Err(error) { Result<Unit, TypeUniverseCaptureError>.Err(error) -> return }
+                    Ok {}
+                }
+            }
+        index! + 1 => index!
+    }
+    Result<Unit, TypeUniverseCaptureError>.Ok
+}

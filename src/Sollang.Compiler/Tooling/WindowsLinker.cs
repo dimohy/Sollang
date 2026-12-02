@@ -1,12 +1,13 @@
 using System.Diagnostics;
 using System.Text;
 using Sollang.Compiler.Diagnostics;
+using Sollang.Compiler.Shared;
 
 namespace Sollang.Compiler.Tooling;
 
 internal sealed class WindowsLinker(LlvmToolchain toolchain)
 {
-    private const long TargetBytesPerPartition = 1024 * 1024;
+    public int? MaximumWorkers { get; init; }
 
     public void LinkLlvmIr(
         string llPath,
@@ -17,55 +18,19 @@ internal sealed class WindowsLinker(LlvmToolchain toolchain)
     {
         var outputName = Path.GetFileNameWithoutExtension(outputPath);
         var objectPath = Path.Combine(workDir, outputName + ".obj");
-        var importLib = CreateKernel32ImportLibrary(workDir);
-        var shellImportLib = CreateShell32ImportLibrary(workDir);
-        var oleImportLib = UsesComInterop(llPath) ? CreateOle32ImportLibrary(workDir) : null;
-        var winsockImportLib = UsesNetworkSockets(llPath) ? CreateWs2_32ImportLibrary(workDir) : null;
-        var bcryptImportLib = UsesSecureRandom(llPath) ? CreateBcryptImportLibrary(workDir) : null;
-        var ucrtImportLib = CreateUcrtBaseImportLibrary(workDir);
+        var importLibraries = CreateImportLibraries(llPath, workDir);
 
         var objects = optimizationLevel == "-O0"
             ? CompileSingleModule(llPath, objectPath, "-O0")
             : CompilePartitioned(llPath, workDir, outputName, optimizationLevel ?? "-O3");
 
-        var linkArguments = new List<string>
-        {
-            "/nologo",
-            "/machine:x64",
-            "/nodefaultlib",
-            "/opt:ref",
-            "/opt:icf",
-            "/fixed",
-            "/stack:8388608,65536",
-            "/merge:.rdata=.text",
-            "/merge:.pdata=.text",
-            "/merge:.xdata=.text",
-        };
-        if (sharedLibrary)
-        {
-            linkArguments.Add("/dll");
-            linkArguments.Add("/noentry");
-        }
-        else
-        {
-            linkArguments.Add("/subsystem:console");
-            linkArguments.Add("/entry:sollang_start");
-        }
+        var linkArguments = new List<string>(PolicyArguments(WindowsLinkPolicy.LinkArguments()));
+        linkArguments.AddRange(PolicyArguments(sharedLibrary
+            ? WindowsLinkPolicy.LibraryArguments()
+            : WindowsLinkPolicy.ExecutableArguments()));
         linkArguments.AddRange(objects);
-        linkArguments.AddRange([importLib, shellImportLib]);
-        if (oleImportLib is not null)
-        {
-            linkArguments.Add(oleImportLib);
-        }
-        if (winsockImportLib is not null)
-        {
-            linkArguments.Add(winsockImportLib);
-        }
-        if (bcryptImportLib is not null)
-        {
-            linkArguments.Add(bcryptImportLib);
-        }
-        linkArguments.AddRange([ucrtImportLib, "/out:" + outputPath]);
+        linkArguments.AddRange(importLibraries);
+        linkArguments.Add("/out:" + outputPath);
         Run(toolchain.LldLink, linkArguments);
     }
 
@@ -73,8 +38,7 @@ internal sealed class WindowsLinker(LlvmToolchain toolchain)
     {
         Run(toolchain.Clang,
         [
-            "-target", "x86_64-pc-windows-msvc", optimizationLevel,
-            "-fno-addrsig", "-mno-stack-arg-probe", "-Werror", "-Wno-override-module",
+            .. PolicyArguments(WindowsLinkPolicy.ObjectArguments(), optimizationLevel),
             "-c", llPath, "-o", objectPath
         ]);
         return [objectPath];
@@ -87,7 +51,11 @@ internal sealed class WindowsLinker(LlvmToolchain toolchain)
         string optimizationLevel)
     {
         var processorCount = Math.Max(1, Environment.ProcessorCount);
-        var maxPartitionCount = NativeJobLimit(processorCount);
+        var workerLimit = NativeJobLimit(processorCount);
+        // Explicit worker limits bound concurrency while retaining small IR
+        // partitions. A single worker must not merge a large module back into
+        // one high-memory optimization. Preserve legacy environment partitioning.
+        var maxPartitionCount = MaximumWorkers.HasValue ? processorCount : workerLimit;
         var llvmByteLength = new FileInfo(llPath).Length;
         // llvm-split and each clang process have a fixed cost. Keep small modules
         // whole and add parallelism only as the amount of IR grows.
@@ -95,7 +63,7 @@ internal sealed class WindowsLinker(LlvmToolchain toolchain)
             1,
             (int)Math.Min(
                 processorCount,
-                ((llvmByteLength - 1) / TargetBytesPerPartition) + 1));
+                ((llvmByteLength - 1) / (long)WindowsLinkPolicy.TargetBytesPerPartition()) + 1));
         var partitionCount = Math.Min(maxPartitionCount, sizeBasedPartitionCount);
         if (partitionCount == 1)
         {
@@ -108,10 +76,12 @@ internal sealed class WindowsLinker(LlvmToolchain toolchain)
         var bitcodePath = Path.Combine(workDir, outputName + ".partition-input.bc");
         var partitionPrefix = Path.Combine(workDir, outputName + ".partition.bc");
 
+        // Optimize across function boundaries before splitting the module;
+        // isolated partitions cannot recover those interprocedural opportunities.
         Run(toolchain.Clang,
         [
-            "-target", "x86_64-pc-windows-msvc", "-O0", "-flto=full", "-emit-llvm",
-            "-Werror", "-Wno-override-module", "-c", llPath, "-o", bitcodePath
+            .. PolicyArguments(WindowsLinkPolicy.BitcodeArguments(), optimizationLevel),
+            "-c", llPath, "-o", bitcodePath
         ]);
         Run(toolchain.LlvmSplit,
         [
@@ -124,13 +94,12 @@ internal sealed class WindowsLinker(LlvmToolchain toolchain)
             .ToArray();
         var completed = 0;
         var progressGate = new object();
-        var tasks = Enumerable.Range(0, partitionCount).Select(index => Task.Run(() =>
+        Parallel.For(0, partitionCount, new ParallelOptions { MaxDegreeOfParallelism = workerLimit }, index =>
         {
             var partitionPath = partitionPrefix + index.ToString(System.Globalization.CultureInfo.InvariantCulture);
             Run(toolchain.Clang,
             [
-                "-target", "x86_64-pc-windows-msvc", optimizationLevel,
-                "-fno-addrsig", "-mno-stack-arg-probe", "-Werror", "-Wno-override-module",
+                .. PolicyArguments(WindowsLinkPolicy.ObjectArguments(), optimizationLevel),
                 "-x", "ir", "-c", partitionPath, "-o", objectPaths[index]
             ]);
             lock (progressGate)
@@ -138,13 +107,23 @@ internal sealed class WindowsLinker(LlvmToolchain toolchain)
                 completed++;
                 Console.WriteLine($"[native {completed}/{partitionCount}] optimized partition");
             }
-        })).ToArray();
-        Task.WhenAll(tasks).GetAwaiter().GetResult();
+        });
         return objectPaths;
     }
 
-    private static int NativeJobLimit(int processorCount)
+    private static string[] PolicyArguments(string policy, string optimizationLevel = "") =>
+        policy.Split(';').Select(value => value == ":optimization:" ? optimizationLevel : value).ToArray();
+
+    private int NativeJobLimit(int processorCount)
     {
+        if (MaximumWorkers is { } explicitLimit)
+        {
+            if (explicitLimit < 1)
+            {
+                throw new SollangException("--jobs expects a positive integer");
+            }
+            return Math.Min(explicitLimit, processorCount);
+        }
         var configured = Environment.GetEnvironmentVariable("SOLLANG_NATIVE_JOBS");
         if (string.IsNullOrWhiteSpace(configured))
         {
@@ -159,265 +138,43 @@ internal sealed class WindowsLinker(LlvmToolchain toolchain)
         return Math.Min(requested, processorCount);
     }
 
-    private string CreateKernel32ImportLibrary(string workDir)
+    private IReadOnlyList<string> CreateImportLibraries(string llPath, string workDir)
     {
-        var defPath = Path.Combine(workDir, "kernel32.def");
-        var libPath = Path.Combine(workDir, "kernel32.lib");
-        File.WriteAllText(defPath, """
-            LIBRARY kernel32.dll
-            EXPORTS
-            GetStdHandle
-            ExitProcess
-            GetConsoleMode
-            WriteConsoleW
-            CreateProcessW
-            GetExitCodeProcess
-            ReadFile
-            GetOverlappedResult
-            WriteFile
-            CreateFileA
-            CreateFileW
-            CloseHandle
-            GetCurrentProcess
-            DuplicateHandle
-            SetFilePointerEx
-            GetFileSizeEx
-            GetFinalPathNameByHandleW
-            GetFileInformationByHandle
-            SetEndOfFile
-            CreateFileMappingA
-            MapViewOfFile
-            FlushViewOfFile
-            FlushFileBuffers
-            MoveFileExA
-            UnmapViewOfFile
-            GetTickCount64
-            Sleep
-            GetCommandLineW
-            WideCharToMultiByte
-            MultiByteToWideChar
-            GetEnvironmentVariableW
-            GetLastError
-            SetLastError
-            LoadLibraryA
-            GetProcAddress
-            FreeLibrary
-            CreateDirectoryA
-            GetFileAttributesA
-            FindFirstFileA
-            FindNextFileA
-            FindClose
-            LocalFree
-            GetProcessHeap
-            HeapAlloc
-            HeapFree
-            CreateThread
-            CreateEventA
-            SetEvent
-            SetConsoleMode
-            ReadConsoleInputW
-            CancelSynchronousIo
-            ResetEvent
-            CreateSemaphoreA
-            ReleaseSemaphore
-            GetActiveProcessorCount
-            WaitForSingleObject
-            AcquireSRWLockExclusive
-            ReleaseSRWLockExclusive
-            InitializeConditionVariable
-            SleepConditionVariableSRW
-            WakeAllConditionVariable
-            __chkstk
-            """, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
-
-        Run(toolchain.LlvmLib,
-        [
-            "/nologo",
-            "/machine:x64",
-            "/def:" + defPath,
-            "/out:" + libPath
-        ]);
-
-        return libPath;
-    }
-
-    private string CreateShell32ImportLibrary(string workDir)
-    {
-        var defPath = Path.Combine(workDir, "shell32.def");
-        var libPath = Path.Combine(workDir, "shell32.lib");
-        File.WriteAllText(defPath, """
-            LIBRARY shell32.dll
-            EXPORTS
-            CommandLineToArgvW
-            """, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
-
-        Run(toolchain.LlvmLib,
-        [
-            "/nologo",
-            "/machine:x64",
-            "/def:" + defPath,
-            "/out:" + libPath
-        ]);
-
-        return libPath;
-    }
-
-    private string CreateUcrtBaseImportLibrary(string workDir)
-    {
-        var defPath = Path.Combine(workDir, "ucrtbase.def");
-        var libPath = Path.Combine(workDir, "ucrtbase.lib");
-        File.WriteAllText(defPath, """
-            LIBRARY ucrtbase.dll
-            EXPORTS
-            _wspawnvp
-            memcpy
-            strlen
-            """, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
-
-        Run(toolchain.LlvmLib,
-        [
-            "/nologo",
-            "/machine:x64",
-            "/def:" + defPath,
-            "/out:" + libPath
-        ]);
-
-        return libPath;
-    }
-
-    private string CreateOle32ImportLibrary(string workDir)
-    {
-        var defPath = Path.Combine(workDir, "ole32.def");
-        var libPath = Path.Combine(workDir, "ole32.lib");
-        File.WriteAllText(defPath, """
-            LIBRARY ole32.dll
-            EXPORTS
-            CoInitializeEx
-            CoUninitialize
-            CoCreateInstance
-            """, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
-
-        Run(toolchain.LlvmLib,
-        [
-            "/nologo",
-            "/machine:x64",
-            "/def:" + defPath,
-            "/out:" + libPath
-        ]);
-
-        return libPath;
-    }
-
-    private string CreateWs2_32ImportLibrary(string workDir)
-    {
-        var defPath = Path.Combine(workDir, "ws2_32.def");
-        var libPath = Path.Combine(workDir, "ws2_32.lib");
-        File.WriteAllText(defPath, """
-            LIBRARY ws2_32.dll
-            EXPORTS
-            WSAStartup
-            WSACleanup
-            WSAGetLastError
-            WSASocketW
-            closesocket
-            bind
-            getsockname
-            listen
-            accept
-            connect
-            recv
-            send
-            recvfrom
-            sendto
-            shutdown
-            setsockopt
-            inet_pton
-            inet_ntop
-            """, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
-
-        Run(toolchain.LlvmLib,
-        [
-            "/nologo",
-            "/machine:x64",
-            "/def:" + defPath,
-            "/out:" + libPath
-        ]);
-
-        return libPath;
-    }
-
-    private string CreateBcryptImportLibrary(string workDir)
-    {
-        var defPath = Path.Combine(workDir, "bcrypt.def");
-        var libPath = Path.Combine(workDir, "bcrypt.lib");
-        File.WriteAllText(defPath, """
-            LIBRARY bcrypt.dll
-            EXPORTS
-            BCryptGenRandom
-            """, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
-
-        Run(toolchain.LlvmLib,
-        [
-            "/nologo",
-            "/machine:x64",
-            "/def:" + defPath,
-            "/out:" + libPath
-        ]);
-
-        return libPath;
-    }
-
-    private static bool UsesComInterop(string llPath)
-    {
-        const int PrefixLimit = 1024 * 1024;
-        ReadOnlySpan<byte> marker = "declare dllimport i32 @CoInitializeEx"u8;
-        using var stream = File.OpenRead(llPath);
-        Span<byte> buffer = stackalloc byte[4096];
-        var remaining = Math.Min(stream.Length, PrefixLimit);
-        var matched = 0;
-        while (remaining > 0)
+        var libraries = new List<string>();
+        foreach (var row in WindowsLinkPolicy.ImportLibraries().Split('|'))
         {
-            var read = stream.Read(buffer[..(int)Math.Min(buffer.Length, remaining)]);
-            if (read == 0)
+            var fields = row.Split(';');
+            var marker = fields[2];
+            if (marker.Length != 0 && !ContainsPrefixMarker(llPath, Encoding.ASCII.GetBytes(marker)))
             {
-                break;
+                continue;
             }
-            remaining -= read;
-            foreach (var value in buffer[..read])
-            {
-                matched = value == marker[matched]
-                    ? matched + 1
-                    : value == marker[0] ? 1 : 0;
-                if (matched == marker.Length)
-                {
-                    return true;
-                }
-            }
+            var defPath = Path.Combine(workDir, fields[0] + ".def");
+            var libPath = Path.Combine(workDir, fields[0] + ".lib");
+            var definition = "LIBRARY " + fields[1] + "\nEXPORTS\n" + fields[3].Replace(',', '\n');
+            File.WriteAllText(defPath, definition, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
+            Run(toolchain.LlvmLib,
+            [
+                "/nologo", "/machine:x64", "/def:" + defPath, "/out:" + libPath
+            ]);
+            libraries.Add(libPath);
         }
-        return false;
+        return libraries;
     }
-
-    private static bool UsesNetworkSockets(string llPath) =>
-        ContainsPrefixMarker(llPath, "declare dllimport i32 @WSAStartup"u8);
-
-    private static bool UsesSecureRandom(string llPath) =>
-        ContainsPrefixMarker(llPath, "declare dllimport i32 @BCryptGenRandom"u8);
 
     private static bool ContainsPrefixMarker(string path, ReadOnlySpan<byte> marker)
     {
-        const int PrefixLimit = 1024 * 1024;
         using var stream = File.OpenRead(path);
         Span<byte> buffer = stackalloc byte[4096];
-        var remaining = Math.Min(stream.Length, PrefixLimit);
         var matched = 0;
-        while (remaining > 0)
+        // Declarations may follow emitted functions. Bound storage, not input extent.
+        while (true)
         {
-            var read = stream.Read(buffer[..(int)Math.Min(buffer.Length, remaining)]);
+            var read = stream.Read(buffer);
             if (read == 0)
             {
                 break;
             }
-            remaining -= read;
             foreach (var value in buffer[..read])
             {
                 matched = value == marker[matched]

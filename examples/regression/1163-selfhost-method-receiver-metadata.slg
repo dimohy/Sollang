@@ -1,0 +1,72 @@
+import sollang.compiler.ast as ast
+import sollang.compiler.lexer as lexer
+import sollang.compiler.semantic.symbols as symbols
+
+# Receiver metadata must survive scalar, collection, and multi-field mutation.
+main {
+    """
+    struct EnvironmentChange {
+        name: Text
+    }
+
+    struct Command {
+        environmentChanges: [EnvironmentChange; ~]
+        inheritsEnvironment: Bool
+    }
+
+    impl Command {
+        public clearScalar: mut self -> Unit {
+            false => self.inheritsEnvironment
+        }
+
+        public clearArray: mut self -> Unit {
+            [EnvironmentChange; ~] => self.environmentChanges
+        }
+
+        public clearBoth: mut self -> Unit {
+            [EnvironmentChange; ~] => self.environmentChanges
+            false => self.inheritsEnvironment
+        }
+
+        public genericReceiver<T, U>: self, value: T -> Bool {
+            true
+        }
+    }
+    """ => source
+
+    source -> ast.lower => nodes
+    source -> lexer.lex => tokens
+    0 => methodCount!
+    0 => methodReceiverCount!
+    0 => memberAssignmentCount!
+    0 => nodeIndex!
+    nodes -> len => nodeCount
+    nodeIndex! < nodeCount -> while {
+        nodes[nodeIndex!] => node
+        node.kind == 31 -> if {
+            methodCount! + 1 => methodCount!
+            node.secondaryToken >= 0 -> if {
+                methodReceiverCount! + 1 => methodReceiverCount!
+                tokens[node.secondaryToken] => receiverToken
+                source -> slice(receiverToken.span.start, receiverToken.span.length) => receiver
+                "receiver=$receiver" -> println
+            }
+        }
+        node.kind == 54 -> if { memberAssignmentCount! + 1 => memberAssignmentCount! }
+        nodeIndex! + 1 => nodeIndex!
+    }
+    "ast=$(methodCount!),$(methodReceiverCount!),$(memberAssignmentCount!)" -> println
+
+    source -> symbols.collect => declarations
+    0 => methodSymbolCount!
+    0 => methodInputSymbolCount!
+    0 => declarationIndex!
+    declarations -> len => declarationCount
+    declarationIndex! < declarationCount -> while {
+        declarations[declarationIndex!] => declaration
+        declaration.kind == 31 -> if { methodSymbolCount! + 1 => methodSymbolCount! }
+        declaration.kind == 35 -> if { methodInputSymbolCount! + 1 => methodInputSymbolCount! }
+        declarationIndex! + 1 => declarationIndex!
+    }
+    "symbols=$(methodSymbolCount!),$(methodInputSymbolCount!)" -> println
+}

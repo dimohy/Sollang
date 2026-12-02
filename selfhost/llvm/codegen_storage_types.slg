@@ -1,0 +1,100 @@
+namespace sollang.compiler.llvm.text
+
+import sollang.compiler.llvm.codegen_cache_keys as keys
+import sollang.compiler.llvm.codegen_cache_key_policy as plans
+import sollang.compiler.semantic.type_ids as typeIds
+
+# Registration owns selection; this adapter reads one registered storage shape.
+# Its identities are the same canonical arena coordinates used by emitted ABI.
+public appendStorageTypeUniverseRecord records: mut keys.TypeUniverseRecords, types: ref [typeIds.SemanticType; ~], layouts: ref TypeLayouts, typeId: Int -> Result<Unit, keys.TypeUniverseCaptureError> {
+    [Int; ~] => signatureIds
+    records -> appendMetadataSignatureStorageRecord(types, layouts, typeId, signatureIds)
+}
+
+public appendMetadataSignatureStorageRecord records: mut keys.TypeUniverseRecords, types: ref [typeIds.SemanticType; ~], layouts: ref TypeLayouts, typeId: Int, signatureIds: ref [Int; ~] -> Result<Unit, keys.TypeUniverseCaptureError> {
+    typeId < 0 or typeId >= (types -> len)
+        -> if { Result<Unit, keys.TypeUniverseCaptureError>.Err(keys.TypeUniverseCaptureError.InvalidType) -> return }
+    (layouts.sizes -> len) != (types -> len) or (layouts.aligns -> len) != (types -> len) or (layouts.statuses -> len) != (types -> len)
+        -> if { Result<Unit, keys.TypeUniverseCaptureError>.Err(keys.TypeUniverseCaptureError.InvalidType) -> return }
+    types[typeId] => type
+    type.status != 0 or (type.containsParameter and (signatureIds -> len) != (types -> len)) or type.first < 0 or type.first >= (types -> len)
+        -> if { Result<Unit, keys.TypeUniverseCaptureError>.Err(keys.TypeUniverseCaptureError.InvalidType) -> return }
+    layouts.statuses[type.first] != 0
+        -> if { Result<Unit, keys.TypeUniverseCaptureError>.Err(keys.TypeUniverseCaptureError.InvalidType) -> return }
+    types -> keys.metadataSignatureIdentity(signatureIds, typeId) => recordIdentity
+    types -> keys.metadataSignatureIdentity(signatureIds, type.first) => elementIdentity
+    recordIdentity < 0 or elementIdentity < 0 -> if { Result<Unit, keys.TypeUniverseCaptureError>.Err(keys.TypeUniverseCaptureError.InvalidType) -> return }
+    type -> storageTypeCategory -> when {
+        Err(error) { Result<Unit, keys.TypeUniverseCaptureError>.Err(error) -> return }
+        Ok(category) { category }
+    } => category
+    types[type.first] -> aggregateFieldLayout(layouts.sizes[type.first], layouts.aligns[type.first]) => element
+    TypeLayout { size: 0, align: 1, status: 0 } => value!
+    DictionaryEntryLayout { valueOffset: 0, stride: 0, align: 1 } => entry!
+    type.second => valueType!
+    type.kind == 7 and type.origin == 4 and type.symbol == 5
+        -> if { types -> typeIds.builtinTypeId(0) => valueType! }
+    type -> typeIds.isDictionaryFamily -> if {
+        valueType! < 0 or valueType! >= (types -> len)
+            -> if { Result<Unit, keys.TypeUniverseCaptureError>.Err(keys.TypeUniverseCaptureError.InvalidType) -> return }
+        layouts.statuses[valueType!] != 0
+            -> if { Result<Unit, keys.TypeUniverseCaptureError>.Err(keys.TypeUniverseCaptureError.InvalidType) -> return }
+        types[valueType!] -> aggregateFieldLayout(layouts.sizes[valueType!], layouts.aligns[valueType!]) => value!
+        element.size -> dictionaryEntryLayout(element.align, value!.size, value!.align) => entry!
+    }
+    category -> keys.registeredTypeRule -> when {
+        Err(error) { Result<Unit, keys.TypeUniverseCaptureError>.Err(error -> keys.captureRecordError) -> return }
+        Ok(rule) {
+            [keys.Binding; ~] => bindings!
+            rule.parts -> each part {
+                part -> plans.partIndex => index
+                -1 => number!
+                index == (plans.KeyPart.TypeId -> plans.partIndex)
+                    -> if { recordIdentity => number! }
+                index == (plans.KeyPart.TypeElement -> plans.partIndex)
+                    -> if { elementIdentity => number! }
+                index == (plans.KeyPart.TypeSize -> plans.partIndex)
+                    -> if { element.size => number! }
+                index == (plans.KeyPart.TypeAlignment -> plans.partIndex)
+                    -> if { element.align => number! }
+                index == (plans.KeyPart.TypeLength -> plans.partIndex) and (type.kind == 4 or type.kind == 12 or type.kind == 13)
+                    -> if { type.length => number! }
+                index == (plans.KeyPart.TypeKey -> plans.partIndex)
+                    -> if { elementIdentity => number! }
+                index == (plans.KeyPart.TypeValue -> plans.partIndex)
+                    -> if { types -> keys.metadataSignatureIdentity(signatureIds, valueType!) => number! }
+                index == (plans.KeyPart.TypeKeySize -> plans.partIndex)
+                    -> if { element.size => number! }
+                index == (plans.KeyPart.TypeKeyAlignment -> plans.partIndex)
+                    -> if { element.align => number! }
+                index == (plans.KeyPart.TypeValueOffset -> plans.partIndex)
+                    -> if { entry!.valueOffset => number! }
+                index == (plans.KeyPart.TypeValueSize -> plans.partIndex)
+                    -> if { value!.size => number! }
+                index == (plans.KeyPart.TypeValueAlignment -> plans.partIndex)
+                    -> if { value!.align => number! }
+                index == (plans.KeyPart.TypeEntryStride -> plans.partIndex)
+                    -> if { entry!.stride => number! }
+                number! < 0 -> if { Result<Unit, keys.TypeUniverseCaptureError>.Err(keys.TypeUniverseCaptureError.InvalidPart) -> return }
+                number! -> keys.integerLayoutField => field
+                bindings! -> push(keys.Binding { part: part, fields: [field,; ~] })
+            }
+            records -> keys.appendTypeUniverseRecord(category, recordIdentity, -1, bindings!) -> when {
+                Err(error) { Result<Unit, keys.TypeUniverseCaptureError>.Err(error -> keys.captureRecordError) -> return }
+                Ok {}
+            }
+        }
+    }
+    Result<Unit, keys.TypeUniverseCaptureError>.Ok
+}
+
+# Concrete and abstract storage descriptors consume the same generated rules.
+storageTypeCategory type: typeIds.SemanticType -> Result<plans.KeyPart, keys.TypeUniverseCaptureError> {
+    type -> typeIds.isDynamicArrayFamily -> if { Result<plans.KeyPart, keys.TypeUniverseCaptureError>.Ok(plans.KeyPart.TypeDynamicArrays) -> return }
+    type.kind == 4 -> if { Result<plans.KeyPart, keys.TypeUniverseCaptureError>.Ok(plans.KeyPart.TypeStaticArrays) -> return }
+    type.kind == 13 -> if { Result<plans.KeyPart, keys.TypeUniverseCaptureError>.Ok(plans.KeyPart.TypeBoundedDictionaries) -> return }
+    type -> typeIds.isDictionaryFamily -> if { Result<plans.KeyPart, keys.TypeUniverseCaptureError>.Ok(plans.KeyPart.TypeDictionaries) -> return }
+    type.kind == 6 -> if { Result<plans.KeyPart, keys.TypeUniverseCaptureError>.Ok(plans.KeyPart.TypeBoxes) -> return }
+    type.kind == 12 -> if { Result<plans.KeyPart, keys.TypeUniverseCaptureError>.Ok(plans.KeyPart.TypeBoundedArrays) -> return }
+    Result<plans.KeyPart, keys.TypeUniverseCaptureError>.Err(keys.TypeUniverseCaptureError.InvalidType)
+}

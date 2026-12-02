@@ -1,0 +1,93 @@
+import sollang.compiler.semantic.context as semanticContext
+
+main {
+    # A nominal path inside a factory argument must not replace the factory's
+    # canonical result type when resolving the bound value's instance method.
+    """"
+        namespace fixture.conversion
+
+        public struct FirstValue {
+            public value: Int
+        }
+
+        public struct SecondValue {
+            public value: Int
+        }
+
+        impl FirstValue {
+            public identity: self -> Int => self.value
+        }
+
+        impl SecondValue {
+            public identity: self -> Int => self.value
+        }
+
+        public convert input: FirstValue -> SecondValue => SecondValue {
+            value: input.value + 1
+        }
+    """" => librarySource
+
+    """"
+        namespace sample
+
+        import fixture.conversion as conversion
+
+        main {
+            conversion.FirstValue { value: 41 } -> conversion.convert => converted
+            converted -> identity => answer
+            answer -> println
+        }
+    """" => sampleSource
+
+    """"
+        namespace sys.io
+
+        import sys.runtime as rt
+
+        # Console and standard-stream access are system I/O effects. Portable memory
+        # readers, writers, and buffers live in std.io.
+        public print value: Text -> Unit uses Console {
+            value -> rt.print
+        }
+
+        public println value: Text -> Unit uses Console {
+            value -> rt.println
+        }
+
+        public readInt prompt: Text -> Int uses Console {
+            prompt -> rt.readInt
+        }
+    """" => ioProvider
+    """"
+        namespace sys.runtime
+
+        public print value: Text -> Unit = intrinsic
+
+        public println value: Text -> Unit = intrinsic
+
+        public readInt prompt: Text -> Int = intrinsic
+
+        public eprint value: Text -> Unit = intrinsic
+
+        public eprintln value: Text -> Unit = intrinsic
+
+        # Makes every preceding stdout byte observable before a program performs a
+        # blocking read. Native targets report a failed operating-system flush.
+        public flushStandardOutput: -> Unit uses Console = intrinsic
+    """" => consoleProvider
+    [librarySource, sampleSource, ioProvider, consoleProvider; ~] -> semanticContext.prepare => prepared
+    0 => correctOwner!
+    0 => wrongOwner!
+    0 => failed!
+    0 => callIndex!
+    callIndex! < (prepared.calls -> len) -> while {
+        prepared.calls[callIndex!] => call
+        call.sourceModule == 1 -> if {
+            call.status != 0 -> if { failed! + 1 => failed! }
+            call.functionSymbol == 7 -> if { correctOwner! + 1 => correctOwner! }
+            call.functionSymbol == 5 -> if { wrongOwner! + 1 => wrongOwner! }
+        }
+        callIndex! + 1 => callIndex!
+    }
+    "qualified-result-owner=$(correctOwner!),wrong=$(wrongOwner!),failed=$(failed!)" -> println
+}

@@ -1,0 +1,114 @@
+{
+  "schemaVersion": 1,
+  "defectId": "C2026-09-12-396",
+  "scope": "Current production delimiter and selected ParseType branches; real existing type table; no rebuilt compiler",
+  "accepted": [
+    "(Int, Text)",
+    "Result<Int, Text>",
+    "Result<(Int, Text), Text>",
+    "Result<Int, (Int, Text)>",
+    "Option<(Int, Text)>",
+    "[(Int, Text)]",
+    "[(Int, [Int; 2])]",
+    "[(Int, [Int; 2]); 2]",
+    "[(Int, [Int; 2]); ~]",
+    "[(Int, [Int; <= 2])]",
+    "[(Int, [Int; <= 2]); 3]",
+    "[(Int, [Int; <= 2]); <= 3]",
+    "(x: Int, y: Text)",
+    "((Int, Text), Int)",
+    "((x: Int, y: Text), Int)",
+    "(item: (x: Int, y: Text), rest: Int)",
+    "([Int; <= 2], Text)",
+    "Result<[Int; <= 2], Text>",
+    "Result<(Int, [Text; <= 2]), Text>",
+    "[Int; 0]",
+    "[Int; <= 1]"
+  ],
+  "rejected": [
+    { "type": "[[Int; ~]]", "diagnostic": "readonly array views require" },
+    { "type": "[[Int; 2]]", "diagnostic": "readonly array views require" },
+    { "type": "[[Int; ~]; 2]", "diagnostic": "fixed array elements must" },
+    { "type": "[[Int; ~]; <= 2]", "diagnostic": "bounded array elements must" },
+    { "type": "[Unit]", "diagnostic": "readonly array views require" },
+    { "type": "[Int; -1]", "diagnostic": "fixed array length must" },
+    { "type": "[Int; <= 0]", "diagnostic": "bounded array capacity must" },
+    { "type": "[Int; nope]", "diagnostic": "fixed array length must" },
+    { "type": "Result<(Int, Text)>", "diagnostic": "Result requires success and error types" }
+  ],
+  "separators": [
+    { "text": "(Int, Text), Text", "delimiter": ",", "prefix": "(Int, Text)" },
+    { "text": "(x: Int, y: Text)", "delimiter": ":", "prefix": null },
+    { "text": "label: (x: Int, y: Text)", "delimiter": ":", "prefix": "label" },
+    { "text": "Result<[Int; <= 2], Text>, Int", "delimiter": ",", "prefix": "Result<[Int; <= 2], Text>" },
+    { "text": "(Int, [Int; <= 2]); 3", "delimiter": ";", "prefix": "(Int, [Int; <= 2])" },
+    { "text": "{Text: [Int; <= 2]}, Int", "delimiter": ",", "prefix": "{Text: [Int; <= 2]}" },
+    { "text": "(Int, Text", "delimiter": ",", "prefix": null },
+    { "text": "Int), Text", "delimiter": ",", "prefix": null }
+  ],
+  "declarationLayouts": [
+    {
+      "id": "function-layout-consumers",
+      "source": "scripts/probes/type-delimiters/function-layout-consumers.slg",
+      "stdout": "23\n5\n13\n21",
+      "coverage": [
+        "function-input",
+        "function-return",
+        "fixed-product",
+        "bounded-product",
+        "growable-product",
+        "readonly-product",
+        "reference-product",
+        "native-layout-consumption"
+      ]
+    },
+    {
+      "id": "declaration-layout-consumers",
+      "source": "scripts/probes/type-delimiters/declaration-layout-consumers.slg",
+      "stdout": "30\n26",
+      "coverage": [
+        "struct-field",
+        "enum-payload",
+        "fixed-product",
+        "bounded-product",
+        "growable-product",
+        "reference-product",
+        "nested-product",
+        "native-layout-consumption"
+      ]
+    }
+  ],
+  "declarationRecursionAndDiagnostics": [
+    {
+      "id": "self-recursive-reference",
+      "source": "scripts/probes/type-delimiters/self-recursive-reference.slg",
+      "kind": "positive",
+      "stdout": "1",
+      "coverage": "self-recursive-nominal-reference"
+    },
+    {
+      "id": "direct-value-recursion",
+      "source": "scripts/probes/type-delimiters/direct-value-recursion.slg",
+      "kind": "negative",
+      "diagnosticKind": "semantic error",
+      "diagnostic": "recursively contains itself; recursive values require an explicit heap reference type",
+      "coverage": "direct-value-recursion"
+    },
+    {
+      "id": "duplicate-product-label",
+      "source": "scripts/probes/type-delimiters/duplicate-product-label.slg",
+      "kind": "negative",
+      "diagnosticKind": "parse error",
+      "diagnostic": "duplicate product field label 'item'",
+      "coverage": "duplicate-product-label"
+    },
+    {
+      "id": "empty-product-label",
+      "source": "scripts/probes/type-delimiters/empty-product-label.slg",
+      "kind": "negative",
+      "diagnosticKind": "parse error",
+      "diagnostic": "expected Identifier",
+      "coverage": "empty-product-label"
+    }
+  ]
+}

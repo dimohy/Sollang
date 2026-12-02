@@ -1,17 +1,25 @@
 import sollang.compiler.llvm.text as llvm
 import sollang.compiler.llvm.source_root as llvmRoot
 import sollang.compiler.llvm.codegen_units as codegenUnits
+import sollang.compiler.llvm.codegen_store as codegenStore
 import sollang.compiler.ir.module_artifacts as moduleArtifacts
 import sollang.compiler.ir.typed as typedIr
+import sollang.compiler.semantic.semantic_cache as semanticCache
+import sollang.compiler.semantic.library_interfaces as libraryInterfaces
+import sollang.compiler.semantic.semantic_generations as semanticGenerations
 import sollang.compiler.semantic.context as semanticContext
+import sollang.compiler.semantic.diagnostics as semanticDiagnostics
+import sollang.compiler.semantic.expression_type_ids as expressionTypeIds
 import sollang.compiler.semantic.module_interfaces as moduleInterfaces
 import sollang.compiler.semantic.module_cache as moduleCache
 import sollang.compiler.semantic.module_cache_io as moduleCacheIo
-import sollang.compiler.semantic.modules as modules
+import sollang.compiler.semantic.ownership_check as ownershipCheck
 import sollang.compiler.semantic.type_ids as typeIds
 import sollang.compiler.cli_project as cliProject
+import sollang.compiler.manifest_entry as manifestEntry
 import sollang.compiler.cli_package_lock as cliLock
 import sollang.compiler.cli_workspace as cliWorkspace
+import sollang.compiler.cli_sources as cliSources
 import sollang.compiler.cli_format as cliFormat
 import sollang.compiler.cli_language_server as cliLanguageServer
 import sollang.compiler.cli_grammar as cliGrammar
@@ -19,6 +27,9 @@ import sollang.compiler.cli_cpp_binding as cliCppBinding
 import sollang.compiler.cli_test as cliTest
 import sollang.compiler.compiler_version as compilerVersion
 import sollang.compiler.toolchain as toolchain
+import sollang.compiler.windows_linker as windowsLinker
+import sollang.compiler.runtime.windows_processors as windowsProcessors
+import sollang.compiler.stdlib_root as stdlibRoot
 import sollang.compiler.source_root as sourceRoot
 import sys.file as file
 import sys.path as path
@@ -34,39 +45,155 @@ processCode result: Result<Int, Text> -> Int => result -> when {
 processFileCode result: Result<Int, Text> -> Int uses Console {
     -1 => code!
     result -> when {
-    Ok(value) {
-        value => code!
-    }
-    Err(error) {
-        "sollang: " -> print
-        error -> println
-    }
+        Ok(value) {
+            value => code!
+        }
+        Err(error) {
+            "sollang: $error" -> runtime.eprintln
+        }
     }
     code!
 }
 
-relayEmitterDiagnostics output: Text -> Unit uses Console, File {
-    output -> file.mapText => diagnostics
-    diagnostics -> len => length
-    length > 0 -> if {
-        diagnostics -> slice(UIntSize(0), length) -> print
+compilerDiagnosticLineEnd diagnostics: Text, start: UIntSize -> UIntSize {
+    start => end!
+    end! < (diagnostics -> len) and (diagnostics -> byte(end!)) != 10
+        -> while { end! + 1 => end! }
+    end!
+}
+
+# Frontend messages use the host's stderr line ending, like CompilerApp.Run.
+# Inspect the whole payload before treating a stage as diagnostic-only.
+enum CompilerDiagnosticLineKind { Unknown, Prefixed, OwnedFieldOverlap, SemanticComment }
+
+compilerDiagnosticLineKind diagnostics: Text, start: UIntSize, length: UIntSize -> CompilerDiagnosticLineKind {
+    "sollang: " => prefix
+    length >= (prefix -> len) -> if {
+        diagnostics -> slice(start, prefix -> len) -> textEquals(prefix)
+            -> if { CompilerDiagnosticLineKind.Prefixed -> return }
     }
+    "owned field '" => ownedPrefix
+    "' overlaps an already moved field" => ownedSuffix
+    length > (ownedPrefix -> len) + (ownedSuffix -> len)
+        -> if {
+            (diagnostics -> slice(start, ownedPrefix -> len) -> textEquals(ownedPrefix))
+                and (diagnostics -> slice(start + length - (ownedSuffix -> len), ownedSuffix -> len) -> textEquals(ownedSuffix))
+                -> if { CompilerDiagnosticLineKind.OwnedFieldOverlap -> return }
+        }
+    "; sollang error[E" => semanticPrefix
+    length > (semanticPrefix -> len) + 4 -> if {
+        diagnostics -> slice(start, semanticPrefix -> len) -> textEquals(semanticPrefix)
+            -> if {
+                start + (semanticPrefix -> len) => digit!
+                digit! => firstDigit
+                digit! < start + length and (diagnostics -> byte(digit!)) >= 48 and (diagnostics -> byte(digit!)) <= 57
+                    -> while { digit! + 1 => digit! }
+                digit! > firstDigit and digit! + 3 < start + length
+                    and (diagnostics -> byte(digit!)) == 93
+                    and (diagnostics -> byte(digit! + 1)) == 58
+                    and (diagnostics -> byte(digit! + 2)) == 32
+                    -> if { CompilerDiagnosticLineKind.SemanticComment -> return }
+            }
+    }
+    CompilerDiagnosticLineKind.Unknown
+}
+
+relayCompilerDiagnosticText diagnostics: Text -> Bool uses Console {
+    diagnostics -> len => length
+    UIntSize(0) => start!
+    "; sollang workers = " => workerPrefix
+    workerPrefix -> len => workerPrefixLength
+    length >= workerPrefixLength -> if {
+        diagnostics -> slice(UIntSize(0), workerPrefixLength) -> textEquals(workerPrefix)
+            -> if {
+                diagnostics -> compilerDiagnosticLineEnd(0) => workerEnd
+                workerEnd => start!
+                start! < length -> if { start! + 1 => start! }
+            }
+    }
+    start! < length -> unless { false -> return }
+    start! => lineStart!
+    true => diagnosticOnly!
+    diagnosticOnly! and lineStart! < length -> while {
+        diagnostics -> compilerDiagnosticLineEnd(lineStart!) => lineEnd
+        lineEnd - lineStart! => lineLength!
+        lineLength! > 0 and (diagnostics -> byte(lineEnd - 1)) == 13
+            -> if { lineLength! - 1 => lineLength! }
+        diagnostics -> compilerDiagnosticLineKind(lineStart!, lineLength!) -> when {
+            Unknown { false => diagnosticOnly! }
+            else { }
+        }
+        lineEnd => lineStart!
+        lineStart! < length -> if { lineStart! + 1 => lineStart! }
+    }
+    not diagnosticOnly! -> if {
+        diagnostics -> slice(start!, length - start!) -> runtime.eprint
+        false -> return
+    }
+    start! => lineStart!
+    lineStart! < length -> while {
+        diagnostics -> compilerDiagnosticLineEnd(lineStart!) => lineEnd
+        lineEnd - lineStart! => lineLength!
+        lineLength! > 0 and (diagnostics -> byte(lineEnd - 1)) == 13
+            -> if { lineLength! - 1 => lineLength! }
+        diagnostics -> compilerDiagnosticLineKind(lineStart!, lineLength!) => lineKind
+        lineKind -> when {
+            Prefixed {
+                diagnostics -> slice(lineStart!, lineLength!) -> runtime.eprintln
+            }
+            OwnedFieldOverlap {
+                "sollang: " -> runtime.eprint
+                diagnostics -> slice(lineStart!, lineLength!) -> runtime.eprintln
+            }
+            SemanticComment {
+                "sollang: " -> runtime.eprint
+                diagnostics -> slice(lineStart! + 2, lineLength! - 2) -> runtime.eprintln
+            }
+            Unknown { false -> return }
+        }
+        lineEnd => lineStart!
+        lineStart! < length -> if { lineStart! + 1 => lineStart! }
+    }
+    true
+}
+
+relayEmitterDiagnostics output: Text -> Bool uses Console, File {
+    false => relayed!
+    output -> file.openRead -> when {
+        Ok(reader) {
+            [UInt8; ~] => probe!
+            probe! -> push(0)
+            reader -> readIntoAt(probe!, 0) -> when {
+                Ok(count) {
+                    count > 0 -> if {
+                        output -> file.mapText => diagnostics
+                        diagnostics -> len => diagnosticLength
+                        diagnostics -> slice(UIntSize(0), diagnosticLength) -> relayCompilerDiagnosticText => relayed!
+                    }
+                }
+                Err(_) { }
+            }
+        }
+        Err(_) { }
+    }
+    relayed!
 }
 
 textEquals left: Text, right: Text -> Bool {
     (left -> len) == (right -> len) => matches!
     UIntSize(0) => index!
-    (matches! and index! < (left -> len)) -> while {
-        (left -> byte(index!)) != (right -> byte(index!)) -> if {
-            false => matches!
-        }
+    matches! and index! < (left -> len) -> while {
+        (left -> byte(index!)) != (right -> byte(index!))
+            -> if {
+                false => matches!
+            }
         index! + 1 => index!
     }
     matches!
 }
 
 pathTextAt paths: [path.Path; ~], index: Int -> Text {
-    path.pathText(paths[index])
+    paths[index] -> pathText
 }
 
 printVersion: -> Unit uses Console {
@@ -95,7 +222,7 @@ printHelp: -> Unit uses Console {
 }
 
 printBuildUsage: -> Unit uses Console {
-    "sollang: usage: sollang build [<source.slg> ... | --project <sollang.project|directory> | --workspace <sollang.workspace|directory> --package <name>] [--product <name>] [-o <output>] [--target windows-x64|linux-x64|wasm32-browser] [--library] [--llvm <dir>] [-O0|-O1|-O2|-O3] [--keep-temps] [--locked]" -> runtime.eprintln
+    "sollang: usage: sollang build [<source.slg> ... | --project <sollang.project|directory> | --workspace <sollang.workspace|directory> --package <name>] [--product <name>] [-o <output>] [--target windows-x64|linux-x64|wasm32-browser] [--library] [--llvm <dir>] [--jobs <positive-integer>] [-O0|-O1|-O2|-O3] [--keep-temps] [--locked]" -> runtime.eprintln
 }
 
 exitFailure: -> Unit uses Process {
@@ -114,19 +241,24 @@ parsePositiveInt value: Text -> Int {
     0 => parsed!
     (value -> len) > 0 => valid!
     UIntSize(0) => index!
-    (valid! and index! < (value -> len)) -> while {
+    valid! and index! < (value -> len) -> while {
         value -> byte(index!) => digit
-        (digit < 48 or digit > 57) -> if {
+        digit < 48 or digit > 57 -> if {
             false => valid!
         } else {
-            parsed! * 10 + Int(digit - 48) => parsed!
+            Int(digit - 48) => digitValue
+            parsed! > (2147483647 - digitValue) / 10 -> if {
+                false => valid!
+            } else {
+                parsed! * 10 + digitValue => parsed!
+            }
         }
         index! + 1 => index!
     }
-    (valid! and parsed! > 0) -> if { parsed! } else { -1 }
+    valid! and parsed! > 0 -> if { parsed! } else { -1 }
 }
 
-configureWorkerLimit optionStart: UIntSize -> Int uses Process {
+requestedWorkerLimit optionStart: UIntSize -> Int uses Process {
     sys.process.arguments() => arguments
     0 => workers!
     optionStart < (arguments -> len) -> if {
@@ -134,7 +266,7 @@ configureWorkerLimit optionStart: UIntSize -> Int uses Process {
             optionStart + 1 < (arguments -> len) -> if {
                 arguments[optionStart + 1] -> parsePositiveInt => requested
                 requested > 0 -> if {
-                    requested -> limitParallelWorkers => workers!
+                    requested => workers!
                 } else { -1 => workers! }
             } else { -1 => workers! }
         }
@@ -195,12 +327,36 @@ emitWindowsFiles pathStart: UIntSize -> Unit uses Console, File, Process {
     diagnosticCount > 0 -> if { exitFailure() }
 }
 
-emitTestFiles pathStart: UIntSize, target: Int -> Unit uses Console, File, Process {
+emitTestFiles pathStart: UIntSize, target: Int, includeStdlibRoot: Bool -> Unit uses Console, File, Process {
     sys.process.arguments() => arguments
     arguments[pathStart] => filter
     arguments[pathStart + 1] -> parsePositiveInt => candidateSourceCount
-    pathStart + 2 -> collectPaths => paths
-    paths -> cliTest.build(candidateSourceCount, filter) => plan
+    includeStdlibRoot -> if { pathStart + 3 } else { pathStart + 2 } => fileStart
+    fileStart -> sourceStart -> collectPaths => paths!
+    paths! -> len => standardLibrarySourceStart
+    candidateSourceCount < 0 or candidateSourceCount > standardLibrarySourceStart
+        -> if {
+            "; sollang test error: candidate sources exceed user input range" -> println
+            exitFailure()
+        }
+    includeStdlibRoot -> if {
+        arguments[pathStart + 2] -> path.fromText(path.nativeStyle()) => root
+        root -> sourceRoot.discoverDirect
+    } else { [path.Path; ~] } => standardLibraryPaths
+    standardLibraryPaths -> len => standardLibrarySourceCount
+    includeStdlibRoot -> if {
+        standardLibrarySourceCount == 0 -> if {
+            "; sollang source root error: source root contains no readable .slg files" -> println
+            exitFailure()
+        }
+        0 => libraryIndex!
+        libraryIndex! < standardLibrarySourceCount -> while {
+            standardLibraryPaths[libraryIndex!] -> pathText => source
+            paths! -> push(source)
+            libraryIndex! + 1 => libraryIndex!
+        }
+    }
+    paths! -> cliTest.build(candidateSourceCount, filter) => plan
     plan.status != 0 -> if { exitFailure() }
     [UInt8; ~] => harness!
     plan.harness -> each current { harness! -> push(current) }
@@ -208,7 +364,7 @@ emitTestFiles pathStart: UIntSize, target: Int -> Unit uses Console, File, Proce
     plan.sourceIndices -> each current { sourceIndices! -> push(current) }
     [Int; ~] => symbolIndices!
     plan.symbolIndices -> each current { symbolIndices! -> push(current) }
-    paths -> llvm.emitCheckedTestFiles(harness!, sourceIndices!, symbolIndices!, target) => diagnosticCount
+    paths! -> llvm.emitCheckedTestFilesWithStandardLibrarySources(harness!, sourceIndices!, symbolIndices!, target, standardLibrarySourceStart, standardLibrarySourceCount) => diagnosticCount
     diagnosticCount > 0 -> if { exitFailure() }
 }
 
@@ -237,15 +393,53 @@ emitWindowsRoot pathStart: UIntSize -> Unit uses Console, File, Process {
 emitRootAndFiles pathStart: UIntSize, target: Int -> Unit uses Console, File, Process {
     sys.process.arguments() => arguments
     arguments[pathStart] -> path.fromText(path.nativeStyle()) => root
-    pathStart + 1 -> configureWorkerLimit => workers
-    workers < 0 -> if {
-        "; sollang error: --jobs expects a positive integer" -> println
-        exitFailure()
-    }
-    workers > 0 -> if { "; sollang workers = $workers" -> println }
     pathStart + 1 -> sourceStart => fileStart
     llvmRoot.emitCheckedRoot(root, fileStart, target) => diagnosticCount
     diagnosticCount > 0 -> if { exitFailure() }
+}
+
+emitCachedRootAndFiles target: Int -> Unit uses Console, File, Process {
+    process.arguments() => arguments
+    (arguments -> len) < 7 -> if {
+        "; sollang semantic cache emitter arguments are incomplete" -> println
+        exitFailure()
+        return
+    }
+    arguments[0] -> semanticCache.compilerIdentity -> when {
+        Ok(value) { value }
+        Err(code) { "; sollang compiler identity error E$code" -> println
+            exitFailure()
+            return }
+    } => compiler
+    arguments[4] -> semanticCache.configurationIdentity => configuration
+    semanticGenerations.CompilationIdentity { compiler: compiler, target: UInt64(target), configuration: configuration } => identity
+    semanticCache.Request { enabled: true, destination: arguments[2], staged: arguments[3], identity: identity } => cache
+    arguments[5] -> path.fromText(path.nativeStyle()) => root
+    UIntSize(6) -> sourceStart => fileStart
+    root -> llvmRoot.emitCachedCheckedRoot(fileStart, target, cache) => count
+    count > 0 -> if { exitFailure() }
+}
+
+emitCachedLibraryRootAndFiles target: Int -> Unit uses Console, File, Process {
+    process.arguments() => arguments
+    (arguments -> len) < 9 -> if {
+        "; sollang semantic cache library emitter arguments are incomplete" -> println
+        exitFailure()
+        return
+    }
+    arguments[0] -> semanticCache.compilerIdentity -> when {
+        Ok(value) { value }
+        Err(code) { "; sollang compiler identity error E$code" -> println
+            exitFailure()
+            return }
+    } => compiler
+    arguments[4] -> semanticCache.configurationIdentity => configuration
+    semanticGenerations.CompilationIdentity { compiler: compiler, target: UInt64(target), configuration: configuration } => identity
+    semanticCache.Request { enabled: true, destination: arguments[2], staged: arguments[3], identity: identity } => cache
+    arguments[7] -> path.fromText(path.nativeStyle()) => root
+    UIntSize(8) -> sourceStart => fileStart
+    root -> llvmRoot.emitCachedLibraryCheckedRoot(fileStart, target, cache, arguments[5], arguments[6]) => count
+    count > 0 -> if { exitFailure() }
 }
 
 emitFingerprints pathStart: UIntSize -> Unit uses Console, File, Process {
@@ -260,6 +454,12 @@ emitFingerprints pathStart: UIntSize -> Unit uses Console, File, Process {
     }
 }
 
+runPrepare: -> Unit uses Console, File, Process {
+    UIntSize(2) -> collectPaths => paths
+    paths -> semanticContext.prepareFiles => snapshot
+    "semantic prepare = $(snapshot.package.ranges -> len),$(snapshot.package.symbols -> len),$(snapshot.package.nodes -> len)" -> println
+}
+
 runInterfaceCache: -> Unit uses Console, File, Process {
     sys.process.arguments() => arguments
     UIntSize(4) -> collectPaths => paths
@@ -268,26 +468,333 @@ runInterfaceCache: -> Unit uses Console, File, Process {
     current -> moduleCacheIo.publish(arguments[2], arguments[3]) => published
     arguments[2] -> moduleCacheIo.load => loaded
     snapshot.package -> moduleCache.reuseAnalyzed(loaded, 1) => reuse
-    (published and reuse.status == 0) -> if { 1 } else { 0 } => persistent
+    published and reuse.status == 0 -> if { 1 } else { 0 } => persistent
     "module cache = $(reuse.status),$(reuse.hits),$(reuse.misses),$(reuse.bodyOnlyConsumerHits),$persistent" -> println
 }
 
 runModuleArtifacts: -> Unit uses Console, File, Process {
     UIntSize(2) -> collectPaths => paths
+    paths -> semanticContext.prepareFiles -> expressionTypeIds.resolveCallContext => resolved
+    resolved.prepared -> typedIr.lowerResolvedContext(resolved.types) => ir
+    [Text; ~] => sources!
+    resolved.prepared.package.sources -> each source {
+        sources! -> push(source -> slice(UIntSize(0), source -> len))
+    }
+    ir -> moduleArtifacts.encodeExact(sources!, resolved.types.types) => encoding
+    encoding.status != 0 -> if {
+        "module artifacts = $(encoding.status),0,0" -> println
+        return
+    }
+    encoding.words -> moduleArtifacts.validateExact => validation
+    encoding.words -> moduleArtifacts.decodeExact(sources!) => decoded
+    0 => typedCount!
+    ir -> each node { node.typeId >= 0 -> if { typedCount! + 1 => typedCount! } }
+    0 => decodedTypedCount!
+    decoded.ir -> each node {
+        node.typeId >= 0 -> if { decodedTypedCount! + 1 => decodedTypedCount! }
+    }
+    validation.nodeCount > 0 and decoded.status == 0 and (decoded.ir -> len) == validation.nodeCount
+        and decodedTypedCount! == typedCount!
+        -> if { 1 } else { 0 } => hasNodes
+    "module artifacts = $(validation.status),$(validation.moduleCount),$hasNodes" -> println
+}
+
+runTypedIr: -> Unit uses Console, File, Process {
+    UIntSize(2) -> collectPaths => paths
     paths -> semanticContext.prepareFiles => snapshot
     snapshot -> typedIr.lowerContext => ir
-    [typeIds.SemanticType; ~] => types!
-    snapshot.semantic.types -> each currentType { types! -> push(currentType) }
-    [modules.ModuleIdentity; ~] => identities!
-    snapshot.modules -> each identity { identities! -> push(identity) }
-    ir -> moduleArtifacts.encode(identities!, types!) => words
-    words -> moduleArtifacts.validate => validation
-    words -> moduleArtifacts.decode(identities!) => decoded
-    [typedIr.TypedIrNode; ~] => decodedIr!
-    decoded.ir -> each node { decodedIr! -> push(node) }
-    decodedIr! -> len => decodedNodeCount
-    (validation.nodeCount > 0 and decoded.status == 0 and decodedNodeCount == validation.nodeCount) -> if { 1 } else { 0 } => hasNodes
-    "module artifacts = $(validation.status),$(validation.moduleCount),$hasNodes" -> println
+    "typed ir = $(ir -> len)" -> println
+}
+
+runTypedIrPhase phase: Int -> Unit uses Console, File, Process {
+    UIntSize(2) -> collectPaths => paths
+    paths -> semanticContext.prepareFiles => snapshot
+    snapshot -> expressionTypeIds.resolveContext => recursiveTypes
+    snapshot -> typedIr.profileResolvedContext(recursiveTypes, phase) => ir
+    "typed ir phase = $phase,$(ir -> len)" -> println
+}
+
+runTypedIrNormalizeCandidates: -> Unit uses Console, File, Process {
+    UIntSize(2) -> collectPaths => paths
+    paths -> semanticContext.prepareFiles => snapshot
+    snapshot -> expressionTypeIds.resolveContext => recursiveTypes
+    snapshot -> typedIr.profileResolvedContext(recursiveTypes, 0) => ir
+    0 => nullaryFlowSources!
+    0 => globalWrapperBindings!
+    0 => unresolvedControls!
+    0 => unresolvedMatches!
+    0 => bindingNodes!
+    0 => nodeIndex!
+    nodeIndex! < (ir -> len) -> while {
+        ir[nodeIndex!] => node
+        node.kind == 5
+            and node.parent >= 0
+            and ir[node.parent].kind == 6
+            and ir[node.parent].operand0 == nodeIndex!
+            -> if { nullaryFlowSources! + 1 => nullaryFlowSources! }
+        node.kind == 17
+            and node.operand0 >= 0
+            and ir[node.operand0].kind == 9
+            and ir[node.operand0].opcode == -1
+            -> if { globalWrapperBindings! + 1 => globalWrapperBindings! }
+        (node.kind == 18 or node.kind == 20) and node.operand0 < 0 and node.sourceModule >= 0
+            -> if { unresolvedControls! + 1 => unresolvedControls! }
+        node.kind == 27 and node.operand0 < 0 and node.sourceModule >= 0
+            -> if { unresolvedMatches! + 1 => unresolvedMatches! }
+        node.kind == 17 -> if { bindingNodes! + 1 => bindingNodes! }
+        nodeIndex! + 1 => nodeIndex!
+    }
+    "normalize candidates = $(nullaryFlowSources!),$(globalWrapperBindings!),$(unresolvedControls!),$(unresolvedMatches!),$(bindingNodes!)" -> println
+}
+
+runTypedIrPrefix: -> Unit uses Console, File, Process {
+    sys.process.arguments() => arguments
+    arguments[2] -> parsePositiveInt => sourceLimit
+    sourceLimit > 0 -> unless { exitFailure() }
+    UIntSize(3) -> collectPaths => paths
+    paths -> semanticContext.prepareFiles => snapshot
+    snapshot -> expressionTypeIds.resolveContext => recursiveTypes
+    snapshot -> typedIr.profileResolvedContextPrefix(recursiveTypes, sourceLimit) => ir
+    "typed ir prefix = $sourceLimit,$(ir -> len)" -> println
+}
+
+runTypedIrFunctionPrefix: -> Unit uses Console, File, Process {
+    sys.process.arguments() => arguments
+    arguments[2] -> parsePositiveInt => sourceLimit
+    arguments[3] -> parsePositiveInt => functionLimit
+    sourceLimit > 0 and functionLimit > 0 -> unless { exitFailure() }
+    UIntSize(4) -> collectPaths => paths
+    paths -> semanticContext.prepareFiles => snapshot
+    snapshot -> expressionTypeIds.resolveContext => recursiveTypes
+    snapshot -> typedIr.profileResolvedContextFunctionPrefix(recursiveTypes, sourceLimit, functionLimit) => ir
+    "typed ir function prefix = $sourceLimit,$functionLimit,$(ir -> len)" -> println
+}
+
+runTypedIrCalls: -> Unit uses Console, File, Process {
+    UIntSize(2) -> collectPaths => paths
+    paths -> semanticContext.prepareFiles => snapshot
+    0 => resolutionIndex!
+    resolutionIndex! < (snapshot.calls -> len) -> while {
+        snapshot.calls[resolutionIndex!] => resolution
+        snapshot.package.ranges[resolution.sourceModule] => resolutionRange
+        snapshot.package.nodes[resolutionRange.astStart + resolution.callAst] => resolutionNode
+        "resolution $(resolution.sourceModule):$(resolution.callAst) kind $(resolutionNode.kind) start $(resolutionNode.start) length $(resolutionNode.length) parent $(resolutionNode.parent) first $(resolutionNode.firstToken) target $(resolution.targetModule):$(resolution.functionSymbol) source $(resolution.targetSourceModule) status $(resolution.status)" -> println
+        resolutionIndex! + 1 => resolutionIndex!
+    }
+    snapshot -> typedIr.lowerContext => ir
+    0 => callIndex!
+    callIndex! < (ir -> len) -> while {
+        ir[callIndex!] => call
+        call.kind == 6 -> if {
+            "call $(callIndex!) source $(call.sourceModule) ast $(call.astNode) target $(call.targetModule):$(call.symbol) operand $(call.operand0) parent $(call.parent) type $(call.typeId)" -> println
+        }
+        callIndex! + 1 => callIndex!
+    }
+}
+
+runTypedIrMoves: -> Unit uses Console, File, Process {
+    UIntSize(2) -> collectPaths => paths
+    paths -> semanticContext.prepareFiles => snapshot
+    snapshot -> expressionTypeIds.resolveContext => recursiveTypes
+    snapshot -> typedIr.lowerResolvedContext(recursiveTypes) => ir
+    ir -> typedIr.movesFrom(snapshot, recursiveTypes.types) => moves
+    0 => moveIndex!
+    moveIndex! < (moves -> len) -> while {
+        moves[moveIndex!] => moveEvent
+        "move site $(moveEvent.siteIr) binding $(moveEvent.bindingIr) source $(moveEvent.sourceModule) symbol $(moveEvent.symbol) region $(moveEvent.regionIr) member $(moveEvent.memberIr)" -> println
+        moveIndex! + 1 => moveIndex!
+    }
+}
+
+runTypedIrNodes: -> Unit uses Console, File, Process {
+    UIntSize(2) -> collectPaths => paths
+    paths -> semanticContext.prepareFiles => snapshot
+    snapshot -> typedIr.lowerContext => ir
+    0 => nodeIndex!
+    nodeIndex! < (ir -> len) -> while {
+        ir[nodeIndex!] => node
+        "node $(nodeIndex!) kind $(node.kind) parent $(node.parent) source $(node.sourceModule) ast $(node.astNode) symbol $(node.symbol) target $(node.targetModule) type $(node.typeId)/$(node.typeKind)/$(node.typeOrigin)/$(node.typeModule)/$(node.typeSymbol)/$(node.typeFlags) payload $(node.payloadToken) opcode $(node.opcode) operands $(node.operand0)/$(node.operand1)/$(node.nextOperand) flags $(node.flags)" -> println
+        nodeIndex! + 1 => nodeIndex!
+    }
+}
+
+# Inspect binding/producer identity at a named Typed IR boundary before
+# subsequent normalization can hide the source of a wrong value edge.
+runTypedIrNodesPhase phase: Int -> Unit uses Console, File, Process {
+    UIntSize(2) -> collectPaths => paths
+    paths -> semanticContext.prepareFiles => snapshot
+    snapshot -> expressionTypeIds.resolveContext => recursiveTypes
+    snapshot -> typedIr.profileResolvedContext(recursiveTypes, phase) => ir
+    0 => nodeIndex!
+    nodeIndex! < (ir -> len) -> while {
+        ir[nodeIndex!] => node
+        "node $(nodeIndex!) kind $(node.kind) parent $(node.parent) source $(node.sourceModule) ast $(node.astNode) symbol $(node.symbol) target $(node.targetModule) type $(node.typeId)/$(node.typeKind)/$(node.typeOrigin)/$(node.typeModule)/$(node.typeSymbol)/$(node.typeFlags) payload $(node.payloadToken) opcode $(node.opcode) operands $(node.operand0)/$(node.operand1)/$(node.nextOperand) flags $(node.flags)" -> println
+        nodeIndex! + 1 => nodeIndex!
+    }
+}
+
+runTypedIrNodesParallel: -> Unit uses Console, File, Process {
+    UIntSize(2) -> collectPaths => paths
+    paths -> semanticContext.prepareFiles => snapshot
+    snapshot -> typedIr.lowerContextParallel => ir
+    0 => nodeIndex!
+    nodeIndex! < (ir -> len) -> while {
+        ir[nodeIndex!] => node
+        "node $(nodeIndex!) kind $(node.kind) parent $(node.parent) source $(node.sourceModule) ast $(node.astNode) symbol $(node.symbol) target $(node.targetModule) type $(node.typeId)/$(node.typeKind)/$(node.typeOrigin)/$(node.typeModule)/$(node.typeSymbol)/$(node.typeFlags) payload $(node.payloadToken) opcode $(node.opcode) operands $(node.operand0)/$(node.operand1)/$(node.nextOperand) flags $(node.flags)" -> println
+        nodeIndex! + 1 => nodeIndex!
+    }
+}
+
+runAstNodes: -> Unit uses Console, File, Process {
+    UIntSize(2) -> collectPaths => paths
+    paths -> semanticContext.prepareFiles => snapshot
+    0 => sourceIndex!
+    sourceIndex! < (snapshot.package.ranges -> len)
+        -> while {
+            snapshot.package.ranges[sourceIndex!] => sourceRange
+            0 => astIndex!
+            astIndex! < sourceRange.astCount -> while {
+                snapshot.package.nodes[sourceRange.astStart + astIndex!] => node
+                "ast source $(sourceIndex!) node $(astIndex!) kind $(node.kind) parent $(node.parent) start $(node.start) length $(node.length) tokens $(node.firstToken)/$(node.tokenCount) payload $(node.payloadToken) operator $(node.operatorKind) rule $(node.cstRuleId) flags $(node.flags)" -> println
+                astIndex! + 1 => astIndex!
+            }
+            sourceIndex! + 1 => sourceIndex!
+        }
+}
+
+# Print the exact qualified-path records consumed by call resolution. This
+# keeps path ownership diagnosis out of ad-hoc AST inference.
+runQualifiedResolutions: -> Unit uses Console, File, Process {
+    UIntSize(2) -> collectPaths => paths
+    paths -> semanticContext.prepareFiles => snapshot
+    0 => resolutionIndex!
+    resolutionIndex! < (snapshot.qualified -> len)
+        -> while {
+            snapshot.qualified[resolutionIndex!] => resolved
+            snapshot.package.ranges[resolved.sourceModule] => sourceRange
+            snapshot.package.nodes[sourceRange.astStart + resolved.pathAst] => pathNode
+            "qualified $(resolutionIndex!) source $(resolved.sourceModule) ast $(resolved.pathAst) kind $(pathNode.kind) parent $(pathNode.parent) start $(pathNode.start) length $(pathNode.length) tokens $(pathNode.firstToken)/$(pathNode.tokenCount) target $(resolved.targetModule):$(resolved.targetSymbol) status $(resolved.status)" -> println
+            resolutionIndex! + 1 => resolutionIndex!
+        }
+}
+
+# Print the exact source-local symbol ordinals used by call and emission
+# identities. This keeps missing-definition diagnosis out of declaration-order
+# guesses when a call target survives without a reachable function body.
+runSymbols: -> Unit uses Console, File, Process {
+    UIntSize(2) -> collectPaths => paths
+    paths -> semanticContext.prepareFiles => snapshot
+    0 => sourceIndex!
+    sourceIndex! < (snapshot.package.ranges -> len)
+        -> while {
+            snapshot.package.ranges[sourceIndex!] => sourceRange
+            0 => symbolIndex!
+            symbolIndex! < sourceRange.symbolCount -> while {
+                snapshot.package.symbols[sourceRange.symbolStart + symbolIndex!] => symbol
+                -1 => nameStart!
+                -1 => nameLength!
+                symbol.nameToken >= 0 and symbol.nameToken < sourceRange.tokenCount
+                    -> if {
+                        snapshot.package.tokens[sourceRange.tokenStart + symbol.nameToken] => nameToken
+                        Int(nameToken.span.start) => nameStart!
+                        Int(nameToken.span.length) => nameLength!
+                    }
+                "symbol source $(sourceIndex!) local $(symbolIndex!) kind $(symbol.kind) parent $(symbol.parent) ast $(symbol.astNode) nameToken $(symbol.nameToken) span $(nameStart!)/$(nameLength!)" -> println
+                symbolIndex! + 1 => symbolIndex!
+            }
+            sourceIndex! + 1 => sourceIndex!
+        }
+}
+
+runOwnership: -> Unit uses Console, File, Process {
+    UIntSize(2) -> collectPaths => paths
+    paths -> semanticContext.prepareFiles => snapshot
+    snapshot -> typedIr.lowerContext => ir
+    snapshot -> ownershipCheck.analyzeLoweredContext(ir) => diagnostics
+    diagnostics -> len => diagnosticCount
+    "ownership diagnostics = $diagnosticCount" -> println
+    0 => diagnosticIndex!
+    diagnosticIndex! < diagnosticCount -> while {
+        diagnostics[diagnosticIndex!] => diagnostic
+        "ownership diagnostic code $(diagnostic.code) source $(diagnostic.sourceModule) actual $(diagnostic.actualOrigin)/$(diagnostic.actualModule)/$(diagnostic.actualSymbol)/$(diagnostic.actualBuiltin)" -> println
+        diagnosticIndex! + 1 => diagnosticIndex!
+    }
+}
+
+runCheckedValidation profilePhase: Int -> Unit uses Console, File, Process {
+    UIntSize(2) -> sourceStart => validationPathStart
+    validationPathStart -> collectPaths => paths
+    paths -> llvm.validateCheckedFiles(profilePhase) => diagnostics
+    "checked diagnostics = $diagnostics" -> println
+}
+
+runExpressionTypeIds: -> Unit uses Console, File, Process {
+    UIntSize(2) -> collectPaths => paths
+    paths -> semanticContext.prepareFiles => snapshot
+    snapshot -> expressionTypeIds.resolveContext => resolved
+    "expression type ids = $(resolved.types -> len),$(resolved.expressions -> len)" -> println
+}
+
+runExpressionTypeRecords: -> Unit uses Console, File, Process {
+    UIntSize(2) -> collectPaths => paths
+    paths -> semanticContext.prepareFiles => snapshot
+    snapshot -> expressionTypeIds.resolveContext => resolved
+    0 => expressionIndex!
+    expressionIndex! < (resolved.expressions -> len)
+        -> while {
+            resolved.expressions[expressionIndex!] => expression
+            snapshot.package.ranges[expression.sourceModule] => sourceRange
+            snapshot.package.nodes[sourceRange.astStart + expression.astNode] => node
+            resolved.types[expression.typeId] => expressionType
+            "expression $(expressionIndex!) source $(expression.sourceModule) ast $(expression.astNode) kind $(node.kind) parent $(node.parent) start $(node.start) type $(expression.typeId)/$(expressionType.kind)/$(expressionType.origin)/$(expressionType.module)/$(expressionType.symbol)/$(expressionType.first)/$(expressionType.second)/$(expressionType.length) status $(expression.status)" -> println
+            expressionIndex! + 1 => expressionIndex!
+        }
+}
+
+runCallRecords: -> Unit uses Console, File, Process {
+    UIntSize(2) -> collectPaths => paths
+    paths -> semanticContext.prepareFiles -> expressionTypeIds.resolveCallContext => resolved
+    resolved.prepared => snapshot
+    snapshot.calls -> each call {
+        "call source $(call.sourceModule) ast $(call.callAst) targetSource $(call.targetSourceModule) symbol $(call.functionSymbol) status $(call.status)" -> println
+        call.targetSourceModule >= 0 and call.targetSourceModule < (snapshot.package.ranges -> len)
+            -> if {
+                snapshot.package.ranges[call.targetSourceModule] => targetRange
+                0 => symbolIndex!
+                symbolIndex! < targetRange.symbolCount -> while {
+                    snapshot.package.symbols[targetRange.symbolStart + symbolIndex!] => symbol
+                    symbol.parent == call.functionSymbol and symbol.kind == 35
+                        -> if {
+                            "parameter symbol $(symbolIndex!) ast $(symbol.astNode) typeNode $(symbol.typeNode)" -> println
+                        }
+                    symbolIndex! + 1 => symbolIndex!
+                }
+            }
+    }
+}
+
+# Inspect the exact semantic diagnostic decision against the finalized IR.
+# This native Windows inspection command uses the explicit 64-bit target.
+runExpressionOperandDiagnostic: -> Unit uses Console, File, Process {
+    UIntSize(2) -> collectPaths => paths
+    paths -> semanticContext.prepareFiles => snapshot
+    snapshot -> expressionTypeIds.resolveContext => resolved
+    snapshot -> typedIr.lowerResolvedContextParallel(resolved) => ir
+    snapshot.package -> semanticDiagnostics.unresolvedMutableLocalReads => mutableNames
+    snapshot.package -> semanticDiagnostics.firstExpressionOperandDiagnostic(snapshot, resolved, ir, mutableNames, 64) => diagnostic
+    "expression operand diagnostic code $(diagnostic.code) source $(diagnostic.sourceModule) ast $(diagnostic.astNode) operand $(diagnostic.operandAst) type $(diagnostic.operandTypeId)" -> println
+    diagnostic.sourceModule >= 0 and diagnostic.operandAst >= 0
+        -> if {
+            0 => irIndex!
+            irIndex! < (ir -> len) -> while {
+                ir[irIndex!] => node
+                node.sourceModule == diagnostic.sourceModule and node.astNode == diagnostic.operandAst
+                    -> if {
+                        "expression operand ir $(irIndex!) kind $(node.kind) type $(node.typeId) parent $(node.parent)" -> println
+                    }
+                irIndex! + 1 => irIndex!
+            }
+        }
 }
 
 runCodegenUnits: -> Unit uses Console {
@@ -310,14 +817,15 @@ runCodegenUnits: -> Unit uses Console {
     units -> codegenUnits.encode(compilerHash, targetHash, configurationHash) => artifact
     artifact -> codegenUnits.validate(compilerHash, targetHash, configurationHash) => validation
     artifact -> codegenUnits.merge(compilerHash, targetHash, configurationHash) => merged
-    (validation.status == 0 and merged.status == 0) -> if {
-        "codegen units = $(validation.status),$(validation.moduleCount),$(merged.byteLength)" -> println
-    } else {
-        "codegen units = $(validation.status),0,0" -> println
-    }
+    validation.status == 0 and merged.status == 0
+        -> if {
+            "codegen units = $(validation.status),$(validation.moduleCount),$(merged.byteLength)" -> println
+        } else {
+            "codegen units = $(validation.status),0,0" -> println
+        }
 }
 
-buildWindows pathStart: UIntSize -> Unit uses Console, File, Process {
+buildWindows pathStart: UIntSize -> Unit uses Console, File, Process, Environment {
     sys.process.arguments() => arguments
     pathStart -> collectBuildPaths => sourcePaths
     [arguments[0], "windows"; ~] => emitArgv!
@@ -326,14 +834,14 @@ buildWindows pathStart: UIntSize -> Unit uses Console, File, Process {
         emitArgv! -> push(arguments[6])
     }
     sourcePaths -> each sourcePath { emitArgv! -> push(sourcePath) }
-    process.RunToFileRequest {
-        argv: emitArgv!
-        output: arguments[2]
-    } -> process.runToFile -> processCode => emitCode
+    process.Command { argv: emitArgv!, workingDirectoryValue: "", hasWorkingDirectory: false, environmentChanges: [process.EnvironmentChange; ~], inheritsEnvironment: true, standardInput: process.Input.Inherit, standardOutput: process.Output.Inherit, standardError: process.Output.Inherit } => emitCommand
+    emitCommand -> runToFile(arguments[2]) -> processCode => emitCode
 
     emitCode == 0 -> if {
-        [arguments[4], arguments[2], "-O1", "-Wno-override-module", "-o", arguments[3]; ~] => clangArgv
-        clangArgv -> process.run -> processCode => clangCode
+        arguments[4] -> executableDirectory -> executableDirectory => llvmHome
+        path.nativeStyle() -> when { Windows { 0 }
+            Posix { 1 } } => hostTarget
+        llvmHome -> linkNativeWindows(hostTarget, arguments[2], arguments[3], "-O1", "", false) => clangCode
         clangCode >= 0 -> if {
             "native build = $(clangCode)" -> println
         } else {
@@ -342,6 +850,39 @@ buildWindows pathStart: UIntSize -> Unit uses Console, File, Process {
     } else {
         "compiler emission failed" -> println
     }
+}
+
+runSemanticTypeRecords: -> Unit uses Console, File, Process {
+    UIntSize(2) -> collectPaths => paths
+    paths -> semanticContext.prepareFiles => snapshot
+    snapshot.semantic.types -> len => typeCount
+    0 => typeIndex!
+    typeIndex! < typeCount -> while {
+        snapshot.semantic.types[typeIndex!] => semanticType
+        "semantic type $(typeIndex!) kind $(semanticType.kind) origin $(semanticType.origin) module $(semanticType.module) symbol $(semanticType.symbol) first $(semanticType.first) second $(semanticType.second) length $(semanticType.length) status $(semanticType.status)" -> println
+        typeIndex! + 1 => typeIndex!
+    }
+    snapshot.semantic.fields -> len => fieldCount
+    0 => fieldIndex!
+    fieldIndex! < fieldCount -> while {
+        snapshot.semantic.fields[fieldIndex!] => field
+        "semantic field $(fieldIndex!) owner $(field.ownerType) type $(field.fieldType) ordinal $(field.ordinal) status $(field.status)" -> println
+        fieldIndex! + 1 => fieldIndex!
+    }
+}
+
+runSemanticTypeReferences: -> Unit uses Console, File, Process {
+    UIntSize(2) -> collectPaths => paths
+    paths -> semanticContext.prepareFiles => snapshot
+    0 => referenceIndex!
+    referenceIndex! < (snapshot.semantic.references -> len)
+        -> while {
+            snapshot.semantic.references[referenceIndex!] => reference
+            snapshot.package.ranges[reference.sourceModule] => sourceRange
+            snapshot.package.nodes[sourceRange.astStart + reference.typeAst] => node
+            "semantic reference $(referenceIndex!) source $(reference.sourceModule) ast $(reference.typeAst) kind $(node.kind) parent $(node.parent) start $(node.start) type $(reference.typeId) status $(reference.status)" -> println
+            referenceIndex! + 1 => referenceIndex!
+        }
 }
 
 nativeTargetMode target: Int -> Text {
@@ -416,27 +957,188 @@ defaultNativeOutput source: Text, target: Int, storage: mut Arena -> Text {
 }
 
 nativeClangPath llvmHome: Text, hostTarget: Int, storage: mut Arena -> Text {
-    (llvmHome -> len) == 0 -> if {
-        "clang"
-    } else {
-        hostTarget == 0 -> if {
-            llvmHome -> windowsClangPath(storage)
-        } else {
-            llvmHome -> posixClangPath(storage)
+    llvmHome -> toolchain.executablePath("clang", hostTarget, storage)
+}
+
+nativeWindowsToolsAvailable llvmHome: Text, hostTarget: Int -> Bool uses Console, File {
+    (llvmHome -> len) == 0 -> if { true -> return }
+    ["clang", "lld-link", "llvm-lib", "llvm-split"] -> each name {
+        Arena(0) => toolStorage!
+        llvmHome -> toolchain.executablePath(name, hostTarget, toolStorage!) => tool
+        tool -> path.fromText(path.nativeStyle()) -> cliProject.manifestFileExists
+            -> unless {
+                "sollang: LLVM tool was not found: $tool" -> runtime.eprintln
+                false -> return
+            }
+    }
+    true
+}
+
+linkNativeWindows llvmHome: Text, hostTarget: Int, llvmPath: Text, output: Text, optimization: Text, jobs: Text, sharedLibrary: Bool -> Int uses Console, File, Process, Environment {
+    Arena(0) => clangStorage!
+    llvmHome -> toolchain.executablePath("clang", hostTarget, clangStorage!) => clang
+    Arena(0) => linkerStorage!
+    llvmHome -> toolchain.executablePath("lld-link", hostTarget, linkerStorage!) => linker
+    Arena(0) => libraryStorage!
+    llvmHome -> toolchain.executablePath("llvm-lib", hostTarget, libraryStorage!) => library
+    Arena(0) => splitStorage!
+    llvmHome -> toolchain.executablePath("llvm-split", hostTarget, splitStorage!) => split
+    Arena(0) => workStorage!
+    "$llvmPath.slg-tmp" -> materialize(workStorage!) => work
+    work -> path.fromText(path.nativeStyle()) -> directory.create
+        -> unless {
+            "sollang: cannot create native link directory: $work" -> runtime.eprintln
+            -1 -> return
         }
+    (jobs -> len) == 0 -> if { Option<Int>.None } else {
+        jobs -> parsePositiveInt -> Option<Int>.Some
+    } => maximum
+    process.environment("SOLLANG_NATIVE_JOBS") -> when {
+        Some(value) => value
+        None => ""
+    } => nativeJobs
+    windowsLinker.Request {
+        clang: clang, lldLink: linker, llvmLib: library, llvmSplit: split
+        llvmPath: llvmPath, outputPath: output, workDirectory: work, optimization: optimization
+        maximumWorkers: maximum, processors: windowsProcessors.available()
+        nativeJobs: nativeJobs, sharedLibrary: sharedLibrary
+    } => request
+    Arena(0) => failureStorage!
+    request -> windowsLinker.link(failureStorage!) -> when {
+        Ok { 0 }
+        Err(failure) { failure -> windowsLinker.reportFailure
+            1 }
     }
 }
 
-windowsClangPath llvmHome: Text, storage: mut Arena -> Text {
-    "$llvmHome\\bin\\clang.exe" -> materialize(storage)
+nativeLlStagePath directory: Text, ordinal: Int, storage: mut Arena -> Text {
+    "$directory/.l$ordinal.ll" -> materialize(storage)
 }
 
-posixClangPath llvmHome: Text, storage: mut Arena -> Text {
-    "$llvmHome/bin/clang" -> materialize(storage)
+nativeExecutableStagePath directory: Text, ordinal: Int, storage: mut Arena -> Text {
+    "$directory/.e$ordinal.exe" -> materialize(storage)
 }
 
-stdlibNativePath compilerDirectory: Text, storage: mut Arena -> Text {
-    "$compilerDirectory/stdlib" -> materialize(storage)
+nativeOutputLockPath output: Text, storage: mut Arena -> Text {
+    "$output.sollang-txn-lock" -> materialize(storage)
+}
+
+claimNativeBuildOutputLocks executableLock: Text, llvmLock: Text -> Bool uses Console, File {
+    executableLock -> file.createExclusive => executableStatus
+    executableStatus != 1 -> if {
+        "sollang: native build output lock is busy: $executableLock" -> runtime.eprintln
+        false -> return
+    }
+    llvmLock -> file.createExclusive => llvmStatus
+    llvmStatus != 1 -> if {
+        executableLock -> removeNativeBuildStage -> unless { false -> return }
+        "sollang: native build output lock is busy: $llvmLock" -> runtime.eprintln
+        false -> return
+    }
+    true
+}
+
+removeNativeBuildStage stage: Text -> Bool uses Console, File {
+    stage -> file.removePath => status
+    status >= 0 -> if {
+        true
+    } else {
+        "sollang: native build staging cleanup failed ($status): $stage" -> runtime.eprintln
+        false
+    }
+}
+
+removeNativeBuildStages llvmStage: Text, executableStage: Text -> Bool uses Console, File {
+    llvmStage -> removeNativeBuildStage => llvmRemoved
+    executableStage -> removeNativeBuildStage => executableRemoved
+    llvmRemoved and executableRemoved
+}
+
+# A crashed build may leave a claimed stage behind. A later build selects a
+# fresh short sibling path instead of deleting a path it does not own.
+claimNativeBuildStages stageDirectory: Text -> Int uses Console, File {
+    stageDirectory -> path.fromText(path.nativeStyle()) => parentPath
+    directory.read(parentPath) -> when {
+        Err(error) {
+            "sollang: native staging directory cannot be inspected: $error" -> runtime.eprintln
+            -1 -> return
+        }
+        Ok(entries) { entries }
+    } => existingEntries
+    Arena(0) => llvmStageStorage!
+    Arena(0) => executableStageStorage!
+    Arena(0) => cacheStageNameStorage!
+    Arena(0) => codegenStageNameStorage!
+    Arena(0) => objectStageNameStorage!
+    Arena(0) => interfaceStageNameStorage!
+    Arena(0) => definitionStageNameStorage!
+    Arena(0) => importStageNameStorage!
+    Arena(0) => linkStageNameStorage!
+    -1 => ordinal!
+    true -> while {
+        ordinal! == 2147483647 -> if {
+            "sollang: native build staging slots exhausted in $stageDirectory" -> runtime.eprintln
+            -1 -> return
+        }
+        ordinal! + 1 => ordinal!
+        ".l$(ordinal!).ll.semantic" -> materialize(cacheStageNameStorage!) => cacheStageName
+        ".l$(ordinal!).ll.cgu" -> materialize(codegenStageNameStorage!) => codegenStageName
+        ".l$(ordinal!).ll.o" -> materialize(objectStageNameStorage!) => objectStageName
+        ".l$(ordinal!).ll.slglib.json" -> materialize(interfaceStageNameStorage!) => interfaceStageName
+        ".l$(ordinal!).ll.ucrt.def" -> materialize(definitionStageNameStorage!) => definitionStageName
+        ".l$(ordinal!).ll.ucrt.lib" -> materialize(importStageNameStorage!) => importStageName
+        ".l$(ordinal!).ll.slg-tmp" -> materialize(linkStageNameStorage!) => linkStageName
+        false => existingCacheStage!
+        existingEntries -> each entry {
+            entry.name -> pathText => name
+            name == cacheStageName or name == codegenStageName or name == objectStageName or name == interfaceStageName or name == definitionStageName or name == importStageName or name == linkStageName
+                -> if { true => existingCacheStage! }
+        }
+        existingCacheStage! -> if {
+            continue
+        }
+        stageDirectory -> nativeLlStagePath(ordinal!, llvmStageStorage!) => llvmStage
+        stageDirectory -> nativeExecutableStagePath(ordinal!, executableStageStorage!) => executableStage
+        llvmStage -> file.createExclusive => llvmStatus
+        llvmStatus < 0 -> if {
+            "sollang: native build LLVM staging claim failed: $llvmStage" -> runtime.eprintln
+            -1 -> return
+        }
+        llvmStatus == 1 -> if {
+            executableStage -> file.createExclusive => executableStatus
+            executableStatus == 1 -> if { ordinal! -> return }
+            llvmStage -> removeNativeBuildStage -> unless { -1 -> return }
+            executableStatus < 0 -> if {
+                "sollang: native build executable staging claim failed: $executableStage" -> runtime.eprintln
+                -1 -> return
+            }
+        }
+    }
+    -1
+}
+
+publishNativeBuildStage stage: Text, destination: Text -> Bool uses Console, File {
+    file.AtomicReplaceRequest { temporary: stage, destination: destination } -> file.atomicReplace => published
+    not published -> if {
+        "sollang: native build publication failed: $destination" -> runtime.eprintln
+    }
+    published
+}
+
+reportNativeBuildFailureStages llvmStage: Text, executableStage: Text -> Unit uses Console {
+    "sollang: failed native build stages retained if present: llvm=$llvmStage executable=$executableStage" -> runtime.eprintln
+}
+
+finishNativeEmitterFailure emitCode: Int, llvmStage: Text, executableStage: Text -> Int uses Console, File {
+    false => frontendDiagnostic!
+    emitCode > 0 -> if { llvmStage -> relayEmitterDiagnostics => frontendDiagnostic! }
+    frontendDiagnostic! -> if {
+        llvmStage -> removeNativeBuildStages(executableStage)
+            -> unless { -1 -> return }
+        emitCode -> return
+    }
+    llvmStage -> reportNativeBuildFailureStages(executableStage)
+    emitCode
 }
 
 executableDirectory executable: Text -> Text {
@@ -445,143 +1147,492 @@ executableDirectory executable: Text -> Text {
     UIntSize(0) => index!
     index! < (executable -> len) -> while {
         executable -> byte(index!) => current
-        (current == 47 or current == 92) -> if {
+        current == 47 or current == 92 -> if {
             index! => lastSeparator!
             true => found!
         }
         index! + 1 => index!
     }
     found! -> if {
-        executable -> slice(UIntSize(0), lastSeparator!) => directory
+        lastSeparator! => directoryLength!
+        lastSeparator! == 0 -> if { 1 => directoryLength! }
+        lastSeparator! == 2 and (executable -> byte(UIntSize(1))) == ':'
+            -> if { 3 => directoryLength! }
+        executable -> slice(UIntSize(0), directoryLength!) => directory
         directory -> return
     }
     "."
 }
 
-executeNativeBuild sources: [Text; ~], output: Text, llvmHome: Text, stdlibOption: Text, optimization: Text, target: Int, hostTarget: Int, jobs: Text, keepTemps: Bool, quiet: Bool, emitterMode: Text, emitterArguments: [Text; ~], includeStdlibRoot: Bool -> Int uses Console, File, Process {
-    target == 2 -> if {
-        "sollang: native CLI wasm linking is not implemented yet" -> println
-        -1 -> return
-    }
-    target != hostTarget -> if {
-        "sollang: native CLI cross-target linking is not implemented yet; requested $(target -> nativeTargetName)" -> println
-        -1 -> return
-    }
+windowsDriveRelative value: Text -> Bool {
+    (value -> len) >= 2 and (value -> byte(UIntSize(1))) == ':'
+        -> unless { false -> return }
+    (value -> len) >= 3 -> unless { true -> return }
+    value -> byte(UIntSize(2)) => separator
+    separator != '/' and separator != '\\'
+}
 
-    Arena(0) => llvmPathStorage!
-    "$output.ll" -> materialize(llvmPathStorage!) => llvmPath
+nativeOutputName value: Text -> Text {
+    UIntSize(0) => start!
+    UIntSize(0) => index!
+    index! < (value -> len) -> while {
+        value -> byte(index!) => current
+        current == '/' or current == '\\' -> if { index! + 1 => start! }
+        index! + 1 => index!
+    }
+    value -> slice(start!, (value -> len) - start!)
+}
+
+asciiLower value: UInt8 -> UInt8 {
+    value >= 'A' and value <= 'Z' -> if { value + 32 } else { value }
+}
+
+asciiEqualsIgnoreCase left: Text, right: Text -> Bool {
+    (left -> len) == (right -> len) -> unless { false -> return }
+    UIntSize(0) => index!
+    index! < (left -> len) -> while {
+        left -> byte(index!) -> asciiLower => leftByte
+        right -> byte(index!) -> asciiLower => rightByte
+        leftByte != rightByte -> if { false -> return }
+        index! + 1 => index!
+    }
+    true
+}
+
+asciiEndsWithIgnoreCase value: Text, suffix: Text -> Bool {
+    (value -> len) >= (suffix -> len) -> unless { false -> return }
+    (value -> len) - (suffix -> len) => start
+    UIntSize(0) => index!
+    index! < (suffix -> len) -> while {
+        value -> byte(start + index!) -> asciiLower => left
+        suffix -> byte(index!) -> asciiLower => right
+        left != right -> if { false -> return }
+        index! + 1 => index!
+    }
+    true
+}
+
+nativeFileStem name: Text -> Text {
+    name -> len => end!
+    UIntSize(0) => index!
+    index! < (name -> len) -> while {
+        name -> byte(index!) == 46 -> if { index! => end! }
+        index! + 1 => index!
+    }
+    name -> slice(0, end!)
+}
+
+nativeLibraryFileName name: Text, target: Int, storage: mut Arena -> Text {
+    target == 0 -> if { "$name.dll" -> materialize(storage) } else { "lib$name.so" -> materialize(storage) }
+}
+
+defaultNativeLibraryOutput source: Text, target: Int, storage: mut Arena -> Text {
+    source -> nativeOutputName => name
+    name -> nativeFileStem => stem
+    source -> slice(0, (source -> len) - (name -> len)) => directory
+    target == 0 -> if { "$directory$stem.dll" -> materialize(storage) } else { "$(directory)lib$stem.so" -> materialize(storage) }
+}
+
+nativeLibraryInterfacePath output: Text, target: Int, storage: mut Arena -> Text {
+    output -> nativeOutputName => fileName
+    fileName -> nativeFileStem => stem
+    0 => skip!
+    target == 1 and (stem -> len) > 3
+        and (stem -> byte(0)) == 108 and (stem -> byte(1)) == 105 and (stem -> byte(2)) == 98
+        -> if { 3 => skip! }
+    stem -> slice(UIntSize(skip!), (stem -> len) - UIntSize(skip!)) => name
+    output -> slice(0, (output -> len) - (fileName -> len)) => directory
+    target -> nativeTargetName => targetName
+    "$directory$name.$targetName.slglib.json" -> materialize(storage)
+}
+
+nativeLibraryOutputValid output: Text, target: Int -> Bool uses Console {
+    output -> nativeOutputName => name
+    target == 0 -> if {
+        name -> asciiEndsWithIgnoreCase(".dll") -> unless {
+            "sollang: a windows-x64 library output must end with '.dll'" -> runtime.eprintln
+            false -> return
+        }
+    } else {
+        (name -> len) >= 3 and (name -> byte(0)) == 108 and (name -> byte(1)) == 105 and (name -> byte(2)) == 98
+            and (name -> len) >= 3 and (name -> byte((name -> len) - 3)) == 46
+            and (name -> byte((name -> len) - 2)) == 115 and (name -> byte((name -> len) - 1)) == 111
+            -> unless {
+                "sollang: a linux-x64 library output must use the conventional 'lib<name>.so' form" -> runtime.eprintln
+                false -> return
+            }
+    }
+    true
+}
+
+hasWindowsShortNameMarker name: Text -> Bool {
+    UIntSize(0) => index!
+    index! + 1 < (name -> len) -> while {
+        name -> byte(index!) == '~' -> if {
+            name -> byte(index! + 1) => next
+            next >= '0' and next <= '9' -> if { true -> return }
+        }
+        index! + 1 => index!
+    }
+    false
+}
+
+# File publication uses the shared 259-byte UTF-8 path contract.
+nativePublicationPathSupported value: Text -> Bool uses Console {
+    (value -> len) == 0 or (value -> len) > 259 -> if {
+        "sollang: native publication path must contain 1..259 UTF-8 bytes: $value" -> runtime.eprintln
+        false -> return
+    }
+    UIntSize(0) => index!
+    index! < (value -> len) -> while {
+        value -> byte(index!) == 0 -> if {
+            "sollang: native publication path contains NUL" -> runtime.eprintln
+            false -> return
+        }
+        index! + 1 => index!
+    }
+    true
+}
+
+# Reject unsupported or ambiguous destinations before claiming native stages.
+nativeOutputPathSafe output: Text, hostTarget: Int -> Bool uses Console, File {
+    output -> nativePublicationPathSupported -> unless { false -> return }
+    hostTarget != 0 -> if { true -> return }
+    output -> windowsDriveRelative -> if {
+        "sollang: output path is drive-relative and unsafe: $output" -> runtime.eprintln
+        false -> return
+    }
+    output -> nativeOutputName => name
+    (name -> len) > 0 -> unless {
+        "sollang: output path has no file name: $output" -> runtime.eprintln
+        false -> return
+    }
+    name -> byte((name -> len) - 1) => finalByte
+    finalByte == '.' or finalByte == ' ' -> if {
+        "sollang: output path has a trailing dot or space: $output" -> runtime.eprintln
+        false -> return
+    }
+    name -> asciiEndsWithIgnoreCase(".sollang-txn-lock")
+        -> if {
+            "sollang: output path uses a reserved staging lock name: $output" -> runtime.eprintln
+            false -> return
+        }
+    output -> path.fromText(path.Style.Windows) -> query -> when {
+        Ok(info) {
+            info.kind -> when {
+                File { }
+                Directory {
+                    "sollang: output path names an existing directory: $output" -> runtime.eprintln
+                    false -> return
+                }
+                Symlink {
+                    "sollang: output path names an unsupported filesystem object: $output" -> runtime.eprintln
+                    false -> return
+                }
+                Other {
+                    "sollang: output path names an unsupported filesystem object: $output" -> runtime.eprintln
+                    false -> return
+                }
+            }
+            info.canonical -> pathText -> nativeOutputName => canonicalName
+            name -> asciiEqualsIgnoreCase(canonicalName) -> unless {
+                "sollang: output path aliases a different existing file name: $output" -> runtime.eprintln
+                false -> return
+            }
+        }
+        # Path.query reports every native failure as "io". Confirm absence by
+        # enumerating the parent; an opaque failure is not proof of absence.
+        Err(error) {
+            name -> hasWindowsShortNameMarker -> if {
+                "sollang: output path may be an unresolved short-name alias: $output" -> runtime.eprintln
+                false -> return
+            }
+            output -> executableDirectory -> path.fromText(path.Style.Windows) -> directory.read -> when {
+                Ok(entries) {
+                    false => existingNameFound!
+                    entries -> each entry {
+                        entry.name -> pathText => existingName
+                        name -> asciiEqualsIgnoreCase(existingName) -> if {
+                            true => existingNameFound!
+                        }
+                    }
+                    existingNameFound! -> if {
+                        "sollang: output path exists but its identity cannot be verified: $output" -> runtime.eprintln
+                        false -> return
+                    }
+                }
+                Err(readError) {
+                    "sollang: output path parent cannot be inspected: $output" -> runtime.eprintln
+                    false -> return
+                }
+            }
+        }
+    }
+    true
+}
+
+validateNativeCodegenStage stage: Text -> Bool uses Console, File {
+    stage -> libraryInterfaces.readSourcePath -> when {
+        Err(code) {
+            "sollang: cannot read staged codegen units: $stage (E$code)" -> runtime.eprintln
+            false
+        }
+        Ok(owner) {
+            owner -> slice(0, owner -> len) -> codegenUnits.compilerStreamPayload -> codegenUnits.readStreamedUnits -> when {
+                Ok(units) { true }
+                Err(error) {
+                    "sollang: invalid codegen unit stream in staged LLVM: $stage" -> runtime.eprintln
+                    false
+                }
+            }
+        }
+    }
+}
+
+executeNativeBuildCore sources: [Text; ~], output: Text, llvmHome: Text, stdlibOption: Text, optimization: Text, target: Int, hostTarget: Int, jobs: Text, keepTemps: Bool, quiet: Bool, emitterMode: Text, emitterArguments: [Text; ~], includeStdlibRoot: Bool, sharedLibrary: Bool -> Int uses Console, File, Process, Environment {
+
     process.arguments() => arguments
     arguments[0] -> executableDirectory => compilerDirectory
     Arena(0) => stdlibRootStorage!
-    "" => stdlibRoot!
-    (stdlibOption -> len) > 0 -> if {
-        stdlibOption -> portableNativeOutput(stdlibRootStorage!) => stdlibRoot!
-    } else {
-        compilerDirectory -> stdlibNativePath(stdlibRootStorage!) => stdlibRoot!
+    stdlibRoot.resolve(stdlibOption, sources[0], compilerDirectory, path.nativeStyle()) -> when {
+        Ok(value) { value -> pathText -> portableNativeOutput(stdlibRootStorage!) }
+        Err(error) {
+            "sollang: $error" -> runtime.eprintln
+            -1 -> return
+        }
+    } => selectedStdlibRoot
+    Arena(0) => llvmPathStorage!
+    "$output.ll" -> materialize(llvmPathStorage!) => llvmPath
+    output -> nativeOutputPathSafe(hostTarget) -> unless { -1 -> return }
+    llvmPath -> nativeOutputPathSafe(hostTarget) -> unless { -1 -> return }
+    output -> executableDirectory => stageDirectory
+    Arena(0) => cacheDirectoryStorage!
+    "$stageDirectory/.sollang-cache" -> materialize(cacheDirectoryStorage!) => cacheDirectory
+    Arena(0) => cacheDestinationStorage!
+    output -> nativeOutputName => outputName
+    target -> nativeTargetName => cacheTarget
+    sharedLibrary -> if { ".library" } else { "" } => productSuffix
+    "$cacheDirectory/$(outputName).native-$(cacheTarget)$(optimization)$productSuffix.semantic" -> materialize(cacheDestinationStorage!) => cacheDestination
+    includeStdlibRoot -> if {
+        cacheDestination -> nativePublicationPathSupported
+            -> unless { -1 -> return }
+    }
+    Arena(0) => interfaceDestinationStorage!
+    output -> nativeLibraryInterfacePath(target, interfaceDestinationStorage!) => interfaceDestination
+    sharedLibrary -> if {
+        output -> nativeLibraryOutputValid(target) -> unless { -1 -> return }
+        interfaceDestination -> nativeOutputPathSafe(hostTarget)
+            -> unless { -1 -> return }
+    }
+    stageDirectory -> claimNativeBuildStages => stageOrdinal
+    stageOrdinal < 0 -> if { -1 -> return }
+    Arena(0) => llvmStageStorage!
+    stageDirectory -> nativeLlStagePath(stageOrdinal, llvmStageStorage!) => llvmStage
+    Arena(0) => executableStageStorage!
+    stageDirectory -> nativeExecutableStagePath(stageOrdinal, executableStageStorage!) => executableStage
+    Arena(0) => cacheStageStorage!
+    "$llvmStage.semantic" -> materialize(cacheStageStorage!) => cacheStage
+    Arena(0) => interfaceStageStorage!
+    "$llvmStage.slglib.json" -> materialize(interfaceStageStorage!) => interfaceStage
+    target == 0 -> if {
+        llvmHome -> nativeWindowsToolsAvailable(hostTarget)
+            -> unless {
+                llvmStage -> reportNativeBuildFailureStages(executableStage)
+                -1 -> return
+            }
     }
     [Text; ~] => emitArgv!
     emitArgv! -> push(arguments[0])
-    emitArgv! -> push(emitterMode)
+    includeStdlibRoot -> if {
+        sharedLibrary -> if {
+            target == 0 -> if { "windows-library-stdlib-cache" } else { "linux-library-stdlib-cache" }
+        } else {
+            target == 0 -> if { "windows-stdlib-cache" } else {
+                target == 1 -> if { "linux-stdlib-cache" } else { "wasm-stdlib-cache" }
+            }
+        } => cachedMode
+        emitArgv! -> push(cachedMode)
+        emitArgv! -> push(cacheDestination)
+        emitArgv! -> push(cacheStage)
+        emitArgv! -> push(optimization)
+        sharedLibrary -> if {
+            emitArgv! -> push(output -> nativeOutputName)
+            emitArgv! -> push(interfaceStage)
+        }
+    } else { emitArgv! -> push(emitterMode) }
     emitterArguments -> each emitterArgument { emitArgv! -> push(emitterArgument) }
-    includeStdlibRoot -> if { emitArgv! -> push(stdlibRoot!) }
+    includeStdlibRoot -> if { emitArgv! -> push(selectedStdlibRoot) }
     (jobs -> len) > 0 -> if {
         emitArgv! -> push("--jobs")
         emitArgv! -> push(jobs)
     }
     sources -> each source { emitArgv! -> push(source) }
-    process.RunToFileRequest { argv: emitArgv!, output: llvmPath } -> process.runToFile -> processFileCode => emitCode
+    process.Command { argv: emitArgv!, workingDirectoryValue: "", hasWorkingDirectory: false, environmentChanges: [process.EnvironmentChange; ~], inheritsEnvironment: true, standardInput: process.Input.Inherit, standardOutput: process.Output.Inherit, standardError: process.Output.Inherit } => emitCommand
+    emitCommand -> runToFile(llvmStage) -> processFileCode => emitCode
     emitCode != 0 -> if {
-        emitCode > 0 -> if { llvmPath -> relayEmitterDiagnostics }
-        emitCode -> return
+        emitCode -> finishNativeEmitterFailure(llvmStage, executableStage) -> return
+    }
+    includeStdlibRoot -> if {
+        llvmStage -> validateNativeCodegenStage -> unless {
+            llvmStage -> reportNativeBuildFailureStages(executableStage)
+            -1 -> return
+        }
+    }
+    includeStdlibRoot -> if {
+        cacheDirectory -> path.fromText(path.nativeStyle()) => cacheDirectoryPath
+        directory.create(cacheDirectoryPath) -> unless {
+            "sollang: cannot create semantic cache directory: $cacheDirectory" -> runtime.eprintln
+            llvmStage -> reportNativeBuildFailureStages(executableStage)
+            -1 -> return
+        }
     }
     Arena(0) => clangPathStorage!
     llvmHome -> nativeClangPath(hostTarget, clangPathStorage!) => clangPath
-    [clangPath, llvmPath, optimization, "-Wno-override-module", "-o", output; ~] => clangArgv!
-    target == 0 -> if {
-        clangArgv! -> push("-Xlinker")
-        clangArgv! -> push("/subsystem:console")
-        clangArgv! -> push("-lshell32")
-        clangArgv! -> push("-lws2_32")
-        clangArgv! -> push("-lbcrypt")
-    }
-    clangArgv! -> process.run -> processCode => clangCode
+    Arena(0) => objectStageStorage!
+    "$llvmStage.o" -> materialize(objectStageStorage!) => objectStage
+    target == 2 -> if {
+        Arena(0) => wasmLdStorage!
+        llvmHome -> toolchain.executablePath("wasm-ld", hostTarget, wasmLdStorage!) => wasmLd
+        clangPath -> toolchain.linkWasmBrowser(wasmLd, llvmStage, objectStage, executableStage, optimization)
+    } else { target == 1 -> if {
+            clangPath -> toolchain.linkLinux(llvmStage, objectStage, executableStage, optimization, hostTarget, sharedLibrary)
+        } else {
+            llvmHome -> linkNativeWindows(hostTarget, llvmStage, executableStage, optimization, jobs, sharedLibrary)
+    } } => clangCode
     clangCode != 0 -> if {
         "sollang: native linker failed with exit code $clangCode" -> println
+        llvmStage -> reportNativeBuildFailureStages(executableStage)
         clangCode -> return
     }
-    (keepTemps and not quiet) -> if { "Kept $llvmPath" -> println }
+    keepTemps -> if {
+        llvmStage -> publishNativeBuildStage(llvmPath)
+            -> unless {
+                llvmStage -> reportNativeBuildFailureStages(executableStage)
+                -1 -> return
+            }
+    }
+    executableStage -> publishNativeBuildStage(output) => executablePublished
+    not executablePublished -> if {
+        llvmStage -> reportNativeBuildFailureStages(executableStage)
+        -1 -> return
+    }
+    sharedLibrary -> if {
+        interfaceStage -> publishNativeBuildStage(interfaceDestination)
+            -> unless {
+                llvmStage -> reportNativeBuildFailureStages(executableStage)
+                -1 -> return
+            }
+    }
+    includeStdlibRoot -> if {
+        cacheStage -> semanticCache.publish(cacheDestination) -> when {
+            Err(code) {
+                "sollang: semantic cache publication failed with E$code; staged file: $cacheStage" -> runtime.eprintln
+                -1 -> return
+            }
+            Ok(published) {
+                not quiet -> if {
+                    "[semantic-cache] load-status $(published.loadStatus); reused $(published.reused)/$(published.total) sources; rejected $(published.rejected); uncached $(published.skipped); $cacheDestination" -> println
+                }
+            }
+        }
+    }
+    includeStdlibRoot -> if {
+        arguments[0] -> semanticCache.compilerIdentity -> when {
+            Err(code) { "sollang: codegen cache compiler identity failed with E$code" -> runtime.eprintln
+                -1 -> return }
+            Ok(value) { value }
+        } => codegenCompiler
+        semanticGenerations.CompilationIdentity { compiler: codegenCompiler, target: UInt64(target), configuration: optimization -> semanticCache.configurationIdentity } => codegenIdentity
+        Arena(0) => codegenDestinationStorage!
+        cacheDestination -> codegenStore.location(codegenDestinationStorage!) => codegenDestination
+        Arena(0) => codegenStageStorage!
+        "$llvmStage.cgu" -> materialize(codegenStageStorage!) => codegenStage
+        keepTemps -> if { llvmPath } else { llvmStage } => codegenSourcePath
+        codegenSourcePath -> file.mapText => codegenSource
+        codegenSource -> slice(0, codegenSource -> len) -> codegenUnits.compilerStreamPayload -> codegenStore.publish(codegenStage, codegenDestination, codegenIdentity) -> when {
+            Err(code) { "sollang: codegen cache publication failed with E$code; staged file: $codegenStage" -> runtime.eprintln
+                -1 -> return }
+            Ok(published) { not quiet -> if {
+                    "[codegen-cache] reused $(published.reused)/$(published.total) units; $codegenDestination" -> println
+            } }
+        }
+    }
+    not keepTemps -> if {
+        llvmStage -> removeNativeBuildStage -> unless {
+            llvmStage -> reportNativeBuildFailureStages(executableStage)
+            -1 -> return
+        }
+    }
+    target != 0 -> if {
+        objectStage -> removeNativeBuildStage -> unless { -1 -> return }
+    }
+    keepTemps and not quiet -> if { "Kept $llvmPath" -> println }
     not quiet -> if { "Wrote $output" -> println }
     0
 }
 
-executeNativePathBuild sources: [path.Path; ~], output: Text, llvmHome: Text, stdlibOption: Text, optimization: Text, target: Int, hostTarget: Int, jobs: Text, keepTemps: Bool, quiet: Bool -> Int uses Console, File, Process {
-    target == 2 -> if {
-        "sollang: native CLI wasm linking is not implemented yet" -> println
-        -1 -> return
+executeNativeBuild sources: [Text; ~], output: Text, llvmHome: Text, stdlibOption: Text, optimization: Text, target: Int, hostTarget: Int, jobs: Text, keepTemps: Bool, quiet: Bool, emitterMode: Text, emitterArguments: [Text; ~], includeStdlibRoot: Bool, sharedLibrary: Bool -> Int uses Console, File, Process, Environment {
+    Arena(0) => interfacePathStorage!
+    output -> nativeLibraryInterfacePath(target, interfacePathStorage!) => interfacePath
+    Arena(0) => interfaceLockStorage!
+    interfacePath -> nativeOutputLockPath(interfaceLockStorage!) => interfaceLock
+    sharedLibrary -> if {
+        output -> nativeLibraryOutputValid(target) -> unless { -1 -> return }
+        interfacePath -> nativeOutputPathSafe(hostTarget)
+            -> unless { -1 -> return }
     }
-    target != hostTarget -> if {
-        "sollang: native CLI cross-target linking is not implemented yet; requested $(target -> nativeTargetName)" -> println
-        -1 -> return
-    }
-
     Arena(0) => llvmPathStorage!
     "$output.ll" -> materialize(llvmPathStorage!) => llvmPath
-    process.arguments() => arguments
-    arguments[0] -> executableDirectory => compilerDirectory
-    Arena(0) => stdlibRootStorage!
-    "" => stdlibRoot!
-    (stdlibOption -> len) > 0 -> if {
-        stdlibOption -> portableNativeOutput(stdlibRootStorage!) => stdlibRoot!
-    } else {
-        compilerDirectory -> stdlibNativePath(stdlibRootStorage!) => stdlibRoot!
+    output -> nativeOutputPathSafe(hostTarget) -> unless { -1 -> return }
+    llvmPath -> nativeOutputPathSafe(hostTarget) -> unless { -1 -> return }
+    Arena(0) => executableLockStorage!
+    output -> nativeOutputLockPath(executableLockStorage!) => executableLock
+    Arena(0) => llvmLockStorage!
+    llvmPath -> nativeOutputLockPath(llvmLockStorage!) => llvmLock
+    executableLock -> claimNativeBuildOutputLocks(llvmLock)
+        -> unless { -1 -> return }
+    sharedLibrary -> if {
+        interfaceLock -> file.createExclusive => interfaceStatus
+        interfaceStatus != 1 -> if {
+            "sollang: native build output lock is busy: $interfaceLock" -> runtime.eprintln
+            executableLock -> removeNativeBuildStages(llvmLock)
+                -> unless { -1 -> return }
+            -1 -> return
+        }
     }
-    [arguments[0], target -> nativeCliTargetMode, stdlibRoot!; ~] => emitArgv!
-    (jobs -> len) > 0 -> if {
-        emitArgv! -> push("--jobs")
-        emitArgv! -> push(jobs)
-    }
+    sources -> executeNativeBuildCore(output, llvmHome, stdlibOption, optimization, target, hostTarget, jobs, keepTemps, quiet, emitterMode, emitterArguments, includeStdlibRoot, sharedLibrary) => result
+    true => interfaceReleased!
+    sharedLibrary -> if { interfaceLock -> removeNativeBuildStage => interfaceReleased! }
+    executableLock -> removeNativeBuildStages(llvmLock)
+        -> unless { -1 -> return }
+    not interfaceReleased! -> if { -1 -> return }
+    result
+}
+
+executeNativePathBuild sources: [path.Path; ~], output: Text, llvmHome: Text, stdlibOption: Text, optimization: Text, target: Int, hostTarget: Int, jobs: Text, keepTemps: Bool, quiet: Bool, sharedLibrary: Bool -> Int uses Console, File, Process, Environment {
+    [Text; ~] => sourceTexts!
     0 => sourceIndex!
     sourceIndex! < (sources -> len) -> while {
         sources -> pathTextAt(sourceIndex!) => source
-        emitArgv! -> push(source)
+        sourceTexts! -> push(source)
         sourceIndex! + 1 => sourceIndex!
     }
-    process.RunToFileRequest { argv: emitArgv!, output: llvmPath } -> process.runToFile -> processFileCode => emitCode
-    emitCode != 0 -> if {
-        emitCode > 0 -> if { llvmPath -> relayEmitterDiagnostics }
-        emitCode -> return
-    }
-    Arena(0) => clangPathStorage!
-    llvmHome -> nativeClangPath(hostTarget, clangPathStorage!) => clangPath
-    [clangPath, llvmPath, optimization, "-Wno-override-module", "-o", output; ~] => clangArgv!
-    target == 0 -> if {
-        clangArgv! -> push("-Xlinker")
-        clangArgv! -> push("/subsystem:console")
-        clangArgv! -> push("-lshell32")
-        clangArgv! -> push("-lws2_32")
-        clangArgv! -> push("-lbcrypt")
-    }
-    clangArgv! -> process.run -> processCode => clangCode
-    clangCode != 0 -> if {
-        "sollang: native linker failed with exit code $clangCode" -> println
-        clangCode -> return
-    }
-    (keepTemps and not quiet) -> if { "Kept $llvmPath" -> println }
-    not quiet -> if { "Wrote $output" -> println }
-    0
+    [Text; ~] => emitterArguments
+    sourceTexts! -> executeNativeBuild(output, llvmHome, stdlibOption, optimization, target, hostTarget, jobs, keepTemps, quiet, target -> nativeCliTargetMode, emitterArguments, true, sharedLibrary)
 }
 
 executeNativeProgram output: Text, programArguments: [Text; ~] -> Int uses Process {
     [Text; ~] => runArgv!
     runArgv! -> push(output)
     programArguments -> each programArgument { runArgv! -> push(programArgument) }
-    runArgv! -> process.run -> processCode
+    process.Command { argv: runArgv!, workingDirectoryValue: "", hasWorkingDirectory: false, environmentChanges: [process.EnvironmentChange; ~], inheritsEnvironment: true, standardInput: process.Input.Inherit, standardOutput: process.Output.Inherit, standardError: process.Output.Inherit } => runCommand
+    runCommand -> run -> processCode
 }
 
-runNativePathCli sources: [path.Path; ~], defaultSource: Text, outputOption: Text, llvmHome: Text, stdlibRoot: Text, optimization: Text, target: Int, hostTarget: Int, jobs: Text, keepTemps: Bool, runAfterBuild: Bool, programArguments: [Text; ~] -> Int uses Console, File, Process {
+runNativePathCli sources: [path.Path; ~], defaultSource: Text, outputOption: Text, llvmHome: Text, stdlibRoot: Text, optimization: Text, target: Int, hostTarget: Int, jobs: Text, keepTemps: Bool, runAfterBuild: Bool, programArguments: [Text; ~], sharedLibrary: Bool -> Int uses Console, File, Process, Environment {
     Arena(0) => outputStorage!
     (outputOption -> len) > 0 -> if {
-        sources -> executeNativePathBuild(outputOption, llvmHome, stdlibRoot, optimization, target, hostTarget, jobs, keepTemps, runAfterBuild) => buildCode
+        sources -> executeNativePathBuild(outputOption, llvmHome, stdlibRoot, optimization, target, hostTarget, jobs, keepTemps, runAfterBuild, sharedLibrary) => buildCode
         buildCode != 0 -> if {
             buildCode
         } else {
@@ -590,8 +1641,10 @@ runNativePathCli sources: [path.Path; ~], defaultSource: Text, outputOption: Tex
             } else { 0 }
         }
     } else {
-        defaultSource -> defaultNativeOutput(target, outputStorage!) => output
-        sources -> executeNativePathBuild(output, llvmHome, stdlibRoot, optimization, target, hostTarget, jobs, keepTemps, runAfterBuild) => buildCode
+        sharedLibrary -> if {
+            defaultSource -> defaultNativeLibraryOutput(target, outputStorage!)
+        } else { defaultSource -> defaultNativeOutput(target, outputStorage!) } => output
+        sources -> executeNativePathBuild(output, llvmHome, stdlibRoot, optimization, target, hostTarget, jobs, keepTemps, runAfterBuild, sharedLibrary) => buildCode
         buildCode != 0 -> if {
             buildCode
         } else {
@@ -602,112 +1655,231 @@ runNativePathCli sources: [path.Path; ~], defaultSource: Text, outputOption: Tex
     }
 }
 
-runNativeSelectedProduct projectOption: Text, projectInput: cliProject.ProjectInput, includeDependencies: Bool, locked: Bool, outputOption: Text, llvmHome: Text, stdlibRoot: Text, optimization: Text, target: Int, hostTarget: Int, jobs: Text, keepTemps: Bool, runAfterBuild: Bool, programArguments: [Text; ~] -> Int uses Console, File, Process {
-    [path.Path; ~] => productSources!
-    productSources! -> push(projectInput.source -> path.fromText(path.nativeStyle()))
-    [path.Path; ~] => packageManifests!
-    [path.Path; ~] => packageNames!
-    [path.Path; ~] => packageVersions!
-    0 => dependencyStatus!
-    includeDependencies -> if {
-        hostTarget == 0 -> if { path.Style.Windows } else { path.Style.Posix } => hostStyle
-        projectOption -> cliProject.resolvePathGraph(productSources!, packageManifests!, packageNames!, packageVersions!, hostStyle) => dependencyStatus!
-        dependencyStatus! == 0 -> if {
-            packageManifests! -> cliLock.ensure(packageNames!, packageVersions!, locked, false, hostStyle) => dependencyStatus!
+runNativeWorkspaceProduct workspace: ref cliWorkspace.WorkspaceInput, productOption: Text, locked: Bool, outputOption: Text, llvmHome: Text, stdlibRoot: Text, optimization: Text, target: Int, hostTarget: Int, jobs: Text, keepTemps: Bool, runAfterBuild: Bool, programArguments: [Text; ~], sharedLibrary: Bool -> Int uses Console, File, Process, Environment {
+    hostTarget == 0 -> if { path.Style.Windows } else { path.Style.Posix } => hostStyle
+    workspace.sourceDirectory -> cliLock.destinationAt(hostStyle) => destination
+    Arena(0) => snapshotStorage!
+    destination -> cliLock.requireSnapshot(locked, snapshotStorage!) => snapshot
+    snapshot.status != 0 -> if {
+        "sollang: $(snapshot.diagnostic)" -> runtime.eprintln
+        1 -> return
+    }
+    Arena(0) => manifestStorage!
+    Arena(0) => rootStorage!
+    Arena(0) => nameStorage!
+    workspace.projectOption -> cliProject.load(productOption, manifestStorage!, rootStorage!, nameStorage!) => input
+    input.status != 0 -> if {
+        "sollang: $(input.diagnostic)" -> runtime.eprintln
+        1 -> return
+    }
+    [path.Path; ~] => manifests!
+    [path.Path; ~] => names!
+    [path.Path; ~] => versions!
+    Arena(0) => graphStorage!
+    workspace.projectOption -> cliProject.resolveWorkspaceGraph(workspace.memberManifests, workspace.memberOrder, manifests!, names!, versions!, hostStyle, graphStorage!) => graph
+    graph.status != 0 -> if {
+        "sollang: $(graph.diagnostic)" -> runtime.eprintln
+        1 -> return
+    }
+    Arena(0) => lockStorage!
+    workspace.sourceDirectory -> cliLock.ensureAt(manifests!, names!, versions!, locked, hostStyle, lockStorage!) => lock
+    lock.status != 0 -> if {
+        "sollang: $(lock.diagnostic)" -> runtime.eprintln
+        1 -> return
+    }
+    Arena(0) => sourceStorage!
+    input.source -> cliSources.loadForTarget(manifests!, names!, target -> nativeTargetName, hostStyle, sourceStorage!) => sources
+    sources.status != 0 -> if {
+        "sollang: $(sources.diagnostic)" -> runtime.eprintln
+        1 -> return
+    }
+    (outputOption -> len) > 0 -> if {
+        sources.sources -> runNativePathCli(input.source, outputOption, llvmHome, stdlibRoot, optimization, target, hostTarget, jobs, keepTemps, runAfterBuild, programArguments, sharedLibrary) -> return
+    }
+    hostTarget == 0 -> if { "\\" } else { "/" } => separator
+    workspace.sourceDirectory => workspaceDirectory
+    target -> nativeTargetName => targetName
+    names![0] -> pathText => packageName
+    input.productName => productName
+    target == 0 -> if { ".exe" } else { target == 2
+            -> if { ".wasm" } else { "" } } => suffix
+    Arena(0) => buildStorage!
+    "$workspaceDirectory$(separator)build" -> materialize(buildStorage!) => buildDirectory
+    Arena(0) => targetStorage!
+    "$buildDirectory$separator$targetName" -> materialize(targetStorage!) => targetDirectory
+    Arena(0) => packageStorage!
+    "$targetDirectory$separator$packageName" -> materialize(packageStorage!) => packageDirectory
+    (buildDirectory -> ensureDirectory) and (targetDirectory -> ensureDirectory) and (packageDirectory -> ensureDirectory)
+        -> unless {
+            "sollang: workspace output directory could not be created" -> runtime.eprintln
+            1 -> return
         }
-    }
-    dependencyStatus! != 0 -> if {
-        dependencyStatus! => dependencyCode
-        "sollang: native project dependency graph failed (status $dependencyCode)" -> println
-        1
-    } else {
-        productSources! -> runNativePathCli(projectInput.source, outputOption, llvmHome, stdlibRoot, optimization, target, hostTarget, jobs, keepTemps, runAfterBuild, programArguments)
-    }
+    Arena(0) => outputStorage!
+    sharedLibrary -> if {
+        Arena(0) => fileNameStorage!
+        productName -> nativeLibraryFileName(target, fileNameStorage!) => fileName
+        "$packageDirectory$separator$fileName" -> materialize(outputStorage!)
+    } else { "$packageDirectory$separator$productName$suffix" -> materialize(outputStorage!) } => output
+    sources.sources -> runNativePathCli(input.source, output, llvmHome, stdlibRoot, optimization, target, hostTarget, jobs, keepTemps, runAfterBuild, programArguments, sharedLibrary)
 }
 
-runNativeProjectDirectory projectOption: Text, projectInput: cliProject.ProjectInput, sourceDirectory: Text, includeDependencies: Bool, locked: Bool, outputOption: Text, llvmHome: Text, stdlibRoot: Text, optimization: Text, target: Int, hostTarget: Int, jobs: Text, keepTemps: Bool, runAfterBuild: Bool, programArguments: [Text; ~] -> Int uses Console, File, Process {
-    sourceDirectory -> path.fromText(path.nativeStyle()) => projectSourceRoot
-    projectSourceRoot -> sourceRoot.discoverDirect => projectSources!
+runNativeProjectSourceGraph projectOption: Text, projectInput: cliProject.ProjectInput, locked: Bool, outputOption: Text, llvmHome: Text, stdlibRoot: Text, optimization: Text, target: Int, hostTarget: Int, jobs: Text, keepTemps: Bool, runAfterBuild: Bool, programArguments: [Text; ~], sharedLibrary: Bool -> Int uses Console, File, Process, Environment {
+    hostTarget == 0 -> if { path.Style.Windows } else { path.Style.Posix } => hostStyle
+    [path.Path; ~] => graphRoots!
     [path.Path; ~] => packageManifests!
     [path.Path; ~] => packageNames!
     [path.Path; ~] => packageVersions!
-    0 => dependencyStatus!
-    (projectSources! -> len) > 0 -> if {
-        includeDependencies -> if {
-            hostTarget == 0 -> if { path.Style.Windows } else { path.Style.Posix } => hostStyle
-            projectOption -> cliProject.resolvePathGraph(projectSources!, packageManifests!, packageNames!, packageVersions!, hostStyle) => dependencyStatus!
-            dependencyStatus! == 0 -> if {
-                packageManifests! -> cliLock.ensure(packageNames!, packageVersions!, locked, false, hostStyle) => dependencyStatus!
-            }
-        }
+    Arena(0) => graphStorage!
+    projectOption -> cliProject.resolvePathGraph(graphRoots!, packageManifests!, packageNames!, packageVersions!, hostStyle, graphStorage!) => graph
+    graph.status != 0 -> if {
+        "sollang: $(graph.diagnostic)" -> runtime.eprintln
+        1 -> return
     }
-    (projectSources! -> len) == 0 -> if {
+    packageManifests! -> cliLock.ensure(packageNames!, packageVersions!, locked, false, hostStyle) => dependencyStatus
+    dependencyStatus != 0 -> if {
+        "sollang: native project dependency graph failed (status $dependencyStatus)" -> println
+        1 -> return
+    }
+    Arena(0) => sourceStorage!
+    projectInput.source -> cliSources.loadForTarget(packageManifests!, packageNames!, target -> nativeTargetName, hostStyle, sourceStorage!) => sources
+    sources.status != 0 -> if {
+        "sollang: $(sources.diagnostic)" -> runtime.eprintln
+        1 -> return
+    }
+    sources.sources -> runNativePathCli(projectInput.source, outputOption, llvmHome, stdlibRoot, optimization, target, hostTarget, jobs, keepTemps, runAfterBuild, programArguments, sharedLibrary)
+}
+
+runNativeSelectedProduct projectOption: Text, projectInput: cliProject.ProjectInput, includeDependencies: Bool, locked: Bool, outputOption: Text, llvmHome: Text, stdlibRoot: Text, optimization: Text, target: Int, hostTarget: Int, jobs: Text, keepTemps: Bool, runAfterBuild: Bool, programArguments: [Text; ~], sharedLibrary: Bool -> Int uses Console, File, Process, Environment {
+    includeDependencies -> if {
+        projectOption -> runNativeProjectSourceGraph(projectInput, locked, outputOption, llvmHome, stdlibRoot, optimization, target, hostTarget, jobs, keepTemps, runAfterBuild, programArguments, sharedLibrary) -> return
+    }
+    [path.Path; ~] => productSources!
+    productSources! -> push(projectInput.source -> path.fromText(path.nativeStyle()))
+    productSources! -> runNativePathCli(projectInput.source, outputOption, llvmHome, stdlibRoot, optimization, target, hostTarget, jobs, keepTemps, runAfterBuild, programArguments, sharedLibrary)
+}
+
+runNativeProjectDirectory projectOption: Text, projectInput: cliProject.ProjectInput, sourceDirectory: Text, includeDependencies: Bool, locked: Bool, outputOption: Text, llvmHome: Text, stdlibRoot: Text, optimization: Text, target: Int, hostTarget: Int, jobs: Text, keepTemps: Bool, runAfterBuild: Bool, programArguments: [Text; ~], sharedLibrary: Bool -> Int uses Console, File, Process, Environment {
+    includeDependencies -> if {
+        projectOption -> runNativeProjectSourceGraph(projectInput, locked, outputOption, llvmHome, stdlibRoot, optimization, target, hostTarget, jobs, keepTemps, runAfterBuild, programArguments, sharedLibrary) -> return
+    }
+    sourceDirectory -> path.fromText(path.nativeStyle()) => projectSourceRoot
+    projectSourceRoot -> sourceRoot.discoverDirect => projectSources
+    (projectSources -> len) == 0 -> if {
         "sollang: project source root contains no .slg files" -> println
-        1
-    } else {
-        dependencyStatus! != 0 -> if {
-            dependencyStatus! => dependencyCode
-            "sollang: native project dependency graph failed (status $dependencyCode)" -> println
-            1
-        } else {
-            projectSources! -> runNativePathCli(projectInput.source, outputOption, llvmHome, stdlibRoot, optimization, target, hostTarget, jobs, keepTemps, runAfterBuild, programArguments)
-        }
+        1 -> return
     }
+    projectSources -> runNativePathCli(projectInput.source, outputOption, llvmHome, stdlibRoot, optimization, target, hostTarget, jobs, keepTemps, runAfterBuild, programArguments, sharedLibrary)
 }
 
 runNativeResolve hostTarget: Int -> Int uses Console, File, Process {
     process.arguments() => arguments
-    arguments -> len => argumentCount
     "" => projectOption!
-    "" => invalidOption!
-    0 => status!
+    "" => workspaceOption!
+    false => hasProject!
+    false => hasWorkspace!
     UIntSize(2) => index!
-    index! < argumentCount -> while {
-        arguments[index!] -> textEquals("--project") -> if {
-            index! + 1 < argumentCount -> if {
+    index! < (arguments -> len) -> while {
+        arguments[index!] => argument
+        argument == "--project" or argument == "--workspace"
+            -> if {
+                index! + 1 >= (arguments -> len) -> if {
+                    "sollang: missing value for $argument" -> runtime.eprintln
+                    1 -> return
+                }
                 index! + 1 => index!
-                arguments[index!] => projectOption!
-            } else { 1 => status! }
-        } else {
-            arguments[index!] -> textEquals("--workspace") -> if {
-                2 => status!
+                argument == "--project" -> if {
+                    arguments[index!] => projectOption!
+                    true => hasProject!
+                } else {
+                    arguments[index!] => workspaceOption!
+                    true => hasWorkspace!
+                }
             } else {
-                arguments[index!] => invalidOption!
-                3 => status!
+                "sollang: unknown resolve option '$argument'; usage: sollang resolve [--project <path> | --workspace <path>]" -> runtime.eprintln
+                1 -> return
             }
-        }
         index! + 1 => index!
     }
-    status! != 0 -> if {
-        status! == 3 -> if {
-            "sollang: unknown resolve option '$(invalidOption!)'; usage: sollang resolve [--project <path> | --workspace <path>]" -> runtime.eprintln
-        } else {
-            "sollang: invalid or not-yet-native resolve option (status $(status!))" -> runtime.eprintln
-        }
+    hasProject! and hasWorkspace! -> if {
+        "sollang: --project cannot be combined with --workspace" -> runtime.eprintln
         1 -> return
     }
-    (projectOption! -> len) == 0 -> if {
-        "sollang: resolve currently requires --project <path>" -> println
-        1 -> return
-    }
-
     hostTarget == 0 -> if { path.Style.Windows } else { path.Style.Posix } => hostStyle
-    [path.Path; ~] => sources!
+    Arena(0) => projectDiscoveryStorage!
+    Arena(0) => workspaceDiscoveryStorage!
+    not hasProject! and not hasWorkspace! -> if {
+        "." -> manifestEntry.findFrom("sollang.project", hostStyle, projectDiscoveryStorage!) -> when {
+            Ok(found) {
+                found -> when {
+                    Some(value) {
+                        value -> pathText -> materialize(projectDiscoveryStorage!) => projectOption!
+                        true => hasProject!
+                    }
+                    None { }
+                }
+            }
+            Err(error) { "sollang: $error" -> runtime.eprintln
+                1 -> return }
+        }
+        "." -> manifestEntry.findFrom("sollang.workspace", hostStyle, workspaceDiscoveryStorage!) -> when {
+            Ok(found) {
+                found -> when {
+                    Some(value) {
+                        value -> pathText -> materialize(workspaceDiscoveryStorage!) => workspaceOption!
+                        true => hasWorkspace!
+                        false => hasProject!
+                    }
+                    None { }
+                }
+            }
+            Err(error) { "sollang: $error" -> runtime.eprintln
+                1 -> return }
+        }
+    }
+    not hasProject! and not hasWorkspace! -> if {
+        "sollang: no sollang.project or sollang.workspace was found" -> runtime.eprintln
+        1 -> return
+    }
     [path.Path; ~] => packageManifests!
     [path.Path; ~] => packageNames!
     [path.Path; ~] => packageVersions!
-    projectOption! -> cliProject.resolvePathGraph(sources!, packageManifests!, packageNames!, packageVersions!, hostStyle) => graphStatus
-    graphStatus != 0 -> if {
-        "sollang: native project dependency graph failed (status $graphStatus)" -> println
+    Arena(0) => graphStorage!
+    Arena(0) => workspaceManifestStorage!
+    Arena(0) => workspaceProjectStorage!
+    "" => rootDirectory!
+    hasWorkspace! -> if {
+        workspaceOption! -> cliWorkspace.loadForResolution(workspaceManifestStorage!, workspaceProjectStorage!) => input
+        input.status != 0 -> if {
+            "sollang: $(input.diagnostic)" -> runtime.eprintln
+            1 -> return
+        }
+        input.sourceDirectory => rootDirectory!
+        input.projectOption -> cliProject.resolveWorkspaceGraph(input.memberManifests, input.memberOrder, packageManifests!, packageNames!, packageVersions!, hostStyle, graphStorage!)
+    } else {
+        projectOption! -> cliProject.resolveGraph(packageManifests!, packageNames!, packageVersions!, hostStyle, graphStorage!)
+    } => graph
+    graph.status != 0 -> if {
+        "sollang: $(graph.diagnostic)" -> runtime.eprintln
         1 -> return
     }
-    packageManifests! -> cliLock.ensure(packageNames!, packageVersions!, false, true, hostStyle) => lockStatus
-    lockStatus != 0 -> if {
-        "sollang: native package lock failed (status $lockStatus)" -> println
+    hasProject! -> if {
+        ".." -> path.fromText(hostStyle) => parentName
+        packageManifests![0] -> joinDiscovered(parentName) -> absolute -> when {
+            Ok(value) { value }
+            Err(error) { "sollang: $error" -> runtime.eprintln
+                1 -> return }
+        }
+    } else { rootDirectory! -> path.fromText(hostStyle) } => rootDirectoryPath
+    rootDirectoryPath -> pathText => resolvedRootDirectory
+    resolvedRootDirectory -> cliLock.ensureAt(packageManifests!, packageNames!, packageVersions!, false, hostStyle, graphStorage!) => lockResult
+    lockResult.status != 0 -> if {
+        (lockResult.diagnostic -> len) > 0 -> if {
+            "sollang: $(lockResult.diagnostic)" -> runtime.eprintln
+        } else { "sollang: native package lock failed (status $(lockResult.status))" -> runtime.eprintln }
         1 -> return
     }
-    packageManifests! -> cliLock.destination(hostStyle) => lockPath
-    path.pathText(lockPath) => lockPathText
+    resolvedRootDirectory -> cliLock.destinationAt(hostStyle) => lockPath
+    lockPath -> pathText => lockPathText
     packageManifests! -> len => packageCount
     "Resolved $packageCount package(s) into $lockPathText" -> println
     0
@@ -733,8 +1905,8 @@ testTargetName target: Int -> Text {
 }
 
 testEmitterMode target: Int -> Text {
-    target == 0 -> if { "test-windows" -> return }
-    "test-linux"
+    target == 0 -> if { "test-windows-stdlib" -> return }
+    "test-linux-stdlib"
 }
 
 testOutputRoot projectDirectory: Text, explicitSources: [Text; ~] -> Text {
@@ -755,17 +1927,18 @@ testOutputName projectName: Text, explicitSources: [Text; ~] -> Text {
     UIntSize(0) => index!
     index! < sourceLength -> while {
         source -> byte(index!) => current
-        (current == 47 or current == 92) -> if { index! + 1 => nameStart! }
+        current == 47 or current == 92 -> if { index! + 1 => nameStart! }
         index! + 1 => index!
     }
     sourceLength => nameEnd!
     sourceLength >= 4 -> if {
-        ((source -> byte(sourceLength - 4)) == 46
+        (source -> byte(sourceLength - 4)) == 46
             and (source -> byte(sourceLength - 3)) == 115
             and (source -> byte(sourceLength - 2)) == 108
-            and (source -> byte(sourceLength - 1)) == 103) -> if {
-            sourceLength - 4 => nameEnd!
-        }
+            and (source -> byte(sourceLength - 1)) == 103
+            -> if {
+                sourceLength - 4 => nameEnd!
+            }
     }
     source -> slice(nameStart!, nameEnd! - nameStart!)
 }
@@ -788,38 +1961,42 @@ runNativeTest hostTarget: Int -> Int uses Console, File, Process, Environment {
     UIntSize(2) => index!
     index! < (arguments -> len) -> while {
         arguments[index!] => argument
-        ((argument -> textEquals("--project")) or (argument -> textEquals("--llvm")) or (argument -> textEquals("--stdlib")) or (argument -> textEquals("--target")) or (argument -> textEquals("--filter")) or (argument -> textEquals("--jobs"))) -> if {
-            ((argument -> textEquals("--filter")) and filterSpecified!) -> if {
-                "sollang: --filter may be specified only once" -> println
-                1 -> return
-            }
-            index! + 1 < (arguments -> len) -> if {
-                index! + 1 => index!
-                argument -> textEquals("--project") -> if { arguments[index!] => projectOption! }
-                argument -> textEquals("--llvm") -> if { arguments[index!] => llvmHome! }
-                argument -> textEquals("--stdlib") -> if { arguments[index!] => stdlibOption! }
-                argument -> textEquals("--target") -> if { arguments[index!] -> parseNativeTarget => target! }
-                argument -> textEquals("--filter") -> if {
-                    arguments[index!] => filter!
-                    true => filterSpecified!
+        (argument -> textEquals("--project")) or (argument -> textEquals("--llvm")) or (argument -> textEquals("--stdlib")) or (argument -> textEquals("--target")) or (argument -> textEquals("--filter")) or (argument -> textEquals("--jobs"))
+            -> if {
+                (argument -> textEquals("--filter")) and filterSpecified!
+                    -> if {
+                        "sollang: --filter may be specified only once" -> println
+                        1 -> return
+                    }
+                index! + 1 < (arguments -> len) -> if {
+                    index! + 1 => index!
+                    argument -> textEquals("--project") -> if { arguments[index!] => projectOption! }
+                    argument -> textEquals("--llvm") -> if { arguments[index!] => llvmHome! }
+                    argument -> textEquals("--stdlib") -> if { arguments[index!] => stdlibOption! }
+                    argument -> textEquals("--target") -> if { arguments[index!] -> parseNativeTarget => target! }
+                    argument -> textEquals("--filter") -> if {
+                        arguments[index!] => filter!
+                        true => filterSpecified!
+                    }
+                    argument -> textEquals("--jobs") -> if { arguments[index!] => jobs! }
+                } else {
+                    argument -> textEquals("--filter") -> if {
+                        "sollang: missing value for --filter" -> println
+                        1 -> return
+                    } else { 1 => status! }
                 }
-                argument -> textEquals("--jobs") -> if { arguments[index!] => jobs! }
             } else {
-                argument -> textEquals("--filter") -> if {
-                    "sollang: missing value for --filter" -> println
-                    1 -> return
-                } else { 1 => status! }
+                (argument -> textEquals("-O0")) or (argument -> textEquals("-O1")) or (argument -> textEquals("-O2")) or (argument -> textEquals("-O3"))
+                    -> if {
+                        argument => optimization!
+                    } else {
+                        (argument -> len) > 0 and (argument -> byte(UIntSize(0))) == 45
+                            -> if {
+                                argument => invalidOption!
+                                2 => status!
+                            } else { explicitSources! -> push(argument) }
+                    }
             }
-        } else {
-            ((argument -> textEquals("-O0")) or (argument -> textEquals("-O1")) or (argument -> textEquals("-O2")) or (argument -> textEquals("-O3"))) -> if {
-                argument => optimization!
-            } else {
-                (argument -> len) > 0 and (argument -> byte(UIntSize(0))) == 45 -> if {
-                    argument => invalidOption!
-                    2 => status!
-                } else { explicitSources! -> push(argument) }
-            }
-        }
         index! + 1 => index!
     }
     status! != 0 -> if {
@@ -847,7 +2024,7 @@ runNativeTest hostTarget: Int -> Int uses Console, File, Process, Environment {
     (projectOption! -> len) > 0 -> if {
         projectOption! -> cliProject.load("", projectManifestStorage!, projectRootStorage!, projectNameStorage!) => projectInput
         projectInput.status != 0 -> if {
-            "sollang: invalid project manifest or product selection (status $(projectInput.status))" -> println
+            "sollang: $(projectInput.diagnostic)" -> runtime.eprintln
             1 -> return
         }
         projectInput.projectDirectory => projectDirectory!
@@ -870,30 +2047,26 @@ runNativeTest hostTarget: Int -> Int uses Console, File, Process, Environment {
             sourcePaths! -> push(current)
         }
     }
-    ((sourcePaths! -> len) == 0 and (explicitSources! -> len) == 0) -> if {
-        "sollang: no tests found; declare a zero-input Bool function whose name starts with 'test_'" -> println
-        1 -> return
-    }
+    (sourcePaths! -> len) == 0 and (explicitSources! -> len) == 0
+        -> if {
+            "sollang: no tests found; declare a zero-input Bool function whose name starts with 'test_'" -> println
+            1 -> return
+        }
     sourcePaths! -> len => candidatePathCount
     candidatePathCount + (explicitSources! -> len) => candidateSourceCount
 
     arguments[0] -> executableDirectory => compilerDirectory
     Arena(0) => stdlibStorage!
-    "" => stdlibRoot!
-    (stdlibOption! -> len) > 0 -> if {
-        stdlibOption! => stdlibRoot!
-    } else {
-        compilerDirectory -> stdlibNativePath(stdlibStorage!) => stdlibRoot!
-    }
-    Arena(0) => ownedStdlibStorage!
-    stdlibRoot! => stdlibRootValue
-    "$stdlibRootValue" -> materialize(ownedStdlibStorage!) => ownedStdlibRoot
-    ownedStdlibRoot -> toNativePath => stdlibPath
-    stdlibPath -> sourceRoot.discoverDirect => stdlibSources!
-    (stdlibSources! -> len) > 0 -> while {
-        stdlibSources! -> take(0) => current
-        sourcePaths! -> push(current)
-    }
+    candidatePathCount > 0 -> if {
+        sourcePaths! -> pathTextAt(0)
+    } else { explicitSources![0] } => firstSource
+    stdlibRoot.resolve(stdlibOption!, firstSource, compilerDirectory, path.nativeStyle()) -> when {
+        Ok(value) { value -> pathText -> materialize(stdlibStorage!) }
+        Err(error) {
+            "sollang: $error" -> runtime.eprintln
+            1 -> return
+        }
+    } => selectedStdlibRoot
 
     Arena(0) => sollangDirectoryStorage!
     Arena(0) => testDirectoryStorage!
@@ -904,10 +2077,11 @@ runNativeTest hostTarget: Int -> Int uses Console, File, Process, Environment {
     "$sollangDirectory/test" -> materialize(testDirectoryStorage!) => testDirectory
     target! -> testTargetName => targetName
     "$testDirectory/$targetName" -> materialize(targetDirectoryStorage!) => targetDirectory
-    ((sollangDirectory -> ensureDirectory) and (testDirectory -> ensureDirectory) and (targetDirectory -> ensureDirectory)) -> unless {
-        "sollang: failed to create native test output directory" -> println
-        1 -> return
-    }
+    (sollangDirectory -> ensureDirectory) and (testDirectory -> ensureDirectory) and (targetDirectory -> ensureDirectory)
+        -> unless {
+            "sollang: failed to create native test output directory" -> println
+            1 -> return
+        }
     projectName! -> testOutputName(explicitSources!) => testName
     target! -> testOutputSuffix => outputSuffix
     "$targetDirectory/$testName$outputSuffix" -> materialize(outputStorage!) => output
@@ -921,16 +2095,10 @@ runNativeTest hostTarget: Int -> Int uses Console, File, Process, Environment {
         sourceIndex! + 1 => sourceIndex!
     }
     explicitSources! -> each source { testBuildSources! -> push(source) }
-    sourcePaths! -> len => sourceCount
-    sourceIndex! < sourceCount -> while {
-        sourcePaths! -> pathTextAt(sourceIndex!) => source
-        testBuildSources! -> push(source)
-        sourceIndex! + 1 => sourceIndex!
-    }
     Arena(0) => candidateCountStorage!
     "$candidateSourceCount" -> materialize(candidateCountStorage!) => candidateCountText
-    [filter!, candidateCountText; ~] => testEmitterArguments
-    testBuildSources! -> executeNativeBuild(output, llvmHome!, stdlibOption!, optimization!, target!, hostTarget, jobs!, false, true, emitterMode, testEmitterArguments, false) => buildCode
+    [filter!, candidateCountText, selectedStdlibRoot; ~] => testEmitterArguments
+    testBuildSources! -> executeNativeBuild(output, llvmHome!, stdlibOption!, optimization!, target!, hostTarget, jobs!, false, true, emitterMode, testEmitterArguments, false, false) => buildCode
     buildCode != 0 -> if { buildCode -> return }
     [Text; ~] => programArguments
     output -> executeNativeProgram(programArguments)
@@ -955,7 +2123,6 @@ runNativeCli runAfterBuild: Bool, hostTarget: Int -> Int uses Console, File, Pro
     "" => packageOption!
     "" => productOption!
     "" => invalidOption!
-    "" => workspaceSourceDirectory!
     "-O1" => optimization!
     hostTarget => target!
     false => keepTemps!
@@ -973,94 +2140,97 @@ runNativeCli runAfterBuild: Bool, hostTarget: Int -> Int uses Console, File, Pro
             argument -> textEquals("--") -> if {
                 true => parsingProgramArguments!
             } else {
-                ((argument -> textEquals("-o")) or (argument -> textEquals("--output"))) -> if {
-                    index! + 1 < argumentCount -> if {
-                        index! + 1 => index!
-                        arguments[index!] => outputOption!
-                    } else { 1 => status! }
-                } else {
-                    argument -> textEquals("--llvm") -> if {
+                (argument -> textEquals("-o")) or (argument -> textEquals("--output"))
+                    -> if {
                         index! + 1 < argumentCount -> if {
                             index! + 1 => index!
-                            arguments[index!] => llvmHome!
-                        } else { 2 => status! }
+                            arguments[index!] => outputOption!
+                        } else { 1 => status! }
                     } else {
-                        argument -> textEquals("--stdlib") -> if {
+                        argument -> textEquals("--llvm") -> if {
                             index! + 1 < argumentCount -> if {
                                 index! + 1 => index!
-                                arguments[index!] => stdlibRoot!
-                            } else { 3 => status! }
+                                arguments[index!] => llvmHome!
+                            } else { 2 => status! }
                         } else {
-                            argument -> textEquals("--target") -> if {
+                            argument -> textEquals("--stdlib") -> if {
                                 index! + 1 < argumentCount -> if {
                                     index! + 1 => index!
-                                    arguments[index!] -> parseNativeTarget => target!
-                                    target! < 0 -> if { 4 => status! }
-                                } else { 5 => status! }
+                                    arguments[index!] => stdlibRoot!
+                                } else { 3 => status! }
                             } else {
-                                argument -> textEquals("--jobs") -> if {
+                                argument -> textEquals("--target") -> if {
                                     index! + 1 < argumentCount -> if {
                                         index! + 1 => index!
-                                        (arguments[index!] -> parsePositiveInt) > 0 -> if {
-                                            arguments[index!] => jobs!
-                                        } else { 6 => status! }
-                                    } else { 6 => status! }
+                                        arguments[index!] -> parseNativeTarget => target!
+                                        target! < 0 -> if { 4 => status! }
+                                    } else { 5 => status! }
                                 } else {
-                                    argument -> textEquals("--keep-temps") -> if {
-                                        true => keepTemps!
+                                    argument -> textEquals("--jobs") -> if {
+                                        index! + 1 < argumentCount -> if {
+                                            index! + 1 => index!
+                                            (arguments[index!] -> parsePositiveInt) > 0 -> if {
+                                                arguments[index!] => jobs!
+                                            } else { 6 => status! }
+                                        } else { 6 => status! }
                                     } else {
-                                        ((argument -> textEquals("-O0")) or (argument -> textEquals("-O1")) or (argument -> textEquals("-O2")) or (argument -> textEquals("-O3"))) -> if {
-                                            argument => optimization!
+                                        argument -> textEquals("--keep-temps") -> if {
+                                            true => keepTemps!
                                         } else {
-                                            argument -> textEquals("--project") -> if {
-                                                index! + 1 < argumentCount -> if {
-                                                    index! + 1 => index!
-                                                    arguments[index!] => projectOption!
-                                                } else { 7 => status! }
-                                            } else {
-                                                argument -> textEquals("--workspace") -> if {
-                                                    index! + 1 < argumentCount -> if {
-                                                        index! + 1 => index!
-                                                        arguments[index!] => workspaceOption!
-                                                    } else { 7 => status! }
+                                            (argument -> textEquals("-O0")) or (argument -> textEquals("-O1")) or (argument -> textEquals("-O2")) or (argument -> textEquals("-O3"))
+                                                -> if {
+                                                    argument => optimization!
                                                 } else {
-                                                    argument -> textEquals("--package") -> if {
+                                                    argument -> textEquals("--project") -> if {
                                                         index! + 1 < argumentCount -> if {
                                                             index! + 1 => index!
-                                                            arguments[index!] => packageOption!
+                                                            arguments[index!] => projectOption!
                                                         } else { 7 => status! }
                                                     } else {
-                                                        argument -> textEquals("--product") -> if {
+                                                        argument -> textEquals("--workspace") -> if {
                                                             index! + 1 < argumentCount -> if {
                                                                 index! + 1 => index!
-                                                                arguments[index!] => productOption!
+                                                                arguments[index!] => workspaceOption!
                                                             } else { 7 => status! }
                                                         } else {
-                                                            argument -> textEquals("--locked") -> if {
-                                                                true => locked!
+                                                            argument -> textEquals("--package") -> if {
+                                                                index! + 1 < argumentCount -> if {
+                                                                    index! + 1 => index!
+                                                                    arguments[index!] => packageOption!
+                                                                } else { 7 => status! }
                                                             } else {
-                                                                argument -> textEquals("--library") -> if {
-                                                                    true => library!
+                                                                argument -> textEquals("--product") -> if {
+                                                                    index! + 1 < argumentCount -> if {
+                                                                        index! + 1 => index!
+                                                                        arguments[index!] => productOption!
+                                                                    } else { 7 => status! }
                                                                 } else {
-                                                                    (argument -> len) > 0 and (argument -> byte(UIntSize(0))) == 45 -> if {
-                                                                        argument => invalidOption!
-                                                                        8 => status!
+                                                                    argument -> textEquals("--locked") -> if {
+                                                                        true => locked!
                                                                     } else {
-                                                                        sources! -> push(argument)
+                                                                        argument -> textEquals("--library") -> if {
+                                                                            true => library!
+                                                                        } else {
+                                                                            (argument -> len) > 0 and (argument -> byte(UIntSize(0))) == 45
+                                                                                -> if {
+                                                                                    argument => invalidOption!
+                                                                                    8 => status!
+                                                                                } else {
+                                                                                    sources! -> push(argument)
+                                                                                }
+                                                                        }
                                                                     }
                                                                 }
                                                             }
                                                         }
                                                     }
                                                 }
-                                            }
                                         }
                                     }
                                 }
                             }
                         }
                     }
-                }
             }
         }
         index! + 1 => index!
@@ -1074,65 +2244,85 @@ runNativeCli runAfterBuild: Bool, hostTarget: Int -> Int uses Console, File, Pro
         }
         1 -> return
     }
+    runAfterBuild and target! != hostTarget -> if {
+        "sollang: run target must match the current host ($(hostTarget -> nativeTargetName)); received $(target! -> nativeTargetName)" -> runtime.eprintln
+        1 -> return
+    }
     llvmHome! -> toolchain.llvmHome => llvmHome!
-    ((projectOption! -> len) > 0 and (workspaceOption! -> len) > 0) -> if {
-        "sollang: --project cannot be combined with --workspace" -> println
-        1 -> return
-    }
-    ((sources! -> len) > 0 and ((projectOption! -> len) > 0 or (workspaceOption! -> len) > 0)) -> if {
-        "sollang: --project/--workspace cannot be combined with explicit source files" -> println
-        1 -> return
-    }
-    ((sources! -> len) > 0 and (productOption! -> len) > 0) -> if {
-        "sollang: --product requires a project build" -> println
-        1 -> return
-    }
-    ((sources! -> len) > 0 and (packageOption! -> len) > 0) -> if {
-        "sollang: --package requires a workspace build" -> println
-        1 -> return
-    }
-    ((packageOption! -> len) > 0 and (projectOption! -> len) > 0) -> if {
-        "sollang: --package cannot be combined with --project" -> println
-        1 -> return
-    }
-    (locked! and (sources! -> len) > 0) -> if {
+    (projectOption! -> len) > 0 and (workspaceOption! -> len) > 0
+        -> if {
+            "sollang: --project cannot be combined with --workspace" -> println
+            1 -> return
+        }
+    (sources! -> len) > 0 and ((projectOption! -> len) > 0 or (workspaceOption! -> len) > 0)
+        -> if {
+            "sollang: --project/--workspace cannot be combined with explicit source files" -> println
+            1 -> return
+        }
+    (sources! -> len) > 0 and (productOption! -> len) > 0
+        -> if {
+            "sollang: --product requires a project build" -> println
+            1 -> return
+        }
+    (sources! -> len) > 0 and (packageOption! -> len) > 0
+        -> if {
+            "sollang: --package requires a workspace build" -> println
+            1 -> return
+        }
+    (packageOption! -> len) > 0 and (projectOption! -> len) > 0
+        -> if {
+            "sollang: --package cannot be combined with --project" -> println
+            1 -> return
+        }
+    locked! and (sources! -> len) > 0 -> if {
         "sollang: --locked requires a project or workspace build" -> println
         1 -> return
     }
-    (library! and target! == 2) -> if {
+    library! and target! == 2 -> if {
         "sollang: --library currently supports windows-x64 and linux-x64" -> println
         1 -> return
     }
-    (not runAfterBuild and parsingProgramArguments!) -> if {
-        "sollang: build does not accept program arguments after --" -> println
-        1 -> return
+    library! and (outputOption! -> len) > 0 -> if {
+        outputOption! -> nativeLibraryOutputValid(target!)
+            -> unless { 1 -> return }
     }
+    not runAfterBuild and parsingProgramArguments!
+        -> if {
+            "sollang: build does not accept program arguments after --" -> println
+            1 -> return
+        }
     (workspaceOption! -> len) > 0 -> if {
         workspaceOption! -> cliWorkspace.load(packageOption!, workspaceManifestStorage!, workspaceProjectStorage!) => workspaceInput
         workspaceInput.status != 0 -> if {
-            "sollang: invalid workspace manifest or package selection (status $(workspaceInput.status))" -> println
+            "sollang: $(workspaceInput.diagnostic)" -> runtime.eprintln
             1 -> return
         }
-        workspaceInput.projectOption => projectOption!
-        workspaceInput.sourceDirectory => workspaceSourceDirectory!
+        workspaceInput -> runNativeWorkspaceProduct(productOption!, locked!, outputOption!, llvmHome!, stdlibRoot!, optimization!, target!, hostTarget, jobs!, keepTemps!, runAfterBuild, programArguments!, library!) -> return
     }
     (projectOption! -> len) > 0 -> if {
         projectOption! -> cliProject.load(productOption!, projectManifestStorage!, projectRootStorage!, projectNameStorage!) => projectInput
         projectInput.status != 0 -> if {
-            "sollang: invalid project manifest or product selection (status $(projectInput.status))" -> println
+            "sollang: $(projectInput.diagnostic)" -> runtime.eprintln
             1 -> return
         }
+        Arena(0) => projectOutputStorage!
+        library! and (outputOption! -> len) == 0 -> if {
+            hostTarget == 0 -> if { "\\" } else { "/" } => separator
+            projectInput.projectDirectory => projectDirectory
+            Arena(0) => buildStorage!
+            "$projectDirectory$(separator)build" -> materialize(buildStorage!) => buildDirectory
+            buildDirectory -> ensureDirectory -> unless {
+                "sollang: project output directory could not be created" -> runtime.eprintln
+                1 -> return
+            }
+            Arena(0) => fileNameStorage!
+            projectInput.productName -> nativeLibraryFileName(target!, fileNameStorage!) => fileName
+            "$buildDirectory$separator$fileName" -> materialize(projectOutputStorage!) => outputOption!
+        }
         projectInput.multiProduct -> if {
-            (workspaceSourceDirectory! -> len) == 0 => includeDependencies
-            projectOption! -> runNativeSelectedProduct(projectInput, includeDependencies, locked!, outputOption!, llvmHome!, stdlibRoot!, optimization!, target!, hostTarget, jobs!, keepTemps!, runAfterBuild, programArguments!)
+            projectOption! -> runNativeSelectedProduct(projectInput, true, locked!, outputOption!, llvmHome!, stdlibRoot!, optimization!, target!, hostTarget, jobs!, keepTemps!, runAfterBuild, programArguments!, library!)
         } else {
-            (workspaceSourceDirectory! -> len) > 0 -> if {
-                workspaceSourceDirectory!
-            } else {
-                projectInput.sourceDirectory
-            } => sourceDirectory
-            (workspaceSourceDirectory! -> len) == 0 => includeDependencies
-            projectOption! -> runNativeProjectDirectory(projectInput, sourceDirectory, includeDependencies, locked!, outputOption!, llvmHome!, stdlibRoot!, optimization!, target!, hostTarget, jobs!, keepTemps!, runAfterBuild, programArguments!)
+            projectOption! -> runNativeProjectDirectory(projectInput, projectInput.sourceDirectory, true, locked!, outputOption!, llvmHome!, stdlibRoot!, optimization!, target!, hostTarget, jobs!, keepTemps!, runAfterBuild, programArguments!, library!)
         } => projectCode
         projectCode -> return
     }
@@ -1140,21 +2330,38 @@ runNativeCli runAfterBuild: Bool, hostTarget: Int -> Int uses Console, File, Pro
         "sollang: no source file, sollang.project, or sollang.workspace was found" -> println
         1 -> return
     }
+    hostTarget == 0 -> if { path.Style.Windows } else { path.Style.Posix } => standaloneStyle
+    Arena(0) => standaloneStorage!
+    sources! -> cliSources.loadFilesForTarget(target! -> nativeTargetName, standaloneStyle, standaloneStorage!) => standaloneSources
+    standaloneSources.status != 0 -> if {
+        "sollang: $(standaloneSources.diagnostic)" -> runtime.eprintln
+        1 -> return
+    }
+    [Text; ~] => expandedSources!
+    0 => standaloneSourceIndex!
+    standaloneSourceIndex! < (standaloneSources.sources -> len)
+        -> while {
+            standaloneSources.sources[standaloneSourceIndex!] -> pathText => sourcePath
+            expandedSources! -> push(sourcePath)
+            standaloneSourceIndex! + 1 => standaloneSourceIndex!
+        }
     Arena(0) => outputStorage!
     (outputOption! -> len) > 0 -> if {
         outputOption! => output
         target! -> nativeCliTargetMode => emitterMode
         [Text; ~] => emitterArguments
-        sources! -> executeNativeBuild(output, llvmHome!, stdlibRoot!, optimization!, target!, hostTarget, jobs!, keepTemps!, runAfterBuild, emitterMode, emitterArguments, true) => buildCode
+        expandedSources! -> executeNativeBuild(output, llvmHome!, stdlibRoot!, optimization!, target!, hostTarget, jobs!, keepTemps!, runAfterBuild, emitterMode, emitterArguments, true, library!) => buildCode
         buildCode != 0 -> if { buildCode -> return }
         runAfterBuild -> if {
             output -> executeNativeProgram(programArguments!)
         } else { 0 }
     } else {
-        sources![0] -> defaultNativeOutput(target!, outputStorage!) => output
+        library! -> if {
+            sources![0] -> defaultNativeLibraryOutput(target!, outputStorage!)
+        } else { sources![0] -> defaultNativeOutput(target!, outputStorage!) } => output
         target! -> nativeCliTargetMode => emitterMode
         [Text; ~] => emitterArguments
-        sources! -> executeNativeBuild(output, llvmHome!, stdlibRoot!, optimization!, target!, hostTarget, jobs!, keepTemps!, runAfterBuild, emitterMode, emitterArguments, true) => buildCode
+        expandedSources! -> executeNativeBuild(output, llvmHome!, stdlibRoot!, optimization!, target!, hostTarget, jobs!, keepTemps!, runAfterBuild, emitterMode, emitterArguments, true, library!) => buildCode
         buildCode != 0 -> if { buildCode -> return }
         runAfterBuild -> if {
             output -> executeNativeProgram(programArguments!)
@@ -1162,34 +2369,221 @@ runNativeCli runAfterBuild: Bool, hostTarget: Int -> Int uses Console, File, Pro
     }
 }
 
+runInternalCompilerCommand command: Text, pathStart: UIntSize -> Bool uses Console, File, Process, Environment {
+    command -> textEquals("llvm-codegen-units") -> if {
+        runCodegenUnits()
+        true -> return
+    }
+    command -> textEquals("typed-ir") -> if {
+        runTypedIr()
+        true -> return
+    }
+    command -> textEquals("typed-ir-index") -> if {
+        -1 -> runTypedIrPhase
+        true -> return
+    }
+    command -> textEquals("typed-ir-lower") -> if {
+        0 -> runTypedIrPhase
+        true -> return
+    }
+    command -> textEquals("typed-ir-prefix") -> if {
+        runTypedIrPrefix()
+        true -> return
+    }
+    command -> textEquals("typed-ir-function-prefix")
+        -> if {
+            runTypedIrFunctionPrefix()
+            true -> return
+        }
+    command -> textEquals("typed-ir-normalize") -> if {
+        1 -> runTypedIrPhase
+        true -> return
+    }
+    command -> textEquals("typed-ir-normalize-candidates")
+        -> if {
+            runTypedIrNormalizeCandidates()
+            true -> return
+        }
+    command -> textEquals("typed-ir-seal") -> if {
+        2 -> runTypedIrPhase
+        true -> return
+    }
+    command -> textEquals("typed-ir-calls") -> if {
+        runTypedIrCalls()
+        true -> return
+    }
+    command -> textEquals("typed-ir-moves") -> if {
+        runTypedIrMoves()
+        true -> return
+    }
+    command -> textEquals("typed-ir-nodes") -> if {
+        runTypedIrNodes()
+        true -> return
+    }
+    command -> textEquals("typed-ir-nodes-phase0")
+        -> if {
+            0 -> runTypedIrNodesPhase
+            true -> return
+        }
+    command -> textEquals("typed-ir-nodes-phase1")
+        -> if {
+            1 -> runTypedIrNodesPhase
+            true -> return
+        }
+    command -> textEquals("typed-ir-nodes-phase2")
+        -> if {
+            2 -> runTypedIrNodesPhase
+            true -> return
+        }
+    command -> textEquals("typed-ir-nodes-parallel")
+        -> if {
+            runTypedIrNodesParallel()
+            true -> return
+        }
+    command -> textEquals("ast-nodes") -> if {
+        runAstNodes()
+        true -> return
+    }
+    command -> textEquals("qualified-resolutions")
+        -> if {
+            runQualifiedResolutions()
+            true -> return
+        }
+    command -> textEquals("symbols") -> if {
+        runSymbols()
+        true -> return
+    }
+    command -> textEquals("ownership") -> if {
+        runOwnership()
+        true -> return
+    }
+    command -> textEquals("validate") -> if {
+        0 -> runCheckedValidation
+        true -> return
+    }
+    command -> textEquals("diagnostic-counts") -> if {
+        7 -> runCheckedValidation
+        true -> return
+    }
+    command -> textEquals("emitter-state") -> if {
+        1 -> runCheckedValidation
+        true -> return
+    }
+    command -> textEquals("schedule") -> if {
+        2 -> runCheckedValidation
+        true -> return
+    }
+    command -> textEquals("preamble") -> if {
+        3 -> runCheckedValidation
+        true -> return
+    }
+    command -> textEquals("functions") -> if {
+        4 -> runCheckedValidation
+        true -> return
+    }
+    command -> textEquals("control-allocas") -> if {
+        5 -> runCheckedValidation
+        true -> return
+    }
+    command -> textEquals("reference-allocas") -> if {
+        6 -> runCheckedValidation
+        true -> return
+    }
+    command -> textEquals("expression-type-ids") -> if {
+        runExpressionTypeIds()
+        true -> return
+    }
+    command -> textEquals("expression-type-records")
+        -> if {
+            runExpressionTypeRecords()
+            true -> return
+        }
+    command -> textEquals("call-records")
+        -> if {
+            runCallRecords()
+            true -> return
+        }
+    command -> textEquals("expression-operand-diagnostic")
+        -> if {
+            runExpressionOperandDiagnostic()
+            true -> return
+        }
+    command -> textEquals("semantic-type-records")
+        -> if {
+            runSemanticTypeRecords()
+            true -> return
+        }
+    command -> textEquals("semantic-type-references")
+        -> if {
+            runSemanticTypeReferences()
+            true -> return
+        }
+    command -> textEquals("module-artifacts") -> if {
+        runModuleArtifacts()
+        true -> return
+    }
+    command -> textEquals("interface-cache") -> if {
+        runInterfaceCache()
+        true -> return
+    }
+    command -> textEquals("fingerprint") -> if {
+        pathStart -> emitFingerprints
+        true -> return
+    }
+    command -> textEquals("build-windows") -> if {
+        pathStart -> buildWindows
+        true -> return
+    }
+    command -> textEquals("windows-root") -> if {
+        pathStart -> emitWindowsRoot
+        true -> return
+    }
+    command -> textEquals("linux-root") -> if {
+        pathStart -> emitLinuxRoot
+        true -> return
+    }
+    command -> textEquals("wasm-root") -> if {
+        pathStart -> emitWasmRoot
+        true -> return
+    }
+    command -> textEquals("linux") -> if {
+        pathStart -> emitLinuxFiles
+        true -> return
+    }
+    command -> textEquals("wasm") -> if {
+        pathStart -> emitWasmFiles
+        true -> return
+    }
+    command -> textEquals("windows") -> if {
+        pathStart -> emitWindowsFiles
+        true -> return
+    }
+    false
+}
+
 dispatchArguments: -> Unit uses Console, File, Process, Environment {
     sys.process.arguments() => arguments
     (arguments -> len) == 2 -> if {
-        ((arguments[1] -> textEquals("--version")) or (arguments[1] -> textEquals("-v"))) -> if {
-            printVersion()
-            process.exit(0)
-        }
-        ((arguments[1] -> textEquals("--help")) or (arguments[1] -> textEquals("-h")) or (arguments[1] -> textEquals("help"))) -> if {
-            printHelp()
-            process.exit(0)
-        }
-    }
-    arguments[1] -> textEquals("language-server") -> if {
-        (arguments -> len) != 2 -> if {
-            "sollang: usage: sollang language-server" -> runtime.eprintln
-            process.exit(1)
-        }
-        cliLanguageServer.run()
-        process.exit(0)
+        (arguments[1] -> textEquals("--version")) or (arguments[1] -> textEquals("-v"))
+            -> if {
+                printVersion()
+                process.exit(0)
+            }
+        (arguments[1] -> textEquals("--help")) or (arguments[1] -> textEquals("-h")) or (arguments[1] -> textEquals("help"))
+            -> if {
+                printHelp()
+                process.exit(0)
+            }
     }
     arguments[1] -> textEquals("bind-cpp") -> if {
         cliCppBinding.run() => exitCode
         process.exit(exitCode)
     }
-    ((arguments -> len) >= 3 and (arguments[1] -> textEquals("grammar")) and (arguments[2] -> textEquals("build"))) -> if {
-        cliGrammar.run() => exitCode
-        process.exit(exitCode)
-    }
+    (arguments -> len) >= 3 and (arguments[1] -> textEquals("grammar")) and (arguments[2] -> textEquals("build"))
+        -> if {
+            cliGrammar.run() => exitCode
+            process.exit(exitCode)
+        }
     path.nativeStyle() -> when {
         Windows { 0 }
         Posix { 1 }
@@ -1214,85 +2608,11 @@ dispatchArguments: -> Unit uses Console, File, Process, Environment {
         exitCode! < 0 -> if { 1 => exitCode! }
         process.exit(exitCode!)
     }
-    arguments[1] -> textEquals("format") -> if {
-        cliFormat.run() => exitCode
-        process.exit(exitCode)
-    }
-    arguments[1] -> textEquals("test-windows") -> if {
-        UIntSize(2) -> emitTestFiles(0)
+    arguments[1] -> textEquals("prepare") -> if {
+        runPrepare()
         process.exit(0)
     }
-    arguments[1] -> textEquals("test-linux") -> if {
-        UIntSize(2) -> emitTestFiles(1)
-        process.exit(0)
-    }
-    arguments[1] -> textEquals("windows-stdlib") -> if {
-        UIntSize(2) -> emitRootAndFiles(0)
-        process.exit(0)
-    }
-    arguments[1] -> textEquals("linux-stdlib") -> if {
-        UIntSize(2) -> emitRootAndFiles(1)
-        process.exit(0)
-    }
-    arguments[1] -> textEquals("wasm-stdlib") -> if {
-        UIntSize(2) -> emitRootAndFiles(2)
-        process.exit(0)
-    }
-    UIntSize(2) => optionStart!
-    arguments[1] -> textEquals("build-windows") -> if { 5 => optionStart! }
-    optionStart! -> configureWorkerLimit => workers
-    optionStart! -> sourceStart => pathStart
-    workers < 0 -> if {
-        "; sollang error: --jobs expects a positive integer" -> println
-    } else {
-    workers > 0 -> if { "; sollang workers = $workers" -> println }
-    arguments[1] -> textEquals("llvm-codegen-units") -> if {
-        runCodegenUnits()
-    } else {
-    arguments[1] -> textEquals("module-artifacts") -> if {
-        runModuleArtifacts()
-    } else {
-    arguments[1] -> textEquals("interface-cache") -> if {
-        runInterfaceCache()
-    } else {
-    arguments[1] -> textEquals("fingerprint") -> if {
-        pathStart -> emitFingerprints
-    } else {
-    arguments[1] -> textEquals("build-windows") -> if {
-        pathStart -> buildWindows
-    } else {
-    arguments[1] -> textEquals("windows-root") -> if {
-        pathStart -> emitWindowsRoot
-    } else {
-    arguments[1] -> textEquals("linux-root") -> if {
-        pathStart -> emitLinuxRoot
-    } else {
-    arguments[1] -> textEquals("wasm-root") -> if {
-        pathStart -> emitWasmRoot
-    } else {
-    arguments[1] -> textEquals("linux") -> if {
-        pathStart -> emitLinuxFiles
-    } else {
-        arguments[1] -> textEquals("wasm") -> if {
-            pathStart -> emitWasmFiles
-        } else {
-            arguments[1] -> textEquals("windows") -> if {
-                pathStart -> emitWindowsFiles
-            } else {
-                printBuildUsage()
-                process.exit(1)
-            }
-        }
-    }
-    }
-    }
-    }
-    }
-    }
-    }
-    }
-    }
-    }
+
 }
 
 main {
@@ -1301,5 +2621,117 @@ main {
         printBuildUsage()
         process.exit(1)
     }
+    arguments[1] -> textEquals("language-server")
+        -> if {
+            (arguments -> len) != 2 -> if {
+                "sollang: usage: sollang language-server" -> runtime.eprintln
+                process.exit(1)
+            }
+            cliLanguageServer.newSession() => session!
+            not session!.finished -> while {
+                UIntSize(4096) -> file.readStandardInputChunk => chunk
+                session! -> cliLanguageServer.accept(chunk)
+            }
+            process.exit(session!.exitCode)
+        }
+    arguments[1] -> textEquals("format") -> if {
+        cliFormat.run() -> when {
+            Completed(exitCode) { process.exit(exitCode) }
+            StandardInput {
+                file.readStandardInput() => owner
+                owner -> cliFormat.formatStandardInput => exitCode
+                process.exit(exitCode)
+            }
+        }
+    }
     dispatchArguments()
+    UIntSize(2) => optionStart!
+    arguments[1] -> textEquals("build-windows") -> if { 5 => optionStart! }
+    (arguments[1] -> textEquals("windows-stdlib"))
+        or (arguments[1] -> textEquals("linux-stdlib"))
+        or (arguments[1] -> textEquals("wasm-stdlib"))
+        -> if { 3 => optionStart! }
+    (arguments[1] -> textEquals("test-windows-stdlib"))
+        or (arguments[1] -> textEquals("test-linux-stdlib"))
+        -> if { 5 => optionStart! }
+    (arguments[1] -> textEquals("test-windows"))
+        or (arguments[1] -> textEquals("test-linux"))
+        -> if { 4 => optionStart! }
+    (arguments[1] -> textEquals("windows-stdlib-cache")) or (arguments[1] -> textEquals("linux-stdlib-cache"))
+        or (arguments[1] -> textEquals("wasm-stdlib-cache"))
+        -> if { 6 => optionStart! }
+    (arguments[1] -> textEquals("windows-library-stdlib-cache"))
+        or (arguments[1] -> textEquals("linux-library-stdlib-cache"))
+        -> if { 8 => optionStart! }
+    optionStart! -> requestedWorkerLimit => workers!
+    workers! < 0 -> if {
+        "; sollang error: --jobs expects a positive integer" -> println
+        process.exit(1)
+    }
+    workers! > 0 -> if {
+        workers! -> limitParallelWorkers => workers!
+        "; sollang workers = $(workers!)" -> println
+    }
+    arguments[1] -> textEquals("test-windows-stdlib")
+        -> if {
+            UIntSize(2) -> emitTestFiles(0, true)
+            process.exit(0)
+        }
+    arguments[1] -> textEquals("test-linux-stdlib")
+        -> if {
+            UIntSize(2) -> emitTestFiles(1, true)
+            process.exit(0)
+        }
+    arguments[1] -> textEquals("test-windows") -> if {
+        UIntSize(2) -> emitTestFiles(0, false)
+        process.exit(0)
+    }
+    arguments[1] -> textEquals("test-linux") -> if {
+        UIntSize(2) -> emitTestFiles(1, false)
+        process.exit(0)
+    }
+    arguments[1] -> textEquals("windows-library-stdlib-cache")
+        -> if {
+            0 -> emitCachedLibraryRootAndFiles
+            process.exit(0)
+        }
+    arguments[1] -> textEquals("linux-library-stdlib-cache")
+        -> if {
+            1 -> emitCachedLibraryRootAndFiles
+            process.exit(0)
+        }
+    arguments[1] -> textEquals("windows-stdlib-cache")
+        -> if {
+            emitCachedRootAndFiles(0)
+            process.exit(0)
+        }
+    arguments[1] -> textEquals("linux-stdlib-cache")
+        -> if {
+            emitCachedRootAndFiles(1)
+            process.exit(0)
+        }
+    arguments[1] -> textEquals("wasm-stdlib-cache")
+        -> if {
+            emitCachedRootAndFiles(2)
+            process.exit(0)
+        }
+    arguments[1] -> textEquals("windows-stdlib")
+        -> if {
+            UIntSize(2) -> emitRootAndFiles(0)
+            process.exit(0)
+        }
+    arguments[1] -> textEquals("linux-stdlib") -> if {
+        UIntSize(2) -> emitRootAndFiles(1)
+        process.exit(0)
+    }
+    arguments[1] -> textEquals("wasm-stdlib") -> if {
+        UIntSize(2) -> emitRootAndFiles(2)
+        process.exit(0)
+    }
+    optionStart! -> sourceStart => pathStart
+    arguments[1] -> runInternalCompilerCommand(pathStart) => handled
+    not handled -> if {
+        printBuildUsage()
+        process.exit(1)
+    }
 }

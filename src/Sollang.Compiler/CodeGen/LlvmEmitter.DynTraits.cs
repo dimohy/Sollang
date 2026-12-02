@@ -1,7 +1,7 @@
 using System.Globalization;
-using System.Text;
 using Sollang.Compiler.Diagnostics;
 using Sollang.Compiler.Semantics;
+using Sollang.Compiler.Shared;
 using Sollang.Compiler.Syntax;
 
 namespace Sollang.Compiler.CodeGen;
@@ -10,8 +10,8 @@ internal sealed partial class LlvmEmitter
 {
     private void EmitDynTraitTables()
     {
-        var conversions = _program.DynTraitConversions.Values
-            .DistinctBy(conversion => (conversion.DynType, conversion.ConcreteType))
+        var conversions = _reachableDynTraitConversions
+            .DistinctBy(DynTableKey)
             .OrderBy(conversion => conversion.DynType)
             .ThenBy(conversion => conversion.ConcreteType)
             .ToArray();
@@ -45,9 +45,8 @@ internal sealed partial class LlvmEmitter
     {
         EnsureRuntimeType(value, conversion.ConcreteType, "dyn conversion");
         var materialized = MaterializeAggregateValue(value);
-        var data = NextTemp("dyn_data");
-        EmitCall(data, "ptr", "sollang_alloc",
-            $"i64 {_program.Types.InlineSizeOf(conversion.ConcreteType).ToString(CultureInfo.InvariantCulture)}");
+        var data = EmitHeapAllocate(
+            _program.Types.InlineSizeOf(conversion.ConcreteType).ToString(CultureInfo.InvariantCulture));
         EmitStore(materialized.TypeName, materialized.ValueName, data,
             RuntimeAlignment(conversion.ConcreteType));
         return new RuntimeDynTrait(
@@ -71,7 +70,7 @@ internal sealed partial class LlvmEmitter
         EmitLoad(method, "ptr", slot, _platform.PointerBitWidth / 8);
         var returnType = dispatch.Method.ReturnType
             ?? throw new SollangException("dyn trait dispatch requires a concrete return type");
-        const string runtimeContext = "ptr %stdin, ptr %stdout, ptr %written, ptr %read, ptr %ok_state";
+        var runtimeContext = FunctionRuntimeContext.Parameters;
         var arguments = runtimeContext + $", ptr {value.DataPointerName}";
         if (returnType == BoundType.Unit)
         {
@@ -114,13 +113,13 @@ internal sealed partial class LlvmEmitter
         var llvmReturnType = returnType == BoundType.Unit ? "void" : LlvmType(returnType);
         var wrapper = DynMethodWrapperSymbol(conversion, methodIndex);
         EmitFunctionLine($"define internal {llvmReturnType} @{wrapper}("
-            + "ptr %stdin, ptr %stdout, ptr %written, ptr %read, ptr %ok_state, ptr %data) #0 {");
+            + FunctionRuntimeContext.Parameters + ", ptr %data) #0 {");
         EmitFunctionLine("entry:");
         _currentBlockLabel = "entry";
         var receiver = NextTemp("dyn_receiver");
         EmitLoad(receiver, LlvmType(conversion.ConcreteType), "%data",
             RuntimeAlignment(conversion.ConcreteType));
-        var arguments = "ptr %stdin, ptr %stdout, ptr %written, ptr %read, ptr %ok_state, "
+        var arguments = FunctionRuntimeContext.Parameters + ", "
             + $"{LlvmType(conversion.ConcreteType)} {receiver}";
         if (returnType == BoundType.Unit)
         {
@@ -146,15 +145,9 @@ internal sealed partial class LlvmEmitter
     private static string DynMethodWrapperSymbol(BoundDynTraitConversion conversion, int methodIndex) =>
         DynSymbolPrefix(conversion) + "_method_" + methodIndex.ToString(CultureInfo.InvariantCulture);
 
-    private static string DynSymbolPrefix(BoundDynTraitConversion conversion)
-    {
-        var builder = new StringBuilder("sollang_dyn_");
-        foreach (var character in conversion.Trait.Name)
-        {
-            builder.Append(char.IsAsciiLetterOrDigit(character) ? character : '_');
-        }
-        builder.Append('_');
-        builder.Append(((int)conversion.ConcreteType).ToString(CultureInfo.InvariantCulture));
-        return builder.ToString();
-    }
+    private static ulong DynTableKey(BoundDynTraitConversion conversion) =>
+        DynTraitPolicy.DynTraitTableKey((ulong)(int)conversion.DynType, (ulong)(int)conversion.ConcreteType);
+
+    private static string DynSymbolPrefix(BoundDynTraitConversion conversion) =>
+        "sollang_dyn_" + DynTableKey(conversion).ToString(CultureInfo.InvariantCulture);
 }

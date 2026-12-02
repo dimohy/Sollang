@@ -4,6 +4,11 @@ import sollang.compiler.project
 import sys.file as file
 import sys.path as path
 
+public struct LockResult {
+    public status: Int
+    public diagnostic: Text
+}
+
 unitValue: -> Unit {
     false => ignored
 }
@@ -22,18 +27,27 @@ appendLine bytes: mut [UInt8; ~], value: Text -> Unit {
 }
 
 appendPath bytes: mut [UInt8; ~], value: ref path.Path -> Unit {
-    0 => index!
-    index! < (value.bytes -> len) -> while {
-        value.bytes[index!] == 34 -> if {
+    UIntSize(0) => index!
+    index! < (value -> byteCount) -> while {
+        value -> byteAt(index!) => current
+        current == 34 -> if {
             bytes -> push(92)
             bytes -> push(34)
         } else {
-            value.bytes[index!] == 92 -> if {
+            current == 92 -> if {
                 bytes -> push(47)
             } else {
-                bytes -> push(value.bytes[index!])
+                bytes -> push(current)
             }
         }
+        index! + 1 => index!
+    }
+}
+
+appendBytes output: mut [UInt8; ~], value: [UInt8; ~] -> Unit {
+    0 => index!
+    index! < (value -> len) -> while {
+        output -> push(value[index!])
         index! + 1 => index!
     }
 }
@@ -41,9 +55,9 @@ appendPath bytes: mut [UInt8; ~], value: ref path.Path -> Unit {
 directoryOf value: Text -> Text {
     value -> len => length
     length => index!
-    (index! > 0) -> while {
+    index! > 0 -> while {
         value -> byte(index! - 1) => current
-        (current == 47 or current == 92) -> if {
+        current == 47 or current == 92 -> if {
             value -> slice(UIntSize(0), index! - 1) => directory
             directory -> return
         }
@@ -70,17 +84,17 @@ separator value: UInt8, style: path.Style -> Bool {
 sameComponent left: Text, leftStart: UIntSize, leftLength: UIntSize, right: Text, rightStart: UIntSize, rightLength: UIntSize -> Bool {
     leftLength == rightLength => same!
     UIntSize(0) => index!
-    (same! and index! < leftLength) -> while {
+    same! and index! < leftLength -> while {
         (left -> byte(leftStart + index!)) != (right -> byte(rightStart + index!))
             -> if {
-            false => same!
-        }
+                false => same!
+            }
         index! + 1 => index!
     }
     same!
 }
 
-relativeDirectory root: Text, target: Text, style: path.Style -> path.Path {
+relativeDirectory root: Text, target: Text, style: path.Style -> [UInt8; ~] {
     [UIntSize; ~] => rootStarts!
     [UIntSize; ~] => rootLengths!
     [UIntSize; ~] => targetStarts!
@@ -88,16 +102,16 @@ relativeDirectory root: Text, target: Text, style: path.Style -> path.Path {
 
     UIntSize(0) => index!
     index! < (root -> len) -> while {
-        (index! < (root -> len) and ((root -> byte(index!)) -> separator(style)))
+        index! < (root -> len) and ((root -> byte(index!)) -> separator(style))
             -> while {
-            index! + 1 => index!
-        }
-        index! < (root -> len) -> if {
-            index! => start
-            (index! < (root -> len) and not ((root -> byte(index!)) -> separator(style)))
-                -> while {
                 index! + 1 => index!
             }
+        index! < (root -> len) -> if {
+            index! => start
+            index! < (root -> len) and not ((root -> byte(index!)) -> separator(style))
+                -> while {
+                    index! + 1 => index!
+                }
             rootStarts! -> push(start)
             rootLengths! -> push(index! - start)
         }
@@ -105,26 +119,26 @@ relativeDirectory root: Text, target: Text, style: path.Style -> path.Path {
 
     0 => index!
     index! < (target -> len) -> while {
-        (index! < (target -> len) and ((target -> byte(index!)) -> separator(style)))
+        index! < (target -> len) and ((target -> byte(index!)) -> separator(style))
             -> while {
-            index! + 1 => index!
-        }
-        index! < (target -> len) -> if {
-            index! => start
-            (index! < (target -> len) and not ((target -> byte(index!)) -> separator(style)))
-                -> while {
                 index! + 1 => index!
             }
+        index! < (target -> len) -> if {
+            index! => start
+            index! < (target -> len) and not ((target -> byte(index!)) -> separator(style))
+                -> while {
+                    index! + 1 => index!
+                }
             targetStarts! -> push(start)
             targetLengths! -> push(index! - start)
         }
     }
 
     0 => common!
-    (common! < (rootStarts! -> len) and common! < (targetStarts! -> len) and (root -> sameComponent(rootStarts![common!], rootLengths![common!], target, targetStarts![common!], targetLengths![common!])))
+    common! < (rootStarts! -> len) and common! < (targetStarts! -> len) and (root -> sameComponent(rootStarts![common!], rootLengths![common!], target, targetStarts![common!], targetLengths![common!]))
         -> while {
-        common! + 1 => common!
-    }
+            common! + 1 => common!
+        }
 
     [UInt8; ~] => bytes!
     common! => rootIndex!
@@ -140,31 +154,32 @@ relativeDirectory root: Text, target: Text, style: path.Style -> path.Path {
         targetStarts![targetIndex!] => byteIndex!
         byteIndex! < targetStarts![targetIndex!] + targetLengths![targetIndex!]
             -> while {
-            target -> byte(byteIndex!) => current
-            current == 92 -> if { UInt8(47) } else { current } => portable
-            bytes! -> push(portable)
-            byteIndex! + 1 => byteIndex!
-        }
+                target -> byte(byteIndex!) => current
+                current == 92 -> if { UInt8(47) } else { current } => portable
+                bytes! -> push(portable)
+                byteIndex! + 1 => byteIndex!
+            }
         targetIndex! + 1 => targetIndex!
     }
     (bytes! -> len) == 0 -> if { bytes! -> push(46) }
-    path.Path { bytes: bytes!, style: path.Style.Posix } => result
-    result
+    bytes!
 }
 
 comparePath left: ref path.Path, right: ref path.Path -> Int {
-    left.bytes -> len => leftLength
-    right.bytes -> len => rightLength
+    Int(left -> byteCount) => leftLength
+    Int(right -> byteCount) => rightLength
     leftLength < rightLength -> if { leftLength } else { rightLength } => shared
     0 => result!
     0 => index!
-    (result! == 0 and index! < shared) -> while {
-        left.bytes[index!] < right.bytes[index!] -> if { -1 => result! }
-        left.bytes[index!] > right.bytes[index!] -> if { 1 => result! }
+    result! == 0 and index! < shared -> while {
+        left -> byteAt(UIntSize(index!)) => leftByte
+        right -> byteAt(UIntSize(index!)) => rightByte
+        leftByte < rightByte -> if { -1 => result! }
+        leftByte > rightByte -> if { 1 => result! }
         index! + 1 => index!
     }
-    (result! == 0 and leftLength < rightLength) -> if { -1 => result! }
-    (result! == 0 and leftLength > rightLength) -> if { 1 => result! }
+    result! == 0 and leftLength < rightLength -> if { -1 => result! }
+    result! == 0 and leftLength > rightLength -> if { 1 => result! }
     result!
 }
 
@@ -174,32 +189,35 @@ sortedIndexes values: [path.Path; ~] -> [Int; ~] {
     index! < (values -> len) -> while {
         order! -> push(index!)
         (order! -> len) - 1 => position!
-        (position! > 0 and (values[order![position!]] -> comparePath(values[order![position! - 1]])) < 0)
+        position! > 0 and (values[order![position!]] -> comparePath(values[order![position! - 1]])) < 0
             -> while {
-            order![position! - 1] => previous
-            order![position!] => current
-            current => order![position! - 1]
-            previous => order![position!]
-            position! - 1 => position!
-        }
+                order![position! - 1] => previous
+                order![position!] => current
+                current => order![position! - 1]
+                previous => order![position!]
+                position! - 1 => position!
+            }
         index! + 1 => index!
     }
     order!
 }
 
 public render packageManifests: [path.Path; ~], packageNames: [path.Path; ~], packageVersions: [path.Path; ~], style: path.Style -> [UInt8; ~] uses File {
+    packageManifests[0] -> pathText -> directoryOf => rootDirectory
+    rootDirectory -> renderAt(packageManifests, packageNames, packageVersions, style)
+}
+
+public renderAt rootDirectory: Text, packageManifests: [path.Path; ~], packageNames: [path.Path; ~], packageVersions: [path.Path; ~], style: path.Style -> [UInt8; ~] uses File {
     [UInt8; ~] => bytes!
     bytes! -> appendLine("lock {")
     bytes! -> appendLine("    format: 2")
     bytes! -> appendLine("    packages: [")
     packageNames -> sortedIndexes => order
-    path.pathText(packageManifests[0]) => rootManifestText
-    rootManifestText -> directoryOf => rootDirectory
 
     0 => orderIndex!
     orderIndex! < (order -> len) -> while {
         order[orderIndex!] => packageIndex
-        path.pathText(packageManifests[packageIndex]) => manifestText
+        packageManifests[packageIndex] -> pathText => manifestText
         manifestText -> directoryOf => packageDirectory
         rootDirectory -> relativeDirectory(packageDirectory, style) => relative
 
@@ -214,7 +232,7 @@ public render packageManifests: [path.Path; ~], packageNames: [path.Path; ~], pa
         bytes! -> appendText("            source: ")
         bytes! -> push(34)
         bytes! -> appendText("path:")
-        bytes! -> appendPath(relative)
+        bytes! -> appendBytes(relative)
         bytes! -> push(34)
         bytes! -> push(10)
 
@@ -226,31 +244,31 @@ public render packageManifests: [path.Path; ~], packageNames: [path.Path; ~], pa
         0 => dependencyIndex!
         dependencyIndex! < (parsed.dependencies -> len)
             -> while {
-            source -> slice(parsed.dependencies[dependencyIndex!].name.start, parsed.dependencies[dependencyIndex!].name.length) => dependencyName
-            0 => candidate!
-            false => found!
-            (not found! and candidate! < (packageNames -> len))
-                -> while {
-                path.equalsText(packageNames[candidate!], dependencyName)
-                    -> if {
-                    dependencyPackages! -> push(candidate!)
-                    true => found!
-                }
-                candidate! + 1 => candidate!
+                source -> slice(parsed.dependencies[dependencyIndex!].name.start, parsed.dependencies[dependencyIndex!].name.length) => dependencyName
+                0 => candidate!
+                false => found!
+                not found! and candidate! < (packageNames -> len)
+                    -> while {
+                        packageNames[candidate!] -> equalsText(dependencyName)
+                            -> if {
+                                dependencyPackages! -> push(candidate!)
+                                true => found!
+                            }
+                        candidate! + 1 => candidate!
+                    }
+                dependencyIndex! + 1 => dependencyIndex!
             }
-            dependencyIndex! + 1 => dependencyIndex!
-        }
         1 => sortIndex!
         sortIndex! < (dependencyPackages! -> len) -> while {
             sortIndex! => position!
-            (position! > 0 and (packageNames[dependencyPackages![position!]] -> comparePath(packageNames[dependencyPackages![position! - 1]])) < 0)
+            position! > 0 and (packageNames[dependencyPackages![position!]] -> comparePath(packageNames[dependencyPackages![position! - 1]])) < 0
                 -> while {
-                dependencyPackages![position! - 1] => previous
-                dependencyPackages![position!] => current
-                current => dependencyPackages![position! - 1]
-                previous => dependencyPackages![position!]
-                position! - 1 => position!
-            }
+                    dependencyPackages![position! - 1] => previous
+                    dependencyPackages![position!] => current
+                    current => dependencyPackages![position! - 1]
+                    previous => dependencyPackages![position!]
+                    position! - 1 => position!
+                }
             sortIndex! + 1 => sortIndex!
         }
 
@@ -260,16 +278,16 @@ public render packageManifests: [path.Path; ~], packageNames: [path.Path; ~], pa
             0 => dependencyPackageIndex!
             dependencyPackageIndex! < (dependencyPackages! -> len)
                 -> while {
-                dependencyPackages![dependencyPackageIndex!] => dependencyPackage
-                bytes! -> appendText("                ")
-                bytes! -> push(34)
-                bytes! -> appendPath(packageNames[dependencyPackage])
-                bytes! -> appendText("@")
-                bytes! -> appendPath(packageVersions[dependencyPackage])
-                bytes! -> push(34)
-                bytes! -> push(10)
-                dependencyPackageIndex! + 1 => dependencyPackageIndex!
-            }
+                    dependencyPackages![dependencyPackageIndex!] => dependencyPackage
+                    bytes! -> appendText("                ")
+                    bytes! -> push(34)
+                    bytes! -> appendPath(packageNames[dependencyPackage])
+                    bytes! -> appendText("@")
+                    bytes! -> appendPath(packageVersions[dependencyPackage])
+                    bytes! -> push(34)
+                    bytes! -> push(10)
+                    dependencyPackageIndex! + 1 => dependencyPackageIndex!
+                }
             bytes! -> appendText("            ")
         }
         bytes! -> appendLine("]")
@@ -286,13 +304,22 @@ sameFile pathValue: Text, expected: [UInt8; ~] -> Bool uses File {
     pathValue -> file.openRead -> when {
         Ok(_) {
             pathValue -> file.mapText => source
-            (source -> len) == UIntSize(expected -> len) => same!
-            UIntSize(0) => index!
-            (same! and index! < (source -> len)) -> while {
-                (source -> byte(index!)) != expected[Int(index!)]
-                    -> if { false => same! }
-                index! + 1 => index!
+            true => same!
+            UIntSize(0) => sourceIndex!
+            0 => expectedIndex!
+            same! and sourceIndex! < (source -> len) -> while {
+                (source -> byte(sourceIndex!)) == 13 and sourceIndex! + 1 < (source -> len) and (source -> byte(sourceIndex! + 1)) == 10
+                    -> if { sourceIndex! + 1 => sourceIndex! }
+                expectedIndex! >= (expected -> len) -> if {
+                    false => same!
+                } else {
+                    (source -> byte(sourceIndex!)) != expected[expectedIndex!]
+                        -> if { false => same! }
+                }
+                sourceIndex! + 1 => sourceIndex!
+                expectedIndex! + 1 => expectedIndex!
             }
+            same! and expectedIndex! == (expected -> len) => same!
         }
         Err(_) {}
     }
@@ -321,7 +348,7 @@ writeBytes destination: Text, temporary: Text, bytes: [UInt8; ~] -> Bool uses Fi
         Ok(writer) {
             true => valid!
             0 => index!
-            (valid! and index! < (bytes -> len)) -> while {
+            valid! and index! < (bytes -> len) -> while {
                 writer -> writeAt<UInt8>(bytes[index!], UInt64(index!)) -> writeSucceeded => valid!
                 index! + 1 => index!
             }
@@ -339,38 +366,62 @@ writeBytes destination: Text, temporary: Text, bytes: [UInt8; ~] -> Bool uses Fi
 }
 
 lockPath manifest: ref path.Path, style: path.Style -> path.Path {
-    path.pathText(manifest) => manifestText
+    manifest -> pathText => manifestText
     manifestText -> directoryOf => directory
-    [UInt8; ~] => bytes!
-    bytes! -> appendText(directory)
-    (bytes! -> len) > 0 -> if {
-        style -> when {
-            Windows { bytes! -> push(92) }
-            Posix { bytes! -> push(47) }
-        }
+    directory -> destinationAt(style)
+}
+
+public destinationAt directory: Text, style: path.Style -> path.Path {
+    style -> when {
+        Windows { path.fromText("$directory\\sollang.lock", style) }
+        Posix { path.fromText("$directory/sollang.lock", style) }
     }
-    bytes! -> appendText("sollang.lock")
-    path.Path { bytes: bytes!, style: style } => result
-    result
 }
 
 temporaryPath destination: ref path.Path -> path.Path {
-    [UInt8; ~] => bytes!
-    0 => index!
-    index! < (destination.bytes -> len) -> while {
-        bytes! -> push(destination.bytes[index!])
-        index! + 1 => index!
-    }
-    bytes! -> push(46)
-    bytes! -> push(116)
-    bytes! -> push(109)
-    bytes! -> push(112)
-    path.Path { bytes: bytes!, style: destination.style } => result
-    result
+    destination -> pathText => destinationText
+    destination -> styleKind => style
+    path.fromText("$destinationText.tmp", style)
 }
 
 public destination packageManifests: [path.Path; ~], style: path.Style -> path.Path {
     packageManifests[0] -> lockPath(style)
+}
+
+public requireSnapshot destination: ref path.Path, locked: Bool, diagnosticStorage: mut Arena -> LockResult uses File {
+    destination -> pathText => destinationText
+    locked and not (destinationText -> fileExists)
+        -> if {
+            "package lock is missing: $destinationText; run 'sollang resolve' without --locked"
+                -> materialize(diagnosticStorage) => diagnostic
+            LockResult { status: 2, diagnostic: diagnostic } -> return
+        }
+    LockResult { status: 0, diagnostic: "" }
+}
+
+public ensureAt rootDirectory: Text, packageManifests: [path.Path; ~], packageNames: [path.Path; ~], packageVersions: [path.Path; ~], locked: Bool, style: path.Style, diagnosticStorage: mut Arena -> LockResult uses File {
+    (packageManifests -> len) == 0 -> if {
+        LockResult { status: 1, diagnostic: "" } -> return
+    }
+    rootDirectory -> renderAt(packageManifests, packageNames, packageVersions, style) => expected
+    rootDirectory -> destinationAt(style) => destination
+    destination -> pathText => destinationText
+    destinationText -> sameFile(expected) -> if {
+        LockResult { status: 0, diagnostic: "" } -> return
+    }
+    locked -> if {
+        "package lock is missing or out of date: $destinationText; run 'sollang resolve' without --locked"
+            -> materialize(diagnosticStorage) => diagnostic
+        LockResult { status: 2, diagnostic: diagnostic } -> return
+    }
+    destination -> temporaryPath => temporary
+    temporary -> pathText => temporaryText
+    destinationText -> writeBytes(temporaryText, expected)
+        -> if {
+            LockResult { status: 0, diagnostic: "" }
+        } else {
+            LockResult { status: 3, diagnostic: "" }
+        }
 }
 
 # Status: 0 absent/current/written, 1 no graph, 2 locked mismatch,
@@ -379,14 +430,14 @@ public ensure packageManifests: [path.Path; ~], packageNames: [path.Path; ~], pa
     (packageManifests -> len) == 0 -> if { 1 -> return }
     packageManifests -> render(packageNames, packageVersions, style) => expected
     packageManifests[0] -> lockPath(style) => destination
-    path.pathText(destination) => destinationText
+    destination -> pathText => destinationText
     destinationText -> sameFile(expected) -> if { 0 -> return }
     destinationText -> fileExists => exists
-    (not exists and not locked and not writeMissing)
+    not exists and not locked and not writeMissing
         -> if { 0 -> return }
     locked -> if { 2 -> return }
     destination -> temporaryPath => temporary
-    path.pathText(temporary) => temporaryText
+    temporary -> pathText => temporaryText
     destinationText -> writeBytes(temporaryText, expected)
         -> if { 0 } else { 3 }
 }

@@ -20,7 +20,12 @@ internal sealed partial class LlvmEmitter
         if (!_platform.SupportsChildProcesses
             && expression.Targets.Any(target => TryResolveFunction(target.Path, out var function)
                 && function.Kind is BoundFunctionKind.RuntimeRunProcess
-                    or BoundFunctionKind.RuntimeRunProcessToFile))
+                    or BoundFunctionKind.RuntimeRunProcessToFile
+                    or BoundFunctionKind.RuntimeCollectProcess
+                    or BoundFunctionKind.RuntimeSpawnProcess
+                    or BoundFunctionKind.RuntimeWaitProcess
+                    or BoundFunctionKind.RuntimePollChildProcess
+                    or BoundFunctionKind.RuntimeKillChildProcess))
         {
             throw new SollangException("child processes are unavailable on the current target");
         }
@@ -29,7 +34,8 @@ internal sealed partial class LlvmEmitter
             && TryResolveFunction(expression.Targets[0].Path, out var directFunction)
             && TryGetRuntimePrinterKind(directFunction, out var directPrinterKind))
         {
-            var standardError = directPrinterKind == BoundFunctionKind.RuntimePrintErrorLine;
+            var standardError = directPrinterKind is BoundFunctionKind.RuntimePrintError
+                or BoundFunctionKind.RuntimePrintErrorLine;
             ok = EmitPrintFlowSource(expression.Source, ok, standardError);
             if (directPrinterKind is BoundFunctionKind.RuntimePrintLine
                 or BoundFunctionKind.RuntimePrintErrorLine)
@@ -53,6 +59,8 @@ internal sealed partial class LlvmEmitter
                 or DictionaryLiteralExpression)
                 ? EmitFunctionArgumentExpression(expression.Source, contextualFirstInput)
                 : EmitFlowSource(expression.Source);
+        // Function results own their temporary storage independently of the original flow place.
+        var ownsFlowTemporary = false;
         for (var i = 0; i < expression.Targets.Count; i++)
         {
             var target = expression.Targets[i];
@@ -72,8 +80,19 @@ internal sealed partial class LlvmEmitter
                 continue;
             }
 
-            if (TryEmitContainerFlowTarget(expression.Source, target, path, current, isLast, out var containerResult))
+            if (TryEmitContainerFlowTarget(expression.Source, target, path, current, isLast, ownsFlowTemporary, out var containerResult))
             {
+                if ((path is "len" or "byte") && containerResult.Value is RuntimeInt)
+                {
+                    // Scalar reads no longer borrow the source after this stage.
+                    // Retain the same complete-parent ownership as readonly calls.
+                    var temporaryOwner = i == 0
+                        ? TakeReadonlyTemporaryOwner(expression.Source, current)
+                        : ownsFlowTemporary && IsOwnedContainerRuntimeValue(current) ? current : null;
+                    if (temporaryOwner is not null)
+                        DropOwnedRuntimeValue(temporaryOwner);
+                    ownsFlowTemporary = false;
+                }
                 if (containerResult.Value is null)
                 {
                     return new RuntimeFlowResult(
@@ -123,20 +142,72 @@ internal sealed partial class LlvmEmitter
                 return new RuntimeFlowResult(Value: null, Binding: null, Ok: ok);
             }
 
-            if (TryResolveInstanceMethod(current.Type, path, out var function)
-                || _program.ResolvedGenericCalls.TryGetValue(target, out function)
+            if (_program.ResolvedGenericCalls.TryGetValue(target, out var function)
+                || TryResolveInstanceMethod(current.Type, path, out function)
                 || TryResolveFunction(target.Path, out function))
             {
-                if (function.Kind is not (
+                var flowKind = TryGetRuntimePrinterKind(function, out var printerKind)
+                    ? printerKind
+                    : function.Kind;
+                if (flowKind is not (
                         BoundFunctionKind.User
                         or BoundFunctionKind.Native
                         or BoundFunctionKind.RuntimeMouseEvents
+                        or BoundFunctionKind.RuntimeReadBytesAt
+                        or BoundFunctionKind.RuntimeWriteBytesAt
+                        or BoundFunctionKind.RuntimeReadBytesAtAsync
+                        or BoundFunctionKind.RuntimeWriteBytesAtAsync
+                        or BoundFunctionKind.RuntimeDiagnosticSessionStart
+                        or BoundFunctionKind.RuntimeDiagnosticSessionTrack
+                        or BoundFunctionKind.RuntimeDiagnosticSessionSnapshot
+                        or BoundFunctionKind.RuntimeDiagnosticSessionClose
                         or BoundFunctionKind.RuntimeSocketReceive
+                        or BoundFunctionKind.RuntimeSocketReceiveAppend
+                        or BoundFunctionKind.RuntimeSocketReceiveVectored
+                        or BoundFunctionKind.RuntimeSocketPeek
                         or BoundFunctionKind.RuntimeSocketSend
+                        or BoundFunctionKind.RuntimeSocketSendRange
+                        or BoundFunctionKind.RuntimeSocketSendVectored
+                        or BoundFunctionKind.RuntimeSocketTryClone
                         or BoundFunctionKind.RuntimeSocketSendText
-                        or BoundFunctionKind.RuntimeSocketLocalPort
+                        or BoundFunctionKind.RuntimeSocketShutdown
+                         or BoundFunctionKind.RuntimeSocketLocalPort
+                         or BoundFunctionKind.RuntimeSocketLocalEndpoint
+                         or BoundFunctionKind.RuntimeSocketRemoteEndpoint
+                        or BoundFunctionKind.RuntimeSocketSetNoDelay
+                        or BoundFunctionKind.RuntimeSocketNoDelay
+                        or BoundFunctionKind.RuntimeSocketSetKeepAlive
+                        or BoundFunctionKind.RuntimeSocketKeepAlive
+                        or BoundFunctionKind.RuntimeSocketSetLinger
+                        or BoundFunctionKind.RuntimeSocketLinger
+                        or BoundFunctionKind.RuntimeSocketSetReadTimeout
+                        or BoundFunctionKind.RuntimeSocketReadTimeout
+                        or BoundFunctionKind.RuntimeSocketSetWriteTimeout
+                        or BoundFunctionKind.RuntimeSocketWriteTimeout
                         or BoundFunctionKind.RuntimeSocketSendTo
-                        or BoundFunctionKind.RuntimeSocketReceiveFrom)
+                        or BoundFunctionKind.RuntimeSocketReceiveFrom
+                        or BoundFunctionKind.RuntimeSocketPeekFrom
+                        or BoundFunctionKind.RuntimeSocketClose
+                        or BoundFunctionKind.RuntimeSocketSetNonblocking
+                        or BoundFunctionKind.RuntimeSocketPoll
+                        or BoundFunctionKind.RuntimeSocketReactorWait
+                        or BoundFunctionKind.RuntimeSocketCompletionCreate
+                        or BoundFunctionKind.RuntimeSocketCompletionRegisterStream
+                        or BoundFunctionKind.RuntimeSocketCompletionRemoveStream
+                        or BoundFunctionKind.RuntimeSocketCompletionSubmit
+                        or BoundFunctionKind.RuntimeSocketCompletionCancel
+                        or BoundFunctionKind.RuntimeSocketCompletionDequeue
+                        or BoundFunctionKind.RuntimeSocketCompletionClose
+                        or BoundFunctionKind.RuntimeDnsLookup
+                        or BoundFunctionKind.RuntimeRunProcess
+                        or BoundFunctionKind.RuntimeRunProcessToFile
+                        or BoundFunctionKind.RuntimeCollectProcess
+                        or BoundFunctionKind.RuntimeSpawnProcess
+                        or BoundFunctionKind.RuntimeWaitProcess
+                        or BoundFunctionKind.RuntimePollChildProcess
+                        or BoundFunctionKind.RuntimeKillChildProcess
+                        or BoundFunctionKind.RuntimeChildProcessId
+                        or BoundFunctionKind.RuntimeProcessIdValue)
                     && target.Arguments.Count != 0)
                 {
                     throw new SollangException($"function value-flow target '{path}' does not accept additional arguments in this slice");
@@ -149,19 +220,21 @@ internal sealed partial class LlvmEmitter
                     current = new RuntimeInt(contextualInput, integerLiteral);
                 }
 
-                switch (function.Kind)
+                switch (flowKind)
                 {
                     case BoundFunctionKind.RuntimePrint:
                     case BoundFunctionKind.RuntimePrintLine:
+                    case BoundFunctionKind.RuntimePrintError:
                     case BoundFunctionKind.RuntimePrintErrorLine:
                         if (!isLast)
                         {
                             throw new SollangException($"{path} must be the final value-flow target");
                         }
 
-                        var standardError = function.Kind == BoundFunctionKind.RuntimePrintErrorLine;
+                        var standardError = flowKind is BoundFunctionKind.RuntimePrintError
+                            or BoundFunctionKind.RuntimePrintErrorLine;
                         ok = EmitWriteValue(current, ok, standardError);
-                        if (function.Kind is BoundFunctionKind.RuntimePrintLine
+                        if (flowKind is BoundFunctionKind.RuntimePrintLine
                             or BoundFunctionKind.RuntimePrintErrorLine)
                         {
                             ok = standardError
@@ -219,16 +292,6 @@ internal sealed partial class LlvmEmitter
                     case BoundFunctionKind.RuntimeCloseIntWriter:
                     case BoundFunctionKind.RuntimeCloseIntReader:
                         throw new SollangException($"{path} does not accept a flowed input");
-                    case BoundFunctionKind.RuntimeRunProcess:
-                        current = current is RuntimeDynamicInlineArray argv
-                            ? EmitRuntimeRunProcessIntrinsic(function, argv)
-                            : throw new SollangException($"{path} expects a dynamic Text argv array");
-                        continue;
-                    case BoundFunctionKind.RuntimeRunProcessToFile:
-                        current = current is RuntimeStruct request
-                            ? EmitRuntimeRunProcessToFileIntrinsic(function, request)
-                            : throw new SollangException($"{path} expects a RunToFileRequest");
-                        continue;
                     case BoundFunctionKind.RuntimeExitProcess:
                         if (!isLast)
                         {
@@ -248,6 +311,10 @@ internal sealed partial class LlvmEmitter
                         current = current is RuntimeStruct replaceRequest
                             ? EmitRuntimeAtomicReplaceFile(function, replaceRequest)
                             : throw new SollangException($"{path} expects an AtomicReplaceRequest");
+                        continue;
+                    case BoundFunctionKind.RuntimeCreateExclusiveFile:
+                    case BoundFunctionKind.RuntimeRemoveFile:
+                        current = EmitRuntimeFilePathStatus(function, current);
                         continue;
                     case BoundFunctionKind.RuntimeBorrowSourceText:
                         current = EmitBorrowSourceText(current);
@@ -274,6 +341,9 @@ internal sealed partial class LlvmEmitter
                     case BoundFunctionKind.RuntimeCreateDirectory:
                         current = EmitRuntimeCreateDirectory(function, current);
                         continue;
+                    case BoundFunctionKind.RuntimePathAbsolute:
+                        current = EmitRuntimePathAbsolute(function, current);
+                        continue;
                     case BoundFunctionKind.RuntimePathQuery:
                         current = EmitRuntimePathQuery(function, current);
                         continue;
@@ -281,29 +351,77 @@ internal sealed partial class LlvmEmitter
                         current = EmitRuntimeRangeStream(function, current, path);
                         continue;
                     case BoundFunctionKind.RuntimeMouseEvents:
-                        if (target.Arguments.Count != 1)
+                        if (target.Arguments.Count != 0)
                         {
                             throw new SollangException(
-                                $"{path} expects one overflow argument after the flowed capacity");
+                                $"{path} does not accept arguments after the flowed Source");
                         }
                         current = EmitRuntimeMouseEvents(
                             function,
                             current,
-                            EmitExpression(target.Arguments[0]),
                             path);
                         continue;
                     case BoundFunctionKind.RuntimeSocketListen:
+                    case BoundFunctionKind.RuntimeReadBytesAt:
+                    case BoundFunctionKind.RuntimeWriteBytesAt:
+                    case BoundFunctionKind.RuntimeReadBytesAtAsync:
+                    case BoundFunctionKind.RuntimeWriteBytesAtAsync:
                     case BoundFunctionKind.RuntimeSocketAccept:
                     case BoundFunctionKind.RuntimeSocketConnect:
                     case BoundFunctionKind.RuntimeSocketReceive:
+                    case BoundFunctionKind.RuntimeSocketReceiveAppend:
+                    case BoundFunctionKind.RuntimeSocketReceiveVectored:
+                    case BoundFunctionKind.RuntimeSocketPeek:
                     case BoundFunctionKind.RuntimeSocketSend:
+                    case BoundFunctionKind.RuntimeSocketSendRange:
+                    case BoundFunctionKind.RuntimeSocketSendVectored:
+                    case BoundFunctionKind.RuntimeSocketTryClone:
                     case BoundFunctionKind.RuntimeSocketSendText:
                     case BoundFunctionKind.RuntimeSocketShutdown:
                     case BoundFunctionKind.RuntimeSocketBindDatagram:
                     case BoundFunctionKind.RuntimeSocketLocalPort:
+                    case BoundFunctionKind.RuntimeSocketLocalEndpoint:
+                    case BoundFunctionKind.RuntimeSocketRemoteEndpoint:
+                    case BoundFunctionKind.RuntimeSocketSetNoDelay:
+                    case BoundFunctionKind.RuntimeSocketNoDelay:
+                    case BoundFunctionKind.RuntimeSocketSetKeepAlive:
+                    case BoundFunctionKind.RuntimeSocketKeepAlive:
+                    case BoundFunctionKind.RuntimeSocketSetLinger:
+                    case BoundFunctionKind.RuntimeSocketLinger:
+                    case BoundFunctionKind.RuntimeSocketSetReadTimeout:
+                    case BoundFunctionKind.RuntimeSocketReadTimeout:
+                    case BoundFunctionKind.RuntimeSocketSetWriteTimeout:
+                    case BoundFunctionKind.RuntimeSocketWriteTimeout:
                     case BoundFunctionKind.RuntimeSocketSendTo:
                     case BoundFunctionKind.RuntimeSocketReceiveFrom:
-                        current = EmitFlowFunctionCall(function, current, expression.Source, target.Arguments);
+                    case BoundFunctionKind.RuntimeSocketPeekFrom:
+                    case BoundFunctionKind.RuntimeSocketClose:
+                    case BoundFunctionKind.RuntimeSocketSetNonblocking:
+                    case BoundFunctionKind.RuntimeSocketPoll:
+                    case BoundFunctionKind.RuntimeSocketReactorWait:
+                    case BoundFunctionKind.RuntimeSocketCompletionCreate:
+                    case BoundFunctionKind.RuntimeSocketCompletionRegisterStream:
+                    case BoundFunctionKind.RuntimeSocketCompletionRemoveStream:
+                    case BoundFunctionKind.RuntimeSocketCompletionSubmit:
+                    case BoundFunctionKind.RuntimeSocketCompletionCancel:
+                    case BoundFunctionKind.RuntimeSocketCompletionDequeue:
+                    case BoundFunctionKind.RuntimeSocketCompletionClose:
+                    case BoundFunctionKind.RuntimeDnsLookup:
+                    case BoundFunctionKind.RuntimeRunProcess:
+                    case BoundFunctionKind.RuntimeRunProcessToFile:
+                    case BoundFunctionKind.RuntimeCollectProcess:
+                    case BoundFunctionKind.RuntimeSpawnProcess:
+                    case BoundFunctionKind.RuntimeWaitProcess:
+                    case BoundFunctionKind.RuntimePollChildProcess:
+                    case BoundFunctionKind.RuntimeKillChildProcess:
+                    case BoundFunctionKind.RuntimeChildProcessId:
+                    case BoundFunctionKind.RuntimeProcessIdValue:
+                    case BoundFunctionKind.RuntimeDiagnosticSessionStart:
+                    case BoundFunctionKind.RuntimeDiagnosticSessionTrack:
+                    case BoundFunctionKind.RuntimeDiagnosticSessionSnapshot:
+                    case BoundFunctionKind.RuntimeDiagnosticSessionClose:
+                        current = EmitFlowFunctionCall(function, current, expression.Source, target.Arguments, i == 0, ownsFlowTemporary);
+                        ownsFlowTemporary = IsOwnedContainerRuntimeValue(current);
                         continue;
                     case BoundFunctionKind.RuntimeOpenFileAsync:
                     case BoundFunctionKind.RuntimeOpenWriteFileAsync:
@@ -314,7 +432,8 @@ internal sealed partial class LlvmEmitter
                         continue;
                     case BoundFunctionKind.User:
                     case BoundFunctionKind.Native:
-                        current = EmitFlowFunctionCall(function, current, expression.Source, target.Arguments);
+                        current = EmitFlowFunctionCall(function, current, expression.Source, target.Arguments, i == 0, ownsFlowTemporary);
+                        ownsFlowTemporary = IsOwnedContainerRuntimeValue(current);
                         continue;
                     default:
                         throw new SollangException($"unsupported runtime function kind '{function.Kind}'");
@@ -336,9 +455,27 @@ internal sealed partial class LlvmEmitter
         string path,
         RuntimeValue current,
         bool isLast,
+        bool ownsFlowTemporary,
         out RuntimeFlowResult result)
     {
         result = new RuntimeFlowResult(null, null, _mainOk);
+
+        if ((path is "len" or "capacity")
+            && current is RuntimeReference reference
+            && !_program.ResolvedGenericCalls.ContainsKey(target))
+        {
+            current = LoadReference(reference);
+        }
+
+        if (_program.ContainerIntrinsics.TryGetValue(target, out var intrinsic))
+        {
+            result = intrinsic switch
+            {
+                ContainerIntrinsicKind.ArrayExchange => EmitArrayExchange(source, target, current),
+                _ => throw new SollangException($"unsupported container intrinsic '{intrinsic}'")
+            };
+            return true;
+        }
 
         if (current is RuntimeStruct writer
             && _program.Types.IsStruct(writer.Type)
@@ -395,6 +532,14 @@ internal sealed partial class LlvmEmitter
             return true;
         }
 
+        // Match semantic call precedence before selecting a container intrinsic by name.
+        if (TryResolveFlowTargetFunction(target, current.Type, out var declaredFunction)
+            && declaredFunction.IsVisibleFrom(_currentFunction?.ModuleName ?? "")
+            && declaredFunction.Kind is BoundFunctionKind.User or BoundFunctionKind.Native)
+        {
+            return false;
+        }
+
         switch (path)
         {
             case "await" when current is RuntimeTask task:
@@ -402,7 +547,23 @@ internal sealed partial class LlvmEmitter
                 {
                     throw new SollangException("await does not accept arguments");
                 }
-                result = new RuntimeFlowResult(EmitAwaitTask(task), null, _mainOk);
+                if (TryEmitCfgFlowAwait(source, target, task, out var suspendedValue))
+                {
+                    result = new RuntimeFlowResult(suspendedValue, null, _mainOk);
+                    return true;
+                }
+                var awaited = EmitAwaitTask(task);
+                if (source is NameExpression awaitedSource
+                    && _locals.TryGetValue(awaitedSource.Name, out var sourceValue)
+                    && ReferenceEquals(sourceValue, task))
+                {
+                    RemoveLocal(awaitedSource.Name);
+                }
+                else if (source is FieldAccessExpression)
+                {
+                    ConsumeOwnedFieldProjection(source, task.Type);
+                }
+                result = new RuntimeFlowResult(awaited, null, _mainOk);
                 return true;
             case "cancel" when current is RuntimeTask task:
                 if (!isLast || target.Arguments.Count != 0)
@@ -410,6 +571,16 @@ internal sealed partial class LlvmEmitter
                     throw new SollangException("cancel must be final and takes no arguments");
                 }
                 EmitCancelTask(task);
+                if (source is NameExpression cancelledSource
+                    && _locals.TryGetValue(cancelledSource.Name, out var cancelledSourceValue)
+                    && ReferenceEquals(cancelledSourceValue, task))
+                {
+                    RemoveLocal(cancelledSource.Name);
+                }
+                else if (source is FieldAccessExpression)
+                {
+                    ConsumeOwnedFieldProjection(source, task.Type);
+                }
                 result = new RuntimeFlowResult(RuntimeUnit.Instance, null, _mainOk);
                 return true;
             case "used" when current is RuntimeArena usedArena:
@@ -418,7 +589,7 @@ internal sealed partial class LlvmEmitter
                     throw new SollangException("used does not accept arguments");
                 }
                 result = new RuntimeFlowResult(
-                    new RuntimeInt(BoundType.UIntSize, EmitArenaResultSize(usedArena.UsedName)),
+                    new RuntimeInt(BoundType.UIntSize, EmitUIntSizeFromI64(usedArena.UsedName)),
                     null,
                     _mainOk);
                 return true;
@@ -509,7 +680,7 @@ internal sealed partial class LlvmEmitter
                 result = current switch
                 {
                     RuntimeText text => new RuntimeFlowResult(
-                        new RuntimeInt(BoundType.UIntSize, EmitArenaResultSize(text.LengthName)), null, _mainOk),
+                        new RuntimeInt(BoundType.UIntSize, EmitUIntSizeFromI64(text.LengthName)), null, _mainOk),
                     RuntimeIntSlice slice => new RuntimeFlowResult(EmitSizeAsInt(slice.LengthName, "slice_len_value"), null, _mainOk),
                     RuntimeInlineSlice slice => new RuntimeFlowResult(EmitSizeAsInt(slice.LengthName, "slice_len_value"), null, _mainOk),
                     RuntimeStaticIntArray staticArray => new RuntimeFlowResult(EmitSizeAsInt(staticArray.LengthName, "array_len_value"), null, _mainOk),
@@ -521,11 +692,11 @@ internal sealed partial class LlvmEmitter
                     RuntimeIntDictionary intDictionary => new RuntimeFlowResult(EmitSizeAsInt(intDictionary.LengthName, "dict_len_value"), null, _mainOk),
                     RuntimeInlineDictionary inlineMap => new RuntimeFlowResult(EmitSizeAsInt(inlineMap.LengthName, "dict_len_value"), null, _mainOk),
                     RuntimeMappedBytes mapped => new RuntimeFlowResult(
-                        new RuntimeInt(BoundType.UIntSize, EmitArenaResultSize(mapped.LengthName)), null, _mainOk),
+                        new RuntimeInt(BoundType.UIntSize, EmitUIntSizeFromI64(mapped.LengthName)), null, _mainOk),
                     RuntimeSourceText sourceText => new RuntimeFlowResult(
-                        new RuntimeInt(BoundType.UIntSize, EmitArenaResultSize(sourceText.LengthName)), null, _mainOk),
+                        new RuntimeInt(BoundType.UIntSize, EmitUIntSizeFromI64(sourceText.LengthName)), null, _mainOk),
                     RuntimeArguments arguments => new RuntimeFlowResult(
-                        new RuntimeInt(BoundType.UIntSize, EmitArenaResultSize(arguments.LengthName)), null, _mainOk),
+                        new RuntimeInt(BoundType.UIntSize, EmitUIntSizeFromI64(arguments.LengthName)), null, _mainOk),
                     RuntimeBitSet bitSet => new RuntimeFlowResult(
                         new RuntimeInt(_program.Types.GetBitSet(bitSet.Type).BitCount.ToString(CultureInfo.InvariantCulture)),
                         null, _mainOk),
@@ -647,12 +818,12 @@ internal sealed partial class LlvmEmitter
 
                 result = current switch
                 {
-                    RuntimeDynamicIntArray dynamicArray => new RuntimeFlowResult(EmitSizeAsInt(dynamicArray.CapacityName, "array_capacity_value"), null, _mainOk),
-                    RuntimeDynamicInlineArray dynamicArray => new RuntimeFlowResult(EmitSizeAsInt(dynamicArray.CapacityName, "array_capacity_value"), null, _mainOk),
-                    RuntimeIntDictionaryView dictionaryView => new RuntimeFlowResult(EmitSizeAsInt(dictionaryView.CapacityName, "dict_capacity_value"), null, _mainOk),
-                    RuntimeIntDictionary intDictionary => new RuntimeFlowResult(EmitSizeAsInt(intDictionary.CapacityName, "dict_capacity_value"), null, _mainOk),
+                    RuntimeDynamicIntArray dynamicArray => new RuntimeFlowResult(EmitCapacityAsInt(dynamicArray.CapacityName, "array_capacity_value"), null, _mainOk),
+                    RuntimeDynamicInlineArray dynamicArray => new RuntimeFlowResult(EmitCapacityAsInt(dynamicArray.CapacityName, "array_capacity_value"), null, _mainOk),
+                    RuntimeIntDictionaryView dictionaryView => new RuntimeFlowResult(EmitCapacityAsInt(dictionaryView.CapacityName, "dict_capacity_value"), null, _mainOk),
+                    RuntimeIntDictionary intDictionary => new RuntimeFlowResult(EmitCapacityAsInt(intDictionary.CapacityName, "dict_capacity_value"), null, _mainOk),
                     RuntimeInlineDictionary inlineMap => new RuntimeFlowResult(
-                        EmitSizeAsInt(
+                        EmitCapacityAsInt(
                             _program.Types.IsBoundedDictionary(inlineMap.DictionaryType)
                                 ? _program.Types.GetBoundedDictionary(inlineMap.DictionaryType).MaxEntries.ToString(CultureInfo.InvariantCulture)
                                 : inlineMap.CapacityName,
@@ -660,7 +831,7 @@ internal sealed partial class LlvmEmitter
                         null,
                         _mainOk),
                     RuntimeArena arena => new RuntimeFlowResult(
-                        new RuntimeInt(BoundType.UIntSize, EmitArenaResultSize(arena.CapacityName)), null, _mainOk),
+                        new RuntimeInt(BoundType.UIntSize, EmitUIntSizeFromI64(arena.CapacityName)), null, _mainOk),
                     _ => result
                 };
                 return result.Value is not null;
@@ -728,7 +899,9 @@ internal sealed partial class LlvmEmitter
                     throw new SollangException("push expects exactly one Int argument");
                 }
 
-                var arrayName = RequireMutableContainerSource(source, "push");
+                var arrayName = source is NameExpression
+                    ? RequireMutableContainerSource(source, "push")
+                    : RequireMutableContainerProjection(source, "push");
                 var pushed = current is RuntimeDynamicInlineArray contextualArray
                     && target.Arguments[0] is DictionaryLiteralExpression contextualElement
                     && _program.Types.IsStruct(contextualArray.ElementType)
@@ -747,8 +920,15 @@ internal sealed partial class LlvmEmitter
                     RuntimeDynamicInlineArray array => EmitDynamicInlineArrayPush(array, pushed),
                     _ => throw new SollangException("push argument does not match array element type")
                 };
-                StoreMutableContainer(arrayName, pushedArray);
-                _locals[arrayName] = pushedArray;
+                if (arrayName is not null)
+                {
+                    StoreMutableContainer(arrayName, pushedArray);
+                    _locals[arrayName] = pushedArray;
+                }
+                else
+                {
+                    StoreMutableContainerProjection(source, pushedArray, "push");
+                }
                 if (current is RuntimeDynamicInlineArray ownedElementArray
                     && _program.Types.ContainsOwnedStorage(ownedElementArray.ElementType))
                 {
@@ -898,7 +1078,9 @@ internal sealed partial class LlvmEmitter
                     throw new SollangException("append must be bound directly with '=>'");
                 }
 
-                RequireMoveContainerSource(source, "append");
+                // A preceding call owns its returned container independently of the source place.
+                if (!ownsFlowTemporary)
+                    RequireMoveContainerSource(source, "append");
 
                 if (target.Arguments.Count != 1)
                 {
@@ -969,7 +1151,8 @@ internal sealed partial class LlvmEmitter
                         && _program.Types.IsStruct(inlineDictionary.ValueType)
                             ? EmitContextualStructLiteral(contextualValue, inlineDictionary.ValueType)
                             : EmitExpression(target.Arguments[1]);
-                    var inlineUpdated = EmitInlineDictionaryPut(inlineDictionary, inlineKey, inlineValue);
+                    var inlineUpdated = EmitInlineDictionaryPut(
+                        inlineDictionary, inlineKey, inlineValue, DictionaryCapacityProof.RequiresCheck);
                     RemoveOwnedLiteralSources(target.Arguments[0], inlineDictionary.KeyType);
                     RemoveOwnedLiteralSources(target.Arguments[1], inlineDictionary.ValueType);
                     StoreMutableContainer(inlineName, inlineUpdated);
@@ -995,7 +1178,8 @@ internal sealed partial class LlvmEmitter
                 var dictionaryName = RequireMutableContainerSource(source, "put");
                 var key = EmitIntExpression(target.Arguments[0]);
                 var value = EmitIntExpression(target.Arguments[1]);
-                var updatedDictionary = EmitDictionaryPut(dictionary, key.ValueName, value.ValueName);
+                var updatedDictionary = EmitDictionaryPut(
+                    dictionary, key.ValueName, value.ValueName, DictionaryCapacityProof.RequiresCheck);
                 StoreMutableContainer(dictionaryName, updatedDictionary);
                 _locals[dictionaryName] = updatedDictionary;
                 result = new RuntimeFlowResult(null, null, _mainOk);
@@ -1011,7 +1195,8 @@ internal sealed partial class LlvmEmitter
                     throw new SollangException("updated must be bound directly with '=>'");
                 }
 
-                RequireMoveContainerSource(source, "updated");
+                if (!ownsFlowTemporary)
+                    RequireMoveContainerSource(source, "updated");
 
                 if (target.Arguments.Count != 2)
                 {
@@ -1047,7 +1232,7 @@ internal sealed partial class LlvmEmitter
 
         if (!_mutableLocals.Contains(name.Name))
         {
-            throw new SollangException($"{operation} requires a mutable owner binding; use '=> {name.Name.TrimEnd('!')}!'");
+            throw new SollangException($"{operation} requires writable owner storage; change a readonly parameter from '{name.Name.TrimEnd('!')}: Type' to '{name.Name.TrimEnd('!')}: mut Type', declare an instance receiver as 'mut self', or bind local owned storage with '=> {name.Name.TrimEnd('!')}!'");
         }
 
         return name.Name;

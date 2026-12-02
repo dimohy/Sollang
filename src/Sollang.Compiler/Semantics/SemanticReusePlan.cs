@@ -4,7 +4,8 @@ internal sealed record SemanticFunctionReuse(
     string Identity,
     string ModuleName,
     IReadOnlyDictionary<string, string> Bindings,
-    IReadOnlyDictionary<string, string> CapturedBindings);
+    IReadOnlyDictionary<string, string> CapturedBindings,
+    IReadOnlyDictionary<string, string> TypeNames);
 
 internal sealed record SemanticSpecializationReuse(
     string Identity,
@@ -39,6 +40,7 @@ internal sealed record SemanticReusePlan(
     IReadOnlyList<SemanticStaticArrayReuse> StaticArrays,
     IReadOnlyDictionary<string, SemanticFunctionReuse> Functions,
     IReadOnlyDictionary<string, string> ResolvedCalls,
+    IReadOnlyDictionary<string, string> ContextualNumericTypes,
     IReadOnlyDictionary<string, SemanticSpecializationReuse> Specializations,
     string? MainModuleName,
     IReadOnlyDictionary<string, string>? MainBindings,

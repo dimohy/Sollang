@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Text;
 using Sollang.Compiler.Diagnostics;
 using Sollang.Compiler.Semantics;
+using Sollang.Compiler.Shared;
 using Sollang.Compiler.Syntax;
 
 namespace Sollang.Compiler.CodeGen;
@@ -41,6 +42,8 @@ internal sealed partial class LlvmEmitter
         foreach (var function in EnumerateEmittableFunctions(_program.Functions.Values))
         {
             if (function.Kind != BoundFunctionKind.User
+                || function.StreamElementType is not null
+                || function.StreamElementTypeTemplate is not null
                 || !_reachableFunctions.Contains(function)
                 || (function.IsStandardLibrary && !_standaloneStandardLibraryFunctions.Contains(function))
                 || (function.GenericParameterName is not null
@@ -64,6 +67,10 @@ internal sealed partial class LlvmEmitter
             _currentFunction = function;
             _tempId = 0;
             _labelId = 0;
+            if (TryEmitCpuSpecializedFunction(function))
+            {
+                continue;
+            }
             if (function.IsAsync)
             {
                 EmitAsyncFunction(function);
@@ -86,6 +93,11 @@ internal sealed partial class LlvmEmitter
             }
             switch (function.ReturnType)
             {
+                case BoundType.Arguments:
+                case BoundType.MappedBytes:
+                case BoundType.MutableMappedBytes:
+                    EmitStructFunction(function);
+                    break;
                 case BoundType.Unit:
                     EmitUnitFunction(function);
                     break;
@@ -129,6 +141,7 @@ internal sealed partial class LlvmEmitter
                     if (_program.Types.IsStruct(function.ReturnType)
                         || _program.Types.IsEnum(function.ReturnType)
                         || _program.Types.IsBox(function.ReturnType)
+                        || _program.Types.IsDynTrait(function.ReturnType)
                         || _program.Types.IsStream(function.ReturnType)
                         || _program.Types.IsEventStream(function.ReturnType))
                     {
@@ -157,12 +170,8 @@ internal sealed partial class LlvmEmitter
         }
     }
 
-    private void EmitStructFunction(BoundFunction function)
+    private void EmitStructFunction(BoundFunction function, string? symbolOverride = null)
     {
-        if (function.Body is null)
-        {
-            throw new SollangException($"function '{function.Name}' has no body");
-        }
 
         var previousFunctions = _currentFunctions;
         _currentFunctions = FunctionScope(function);
@@ -171,7 +180,8 @@ internal sealed partial class LlvmEmitter
         try
         {
             var llvmType = LlvmType(function.ReturnType);
-            EmitFunctionLine($"define internal {llvmType} {SymbolForFunction(function)}({ParameterListForFunction(function)}) #0 {{");
+            var symbol = symbolOverride ?? SymbolForFunction(function);
+            EmitFunctionLine($"{FunctionRuntimeContextPolicy.FunctionDefinitionPrefix()}{llvmType} {symbol}({ParameterListForFunction(function)}) #0 {{");
             EmitFunctionLine("entry:");
             EmitStackFrameAllocations();
             _currentBlockLabel = "entry";
@@ -181,7 +191,12 @@ internal sealed partial class LlvmEmitter
 
             EmitStatements(function.BlockBody);
             if (FinishTerminatedFunction()) return;
+            if (function.Body is null)
+            {
+                throw new SollangException($"function '{function.Name}' has no body");
+            }
             var value = EmitFunctionArgumentExpression(function.Body, function.ReturnType);
+            value = PrepareBorrowedFixedStorageReturn(function.Body, value);
             EnsureRuntimeType(value, function.ReturnType, function.Name);
             var transferredOwnerName = IsOwnedContainerRuntimeValue(value)
                 ? GetFunctionResultTransferredOwnerName(function, function.Body)
@@ -200,10 +215,6 @@ internal sealed partial class LlvmEmitter
 
     private void EmitSliceFunction(BoundFunction function)
     {
-        if (function.Body is null)
-        {
-            throw new SollangException($"function '{function.Name}' has no body");
-        }
 
         var previousFunctions = _currentFunctions;
         _currentFunctions = FunctionScope(function);
@@ -211,7 +222,7 @@ internal sealed partial class LlvmEmitter
         SelectStackFrame(function);
         try
         {
-            EmitFunctionLine($"define internal %sollang.int_slice {SymbolForFunction(function)}({ParameterListForFunction(function)}) #0 {{");
+            EmitFunctionLine($"{FunctionRuntimeContextPolicy.FunctionDefinitionPrefix()}%sollang.int_slice {SymbolForFunction(function)}({ParameterListForFunction(function)}) #0 {{");
             EmitFunctionLine("entry:");
             EmitStackFrameAllocations();
             _currentBlockLabel = "entry";
@@ -219,8 +230,13 @@ internal sealed partial class LlvmEmitter
             BindAllFunctionParameters(function);
             EmitStatements(function.BlockBody);
             if (FinishTerminatedFunction()) return;
+            if (function.Body is null)
+            {
+                throw new SollangException($"function '{function.Name}' has no body");
+            }
 
             var slice = function.Body is ArrayLiteralExpression literal
+                && ArrayLiteralStorageFacts.HasStaticReadonlyBacking(literal)
                 ? EmitReadonlyStaticArrayLiteral(literal, function.ReturnType)
                 : EmitExpression(function.Body);
             EnsureRuntimeType(slice, function.ReturnType, function.Name);
@@ -270,10 +286,6 @@ internal sealed partial class LlvmEmitter
 
     private void EmitReferenceFunction(BoundFunction function)
     {
-        if (function.Body is null)
-        {
-            throw new SollangException($"function '{function.Name}' has no body");
-        }
 
         var previousFunctions = _currentFunctions;
         _currentFunctions = FunctionScope(function);
@@ -281,7 +293,7 @@ internal sealed partial class LlvmEmitter
         SelectStackFrame(function);
         try
         {
-            EmitFunctionLine($"define internal ptr {SymbolForFunction(function)}({ParameterListForFunction(function)}) #0 {{");
+            EmitFunctionLine($"{FunctionRuntimeContextPolicy.FunctionDefinitionPrefix()}ptr {SymbolForFunction(function)}({ParameterListForFunction(function)}) #0 {{");
             EmitFunctionLine("entry:");
             EmitStackFrameAllocations();
             _currentBlockLabel = "entry";
@@ -289,7 +301,12 @@ internal sealed partial class LlvmEmitter
             BindAllFunctionParameters(function);
             EmitStatements(function.BlockBody);
             if (FinishTerminatedFunction()) return;
+            if (function.Body is null)
+            {
+                throw new SollangException($"function '{function.Name}' has no body");
+            }
             var reference = EmitReferencePlace(function.Body, function.ReturnType);
+            DropOwnedLocals();
             EmitRet("ptr", reference.PointerName);
             EmitFunctionLine("}");
             EmitFunctionLine();
@@ -308,7 +325,7 @@ internal sealed partial class LlvmEmitter
         SelectStackFrame(function);
         try
         {
-            EmitFunctionLine($"define internal void {SymbolForFunction(function)}({ParameterListForFunction(function)}) #0 {{");
+            EmitFunctionLine($"{FunctionRuntimeContextPolicy.FunctionDefinitionPrefix()}void {SymbolForFunction(function)}({ParameterListForFunction(function)}) #0 {{");
             EmitFunctionLine("entry:");
             EmitStackFrameAllocations();
             _currentBlockLabel = "entry";
@@ -337,10 +354,6 @@ internal sealed partial class LlvmEmitter
 
     private void EmitTextFunction(BoundFunction function)
     {
-        if (function.Body is null)
-        {
-            throw new SollangException($"function '{function.Name}' has no body");
-        }
 
         var previousFunctions = _currentFunctions;
         _currentFunctions = FunctionScope(function);
@@ -348,7 +361,7 @@ internal sealed partial class LlvmEmitter
         SelectStackFrame(function);
         try
         {
-            EmitFunctionLine($"define internal %sollang.text {SymbolForFunction(function)}({ParameterListForFunction(function)}) #0 {{");
+            EmitFunctionLine($"{FunctionRuntimeContextPolicy.FunctionDefinitionPrefix()}%sollang.text {SymbolForFunction(function)}({ParameterListForFunction(function)}) #0 {{");
             EmitFunctionLine("entry:");
             EmitStackFrameAllocations();
             _currentBlockLabel = "entry";
@@ -358,6 +371,10 @@ internal sealed partial class LlvmEmitter
 
             EmitStatements(function.BlockBody);
             if (FinishTerminatedFunction()) return;
+            if (function.Body is null)
+            {
+                throw new SollangException($"function '{function.Name}' has no body");
+            }
             var value = EmitExpression(function.Body);
             EnsureRuntimeType(value, BoundType.Text, function.Name);
             DropOwnedLocalsCreatedSince(functionLocals, transferredOwnerName: null);
@@ -378,10 +395,6 @@ internal sealed partial class LlvmEmitter
 
     private void EmitIntFunction(BoundFunction function)
     {
-        if (function.Body is null)
-        {
-            throw new SollangException($"function '{function.Name}' has no body");
-        }
 
         var previousFunctions = _currentFunctions;
         _currentFunctions = FunctionScope(function);
@@ -389,7 +402,7 @@ internal sealed partial class LlvmEmitter
         SelectStackFrame(function);
         try
         {
-            EmitFunctionLine($"define internal i64 {SymbolForFunction(function)}({ParameterListForFunction(function)}) #0 {{");
+            EmitFunctionLine($"{FunctionRuntimeContextPolicy.FunctionDefinitionPrefix()}i64 {SymbolForFunction(function)}({ParameterListForFunction(function)}) #0 {{");
             EmitFunctionLine("entry:");
             EmitStackFrameAllocations();
             _currentBlockLabel = "entry";
@@ -399,6 +412,10 @@ internal sealed partial class LlvmEmitter
 
             EmitStatements(function.BlockBody);
             if (FinishTerminatedFunction()) return;
+            if (function.Body is null)
+            {
+                throw new SollangException($"function '{function.Name}' has no body");
+            }
             var value = EmitIntExpression(function.Body);
             DropOwnedLocalsCreatedSince(functionLocals, transferredOwnerName: null);
             EmitRet("i64", value.ValueName);
@@ -413,10 +430,6 @@ internal sealed partial class LlvmEmitter
 
     private void EmitBoolFunction(BoundFunction function)
     {
-        if (function.Body is null)
-        {
-            throw new SollangException($"function '{function.Name}' has no body");
-        }
 
         var previousFunctions = _currentFunctions;
         _currentFunctions = FunctionScope(function);
@@ -424,7 +437,7 @@ internal sealed partial class LlvmEmitter
         SelectStackFrame(function);
         try
         {
-            EmitFunctionLine($"define internal i1 {SymbolForFunction(function)}({ParameterListForFunction(function)}) #0 {{");
+            EmitFunctionLine($"{FunctionRuntimeContextPolicy.FunctionDefinitionPrefix()}i1 {SymbolForFunction(function)}({ParameterListForFunction(function)}) #0 {{");
             EmitFunctionLine("entry:");
             EmitStackFrameAllocations();
             _currentBlockLabel = "entry";
@@ -434,6 +447,10 @@ internal sealed partial class LlvmEmitter
 
             EmitStatements(function.BlockBody);
             if (FinishTerminatedFunction()) return;
+            if (function.Body is null)
+            {
+                throw new SollangException($"function '{function.Name}' has no body");
+            }
             var value = EmitBoolExpression(function.Body);
             DropOwnedLocalsCreatedSince(functionLocals, transferredOwnerName: null);
             EmitRet("i1", value.ValueName);
@@ -448,10 +465,6 @@ internal sealed partial class LlvmEmitter
 
     private void EmitNumericFunction(BoundFunction function)
     {
-        if (function.Body is null)
-        {
-            throw new SollangException($"function '{function.Name}' has no body");
-        }
         var previousFunctions = _currentFunctions;
         _currentFunctions = FunctionScope(function);
         ClearLocalState();
@@ -459,7 +472,7 @@ internal sealed partial class LlvmEmitter
         try
         {
             var llvmType = LlvmType(function.ReturnType);
-            EmitFunctionLine($"define internal {llvmType} {SymbolForFunction(function)}({ParameterListForFunction(function)}) #0 {{");
+            EmitFunctionLine($"{FunctionRuntimeContextPolicy.FunctionDefinitionPrefix()}{llvmType} {SymbolForFunction(function)}({ParameterListForFunction(function)}) #0 {{");
             EmitFunctionLine("entry:");
             EmitStackFrameAllocations();
             _currentBlockLabel = "entry";
@@ -468,6 +481,10 @@ internal sealed partial class LlvmEmitter
             BindAllFunctionParameters(function);
             EmitStatements(function.BlockBody);
             if (FinishTerminatedFunction()) return;
+            if (function.Body is null)
+            {
+                throw new SollangException($"function '{function.Name}' has no body");
+            }
             var value = EmitFunctionArgumentExpression(function.Body, function.ReturnType);
             EnsureRuntimeType(value, function.ReturnType, function.Name);
             DropOwnedLocalsCreatedSince(functionLocals, transferredOwnerName: null);
@@ -489,10 +506,6 @@ internal sealed partial class LlvmEmitter
 
     private void EmitDynamicIntArrayFunction(BoundFunction function)
     {
-        if (function.Body is null)
-        {
-            throw new SollangException($"function '{function.Name}' has no body");
-        }
 
         var previousFunctions = _currentFunctions;
         _currentFunctions = FunctionScope(function);
@@ -500,7 +513,7 @@ internal sealed partial class LlvmEmitter
         SelectStackFrame(function);
         try
         {
-            EmitFunctionLine($"define internal %sollang.dynamic_int_array {SymbolForFunction(function)}({ParameterListForFunction(function)}) #0 {{");
+            EmitFunctionLine($"{FunctionRuntimeContextPolicy.FunctionDefinitionPrefix()}%sollang.dynamic_int_array {SymbolForFunction(function)}({ParameterListForFunction(function)}) #0 {{");
             EmitFunctionLine("entry:");
             EmitStackFrameAllocations();
             _currentBlockLabel = "entry";
@@ -510,6 +523,10 @@ internal sealed partial class LlvmEmitter
 
             EmitStatements(function.BlockBody);
             if (FinishTerminatedFunction()) return;
+            if (function.Body is null)
+            {
+                throw new SollangException($"function '{function.Name}' has no body");
+            }
             var value = EmitExpression(function.Body);
             EnsureRuntimeType(value, BoundType.DynamicIntArray, function.Name);
             var transferredOwnerName = GetFunctionResultTransferredOwnerName(function, function.Body);
@@ -533,17 +550,13 @@ internal sealed partial class LlvmEmitter
 
     private void EmitDynamicInlineArrayFunction(BoundFunction function)
     {
-        if (function.Body is null)
-        {
-            throw new SollangException($"function '{function.Name}' has no body");
-        }
         var previousFunctions = _currentFunctions;
         _currentFunctions = FunctionScope(function);
         ClearLocalState();
         SelectStackFrame(function);
         try
         {
-            EmitFunctionLine($"define internal %sollang.dynamic_int_array {SymbolForFunction(function)}({ParameterListForFunction(function)}) #0 {{");
+            EmitFunctionLine($"{FunctionRuntimeContextPolicy.FunctionDefinitionPrefix()}%sollang.dynamic_int_array {SymbolForFunction(function)}({ParameterListForFunction(function)}) #0 {{");
             EmitFunctionLine("entry:");
             EmitStackFrameAllocations();
             _currentBlockLabel = "entry";
@@ -552,6 +565,10 @@ internal sealed partial class LlvmEmitter
             BindAllFunctionParameters(function);
             EmitStatements(function.BlockBody);
             if (FinishTerminatedFunction()) return;
+            if (function.Body is null)
+            {
+                throw new SollangException($"function '{function.Name}' has no body");
+            }
             var value = EmitFunctionArgumentExpression(function.Body, function.ReturnType);
             EnsureRuntimeType(value, function.ReturnType, function.Name);
             var transferredOwnerName = GetFunctionResultTransferredOwnerName(function, function.Body);
@@ -570,10 +587,6 @@ internal sealed partial class LlvmEmitter
 
     private void EmitIntDictionaryFunction(BoundFunction function)
     {
-        if (function.Body is null)
-        {
-            throw new SollangException($"function '{function.Name}' has no body");
-        }
 
         var previousFunctions = _currentFunctions;
         _currentFunctions = FunctionScope(function);
@@ -581,7 +594,7 @@ internal sealed partial class LlvmEmitter
         SelectStackFrame(function);
         try
         {
-            EmitFunctionLine($"define internal %sollang.int_dictionary {SymbolForFunction(function)}({ParameterListForFunction(function)}) #0 {{");
+            EmitFunctionLine($"{FunctionRuntimeContextPolicy.FunctionDefinitionPrefix()}%sollang.int_dictionary {SymbolForFunction(function)}({ParameterListForFunction(function)}) #0 {{");
             EmitFunctionLine("entry:");
             EmitStackFrameAllocations();
             _currentBlockLabel = "entry";
@@ -591,6 +604,10 @@ internal sealed partial class LlvmEmitter
 
             EmitStatements(function.BlockBody);
             if (FinishTerminatedFunction()) return;
+            if (function.Body is null)
+            {
+                throw new SollangException($"function '{function.Name}' has no body");
+            }
             var value = EmitExpression(function.Body);
             EnsureRuntimeType(value, BoundType.IntDictionary, function.Name);
             var transferredOwnerName = GetFunctionResultTransferredOwnerName(function, function.Body);
@@ -614,17 +631,13 @@ internal sealed partial class LlvmEmitter
 
     private void EmitInlineDictionaryFunction(BoundFunction function)
     {
-        if (function.Body is null)
-        {
-            throw new SollangException($"function '{function.Name}' has no body");
-        }
         var previousFunctions = _currentFunctions;
         _currentFunctions = FunctionScope(function);
         ClearLocalState();
         SelectStackFrame(function);
         try
         {
-            EmitFunctionLine($"define internal %sollang.int_dictionary {SymbolForFunction(function)}({ParameterListForFunction(function)}) #0 {{");
+            EmitFunctionLine($"{FunctionRuntimeContextPolicy.FunctionDefinitionPrefix()}%sollang.int_dictionary {SymbolForFunction(function)}({ParameterListForFunction(function)}) #0 {{");
             EmitFunctionLine("entry:");
             EmitStackFrameAllocations();
             _currentBlockLabel = "entry";
@@ -633,6 +646,10 @@ internal sealed partial class LlvmEmitter
             BindAllFunctionParameters(function);
             EmitStatements(function.BlockBody);
             if (FinishTerminatedFunction()) return;
+            if (function.Body is null)
+            {
+                throw new SollangException($"function '{function.Name}' has no body");
+            }
             var value = EmitExpression(function.Body);
             EnsureRuntimeType(value, function.ReturnType, function.Name);
             var transferredOwnerName = GetFunctionResultTransferredOwnerName(function, function.Body);
@@ -651,9 +668,10 @@ internal sealed partial class LlvmEmitter
 
     private string ParameterListForFunction(BoundFunction function)
     {
-        const string runtimeContext = "ptr %stdin, ptr %stdout, ptr %written, ptr %read, ptr %ok_state";
+        var runtimeContext = FunctionRuntimeContext.Parameters;
         var parameters = new[]
             {
+                _usesAsyncDiagnostics && function.IsAsync ? "ptr %diagnostic_context" : string.Empty,
                 CaptureParameterListForFunction(function),
                 ExplicitParameterListForFunction(function)
             }
@@ -697,7 +715,7 @@ internal sealed partial class LlvmEmitter
             var name = $"%arg_{index.ToString(CultureInfo.InvariantCulture)}";
             if (parameter.Ownership == BoundFunctionInputOwnership.MutableBorrow)
             {
-                parts.Add(_program.Types.IsStruct(parameter.Type)
+                parts.Add((_program.Types.IsStruct(parameter.Type) || _program.Types.IsBitSet(parameter.Type))
                     ? $"ptr {name}"
                     : _program.Types.IsStaticArray(parameter.Type)
                         ? $"%sollang.int_slice {name}"
@@ -709,7 +727,7 @@ internal sealed partial class LlvmEmitter
             }
             else
             {
-                parts.Add($"{LlvmType(parameter.Type)} {name}");
+                parts.Add($"{LlvmValueType(parameter.Type)} {name}");
             }
         }
         return string.Join(", ", parts);
@@ -723,7 +741,8 @@ internal sealed partial class LlvmEmitter
         }
         if (function.InputOwnership == BoundFunctionInputOwnership.MutableBorrow)
         {
-            if (function.InputType is { } mutableType && _program.Types.IsStruct(mutableType))
+            if (function.InputType is { } mutableType
+                && (_program.Types.IsStruct(mutableType) || _program.Types.IsBitSet(mutableType)))
             {
                 return "ptr %it";
             }
@@ -745,6 +764,11 @@ internal sealed partial class LlvmEmitter
             };
         }
 
+        if (function.IsAsync && function.InputType is { } asyncInputType)
+        {
+            return $"{AsyncStorageLlvmType(asyncInputType)} %it";
+        }
+
         if (function.HasValueGenericFixedArrayInput)
         {
             return "%sollang.int_slice %it";
@@ -763,6 +787,7 @@ internal sealed partial class LlvmEmitter
             && (_program.Types.IsStruct(inputType)
                 || _program.Types.IsEnum(inputType)
                 || _program.Types.IsBox(inputType)
+                || _program.Types.IsDynTrait(inputType)
                 || _program.Types.IsStream(inputType)
                 || _program.Types.IsEventStream(inputType)))
         {
@@ -790,6 +815,8 @@ internal sealed partial class LlvmEmitter
 
         return function.InputType switch
         {
+            BoundType.Unit => $"{LlvmValueType(BoundType.Unit)} %it",
+            BoundType.Arguments => "i64 %it",
             null => "",
             BoundType.Int => "i64 %it",
             BoundType.Bool => "i1 %it",
@@ -849,6 +876,29 @@ internal sealed partial class LlvmEmitter
             return;
         }
 
+        // Async context slots contain canonical aggregate values, matching
+        // additional parameters and results, rather than the synchronous
+        // primary parameter's legacy container descriptors.
+        if (function.IsAsync && function.InputType is { } asyncInputType)
+        {
+            _locals.Add(
+                function.InputName ?? "it",
+                DematerializeAsyncResult(asyncInputType, "%it"));
+            return;
+        }
+
+        if (function.InputType == BoundType.Unit)
+        {
+            _locals.Add(function.InputName ?? "it", RuntimeUnit.Instance);
+            return;
+        }
+
+        if (function.InputType == BoundType.Arguments)
+        {
+            _locals.Add(function.InputName ?? "it", new RuntimeArguments("%it"));
+            return;
+        }
+
         if (function.HasValueGenericFixedArrayInput)
         {
             if (function.InputType is not { } fixedArrayType
@@ -898,7 +948,8 @@ internal sealed partial class LlvmEmitter
         }
         if (function.InputType is { } producerType
             && (_program.Types.IsStream(producerType)
-                || _program.Types.IsEventStream(producerType)))
+                || _program.Types.IsEventStream(producerType)
+                || _program.Types.IsDynTrait(producerType)))
         {
             _locals.Add(
                 function.InputName ?? "it",
@@ -933,7 +984,10 @@ internal sealed partial class LlvmEmitter
             var capacity = NextTemp("param_generic_dict_capacity");
             EmitAssign(capacity, "extractvalue %sollang.int_dictionary %it, 2");
             _locals.Add(function.InputName ?? "it", new RuntimeInlineDictionary(
-                dictionaryType, definition.KeyType, definition.ValueType, pointer, length, capacity));
+                dictionaryType, definition.KeyType, definition.ValueType, pointer, length, capacity,
+                _program.Types.IsBoundedDictionary(dictionaryType)
+                    ? RuntimeContainerStorage.Stack
+                    : RuntimeContainerStorage.Heap));
             return;
         }
         if (function.InputType is { } dynamicArrayType
@@ -1121,6 +1175,14 @@ internal sealed partial class LlvmEmitter
             fixedArrayLength);
     }
 
+    private void BindMutableBitSetFunctionParameter(string name, BoundType type, string pointer)
+    {
+        _locals[name] = new RuntimeBitSet(type, pointer);
+        _mutableLocals.Add(name);
+        _borrowedMutableLocals.Add(name);
+        _borrowedOwnedLocals.Add(name);
+    }
+
     private void BindMutableBorrowFunctionParameter(BoundFunction function)
     {
         BindMutableBorrowFunctionParameter(
@@ -1131,6 +1193,12 @@ internal sealed partial class LlvmEmitter
 
     private void BindMutableBorrowFunctionParameter(string name, BoundType type, string argumentName)
     {
+        if (_program.Types.IsBitSet(type))
+        {
+            BindMutableBitSetFunctionParameter(name, type, argumentName);
+            return;
+        }
+
         // Generic fixed arrays have an aggregate LLVM representation, but their
         // language-level container identity must win over the broad struct test.
         // Otherwise `mut [T; N]` is rebound as RuntimeStruct and indexed writes

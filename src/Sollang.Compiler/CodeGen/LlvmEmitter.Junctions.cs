@@ -111,12 +111,12 @@ internal sealed partial class LlvmEmitter
                 for (var targetIndex = 0; targetIndex < arm.Targets.Count; targetIndex++)
                 {
                     var target = arm.Targets[targetIndex];
-                    var function = bound.ArmTargets[armIndex][targetIndex];
-                    var parameters = function.AdditionalParameters ?? [];
+                    var function = bound.ArmTargets[armIndex][targetIndex].Function;
+                    var parameters = function?.AdditionalParameters ?? [];
                     if (parameters.Count != target.Arguments.Count)
                     {
                         throw new SollangException(
-                            $"parallel branch target '{function.Name}' argument metadata is inconsistent");
+                            $"parallel branch target '{string.Join('.', target.Path)}' argument metadata is inconsistent");
                     }
                     var rewrittenArguments = new Expression[target.Arguments.Count];
                     for (var argumentIndex = 0; argumentIndex < target.Arguments.Count; argumentIndex++)
@@ -175,14 +175,18 @@ internal sealed partial class LlvmEmitter
                 new HashSet<string>(StringComparer.Ordinal),
                 new HashSet<string>(StringComparer.Ordinal),
                 new HashSet<string>(StringComparer.Ordinal),
+                new Dictionary<string, HashSet<string>>(StringComparer.Ordinal),
                 new Dictionary<string, MutableContainerSlot>(StringComparer.Ordinal),
                 new Dictionary<string, string>(StringComparer.Ordinal),
                 new Dictionary<string, string>(StringComparer.Ordinal),
                 new Dictionary<string, string>(StringComparer.Ordinal),
-                new Dictionary<RuntimeValue, string>()));
+                new Dictionary<RuntimeValue, string>(),
+                new Dictionary<string, string>(StringComparer.Ordinal),
+                []));
             _currentFunction = null;
             var callbackFunctions = new Dictionary<string, BoundFunction>(_program.Functions, StringComparer.Ordinal);
-            foreach (var target in info.Branch.ArmTargets.SelectMany(static targets => targets))
+            foreach (var target in info.Branch.ArmTargets.SelectMany(static targets => targets)
+                .Select(static target => target.Function).OfType<BoundFunction>())
             {
                 foreach (var (name, function) in FunctionScope(target))
                 {
@@ -382,8 +386,7 @@ internal sealed partial class LlvmEmitter
         StoreComputeGroupField(group, 4, "ptr", environment, 8, "parallel_branch_environment");
         var sinkBytes = NextTemp("parallel_branch_sink_bytes");
         EmitInstruction($"{sinkBytes} = mul i64 {expression.Arms.Count.ToString(CultureInfo.InvariantCulture)}, 24");
-        var sinks = NextTemp("parallel_branch_sinks");
-        EmitCall(sinks, "ptr", "sollang_alloc", $"i64 {sinkBytes}");
+        var sinks = EmitHeapAllocate(sinkBytes);
         EmitCall(target: null, "void", "llvm.memset.p0.i64", $"ptr {sinks}, i8 0, i64 {sinkBytes}, i1 false");
         StoreComputeGroupField(group, 5, "ptr", sinks, 8, "parallel_branch_sinks");
         var runtimeValues = new[] { "%stdin", "%stdout", "%written", "%read", "%ok_state" };

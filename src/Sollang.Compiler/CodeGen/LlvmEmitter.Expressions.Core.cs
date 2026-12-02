@@ -119,7 +119,26 @@ internal sealed partial class LlvmEmitter
         string ok,
         bool standardError)
     {
-        return EmitWriteValue(EmitExpression(interpolation.Expression), ok, standardError);
+        if (_activeAsyncCfg is null)
+        {
+            return EmitWriteValue(EmitExpression(interpolation.Expression), ok, standardError);
+        }
+
+        // A hole can suspend after an earlier literal was written. Keep that
+        // write status in the same typed frame as the other live values so
+        // the resumed block never reads a pre-suspension SSA temporary.
+        var statusName = NextAsyncBindingName("interpolation_write_status");
+        _locals.Add(statusName, new RuntimeBool(ok));
+        try
+        {
+            var value = EmitExpression(interpolation.Expression);
+            var resumedStatus = (RuntimeBool)_locals[statusName];
+            return EmitWriteValue(value, resumedStatus.ValueName, standardError);
+        }
+        finally
+        {
+            ForgetAsyncSpillCarrier(statusName);
+        }
     }
 
     private string EmitWriteValue(RuntimeValue value, string ok)
@@ -131,9 +150,12 @@ internal sealed partial class LlvmEmitter
     {
         return value switch
         {
+            RuntimeTextChoice choice => ((RuntimeBool)EmitConsumeTextChoice(choice, alternative =>
+                new RuntimeBool(EmitWriteValue(alternative, ok, standardError)))).ValueName,
             RuntimeFormattedText formatted => EmitWriteFormattedText(formatted, ok, standardError),
             RuntimeText text => EmitWriteTextValue(text, ok, standardError),
             RuntimeInt integer => EmitWriteIntegerValue(integer, ok, standardError),
+            RuntimeBool boolean => EmitWriteTextValue(FormatBoolText(boolean), ok, standardError),
             _ => throw new SollangException($"unsupported runtime value {value.GetType().Name}")
         };
     }
@@ -188,7 +210,7 @@ internal sealed partial class LlvmEmitter
     {
         if (standardError && _platform is WasmBrowserLlvmRuntimePlatform)
         {
-            throw new SollangException("sys.runtime.eprintln is unavailable on wasm32-browser");
+            throw new SollangException("standard error output is unavailable on wasm32-browser");
         }
         var write = NextTemp("write");
         var writer = standardError ? "sollang_write_stderr" : "sollang_write";
@@ -335,11 +357,17 @@ internal sealed partial class LlvmEmitter
     {
         switch (value)
         {
+            case RuntimeTextChoice choice:
+                segments.Add((RuntimeText)EmitConsumeTextChoice(choice, alternative => EmitTransientText(alternative)));
+                return;
             case RuntimeText text:
                 segments.Add(text);
                 return;
             case RuntimeInt integer:
                 segments.Add(FormatIntegerToScratch(integer));
+                return;
+            case RuntimeBool boolean:
+                segments.Add(FormatBoolText(boolean));
                 return;
             case RuntimeFormattedText formatted:
                 foreach (var segment in formatted.Segments)
@@ -383,11 +411,32 @@ internal sealed partial class LlvmEmitter
         return new RuntimeText(buffer, length);
     }
 
+    private RuntimeText FormatBoolText(RuntimeBool value)
+    {
+        var trueText = AddGlobalString("true");
+        var falseText = AddGlobalString("false");
+        var pointer = NextTemp("format_bool_pointer");
+        EmitAssign(
+            pointer,
+            $"select i1 {value.ValueName}, ptr {trueText.Name}, ptr {falseText.Name}");
+        var length = NextTemp("format_bool_length");
+        EmitAssign(
+            length,
+            $"select i1 {value.ValueName}, i64 {trueText.Length}, i64 {falseText.Length}");
+        return new RuntimeText(pointer, length);
+    }
+
     private RuntimeInt EmitSizeAsInt(string size, string prefix)
     {
         var value = NextTemp(prefix);
         EmitAssign(value, $"trunc i64 {size} to i32");
         return new RuntimeInt(value);
+    }
+
+    private RuntimeInt EmitCapacityAsInt(string capacity, string prefix)
+    {
+        EmitCheckedIntegerConversion(new RuntimeInt(BoundType.UInt64, capacity), BoundType.Int);
+        return EmitSizeAsInt(capacity, prefix);
     }
 
     private string EmitIntAsSize(RuntimeInt value, string prefix)
@@ -411,8 +460,23 @@ internal sealed partial class LlvmEmitter
         return combined;
     }
 
+    private readonly Stack<(BoundFunction? Function, Expression Expression)> _expressionContinuations = [];
+
     private RuntimeValue EmitExpression(Expression expression)
     {
+        _expressionContinuations.Push((_currentFunction, expression));
+        try { return EmitExpressionCore(expression); }
+        finally { _expressionContinuations.Pop(); }
+    }
+
+    private RuntimeValue EmitExpressionCore(Expression expression)
+    {
+        if (TryEmitCfgAwaitExpression(expression, out var awaited))
+        {
+            EmitStackLifetimeEndsAfter(expression);
+            return awaited;
+        }
+
         var value = expression switch
         {
             StringExpression str => EmitTextLiteral(str),
@@ -471,7 +535,17 @@ internal sealed partial class LlvmEmitter
         {
             var adjustedEnd = NextTemp("range_end_inclusive");
             EmitBinary(adjustedEnd, "sub", "i32", end.ValueName, "1");
-            endInclusive = new RuntimeInt(adjustedEnd);
+            // The predecessor of Int.MinValue is outside the Range bound type.
+            // Every half-open range ending there is empty; retain the two-Int ABI.
+            var minimumEnd = NextTemp("range_end_is_minimum");
+            EmitCompare(minimumEnd, "eq", "i32", end.ValueName,
+                int.MinValue.ToString(CultureInfo.InvariantCulture));
+            var normalizedStart = NextTemp("range_normalized_start");
+            EmitAssign(normalizedStart, $"select i1 {minimumEnd}, i32 0, i32 {start.ValueName}");
+            var normalizedEnd = NextTemp("range_normalized_end");
+            EmitAssign(normalizedEnd, $"select i1 {minimumEnd}, i32 -1, i32 {adjustedEnd}");
+            start = new RuntimeInt(normalizedStart);
+            endInclusive = new RuntimeInt(normalizedEnd);
         }
         var llvmType = LlvmStructType(BoundType.Range);
         var withStart = NextTemp("range");
@@ -481,13 +555,15 @@ internal sealed partial class LlvmEmitter
         return new RuntimeStruct(BoundType.Range, value);
     }
 
-    private RuntimeValue EmitNameExpression(NameExpression expression)
+    private RuntimeValue EmitNameExpression(NameExpression expression, bool allowPartialOwner = false)
     {
         if (_currentFunction is { GenericParameterName: { } parameterName, SpecializedValue: { } specializedValue }
             && expression.Name == parameterName)
         {
             return new RuntimeInt(specializedValue.ToString(CultureInfo.InvariantCulture));
         }
+        if (!allowPartialOwner && _movedOwnedStructFields.TryGetValue(expression.Name, out var movedFields) && movedFields.Count > 0)
+            throw new SollangException($"owned binding '{expression.Name}' is partially moved; use only live sibling fields");
         if (_locals.ContainsKey(expression.Name))
         {
             var value = ResolveLocal(expression.Name);
@@ -552,8 +628,8 @@ internal sealed partial class LlvmEmitter
             && int.TryParse(setCapacityLiteral.Text, out var requestedSetCapacity)
             && TryResolveRuntimeTypeName(expression.TypeArgument, out var setElementType))
         {
-            var minimumBuckets = checked((requestedSetCapacity * 8 + 6) / 7);
-            var bucketCapacity = 16;
+            var minimumBuckets = checked(((long)requestedSetCapacity * 8 + 6) / 7);
+            var bucketCapacity = 16L;
             while (bucketCapacity < minimumBuckets)
             {
                 bucketCapacity = checked(bucketCapacity * 2);
@@ -634,11 +710,20 @@ internal sealed partial class LlvmEmitter
         }
 
         var arrayType = _program.Types.GetOrAddBoundedArray(elementType.Value, capacity);
+        return EmitBoundedInlineArrayLiteral(arrayType, elements);
+    }
+
+    private RuntimeDynamicInlineArray EmitBoundedInlineArrayLiteral(
+        BoundType arrayType,
+        RuntimeValue[] elements)
+    {
         var definition = _program.Types.GetBoundedArray(arrayType);
+        var capacity = definition.Capacity;
+        var elementType = definition.ElementType;
         var pointer = NextTemp("bounded_array_storage");
         EmitAlloca(
             pointer,
-            $"[{capacity.ToString(CultureInfo.InvariantCulture)} x {LlvmType(elementType.Value)}]",
+            $"[{capacity.ToString(CultureInfo.InvariantCulture)} x {LlvmType(elementType)}]",
             definition.ElementAlignment);
         for (var index = 0; index < elements.Length; index++)
         {
@@ -650,7 +735,7 @@ internal sealed partial class LlvmEmitter
         }
         return new RuntimeDynamicInlineArray(
             arrayType,
-            elementType.Value,
+            elementType,
             pointer,
             elements.Length.ToString(CultureInfo.InvariantCulture),
             capacity.ToString(CultureInfo.InvariantCulture),
@@ -664,15 +749,33 @@ internal sealed partial class LlvmEmitter
         {
             return new RuntimeInt(ParseNumber(expression).ToString(CultureInfo.InvariantCulture));
         }
-        if (!double.TryParse(expression.Text, NumberStyles.Float, CultureInfo.InvariantCulture, out var value)
-            || double.IsNaN(value) || double.IsInfinity(value))
+        return new RuntimeFloat(
+            BoundType.Float32,
+            FormatLlvmFloatingLiteral(expression.Text, BoundType.Float32, expression.Line, expression.Column));
+    }
+
+    private static string FormatLlvmFloatingLiteral(string text, BoundType type, int line, int column)
+    {
+        double value;
+        if (type == BoundType.Float32)
+        {
+            if (!float.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out var single)
+                || !float.IsFinite(single))
+            {
+                throw new SollangException(
+                    $"codegen error at {line}:{column}: floating-point literal is out of range");
+            }
+            value = single;
+        }
+        else if (!double.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out value)
+            || !double.IsFinite(value))
         {
             throw new SollangException(
-                $"codegen error at {expression.Line}:{expression.Column}: floating-point literal is out of range");
+                $"codegen error at {line}:{column}: floating-point literal is out of range");
         }
-        return new RuntimeFloat(
-            BoundType.Float64,
-            value.ToString("0.0################E+00", CultureInfo.InvariantCulture));
+        // LLVM float hexadecimal constants use the exact double encoding of
+        // the already rounded single value; decimal 0.1 is not a valid float constant.
+        return $"0x{BitConverter.DoubleToInt64Bits(value):X16}";
     }
 
     private RuntimeValue[] EmitArrayLiteralElements(ArrayLiteralExpression expression)
@@ -682,6 +785,7 @@ internal sealed partial class LlvmEmitter
                 ? declaredElementType
                 : null;
         var elements = new RuntimeValue[expression.Elements.Count];
+        var carriers = new AsyncExpressionCarrier?[elements.Length];
         for (var index = 0; index < expression.Elements.Count; index++)
         {
             var element = expression.Elements[index];
@@ -689,7 +793,10 @@ internal sealed partial class LlvmEmitter
                 ? EmitFunctionArgumentExpression(element, contextualElementType)
                 : EmitExpression(element);
             elementType ??= elements[index].Type;
+            carriers[index] = PreserveAsyncExpressionValue(elements[index], OwnsPendingExpressionValue(element));
         }
+        for (var index = 0; index < elements.Length; index++)
+            elements[index] = RestoreAsyncExpressionValue(carriers[index], elements[index]);
         return elements;
     }
 
@@ -705,9 +812,9 @@ internal sealed partial class LlvmEmitter
             return EmitStaticTextArrayLiteral(expression, elements.Cast<RuntimeText>().ToArray());
         }
         if (elements.Length > 0
-            && elements.All(value => value.Type == elements[0].Type)
-            && _program.Types.TryGetStaticArrayForElement(elements[0].Type, out var arrayType))
+            && elements.All(value => value.Type == elements[0].Type))
         {
+            var arrayType = _program.Types.GetOrAddFixedStaticArray(elements[0].Type, elements.Length);
             return EmitStaticInlineArrayLiteral(arrayType, elements);
         }
 
@@ -743,7 +850,8 @@ internal sealed partial class LlvmEmitter
             pointer,
             length.ToString(CultureInfo.InvariantCulture),
             allocatedLength,
-            storage);
+            storage,
+            _program.Types.GetOrAddFixedStaticArray(BoundType.Int, length));
     }
 
     private RuntimeValue EmitArrayRepeat(
@@ -765,6 +873,20 @@ internal sealed partial class LlvmEmitter
         var value = contextualElementType is { } expectedElement
             ? EmitFunctionArgumentExpression(expression.Value, expectedElement)
             : EmitExpression(expression.Value);
+        if (contextualArrayType is { } contextualStorage
+            && (contextualStorage == BoundType.DynamicIntArray
+                || _program.Types.IsDynamicArray(contextualStorage)
+                || _program.Types.IsBoundedArray(contextualStorage)))
+        {
+            var elements = Enumerable.Repeat(value, count).ToArray();
+            if (_program.Types.IsBoundedArray(contextualStorage))
+            {
+                return EmitBoundedInlineArrayLiteral(contextualStorage, elements);
+            }
+            return contextualStorage == BoundType.DynamicIntArray
+                ? EmitDynamicIntArrayLiteral(expression, elements.Cast<RuntimeInt>().ToArray())
+                : EmitDynamicInlineArrayLiteral(contextualStorage, elements);
+        }
         var useStackStorage = _currentStackFramePlan.TryGetAllocation(expression, out _);
         if (value.Type == BoundType.Int)
         {
@@ -782,7 +904,8 @@ internal sealed partial class LlvmEmitter
                 pointer,
                 count.ToString(CultureInfo.InvariantCulture),
                 allocatedLength,
-                useStackStorage ? RuntimeContainerStorage.Stack : RuntimeContainerStorage.Heap);
+                useStackStorage ? RuntimeContainerStorage.Stack : RuntimeContainerStorage.Heap,
+                _program.Types.GetOrAddFixedStaticArray(BoundType.Int, count));
         }
 
         var arrayType = contextualArrayType is { } expectedArray
@@ -838,12 +961,14 @@ internal sealed partial class LlvmEmitter
 
     private bool TryResolveRuntimeTypeName(string typeName, out BoundType type)
     {
-        if (_program.Types.TryResolve(typeName, out type))
-        {
-            return true;
-        }
         if (_currentFunction is { } function)
         {
+            if (_program.FunctionTypeNames.TryGetValue(function, out var names)
+                && names.TryGetValue(typeName.Trim(), out type))
+                return true;
+            if (function.SpecializedGenericTypes is { } arguments
+                && arguments.TryGetValue(typeName, out type))
+                return true;
             if (typeName == function.GenericParameterName && function.SpecializedType is { } primaryType)
             {
                 type = primaryType;
@@ -862,15 +987,25 @@ internal sealed partial class LlvmEmitter
                 return true;
             }
         }
+        if (_program.Types.TryResolveInModule(typeName, _currentFunction?.ModuleName, out type))
+            return true;
+        // Structural fixed arrays are already interned during semantic analysis.
+        if (typeName.StartsWith('[') && typeName.EndsWith(']')
+            && typeName.LastIndexOf(';') is var separator && separator > 1
+            && int.TryParse(typeName.AsSpan(separator + 1, typeName.Length - separator - 2).Trim(),
+                NumberStyles.None, CultureInfo.InvariantCulture, out var length)
+            && TryResolveRuntimeTypeName(typeName[1..separator].Trim(), out var elementType)
+            && _program.Types.TryGetFixedStaticArrayForShape(elementType, length, out type))
+            return true;
         type = default;
         return false;
     }
 
     private RuntimeDynamicIntArray EmitDynamicIntArrayLiteral(
-        ArrayLiteralExpression expression,
+        Expression expression,
         IReadOnlyList<RuntimeInt> elements)
     {
-        var length = expression.Elements.Count;
+        var length = elements.Count;
         var capacity = length;
         var storage = _currentStackFramePlan.TryGetAllocation(expression, out _)
             ? RuntimeContainerStorage.Stack
@@ -939,7 +1074,8 @@ internal sealed partial class LlvmEmitter
             pointer,
             length.ToString(CultureInfo.InvariantCulture),
             allocatedLength,
-            RuntimeContainerStorage.Heap);
+            RuntimeContainerStorage.Heap,
+            _program.Types.GetOrAddFixedStaticArray(BoundType.Text, length));
     }
 
     private RuntimeStaticInlineArray EmitStaticInlineArrayLiteral(
@@ -1023,6 +1159,7 @@ internal sealed partial class LlvmEmitter
     private RuntimeValue EmitDictionaryLiteral(DictionaryLiteralExpression expression)
     {
         var entries = new List<(RuntimeValue Key, RuntimeValue Value)>(expression.Entries.Count);
+        var carriers = new List<(AsyncExpressionCarrier? Key, AsyncExpressionCarrier? Value)>(expression.Entries.Count);
         BoundType? inferredKeyType = expression.KeyType is not null
             && _program.Types.TryResolve(expression.KeyType, out var declaredKeyType)
                 ? declaredKeyType
@@ -1039,6 +1176,7 @@ internal sealed partial class LlvmEmitter
                     ? EmitContextualStructLiteral(contextual, contextualKeyType)
                     : EmitExpression(entry.Key);
             inferredKeyType ??= key.Type;
+            var keyCarrier = PreserveAsyncExpressionValue(key, OwnsPendingExpressionValue(entry.Key));
             var value = entry.Value is DictionaryLiteralExpression contextualValue
                 && inferredValueType is { } contextualValueType
                 && _program.Types.IsStruct(contextualValueType)
@@ -1046,7 +1184,12 @@ internal sealed partial class LlvmEmitter
                     : EmitExpression(entry.Value);
             inferredValueType ??= value.Type;
             entries.Add((key, value));
+            carriers.Add((keyCarrier, PreserveAsyncExpressionValue(value, OwnsPendingExpressionValue(entry.Value))));
         }
+        for (var index = 0; index < entries.Count; index++)
+            entries[index] = (
+                RestoreAsyncExpressionValue(carriers[index].Key, entries[index].Key),
+                RestoreAsyncExpressionValue(carriers[index].Value, entries[index].Value));
         if (expression.BoundedCapacity is { } boundedCapacity)
         {
             var boundedType = _program.Types.GetOrAddBoundedDictionary(
@@ -1067,16 +1210,17 @@ internal sealed partial class LlvmEmitter
             storage == RuntimeContainerStorage.Stack
                 ? InitializeStackDictionary(EmitStackLifetimeStart(expression), capacity)
                 : EmitDictionaryAllocate(capacity.ToString(CultureInfo.InvariantCulture)),
-            length.ToString(CultureInfo.InvariantCulture),
+            "0",
             capacity.ToString(CultureInfo.InvariantCulture),
             storage);
 
         foreach (var entry in entries)
         {
-            EmitDictionaryInsertUnique(
+            dictionary = EmitDictionaryPut(
                 dictionary,
                 ((RuntimeInt)entry.Key).ValueName,
-                ((RuntimeInt)entry.Value).ValueName);
+                ((RuntimeInt)entry.Value).ValueName,
+                DictionaryCapacityProof.SufficientForAllEntries);
         }
 
         return dictionary;
@@ -1096,11 +1240,14 @@ internal sealed partial class LlvmEmitter
                 boundedKeyType, boundedValueType, boundedCapacity);
             return EmitEmptyBoundedInlineDictionary(boundedType);
         }
-        if (expression.KeyType != "Int" || expression.ValueType != "Int")
+        if (!TryResolveRuntimeTypeName(expression.KeyType, out var keyType)
+            || !TryResolveRuntimeTypeName(expression.ValueType, out var valueType))
         {
-            if (!_program.Types.TryResolve(expression.KeyType, out var keyType)
-                || !_program.Types.TryResolve(expression.ValueType, out var valueType)
-                || !_program.Types.TryGetDictionaryForTypes(keyType, valueType, out var dictionaryType))
+            throw new SollangException($"unknown dictionary type '{{{expression.KeyType}: {expression.ValueType}}}'");
+        }
+        if (keyType != BoundType.Int || valueType != BoundType.Int)
+        {
+            if (!_program.Types.TryGetDictionaryForTypes(keyType, valueType, out var dictionaryType))
             {
                 throw new SollangException($"unknown dictionary type '{{{expression.KeyType}: {expression.ValueType}}}'");
             }
@@ -1122,25 +1269,30 @@ internal sealed partial class LlvmEmitter
     private RuntimeValue EmitIndexExpression(IndexExpression expression)
     {
         var source = EmitExpression(expression.Source);
+        if (source is RuntimeReference reference)
+            source = LoadReference(reference);
         if (source is RuntimeInlineDictionary inlineDictionary)
         {
             var key = expression.Index is DictionaryLiteralExpression contextual
                 && _program.Types.IsStruct(inlineDictionary.KeyType)
                     ? EmitContextualStructLiteral(contextual, inlineDictionary.KeyType)
                     : EmitExpression(expression.Index);
-            return EmitInlineDictionaryLookup(inlineDictionary, key);
+            return RecordAnonymousIndexProjection(
+                expression,
+                source,
+                EmitInlineDictionaryLookup(inlineDictionary, key));
         }
         if (source is RuntimeMappedBytes mapped)
         {
-            return EmitMappedLoad(mapped, expression.Index);
+            return RecordAnonymousIndexProjection(expression, source, EmitMappedLoad(mapped, expression.Index));
         }
         if (source is RuntimeArguments arguments)
         {
-            return EmitArgumentLoad(arguments, expression.Index);
+            return RecordAnonymousIndexProjection(expression, source, EmitArgumentLoad(arguments, expression.Index));
         }
         var index = EmitIntExpression(expression.Index);
         var indexSize = EmitIntAsSize(index, "index_size");
-        return source switch
+        var projected = source switch
         {
             RuntimeIntSlice slice => EmitIntSliceLoad(slice, indexSize),
             RuntimeInlineSlice slice => EmitInlineSliceLoad(slice, indexSize),
@@ -1155,7 +1307,21 @@ internal sealed partial class LlvmEmitter
             RuntimeIntDictionary dictionary => EmitDictionaryLookup(dictionary, index.ValueName),
             _ => throw new SollangException("indexing expects an array or dictionary")
         };
+        return RecordAnonymousIndexProjection(expression, source, projected);
+    }
+
+    private RuntimeValue RecordAnonymousIndexProjection(
+        IndexExpression expression,
+        RuntimeValue source,
+        RuntimeValue projected)
+    {
+        if (IsAnonymousOwnedExpression(expression.Source)
+            && IsOwnedContainerRuntimeValue(source))
+        {
+            _anonymousProjectionOwners[expression] =
+                _anonymousProjectionOwners.GetValueOrDefault(expression.Source) ?? source;
+        }
+        return projected;
     }
 
 }
-

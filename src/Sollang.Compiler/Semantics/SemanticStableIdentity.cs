@@ -1,3 +1,4 @@
+using StableNames = Sollang.Compiler.Shared.TypeNamePolicy;
 using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
@@ -10,7 +11,8 @@ internal static class SemanticStableIdentity
     public static byte[] DeclarationFingerprint(
         TypeDefinitionTable types,
         IEnumerable<BoundTraitDefinition> traits,
-        IEnumerable<BoundFunction> functions)
+        IEnumerable<BoundFunction> functions,
+        IEnumerable<BoundTraitImplementation> implementations)
     {
         var fields = new List<string>();
         foreach (var structure in types.Structs.Where(static value => value.IsPublic)
@@ -42,6 +44,7 @@ internal static class SemanticStableIdentity
             {
                 fields.Add(field.Name);
                 fields.Add(Type(types, field.Type));
+                fields.Add(field.IsPublic ? "public" : "private");
             }
         }
         foreach (var enumeration in types.Enums.Where(static value => value.IsPublic)
@@ -71,7 +74,26 @@ internal static class SemanticStableIdentity
                 fields.Add(method.Name);
                 fields.Add(((int)method.SelfOwnership).ToString(CultureInfo.InvariantCulture));
                 fields.Add(method.ReturnType is { } result ? Type(types, result) : "-");
-                fields.Add(method.ReturnAssociatedTypeName ?? "");
+                fields.Add(method.ReturnAssociatedTypeSyntax ?? "");
+                fields.Add(method.AdditionalParameters.Count.ToString(CultureInfo.InvariantCulture));
+                foreach (var parameter in method.AdditionalParameters)
+                {
+                    fields.Add(((int)parameter.Ownership).ToString(CultureInfo.InvariantCulture));
+                    fields.Add(parameter.Type is { } parameterType ? Type(types, parameterType) : "-");
+                    fields.Add(parameter.AssociatedTypeSyntax ?? "");
+                }
+            }
+        }
+        foreach (var implementation in implementations.OrderBy(static value => value.TraitName, StringComparer.Ordinal)
+                     .ThenBy(value => Type(types, value.ReceiverType), StringComparer.Ordinal))
+        {
+            fields.Add("impl");
+            fields.Add(implementation.TraitName);
+            fields.Add(Type(types, implementation.ReceiverType));
+            foreach (var associated in implementation.ImplAssociatedTypes.OrderBy(static pair => pair.Key, StringComparer.Ordinal))
+            {
+                fields.Add(associated.Key);
+                fields.Add(Type(types, associated.Value));
             }
         }
         var seen = new HashSet<BoundFunction>(ReferenceEqualityComparer.Instance);
@@ -138,87 +160,169 @@ internal static class SemanticStableIdentity
         BoundFunction function,
         string? parentIdentity = null)
     {
+        parentIdentity ??= function.LexicalParent is { } parent ? Function(types, parent) : null;
         var builder = new StringBuilder(256);
-        Append(builder, parentIdentity is null ? "function" : "local");
-        Append(builder, parentIdentity ?? "");
-        Append(builder, function.ModuleName);
-        Append(builder, function.Name);
-        Append(builder, ((int)function.Kind).ToString(CultureInfo.InvariantCulture));
-        Append(builder, function.InputType is { } input ? Type(types, input) : "-");
-        Append(builder, ((int)function.InputOwnership).ToString(CultureInfo.InvariantCulture));
-        Append(builder, Type(types, function.ReturnType));
-        Append(builder, function.BlockInputType is { } blockInput ? Type(types, blockInput) : "-");
-        Append(builder, function.BlockResultType is { } blockResult ? Type(types, blockResult) : "-");
-        Append(builder, function.StreamElementType is { } streamElement ? Type(types, streamElement) : "-");
-        Append(builder, function.IsAsync ? "async" : "sync");
-        Append(builder, function.GenericParameterName ?? "");
-        Append(builder, function.SecondaryGenericParameterName ?? "");
-        Append(builder, function.TertiaryGenericParameterName ?? "");
-        Append(builder, function.GenericTraitBound ?? "");
-        Append(builder, function.GenericAssociatedTypeName ?? "");
-        Append(builder, function.GenericAssociatedTypeConstraint is { } constraint
-            ? Type(types, constraint)
-            : "-");
-        Append(builder, function.SpecializedType is { } specialized
-            ? Type(types, specialized)
-            : "-");
-        Append(builder, function.SpecializedSecondaryType is { } secondary
-            ? Type(types, secondary)
-            : "-");
-        Append(builder, function.SpecializedTertiaryType is { } tertiary
-            ? Type(types, tertiary)
-            : "-");
-        Append(builder, function.SpecializedValue?.ToString(CultureInfo.InvariantCulture) ?? "-");
-        Append(builder, function.InputTypeTemplate ?? "");
-        Append(builder, function.ReturnTypeTemplate ?? "");
-        Append(builder, function.BlockInputTypeTemplate ?? "");
-        Append(builder, function.BlockResultTypeTemplate ?? "");
-        Append(builder, function.StreamElementTypeTemplate ?? "");
-        Append(builder, function.NativeLibrary ?? "");
-        Append(builder, function.NativeSymbol ?? "");
-        Append(
-            builder,
-            ((int)function.NativeError).ToString(CultureInfo.InvariantCulture));
-        Append(
-            builder,
-            function.NativeSuccessType is { } nativeSuccess
-                ? Type(types, nativeSuccess)
-                : "-");
-        if (function.Com is { } com)
+        foreach (var part in Sollang.Compiler.Shared.CodegenCacheKeyPolicy.StableFunctionIdentity().Parts
+                     .Concat(Sollang.Compiler.Shared.CodegenCacheKeyPolicy.StableFunctionIdentityTail().Parts))
         {
-            Append(builder, ((int)com.Operation).ToString(CultureInfo.InvariantCulture));
-            Append(builder, com.InterfaceType);
-            Append(builder, com.ClassId);
-            Append(builder, com.InterfaceId);
-            Append(builder, com.Server ?? "");
-            Append(builder, ((int)com.Apartment).ToString(CultureInfo.InvariantCulture));
-            Append(builder, com.VtableSlot.ToString(CultureInfo.InvariantCulture));
-            Append(builder, com.ReceiverInterfaceType ?? "");
-        }
-        foreach (var parameter in function.AdditionalParameters ?? [])
-        {
-            Append(builder, parameter.Name);
-            Append(builder, Type(types, parameter.Type));
-            Append(builder, ((int)parameter.Ownership).ToString(CultureInfo.InvariantCulture));
-            Append(builder, parameter.TypeTemplate ?? "");
-        }
-        foreach (var parameter in function.AdditionalBlockParameters ?? [])
-        {
-            Append(builder, parameter.Name);
-            Append(builder, Type(types, parameter.Type));
-            Append(builder, parameter.TypeTemplate ?? "");
-        }
-        foreach (var associated in (function.ImplAssociatedTypes
-                     ?? new Dictionary<string, TypeId>(StringComparer.Ordinal))
-                 .OrderBy(static pair => pair.Key, StringComparer.Ordinal))
-        {
-            Append(builder, associated.Key);
-            Append(builder, Type(types, associated.Value));
-        }
-        foreach (var effect in (function.Effects ?? new HashSet<string>(StringComparer.Ordinal))
-                     .Order(StringComparer.Ordinal))
-        {
-            Append(builder, effect);
+            switch (part)
+            {
+                case Sollang.Compiler.Shared.CodegenKeyPart.StableScope:
+                    Append(builder, parentIdentity is null ? "function" : "local");
+                    break;
+                case Sollang.Compiler.Shared.CodegenKeyPart.StableParent:
+                    Append(builder, parentIdentity ?? "");
+                    break;
+                case Sollang.Compiler.Shared.CodegenKeyPart.StableModule:
+                    Append(builder, function.ModuleName);
+                    break;
+                case Sollang.Compiler.Shared.CodegenKeyPart.StableName:
+                    Append(builder, function.Name);
+                    break;
+                case Sollang.Compiler.Shared.CodegenKeyPart.StableKind:
+                    Append(builder, ((int)function.Kind).ToString(CultureInfo.InvariantCulture));
+                    break;
+                case Sollang.Compiler.Shared.CodegenKeyPart.StableInput:
+                    Append(builder, function.InputType is { } input ? Type(types, input) : "-");
+                    break;
+                case Sollang.Compiler.Shared.CodegenKeyPart.StableInputOwnership:
+                    Append(builder, ((int)function.InputOwnership).ToString(CultureInfo.InvariantCulture));
+                    break;
+                case Sollang.Compiler.Shared.CodegenKeyPart.StableReturn:
+                    Append(builder, Type(types, function.ReturnType));
+                    break;
+                case Sollang.Compiler.Shared.CodegenKeyPart.StableBlockInput:
+                    Append(builder, function.BlockInputType is { } blockInput ? Type(types, blockInput) : "-");
+                    break;
+                case Sollang.Compiler.Shared.CodegenKeyPart.StableBlockResult:
+                    Append(builder, function.BlockResultType is { } blockResult ? Type(types, blockResult) : "-");
+                    break;
+                case Sollang.Compiler.Shared.CodegenKeyPart.StableStream:
+                    Append(builder, function.StreamElementType is { } streamElement ? Type(types, streamElement) : "-");
+                    break;
+                case Sollang.Compiler.Shared.CodegenKeyPart.StableAsync:
+                    Append(builder, function.IsAsync ? "async" : "sync");
+                    break;
+                case Sollang.Compiler.Shared.CodegenKeyPart.StableGenericPrimary:
+                    Append(builder, function.GenericParameterName ?? "");
+                    break;
+                case Sollang.Compiler.Shared.CodegenKeyPart.StableGenericSecondary:
+                    Append(builder, function.SecondaryGenericParameterName ?? "");
+                    break;
+                case Sollang.Compiler.Shared.CodegenKeyPart.StableGenericTertiary:
+                    Append(builder, function.TertiaryGenericParameterName ?? "");
+                    break;
+                case Sollang.Compiler.Shared.CodegenKeyPart.StableGenericTraitBound:
+                    Append(builder, function.GenericTraitBound ?? "");
+                    break;
+                case Sollang.Compiler.Shared.CodegenKeyPart.StableGenericAssociatedName:
+                    Append(builder, function.GenericAssociatedTypeName ?? "");
+                    break;
+                case Sollang.Compiler.Shared.CodegenKeyPart.StableGenericAssociatedType:
+                    Append(builder, function.GenericAssociatedTypeConstraint is { } constraint
+                        ? Type(types, constraint)
+                        : "-");
+                    break;
+                case Sollang.Compiler.Shared.CodegenKeyPart.StableSpecializedPrimary:
+                    Append(builder, function.SpecializedType is { } specialized
+                        ? Type(types, specialized)
+                        : "-");
+                    break;
+                case Sollang.Compiler.Shared.CodegenKeyPart.StableSpecializedSecondary:
+                    Append(builder, function.SpecializedSecondaryType is { } secondary
+                        ? Type(types, secondary)
+                        : "-");
+                    break;
+                case Sollang.Compiler.Shared.CodegenKeyPart.StableSpecializedTertiary:
+                    Append(builder, function.SpecializedTertiaryType is { } tertiary
+                        ? Type(types, tertiary)
+                        : "-");
+                    break;
+                case Sollang.Compiler.Shared.CodegenKeyPart.StableSpecializedValue:
+                    Append(builder, function.SpecializedValue?.ToString(CultureInfo.InvariantCulture) ?? "-");
+                    break;
+                case Sollang.Compiler.Shared.CodegenKeyPart.StableInputTemplate:
+                    Append(builder, function.InputTypeTemplate ?? "");
+                    break;
+                case Sollang.Compiler.Shared.CodegenKeyPart.StableReturnTemplate:
+                    Append(builder, function.ReturnTypeTemplate ?? "");
+                    break;
+                case Sollang.Compiler.Shared.CodegenKeyPart.StableBlockInputTemplate:
+                    Append(builder, function.BlockInputTypeTemplate ?? "");
+                    break;
+                case Sollang.Compiler.Shared.CodegenKeyPart.StableBlockResultTemplate:
+                    Append(builder, function.BlockResultTypeTemplate ?? "");
+                    break;
+                case Sollang.Compiler.Shared.CodegenKeyPart.StableStreamTemplate:
+                    Append(builder, function.StreamElementTypeTemplate ?? "");
+                    break;
+                case Sollang.Compiler.Shared.CodegenKeyPart.StableNativeLibrary:
+                    Append(builder, function.NativeLibrary ?? "");
+                    break;
+                case Sollang.Compiler.Shared.CodegenKeyPart.StableNativeSymbol:
+                    Append(builder, function.NativeSymbol ?? "");
+                    break;
+                case Sollang.Compiler.Shared.CodegenKeyPart.StableNativeError:
+                    Append(
+                        builder,
+                        ((int)function.NativeError).ToString(CultureInfo.InvariantCulture));
+                    break;
+                case Sollang.Compiler.Shared.CodegenKeyPart.StableNativeSuccess:
+                    Append(
+                        builder,
+                        function.NativeSuccessType is { } nativeSuccess
+                            ? Type(types, nativeSuccess)
+                            : "-");
+                    break;
+                case Sollang.Compiler.Shared.CodegenKeyPart.StableCom:
+                    if (function.Com is { } com)
+                    {
+                        Append(builder, ((int)com.Operation).ToString(CultureInfo.InvariantCulture));
+                        Append(builder, com.InterfaceType);
+                        Append(builder, com.ClassId);
+                        Append(builder, com.InterfaceId);
+                        Append(builder, com.Server ?? "");
+                        Append(builder, ((int)com.Apartment).ToString(CultureInfo.InvariantCulture));
+                        Append(builder, com.VtableSlot.ToString(CultureInfo.InvariantCulture));
+                        Append(builder, com.ReceiverInterfaceType ?? "");
+                    }
+                    break;
+                case Sollang.Compiler.Shared.CodegenKeyPart.StableParameters:
+                    foreach (var parameter in function.AdditionalParameters ?? [])
+                    {
+                        Append(builder, parameter.Name);
+                        Append(builder, Type(types, parameter.Type));
+                        Append(builder, ((int)parameter.Ownership).ToString(CultureInfo.InvariantCulture));
+                        Append(builder, parameter.TypeTemplate ?? "");
+                    }
+                    break;
+                case Sollang.Compiler.Shared.CodegenKeyPart.StableBlockParameters:
+                    foreach (var parameter in function.AdditionalBlockParameters ?? [])
+                    {
+                        Append(builder, parameter.Name);
+                        Append(builder, Type(types, parameter.Type));
+                        Append(builder, parameter.TypeTemplate ?? "");
+                    }
+                    break;
+                case Sollang.Compiler.Shared.CodegenKeyPart.StableAssociated:
+                    foreach (var associated in (function.ImplAssociatedTypes
+                                 ?? new Dictionary<string, TypeId>(StringComparer.Ordinal))
+                             .OrderBy(static pair => pair.Key, StringComparer.Ordinal))
+                    {
+                        Append(builder, associated.Key);
+                        Append(builder, Type(types, associated.Value));
+                    }
+                    break;
+                case Sollang.Compiler.Shared.CodegenKeyPart.StableEffects:
+                    foreach (var effect in (function.Effects ?? new HashSet<string>(StringComparer.Ordinal))
+                                 .Order(StringComparer.Ordinal))
+                    {
+                        Append(builder, effect);
+                    }
+                    break;
+                default:
+                    throw new InvalidOperationException($"unsupported stable function identity part: {part}");
+            }
         }
         return builder.ToString();
     }
@@ -227,95 +331,106 @@ internal static class SemanticStableIdentity
     {
         if (types.TryGetOptionValue(type, out var optionValue))
         {
-            return "Option<" + Type(types, optionValue) + ">";
+            return StableNames.StableOptionPrefix() + Type(types, optionValue) + ">";
         }
         if (types.TryGetResultTypes(type, out var result))
         {
-            return "Result<" + Type(types, result.Ok) + "," + Type(types, result.Error) + ">";
+            return StableNames.StableResultPrefix() + Type(types, result.Ok) + "," + Type(types, result.Error) + ">";
         }
         if (types.TryGetTaskValue(type, out var taskValue))
         {
-            return "Task<" + Type(types, taskValue) + ">";
+            return StableNames.StableTaskPrefix() + Type(types, taskValue) + ">";
         }
         if (types.TryGetStreamValue(type, out var streamValue))
         {
-            return "Stream<" + Type(types, streamValue) + ">";
+            return StableNames.StableStreamPrefix() + Type(types, streamValue) + ">";
         }
         if (types.TryGetEventStreamValue(type, out var eventStreamValue))
         {
-            return "EventStream<" + Type(types, eventStreamValue) + ">";
+            return StableNames.StableEventStreamPrefix() + Type(types, eventStreamValue) + ">";
         }
         if (types.IsStaticArray(type))
         {
             var definition = types.GetStaticArray(type);
             return definition.FixedLength is { } length
-                ? "FixedArray<" + Type(types, definition.ElementType) + "," + length + ">"
-                : "StaticArray<" + Type(types, definition.ElementType) + ">";
+                ? StableNames.StableFixedArrayPrefix() + Type(types, definition.ElementType) + "," + length + ">"
+                : StableNames.StableStaticArrayPrefix() + Type(types, definition.ElementType) + ">";
         }
         if (types.IsBinaryHeap(type))
         {
-            return "BinaryHeap<" + Type(types, types.GetBinaryHeapElement(type)) + ">";
+            return StableNames.StableBinaryHeapPrefix() + Type(types, types.GetBinaryHeapElement(type)) + ">";
         }
         if (types.IsDeque(type))
         {
-            return "Deque<" + Type(types, types.GetDequeElement(type)) + ">";
+            return StableNames.StableDequePrefix() + Type(types, types.GetDequeElement(type)) + ">";
         }
         if (types.IsSet(type))
         {
-            return "Set<" + Type(types, types.GetSetElement(type)) + ">";
+            return StableNames.StableSetPrefix() + Type(types, types.GetSetElement(type)) + ">";
         }
         if (types.IsDynamicArray(type))
         {
-            return "Array<" + Type(types, types.GetDynamicArray(type).ElementType) + ">";
+            return StableNames.StableArrayPrefix() + Type(types, types.GetDynamicArray(type).ElementType) + ">";
         }
         if (types.IsBoundedArray(type))
         {
             var bounded = types.GetBoundedArray(type);
-            return "BoundedArray<" + Type(types, bounded.ElementType) + "," + bounded.Capacity + ">";
+            return StableNames.StableBoundedArrayPrefix() + Type(types, bounded.ElementType) + "," + bounded.Capacity + ">";
         }
         if (types.IsBitSet(type))
         {
-            return "BitSet<" + types.GetBitSet(type).BitCount + ">";
+            return StableNames.StableBitSetPrefix() + types.GetBitSet(type).BitCount + ">";
         }
         if (types.IsDictionary(type))
         {
             if (types.IsBoundedDictionary(type))
             {
                 var bounded = types.GetBoundedDictionary(type);
-                return "BoundedDictionary<" + Type(types, bounded.KeyType) + ","
+                return StableNames.StableBoundedDictionaryPrefix() + Type(types, bounded.KeyType) + ","
                     + Type(types, bounded.ValueType) + "," + bounded.MaxEntries + ">";
             }
             var dictionary = types.GetDictionary(type);
-            return "Dictionary<" + Type(types, dictionary.KeyType) + ","
+            return StableNames.StableDictionaryPrefix() + Type(types, dictionary.KeyType) + ","
                 + Type(types, dictionary.ValueType) + ">";
         }
         if (types.IsBox(type))
         {
-            return "Box<" + Type(types, types.GetBox(type).ElementType) + ">";
+            return StableNames.StableBoxPrefix() + Type(types, types.GetBox(type).ElementType) + ">";
         }
         if (types.IsReference(type))
         {
-            return "Ref<" + Type(types, types.GetReference(type).ElementType) + ">";
+            return StableNames.StableReferencePrefix() + Type(types, types.GetReference(type).ElementType) + ">";
         }
         if (types.IsSlice(type))
         {
-            return "Slice<" + Type(types, types.GetSliceElement(type)) + ">";
+            return StableNames.StableSlicePrefix() + Type(types, types.GetSliceElement(type)) + ">";
         }
         if (types.IsDynTrait(type))
         {
-            return "Dyn<" + types.GetDynTrait(type).TraitName + ">";
+            return StableNames.StableDynTraitPrefix() + types.GetDynTrait(type).TraitName + ">";
         }
         if (types.IsStruct(type))
         {
-            return "struct:" + types.GetStruct(type).Name;
+            if (types.IsProduct(type))
+            {
+                var product = types.GetStruct(type);
+                var labels = types.GetProductLabels(type);
+                return StableNames.StableProductPrefix() + string.Join(",", product.Fields.Select((field, index) =>
+                {
+                    var label = labels[index] ?? string.Empty;
+                    return label.Length.ToString(CultureInfo.InvariantCulture) + ":" + label + ":"
+                        + Type(types, field.Type);
+                })) + ">";
+            }
+            return StableNames.StableStructPrefix() + types.GetStruct(type).Name;
         }
         if (types.IsEnum(type))
         {
-            return "enum:" + types.GetEnum(type).Name;
+            return StableNames.StableEnumPrefix() + types.GetEnum(type).Name;
         }
         if ((int)type < (int)TypeId.FirstUserDefined)
         {
-            return "builtin:" + type;
+            return StableNames.StableBuiltinPrefix() + type;
         }
         throw new InvalidOperationException(
             $"type id '{(int)type}' has no stable structural identity");
@@ -640,7 +755,9 @@ internal static class SemanticStableIdentity
             or TypeApplicationExpression
             or FlowTarget
             or BlockFunctionCallStatement
-            or FieldAccessExpression))
+            or FieldAccessExpression
+            or IfExpression
+            or WhenExpression))
         {
             return;
         }
@@ -677,6 +794,8 @@ internal static class SemanticStableIdentity
             + ">",
         BlockFunctionCallStatement block => "block:" + string.Join('.', block.Target),
         FieldAccessExpression field => "field:" + field.FieldName,
+        IfExpression => "contextual-if",
+        WhenExpression => "contextual-when",
         _ => throw new InvalidOperationException("unsupported stable call-site node")
     };
 
@@ -693,17 +812,44 @@ internal static class SemanticStableIdentity
 
         public TypeId Parse()
         {
-            if (Take("Option<"))
+            if (Take(StableNames.StableProductPrefix()))
+            {
+                var fields = new List<(string? Label, TypeId Type)>();
+                while (true)
+                {
+                    var labelLength = ParseNumber();
+                    Expect(':');
+                    if (labelLength > text.Length - _position)
+                        throw Invalid("product label exceeds its identity");
+                    var label = text.Substring(_position, labelLength);
+                    _position += labelLength;
+                    Expect(':');
+                    var fieldType = Parse();
+                    if (fieldType == TypeId.Unit)
+                        throw Invalid("product fields must produce values");
+                    fields.Add((labelLength == 0 ? null : label, fieldType));
+                    if (Take(">"))
+                        break;
+                    Expect(',');
+                }
+                if (fields.Count < 2)
+                    throw Invalid("product types require at least two fields");
+                var displayName = "(" + string.Join(", ", fields.Select(field =>
+                    (field.Label is null ? string.Empty : field.Label + ": ")
+                    + types.DisplayTypeName(field.Type))) + ")";
+                return types.GetOrAddProduct(fields, displayName, 0, 0);
+            }
+            if (Take(StableNames.StableOptionPrefix()))
                 return Close(types.GetOrAddOption(Parse(), "Option"));
-            if (Take("Task<"))
+            if (Take(StableNames.StableTaskPrefix()))
                 return Close(types.GetOrAddTask(Parse()));
-            if (Take("Stream<"))
+            if (Take(StableNames.StableStreamPrefix()))
                 return Close(types.GetOrAddStream(Parse()));
-            if (Take("EventStream<"))
+            if (Take(StableNames.StableEventStreamPrefix()))
                 return Close(types.GetOrAddEventStream(Parse()));
-            if (Take("StaticArray<"))
+            if (Take(StableNames.StableStaticArrayPrefix()))
                 return Close(types.GetOrAddStaticArray(Parse()));
-            if (Take("FixedArray<"))
+            if (Take(StableNames.StableFixedArrayPrefix()))
             {
                 var element = Parse();
                 Expect(',');
@@ -711,9 +857,9 @@ internal static class SemanticStableIdentity
                 Expect('>');
                 return types.GetOrAddFixedStaticArray(element, length);
             }
-            if (Take("Array<"))
+            if (Take(StableNames.StableArrayPrefix()))
                 return Close(types.GetOrAddDynamicArray(Parse()));
-            if (Take("BoundedArray<"))
+            if (Take(StableNames.StableBoundedArrayPrefix()))
             {
                 var element = Parse();
                 Expect(',');
@@ -721,7 +867,21 @@ internal static class SemanticStableIdentity
                 Expect('>');
                 return types.GetOrAddBoundedArray(element, capacity);
             }
-            if (Take("Box<"))
+            if (Take(StableNames.StableBinaryHeapPrefix()))
+                return Close(types.GetOrAddBinaryHeap(Parse()));
+            if (Take(StableNames.StableDequePrefix()))
+                return Close(types.GetOrAddDeque(Parse()));
+            if (Take(StableNames.StableSetPrefix()))
+                return Close(types.GetOrAddSet(Parse()));
+            if (Take(StableNames.StableBitSetPrefix()))
+            {
+                var bitCount = ParseNumber();
+                Expect('>');
+                if (bitCount <= 0 || bitCount > int.MaxValue - 63)
+                    throw Invalid("invalid BitSet size");
+                return types.GetOrAddBitSet(bitCount);
+            }
+            if (Take(StableNames.StableBoxPrefix()))
             {
                 var element = Parse();
                 Expect('>');
@@ -729,17 +889,17 @@ internal static class SemanticStableIdentity
                     return box.Id;
                 throw Invalid("unknown box type");
             }
-            if (Take("Ref<"))
+            if (Take(StableNames.StableReferencePrefix()))
                 return Close(types.GetOrAddReference(Parse()));
-            if (Take("Slice<"))
+            if (Take(StableNames.StableSlicePrefix()))
                 return Close(types.GetOrAddSlice(Parse()));
-            if (Take("Dyn<"))
+            if (Take(StableNames.StableDynTraitPrefix()))
             {
                 var traitName = Rest();
                 Expect('>');
                 return types.GetOrAddDynTrait(traitName);
             }
-            if (Take("Result<"))
+            if (Take(StableNames.StableResultPrefix()))
             {
                 var ok = Parse();
                 Expect(',');
@@ -747,7 +907,7 @@ internal static class SemanticStableIdentity
                 Expect('>');
                 return types.GetOrAddResult(ok, error, "Result");
             }
-            if (Take("Dictionary<"))
+            if (Take(StableNames.StableDictionaryPrefix()))
             {
                 var key = Parse();
                 Expect(',');
@@ -755,7 +915,7 @@ internal static class SemanticStableIdentity
                 Expect('>');
                 return types.GetOrAddDictionary(key, value);
             }
-            if (Take("BoundedDictionary<"))
+            if (Take(StableNames.StableBoundedDictionaryPrefix()))
             {
                 var key = Parse();
                 Expect(',');
@@ -765,7 +925,7 @@ internal static class SemanticStableIdentity
                 Expect('>');
                 return types.GetOrAddBoundedDictionary(key, value, capacity);
             }
-            if (Take("builtin:"))
+            if (Take(StableNames.StableBuiltinPrefix()))
             {
                 var name = Rest();
                 if (Enum.TryParse<TypeId>(name, out var builtin)
@@ -773,7 +933,7 @@ internal static class SemanticStableIdentity
                     return builtin;
                 throw Invalid("unknown builtin type");
             }
-            if (Take("struct:") || Take("enum:"))
+            if (Take(StableNames.StableStructPrefix()) || Take(StableNames.StableEnumPrefix()))
             {
                 var name = Rest();
                 if (types.TryResolve(name, out var nominal))

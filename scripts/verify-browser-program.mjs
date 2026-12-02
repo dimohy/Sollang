@@ -1,11 +1,27 @@
 import fs from "node:fs";
+import { parseArgs } from "node:util";
 
-const wasmPath = process.argv[2];
-const expectedPath = process.argv[3];
-const inputPath = process.argv[4];
-if (!wasmPath || !expectedPath) {
-  throw new Error("usage: verify-browser-program.mjs <program.wasm> <expected.txt> [input.txt]");
+const { values: options, positionals } = parseArgs({
+  allowPositionals: true,
+  options: {
+    "write-status": { type: "string", default: "1" },
+    "expected-exit": { type: "string", default: "0" }
+  }
+});
+const [wasmPath, expectedPath, inputPath] = positionals;
+if (!wasmPath || !expectedPath || positionals.length > 3) {
+  throw new Error("usage: verify-browser-program.mjs <program.wasm> <expected.txt> [input.txt] [--write-status int32] [--expected-exit int32]");
 }
+function int32Option(name) {
+  const text = options[name];
+  const value = Number(text);
+  if (!/^-?(0|[1-9]\d*)$/.test(text) || !Number.isInteger(value) || value < -2147483648 || value > 2147483647) {
+    throw new Error(`invalid --${name}: expected an Int32`);
+  }
+  return value;
+}
+const writeStatus = int32Option("write-status");
+const expectedExit = int32Option("expected-exit");
 
 const decoder = new TextDecoder();
 const chunks = [];
@@ -16,6 +32,7 @@ const inputLines = inputPath
 let inputLine = 0;
 let memory;
 let heapCursor = 0;
+const allocationSizes = new Map();
 
 function allocate(rawLength) {
   const length = Math.max(Number(rawLength), 1);
@@ -25,13 +42,28 @@ function allocate(rawLength) {
     memory.grow(Math.ceil((end - memory.buffer.byteLength) / 65536));
   }
   heapCursor = end;
+  allocationSizes.set(pointer, length);
   return pointer;
+}
+
+function reallocate(rawPointer, rawLength) {
+  const pointer = Number(rawPointer) >>> 0;
+  const length = Math.max(Number(rawLength), 1);
+  const previousLength = allocationSizes.get(pointer) ?? 0;
+  if (pointer !== 0 && previousLength >= length) return pointer;
+  const replacement = allocate(length);
+  const copyLength = Math.min(previousLength, length);
+  if (pointer !== 0 && copyLength > 0) {
+    new Uint8Array(memory.buffer, replacement, copyLength)
+      .set(new Uint8Array(memory.buffer, pointer, copyLength));
+  }
+  return replacement;
 }
 
 const { instance } = await WebAssembly.instantiate(fs.readFileSync(wasmPath), {
   env: {
     sollang_browser_alloc: allocate,
-    sollang_browser_realloc: (_pointer, length) => allocate(length),
+    sollang_browser_realloc: reallocate,
     memset(pointer, value, length) {
       new Uint8Array(memory.buffer, pointer, length).fill(value & 0xff);
       return pointer;
@@ -41,7 +73,8 @@ const { instance } = await WebAssembly.instantiate(fs.readFileSync(wasmPath), {
         .set(new Uint8Array(memory.buffer, source, length));
       return destination;
     },
-    sollang_browser_now_millis: () => BigInt(Date.now()),
+    sollang_browser_now_millis: () => BigInt(Math.trunc(performance.now())),
+    sollang_browser_utc_now_millis: () => BigInt(Date.now()),
     sollang_browser_source_count: () => 0,
     sollang_browser_source_pointer: () => 0,
     sollang_browser_source_length: () => 0,
@@ -53,8 +86,18 @@ const { instance } = await WebAssembly.instantiate(fs.readFileSync(wasmPath), {
       return length;
     },
     sollang_browser_write(pointer, length) {
-      chunks.push(new Uint8Array(memory.buffer.slice(pointer, pointer + length)));
+      if (writeStatus !== 0) {
+        chunks.push(new Uint8Array(memory.buffer.slice(pointer, pointer + length)));
+      }
+      return writeStatus;
+    },
+    sollang_browser_eprint(pointer, length) {
+      process.stderr.write(decoder.decode(new Uint8Array(memory.buffer, pointer, length)));
       return 1;
+    },
+    sollang_browser_panic(pointer, length) {
+      const message = decoder.decode(new Uint8Array(memory.buffer, pointer, length));
+      throw new Error(`browser program panic: ${message}`);
     }
   }
 });
@@ -68,7 +111,7 @@ const expected = fs.readFileSync(expectedPath, "utf8").replaceAll("\r\n", "\n");
 const normalizedActual = actual.replaceAll("\r\n", "\n").replace(/\n+$/, "");
 const normalizedExpected = expected.replace(/\n+$/, "");
 
-if (exitCode !== 0 || normalizedActual !== normalizedExpected) {
+if (exitCode !== expectedExit || normalizedActual !== normalizedExpected) {
   throw new Error(
     `browser program mismatch: exit=${exitCode}\n`
     + `expected:\n${expected}\nactual:\n${actual}`

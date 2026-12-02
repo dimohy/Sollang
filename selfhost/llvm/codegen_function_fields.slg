@@ -1,0 +1,263 @@
+namespace sollang.compiler.llvm.codegen_cache_keys
+
+import sollang.compiler.semantic.analysis as analysis
+import sollang.compiler.semantic.symbols as symbols
+import sollang.compiler.semantic.type_name_policy as names
+import sollang.compiler.llvm.codegen_cache_key_policy as plans
+import sollang.compiler.llvm.codegen_units as units
+import syntax.generated.slg as grammar
+
+nextFunctionToken context: ref TypeFieldContext, package: ref analysis.PackageAnalysis, start: Int -> Int {
+    package.ranges[context.sourceModule] => range
+    start => index!
+    index! < range.tokenCount -> while {
+        package.tokens[range.tokenStart + index!].kind => kind
+        kind != grammar.triviaIdWhitespace() and kind != grammar.triviaIdComment() and kind != grammar.tokenIdNewLine()
+            -> if { index! -> return }
+        index! + 1 => index!
+    }
+    index!
+}
+
+optionalFunctionType context: ref TypeFieldContext, package: ref analysis.PackageAnalysis, node: Int -> Result<Field, DeclarationFieldError> {
+    node < 0 -> if { Result<Field, DeclarationFieldError>.Ok(textField("")) -> return }
+    context -> typeAnnotationField(package, node) -> when {
+        Ok(field) { Result<Field, DeclarationFieldError>.Ok(field) }
+        Err(_) { Result<Field, DeclarationFieldError>.Err(DeclarationFieldError.InvalidType) }
+    }
+}
+
+functionNameField context: ref TypeFieldContext, package: ref analysis.PackageAnalysis -> Result<Field, DeclarationFieldError> {
+    package.ranges[context.sourceModule] => range
+    package.symbols[range.symbolStart + context.ownerSymbol] => declaration
+    package.nodes[range.astStart + declaration.astNode] => node
+    [UInt8; ~] => bytes!
+    node.cstRuleId == grammar.ruleIdNativeFunctionDeclaration()
+        -> if {
+            node.parent => parent!
+            -1 => aliasToken!
+            parent! >= 0 -> while {
+                package.nodes[range.astStart + parent!] => owner
+                owner.cstRuleId == grammar.ruleIdNativeLibraryDeclaration()
+                    -> if {
+                        owner.payloadToken => aliasToken!
+                        break
+                    }
+                owner.parent => parent!
+            }
+            aliasToken! < 0 -> if { Result<Field, DeclarationFieldError>.Err(DeclarationFieldError.InvalidInput) -> return }
+            context -> typeTokenText(package, context.sourceModule, aliasToken!) -> appendTypeText(bytes!)
+            bytes! -> push('.')
+            context -> typeTokenText(package, context.sourceModule, declaration.nameToken) -> appendTypeText(bytes!)
+        } else {
+            symbols.hasQualifiedFunctionName(declaration, package.tokens, range.tokenStart, range.tokenCount)
+                -> if {
+                    declaration.nameToken => token!
+                    context -> typeTokenText(package, context.sourceModule, token!) -> appendTypeText(bytes!)
+                    context -> nextFunctionToken(package, token! + 1) => token!
+                    token! < range.tokenCount and package.tokens[range.tokenStart + token!].kind == grammar.tokenIdDot()
+                        -> while {
+                            bytes! -> push('.')
+                            context -> nextFunctionToken(package, token! + 1) => token!
+                            token! >= range.tokenCount or package.tokens[range.tokenStart + token!].kind != grammar.tokenIdIdentifier()
+                                -> if { Result<Field, DeclarationFieldError>.Err(DeclarationFieldError.InvalidInput) -> return }
+                            context -> typeTokenText(package, context.sourceModule, token!) -> appendTypeText(bytes!)
+                            context -> nextFunctionToken(package, token! + 1) => token!
+                        }
+                } else { Result<Field, DeclarationFieldError>.Ok(context -> declarationNameField(package, context.ownerSymbol)) -> return }
+        }
+    Result<Field, DeclarationFieldError>.Ok(Field { bytes: bytes! })
+}
+
+functionLeafNameField context: ref TypeFieldContext, package: ref analysis.PackageAnalysis -> Field {
+    package.ranges[context.sourceModule] => range
+    package.symbols[range.symbolStart + context.ownerSymbol].nameToken => name!
+    context -> nextFunctionToken(package, name! + 1) => next!
+    next! < range.tokenCount and package.tokens[range.tokenStart + next!].kind == grammar.tokenIdDot()
+        -> while {
+            context -> nextFunctionToken(package, next! + 1) => name!
+            context -> nextFunctionToken(package, name! + 1) => next!
+        }
+    context -> typeTokenText(package, context.sourceModule, name!) -> textField
+}
+
+functionSignatureArrow context: ref TypeFieldContext, package: ref analysis.PackageAnalysis -> Int {
+    package.ranges[context.sourceModule] => range
+    package.symbols[range.symbolStart + context.ownerSymbol] => declaration
+    package.nodes[range.astStart + declaration.astNode] => function
+    function.firstToken => token!
+    token! < function.firstToken + function.tokenCount
+        -> while {
+            package.tokens[range.tokenStart + token!].kind == grammar.tokenIdArrow()
+                -> if {
+                    false => insideType!
+                    0 => index!
+                    index! < range.astCount -> while {
+                        package.nodes[range.astStart + index!] => node
+                        node.kind == 12 and node.firstToken <= token! and token! < node.firstToken + node.tokenCount
+                            -> if { true => insideType! }
+                        index! + 1 => index!
+                    }
+                    not insideType! -> if { token! -> return }
+                }
+            token! + 1 => token!
+        }
+    -1
+}
+
+functionDeclarationBindings context: ref TypeFieldContext, package: ref analysis.PackageAnalysis -> Result<[Binding; ~], DeclarationFieldError> {
+    context -> functionContextFields(package) -> when {
+        Ok(fields) { context -> functionBindingsWithContext(package, fields) }
+        Err(error) { Result<[Binding; ~], DeclarationFieldError>.Err(error) }
+    }
+}
+
+functionBindingsWithContext context: ref TypeFieldContext, package: ref analysis.PackageAnalysis, fields: move FunctionContextFields -> Result<[Binding; ~], DeclarationFieldError> {
+    package.ranges[context.sourceModule] => range
+    package.symbols[range.symbolStart + context.ownerSymbol] => declaration
+    package.nodes[range.astStart + declaration.astNode] => declarationNode
+    false => selfInput!
+    declaration.kind == 31 and declarationNode.secondaryToken >= 0
+        -> if {
+            (context -> typeTokenText(package, context.sourceModule, declarationNode.secondaryToken)) == "self" => selfInput!
+        }
+    declaration.flags / 32 % 2 == 1 => inferred
+    declaration.secondaryTypeNode >= 0 -> if { declaration.secondaryTypeNode } else { declaration.typeNode } => resultNode
+    -1 => following!
+    inferred -> if {
+        context -> functionSignatureArrow(package) => arrow
+        arrow < 0 -> if { Result<[Binding; ~], DeclarationFieldError>.Err(DeclarationFieldError.InvalidInput) -> return }
+        context -> nextFunctionToken(package, arrow + 1) => following!
+        following! < range.tokenCount and (context -> typeTokenText(package, context.sourceModule, following!)) == "async"
+            -> if { context -> nextFunctionToken(package, following! + 1) => following! }
+    } else {
+        resultNode < 0 -> if { Result<[Binding; ~], DeclarationFieldError>.Err(DeclarationFieldError.InvalidType) -> return }
+        package.nodes[range.astStart + resultNode] => resultType
+        context -> nextFunctionToken(package, resultType.firstToken + resultType.tokenCount) => following!
+    }
+    [Int; ~] => effectTokens!
+    following! < range.tokenCount and (context -> typeTokenText(package, context.sourceModule, following!)) == "uses"
+        -> if {
+            context -> nextFunctionToken(package, following! + 1) => following!
+            true => more!
+            more! -> while {
+                following! >= range.tokenCount -> if { Result<[Binding; ~], DeclarationFieldError>.Err(DeclarationFieldError.InvalidInput) -> return }
+                package.tokens[range.tokenStart + following!].kind != grammar.tokenIdIdentifier()
+                    -> if { Result<[Binding; ~], DeclarationFieldError>.Err(DeclarationFieldError.InvalidInput) -> return }
+                effectTokens! -> push(following!)
+                context -> nextFunctionToken(package, following! + 1) => following!
+                following! < range.tokenCount and package.tokens[range.tokenStart + following!].kind == grammar.tokenIdComma()
+                    -> if { context -> nextFunctionToken(package, following! + 1) => following! } else { false => more! }
+            }
+        }
+    1 => effectIndex!
+    effectIndex! < (effectTokens! -> len) -> while {
+        effectTokens![effectIndex!] => selected
+        effectIndex! => position!
+        position! > 0 -> while {
+            context -> typeTokenText(package, context.sourceModule, effectTokens![position! - 1]) => previous
+            context -> typeTokenText(package, context.sourceModule, selected) => current
+            units.compareIdentityText(previous, current) <= 0
+                -> if { break }
+            effectTokens![position! - 1] => effectTokens![position!]
+            position! - 1 => position!
+        }
+        selected => effectTokens![position!]
+        effectIndex! + 1 => effectIndex!
+    }
+    [Binding; ~] => bindings!
+    [Field; ~] => identity!
+    identity! -> push(fields.name)
+    bindings! -> push(Binding { part: plans.KeyPart.Identity, fields: identity! })
+    [Field; ~] => input!
+    plans.ownedTypeFields() => inputRule
+    inputRule.parts -> each part {
+        part -> plans.partIndex => selected
+        selected == (plans.KeyPart.MemberType -> plans.partIndex) and ((inferred and declaration.typeNode < 0) or (not inferred and declaration.secondaryTypeNode < 0))
+            -> if {
+                selfInput! -> if { input! -> push(copyFunctionField(fields.owner)) } else { input! -> push(textField("")) }
+            } else {
+                selected != (plans.KeyPart.MemberType -> plans.partIndex) and selected != (plans.KeyPart.MemberOwnership -> plans.partIndex)
+                    -> if { Result<[Binding; ~], DeclarationFieldError>.Err(DeclarationFieldError.UnavailablePart) -> return }
+                selected == (plans.KeyPart.MemberType -> plans.partIndex) and selfInput!
+                    -> if {
+                        input! -> push(copyFunctionField(fields.owner))
+                    } else {
+                        context -> sourceMemberField(package, context.ownerSymbol, part) -> when {
+                            Ok(field) { input! -> push(field) }
+                            Err(error) { Result<[Binding; ~], DeclarationFieldError>.Err(error) -> return }
+                        }
+                    }
+            }
+    }
+    bindings! -> push(Binding { part: plans.KeyPart.FunctionInput, fields: input! })
+    [Field; ~] => result!
+    inferred -> if { result! -> push(textField(names.inferredFunctionName())) } else {
+        declaration.flags / 64 % 2 == 1 -> if { result! -> push(textField("Unit")) } else {
+            context -> optionalFunctionType(package, resultNode) -> when {
+                Ok(field) {
+                    declaration.flags / 32768 % 2 == 1 -> if {
+                        [UInt8; ~] => bytes!
+                        "Result<" -> appendTypeText(bytes!)
+                        field.bytes -> each byte { bytes! -> push(byte) }
+                        ", Int32>" -> appendTypeText(bytes!)
+                        result! -> push(Field { bytes: bytes! })
+                    } else {
+                        declaration.kind == 31 and (field.bytes -> len) == 4 and field.bytes[0] == 'S' and field.bytes[1] == 'e' and field.bytes[2] == 'l' and field.bytes[3] == 'f'
+                            -> if { result! -> push(copyFunctionField(fields.owner)) } else { result! -> push(field) }
+                    }
+                }
+                Err(error) { Result<[Binding; ~], DeclarationFieldError>.Err(error) -> return }
+            }
+        }
+    }
+    bindings! -> push(Binding { part: plans.KeyPart.FunctionReturn, fields: result! })
+    plans.functionBlockFields() => blockRule
+    context -> functionBlockFields(package, blockRule) -> when {
+        Ok(tuple) { bindings! -> push(Binding { part: plans.KeyPart.FunctionBlock, fields: tuple }) }
+        Err(error) { Result<[Binding; ~], DeclarationFieldError>.Err(error) -> return }
+    }
+    [Field; ~] => stream!
+    declaration.flags / 64 % 2 == 1 -> if { resultNode } else { -1 } => streamNode
+    context -> optionalFunctionType(package, streamNode) -> when {
+        Ok(field) { stream! -> push(field) }
+        Err(error) { Result<[Binding; ~], DeclarationFieldError>.Err(error) -> return }
+    }
+    bindings! -> push(Binding { part: plans.KeyPart.FunctionStream, fields: stream! })
+    [Field; ~] => asyncFields!
+    declaration.flags / 8 % 2 == 1 -> if { "async" } else { "sync" } -> textField => asyncField
+    asyncFields! -> push(asyncField)
+    bindings! -> push(Binding { part: plans.KeyPart.FunctionAsync, fields: asyncFields! })
+    [Field; ~] => parameters!
+    plans.namedOwnedTypeFields() => parameterRule
+    0 => index!
+    index! < range.symbolCount -> while {
+        package.symbols[range.symbolStart + index!] => member
+        member.parent == context.ownerSymbol -> if {
+            member.kind == 35 and member.astNode != declaration.astNode
+                -> if {
+                    parameterRule.parts -> each part {
+                        context -> sourceMemberField(package, index!, part) -> when {
+                            Ok(field) { parameters! -> push(field) }
+                            Err(error) { Result<[Binding; ~], DeclarationFieldError>.Err(error) -> return }
+                        }
+                    }
+                }
+        }
+        index! + 1 => index!
+    }
+    plans.functionGenericFields() => genericRule
+    context -> functionGenericFields(package, genericRule) -> when {
+        Ok(tuple) { bindings! -> push(Binding { part: plans.KeyPart.FunctionGenerics, fields: tuple }) }
+        Err(error) { Result<[Binding; ~], DeclarationFieldError>.Err(error) -> return }
+    }
+    bindings! -> push(Binding { part: plans.KeyPart.FunctionParameters, fields: parameters! })
+    [Field; ~] => effects!
+    effectTokens! -> each token {
+        context -> typeTokenText(package, context.sourceModule, token) -> textField => name
+        effects! -> push(name)
+    }
+    bindings! -> push(Binding { part: plans.KeyPart.FunctionEffects, fields: effects! })
+    bindings! -> push(Binding { part: plans.KeyPart.FunctionAssociatedTypes, fields: fields.associated })
+    Result<[Binding; ~], DeclarationFieldError>.Ok(bindings!)
+}

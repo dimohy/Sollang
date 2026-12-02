@@ -1,0 +1,230 @@
+namespace sollang.compiler.semantic.reference_synthetic_type_ids
+
+import sollang.compiler.semantic.type_name_policy as typeNames
+import sollang.compiler.semantic.reference_type_ids as nominal
+
+# Reference compiler compatibility for ordered synthetic shape interning.
+# Callers retain declaration traversal order and supply nominal/builtin seeds.
+# Product field chains carry exact label identities without allocating TypeIds.
+public enum Kind { Named, Slice, Dynamic, Fixed, Reference, Option, Result, Task, Stream, EventStream, Product, ProductField, Dictionary, DynTrait, BoundedArray, BoundedDictionary, Set, Deque, BinaryHeap, BitSet }
+
+public struct Recipe {
+    public kind: Kind
+    public first: Int
+    public second: Int
+    public length: Int
+}
+
+public struct Shape {
+    public kind: Kind
+    public first: Int
+    public second: Int
+    public length: Int
+    public identity: Int
+}
+
+public struct Identities {
+    public ids: [Int; ~]
+    public nextTypeId: Int
+}
+
+public enum Error { InvalidType, InvalidShape, Cycle, TypeIdOverflow }
+
+public predeclaredTasks values: ref [Int; ~] -> [Shape; ~] {
+    [Shape; ~] => shapes!
+    values -> each value {
+        value >= 0 -> if {
+            nominal.enumName(value) -> typeNames.taskEnumName -> nominal.enumValue => identity
+            identity >= 0 -> if {
+                shapes! -> push(Shape { kind: Kind.Task, first: value, second: -1, length: 0, identity: identity })
+            }
+        }
+    }
+    shapes!
+}
+
+storageElementIdentity name: Text -> Int {
+    name -> typeNames.builtinEnumName -> nominal.enumValue => builtin
+    builtin >= 0 -> if { builtin -> return }
+    name -> typeNames.intrinsicEnumName(false) -> nominal.enumValue => structure
+    structure >= 0 -> if { structure -> return }
+    name -> typeNames.intrinsicEnumName(true) -> nominal.enumValue
+}
+
+collectArrayAliases schema: Text, fixedLength: Bool, shapes: mut [Shape; ~] -> Result<Unit, Error> {
+    schema -> typeNames.storageBindings(fixedLength) -> when {
+        Err(_) { Result<Unit, Error>.Err(Error.InvalidShape) -> return }
+        Ok(value) { value }
+    } => bindings
+    bindings -> each binding {
+        schema -> slice(binding.identityStart, binding.identityLength) -> nominal.enumValue => identity
+        schema -> slice(binding.elementStart, binding.elementLength) -> storageElementIdentity => element
+        identity < 0 or element < 0 -> if { Result<Unit, Error>.Err(Error.InvalidShape) -> return }
+        shapes -> push(Shape {
+            kind: fixedLength -> if { Kind.Fixed } else { Kind.Dynamic }
+            first: element
+            second: -1
+            length: fixedLength -> if { binding.length } else { 0 }
+            identity: identity
+        })
+    }
+    Result<Unit, Error>.Ok
+}
+
+public predeclaredArrays: -> Result<[Shape; ~], Error> {
+    [Shape; ~] => shapes!
+    typeNames.predeclaredDynamicArrays() -> collectArrayAliases(false, shapes!)?
+    typeNames.predeclaredFixedArrays() -> collectArrayAliases(true, shapes!)?
+    Result<[Shape; ~], Error>.Ok(shapes!)
+}
+
+kindKey kind: Kind -> Int => kind -> when {
+    Named => 0
+    Slice => 1
+    Dynamic => 2
+    Fixed => 3
+    Reference => 4
+    Option => 5
+    Result => 6
+    Task => 7
+    Stream => 8
+    EventStream => 9
+    Product => 10
+    ProductField => 11
+    Dictionary => 12
+    DynTrait => 13
+    BoundedArray => 14
+    BoundedDictionary => 15
+    Set => 16
+    Deque => 17
+    BinaryHeap => 18
+    BitSet => 19
+}
+
+struct Allocation {
+    shapes: [Shape; ~]
+    fields: [Shape; ~]
+    next: Int
+}
+
+# Product field keys are internal chain identities, not TypeIds. Interning the
+# complete label/value/tail tuple preserves field order without allocating a
+# compiler type for each field. Label keys are supplied after exact byte checks.
+internFields ids: mut [Int; ~], visiting: mut [Bool; ~], allocation: mut Allocation, index: Int, remaining: Int, recipes: ref [Recipe; ~] -> Result<Int, Error> {
+    remaining == 0 -> if {
+        index < 0 -> if { Result<Int, Error>.Ok(0) -> return }
+        Result<Int, Error>.Err(Error.InvalidShape) -> return
+    }
+    remaining < 0 or index < 0 or index >= (recipes -> len)
+        -> if { Result<Int, Error>.Err(Error.InvalidShape) -> return }
+    recipes[index] => field
+    (field.kind -> kindKey) != 11 or field.length < 0
+        -> if { Result<Int, Error>.Err(Error.InvalidShape) -> return }
+    ids -> resolve(visiting, allocation, field.first, recipes)? => value
+    ids -> internFields(visiting, allocation, field.second, remaining - 1, recipes)? => tail
+    0 => fieldIndex!
+    fieldIndex! < (allocation.fields -> len) -> while {
+        allocation.fields[fieldIndex!] => existing
+        existing.first == value and existing.second == tail and existing.length == field.length
+            -> if { Result<Int, Error>.Ok(fieldIndex! + 1) -> return }
+        fieldIndex! + 1 => fieldIndex!
+    }
+    (allocation.fields -> len) + 1 => key
+    allocation.fields -> push(Shape { kind: Kind.ProductField, first: value, second: tail, length: field.length, identity: key })
+    Result<Int, Error>.Ok(key)
+}
+
+resolve ids: mut [Int; ~], visiting: mut [Bool; ~], allocation: mut Allocation, index: Int, recipes: ref [Recipe; ~] -> Result<Int, Error> {
+    index < 0 or index >= (recipes -> len)
+        -> if { Result<Int, Error>.Err(Error.InvalidType) -> return }
+    ids[index] >= 0
+        -> if { Result<Int, Error>.Ok(ids[index]) -> return }
+    visiting[index]
+        -> if { Result<Int, Error>.Err(Error.Cycle) -> return }
+    recipes[index] => recipe
+    (recipe.kind -> kindKey) == 0 or (recipe.kind -> kindKey) == 11
+        -> if { Result<Int, Error>.Err(Error.InvalidType) -> return }
+    (recipe.kind -> kindKey) == 3 and recipe.length < 0
+        -> if { Result<Int, Error>.Err(Error.InvalidShape) -> return }
+    (recipe.kind -> kindKey) == 13 and recipe.length < 0
+        -> if { Result<Int, Error>.Err(Error.InvalidShape) -> return }
+    ((recipe.kind -> kindKey) == 14 or (recipe.kind -> kindKey) == 15) and recipe.length <= 0
+        -> if { Result<Int, Error>.Err(Error.InvalidShape) -> return }
+    (recipe.kind -> kindKey) == 19 and (recipe.length <= 0 or recipe.first != -1 or recipe.second != -1)
+        -> if { Result<Int, Error>.Err(Error.InvalidShape) -> return }
+    true => visiting[index]
+    (recipe.kind -> kindKey) == 13 or (recipe.kind -> kindKey) == 19
+        -> if { -1 } else {
+            (recipe.kind -> kindKey) == 10 -> if {
+                ids -> internFields(visiting, allocation, recipe.first, recipe.length, recipes)?
+            } else { ids -> resolve(visiting, allocation, recipe.first, recipes)? }
+        } => first
+    (recipe.kind -> kindKey) == 6 or (recipe.kind -> kindKey) == 12 or (recipe.kind -> kindKey) == 15
+        -> if {
+            ids -> resolve(visiting, allocation, recipe.second, recipes)?
+        } else { -1 } => second
+    allocation -> internShape(recipe.kind, first, second, recipe.length)? => identity
+    identity => ids[index]
+    false => visiting[index]
+    Result<Int, Error>.Ok(identity)
+}
+
+internShape allocation: mut Allocation, kind: Kind, first: Int, second: Int, length: Int -> Result<Int, Error> {
+    0 => found!
+    found! < (allocation.shapes -> len) -> while {
+        allocation.shapes[found!] => shape
+        (shape.kind -> kindKey) == (kind -> kindKey) and shape.first == first
+            and shape.second == second and shape.length == length
+            -> if {
+                Result<Int, Error>.Ok(shape.identity) -> return
+            }
+        found! + 1 => found!
+    }
+    (kind -> kindKey) == 15 -> if { allocation -> internShape(Kind.Dictionary, first, second, 0)? => heapDictionary }
+    allocation.next < 0 or allocation.next == 2147483647
+        -> if { Result<Int, Error>.Err(Error.TypeIdOverflow) -> return }
+    allocation.next => identity
+    allocation.next + 1 => allocation.next
+    allocation.shapes -> push(Shape {
+        kind: kind
+        first: first
+        second: second
+        length: length
+        identity: identity
+    })
+    Result<Int, Error>.Ok(identity)
+}
+
+public register recipes: ref [Recipe; ~], seeds: ref [Int; ~], aliases: ref [Shape; ~], roots: ref [Int; ~], nextTypeId: Int -> Result<Identities, Error> {
+    (recipes -> len) != (seeds -> len) or nextTypeId < 0
+        -> if { Result<Identities, Error>.Err(Error.InvalidType) -> return }
+    [Int; ~] => ids!
+    [Bool; ~] => visiting!
+    [Shape; ~] => shapes!
+    seeds -> each seed {
+        seed < -1 or seed >= nextTypeId
+            -> if { Result<Identities, Error>.Err(Error.InvalidType) -> return }
+        ids! -> push(seed)
+        visiting! -> push(false)
+    }
+    aliases -> each alias {
+        (alias.kind -> kindKey) == 19
+            and (alias.first != -1 or alias.second != -1 or alias.length <= 0)
+            -> if { Result<Identities, Error>.Err(Error.InvalidShape) -> return }
+        alias.identity < 0 or alias.identity >= nextTypeId
+            or ((alias.kind -> kindKey) != 19 and (alias.first < 0 or alias.first >= nextTypeId))
+            or (((alias.kind -> kindKey) == 6 or (alias.kind -> kindKey) == 12 or (alias.kind -> kindKey) == 15) and (alias.second < 0 or alias.second >= nextTypeId))
+            or (((alias.kind -> kindKey) == 14 or (alias.kind -> kindKey) == 15) and alias.length <= 0)
+            -> if { Result<Identities, Error>.Err(Error.InvalidShape) -> return }
+        shapes! -> each existing {
+            (existing.kind -> kindKey) == (alias.kind -> kindKey) and existing.first == alias.first
+                and existing.second == alias.second and existing.length == alias.length
+                and existing.identity != alias.identity
+                -> if { Result<Identities, Error>.Err(Error.InvalidShape) -> return }
+        }
+        shapes! -> push(alias)
+    }
+    Allocation { shapes: shapes!, fields: [Shape; ~], next: nextTypeId } => allocation!
+    roots -> each root { ids! -> resolve(visiting!, allocation!, root, recipes)? => identity }
+    Identities { ids: ids!, nextTypeId: allocation!.next } -> Result<Identities, Error>.Ok
+}
