@@ -15,18 +15,26 @@ import {
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { compileAndRun, compilerVersionLabel, CompilerResult, preloadStage2 } from "./compiler-client";
-import { copy, detectLocale, Locale } from "./i18n";
+import { copy, detectLocale, Locale, localeNames, supportedLocales } from "./i18n";
 import { getSamples } from "./samples";
 
 const basePath = process.env.NEXT_PUBLIC_BASE_PATH ?? "";
 const defaultSamples = getSamples("en");
+const localePreferenceKey = "sollang.playground.locale";
 
 function subscribeToLanguageChange(onChange: () => void) {
   window.addEventListener("languagechange", onChange);
   return () => window.removeEventListener("languagechange", onChange);
 }
 
-function browserLocale(): Locale {
+function preferredLocale(): Locale {
+  try {
+    const stored = window.localStorage.getItem(localePreferenceKey);
+    const locale = supportedLocales.find(candidate => candidate === stored);
+    if (locale) return locale;
+  } catch (error) {
+    if (!(error instanceof DOMException)) throw error;
+  }
   return detectLocale(navigator.languages);
 }
 
@@ -39,11 +47,13 @@ const keywords = [
 ];
 
 export default function PlaygroundPage() {
-  const locale = useSyncExternalStore<Locale>(
+  const detectedLocale = useSyncExternalStore<Locale>(
     subscribeToLanguageChange,
-    browserLocale,
+    preferredLocale,
     () => "en"
   );
+  const [selectedLocale, setSelectedLocale] = useState<Locale | null>(null);
+  const locale = selectedLocale ?? detectedLocale;
   const text = copy[locale];
   const samples = useMemo(() => getSamples(locale), [locale]);
   const previousLocale = useRef<Locale>("en");
@@ -118,6 +128,17 @@ export default function PlaygroundPage() {
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, [run]);
+
+  const chooseLocale = (value: string) => {
+    const next = supportedLocales.find(candidate => candidate === value);
+    if (!next) return;
+    setSelectedLocale(next);
+    try {
+      window.localStorage.setItem(localePreferenceKey, next);
+    } catch (error) {
+      if (!(error instanceof DOMException)) throw error;
+    }
+  };
 
   const chooseSample = (id: string) => {
     const next = samples.find(sample => sample.id === id) ?? samples[0];
@@ -298,6 +319,19 @@ export default function PlaygroundPage() {
             {compilerState === "failed" && <CircleAlert size={14} />}
             {compilerState === "loading" ? text.wasmLoading : compilerState === "ready" ? text.wasmReady : text.wasmError}
           </span>
+          <select
+            id="playground-language"
+            className="language-picker"
+            aria-label={text.language}
+            value={locale}
+            onChange={event => chooseLocale(event.target.value)}
+          >
+            {supportedLocales.map(option => (
+              <option key={option} value={option} lang={option === "zh" ? "zh-Hans" : option}>
+                {localeNames[option]}
+              </option>
+            ))}
+          </select>
           <a className="github-link" href="https://github.com/dimohy/Sollang" target="_blank" rel="noreferrer">
             <Code2 size={17} />
             <span>GitHub</span>
