@@ -1,6 +1,13 @@
-export const supportedLocales = ["ko", "en", "ja", "zh"] as const;
+export const supportedLocales = ["ko", "zh", "ja", "en"] as const;
 
 export type Locale = typeof supportedLocales[number];
+
+export const localeNames: Record<Locale, string> = {
+  ko: "한국어",
+  zh: "简体中文",
+  ja: "日本語",
+  en: "English"
+};
 
 export function detectLocale(languages: readonly string[] = []): Locale {
   for (const language of languages) {
@@ -16,6 +23,7 @@ export function detectLocale(languages: readonly string[] = []): Locale {
 export const copy = {
   ko: {
     homeLabel: "Sollang 홈",
+    language: "언어",
     wasmLoading: "WASM 로딩 중",
     wasmReady: "WASM 준비됨",
     wasmError: "WASM 오류",
@@ -57,6 +65,7 @@ export const copy = {
   },
   en: {
     homeLabel: "Sollang home",
+    language: "Language",
     wasmLoading: "Loading WASM",
     wasmReady: "WASM ready",
     wasmError: "WASM error",
@@ -98,6 +107,7 @@ export const copy = {
   },
   ja: {
     homeLabel: "Sollang ホーム",
+    language: "言語",
     wasmLoading: "WASM 読み込み中",
     wasmReady: "WASM 準備完了",
     wasmError: "WASM エラー",
@@ -139,6 +149,7 @@ export const copy = {
   },
   zh: {
     homeLabel: "Sollang 首页",
+    language: "语言",
     wasmLoading: "正在加载 WASM",
     wasmReady: "WASM 已就绪",
     wasmError: "WASM 错误",

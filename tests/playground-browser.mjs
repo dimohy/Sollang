@@ -435,6 +435,49 @@ try {
     await context.close();
   }
 
+  const { context: languageContext, page: languagePage } = await openLocalizedPage("en-US", "WASM ready");
+  const languagePicker = languagePage.locator("#playground-language");
+  const choices = await languagePicker.locator("option").allTextContents();
+  if (choices.join(",") !== "한국어,简体中文,日本語,English") {
+    throw new Error("The header does not offer the four supported languages.");
+  }
+
+  const draft = 'main {\n    "Language selection works." -> println\n}';
+  await languagePage.waitForFunction(() => Boolean(window.monaco?.editor.getModels()[0]));
+  await languagePage.evaluate(source => window.monaco.editor.getModels()[0].setValue(source), draft);
+  await languagePage.locator("#stdin").fill("manual input");
+  for (const [locale, label, sampleTitle, runLabel] of [
+    ["ko", "입력 (stdin)", "인사와 문자열 보간", "실행"],
+    ["zh", "输入 (stdin)", "问候与字符串插值", "运行"],
+    ["ja", "入力 (stdin)", "挨拶と文字列補間", "実行"],
+    ["en", "Input (stdin)", "Hello and interpolation", "Run"]
+  ]) {
+    await languagePicker.selectOption(locale);
+    await languagePage.waitForFunction(lang => document.documentElement.lang === lang, locale);
+    await languagePage.getByText(label, { exact: true }).waitFor();
+    if ((await languagePage.locator("#sample option:checked").innerText()) !== sampleTitle ||
+        (await languagePage.evaluate(() => window.monaco.editor.getModels()[0].getValue())) !== draft ||
+        (await languagePage.locator("#stdin").inputValue()) !== "manual input") {
+      throw new Error("Language selection changed the draft, input, or selected example.");
+    }
+    await languagePage.getByRole("button", { name: new RegExp("^" + runLabel) }).click();
+    await languagePage.getByText("Language selection works.", { exact: true }).waitFor();
+  }
+  await languagePicker.selectOption("zh");
+  await languagePage.reload();
+  await languagePage.getByText("WASM 已就绪").waitFor({ timeout: 60000 });
+  if ((await languagePicker.inputValue()) !== "zh" ||
+      (await languagePage.locator("html").getAttribute("lang")) !== "zh") {
+    throw new Error("The selected language did not survive a reload.");
+  }
+  await languagePage.setViewportSize({ width: 320, height: 680 });
+  const fits = await languagePicker.evaluate(element => {
+    const bounds = element.getBoundingClientRect();
+    return bounds.width > 0 && bounds.left >= 0 && bounds.right <= window.innerWidth;
+  });
+  if (!fits) throw new Error("The language selector overflows the mobile viewport.");
+  await languageContext.close();
+
   console.log(
     `PASS browser playground (${sampleIds.length} samples, 4 locales, `
     + `${tokenColors} syntax colors, wheel=${wheelScrollTop}, touch=${touchScrollTop})`
