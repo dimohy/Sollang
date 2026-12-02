@@ -62,6 +62,10 @@ try {
     throw new Error("English browser locale did not set html[lang=en].");
   }
 
+  if (!(await page.locator("footer").innerText()).includes("Sollang v0.5 Preview")) {
+    throw new Error("The playground footer does not identify the deployed v0.5 preview.");
+  }
+
   const sampleIds = await page.locator("#sample option").evaluateAll(
     options => options.map(option => option.value)
   );

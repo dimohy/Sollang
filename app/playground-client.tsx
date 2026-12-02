@@ -14,7 +14,7 @@ import {
   TerminalSquare
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
-import { compileAndRun, CompilerResult, preloadStage2 } from "./compiler-client";
+import { compileAndRun, compilerVersionLabel, CompilerResult, preloadStage2 } from "./compiler-client";
 import { copy, detectLocale, Locale } from "./i18n";
 import { getSamples } from "./samples";
 
@@ -457,7 +457,7 @@ export default function PlaygroundPage() {
       </section>
 
       <footer>
-        <span>Sollang 0.4.260817 · Apache-2.0 · <a href={`${basePath}/ai/AI_AGENT_GUIDE.md`}>AI Agent Guide</a></span>
+        <span>Sollang {compilerVersionLabel} · Apache-2.0 · <a href={`${basePath}/ai/AI_AGENT_GUIDE.md`}>AI Agent Guide</a></span>
         <span>{text.footer}</span>
       </footer>
     </main>

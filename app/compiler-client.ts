@@ -11,7 +11,9 @@ export type CompilerResult = {
 const decoder = new TextDecoder("utf-8");
 const encoder = new TextEncoder();
 const basePath = process.env.NEXT_PUBLIC_BASE_PATH ?? "";
-const compilerAssetVersion = "0.5-preview.20261202";
+const compilerReleaseVersion = "0.5";
+const compilerAssetVersion = `${compilerReleaseVersion}-preview.20261202`;
+export const compilerVersionLabel = `v${compilerReleaseVersion} Preview`;
 const assetUrl = (path: string) => `${basePath}${path}`;
 let stage2BytesPromise: Promise<ArrayBuffer> | undefined;
 type StandardLibrarySource = {
