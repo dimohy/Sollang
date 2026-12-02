@@ -11,8 +11,8 @@ internal sealed class IncrementalCodegenCache
 {
     private const ulong Magic = 6002245291164258119;
     private const ulong Schema = 1;
-    private const ulong EnvelopeChecksumSeed = 7809847782465536322;
-    private const ulong FragmentChecksumSeed = 16320118547808316911;
+    private static readonly ulong EnvelopeChecksumSeed = Shared.CodegenCachePolicy.EnvelopeChecksumSeed();
+    private static readonly ulong FragmentChecksumSeed = Shared.CodegenCachePolicy.FragmentChecksumSeed();
     private const int HeaderWords = 8;
     private const int RecordHeaderWords = 8;
     private const int MaximumUnitCount = 1_000_000;
@@ -52,17 +52,8 @@ internal sealed class IncrementalCodegenCache
             .GroupBy(static source => source.ModuleName, StringComparer.Ordinal)
             .Select(static group => CreateModuleIdentity(group.Key, group.ToArray()))
             .OrderBy(static module => LlvmCodegenUnit.StableIdentity(module.Identity))
+            .ThenBy(static module => module.Identity, StringComparer.Ordinal)
             .ToArray();
-        for (var index = 1; index < modules.Length; index++)
-        {
-            if (LlvmCodegenUnit.StableIdentity(modules[index - 1].Identity)
-                == LlvmCodegenUnit.StableIdentity(modules[index].Identity))
-            {
-                throw new InvalidDataException(
-                    $"module identity collision between '{modules[index - 1].Identity}' "
-                    + $"and '{modules[index].Identity}'");
-            }
-        }
 
         var modulesByName = modules.ToDictionary(static module => module.Identity, StringComparer.Ordinal);
         var ambientStandardLibrary = HashFields(modules
@@ -78,15 +69,16 @@ internal sealed class IncrementalCodegenCache
         foreach (var module in modules)
         {
             var dependencyInterfaces = CollectDependencyInterfaces(module, modulesByName);
-            var implementationKey = HashFields([
-                "module-implementation",
-                module.Identity,
-                Hex(module.ImplementationHash),
-                Hex(ambientStandardLibrary),
-                Hex(typeUniverseHash),
-                Hex(emissionHashes.GetValueOrDefault(module.Identity, HashFields([]))),
-                .. dependencyInterfaces
-            ]);
+            var implementationKey = HashRule(Shared.CodegenCacheKeyPolicy.ModuleImplementation(), part => part switch
+            {
+                Shared.CodegenKeyPart.Identity => [module.Identity],
+                Shared.CodegenKeyPart.SourceImplementation => [Hex(module.ImplementationHash)],
+                Shared.CodegenKeyPart.AmbientStandardLibrary => [Hex(ambientStandardLibrary)],
+                Shared.CodegenKeyPart.TypeUniverse => [Hex(typeUniverseHash)],
+                Shared.CodegenKeyPart.Emissions => [Hex(emissionHashes.GetValueOrDefault(module.Identity, HashFields([])))],
+                Shared.CodegenKeyPart.DependencyInterfaces => dependencyInterfaces,
+                _ => throw UnexpectedKeyPart(part)
+            });
             moduleKeys[module.Identity] = new LlvmCodegenKey(module.InterfaceHash, implementationKey);
         }
         foreach (var emission in emissionHashes.OrderBy(static pair => pair.Key, StringComparer.Ordinal))
@@ -94,40 +86,49 @@ internal sealed class IncrementalCodegenCache
             moduleKeys.TryAdd(
                 emission.Key,
                 new LlvmCodegenKey(
-                    HashFields(["synthetic-interface", emission.Key]),
-                    HashFields([
-                        "synthetic-implementation",
-                        emission.Key,
-                        Hex(ambientStandardLibrary),
-                        Hex(typeUniverseHash),
-                        Hex(emission.Value)
-                    ])));
+                    HashRule(Shared.CodegenCacheKeyPolicy.SyntheticInterface(), part => part switch
+                    {
+                        Shared.CodegenKeyPart.Identity => [emission.Key],
+                        _ => throw UnexpectedKeyPart(part)
+                    }),
+                    HashRule(Shared.CodegenCacheKeyPolicy.SyntheticImplementation(), part => part switch
+                    {
+                        Shared.CodegenKeyPart.Identity => [emission.Key],
+                        Shared.CodegenKeyPart.AmbientStandardLibrary => [Hex(ambientStandardLibrary)],
+                        Shared.CodegenKeyPart.TypeUniverse => [Hex(typeUniverseHash)],
+                        Shared.CodegenKeyPart.Emissions => [Hex(emission.Value)],
+                        _ => throw UnexpectedKeyPart(part)
+                    })));
         }
 
-        var wholeInterfaceHash = HashFields([
-            "whole-interface",
-            .. modules.SelectMany(static module => new[]
-            {
-                module.Identity,
-                Hex(module.InterfaceHash)
-            })
-        ]);
-        var wholeImplementationHash = HashFields([
-            "whole-implementation",
-            .. moduleKeys.OrderBy(static pair => LlvmCodegenUnit.StableIdentity(pair.Key))
+        var wholeInterfaceHash = HashRule(Shared.CodegenCacheKeyPolicy.WholeInterface(), part => part switch
+        {
+            Shared.CodegenKeyPart.ModuleInterfaces => modules.SelectMany(static module => new[]
+                { module.Identity, Hex(module.InterfaceHash) }),
+            _ => throw UnexpectedKeyPart(part)
+        });
+        var wholeImplementationHash = HashRule(Shared.CodegenCacheKeyPolicy.WholeImplementation(), part => part switch
+        {
+            Shared.CodegenKeyPart.ModuleImplementations => moduleKeys.OrderBy(static pair => LlvmCodegenUnit.StableIdentity(pair.Key))
+                .ThenBy(static pair => pair.Key, StringComparer.Ordinal)
                 .SelectMany(static pair => new[]
                 {
                     pair.Key,
                     Hex(pair.Value.InterfaceHash),
                     Hex(pair.Value.ImplementationHash)
-                })
-        ]);
+                }),
+            _ => throw UnexpectedKeyPart(part)
+        });
         var prefixKey = new LlvmCodegenKey(
-            HashFields(["prefix-interface", Hex(wholeInterfaceHash)]),
-            HashFields(["prefix-implementation", Hex(wholeImplementationHash)]));
+            HashRule(Shared.CodegenCacheKeyPolicy.PrefixInterface(), part => part == Shared.CodegenKeyPart.WholeInterface
+                ? [Hex(wholeInterfaceHash)] : throw UnexpectedKeyPart(part)),
+            HashRule(Shared.CodegenCacheKeyPolicy.PrefixImplementation(), part => part == Shared.CodegenKeyPart.WholeImplementation
+                ? [Hex(wholeImplementationHash)] : throw UnexpectedKeyPart(part)));
         var suffixKey = new LlvmCodegenKey(
-            HashFields(["suffix-interface", Hex(wholeInterfaceHash)]),
-            HashFields(["suffix-implementation", Hex(wholeImplementationHash)]));
+            HashRule(Shared.CodegenCacheKeyPolicy.SuffixInterface(), part => part == Shared.CodegenKeyPart.WholeInterface
+                ? [Hex(wholeInterfaceHash)] : throw UnexpectedKeyPart(part)),
+            HashRule(Shared.CodegenCacheKeyPolicy.SuffixImplementation(), part => part == Shared.CodegenKeyPart.WholeImplementation
+                ? [Hex(wholeImplementationHash)] : throw UnexpectedKeyPart(part)));
 
         IReadOnlyDictionary<(LlvmCodegenUnitKind Kind, string Identity, LlvmCodegenKey CacheKey), string> fragments;
         string loadStatus;
@@ -262,6 +263,7 @@ internal sealed class IncrementalCodegenCache
             0
         };
         ulong previousModuleHash = 0;
+        var previousModuleIdentity = "";
         var sawModule = false;
         for (var index = 0; index < output.Units.Count; index++)
         {
@@ -272,11 +274,13 @@ internal sealed class IncrementalCodegenCache
                 : 0;
             if (unit.Kind == LlvmCodegenUnitKind.Module)
             {
-                if (sawModule && moduleHash <= previousModuleHash)
+                if (sawModule && LlvmCodegenUnit.CompareIdentities(
+                        previousModuleHash, previousModuleIdentity, moduleHash, unit.Identity) >= 0)
                 {
                     throw new InvalidDataException("codegen module order is not canonical");
                 }
                 previousModuleHash = moduleHash;
+                previousModuleIdentity = unit.Identity;
                 sawModule = true;
             }
             else if (identityBytes.Length != 0
@@ -342,7 +346,8 @@ internal sealed class IncrementalCodegenCache
         {
             throw new InvalidDataException("artifact schema mismatch");
         }
-        if (words[2] != compilerHash || words[3] != targetHash || words[4] != configurationHash)
+        if (!Shared.CodegenCachePolicy.MatchesContext(
+                words[2] == compilerHash, words[3] == targetHash, words[4] == configurationHash))
         {
             throw new InvalidDataException("artifact context mismatch");
         }
@@ -368,6 +373,7 @@ internal sealed class IncrementalCodegenCache
         var suffixCount = 0;
         var previousKind = -1;
         ulong previousModuleHash = 0;
+        var previousModuleIdentity = "";
         for (var unitIndex = 0; unitIndex < unitCount; unitIndex++)
         {
             EnsureReadable(wordIndex, RecordHeaderWords, words.Length);
@@ -417,11 +423,14 @@ internal sealed class IncrementalCodegenCache
                     break;
                 case LlvmCodegenUnitKind.Module:
                     if (LlvmCodegenUnit.StableIdentity(identityBytes) != moduleHash
-                        || previousKind == (int)LlvmCodegenUnitKind.Module && moduleHash <= previousModuleHash)
+                        || previousKind == (int)LlvmCodegenUnitKind.Module
+                        && LlvmCodegenUnit.CompareIdentities(
+                            previousModuleHash, previousModuleIdentity, moduleHash, identity) >= 0)
                     {
                         throw new InvalidDataException("artifact module identity or order is invalid");
                     }
                     previousModuleHash = moduleHash;
+                    previousModuleIdentity = identity;
                     break;
                 case LlvmCodegenUnitKind.SharedSuffix:
                     suffixCount++;
@@ -466,7 +475,9 @@ internal sealed class IncrementalCodegenCache
         string identity,
         IReadOnlyList<CompilationSource> sources)
     {
-        var ordered = sources.OrderBy(static source => source.Path, StringComparer.OrdinalIgnoreCase).ToArray();
+        // Match exact-source semantic generations; case-distinct paths must not
+        // retain an input-order tie on case-sensitive source namespaces.
+        var ordered = sources.OrderBy(static source => source.Path, StringComparer.Ordinal).ToArray();
         var implementationHash = HashBinaryFields(ordered.Select(static source => source.SourceBytes));
         var interfaceHash = HashFields(ordered.SelectMany(static source => PublicInterfaceFields(source.Program)));
         var imports = ordered
@@ -535,82 +546,133 @@ internal sealed class IncrementalCodegenCache
 
     private static IEnumerable<string> PublicInterfaceFields(SollangProgram program)
     {
-        foreach (var structure in program.Structs.Where(static value => value.IsPublic)
-                     .OrderBy(static value => value.Name, StringComparer.Ordinal))
+        foreach (var part in Shared.CodegenCacheKeyPolicy.InterfaceDeclarations().Parts)
+            foreach (var field in PublicDeclarationFields(program, part))
+                yield return field;
+    }
+
+    private static IEnumerable<string> PublicDeclarationFields(SollangProgram program, Shared.CodegenKeyPart part)
+    {
+        switch (part)
         {
-            yield return "struct";
-            yield return structure.Name;
-            yield return structure.DeclaringTypeName ?? "";
-            yield return structure.IsPublic ? "public" : "private";
-            foreach (var field in structure.Fields)
-            {
-                yield return field.Name;
-                yield return field.TypeName;
-            }
+            case Shared.CodegenKeyPart.InterfaceStructs:
+                foreach (var structure in program.Structs.Where(static value => value.IsPublic)
+                             .OrderBy(static value => value.Name, StringComparer.Ordinal))
+                    foreach (var field in RuleFields(Shared.CodegenCacheKeyPolicy.StructInterface(), part => part switch
+                    {
+                        Shared.CodegenKeyPart.Identity => [structure.Name],
+                        Shared.CodegenKeyPart.DeclarationContainer => [structure.DeclaringTypeName ?? ""],
+                        Shared.CodegenKeyPart.Visibility => [structure.IsPublic ? "public" : "private"],
+                        Shared.CodegenKeyPart.StructFields => structure.Fields.SelectMany(static field => MemberFields(Shared.CodegenCacheKeyPolicy.NamedTypeFields(), field.Name, field.TypeName, null)),
+                        _ => throw UnexpectedKeyPart(part)
+                    })) yield return field;
+                yield break;
+            case Shared.CodegenKeyPart.InterfaceEnums:
+                foreach (var enumeration in program.Enums.Where(static value => value.IsPublic)
+                             .OrderBy(static value => value.Name, StringComparer.Ordinal))
+                    foreach (var field in RuleFields(Shared.CodegenCacheKeyPolicy.EnumInterface(), part => part switch
+                    {
+                        Shared.CodegenKeyPart.Identity => [enumeration.Name],
+                        Shared.CodegenKeyPart.Visibility => [enumeration.IsPublic ? "public" : "private"],
+                        Shared.CodegenKeyPart.EnumVariants => enumeration.Variants.SelectMany(static variant => MemberFields(Shared.CodegenCacheKeyPolicy.NamedTypeFields(), variant.Name, variant.PayloadType ?? "", null)),
+                        _ => throw UnexpectedKeyPart(part)
+                    })) yield return field;
+                yield break;
+            case Shared.CodegenKeyPart.InterfaceTraits:
+                foreach (var trait in program.Traits.Where(static value => value.IsPublic)
+                             .OrderBy(static value => value.Name, StringComparer.Ordinal))
+                    foreach (var field in RuleFields(Shared.CodegenCacheKeyPolicy.TraitInterface(), part => part switch
+                    {
+                        Shared.CodegenKeyPart.Identity => [trait.Name],
+                        Shared.CodegenKeyPart.TraitAssociatedTypes => trait.AssociatedTypes.Select(static associated => associated.Name),
+                        Shared.CodegenKeyPart.TraitMethods => TraitMethodFields(trait),
+                        _ => throw UnexpectedKeyPart(part)
+                    })) yield return field;
+                yield break;
+            case Shared.CodegenKeyPart.InterfaceFunctions:
+                foreach (var function in program.Functions.Where(static value => value.IsPublic)
+                             .OrderBy(static value => value.Name, StringComparer.Ordinal))
+                    foreach (var field in RuleFields(Shared.CodegenCacheKeyPolicy.FunctionInterface(), part => part switch
+                    {
+                        Shared.CodegenKeyPart.Identity => [function.Name],
+                        Shared.CodegenKeyPart.FunctionInput => MemberFields(Shared.CodegenCacheKeyPolicy.OwnedTypeFields(), null, function.InputType ?? "", function.InputOwnership),
+                        Shared.CodegenKeyPart.FunctionReturn => [function.ReturnType],
+                        Shared.CodegenKeyPart.FunctionBlock => FunctionBlockFields(Shared.CodegenCacheKeyPolicy.FunctionBlockFields(), function),
+                        Shared.CodegenKeyPart.FunctionStream => [function.StreamElementType ?? ""],
+                        Shared.CodegenKeyPart.FunctionAsync => [function.IsAsync ? "async" : "sync"],
+                        Shared.CodegenKeyPart.FunctionGenerics => FunctionGenericFields(Shared.CodegenCacheKeyPolicy.FunctionGenericFields(), function),
+                        Shared.CodegenKeyPart.FunctionEffects => (function.Effects ?? []).Order(StringComparer.Ordinal),
+                        Shared.CodegenKeyPart.FunctionParameters => (function.AdditionalParameters ?? []).SelectMany(static parameter =>
+                            MemberFields(Shared.CodegenCacheKeyPolicy.NamedOwnedTypeFields(), parameter.Name, parameter.TypeName, parameter.Ownership)),
+                        Shared.CodegenKeyPart.FunctionAssociatedTypes => (function.ImplAssociatedTypes ?? new Dictionary<string, string>())
+                            .OrderBy(static pair => pair.Key, StringComparer.Ordinal).SelectMany(static pair =>
+                            MemberFields(Shared.CodegenCacheKeyPolicy.NamedTypeFields(), pair.Key, pair.Value, null)),
+                        _ => throw UnexpectedKeyPart(part)
+                    })) yield return field;
+                yield break;
+            case Shared.CodegenKeyPart.InterfaceImplementations:
+                foreach (var implementation in (program.Implementations ?? []).Where(static value => value.TraitName is not null)
+                             .OrderBy(static value => value.TraitName, StringComparer.Ordinal)
+                             .ThenBy(static value => value.OwnerType, StringComparer.Ordinal))
+                    foreach (var field in RuleFields(Shared.CodegenCacheKeyPolicy.ImplementationInterface(), part => part switch
+                    {
+                        Shared.CodegenKeyPart.MemberName => [implementation.TraitName!],
+                        Shared.CodegenKeyPart.MemberType => [implementation.OwnerType],
+                        Shared.CodegenKeyPart.FunctionAssociatedTypes => implementation.AssociatedTypes.OrderBy(static pair => pair.Key, StringComparer.Ordinal)
+                            .SelectMany(static pair => MemberFields(Shared.CodegenCacheKeyPolicy.NamedTypeFields(), pair.Key, pair.Value, null)),
+                        _ => throw UnexpectedKeyPart(part)
+                    })) yield return field;
+                yield break;
+            default:
+                throw UnexpectedKeyPart(part);
         }
-        foreach (var enumeration in program.Enums.Where(static value => value.IsPublic)
-                     .OrderBy(static value => value.Name, StringComparer.Ordinal))
+    }
+
+    private static IEnumerable<string> FunctionBlockFields(Shared.CodegenKeyRule rule, FunctionDeclaration function) =>
+        PartFields(rule, part => part switch
         {
-            yield return "enum";
-            yield return enumeration.Name;
-            yield return enumeration.IsPublic ? "public" : "private";
-            foreach (var variant in enumeration.Variants)
-            {
-                yield return variant.Name;
-                yield return variant.PayloadType ?? "";
-            }
-        }
-        foreach (var trait in program.Traits.Where(static value => value.IsPublic)
-                     .OrderBy(static value => value.Name, StringComparer.Ordinal))
+            Shared.CodegenKeyPart.BlockInput => [function.BlockInputType ?? ""],
+            Shared.CodegenKeyPart.BlockResult => [function.BlockResultType ?? ""],
+            _ => throw UnexpectedKeyPart(part)
+        });
+
+    private static IEnumerable<string> FunctionGenericFields(Shared.CodegenKeyRule rule, FunctionDeclaration function) =>
+        PartFields(rule, part => part switch
         {
-            yield return "trait";
-            yield return trait.Name;
-            foreach (var associated in trait.AssociatedTypes)
+            Shared.CodegenKeyPart.GenericPrimary => [function.GenericParameterName ?? ""],
+            Shared.CodegenKeyPart.GenericSecondary => [function.SecondaryGenericParameterName ?? ""],
+            Shared.CodegenKeyPart.GenericTertiary => [function.TertiaryGenericParameterName ?? ""],
+            Shared.CodegenKeyPart.GenericTraitBound => [function.GenericTraitBound ?? ""],
+            Shared.CodegenKeyPart.GenericAssociatedName => [function.GenericAssociatedTypeName ?? ""],
+            Shared.CodegenKeyPart.GenericAssociatedType => [function.GenericAssociatedTypeConstraint ?? ""],
+            _ => throw UnexpectedKeyPart(part)
+        });
+
+    private static IEnumerable<string> MemberFieldValues(Shared.CodegenKeyPart part, string? name,
+        string type, FunctionInputOwnership? ownership) => part switch
+    {
+        Shared.CodegenKeyPart.MemberName when name is not null => [name],
+        Shared.CodegenKeyPart.MemberType => [type],
+        Shared.CodegenKeyPart.MemberOwnership when ownership is { } value =>
+            [((int)value).ToString(CultureInfo.InvariantCulture)],
+        _ => throw UnexpectedKeyPart(part)
+    };
+
+    private static IEnumerable<string> MemberFields(Shared.CodegenKeyRule rule, string? name,
+        string type, FunctionInputOwnership? ownership) =>
+        PartFields(rule, part => MemberFieldValues(part, name, type, ownership));
+
+    private static IEnumerable<string> TraitMethodFields(TraitDeclaration trait)
+    {
+        foreach (var method in trait.Methods)
+            foreach (var field in PartFields(Shared.CodegenCacheKeyPolicy.TraitMethodFields(), part => part switch
             {
-                yield return associated.Name;
-            }
-            foreach (var method in trait.Methods)
-            {
-                yield return method.Name;
-                yield return ((int)method.SelfOwnership).ToString(CultureInfo.InvariantCulture);
-                yield return method.ReturnType;
-            }
-        }
-        foreach (var function in program.Functions.Where(static value => value.IsPublic)
-                     .OrderBy(static value => value.Name, StringComparer.Ordinal))
-        {
-            yield return "function";
-            yield return function.Name;
-            yield return function.InputType ?? "";
-            yield return ((int)function.InputOwnership).ToString(CultureInfo.InvariantCulture);
-            yield return function.ReturnType;
-            yield return function.BlockInputType ?? "";
-            yield return function.BlockResultType ?? "";
-            yield return function.StreamElementType ?? "";
-            yield return function.IsAsync ? "async" : "sync";
-            yield return function.GenericParameterName ?? "";
-            yield return function.SecondaryGenericParameterName ?? "";
-            yield return function.TertiaryGenericParameterName ?? "";
-            yield return function.GenericTraitBound ?? "";
-            yield return function.GenericAssociatedTypeName ?? "";
-            yield return function.GenericAssociatedTypeConstraint ?? "";
-            foreach (var effect in (function.Effects ?? []).Order(StringComparer.Ordinal))
-            {
-                yield return effect;
-            }
-            foreach (var parameter in function.AdditionalParameters ?? [])
-            {
-                yield return parameter.Name;
-                yield return parameter.TypeName;
-                yield return ((int)parameter.Ownership).ToString(CultureInfo.InvariantCulture);
-            }
-            foreach (var associated in (function.ImplAssociatedTypes ?? new Dictionary<string, string>())
-                         .OrderBy(static pair => pair.Key, StringComparer.Ordinal))
-            {
-                yield return associated.Key;
-                yield return associated.Value;
-            }
-        }
+                Shared.CodegenKeyPart.MethodParameterCount =>
+                    [method.AdditionalParameters.Count.ToString(CultureInfo.InvariantCulture)],
+                Shared.CodegenKeyPart.MethodParameters => method.AdditionalParameters.SelectMany(static parameter =>
+                    MemberFields(Shared.CodegenCacheKeyPolicy.OwnedTypeFields(), null, parameter.TypeName, parameter.Ownership)),
+                _ => MemberFieldValues(part, method.Name, method.ReturnType, method.SelfOwnership)
+            })) yield return field;
     }
 
     private static IReadOnlyList<ulong> PackBytes(ReadOnlySpan<byte> bytes)
@@ -670,13 +732,10 @@ internal sealed class IncrementalCodegenCache
         return hash;
     }
 
-    private static ulong Mix(ulong hash, ulong value) => unchecked(
-        (hash + 11400714819323198485UL) * (hash + 13787848793156543929UL)
-        + (value + 10723151780598845931UL) * (value + 7146057691288625177UL)
-        + 1099511628211UL);
+    private static ulong Mix(ulong hash, ulong value) => Shared.CodegenCachePolicy.ChecksumMix(hash, value);
 
     private static ulong FingerprintMix(ulong hash, ulong value) =>
-        unchecked(hash * 1099511628211UL + value + 97UL);
+        Shared.CodegenCachePolicy.FingerprintMix(hash, value);
 
     private static ulong HashFields(IEnumerable<string> fields)
     {
@@ -694,6 +753,24 @@ internal sealed class IncrementalCodegenCache
         return hash;
     }
 
+    private static InvalidOperationException UnexpectedKeyPart(Shared.CodegenKeyPart part) =>
+        new("codegen key rule requests an unavailable input: " + part);
+
+    private static ulong HashRule(Shared.CodegenKeyRule rule, Func<Shared.CodegenKeyPart, IEnumerable<string>> resolve) =>
+        HashFields(RuleFields(rule, resolve));
+
+    private static IEnumerable<string> RuleFields(Shared.CodegenKeyRule rule, Func<Shared.CodegenKeyPart, IEnumerable<string>> resolve)
+    {
+        yield return rule.Domain;
+        foreach (var field in PartFields(rule, resolve)) yield return field;
+    }
+
+    private static IEnumerable<string> PartFields(Shared.CodegenKeyRule rule, Func<Shared.CodegenKeyPart, IEnumerable<string>> resolve)
+    {
+        foreach (var part in rule.Parts)
+            foreach (var field in resolve(part)) yield return field;
+    }
+
     private static ulong HashBinaryFields(IEnumerable<byte[]> fields)
     {
         var hash = EnvelopeChecksumSeed;
@@ -709,55 +786,207 @@ internal sealed class IncrementalCodegenCache
         return hash;
     }
 
+    private static string TypeUniverseRecord(Shared.CodegenKeyRule rule, Func<Shared.CodegenKeyPart, string> value) =>
+        string.Join(':', new[] { rule.Domain }.Concat(rule.Parts.Select(value)));
+
     private static ulong BuildTypeUniverseHash(TypeDefinitionTable types)
     {
-        var fields = new List<string> { "type-universe-1" };
-        foreach (var definition in types.Structs.OrderBy(static value => (int)value.Id))
+        var plan = Shared.CodegenCacheKeyPolicy.TypeUniverseFields();
+        var fields = new List<string> { plan.Domain };
+        foreach (var category in plan.Parts)
         {
-            fields.Add($"struct:{(int)definition.Id}:{definition.Name}:{definition.ModuleName}");
-            foreach (var field in definition.Fields.OrderBy(static value => value.Index))
+            switch (category)
             {
-                fields.Add($"field:{field.Index}:{field.Name}:{(int)field.Type}");
+                case Shared.CodegenKeyPart.TypeStructs:
+                {
+                    var rule = Shared.CodegenCacheKeyPolicy.StructLayoutFields();
+                    var memberRule = Shared.CodegenCacheKeyPolicy.StructFieldLayoutFields();
+                    foreach (var d in types.Structs.OrderBy(static value => (int)value.Id))
+                    {
+                        fields.Add(TypeUniverseRecord(rule, part => part switch
+                        {
+                            Shared.CodegenKeyPart.TypeId => $"{(int)d.Id}",
+                            Shared.CodegenKeyPart.TypeName => d.Name,
+                            Shared.CodegenKeyPart.TypeModule => d.ModuleName,
+                            _ => throw UnexpectedKeyPart(part)
+                        }));
+                        foreach (var field in d.Fields.OrderBy(static value => value.Index))
+                            fields.Add(TypeUniverseRecord(memberRule, part => part switch
+                            {
+                                Shared.CodegenKeyPart.TypeFieldIndex => $"{field.Index}",
+                                Shared.CodegenKeyPart.MemberName => field.Name,
+                                Shared.CodegenKeyPart.MemberType => $"{(int)field.Type}",
+                                _ => throw UnexpectedKeyPart(part)
+                            }));
+                    }
+                    break;
+                }
+                case Shared.CodegenKeyPart.TypeEnums:
+                {
+                    var rule = Shared.CodegenCacheKeyPolicy.EnumLayoutFields();
+                    var memberRule = Shared.CodegenCacheKeyPolicy.EnumVariantLayoutFields();
+                    foreach (var d in types.Enums.OrderBy(static value => (int)value.Id))
+                    {
+                        fields.Add(TypeUniverseRecord(rule, part => part switch
+                        {
+                            Shared.CodegenKeyPart.TypeId => $"{(int)d.Id}",
+                            Shared.CodegenKeyPart.TypeName => d.Name,
+                            Shared.CodegenKeyPart.TypeModule => d.ModuleName,
+                            Shared.CodegenKeyPart.TypePayloadWords => $"{d.PayloadWords}",
+                            _ => throw UnexpectedKeyPart(part)
+                        }));
+                        foreach (var variant in d.Variants.OrderBy(static value => value.Tag))
+                            fields.Add(TypeUniverseRecord(memberRule, part => part switch
+                            {
+                                Shared.CodegenKeyPart.TypeVariantTag => $"{variant.Tag}",
+                                Shared.CodegenKeyPart.MemberName => variant.Name,
+                                Shared.CodegenKeyPart.MemberType => $"{(int?)variant.PayloadType ?? -1}",
+                                _ => throw UnexpectedKeyPart(part)
+                            }));
+                    }
+                    break;
+                }
+                case Shared.CodegenKeyPart.TypeBoxes:
+                {
+                    var rule = Shared.CodegenCacheKeyPolicy.BoxLayoutFields();
+                    foreach (var d in types.Boxes.OrderBy(static value => (int)value.Id))
+                    {
+                        fields.Add(TypeUniverseRecord(rule, part => part switch
+                        {
+                            Shared.CodegenKeyPart.TypeId => $"{(int)d.Id}",
+                            Shared.CodegenKeyPart.TypeElement => $"{(int)d.ElementType}",
+                            Shared.CodegenKeyPart.TypeSize => $"{d.Size}",
+                            Shared.CodegenKeyPart.TypeAlignment => $"{d.Alignment}",
+                            _ => throw UnexpectedKeyPart(part)
+                        }));
+                    }
+                    break;
+                }
+                case Shared.CodegenKeyPart.TypeReferences:
+                {
+                    var rule = Shared.CodegenCacheKeyPolicy.ReferenceLayoutFields();
+                    foreach (var d in types.References.OrderBy(static value => (int)value.Id))
+                    {
+                        fields.Add(TypeUniverseRecord(rule, part => part switch
+                        {
+                            Shared.CodegenKeyPart.TypeId => $"{(int)d.Id}",
+                            Shared.CodegenKeyPart.TypeElement => $"{(int)d.ElementType}",
+                            _ => throw UnexpectedKeyPart(part)
+                        }));
+                    }
+                    break;
+                }
+                case Shared.CodegenKeyPart.TypeDynTraits:
+                {
+                    var rule = Shared.CodegenCacheKeyPolicy.DynTraitLayoutFields();
+                    foreach (var d in types.DynTraits.OrderBy(static value => (int)value.Id))
+                    {
+                        fields.Add(TypeUniverseRecord(rule, part => part switch
+                        {
+                            Shared.CodegenKeyPart.TypeId => $"{(int)d.Id}",
+                            Shared.CodegenKeyPart.TypeName => d.TraitName,
+                            _ => throw UnexpectedKeyPart(part)
+                        }));
+                    }
+                    break;
+                }
+                case Shared.CodegenKeyPart.TypeStaticArrays:
+                {
+                    var rule = Shared.CodegenCacheKeyPolicy.StaticArrayLayoutFields();
+                    foreach (var d in types.StaticArrays.OrderBy(static value => (int)value.Id))
+                    {
+                        fields.Add(TypeUniverseRecord(rule, part => part switch
+                        {
+                            Shared.CodegenKeyPart.TypeId => $"{(int)d.Id}",
+                            Shared.CodegenKeyPart.TypeElement => $"{(int)d.ElementType}",
+                            Shared.CodegenKeyPart.TypeSize => $"{d.ElementSize}",
+                            Shared.CodegenKeyPart.TypeAlignment => $"{d.ElementAlignment}",
+                            Shared.CodegenKeyPart.TypeLength => $"{d.FixedLength}",
+                            _ => throw UnexpectedKeyPart(part)
+                        }));
+                    }
+                    break;
+                }
+                case Shared.CodegenKeyPart.TypeDynamicArrays:
+                {
+                    var rule = Shared.CodegenCacheKeyPolicy.DynamicArrayLayoutFields();
+                    foreach (var d in types.DynamicArrays.OrderBy(static value => (int)value.Id))
+                    {
+                        fields.Add(TypeUniverseRecord(rule, part => part switch
+                        {
+                            Shared.CodegenKeyPart.TypeId => $"{(int)d.Id}",
+                            Shared.CodegenKeyPart.TypeElement => $"{(int)d.ElementType}",
+                            Shared.CodegenKeyPart.TypeSize => $"{d.ElementSize}",
+                            Shared.CodegenKeyPart.TypeAlignment => $"{d.ElementAlignment}",
+                            _ => throw UnexpectedKeyPart(part)
+                        }));
+                    }
+                    break;
+                }
+                case Shared.CodegenKeyPart.TypeDictionaries:
+                {
+                    var rule = Shared.CodegenCacheKeyPolicy.DictionaryLayoutFields();
+                    foreach (var d in types.Dictionaries.OrderBy(static value => (int)value.Id))
+                    {
+                        fields.Add(TypeUniverseRecord(rule, part => part switch
+                        {
+                            Shared.CodegenKeyPart.TypeId => $"{(int)d.Id}",
+                            Shared.CodegenKeyPart.TypeKey => $"{(int)d.KeyType}",
+                            Shared.CodegenKeyPart.TypeValue => $"{(int)d.ValueType}",
+                            Shared.CodegenKeyPart.TypeKeySize => $"{d.KeySize}",
+                            Shared.CodegenKeyPart.TypeKeyAlignment => $"{d.KeyAlignment}",
+                            Shared.CodegenKeyPart.TypeValueOffset => $"{d.ValueOffset}",
+                            Shared.CodegenKeyPart.TypeValueSize => $"{d.ValueSize}",
+                            Shared.CodegenKeyPart.TypeValueAlignment => $"{d.ValueAlignment}",
+                            Shared.CodegenKeyPart.TypeEntryStride => $"{d.EntryStride}",
+                            _ => throw UnexpectedKeyPart(part)
+                        }));
+                    }
+                    break;
+                }
+                case Shared.CodegenKeyPart.TypeBoundedArrays:
+                {
+                    var rule = Shared.CodegenCacheKeyPolicy.BoundedArrayLayoutFields();
+                    foreach (var d in types.BoundedArrays.OrderBy(static value => (int)value.Id))
+                    {
+                        fields.Add(TypeUniverseRecord(rule, part => part switch
+                        {
+                            Shared.CodegenKeyPart.TypeId => $"{(int)d.Id}",
+                            Shared.CodegenKeyPart.TypeElement => $"{(int)d.ElementType}",
+                            Shared.CodegenKeyPart.TypeSize => $"{d.ElementSize}",
+                            Shared.CodegenKeyPart.TypeAlignment => $"{d.ElementAlignment}",
+                            Shared.CodegenKeyPart.TypeLength => $"{d.Capacity}",
+                            _ => throw UnexpectedKeyPart(part)
+                        }));
+                    }
+                    break;
+                }
+                case Shared.CodegenKeyPart.TypeBoundedDictionaries:
+                {
+                    var rule = Shared.CodegenCacheKeyPolicy.BoundedDictionaryLayoutFields();
+                    foreach (var d in types.BoundedDictionaries.OrderBy(static value => (int)value.Id))
+                    {
+                        var layout = d.Layout;
+                        fields.Add(TypeUniverseRecord(rule, part => part switch
+                        {
+                            Shared.CodegenKeyPart.TypeId => $"{(int)d.Id}",
+                            Shared.CodegenKeyPart.TypeKey => $"{(int)d.KeyType}",
+                            Shared.CodegenKeyPart.TypeValue => $"{(int)d.ValueType}",
+                            Shared.CodegenKeyPart.TypeKeySize => $"{layout.KeySize}",
+                            Shared.CodegenKeyPart.TypeKeyAlignment => $"{layout.KeyAlignment}",
+                            Shared.CodegenKeyPart.TypeValueOffset => $"{layout.ValueOffset}",
+                            Shared.CodegenKeyPart.TypeValueSize => $"{layout.ValueSize}",
+                            Shared.CodegenKeyPart.TypeValueAlignment => $"{layout.ValueAlignment}",
+                            Shared.CodegenKeyPart.TypeEntryStride => $"{layout.EntryStride}",
+                            Shared.CodegenKeyPart.TypeLength => $"{d.MaxEntries}",
+                            _ => throw UnexpectedKeyPart(part)
+                        }));
+                    }
+                    break;
+                }
+                default:
+                    throw UnexpectedKeyPart(category);
             }
-        }
-        foreach (var definition in types.Enums.OrderBy(static value => (int)value.Id))
-        {
-            fields.Add($"enum:{(int)definition.Id}:{definition.Name}:{definition.ModuleName}:{definition.PayloadWords}");
-            foreach (var variant in definition.Variants.OrderBy(static value => value.Tag))
-            {
-                fields.Add($"variant:{variant.Tag}:{variant.Name}:{(int?)variant.PayloadType ?? -1}");
-            }
-        }
-        foreach (var definition in types.Boxes.OrderBy(static value => (int)value.Id))
-        {
-            fields.Add($"box:{(int)definition.Id}:{(int)definition.ElementType}:{definition.Size}:{definition.Alignment}");
-        }
-        foreach (var definition in types.References.OrderBy(static value => (int)value.Id))
-        {
-            fields.Add($"reference:{(int)definition.Id}:{(int)definition.ElementType}");
-        }
-        foreach (var definition in types.DynTraits.OrderBy(static value => (int)value.Id))
-        {
-            fields.Add($"dyn:{(int)definition.Id}:{definition.TraitName}");
-        }
-        foreach (var definition in types.StaticArrays.OrderBy(static value => (int)value.Id))
-        {
-            fields.Add(
-                $"static-array:{(int)definition.Id}:{(int)definition.ElementType}:"
-                + $"{definition.ElementSize}:{definition.ElementAlignment}:{definition.FixedLength}");
-        }
-        foreach (var definition in types.DynamicArrays.OrderBy(static value => (int)value.Id))
-        {
-            fields.Add(
-                $"dynamic-array:{(int)definition.Id}:{(int)definition.ElementType}:"
-                + $"{definition.ElementSize}:{definition.ElementAlignment}");
-        }
-        foreach (var definition in types.Dictionaries.OrderBy(static value => (int)value.Id))
-        {
-            fields.Add(
-                $"dictionary:{(int)definition.Id}:{(int)definition.KeyType}:{(int)definition.ValueType}:"
-                + $"{definition.KeySize}:{definition.KeyAlignment}:{definition.ValueOffset}:"
-                + $"{definition.ValueSize}:{definition.ValueAlignment}:{definition.EntryStride}");
         }
         return HashFields(fields);
     }
@@ -781,13 +1010,17 @@ internal sealed class IncrementalCodegenCache
 
     private static string Hex(ulong value) => value.ToString("x16", CultureInfo.InvariantCulture);
 
-    private static string TargetName(CompilationTarget target) => target switch
+    private static string TargetName(CompilationTarget target)
     {
-        CompilationTarget.WindowsX64 => "windows-x64",
-        CompilationTarget.LinuxX64 => "linux-x64",
-        CompilationTarget.Wasm32Browser => "wasm32-browser",
-        _ => throw new ArgumentOutOfRangeException(nameof(target))
-    };
+        var platform = target switch
+        {
+            CompilationTarget.WindowsX64 => "windows-x64",
+            CompilationTarget.LinuxX64 => "linux-x64",
+            CompilationTarget.Wasm32Browser => "wasm32-browser",
+            _ => throw new ArgumentOutOfRangeException(nameof(target))
+        };
+        return $"{platform}.{TargetContract.For(target).CacheKey}";
+    }
 
     private static string SanitizeFileName(string value)
     {

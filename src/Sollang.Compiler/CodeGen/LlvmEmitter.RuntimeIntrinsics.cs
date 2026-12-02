@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Text;
 using Sollang.Compiler.Diagnostics;
 using Sollang.Compiler.Semantics;
+using Sollang.Compiler.Shared;
 using Sollang.Compiler.Syntax;
 
 namespace Sollang.Compiler.CodeGen;
@@ -68,6 +69,26 @@ internal sealed partial class LlvmEmitter
         return new RuntimeInt(BoundType.Int64, value);
     }
 
+    private RuntimeInt EmitRuntimeUtcNowMillisIntrinsic(string path)
+    {
+        _ = path;
+        var value = NextTemp("utc_now_ms");
+        EmitCall(value, "i64", "sollang_utc_now_millis", "");
+        return new RuntimeInt(BoundType.Int64, value);
+    }
+
+    private RuntimeInt EmitRuntimeMonotonicSuspendPolicyIntrinsic(string path)
+    {
+        _ = path;
+        var value = _platform switch
+        {
+            WindowsLlvmRuntimePlatform => "0",
+            LinuxLlvmRuntimePlatform => "1",
+            _ => "2"
+        };
+        return new RuntimeInt(BoundType.UInt8, value);
+    }
+
     private RuntimeProducerStream EmitRuntimeRangeStream(
         BoundFunction function,
         RuntimeValue argument,
@@ -115,35 +136,43 @@ internal sealed partial class LlvmEmitter
 
     private RuntimeProducerStream EmitRuntimeMouseEvents(
         BoundFunction function,
-        RuntimeValue capacityValue,
-        RuntimeValue overflowValue,
+        RuntimeValue sourceValue,
         string path)
     {
         if (!_program.Types.TryGetEventStreamValue(function.ReturnType, out var elementType)
-            || !_program.Types.TryResolve("sys.event.MouseEvent", out var mouseEventType)
+            || !_program.Types.TryResolve("sys.input.mouse.Event", out var mouseEventType)
             || elementType != mouseEventType)
         {
-            throw new SollangException($"{path} must return EventStream<sys.event.MouseEvent>");
+            throw new SollangException($"{path} must return EventStream<sys.input.mouse.Event>");
         }
-        if (capacityValue is not RuntimeInt { Type: BoundType.Int } capacity
-            || overflowValue is not RuntimeEnum overflow
-            || !_program.Types.TryResolve("sys.event.EventOverflowPolicy", out var overflowType)
-            || overflow.Type != overflowType)
+        if (sourceValue is not RuntimeStruct source
+            || !_program.Types.IsStruct(source.Type)
+            || _program.Types.GetStruct(source.Type) is not { Name: "sys.input.mouse.Source" } sourceDefinition)
         {
-            throw new SollangException(
-                $"{path} expects Int capacity and sys.event.EventOverflowPolicy");
+            throw new SollangException($"{path} expects sys.input.mouse.Source");
         }
+
+        var capacityField = sourceDefinition.GetField("capacity");
+        var overflowField = sourceDefinition.GetField("overflow");
+        var capacity = NextTemp("mouse_event_capacity");
+        EmitAssign(
+            capacity,
+            $"extractvalue {LlvmStructType(source.Type)} {source.ValueName}, {capacityField.Index}");
+        var overflow = NextTemp("mouse_event_overflow_value");
+        EmitAssign(
+            overflow,
+            $"extractvalue {LlvmStructType(source.Type)} {source.ValueName}, {overflowField.Index}");
 
         var overflowTag = NextTemp("mouse_event_overflow");
         EmitAssign(
             overflowTag,
-            $"extractvalue {LlvmEnumType(overflow.Type)} {overflow.ValueName}, 0");
+            $"extractvalue {LlvmEnumType(overflowField.Type)} {overflow}, 0");
         var context = NextTemp("mouse_event_context");
         EmitCall(
             context,
             "ptr",
             "sollang_mouse_event_stream_create",
-            $"i32 {capacity.ValueName}, i32 {overflowTag}");
+            $"i32 {capacity}, i32 {overflowTag}");
         var created = NextTemp("mouse_event_stream_created");
         EmitCompare(created, "ne", "ptr", context, "null");
         EmitTrapUnless(created, "mouse_event_stream_create");
@@ -230,9 +259,16 @@ internal sealed partial class LlvmEmitter
             context,
             null,
             BoundType.Unit,
-            6,
+            AsyncResultField,
             "sleep_result_address");
         EmitStore("i8", "0", resultAddress, 1);
+        string? diagnosticHeader = null;
+        if (_usesAsyncDiagnostics)
+        {
+            diagnosticHeader = AsyncContextField(
+                context, null, BoundType.Unit, AsyncAdditionalParameterStart, "sleep_diagnostic_header");
+            EmitInitializeAsyncDiagnosticHeader(diagnosticHeader, _currentAsyncDiagnosticHeader);
+        }
         var handle = NextTemp("sleep_handle");
         EmitCall(
             handle,
@@ -248,18 +284,23 @@ internal sealed partial class LlvmEmitter
         EmitCall(target: null, "void", "sollang_free", $"ptr {context}");
         EmitTrap();
         EmitLabel(readyLabel);
+        if (diagnosticHeader is not null)
+        {
+            EmitAttachInheritedDiagnosticRecord(diagnosticHeader, handle);
+        }
         var deadlineAddress = NextTemp("sleep_deadline_address");
         EmitAssign(
             deadlineAddress,
             $"getelementptr %sollang.task_control, ptr {handle}, i32 0, i32 8");
         EmitStore("i64", deadline, deadlineAddress, 8);
 
-        return new RuntimeTask(
+        return CreateRuntimeTask(
             _program.Types.GetOrAddTask(BoundType.Unit),
             null,
             BoundType.Unit,
             handle,
-            context);
+            context,
+            DiagnosticHeaderName: diagnosticHeader);
     }
 
     private RuntimeTask EmitRuntimeReadScalarAsync(BoundFunction function)
@@ -282,6 +323,11 @@ internal sealed partial class LlvmEmitter
             throw new SollangException($"{function.Name} has an invalid asynchronous scalar specialization");
         }
 
+        // Argument evaluation may suspend and run the scheduler. Do it before
+        // publishing a file task whose control fields are not initialized yet.
+        var offset = file is null
+            ? null
+            : EmitMapInteger(offsetExpression!, BoundType.UInt64, "file_async_offset");
         var contextSize = AsyncContextSize(null, function.ReturnType);
         var context = NextTemp("file_async_context");
         EmitCall(context, "ptr", "sollang_alloc", $"i64 {contextSize}");
@@ -335,15 +381,11 @@ internal sealed partial class LlvmEmitter
                 handleAddress,
                 $"getelementptr %sollang.task_control, ptr {handle}, i32 0, i32 17");
             EmitStore("i64", ownedHandle, handleAddress, 8);
-            var offset = EmitMapInteger(
-                offsetExpression!,
-                BoundType.UInt64,
-                "file_async_offset");
             var offsetAddress = NextTemp("file_async_offset_address");
             EmitAssign(
                 offsetAddress,
                 $"getelementptr %sollang.task_control, ptr {handle}, i32 0, i32 18");
-            EmitStore("i64", offset, offsetAddress, 8);
+            EmitStore("i64", offset!, offsetAddress, 8);
             var explicitAddress = NextTemp("file_async_explicit_address");
             EmitAssign(
                 explicitAddress,
@@ -351,7 +393,7 @@ internal sealed partial class LlvmEmitter
             EmitStore("i32", "1", explicitAddress, 4);
         }
 
-        return new RuntimeTask(
+        return CreateRuntimeTask(
             _program.Types.GetOrAddTask(function.ReturnType),
             null,
             function.ReturnType,
@@ -383,6 +425,7 @@ internal sealed partial class LlvmEmitter
         EnsureRuntimeType(value, scalarType, function.Name);
         var materialized = MaterializeAggregateValue(value);
 
+        var offset = EmitMapInteger(offsetExpression, BoundType.UInt64, "file_async_write_offset");
         var contextSize = AsyncContextSize(null, function.ReturnType);
         var context = NextTemp("file_async_write_context");
         EmitCall(context, "ptr", "sollang_alloc", $"i64 {contextSize}");
@@ -430,7 +473,6 @@ internal sealed partial class LlvmEmitter
         var handleAddress = NextTemp("file_async_write_owned_handle_address");
         EmitAssign(handleAddress, $"getelementptr %sollang.task_control, ptr {handle}, i32 0, i32 17");
         EmitStore("i64", ownedHandle, handleAddress, 8);
-        var offset = EmitMapInteger(offsetExpression, BoundType.UInt64, "file_async_write_offset");
         var offsetAddress = NextTemp("file_async_write_offset_address");
         EmitAssign(offsetAddress, $"getelementptr %sollang.task_control, ptr {handle}, i32 0, i32 18");
         EmitStore("i64", offset, offsetAddress, 8);
@@ -441,7 +483,7 @@ internal sealed partial class LlvmEmitter
         EmitAssign(operationAddress, $"getelementptr %sollang.task_control, ptr {handle}, i32 0, i32 20");
         EmitStore("i32", "1", operationAddress, 4);
 
-        return new RuntimeTask(
+        return CreateRuntimeTask(
             _program.Types.GetOrAddTask(function.ReturnType),
             null,
             function.ReturnType,
@@ -510,7 +552,7 @@ internal sealed partial class LlvmEmitter
         EmitAssign(operationAddress, $"getelementptr %sollang.task_control, ptr {handle}, i32 0, i32 20");
         EmitStore("i32", "2", operationAddress, 4);
 
-        return new RuntimeTask(
+        return CreateRuntimeTask(
             _program.Types.GetOrAddTask(function.ReturnType),
             null,
             function.ReturnType,
@@ -551,6 +593,23 @@ internal sealed partial class LlvmEmitter
         var succeeded = NextTemp("atomic_replace_succeeded");
         EmitCompare(succeeded, "ne", "i32", raw, "0");
         return new RuntimeBool(succeeded);
+    }
+
+    private RuntimeInt EmitRuntimeFilePathStatus(BoundFunction function, RuntimeValue argument)
+    {
+        // The platform path copy retains the existing 259-byte UTF-8 ceiling on
+        // both native targets; these status intrinsics additionally reject NUL.
+        var path = argument as RuntimeText
+            ?? throw new SollangException($"{function.Name} expects Text");
+        var symbol = function.Kind switch
+        {
+            BoundFunctionKind.RuntimeCreateExclusiveFile => "sollang_platform_create_exclusive_file",
+            BoundFunctionKind.RuntimeRemoveFile => "sollang_platform_remove_file",
+            _ => throw new SollangException($"unsupported file path intrinsic '{function.Name}'")
+        };
+        var status = NextTemp("file_path_status");
+        EmitCall(status, "i32", symbol, $"ptr {path.PointerName}, i64 {path.LengthName}");
+        return new RuntimeInt(status);
     }
 
     private RuntimeEnum EmitRuntimeOpenFile(BoundFunction function, RuntimeValue argument)
@@ -681,6 +740,68 @@ internal sealed partial class LlvmEmitter
         return EmitEnumPhi(
             "directory_result",
             function.ReturnType,
+            [(success, successExit), (failure, errorExit)]);
+    }
+
+    private RuntimeEnum EmitRuntimePathAbsolute(BoundFunction function, RuntimeValue argument)
+    {
+        if (argument is not RuntimeStruct path
+            || !_program.Types.IsStruct(path.Type)
+            || _program.Types.GetStruct(path.Type) is not { Name: "sys.path.Path" } definition
+            || !_program.Types.TryGetResultTypes(function.ReturnType, out var resultTypes)
+            || resultTypes.Ok != path.Type || resultTypes.Error != BoundType.Text)
+        {
+            throw new SollangException($"{function.Name} expects Path -> Result<Path, Text>");
+        }
+        var bytesField = definition.Fields.First(field => field.Name == "bytes");
+        var styleField = definition.Fields.First(field => field.Name == "style");
+        var bytesValue = NextTemp("absolute_input_bytes");
+        EmitAssign(bytesValue, $"extractvalue {LlvmStructType(path.Type)} {path.ValueName}, {bytesField.Index}");
+        if (DematerializeAggregateValue(bytesField.Type, bytesValue) is not RuntimeDynamicInlineArray bytes
+            || bytes.ElementType != BoundType.UInt8)
+        {
+            throw new SollangException("sys.path.Path.bytes must be [UInt8; ~]");
+        }
+        var styleValue = NextTemp("absolute_style");
+        EmitAssign(styleValue, $"extractvalue {LlvmStructType(path.Type)} {path.ValueName}, {styleField.Index}");
+        var styleTag = NextTemp("absolute_style_tag");
+        EmitAssign(styleTag, $"extractvalue {LlvmEnumType(styleField.Type)} {styleValue}, 0");
+        var platform = NextTemp("absolute_platform");
+        EmitCall(platform, "%sollang.path_absolute_result", "sollang_platform_absolute_path",
+            $"ptr {bytes.PointerName}, i64 {bytes.LengthName}, i32 {styleTag}");
+        string Extract(string name, int index)
+        {
+            var value = NextTemp(name);
+            EmitAssign(value, $"extractvalue %sollang.path_absolute_result {platform}, {index}");
+            return value;
+        }
+        var pointer = Extract("absolute_pointer", 0);
+        var length = Extract("absolute_length", 1);
+        var status = Extract("absolute_status", 2);
+        var succeeded = NextTemp("absolute_succeeded");
+        EmitCompare(succeeded, "eq", "i32", status, "1");
+        var variants = _program.Types.GetEnum(function.ReturnType).Variants;
+        var ok = variants.First(variant => variant.Name == "Ok");
+        var err = variants.First(variant => variant.Name == "Err");
+        var successLabel = NextLabel("absolute_success");
+        var errorLabel = NextLabel("absolute_error");
+        var endLabel = NextLabel("absolute_end");
+        EmitConditionalBranch(succeeded, successLabel, errorLabel);
+        EmitLabel(successLabel);
+        var array = BuildDynamicArrayAggregate(pointer, length, length);
+        var withBytes = NextTemp("absolute_owned_bytes");
+        EmitAssign(withBytes, $"insertvalue {LlvmStructType(path.Type)} poison, %sollang.dynamic_int_array {array}, {bytesField.Index}");
+        var ownedPath = NextTemp("absolute_owned_path");
+        EmitAssign(ownedPath, $"insertvalue {LlvmStructType(path.Type)} {withBytes}, {LlvmEnumType(styleField.Type)} {styleValue}, {styleField.Index}");
+        var success = EmitEnumValue(function.ReturnType, ok, new RuntimeStruct(path.Type, ownedPath));
+        EmitBranch(endLabel);
+        var successExit = _currentBlockLabel;
+        EmitLabel(errorLabel);
+        var failure = EmitEnumValue(function.ReturnType, err, EmitRuntimeErrorText("io"));
+        EmitBranch(endLabel);
+        var errorExit = _currentBlockLabel;
+        EmitLabel(endLabel);
+        return EmitEnumPhi("absolute_result", function.ReturnType,
             [(success, successExit), (failure, errorExit)]);
     }
 
@@ -818,74 +939,20 @@ internal sealed partial class LlvmEmitter
         var path = argument as RuntimeText
             ?? throw new SollangException($"{function.Name} expects Text");
         ValidateRuntimeOpenFileResult(function);
-
-        var contextSize = AsyncContextSize(null, function.ReturnType);
-        var allocationSize = NextTemp("file_async_open_allocation_size");
-        EmitAssign(allocationSize, $"add i64 {contextSize}, {path.LengthName}");
-        var context = NextTemp("file_async_open_context");
-        EmitCall(context, "ptr", "sollang_alloc", $"i64 {allocationSize}");
-        var allocated = NextTemp("file_async_open_context_allocated");
-        EmitCompare(allocated, "ne", "ptr", context, "null");
-        var initializeLabel = NextLabel("file_async_open_initialize");
-        var allocationFailedLabel = NextLabel("file_async_open_allocation_failed");
-        EmitConditionalBranch(allocated, initializeLabel, allocationFailedLabel);
-        EmitLabel(allocationFailedLabel);
-        EmitTrap();
-        EmitLabel(initializeLabel);
-
-        var ownedPath = NextTemp("file_async_open_owned_path");
-        EmitAssign(ownedPath, $"getelementptr i8, ptr {context}, i64 {contextSize}");
-        EmitInstruction(
-            $"call void @llvm.memcpy.p0.p0.i64(ptr {ownedPath}, ptr {path.PointerName}, "
-            + $"i64 {path.LengthName}, i1 false)");
-
+        var operation = IsWriteOpenFunction(function.Kind)
+            ? NativeRuntimePolicy.AsyncFileOpenWriteOperation()
+            : NativeRuntimePolicy.AsyncFileOpenReadOperation();
+        var task = NextTemp("file_async_open_task");
+        EmitCall(task, "%sollang.task", "sollang_file_open_task_start",
+            $"i64 {AsyncContextSize(null, function.ReturnType)}, ptr {path.PointerName}, "
+            + $"i64 {path.LengthName}, i32 {operation}, ptr null");
         var handle = NextTemp("file_async_open_handle");
-        EmitCall(
-            handle,
-            "ptr",
-            "sollang_task_start",
-            $"ptr @sollang_file_operation_task_worker, ptr @sollang_free, " +
-            $"ptr @sollang_file_operation_task_cancel, ptr {context}");
-        var started = NextTemp("file_async_open_started");
-        EmitCompare(started, "ne", "ptr", handle, "null");
-        var readyLabel = NextLabel("file_async_open_ready");
-        var startFailedLabel = NextLabel("file_async_open_start_failed");
-        EmitConditionalBranch(started, readyLabel, startFailedLabel);
-        EmitLabel(startFailedLabel);
-        EmitCall(target: null, "void", "sollang_free", $"ptr {context}");
-        EmitTrap();
-        EmitLabel(readyLabel);
-
-        var sizeAddress = NextTemp("file_async_open_size_address");
-        EmitAssign(sizeAddress, $"getelementptr %sollang.task_control, ptr {handle}, i32 0, i32 11");
-        EmitStore("i32", "0", sizeAddress, 4);
-        var dataAddress = NextTemp("file_async_open_data_address");
-        EmitAssign(dataAddress, $"getelementptr %sollang.task_control, ptr {handle}, i32 0, i32 13");
-        EmitStore("ptr", ownedPath, dataAddress, 8);
-        var ownedHandleAddress = NextTemp("file_async_open_owned_handle_address");
-        EmitAssign(ownedHandleAddress, $"getelementptr %sollang.task_control, ptr {handle}, i32 0, i32 17");
-        EmitStore("i64", "-1", ownedHandleAddress, 8);
-        var pathLengthAddress = NextTemp("file_async_open_path_length_address");
-        EmitAssign(pathLengthAddress, $"getelementptr %sollang.task_control, ptr {handle}, i32 0, i32 18");
-        EmitStore("i64", path.LengthName, pathLengthAddress, 8);
-        var ownershipAddress = NextTemp("file_async_open_ownership_address");
-        EmitAssign(ownershipAddress, $"getelementptr %sollang.task_control, ptr {handle}, i32 0, i32 19");
-        EmitStore("i32", "2", ownershipAddress, 4);
-        var operationAddress = NextTemp("file_async_open_operation_address");
-        EmitAssign(operationAddress, $"getelementptr %sollang.task_control, ptr {handle}, i32 0, i32 20");
-        EmitStore(
-            "i32",
-            IsWriteOpenFunction(function.Kind) ? "4" : "3",
-            operationAddress,
-            4);
-
-        return new RuntimeTask(
-            _program.Types.GetOrAddTask(function.ReturnType),
-            null,
-            function.ReturnType,
-            handle,
-            context,
-            function);
+        EmitAssign(handle, $"extractvalue %sollang.task {task}, 0");
+        var context = NextTemp("file_async_open_context");
+        EmitAssign(context, $"extractvalue %sollang.task {task}, 1");
+        return CreateRuntimeTask(
+            _program.Types.GetOrAddTask(function.ReturnType), null,
+            function.ReturnType, handle, context, function);
     }
 
     private RuntimeEnum EmitRuntimeCompletedOpenFile(
@@ -996,6 +1063,511 @@ internal sealed partial class LlvmEmitter
         return handle;
     }
 
+    private RuntimeValue EmitRuntimeFileBufferCall(
+        BoundFunction function,
+        RuntimeStruct file,
+        IReadOnlyList<RuntimeValue> arguments)
+    {
+        return function.Kind switch
+        {
+            BoundFunctionKind.RuntimeReadBytesAt => EmitRuntimeReadBytesAt(function, file, arguments),
+            BoundFunctionKind.RuntimeWriteBytesAt => EmitRuntimeWriteBytesAt(function, file, arguments),
+            BoundFunctionKind.RuntimeReadBytesAtAsync => EmitRuntimeReadBytesAtAsync(function, file, arguments),
+            BoundFunctionKind.RuntimeWriteBytesAtAsync => EmitRuntimeWriteBytesAtAsync(function, file, arguments),
+            _ => throw new SollangException($"unsupported file buffer intrinsic '{function.Name}'")
+        };
+    }
+
+    private RuntimeTask EmitRuntimeReadBytesAtAsync(
+        BoundFunction function,
+        RuntimeStruct file,
+        IReadOnlyList<RuntimeValue> arguments)
+    {
+        if (arguments.Count != 3
+            || arguments[0] is not RuntimeDynamicInlineArray output
+            || output.ElementType != BoundType.UInt8
+            || arguments[1] is not RuntimeInt { Type: BoundType.UInt64 } offset
+            || arguments[2] is not RuntimeBool cancelled)
+        {
+            throw new SollangException($"{function.Name} expects move [UInt8; ~], UInt64, Bool");
+        }
+
+        ValidateAsyncFileBufferResult(function, read: true);
+        return EmitRuntimeFileBufferTask(
+            function, file, output, "0", output.LengthName, offset.ValueName,
+            cancelled.ValueName, NativeRuntimePolicy.AsyncFileReadBufferOperation(),
+            "file_async_read_into");
+    }
+
+    private RuntimeTask EmitRuntimeWriteBytesAtAsync(
+        BoundFunction function,
+        RuntimeStruct writer,
+        IReadOnlyList<RuntimeValue> arguments)
+    {
+        if (arguments.Count != 5
+            || arguments[1] is not RuntimeInt { Type: BoundType.UIntSize } inputOffset
+            || arguments[2] is not RuntimeInt { Type: BoundType.UIntSize } length
+            || arguments[3] is not RuntimeInt { Type: BoundType.UInt64 } fileOffset
+            || arguments[4] is not RuntimeBool cancelled)
+        {
+            throw new SollangException($"{function.Name} expects move [UInt8; ~], UIntSize, UIntSize, UInt64, Bool");
+        }
+        if (arguments[0] is not RuntimeDynamicInlineArray input
+            || input.ElementType != BoundType.UInt8)
+        {
+            throw new SollangException($"{function.Name} expects move [UInt8; ~]");
+        }
+        ValidateAsyncFileBufferResult(function, read: false);
+        return EmitRuntimeFileBufferTask(
+            function, writer, input,
+            EmitRuntimeIntegerAsI64(inputOffset, "file_async_write_range_offset64"),
+            EmitRuntimeIntegerAsI64(length, "file_async_write_range_length64"),
+            fileOffset.ValueName, cancelled.ValueName,
+            NativeRuntimePolicy.AsyncFileWriteBufferOperation(), "file_async_write_range");
+    }
+
+    private RuntimeTask EmitRuntimeFileBufferTask(
+        BoundFunction function,
+        RuntimeStruct file,
+        RuntimeDynamicInlineArray buffer,
+        string inputOffset,
+        string length,
+        string offset,
+        string cancelled,
+        ulong operation,
+        string prefix)
+    {
+        var expectedTypeName = function.Kind == BoundFunctionKind.RuntimeReadBytesAtAsync
+            ? "sys.file.File" : "sys.file.FileWriter";
+        var sourceHandle = ExtractOwnedFileHandle(file, expectedTypeName);
+        var task = NextTemp(prefix + "_task");
+        EmitCall(task, "%sollang.task", "sollang_file_buffer_task_start",
+            $"i64 {AsyncContextSize(function)}, ptr @{AsyncFileBufferCancelSymbol(function)}, ptr null, "
+            + $"i64 {sourceHandle}, ptr {buffer.PointerName}, i64 {buffer.LengthName}, "
+            + $"i64 {inputOffset}, i64 {length}, i64 {offset}, i1 {cancelled}, i32 {operation}");
+        var handle = NextTemp(prefix + "_handle");
+        EmitAssign(handle, $"extractvalue %sollang.task {task}, 0");
+        var context = NextTemp(prefix + "_context");
+        EmitAssign(context, $"extractvalue %sollang.task {task}, 1");
+        var fileValue = MaterializeAggregateValue(file);
+        EmitAsyncFunctionContextStore(context, function, AsyncInputField,
+            fileValue.TypeName, fileValue.ValueName, RuntimeAlignment(file.Type));
+        var bufferValue = MaterializeAggregateValue(buffer);
+        EmitAsyncFunctionContextStore(context, function, AsyncAdditionalParameterStart,
+            bufferValue.TypeName, bufferValue.ValueName, RuntimeAlignment(buffer.Type));
+        EmitAsyncFunctionContextStore(context, function, AsyncResultField,
+            AsyncStorageLlvmType(function.ReturnType), "zeroinitializer",
+            RuntimeAlignment(function.ReturnType));
+        return CreateRuntimeTask(
+            _program.Types.GetOrAddTask(function.ReturnType), function.InputType,
+            function.ReturnType, handle, context, function);
+    }
+
+    private void EmitAsyncFileBufferCancelFunctions()
+    {
+        foreach (var function in _reachableFunctions
+                     .Where(static function => function.Kind is
+                         BoundFunctionKind.RuntimeReadBytesAtAsync
+                         or BoundFunctionKind.RuntimeWriteBytesAtAsync))
+        {
+            _currentFunction = function;
+            _tempId = 0;
+            _labelId = 0;
+            ClearLocalState();
+            EmitFunctionLine($"define internal void @{AsyncFileBufferCancelSymbol(function)}(ptr %control) #0 {{");
+            EmitLabel("entry");
+            _currentBlockLabel = "entry";
+            var contextSlot = NextTemp("file_buffer_cancel_context_slot");
+            EmitAssign(contextSlot, "getelementptr %sollang.task_control, ptr %control, i32 0, i32 0");
+            EmitLoad("%context", "ptr", contextSlot, 8);
+            var explicitSlot = NextTemp("file_buffer_cancel_explicit_slot");
+            EmitAssign(explicitSlot, "getelementptr %sollang.task_control, ptr %control, i32 0, i32 19");
+            var explicitValue = NextTemp("file_buffer_cancel_explicit");
+            EmitLoad(explicitValue, "i32", explicitSlot, 4);
+            var ownsDuplicate = NextTemp("file_buffer_cancel_owns_duplicate");
+            EmitCompare(ownsDuplicate, "ne", "i32", explicitValue, "0");
+            var closeLabel = NextLabel("file_buffer_cancel_close_duplicate");
+            var dropLabel = NextLabel("file_buffer_cancel_drop_owners");
+            EmitConditionalBranch(ownsDuplicate, closeLabel, dropLabel);
+
+            EmitLabel(closeLabel);
+            _currentBlockLabel = closeLabel;
+            var handleSlot = NextTemp("file_buffer_cancel_handle_slot");
+            EmitAssign(handleSlot, "getelementptr %sollang.task_control, ptr %control, i32 0, i32 17");
+            var handle = NextTemp("file_buffer_cancel_handle");
+            EmitLoad(handle, "i64", handleSlot, 8);
+            EmitCall(target: null, "void", "sollang_platform_close_owned_file", $"i64 {handle}");
+            EmitStore("i32", "0", explicitSlot, 4);
+            EmitBranch(dropLabel);
+
+            EmitLabel(dropLabel);
+            _currentBlockLabel = dropLabel;
+            DropCancelledAsyncInput(function);
+            DropCancelledAsyncAdditionalInputs(function);
+            EmitCall(target: null, "void", "sollang_free", "ptr %context");
+            EmitInstruction("ret void");
+            _currentBlockTerminated = true;
+            EmitFunctionLine("}");
+            EmitFunctionLine();
+        }
+    }
+
+    private static string AsyncFileBufferCancelSymbol(BoundFunction function) =>
+        SymbolForFunction(function)[1..] + "_file_buffer_cancel";
+
+    private RuntimeEnum EmitRuntimeCompletedFileBuffer(
+        BoundFunction function,
+        string completedTaskControl,
+        string context)
+    {
+        var read = function.Kind == BoundFunctionKind.RuntimeReadBytesAtAsync;
+        ValidateAsyncFileBufferResult(function, read);
+        var fileAggregate = NextTemp("file_async_owner");
+        EmitAsyncFunctionContextLoad(
+            fileAggregate,
+            context,
+            function,
+            AsyncInputField,
+            AsyncStorageLlvmType(function.InputType),
+            RuntimeAlignment(function.InputType!.Value));
+        var file = new RuntimeStruct(function.InputType.Value, fileAggregate);
+        var bufferType = function.AdditionalParameters![0].Type;
+        var bufferAggregate = NextTemp("file_async_buffer_owner");
+        EmitAsyncFunctionContextLoad(
+            bufferAggregate,
+            context,
+            function,
+            AsyncAdditionalParameterStart,
+            AsyncStorageLlvmType(bufferType),
+            RuntimeAlignment(bufferType));
+        var buffer = (RuntimeDynamicInlineArray)DematerializeAggregateValue(bufferType, bufferAggregate);
+
+        var countSlot = NextTemp("file_async_count_slot");
+        EmitAssign(countSlot, $"getelementptr %sollang.task_control, ptr {completedTaskControl}, i32 0, i32 14");
+        var count = NextTemp("file_async_count");
+        EmitLoad(count, "i64", countSlot, 8);
+        var okSlot = NextTemp("file_async_ok_slot");
+        EmitAssign(okSlot, $"getelementptr %sollang.task_control, ptr {completedTaskControl}, i32 0, i32 15");
+        var platformOk = NextTemp("file_async_ok");
+        EmitLoad(platformOk, "i32", okSlot, 4);
+        var succeeded = NextTemp("file_async_succeeded");
+        EmitCompare(succeeded, "ne", "i32", platformOk, "0");
+        var operationSlot = NextTemp("file_async_operation_slot");
+        EmitAssign(operationSlot, $"getelementptr %sollang.task_control, ptr {completedTaskControl}, i32 0, i32 20");
+        var operation = NextTemp("file_async_operation");
+        EmitLoad(operation, "i32", operationSlot, 4);
+
+        var resultDefinition = _program.Types.GetEnum(function.ReturnType);
+        var okVariant = resultDefinition.Variants.First(static variant => variant.Name == "Ok");
+        var errVariant = resultDefinition.Variants.First(static variant => variant.Name == "Err");
+        var successLabel = NextLabel("file_async_success");
+        var failureLabel = NextLabel("file_async_failure");
+        var endLabel = NextLabel("file_async_result_end");
+        EmitConditionalBranch(succeeded, successLabel, failureLabel);
+
+        EmitLabel(successLabel);
+        _currentBlockLabel = successLabel;
+        var countValue = new RuntimeInt(BoundType.UIntSize, EmitUIntSizeFromI64(count));
+        RuntimeStruct successPayload;
+        if (read)
+        {
+            var countIsZero = NextTemp("file_async_count_zero");
+            EmitCompare(countIsZero, "eq", "i64", count, "0");
+            var requestWasNonempty = NextTemp("file_async_request_nonempty");
+            EmitCompare(requestWasNonempty, "ne", "i64", buffer.LengthName, "0");
+            var end = NextTemp("file_async_end");
+            EmitAssign(end, $"and i1 {countIsZero}, {requestWasNonempty}");
+            successPayload = EmitRuntimeStructAggregate(
+                resultDefinition.Variants.First(static variant => variant.Name == "Ok").PayloadType!.Value,
+                [file, buffer, countValue, new RuntimeBool(end)],
+                "file_async_read_success");
+        }
+        else
+        {
+            successPayload = EmitRuntimeStructAggregate(
+                resultDefinition.Variants.First(static variant => variant.Name == "Ok").PayloadType!.Value,
+                [file, buffer, countValue],
+                "file_async_write_success");
+        }
+        var success = EmitEnumValue(function.ReturnType, okVariant, successPayload);
+        EmitBranch(endLabel);
+        var successExit = _currentBlockLabel;
+
+        EmitLabel(failureLabel);
+        _currentBlockLabel = failureLabel;
+        var failureType = errVariant.PayloadType!.Value;
+        var failureDefinition = _program.Types.GetStruct(failureType);
+        var errorType = failureDefinition.GetField("error").Type;
+        var error = EmitAsyncFileBufferError(errorType, operation);
+        var failurePayload = EmitRuntimeStructAggregate(
+            failureType,
+            [file, buffer, error],
+            read ? "file_async_read_failure" : "file_async_write_failure");
+        var failure = EmitEnumValue(function.ReturnType, errVariant, failurePayload);
+        EmitBranch(endLabel);
+        var failureExit = _currentBlockLabel;
+
+        EmitLabel(endLabel);
+        _currentBlockLabel = endLabel;
+        return EmitEnumPhi(
+            read ? "file_async_read_result" : "file_async_write_result",
+            function.ReturnType,
+            [(success, successExit), (failure, failureExit)]);
+    }
+
+    private RuntimeEnum EmitAsyncFileBufferError(BoundType errorType, string operation)
+    {
+        var definition = _program.Types.GetEnum(errorType);
+        var io = definition.Variants.First(static variant => variant.Name == "Io");
+        var invalidRange = definition.Variants.First(static variant => variant.Name == "InvalidRange");
+        var cancelled = definition.Variants.First(static variant => variant.Name == "Cancelled");
+        var cancelledCondition = NextTemp("file_async_error_cancelled");
+        EmitCompare(cancelledCondition, "eq", "i32", operation, "8");
+        var cancelledLabel = NextLabel("file_async_error_cancelled");
+        var inspectRangeLabel = NextLabel("file_async_error_inspect_range");
+        var rangeLabel = NextLabel("file_async_error_range");
+        var ioLabel = NextLabel("file_async_error_io");
+        var endLabel = NextLabel("file_async_error_end");
+        EmitConditionalBranch(cancelledCondition, cancelledLabel, inspectRangeLabel);
+
+        EmitLabel(cancelledLabel);
+        _currentBlockLabel = cancelledLabel;
+        var cancelledValue = EmitEnumValue(errorType, cancelled, payload: null);
+        EmitBranch(endLabel);
+        var cancelledExit = _currentBlockLabel;
+
+        EmitLabel(inspectRangeLabel);
+        _currentBlockLabel = inspectRangeLabel;
+        var rangeCondition = NextTemp("file_async_error_invalid_range");
+        EmitCompare(rangeCondition, "eq", "i32", operation, "7");
+        EmitConditionalBranch(rangeCondition, rangeLabel, ioLabel);
+
+        EmitLabel(rangeLabel);
+        _currentBlockLabel = rangeLabel;
+        var rangeValue = EmitEnumValue(errorType, invalidRange, payload: null);
+        EmitBranch(endLabel);
+        var rangeExit = _currentBlockLabel;
+
+        EmitLabel(ioLabel);
+        _currentBlockLabel = ioLabel;
+        var ioValue = EmitEnumValue(errorType, io, EmitRuntimeErrorText("io"));
+        EmitBranch(endLabel);
+        var ioExit = _currentBlockLabel;
+
+        EmitLabel(endLabel);
+        _currentBlockLabel = endLabel;
+        return EmitEnumPhi(
+            "file_async_error",
+            errorType,
+            [(cancelledValue, cancelledExit), (rangeValue, rangeExit), (ioValue, ioExit)]);
+    }
+
+    private RuntimeStruct EmitRuntimeStructAggregate(
+        BoundType type,
+        IReadOnlyList<RuntimeValue> values,
+        string prefix)
+    {
+        var definition = _program.Types.GetStruct(type);
+        if (definition.Fields.Count != values.Count)
+        {
+            throw new SollangException($"{definition.Name} has an invalid file async payload shape");
+        }
+        var aggregate = "poison";
+        for (var index = 0; index < values.Count; index++)
+        {
+            var value = values[index];
+            EnsureRuntimeType(value, definition.Fields[index].Type, definition.Name);
+            var materialized = MaterializeAggregateValue(value);
+            var next = NextTemp(prefix);
+            EmitAssign(next,
+                $"insertvalue {LlvmStructType(type)} {aggregate}, {materialized.TypeName} {materialized.ValueName}, {index}");
+            aggregate = next;
+        }
+        return new RuntimeStruct(type, aggregate);
+    }
+
+    private void ValidateAsyncFileBufferResult(BoundFunction function, bool read)
+    {
+        if (!_program.Types.TryGetResultTypes(function.ReturnType, out var resultTypes)
+            || !IsRuntimeStructNamed(resultTypes.Ok, read ? "sys.file.ReadAtSuccess" : "sys.file.WriteAtSuccess")
+            || !IsRuntimeStructNamed(resultTypes.Error, read ? "sys.file.ReadAtFailure" : "sys.file.WriteAtFailure"))
+        {
+            throw new SollangException($"{function.Name} has an invalid asynchronous file buffer result");
+        }
+    }
+
+    private bool IsRuntimeStructNamed(BoundType type, string name) =>
+        _program.Types.IsStruct(type)
+        && string.Equals(_program.Types.GetStruct(type).Name, name, StringComparison.Ordinal);
+
+    private RuntimeEnum EmitRuntimeReadBytesAt(
+        BoundFunction function,
+        RuntimeStruct file,
+        IReadOnlyList<RuntimeValue> arguments)
+    {
+        if (arguments.Count != 2
+            || arguments[0] is not RuntimeMutableContainerReference output
+            || !_program.Types.IsDynamicArray(output.TargetType)
+            || _program.Types.GetDynamicArray(output.TargetType).ElementType != BoundType.UInt8
+            || arguments[1] is not RuntimeInt { Type: BoundType.UInt64 } offset)
+        {
+            throw new SollangException($"{function.Name} expects mut [UInt8; ~], UInt64");
+        }
+
+        ValidateFileByteCountResult(function);
+        var pointer = NextTemp("file_read_into_pointer");
+        var length = NextTemp("file_read_into_length");
+        EmitLoad(pointer, "ptr", output.PointerAddress, 8);
+        EmitLoad(length, "i64", output.LengthAddress, 8);
+        var raw = NextTemp("file_read_into_result");
+        EmitCall(
+            raw,
+            "%sollang.file_count_result",
+            "sollang_platform_read_owned_file_at",
+            $"i64 {ExtractOwnedFileHandle(file)}, ptr {pointer}, i64 {length}, i64 {offset.ValueName}");
+        return EmitFileByteCountResult(function, raw, "file_read_into");
+    }
+
+    private RuntimeEnum EmitRuntimeWriteBytesAt(
+        BoundFunction function,
+        RuntimeStruct writer,
+        IReadOnlyList<RuntimeValue> arguments)
+    {
+        if (arguments.Count != 4
+            || arguments[1] is not RuntimeInt { Type: BoundType.UIntSize } inputOffset
+            || arguments[2] is not RuntimeInt { Type: BoundType.UIntSize } length
+            || arguments[3] is not RuntimeInt { Type: BoundType.UInt64 } fileOffset)
+        {
+            throw new SollangException($"{function.Name} expects ref [UInt8; ~], UIntSize, UIntSize, UInt64");
+        }
+
+        var inputValue = arguments[0] is RuntimeReference reference
+            ? LoadReference(reference)
+            : arguments[0];
+        if (inputValue is not RuntimeDynamicInlineArray input
+            || input.ElementType != BoundType.UInt8)
+        {
+            throw new SollangException($"{function.Name} expects ref [UInt8; ~]");
+        }
+
+        ValidateFileByteCountResult(function);
+        var inputOffset64 = EmitRuntimeIntegerAsI64(inputOffset, "file_write_range_offset64");
+        var length64 = EmitRuntimeIntegerAsI64(length, "file_write_range_length64");
+        var offsetInBounds = NextTemp("file_write_range_offset_in_bounds");
+        EmitCompare(offsetInBounds, "ule", "i64", inputOffset64, input.LengthName);
+        var remaining = NextTemp("file_write_range_remaining");
+        EmitAssign(remaining, $"sub i64 {input.LengthName}, {inputOffset64}");
+        var lengthInBounds = NextTemp("file_write_range_length_in_bounds");
+        EmitCompare(lengthInBounds, "ule", "i64", length64, remaining);
+        var rangeValid = NextTemp("file_write_range_valid");
+        EmitAssign(rangeValid, $"and i1 {offsetInBounds}, {lengthInBounds}");
+
+        var performLabel = NextLabel("file_write_range_perform");
+        var rangeErrorLabel = NextLabel("file_write_range_invalid");
+        var platformSuccessLabel = NextLabel("file_write_range_success");
+        var platformErrorLabel = NextLabel("file_write_range_io_error");
+        var endLabel = NextLabel("file_write_range_end");
+        var incoming = new List<(RuntimeValue Value, string Label)>();
+        var definition = _program.Types.GetEnum(function.ReturnType);
+        var okVariant = definition.Variants.First(variant => variant.Name == "Ok");
+        var errVariant = definition.Variants.First(variant => variant.Name == "Err");
+        EmitConditionalBranch(rangeValid, performLabel, rangeErrorLabel);
+
+        EmitLabel(rangeErrorLabel);
+        _currentBlockLabel = rangeErrorLabel;
+        var rangeError = EmitRuntimeErrorText("range");
+        incoming.Add((EmitEnumValue(function.ReturnType, errVariant, rangeError), _currentBlockLabel));
+        EmitBranch(endLabel);
+
+        EmitLabel(performLabel);
+        _currentBlockLabel = performLabel;
+        var pointer = NextTemp("file_write_range_pointer");
+        EmitAssign(pointer, $"getelementptr i8, ptr {input.PointerName}, i64 {inputOffset64}");
+        var raw = NextTemp("file_write_range_result");
+        EmitCall(
+            raw,
+            "%sollang.file_count_result",
+            "sollang_platform_write_owned_file_at",
+            $"i64 {ExtractOwnedFileHandle(writer, "sys.file.FileWriter")}, ptr {pointer}, i64 {length64}, i64 {fileOffset.ValueName}");
+        var count = NextTemp("file_write_range_count");
+        EmitAssign(count, $"extractvalue %sollang.file_count_result {raw}, 0");
+        var platformOk = NextTemp("file_write_range_ok");
+        EmitAssign(platformOk, $"extractvalue %sollang.file_count_result {raw}, 1");
+        var succeeded = NextTemp("file_write_range_succeeded");
+        EmitCompare(succeeded, "ne", "i32", platformOk, "0");
+        EmitConditionalBranch(succeeded, platformSuccessLabel, platformErrorLabel);
+
+        EmitLabel(platformSuccessLabel);
+        _currentBlockLabel = platformSuccessLabel;
+        incoming.Add((EmitEnumValue(
+            function.ReturnType,
+            okVariant,
+            new RuntimeInt(BoundType.UIntSize, EmitUIntSizeFromI64(count))), _currentBlockLabel));
+        EmitBranch(endLabel);
+
+        EmitLabel(platformErrorLabel);
+        _currentBlockLabel = platformErrorLabel;
+        var ioError = EmitRuntimeErrorText("io");
+        incoming.Add((EmitEnumValue(function.ReturnType, errVariant, ioError), _currentBlockLabel));
+        EmitBranch(endLabel);
+
+        EmitLabel(endLabel);
+        _currentBlockLabel = endLabel;
+        return EmitEnumPhi("file_write_range_result", function.ReturnType, incoming);
+    }
+
+    private RuntimeEnum EmitFileByteCountResult(
+        BoundFunction function,
+        string raw,
+        string prefix)
+    {
+        var definition = _program.Types.GetEnum(function.ReturnType);
+        var okVariant = definition.Variants.First(variant => variant.Name == "Ok");
+        var errVariant = definition.Variants.First(variant => variant.Name == "Err");
+        var count = NextTemp(prefix + "_count");
+        EmitAssign(count, $"extractvalue %sollang.file_count_result {raw}, 0");
+        var platformOk = NextTemp(prefix + "_ok");
+        EmitAssign(platformOk, $"extractvalue %sollang.file_count_result {raw}, 1");
+        var succeeded = NextTemp(prefix + "_succeeded");
+        EmitCompare(succeeded, "ne", "i32", platformOk, "0");
+        var successLabel = NextLabel(prefix + "_success");
+        var errorLabel = NextLabel(prefix + "_error");
+        var endLabel = NextLabel(prefix + "_end");
+        EmitConditionalBranch(succeeded, successLabel, errorLabel);
+
+        EmitLabel(successLabel);
+        _currentBlockLabel = successLabel;
+        var success = EmitEnumValue(
+            function.ReturnType,
+            okVariant,
+            new RuntimeInt(BoundType.UIntSize, EmitUIntSizeFromI64(count)));
+        EmitBranch(endLabel);
+        var successExit = _currentBlockLabel;
+
+        EmitLabel(errorLabel);
+        _currentBlockLabel = errorLabel;
+        var error = EmitEnumValue(
+            function.ReturnType,
+            errVariant,
+            EmitRuntimeErrorText("io"));
+        EmitBranch(endLabel);
+        var errorExit = _currentBlockLabel;
+
+        EmitLabel(endLabel);
+        _currentBlockLabel = endLabel;
+        return EmitEnumPhi(prefix + "_result", function.ReturnType, [(success, successExit), (error, errorExit)]);
+    }
+
+    private void ValidateFileByteCountResult(BoundFunction function)
+    {
+        if (!_program.Types.TryGetResultTypes(function.ReturnType, out var resultTypes)
+            || resultTypes.Ok != BoundType.UIntSize
+            || resultTypes.Error != BoundType.Text)
+        {
+            throw new SollangException($"{function.Name} must return Result<UIntSize, Text>");
+        }
+    }
+
     private void EmitReturnIfReadFailed(string readOk)
     {
         var isOk = NextTemp("read_is_ok");
@@ -1005,7 +1577,17 @@ internal sealed partial class LlvmEmitter
         EmitCompare(isOk, "ne", "i32", readOk, "0");
         EmitConditionalBranch(isOk, continueLabel, failLabel);
         EmitLabel(failLabel);
-        EmitRet("i32", "1");
+        if (_currentFunction is null)
+        {
+            EmitRet("i32", "1");
+        }
+        else
+        {
+            // An I/O status is a process failure, not a value in the caller's
+            // return ABI. Ordinary functions may return Unit or aggregates.
+            EmitRuntimeExitProcessIntrinsic(new RuntimeInt("1"), "runtime I/O failure");
+            EmitUnreachable();
+        }
         EmitLabel(continueLabel);
         _currentBlockLabel = continueLabel;
     }
@@ -1142,7 +1724,7 @@ internal sealed partial class LlvmEmitter
         if (!_program.Types.TryGetResultTypes(function.ReturnType, out var resultTypes)
             || resultTypes.Ok != TypeId.DynamicUInt8Array
             || !_program.Types.IsEnum(resultTypes.Error)
-            || _program.Types.GetEnum(resultTypes.Error).Name != "sys.crypto.random.Error")
+            || _program.Types.GetEnum(resultTypes.Error).Name != "std.crypto.random.Error")
         {
             throw new SollangException($"{path} has an invalid secure random result type");
         }

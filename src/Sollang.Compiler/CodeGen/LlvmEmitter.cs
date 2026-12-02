@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Text;
 using Sollang.Compiler.Diagnostics;
 using Sollang.Compiler.Semantics;
+using Sollang.Compiler.Shared;
 using Sollang.Compiler.Syntax;
 
 namespace Sollang.Compiler.CodeGen;
@@ -10,15 +11,20 @@ internal sealed partial class LlvmEmitter
 {
     private readonly BoundProgram _program;
     private readonly LlvmRuntimePlatform _platform;
+    private readonly TargetContract _targetContract;
     private readonly bool _sharedLibrary;
     private readonly bool _usesProcessArguments;
     private readonly bool _usesProcessEnvironment;
     private readonly bool _usesChildProcesses;
+    private readonly bool _usesProcessCapture;
     private readonly bool _usesProcessExit;
     private readonly bool _usesAsync;
+    private readonly bool _usesAsyncDiagnostics;
     private readonly bool _usesAsyncFile;
     private bool _usesDirectoryTraversal;
     private readonly bool _usesNetwork;
+    private readonly bool _usesSocketCompletion;
+    private readonly bool _usesDns;
     private readonly bool _usesSecureRandom;
     private readonly bool _usesParallel;
     private readonly bool _usesMouseEvents;
@@ -64,17 +70,36 @@ internal sealed partial class LlvmEmitter
     private readonly HashSet<string> _mutableLocals = new(StringComparer.Ordinal);
     private readonly HashSet<string> _borrowedMutableLocals = new(StringComparer.Ordinal);
     private readonly HashSet<string> _borrowedOwnedLocals = new(StringComparer.Ordinal);
+    private readonly List<TerminatingOwnedCleanupObligation> _terminatingOwnedCleanupObligations = [];
+    private long _nextOwnedCleanupBindingId;
+    private readonly Dictionary<string, HashSet<string>> _movedOwnedStructFields =
+        new(StringComparer.Ordinal);
+    private readonly Dictionary<string, string> _borrowedOwnedTransferFlags = new(StringComparer.Ordinal);
     private readonly Dictionary<string, MutableContainerSlot> _mutableContainerSlots = new(StringComparer.Ordinal);
     private readonly Dictionary<string, string> _mutableStructSlots = new(StringComparer.Ordinal);
     private readonly Dictionary<string, string> _mutableScalarSlots = new(StringComparer.Ordinal);
     private readonly Dictionary<string, string> _readonlyCaptureBorrowPointers = new(StringComparer.Ordinal);
     private readonly Dictionary<RuntimeValue, string> _readonlyValueSlots =
         new(ReferenceEqualityComparer.Instance);
+    private readonly Dictionary<Expression, RuntimeValue> _anonymousProjectionOwners =
+        new(ReferenceEqualityComparer.Instance);
     private readonly Dictionary<BoundFunction, IReadOnlyDictionary<string, BoundFunction>> _functionScopes =
         new(ReferenceEqualityComparer.Instance);
     private readonly HashSet<BoundFunction> _standaloneStandardLibraryFunctions =
         new(ReferenceEqualityComparer.Instance);
+    private readonly HashSet<BoundFunction> _activeStandardLibraryFunctionScans =
+        new(ReferenceEqualityComparer.Instance);
+    private readonly List<BoundType> _dropReachabilityRoots;
+    private HashSet<BoundType>? _dropReachableTypes;
+    private long _dropReachabilityRevision = -1;
+    private long _dropReachabilityQueries;
+    private long _dropReachabilityBuilds;
+    private long _dropReachabilityNodeVisits;
+    private long _dropReachabilityEdgeVisits;
+
     private readonly HashSet<BoundFunction> _reachableFunctions =
+        new(ReferenceEqualityComparer.Instance);
+    private readonly HashSet<BoundDynTraitConversion> _reachableDynTraitConversions =
         new(ReferenceEqualityComparer.Instance);
     private readonly HashSet<BoundFunction> _usedNativeFunctions =
         new(ReferenceEqualityComparer.Instance);
@@ -97,19 +122,23 @@ internal sealed partial class LlvmEmitter
     private readonly Stack<LoopContext> _loopContexts = new();
     private readonly Stack<LocalScope> _asyncScopeSnapshots = new();
     private AsyncCfgLowering? _activeAsyncCfg;
+    private string _currentAsyncDiagnosticHeader = "null";
 
     public LlvmEmitter(
         BoundProgram program,
         LlvmRuntimePlatform platform,
+        TargetContract targetContract,
         bool sharedLibrary = false)
     {
         _program = program;
         _platform = platform;
+        _targetContract = targetContract;
         _sharedLibrary = sharedLibrary;
         _currentFunctions = program.Functions;
         RecordFunctionScopes(program.Functions.Values, program.Functions);
         CollectStandaloneStandardLibraryFunctions();
         CollectReachableDictionaryTraitFunctions();
+        _dropReachabilityRoots = CollectDropReachabilityRoots();
         _usesProcessArguments = program.MainStatements.Any(UsesProcessArguments)
             || _reachableFunctions
                 .Any(function =>
@@ -120,16 +149,32 @@ internal sealed partial class LlvmEmitter
                 (function.Body is not null && UsesProcessEnvironment(function.Body))
                 || function.BlockBody.Any(UsesProcessEnvironment));
         _usesChildProcesses = program.MainStatements.Any(UsesChildProcess)
+            || program.Types.Structs.Any(definition =>
+                string.Equals(definition.Name, "sys.process.Child", StringComparison.Ordinal)
+                && IsDropTypeReachable(definition.Id))
             || _reachableFunctions.Any(function =>
                 (function.Body is not null && UsesChildProcess(function.Body))
-                || function.BlockBody.Any(UsesChildProcess));
+                || function.BlockBody.Any(UsesChildProcess)
+                || function.Kind is BoundFunctionKind.RuntimeRunProcess
+                    or BoundFunctionKind.RuntimeRunProcessToFile
+                    or BoundFunctionKind.RuntimeCollectProcess
+                    or BoundFunctionKind.RuntimeSpawnProcess
+                    or BoundFunctionKind.RuntimeWaitProcess
+                    or BoundFunctionKind.RuntimePollChildProcess
+                    or BoundFunctionKind.RuntimeKillChildProcess);
+        _usesProcessCapture = _reachableFunctions.Any(static function =>
+                function.Kind == BoundFunctionKind.RuntimeCollectProcess);
         _usesProcessExit = program.MainStatements.Any(UsesProcessExit)
             || _reachableFunctions.Any(function =>
                 (function.Body is not null && UsesProcessExit(function.Body))
-                || function.BlockBody.Any(UsesProcessExit));
+                || function.BlockBody.Any(UsesProcessExit)
+                || function.Kind is BoundFunctionKind.RuntimeWriteScalar
+                    or BoundFunctionKind.RuntimeReadInt);
         _usesAsyncFile = _reachableFunctions.Any(function =>
             function.Kind is BoundFunctionKind.RuntimeReadScalarAsync
                 or BoundFunctionKind.RuntimeWriteScalarAtAsync
+                or BoundFunctionKind.RuntimeReadBytesAtAsync
+                or BoundFunctionKind.RuntimeWriteBytesAtAsync
                 or BoundFunctionKind.RuntimeSyncFileAsync
                 or BoundFunctionKind.RuntimeOpenFileAsync
                 or BoundFunctionKind.RuntimeOpenWriteFileAsync);
@@ -138,10 +183,16 @@ internal sealed partial class LlvmEmitter
                 || program.ResolvedGenericCalls.Values.Any(function =>
                 function.Kind is BoundFunctionKind.RuntimeParallel
                     or BoundFunctionKind.RuntimeTryParallel
-                    or BoundFunctionKind.RuntimeLimitParallelWorkers));
+                    or BoundFunctionKind.RuntimeLimitParallelWorkers)
+                || _reachableFunctions.Any(static function =>
+                    function.Kind is BoundFunctionKind.RuntimeLimitParallelWorkers
+                        or BoundFunctionKind.RuntimeParallelWorkers
+                        or BoundFunctionKind.RuntimeParallelPeakWorkers));
         _usesMouseEvents = program.EventStreamConsumers.Values.Any(static pipeline => pipeline.IsEvent)
             || program.PartitionConsumers.Values.Any(static pipeline => pipeline.IsEvent)
-            || program.StreamJoins.Values.Any(join => join.Inputs.Any(static input => input.IsEvent));
+            || program.StreamJoins.Values.Any(join => join.Inputs.Any(static input => input.IsEvent))
+            || program.ResolvedGenericCalls.Values.Any(static function =>
+                function.Kind == BoundFunctionKind.RuntimeMouseEvents);
         _usesConcurrentStreamJoins = program.StreamJoins.Values.Any(join =>
             join.Policy is StreamJoinPolicy.Merge or StreamJoinPolicy.Latest
             && join.Inputs.Any(static input => input.IsEvent));
@@ -150,21 +201,68 @@ internal sealed partial class LlvmEmitter
                 (function.Body is not null && UsesRangeStream(function.Body))
                 || function.BlockBody.Any(UsesRangeStream));
         _usesStandardError = _reachableFunctions.Any(
-            static function => function.Kind == BoundFunctionKind.RuntimePrintErrorLine);
+            static function => function.Kind is BoundFunctionKind.RuntimePrintError
+                or BoundFunctionKind.RuntimePrintErrorLine);
+        _usesDns = _reachableFunctions.Any(static function =>
+            function.Kind == BoundFunctionKind.RuntimeDnsLookup);
         _usesNetwork = _reachableFunctions.Any(static function =>
             function.Kind is BoundFunctionKind.RuntimeSocketListen
                 or BoundFunctionKind.RuntimeSocketAccept
                 or BoundFunctionKind.RuntimeSocketConnect
                 or BoundFunctionKind.RuntimeSocketReceive
+                or BoundFunctionKind.RuntimeSocketReceiveAppend
+                or BoundFunctionKind.RuntimeSocketReceiveVectored
+                or BoundFunctionKind.RuntimeSocketPeek
                 or BoundFunctionKind.RuntimeSocketSend
+                or BoundFunctionKind.RuntimeSocketSendRange
+                or BoundFunctionKind.RuntimeSocketSendVectored
+                or BoundFunctionKind.RuntimeSocketTryClone
                 or BoundFunctionKind.RuntimeSocketSendText
                 or BoundFunctionKind.RuntimeSocketShutdown
                 or BoundFunctionKind.RuntimeSocketBindDatagram
                 or BoundFunctionKind.RuntimeSocketLocalPort
+                or BoundFunctionKind.RuntimeSocketLocalEndpoint
+                or BoundFunctionKind.RuntimeSocketRemoteEndpoint
+                or BoundFunctionKind.RuntimeSocketSetNoDelay
+                or BoundFunctionKind.RuntimeSocketNoDelay
+                or BoundFunctionKind.RuntimeSocketSetKeepAlive
+                or BoundFunctionKind.RuntimeSocketKeepAlive
+                or BoundFunctionKind.RuntimeSocketSetLinger
+                or BoundFunctionKind.RuntimeSocketLinger
+                or BoundFunctionKind.RuntimeSocketSetReadTimeout
+                or BoundFunctionKind.RuntimeSocketReadTimeout
+                or BoundFunctionKind.RuntimeSocketSetWriteTimeout
+                or BoundFunctionKind.RuntimeSocketWriteTimeout
                 or BoundFunctionKind.RuntimeSocketSendTo
-                or BoundFunctionKind.RuntimeSocketReceiveFrom);
+                or BoundFunctionKind.RuntimeSocketReceiveFrom
+                or BoundFunctionKind.RuntimeSocketPeekFrom
+                or BoundFunctionKind.RuntimeSocketClose
+                or BoundFunctionKind.RuntimeSocketSetNonblocking
+                or BoundFunctionKind.RuntimeSocketPoll
+                or BoundFunctionKind.RuntimeSocketReactorWait
+                or BoundFunctionKind.RuntimeSocketCompletionCreate
+                or BoundFunctionKind.RuntimeSocketCompletionRegisterStream
+                or BoundFunctionKind.RuntimeSocketCompletionRemoveStream
+                or BoundFunctionKind.RuntimeSocketCompletionSubmit
+                or BoundFunctionKind.RuntimeSocketCompletionCancel
+                or BoundFunctionKind.RuntimeSocketCompletionDequeue
+                or BoundFunctionKind.RuntimeSocketCompletionClose
+                or BoundFunctionKind.RuntimeDnsLookup);
+        _usesSocketCompletion = _reachableFunctions.Any(static function =>
+            function.Kind is BoundFunctionKind.RuntimeSocketCompletionCreate
+                or BoundFunctionKind.RuntimeSocketCompletionRegisterStream
+                or BoundFunctionKind.RuntimeSocketCompletionRemoveStream
+                or BoundFunctionKind.RuntimeSocketCompletionSubmit
+                or BoundFunctionKind.RuntimeSocketCompletionCancel
+                or BoundFunctionKind.RuntimeSocketCompletionDequeue
+                or BoundFunctionKind.RuntimeSocketCompletionClose);
         _usesSecureRandom = _reachableFunctions.Any(static function =>
             function.Kind == BoundFunctionKind.RuntimeSecureRandomBytes);
+        _usesAsyncDiagnostics = _reachableFunctions.Any(static function =>
+            function.Kind is BoundFunctionKind.RuntimeDiagnosticSessionStart
+                or BoundFunctionKind.RuntimeDiagnosticSessionTrack
+                or BoundFunctionKind.RuntimeDiagnosticSessionSnapshot
+                or BoundFunctionKind.RuntimeDiagnosticSessionClose);
         _usesAsync = _reachableFunctions.Any(function => function.IsAsync)
             || _usesAsyncFile
             || program.MainStatements.Any(UsesRuntimeSleep)
@@ -173,10 +271,12 @@ internal sealed partial class LlvmEmitter
                 || function.BlockBody.Any(UsesRuntimeSleep));
         _platform.UsesAsyncFile = _usesAsyncFile;
         _platform.UsesProcessRuntime = UsesProcessRuntime;
+        _platform.UsesProcessCapture = _usesProcessCapture;
         _platform.UsesProcessExit = _usesProcessExit;
         _platform.UsesComputePool = _usesParallel;
         _platform.UsesDirectoryTraversal = _usesDirectoryTraversal;
         _platform.UsesNetwork = _usesNetwork;
+        _platform.UsesSocketCompletion = _usesSocketCompletion;
         _platform.UsesSecureRandom = _usesSecureRandom;
         _platform.UsesMouseEvents = _usesMouseEvents;
         _platform.UsesConcurrentStreamJoins = _usesConcurrentStreamJoins;
@@ -189,7 +289,13 @@ internal sealed partial class LlvmEmitter
     {
         foreach (var function in functions)
         {
-            var scope = CreateFunctionScope(parentScope, function.LocalFunctions);
+            if (_functionScopes.ContainsKey(function))
+                continue;
+            if (function.LexicalParent is { } parent && !_functionScopes.ContainsKey(parent))
+                RecordFunctionScopes([parent], parentScope);
+            var scope = CreateFunctionScope(
+                function.LexicalParent is { } owner ? _functionScopes[owner] : parentScope,
+                function.LocalFunctions);
             _functionScopes[function] = scope;
             RecordFunctionScopes(function.LocalFunctions.Values, scope);
         }
@@ -211,9 +317,10 @@ internal sealed partial class LlvmEmitter
     private bool UsesChildProcess(Expression expression)
     {
         if (expression is CallExpression call
-            && string.Join('.', call.Path) is "sys.process.run" or "sys.process.runToFile") return true;
+                && string.Join('.', call.Path) is "sys.process.Command.run" or "sys.process.Command.runToFile" or "sys.process.Command.collect" or "sys.process.Command.spawn" or "sys.process.Child.wait" or "sys.process.Child.tryWait" or "sys.process.Child.kill" or "sys.process.pollChild" or "sys.process.killChild") return true;
         if (expression is FlowExpression flow
-            && flow.Targets.Any(target => string.Join('.', target.Path) is "sys.process.run" or "sys.process.runToFile")) return true;
+                && flow.Targets.Any(target =>
+                    string.Join('.', target.Path) is "sys.process.Command.run" or "sys.process.Command.runToFile" or "sys.process.Command.collect" or "sys.process.Command.spawn" or "sys.process.Child.wait" or "sys.process.Child.tryWait" or "sys.process.Child.kill" or "sys.process.pollChild" or "sys.process.killChild")) return true;
         return expression switch
         {
             StringExpression value => value.Segments.OfType<InterpolationSegment>().Any(x => UsesChildProcess(x.Expression)),
@@ -351,9 +458,9 @@ internal sealed partial class LlvmEmitter
     private bool UsesRuntimeSleep(Expression expression)
     {
         if (expression is CallExpression call
-            && string.Join('.', call.Path) is "sleep" or "sys.time.sleep") return true;
+            && string.Join('.', call.Path) is "sleep" or "std.time.Duration.sleep") return true;
         if (expression is FlowExpression flow
-            && flow.Targets.Any(target => string.Join('.', target.Path) is "sleep" or "sys.time.sleep")) return true;
+            && flow.Targets.Any(target => string.Join('.', target.Path) is "sleep" or "std.time.Duration.sleep")) return true;
         return expression switch
         {
             StringExpression value => value.Segments.OfType<InterpolationSegment>().Any(x => UsesRuntimeSleep(x.Expression)),
@@ -650,6 +757,11 @@ internal sealed partial class LlvmEmitter
         {
             throw new SollangException("child processes are unavailable on the current target");
         }
+        if (_usesAsyncFile && !_platform.SupportsAsync)
+        {
+            throw new SollangException(
+                "asynchronous file I/O is unavailable on wasm32-browser; use a host-provided file adapter");
+        }
         if (_usesAsync && !_platform.SupportsAsync)
         {
             throw new SollangException("async functions are unavailable on the current target");
@@ -658,10 +770,16 @@ internal sealed partial class LlvmEmitter
         {
             throw new SollangException("directory traversal is unavailable on the current target");
         }
-        if (_usesNetwork && !_platform.SupportsNetwork)
+        if (_usesSocketCompletion && !_platform.SupportsNetwork)
         {
             throw new SollangException(
-                "network sockets are unavailable on wasm32-browser; use a host-provided networking adapter");
+                "asynchronous socket completion is unavailable on wasm32-browser; use a host-provided network adapter");
+        }
+        if (_usesNetwork && !_platform.SupportsNetwork)
+        {
+            throw new SollangException(_usesDns
+                ? "system name resolution is unavailable on wasm32-browser; use an explicit host-provided resolver"
+                : "network sockets are unavailable on wasm32-browser; use a host-provided networking adapter");
         }
         if (_usesSecureRandom && !_platform.SupportsSecureRandom)
         {
@@ -679,26 +797,25 @@ internal sealed partial class LlvmEmitter
                 "mouse event streams are unavailable on wasm32-browser; "
                 + "browser events require host-driven callback lowering");
         }
-        var moduleGroups = GetEmittableUserFunctions()
+        var emittableFunctions = GetEmittableUserFunctions();
+        var functionIdentities = SemanticStableIdentity.IndexFunctions(
+            _program.Types, _program.Functions.Values, emittableFunctions);
+        var moduleGroups = emittableFunctions
             .GroupBy(static function => function.ModuleName ?? "", StringComparer.Ordinal)
             .OrderBy(static group => LlvmCodegenUnit.StableIdentity(group.Key))
-            .Select(static group => new ModuleFunctionGroup(group.Key, group.ToArray()))
+            .ThenBy(static group => group.Key, StringComparer.Ordinal)
+            .Select(group => new ModuleFunctionGroup(group.Key,
+                group.OrderBy(function => functionIdentities[function], StringComparer.Ordinal).ToArray()))
             .ToArray();
-        for (var index = 1; index < moduleGroups.Length; index++)
-        {
-            if (LlvmCodegenUnit.StableIdentity(moduleGroups[index - 1].Identity)
-                    == LlvmCodegenUnit.StableIdentity(moduleGroups[index].Identity))
-            {
-                throw new SollangException(
-                    $"codegen module identity collision between '{moduleGroups[index - 1].Identity}' "
-                    + $"and '{moduleGroups[index].Identity}'");
-            }
-        }
+        _usesAes128CpuSpecialization = moduleGroups
+            .SelectMany(static group => group.Functions)
+            .Any(IsAes128CpuSpecialization);
         if (reuse is not null && TryCreateFullyReusedOutput(reuse, moduleGroups, out var fullyReused))
         {
             return fullyReused;
         }
         var header = $$"""
+            ; sollang cpu contract {{_targetContract.CacheKey}}
             target triple = "{{_platform.TargetTriple}}"
 
             %sollang.text = type { ptr, i64 }
@@ -713,20 +830,34 @@ internal sealed partial class LlvmEmitter
             %sollang.file_handle_result = type { i64, i32 }
             %sollang.socket_result = type { i64, i32, i32 }
             %sollang.mapped_bytes = type { ptr, i64, ptr, i64, i1 }
-            %sollang.environment_result = type { ptr, i64, i1, i1 }
+            {{NativeRuntimePolicy.EnvironmentResultType()}}
             %sollang.process_result = type { i32, i32 }
+            %sollang.process_poll_result = type { i32, i32 }
+            %sollang.process_spawn_result = type { i64, i64, i32 }
+            %sollang.process_capture_result = type { i32, ptr, i64, i64, i1, ptr, i64, i64, i1, i32 }
+            %sollang.process_environment_result = type { ptr, i64, i64, i1 }
             %sollang.task = type { ptr, ptr }
             %sollang.stream = type { ptr, ptr, ptr }
             %sollang.event_stream = type { ptr, ptr, ptr }
             %sollang.dyn = type { ptr, ptr }
-            %sollang.task_control = type { ptr, ptr, ptr, ptr, i32, i32, ptr, ptr, i64, ptr, ptr, i32, i32, i64, i64, i32, ptr, i64, i64, i32, i32 }
+            %sollang.task_control = type { ptr, ptr, ptr, ptr, i32, i32, ptr, ptr, i64, ptr, ptr, i32, i32, i64, i64, i32, ptr, i64, i64, i32, i32, ptr, ptr }
             """;
+        if (_usesAsyncDiagnostics)
+        {
+            header += """
+                %sollang.diagnostic_task_control = type { %sollang.task_control, ptr }
+                %sollang.diagnostic_session = type { i64, i64, i64, i64, ptr, ptr }
+                %sollang.diagnostic_record = type { i64, i64, ptr, i32, i32, i64, i64, ptr, i64, ptr, i64, i64, i64, i64, ptr }
+
+                """;
+        }
         if (_usesDirectoryTraversal)
         {
             header += """
                 %sollang.directory_result = type { ptr, i64, i64, i32 }
                 %sollang.directory_node = type { ptr, i64, i8, [7 x i8] }
                 %sollang.path_query_result = type { ptr, i64, i8, i64, i64, i32 }
+                %sollang.path_absolute_result = type { ptr, i64, i32 }
 
                 """;
         }
@@ -745,23 +876,33 @@ internal sealed partial class LlvmEmitter
         EmitPlatformGlobalBlock(_platform.EmitGlobals);
         if (_platform is WindowsLlvmRuntimePlatform)
         {
-            EmitGlobalLine("@_fltused = global i32 0");
+            EmitGlobalLine(NativeRuntimePolicy.WindowsFloatingPointGlobal());
         }
         EmitGlobalLine("@sollang_random_state = internal global i64 88172645463393265");
+        if (_usesAsyncDiagnostics)
+        {
+            EmitGlobalLine("@sollang_diagnostic_next_session_id = internal global i64 1");
+        }
         EmitGlobalLine("@sollang_writer_buffer = internal global [8192 x i64] zeroinitializer, align 8");
         EmitGlobalLine("@sollang_writer_buffer_count = internal global i64 0");
         EmitNativeGlobals();
         EmitComGlobals();
-        if (_usesAsync)
+        if (_usesAsync || _usesSocketCompletion)
         {
             EmitGlobalLine("@sollang_task_ready_head = internal global ptr null");
             EmitGlobalLine("@sollang_task_ready_tail = internal global ptr null");
             EmitGlobalLine("@sollang_task_timer_head = internal global ptr null");
+            EmitGlobalLine("@sollang_io_outstanding = internal global i64 0");
+        }
+        if (_platform.UsesIoCompletion)
+        {
+            EmitGlobalLine("@sollang_io_completion_head = internal global ptr null");
+        }
+        if (_usesAsyncFile)
+        {
             EmitGlobalLine("@sollang_file_request_head = internal global ptr null");
-            EmitGlobalLine("@sollang_file_completion_head = internal global ptr null");
             EmitGlobalLine("@sollang_file_worker_started = internal global i1 false");
             EmitGlobalLine("@sollang_file_worker_stopping = internal global i32 0");
-            EmitGlobalLine("@sollang_file_outstanding = internal global i64 0");
         }
         if (_usesParallel)
         {
@@ -792,7 +933,7 @@ internal sealed partial class LlvmEmitter
         {
             EmitPlatformFunctionBlock(_platform.EmitConcurrentStreamJoinPrimitives);
         }
-        if (_usesAsync)
+        if (_usesAsync || _usesSocketCompletion)
         {
             EmitPlatformFunctionBlock(_platform.EmitAsyncPrimitives);
         }
@@ -812,6 +953,8 @@ internal sealed partial class LlvmEmitter
 
         EmitDynTraitTables();
         EmitOwnedDropHelpers();
+        EmitAsyncFileBufferCancelFunctions();
+        EmitTaskResultCompletionFunctions();
         EmitStreamJoinRuntimeCallbacks();
         EmitParallelBranchCallbacks();
         EmitParallelCallbacks();
@@ -844,7 +987,7 @@ internal sealed partial class LlvmEmitter
                 continue;
             }
 
-            BeginUnit("module." + LlvmCodegenUnit.StableIdentity(identity).ToString("x16", CultureInfo.InvariantCulture));
+            BeginUnit("module." + LlvmCodegenUnit.SymbolIdentity(identity));
             EmitUserFunctions(group.Functions);
             units.Add(new LlvmCodegenUnit(
                 LlvmCodegenUnitKind.Module,
@@ -864,7 +1007,11 @@ internal sealed partial class LlvmEmitter
         {
             EmitMain();
         }
-        EmitFunctionLine("attributes #0 = { nounwind }");
+        EmitFunctionLine(NativeRuntimePolicy.RuntimeFunctionAttributes());
+        if (_usesAes128CpuSpecialization)
+        {
+            EmitFunctionLine("attributes #1 = { nounwind \"target-features\"=\"+aes,+sse2\" }");
+        }
         var suffixKey = reuse?.SuffixKey ?? default;
         units.Add(reuse is not null
                   && reuse.TryGet(LlvmCodegenUnitKind.SharedSuffix, "", suffixKey, out var reusedSuffix)

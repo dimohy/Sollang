@@ -1,0 +1,216 @@
+namespace sollang.compiler.llvm.text
+
+import sollang.compiler.llvm.codegen_cache_keys as keys
+import sollang.compiler.semantic.context as semanticContext
+import sollang.compiler.llvm.emitter.context as emitterContext
+import sollang.compiler.semantic.type_ids as typeIds
+import sollang.compiler.semantic.type_registration as registration
+import sollang.compiler.semantic.reference_prepared_type_ids as signatureIds
+import sollang.compiler.semantic.modules as modules
+import sollang.compiler.semantic.expression_type_ids as expressionIds
+import sollang.compiler.ir.typed as typedIr
+import sollang.compiler.ir.module_artifact_types as artifactTypes
+import sollang.compiler.llvm.codegen_units as units
+import sollang.compiler.llvm.codegen_store as codegenStore
+import sys.process as process
+import sys.file as file
+import sollang.compiler.llvm.codegen_type_registration as functionTypes
+
+# Capture while the authoritative snapshot is still available. The private
+# metadata view borrows its facts by copying plain descriptors; backend arena
+# coordinates and finalized runtime layouts remain owned by emission.
+capturePreparedCodegenTypeHash prepared: ref semanticContext.SemanticSnapshot, types: ref [typeIds.SemanticType; ~], references: ref [typeIds.TypeReference; ~], fields: ref [typeIds.NominalField; ~], sizes: ref [Int; ~], aligns: ref [Int; ~], statuses: ref [Int; ~], registry: ref Result<registration.RegisteredTypeSeeds, registration.TypeRegistryError>, signatures: ref Result<[Int; ~], signatureIds.Error> -> Result<UInt64, keys.TypeUniverseCaptureError> {
+    registry -> when {
+        Err(_) { Result<UInt64, keys.TypeUniverseCaptureError>.Err(keys.TypeUniverseCaptureError.InvalidType) -> return }
+        Ok(seeds) {
+            signatures -> when {
+                Err(_) { Result<UInt64, keys.TypeUniverseCaptureError>.Err(keys.TypeUniverseCaptureError.InvalidType) -> return }
+                Ok(ids) {
+                    types -> copyPreparedCodegenSemantic(references, fields) => semantic!
+                    # Full cache identities include intermediate product instances,
+                    # not only products reached by emitted function signatures.
+                    prepared.package -> artifactTypes.captureTypeDetails(semantic!) => details
+                    [typeIds.SemanticType; ~] => materializationTypes!
+                    [Int; ~] => materializationIds!
+                    0..<(semantic!.types -> len) -> each index {
+                        materializationTypes! -> push(semantic!.types[index])
+                        materializationIds! -> push(index)
+                    }
+                    artifactTypes.ReboundTypeTable { types: materializationTypes!, typeIds: materializationIds!, status: details.status, details: details } => table
+                    [typeIds.NominalField; ~] => retainedFields!
+                    semantic!.fields -> each field {
+                        field.ownerType >= 0 and field.ownerType < (semantic!.types -> len)
+                            and semantic!.types[field.ownerType].kind == 10
+                            and (field.ownerType >= (prepared.semantic.types -> len)
+                            or (prepared.semantic.types[field.ownerType] -> typeIds.vacantSemanticTypeSlot)) => newProduct
+                        not newProduct -> if { retainedFields! -> push(field) }
+                    }
+                    table -> artifactTypes.materializeProductFields(prepared.package, retainedFields!, prepared.semantic.types) => materialized
+                    materialized.status != 0 -> if {
+                        Result<UInt64, keys.TypeUniverseCaptureError>.Err(keys.TypeUniverseCaptureError.InvalidType) -> return
+                    }
+                    materialized.fields => restoredFields
+                    restoredFields => semantic!.fields
+                    [Int; ~] => copiedSizes!
+                    sizes -> each size { copiedSizes! -> push(size) }
+                    [Int; ~] => copiedAligns!
+                    aligns -> each align { copiedAligns! -> push(align) }
+                    [Int; ~] => copiedStatuses!
+                    statuses -> each status { copiedStatuses! -> push(status) }
+                    TypeLayouts { sizes: copiedSizes!, aligns: copiedAligns!, statuses: copiedStatuses! } => layouts
+                    prepared -> preparedCodegenNames => context!
+                    context! -> captureCompilationTypeUniverseWithSignatures(prepared.package, semantic!, layouts, seeds, ids) -> when {
+                        Err(error) { Result<UInt64, keys.TypeUniverseCaptureError>.Err(error) -> return }
+                        Ok(records) {
+                            records -> keys.typeUniverseHash -> when {
+                                Err(error) { Result<UInt64, keys.TypeUniverseCaptureError>.Err(keys.TypeUniverseCaptureError.Record(error)) -> return }
+                                Ok(hash) { Result<UInt64, keys.TypeUniverseCaptureError>.Ok(hash) -> return }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+copyPreparedCodegenSemantic types: ref [typeIds.SemanticType; ~], references: ref [typeIds.TypeReference; ~], fields: ref [typeIds.NominalField; ~] -> typeIds.SemanticTypeSet {
+    [typeIds.SemanticType; ~] => copiedTypes!
+    types -> each type { copiedTypes! -> push(type) }
+    [typeIds.TypeReference; ~] => copiedReferences!
+    references -> each reference { copiedReferences! -> push(reference) }
+    [typeIds.NominalField; ~] => copiedFields!
+    fields -> each field { copiedFields! -> push(field) }
+    typeIds.SemanticTypeSet { types: copiedTypes!, references: copiedReferences!, fields: copiedFields! }
+}
+
+preparedCodegenNames prepared: ref semanticContext.SemanticSnapshot -> keys.TypeFieldContext {
+    [modules.ModuleIdentity; ~] => identities!
+    prepared.modules -> each module { identities! -> push(module) }
+    [modules.ImportEdge; ~] => imports!
+    prepared.imports -> each edge { imports! -> push(edge) }
+    keys.TypeFieldContext { identities: identities!, imports: imports!, sourceModule: 0, ownerSymbol: -1 }
+}
+
+capturePreparedFunctionEmissions prepared: ref semanticContext.SemanticSnapshot, resolved: ref expressionIds.ExpressionTypeIdSet, types: ref [typeIds.SemanticType; ~], references: ref [typeIds.TypeReference; ~], fields: ref [typeIds.NominalField; ~], ir: ref [typedIr.TypedIrNode; ~], plans: ref [typedIr.GenericCallPlan; ~], bodies: ref typedIr.GenericBodyBindings, signatures: ref Result<[Int; ~], signatureIds.Error> -> Result<keys.CodegenFunctionMetadata, keys.FunctionEmissionError> {
+    signatures -> when {
+        Err(_) { Result<keys.CodegenFunctionMetadata, keys.FunctionEmissionError>.Err(keys.FunctionEmissionError.SignatureRegistration) -> return }
+        Ok(ids) {
+            types -> copyPreparedCodegenSemantic(references, fields) => semantic!
+            prepared -> signatureIds.registerDeclarations -> when {
+                Err(_) { Result<keys.CodegenFunctionMetadata, keys.FunctionEmissionError>.Err(keys.FunctionEmissionError.TypeRegistration) -> return }
+                Ok(value) { value }
+            } => declarations
+            prepared -> functionTypes.collect(resolved, ir, semantic!.types, semantic!.fields, plans, declarations.ids) => uses
+            uses.unresolvedCalls != 0 -> if { Result<keys.CodegenFunctionMetadata, keys.FunctionEmissionError>.Err(keys.FunctionEmissionError.TypeRegistration) -> return }
+            [Int; ~] => roots!
+            uses.uses -> each use { roots! -> push(use.typeId) }
+            prepared -> signatureIds.registerResolvedTypeUses(semantic!, roots!) -> when {
+                Err(_) { Result<keys.CodegenFunctionMetadata, keys.FunctionEmissionError>.Err(keys.FunctionEmissionError.TypeRegistration) -> return }
+                Ok(value) { value }
+            } => registered
+            prepared -> preparedCodegenNames => context!
+            context! -> keys.collectCompilationFunctions(prepared, semantic!, ir, plans, registered.ids, ids, bodies) => functions
+            context! -> keys.captureFunctionEmissions(prepared, functions) -> when {
+                Err(error) { Result<keys.CodegenFunctionMetadata, keys.FunctionEmissionError>.Err(error) }
+                Ok(emissions) { Result<keys.CodegenFunctionMetadata, keys.FunctionEmissionError>.Ok(keys.CodegenFunctionMetadata { functions: functions, emissions: emissions }) }
+            }
+        }
+    }
+}
+
+capturePreparedCodegenModules prepared: ref semanticContext.SemanticSnapshot, paths: ref [Text; ~], standardCount: Int -> Result<keys.CompilationModules, keys.CompilationModuleError> {
+    prepared -> preparedCodegenNames => names!
+    names! -> keys.captureCompilationModules(prepared.package, paths, standardCount)
+}
+
+enum PreparedCodegenRequestError { NoCatalog, Catalog(keys.CompilationModuleError), Types(keys.TypeUniverseCaptureError), Functions(keys.FunctionEmissionError), Request(keys.CodegenRequestError) }
+
+capturePreparedCodegenRequest context: ref emitterContext.EmitContext, catalog: ref Option<Result<keys.CompilationModules, keys.CompilationModuleError>> -> Result<keys.CompilationCodegenRequest, PreparedCodegenRequestError> {
+    catalog -> when {
+        None { Result<keys.CompilationCodegenRequest, PreparedCodegenRequestError>.Err(PreparedCodegenRequestError.NoCatalog) }
+        Some(captured) { captured -> when {
+                Err(error) { Result<keys.CompilationCodegenRequest, PreparedCodegenRequestError>.Err(PreparedCodegenRequestError.Catalog(error)) }
+                Ok(modules) {
+                    context.codegenTypeUniverseHash -> when {
+                        Err(error) { Result<keys.CompilationCodegenRequest, PreparedCodegenRequestError>.Err(PreparedCodegenRequestError.Types(error)) }
+                        Ok(universe) { context.codegenFunctionEmissions -> when {
+                                Err(error) { Result<keys.CompilationCodegenRequest, PreparedCodegenRequestError>.Err(PreparedCodegenRequestError.Functions(error)) }
+                                Ok(metadata) { modules -> keys.buildCompilationCodegenRequest(universe, metadata.emissions) -> when {
+                                        Err(error) { Result<keys.CompilationCodegenRequest, PreparedCodegenRequestError>.Err(PreparedCodegenRequestError.Request(error)) }
+                                        Ok(request) { Result<keys.CompilationCodegenRequest, PreparedCodegenRequestError>.Ok(request) }
+                                } }
+                        } }
+                    }
+                }
+        } }
+    }
+}
+
+preparedCachedUnit context: ref emitterContext.EmitContext, kind: Int, identity: Text, key: keys.CodegenKey -> Int {
+    context.codegenCache -> when {
+        None { -1 }
+        Some(cached) { cached -> codegenStore.find(kind, identity, key.interfaceHash, key.implementationHash) }
+    }
+}
+
+preparedCodegenBoundaryReused context: ref emitterContext.EmitContext, kind: Int -> Bool {
+    context.codegenRequest -> when {
+        None { false }
+        Some(request) {
+            kind == 0 -> if { request.prefix } else { request.suffix } => key
+            (context -> preparedCachedUnit(kind, "", key)) >= 0
+        }
+    }
+}
+
+emitPreparedCachedUnit context: ref emitterContext.EmitContext, kind: Int, identity: Text, key: keys.CodegenKey -> Bool uses Console {
+    context -> preparedCachedUnit(kind, identity, key) => index
+    index < 0 -> if { false -> return }
+    context.codegenCache -> when {
+        None { false }
+        Some(cached) {
+            "; sollang.codegen.reused" -> println
+            cached -> codegenStore.emitFragment(index)
+            true
+        }
+    }
+}
+
+beginPreparedCodegenBoundary context: ref emitterContext.EmitContext, kind: Int -> Unit uses Console {
+    context.codegenRequest -> when {
+        None { kind -> units.beginStreamedUnit("") }
+        Some(request) {
+            kind == 0 -> if { request.prefix } else { request.suffix } => key
+            kind -> units.beginKeyedStreamedUnit("", key.interfaceHash, key.implementationHash)
+            context -> emitPreparedCachedUnit(kind, "", key)
+                -> if { }
+        }
+    }
+}
+
+beginPreparedCodegenModule context: ref emitterContext.EmitContext, identity: Text, groups: ref units.FunctionGroups, group: Int -> Bool uses Console, Process {
+    context.codegenRequest -> when {
+        None { 1 -> units.beginStreamedUnit(identity)
+            false }
+        Some(request) {
+            request -> keys.requestModuleKey(identity) -> when {
+                Err(_) { process.exit(1)
+                    false -> return }
+                Ok(value) { value }
+            } => planned
+            context.codegenFunctionEmissions -> when {
+                Err(_) { process.exit(1)
+                    false -> return }
+                Ok(metadata) { planned -> keys.refineModuleEmissionKey(metadata.functions, groups.functions, groups.starts[group], groups.lengths[group]) -> when {
+                        Err(_) { process.exit(1)
+                            false -> return }
+                        Ok(key) {
+                            1 -> units.beginKeyedStreamedUnit(identity, key.interfaceHash, key.implementationHash)
+                            context -> emitPreparedCachedUnit(1, identity, key)
+                        }
+                } }
+            }
+        }
+    }
+}

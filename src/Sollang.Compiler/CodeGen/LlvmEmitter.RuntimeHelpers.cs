@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Text;
 using Sollang.Compiler.Diagnostics;
+using Sollang.Compiler.Shared;
 using Sollang.Compiler.Semantics;
 using Sollang.Compiler.Syntax;
 
@@ -10,16 +11,16 @@ internal sealed partial class LlvmEmitter
 {
     private void EmitMouseEventStreamAdapter()
     {
-        if (!_program.Types.TryResolve("sys.event.MouseEvent", out var mouseEventType)
+        if (!_program.Types.TryResolve("sys.input.mouse.Event", out var mouseEventType)
             || !_program.Types.IsStruct(mouseEventType))
         {
-            throw new SollangException("sys.event.mouseEvents requires sys.event.MouseEvent");
+            throw new SollangException("sys.input.mouse.Source.events requires sys.input.mouse.Event");
         }
         var definition = _program.Types.GetStruct(mouseEventType);
         if (definition.Fields.Count != 5
             || !_program.Types.IsEnum(definition.Fields[4].Type))
         {
-            throw new SollangException("sys.event.MouseEvent has an incompatible runtime layout");
+            throw new SollangException("sys.input.mouse.Event has an incompatible runtime layout");
         }
         var structType = LlvmStructType(mouseEventType);
         var enumType = LlvmEnumType(definition.Fields[4].Type);
@@ -63,6 +64,7 @@ internal sealed partial class LlvmEmitter
 
     private void EmitRuntimeHelpers()
     {
+        EmitFunctionBlock(NativeRuntimePolicy.LegacyReadFunction());
         EmitPlatformFunctionBlock(_platform.EmitIoPrimitives);
         EmitPlatformFunctionBlock(_platform.EmitFilePrimitives);
         if (_usesDirectoryTraversal)
@@ -123,291 +125,37 @@ internal sealed partial class LlvmEmitter
               ret i1 false
             }
 
-            define internal void @sollang_stream_heap_drop(ptr %context) #0 {
+            define internal void @sollang_stream_heap_drop(ptr %context, i1 %destroy) #0 {
             entry:
+              br i1 %destroy, label %release, label %done
+            release:
               call void @sollang_free(ptr %context)
+              br label %done
+            done:
               ret void
             }
 
             """);
         }
+        EmitFunctionBlock(NativeRuntimePolicy.MemoryFunctions());
+        EmitFunctionBlock(NativeRuntimePolicy.IntegerFormattingFunctions());
         EmitFunctionBlock("""
-            define dso_local ptr @memset(ptr %dest, i32 %value, i64 %count) #0 {
-            entry:
-              %byte = trunc i32 %value to i8
-              br label %loop
-
-            loop:
-              %i = phi i64 [ 0, %entry ], [ %next, %body ]
-              %active = icmp ult i64 %i, %count
-              br i1 %active, label %body, label %done
-
-            body:
-              %slot = getelementptr i8, ptr %dest, i64 %i
-              store i8 %byte, ptr %slot, align 1
-              %next = add i64 %i, 1
-              br label %loop
-
-            done:
-              ret ptr %dest
-            }
-
-            define dso_local ptr @memcpy(ptr %dest, ptr %source, i64 %count) #0 {
-            entry:
-              br label %loop
-
-            loop:
-              %i = phi i64 [ 0, %entry ], [ %next, %body ]
-              %active = icmp ult i64 %i, %count
-              br i1 %active, label %body, label %done
-
-            body:
-              %src_slot = getelementptr i8, ptr %source, i64 %i
-              %dst_slot = getelementptr i8, ptr %dest, i64 %i
-              %byte = load i8, ptr %src_slot, align 1
-              store i8 %byte, ptr %dst_slot, align 1
-              %next = add i64 %i, 1
-              br label %loop
-
-            done:
-              ret ptr %dest
-            }
-
-            define dso_local ptr @memmove(ptr %dest, ptr %source, i64 %count) #0 {
-            entry:
-              %same = icmp eq ptr %dest, %source
-              %empty = icmp eq i64 %count, 0
-              %done_early = or i1 %same, %empty
-              br i1 %done_early, label %done, label %choose_direction
-
-            choose_direction:
-              %forward = icmp ult ptr %dest, %source
-              br i1 %forward, label %forward_loop, label %backward_loop
-
-            forward_loop:
-              %forward_i = phi i64 [ 0, %choose_direction ], [ %forward_next, %forward_body ]
-              %forward_active = icmp ult i64 %forward_i, %count
-              br i1 %forward_active, label %forward_body, label %done
-
-            forward_body:
-              %forward_src = getelementptr i8, ptr %source, i64 %forward_i
-              %forward_dst = getelementptr i8, ptr %dest, i64 %forward_i
-              %forward_byte = load i8, ptr %forward_src, align 1
-              store i8 %forward_byte, ptr %forward_dst, align 1
-              %forward_next = add i64 %forward_i, 1
-              br label %forward_loop
-
-            backward_loop:
-              %backward_i = phi i64 [ %count, %choose_direction ], [ %backward_next, %backward_body ]
-              %backward_active = icmp ugt i64 %backward_i, 0
-              br i1 %backward_active, label %backward_body, label %done
-
-            backward_body:
-              %backward_next = sub i64 %backward_i, 1
-              %backward_src = getelementptr i8, ptr %source, i64 %backward_next
-              %backward_dst = getelementptr i8, ptr %dest, i64 %backward_next
-              %backward_byte = load i8, ptr %backward_src, align 1
-              store i8 %backward_byte, ptr %backward_dst, align 1
-              br label %backward_loop
-
-            done:
-              ret ptr %dest
-            }
-
-            define internal i64 @sollang_format_u64(ptr %dest, i64 %value) #0 {
-            entry:
-              br label %count
-
-            count:
-              %count_n = phi i64 [ %value, %entry ], [ %count_q, %count_more ]
-              %length = phi i64 [ 1, %entry ], [ %next_length, %count_more ]
-              %count_q = udiv i64 %count_n, 10
-              %count_done = icmp eq i64 %count_q, 0
-              br i1 %count_done, label %write_entry, label %count_more
-
-            count_more:
-              %next_length = add i64 %length, 1
-              br label %count
-
-            write_entry:
-              %last_index = sub i64 %length, 1
-              br label %write
-
-            write:
-              %write_n = phi i64 [ %value, %write_entry ], [ %write_q, %write ]
-              %index = phi i64 [ %last_index, %write_entry ], [ %previous_index, %write ]
-              %digit = urem i64 %write_n, 10
-              %write_q = udiv i64 %write_n, 10
-              %digit8 = trunc i64 %digit to i8
-              %ascii = add i8 %digit8, 48
-              %slot = getelementptr i8, ptr %dest, i64 %index
-              store i8 %ascii, ptr %slot, align 1
-              %previous_index = sub i64 %index, 1
-              %write_done = icmp eq i64 %write_q, 0
-              br i1 %write_done, label %return, label %write
-
-            return:
-              ret i64 %length
-            }
-
-            define internal i64 @sollang_format_i64(ptr %dest, i64 %value) #0 {
-            entry:
-              %negative = icmp slt i64 %value, 0
-              br i1 %negative, label %negative_value, label %positive_value
-
-            negative_value:
-              store i8 45, ptr %dest, align 1
-              %digits_dest = getelementptr i8, ptr %dest, i64 1
-              %magnitude = sub i64 0, %value
-              %negative_digits = call i64 @sollang_format_u64(ptr %digits_dest, i64 %magnitude)
-              %negative_length = add i64 %negative_digits, 1
-              ret i64 %negative_length
-
-            positive_value:
-              %positive_length = call i64 @sollang_format_u64(ptr %dest, i64 %value)
-              ret i64 %positive_length
-            }
-
             define internal i32 @sollang_write_u64(ptr %stdout, i64 %value, ptr %written) #0 {
             entry:
-              %buf = alloca [20 x i8], align 1
-              %end = getelementptr inbounds [20 x i8], ptr %buf, i64 0, i64 20
-              br label %digits
-
-            digits:
-              %n = phi i64 [ %value, %entry ], [ %q, %digits ]
-              %p = phi ptr [ %end, %entry ], [ %next, %digits ]
-              %digit = urem i64 %n, 10
-              %q = udiv i64 %n, 10
-              %next = getelementptr i8, ptr %p, i64 -1
-              %digit8 = trunc i64 %digit to i8
-              %ascii = add i8 %digit8, 48
-              store i8 %ascii, ptr %next, align 1
-              %done = icmp eq i64 %q, 0
-              br i1 %done, label %write, label %digits
-
-            write:
-              %start_int = ptrtoint ptr %next to i64
-              %end_int = ptrtoint ptr %end to i64
-              %len = sub i64 %end_int, %start_int
-              %ok = call i32 @sollang_write(ptr %stdout, ptr %next, i64 %len, ptr %written)
+              %buffer = alloca [20 x i8], align 1
+              %data = getelementptr inbounds [20 x i8], ptr %buffer, i64 0, i64 0
+              %length = call i64 @sollang_format_u64(ptr %data, i64 %value)
+              %ok = call i32 @sollang_write(ptr %stdout, ptr %data, i64 %length, ptr %written)
               ret i32 %ok
             }
 
             define internal i32 @sollang_write_i64(ptr %stdout, i64 %value, ptr %written) #0 {
             entry:
-              %negative = icmp slt i64 %value, 0
-              br i1 %negative, label %write_sign, label %write_digits
-
-            write_sign:
-              %sign = alloca i8, align 1
-              store i8 45, ptr %sign, align 1
-              %sign_ok = call i32 @sollang_write(ptr %stdout, ptr %sign, i64 1, ptr %written)
-              %magnitude = sub i64 0, %value
-              %digits_ok_negative = call i32 @sollang_write_u64(ptr %stdout, i64 %magnitude, ptr %written)
-              %negative_ok = and i32 %sign_ok, %digits_ok_negative
-              ret i32 %negative_ok
-
-            write_digits:
-              %digits_ok = call i32 @sollang_write_u64(ptr %stdout, i64 %value, ptr %written)
-              ret i32 %digits_ok
-            }
-
-            define internal %sollang.read_int_result @sollang_read_i64(ptr %stdin, ptr %read) #0 {
-            entry:
-              %buf = alloca [64 x i8], align 1
-              %ok = call i32 @sollang_read_stdin(ptr %stdin, ptr %buf, i64 64, ptr %read)
-              %read_ok = icmp ne i32 %ok, 0
-              br i1 %read_ok, label %prepare, label %fail
-
-            prepare:
-              %read32 = load i32, ptr %read, align 4
-              %len = zext i32 %read32 to i64
-              br label %skip
-
-            skip:
-              %skip_idx = phi i64 [ 0, %prepare ], [ %skip_next, %skip_ws ]
-              %skip_has = icmp ult i64 %skip_idx, %len
-              br i1 %skip_has, label %skip_char, label %fail
-
-            skip_char:
-              %skip_ptr = getelementptr inbounds [64 x i8], ptr %buf, i64 0, i64 %skip_idx
-              %skip_ch = load i8, ptr %skip_ptr, align 1
-              %skip_sp = icmp eq i8 %skip_ch, 32
-              %skip_tab = icmp eq i8 %skip_ch, 9
-              %skip_cr = icmp eq i8 %skip_ch, 13
-              %skip_lf = icmp eq i8 %skip_ch, 10
-              %skip_sp_tab = or i1 %skip_sp, %skip_tab
-              %skip_cr_lf = or i1 %skip_cr, %skip_lf
-              %skip_is_ws = or i1 %skip_sp_tab, %skip_cr_lf
-              br i1 %skip_is_ws, label %skip_ws, label %digit_entry
-
-            skip_ws:
-              %skip_next = add i64 %skip_idx, 1
-              br label %skip
-
-            digit_entry:
-              %first_ge = icmp uge i8 %skip_ch, 48
-              %first_le = icmp ule i8 %skip_ch, 57
-              %first_digit = and i1 %first_ge, %first_le
-              br i1 %first_digit, label %digits, label %fail
-
-            digits:
-              %digit_idx = phi i64 [ %skip_idx, %digit_entry ], [ %digit_next, %digit_continue ]
-              %value = phi i64 [ 0, %digit_entry ], [ %value_next, %digit_continue ]
-              %digit_has = icmp ult i64 %digit_idx, %len
-              br i1 %digit_has, label %digit_char, label %success
-
-            digit_char:
-              %digit_ptr = getelementptr inbounds [64 x i8], ptr %buf, i64 0, i64 %digit_idx
-              %digit_ch = load i8, ptr %digit_ptr, align 1
-              %digit_ge = icmp uge i8 %digit_ch, 48
-              %digit_le = icmp ule i8 %digit_ch, 57
-              %is_digit = and i1 %digit_ge, %digit_le
-              br i1 %is_digit, label %digit_continue, label %trail_entry
-
-            digit_continue:
-              %digit64 = zext i8 %digit_ch to i64
-              %digit_value = sub i64 %digit64, 48
-              %value_x10 = mul i64 %value, 10
-              %value_next = add i64 %value_x10, %digit_value
-              %digit_next = add i64 %digit_idx, 1
-              br label %digits
-
-            trail_entry:
-              br label %trail
-
-            trail:
-              %trail_idx = phi i64 [ %digit_idx, %trail_entry ], [ %trail_next, %trail_ws ]
-              %trail_has = icmp ult i64 %trail_idx, %len
-              br i1 %trail_has, label %trail_char, label %success
-
-            trail_char:
-              %trail_ptr = getelementptr inbounds [64 x i8], ptr %buf, i64 0, i64 %trail_idx
-              %trail_ch = load i8, ptr %trail_ptr, align 1
-              %trail_sp = icmp eq i8 %trail_ch, 32
-              %trail_tab = icmp eq i8 %trail_ch, 9
-              %trail_cr = icmp eq i8 %trail_ch, 13
-              %trail_lf = icmp eq i8 %trail_ch, 10
-              %trail_sp_tab = or i1 %trail_sp, %trail_tab
-              %trail_cr_lf = or i1 %trail_cr, %trail_lf
-              %trail_is_ws = or i1 %trail_sp_tab, %trail_cr_lf
-              br i1 %trail_is_ws, label %trail_ws, label %fail
-
-            trail_ws:
-              %trail_next = add i64 %trail_idx, 1
-              br label %trail
-
-            success:
-              %success_value = phi i64 [ %value, %digits ], [ %value, %trail ]
-              %success0 = insertvalue %sollang.read_int_result poison, i64 %success_value, 0
-              %success1 = insertvalue %sollang.read_int_result %success0, i32 1, 1
-              ret %sollang.read_int_result %success1
-
-            fail:
-              %fail0 = insertvalue %sollang.read_int_result poison, i64 0, 0
-              %fail1 = insertvalue %sollang.read_int_result %fail0, i32 0, 1
-              ret %sollang.read_int_result %fail1
+              %buffer = alloca [21 x i8], align 1
+              %data = getelementptr inbounds [21 x i8], ptr %buffer, i64 0, i64 0
+              %length = call i64 @sollang_format_i64(ptr %data, i64 %value)
+              %ok = call i32 @sollang_write(ptr %stdout, ptr %data, i64 %length, ptr %written)
+              ret i32 %ok
             }
 
             define internal i32 @sollang_copy_text_to_c_path(ptr %data, i64 %len, ptr %out) #0 {
@@ -434,6 +182,32 @@ internal sealed partial class LlvmEmitter
               ret i32 1
 
             fail:
+              ret i32 0
+            }
+
+            define internal i32 @sollang_file_path_has_no_nul(ptr %data, i64 %len) #0 {
+            entry:
+              br label %check
+
+            check:
+              %i = phi i64 [ 0, %entry ], [ %next, %advance ]
+              %done = icmp eq i64 %i, %len
+              br i1 %done, label %valid, label %read
+
+            read:
+              %src = getelementptr i8, ptr %data, i64 %i
+              %ch = load i8, ptr %src, align 1
+              %is_nul = icmp eq i8 %ch, 0
+              br i1 %is_nul, label %invalid, label %advance
+
+            advance:
+              %next = add i64 %i, 1
+              br label %check
+
+            valid:
+              ret i32 1
+
+            invalid:
               ret i32 0
             }
 

@@ -1,0 +1,72 @@
+import sollang.compiler.semantic.context as semanticContext
+
+main {
+    """"
+        import sample.api
+
+        main {
+            41 -> work => answer
+            answer -> println
+        }
+    """" => consumerSource
+
+    """"
+        namespace sample.api
+
+        public identity value: Int -> Int => value
+    """" => publicSource
+
+    """"
+        namespace sample.api
+
+        public work value: Int -> Int = intrinsic
+    """" => runtimeSource
+
+    """"
+        namespace sys.io
+
+        import sys.runtime as rt
+
+        # Console and standard-stream access are system I/O effects. Portable memory
+        # readers, writers, and buffers live in std.io.
+        public print value: Text -> Unit uses Console {
+            value -> rt.print
+        }
+
+        public println value: Text -> Unit uses Console {
+            value -> rt.println
+        }
+
+        public readInt prompt: Text -> Int uses Console {
+            prompt -> rt.readInt
+        }
+    """" => ioProvider
+    """"
+        namespace sys.runtime
+
+        public print value: Text -> Unit = intrinsic
+
+        public println value: Text -> Unit = intrinsic
+
+        public readInt prompt: Text -> Int = intrinsic
+
+        public eprint value: Text -> Unit = intrinsic
+
+        public eprintln value: Text -> Unit = intrinsic
+
+        # Makes every preceding stdout byte observable before a program performs a
+        # blocking read. Native targets report a failed operating-system flush.
+        public flushStandardOutput: -> Unit uses Console = intrinsic
+    """" => consoleProvider
+    [consumerSource, publicSource, runtimeSource, ioProvider, consoleProvider; ~]
+        -> semanticContext.prepare => prepared
+    0 => workCalls!
+    0 => failedCalls!
+    prepared.calls -> each call {
+        call.sourceModule == 0 and call.targetSourceModule == 2
+            -> if { workCalls! + 1 => workCalls! }
+        call.sourceModule == 0 and call.status != 0
+            -> if { failedCalls! + 1 => failedCalls! }
+    }
+    "runtime-fragment=$(workCalls!),failed=$(failedCalls!)" -> println
+}

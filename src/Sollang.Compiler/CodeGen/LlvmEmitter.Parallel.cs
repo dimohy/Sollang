@@ -1,6 +1,7 @@
 using System.Globalization;
 using Sollang.Compiler.Diagnostics;
 using Sollang.Compiler.Semantics;
+using Sollang.Compiler.Shared;
 using Sollang.Compiler.Syntax;
 
 namespace Sollang.Compiler.CodeGen;
@@ -24,6 +25,7 @@ internal sealed partial class LlvmEmitter
                 _currentFunction = function;
                 _currentFunctions = FunctionScope(function);
                 CollectParallelCallbacks(function.BlockBody);
+                if (function.Body is not null) CollectParallelCallbacks(function.Body);
             }
         }
         finally
@@ -47,10 +49,78 @@ internal sealed partial class LlvmEmitter
             }
             if (statement is not BlockFunctionCallStatement block)
             {
+                switch (statement)
+                {
+                    case BindingStatement binding: CollectParallelCallbacks(binding.Value); break;
+                    case ExpressionStatement expression: CollectParallelCallbacks(expression.Expression); break;
+                    case ReturnStatement { Value: { } value }: CollectParallelCallbacks(value); break;
+                    case IndexAssignmentStatement assignment:
+                        CollectParallelCallbacks(assignment.Index);
+                        CollectParallelCallbacks(assignment.Value);
+                        break;
+                    case FieldAssignmentStatement assignment: CollectParallelCallbacks(assignment.Value); break;
+                    case GuardLoopControlStatement guard: CollectParallelCallbacks(guard.Condition); break;
+                }
                 continue;
             }
 
             CollectParallelCallback(block);
+        }
+    }
+
+    private void CollectParallelCallbacks(BlockBody? block)
+    {
+        if (block is null) return;
+        CollectParallelCallbacks(block.Statements);
+        if (block.Value is not null) CollectParallelCallbacks(block.Value);
+    }
+
+    private void CollectParallelCallbacks(Expression expression)
+    {
+        switch (expression)
+        {
+            case IfExpression conditional:
+                CollectParallelCallbacks(conditional.Condition);
+                CollectParallelCallbacks(conditional.Then);
+                CollectParallelCallbacks(conditional.Else);
+                break;
+            case WhenExpression selection:
+                if (selection.Subject is not null) CollectParallelCallbacks(selection.Subject);
+                foreach (var arm in selection.Arms)
+                {
+                    CollectParallelCallbacks(arm.Condition);
+                    CollectParallelCallbacks(arm.Body);
+                }
+                CollectParallelCallbacks(selection.Else);
+                break;
+            case EnumMatchExpression selection:
+                CollectParallelCallbacks(selection.Subject);
+                foreach (var arm in selection.Arms)
+                {
+                    if (arm.Condition is not null) CollectParallelCallbacks(arm.Condition);
+                    CollectParallelCallbacks(arm.Body);
+                }
+                CollectParallelCallbacks(selection.Else);
+                break;
+            case FoldExpression fold:
+                CollectParallelCallbacks(fold.Source);
+                CollectParallelCallbacks(fold.Initial);
+                CollectParallelCallbacks(fold.Body);
+                break;
+            default:
+                IEnumerable<Expression> children = expression switch
+                {
+                    FlowExpression flow => new[] { flow.Source }.Concat(flow.Targets.SelectMany(target => target.Arguments)),
+                    TapExpression tap => new[] { tap.Source }.Concat(tap.Targets.SelectMany(target => target.Arguments)),
+                    BranchExpression branch => new[] { branch.Source }.Concat(branch.Arms.SelectMany(arm => arm.Targets).SelectMany(target => target.Arguments)),
+                    StreamJoinExpression join => [join.Source],
+                    CallExpression call => call.Arguments,
+                    FieldAccessExpression field => [field.Source],
+                    CompileTimeEachExpression each => new[] { each.Source, each.Selector, each.DictionaryValueSelector }.OfType<Expression>(),
+                    _ => ExpressionChildren(expression)
+                };
+                foreach (var child in children) CollectParallelCallbacks(child);
+                break;
         }
     }
 
@@ -145,8 +215,17 @@ internal sealed partial class LlvmEmitter
             : specialization.ReturnType == BoundType.DynamicIntArray
                 ? 4
                 : _program.Types.GetDynamicArray(specialization.ReturnType).ElementAlignment;
+        if (!_program.StableCallSiteIdentities.TryGetValue(block, out var callSiteIdentity))
+        {
+            throw new SollangException("parallel callback has no stable call-site identity");
+        }
         var callbackName = "sollang_parallel_callback_"
-            + _parallelCallbacks.Count.ToString(CultureInfo.InvariantCulture);
+            + LlvmCodegenUnit.SymbolIdentity(callSiteIdentity);
+        if (_parallelCallbacks.Values.Any(callback => callback.Name == callbackName))
+        {
+            throw new SollangException(
+                $"duplicate parallel callback identity for '{callSiteIdentity}'");
+        }
         var captures = CapturedBindingsForFunction(target);
         var additionalArguments = additionalArgumentExpressions
             .Zip(
@@ -217,13 +296,15 @@ internal sealed partial class LlvmEmitter
         EmitFunctionLine("  %sink_value = ptrtoint ptr %sink to i64");
         EmitFunctionLine("  %sink_tagged_value = or i64 %sink_value, 1");
         EmitFunctionLine("  %sink_stdout = inttoptr i64 %sink_tagged_value to ptr");
-        EmitFunctionLine("  %written_slot = getelementptr %sollang.compute_group, ptr %group, i32 0, i32 8");
-        EmitFunctionLine("  %written = load ptr, ptr %written_slot, align 8");
+        EmitFunctionLine("  %written = alloca i32, align 4");
+        EmitFunctionLine("  store i32 0, ptr %written, align 4");
         EmitFunctionLine("  %read_slot = getelementptr %sollang.compute_group, ptr %group, i32 0, i32 9");
         EmitFunctionLine("  %read = load ptr, ptr %read_slot, align 8");
         EmitFunctionLine("  %ok_state_slot = getelementptr %sollang.compute_group, ptr %group, i32 0, i32 10");
         EmitFunctionLine("  %ok_state = load ptr, ptr %ok_state_slot, align 8");
-        EmitFunctionLine($"  %mapped = call {LlvmType(resultType)} {SymbolForFunction(target)}(ptr %stdin, ptr %sink_stdout, ptr %written, ptr %read, ptr %ok_state, {string.Join(", ", captureArguments)})");
+        var runtimeArguments = string.Join(", ", FunctionRuntimeContext.Arguments(
+            static slot => slot == FunctionRuntimeContextSlot.stdout ? "%sink_stdout" : $"%{slot}"));
+        EmitFunctionLine($"  %mapped = call {LlvmType(resultType)} {SymbolForFunction(target)}({runtimeArguments}, {string.Join(", ", captureArguments)})");
         EmitFunctionLine("  %output_slot = getelementptr %sollang.compute_group, ptr %group, i32 0, i32 2");
         EmitFunctionLine("  %output = load ptr, ptr %output_slot, align 8");
         EmitFunctionLine($"  %output_offset = mul i64 %index, {outputSize.ToString(CultureInfo.InvariantCulture)}");

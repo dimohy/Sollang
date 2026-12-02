@@ -13,8 +13,13 @@ namespace Sollang.Compiler.Cli;
 
 internal static class CompilerApp
 {
+    private static StringComparer SourcePathComparer => OperatingSystem.IsWindows()
+        ? StringComparer.OrdinalIgnoreCase
+        : StringComparer.Ordinal;
+
     public static int Run(string[] args)
     {
+        Console.OutputEncoding = new UTF8Encoding(false);
         try
         {
             if (args is ["--version"] or ["-v"])
@@ -39,6 +44,10 @@ internal static class CompilerApp
             if (args is ["format", ..])
             {
                 return SourceFormatter.Run(args[1..]);
+            }
+            if (args is ["selfhost-sync", ..])
+            {
+                return SelfHostPolicyCompiler.Run(args[1..]);
             }
             if (args is ["language-server", ..])
             {
@@ -170,6 +179,7 @@ internal static class CompilerApp
 
     private static void Build(CliOptions options)
     {
+        SelfHostPolicyCompiler.CheckGeneratedInputs(options.SourcePaths);
         var toolchain = LlvmToolchain.From(options.LlvmHome);
         Directory.CreateDirectory(Path.GetDirectoryName(options.OutputPath)
             ?? Directory.GetCurrentDirectory());
@@ -322,52 +332,30 @@ internal static class CompilerApp
         LlvmToolchain toolchain,
         LlvmCodegenOutput codegenOutput)
     {
-        var workDir = Path.Combine(
-            Path.GetDirectoryName(Path.GetFullPath(options.OutputPath))
-                ?? Directory.GetCurrentDirectory(),
-            Path.GetFileNameWithoutExtension(options.OutputPath) + ".slg-tmp");
-
-        if (Directory.Exists(workDir))
+        using var transaction = new NativeOutputTransaction(options.OutputPath);
+        using (var writer = new StreamWriter(
+            transaction.LlvmStagePath,
+            append: false,
+            new UTF8Encoding(encoderShouldEmitUTF8Identifier: false)))
         {
-            Directory.Delete(workDir, recursive: true);
+            codegenOutput.CopyTo(new TextWriterOutputSink(writer));
         }
-
-        Directory.CreateDirectory(workDir);
-
-        try
-        {
-            var llPath = Path.Combine(workDir, Path.GetFileNameWithoutExtension(options.OutputPath) + ".ll");
-            using (var writer = new StreamWriter(
-                llPath,
-                append: false,
-                new UTF8Encoding(encoderShouldEmitUTF8Identifier: false)))
-            {
-                codegenOutput.CopyTo(new TextWriterOutputSink(writer));
-            }
-            LinkLlvmIr(options, toolchain, llPath, workDir);
-
-            if (options.KeepTemps)
-            {
-                var keptLlPath = Path.ChangeExtension(options.OutputPath, ".ll");
-                File.Copy(llPath, keptLlPath, overwrite: true);
-            }
-        }
-        finally
-        {
-            if (!options.KeepTemps && Directory.Exists(workDir))
-            {
-                Directory.Delete(workDir, recursive: true);
-            }
-        }
+        LinkLlvmIr(options, toolchain, transaction.LlvmStagePath,
+            transaction.ExecutableStagePath, transaction.WorkDirectory);
+        transaction.Publish(options.KeepTemps);
     }
 
     private static void WriteKeptLlvm(string outputPath, LlvmCodegenOutput codegenOutput)
     {
-        using var writer = new StreamWriter(
-            Path.ChangeExtension(outputPath, ".ll"),
+        using var transaction = new NativeOutputTransaction(outputPath);
+        using (var writer = new StreamWriter(
+            transaction.LlvmStagePath,
             append: false,
-            new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
-        codegenOutput.CopyTo(new TextWriterOutputSink(writer));
+            new UTF8Encoding(encoderShouldEmitUTF8Identifier: false)))
+        {
+            codegenOutput.CopyTo(new TextWriterOutputSink(writer));
+        }
+        transaction.PublishLlvmOnly();
     }
 
     internal static void CompileStandalone(CliOptions options, SollangProgram program)
@@ -387,45 +375,21 @@ internal static class CompilerApp
         LlvmToolchain toolchain,
         BoundProgram program)
     {
-        var workDir = Path.Combine(
-            Path.GetDirectoryName(Path.GetFullPath(options.OutputPath))
-                ?? Directory.GetCurrentDirectory(),
-            Path.GetFileNameWithoutExtension(options.OutputPath) + ".slg-tmp");
-
-        if (Directory.Exists(workDir))
+        using var transaction = new NativeOutputTransaction(options.OutputPath);
+        using (var writer = new StreamWriter(
+            transaction.LlvmStagePath,
+            append: false,
+            new UTF8Encoding(encoderShouldEmitUTF8Identifier: false)))
         {
-            Directory.Delete(workDir, recursive: true);
+            LlvmIrGenerator.WriteProgram(
+                program,
+                options.Target,
+                writer,
+                options.OutputKind == CompilationOutputKind.SharedLibrary);
         }
-
-        Directory.CreateDirectory(workDir);
-        try
-        {
-            var llPath = Path.Combine(workDir, Path.GetFileNameWithoutExtension(options.OutputPath) + ".ll");
-            using (var writer = new StreamWriter(
-                llPath,
-                append: false,
-                new UTF8Encoding(encoderShouldEmitUTF8Identifier: false)))
-            {
-                LlvmIrGenerator.WriteProgram(
-                    program,
-                    options.Target,
-                    writer,
-                    options.OutputKind == CompilationOutputKind.SharedLibrary);
-            }
-            LinkLlvmIr(options, toolchain, llPath, workDir);
-
-            if (options.KeepTemps)
-            {
-                File.Copy(llPath, Path.ChangeExtension(options.OutputPath, ".ll"), overwrite: true);
-            }
-        }
-        finally
-        {
-            if (!options.KeepTemps && Directory.Exists(workDir))
-            {
-                Directory.Delete(workDir, recursive: true);
-            }
-        }
+        LinkLlvmIr(options, toolchain, transaction.LlvmStagePath,
+            transaction.ExecutableStagePath, transaction.WorkDirectory);
+        transaction.Publish(options.KeepTemps);
     }
 
     private static void PrintOutput(string outputPath)
@@ -450,14 +414,15 @@ internal static class CompilerApp
         return code.StartsWith('N') ? "note" : "warning";
     }
 
-    private static void LinkLlvmIr(CliOptions options, LlvmToolchain toolchain, string llPath, string workDir)
+    private static void LinkLlvmIr(CliOptions options, LlvmToolchain toolchain,
+        string llPath, string executableStagePath, string workDir)
     {
         switch (options.Target)
         {
             case CompilationTarget.WindowsX64:
-                new WindowsLinker(toolchain).LinkLlvmIr(
+                new WindowsLinker(toolchain) { MaximumWorkers = options.Jobs }.LinkLlvmIr(
                     llPath,
-                    options.OutputPath,
+                    executableStagePath,
                     workDir,
                     options.OptimizationLevel,
                     options.OutputKind == CompilationOutputKind.SharedLibrary);
@@ -465,13 +430,13 @@ internal static class CompilerApp
             case CompilationTarget.LinuxX64:
                 new WslLinuxLinker(toolchain).LinkLlvmIr(
                     llPath,
-                    options.OutputPath,
+                    executableStagePath,
                     workDir,
                     options.OptimizationLevel,
                     options.OutputKind == CompilationOutputKind.SharedLibrary);
                 break;
             case CompilationTarget.Wasm32Browser:
-                new WasmBrowserLinker(toolchain).LinkLlvmIr(llPath, options.OutputPath, workDir, options.OptimizationLevel);
+                new WasmBrowserLinker(toolchain).LinkLlvmIr(llPath, executableStagePath, workDir, options.OptimizationLevel);
                 break;
             default:
                 throw new SollangException($"unsupported target '{options.Target}'");
@@ -483,8 +448,9 @@ internal static class CompilerApp
         ProjectBuild? project,
         CompilationTarget target)
     {
+        SelfHostPolicyCompiler.CheckGeneratedInputs(sourcePaths);
         var standardLibrary = LoadStandardLibrary(sourcePaths[0]);
-        var sourcePrograms = LoadUserPrograms(sourcePaths, project, target);
+        var sourcePrograms = LoadUserPrograms(sourcePaths, project, target, standardLibrary);
         var modules = standardLibrary
             .Concat(sourcePrograms)
             .Where(static source => source.ModuleName.Length > 0)
@@ -504,7 +470,7 @@ internal static class CompilerApp
         }
 
         var program = new SollangProgram(
-            [],
+            executableFiles.Length == 1 ? executableFiles[0].Program.NamespacePath : [],
             [],
             standardLibrary.SelectMany(static source => source.Program.Structs)
                 .Concat(sourcePrograms.SelectMany(static source => source.Program.Structs))
@@ -518,7 +484,13 @@ internal static class CompilerApp
             standardLibrary.SelectMany(static source => source.Program.Functions)
                 .Concat(sourcePrograms.SelectMany(static source => source.Program.Functions))
                 .ToArray(),
-            sourcePrograms.SelectMany(static source => source.Program.Statements).ToArray());
+            sourcePrograms.SelectMany(static source => source.Program.Statements).ToArray(),
+            Implementations: standardLibrary.SelectMany(static source => source.Program.Implementations ?? [])
+                .Concat(sourcePrograms.SelectMany(static source => source.Program.Implementations ?? []))
+                .ToArray(),
+            StyleNotes: standardLibrary.SelectMany(static source => source.Program.StyleNotes ?? [])
+                .Concat(sourcePrograms.SelectMany(static source => source.Program.StyleNotes ?? []))
+                .ToArray());
         return new LoadedCompilation(program, standardLibrary.Concat(sourcePrograms).ToArray());
     }
 
@@ -647,7 +619,7 @@ internal static class CompilerApp
     {
         foreach (var function in source.Program.Functions)
         {
-            if ((function.IsPublic || source.IsStandardLibrary)
+            if (function.IsPublic
                 && TryGetDirectSymbolName(source.ModuleName, function.Name, out var name))
             {
                 yield return (name, function.Name.Split('.'));
@@ -689,11 +661,27 @@ internal static class CompilerApp
     private static IReadOnlyList<CompilationSource> LoadUserPrograms(
         IReadOnlyList<string> sourcePaths,
         ProjectBuild? project,
-        CompilationTarget target)
+        CompilationTarget target,
+        IReadOnlyList<CompilationSource> standardLibrary)
     {
-        var loadedByPath = new Dictionary<string, CompilationSource>(StringComparer.OrdinalIgnoreCase);
+        // Explicit manifests may include ambient stdlib files. Preserve their
+        // standard-library identity and parse each normalized source path once.
+        var standardLibraryPaths = standardLibrary
+            .Select(static source => Path.GetFullPath(source.Path))
+            .ToHashSet(SourcePathComparer);
+        var explicitPaths = sourcePaths
+            .Select(Path.GetFullPath)
+            .Where(path => !standardLibraryPaths.Contains(path))
+            .Distinct(SourcePathComparer)
+            .ToArray();
+        if (explicitPaths.Length == 0)
+        {
+            return [];
+        }
+
+        var loadedByPath = new Dictionary<string, CompilationSource>(SourcePathComparer);
         var modules = new Dictionary<string, CompilationSource>(StringComparer.Ordinal);
-        foreach (var sourcePath in sourcePaths)
+        foreach (var sourcePath in explicitPaths)
         {
             AddSource(
                 Path.GetFullPath(sourcePath),
@@ -713,16 +701,16 @@ internal static class CompilerApp
 
         var root = roots.Length == 1
             ? roots[0]
-            : loadedByPath[Path.GetFullPath(sourcePaths[0])];
+            : loadedByPath[explicitPaths[0]];
         var moduleRoot = Path.GetDirectoryName(root.Path)
             ?? Directory.GetCurrentDirectory();
         var packagesByName = project?.Packages.ToDictionary(
             static package => package.Manifest.Name,
             StringComparer.Ordinal)
             ?? new Dictionary<string, ProjectPackage>(StringComparer.Ordinal);
-        var states = new Dictionary<string, ModuleVisitState>(StringComparer.OrdinalIgnoreCase);
+        var states = new Dictionary<string, ModuleVisitState>(SourcePathComparer);
         VisitImports(root, moduleRoot, packagesByName, target, loadedByPath, modules, states, []);
-        foreach (var sourcePath in sourcePaths)
+        foreach (var sourcePath in explicitPaths)
         {
             var explicitSource = loadedByPath[Path.GetFullPath(sourcePath)];
             if (!ReferenceEquals(explicitSource, root))
@@ -910,11 +898,26 @@ internal static class CompilerApp
             var parsed = ParseSourceFile(path, isStandardLibrary: true);
             var program = parsed.Program;
             var actualModule = ModuleName(program);
-            if (!string.Equals(actualModule, expectedModule, StringComparison.Ordinal))
+            var isRuntimeAbiFragment = IsRuntimeAbiFragment(relativePath);
+            if (!string.Equals(actualModule, expectedModule, StringComparison.Ordinal)
+                && !isRuntimeAbiFragment)
             {
                 throw new SollangException(
                     $"standard library file '{path}' declares namespace '{actualModule}' "
                     + $"but its path requires '{expectedModule}'");
+            }
+            if (isRuntimeAbiFragment)
+            {
+                var contractPath = Path.Combine(
+                    standardLibraryRoot,
+                    Path.Combine(actualModule.Split('.')) + ".slg");
+                if (!string.Equals(actualModule, "sys.runtime", StringComparison.Ordinal)
+                    && !File.Exists(contractPath))
+                {
+                    throw new SollangException(
+                        $"runtime ABI fragment '{path}' declares namespace '{actualModule}' "
+                        + $"without public contract source '{contractPath}'");
+                }
             }
             if (program.Statements.Count > 0)
             {
@@ -923,12 +926,17 @@ internal static class CompilerApp
             }
             if (modules.TryGetValue(actualModule, out var duplicatePath))
             {
-                throw new SollangException(
-                    $"standard library module '{actualModule}' is declared by both "
-                    + $"'{duplicatePath}' and '{path}'");
+                if (!isRuntimeAbiFragment)
+                {
+                    throw new SollangException(
+                        $"standard library module '{actualModule}' is declared by both "
+                        + $"'{duplicatePath}' and '{path}'");
+                }
             }
-
-            modules.Add(actualModule, path);
+            else
+            {
+                modules.Add(actualModule, path);
+            }
             sources.Add(new CompilationSource(
                 path,
                 program,
@@ -938,6 +946,13 @@ internal static class CompilerApp
         }
 
         return sources;
+    }
+
+    private static bool IsRuntimeAbiFragment(string relativePath)
+    {
+        var normalized = relativePath.Replace(Path.DirectorySeparatorChar, '/');
+        return normalized.StartsWith("sys/runtime/", StringComparison.Ordinal)
+            && normalized.EndsWith(".slg", StringComparison.Ordinal);
     }
 
     internal static IReadOnlyList<string> DiscoverStandardLibraryPaths(string sourcePath)
@@ -983,14 +998,16 @@ internal static class CompilerApp
         IReadOnlyDictionary<string, IReadOnlyList<OpenImportCandidate>>? openImports = null)
     {
         var sourceBytes = File.ReadAllBytes(path);
-        using var stream = new MemoryStream(sourceBytes, writable: false);
-        using var reader = new StreamReader(
-            stream,
-            new UTF8Encoding(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true),
-            detectEncodingFromByteOrderMarks: true);
-        var sourceText = reader.ReadToEnd();
+        var sourceText = Utf8SourceDecoder.Decode(sourceBytes);
         var tokens = new Lexer(sourceText).Lex();
-        return new ParsedSource(new Parser(tokens, isStandardLibrary, openImports).Parse(), sourceBytes);
+        try
+        {
+            return new ParsedSource(new Parser(tokens, isStandardLibrary, openImports).Parse(), sourceBytes);
+        }
+        catch (SollangException exception)
+        {
+            throw new SollangException($"{path}: {exception.Message}");
+        }
     }
 
     private static ParsedSource ExpandNativeLibraries(
@@ -1019,7 +1036,8 @@ internal static class CompilerApp
                 throw new SollangException(
                     $"{import.Line}:{import.Column}: library alias '{import.Alias}' already exists");
             }
-            var loaded = SollangLibraryManifest.Load(import, sourcePath, target);
+            var loaded = SollangLibraryManifest.Load(
+                import, sourcePath, target, string.Join('.', parsed.Program.NamespacePath));
             functions.AddRange(loaded.Functions);
             inputs.Add(loaded.Input);
         }

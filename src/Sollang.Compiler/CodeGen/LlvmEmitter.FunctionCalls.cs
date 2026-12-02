@@ -3,6 +3,7 @@ using System.Numerics;
 using System.Text;
 using Sollang.Compiler.Diagnostics;
 using Sollang.Compiler.Semantics;
+using Sollang.Compiler.Shared;
 using Sollang.Compiler.Syntax;
 
 namespace Sollang.Compiler.CodeGen;
@@ -40,7 +41,11 @@ internal sealed partial class LlvmEmitter
                     out var resolvedReceiver)
                 && CanonicalFunctionName(method) == CanonicalFunctionName(function))
             {
-                function = method;
+                // Keep the concrete specialization selected by semantic
+                // resolution. Lexical lookup is needed only to recover the
+                // implicit receiver; replacing the specialization with its
+                // generic declaration can inline an early return into a
+                // caller with a different Result success type.
                 methodReceiverName = resolvedReceiver;
             }
         }
@@ -66,6 +71,7 @@ internal sealed partial class LlvmEmitter
 
         if (function.Kind is BoundFunctionKind.RuntimePrint
             or BoundFunctionKind.RuntimePrintLine
+            or BoundFunctionKind.RuntimePrintError
             or BoundFunctionKind.RuntimePrintErrorLine)
         {
             if (function.Kind == BoundFunctionKind.RuntimePrintLine
@@ -80,7 +86,8 @@ internal sealed partial class LlvmEmitter
                 throw new SollangException($"{path} expects exactly one argument");
             }
 
-            var standardError = function.Kind == BoundFunctionKind.RuntimePrintErrorLine;
+            var standardError = function.Kind is BoundFunctionKind.RuntimePrintError
+                or BoundFunctionKind.RuntimePrintErrorLine;
             _mainOk = EmitPrintArgument(expression.Arguments[0], _mainOk, standardError);
             if (function.Kind is BoundFunctionKind.RuntimePrintLine
                 or BoundFunctionKind.RuntimePrintErrorLine)
@@ -114,14 +121,21 @@ internal sealed partial class LlvmEmitter
             return EmitRuntimeFlushStandardOutputIntrinsic();
         }
 
-        if (function.Kind == BoundFunctionKind.RuntimeNowMillis)
+        if (function.Kind is BoundFunctionKind.RuntimeNowMillis
+            or BoundFunctionKind.RuntimeUtcNowMillis
+            or BoundFunctionKind.RuntimeMonotonicSuspendPolicy)
         {
             if (expression.Arguments.Count != 0)
             {
                 throw new SollangException($"{path} does not accept arguments");
             }
 
-            return EmitRuntimeNowMillisIntrinsic(path);
+            return function.Kind switch
+            {
+                BoundFunctionKind.RuntimeUtcNowMillis => EmitRuntimeUtcNowMillisIntrinsic(path),
+                BoundFunctionKind.RuntimeMonotonicSuspendPolicy => EmitRuntimeMonotonicSuspendPolicyIntrinsic(path),
+                _ => EmitRuntimeNowMillisIntrinsic(path)
+            };
         }
 
         if (function.Kind == BoundFunctionKind.RuntimeRangeStream)
@@ -135,14 +149,13 @@ internal sealed partial class LlvmEmitter
 
         if (function.Kind == BoundFunctionKind.RuntimeMouseEvents)
         {
-            if (expression.Arguments.Count != 2)
+            if (expression.Arguments.Count != 1)
             {
-                throw new SollangException($"{path} expects capacity and overflow arguments");
+                throw new SollangException($"{path} expects exactly one Source argument");
             }
             return EmitRuntimeMouseEvents(
                 function,
                 EmitExpression(expression.Arguments[0]),
-                EmitExpression(expression.Arguments[1]),
                 path);
         }
 
@@ -292,6 +305,16 @@ internal sealed partial class LlvmEmitter
             return EmitRuntimeOpenFile(function, EmitExpression(expression.Arguments[0]));
         }
 
+        if (function.Kind is BoundFunctionKind.RuntimeCreateExclusiveFile
+            or BoundFunctionKind.RuntimeRemoveFile)
+        {
+            if (expression.Arguments.Count != 1)
+            {
+                throw new SollangException($"{path} expects exactly one Text path");
+            }
+            return EmitRuntimeFilePathStatus(function, EmitExpression(expression.Arguments[0]));
+        }
+
         if (function.Kind == BoundFunctionKind.RuntimeReadDirectory)
         {
             if (expression.Arguments.Count != 1)
@@ -310,13 +333,15 @@ internal sealed partial class LlvmEmitter
             return EmitRuntimeCreateDirectory(function, EmitExpression(expression.Arguments[0]));
         }
 
-        if (function.Kind == BoundFunctionKind.RuntimePathQuery)
+        if (function.Kind is BoundFunctionKind.RuntimePathQuery or BoundFunctionKind.RuntimePathAbsolute)
         {
             if (expression.Arguments.Count != 1)
             {
                 throw new SollangException($"{path} expects exactly one Path argument");
             }
-            return EmitRuntimePathQuery(function, EmitExpression(expression.Arguments[0]));
+            return function.Kind == BoundFunctionKind.RuntimePathAbsolute
+                ? EmitRuntimePathAbsolute(function, EmitExpression(expression.Arguments[0]))
+                : EmitRuntimePathQuery(function, EmitExpression(expression.Arguments[0]));
         }
 
         if (function.Kind is BoundFunctionKind.RuntimeSyncFile
@@ -410,13 +435,57 @@ internal sealed partial class LlvmEmitter
             or BoundFunctionKind.RuntimeSocketAccept
             or BoundFunctionKind.RuntimeSocketConnect
             or BoundFunctionKind.RuntimeSocketReceive
+            or BoundFunctionKind.RuntimeSocketReceiveAppend
+            or BoundFunctionKind.RuntimeSocketReceiveVectored
+            or BoundFunctionKind.RuntimeSocketPeek
             or BoundFunctionKind.RuntimeSocketSend
+            or BoundFunctionKind.RuntimeSocketSendRange
+            or BoundFunctionKind.RuntimeSocketSendVectored
+            or BoundFunctionKind.RuntimeSocketTryClone
             or BoundFunctionKind.RuntimeSocketSendText
             or BoundFunctionKind.RuntimeSocketShutdown
             or BoundFunctionKind.RuntimeSocketBindDatagram
             or BoundFunctionKind.RuntimeSocketLocalPort
+            or BoundFunctionKind.RuntimeSocketLocalEndpoint
+            or BoundFunctionKind.RuntimeSocketRemoteEndpoint
+            or BoundFunctionKind.RuntimeSocketSetNoDelay
+            or BoundFunctionKind.RuntimeSocketNoDelay
+            or BoundFunctionKind.RuntimeSocketSetKeepAlive
+            or BoundFunctionKind.RuntimeSocketKeepAlive
+            or BoundFunctionKind.RuntimeSocketSetLinger
+            or BoundFunctionKind.RuntimeSocketLinger
+            or BoundFunctionKind.RuntimeSocketSetReadTimeout
+            or BoundFunctionKind.RuntimeSocketReadTimeout
+            or BoundFunctionKind.RuntimeSocketSetWriteTimeout
+            or BoundFunctionKind.RuntimeSocketWriteTimeout
             or BoundFunctionKind.RuntimeSocketSendTo
-            or BoundFunctionKind.RuntimeSocketReceiveFrom))
+            or BoundFunctionKind.RuntimeSocketReceiveFrom
+            or BoundFunctionKind.RuntimeSocketPeekFrom
+            or BoundFunctionKind.RuntimeSocketClose
+            or BoundFunctionKind.RuntimeSocketSetNonblocking
+            or BoundFunctionKind.RuntimeSocketPoll
+            or BoundFunctionKind.RuntimeSocketReactorWait
+            or BoundFunctionKind.RuntimeSocketCompletionCreate
+            or BoundFunctionKind.RuntimeSocketCompletionRegisterStream
+            or BoundFunctionKind.RuntimeSocketCompletionRemoveStream
+            or BoundFunctionKind.RuntimeSocketCompletionSubmit
+            or BoundFunctionKind.RuntimeSocketCompletionCancel
+            or BoundFunctionKind.RuntimeSocketCompletionDequeue
+            or BoundFunctionKind.RuntimeSocketCompletionClose
+            or BoundFunctionKind.RuntimeDiagnosticSessionStart
+            or BoundFunctionKind.RuntimeDiagnosticSessionTrack
+            or BoundFunctionKind.RuntimeDiagnosticSessionSnapshot
+            or BoundFunctionKind.RuntimeDiagnosticSessionClose
+            or BoundFunctionKind.RuntimeDnsLookup
+            or BoundFunctionKind.RuntimeRunProcess
+            or BoundFunctionKind.RuntimeRunProcessToFile
+            or BoundFunctionKind.RuntimeCollectProcess
+            or BoundFunctionKind.RuntimeSpawnProcess
+            or BoundFunctionKind.RuntimeWaitProcess
+            or BoundFunctionKind.RuntimePollChildProcess
+            or BoundFunctionKind.RuntimeKillChildProcess
+            or BoundFunctionKind.RuntimeChildProcessId
+            or BoundFunctionKind.RuntimeProcessIdValue))
         {
             throw new SollangException($"unsupported runtime function kind '{function.Kind}'");
         }
@@ -431,8 +500,8 @@ internal sealed partial class LlvmEmitter
                     $"method '{path}' expects {additionalParameterCount} additional argument(s)");
             }
 
-            argument = ResolveLocal(methodReceiverName);
-            EnsureFunctionArgumentRuntimeType(argument, function.InputType!.Value, path);
+            argument = EmitPrimaryFunctionCallArgument(
+                new NameExpression(methodReceiverName, expression.Line, expression.Column), function, path);
         }
         else if (function.InputType is null)
         {
@@ -450,31 +519,21 @@ internal sealed partial class LlvmEmitter
                     $"function '{path}' expects {1 + additionalParameterCount} argument(s)");
             }
 
-            if (function.InputOwnership == BoundFunctionInputOwnership.MutableBorrow)
-            {
-                argument = CreateMutableBorrowArgument(
-                    expression.Arguments[0],
-                    function.InputType!.Value,
-                    path,
-                    function.InputName ?? "it");
-            }
-            else if (_program.Types.IsReference(function.InputType.Value))
-            {
-                argument = CreateReadonlyReferenceArgument(
-                    expression.Arguments[0],
-                    function.InputType.Value,
-                    path);
-            }
-            else
-            {
-                argument = EmitFunctionArgumentExpression(
-                    expression.Arguments[0],
-                    function.InputType.Value);
-                EnsureFunctionArgumentRuntimeType(argument, function.InputType.Value, path);
-            }
+            argument = EmitPrimaryFunctionCallArgument(expression.Arguments[0], function, path);
         }
 
+        var borrowedTemporaries = new List<RuntimeValue>();
         var additionalArgumentOffset = methodReceiverName is not null || function.InputType is null ? 0 : 1;
+        if (additionalArgumentOffset > 0 && argument is not null
+            && function.InputOwnership == BoundFunctionInputOwnership.Default)
+            TrackReadonlyCallTemporary(expression.Arguments[0], argument, borrowedTemporaries);
+        var savedOwners = new List<(RuntimeValue Value, AsyncExpressionCarrier? Carrier)>();
+        PreserveAsyncCallOwners(borrowedTemporaries, savedOwners);
+        var savedArgument = argument is null ? null : PreserveAsyncExpressionValue(argument,
+            function.InputOwnership == BoundFunctionInputOwnership.Move
+                && additionalArgumentOffset > 0
+                && expression.Arguments[0] is not (NameExpression or FieldAccessExpression));
+        var savedAdditional = new List<AsyncExpressionCarrier?>();
         var additionalArguments = (function.AdditionalParameters ?? [])
             .Select((parameter, index) =>
             {
@@ -485,11 +544,26 @@ internal sealed partial class LlvmEmitter
                         ? CreateReadonlyReferenceArgument(argumentExpression, parameter.Type, path)
                     : EmitFunctionArgumentExpression(argumentExpression, parameter.Type);
                 EnsureFunctionArgumentRuntimeType(value, parameter.Type, path);
+                if (parameter.Ownership == BoundFunctionInputOwnership.Default)
+                    TrackReadonlyCallTemporary(argumentExpression, value, borrowedTemporaries);
+                PreserveAsyncCallOwners(borrowedTemporaries, savedOwners);
+                savedAdditional.Add(PreserveAsyncExpressionValue(value,
+                    parameter.Ownership == BoundFunctionInputOwnership.Move
+                        && argumentExpression is not (NameExpression or FieldAccessExpression)));
                 return value;
             })
             .ToArray();
+        if (argument is not null)
+            argument = RestoreAsyncExpressionValue(savedArgument, argument);
+        for (var index = 0; index < additionalArguments.Length; index++)
+            additionalArguments[index] = RestoreAsyncExpressionValue(savedAdditional[index], additionalArguments[index]);
+        RestoreAsyncCallOwners(borrowedTemporaries, savedOwners);
         var value = EmitFunctionCall(function, argument, additionalArguments);
         RemoveOwnedParameterArgumentsIfNeeded(function, expression.Arguments, additionalArgumentOffset);
+        if (methodReceiverName is not null && FunctionConsumesOwnedHeapInput(function))
+            RemoveLocal(methodReceiverName);
+        foreach (var temporary in borrowedTemporaries.AsEnumerable().Reverse())
+            DropOwnedRuntimeValue(temporary);
         return value;
     }
 
@@ -508,7 +582,8 @@ internal sealed partial class LlvmEmitter
         {
             BoundFunctionKind.RuntimePrint => EmitRuntimePrintCall(expression.Arguments[0], appendNewLine: false),
             BoundFunctionKind.RuntimePrintLine => EmitRuntimePrintCall(expression.Arguments[0], appendNewLine: true),
-            BoundFunctionKind.RuntimePrintErrorLine => EmitRuntimePrintErrorLineCall(expression.Arguments[0]),
+            BoundFunctionKind.RuntimePrintError => EmitRuntimePrintErrorCall(expression.Arguments[0], appendNewLine: false),
+            BoundFunctionKind.RuntimePrintErrorLine => EmitRuntimePrintErrorCall(expression.Arguments[0], appendNewLine: true),
             BoundFunctionKind.RuntimeReadInt => EmitReadIntPromptExpression(expression.Arguments[0]),
             BoundFunctionKind.RuntimeSeedRandom
                 or BoundFunctionKind.RuntimeOpenIntWriter
@@ -551,17 +626,45 @@ internal sealed partial class LlvmEmitter
         return RuntimeUnit.Instance;
     }
 
+    private void PreserveAsyncCallOwners(
+        List<RuntimeValue> temporaries,
+        List<(RuntimeValue Value, AsyncExpressionCarrier? Carrier)> saved)
+    {
+        while (saved.Count < temporaries.Count)
+        {
+            var value = temporaries[saved.Count];
+            saved.Add((value, PreserveAsyncExpressionValue(value, ownsValue: true)));
+        }
+    }
+
+    private void RestoreAsyncCallOwners(
+        List<RuntimeValue> temporaries,
+        List<(RuntimeValue Value, AsyncExpressionCarrier? Carrier)> saved)
+    {
+        for (var index = 0; index < saved.Count; index++)
+            temporaries[index] = RestoreAsyncExpressionValue(saved[index].Carrier, saved[index].Value);
+    }
+
     private RuntimeValue EmitFlowFunctionCall(
         BoundFunction function,
         RuntimeValue argument,
         Expression source,
-        IReadOnlyList<Expression> additionalExpressions)
+        IReadOnlyList<Expression> additionalExpressions,
+        bool receivesSourcePlace, bool ownsFlowTemporary)
     {
         if (function.InputType is null)
         {
             throw new SollangException($"function '{function.Name}' does not accept a flowed input");
         }
 
+        var borrowedTemporaries = new List<RuntimeValue>();
+        if (function.InputOwnership == BoundFunctionInputOwnership.Default)
+        {
+            if (receivesSourcePlace)
+                TrackReadonlyCallTemporary(source, argument, borrowedTemporaries);
+            else if (ownsFlowTemporary && IsOwnedContainerRuntimeValue(argument))
+                borrowedTemporaries.Add(argument);
+        }
         var functionArgument = function.InputOwnership == BoundFunctionInputOwnership.MutableBorrow
             ? CreateMutableBorrowArgument(
                 source,
@@ -571,9 +674,16 @@ internal sealed partial class LlvmEmitter
             : _program.Types.IsReference(function.InputType.Value)
                 ? argument is RuntimeReference producedReference
                     ? producedReference
-                    : CreateReadonlyReferenceArgument(source, function.InputType.Value, function.Name)
+                    : receivesSourcePlace
+                        ? CreateReadonlyReferenceArgument(source, function.InputType.Value, function.Name)
+                        : CreateReadonlyFlowResultReference(argument, function.InputType.Value, function.Name)
                 : argument;
         EnsureFunctionArgumentRuntimeType(functionArgument, function.InputType.Value, function.Name);
+        var savedOwners = new List<(RuntimeValue Value, AsyncExpressionCarrier? Carrier)>();
+        PreserveAsyncCallOwners(borrowedTemporaries, savedOwners);
+        var savedArgument = PreserveAsyncExpressionValue(functionArgument,
+            function.InputOwnership == BoundFunctionInputOwnership.Move && ownsFlowTemporary);
+        var savedAdditional = new List<AsyncExpressionCarrier?>();
         var additionalArguments = (function.AdditionalParameters ?? [])
             .Select((parameter, index) =>
             {
@@ -582,18 +692,106 @@ internal sealed partial class LlvmEmitter
                         additionalExpressions[index], parameter.Type, function.Name, parameter.Name)
                     : _program.Types.IsReference(parameter.Type)
                         ? CreateReadonlyReferenceArgument(additionalExpressions[index], parameter.Type, function.Name)
-                        : EmitFunctionArgumentExpression(additionalExpressions[index], parameter.Type);
+                        : EmitFlowAdditionalValue(parameter.Type, additionalExpressions[index],
+                            parameter.Ownership == BoundFunctionInputOwnership.Default ? borrowedTemporaries : null);
                 EnsureFunctionArgumentRuntimeType(value, parameter.Type, function.Name);
+                PreserveAsyncCallOwners(borrowedTemporaries, savedOwners);
+                savedAdditional.Add(PreserveAsyncExpressionValue(value,
+                    parameter.Ownership == BoundFunctionInputOwnership.Move
+                        && additionalExpressions[index] is not (NameExpression or FieldAccessExpression)));
                 return value;
             })
             .ToArray();
+        functionArgument = RestoreAsyncExpressionValue(savedArgument, functionArgument);
+        for (var index = 0; index < additionalArguments.Length; index++)
+            additionalArguments[index] = RestoreAsyncExpressionValue(savedAdditional[index], additionalArguments[index]);
+        RestoreAsyncCallOwners(borrowedTemporaries, savedOwners);
         var value = EmitFunctionCall(function, functionArgument, additionalArguments);
-        RemoveOwnedParameterFlowArgumentsIfNeeded(function, source, additionalExpressions);
+        RemoveOwnedParameterFlowArgumentsIfNeeded(function, source, additionalExpressions, receivesSourcePlace);
+        foreach (var temporary in borrowedTemporaries.AsEnumerable().Reverse())
+            DropOwnedRuntimeValue(temporary);
+        return value;
+    }
+
+    private RuntimeReference CreateReadonlyFlowResultReference(RuntimeValue value, BoundType referenceType, string path)
+    {
+        var elementType = _program.Types.GetReference(referenceType).ElementType;
+        EnsureRuntimeType(value, elementType, path);
+        return new RuntimeReference(
+            referenceType,
+            elementType,
+            GetOrCreateReadonlyValuePointer(value, "ref_flow_result"));
+    }
+
+    private void TrackReadonlyCallTemporary(Expression expression, RuntimeValue value, List<RuntimeValue> temporaries)
+    {
+        if (TakeReadonlyTemporaryOwner(expression, value) is { } owner)
+            temporaries.Add(owner);
+    }
+
+    private RuntimeValue? TakeReadonlyTemporaryOwner(Expression expression, RuntimeValue value)
+    {
+        if (_anonymousProjectionOwners.Remove(expression, out var projectedOwner))
+        {
+            return IsOwnedContainerRuntimeValue(projectedOwner) ? projectedOwner : null;
+        }
+
+        // A field projection without an explicitly recorded anonymous parent
+        // is a stable place. Enum-pattern payload bindings, for example, are
+        // stored outside _locals but remain owned by the matched subject; the
+        // readonly call must not drop the projected payload independently.
+        if (expression is FieldAccessExpression)
+            return null;
+
+        if (!IsAnonymousOwnedExpression(expression))
+            return null;
+
+        return IsOwnedContainerRuntimeValue(value) ? value : null;
+    }
+
+    private RuntimeValue EmitFlowAdditionalValue(BoundType expectedType, Expression expression, List<RuntimeValue>? temporaries = null)
+    {
+        var value = EmitFunctionArgumentExpression(expression, expectedType);
+        if (temporaries is not null)
+            TrackReadonlyCallTemporary(expression, value, temporaries);
+        return _program.Types.IsSlice(expectedType)
+            ? CreateRuntimeSlice(expectedType, value)
+            : value;
+    }
+
+    private RuntimeValue EmitPrimaryFunctionCallArgument(
+        Expression expression, BoundFunction function, string path)
+    {
+        var expectedType = function.InputType!.Value;
+        if (function.InputOwnership == BoundFunctionInputOwnership.MutableBorrow)
+        {
+            return CreateMutableBorrowArgument(expression, expectedType, path, function.InputName ?? "it");
+        }
+        if (_program.Types.IsReference(expectedType))
+        {
+            return CreateReadonlyReferenceArgument(expression, expectedType, path);
+        }
+        var value = EmitFunctionArgumentExpression(expression, expectedType);
+        EnsureFunctionArgumentRuntimeType(value, expectedType, path);
         return value;
     }
 
     private RuntimeValue EmitFunctionArgumentExpression(Expression expression, BoundType expectedType)
     {
+        _expressionContinuations.Push((_currentFunction, expression));
+        try { return EmitFunctionArgumentExpressionCore(expression, expectedType); }
+        finally { _expressionContinuations.Pop(); }
+    }
+
+    private RuntimeValue EmitFunctionArgumentExpressionCore(Expression expression, BoundType expectedType)
+    {
+        if (_program.Types.IsReference(expectedType))
+        {
+            return CreateReadonlyReferenceArgument(
+                expression,
+                expectedType,
+                _currentFunction?.Name ?? "reference result");
+        }
         if (expression is WhenExpression whenExpression && IsIntegerType(expectedType))
         {
             return EmitWhenExpression(whenExpression, expectedType);
@@ -627,12 +825,21 @@ internal sealed partial class LlvmEmitter
             var elementType = expectedType == BoundType.DynamicIntArray
                 ? BoundType.Int
                 : _program.Types.GetDynamicArray(expectedType).ElementType;
-            var elements = contextualDynamicLiteral.Elements
-                .Select(element => EmitFunctionArgumentExpression(element, elementType))
-                .ToArray();
+            var elements = EmitPreservedExpressionValues(contextualDynamicLiteral.Elements,
+                element => EmitFunctionArgumentExpression(element, elementType),
+                element => OwnsPendingExpressionValue(element));
             return expectedType == BoundType.DynamicIntArray
                 ? EmitDynamicIntArrayLiteral(contextualDynamicLiteral, elements.Cast<RuntimeInt>().ToArray())
                 : EmitDynamicInlineArrayLiteral(expectedType, elements);
+        }
+        if (expression is ArrayLiteralExpression boundedArray
+            && _program.Types.IsBoundedArray(expectedType))
+        {
+            var elementType = _program.Types.GetBoundedArray(expectedType).ElementType;
+            var elements = EmitPreservedExpressionValues(boundedArray.Elements,
+                element => EmitFunctionArgumentExpression(element, elementType),
+                element => OwnsPendingExpressionValue(element));
+            return EmitBoundedInlineArrayLiteral(expectedType, elements);
         }
         if (expression is ArrayLiteralExpression fixedArray
             && (expectedType == BoundType.StaticIntArray
@@ -645,9 +852,9 @@ internal sealed partial class LlvmEmitter
                 BoundType.StaticTextArray => BoundType.Text,
                 _ => _program.Types.GetStaticArray(expectedType).ElementType
             };
-            var elements = fixedArray.Elements
-                .Select(element => EmitFunctionArgumentExpression(element, elementType))
-                .ToArray();
+            var elements = EmitPreservedExpressionValues(fixedArray.Elements,
+                element => EmitFunctionArgumentExpression(element, elementType),
+                element => OwnsPendingExpressionValue(element));
             if (expectedType == BoundType.StaticIntArray)
             {
                 return EmitStaticIntArrayLiteral(fixedArray, elements.Cast<RuntimeInt>().ToArray());
@@ -657,6 +864,18 @@ internal sealed partial class LlvmEmitter
                 return EmitStaticTextArrayLiteral(fixedArray, elements.Cast<RuntimeText>().ToArray());
             }
             return EmitStaticInlineArrayLiteral(expectedType, elements);
+        }
+        if (expression is ArrayRepeatExpression contextualRepeat
+            && (expectedType == BoundType.DynamicIntArray
+                || _program.Types.IsDynamicArray(expectedType)
+                || _program.Types.IsBoundedArray(expectedType)))
+        {
+            var elementType = expectedType == BoundType.DynamicIntArray
+                ? BoundType.Int
+                : _program.Types.IsBoundedArray(expectedType)
+                    ? _program.Types.GetBoundedArray(expectedType).ElementType
+                    : _program.Types.GetDynamicArray(expectedType).ElementType;
+            return EmitArrayRepeat(contextualRepeat, elementType, expectedType);
         }
         if (expression is ArrayRepeatExpression repeat
             && _program.Types.IsStaticArray(expectedType))
@@ -677,9 +896,9 @@ internal sealed partial class LlvmEmitter
             && expression is ArrayLiteralExpression array)
         {
             var elementType = _program.Types.GetSliceElement(expectedType);
-            var elements = array.Elements
-                .Select(element => EmitFunctionArgumentExpression(element, elementType))
-                .ToArray();
+            var elements = EmitPreservedExpressionValues(array.Elements,
+                element => EmitFunctionArgumentExpression(element, elementType),
+                element => OwnsPendingExpressionValue(element));
             if (elementType == BoundType.Int)
             {
                 return EmitStaticIntArrayLiteral(array, elements.Cast<RuntimeInt>().ToArray());
@@ -695,12 +914,8 @@ internal sealed partial class LlvmEmitter
         if (IsFloatType(expectedType)
             && TryGetNumericLiteralText(expression, out var floatingLiteral))
         {
-            if (!floatingLiteral.Contains('.', StringComparison.Ordinal)
-                && !floatingLiteral.Contains('e', StringComparison.OrdinalIgnoreCase))
-            {
-                floatingLiteral += ".0";
-            }
-            return new RuntimeFloat(expectedType, floatingLiteral);
+            return new RuntimeFloat(expectedType,
+                FormatLlvmFloatingLiteral(floatingLiteral, expectedType, expression.Line, expression.Column));
         }
 
         var value = EmitExpression(expression);
@@ -768,6 +983,13 @@ internal sealed partial class LlvmEmitter
             && TryGetIntegerLiteralText(expression.Arguments[0], out var integerLiteral))
         {
             value = new RuntimeInt(targetType, integerLiteral);
+            return true;
+        }
+        if (IsFloatType(targetType)
+            && TryGetNumericLiteralText(expression.Arguments[0], out var floatingLiteral))
+        {
+            value = new RuntimeFloat(targetType, FormatLlvmFloatingLiteral(
+                floatingLiteral, targetType, expression.Arguments[0].Line, expression.Arguments[0].Column));
             return true;
         }
         var source = EmitExpression(expression.Arguments[0]);
@@ -878,14 +1100,14 @@ internal sealed partial class LlvmEmitter
             var lower = NextTemp("numeric_lower_bound");
             EmitCompare(lower, signed ? "sge" : "uge", llvmType, source.ValueName,
                 targetMin.ToString(CultureInfo.InvariantCulture));
-            EmitTrapUnless(lower, "numeric_conversion_lower");
+            EmitTrapUnless(lower, "numeric_conversion_lower", "numeric_conversion_lower");
         }
         if (sourceMax > targetMax)
         {
             var upper = NextTemp("numeric_upper_bound");
             EmitCompare(upper, signed ? "sle" : "ule", llvmType, source.ValueName,
                 targetMax.ToString(CultureInfo.InvariantCulture));
-            EmitTrapUnless(upper, "numeric_conversion_upper");
+            EmitTrapUnless(upper, "numeric_conversion_upper", "numeric_conversion_upper");
         }
         if (targetType == BoundType.CodePoint && sourceMax >= 0xD800 && sourceMin <= 0xDFFF)
         {
@@ -895,7 +1117,7 @@ internal sealed partial class LlvmEmitter
             EmitCompare(below, signed ? "slt" : "ult", llvmType, source.ValueName, "55296");
             EmitCompare(above, signed ? "sgt" : "ugt", llvmType, source.ValueName, "57343");
             EmitInstruction($"{valid} = or i1 {below}, {above}");
-            EmitTrapUnless(valid, "numeric_conversion_surrogate");
+            EmitTrapUnless(valid, "numeric_conversion_surrogate", "numeric_conversion_surrogate");
         }
     }
 
@@ -923,7 +1145,7 @@ internal sealed partial class LlvmEmitter
             return false;
         }
 
-        if (!TryResolveInstanceMethod(receiver.Type, path[1], out function))
+        if (!TryResolveInstanceMethod(_program.Types.ReadValueType(receiver.Type), path[1], out function))
         {
             return false;
         }
@@ -935,19 +1157,31 @@ internal sealed partial class LlvmEmitter
     private bool TryResolveInstanceMethod(BoundType receiverType, string methodName, out BoundFunction function)
     {
         function = null!;
-        if (!_program.Types.IsStruct(receiverType))
+        var typeName = _program.Types.IsStruct(receiverType)
+            ? _program.Types.GetStruct(receiverType).Name
+            : _program.Types.IsEnum(receiverType)
+                ? _program.Types.GetEnum(receiverType).Name
+                : null;
+        if (typeName is null)
         {
             return false;
         }
-
-        var typeName = _program.Types.GetStruct(receiverType).Name;
         if (methodName.Contains('.', StringComparison.Ordinal))
         {
             var separator = methodName.LastIndexOf('.');
             var traitName = methodName[..separator];
             var memberName = methodName[(separator + 1)..];
-            return _currentFunctions.TryGetValue(traitName + "." + typeName + "." + memberName, out function!)
-                && function.InputType == receiverType;
+            if (_currentFunctions.TryGetValue(traitName + "." + typeName + "." + memberName, out function!)
+                && function.InputType == receiverType)
+            {
+                return true;
+            }
+
+            // Semantic import resolution may canonicalize an unqualified flow
+            // target to an unrelated global. If it is not a real trait method
+            // for this receiver, retain inherent receiver precedence by using
+            // the final segment as the instance-method name.
+            methodName = memberName;
         }
 
         if (_currentFunctions.TryGetValue(typeName + "." + methodName, out function!)
@@ -989,8 +1223,15 @@ internal sealed partial class LlvmEmitter
         var outerLocals = CaptureLocals();
         var previousFunction = _currentFunction;
         var previousFunctions = _currentFunctions;
+        var previousOwnedStructLiteralDepth = _ownedStructLiteralDepth;
         _currentFunction = function;
         _currentFunctions = CreateFunctionScope(_currentFunctions, function.LocalFunctions);
+        // An inline callee owns a distinct lexical transfer boundary. A call
+        // emitted while evaluating an outer literal field must not make the
+        // callee's return literal look like a syntactic child of that outer
+        // literal, or the callee skips its source-owner accounting and drops
+        // an owner after inserting it into the returned aggregate.
+        _ownedStructLiteralDepth = 0;
         _inlineFunctionStack.Add(function);
         try
         {
@@ -998,84 +1239,14 @@ internal sealed partial class LlvmEmitter
                 outerLocals,
                 CapturedBindingsForFunction(function).Select(static capture => capture.Key)));
             var functionLocals = CaptureLocals();
-            if (function.InputType is null)
-            {
-                if (argument is not null)
-                {
-                    throw new SollangException($"function '{function.Name}' does not accept arguments");
-                }
-            }
-            else
-            {
-                if (argument is null)
-                {
-                    throw new SollangException($"function '{function.Name}' expects exactly one argument");
-                }
-
-                EnsureFunctionArgumentRuntimeType(argument, function.InputType.Value, function.Name);
-                var inputName = function.InputName ?? "it";
-                ClearShadowedLocalBinding(inputName);
-                if (function.InputOwnership == BoundFunctionInputOwnership.MutableBorrow)
-                {
-                    BindInlineMutableBorrowFunctionParameter(function, argument);
-                }
-                else
-                {
-                    _locals[inputName] = _program.Types.IsSlice(function.InputType.Value)
-                        ? CreateRuntimeSlice(function.InputType.Value, argument)
-                        : function.InputType switch
-                    {
-                        BoundType.IntSlice => CreateRuntimeIntSlice(argument),
-                        BoundType.IntDictionaryView => CreateRuntimeIntDictionaryView(argument),
-                        _ => argument
-                    };
-                    if (function.InputOwnership == BoundFunctionInputOwnership.Default
-                        && _program.Types.ContainsOwnedStorage(function.InputType.Value))
-                    {
-                        _borrowedOwnedLocals.Add(inputName);
-                    }
-                }
-            }
-
-            var parameters = function.AdditionalParameters ?? [];
-            additionalArguments ??= [];
-            if (parameters.Count != additionalArguments.Count)
-            {
-                throw new SollangException(
-                    $"function '{function.Name}' expects {parameters.Count} additional argument(s)");
-            }
-            for (var index = 0; index < parameters.Count; index++)
-            {
-                var parameter = parameters[index];
-                var parameterValue = additionalArguments[index];
-                EnsureFunctionArgumentRuntimeType(parameterValue, parameter.Type, function.Name);
-                ClearShadowedLocalBinding(parameter.Name);
-                if (parameter.Ownership == BoundFunctionInputOwnership.MutableBorrow)
-                {
-                    BindInlineMutableBorrowFunctionParameter(
-                        parameter.Name, parameter.Type, parameterValue, function.Name);
-                    continue;
-                }
-
-                _locals[parameter.Name] = _program.Types.IsSlice(parameter.Type)
-                    ? CreateRuntimeSlice(parameter.Type, parameterValue)
-                    : parameter.Type switch
-                {
-                    BoundType.IntSlice => CreateRuntimeIntSlice(parameterValue),
-                    BoundType.IntDictionaryView => CreateRuntimeIntDictionaryView(parameterValue),
-                    _ => parameterValue
-                };
-                if (parameter.Ownership == BoundFunctionInputOwnership.Default
-                    && _program.Types.ContainsOwnedStorage(parameter.Type))
-                {
-                    _borrowedOwnedLocals.Add(parameter.Name);
-                }
-            }
+            BindInlineFunctionParameters(function, argument, additionalArguments);
 
             EmitStatements(function.BlockBody);
             var value = function.Body is null
                 ? RuntimeUnit.Instance
                 : EmitFunctionArgumentExpression(function.Body, function.ReturnType);
+            if (function.Body is not null)
+                value = PrepareBorrowedFixedStorageReturn(function.Body, value);
             EnsureRuntimeType(value, function.ReturnType, function.Name);
             var transferredOwnerName = function.Body is not null && IsOwnedContainerRuntimeValue(value)
                 ? GetFunctionResultTransferredOwnerName(function, function.Body)
@@ -1088,6 +1259,7 @@ internal sealed partial class LlvmEmitter
             _inlineFunctionStack.RemoveAt(_inlineFunctionStack.Count - 1);
             _currentFunction = previousFunction;
             _currentFunctions = previousFunctions;
+            _ownedStructLiteralDepth = previousOwnedStructLiteralDepth;
             RestoreLocals(outerLocals);
         }
     }
@@ -1097,19 +1269,71 @@ internal sealed partial class LlvmEmitter
         RuntimeValue? argument,
         IReadOnlyList<RuntimeValue>? additionalArguments = null)
     {
+        if (function.Kind is BoundFunctionKind.RuntimeDiagnosticSessionStart
+            or BoundFunctionKind.RuntimeDiagnosticSessionTrack
+            or BoundFunctionKind.RuntimeDiagnosticSessionSnapshot
+            or BoundFunctionKind.RuntimeDiagnosticSessionClose)
+        {
+            return EmitAsyncDiagnosticCall(function, argument, additionalArguments ?? []);
+        }
+
+        if (function.Kind is BoundFunctionKind.RuntimeReadBytesAt
+            or BoundFunctionKind.RuntimeWriteBytesAt
+            or BoundFunctionKind.RuntimeReadBytesAtAsync
+            or BoundFunctionKind.RuntimeWriteBytesAtAsync)
+        {
+            if (argument is not RuntimeStruct file)
+            {
+                throw new SollangException($"{function.Name} expects an owned file runtime struct");
+            }
+            return EmitRuntimeFileBufferCall(function, file, additionalArguments ?? []);
+        }
         if (function.Kind is BoundFunctionKind.RuntimeSocketListen
             or BoundFunctionKind.RuntimeSocketAccept
             or BoundFunctionKind.RuntimeSocketConnect
             or BoundFunctionKind.RuntimeSocketReceive
+            or BoundFunctionKind.RuntimeSocketReceiveAppend
+            or BoundFunctionKind.RuntimeSocketReceiveVectored
+            or BoundFunctionKind.RuntimeSocketPeek
             or BoundFunctionKind.RuntimeSocketSend
+            or BoundFunctionKind.RuntimeSocketSendRange
+            or BoundFunctionKind.RuntimeSocketSendVectored
+            or BoundFunctionKind.RuntimeSocketTryClone
             or BoundFunctionKind.RuntimeSocketSendText
             or BoundFunctionKind.RuntimeSocketShutdown
             or BoundFunctionKind.RuntimeSocketBindDatagram
             or BoundFunctionKind.RuntimeSocketLocalPort
+            or BoundFunctionKind.RuntimeSocketLocalEndpoint
+            or BoundFunctionKind.RuntimeSocketRemoteEndpoint
+            or BoundFunctionKind.RuntimeSocketSetNoDelay
+            or BoundFunctionKind.RuntimeSocketNoDelay
+            or BoundFunctionKind.RuntimeSocketSetKeepAlive
+            or BoundFunctionKind.RuntimeSocketKeepAlive
+            or BoundFunctionKind.RuntimeSocketSetLinger
+            or BoundFunctionKind.RuntimeSocketLinger
+            or BoundFunctionKind.RuntimeSocketSetReadTimeout
+            or BoundFunctionKind.RuntimeSocketReadTimeout
+            or BoundFunctionKind.RuntimeSocketSetWriteTimeout
+            or BoundFunctionKind.RuntimeSocketWriteTimeout
             or BoundFunctionKind.RuntimeSocketSendTo
-            or BoundFunctionKind.RuntimeSocketReceiveFrom)
+            or BoundFunctionKind.RuntimeSocketReceiveFrom
+            or BoundFunctionKind.RuntimeSocketPeekFrom
+            or BoundFunctionKind.RuntimeSocketClose
+            or BoundFunctionKind.RuntimeSocketSetNonblocking
+            or BoundFunctionKind.RuntimeSocketPoll
+            or BoundFunctionKind.RuntimeSocketReactorWait
+            or BoundFunctionKind.RuntimeSocketCompletionCreate
+            or BoundFunctionKind.RuntimeSocketCompletionRegisterStream
+            or BoundFunctionKind.RuntimeSocketCompletionRemoveStream
+            or BoundFunctionKind.RuntimeSocketCompletionSubmit
+            or BoundFunctionKind.RuntimeSocketCompletionCancel
+            or BoundFunctionKind.RuntimeSocketCompletionDequeue
+            or BoundFunctionKind.RuntimeSocketCompletionClose
+            or BoundFunctionKind.RuntimeDnsLookup)
         {
-            return EmitRuntimeSocketCall(function, argument, additionalArguments ?? []);
+            return function.Kind == BoundFunctionKind.RuntimeDnsLookup
+                ? EmitRuntimeDnsLookup(function, argument, additionalArguments ?? [])
+                : EmitRuntimeSocketCall(function, argument, additionalArguments ?? []);
         }
         if (function.Kind == BoundFunctionKind.Native)
         {
@@ -1118,6 +1342,7 @@ internal sealed partial class LlvmEmitter
 
         if (function.Kind is BoundFunctionKind.RuntimePrint
             or BoundFunctionKind.RuntimePrintLine
+            or BoundFunctionKind.RuntimePrintError
             or BoundFunctionKind.RuntimePrintErrorLine)
         {
             if (argument is null)
@@ -1126,7 +1351,8 @@ internal sealed partial class LlvmEmitter
             }
 
             EnsureRuntimeType(argument, BoundType.Text, function.Name);
-            var standardError = function.Kind == BoundFunctionKind.RuntimePrintErrorLine;
+            var standardError = function.Kind is BoundFunctionKind.RuntimePrintError
+                or BoundFunctionKind.RuntimePrintErrorLine;
             _mainOk = EmitWriteValue(argument, _mainOk, standardError);
             if (function.Kind is BoundFunctionKind.RuntimePrintLine
                 or BoundFunctionKind.RuntimePrintErrorLine)
@@ -1150,14 +1376,21 @@ internal sealed partial class LlvmEmitter
             return EmitReadIntPrompt(argument);
         }
 
-        if (function.Kind == BoundFunctionKind.RuntimeNowMillis)
+        if (function.Kind is BoundFunctionKind.RuntimeNowMillis
+            or BoundFunctionKind.RuntimeUtcNowMillis
+            or BoundFunctionKind.RuntimeMonotonicSuspendPolicy)
         {
             if (argument is not null)
             {
                 throw new SollangException($"{function.Name} does not accept an argument");
             }
 
-            return EmitRuntimeNowMillisIntrinsic(function.Name);
+            return function.Kind switch
+            {
+                BoundFunctionKind.RuntimeUtcNowMillis => EmitRuntimeUtcNowMillisIntrinsic(function.Name),
+                BoundFunctionKind.RuntimeMonotonicSuspendPolicy => EmitRuntimeMonotonicSuspendPolicyIntrinsic(function.Name),
+                _ => EmitRuntimeNowMillisIntrinsic(function.Name)
+            };
         }
 
         if (function.Kind == BoundFunctionKind.RuntimeRangeStream)
@@ -1171,15 +1404,14 @@ internal sealed partial class LlvmEmitter
 
         if (function.Kind == BoundFunctionKind.RuntimeMouseEvents)
         {
-            if (argument is null || additionalArguments is not { Count: 1 })
+            if (argument is null || additionalArguments is { Count: > 0 })
             {
                 throw new SollangException(
-                    $"{function.Name} expects capacity and overflow arguments");
+                    $"{function.Name} expects exactly one Source argument");
             }
             return EmitRuntimeMouseEvents(
                 function,
                 argument,
-                additionalArguments[0],
                 function.Name);
         }
 
@@ -1249,20 +1481,89 @@ internal sealed partial class LlvmEmitter
 
         if (function.Kind == BoundFunctionKind.RuntimeRunProcess)
         {
-            if (argument is not RuntimeDynamicInlineArray argv)
+            if (argument is not RuntimeStruct command || additionalArguments is { Count: > 0 })
             {
-                throw new SollangException($"{function.Name} expects a dynamic Text argv array");
+                throw new SollangException($"{function.Name} expects one Command receiver");
             }
-            return EmitRuntimeRunProcessIntrinsic(function, argv);
+            return EmitRuntimeRunProcessIntrinsic(function, command);
+        }
+
+        if (function.Kind == BoundFunctionKind.RuntimeSpawnProcess)
+        {
+            if (argument is not RuntimeStruct command || additionalArguments is { Count: > 0 })
+            {
+                throw new SollangException($"{function.Name} expects one Command receiver");
+            }
+            return EmitRuntimeSpawnProcessIntrinsic(function, command);
         }
 
         if (function.Kind == BoundFunctionKind.RuntimeRunProcessToFile)
         {
-            if (argument is not RuntimeStruct request)
+            if (argument is not RuntimeStruct command
+                || additionalArguments is not { Count: 1 }
+                || additionalArguments[0] is not RuntimeText output)
             {
-                throw new SollangException($"{function.Name} expects a RunToFileRequest");
+                throw new SollangException($"{function.Name} expects a Command receiver and Text output path");
             }
-            return EmitRuntimeRunProcessToFileIntrinsic(function, request);
+            return EmitRuntimeRunProcessToFileIntrinsic(function, command, output);
+        }
+
+        if (function.Kind == BoundFunctionKind.RuntimeCollectProcess)
+        {
+            if (argument is not RuntimeStruct command
+                || additionalArguments is not { Count: 1 }
+                || additionalArguments[0] is not RuntimeStruct limits)
+            {
+                throw new SollangException(
+                    $"{function.Name} expects a Command receiver and CaptureLimits");
+            }
+            return EmitRuntimeCollectProcessIntrinsic(function, command, limits);
+        }
+
+
+        if (function.Kind == BoundFunctionKind.RuntimeWaitProcess)
+        {
+            if (argument is not RuntimeStruct child || additionalArguments is { Count: > 0 })
+            {
+                throw new SollangException($"{function.Name} expects one Child receiver");
+            }
+            return EmitRuntimeWaitProcessIntrinsic(function, child);
+        }
+
+        if (function.Kind == BoundFunctionKind.RuntimePollChildProcess)
+        {
+            if (argument is not RuntimeInt token || additionalArguments is { Count: > 0 })
+            {
+                throw new SollangException($"{function.Name} expects one UInt64 token");
+            }
+            return EmitRuntimePollChildProcessIntrinsic(function, token);
+        }
+
+        if (function.Kind == BoundFunctionKind.RuntimeKillChildProcess)
+        {
+            if (argument is not RuntimeInt token || additionalArguments is { Count: > 0 })
+            {
+                throw new SollangException($"{function.Name} expects one UInt64 token");
+            }
+            return EmitRuntimeKillChildProcessIntrinsic(function, token);
+        }
+
+        if (function.Kind == BoundFunctionKind.RuntimeChildProcessId)
+        {
+            if (argument is not RuntimeStruct child || additionalArguments is { Count: > 0 })
+            {
+                throw new SollangException($"{function.Name} expects one Child receiver");
+            }
+            return EmitRuntimeChildProcessIdIntrinsic(function, child);
+        }
+
+        if (function.Kind == BoundFunctionKind.RuntimeProcessIdValue)
+        {
+            if (argument is not RuntimeStruct processId || additionalArguments is { Count: > 0 })
+            {
+                throw new SollangException($"{function.Name} expects one ProcessId receiver");
+            }
+            return EmitRuntimeProcessIdValueIntrinsic(function, processId);
         }
 
         if (function.Kind == BoundFunctionKind.RuntimeExitProcess)
@@ -1332,13 +1633,25 @@ internal sealed partial class LlvmEmitter
             return EmitRuntimeCreateDirectory(function, argument);
         }
 
-        if (function.Kind == BoundFunctionKind.RuntimePathQuery)
+        if (function.Kind is BoundFunctionKind.RuntimePathQuery or BoundFunctionKind.RuntimePathAbsolute)
         {
             if (argument is null)
             {
                 throw new SollangException($"{function.Name} expects exactly one Path value");
             }
-            return EmitRuntimePathQuery(function, argument);
+            return function.Kind == BoundFunctionKind.RuntimePathAbsolute
+                ? EmitRuntimePathAbsolute(function, argument)
+                : EmitRuntimePathQuery(function, argument);
+        }
+
+        if (function.Kind is BoundFunctionKind.RuntimeCreateExclusiveFile
+            or BoundFunctionKind.RuntimeRemoveFile)
+        {
+            if (argument is null)
+            {
+                throw new SollangException($"{function.Name} expects exactly one Text path");
+            }
+            return EmitRuntimeFilePathStatus(function, argument);
         }
 
         if (function.Kind is BoundFunctionKind.RuntimeSyncFile
@@ -1445,6 +1758,8 @@ internal sealed partial class LlvmEmitter
 
         return function.ReturnType switch
         {
+            BoundType.Arguments => EmitStructFunctionCall(function, argument, additionalArguments),
+            BoundType.MappedBytes or BoundType.MutableMappedBytes => EmitStructFunctionCall(function, argument, additionalArguments),
             BoundType.Unit => EmitUnitFunctionCall(function, argument, additionalArguments),
             BoundType.Text => EmitTextFunctionCall(function, argument, additionalArguments),
             BoundType.Int => EmitIntFunctionCall(function, argument, additionalArguments),
@@ -1464,6 +1779,7 @@ internal sealed partial class LlvmEmitter
             _ when _program.Types.IsStruct(function.ReturnType)
                 || _program.Types.IsEnum(function.ReturnType)
                 || _program.Types.IsBox(function.ReturnType)
+                || _program.Types.IsDynTrait(function.ReturnType)
                 => EmitStructFunctionCall(function, argument, additionalArguments),
             _ when _program.Types.IsStream(function.ReturnType)
                 || _program.Types.IsEventStream(function.ReturnType)
@@ -1500,10 +1816,13 @@ internal sealed partial class LlvmEmitter
         return RuntimeUnit.Instance;
     }
 
-    private RuntimeUnit EmitRuntimePrintErrorLineCall(Expression argument)
+    private RuntimeUnit EmitRuntimePrintErrorCall(Expression argument, bool appendNewLine)
     {
         _mainOk = EmitPrintArgument(argument, _mainOk, standardError: true);
-        _mainOk = EmitStandardErrorNewLine(_mainOk);
+        if (appendNewLine)
+        {
+            _mainOk = EmitStandardErrorNewLine(_mainOk);
+        }
         return RuntimeUnit.Instance;
     }
 
@@ -1618,9 +1937,12 @@ internal sealed partial class LlvmEmitter
 
     private string FunctionCallArgumentList(BoundFunction function, RuntimeValue? argument, IReadOnlyList<RuntimeValue>? additionalArguments = null)
     {
-        const string runtimeContext = "ptr %stdin, ptr %stdout, ptr %written, ptr %read, ptr %ok_state";
+        var runtimeContext = FunctionRuntimeContext.Parameters;
         var explicitArguments = string.Join(", ", new[]
             {
+                _usesAsyncDiagnostics && function.IsAsync
+                    ? $"ptr {_currentAsyncDiagnosticHeader}"
+                    : string.Empty,
                 CaptureFunctionCallArgumentList(function),
                 ExplicitFunctionCallArgumentList(function, argument, additionalArguments)
             }
@@ -1652,10 +1974,10 @@ internal sealed partial class LlvmEmitter
                     materialized.ValueName,
                     pointer,
                     RuntimeAlignment(capture.Value));
-                if (!_mutableLocals.Contains(capture.Key))
-                {
-                    _readonlyCaptureBorrowPointers.Add(capture.Key, pointer);
-                }
+                // A call-site descriptor may be initialized only in a
+                // short-circuit arm. It cannot be reused by later captures or
+                // explicit borrows outside that arm. Only entry-bound capture
+                // pointers in BindFunctionCaptures dominate every such use.
                 arguments.Add($"ptr {pointer}");
                 continue;
             }
@@ -1685,13 +2007,18 @@ internal sealed partial class LlvmEmitter
         {
             var parameter = parameters[index];
             var value = additionalArguments[index];
-            if (value is RuntimeFormattedText && parameter.Type == BoundType.Text)
+            if (value is RuntimeFormattedText or RuntimeTextChoice && parameter.Type == BoundType.Text)
             {
                 value = EmitTransientText(value);
             }
             EnsureFunctionArgumentRuntimeType(value, parameter.Type, function.Name);
             if (parameter.Ownership == BoundFunctionInputOwnership.MutableBorrow)
             {
+                if (IsStaticArrayRuntimeValue(value, parameter.Type))
+                {
+                    parts.Add(BuildStaticArrayArgument(parameter.Type, value, function.Name));
+                    continue;
+                }
                 parts.Add(value switch
                 {
                     RuntimeMutableStructReference reference => $"ptr {reference.PointerAddress}",
@@ -1744,9 +2071,16 @@ internal sealed partial class LlvmEmitter
             throw new SollangException($"function '{function.Name}' expects exactly one argument");
         }
 
-        if (argument is RuntimeFormattedText && function.InputType == BoundType.Text)
+        if (argument is RuntimeFormattedText or RuntimeTextChoice && function.InputType == BoundType.Text)
         {
             argument = EmitTransientText(argument);
+        }
+
+        if (function.IsAsync)
+        {
+            EnsureFunctionArgumentRuntimeType(argument, function.InputType.Value, function.Name);
+            var value = MaterializeAsyncResult(argument);
+            return $"{value.TypeName} {value.ValueName}";
         }
 
         if (function.HasValueGenericFixedArrayInput)
@@ -1756,12 +2090,12 @@ internal sealed partial class LlvmEmitter
                 RuntimeStaticIntArray array => (
                     array.PointerName,
                     array.LengthName,
-                    BoundType.StaticIntArray,
+                    array.Type,
                     int.TryParse(array.LengthName, out var intLength) ? intLength : (int?)null),
                 RuntimeStaticTextArray array => (
                     array.PointerName,
                     array.LengthName,
-                    BoundType.StaticTextArray,
+                    array.Type,
                     int.TryParse(array.LengthName, out var textLength) ? textLength : (int?)null),
                 RuntimeStaticInlineArray array => (
                     array.PointerName,
@@ -1835,6 +2169,10 @@ internal sealed partial class LlvmEmitter
 
         return argument switch
         {
+            RuntimeUnit when function.InputType == BoundType.Unit =>
+                $"{LlvmValueType(BoundType.Unit)} {FunctionValueAbiPolicy.UnitValueLiteral()}",
+            RuntimeArguments arguments when function.InputType == BoundType.Arguments =>
+                $"i64 {arguments.LengthName}",
             RuntimeText text when function.InputType == BoundType.Text =>
                 $"%sollang.text {BuildTextAggregate(text)}",
             RuntimeSourceText source when function.InputType == BoundType.SourceText =>
@@ -1860,6 +2198,8 @@ internal sealed partial class LlvmEmitter
             RuntimeStruct structure when function.InputType == structure.Type => $"{LlvmStructType(structure.Type)} {structure.ValueName}",
             RuntimeEnum enumeration when function.InputType == enumeration.Type => $"{LlvmEnumType(enumeration.Type)} {enumeration.ValueName}",
             RuntimeBox box when function.InputType == box.Type => $"ptr {box.PointerName}",
+            RuntimeDynTrait dyn when function.InputType == dyn.Type =>
+                $"%sollang.dyn {BuildDynTraitAggregate(dyn)}",
             RuntimeProducerStream stream when function.InputType == stream.Type =>
                 BuildProducerStreamArgument(stream),
             _ => throw new SollangException($"function '{function.Name}' expects {function.InputType} but received {argument.Type}")
@@ -1880,17 +2220,9 @@ internal sealed partial class LlvmEmitter
         string functionName)
     {
         var expectedElement = _program.Types.GetSliceElement(expectedType);
-        var (pointer, length, actualElement) = argument switch
-        {
-            RuntimeIntSlice slice => (slice.PointerName, slice.LengthName, BoundType.Int),
-            RuntimeInlineSlice slice => (slice.PointerName, slice.LengthName, slice.ElementType),
-            RuntimeStaticIntArray array => (array.PointerName, array.LengthName, BoundType.Int),
-            RuntimeStaticInlineArray array => (array.PointerName, array.LengthName, array.ElementType),
-            RuntimeDynamicIntArray array => (array.PointerName, array.LengthName, BoundType.Int),
-            RuntimeDynamicInlineArray array => (array.PointerName, array.LengthName, array.ElementType),
-            _ => throw new SollangException(
-                $"function '{functionName}' expects a readonly array view but received {argument.Type}")
-        };
+        var (pointer, length, actualElement) = TryGetRuntimeArrayView(argument)
+            ?? throw new SollangException(
+                $"function '{functionName}' expects a readonly array view but received {argument.Type}");
         if (actualElement != expectedElement)
         {
             throw new SollangException(
@@ -1907,7 +2239,8 @@ internal sealed partial class LlvmEmitter
         var expected = _program.Types.GetStaticArray(expectedType);
         var (pointer, length, actualElement, actualArrayType) = argument switch
         {
-            RuntimeStaticIntArray array => (array.PointerName, array.LengthName, BoundType.Int, (BoundType?)null),
+            RuntimeStaticIntArray array => (array.PointerName, array.LengthName, BoundType.Int, array.ArrayType),
+            RuntimeStaticTextArray array => (array.PointerName, array.LengthName, BoundType.Text, array.ArrayType),
             RuntimeStaticInlineArray array => (array.PointerName, array.LengthName, array.ElementType, array.ArrayType),
             _ => throw new SollangException(
                 $"function '{functionName}' expects a static array but received {argument.Type}")
@@ -1945,6 +2278,11 @@ internal sealed partial class LlvmEmitter
         return _program.Types.GetStaticArray(arrayType).ElementType;
     }
 
+    private bool IsStaticArrayRuntimeValue(RuntimeValue value, BoundType expectedType) =>
+        _program.Types.IsStaticArray(expectedType)
+        && _program.Types.IsStaticArray(value.Type)
+        && TryGetRuntimeArrayView(value) is not null;
+
     private RuntimeValue CreateMutableBorrowArgument(
         Expression argument,
         BoundType expectedType,
@@ -1981,7 +2319,11 @@ internal sealed partial class LlvmEmitter
 
         var value = ResolveLocal(name.Name);
         EnsureRuntimeType(value, expectedType, path);
-        if (value is RuntimeStaticInlineArray && _program.Types.IsStaticArray(expectedType))
+        if (value is RuntimeBitSet bitSet && _program.Types.IsBitSet(expectedType))
+        {
+            return new RuntimeMutableStructReference(expectedType, bitSet.PointerName);
+        }
+        if (IsStaticArrayRuntimeValue(value, expectedType))
         {
             return value;
         }
@@ -2015,7 +2357,7 @@ internal sealed partial class LlvmEmitter
         BoundType expectedType,
         string path)
     {
-        if (_program.Types.IsStruct(expectedType))
+        if (_program.Types.IsStruct(expectedType) || _program.Types.IsBitSet(expectedType))
         {
             return new RuntimeMutableStructReference(expectedType, place.PointerName);
         }
@@ -2044,9 +2386,37 @@ internal sealed partial class LlvmEmitter
                 definition.FixedLength ?? 0);
         }
 
+        if (_program.Types.IsBoundedArray(expectedType))
+        {
+            var definition = _program.Types.GetBoundedArray(expectedType);
+            var llvmType = LlvmBoundedArrayType(expectedType);
+            var lengthAddress = NextTemp("mut_field_len_addr");
+            EmitAssign(
+                lengthAddress,
+                $"getelementptr inbounds {llvmType}, ptr {place.PointerName}, i32 0, i32 0");
+            var pointer = NextTemp("mut_field_data");
+            EmitAssign(
+                pointer,
+                $"getelementptr inbounds {llvmType}, ptr {place.PointerName}, i32 0, i32 1, i64 0");
+
+            // The borrow ABI uses addresses of descriptor components. Bounded
+            // values store their length and elements inline, so only the data
+            // pointer and constant capacity need temporary descriptor slots.
+            var pointerAddress = NextTemp("mut_field_ptr_addr");
+            EmitAlloca(pointerAddress, "ptr", 8);
+            EmitStore("ptr", pointer, pointerAddress, 8);
+            var capacityAddress = NextTemp("mut_field_cap_addr");
+            EmitAlloca(capacityAddress, "i64", 8);
+            EmitStore("i64", definition.Capacity.ToString(CultureInfo.InvariantCulture), capacityAddress, 8);
+            return new RuntimeMutableContainerReference(
+                expectedType,
+                pointerAddress,
+                lengthAddress,
+                capacityAddress);
+        }
+
         if (expectedType is BoundType.DynamicIntArray or BoundType.IntDictionary or BoundType.Arena
             || _program.Types.IsDynamicArray(expectedType)
-            || _program.Types.IsBoundedArray(expectedType)
             || _program.Types.IsDictionary(expectedType))
         {
             var llvmType = LlvmType(expectedType);
@@ -2114,6 +2484,10 @@ internal sealed partial class LlvmEmitter
         {
             return new RuntimeReference(referenceType, elementType, mutablePointer);
         }
+        if (_mutableScalarSlots.TryGetValue(name.Name, out var scalarPointer))
+        {
+            return new RuntimeReference(referenceType, elementType, scalarPointer);
+        }
         if (_mutableContainerSlots.ContainsKey(name.Name))
         {
             var current = LoadMutableContainer(name.Name, stored);
@@ -2167,6 +2541,86 @@ internal sealed partial class LlvmEmitter
             function.Name);
     }
 
+    private void BindInlineFunctionParameters(
+        BoundFunction function,
+        RuntimeValue? argument,
+        IReadOnlyList<RuntimeValue>? additionalArguments)
+    {
+        if (function.InputType is null)
+        {
+            if (argument is not null)
+            {
+                throw new SollangException($"function '{function.Name}' does not accept arguments");
+            }
+        }
+        else
+        {
+            if (argument is null)
+            {
+                throw new SollangException($"function '{function.Name}' expects exactly one argument");
+            }
+
+            EnsureFunctionArgumentRuntimeType(argument, function.InputType.Value, function.Name);
+            var inputName = function.InputName ?? "it";
+            ClearShadowedLocalBinding(inputName);
+            if (function.InputOwnership == BoundFunctionInputOwnership.MutableBorrow)
+            {
+                BindInlineMutableBorrowFunctionParameter(function, argument);
+            }
+            else
+            {
+                _locals[inputName] = _program.Types.IsSlice(function.InputType.Value)
+                    ? CreateRuntimeSlice(function.InputType.Value, argument)
+                    : function.InputType switch
+                {
+                    BoundType.IntSlice => CreateRuntimeIntSlice(argument),
+                    BoundType.IntDictionaryView => CreateRuntimeIntDictionaryView(argument),
+                    _ => argument
+                };
+                if (function.InputOwnership == BoundFunctionInputOwnership.Default
+                    && _program.Types.ContainsOwnedStorage(function.InputType.Value))
+                {
+                    _borrowedOwnedLocals.Add(inputName);
+                }
+            }
+        }
+
+        var parameters = function.AdditionalParameters ?? [];
+        additionalArguments ??= [];
+        if (parameters.Count != additionalArguments.Count)
+        {
+            throw new SollangException(
+                $"function '{function.Name}' expects {parameters.Count} additional argument(s)");
+        }
+        for (var index = 0; index < parameters.Count; index++)
+        {
+            var parameter = parameters[index];
+            var parameterValue = additionalArguments[index];
+            EnsureFunctionArgumentRuntimeType(parameterValue, parameter.Type, function.Name);
+            ClearShadowedLocalBinding(parameter.Name);
+            if (parameter.Ownership == BoundFunctionInputOwnership.MutableBorrow)
+            {
+                BindInlineMutableBorrowFunctionParameter(
+                    parameter.Name, parameter.Type, parameterValue, function.Name);
+                continue;
+            }
+
+            _locals[parameter.Name] = _program.Types.IsSlice(parameter.Type)
+                ? CreateRuntimeSlice(parameter.Type, parameterValue)
+                : parameter.Type switch
+            {
+                BoundType.IntSlice => CreateRuntimeIntSlice(parameterValue),
+                BoundType.IntDictionaryView => CreateRuntimeIntDictionaryView(parameterValue),
+                _ => parameterValue
+            };
+            if (parameter.Ownership == BoundFunctionInputOwnership.Default
+                && _program.Types.ContainsOwnedStorage(parameter.Type))
+            {
+                _borrowedOwnedLocals.Add(parameter.Name);
+            }
+        }
+    }
+
     private void BindInlineMutableBorrowFunctionParameter(
         string name,
         BoundType type,
@@ -2175,6 +2629,11 @@ internal sealed partial class LlvmEmitter
     {
         if (argument is RuntimeMutableStructReference structReference)
         {
+            if (_program.Types.IsBitSet(type))
+            {
+                BindMutableBitSetFunctionParameter(name, type, structReference.PointerAddress);
+                return;
+            }
             if (_program.Types.IsStaticArray(type))
             {
                 throw new SollangException(
@@ -2190,10 +2649,9 @@ internal sealed partial class LlvmEmitter
 
         if (argument is not RuntimeMutableContainerReference reference)
         {
-            if (argument is RuntimeStaticInlineArray fixedArray
-                && _program.Types.IsStaticArray(type))
+            if (IsStaticArrayRuntimeValue(argument, type))
             {
-                _locals[name] = fixedArray;
+                _locals[name] = argument;
                 _mutableLocals.Add(name);
                 _borrowedMutableLocals.Add(name);
                 _borrowedOwnedLocals.Add(name);
@@ -2257,13 +2715,16 @@ internal sealed partial class LlvmEmitter
 
     private RuntimeIntSlice CreateRuntimeIntSlice(RuntimeValue value)
     {
-        return value switch
+        if (value is RuntimeStaticIntArray array)
         {
-            RuntimeIntSlice slice => slice,
-            RuntimeDynamicIntArray array => new RuntimeIntSlice(array.PointerName, array.LengthName),
-            RuntimeStaticIntArray array => CreateRuntimeIntSlice(array),
-            _ => throw new SollangException($"expected Int array view but received {value.Type}")
-        };
+            return CreateRuntimeIntSlice(array);
+        }
+        var view = TryGetRuntimeArrayView(value);
+        if (view is not { Element: var element } || element != BoundType.Int)
+        {
+            throw new SollangException($"expected Int array view but received {value.Type}");
+        }
+        return new RuntimeIntSlice(view.Value.Pointer, view.Value.Length);
     }
 
     private RuntimeIntSlice CreateRuntimeIntSlice(RuntimeStaticIntArray array)
@@ -2273,6 +2734,21 @@ internal sealed partial class LlvmEmitter
         return new RuntimeIntSlice(pointer, array.LengthName);
     }
 
+    // One runtime-shape authority for argument validation, direct-call ABI, and
+    // flow/inlined view construction. A view always reuses the owner's storage.
+    private static (string Pointer, string Length, BoundType Element)? TryGetRuntimeArrayView(RuntimeValue value) =>
+        value switch
+        {
+            RuntimeIntSlice slice => (slice.PointerName, slice.LengthName, BoundType.Int),
+            RuntimeInlineSlice slice => (slice.PointerName, slice.LengthName, slice.ElementType),
+            RuntimeStaticIntArray array => (array.PointerName, array.LengthName, BoundType.Int),
+            RuntimeStaticTextArray array => (array.PointerName, array.LengthName, BoundType.Text),
+            RuntimeStaticInlineArray array => (array.PointerName, array.LengthName, array.ElementType),
+            RuntimeDynamicIntArray array => (array.PointerName, array.LengthName, BoundType.Int),
+            RuntimeDynamicInlineArray array => (array.PointerName, array.LengthName, array.ElementType),
+            _ => null
+        };
+
     private RuntimeValue CreateRuntimeSlice(BoundType sliceType, RuntimeValue value)
     {
         if (sliceType == BoundType.IntSlice)
@@ -2280,13 +2756,8 @@ internal sealed partial class LlvmEmitter
             return CreateRuntimeIntSlice(value);
         }
         var elementType = _program.Types.GetSliceElement(sliceType);
-        var (pointer, length, actualElement) = value switch
-        {
-            RuntimeInlineSlice slice => (slice.PointerName, slice.LengthName, slice.ElementType),
-            RuntimeStaticInlineArray array => (array.PointerName, array.LengthName, array.ElementType),
-            RuntimeDynamicInlineArray array => (array.PointerName, array.LengthName, array.ElementType),
-            _ => throw new SollangException("readonly array view requires an array value")
-        };
+        var (pointer, length, actualElement) = TryGetRuntimeArrayView(value)
+            ?? throw new SollangException("readonly array view requires an array value");
         if (actualElement != elementType)
         {
             throw new SollangException("readonly array view element type mismatch");
@@ -2382,19 +2853,34 @@ internal sealed partial class LlvmEmitter
     {
         if (FunctionConsumesOwnedHeapInput(function)
             && function.InputType is not null
-            && additionalArgumentOffset > 0
-            && arguments[0] is NameExpression primaryName)
+            && additionalArgumentOffset > 0)
         {
-            RemoveLocal(primaryName.Name);
+            if (arguments[0] is NameExpression primaryName)
+            {
+                RemoveLocal(primaryName.Name);
+            }
+            else
+            {
+                ConsumeOwnedFieldProjection(arguments[0], function.InputType.Value);
+            }
         }
 
         var parameters = function.AdditionalParameters ?? [];
         for (var index = 0; index < parameters.Count; index++)
         {
-            if (parameters[index].Ownership == BoundFunctionInputOwnership.Move
-                && arguments[additionalArgumentOffset + index] is NameExpression name)
+            if (parameters[index].Ownership != BoundFunctionInputOwnership.Move)
+            {
+                continue;
+            }
+
+            var argument = arguments[additionalArgumentOffset + index];
+            if (argument is NameExpression name)
             {
                 RemoveLocal(name.Name);
+            }
+            else
+            {
+                ConsumeOwnedFieldProjection(argument, parameters[index].Type);
             }
         }
     }
@@ -2402,20 +2888,39 @@ internal sealed partial class LlvmEmitter
     private void RemoveOwnedParameterFlowArgumentsIfNeeded(
         BoundFunction function,
         Expression source,
-        IReadOnlyList<Expression> additionalArguments)
+        IReadOnlyList<Expression> additionalArguments,
+        bool receivesSourcePlace)
     {
-        if (FunctionConsumesOwnedHeapInput(function) && source is NameExpression primaryName)
+        // Subsequent flow edges receive an already emitted temporary. Moving
+        // that result must not remove the original expression's named place.
+        if (receivesSourcePlace && FunctionConsumesOwnedHeapInput(function))
         {
-            RemoveLocal(primaryName.Name);
+            if (source is NameExpression primaryName)
+            {
+                RemoveLocal(primaryName.Name);
+            }
+            else
+            {
+                ConsumeOwnedFieldProjection(source, function.InputType!.Value);
+            }
         }
 
         var parameters = function.AdditionalParameters ?? [];
         for (var index = 0; index < parameters.Count; index++)
         {
-            if (parameters[index].Ownership == BoundFunctionInputOwnership.Move
-                && additionalArguments[index] is NameExpression name)
+            if (parameters[index].Ownership != BoundFunctionInputOwnership.Move)
+            {
+                continue;
+            }
+
+            var argument = additionalArguments[index];
+            if (argument is NameExpression name)
             {
                 RemoveLocal(name.Name);
+            }
+            else
+            {
+                ConsumeOwnedFieldProjection(argument, parameters[index].Type);
             }
         }
     }
@@ -2458,16 +2963,7 @@ internal sealed partial class LlvmEmitter
         if (_program.Types.IsSlice(expected))
         {
             var expectedElement = _program.Types.GetSliceElement(expected);
-            var actualElement = value switch
-            {
-                RuntimeIntSlice => BoundType.Int,
-                RuntimeInlineSlice slice => slice.ElementType,
-                RuntimeStaticIntArray => BoundType.Int,
-                RuntimeStaticInlineArray array => array.ElementType,
-                RuntimeDynamicIntArray => BoundType.Int,
-                RuntimeDynamicInlineArray array => array.ElementType,
-                _ => (BoundType?)null
-            };
+            var actualElement = TryGetRuntimeArrayView(value)?.Element;
             if (actualElement == expectedElement)
             {
                 return;
@@ -2487,6 +2983,7 @@ internal sealed partial class LlvmEmitter
     {
         if (function.Kind is BoundFunctionKind.RuntimePrint
             or BoundFunctionKind.RuntimePrintLine
+            or BoundFunctionKind.RuntimePrintError
             or BoundFunctionKind.RuntimePrintErrorLine)
         {
             kind = function.Kind;
@@ -2496,6 +2993,7 @@ internal sealed partial class LlvmEmitter
         if (TryGetRuntimeWrapperKind(function, out kind)
             && kind is BoundFunctionKind.RuntimePrint
                 or BoundFunctionKind.RuntimePrintLine
+                or BoundFunctionKind.RuntimePrintError
                 or BoundFunctionKind.RuntimePrintErrorLine)
         {
             return true;
@@ -2520,6 +3018,7 @@ internal sealed partial class LlvmEmitter
 
         if (target.Kind is BoundFunctionKind.RuntimePrint
             or BoundFunctionKind.RuntimePrintLine
+            or BoundFunctionKind.RuntimePrintError
             or BoundFunctionKind.RuntimePrintErrorLine
             or BoundFunctionKind.RuntimeReadInt
             or BoundFunctionKind.RuntimeSeedRandom
@@ -2627,12 +3126,22 @@ internal sealed partial class LlvmEmitter
         }
 
         _reachableFunctions.Add(function);
-
-        var scope = FunctionScope(function);
-        ScanStatementsForStandaloneStandardLibraryFunctions(function.BlockBody, scope, function, visited);
-        if (function.Body is not null)
+        if (!_activeStandardLibraryFunctionScans.Add(function))
         {
-            ScanExpressionForStandaloneStandardLibraryFunctions(function.Body, scope, function, visited);
+            return;
+        }
+        try
+        {
+            var scope = FunctionScope(function);
+            ScanStatementsForStandaloneStandardLibraryFunctions(function.BlockBody, scope, function, visited);
+            if (function.Body is not null)
+            {
+                ScanExpressionForStandaloneStandardLibraryFunctions(function.Body, scope, function, visited);
+            }
+        }
+        finally
+        {
+            _activeStandardLibraryFunctionScans.Remove(function);
         }
     }
 
@@ -2710,14 +3219,33 @@ internal sealed partial class LlvmEmitter
             BoundType? receiverType = null)
         {
             BoundFunction? target = null;
-            if (receiverType is { } typedReceiver
-                && TryResolveInstanceMethod(typedReceiver, string.Join('.', path), out var instanceMethod))
+            if (_program.DynTraitConversions.TryGetValue(callSite, out var conversion))
             {
-                target = instanceMethod;
+                if (_reachableDynTraitConversions.Add(conversion))
+                {
+                    foreach (var method in conversion.Methods)
+                    {
+                        RecordTarget(method, CanonicalFunctionName(method).Split('.'));
+                    }
+                }
+                return;
+            }
+            // A semantic generic resolution is more specific than a lexical
+            // receiver lookup. Preserve that specialization so control-flow
+            // facts such as early returns select the same standalone function
+            // later used by emission.
+            if (callSite is BoundFunction declaredFunction)
+            {
+                target = declaredFunction;
             }
             else if (_program.ResolvedGenericCalls.TryGetValue(callSite, out var generic))
             {
                 target = generic;
+            }
+            else if (receiverType is { } typedReceiver
+                && TryResolveInstanceMethod(typedReceiver, string.Join('.', path), out var instanceMethod))
+            {
+                target = instanceMethod;
             }
             else if (TryResolveFunctionForScan(path, scope, caller, out var resolved))
             {
@@ -2745,7 +3273,8 @@ internal sealed partial class LlvmEmitter
 
             if (target.Kind is BoundFunctionKind.RuntimeReadDirectory
                 or BoundFunctionKind.RuntimeCreateDirectory
-                or BoundFunctionKind.RuntimePathQuery)
+                or BoundFunctionKind.RuntimePathQuery
+                or BoundFunctionKind.RuntimePathAbsolute)
             {
                 _usesDirectoryTraversal = true;
             }
@@ -2771,7 +3300,8 @@ internal sealed partial class LlvmEmitter
                 return;
             }
 
-            if (RequiresStandaloneStandardLibraryEmission(target))
+            if (RequiresStandaloneStandardLibraryEmission(target)
+                || _activeStandardLibraryFunctionScans.Contains(target))
             {
                 _standaloneStandardLibraryFunctions.Add(target);
             }
@@ -2956,6 +3486,8 @@ internal sealed partial class LlvmEmitter
         IndexExpression index => [index.Source, index.Index],
         StructLiteralExpression structure => structure.Fields.Select(field => field.Value),
         ProductExpression product => product.Elements.Select(element => element.Value),
+        PartitionExpression partition => new[] { partition.Source }
+            .Concat(partition.Arms.Select(arm => arm.Condition).OfType<Expression>()),
         TryExpression attempt => [attempt.Value],
         BoxExpression box => [box.Value],
         MapExpression map => new[] { map.Path, map.Offset, map.Length, map.FileSize }.OfType<Expression>(),

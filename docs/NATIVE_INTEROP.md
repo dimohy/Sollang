@@ -92,9 +92,13 @@ main {
 }
 ```
 
-The current slice expects a suffix-free logical path and maps it to `.dll` on
-Windows and `lib*.so` on Linux. Explicit per-target manifest mapping is a later
-slice. Declaration names are also native symbol names by default.
+Prefer a suffix-free logical path for a library shared across targets. Windows
+preserves an existing `.dll` suffix, ignoring ASCII case, and otherwise appends
+`.dll`. Linux preserves an existing exact `.so` suffix; otherwise it preserves
+the directory, adds `lib` only when the basename lacks that prefix, and appends
+`.so`. Quoted-string escapes are decoded before filename mapping. Explicit
+per-target manifest mapping is a later slice. Declaration names are also
+native symbol names by default.
 `as "symbol"` keeps an inconvenient native export name at the declaration
 boundary while the rest of the program uses the readable Sollang member name.
 
@@ -108,6 +112,15 @@ effect, import, and ownership checking. Implemented ABI-safe types are:
   fixed-width scalar types;
 - `ref AbiStruct` readonly pointers and `mut AbiStruct` mutable pointers as
   inputs.
+
+A mutable ABI-struct input passes the original writable place, including a
+local owner, a forwarded mutable parameter, a struct field, or an indexed
+element. Its address calculation preserves every projection and index check;
+a temporary aggregate copy cannot replace it. Readonly pointer inputs and
+by-value aggregate inputs retain their separate ABI classification. Calls in
+conditions, including short-circuit and `while` conditions, perform the same
+cached-target load, argument preparation and result reconstruction as ordinary
+calls.
 
 `Int`, `Size`, `Text`, dynamic arrays, dictionaries, streams, closures, and
 other Sollang-owned layouts do not cross the C boundary implicitly. Higher-level
@@ -209,6 +222,11 @@ interface is a tracked compiler input, so an ABI change invalidates frontend,
 semantic, codegen, and product caches. Exact warm builds restore and verify the
 cached interface without parsing or linking again.
 
+Filesystem-canonical cache identities do not replace the importing source's
+absolute location. Relative imports keep that source location as their anchor.
+The import context includes both the interface bytes and the selected absolute
+runtime-library path.
+
 The complete ABI hash is embedded in every exported symbol name as well as the
 interface. A stale binary therefore cannot be called through a compatible-
 looking old symbol: binding fails before the first call. This costs no extra
@@ -276,6 +294,9 @@ com fixture class "00000000-0000-0000-C000-000000000046"
 `from` selects direct in-process activation through the DLL's
 `DllGetClassObject`; omitting it uses registered activation through
 `CoCreateInstance`. `in sta` and `in mta` make the apartment contract visible.
+Registered activation uses class context `23`, matching the reference
+compiler; direct DLL activation keeps its class-factory path. Windows native
+linking supplies `ole32` whenever the generated module requires COM.
 The first interface receives `fixture.create`, every interface receives an
 explicit `fixture.clone`, and methods retain normal flow syntax:
 
@@ -294,6 +315,12 @@ vtable slot. Apartment initialization, direct-server loading, class-factory
 lookup, and symbol lookup are cached at program entry. Steady-state scalar
 method calls use one indirect LLVM call and introduce no heap allocation,
 reflection, wrapper object, or per-call lookup.
+
+Checked `QueryInterface` requires both a nonnegative `HRESULT` and a nonnull
+output pointer. Failure preserves the original status in `Err`, including a
+success status paired with a null pointer. A rejected output conveys no owned
+interface reference and is not released. The result wrapper makes this
+decision once; the runtime helper preserves the raw status and pointer.
 
 The supported 0.3 COM surface covers activation, scalar methods returning `Unit` or
 `Result<scalar, Int32>`, checked `QueryInterface` conversions, explicit

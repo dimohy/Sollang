@@ -1,20 +1,36 @@
 using System.Globalization;
 using System.Numerics;
 using Sollang.Compiler.Diagnostics;
+using Sollang.Compiler.Shared;
 using Sollang.Compiler.Syntax;
 
 namespace Sollang.Compiler.Semantics;
 
 internal sealed partial class SemanticCompiler
 {
+    private static readonly HashSet<string> ParallelRoleFunctionNames =
+        FunctionTypeBindingPolicy.ParallelRoleNames().Split('|').ToHashSet(StringComparer.Ordinal);
+    private static readonly HashSet<string> ParallelReadonlyQueryNames =
+        FunctionTypeBindingPolicy.ParallelReadonlyQueryNames().Split('|').ToHashSet(StringComparer.Ordinal);
     private SollangProgram _program;
+    private readonly Dictionary<(string Trait, TypeId Type), BoundTraitImplementation> _traitImplementations = [];
     private readonly TypeDefinitionTable _types;
+    private readonly List<(TypeId KeyType, int Line, int Column, string ModuleName)> _declaredDictionaryKeyChecks = [];
     private readonly IReadOnlyDictionary<string, BoundTraitDefinition> _traits;
     private readonly Dictionary<object, BoundFunction> _resolvedGenericCalls = new(ReferenceEqualityComparer.Instance);
+    private readonly Dictionary<Expression, BoundType> _contextualNumericTypes = new(ReferenceEqualityComparer.Instance);
+    private readonly Dictionary<CallExpression, string> _resolvedInstanceCallReceivers = new(ReferenceEqualityComparer.Instance);
+    private readonly Dictionary<object, ContainerIntrinsicKind> _containerIntrinsics =
+        new(ReferenceEqualityComparer.Instance);
     private string? _currentFunctionName;
+    private (string Name, int Value)? _currentFunctionValueArgument;
+    private string? _currentFunctionDeclarationName;
+    private bool _currentFunctionIsMain;
     private readonly Dictionary<object, BoundDynTraitConversion> _dynTraitConversions = new(ReferenceEqualityComparer.Instance);
     private readonly Dictionary<object, BoundDynTraitDispatch> _dynTraitDispatches = new(ReferenceEqualityComparer.Instance);
     private readonly Dictionary<ProductExpression, BoundType> _productExpressionTypes =
+        new(ReferenceEqualityComparer.Instance);
+    private readonly Dictionary<BoxExpression, BoundType> _boxExpressionTypes =
         new(ReferenceEqualityComparer.Instance);
     private readonly Dictionary<PartitionExpression, (BoundType ElementType, bool IsEvent)> _partitionExpressionSources =
         new(ReferenceEqualityComparer.Instance);
@@ -24,11 +40,25 @@ internal sealed partial class SemanticCompiler
         new(ReferenceEqualityComparer.Instance);
     private readonly HashSet<FlowTarget> _resolvedContainerFlowTargets =
         new(ReferenceEqualityComparer.Instance);
+    private readonly Dictionary<Expression, IReadOnlyList<string>> _ownedContainerMutationTransfers =
+        new(ReferenceEqualityComparer.Instance);
     private readonly HashSet<BoundFunction> _validatingGenericSpecializations = new(ReferenceEqualityComparer.Instance);
     private readonly Dictionary<BoundFunction, IReadOnlyDictionary<string, BoundType>> _functionBindings =
         new(ReferenceEqualityComparer.Instance);
     private readonly Dictionary<BoundFunction, IReadOnlyDictionary<string, BoundType>> _functionCapturedBindings =
         new(ReferenceEqualityComparer.Instance);
+    private readonly Dictionary<BoundFunction, IReadOnlyDictionary<string, BoundType>> _functionTypeNames =
+        new(ReferenceEqualityComparer.Instance);
+    private Dictionary<string, BoundType>? _currentFunctionTypeNames;
+    private IReadOnlyDictionary<string, BoundType>? _currentFunctionTypeNameBindings;
+    private string? _currentFunctionTypeNameModule;
+    private readonly Dictionary<object, BoundFunction> _resolvedCaptureCalls =
+        new(ReferenceEqualityComparer.Instance);
+    private readonly Dictionary<BoundFunction, IReadOnlyDictionary<string, BoundType>> _functionCaptureCandidates =
+        new(ReferenceEqualityComparer.Instance);
+    private readonly Dictionary<BoundFunction, IReadOnlySet<string>> _functionCaptureLocalNames =
+        new(ReferenceEqualityComparer.Instance);
+    private HashSet<string>? _collectingCaptureLocalNames;
     private readonly Dictionary<BoundFunction, IReadOnlySet<string>> _borrowedTextReturnOrigins =
         new(ReferenceEqualityComparer.Instance);
     private readonly Dictionary<BoundFunction, IReadOnlySet<string>> _readonlyReferenceReturnOrigins =
@@ -60,9 +90,18 @@ internal sealed partial class SemanticCompiler
     private string? _currentTypeScopeName;
     private BoundType? _currentFunctionReturnType;
     private IReadOnlySet<string> _currentMoveInputNames = new HashSet<string>(StringComparer.Ordinal);
+    private IReadOnlySet<string> _currentTransferableEnumPayloadNames = new HashSet<string>(StringComparer.Ordinal);
+    private InterpolationOwnershipScope? _currentInterpolationOwnershipScope;
+    private sealed class InterpolationOwnershipScope(IReadOnlyDictionary<string, BoundType> bindings)
+    {
+        public Dictionary<string, BoundType> Bindings { get; } = new(bindings, StringComparer.Ordinal);
+        public Dictionary<CallExpression, BoundType> EvaluatedConstructors { get; } =
+            new(ReferenceEqualityComparer.Instance);
+    }
     private IReadOnlyDictionary<string, BoundType>? _currentFunctionOuterBindings;
     private bool _currentFunctionAllowsEarlyReturn;
     private bool _currentFunctionIsAsync;
+    private bool _currentFunctionAllowsRuntimeCalls = true;
     private IReadOnlySet<string>? _currentFunctionEffects;
     private BoundType? _currentBlockYieldResultType;
     private IReadOnlyList<BoundType> _currentBlockAdditionalYieldInputTypes = [];
@@ -76,11 +115,20 @@ internal sealed partial class SemanticCompiler
     private int _conditionalDepth;
     private readonly List<SemanticWarning> _warnings = [];
     private readonly HashSet<(string Code, string ModuleName, int Line, int Column)> _warningLocations = [];
+    private readonly HashSet<Expression> _inferredGenericCallArguments = new(ReferenceEqualityComparer.Instance);
+    private bool _suppressRepeatedGenericNumericWarnings;
     private List<MutableBindingDeclaration>? _currentMutableDeclarations;
     private Dictionary<string, MutableBindingDeclaration>? _currentMutableDeclarationsByName;
     private Dictionary<string, FixedLengthArrayCandidate>? _currentFixedLengthArrayCandidates;
+    private List<FixedLengthArrayCandidate>? _currentFixedLengthArrayDeclarations;
     private HashSet<BoundType>? _currentUsedTypes;
     private readonly HashSet<int> _reservedReuseStaticArrayIds = [];
+    private ExpressionInferenceContext? _expressionInferenceContext;
+
+    private readonly record struct ExpressionInferenceContext(
+        IReadOnlyDictionary<string, BoundType> Bindings,
+        BoundType? YieldInputType,
+        IReadOnlySet<string>? MutableBindings);
 
     private sealed record MutableBindingDeclaration(string Name, int Line, int Column)
     {
@@ -134,20 +182,43 @@ internal sealed partial class SemanticCompiler
         _program = program;
         _pointerBitWidth = pointerBitWidth;
         _types = BuildTypeDefinitions(program.Structs, program.Enums);
+        var definitionModule = _currentModuleName;
+        foreach (var (keyType, line, column, moduleName) in _declaredDictionaryKeyChecks)
+        {
+            _currentModuleName = moduleName;
+            if (!IsSupportedDictionaryKeyType(keyType))
+                throw Error(line, column,
+                    $"dictionary key type {FormatType(keyType)} must implement Hash.hash: self -> Int and Eq.eq: self -> Int");
+        }
+        _currentModuleName = definitionModule;
         ValidateAbiStructDefinitions();
         _traits = BindTraits(program.Traits);
     }
 
     public BoundProgram Compile(SemanticReusePlan? reusePlan = null)
     {
+        foreach (var note in _program.StyleNotes ?? [])
+        {
+            if (_warningLocations.Add((note.Code, note.ModuleName, note.Line, note.Column)))
+            {
+                _warnings.Add(new SemanticWarning(
+                    note.Code,
+                    note.ModuleName,
+                    note.Line,
+                    note.Column,
+                    note.Message));
+            }
+        }
         _program = InferPrivateFunctionSignatures(_program);
         var functions = DeclareFunctions();
         DiscoverBorrowedTextReturnOrigins(functions);
         DiscoverReadonlyReferenceReturnOrigins(functions);
+        ValidateReadonlySliceReturnEscapes(functions);
         var declarationFingerprint = SemanticStableIdentity.DeclarationFingerprint(
             _types,
             _traits.Values,
-            functions.Values);
+            functions.Values,
+            _traitImplementations.Values);
         var activeReuse = reusePlan is not null
             && reusePlan.DeclarationFingerprint.AsSpan().SequenceEqual(declarationFingerprint)
                 ? reusePlan
@@ -211,6 +282,16 @@ internal sealed partial class SemanticCompiler
             functions.Values,
             _resolvedGenericCalls.Values);
         var stableCallSiteIdentities = new Dictionary<object, string>(ReferenceEqualityComparer.Instance);
+        // Binding can create generic bodies with their own syntax identities.
+        // The declaration-only index above belongs to cache restoration; index
+        // the final function graph before exporting resolved call annotations.
+        syntaxCallSiteIdentities = SemanticStableIdentity.IndexSyntaxCallSites(
+            stableFunctionIdentities.Keys, _program.Statements, stableFunctionIdentities);
+        var stableContextualNumericTypes = _contextualNumericTypes.ToDictionary(
+            pair => syntaxCallSiteIdentities[pair.Key],
+            static pair => pair.Value,
+            StringComparer.Ordinal);
+        CompleteSiblingFunctionCaptures(stableFunctionIdentities, syntaxCallSiteIdentities);
         foreach (var callSite in _resolvedGenericCalls.Keys)
         {
             if (!syntaxCallSiteIdentities.TryGetValue(callSite, out var identity))
@@ -224,17 +305,25 @@ internal sealed partial class SemanticCompiler
         {
             RegisterReusedStaticArrays(activeReuse);
         }
+        var asyncSuspensionLocations = AsyncSuspensionLocator.Index(
+            functions.Values
+                .Concat(stableFunctionIdentities.Keys)
+                .Concat(_resolvedGenericCalls.Values));
         return new BoundProgram(
             _types,
             _traits,
             functions,
             _resolvedGenericCalls,
+            _contextualNumericTypes,
+            stableContextualNumericTypes,
+            _containerIntrinsics,
             _dynTraitConversions,
             _dynTraitDispatches,
             _program.Statements,
             mainBindings,
             _functionBindings,
             _functionCapturedBindings,
+            _functionTypeNames,
             storagePlacement.MainFrame,
             storagePlacement.FunctionFrames,
             stableFunctionIdentities,
@@ -250,6 +339,7 @@ internal sealed partial class SemanticCompiler
             _streamJoinConsumers,
             _streamJoins,
             _parallelBranches,
+            asyncSuspensionLocations,
             _warnings);
     }
 
@@ -310,8 +400,8 @@ internal sealed partial class SemanticCompiler
                         $"trait method '{declaration.Name}.{method.Name}' already exists");
                 }
 
-                var returnAssociatedType = declaration.AssociatedTypes
-                    .FirstOrDefault(type => type.Name == method.ReturnType);
+                var associatedNames = declaration.AssociatedTypes.Select(type => type.Name).ToArray();
+                var returnUsesAssociatedType = TypeSyntaxReferencesAnyParameter(method.ReturnType, associatedNames);
                 methods.Add(new BoundTraitMethod(
                     method.Name,
                     method.SelfOwnership switch
@@ -321,12 +411,26 @@ internal sealed partial class SemanticCompiler
                         FunctionInputOwnership.MutableBorrow => BoundFunctionInputOwnership.MutableBorrow,
                         _ => throw new InvalidOperationException("unsupported trait receiver ownership")
                     },
-                    returnAssociatedType is null
+                    !returnUsesAssociatedType
                         ? ParseType(method.ReturnType, method.Line, method.Column)
                         : null,
-                    returnAssociatedType?.Name,
+                    returnUsesAssociatedType ? method.ReturnType : null,
                     method.Line,
-                    method.Column));
+                    method.Column,
+                    method.AdditionalParameters.Select(parameter =>
+                    {
+                        var usesAssociatedType = TypeSyntaxReferencesAnyParameter(parameter.TypeName, associatedNames);
+                        return new BoundTraitParameter(
+                            parameter.Ownership switch
+                            {
+                                FunctionInputOwnership.Default => BoundFunctionInputOwnership.Default,
+                                FunctionInputOwnership.Move => BoundFunctionInputOwnership.Move,
+                                FunctionInputOwnership.MutableBorrow => BoundFunctionInputOwnership.MutableBorrow,
+                                _ => throw new InvalidOperationException("unsupported trait parameter ownership")
+                            },
+                            !usesAssociatedType ? ParseType(parameter.TypeName, parameter.Line, parameter.Column) : null,
+                            usesAssociatedType ? parameter.TypeName : null);
+                    }).ToArray()));
             }
 
             traits.Add(
@@ -346,7 +450,8 @@ internal sealed partial class SemanticCompiler
 
     private void ValidateTraitImplementations(IReadOnlyDictionary<string, BoundFunction> functions)
     {
-        var implementations = new Dictionary<(string Trait, BoundType Type), HashSet<string>>();
+        var implementations = _traitImplementations.Keys.ToDictionary(
+            static key => key, static _ => new HashSet<string>(StringComparer.Ordinal));
         foreach (var function in functions.Values)
         {
             _currentModuleName = function.ModuleName;
@@ -394,9 +499,14 @@ internal sealed partial class SemanticCompiler
                     function.Column,
                     $"trait '{trait.Name}' has no method '{methodName}'");
             var requiredReturnType = requirement.ReturnType
-                ?? associatedBindings[requirement.ReturnAssociatedTypeName!];
+                ?? ParseAssociatedType(requirement.ReturnAssociatedTypeSyntax!, associatedBindings, requirement.Line, requirement.Column);
             if (function.InputOwnership != requirement.SelfOwnership
-                || function.ReturnType != requiredReturnType)
+                || function.ReturnType != requiredReturnType
+                || (function.AdditionalParameters?.Count ?? 0) != requirement.AdditionalParameters.Count
+                || requirement.AdditionalParameters.Where((parameter, index) =>
+                    function.AdditionalParameters![index].Ownership != parameter.Ownership
+                    || function.AdditionalParameters[index].Type != (parameter.Type
+                        ?? ParseAssociatedType(parameter.AssociatedTypeSyntax!, associatedBindings, requirement.Line, requirement.Column))).Any())
             {
                 throw Error(
                     function.Line,
@@ -416,6 +526,7 @@ internal sealed partial class SemanticCompiler
         foreach (var ((traitName, type), methods) in implementations)
         {
             var trait = _traits[traitName];
+            _currentModuleName = trait.ModuleName;
             var missing = trait.Methods.FirstOrDefault(method => !methods.Contains(method.Name));
             if (missing is not null)
             {
@@ -430,6 +541,7 @@ internal sealed partial class SemanticCompiler
 
     private IReadOnlyDictionary<string, BoundFunction> DeclareFunctions()
     {
+        DeclareTraitImplementations();
         var functions = new Dictionary<string, BoundFunction>(StringComparer.Ordinal);
         _boundFunctions = functions;
         foreach (var declaration in _program.Functions)
@@ -482,10 +594,19 @@ internal sealed partial class SemanticCompiler
                 continue;
             }
 
-            ValidateUserFunction(
-                function,
-                functions,
-                new Dictionary<string, BoundType>(StringComparer.Ordinal));
+            if (function.SpecializedType is not null)
+            {
+                // A concrete signature may leave type parameters in body syntax.
+                // Revalidation needs the same environment as its first binding.
+                ValidateGenericSpecialization(function, functions);
+            }
+            else
+            {
+                ValidateUserFunction(
+                    function,
+                    functions,
+                    new Dictionary<string, BoundType>(StringComparer.Ordinal));
+            }
         }
 
         return (reused, total);
@@ -501,18 +622,21 @@ internal sealed partial class SemanticCompiler
         if (!CollectReusableFunctionTree(root, parentIdentity: null, reusePlan, tree))
             return false;
         Dictionary<BoundFunction, (IReadOnlyDictionary<string, BoundType> Bindings,
-            IReadOnlyDictionary<string, BoundType> Captured)> materialized;
+            IReadOnlyDictionary<string, BoundType> Captured,
+            IReadOnlyDictionary<string, BoundType> TypeNames)> materialized;
         try
         {
             materialized = new Dictionary<BoundFunction, (
                 IReadOnlyDictionary<string, BoundType> Bindings,
-                IReadOnlyDictionary<string, BoundType> Captured)>(ReferenceEqualityComparer.Instance);
+                IReadOnlyDictionary<string, BoundType> Captured,
+                IReadOnlyDictionary<string, BoundType> TypeNames)>(ReferenceEqualityComparer.Instance);
             foreach (var item in tree)
             {
                 materialized.Add(
                     item.Function,
                     (RestoreBindings(item.Reuse.Bindings),
-                        RestoreBindings(item.Reuse.CapturedBindings)));
+                        RestoreBindings(item.Reuse.CapturedBindings),
+                        RestoreBindings(item.Reuse.TypeNames)));
             }
         }
         catch (InvalidDataException)
@@ -529,6 +653,7 @@ internal sealed partial class SemanticCompiler
         {
             _functionBindings[function] = bindings.Bindings;
             _functionCapturedBindings[function] = bindings.Captured;
+            _functionTypeNames[function] = bindings.TypeNames;
         }
         return true;
     }
@@ -548,6 +673,9 @@ internal sealed partial class SemanticCompiler
             ReferenceEqualityComparer.Instance);
         var restoredBindings = new Dictionary<BoundFunction, SemanticFunctionReuse>(
             ReferenceEqualityComparer.Instance);
+        var reconstructedSyntax = new Dictionary<string, object>(StringComparer.Ordinal);
+        var availableFunctions = new Dictionary<string, BoundFunction>(declaredFunctionsByIdentity, StringComparer.Ordinal);
+        var indexedSpecializations = new HashSet<BoundFunction>(ReferenceEqualityComparer.Instance);
         try
         {
             var pendingOwners = new SortedSet<string>(ownerIdentities, StringComparer.Ordinal);
@@ -558,17 +686,28 @@ internal sealed partial class SemanticCompiler
                 pendingOwners.Remove(owner);
                 if (!restoredOwners.Add(owner))
                     continue;
+                var ownerModule = owner == "main"
+                    ? reusePlan.MainModuleName
+                        ?? throw new InvalidDataException("reused main syntax has no module")
+                    : reusePlan.Functions.TryGetValue(owner, out var reusableOwner)
+                        ? reusableOwner.ModuleName
+                        : declaredFunctionsByIdentity.TryGetValue(owner, out var declaredOwner)
+                            ? declaredOwner.ModuleName
+                            : throw new InvalidDataException("reused syntax owner has no module");
+                var ownerCallPrefix = owner + "/call:";
+                RestoreEnumConstructorAliases(ownerCallPrefix, ownerModule, syntaxCallsByIdentity);
                 var calls = reusePlan.ResolvedCalls
-                    .Where(pair => pair.Key.StartsWith(owner + "/call:", StringComparison.Ordinal))
+                    .Where(pair => pair.Key.StartsWith(ownerCallPrefix, StringComparison.Ordinal))
                     .OrderBy(static pair => pair.Key, StringComparer.Ordinal);
                 foreach (var call in calls)
                 {
-                    if (!syntaxCallsByIdentity.TryGetValue(call.Key, out var syntaxNode)
+                    if (!(reconstructedSyntax.TryGetValue(call.Key, out var syntaxNode)
+                            || syntaxCallsByIdentity.TryGetValue(call.Key, out syntaxNode))
                         || !TryResolveReusableCallTarget(
                             call.Value,
                             syntaxNode,
                             reusePlan,
-                            declaredFunctionsByIdentity,
+                            availableFunctions,
                             out var target))
                     {
                         RollBackRestoredCalls(originalFunctionNames, originalCalls);
@@ -576,9 +715,6 @@ internal sealed partial class SemanticCompiler
                     }
 
                     _resolvedGenericCalls[syntaxNode] = target;
-                    if (reusePlan.Specializations.TryGetValue(call.Value, out var specialization)
-                        && specialization.TemplateIdentity is { } templateOwner)
-                        pendingOwners.Add(templateOwner);
                     if (target.Kind is BoundFunctionKind.User or BoundFunctionKind.UserBlock
                         && !declaredFunctionsByIdentity.ContainsKey(call.Value))
                     {
@@ -589,24 +725,76 @@ internal sealed partial class SemanticCompiler
                             return false;
                         }
                         restoredBindings[target] = reusable;
+                        pendingOwners.Add(call.Value);
+                        if (indexedSpecializations.Add(target))
+                        {
+                            // A specialization owns cloned syntax. Restore the
+                            // calls of that concrete owner, not its template.
+                            var identities = SemanticStableIdentity.IndexFunctions(_types, [target], []);
+                            foreach (var (function, identity) in identities)
+                                if (!availableFunctions.TryAdd(identity, function)
+                                    && !ReferenceEquals(availableFunctions[identity], function))
+                                    throw new InvalidDataException("cached function identity has multiple lexical owners");
+                            foreach (var syntax in SemanticStableIdentity.IndexSyntaxCallSites(
+                                         [target], [], identities))
+                            {
+                                if (!reconstructedSyntax.TryAdd(syntax.Value, syntax.Key)
+                                    && !ReferenceEquals(reconstructedSyntax[syntax.Value], syntax.Key))
+                                {
+                                    throw new InvalidDataException("cached specialization syntax is ambiguous");
+                                }
+                            }
+                        }
                     }
                 }
             }
 
             var materializedBindings = new Dictionary<BoundFunction, (
                 IReadOnlyDictionary<string, BoundType> Bindings,
-                IReadOnlyDictionary<string, BoundType> Captured)>(ReferenceEqualityComparer.Instance);
+                IReadOnlyDictionary<string, BoundType> Captured,
+                IReadOnlyDictionary<string, BoundType> TypeNames)>(ReferenceEqualityComparer.Instance);
             foreach (var pair in restoredBindings)
             {
                 materializedBindings.Add(
                     pair.Key,
                     (RestoreBindings(pair.Value.Bindings),
-                        RestoreBindings(pair.Value.CapturedBindings)));
+                        RestoreBindings(pair.Value.CapturedBindings),
+                        RestoreBindings(pair.Value.TypeNames)));
             }
+            restoredOwners.UnionWith(restoredBindings.Values.Select(static binding => binding.Identity));
+            var numericAnnotations = reusePlan.ContextualNumericTypes.Where(pair =>
+            {
+                var separator = pair.Key.LastIndexOf("/call:", StringComparison.Ordinal);
+                return separator >= 0 && restoredOwners.Contains(pair.Key[..separator]);
+            }).ToArray();
+            var numericTypes = new Dictionary<Expression, BoundType>(ReferenceEqualityComparer.Instance);
+            if (numericAnnotations.Length > 0)
+            {
+                // Generic bodies have distinct cloned syntax. Re-index only
+                // when this restored owner actually has numeric annotations.
+                var restoredFunctionIdentities = SemanticStableIdentity.IndexFunctions(
+                    _types, _boundFunctions.Values, _resolvedGenericCalls.Values);
+                var restoredSyntax = SemanticStableIdentity.IndexSyntaxCallSites(
+                    restoredFunctionIdentities.Keys, _program.Statements, restoredFunctionIdentities)
+                    .ToDictionary(static pair => pair.Value, static pair => pair.Key, StringComparer.Ordinal);
+                foreach (var (identity, typeIdentity) in numericAnnotations)
+                {
+                    if (!restoredSyntax.TryGetValue(identity, out var node)
+                        || node is not (IfExpression or WhenExpression))
+                        throw new InvalidDataException("cached contextual numeric syntax is missing");
+                    var type = (BoundType)SemanticStableIdentity.ResolveType(_types, typeIdentity);
+                    if (!IsIntegerType(type))
+                        throw new InvalidDataException("cached contextual numeric result is not an integer type");
+                    numericTypes.Add((Expression)node, type);
+                }
+            }
+            foreach (var (expression, type) in numericTypes)
+                _contextualNumericTypes[expression] = type;
             foreach (var (function, bindings) in materializedBindings)
             {
                 _functionBindings[function] = bindings.Bindings;
                 _functionCapturedBindings[function] = bindings.Captured;
+                _functionTypeNames[function] = bindings.TypeNames;
             }
             return true;
         }
@@ -748,6 +936,9 @@ internal sealed partial class SemanticCompiler
         SemanticReusePlan reusePlan,
         ICollection<(BoundFunction Function, SemanticFunctionReuse Reuse)> tree)
     {
+        if (function.GenericParameterName is not null
+            && function.SpecializedType is null && function.SpecializedValue is null)
+            return true;
         var identity = SemanticStableIdentity.Function(_types, function, parentIdentity);
         if (!reusePlan.Functions.TryGetValue(identity, out var reusable)
             || !StringComparer.Ordinal.Equals(reusable.ModuleName, function.ModuleName))
@@ -871,16 +1062,17 @@ internal sealed partial class SemanticCompiler
             }
         }
 
-        var isParallelRole = function.Name is "sys.runtime.parallel" or "sys.runtime.tryParallel";
+        var isParallelRole = ParallelRoleFunctionNames.Contains(function.Name);
         var hasCompositeGenericInput = function.GenericParameterName is not null
             && function.InputType is not null
             && !genericParameterNames.Contains(function.InputType, StringComparer.Ordinal)
             && TypeSyntaxReferencesAnyParameter(function.InputType, genericParameterNames);
-        var inputTypeTemplate = (isParallelRole || function.HasValueGenericFixedArrayInput || hasCompositeGenericInput)
-            && function.InputType is not null
-            && (function.HasValueGenericFixedArrayInput
-                || (!genericParameterNames.Contains(function.InputType, StringComparer.Ordinal)
-                    && TypeSyntaxReferencesAnyParameter(function.InputType, genericParameterNames)))
+        var inputTypeTemplate = function.InputType is not null
+            && (((isParallelRole || function.HasValueGenericFixedArrayInput || hasCompositeGenericInput)
+                && (function.HasValueGenericFixedArrayInput
+                    || (!genericParameterNames.Contains(function.InputType, StringComparer.Ordinal)
+                        && TypeSyntaxReferencesAnyParameter(function.InputType, genericParameterNames))))
+                || ReferencesLexicalTypeParameter(function.InputType, genericParameterNames))
                 ? function.InputType
                 : null;
         var inputType = function.InputType is null || inputTypeTemplate is not null
@@ -899,14 +1091,17 @@ internal sealed partial class SemanticCompiler
             inputType = BoundType.IntDictionaryView;
         }
 
-        var returnTypeTemplate = (isParallelRole
-                || function.ReturnType.StartsWith('[', StringComparison.Ordinal))
-            && function.GenericParameterName is not null
+        var returnTypeTemplate = (function.GenericParameterName is not null
             && !genericParameterNames.Contains(function.ReturnType, StringComparer.Ordinal)
-            && TypeSyntaxReferencesAnyParameter(function.ReturnType, genericParameterNames)
+            && TypeSyntaxReferencesAnyParameter(function.ReturnType, genericParameterNames))
+            || ReferencesLexicalTypeParameter(function.ReturnType, genericParameterNames)
                 ? function.ReturnType
                 : null;
-        var returnType = returnTypeTemplate is null
+        // Runtime intrinsic admission checks the abstract signature before any
+        // concrete call exists. Keep that shape while retaining its syntax for
+        // canonical specialization; user templates may defer their layout.
+        var returnType = FunctionTypeBindingPolicy.BindReturnTypeEagerly(
+            returnTypeTemplate is not null, function.IsIntrinsic, isParallelRole)
             ? ParseFunctionType(
                 function.ReturnType,
                 function.GenericParameterName,
@@ -926,17 +1121,19 @@ internal sealed partial class SemanticCompiler
                 function.Line,
                 function.Column);
         var blockInputTypeTemplate = function.BlockInputType is not null
-            && TypeSyntaxReferencesAnyParameter(function.BlockInputType, genericParameterNames)
+            && (TypeSyntaxReferencesAnyParameter(function.BlockInputType, genericParameterNames)
+                || ReferencesLexicalTypeParameter(function.BlockInputType, genericParameterNames))
                 ? function.BlockInputType
                 : null;
         var blockInputType = function.BlockInputType is null || blockInputTypeTemplate is not null
             ? (BoundType?)null
             : ParseType(function.BlockInputType, function.Line, function.Column);
         var blockResultTypeTemplate = function.BlockResultType is not null
-            && TypeSyntaxReferencesAnyParameter(function.BlockResultType, genericParameterNames)
+            && (TypeSyntaxReferencesAnyParameter(function.BlockResultType, genericParameterNames)
+                || ReferencesLexicalTypeParameter(function.BlockResultType, genericParameterNames))
                 ? function.BlockResultType
                 : null;
-        var blockResultType = function.BlockInputType is null
+        var blockResultType = !FunctionTypeBindingPolicy.BindCallbackResultEagerly(function.BlockInputType is not null)
             ? (BoundType?)null
             : function.BlockResultType is null
                 ? BoundType.Unit
@@ -949,7 +1146,8 @@ internal sealed partial class SemanticCompiler
                     function.Column,
                     genericParameterNames);
         var streamElementTypeTemplate = function.StreamElementType is not null
-            && TypeSyntaxReferencesAnyParameter(function.StreamElementType, genericParameterNames)
+            && (TypeSyntaxReferencesAnyParameter(function.StreamElementType, genericParameterNames)
+                || ReferencesLexicalTypeParameter(function.StreamElementType, genericParameterNames))
                 ? function.StreamElementType
                 : null;
         var streamElementType = function.StreamElementType is null
@@ -972,23 +1170,29 @@ internal sealed partial class SemanticCompiler
                 function.Line,
                 function.Column,
                 genericParameterNames);
-        IReadOnlyDictionary<string, TypeId>? implAssociatedTypes = function.ImplAssociatedTypes is null
-            ? null
-            : function.ImplAssociatedTypes.ToDictionary(
-                static pair => pair.Key,
-                pair => (TypeId)ParseType(pair.Value, function.Line, function.Column),
-                StringComparer.Ordinal);
-        if (function.TraitName is null && implAssociatedTypes is { Count: > 0 })
+        IReadOnlyDictionary<string, TypeId>? implAssociatedTypes = null;
+        if (function.TraitName is { } implementationTrait)
         {
-            throw Error(function.Line, function.Column, "associated type bindings require a trait impl");
+            if (inputType is not { } receiver
+                || !_traitImplementations.TryGetValue((implementationTrait, receiver), out var implementation))
+                throw Error(function.Line, function.Column, "trait methods require a user type self receiver");
+            implAssociatedTypes = implementation.ImplAssociatedTypes;
         }
-        var inputOwnership = BindFunctionInputOwnership(function, inputType);
+        else if (function.ImplAssociatedTypes is { Count: > 0 })
+            throw Error(function.Line, function.Column, "associated type bindings require a trait impl");
+        var inputOwnershipType = FunctionTypeBindingPolicy.BindOwnershipTypeEagerly(
+            inputTypeTemplate is not null, function.HasValueGenericFixedArrayInput,
+            function.InputOwnership != FunctionInputOwnership.Default)
+                ? ParseOwnershipTemplateType(inputTypeTemplate!, genericParameterNames, function.Line, function.Column)
+                : inputType;
+        var inputOwnership = BindFunctionInputOwnership(function, inputOwnershipType);
         var additionalParameters = (function.AdditionalParameters ?? [])
             .Select(parameter =>
             {
-                var parameterTypeTemplate = function.GenericParameterName is not null
+                var parameterTypeTemplate = (function.GenericParameterName is not null
                     && TypeSyntaxReferencesAnyParameter(parameter.TypeName, genericParameterNames)
-                    && !genericParameterNames.Contains(parameter.TypeName, StringComparer.Ordinal)
+                    && !genericParameterNames.Contains(parameter.TypeName, StringComparer.Ordinal))
+                    || ReferencesLexicalTypeParameter(parameter.TypeName, genericParameterNames)
                         ? parameter.TypeName
                         : null;
                 var parameterType = parameterTypeTemplate is null
@@ -1009,7 +1213,7 @@ internal sealed partial class SemanticCompiler
                 return new BoundFunctionParameter(
                     parameter.Name,
                     parameterType,
-                    parameterTypeTemplate is not null
+                    parameterTypeTemplate is not null && function.IsValueGeneric
                         ? parameter.Ownership switch
                         {
                             FunctionInputOwnership.Move => BoundFunctionInputOwnership.Move,
@@ -1018,7 +1222,11 @@ internal sealed partial class SemanticCompiler
                         }
                         : BindFunctionInputOwnership(
                             parameter.Ownership,
-                            parameterType,
+                            FunctionTypeBindingPolicy.BindOwnershipTypeEagerly(
+                                parameterTypeTemplate is not null, function.IsValueGeneric,
+                                parameter.Ownership != FunctionInputOwnership.Default)
+                                ? ParseOwnershipTemplateType(parameterTypeTemplate!, genericParameterNames, parameter.Line, parameter.Column)
+                                : parameterType,
                             parameter.Line,
                             parameter.Column),
                     parameter.Line,
@@ -1042,27 +1250,21 @@ internal sealed partial class SemanticCompiler
                 parameter.Column))
             .ToArray();
         var effects = BindFunctionEffects(function);
+        var kind = BindFunctionKind(function, inputType, returnType, isLocal);
         var isAsyncRuntimeIntrinsic = function.IsStandardLibrary
             && function.IsIntrinsic
-            && function.Name is "sys.time.sleep"
-                or "sys.file.readAsync"
-                or "sys.file.openReadAsync"
-                or "sys.file.openWriteAsync";
+            && IsAsyncRuntimeIntrinsicKind(kind);
         if (function.IsAsync
-            && ((!isAsyncRuntimeIntrinsic && !IsAsyncResultTypeSupported(returnType))
-                || (!isAsyncRuntimeIntrinsic && !IsAsyncInputTypeSupported(inputType, inputOwnership))
-                || (!isAsyncRuntimeIntrinsic && additionalParameters.Any(parameter =>
-                    !IsAsyncInputTypeSupported(parameter.Type, parameter.Ownership)))
+            && ((!isAsyncRuntimeIntrinsic && !IsAsyncSignatureTypeSupported(
+                    inputType, inputOwnership, returnType, additionalParameters))
                 || isLocal
-                || (function.IsStandardLibrary && !isAsyncRuntimeIntrinsic)
                 || (function.IsIntrinsic && !isAsyncRuntimeIntrinsic)))
         {
             throw Error(
                 function.Line,
                 function.Column,
-                "async functions require a transferable result, a sendable input, and a non-local user declaration; owned inputs must use move");
+                AsyncSignatureRequirement);
         }
-        var kind = BindFunctionKind(function, inputType, returnType, isLocal);
         if (kind == BoundFunctionKind.Native && function.Com is null)
         {
             if (inputType is { } nativeInputType)
@@ -1099,20 +1301,19 @@ internal sealed partial class SemanticCompiler
         }
         if (kind == BoundFunctionKind.RuntimeMouseEvents)
         {
-            if (additionalParameters.Length != 1
-                || !_types.TryResolve("sys.event.EventOverflowPolicy", out var overflowType)
-                || additionalParameters[0].Type != overflowType)
+            if (additionalParameters.Length != 0
+                || inputOwnership != BoundFunctionInputOwnership.Move)
             {
                 throw Error(
                     function.Line,
                     function.Column,
-                    "intrinsic sys.event.mouseEvents must be "
-                    + "Int, EventOverflowPolicy -> EventStream<MouseEvent>");
+                    "intrinsic sys.input.mouse.Source.events must be "
+                    + "move Source -> EventStream<Event>");
             }
         }
         var localFunctions = BindLocalFunctions(function);
 
-        return new BoundFunction(
+        var boundFunction = new BoundFunction(
             function.Name,
             function.InputName,
             inputType,
@@ -1139,7 +1340,7 @@ internal sealed partial class SemanticCompiler
             IsValueGeneric: function.IsValueGeneric,
             HasValueGenericFixedArrayInput: function.HasValueGenericFixedArrayInput,
             ModuleName: function.ModuleName,
-            IsPublic: function.IsPublic || function.IsStandardLibrary,
+            IsPublic: function.IsPublic,
             IsAsync: function.IsAsync,
             BlockInputTypeTemplate: blockInputTypeTemplate,
             Effects: effects,
@@ -1157,7 +1358,10 @@ internal sealed partial class SemanticCompiler
             Com: function.Com,
             NativeError: function.NativeError,
             NativeSuccessType: nativeSuccessType,
-            GenericParameters: function.GenericParameters);
+            GenericParameters: function.GenericParameters,
+            DeclarationName: function.Name);
+        BindLexicalChildren(boundFunction);
+        return boundFunction;
     }
 
     private IReadOnlySet<string> BindFunctionEffects(FunctionDeclaration function)
@@ -1179,6 +1383,21 @@ internal sealed partial class SemanticCompiler
             }
         }
         return effects;
+    }
+
+    private BoundType ParseOwnershipTemplateType(
+        string typeName,
+        IReadOnlyList<string> genericParameterNames,
+        int line,
+        int column)
+    {
+        // The outer storage shape is already known even though its element or
+        // field types remain generic. Admission uses the canonical type parser;
+        // the function keeps its deferred template for specialization.
+        var parameters = new Dictionary<string, BoundType>(StringComparer.Ordinal);
+        for (var index = 0; index < genericParameterNames.Count; index++)
+            parameters[genericParameterNames[index]] = (BoundType)((int)BoundType.GenericParameter + index);
+        return ParseSpecializedFunctionType(typeName, parameters, line, column);
     }
 
     private BoundFunctionInputOwnership BindFunctionInputOwnership(
@@ -1203,6 +1422,13 @@ internal sealed partial class SemanticCompiler
     {
         if (ownership == FunctionInputOwnership.Move)
         {
+            // A generic template has no concrete ownership shape yet. Its
+            // specialization is validated again after substitution, exactly
+            // like a generic mutable-borrow input below.
+            if (inputType is BoundType.GenericParameter or BoundType.SecondaryGenericParameter or BoundType.TertiaryGenericParameter)
+            {
+                return BoundFunctionInputOwnership.Move;
+            }
             if (inputType is null)
             {
                 throw Error(line, column, "move input requires an input type");
@@ -1220,17 +1446,18 @@ internal sealed partial class SemanticCompiler
 
         if (ownership == FunctionInputOwnership.MutableBorrow)
         {
+            // A template has no concrete storage yet. Validate its substituted
+            // type again before binding a specialization body.
+            if (inputType is BoundType.GenericParameter or BoundType.SecondaryGenericParameter or BoundType.TertiaryGenericParameter)
+            {
+                return BoundFunctionInputOwnership.MutableBorrow;
+            }
             if (inputType is null)
             {
                 throw Error(line, column, "mut input requires an input type");
             }
 
-            if (inputType.Value is not (BoundType.DynamicIntArray or BoundType.IntDictionary or BoundType.Arena)
-                && !_types.IsDynamicArray(inputType.Value)
-                && !_types.IsStaticArray(inputType.Value)
-                && !_types.IsBoundedArray(inputType.Value)
-                && !_types.IsDictionary(inputType.Value)
-                && !_types.IsStruct(inputType.Value))
+            if (!IsMutableBorrowStorageType(inputType.Value))
             {
                 throw Error(line, column, "mut input expects an owned container or struct value");
             }
@@ -1245,9 +1472,9 @@ internal sealed partial class SemanticCompiler
     {
         if (function.GenericParameterName is not null)
         {
-            if (isLocal || function.TraitName is not null)
+            if (function.TraitName is not null)
             {
-                throw Error(function.Line, function.Column, "generic local and impl functions are not implemented yet");
+                throw Error(function.Line, function.Column, "generic trait impl functions are not implemented yet");
             }
             if (!function.IsValueGeneric
                 && function.InputType is not null
@@ -1256,23 +1483,16 @@ internal sealed partial class SemanticCompiler
                 && !TypeSyntaxReferencesParameter(function.InputType, function.SecondaryGenericParameterName)
                 && !TypeSyntaxReferencesParameter(function.InputType, function.TertiaryGenericParameterName)
                 && (function.BlockResultType is null
-                    || !TypeSyntaxReferencesParameter(function.BlockResultType, function.GenericParameterName)))
+                    || !TypeSyntaxReferencesParameter(function.BlockResultType, function.GenericParameterName))
+                && !(function.AdditionalParameters ?? []).Any(input =>
+                    (function.GenericParameters ?? []).Any(parameter =>
+                        TypeSyntaxReferencesParameter(input.TypeName, parameter.Name))))
             {
                 throw Error(
                     function.Line,
                     function.Column,
                     $"generic function input must use its type parameter '{function.GenericParameterName}' in this slice");
             }
-            if (function.InputOwnership != FunctionInputOwnership.Default
-                && !function.IsValueGeneric)
-            {
-                throw Error(function.Line, function.Column, "generic function inputs are readonly in this slice");
-            }
-        }
-
-        if (isLocal && function.Name.Contains('.', StringComparison.Ordinal))
-        {
-            throw Error(function.Line, function.Column, "local function names cannot be path-qualified");
         }
 
         if (IsReservedName(function.Name))
@@ -1657,22 +1877,111 @@ internal sealed partial class SemanticCompiler
 
     private IReadOnlyDictionary<string, BoundFunction> BindLocalFunctions(FunctionDeclaration owner)
     {
-        var functions = new Dictionary<string, BoundFunction>(StringComparer.Ordinal);
-        foreach (var localDeclaration in owner.LocalFunctions)
+        var previousArguments = _activeGenericTypeArguments;
+        var arguments = new Dictionary<string, BoundType>(previousArguments, StringComparer.Ordinal);
+        var names = (owner.GenericParameters ?? []).Select(parameter => parameter.Name).ToArray();
+        if (names.Length == 0)
+            names = new[] { owner.GenericParameterName, owner.SecondaryGenericParameterName,
+                owner.TertiaryGenericParameterName }.OfType<string>().ToArray();
+        for (var index = owner.IsValueGeneric ? 1 : 0; index < names.Length; index++)
+            arguments[names[index]] = (BoundType)((int)BoundType.GenericParameter + index);
+        _activeGenericTypeArguments = arguments;
+        try
         {
-            if (functions.ContainsKey(localDeclaration.Name))
+            var functions = new Dictionary<string, BoundFunction>(StringComparer.Ordinal);
+            foreach (var declaration in owner.LocalFunctions)
             {
-                throw Error(
-                    localDeclaration.Line,
-                    localDeclaration.Column,
-                    $"local function '{localDeclaration.Name}' already exists in function '{owner.Name}'");
+                if (functions.ContainsKey(declaration.Name))
+                    throw Error(declaration.Line, declaration.Column,
+                        $"local function '{declaration.Name}' already exists in function '{owner.Name}'");
+                var function = BindFunctionDeclaration(declaration, isLocal: true);
+                functions.Add(function.Name, function);
             }
-
-            var localFunction = BindFunctionDeclaration(localDeclaration, isLocal: true);
-            functions.Add(localFunction.Name, localFunction);
+            return functions;
         }
+        finally
+        {
+            _activeGenericTypeArguments = previousArguments;
+        }
+    }
 
-        return functions;
+    private bool ReferencesLexicalTypeParameter(string syntax, IReadOnlyList<string> ownParameters) =>
+        _activeGenericTypeArguments.Keys.Any(name =>
+            !ownParameters.Contains(name, StringComparer.Ordinal) && TypeSyntaxReferencesParameter(syntax, name));
+
+    // Complete already validated sibling captures from actual selected call edges.
+    // A shared lexical owner and an absent caller-local name establish the same
+    // outer binding; type equality alone never establishes shadow identity.
+    private void CompleteSiblingFunctionCaptures(
+        IReadOnlyDictionary<BoundFunction, string> functionIdentities,
+        IReadOnlyDictionary<object, string> callSiteIdentities)
+    {
+        var owners = new Dictionary<BoundFunction, BoundFunction>(ReferenceEqualityComparer.Instance);
+        foreach (var function in functionIdentities.Keys)
+            if (function.LexicalParent is { } parent)
+                owners.Add(function, parent);
+        var functionsByIdentity = new Dictionary<string, BoundFunction>(StringComparer.Ordinal);
+        var ambiguousIdentities = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var (function, identity) in functionIdentities)
+        {
+            if (!function.IsLocal || !owners.ContainsKey(function)
+                || !_functionCaptureCandidates.ContainsKey(function))
+                continue;
+            if (!functionsByIdentity.TryAdd(identity, function)
+                && !ReferenceEquals(functionsByIdentity[identity], function))
+                ambiguousIdentities.Add(identity);
+        }
+        var dependencies = new Dictionary<BoundFunction, HashSet<BoundFunction>>(ReferenceEqualityComparer.Instance);
+        foreach (var (site, callee) in _resolvedGenericCalls.Concat(_resolvedCaptureCalls))
+        {
+            if (!callee.IsLocal || !callSiteIdentities.TryGetValue(site, out var callIdentity))
+                continue;
+            var boundary = callIdentity.LastIndexOf("/call:", StringComparison.Ordinal);
+            if (boundary < 0
+                || ambiguousIdentities.Contains(callIdentity[..boundary])
+                || !functionsByIdentity.TryGetValue(callIdentity[..boundary], out var caller)
+                || ReferenceEquals(caller, callee)
+                || !owners.TryGetValue(caller, out var callerOwner)
+                || !owners.TryGetValue(callee, out var calleeOwner)
+                || !ReferenceEquals(callerOwner, calleeOwner)
+                || !_functionCaptureCandidates.ContainsKey(caller))
+            {
+                continue;
+            }
+            if (!dependencies.TryGetValue(caller, out var callees))
+                dependencies.Add(caller, callees = new HashSet<BoundFunction>(ReferenceEqualityComparer.Instance));
+            callees.Add(callee);
+        }
+        var captures = new Dictionary<BoundFunction, Dictionary<string, BoundType>>(ReferenceEqualityComparer.Instance);
+        foreach (var (function, bindings) in _functionCapturedBindings)
+            captures.Add(function, new Dictionary<string, BoundType>(bindings, StringComparer.Ordinal));
+        var changed = true;
+        while (changed)
+        {
+            changed = false;
+            foreach (var (caller, callees) in dependencies)
+            foreach (var callee in callees)
+            {
+                if (!captures.TryGetValue(caller, out var callerCaptures)
+                    || !captures.TryGetValue(callee, out var calleeCaptures)
+                    || !_functionBindings.TryGetValue(caller, out var callerBindings))
+                    continue;
+                foreach (var (name, type) in calleeCaptures)
+                {
+                    if (callerCaptures.ContainsKey(name)
+                        || callerBindings.ContainsKey(name)
+                        || !_functionCaptureLocalNames.TryGetValue(caller, out var localNames)
+                        || localNames.Contains(name)
+                        || !_functionCaptureCandidates[caller].TryGetValue(name, out var candidateType)
+                        || candidateType != type)
+                        continue;
+                    callerCaptures.Add(name, type);
+                    changed = true;
+                }
+            }
+        }
+        foreach (var (function, bindings) in captures)
+            _functionCapturedBindings[function] = bindings;
     }
 
     private IReadOnlyDictionary<string, BoundType> SelectCapturedBindings(
@@ -1702,6 +2011,9 @@ internal sealed partial class SemanticCompiler
 
         var referenced = new HashSet<string>(StringComparer.Ordinal);
         var previousCalls = _collectingLocalCalls;
+        var previousLocalNames = _collectingCaptureLocalNames;
+        var localNames = new HashSet<string>(locals, StringComparer.Ordinal);
+        _collectingCaptureLocalNames = localNames;
         _collectingLocalCalls = calledFunctions;
         CollectCapturedNames(function.BlockBody, locals, candidates, referenced);
         if (function.Body is not null)
@@ -1709,6 +2021,8 @@ internal sealed partial class SemanticCompiler
             CollectCapturedNames(function.Body, locals, candidates, referenced);
         }
         _collectingLocalCalls = previousCalls;
+        _collectingCaptureLocalNames = previousLocalNames;
+        _functionCaptureLocalNames[function] = localNames;
 
         return candidates
             .Where(binding => referenced.Contains(binding.Key))
@@ -1721,6 +2035,7 @@ internal sealed partial class SemanticCompiler
         IReadOnlyDictionary<string, BoundType> candidates,
         HashSet<string> referenced)
     {
+        _collectingCaptureLocalNames?.UnionWith(locals);
         foreach (var statement in statements)
         {
             switch (statement)
@@ -1728,6 +2043,7 @@ internal sealed partial class SemanticCompiler
                 case BindingStatement binding:
                     CollectCapturedNames(binding.Value, locals, candidates, referenced);
                     locals.Add(binding.Name);
+                    _collectingCaptureLocalNames?.Add(binding.Name);
                     break;
                 case IndexAssignmentStatement assignment:
                     CollectCapturedName(assignment.Name, locals, candidates, referenced);
@@ -1792,6 +2108,7 @@ internal sealed partial class SemanticCompiler
         IReadOnlyDictionary<string, BoundType> candidates,
         HashSet<string> referenced)
     {
+        _collectingCaptureLocalNames?.UnionWith(locals);
         CollectCapturedNames(body.Statements, locals, candidates, referenced);
         if (body.Value is not null)
         {
@@ -1805,6 +2122,7 @@ internal sealed partial class SemanticCompiler
         IReadOnlyDictionary<string, BoundType> candidates,
         HashSet<string> referenced)
     {
+        _collectingCaptureLocalNames?.UnionWith(locals);
         switch (expression)
         {
             case NameExpression name:
@@ -2107,6 +2425,30 @@ internal sealed partial class SemanticCompiler
             .ToDictionary(binding => binding.Key, binding => binding.Value, StringComparer.Ordinal);
     }
 
+    private void ValidateParallelResultType(
+        BlockFunctionCallStatement call,
+        BoundFunction function,
+        BoundType resultType)
+    {
+        if (!TypeContains(resultType, BoundType.SourceText)) return;
+
+        if (function.Kind == BoundFunctionKind.RuntimeTryParallel
+            && _types.TryGetResultTypes(resultType, out var payloads)
+            && IsSupportedPayload(payloads.Ok)
+            && IsSupportedPayload(payloads.Error))
+        {
+            return;
+        }
+
+        throw Error(
+            call.Line,
+            call.Column,
+            "parallel callback SourceText is supported only as a direct top-level tryParallel Result payload");
+
+        bool IsSupportedPayload(BoundType payload) =>
+            payload == BoundType.SourceText || !TypeContains(payload, BoundType.SourceText);
+    }
+
     private void ValidateParallelCapturedBindings(
         BlockFunctionCallStatement call,
         IReadOnlyDictionary<string, BoundFunction> functions,
@@ -2174,25 +2516,61 @@ internal sealed partial class SemanticCompiler
         IReadOnlyDictionary<string, BoundFunction> parentFunctions,
         IReadOnlyDictionary<string, BoundType> capturedBindings)
     {
+        if (function.GenericParameterName is not null
+            && function.SpecializedType is null && function.SpecializedValue is null)
+            return;
+        var previousTypeNames = _currentFunctionTypeNames;
+        var previousTypeNameBindings = _currentFunctionTypeNameBindings;
+        var previousTypeNameModule = _currentFunctionTypeNameModule;
+        _currentFunctionTypeNames = new Dictionary<string, BoundType>(StringComparer.Ordinal);
+        _currentFunctionTypeNameBindings = _activeGenericTypeArguments;
+        _currentFunctionTypeNameModule = function.ModuleName;
+        var previousExpressionContext = _expressionInferenceContext;
+        _expressionInferenceContext = null;
+        var previousFunctionDeclarationName = _currentFunctionDeclarationName;
+        _currentFunctionDeclarationName = function.DeclarationName ?? function.Name;
+        var previousValueArgument = _currentFunctionValueArgument;
+        _currentFunctionValueArgument = function.IsValueGeneric
+            && function.GenericParameterName is { } valueName && function.SpecializedValue is { } value
+                ? (valueName, value) : null;
+        var previousFunctionIsMain = _currentFunctionIsMain;
+        _currentFunctionIsMain = false;
+        var previousRuntimeCallAuthority = _currentFunctionAllowsRuntimeCalls;
+        _currentFunctionAllowsRuntimeCalls = function.IsStandardLibrary;
+        var previousTransferablePayloadNames = _currentTransferableEnumPayloadNames;
+        _currentTransferableEnumPayloadNames = new HashSet<string>(StringComparer.Ordinal);
         var previousDeclarations = _currentMutableDeclarations;
         var previousDeclarationsByName = _currentMutableDeclarationsByName;
         var previousFixedLengthCandidates = _currentFixedLengthArrayCandidates;
+        var previousFixedLengthDeclarations = _currentFixedLengthArrayDeclarations;
         var previousUsedTypes = _currentUsedTypes;
         _currentMutableDeclarations = [];
         _currentMutableDeclarationsByName = new Dictionary<string, MutableBindingDeclaration>(StringComparer.Ordinal);
         _currentFixedLengthArrayCandidates = new Dictionary<string, FixedLengthArrayCandidate>(StringComparer.Ordinal);
+        _currentFixedLengthArrayDeclarations = [];
         _currentUsedTypes = [];
         try
         {
             ValidateUserFunctionCore(function, parentFunctions, capturedBindings);
             WarnUnusedMutableBindings();
             WarnFixedLengthGrowableArrays();
+            _functionTypeNames[function] = _currentFunctionTypeNames;
         }
         finally
         {
+            _currentFunctionTypeNames = previousTypeNames;
+            _currentFunctionTypeNameBindings = previousTypeNameBindings;
+            _currentFunctionTypeNameModule = previousTypeNameModule;
+            _expressionInferenceContext = previousExpressionContext;
+            _currentFunctionDeclarationName = previousFunctionDeclarationName;
+            _currentFunctionValueArgument = previousValueArgument;
+            _currentFunctionIsMain = previousFunctionIsMain;
+            _currentFunctionAllowsRuntimeCalls = previousRuntimeCallAuthority;
+            _currentTransferableEnumPayloadNames = previousTransferablePayloadNames;
             _currentMutableDeclarations = previousDeclarations;
             _currentMutableDeclarationsByName = previousDeclarationsByName;
             _currentFixedLengthArrayCandidates = previousFixedLengthCandidates;
+            _currentFixedLengthArrayDeclarations = previousFixedLengthDeclarations;
             _currentUsedTypes = previousUsedTypes;
         }
     }
@@ -2211,6 +2589,8 @@ internal sealed partial class SemanticCompiler
         _activeBorrowedTextOrigins.Clear();
         _activeReadonlyReferenceBindings.Clear();
         var selectedCapturedBindings = SelectCapturedBindings(function, capturedBindings, out var calledFunctions);
+        _functionCaptureCandidates[function] = new Dictionary<string, BoundType>(
+            capturedBindings, StringComparer.Ordinal);
         var previousStreamElementType = _currentStreamElementType;
         _functionCapturedBindings[function] = new Dictionary<string, BoundType>(
             selectedCapturedBindings,
@@ -2256,18 +2636,7 @@ internal sealed partial class SemanticCompiler
         _currentFunctionEffects = function.Effects;
         _currentStreamElementType = function.StreamElementType;
 
-        var mutableBindings = new HashSet<string>(StringComparer.Ordinal);
-        if (FunctionMutablyBorrowsInput(function))
-        {
-            mutableBindings.Add(function.InputName ?? "it");
-        }
-        foreach (var parameter in function.AdditionalParameters ?? [])
-        {
-            if (parameter.Ownership == BoundFunctionInputOwnership.MutableBorrow)
-            {
-                mutableBindings.Add(parameter.Name);
-            }
-        }
+        var mutableBindings = MutableBorrowBindingNames(function);
 
         var returnedMoveInputName = ReturnedMoveInputName(function);
 
@@ -2313,9 +2682,17 @@ internal sealed partial class SemanticCompiler
         var functionBorrowedTextOrigins = new Dictionary<string, IReadOnlySet<string>>(
             _activeBorrowedTextOrigins,
             StringComparer.Ordinal);
+        // A descendant can need an ancestor binding that this function does
+        // not read directly. Preserve lexical candidates during child validation;
+        // current parameters and locals still shadow the outer binding.
+        var localCaptureCandidates = new Dictionary<string, BoundType>(capturedBindings, StringComparer.Ordinal);
+        foreach (var binding in bodyBindings)
+        {
+            localCaptureCandidates[binding.Key] = binding.Value;
+        }
         foreach (var localFunction in function.LocalFunctions.Values)
         {
-            ValidateUserFunction(localFunction, scopedFunctions, bodyBindings);
+            ValidateUserFunction(localFunction, scopedFunctions, localCaptureCandidates);
         }
         _activeBorrowedTextOrigins.Clear();
         _activeReadonlyReferenceBindings.Clear();
@@ -2334,7 +2711,9 @@ internal sealed partial class SemanticCompiler
             }
             foreach (var calledCapture in calledCaptures)
             {
-                if (capturedBindings.ContainsKey(calledCapture.Key))
+                if (!bodyBindings.ContainsKey(calledCapture.Key)
+                    && capturedBindings.TryGetValue(calledCapture.Key, out var ancestorType)
+                    && ancestorType == calledCapture.Value)
                 {
                     effectiveCapturedBindings[calledCapture.Key] = calledCapture.Value;
                 }
@@ -2359,6 +2738,7 @@ internal sealed partial class SemanticCompiler
         {
             WarnRedundantNumericType(function.Body, function.ReturnType);
         }
+        _expressionInferenceContext = new ExpressionInferenceContext(bodyBindings, null, mutableBindings);
         var bodyType = function.Body switch
         {
             null => BoundType.Unit,
@@ -2435,12 +2815,28 @@ internal sealed partial class SemanticCompiler
         {
             MarkFixedLengthCandidateRequiresGrowable(function.Body, function.ReturnType, bodyType);
         }
-        if (!IsFunctionReturnCompatible(function.Body, bodyType, function.ReturnType, bodyBindings))
+        // Explicit returns have already checked their payload against the declared
+        // type. Only a reachable fallthrough contributes the final body value.
+        if (FunctionControlFlowFacts.MayReachContinuation(function)
+            && !IsFunctionReturnCompatible(function.Body, bodyType, function.ReturnType, bodyBindings))
         {
             throw Error(
                 function.Line,
                 function.Column,
-                $"function '{function.Name}' returns {FormatType(bodyType)} but declares {FormatType(function.ReturnType)}");
+                $"function '{function.DeclarationName ?? function.Name}' returns {FormatType(bodyType)} but declares {FormatType(function.ReturnType)}");
+        }
+        if (function.Body is not null && bodyType == BoundType.Unit)
+        {
+            ValidateOwnedParameterConsumptionExpression(function.Body, scopedFunctions, bodyBindings);
+        }
+        if (function.Body is not null && FunctionControlFlowFacts.MayReachContinuation(function))
+        {
+            RejectLocalBorrowedTextReturnEscape(
+                function.Body,
+                function.ReturnType,
+                scopedFunctions,
+                bodyBindings,
+                returnOuterBindings);
         }
         if (function.ReturnType == BoundType.Text
             && function.Body is not null
@@ -2477,10 +2873,11 @@ internal sealed partial class SemanticCompiler
 
         if (function.Body is not null
             && !_types.IsReference(function.ReturnType)
-            && IsContainerType(bodyType))
+            && _types.ContainsOwnedStorage(bodyType))
         {
-            EnsureOwnedContainerCanLeaveBlock(
+            EnsureOwnedValueCanLeaveBlock(
                 function.Body,
+                bodyType,
                 returnOuterBindings,
                 bodyBindings,
                 returnedMoveInputName);
@@ -2506,10 +2903,32 @@ internal sealed partial class SemanticCompiler
 
     }
 
+    private void ValidateSpecializedInputOwnership(
+        BoundFunctionInputOwnership ownership, BoundType? type, int line, int column)
+    {
+        var declarationOwnership = ownership switch
+        {
+            BoundFunctionInputOwnership.Move => FunctionInputOwnership.Move,
+            BoundFunctionInputOwnership.MutableBorrow => FunctionInputOwnership.MutableBorrow,
+            _ => FunctionInputOwnership.Default
+        };
+        BindFunctionInputOwnership(declarationOwnership, type, line, column);
+    }
+
     private void ValidateGenericSpecialization(
         BoundFunction function,
-        IReadOnlyDictionary<string, BoundFunction> parentFunctions)
+        IReadOnlyDictionary<string, BoundFunction> parentFunctions,
+        IReadOnlyDictionary<string, BoundType>? capturedBindings = null)
     {
+        // Specialization creates reference-bearing signatures after the initial
+        // declaration-wide origin pass. Analyze only this new owner tree before
+        // validating its return; do not rescan every function for each instance.
+        DiscoverReadonlyReferenceReturnOrigins(parentFunctions, [function]);
+        ValidateSpecializedInputOwnership(function.InputOwnership, function.InputType, function.Line, function.Column);
+        foreach (var parameter in function.AdditionalParameters ?? [])
+        {
+            ValidateSpecializedInputOwnership(parameter.Ownership, parameter.Type, parameter.Line, parameter.Column);
+        }
         var previousModuleName = _currentModuleName;
         var previousTypeScopeName = _currentTypeScopeName;
         var previousReturnType = _currentFunctionReturnType;
@@ -2522,7 +2941,7 @@ internal sealed partial class SemanticCompiler
         var previousGenericTypeArguments = _activeGenericTypeArguments;
         try
         {
-            var genericTypeArguments = new Dictionary<string, BoundType>(StringComparer.Ordinal);
+            var genericTypeArguments = LexicalGenericTypeArguments(function);
             if (function.GenericParameterName is { } primaryName
                 && function.SpecializedType is { } primaryType)
             {
@@ -2542,7 +2961,7 @@ internal sealed partial class SemanticCompiler
             ValidateUserFunction(
                 function,
                 parentFunctions,
-                new Dictionary<string, BoundType>(StringComparer.Ordinal));
+                capturedBindings ?? new Dictionary<string, BoundType>(StringComparer.Ordinal));
         }
         finally
         {
@@ -2607,11 +3026,7 @@ internal sealed partial class SemanticCompiler
         _currentFunctionAllowsEarlyReturn = false;
         _currentFunctionEffects = function.Effects;
 
-        var mutableBindings = new HashSet<string>(StringComparer.Ordinal);
-        if (FunctionMutablyBorrowsInput(function))
-        {
-            mutableBindings.Add(function.InputName ?? "it");
-        }
+        var mutableBindings = MutableBorrowBindingNames(function);
 
         var parentDeferredStreams = BeginDeferredStreamScope();
         BindStatements(
@@ -2650,10 +3065,11 @@ internal sealed partial class SemanticCompiler
 
         if (function.Body is not null
             && !_types.IsReference(function.ReturnType)
-            && IsContainerType(bodyType))
+            && _types.ContainsOwnedStorage(bodyType))
         {
-            EnsureOwnedContainerCanLeaveBlock(
+            EnsureOwnedValueCanLeaveBlock(
                 function.Body,
+                bodyType,
                 _currentFunctionOuterBindings,
                 bodyBindings,
                 null);
@@ -2732,6 +3148,13 @@ internal sealed partial class SemanticCompiler
                 BoundType.Text,
                 BoundType.Unit,
                 BoundFunctionKind.RuntimePrintLine),
+            "sys.runtime.eprint" => RequireIntrinsicSignature(
+                function,
+                inputType,
+                returnType,
+                BoundType.Text,
+                BoundType.Unit,
+                BoundFunctionKind.RuntimePrintError),
             "sys.runtime.eprintln" => RequireIntrinsicSignature(
                 function,
                 inputType,
@@ -2820,6 +3243,20 @@ internal sealed partial class SemanticCompiler
                 expectedInputType: null,
                 BoundType.Int64,
                 BoundFunctionKind.RuntimeNowMillis),
+            "sys.runtime.utcNowMillis" => RequireIntrinsicSignature(
+                function,
+                inputType,
+                returnType,
+                expectedInputType: null,
+                BoundType.Int64,
+                BoundFunctionKind.RuntimeUtcNowMillis),
+            "sys.runtime.monotonicSuspendPolicy" => RequireIntrinsicSignature(
+                function,
+                inputType,
+                returnType,
+                expectedInputType: null,
+                BoundType.UInt8,
+                BoundFunctionKind.RuntimeMonotonicSuspendPolicy),
             "sys.runtime.parallel" => RequireParallelIntrinsicSignature(function),
             "sys.runtime.tryParallel" => RequireTryParallelIntrinsicSignature(function),
             "sys.runtime.limitParallelWorkers" => RequireIntrinsicSignature(
@@ -2850,17 +3287,19 @@ internal sealed partial class SemanticCompiler
                 BoundType.Range,
                 _types.GetOrAddStream(BoundType.Int),
                 BoundFunctionKind.RuntimeRangeStream),
-            "sys.event.mouseEvents" => RequireIntrinsicSignature(
+            "sys.input.mouse.Source.events" => RequireIntrinsicSignature(
                 function,
                 inputType,
                 returnType,
-                BoundType.Int,
+                _types.TryResolve("sys.input.mouse.Source", out var mouseSourceType)
+                    ? mouseSourceType
+                    : throw Error(function.Line, function.Column, "sys.input.mouse.Source type is missing"),
                 _types.GetOrAddEventStream(
-                    _types.TryResolve("sys.event.MouseEvent", out var mouseEventType)
+                    _types.TryResolve("sys.input.mouse.Event", out var mouseEventType)
                         ? mouseEventType
-                        : throw Error(function.Line, function.Column, "sys.event.MouseEvent type is missing")),
+                        : throw Error(function.Line, function.Column, "sys.input.mouse.Event type is missing")),
                 BoundFunctionKind.RuntimeMouseEvents),
-            "sys.time.sleep" => RequireSleepIntrinsicSignature(
+            "std.time.Duration.sleep" => RequireSleepIntrinsicSignature(
                 function,
                 inputType,
                 returnType),
@@ -2875,11 +3314,39 @@ internal sealed partial class SemanticCompiler
                 function,
                 inputType,
                 returnType),
-            "sys.process.run" => RequireProcessRunIntrinsicSignature(
+            "sys.process.Command.run" => RequireProcessRunIntrinsicSignature(
                 function,
                 inputType,
                 returnType),
-            "sys.process.runToFile" => RequireProcessRunToFileIntrinsicSignature(
+            "sys.process.Command.spawn" => RequireProcessSpawnIntrinsicSignature(
+                function,
+                inputType,
+                returnType),
+            "sys.process.Command.runToFile" => RequireProcessRunToFileIntrinsicSignature(
+                function,
+                inputType,
+                returnType),
+            "sys.process.Command.collect" => RequireProcessCollectIntrinsicSignature(
+                function,
+                inputType,
+                returnType),
+            "sys.process.Child.wait" => RequireProcessWaitIntrinsicSignature(
+                function,
+                inputType,
+                returnType),
+            "sys.process.pollChild" => RequireProcessPollChildIntrinsicSignature(
+                function,
+                inputType,
+                returnType),
+            "sys.process.killChild" => RequireProcessKillChildIntrinsicSignature(
+                function,
+                inputType,
+                returnType),
+            "sys.process.Child.id" => RequireProcessChildIdIntrinsicSignature(
+                function,
+                inputType,
+                returnType),
+            "sys.process.ProcessId.asUInt64" => RequireProcessIdValueIntrinsicSignature(
                 function,
                 inputType,
                 returnType),
@@ -2912,13 +3379,14 @@ internal sealed partial class SemanticCompiler
             "sys.file.mapPath" => RequireIntrinsicSignature(
                 function, inputType, returnType, TypeId.Path, BoundType.SourceText,
                 BoundFunctionKind.RuntimeMapSourcePath),
-            "sys.path.pathText" => RequireIntrinsicSignature(
-                function, inputType, returnType, _types.GetOrAddReference(TypeId.Path), BoundType.Text,
+            "sys.path.Path.pathText" => RequireIntrinsicSignature(
+                function, inputType, returnType, TypeId.Path, BoundType.Text,
                 BoundFunctionKind.RuntimePathText),
             "sys.path.nativeStyle" => RequireIntrinsicSignature(
                 function, inputType, returnType, expectedInputType: null, TypeId.PathStyle,
                 BoundFunctionKind.RuntimePathStyle),
-            "sys.path.queryRaw" => RequirePathQuerySignature(
+            "sys.path.Path.absolute" => RequirePathAbsoluteSignature(function, inputType, returnType),
+            "sys.path.Path.queryRaw" => RequirePathQuerySignature(
                 function,
                 inputType,
                 returnType),
@@ -2951,7 +3419,7 @@ internal sealed partial class SemanticCompiler
                 "sys.file.File",
                 BoundFunctionKind.RuntimeOpenFile,
                 isAsync: false),
-            "sys.file.openReadAsync" => RequireOpenFileSignature(
+            NativeRuntimePolicy.AsyncFileOpenReadQualified => RequireOpenFileSignature(
                 function,
                 inputType,
                 returnType,
@@ -2965,7 +3433,7 @@ internal sealed partial class SemanticCompiler
                 "sys.file.FileWriter",
                 BoundFunctionKind.RuntimeOpenWriteFile,
                 isAsync: false),
-            "sys.file.openWriteAsync" => RequireOpenFileSignature(
+            NativeRuntimePolicy.AsyncFileOpenWriteQualified => RequireOpenFileSignature(
                 function,
                 inputType,
                 returnType,
@@ -2974,19 +3442,117 @@ internal sealed partial class SemanticCompiler
                 isAsync: true),
             "sys.file.sync" => RequireOwnedFileSyncSignature(function, inputType, returnType),
             "sys.file.atomicReplace" => RequireAtomicReplaceSignature(function, inputType, returnType),
-            "sys.socket.listen" => RequireSocketListenSignature(function, inputType, returnType),
-            "sys.socket.accept" => RequireSocketOwnerResultSignature(
-                function, inputType, returnType, "sys.socket.TcpListener", "sys.socket.TcpStream",
+            "sys.file.createExclusive" => RequireFilePathStatusSignature(
+                function, inputType, returnType, BoundFunctionKind.RuntimeCreateExclusiveFile),
+            "sys.file.removePath" => RequireFilePathStatusSignature(
+                function, inputType, returnType, BoundFunctionKind.RuntimeRemoveFile),
+            "sys.file.File.readIntoAt" => RequireFileReadIntoAtSignature(function, inputType, returnType, isAsync: false),
+            NativeRuntimePolicy.AsyncFileReadBufferQualified => RequireFileReadIntoAtSignature(function, inputType, returnType, isAsync: true),
+            "sys.file.FileWriter.writeRangeAt" => RequireFileWriteRangeAtSignature(function, inputType, returnType, isAsync: false),
+            NativeRuntimePolicy.AsyncFileWriteBufferQualified => RequireFileWriteRangeAtSignature(function, inputType, returnType, isAsync: true),
+            "std.net.socket.Reactor.waitInto" => RequireSocketReactorWaitSignature(function, inputType, returnType),
+            "std.net.socket.completionReactor" => RequireSocketCompletionCreateSignature(function, inputType, returnType),
+            "std.net.socket.CompletionReactor.registerStream" => RequireSocketCompletionRegisterSignature(function, inputType, returnType),
+            "std.net.socket.CompletionReactor.removeStream" => RequireSocketCompletionRemoveSignature(function, inputType, returnType),
+            "std.net.socket.CompletionReactor.submit" => RequireSocketCompletionSubmitSignature(function, inputType, returnType),
+            "std.net.socket.CompletionReactor.cancelOperation" => RequireSocketCompletionCancelSignature(function, inputType, returnType),
+            "std.net.socket.CompletionReactor.dequeue" => RequireSocketCompletionDequeueSignature(function, inputType, returnType),
+            "std.net.socket.CompletionReactor.dequeueTerminal" => RequireSocketCompletionTerminalDequeueSignature(function, inputType, returnType),
+            "std.net.socket.CompletionReactor.close" => RequireSocketCloseSignature(
+                function, inputType, returnType, "std.net.socket.CompletionReactor", BoundFunctionKind.RuntimeSocketCompletionClose),
+            "std.async.diagnostics.startDiagnosticSession" => RequireDiagnosticSessionStartSignature(function, inputType, returnType),
+            "std.async.diagnostics.DiagnosticSession.track" => RequireDiagnosticSessionTrackSignature(function, inputType, returnType),
+            "std.async.diagnostics.DiagnosticSession.snapshot" => RequireDiagnosticSessionSnapshotSignature(function, inputType, returnType),
+            "std.async.diagnostics.DiagnosticSession.close" => RequireDiagnosticSessionCloseSignature(function, inputType, returnType),
+            "std.net.socket.ListenOptions.listen" => RequireSocketListenSignature(function, inputType, returnType),
+            "std.net.socket.TcpListener.accept" => RequireSocketOwnerResultSignature(
+                function, inputType, returnType, "std.net.socket.TcpListener", "std.net.socket.TcpStream",
                 BoundFunctionKind.RuntimeSocketAccept),
-            "sys.socket.connect" => RequireSocketConnectSignature(function, inputType, returnType),
-            "sys.socket.receive" => RequireSocketReceiveSignature(function, inputType, returnType),
-            "sys.socket.send" => RequireSocketSendSignature(function, inputType, returnType, text: false),
-            "sys.socket.sendText" => RequireSocketSendSignature(function, inputType, returnType, text: true),
-            "sys.socket.shutdown" => RequireSocketUnitResultSignature(function, inputType, returnType),
-            "sys.socket.bindDatagram" => RequireSocketBindDatagramSignature(function, inputType, returnType),
-            "sys.socket.localPort" => RequireSocketLocalPortSignature(function, inputType, returnType),
-            "sys.socket.sendTo" => RequireSocketSendToSignature(function, inputType, returnType),
-            "sys.socket.receiveFrom" => RequireSocketReceiveFromSignature(function, inputType, returnType),
+            "std.net.socket.TcpListener.tryClone" => RequireSocketTryCloneSignature(
+                function, inputType, returnType, "std.net.socket.TcpListener"),
+            "std.net.socket.TcpListener.setNonblocking" => RequireSocketBooleanMutationSignature(
+                function, inputType, returnType, "std.net.socket.TcpListener",
+                BoundFunctionKind.RuntimeSocketSetNonblocking),
+            "std.net.socket.TcpListener.poll" => RequireSocketPollSignature(
+                function, inputType, returnType, "std.net.socket.TcpListener"),
+            "std.net.socket.TcpListener.localPort" => RequireSocketLocalPortSignature(function, inputType, returnType),
+            "std.net.socket.TcpListener.localEndpoint" => RequireSocketEndpointObservationSignature(
+                function, inputType, returnType, remote: false),
+            "std.net.socket.TcpListener.close" => RequireSocketCloseSignature(
+                function, inputType, returnType, "std.net.socket.TcpListener"),
+            "std.net.Endpoint.connect" => RequireSocketConnectSignature(function, inputType, returnType),
+            "std.net.socket.TcpStream.receive" => RequireSocketReceiveSignature(function, inputType, returnType),
+            "std.net.socket.TcpStream.tryClone" => RequireSocketTryCloneSignature(
+                function, inputType, returnType, "std.net.socket.TcpStream"),
+            "std.net.socket.TcpStream.setNonblocking" => RequireSocketBooleanMutationSignature(
+                function, inputType, returnType, "std.net.socket.TcpStream",
+                BoundFunctionKind.RuntimeSocketSetNonblocking),
+            "std.net.socket.TcpStream.poll" => RequireSocketPollSignature(
+                function, inputType, returnType, "std.net.socket.TcpStream"),
+            "std.net.socket.TcpStream.receiveInto" => RequireSocketReceiveIntoSignature(
+                function, inputType, returnType, BoundFunctionKind.RuntimeSocketReceive),
+            "std.net.socket.TcpStream.receiveAppend" => RequireSocketReceiveIntoSignature(
+                function, inputType, returnType, BoundFunctionKind.RuntimeSocketReceiveAppend),
+            "std.net.socket.TcpStream.receiveVectored" => RequireSocketReceiveVectoredSignature(
+                function, inputType, returnType),
+            "std.net.socket.TcpStream.peekInto" => RequireSocketReceiveIntoSignature(
+                function, inputType, returnType, BoundFunctionKind.RuntimeSocketPeek),
+            "std.net.socket.TcpStream.send" => RequireSocketSendSignature(function, inputType, returnType, text: false),
+            "std.net.socket.TcpStream.sendRange" => RequireSocketSendRangeSignature(function, inputType, returnType),
+            "std.net.socket.TcpStream.sendVectored" => RequireSocketSendVectoredSignature(function, inputType, returnType),
+            "std.net.socket.TcpStream.sendText" => RequireSocketSendSignature(function, inputType, returnType, text: true),
+            "std.net.socket.TcpStream.localPort" => RequireSocketLocalPortSignature(function, inputType, returnType),
+            "std.net.socket.TcpStream.localEndpoint" => RequireSocketEndpointObservationSignature(
+                function, inputType, returnType, remote: false),
+            "std.net.socket.TcpStream.remoteEndpoint" => RequireSocketEndpointObservationSignature(
+                function, inputType, returnType, remote: true),
+            "std.net.socket.TcpStream.setNoDelay" => RequireSocketNoDelaySignature(
+                function, inputType, returnType, setter: true),
+            "std.net.socket.TcpStream.noDelay" => RequireSocketNoDelaySignature(
+                function, inputType, returnType, setter: false),
+            "std.net.socket.TcpStream.setKeepAlive" => RequireSocketBooleanOptionSignature(
+                function, inputType, returnType, setter: true,
+                BoundFunctionKind.RuntimeSocketSetKeepAlive,
+                BoundFunctionKind.RuntimeSocketKeepAlive),
+            "std.net.socket.TcpStream.keepAlive" => RequireSocketBooleanOptionSignature(
+                function, inputType, returnType, setter: false,
+                BoundFunctionKind.RuntimeSocketSetKeepAlive,
+                BoundFunctionKind.RuntimeSocketKeepAlive),
+            "std.net.socket.TcpStream.setLinger" => RequireSocketLingerSignature(
+                function, inputType, returnType, setter: true),
+            "std.net.socket.TcpStream.linger" => RequireSocketLingerSignature(
+                function, inputType, returnType, setter: false),
+            "std.net.socket.TcpStream.setReadTimeout" => RequireSocketTimeoutSignature(
+                function, inputType, returnType, setter: true, write: false),
+            "std.net.socket.TcpStream.readTimeout" => RequireSocketTimeoutSignature(
+                function, inputType, returnType, setter: false, write: false),
+            "std.net.socket.TcpStream.setWriteTimeout" => RequireSocketTimeoutSignature(
+                function, inputType, returnType, setter: true, write: true),
+            "std.net.socket.TcpStream.writeTimeout" => RequireSocketTimeoutSignature(
+                function, inputType, returnType, setter: false, write: true),
+            "std.net.socket.TcpStream.shutdown" => RequireSocketShutdownSignature(function, inputType, returnType),
+            "std.net.socket.TcpStream.close" => RequireSocketCloseSignature(
+                function, inputType, returnType, "std.net.socket.TcpStream"),
+            "std.net.socket.DatagramBindOptions.bind" => RequireSocketBindDatagramSignature(function, inputType, returnType),
+            "std.net.socket.UdpSocket.localPort" => RequireSocketLocalPortSignature(function, inputType, returnType),
+            "std.net.socket.UdpSocket.tryClone" => RequireSocketTryCloneSignature(
+                function, inputType, returnType, "std.net.socket.UdpSocket"),
+            "std.net.socket.UdpSocket.setNonblocking" => RequireSocketBooleanMutationSignature(
+                function, inputType, returnType, "std.net.socket.UdpSocket",
+                BoundFunctionKind.RuntimeSocketSetNonblocking),
+            "std.net.socket.UdpSocket.poll" => RequireSocketPollSignature(
+                function, inputType, returnType, "std.net.socket.UdpSocket"),
+            "std.net.socket.UdpSocket.localEndpoint" => RequireSocketEndpointObservationSignature(
+                function, inputType, returnType, remote: false),
+            "std.net.socket.UdpSocket.sendTo" => RequireSocketSendToSignature(function, inputType, returnType),
+            "std.net.socket.UdpSocket.receiveFrom" => RequireSocketReceiveFromSignature(function, inputType, returnType),
+            "std.net.socket.UdpSocket.receiveFromInto" => RequireSocketReceiveFromIntoSignature(
+                function, inputType, returnType, BoundFunctionKind.RuntimeSocketReceiveFrom),
+            "std.net.socket.UdpSocket.peekFromInto" => RequireSocketReceiveFromIntoSignature(
+                function, inputType, returnType, BoundFunctionKind.RuntimeSocketPeekFrom),
+            "std.net.socket.UdpSocket.close" => RequireSocketCloseSignature(
+                function, inputType, returnType, "std.net.socket.UdpSocket"),
+            "std.net.dns.Resolver.lookup" => RequireDnsLookupSignature(function, inputType, returnType),
             "sys.file.openWriter" => RequireIntrinsicSignature(
                 function, inputType, returnType, BoundType.Text, BoundType.Unit,
                 BoundFunctionKind.RuntimeOpenIntWriter),
@@ -3049,10 +3615,7 @@ internal sealed partial class SemanticCompiler
             || returnType != BoundType.Unit
             || inputType is not { } durationType
             || !_types.IsStruct(durationType)
-            || !string.Equals(
-                _types.GetStruct(durationType).Name,
-                "sys.time.Duration",
-                StringComparison.Ordinal))
+            || _types.GetStruct(durationType).Name != "std.time.Duration")
         {
             throw Error(
                 function.Line,
@@ -3087,13 +3650,13 @@ internal sealed partial class SemanticCompiler
             || !_types.TryGetResultTypes(returnType, out var resultTypes)
             || resultTypes.Ok != TypeId.DynamicUInt8Array
             || !_types.IsEnum(resultTypes.Error)
-            || _types.GetEnum(resultTypes.Error).Name != "sys.crypto.random.Error")
+            || _types.GetEnum(resultTypes.Error).Name != "std.crypto.random.Error")
         {
             throw Error(
                 function.Line,
                 function.Column,
                 $"intrinsic '{function.Name}' must have signature "
-                + "UIntSize -> Result<[UInt8; ~], sys.crypto.random.Error>");
+                + "UIntSize -> Result<[UInt8; ~], std.crypto.random.Error>");
         }
 
         return BoundFunctionKind.RuntimeSecureRandomBytes;
@@ -3134,6 +3697,22 @@ internal sealed partial class SemanticCompiler
         }
 
         return BoundFunctionKind.RuntimeCreateDirectory;
+    }
+
+    private BoundFunctionKind RequirePathAbsoluteSignature(
+        FunctionDeclaration function, BoundType? inputType, BoundType returnType)
+    {
+        if (inputType is not { } pathType
+            || !_types.IsStruct(pathType)
+            || _types.GetStruct(pathType).Name != "sys.path.Path"
+            || !_types.TryGetResultTypes(returnType, out var resultTypes)
+            || resultTypes.Ok != pathType
+            || resultTypes.Error != BoundType.Text)
+        {
+            throw Error(function.Line, function.Column,
+                $"intrinsic '{function.Name}' must have signature Path -> Result<Path, Text>");
+        }
+        return BoundFunctionKind.RuntimePathAbsolute;
     }
 
     private BoundFunctionKind RequirePathQuerySignature(
@@ -3192,21 +3771,295 @@ internal sealed partial class SemanticCompiler
         return BoundFunctionKind.RuntimeAtomicReplaceFile;
     }
 
+    private BoundFunctionKind RequireFilePathStatusSignature(
+        FunctionDeclaration function,
+        BoundType? inputType,
+        BoundType returnType,
+        BoundFunctionKind kind)
+    {
+        if (inputType != BoundType.Text || returnType != BoundType.Int
+            || function.InputOwnership != FunctionInputOwnership.Default)
+        {
+            throw Error(function.Line, function.Column,
+                $"intrinsic '{function.Name}' must have signature Text -> Int");
+        }
+
+        return kind;
+    }
+
     private BoundFunctionKind RequireSocketListenSignature(
         FunctionDeclaration function,
         BoundType? inputType,
         BoundType returnType)
     {
         if (inputType is not { } optionsType
-            || !IsNamedStructType(optionsType, "sys.socket.ListenOptions")
+            || !IsNamedStructType(optionsType, "std.net.socket.ListenOptions")
             || !_types.TryGetResultTypes(returnType, out var resultTypes)
-            || !IsNamedStructType(resultTypes.Ok, "sys.socket.TcpListener")
-            || !IsNamedStructType(resultTypes.Error, "sys.socket.SocketError"))
+            || !IsNamedStructType(resultTypes.Ok, "std.net.socket.TcpListener")
+            || !IsNamedStructType(resultTypes.Error, "std.net.socket.SocketError"))
         {
             throw Error(function.Line, function.Column,
                 $"intrinsic '{function.Name}' must have signature ListenOptions -> Result<TcpListener, SocketError>");
         }
         return BoundFunctionKind.RuntimeSocketListen;
+    }
+
+    private BoundFunctionKind RequireSocketCompletionCreateSignature(
+        FunctionDeclaration function,
+        BoundType? inputType,
+        BoundType returnType)
+    {
+        if (inputType is not { } optionsType
+            || !IsNamedStructType(optionsType, "std.net.socket.CompletionReactorOptions")
+            || !_types.TryGetResultTypes(returnType, out var resultTypes)
+            || !IsNamedStructType(resultTypes.Ok, "std.net.socket.CompletionReactor")
+            || !IsNamedStructType(resultTypes.Error, "std.net.socket.SocketError")
+            || function.InputOwnership != FunctionInputOwnership.Default
+            || (function.AdditionalParameters?.Count ?? 0) != 0
+            || function.IsAsync)
+        {
+            throw Error(function.Line, function.Column,
+                $"intrinsic '{function.Name}' must have signature CompletionReactorOptions -> Result<CompletionReactor, SocketError>");
+        }
+        return BoundFunctionKind.RuntimeSocketCompletionCreate;
+    }
+
+    private BoundFunctionKind RequireDiagnosticSessionStartSignature(
+        FunctionDeclaration function,
+        BoundType? inputType,
+        BoundType returnType)
+    {
+        if (!_types.TryResolve("std.async.diagnostics.DiagnosticLimits", out var limitsType)
+            || !_types.TryResolve("std.async.diagnostics.DiagnosticSession", out var sessionType)
+            || !_types.TryResolve("std.async.diagnostics.DiagnosticError", out var errorType)
+            || inputType != limitsType
+            || !_types.TryGetResultTypes(returnType, out var resultTypes)
+            || resultTypes.Ok != sessionType || resultTypes.Error != errorType
+            || function.InputOwnership != FunctionInputOwnership.Default
+            || (function.AdditionalParameters?.Count ?? 0) != 0
+            || function.IsAsync)
+        {
+            throw Error(function.Line, function.Column,
+                "intrinsic startDiagnosticSession must be DiagnosticLimits -> Result<DiagnosticSession, DiagnosticError>");
+        }
+        return BoundFunctionKind.RuntimeDiagnosticSessionStart;
+    }
+
+    private BoundFunctionKind RequireDiagnosticSessionTrackSignature(
+        FunctionDeclaration function,
+        BoundType? inputType,
+        BoundType returnType)
+    {
+        var parameters = function.AdditionalParameters ?? [];
+        var genericName = function.GenericParameterName;
+        var sessionResolved = _types.TryResolve("std.async.diagnostics.DiagnosticSession", out var sessionType);
+        var mismatches = new List<string>();
+        if (!sessionResolved || inputType != sessionType) mismatches.Add("receiver");
+        if (function.InputOwnership != FunctionInputOwnership.MutableBorrow) mismatches.Add("receiver-ownership");
+        if (genericName is null) mismatches.Add("generic-parameter");
+        if (parameters.Count != 1) mismatches.Add("parameter-count");
+        if (parameters.Count == 1 && parameters[0].Ownership != FunctionInputOwnership.Move) mismatches.Add("task-ownership");
+        if (parameters.Count == 1 && genericName is not null
+            && CompactTypeSyntax(parameters[0].TypeName) != genericName) mismatches.Add("task-type");
+        if (genericName is not null
+            && CompactTypeSyntax(function.ReturnType) != $"Result<{genericName},({genericName},std.async.diagnostics.TrackFailureKind)>") mismatches.Add("return-type");
+        if (function.IsAsync) mismatches.Add("async");
+        if (mismatches.Count != 0)
+        {
+            throw Error(function.Line, function.Column,
+                $"intrinsic DiagnosticSession.track<T> must return Result<T, (T, TrackFailureKind)>; invalid {string.Join(", ", mismatches)}; actual return '{function.ReturnType}'");
+        }
+        return BoundFunctionKind.RuntimeDiagnosticSessionTrack;
+    }
+
+    private static string CompactTypeSyntax(string syntax) =>
+        string.Concat(syntax.Where(static character => !char.IsWhiteSpace(character)));
+
+    private BoundFunctionKind RequireDiagnosticSessionSnapshotSignature(
+        FunctionDeclaration function,
+        BoundType? inputType,
+        BoundType returnType)
+    {
+        var parameters = function.AdditionalParameters ?? [];
+        var sessionResolved = _types.TryResolve("std.async.diagnostics.DiagnosticSession", out var sessionType);
+        var resultResolved = _types.TryResolve("std.async.diagnostics.SnapshotResult", out var resultType);
+        var mismatches = new List<string>();
+        if (!sessionResolved || inputType != sessionType) mismatches.Add("receiver");
+        if (!resultResolved || returnType != resultType) mismatches.Add("return-type");
+        if (function.InputOwnership != FunctionInputOwnership.Default) mismatches.Add("receiver-ownership");
+        if (!function.IsValueGeneric) mismatches.Add("value-generic");
+        if (parameters.Count != 1) mismatches.Add("parameter-count");
+        if (parameters.Count == 1 && parameters[0].Ownership != FunctionInputOwnership.MutableBorrow) mismatches.Add("output-ownership");
+        if (parameters.Count == 1
+            && CompactTypeSyntax(parameters[0].TypeName) != "[std.async.diagnostics.TaskSnapshot;N]") mismatches.Add("output-type");
+        if (function.IsAsync) mismatches.Add("async");
+        if (mismatches.Count != 0)
+        {
+            throw Error(function.Line, function.Column,
+                $"intrinsic DiagnosticSession.snapshot<N> must borrow mut [TaskSnapshot; N] and return SnapshotResult; invalid {string.Join(", ", mismatches)}");
+        }
+        return BoundFunctionKind.RuntimeDiagnosticSessionSnapshot;
+    }
+
+    private BoundFunctionKind RequireDiagnosticSessionCloseSignature(
+        FunctionDeclaration function,
+        BoundType? inputType,
+        BoundType returnType)
+    {
+        if (!_types.TryResolve("std.async.diagnostics.DiagnosticSession", out var sessionType)
+            || !_types.TryResolve("std.async.diagnostics.DiagnosticSummary", out var summaryType)
+            || !_types.TryResolve("std.async.diagnostics.DiagnosticCloseFailure", out var failureType)
+            || inputType != sessionType
+            || function.InputOwnership != FunctionInputOwnership.Move
+            || !_types.TryGetResultTypes(returnType, out var resultTypes)
+            || resultTypes.Ok != summaryType || resultTypes.Error != failureType
+            || (function.AdditionalParameters?.Count ?? 0) != 0
+            || function.IsAsync)
+        {
+            throw Error(function.Line, function.Column,
+                "intrinsic DiagnosticSession.close must consume its owner and return Result<DiagnosticSummary, DiagnosticCloseFailure>");
+        }
+        return BoundFunctionKind.RuntimeDiagnosticSessionClose;
+    }
+
+    private BoundFunctionKind RequireSocketCompletionRegisterSignature(
+        FunctionDeclaration function,
+        BoundType? inputType,
+        BoundType returnType)
+    {
+        var parameters = function.AdditionalParameters ?? [];
+        if (inputType is not { } reactorType
+            || !IsNamedStructType(reactorType, "std.net.socket.CompletionReactor")
+            || function.InputOwnership != FunctionInputOwnership.Move
+            || parameters.Count != 2
+            || parameters[0].TypeName != "std.net.socket.TcpStream"
+            || parameters[0].Ownership != FunctionInputOwnership.Move
+            || parameters[1].TypeName != "UInt64"
+            || parameters[1].Ownership != FunctionInputOwnership.Default
+            || !_types.TryGetResultTypes(returnType, out var resultTypes)
+            || !IsNamedStructType(resultTypes.Ok, "std.net.socket.CompletionReactor")
+            || !IsNamedStructType(resultTypes.Error, "std.net.socket.SocketRegistrationFailure")
+            || function.IsAsync)
+        {
+            throw Error(function.Line, function.Column,
+                $"intrinsic '{function.Name}' must have signature move CompletionReactor, move TcpStream, UInt64 -> Result<CompletionReactor, SocketRegistrationFailure>");
+        }
+        return BoundFunctionKind.RuntimeSocketCompletionRegisterStream;
+    }
+
+    private BoundFunctionKind RequireSocketCompletionRemoveSignature(
+        FunctionDeclaration function,
+        BoundType? inputType,
+        BoundType returnType)
+    {
+        var parameters = function.AdditionalParameters ?? [];
+        if (inputType is not { } reactorType
+            || !IsNamedStructType(reactorType, "std.net.socket.CompletionReactor")
+            || function.InputOwnership != FunctionInputOwnership.Move
+            || parameters.Count != 1
+            || parameters[0].TypeName != "UInt64"
+            || parameters[0].Ownership != FunctionInputOwnership.Default
+            || !_types.TryGetResultTypes(returnType, out var resultTypes)
+            || !IsNamedStructType(resultTypes.Ok, "std.net.socket.RemovedStream")
+            || !IsNamedStructType(resultTypes.Error, "std.net.socket.CompletionWaitFailure")
+            || function.IsAsync)
+        {
+            throw Error(function.Line, function.Column,
+                $"intrinsic '{function.Name}' must have signature move CompletionReactor, UInt64 -> Result<RemovedStream, CompletionWaitFailure>");
+        }
+        return BoundFunctionKind.RuntimeSocketCompletionRemoveStream;
+    }
+
+    private BoundFunctionKind RequireSocketCompletionSubmitSignature(
+        FunctionDeclaration function,
+        BoundType? inputType,
+        BoundType returnType)
+    {
+        var parameters = function.AdditionalParameters ?? [];
+        if (inputType is not { } reactorType
+            || !IsNamedStructType(reactorType, "std.net.socket.CompletionReactor")
+            || function.InputOwnership != FunctionInputOwnership.Move
+            || parameters.Count != 2
+            || parameters[0].TypeName != "UInt64"
+            || parameters[0].Ownership != FunctionInputOwnership.Default
+            || parameters[1].TypeName != "std.net.socket.OperationSlot"
+            || parameters[1].Ownership != FunctionInputOwnership.Move
+            || !_types.TryGetResultTypes(returnType, out var resultTypes)
+            || !IsNamedEnumType(resultTypes.Ok, "std.net.socket.CompletionSubmission")
+            || !IsNamedStructType(resultTypes.Error, "std.net.socket.CompletionSubmissionFailure")
+            || function.IsAsync)
+        {
+            throw Error(function.Line, function.Column,
+                $"intrinsic '{function.Name}' must have signature move CompletionReactor, UInt64, move OperationSlot -> Result<CompletionSubmission, CompletionSubmissionFailure>");
+        }
+        return BoundFunctionKind.RuntimeSocketCompletionSubmit;
+    }
+
+    private BoundFunctionKind RequireSocketCompletionCancelSignature(
+        FunctionDeclaration function,
+        BoundType? inputType,
+        BoundType returnType)
+    {
+        var parameters = function.AdditionalParameters ?? [];
+        if (inputType is not { } reactorType
+            || !IsNamedStructType(reactorType, "std.net.socket.CompletionReactor")
+            || function.InputOwnership != FunctionInputOwnership.Move
+            || parameters.Count != 1
+            || parameters[0].TypeName != "UInt64"
+            || parameters[0].Ownership != FunctionInputOwnership.Default
+            || !_types.TryGetResultTypes(returnType, out var resultTypes)
+            || !IsNamedStructType(resultTypes.Ok, "std.net.socket.CompletionReactor")
+            || !IsNamedStructType(resultTypes.Error, "std.net.socket.CompletionWaitFailure")
+            || function.IsAsync)
+        {
+            throw Error(function.Line, function.Column,
+                $"intrinsic '{function.Name}' must have signature move CompletionReactor, UInt64 -> Result<CompletionReactor, CompletionWaitFailure>");
+        }
+        return BoundFunctionKind.RuntimeSocketCompletionCancel;
+    }
+
+    private BoundFunctionKind RequireSocketCompletionDequeueSignature(
+        FunctionDeclaration function,
+        BoundType? inputType,
+        BoundType returnType)
+    {
+        var parameters = function.AdditionalParameters ?? [];
+        if (inputType is not { } reactorType
+            || !IsNamedStructType(reactorType, "std.net.socket.CompletionReactor")
+            || function.InputOwnership != FunctionInputOwnership.Move
+            || parameters.Count != 1
+            || parameters[0].TypeName != "std.io.async.Cancellation"
+            || parameters[0].Ownership != FunctionInputOwnership.Default
+            || !_types.TryGetResultTypes(returnType, out var resultTypes)
+            || !IsNamedStructType(resultTypes.Ok, "std.net.socket.SocketCompletion")
+            || !IsNamedStructType(resultTypes.Error, "std.net.socket.CompletionWaitFailure")
+            || !function.IsAsync)
+        {
+            throw Error(function.Line, function.Column,
+                $"intrinsic '{function.Name}' must have signature move CompletionReactor, Cancellation -> async Result<SocketCompletion, CompletionWaitFailure>");
+        }
+        return BoundFunctionKind.RuntimeSocketCompletionDequeue;
+    }
+
+    private BoundFunctionKind RequireSocketCompletionTerminalDequeueSignature(
+        FunctionDeclaration function,
+        BoundType? inputType,
+        BoundType returnType)
+    {
+        var parameters = function.AdditionalParameters ?? [];
+        if (inputType is not { } reactorType
+            || !IsNamedStructType(reactorType, "std.net.socket.CompletionReactor")
+            || function.InputOwnership != FunctionInputOwnership.Move
+            || parameters.Count != 1
+            || parameters[0].TypeName != "std.io.async.Cancellation"
+            || parameters[0].Ownership != FunctionInputOwnership.Default
+            || !IsNamedEnumType(returnType, "std.net.socket.SocketTerminalOutcome")
+            || !function.IsAsync)
+        {
+            throw Error(function.Line, function.Column,
+                $"intrinsic '{function.Name}' must have signature move CompletionReactor, Cancellation -> async SocketTerminalOutcome");
+        }
+        return BoundFunctionKind.RuntimeSocketCompletionDequeue;
     }
 
     private BoundFunctionKind RequireSocketConnectSignature(
@@ -3215,10 +4068,10 @@ internal sealed partial class SemanticCompiler
         BoundType returnType)
     {
         if (inputType is not { } endpointType
-            || !IsNamedStructType(endpointType, "sys.socket.Endpoint")
+            || !IsNamedEnumType(endpointType, "std.net.Endpoint")
             || !_types.TryGetResultTypes(returnType, out var resultTypes)
-            || !IsNamedStructType(resultTypes.Ok, "sys.socket.TcpStream")
-            || !IsNamedStructType(resultTypes.Error, "sys.socket.SocketError"))
+            || !IsNamedStructType(resultTypes.Ok, "std.net.socket.TcpStream")
+            || !IsNamedStructType(resultTypes.Error, "std.net.socket.SocketError"))
         {
             throw Error(function.Line, function.Column,
                 $"intrinsic '{function.Name}' must have signature Endpoint -> Result<TcpStream, SocketError>");
@@ -3238,12 +4091,52 @@ internal sealed partial class SemanticCompiler
             || !IsNamedStructType(ownerType, inputName)
             || !_types.TryGetResultTypes(returnType, out var resultTypes)
             || !IsNamedStructType(resultTypes.Ok, resultName)
-            || !IsNamedStructType(resultTypes.Error, "sys.socket.SocketError"))
+            || !IsNamedStructType(resultTypes.Error, "std.net.socket.SocketError"))
         {
             throw Error(function.Line, function.Column,
                 $"intrinsic '{function.Name}' must have signature {inputName.Split('.').Last()} -> Result<{resultName.Split('.').Last()}, SocketError>");
         }
         return kind;
+    }
+
+    private BoundFunctionKind RequireSocketCloseSignature(
+        FunctionDeclaration function,
+        BoundType? inputType,
+        BoundType returnType,
+        string ownerName,
+        BoundFunctionKind kind = BoundFunctionKind.RuntimeSocketClose)
+    {
+        if (inputType is not { } ownerType
+            || !IsNamedStructType(ownerType, ownerName)
+            || returnType != BoundType.Unit
+            || function.InputOwnership != FunctionInputOwnership.Move
+            || (function.AdditionalParameters?.Count ?? 0) != 0)
+        {
+            throw Error(function.Line, function.Column,
+                $"intrinsic '{function.Name}' must have signature move {ownerName.Split('.').Last()} -> Unit");
+        }
+        return kind;
+    }
+
+    private BoundFunctionKind RequireSocketTryCloneSignature(
+        FunctionDeclaration function,
+        BoundType? inputType,
+        BoundType returnType,
+        string ownerName)
+    {
+        if (inputType is not { } ownerType
+            || !IsNamedStructType(ownerType, ownerName)
+            || !_types.TryGetResultTypes(returnType, out var resultTypes)
+            || !IsNamedStructType(resultTypes.Ok, ownerName)
+            || !IsNamedStructType(resultTypes.Error, "std.net.socket.SocketError")
+            || function.InputOwnership == FunctionInputOwnership.Move
+            || (function.AdditionalParameters?.Count ?? 0) != 0)
+        {
+            var shortName = ownerName.Split('.').Last();
+            throw Error(function.Line, function.Column,
+                $"intrinsic '{function.Name}' must have signature {shortName} -> Result<{shortName}, SocketError> without consuming self");
+        }
+        return BoundFunctionKind.RuntimeSocketTryClone;
     }
 
     private BoundFunctionKind RequireSocketReceiveSignature(
@@ -3253,13 +4146,13 @@ internal sealed partial class SemanticCompiler
     {
         var parameters = function.AdditionalParameters ?? [];
         if (inputType is not { } streamType
-            || !IsNamedStructType(streamType, "sys.socket.TcpStream")
+            || !IsNamedStructType(streamType, "std.net.socket.TcpStream")
             || parameters.Count != 1
             || parameters[0].TypeName != "UIntSize"
             || !_types.TryGetResultTypes(returnType, out var resultTypes)
             || !_types.IsDynamicArray(resultTypes.Ok)
             || _types.GetDynamicArray(resultTypes.Ok).ElementType != BoundType.UInt8
-            || !IsNamedStructType(resultTypes.Error, "sys.socket.SocketError"))
+            || !IsNamedStructType(resultTypes.Error, "std.net.socket.SocketError"))
         {
             throw Error(function.Line, function.Column,
                 $"intrinsic '{function.Name}' must have signature TcpStream, UIntSize -> Result<[UInt8; ~], SocketError>");
@@ -3278,11 +4171,11 @@ internal sealed partial class SemanticCompiler
             ? parameters.Count == 1 && parameters[0].TypeName == "Text"
             : parameters.Count == 1 && parameters[0].TypeName == "ref [UInt8; ~]";
         if (inputType is not { } streamType
-            || !IsNamedStructType(streamType, "sys.socket.TcpStream")
+            || !IsNamedStructType(streamType, "std.net.socket.TcpStream")
             || !validAdditional
             || !_types.TryGetResultTypes(returnType, out var resultTypes)
             || resultTypes.Ok != BoundType.UIntSize
-            || !IsNamedStructType(resultTypes.Error, "sys.socket.SocketError"))
+            || !IsNamedStructType(resultTypes.Error, "std.net.socket.SocketError"))
         {
             var payload = text ? "Text" : "ref [UInt8; ~]";
             throw Error(function.Line, function.Column,
@@ -3291,21 +4184,336 @@ internal sealed partial class SemanticCompiler
         return text ? BoundFunctionKind.RuntimeSocketSendText : BoundFunctionKind.RuntimeSocketSend;
     }
 
-    private BoundFunctionKind RequireSocketUnitResultSignature(
+    private BoundFunctionKind RequireSocketReceiveIntoSignature(
+        FunctionDeclaration function,
+        BoundType? inputType,
+        BoundType returnType,
+        BoundFunctionKind kind)
+    {
+        var parameters = function.AdditionalParameters ?? [];
+        if (inputType is not { } streamType
+            || !IsNamedStructType(streamType, "std.net.socket.TcpStream")
+            || parameters.Count != 1
+            || parameters[0].TypeName != "[UInt8; ~]"
+            || parameters[0].Ownership != FunctionInputOwnership.MutableBorrow
+            || !_types.TryGetResultTypes(returnType, out var resultTypes)
+            || resultTypes.Ok != BoundType.UIntSize
+            || !IsNamedStructType(resultTypes.Error, "std.net.socket.SocketError"))
+        {
+            throw Error(function.Line, function.Column,
+                $"intrinsic '{function.Name}' must have signature TcpStream, mut [UInt8; ~] -> Result<UIntSize, SocketError>");
+        }
+        return kind;
+    }
+
+    private BoundFunctionKind RequireSocketSendRangeSignature(
         FunctionDeclaration function,
         BoundType? inputType,
         BoundType returnType)
     {
+        var parameters = function.AdditionalParameters ?? [];
         if (inputType is not { } streamType
-            || !IsNamedStructType(streamType, "sys.socket.TcpStream")
+            || !IsNamedStructType(streamType, "std.net.socket.TcpStream")
+            || parameters.Count != 3
+            || parameters[0].TypeName != "ref [UInt8; ~]"
+            || parameters[1].TypeName != "UIntSize"
+            || parameters[2].TypeName != "UIntSize"
             || !_types.TryGetResultTypes(returnType, out var resultTypes)
-            || resultTypes.Ok != BoundType.Unit
-            || !IsNamedStructType(resultTypes.Error, "sys.socket.SocketError"))
+            || resultTypes.Ok != BoundType.UIntSize
+            || !IsNamedStructType(resultTypes.Error, "std.net.socket.SocketError"))
         {
             throw Error(function.Line, function.Column,
-                $"intrinsic '{function.Name}' must have signature TcpStream -> Result<Unit, SocketError>");
+                $"intrinsic '{function.Name}' must have signature TcpStream, ref [UInt8; ~], UIntSize, UIntSize -> Result<UIntSize, SocketError>");
+        }
+        return BoundFunctionKind.RuntimeSocketSendRange;
+    }
+
+    private BoundFunctionKind RequireSocketSendVectoredSignature(
+        FunctionDeclaration function,
+        BoundType? inputType,
+        BoundType returnType)
+    {
+        var parameters = function.AdditionalParameters ?? [];
+        var buffersType = parameters.Count == 1
+            ? ParseType(parameters[0].TypeName, function.Line, function.Column)
+            : BoundType.Unit;
+        var actualBufferElement = _types.IsSlice(buffersType)
+            ? _types.GetSliceElement(buffersType)
+            : BoundType.Unit;
+        if (inputType is not { } streamType
+            || !IsNamedStructType(streamType, "std.net.socket.TcpStream")
+            || parameters.Count != 1
+            || !_types.IsSlice(buffersType)
+            || !IsNamedStructType(
+                _types.GetSliceElement(buffersType),
+                "std.net.socket.SendBuffer")
+            || !_types.TryGetResultTypes(returnType, out var resultTypes)
+            || resultTypes.Ok != BoundType.UIntSize
+            || !IsNamedStructType(resultTypes.Error, "std.net.socket.SocketError"))
+        {
+            throw Error(function.Line, function.Column,
+                $"intrinsic '{function.Name}' must have signature TcpStream, [SendBuffer] -> Result<UIntSize, SocketError>; "
+                + $"received parameter '{(parameters.Count == 1 ? parameters[0].TypeName : "<missing>")}' "
+                + $"as {FormatType(buffersType)} with element {FormatType(actualBufferElement)}");
+        }
+        return BoundFunctionKind.RuntimeSocketSendVectored;
+    }
+
+    private BoundFunctionKind RequireSocketReceiveVectoredSignature(
+        FunctionDeclaration function,
+        BoundType? inputType,
+        BoundType returnType)
+    {
+        var parameters = function.AdditionalParameters ?? [];
+        var buffersType = parameters.Count == 1
+            ? ParseType(parameters[0].TypeName, function.Line, function.Column)
+            : BoundType.Unit;
+        var bufferElement = _types.IsDynamicArray(buffersType)
+            ? _types.GetDynamicArray(buffersType).ElementType
+            : BoundType.Unit;
+        if (inputType is not { } streamType
+            || !IsNamedStructType(streamType, "std.net.socket.TcpStream")
+            || parameters.Count != 1
+            || parameters[0].Ownership != FunctionInputOwnership.MutableBorrow
+            || !_types.IsDynamicArray(buffersType)
+            || !IsNamedStructType(bufferElement, "std.net.socket.ReceiveBuffer")
+            || !_types.TryGetResultTypes(returnType, out var resultTypes)
+            || resultTypes.Ok != BoundType.UIntSize
+            || !IsNamedStructType(resultTypes.Error, "std.net.socket.SocketError"))
+        {
+            throw Error(function.Line, function.Column,
+                $"intrinsic '{function.Name}' must have signature TcpStream, mut [ReceiveBuffer; ~] -> Result<UIntSize, SocketError>");
+        }
+        return BoundFunctionKind.RuntimeSocketReceiveVectored;
+    }
+
+    private BoundFunctionKind RequireSocketShutdownSignature(
+        FunctionDeclaration function,
+        BoundType? inputType,
+        BoundType returnType)
+    {
+        var parameters = function.AdditionalParameters ?? [];
+        if (inputType is not { } streamType
+            || !IsNamedStructType(streamType, "std.net.socket.TcpStream")
+            || parameters.Count != 1
+            || parameters[0].TypeName != "std.net.socket.ShutdownDirection"
+            || !_types.TryGetResultTypes(returnType, out var resultTypes)
+            || resultTypes.Ok != BoundType.Unit
+            || !IsNamedStructType(resultTypes.Error, "std.net.socket.SocketError"))
+        {
+            throw Error(function.Line, function.Column,
+                $"intrinsic '{function.Name}' must have signature TcpStream, ShutdownDirection -> Result<Unit, SocketError>");
         }
         return BoundFunctionKind.RuntimeSocketShutdown;
+    }
+
+    private BoundFunctionKind RequireSocketNoDelaySignature(
+        FunctionDeclaration function,
+        BoundType? inputType,
+        BoundType returnType,
+        bool setter)
+    {
+        var parameters = function.AdditionalParameters ?? [];
+        var parametersValid = setter
+            ? parameters.Count == 1
+                && parameters[0].TypeName == "Bool"
+                && parameters[0].Ownership == FunctionInputOwnership.Default
+            : parameters.Count == 0;
+        if (inputType is not { } streamType
+            || !IsNamedStructType(streamType, "std.net.socket.TcpStream")
+            || !parametersValid
+            || !_types.TryGetResultTypes(returnType, out var resultTypes)
+            || resultTypes.Ok != (setter ? BoundType.Unit : BoundType.Bool)
+            || !IsNamedStructType(resultTypes.Error, "std.net.socket.SocketError"))
+        {
+            var signature = setter
+                ? "TcpStream, Bool -> Result<Unit, SocketError>"
+                : "TcpStream -> Result<Bool, SocketError>";
+            throw Error(function.Line, function.Column,
+                $"intrinsic '{function.Name}' must have signature {signature}");
+        }
+        return setter
+            ? BoundFunctionKind.RuntimeSocketSetNoDelay
+            : BoundFunctionKind.RuntimeSocketNoDelay;
+    }
+
+    private BoundFunctionKind RequireSocketBooleanOptionSignature(
+        FunctionDeclaration function,
+        BoundType? inputType,
+        BoundType returnType,
+        bool setter,
+        BoundFunctionKind setterKind,
+        BoundFunctionKind getterKind)
+    {
+        var parameters = function.AdditionalParameters ?? [];
+        var parametersValid = setter
+            ? parameters.Count == 1
+                && parameters[0].TypeName == "Bool"
+                && parameters[0].Ownership == FunctionInputOwnership.Default
+            : parameters.Count == 0;
+        if (inputType is not { } streamType
+            || !IsNamedStructType(streamType, "std.net.socket.TcpStream")
+            || !parametersValid
+            || !_types.TryGetResultTypes(returnType, out var resultTypes)
+            || resultTypes.Ok != (setter ? BoundType.Unit : BoundType.Bool)
+            || !IsNamedStructType(resultTypes.Error, "std.net.socket.SocketError"))
+        {
+            var signature = setter
+                ? "TcpStream, Bool -> Result<Unit, SocketError>"
+                : "TcpStream -> Result<Bool, SocketError>";
+            throw Error(function.Line, function.Column,
+                $"intrinsic '{function.Name}' must have signature {signature}");
+        }
+        return setter ? setterKind : getterKind;
+    }
+
+    private BoundFunctionKind RequireSocketBooleanMutationSignature(
+        FunctionDeclaration function,
+        BoundType? inputType,
+        BoundType returnType,
+        string ownerTypeName,
+        BoundFunctionKind kind)
+    {
+        var parameters = function.AdditionalParameters ?? [];
+        if (inputType is not { } ownerType
+            || !IsNamedStructType(ownerType, ownerTypeName)
+            || parameters.Count != 1
+            || parameters[0].TypeName != "Bool"
+            || parameters[0].Ownership != FunctionInputOwnership.Default
+            || !_types.TryGetResultTypes(returnType, out var resultTypes)
+            || resultTypes.Ok != BoundType.Unit
+            || !IsNamedStructType(resultTypes.Error, "std.net.socket.SocketError"))
+        {
+            throw Error(function.Line, function.Column,
+                $"intrinsic '{function.Name}' must have signature {ownerTypeName}, Bool -> Result<Unit, SocketError>");
+        }
+        return kind;
+    }
+
+    private BoundFunctionKind RequireSocketPollSignature(
+        FunctionDeclaration function,
+        BoundType? inputType,
+        BoundType returnType,
+        string ownerTypeName)
+    {
+        var parameters = function.AdditionalParameters ?? [];
+        if (inputType is not { } ownerType
+            || !IsNamedStructType(ownerType, ownerTypeName)
+            || parameters.Count != 2
+            || parameters[0].TypeName != "std.net.socket.PollMode"
+            || parameters[0].Ownership != FunctionInputOwnership.Default
+            || parameters[1].TypeName != "Option<std.time.Duration>"
+            || parameters[1].Ownership != FunctionInputOwnership.Default
+            || !_types.TryGetResultTypes(returnType, out var resultTypes)
+            || resultTypes.Ok != BoundType.Bool
+            || !IsNamedStructType(resultTypes.Error, "std.net.socket.SocketError"))
+        {
+            throw Error(function.Line, function.Column,
+                $"intrinsic '{function.Name}' must have signature {ownerTypeName}, PollMode, Option<Duration> -> Result<Bool, SocketError>");
+        }
+        return BoundFunctionKind.RuntimeSocketPoll;
+    }
+
+    private BoundFunctionKind RequireSocketReactorWaitSignature(
+        FunctionDeclaration function,
+        BoundType? inputType,
+        BoundType returnType)
+    {
+        var parameters = function.AdditionalParameters ?? [];
+        var eventsType = parameters.Count == 2
+            ? ParseType(parameters[0].TypeName, function.Line, function.Column)
+            : BoundType.Unit;
+        var eventsValid = _types.IsDynamicArray(eventsType)
+            && IsNamedStructType(_types.GetDynamicArray(eventsType).ElementType, "std.net.socket.ReadyEvent");
+        if (inputType is not { } reactorType
+            || !IsNamedStructType(reactorType, "std.net.socket.Reactor")
+            || parameters.Count != 2
+            || !eventsValid
+            || parameters[0].Ownership != FunctionInputOwnership.MutableBorrow
+            || parameters[1].TypeName != "Option<std.time.Duration>"
+            || parameters[1].Ownership != FunctionInputOwnership.Default
+            || !_types.TryGetResultTypes(returnType, out var resultTypes)
+            || resultTypes.Ok != BoundType.UIntSize
+            || !IsNamedStructType(resultTypes.Error, "std.net.socket.SocketError"))
+        {
+            throw Error(function.Line, function.Column,
+                $"intrinsic '{function.Name}' must have signature Reactor, mut [ReadyEvent; ~], Option<Duration> -> Result<UIntSize, SocketError>");
+        }
+        return BoundFunctionKind.RuntimeSocketReactorWait;
+    }
+
+    private BoundFunctionKind RequireSocketLingerSignature(
+        FunctionDeclaration function,
+        BoundType? inputType,
+        BoundType returnType,
+        bool setter)
+    {
+        var parameters = function.AdditionalParameters ?? [];
+        var parametersValid = setter
+            ? parameters.Count == 1
+                && parameters[0].TypeName == "Option<std.time.Duration>"
+                && parameters[0].Ownership == FunctionInputOwnership.Default
+            : parameters.Count == 0;
+        var resultValid = _types.TryGetResultTypes(returnType, out var resultTypes)
+            && IsNamedStructType(resultTypes.Error, "std.net.socket.SocketError")
+            && (setter
+                ? resultTypes.Ok == BoundType.Unit
+                : _types.TryGetOptionValue(resultTypes.Ok, out var durationType)
+                    && IsNamedStructType(durationType, "std.time.Duration"));
+        if (inputType is not { } streamType
+            || !IsNamedStructType(streamType, "std.net.socket.TcpStream")
+            || !parametersValid
+            || !resultValid)
+        {
+            var signature = setter
+                ? "TcpStream, Option<Duration> -> Result<Unit, SocketError>"
+                : "TcpStream -> Result<Option<Duration>, SocketError>";
+            throw Error(function.Line, function.Column,
+                $"intrinsic '{function.Name}' must have signature {signature}");
+        }
+        return setter
+            ? BoundFunctionKind.RuntimeSocketSetLinger
+            : BoundFunctionKind.RuntimeSocketLinger;
+    }
+
+    private BoundFunctionKind RequireSocketTimeoutSignature(
+        FunctionDeclaration function,
+        BoundType? inputType,
+        BoundType returnType,
+        bool setter,
+        bool write)
+    {
+        var parameters = function.AdditionalParameters ?? [];
+        var parametersValid = setter
+            ? parameters.Count == 1
+                && parameters[0].TypeName == "Option<std.time.Duration>"
+                && parameters[0].Ownership == FunctionInputOwnership.Default
+            : parameters.Count == 0;
+        var resultValid = _types.TryGetResultTypes(returnType, out var resultTypes)
+            && IsNamedStructType(resultTypes.Error, "std.net.socket.SocketError")
+            && (setter
+                ? resultTypes.Ok == BoundType.Unit
+                : _types.TryGetOptionValue(resultTypes.Ok, out var durationType)
+                    && IsNamedStructType(durationType, "std.time.Duration"));
+        if (inputType is not { } streamType
+            || !IsNamedStructType(streamType, "std.net.socket.TcpStream")
+            || !parametersValid
+            || !resultValid)
+        {
+            var direction = write ? "Write" : "Read";
+            var signature = setter
+                ? $"TcpStream, Option<Duration> -> Result<Unit, SocketError> for set{direction}Timeout"
+                : $"TcpStream -> Result<Option<Duration>, SocketError> for {direction.ToLowerInvariant()}Timeout";
+            throw Error(function.Line, function.Column,
+                $"intrinsic '{function.Name}' must have signature {signature}");
+        }
+        return (setter, write) switch
+        {
+            (true, false) => BoundFunctionKind.RuntimeSocketSetReadTimeout,
+            (false, false) => BoundFunctionKind.RuntimeSocketReadTimeout,
+            (true, true) => BoundFunctionKind.RuntimeSocketSetWriteTimeout,
+            _ => BoundFunctionKind.RuntimeSocketWriteTimeout
+        };
     }
 
     private BoundFunctionKind RequireSocketBindDatagramSignature(
@@ -3314,10 +4522,10 @@ internal sealed partial class SemanticCompiler
         BoundType returnType)
     {
         if (inputType is not { } optionsType
-            || !IsNamedStructType(optionsType, "sys.socket.DatagramBindOptions")
+            || !IsNamedStructType(optionsType, "std.net.socket.DatagramBindOptions")
             || !_types.TryGetResultTypes(returnType, out var resultTypes)
-            || !IsNamedStructType(resultTypes.Ok, "sys.socket.UdpSocket")
-            || !IsNamedStructType(resultTypes.Error, "sys.socket.SocketError"))
+            || !IsNamedStructType(resultTypes.Ok, "std.net.socket.UdpSocket")
+            || !IsNamedStructType(resultTypes.Error, "std.net.socket.SocketError"))
         {
             throw Error(function.Line, function.Column,
                 $"intrinsic '{function.Name}' must have signature DatagramBindOptions -> Result<UdpSocket, SocketError>");
@@ -3332,13 +4540,13 @@ internal sealed partial class SemanticCompiler
     {
         var parameters = function.AdditionalParameters ?? [];
         if (inputType is not { } socketType
-            || !IsNamedStructType(socketType, "sys.socket.UdpSocket")
+            || !IsNamedStructType(socketType, "std.net.socket.UdpSocket")
             || parameters.Count != 2
-            || parameters[0].TypeName is not ("Endpoint" or "sys.socket.Endpoint")
+            || parameters[0].TypeName is not ("Endpoint" or "net.Endpoint" or "std.net.Endpoint")
             || parameters[1].TypeName != "ref [UInt8; ~]"
             || !_types.TryGetResultTypes(returnType, out var resultTypes)
             || resultTypes.Ok != BoundType.UIntSize
-            || !IsNamedStructType(resultTypes.Error, "sys.socket.SocketError"))
+            || !IsNamedStructType(resultTypes.Error, "std.net.socket.SocketError"))
         {
             throw Error(function.Line, function.Column,
                 $"intrinsic '{function.Name}' must have signature UdpSocket, Endpoint, ref [UInt8; ~] -> Result<UIntSize, SocketError>");
@@ -3352,15 +4560,41 @@ internal sealed partial class SemanticCompiler
         BoundType returnType)
     {
         if (inputType is not { } socketType
-            || !IsNamedStructType(socketType, "sys.socket.UdpSocket")
+            || !(IsNamedStructType(socketType, "std.net.socket.TcpListener")
+                || IsNamedStructType(socketType, "std.net.socket.TcpStream")
+                || IsNamedStructType(socketType, "std.net.socket.UdpSocket"))
             || !_types.TryGetResultTypes(returnType, out var resultTypes)
             || resultTypes.Ok != BoundType.UInt16
-            || !IsNamedStructType(resultTypes.Error, "sys.socket.SocketError"))
+            || !IsNamedStructType(resultTypes.Error, "std.net.socket.SocketError"))
         {
             throw Error(function.Line, function.Column,
-                $"intrinsic '{function.Name}' must have signature UdpSocket -> Result<UInt16, SocketError>");
+                $"intrinsic '{function.Name}' must have signature TcpListener|TcpStream|UdpSocket -> Result<UInt16, SocketError>");
         }
         return BoundFunctionKind.RuntimeSocketLocalPort;
+    }
+
+    private BoundFunctionKind RequireSocketEndpointObservationSignature(
+        FunctionDeclaration function,
+        BoundType? inputType,
+        BoundType returnType,
+        bool remote)
+    {
+        if (inputType is not { } socketType
+            || !(IsNamedStructType(socketType, "std.net.socket.TcpListener")
+                || IsNamedStructType(socketType, "std.net.socket.TcpStream")
+                || IsNamedStructType(socketType, "std.net.socket.UdpSocket"))
+            || (remote && !IsNamedStructType(socketType, "std.net.socket.TcpStream"))
+            || !_types.TryGetResultTypes(returnType, out var resultTypes)
+            || !IsNamedEnumType(resultTypes.Ok, "std.net.Endpoint")
+            || !IsNamedStructType(resultTypes.Error, "std.net.socket.SocketError"))
+        {
+            var operation = remote ? "remoteEndpoint" : "localEndpoint";
+            throw Error(function.Line, function.Column,
+                $"intrinsic '{operation}' must return Result<std.net.Endpoint, SocketError> from a supported socket owner");
+        }
+        return remote
+            ? BoundFunctionKind.RuntimeSocketRemoteEndpoint
+            : BoundFunctionKind.RuntimeSocketLocalEndpoint;
     }
 
     private BoundFunctionKind RequireSocketReceiveFromSignature(
@@ -3370,12 +4604,12 @@ internal sealed partial class SemanticCompiler
     {
         var parameters = function.AdditionalParameters ?? [];
         if (inputType is not { } socketType
-            || !IsNamedStructType(socketType, "sys.socket.UdpSocket")
+            || !IsNamedStructType(socketType, "std.net.socket.UdpSocket")
             || parameters.Count != 1
             || parameters[0].TypeName != "UIntSize"
             || !_types.TryGetResultTypes(returnType, out var resultTypes)
-            || !IsNamedStructType(resultTypes.Ok, "sys.socket.Datagram")
-            || !IsNamedStructType(resultTypes.Error, "sys.socket.SocketError"))
+            || !IsNamedStructType(resultTypes.Ok, "std.net.socket.Datagram")
+            || !IsNamedStructType(resultTypes.Error, "std.net.socket.SocketError"))
         {
             throw Error(function.Line, function.Column,
                 $"intrinsic '{function.Name}' must have signature UdpSocket, UIntSize -> Result<Datagram, SocketError>");
@@ -3383,20 +4617,65 @@ internal sealed partial class SemanticCompiler
         return BoundFunctionKind.RuntimeSocketReceiveFrom;
     }
 
+    private BoundFunctionKind RequireSocketReceiveFromIntoSignature(
+        FunctionDeclaration function,
+        BoundType? inputType,
+        BoundType returnType,
+        BoundFunctionKind kind)
+    {
+        var parameters = function.AdditionalParameters ?? [];
+        if (inputType is not { } socketType
+            || !IsNamedStructType(socketType, "std.net.socket.UdpSocket")
+            || parameters.Count != 1
+            || parameters[0].TypeName != "[UInt8; ~]"
+            || parameters[0].Ownership != FunctionInputOwnership.MutableBorrow
+            || !_types.TryGetResultTypes(returnType, out var resultTypes)
+            || !IsNamedStructType(resultTypes.Ok, "std.net.socket.DatagramReceipt")
+            || !IsNamedStructType(resultTypes.Error, "std.net.socket.SocketError"))
+        {
+            throw Error(function.Line, function.Column,
+                $"intrinsic '{function.Name}' must have signature UdpSocket, mut [UInt8; ~] -> Result<DatagramReceipt, SocketError>");
+        }
+        return kind;
+    }
+
+    private BoundFunctionKind RequireDnsLookupSignature(
+        FunctionDeclaration function,
+        BoundType? inputType,
+        BoundType returnType)
+    {
+        var parameters = function.AdditionalParameters ?? [];
+        if (inputType is not { } resolverType
+            || !IsNamedStructType(resolverType, "std.net.dns.Resolver")
+            || parameters.Count != 2
+            || parameters[0].TypeName != "Text"
+            || parameters[1].TypeName != "UInt16"
+            || !_types.TryGetResultTypes(returnType, out var resultTypes)
+            || !_types.IsDynamicArray(resultTypes.Ok)
+            || !IsNamedEnumType(_types.GetDynamicArray(resultTypes.Ok).ElementType, "std.net.Endpoint")
+            || !IsNamedStructType(resultTypes.Error, "std.net.dns.Error"))
+        {
+            throw Error(function.Line, function.Column,
+                $"intrinsic '{function.Name}' must have signature Resolver, Text, UInt16 -> Result<[Endpoint; ~], Error>");
+        }
+        return BoundFunctionKind.RuntimeDnsLookup;
+    }
+
     private BoundFunctionKind RequireProcessRunIntrinsicSignature(
         FunctionDeclaration function,
         BoundType? inputType,
         BoundType returnType)
     {
-        if (inputType is not { } argvType
-            || !_types.IsDynamicArray(argvType)
-            || _types.GetDynamicArray(argvType).ElementType != BoundType.Text
+        if (inputType is not { } commandType
+            || !IsNamedStructType(commandType, "sys.process.Command")
+            || function.InputOwnership != FunctionInputOwnership.Move
+            || (function.AdditionalParameters?.Count ?? 0) != 0
             || !_types.TryGetResultTypes(returnType, out var resultTypes)
             || resultTypes.Ok != BoundType.Int
             || resultTypes.Error != BoundType.Text)
         {
             throw Error(function.Line, function.Column,
-                $"intrinsic '{function.Name}' must have signature [Text; ~] -> Result<Int, Text>");
+                $"intrinsic '{function.Name}' must have signature move Command -> Result<Int, Text>");
         }
         return BoundFunctionKind.RuntimeRunProcess;
     }
@@ -3406,30 +4685,150 @@ internal sealed partial class SemanticCompiler
         BoundType? inputType,
         BoundType returnType)
     {
-        if (inputType is not { } requestType
-            || !_types.IsStruct(requestType)
-            || _types.GetStruct(requestType) is not { Name: "sys.process.RunToFileRequest" } request)
+        var parameters = function.AdditionalParameters ?? [];
+        if (inputType is not { } commandType
+            || !IsNamedStructType(commandType, "sys.process.Command")
+            || function.InputOwnership != FunctionInputOwnership.Move
+            || parameters.Count != 1
+            || parameters[0].TypeName != "Text")
         {
             throw Error(function.Line, function.Column,
-                $"intrinsic '{function.Name}' must have signature RunToFileRequest -> Result<Int, Text>");
+                $"intrinsic '{function.Name}' must have signature move Command, Text -> Result<Int, Text>");
         }
-
-        var argvField = request.Fields.FirstOrDefault(static field => field.Name == "argv");
-        var outputField = request.Fields.FirstOrDefault(static field => field.Name == "output");
-        if (request.Fields.Count != 2
-            || argvField is null
-            || outputField is null
-            || !_types.IsDynamicArray(argvField.Type)
-            || _types.GetDynamicArray(argvField.Type).ElementType != BoundType.Text
-            || outputField.Type != BoundType.Text
-            || !_types.TryGetResultTypes(returnType, out var resultTypes)
+        if (!_types.TryGetResultTypes(returnType, out var resultTypes)
             || resultTypes.Ok != BoundType.Int
             || resultTypes.Error != BoundType.Text)
         {
             throw Error(function.Line, function.Column,
-                $"intrinsic '{function.Name}' must have signature RunToFileRequest -> Result<Int, Text>");
+                $"intrinsic '{function.Name}' must have signature move Command, Text -> Result<Int, Text>");
         }
         return BoundFunctionKind.RuntimeRunProcessToFile;
+    }
+
+    private BoundFunctionKind RequireProcessCollectIntrinsicSignature(
+        FunctionDeclaration function,
+        BoundType? inputType,
+        BoundType returnType)
+    {
+        var parameters = function.AdditionalParameters ?? [];
+        if (inputType is not { } commandType
+            || !IsNamedStructType(commandType, "sys.process.Command")
+            || function.InputOwnership != FunctionInputOwnership.Move
+            || parameters.Count != 1
+            || parameters[0].TypeName is not ("CaptureLimits" or "sys.process.CaptureLimits")
+            || !_types.TryGetResultTypes(returnType, out var resultTypes)
+            || !IsNamedStructType(resultTypes.Ok, "sys.process.CapturedOutput")
+            || resultTypes.Error != BoundType.Text)
+        {
+            throw Error(function.Line, function.Column,
+                $"intrinsic '{function.Name}' must have signature "
+                + "move Command, CaptureLimits -> Result<CapturedOutput, Text>");
+        }
+        return BoundFunctionKind.RuntimeCollectProcess;
+    }
+
+    private BoundFunctionKind RequireProcessSpawnIntrinsicSignature(
+        FunctionDeclaration function,
+        BoundType? inputType,
+        BoundType returnType)
+    {
+        if (inputType is not { } commandType
+            || !IsNamedStructType(commandType, "sys.process.Command")
+            || function.InputOwnership != FunctionInputOwnership.Move
+            || (function.AdditionalParameters?.Count ?? 0) != 0
+            || !_types.TryGetResultTypes(returnType, out var resultTypes)
+            || !IsNamedStructType(resultTypes.Ok, "sys.process.Child")
+            || resultTypes.Error != BoundType.Text)
+        {
+            throw Error(function.Line, function.Column,
+                $"intrinsic '{function.Name}' must have signature move Command -> Result<Child, Text>");
+        }
+        return BoundFunctionKind.RuntimeSpawnProcess;
+    }
+
+    private BoundFunctionKind RequireProcessWaitIntrinsicSignature(
+        FunctionDeclaration function,
+        BoundType? inputType,
+        BoundType returnType)
+    {
+        if (inputType is not { } childType
+            || !IsNamedStructType(childType, "sys.process.Child")
+            || function.InputOwnership != FunctionInputOwnership.Move
+            || (function.AdditionalParameters?.Count ?? 0) != 0
+            || !_types.TryGetResultTypes(returnType, out var resultTypes)
+            || !IsNamedStructType(resultTypes.Ok, "sys.process.ExitStatus")
+            || resultTypes.Error != BoundType.Text)
+        {
+            throw Error(function.Line, function.Column,
+                $"intrinsic '{function.Name}' must have signature move Child -> Result<ExitStatus, Text>");
+        }
+        return BoundFunctionKind.RuntimeWaitProcess;
+    }
+
+    private BoundFunctionKind RequireProcessPollChildIntrinsicSignature(
+        FunctionDeclaration function,
+        BoundType? inputType,
+        BoundType returnType)
+    {
+        if (inputType != BoundType.UInt64
+            || function.InputOwnership != FunctionInputOwnership.Default
+            || (function.AdditionalParameters?.Count ?? 0) != 0
+            || !IsNamedStructType(returnType, "sys.process.ChildPoll"))
+        {
+            throw Error(function.Line, function.Column,
+                $"intrinsic '{function.Name}' must have signature UInt64 -> ChildPoll");
+        }
+        return BoundFunctionKind.RuntimePollChildProcess;
+    }
+
+    private BoundFunctionKind RequireProcessKillChildIntrinsicSignature(
+        FunctionDeclaration function,
+        BoundType? inputType,
+        BoundType returnType)
+    {
+        if (inputType != BoundType.UInt64
+            || function.InputOwnership != FunctionInputOwnership.Default
+            || (function.AdditionalParameters?.Count ?? 0) != 0
+            || returnType != BoundType.Bool)
+        {
+            throw Error(function.Line, function.Column,
+                $"intrinsic '{function.Name}' must have signature UInt64 -> Bool");
+        }
+        return BoundFunctionKind.RuntimeKillChildProcess;
+    }
+
+    private BoundFunctionKind RequireProcessChildIdIntrinsicSignature(
+        FunctionDeclaration function,
+        BoundType? inputType,
+        BoundType returnType)
+    {
+        if (inputType is not { } childType
+            || !IsNamedStructType(childType, "sys.process.Child")
+            || function.InputOwnership != FunctionInputOwnership.Default
+            || (function.AdditionalParameters?.Count ?? 0) != 0
+            || !IsNamedStructType(returnType, "sys.process.ProcessId"))
+        {
+            throw Error(function.Line, function.Column,
+                $"intrinsic '{function.Name}' must have signature Child -> ProcessId");
+        }
+        return BoundFunctionKind.RuntimeChildProcessId;
+    }
+
+    private BoundFunctionKind RequireProcessIdValueIntrinsicSignature(
+        FunctionDeclaration function,
+        BoundType? inputType,
+        BoundType returnType)
+    {
+        if (inputType is not { } processIdType
+            || !IsNamedStructType(processIdType, "sys.process.ProcessId")
+            || function.InputOwnership != FunctionInputOwnership.Default
+            || (function.AdditionalParameters?.Count ?? 0) != 0
+            || returnType != BoundType.UInt64)
+        {
+            throw Error(function.Line, function.Column,
+                $"intrinsic '{function.Name}' must have signature ProcessId -> UInt64");
+        }
+        return BoundFunctionKind.RuntimeProcessIdValue;
     }
 
     private BoundFunctionKind RequireGenericScalarWriteSignature(
@@ -3531,10 +4930,6 @@ internal sealed partial class SemanticCompiler
         AddGlobalAlias(functions, "openIntReader", "sys.file.openIntReader");
         AddGlobalAlias(functions, "closestInt", "sys.file.closestInt");
         AddGlobalAlias(functions, "closeIntReader", "sys.file.closeIntReader");
-        AddGlobalAlias(functions, "nowMillis", "sys.time.nowMillis");
-        AddGlobalAlias(functions, "milliseconds", "sys.time.milliseconds");
-        AddGlobalAlias(functions, "seconds", "sys.time.seconds");
-        AddGlobalAlias(functions, "sleep", "sys.time.sleep");
         AddGlobalAlias(functions, "parallel", "sys.runtime.parallel");
         AddGlobalAlias(functions, "tryParallel", "sys.runtime.tryParallel");
         AddGlobalAlias(functions, "limitParallelWorkers", "sys.runtime.limitParallelWorkers");
@@ -3562,13 +4957,21 @@ internal sealed partial class SemanticCompiler
 
     private IReadOnlyDictionary<string, BoundType> BindMain(IReadOnlyDictionary<string, BoundFunction> functions)
     {
+        var previousFunctionIsMain = _currentFunctionIsMain;
+        _currentFunctionIsMain = true;
+        var previousExpressionContext = _expressionInferenceContext;
+        _expressionInferenceContext = null;
+        var previousTransferablePayloadNames = _currentTransferableEnumPayloadNames;
+        _currentTransferableEnumPayloadNames = new HashSet<string>(StringComparer.Ordinal);
         var previousDeclarations = _currentMutableDeclarations;
         var previousDeclarationsByName = _currentMutableDeclarationsByName;
         var previousFixedLengthCandidates = _currentFixedLengthArrayCandidates;
+        var previousFixedLengthDeclarations = _currentFixedLengthArrayDeclarations;
         var previousUsedTypes = _currentUsedTypes;
         _currentMutableDeclarations = [];
         _currentMutableDeclarationsByName = new Dictionary<string, MutableBindingDeclaration>(StringComparer.Ordinal);
         _currentFixedLengthArrayCandidates = new Dictionary<string, FixedLengthArrayCandidate>(StringComparer.Ordinal);
+        _currentFixedLengthArrayDeclarations = [];
         _currentUsedTypes = [];
         try
         {
@@ -3579,9 +4982,13 @@ internal sealed partial class SemanticCompiler
         }
         finally
         {
+            _currentFunctionIsMain = previousFunctionIsMain;
+            _expressionInferenceContext = previousExpressionContext;
+            _currentTransferableEnumPayloadNames = previousTransferablePayloadNames;
             _currentMutableDeclarations = previousDeclarations;
             _currentMutableDeclarationsByName = previousDeclarationsByName;
             _currentFixedLengthArrayCandidates = previousFixedLengthCandidates;
+            _currentFixedLengthArrayDeclarations = previousFixedLengthDeclarations;
             _currentUsedTypes = previousUsedTypes;
         }
     }
@@ -3670,6 +5077,7 @@ internal sealed partial class SemanticCompiler
         bool retainMutableDeclarationScope = false)
     {
         mutableBindings ??= new HashSet<string>(StringComparer.Ordinal);
+        var movedImmutableOwnedPlaces = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
         var parentMutableDeclarationsByName = _currentMutableDeclarationsByName is null
             ? null
             : new Dictionary<string, MutableBindingDeclaration>(
@@ -3685,7 +5093,8 @@ internal sealed partial class SemanticCompiler
                     statements,
                     statementIndex,
                     borrowRegionResult,
-                    borrowRegionContinuation);
+                    borrowRegionContinuation,
+                    bindings);
             }
 
             var parentBorrowedTextContinuation = _borrowedTextContinuationNames;
@@ -3693,7 +5102,8 @@ internal sealed partial class SemanticCompiler
                 statements,
                 statementIndex,
                 borrowRegionResult,
-                borrowRegionContinuation);
+                borrowRegionContinuation,
+                bindings);
             var statement = statements[statementIndex];
             switch (statement)
             {
@@ -3715,21 +5125,85 @@ internal sealed partial class SemanticCompiler
                     }
                     ValidateBindingName(binding.Name, binding.Line, binding.Column);
                     var reboundType = default(BoundType);
-                    var isMutableRebind = binding.IsMutable
+                    var rebindsExistingMutable = binding.IsMutable
                         && bindings.TryGetValue(binding.Name, out reboundType)
-                        && mutableBindings.Contains(binding.Name)
-                        && !IsContainerType(reboundType);
+                        && mutableBindings.Contains(binding.Name);
+                    var isMutableContainerRebind = rebindsExistingMutable
+                        && IsContainerType(reboundType);
+                    if (isMutableContainerRebind)
+                    {
+                        throw Error(
+                            binding.Line,
+                            binding.Column,
+                            $"owned container binding '{binding.Name}' cannot be rebound; bind the selected owner once with '=> name!' or mutate the existing owner through its instance methods");
+                    }
+                    var isMutableRebind = rebindsExistingMutable;
                     if (isMutableRebind)
                     {
                         MarkMutableBindingMutation(binding.Name);
+                        // Later reads of a freshly rebound scalar view observe its
+                        // new origin. End only this old loan before checking the RHS;
+                        // aliases and RHS reads still retain their existing loans.
+                        if (reboundType == BoundType.Text
+                            && !ReferencesBorrowCarrier(
+                                binding.Value,
+                                CanonicalBorrowOriginName(binding.Name))
+                            && !FunctionControlFlowFacts.MayExitEarly(binding.Value)
+                            && !functions.Values.Any(function => function.IsLocal))
+                        {
+                            CaptureLoopBorrowKill(binding.Name);
+                            _activeBorrowedTextOrigins.Remove(binding.Name);
+                        }
                     }
                     var movedSourceName = GetMoveConsumingContainerSourceName(binding.Value, functions)
-                        ?? (binding.Value is NameExpression
-                            ? MoveInputNameForExpression(binding.Value)
-                            : null);
-                    var movedFieldOwnerName = GetMoveConsumingOwnedFieldOwnerName(binding.Value, bindings);
-                    var movedFieldOwnerPlace = GetMoveConsumingOwnedFieldPlace(binding.Value, bindings);
-                    var consumedSourceNames = GetOwnedParameterConsumedSourceNames(binding.Value, functions, bindings);
+                        ?? DirectOwnedBindingSourceName(binding.Value, bindings);
+                    var movedFieldOwnerName = GetMoveConsumingOwnedFieldOwnerName(
+                        binding.Value,
+                        bindings,
+                        mutableBindings);
+                    var movedFieldOwnerPlace = GetMoveConsumingOwnedFieldPlace(
+                        binding.Value,
+                        bindings,
+                        mutableBindings);
+                    var mutablyBorrowedFieldMove = movedFieldOwnerName is not null
+                        && mutableBindings.Contains(movedFieldOwnerName);
+                    if (binding.Value is NameExpression partiallyMovedOwner
+                        && movedImmutableOwnedPlaces.TryGetValue(partiallyMovedOwner.Name, out var priorMovedPlaces)
+                        && priorMovedPlaces.Count > 0)
+                    {
+                        throw Error(binding.Line, binding.Column,
+                            $"owned binding '{partiallyMovedOwner.Name}' is partially moved; use only live sibling fields");
+                    }
+                    if (movedFieldOwnerName is not null
+                        && !mutablyBorrowedFieldMove
+                        && movedFieldOwnerPlace is not null
+                        && movedImmutableOwnedPlaces.TryGetValue(movedFieldOwnerName, out var movedPlaces)
+                        && movedPlaces.Any(place => BorrowPlacesConflict(place, movedFieldOwnerPlace)))
+                    {
+                        throw Error(binding.Line, binding.Column,
+                            $"owned field '{movedFieldOwnerPlace}' overlaps an already moved field");
+                    }
+                    if (mutablyBorrowedFieldMove
+                        && binding.Value is FieldAccessExpression { Source: not NameExpression })
+                    {
+                        throw Error(
+                            binding.Line,
+                            binding.Column,
+                            $"owned nested field '{movedFieldOwnerPlace}' cannot be moved from a mutable borrow in the current slice because nested field assignment is not supported; use a move input for the containing owner or borrow the field for a readonly call");
+                    }
+                    if (mutablyBorrowedFieldMove
+                        && (binding.Value is not FieldAccessExpression movedField
+                            || statementIndex + 1 >= statements.Count
+                            || statements[statementIndex + 1] is not FieldAssignmentStatement repair
+                            || !string.Equals(repair.Name, movedFieldOwnerName, StringComparison.Ordinal)
+                            || !string.Equals(repair.FieldName, movedField.FieldName, StringComparison.Ordinal)
+                            || FunctionControlFlowFacts.MayExitEarly(repair.Value)))
+                    {
+                        throw Error(
+                            binding.Line,
+                            binding.Column,
+                            $"owned field '{movedFieldOwnerPlace ?? movedFieldOwnerName}' moved from a mutable borrow must be reinitialized by the immediately following infallible statement; write 'replacement => {movedFieldOwnerPlace ?? movedFieldOwnerName}' without '?' before any use, control flow, or early return");
+                    }
                     var bindingMutationConsumedSourceNames = GetOwnedContainerMutationConsumedSourceNames(
                         binding.Value,
                         bindings);
@@ -3751,22 +5225,31 @@ internal sealed partial class SemanticCompiler
                             allowFlowBindingTarget: false,
                             yieldInputType: yieldInputType,
                             mutableBindings: mutableBindings);
+                    // Inference commits the callee and an instance receiver.
+                    // Collect moves once from that decision before changing bindings.
+                    var consumedSourceNames = GetOwnedParameterConsumedSourceNames(binding.Value, functions, bindings);
+                    var copiesFixedStorageBinding = _types.RequiresFixedStorageCopy(valueType)
+                        && binding.Value is NameExpression or FieldAccessExpression;
                     _currentUsedTypes?.Add(valueType);
                     if (valueType == BoundType.Unit)
                     {
                         throw Error(binding.Line, binding.Column, "cannot bind a unit value");
                     }
-                    if (valueType == BoundType.Text && IsUnmaterializedDeferredText(binding.Value))
-                    {
-                        throw Error(
-                            binding.Value.Line,
-                            binding.Value.Column,
-                            "deferred interpolation cannot be stored directly; materialize it into an explicit Arena owner");
-                    }
-                    var aggregateLiteralSourceNames = GetOwnedAggregateLiteralSourceNames(
+                    RejectDeferredTextStorage(binding.Value, valueType, "directly");
+                    var aggregateLiteralTransfers = GetOwnedAggregateLiteralTransfers(
                         binding.Value,
                         bindings,
                         valueType);
+                    var aggregateLiteralSourceNames = aggregateLiteralTransfers
+                        .Select(static transfer => transfer.OwnerName)
+                        .Distinct(StringComparer.Ordinal)
+                        .ToArray();
+                    RejectBorrowedOwnedStorageTransfers(
+                        aggregateLiteralSourceNames,
+                        binding.Value.Line,
+                        binding.Value.Column,
+                        $"owned binding '{binding.Name}'",
+                        bindings);
                     var transferredSourceNames = aggregateLiteralSourceNames
                         .Concat(bindingMutationConsumedSourceNames)
                         .Distinct(StringComparer.Ordinal)
@@ -3783,7 +5266,6 @@ internal sealed partial class SemanticCompiler
                     if (bindings.ContainsKey(binding.Name)
                         && !isMutableRebind
                         && !string.Equals(binding.Name, movedSourceName, StringComparison.Ordinal)
-                        && !string.Equals(binding.Name, movedFieldOwnerName, StringComparison.Ordinal)
                         && !consumedSourceNames.Contains(binding.Name, StringComparer.Ordinal)
                         && !aggregateLiteralSourceNames.Contains(binding.Name, StringComparer.Ordinal))
                     {
@@ -3810,9 +5292,11 @@ internal sealed partial class SemanticCompiler
                                 "owned containers can only be bound in a scope where the compiler can insert deterministic drops");
                         }
 
-                        if (!IsContainerCreationExpression(binding.Value)
+                        if (_types.ContainsOwnedStorage(valueType)
+                            && !IsContainerCreationExpression(binding.Value)
                             && movedSourceName is null
-                            && movedFieldOwnerName is null)
+                            && movedFieldOwnerName is null
+                            && !copiesFixedStorageBinding)
                         {
                             throw Error(
                                 binding.Line,
@@ -3826,10 +5310,14 @@ internal sealed partial class SemanticCompiler
                         bindings.Remove(movedSourceName);
                         mutableBindings.Remove(movedSourceName);
                     }
-                    if (movedFieldOwnerName is not null)
+                    if (movedFieldOwnerName is not null && !mutablyBorrowedFieldMove && movedFieldOwnerPlace is not null)
                     {
-                        bindings.Remove(movedFieldOwnerName);
-                        mutableBindings.Remove(movedFieldOwnerName);
+                        if (!movedImmutableOwnedPlaces.TryGetValue(movedFieldOwnerName, out var recordedPlaces))
+                        {
+                            recordedPlaces = new HashSet<string>(StringComparer.Ordinal);
+                            movedImmutableOwnedPlaces.Add(movedFieldOwnerName, recordedPlaces);
+                        }
+                        recordedPlaces.Add(movedFieldOwnerPlace);
                     }
 
                     ValidateOwnedParameterConsumptionExpression(binding.Value, functions, bindings);
@@ -3838,10 +5326,20 @@ internal sealed partial class SemanticCompiler
                         bindings.Remove(consumedName);
                         mutableBindings.Remove(consumedName);
                     }
-                    foreach (var transferredName in aggregateLiteralSourceNames)
+                    foreach (var transfer in aggregateLiteralTransfers)
                     {
-                        bindings.Remove(transferredName);
-                        mutableBindings.Remove(transferredName);
+                        if (transfer.FieldPath.Count == 0)
+                        {
+                            bindings.Remove(transfer.OwnerName);
+                            mutableBindings.Remove(transfer.OwnerName);
+                            continue;
+                        }
+                        if (!movedImmutableOwnedPlaces.TryGetValue(transfer.OwnerName, out var recordedPlaces))
+                        {
+                            recordedPlaces = new HashSet<string>(StringComparer.Ordinal);
+                            movedImmutableOwnedPlaces.Add(transfer.OwnerName, recordedPlaces);
+                        }
+                        recordedPlaces.Add(transfer.OwnerName + "." + string.Join('.', transfer.FieldPath));
                     }
                     foreach (var transferredName in bindingMutationConsumedSourceNames)
                     {
@@ -3862,11 +5360,14 @@ internal sealed partial class SemanticCompiler
                         }
                     }
                     RegisterFixedLengthArrayCandidate(binding, valueType);
-                    var hasBorrowedTextOrigins = TryGetBorrowedTextCallOrigins(
-                        binding.Value,
-                        functions,
-                        bindings,
-                        out var borrowedOrigins);
+                    IReadOnlySet<string> borrowedOrigins = EmptyBorrowOrigins();
+                    var carriesBorrowedTextOrigin = TypeCanCarryBorrowedTextOrigin(valueType);
+                    var hasBorrowedTextOrigins = carriesBorrowedTextOrigin
+                        && TryGetBorrowedSourceCallSiteOrigins(
+                            binding.Value,
+                            functions,
+                            bindings,
+                            out borrowedOrigins);
                     if (isMutableRebind)
                     {
                         // Rebinding a view kills its previous loan. If the new
@@ -3881,6 +5382,14 @@ internal sealed partial class SemanticCompiler
                     }
                     else
                     {
+                        // Keep a known-empty origin state for owned/static Text.
+                        // Its presence distinguishes that provenance from an
+                        // untracked owner place when aliases and branch exits
+                        // are analyzed later.
+                        if (carriesBorrowedTextOrigin)
+                        {
+                            _activeBorrowedTextOrigins[binding.Name] = EmptyBorrowOrigins();
+                        }
                         var readonlyReferenceCarriers = GetReadonlyReferenceCarrierOrigins(
                             binding.Value,
                             valueType,
@@ -3893,6 +5402,8 @@ internal sealed partial class SemanticCompiler
                             _activeReadonlyReferenceBindings.Add(carrierName);
                         }
                     }
+
+                    CaptureLoopBorrowBinding(binding, valueType, isMutableRebind, bindings, functions);
 
                     if (binding.Value is PartitionExpression partition)
                     {
@@ -3960,6 +5471,8 @@ internal sealed partial class SemanticCompiler
                             loopControl.Column,
                             $"'{loopControl.Kind.ToString().ToLowerInvariant()}' is only valid inside a loop");
                     }
+                    CaptureLoopBorrowExit(loopControl.Kind == LoopControlKind.Break
+                        ? BorrowControlExit.Break : BorrowControlExit.Continue);
                     _borrowedTextContinuationNames = parentBorrowedTextContinuation;
                     return;
                 case StreamStopStatement stop:
@@ -3997,6 +5510,8 @@ internal sealed partial class SemanticCompiler
                             $"loop-control guard requires Bool but received {FormatType(guardType)}");
                     }
                     ValidateOwnedParameterConsumptionExpression(guardLoopControl.Condition, functions, bindings);
+                    CaptureLoopBorrowExit(BorrowControlExit.Fallthrough |
+                        (guardLoopControl.Kind == LoopControlKind.Break ? BorrowControlExit.Break : BorrowControlExit.Continue));
                     break;
                 case ReturnStatement returnStatement:
                     if (_currentFunctionReturnType is null)
@@ -4053,28 +5568,58 @@ internal sealed partial class SemanticCompiler
 
                     if (returnStatement.Value is not null)
                     {
+                        RejectLocalBorrowedTextReturnEscape(
+                            returnStatement.Value,
+                            _currentFunctionReturnType.Value,
+                            functions,
+                            bindings,
+                            _currentFunctionOuterBindings
+                                ?? throw new SollangException("missing function return borrow scope"));
                         ValidateOwnedParameterConsumptionExpression(returnStatement.Value, functions, bindings);
                         if (!_types.IsReference(_currentFunctionReturnType.Value)
-                            && IsContainerType(returnType))
+                            && _types.ContainsOwnedStorage(returnType))
                         {
-                            EnsureOwnedContainerCanLeaveBlock(
+                            EnsureOwnedValueCanLeaveBlock(
                                 returnStatement.Value,
+                                returnType,
                                 _currentFunctionOuterBindings
                                     ?? throw new SollangException("missing function return ownership scope"),
                                 bindings,
                                 MoveInputNameForExpression(returnStatement.Value));
                         }
                     }
+                    CaptureLoopBorrowExit(BorrowControlExit.Return);
                     _borrowedTextContinuationNames = parentBorrowedTextContinuation;
                     return;
                 case ExpressionStatement expressionStatement:
+                    var effect = InferExpressionStatement(expressionStatement.Expression, functions, bindings, mutableBindings, yieldInputType);
+                    var flowAggregateSourceNames = expressionStatement.Expression is FlowExpression flowAggregate
+                        ? GetOwnedAggregateLiteralSourceNames(flowAggregate.Source, bindings)
+                        : [];
+                    // Type the flow before classifying container transforms so
+                    // an inherent method such as `value -> append(...)` has an
+                    // authoritative resolved declaration and is not mistaken
+                    // for the built-in consuming array transform.
                     var movedExpressionSourceName = GetMoveConsumingContainerSourceName(
                         expressionStatement.Expression,
                         functions);
-                    var effect = InferExpressionStatement(expressionStatement.Expression, functions, bindings, mutableBindings, yieldInputType);
                     var mutatedContainerSourceNames = GetOwnedContainerMutationConsumedSourceNames(
                         expressionStatement.Expression,
                         bindings);
+                    var expressionTransferredSourceNames = mutatedContainerSourceNames
+                        .Concat(flowAggregateSourceNames)
+                        .Distinct(StringComparer.Ordinal)
+                        .ToArray();
+                    RejectBorrowedOwnedStorageTransfers(
+                        mutatedContainerSourceNames,
+                        expressionStatement.Expression.Line,
+                        expressionStatement.Expression.Column,
+                        "owned container storage");
+                    RejectBorrowedOwnedStorageTransfers(
+                        flowAggregateSourceNames,
+                        expressionStatement.Expression.Line,
+                        expressionStatement.Expression.Column,
+                        "an owned temporary aggregate used as a flowed input; declare read-only request fields or helper parameters as 'ref T'");
                     var consumedExpressionSourceNames = GetOwnedParameterConsumedSourceNames(
                         expressionStatement.Expression,
                         functions,
@@ -4083,7 +5628,7 @@ internal sealed partial class SemanticCompiler
                         movedExpressionSourceName,
                         null,
                         consumedExpressionSourceNames,
-                        mutatedContainerSourceNames,
+                        expressionTransferredSourceNames,
                         null,
                         false,
                         expressionStatement.Expression.Line,
@@ -4103,11 +5648,14 @@ internal sealed partial class SemanticCompiler
                         }
 
                         bindings.Add(bindingEffect.Name, bindingEffect.Type);
-                        if (TryGetBorrowedTextCallOrigins(
+                        IReadOnlySet<string> flowBorrowedOrigins = EmptyBorrowOrigins();
+                        var flowCarriesBorrowedTextOrigin = TypeCanCarryBorrowedTextOrigin(bindingEffect.Type);
+                        if (flowCarriesBorrowedTextOrigin
+                            && TryGetBorrowedSourceCallSiteOrigins(
                                 expressionStatement.Expression,
                                 functions,
                                 bindings,
-                                out var flowBorrowedOrigins))
+                                out flowBorrowedOrigins))
                         {
                             _activeBorrowedTextOrigins[bindingEffect.Name] = flowBorrowedOrigins;
                         }
@@ -4120,7 +5668,15 @@ internal sealed partial class SemanticCompiler
                             _activeBorrowedTextOrigins[bindingEffect.Name] = flowReferenceOrigins;
                             _activeReadonlyReferenceBindings.Add(bindingEffect.Name);
                         }
+                        else if (flowCarriesBorrowedTextOrigin)
+                        {
+                            _activeBorrowedTextOrigins[bindingEffect.Name] = EmptyBorrowOrigins();
+                        }
                     }
+
+                    if (effect is FlowBindingEffect loopBindingEffect && TypeCanCarryBorrowedTextOrigin(loopBindingEffect.Type))
+                        CaptureLoopBorrowSeed(expressionStatement.Expression, loopBindingEffect.Name,
+                            loopBindingEffect.Type, expressionStatement.Expression, bindings, functions);
 
                     ValidateOwnedParameterConsumptionExpression(expressionStatement.Expression, functions, bindings);
                     foreach (var consumedName in consumedExpressionSourceNames)
@@ -4134,6 +5690,11 @@ internal sealed partial class SemanticCompiler
                         mutableBindings.Remove(movedExpressionSourceName);
                     }
                     foreach (var transferredSourceName in mutatedContainerSourceNames)
+                    {
+                        bindings.Remove(transferredSourceName);
+                        mutableBindings.Remove(transferredSourceName);
+                    }
+                    foreach (var transferredSourceName in flowAggregateSourceNames)
                     {
                         bindings.Remove(transferredSourceName);
                         mutableBindings.Remove(transferredSourceName);
@@ -4164,7 +5725,7 @@ internal sealed partial class SemanticCompiler
     {
         if (!bindings.TryGetValue(assignment.Name, out var targetType))
         {
-            throw Error(assignment.Line, assignment.Column, $"unknown binding '{assignment.Name}'");
+            throw UnknownBindingError(assignment.Name, assignment.Line, assignment.Column);
         }
 
         if (!_types.IsStruct(targetType))
@@ -4193,15 +5754,22 @@ internal sealed partial class SemanticCompiler
                 assignment.Line,
                 assignment.Column,
                 $"struct '{definition.Name}' has no field '{assignment.FieldName}'");
-        var valueType = InferExpression(
+        EnsureStructFieldVisible(
+            definition,
+            field,
+            assignment.Line,
+            assignment.Column,
+            "write");
+        var valueType = InferContextualValue(
             assignment.Value,
+            field.Type,
             functions,
             bindings,
-            allowPrintCall: false,
             allowReadIntCall: true,
-            allowFlowBindingTarget: false,
+            mutableBindings: mutableBindings,
             yieldInputType: yieldInputType,
-            mutableBindings: mutableBindings);
+            allowedOwnedOuterResultName: MoveInputNameForExpression(assignment.Value));
+        RejectDeferredTextStorage(assignment.Value, valueType, "in struct fields");
         if (valueType != field.Type)
         {
             throw Error(
@@ -4250,6 +5818,12 @@ internal sealed partial class SemanticCompiler
                 $"owned field '{definition.Name}.{field.Name}' requires a fresh value or a named owner transfer");
         }
 
+        RejectBorrowedOwnedStorageTransfers(
+            transferred,
+            assignment.Value.Line,
+            assignment.Value.Column,
+            $"owned field '{definition.Name}.{field.Name}'");
+
         foreach (var transferredName in transferred)
         {
             bindings.Remove(transferredName);
@@ -4266,7 +5840,7 @@ internal sealed partial class SemanticCompiler
     {
         if (!bindings.TryGetValue(assignment.Name, out var targetType))
         {
-            throw Error(assignment.Line, assignment.Column, $"unknown binding '{assignment.Name}'");
+            throw UnknownBindingError(assignment.Name, assignment.Line, assignment.Column);
         }
 
         var isDynamicArray = _types.IsDynamicArray(targetType);
@@ -4309,12 +5883,18 @@ internal sealed partial class SemanticCompiler
             expectedValueType,
             functions,
             bindings,
-            allowReadIntCall: true);
+            allowReadIntCall: true,
+            mutableBindings: mutableBindings,
+            yieldInputType: yieldInputType,
+            allowedOwnedOuterResultName: MoveInputNameForExpression(assignment.Value));
+        RejectDeferredTextStorage(assignment.Value, valueType, "in indexed elements");
         if (valueType != expectedValueType)
         {
             throw Error(assignment.Value.Line, assignment.Value.Column,
                 $"indexed assignment value must be {FormatType(expectedValueType)}");
         }
+
+        MarkFixedLengthCandidateRequiresGrowable(assignment.Value, expectedValueType, valueType);
 
         if (_types.ContainsOwnedStorage(expectedValueType))
         {
@@ -4355,6 +5935,12 @@ internal sealed partial class SemanticCompiler
                     "owned indexed replacement requires a fresh value or a named owner transfer");
             }
 
+            RejectBorrowedOwnedStorageTransfers(
+                transferred,
+                assignment.Value.Line,
+                assignment.Value.Column,
+                "owned indexed storage");
+
             foreach (var transferredName in transferred)
             {
                 bindings.Remove(transferredName);
@@ -4386,8 +5972,146 @@ internal sealed partial class SemanticCompiler
             throw Error(assignment.Index.Line, assignment.Index.Column,
                 $"indexed assignment index must be {FormatType(expectedIndexType)}");
         }
+        if (isGenericDictionary)
+        {
+            RejectDeferredTextStorage(assignment.Index, indexType, "in dictionary keys");
+        }
     }
 
+    private BlockFunctionPipelineStatement ExpandStreamFlowSource(
+        BlockFunctionPipelineStatement pipeline,
+        IReadOnlyDictionary<string, BoundFunction> functions)
+    {
+        List<BlockFunctionCallStatement>? calls = null;
+        for (var index = 0; index < pipeline.Calls.Count; index++)
+        {
+            var call = pipeline.Calls[index];
+            if (call.Source is FlowExpression flow
+                && flow.Targets.Count != 0
+                && flow.Targets.All(target => target.TypeArgument is null
+                    && target.CompileTimeValueArgument is null
+                    && TryGetFunction(string.Join('.', target.Path), functions, out var function)
+                    && (function.StreamElementType is not null || function.StreamElementTypeTemplate is not null)))
+            {
+                // Parsing can absorb blockless stages after any block call, not
+                // just before the first one. Keep them in the consuming pipeline.
+                calls ??= pipeline.Calls.Take(index).ToList();
+                Expression source = flow.Source;
+                foreach (var target in flow.Targets)
+                {
+                    var name = $"$stream_flow_{target.Line}_{target.Column}";
+                    calls.Add(new BlockFunctionCallStatement(source, target.Path, "it", [], name,
+                        false, target.Line, target.Column, true, ResultIsSynthetic: true,
+                        Arguments: target.Arguments, SourceFlowTarget: target));
+                    source = new NameExpression(name, target.Line, target.Column);
+                }
+            }
+            // Retain each parsed call's identity for generic/cache metadata.
+            calls?.Add(call);
+        }
+        return calls is null ? pipeline : pipeline with { Calls = calls };
+    }
+
+    private BoundFunctionKind RequireFileReadIntoAtSignature(
+        FunctionDeclaration function,
+        BoundType? inputType,
+        BoundType returnType,
+        bool isAsync)
+    {
+        var parameters = function.AdditionalParameters ?? [];
+        if (isAsync)
+        {
+            if (inputType is not { } asyncFileType
+                || !IsNamedStructType(asyncFileType, "sys.file.File")
+                || function.InputOwnership != FunctionInputOwnership.Move
+                || parameters.Count != 3
+                || parameters[0].TypeName != "[UInt8; ~]"
+                || parameters[0].Ownership != FunctionInputOwnership.Move
+                || parameters[1].TypeName != "UInt64"
+                || parameters[2].TypeName != "Bool"
+                || !function.IsAsync
+                || !_types.TryGetResultTypes(returnType, out var asyncResultTypes)
+                || !IsNamedStructType(asyncResultTypes.Ok, "sys.file.ReadAtSuccess")
+                || !IsNamedStructType(asyncResultTypes.Error, "sys.file.ReadAtFailure"))
+            {
+                throw Error(function.Line, function.Column,
+                    $"intrinsic '{function.Name}' must have signature move File, move [UInt8; ~], UInt64, Bool -> "
+                    + "async Result<ReadAtSuccess, ReadAtFailure>");
+            }
+            return BoundFunctionKind.RuntimeReadBytesAtAsync;
+        }
+        if (inputType is not { } fileType
+            || !IsNamedStructType(fileType, "sys.file.File")
+            || function.IsAsync != isAsync
+            || parameters.Count != 2
+            || parameters[0].TypeName != "[UInt8; ~]"
+            || parameters[0].Ownership != FunctionInputOwnership.MutableBorrow
+            || parameters[1].TypeName != "UInt64"
+            || !_types.TryGetResultTypes(returnType, out var resultTypes)
+            || resultTypes.Ok != BoundType.UIntSize
+            || resultTypes.Error != BoundType.Text)
+        {
+            throw Error(function.Line, function.Column,
+                $"intrinsic '{function.Name}' must have signature File, mut [UInt8; ~], UInt64 -> "
+                + (isAsync ? "async " : "")
+                + "Result<UIntSize, Text>");
+        }
+        return isAsync
+            ? BoundFunctionKind.RuntimeReadBytesAtAsync
+            : BoundFunctionKind.RuntimeReadBytesAt;
+    }
+
+    private BoundFunctionKind RequireFileWriteRangeAtSignature(
+        FunctionDeclaration function,
+        BoundType? inputType,
+        BoundType returnType,
+        bool isAsync)
+    {
+        var parameters = function.AdditionalParameters ?? [];
+        if (isAsync)
+        {
+            if (inputType is not { } asyncWriterType
+                || !IsNamedStructType(asyncWriterType, "sys.file.FileWriter")
+                || function.InputOwnership != FunctionInputOwnership.Move
+                || parameters.Count != 5
+                || parameters[0].TypeName != "[UInt8; ~]"
+                || parameters[0].Ownership != FunctionInputOwnership.Move
+                || parameters[1].TypeName != "UIntSize"
+                || parameters[2].TypeName != "UIntSize"
+                || parameters[3].TypeName != "UInt64"
+                || parameters[4].TypeName != "Bool"
+                || !function.IsAsync
+                || !_types.TryGetResultTypes(returnType, out var asyncResultTypes)
+                || !IsNamedStructType(asyncResultTypes.Ok, "sys.file.WriteAtSuccess")
+                || !IsNamedStructType(asyncResultTypes.Error, "sys.file.WriteAtFailure"))
+            {
+                throw Error(function.Line, function.Column,
+                    $"intrinsic '{function.Name}' must have signature move FileWriter, move [UInt8; ~], UIntSize, UIntSize, UInt64, Bool -> "
+                    + "async Result<WriteAtSuccess, WriteAtFailure>");
+            }
+            return BoundFunctionKind.RuntimeWriteBytesAtAsync;
+        }
+        if (inputType is not { } writerType
+            || !IsNamedStructType(writerType, "sys.file.FileWriter")
+            || function.IsAsync != isAsync
+            || parameters.Count != 4
+            || parameters[0].TypeName != "ref [UInt8; ~]"
+            || parameters[1].TypeName != "UIntSize"
+            || parameters[2].TypeName != "UIntSize"
+            || parameters[3].TypeName != "UInt64"
+            || !_types.TryGetResultTypes(returnType, out var resultTypes)
+            || resultTypes.Ok != BoundType.UIntSize
+            || resultTypes.Error != BoundType.Text)
+        {
+            throw Error(function.Line, function.Column,
+                $"intrinsic '{function.Name}' must have signature FileWriter, ref [UInt8; ~], UIntSize, UIntSize, UInt64 -> "
+                + (isAsync ? "async " : "")
+                + "Result<UIntSize, Text>");
+        }
+        return isAsync
+            ? BoundFunctionKind.RuntimeWriteBytesAtAsync
+            : BoundFunctionKind.RuntimeWriteBytesAt;
+    }
     private void BindBlockFunctionCall(
         BlockFunctionCallStatement call,
         IReadOnlyDictionary<string, BoundFunction> functions,
@@ -4395,7 +6119,7 @@ internal sealed partial class SemanticCompiler
         HashSet<string> mutableBindings,
         BoundType? yieldInputType)
     {
-        var partitionPipeline = new BlockFunctionPipelineStatement([call], call.Line, call.Column);
+        var partitionPipeline = ExpandStreamFlowSource(new BlockFunctionPipelineStatement([call], call.Line, call.Column), functions);
         if (TryBindStreamJoinPipeline(
                 partitionPipeline,
                 functions,
@@ -4415,13 +6139,13 @@ internal sealed partial class SemanticCompiler
             return;
         }
         var target = string.Join('.', call.Target);
-        if (call.Source is NameExpression eventSource
+        if (partitionPipeline.Calls[0].Source is NameExpression eventSource
             && ((_currentDeferredStreams.TryGetValue(eventSource.Name, out var eventPlan)
                     && eventPlan.EventSource is not null)
                 || (bindings.TryGetValue(eventSource.Name, out var eventSourceType)
                     && (_types.IsEventStream(eventSourceType) || _types.IsStream(eventSourceType)))))
         {
-            var pipeline = new BlockFunctionPipelineStatement([call], call.Line, call.Column);
+            var pipeline = partitionPipeline;
             if (TryBindEventStreamingPipeline(
                     pipeline,
                     functions,
@@ -4432,14 +6156,14 @@ internal sealed partial class SemanticCompiler
                 return;
             }
         }
-        if ((call.Source is NameExpression streamSource
+        if ((partitionPipeline.Calls[0].Source is NameExpression streamSource
                 && _currentDeferredStreams.TryGetValue(streamSource.Name, out var streamPlan)
                 && streamPlan.EventSource is null)
             || (TryGetFunction(target, functions, out var possibleStreamFunction)
                 && (possibleStreamFunction.StreamElementType is not null
                     || possibleStreamFunction.StreamElementTypeTemplate is not null)))
         {
-            var pipeline = new BlockFunctionPipelineStatement([call], call.Line, call.Column);
+            var pipeline = partitionPipeline;
             if (TryBindStreamingPipeline(
                     pipeline,
                     functions,
@@ -4474,12 +6198,23 @@ internal sealed partial class SemanticCompiler
                 BindWhileBlockFunctionCall(call, functions, bindings, mutableBindings, yieldInputType);
                 return;
             default:
-                if (functions.TryGetValue(target, out var function)
-                    && function.Kind is BoundFunctionKind.UserBlock
-                        or BoundFunctionKind.RuntimeParallel
-                        or BoundFunctionKind.RuntimeTryParallel)
+                var inputType = InferBlockSource(call.Source, functions, bindings, mutableBindings, yieldInputType);
+                if (TryResolveUserBlockFunction(
+                        inputType,
+                        target,
+                        functions,
+                        call,
+                        out var function,
+                        out var resolvedTarget))
                 {
-                    BindUserBlockFunctionCall(call, function, functions, bindings, mutableBindings, target);
+                    BindUserBlockFunctionCall(
+                        call,
+                        function,
+                        functions,
+                        bindings,
+                        mutableBindings,
+                        resolvedTarget,
+                        resolvedInputType: inputType);
                     return;
                 }
 
@@ -4494,12 +6229,14 @@ internal sealed partial class SemanticCompiler
         HashSet<string> mutableBindings,
         BoundType? yieldInputType)
     {
+        var originalPipeline = pipeline;
+        pipeline = ExpandStreamFlowSource(pipeline, functions);
         if (TryBindStreamJoinPipeline(
                 pipeline,
                 functions,
                 bindings,
                 mutableBindings,
-                pipeline))
+                originalPipeline))
         {
             return;
         }
@@ -4508,7 +6245,7 @@ internal sealed partial class SemanticCompiler
                 functions,
                 bindings,
                 mutableBindings,
-                pipeline))
+                originalPipeline))
         {
             return;
         }
@@ -4522,11 +6259,12 @@ internal sealed partial class SemanticCompiler
                 functions,
                 bindings,
                 mutableBindings,
-                pipeline))
+                originalPipeline))
         {
             return;
         }
-        if (TryBindStreamingPipeline(pipeline, functions, bindings, mutableBindings, pipeline))
+        if (TryBindStreamingPipeline(pipeline, functions, bindings, mutableBindings, originalPipeline,
+                expandedFromBinding: !ReferenceEquals(pipeline, originalPipeline)))
         {
             return;
         }
@@ -4637,7 +6375,7 @@ internal sealed partial class SemanticCompiler
                     suppressResultBinding: true,
                     streamedInputType: currentElementType);
             }
-            streamFunction = _resolvedGenericCalls.TryGetValue(call, out var specialization)
+            streamFunction = _resolvedGenericCalls.TryGetValue(call.ResolutionSite, out var specialization)
                 ? specialization
                 : streamFunction;
             currentElementType = streamFunction.StreamElementType
@@ -4757,7 +6495,7 @@ internal sealed partial class SemanticCompiler
                     suppressResultBinding: true,
                     streamedInputType: currentElementType);
             }
-            streamFunction = _resolvedGenericCalls.TryGetValue(call, out var specialization)
+            streamFunction = _resolvedGenericCalls.TryGetValue(call.ResolutionSite, out var specialization)
                 ? specialization
                 : streamFunction;
             currentElementType = streamFunction.StreamElementType
@@ -4921,7 +6659,7 @@ internal sealed partial class SemanticCompiler
                     suppressResultBinding: true,
                     streamedInputType: streamedInputType);
             }
-            streamFunction = _resolvedGenericCalls.TryGetValue(call, out var specialization)
+            streamFunction = _resolvedGenericCalls.TryGetValue(call.ResolutionSite, out var specialization)
                 ? specialization
                 : streamFunction;
             streamedInputType = streamFunction.StreamElementType
@@ -5099,7 +6837,7 @@ internal sealed partial class SemanticCompiler
                     streamedInputType: currentElementType);
             }
 
-            streamFunction = _resolvedGenericCalls.TryGetValue(call, out var specialization)
+            streamFunction = _resolvedGenericCalls.TryGetValue(call.ResolutionSite, out var specialization)
                 ? specialization
                 : streamFunction;
             currentElementType = streamFunction.StreamElementType
@@ -5168,7 +6906,7 @@ internal sealed partial class SemanticCompiler
             && function.SpecializedType is null
             && function.SpecializedValue is null)
         {
-            function = ResolveGenericSpecialization(function, streamedInputType, functions, call);
+            function = ResolveGenericSpecialization(function, streamedInputType, functions, call.ResolutionSite, capturedBindings: bindings);
         }
         if (function.InputType != streamedInputType)
         {
@@ -5209,19 +6947,36 @@ internal sealed partial class SemanticCompiler
             throw Error(call.Line, call.Column, "while does not bind an iteration item");
         }
 
-        NoteLongControlCondition(call.Source, call.Line, "while");
-        var conditionType = InferExpression(call.Source, functions, bindings,
-            allowPrintCall: false, allowReadIntCall: true, allowFlowBindingTarget: false,
-            mutableBindings: mutableBindings);
-        if (conditionType != BoundType.Bool)
+        // A while condition is evaluated again at every header. Capture its
+        // validated calls together with this loop, rather than as an outer fact.
+        var conditionCapture = new LoopBorrowCapture(
+            _currentModuleName, _currentFunctionName, call.Body, bindings,
+            _currentMutableDeclarationsByName ?? new Dictionary<string, MutableBindingDeclaration>(StringComparer.Ordinal),
+            _currentMutableDeclarations, CaptureBorrowedTextOriginState(), call.Source);
+        var parentCapture = _loopBorrowCapture;
+        var parentFacts = _loopBorrowFacts;
+        var parentControl = _loopBorrowControl;
+        try
         {
-            throw Error(call.Source.Line, call.Source.Column, "while condition must be Bool");
+            _loopBorrowCapture = conditionCapture;
+            _loopBorrowFacts = conditionCapture.Facts;
+            _loopBorrowControl = null;
+            var conditionType = InferBlockSource(call.Source, functions, bindings, mutableBindings, yieldInputType);
+            if (conditionType != BoundType.Bool)
+                throw Error(call.Source.Line, call.Source.Column, "while condition must be Bool");
+        }
+        finally
+        {
+            _loopBorrowCapture = parentCapture;
+            _loopBorrowFacts = parentFacts;
+            _loopBorrowControl = parentControl;
         }
         BindLoopStatements(call.Body, functions,
             new Dictionary<string, BoundType>(bindings, StringComparer.Ordinal),
             new HashSet<string>(mutableBindings, StringComparer.Ordinal),
             yieldInputType,
-            allowContainerBindings: true);
+            allowContainerBindings: true,
+            preparedCapture: conditionCapture);
     }
 
     private void BindEachBlockFunctionCall(
@@ -5244,27 +6999,13 @@ internal sealed partial class SemanticCompiler
         var itemType = BoundType.Int;
         if (call.Source is RangeExpression range)
         {
-            var startType = InferExpression(
-                range.Start,
-                functions,
-                bindings,
-                allowPrintCall: false,
-                allowReadIntCall: true,
-                allowFlowBindingTarget: false,
-                mutableBindings: mutableBindings);
+            var startType = InferBlockSource(range.Start, functions, bindings, mutableBindings, yieldInputType);
             if (startType != BoundType.Int)
             {
                 throw Error(range.Start.Line, range.Start.Column, "range start must be an integer");
             }
 
-            var endType = InferExpression(
-                range.End,
-                functions,
-                bindings,
-                allowPrintCall: false,
-                allowReadIntCall: true,
-                allowFlowBindingTarget: false,
-                mutableBindings: mutableBindings);
+            var endType = InferBlockSource(range.End, functions, bindings, mutableBindings, yieldInputType);
             if (endType != BoundType.Int)
             {
                 throw Error(range.End.Line, range.End.Column, "range end must be an integer");
@@ -5272,14 +7013,7 @@ internal sealed partial class SemanticCompiler
         }
         else
         {
-            var sourceType = InferExpression(
-                call.Source,
-                functions,
-                bindings,
-                allowPrintCall: false,
-                allowReadIntCall: true,
-                allowFlowBindingTarget: false,
-                mutableBindings: mutableBindings);
+            var sourceType = InferBlockSource(call.Source, functions, bindings, mutableBindings, yieldInputType);
             itemType = sourceType switch
             {
                 BoundType.IntSlice or BoundType.StaticIntArray or BoundType.DynamicIntArray => BoundType.Int,
@@ -5301,7 +7035,25 @@ internal sealed partial class SemanticCompiler
             }
         }
 
-        BindEachBlockBody(call, itemType, functions, bindings, mutableBindings, yieldInputType);
+        // Array iteration borrows its element. A non-copyable aggregate must
+        // not transfer its owned fields out of the collection through storage.
+        var previousOuterBindings = _currentFunctionOuterBindings;
+        if (_types.ContainsOwnedStorage(itemType) && !_types.RequiresFixedStorageCopy(itemType))
+        {
+            var borrowedBindings = previousOuterBindings is null
+                ? new Dictionary<string, BoundType>(StringComparer.Ordinal)
+                : new Dictionary<string, BoundType>(previousOuterBindings, StringComparer.Ordinal);
+            borrowedBindings[call.ItemName] = itemType;
+            _currentFunctionOuterBindings = borrowedBindings;
+        }
+        try
+        {
+            BindEachBlockBody(call, itemType, functions, bindings, mutableBindings, yieldInputType);
+        }
+        finally
+        {
+            _currentFunctionOuterBindings = previousOuterBindings;
+        }
     }
 
     private void BindEachBlockBody(
@@ -5329,6 +7081,14 @@ internal sealed partial class SemanticCompiler
         };
         var previousAllowStreamStop = _allowStreamStop;
         _allowStreamStop = previousAllowStreamStop || allowStreamStop;
+        if (TypeCanCarryBorrowedTextOrigin(itemType))
+            CaptureLoopBorrowSeed(call, call.ItemName, itemType, call.Source, bodyBindings, functions);
+        var hadItemOrigins = _activeBorrowedTextOrigins.TryGetValue(call.ItemName, out var previousItemOrigins);
+        if (TypeCanCarryBorrowedTextOrigin(itemType))
+            _activeBorrowedTextOrigins[call.ItemName] =
+                TryGetEachItemBorrowedTextOrigins(call.Source, functions, bindings, out var itemOrigins)
+                    ? itemOrigins
+                    : EmptyBorrowOrigins();
         try
         {
             BindLoopStatements(
@@ -5342,7 +7102,69 @@ internal sealed partial class SemanticCompiler
         finally
         {
             _allowStreamStop = previousAllowStreamStop;
+            if (hadItemOrigins)
+                _activeBorrowedTextOrigins[call.ItemName] = previousItemOrigins!;
+            else
+            {
+                _activeBorrowedTextOrigins.Remove(call.ItemName);
+                CaptureLoopBorrowKill(call.ItemName);
+            }
         }
+    }
+
+    private bool TryResolveUserBlockFunction(
+        BoundType receiverType,
+        string target,
+        IReadOnlyDictionary<string, BoundFunction> functions,
+        BlockFunctionCallStatement call,
+        out BoundFunction function,
+        out string resolvedTarget)
+    {
+        function = null!;
+        resolvedTarget = target;
+        static bool IsBlockFunction(BoundFunction candidate) =>
+            candidate.Kind is BoundFunctionKind.UserBlock
+                or BoundFunctionKind.RuntimeParallel
+                or BoundFunctionKind.RuntimeTryParallel;
+
+        // A qualified inherent block-method name is an exact owner assertion.
+        // Never strip its owner and fall back to a same-named method on the
+        // source receiver.
+        if (target.Contains('.', StringComparison.Ordinal)
+            && functions.TryGetValue(target, out var qualified)
+            && IsBlockFunction(qualified))
+        {
+            // Namespace qualification does not assert a self receiver. A
+            // generic top-level block still specializes its declared input
+            // in BindUserBlockFunctionCall after this exact-name lookup.
+            if (qualified.InputName == "self" && qualified.InputType != receiverType)
+            {
+                throw Error(
+                    call.Line,
+                    call.Column,
+                    $"block method '{target}' cannot be called on {FormatType(receiverType)}");
+            }
+            function = qualified;
+            return true;
+        }
+
+        // Unqualified block-method syntax has the same exact nominal receiver
+        // priority as ordinary method calls. The receiver remains dispatch-only;
+        // callback-role specialization is performed from the declaration's
+        // explicit generic inputs by BindUserBlockFunctionCall.
+        if (TryResolveInstanceMethod(receiverType, target, functions, out var method)
+            && IsBlockFunction(method))
+        {
+            function = method;
+            return true;
+        }
+
+        if (functions.TryGetValue(target, out var global) && IsBlockFunction(global))
+        {
+            function = global;
+            return true;
+        }
+        return false;
     }
 
     private void BindUserBlockFunctionCall(
@@ -5353,7 +7175,45 @@ internal sealed partial class SemanticCompiler
         HashSet<string> mutableBindings,
         string target,
         bool suppressResultBinding = false,
-        BoundType? streamedInputType = null)
+        BoundType? streamedInputType = null,
+        BoundType? resolvedInputType = null)
+    {
+        var previousExpressionContext = _expressionInferenceContext;
+        _expressionInferenceContext = null;
+        // A user block observes the producer's yielded storage. Its role names
+        // never introduce another owner, including during generic inference.
+        var borrowedRoleNames = new List<string>();
+        if (function.Kind == BoundFunctionKind.UserBlock)
+        {
+            foreach (var roleName in new[] { call.ItemName }.Concat(call.AdditionalItemNames ?? []))
+            {
+                if (_activeReadonlyReferenceBindings.Add(roleName))
+                    borrowedRoleNames.Add(roleName);
+            }
+        }
+        try
+        {
+            BindUserBlockFunctionCallCore(call, function, functions, bindings, mutableBindings,
+                target, suppressResultBinding, streamedInputType, resolvedInputType);
+        }
+        finally
+        {
+            _expressionInferenceContext = previousExpressionContext;
+            foreach (var roleName in borrowedRoleNames)
+                _activeReadonlyReferenceBindings.Remove(roleName);
+        }
+    }
+
+    private void BindUserBlockFunctionCallCore(
+        BlockFunctionCallStatement call,
+        BoundFunction function,
+        IReadOnlyDictionary<string, BoundFunction> functions,
+        Dictionary<string, BoundType> bindings,
+        HashSet<string> mutableBindings,
+        string target,
+        bool suppressResultBinding = false,
+        BoundType? streamedInputType = null,
+        BoundType? resolvedInputType = null)
     {
         if (!call.UsesDefaultItemName)
         {
@@ -5365,7 +7225,7 @@ internal sealed partial class SemanticCompiler
             throw Error(call.Line, call.Column, $"binding '{call.ItemName}' already exists in this scope");
         }
 
-        var inputType = streamedInputType ?? InferExpression(
+        var inputType = streamedInputType ?? resolvedInputType ?? InferExpression(
             call.Source,
             functions,
             bindings,
@@ -5437,14 +7297,17 @@ internal sealed partial class SemanticCompiler
                 call,
                 specializedInputType: inputType,
                 explicitSecondaryType: parallelValueType,
-                explicitTertiaryType: parallelErrorType);
+                explicitTertiaryType: parallelErrorType, capturedBindings: bindings);
+        }
+        if (function.Kind is BoundFunctionKind.RuntimeParallel or BoundFunctionKind.RuntimeTryParallel
+            && function.BlockResultType is { } parallelAdmissionResultType)
+        {
+            ValidateParallelResultType(call, function, parallelAdmissionResultType);
         }
         if (function.Kind == BoundFunctionKind.UserBlock
             && function.GenericParameterName is not null
             && function.SpecializedType is null
-            && function.SpecializedValue is null
-            && (function.InputTypeTemplate is not null
-                || function.StreamElementTypeTemplate is not null))
+            && function.SpecializedValue is null)
         {
             BoundType? primaryType = null;
             BoundType? secondaryType = null;
@@ -5642,13 +7505,13 @@ internal sealed partial class SemanticCompiler
                 call,
                 specializedInputType: inputType,
                 explicitSecondaryType: secondaryType,
-                explicitTertiaryType: tertiaryType);
+                explicitTertiaryType: tertiaryType, capturedBindings: bindings);
         }
         if (function.GenericParameterName is not null
             && function.SpecializedType is null
             && function.SpecializedValue is null)
         {
-            function = ResolveGenericSpecialization(function, inputType, functions, call);
+            function = ResolveGenericSpecialization(function, inputType, functions, call, capturedBindings: bindings);
         }
         if (function.InputType is null || function.BlockInputType is null)
         {
@@ -5658,12 +7521,22 @@ internal sealed partial class SemanticCompiler
         {
             throw Error(call.Line, call.Column, $"stream function '{target}' must be followed directly by each");
         }
-        if (inputType != function.InputType.Value)
+        if (!CanPassFunctionArgument(inputType, function.InputType.Value))
         {
             throw Error(
                 call.Source.Line,
                 call.Source.Column,
                 $"block function '{target}' expects {FormatType(function.InputType.Value)} but received {FormatType(inputType)}");
+        }
+
+        if (_types.IsReference(function.InputType.Value) && !_types.IsReference(inputType))
+        {
+            EnsureReferenceArgumentPlace(call.Source, bindings, mutableBindings, target);
+        }
+
+        if (FunctionMutablyBorrowsInput(function))
+        {
+            EnsureMutableBorrowCallArgument(call.Source, target, mutableBindings);
         }
 
         ValidateAdditionalFunctionArguments(
@@ -5728,7 +7601,8 @@ internal sealed partial class SemanticCompiler
                 functions,
                 bodyBindings,
                 callbackMutableBindings);
-            if (actualCallbackResultType != callbackResultType)
+            if (!BlockValueContractPolicy.AcceptsValue(
+                    actualCallbackResultType == callbackResultType, false, false))
             {
                 throw Error(
                     callbackResult.Expression.Line,
@@ -5736,6 +7610,8 @@ internal sealed partial class SemanticCompiler
                     $"block callback for '{target}' returns {FormatType(actualCallbackResultType)} but expects {FormatType(callbackResultType)}");
             }
         }
+
+        RejectDeferredUserBlockResultStorage(call, function, bindings);
 
         if (suppressResultBinding)
         {
@@ -5821,6 +7697,33 @@ internal sealed partial class SemanticCompiler
             AssignInferredGenericType(typeTemplate, actualType, inferredTypes, line, column);
             return;
         }
+        if (TryGetBorrowedGenericElement(typeTemplate, actualType, line, column,
+                out var borrowedTemplate, out var borrowedType))
+        {
+            InferGenericArgumentsFromTypeTemplate(
+                borrowedTemplate, borrowedType, function, inferredTypes, line, column);
+            return;
+        }
+        if (typeTemplate.StartsWith("box ", StringComparison.Ordinal))
+        {
+            if (!_types.IsBox(actualType))
+                throw Error(line, column, $"expected a boxed value but received {FormatType(actualType)}");
+            InferGenericArgumentsFromTypeTemplate(
+                typeTemplate[4..].Trim(), _types.GetBox(actualType).ElementType,
+                function, inferredTypes, line, column);
+            return;
+        }
+        if (typeTemplate.StartsWith('[') && typeTemplate.EndsWith(']')
+            && FindBoundedTypeSeparator(typeTemplate) is var boundedArraySeparator
+            && boundedArraySeparator > 1)
+        {
+            if (!_types.IsBoundedArray(actualType))
+                throw Error(line, column, $"expected a bounded array but received {FormatType(actualType)}");
+            InferGenericArgumentsFromTypeTemplate(
+                typeTemplate[1..boundedArraySeparator], _types.GetBoundedArray(actualType).ElementType,
+                function, inferredTypes, line, column);
+            return;
+        }
         if (typeTemplate.StartsWith('[', StringComparison.Ordinal)
             && typeTemplate.EndsWith("; ~]", StringComparison.Ordinal))
         {
@@ -5831,6 +7734,39 @@ internal sealed partial class SemanticCompiler
                     : throw Error(line, column, $"expected a growable array but received {FormatType(actualType)}");
             InferGenericArgumentsFromTypeTemplate(
                 typeTemplate[1..^4], elementType, function, inferredTypes, line, column);
+            return;
+        }
+        var streamPrefix = Shared.TypeNamePolicy.StableStreamPrefix();
+        if (typeTemplate.StartsWith(streamPrefix, StringComparison.Ordinal)
+            && typeTemplate.EndsWith('>'))
+        {
+            if (!_types.TryGetStreamValue(actualType, out var streamElement))
+                throw Error(line, column, $"expected a Stream but received {FormatType(actualType)}");
+            InferGenericArgumentsFromTypeTemplate(
+                typeTemplate[streamPrefix.Length..^1], streamElement,
+                function, inferredTypes, line, column);
+            return;
+        }
+        var eventStreamPrefix = Shared.TypeNamePolicy.StableEventStreamPrefix();
+        if (typeTemplate.StartsWith(eventStreamPrefix, StringComparison.Ordinal)
+            && typeTemplate.EndsWith('>'))
+        {
+            if (!_types.TryGetEventStreamValue(actualType, out var eventElement))
+                throw Error(line, column, $"expected an EventStream but received {FormatType(actualType)}");
+            InferGenericArgumentsFromTypeTemplate(
+                typeTemplate[eventStreamPrefix.Length..^1], eventElement,
+                function, inferredTypes, line, column);
+            return;
+        }
+        var dequePrefix = Shared.TypeNamePolicy.StableDequePrefix();
+        if (typeTemplate.StartsWith(dequePrefix, StringComparison.Ordinal)
+            && typeTemplate.EndsWith('>'))
+        {
+            if (!_types.IsDeque(actualType))
+                throw Error(line, column, $"expected a Deque but received {FormatType(actualType)}");
+            InferGenericArgumentsFromTypeTemplate(
+                typeTemplate[dequePrefix.Length..^1], _types.GetDequeElement(actualType),
+                function, inferredTypes, line, column);
             return;
         }
         if (typeTemplate.StartsWith("Option<", StringComparison.Ordinal)
@@ -5852,6 +7788,26 @@ internal sealed partial class SemanticCompiler
                 arguments[..separator], resultTypes.Ok, function, inferredTypes, line, column);
             InferGenericArgumentsFromTypeTemplate(
                 arguments[(separator + 1)..], resultTypes.Error, function, inferredTypes, line, column);
+            return;
+        }
+
+        if (typeTemplate.StartsWith('{') && typeTemplate.EndsWith('}')
+            && (actualType is BoundType.IntDictionary or BoundType.IntDictionaryView || _types.IsDictionary(actualType))
+            && FindEnclosedTypeSeparator(typeTemplate, ':') is var dictionarySeparator
+            && dictionarySeparator > 1)
+        {
+            var keyType = actualType is BoundType.IntDictionary or BoundType.IntDictionaryView
+                ? BoundType.Int : _types.GetDictionary(actualType).KeyType;
+            var valueType = actualType is BoundType.IntDictionary or BoundType.IntDictionaryView
+                ? BoundType.Int : _types.GetDictionary(actualType).ValueType;
+            var boundedSeparator = FindBoundedTypeSeparator(typeTemplate);
+            var valueEnd = boundedSeparator > dictionarySeparator ? boundedSeparator : typeTemplate.Length - 1;
+            InferGenericArgumentsFromTypeTemplate(
+                typeTemplate[1..dictionarySeparator], keyType,
+                function, inferredTypes, line, column);
+            InferGenericArgumentsFromTypeTemplate(
+                typeTemplate[(dictionarySeparator + 1)..valueEnd], valueType,
+                function, inferredTypes, line, column);
             return;
         }
 
@@ -5888,44 +7844,26 @@ internal sealed partial class SemanticCompiler
         int line,
         int column)
     {
-        typeTemplate = typeTemplate.Trim();
-        if (typeTemplate == function.GenericParameterName)
-        {
-            AssignInferredGenericType(function.GenericParameterName!, actualType, ref primaryType, line, column);
-            return;
-        }
-        if (typeTemplate == function.SecondaryGenericParameterName)
-        {
-            AssignInferredGenericType(function.SecondaryGenericParameterName!, actualType, ref secondaryType, line, column);
-            return;
-        }
-        if (typeTemplate == function.TertiaryGenericParameterName)
-        {
-            AssignInferredGenericType(function.TertiaryGenericParameterName!, actualType, ref tertiaryType, line, column);
-            return;
-        }
-        if (typeTemplate.StartsWith('[', StringComparison.Ordinal)
-            && typeTemplate.EndsWith("; ~]", StringComparison.Ordinal))
-        {
-            var elementType = actualType == BoundType.DynamicIntArray
-                ? BoundType.Int
-                : _types.IsDynamicArray(actualType)
-                    ? _types.GetDynamicArray(actualType).ElementType
-                    : throw Error(line, column, $"expected a growable array but received {FormatType(actualType)}");
-            InferGenericArgumentsFromTypeTemplate(
-                typeTemplate[1..^4], elementType, function,
-                ref primaryType, ref secondaryType, ref tertiaryType, line, column);
-            return;
-        }
+        // Legacy user-block slots share the recursive inference decisions used
+        // by ordinary generic calls. Seed earlier arguments before visiting the
+        // next template so repeated parameters retain their conflict diagnostic.
+        var inferredTypes = new Dictionary<string, BoundType>(StringComparer.Ordinal);
+        if (function.GenericParameterName is { } primaryName && primaryType is { } primary)
+            inferredTypes[primaryName] = primary;
+        if (function.SecondaryGenericParameterName is { } secondaryName && secondaryType is { } secondary)
+            inferredTypes[secondaryName] = secondary;
+        if (function.TertiaryGenericParameterName is { } tertiaryName && tertiaryType is { } tertiary)
+            inferredTypes[tertiaryName] = tertiary;
 
-        var expectedType = ParseType(typeTemplate, line, column);
-        if (expectedType != actualType)
-        {
-            throw Error(
-                line,
-                column,
-                $"generic type pattern {typeTemplate} expects {FormatType(expectedType)} but received {FormatType(actualType)}");
-        }
+        InferGenericArgumentsFromTypeTemplate(
+            typeTemplate, actualType, function, inferredTypes, line, column);
+
+        if (function.GenericParameterName is { } first && inferredTypes.TryGetValue(first, out var firstType))
+            primaryType = firstType;
+        if (function.SecondaryGenericParameterName is { } second && inferredTypes.TryGetValue(second, out var secondType))
+            secondaryType = secondType;
+        if (function.TertiaryGenericParameterName is { } third && inferredTypes.TryGetValue(third, out var thirdType))
+            tertiaryType = thirdType;
     }
 
     private void AssignInferredGenericType(
@@ -5962,14 +7900,7 @@ internal sealed partial class SemanticCompiler
             throw Error(call.Line, call.Column, $"binding '{call.ItemName}' already exists in this scope");
         }
 
-        var sourceType = InferExpression(
-            call.Source,
-            functions,
-            bindings,
-            allowPrintCall: false,
-            allowReadIntCall: true,
-            allowFlowBindingTarget: false,
-            mutableBindings: mutableBindings);
+        var sourceType = InferBlockSource(call.Source, functions, bindings, mutableBindings, yieldInputType);
         BoundType itemType;
         if (sourceType is BoundType.IntDictionary or BoundType.IntDictionaryView)
         {
@@ -6005,11 +7936,22 @@ internal sealed partial class SemanticCompiler
         Dictionary<string, BoundType> bindings,
         HashSet<string> mutableBindings,
         BoundType? yieldInputType = null,
-        bool allowContainerBindings = true)
+        bool allowContainerBindings = true,
+        LoopBorrowCapture? preparedCapture = null)
     {
         _loopDepth++;
-        var loopEntryBorrowedTextOrigins = CaptureBorrowedTextOriginState();
+        var loopEntryBorrowedTextOrigins = preparedCapture?.Entry ?? CaptureBorrowedTextOriginState();
         BorrowOriginState? loopExitBorrowedTextOrigins = null;
+        var parentLoopCapture = _loopBorrowCapture;
+        var parentLoopFacts = _loopBorrowFacts;
+        var parentLoopControl = _loopBorrowControl;
+        var loopCapture = preparedCapture ?? new LoopBorrowCapture(
+            _currentModuleName, _currentFunctionName, statements, bindings,
+            _currentMutableDeclarationsByName ?? new Dictionary<string, MutableBindingDeclaration>(StringComparer.Ordinal),
+            _currentMutableDeclarations, loopEntryBorrowedTextOrigins);
+        _loopBorrowCapture = loopCapture;
+        _loopBorrowFacts = loopCapture.Facts;
+        _loopBorrowControl = null;
         try
         {
             var loopContinuation = new HashSet<string>(
@@ -6034,9 +7976,18 @@ internal sealed partial class SemanticCompiler
                 shortenBorrowRegions: true,
                 borrowRegionContinuation: loopContinuation);
             loopExitBorrowedTextOrigins = CaptureBorrowedTextOriginState();
+            _loopBorrowCapture = parentLoopCapture;
+            _loopBorrowFacts = parentLoopFacts;
+            _loopBorrowControl = parentLoopControl;
+            loopExitBorrowedTextOrigins = ValidateLoopBorrowCapture(loopCapture);
+            if (IsCurrentLoopBorrowCapture)
+                parentLoopFacts!.Add(new LoopBorrowNestedFact(loopCapture));
         }
         finally
         {
+            _loopBorrowCapture = parentLoopCapture;
+            _loopBorrowFacts = parentLoopFacts;
+            _loopBorrowControl = parentLoopControl;
             RestoreBorrowedTextOriginState(loopExitBorrowedTextOrigins is null
                 ? loopEntryBorrowedTextOrigins
                 : MergeBorrowedTextOriginStates(
@@ -6062,14 +8013,7 @@ internal sealed partial class SemanticCompiler
             throw Error(call.Line, call.Column, $"binding '{call.ItemName}' already exists in this scope");
         }
 
-        var countType = InferExpression(
-            call.Source,
-            functions,
-            bindings,
-            allowPrintCall: false,
-            allowReadIntCall: true,
-            allowFlowBindingTarget: false,
-            mutableBindings: mutableBindings);
+        var countType = InferBlockSource(call.Source, functions, bindings, mutableBindings, yieldInputType);
         if (countType != BoundType.Int)
         {
             throw Error(call.Source.Line, call.Source.Column, "repeat expects an integer input");
@@ -6149,6 +8093,16 @@ internal sealed partial class SemanticCompiler
         return FlowEffect.None;
     }
 
+    private BoundType InferBlockSource(
+        Expression source,
+        IReadOnlyDictionary<string, BoundFunction> functions,
+        IReadOnlyDictionary<string, BoundType> bindings,
+        IReadOnlySet<string> mutableBindings,
+        BoundType? yieldInputType) =>
+        InferExpression(source, functions, bindings,
+            allowPrintCall: false, allowReadIntCall: true, allowFlowBindingTarget: false,
+            yieldInputType: yieldInputType, mutableBindings: mutableBindings);
+
     private BoundType InferExpression(
         Expression expression,
         IReadOnlyDictionary<string, BoundFunction> functions,
@@ -6161,9 +8115,52 @@ internal sealed partial class SemanticCompiler
         string? allowedOwnedOuterResultName = null,
         bool allowOwnedElementBorrow = false)
     {
+        var parent = _expressionInferenceContext;
+        var context = ResolveExpressionInferenceContext(bindings, yieldInputType, mutableBindings);
+        _expressionInferenceContext = context;
+        try
+        {
+            return InferExpressionCore(expression, functions, bindings, allowPrintCall, allowReadIntCall,
+                allowFlowBindingTarget, context.YieldInputType, context.MutableBindings,
+                allowedOwnedOuterResultName, allowOwnedElementBorrow);
+        }
+        finally
+        {
+            _expressionInferenceContext = parent;
+        }
+    }
+
+    private ExpressionInferenceContext ResolveExpressionInferenceContext(
+        IReadOnlyDictionary<string, BoundType> bindings,
+        BoundType? yieldInputType,
+        IReadOnlySet<string>? mutableBindings)
+    {
+        var parent = _expressionInferenceContext;
+        yieldInputType ??= parent?.YieldInputType;
+        if (mutableBindings is null && parent is { } inherited
+            && ReferenceEquals(inherited.Bindings, bindings))
+            mutableBindings = inherited.MutableBindings;
+        return new ExpressionInferenceContext(bindings, yieldInputType, mutableBindings);
+    }
+
+    private BoundType InferExpressionCore(
+        Expression expression,
+        IReadOnlyDictionary<string, BoundFunction> functions,
+        IReadOnlyDictionary<string, BoundType> bindings,
+        bool allowPrintCall,
+        bool allowReadIntCall,
+        bool allowFlowBindingTarget,
+        BoundType? yieldInputType,
+        IReadOnlySet<string>? mutableBindings,
+        string? allowedOwnedOuterResultName,
+        bool allowOwnedElementBorrow)
+    {
+        // Statement binders can enable runtime inference, but only the lexical
+        // function's source authority can grant a main-only runtime call.
+        allowReadIntCall &= _currentFunctionAllowsRuntimeCalls;
         var type = expression switch
         {
-            StringExpression str => InferStringExpression(str, functions, bindings, allowReadIntCall),
+            StringExpression str => InferStringExpression(str, functions, bindings, allowReadIntCall, mutableBindings),
             NumberExpression number => number.Text.Contains('.', StringComparison.Ordinal)
                 || number.Text.Contains('e', StringComparison.OrdinalIgnoreCase)
                 ? BoundType.Float32
@@ -6171,7 +8168,7 @@ internal sealed partial class SemanticCompiler
             BoolExpression => BoundType.Bool,
             NameExpression name => InferNameExpression(name, functions, bindings, allowReadIntCall),
             ArrayLiteralExpression array => InferArrayLiteralExpression(array, functions, bindings, allowReadIntCall),
-            TypeApplicationExpression application => InferTypeApplicationExpression(application, functions, allowReadIntCall),
+            TypeApplicationExpression application => InferTypeApplicationExpression(application, functions, bindings, allowReadIntCall),
             ArrayRepeatExpression repeat => InferArrayRepeatExpression(repeat, functions, bindings, allowReadIntCall),
             TypedEmptyArrayExpression typedArray => InferTypedEmptyArrayExpression(typedArray),
             DictionaryLiteralExpression dictionary => InferDictionaryLiteralExpression(dictionary, functions, bindings, allowReadIntCall),
@@ -6202,16 +8199,16 @@ internal sealed partial class SemanticCompiler
                 mutableBindings),
             BoxExpression box => InferBoxExpression(box, functions, bindings, allowReadIntCall),
             MapExpression mapping => InferMapExpression(mapping, functions, bindings, allowReadIntCall),
-            AddExpression add => InferAddExpression(add, functions, bindings, allowReadIntCall),
-            SubtractExpression subtract => InferSubtractExpression(subtract, functions, bindings, allowReadIntCall),
-            MultiplyExpression multiply => InferMultiplyExpression(multiply, functions, bindings, allowReadIntCall),
-            DivideExpression divide => InferDivideExpression(divide, functions, bindings, allowReadIntCall),
-            ModuloExpression modulo => InferModuloExpression(modulo, functions, bindings, allowReadIntCall),
-            NegateExpression negate => InferNegateExpression(negate, functions, bindings, allowReadIntCall),
-            CompareExpression compare => InferCompareExpression(compare, functions, bindings, allowReadIntCall),
-            AndExpression and => InferLogicalExpression(and.Left, and.Right, functions, bindings, allowReadIntCall, "and"),
-            OrExpression or => InferLogicalExpression(or.Left, or.Right, functions, bindings, allowReadIntCall, "or"),
-            NotExpression not => InferNotExpression(not, functions, bindings, allowReadIntCall),
+            AddExpression add => InferAddExpression(add, functions, bindings, allowReadIntCall, mutableBindings),
+            SubtractExpression subtract => InferSubtractExpression(subtract, functions, bindings, allowReadIntCall, mutableBindings),
+            MultiplyExpression multiply => InferMultiplyExpression(multiply, functions, bindings, allowReadIntCall, mutableBindings),
+            DivideExpression divide => InferDivideExpression(divide, functions, bindings, allowReadIntCall, mutableBindings),
+            ModuloExpression modulo => InferModuloExpression(modulo, functions, bindings, allowReadIntCall, mutableBindings),
+            NegateExpression negate => InferNegateExpression(negate, functions, bindings, allowReadIntCall, mutableBindings),
+            CompareExpression compare => InferCompareExpression(compare, functions, bindings, allowReadIntCall, mutableBindings),
+            AndExpression and => InferLogicalExpression(and.Left, and.Right, functions, bindings, allowReadIntCall, "and", mutableBindings),
+            OrExpression or => InferLogicalExpression(or.Left, or.Right, functions, bindings, allowReadIntCall, "or", mutableBindings),
+            NotExpression not => InferNotExpression(not, functions, bindings, allowReadIntCall, mutableBindings),
             IfExpression conditional => InferIfExpression(
                 conditional,
                 functions,
@@ -6245,7 +8242,7 @@ internal sealed partial class SemanticCompiler
                 expression.Line,
                 expression.Column,
                 "subject range is only valid inside value-flow when"),
-            FoldExpression fold => InferFoldExpression(fold, functions, bindings, allowReadIntCall),
+            FoldExpression fold => InferFoldExpression(fold, functions, bindings, allowReadIntCall, mutableBindings),
             RangeExpression range => InferRangeExpression(
                 range,
                 functions,
@@ -6334,6 +8331,7 @@ internal sealed partial class SemanticCompiler
             {
                 throw Error(element.Line, element.Column, "product fields must produce values");
             }
+            RejectDeferredTextStorage(element.Value, type, "in product fields");
             fields.Add((element.Label, type));
         }
 
@@ -6363,8 +8361,8 @@ internal sealed partial class SemanticCompiler
             mutableBindings: mutableBindings);
         var sourceOwnsStorage = _types.ContainsOwnedStorage(sourceType);
         if (expression.IsParallel
-            && sourceOwnsStorage
-            && !IsParallelSharedTypeSupported(sourceType))
+            && !FunctionTypeBindingPolicy.ParallelBranchSourceAllowed(
+                sourceOwnsStorage, IsParallelSharedTypeSupported(sourceType)))
         {
             throw Error(
                 expression.Line,
@@ -6374,7 +8372,7 @@ internal sealed partial class SemanticCompiler
         var consumingArm = -1;
         var mutableArm = -1;
         var fields = new List<(string? Label, BoundType Type)>(expression.Arms.Count);
-        var parallelArmTargets = new List<IReadOnlyList<BoundFunction>>(expression.Arms.Count);
+        var parallelArmTargets = new List<IReadOnlyList<BoundParallelBranchTarget>>(expression.Arms.Count);
         for (var index = 0; index < expression.Arms.Count; index++)
         {
             var arm = expression.Arms[index];
@@ -6385,7 +8383,8 @@ internal sealed partial class SemanticCompiler
 
             var mode = ResolveBranchArmMode(arm, sourceType, functions);
             if (expression.IsParallel
-                && mode is BranchInputMode.Move or BranchInputMode.MutableBorrow)
+                && !FunctionTypeBindingPolicy.ParallelBranchInputAllowed(
+                    mode == BranchInputMode.Move, mode == BranchInputMode.MutableBorrow))
             {
                 throw Error(
                     arm.Line,
@@ -6436,17 +8435,27 @@ internal sealed partial class SemanticCompiler
             }
             if (expression.IsParallel)
             {
-                var resolvedTargets = new List<BoundFunction>(arm.Targets.Count);
+                var resolvedTargets = new List<BoundParallelBranchTarget>(arm.Targets.Count);
                 foreach (var target in arm.Targets)
                 {
+                    // These resolved container queries have no arguments or effects.
+                    // Preserve their stage position without inventing a callable symbol.
+                    if (_resolvedContainerFlowTargets.Contains(target)
+                        && target.Arguments.Count == 0
+                        && ParallelReadonlyQueryNames.Contains(string.Join('.', target.Path)))
+                    {
+                        resolvedTargets.Add(new BoundParallelBranchTarget(Function: null));
+                        continue;
+                    }
                     if (!(_resolvedGenericCalls.TryGetValue(target, out var targetFunction)
                             || TryGetFunction(string.Join('.', target.Path), functions, out targetFunction)
                             || TryResolveInstanceMethod(sourceType, string.Join('.', target.Path), functions, out targetFunction)))
                     {
                         continue;
                     }
-                    resolvedTargets.Add(targetFunction);
-                    if (targetFunction.IsAsync || (targetFunction.Effects?.Count ?? 0) != 0)
+                    resolvedTargets.Add(new BoundParallelBranchTarget(targetFunction));
+                    if (!FunctionTypeBindingPolicy.ParallelBranchTargetAllowed(
+                        targetFunction.IsAsync, (targetFunction.Effects?.Count ?? 0) != 0))
                     {
                         throw Error(
                             target.Line,
@@ -6454,8 +8463,9 @@ internal sealed partial class SemanticCompiler
                             $"parallel branch arm '{arm.Label}' cannot call effectful or async target '{string.Join('.', target.Path)}'");
                     }
                     var unsafeParameter = (targetFunction.AdditionalParameters ?? [])
-                        .FirstOrDefault(parameter => parameter.Ownership is
-                            BoundFunctionInputOwnership.Move or BoundFunctionInputOwnership.MutableBorrow);
+                        .FirstOrDefault(parameter => !FunctionTypeBindingPolicy.ParallelBranchInputAllowed(
+                            parameter.Ownership == BoundFunctionInputOwnership.Move,
+                            parameter.Ownership == BoundFunctionInputOwnership.MutableBorrow));
                     if (unsafeParameter is not null)
                     {
                         throw Error(
@@ -6482,7 +8492,8 @@ internal sealed partial class SemanticCompiler
         if (expression.IsParallel)
         {
             var captures = SelectParallelBranchCapturedBindings(
-                parallelArmTargets.SelectMany(static targets => targets),
+                parallelArmTargets.SelectMany(static targets => targets)
+                    .Select(static target => target.Function).OfType<BoundFunction>(),
                 functions,
                 bindings);
             foreach (var (name, type) in captures)
@@ -6768,46 +8779,66 @@ internal sealed partial class SemanticCompiler
         StringExpression expression,
         IReadOnlyDictionary<string, BoundFunction> functions,
         IReadOnlyDictionary<string, BoundType> bindings,
-        bool allowReadIntCall)
+        bool allowReadIntCall,
+        IReadOnlySet<string>? mutableBindings)
     {
-        foreach (var segment in expression.Segments)
+        var previousInterpolationScope = _currentInterpolationOwnershipScope;
+        var interpolationScope = new InterpolationOwnershipScope(bindings);
+        var deferredOrigins = new HashSet<string>(StringComparer.Ordinal);
+        _currentInterpolationOwnershipScope = interpolationScope;
+        bindings = interpolationScope.Bindings;
+        try
         {
-            if (segment is not InterpolationSegment interpolation)
+            foreach (var segment in expression.Segments)
             {
-                continue;
-            }
-
-            if (!interpolation.IsParenthesized
-                && interpolation.Expression is NameExpression name
-                && !bindings.ContainsKey(name.Name)
-                && !TryGetFunction(name.Name, functions, out _))
-            {
-                var prefix = bindings.Keys
-                    .Where(candidate => name.Name.StartsWith(candidate, StringComparison.Ordinal)
-                        && candidate.Length < name.Name.Length)
-                    .OrderByDescending(static candidate => candidate.Length)
-                    .FirstOrDefault();
-                if (prefix is not null)
+                if (segment is not InterpolationSegment interpolation)
                 {
-                    var suffix = name.Name[prefix.Length..];
-                    throw Error(
-                        name.Line,
-                        name.Column,
-                        $"unknown binding '{name.Name}'; use '$({prefix}){suffix}' to mark the interpolation boundary");
+                    continue;
                 }
+
+                if (!interpolation.IsParenthesized
+                    && interpolation.Expression is NameExpression name
+                    && !bindings.ContainsKey(name.Name)
+                    && !TryGetFunction(name.Name, functions, out _))
+                {
+                    var prefix = bindings.Keys
+                        .Where(candidate => name.Name.StartsWith(candidate, StringComparison.Ordinal)
+                            && candidate.Length < name.Name.Length)
+                        .OrderByDescending(static candidate => candidate.Length)
+                        .FirstOrDefault();
+                    if (prefix is not null)
+                    {
+                        var suffix = name.Name[prefix.Length..];
+                        throw Error(
+                            name.Line,
+                            name.Column,
+                            $"unknown binding '{name.Name}'; use '$({prefix}){suffix}' to mark the interpolation boundary");
+                    }
+                }
+
+                var interpolationType = InferExpression(
+                    interpolation.Expression,
+                    functions,
+                    bindings,
+                    allowPrintCall: false,
+                    allowReadIntCall,
+                    allowFlowBindingTarget: false,
+                    mutableBindings: mutableBindings);
+                EnsureDisplayable(interpolationType, expression.Line, expression.Column, "string interpolation");
+                // Scalar values are captured by value. Text components remain
+                // borrowed until the deferred result's immediate consumer.
+                if (TypeCanCarryBorrowedTextOrigin(interpolationType)
+                    && TryGetBorrowedTextCallOrigins(interpolation.Expression, functions, bindings, out var origins))
+                    deferredOrigins.UnionWith(origins);
             }
 
-            var interpolationType = InferExpression(
-                interpolation.Expression,
-                functions,
-                bindings,
-                allowPrintCall: false,
-                allowReadIntCall,
-                allowFlowBindingTarget: false);
-            EnsureDisplayable(interpolationType, expression.Line, expression.Column, "string interpolation");
+            _deferredTextOrigins[expression] = deferredOrigins;
+            return BoundType.Text;
         }
-
-        return BoundType.Text;
+        finally
+        {
+            _currentInterpolationOwnershipScope = previousInterpolationScope;
+        }
     }
 
     private BoundType InferArrayLiteralExpression(
@@ -6845,14 +8876,18 @@ internal sealed partial class SemanticCompiler
                         allowPrintCall: false,
                         allowReadIntCall,
                         allowFlowBindingTarget: false);
-            if (elementType == BoundType.Unit
-                || elementType is BoundType.IntSlice
+            RejectDeferredTextStorage(element, elementType, "in array elements");
+            var unsupportedElement = expression.IsDynamic
+                ? IsUnsupportedGrowableArrayElementType(elementType)
+                : elementType == BoundType.Unit
+                    || elementType is BoundType.IntSlice
                     or BoundType.StaticIntArray
                     or BoundType.StaticTextArray
                     or BoundType.DynamicIntArray
                     or BoundType.IntDictionaryView
                     or BoundType.IntDictionary
-                || _types.IsStaticArray(elementType))
+                    || _types.IsStaticArray(elementType);
+            if (unsupportedElement)
             {
                 throw Error(element.Line, element.Column, "fixed array elements must be inline scalar or user values");
             }
@@ -6864,6 +8899,14 @@ internal sealed partial class SemanticCompiler
                     $"array elements must have one type; expected {FormatType(inferredElementType.Value)}, got {FormatType(elementType)}");
             }
             inferredElementType = elementType;
+            if (_types.ContainsOwnedStorage(elementType)
+                && ReferencePlaceRoot(element) is { } ownerName
+                && bindings.TryGetValue(ownerName, out var ownerType)
+                && _types.IsReference(ownerType))
+            {
+                throw Error(element.Line, element.Column,
+                    $"borrowed owned value '{ownerName}' cannot be copied into array storage; transfer an owned value instead");
+            }
         }
 
         if (expression.BoundedCapacity is { } boundedCapacity)
@@ -6887,12 +8930,7 @@ internal sealed partial class SemanticCompiler
             };
         }
 
-        return inferredElementType switch
-        {
-            null or BoundType.Int => BoundType.StaticIntArray,
-            BoundType.Text => BoundType.StaticTextArray,
-            _ => _types.GetOrAddStaticArray(inferredElementType.Value)
-        };
+        return _types.GetOrAddFixedStaticArray(inferredElementType ?? BoundType.Int, expression.Elements.Count);
     }
 
     private BoundType InferArrayRepeatExpression(
@@ -6931,7 +8969,7 @@ internal sealed partial class SemanticCompiler
                 $"unknown compile-time Int value parameter '{countParameterName}'");
         }
 
-        if (expression.Count is { } concreteCount)
+        if (ArrayRepeatCount(expression) is { } concreteCount)
         {
             return _types.GetOrAddFixedStaticArray(valueType, concreteCount);
         }
@@ -6941,12 +8979,19 @@ internal sealed partial class SemanticCompiler
             : _types.GetOrAddStaticArray(valueType);
     }
 
+    private int? ArrayRepeatCount(ArrayRepeatExpression expression)
+    {
+        if (expression.Count is { } count) return count;
+        return _currentFunctionValueArgument is { } argument
+            && expression.CountParameterName == argument.Name ? argument.Value : null;
+    }
+
     private BoundType InferTypedEmptyArrayExpression(TypedEmptyArrayExpression expression)
     {
         if (expression.BoundedCapacity is { } boundedCapacity)
         {
             var boundedElementType = ParseType(expression.ElementType, expression.Line, expression.Column);
-            if (boundedElementType == BoundType.Unit || IsNestedContainerElementType(boundedElementType))
+            if (IsUnsupportedInlineArrayElementType(boundedElementType))
             {
                 throw Error(expression.Line, expression.Column, "bounded array elements must be inline scalar or user values");
             }
@@ -6957,10 +9002,9 @@ internal sealed partial class SemanticCompiler
             return BoundType.DynamicIntArray;
         }
         var elementType = ParseType(expression.ElementType, expression.Line, expression.Column);
-        if (elementType == BoundType.Unit
-            || IsNestedContainerElementType(elementType))
+        if (IsUnsupportedGrowableArrayElementType(elementType))
         {
-            throw Error(expression.Line, expression.Column, "growable array elements must be inline scalar or user values");
+            throw Error(expression.Line, expression.Column, "growable array elements must have a supported inline value layout");
         }
         return _types.GetOrAddDynamicArray(elementType);
     }
@@ -7000,6 +9044,7 @@ internal sealed partial class SemanticCompiler
                         allowPrintCall: false,
                         allowReadIntCall,
                         allowFlowBindingTarget: false);
+            RejectDeferredTextStorage(entry.Key, keyType, "in dictionary keys");
             if (!IsSupportedDictionaryKeyType(keyType))
             {
                 throw Error(entry.Key.Line, entry.Key.Column,
@@ -7032,6 +9077,7 @@ internal sealed partial class SemanticCompiler
             {
                 throw Error(entry.Value.Line, entry.Value.Column, "dictionary values cannot be Unit");
             }
+            RejectDeferredTextStorage(entry.Value, valueType, "in dictionary values");
             if (inferredValueType is { } expectedValue && valueType != expectedValue)
             {
                 throw Error(entry.Value.Line, entry.Value.Column,
@@ -7069,7 +9115,7 @@ internal sealed partial class SemanticCompiler
         {
             return _types.GetOrAddBoundedDictionary(keyType, valueType, boundedCapacity);
         }
-        return keyType == BoundType.Int && valueType == BoundType.Int
+        return Shared.TypeNamePolicy.SourceDictionaryIsImplicit(keyType == BoundType.Int, valueType == BoundType.Int)
             ? BoundType.IntDictionary
             : _types.GetOrAddDictionary(keyType, valueType);
     }
@@ -7088,7 +9134,8 @@ internal sealed partial class SemanticCompiler
             allowPrintCall: false,
             allowReadIntCall,
             allowFlowBindingTarget: false,
-            allowOwnedElementBorrow: allowOwnedElementBorrow);
+            // The source remains a place; only the selected element can escape.
+            allowOwnedElementBorrow: true);
         if (_types.IsReference(sourceType))
         {
             sourceType = _types.GetReference(sourceType).ElementType;
@@ -7210,6 +9257,10 @@ internal sealed partial class SemanticCompiler
         bool allowReadIntCall)
     {
         var definition = _types.GetStruct(expectedType);
+        EnsureStructConstructionVisible(
+            definition,
+            expression.Line,
+            expression.Column);
         if (definition.ComInterface is not null || definition.NativeHandle is not null)
         {
             throw Error(
@@ -7273,6 +9324,10 @@ internal sealed partial class SemanticCompiler
         EnsureTypeVisible(type, expression.Line, expression.Column);
 
         var definition = _types.GetStruct(type);
+        EnsureStructConstructionVisible(
+            definition,
+            expression.Line,
+            expression.Column);
         if (definition.ComInterface is not null || definition.NativeHandle is not null)
         {
             throw Error(
@@ -7334,12 +9389,14 @@ internal sealed partial class SemanticCompiler
         IReadOnlyDictionary<string, BoundType> bindings,
         bool allowReadIntCall)
     {
-        return InferContextualValue(
+        var actualType = InferContextualValue(
             value,
             expectedType,
             functions,
             bindings,
             allowReadIntCall);
+        RejectDeferredTextStorage(value, actualType, "in struct fields");
+        return actualType;
     }
 
     private BoundType InferContextualValue(
@@ -7352,6 +9409,34 @@ internal sealed partial class SemanticCompiler
         BoundType? yieldInputType = null,
         string? allowedOwnedOuterResultName = null)
     {
+        var parent = _expressionInferenceContext;
+        var parentWarningSuppression = _suppressRepeatedGenericNumericWarnings;
+        var context = ResolveExpressionInferenceContext(bindings, yieldInputType, mutableBindings);
+        _expressionInferenceContext = context;
+        _suppressRepeatedGenericNumericWarnings |= _inferredGenericCallArguments.Contains(value);
+        try
+        {
+            return InferContextualValueCore(value, expectedType, functions, bindings, allowReadIntCall,
+                context.MutableBindings, context.YieldInputType, allowedOwnedOuterResultName);
+        }
+        finally
+        {
+            _expressionInferenceContext = parent;
+            _suppressRepeatedGenericNumericWarnings = parentWarningSuppression;
+        }
+    }
+
+    private BoundType InferContextualValueCore(
+        Expression value,
+        BoundType expectedType,
+        IReadOnlyDictionary<string, BoundFunction> functions,
+        IReadOnlyDictionary<string, BoundType> bindings,
+        bool allowReadIntCall,
+        IReadOnlySet<string>? mutableBindings,
+        BoundType? yieldInputType,
+        string? allowedOwnedOuterResultName)
+    {
+        allowReadIntCall &= _currentFunctionAllowsRuntimeCalls;
         WarnRedundantNumericType(value, expectedType);
         if (IsIntegerType(expectedType) && IsIntegerLiteralExpression(value))
         {
@@ -7366,7 +9451,7 @@ internal sealed partial class SemanticCompiler
 
         if (value is WhenExpression whenExpression && IsIntegerType(expectedType))
         {
-            return InferWhenExpression(
+            var result = InferWhenExpression(
                 whenExpression,
                 functions,
                 bindings,
@@ -7374,11 +9459,13 @@ internal sealed partial class SemanticCompiler
                 allowedOwnedOuterResultName,
                 mutableBindings: mutableBindings,
                 expectedResultType: expectedType);
+            _contextualNumericTypes[whenExpression] = expectedType;
+            return result;
         }
 
         if (value is IfExpression conditional && IsIntegerType(expectedType))
         {
-            return InferIfExpression(
+            var result = InferIfExpression(
                 conditional,
                 functions,
                 bindings,
@@ -7386,6 +9473,8 @@ internal sealed partial class SemanticCompiler
                 allowedOwnedOuterResultName,
                 mutableBindings: mutableBindings,
                 expectedResultType: expectedType);
+            _contextualNumericTypes[conditional] = expectedType;
+            return result;
         }
 
         if (IsIntegerType(expectedType)
@@ -7398,7 +9487,8 @@ internal sealed partial class SemanticCompiler
                 operatorText,
                 functions,
                 bindings,
-                allowReadIntCall);
+                allowReadIntCall,
+                mutableBindings);
         }
 
         if (value is DictionaryLiteralExpression structure && _types.IsStruct(expectedType))
@@ -7463,7 +9553,7 @@ internal sealed partial class SemanticCompiler
             if (_types.IsStaticArray(expectedType)
                 && _types.GetStaticArray(expectedType).FixedLength is { } fixedLength)
             {
-                if (repeat.Count != fixedLength)
+                if (ArrayRepeatCount(repeat) != fixedLength)
                 {
                     throw Error(
                         repeat.Line,
@@ -7475,7 +9565,7 @@ internal sealed partial class SemanticCompiler
             if (_types.IsBoundedArray(expectedType))
             {
                 var capacity = _types.GetBoundedArray(expectedType).Capacity;
-                if (repeat.Count is { } count && count > capacity)
+                if (ArrayRepeatCount(repeat) is { } count && count > capacity)
                 {
                     throw Error(
                         repeat.Line,
@@ -7590,7 +9680,7 @@ internal sealed partial class SemanticCompiler
         }
         if (expression.Source is NameExpression typeName
             && !bindings.ContainsKey(typeName.Name)
-            && _types.TryResolve(typeName.Name, out var enumType)
+            && _types.TryResolveInModule(typeName.Name, _currentModuleName, out var enumType)
             && _types.IsEnum(enumType))
         {
             EnsureTypeVisible(enumType, expression.Line, expression.Column);
@@ -7667,6 +9757,12 @@ internal sealed partial class SemanticCompiler
         var field = definition.Fields.FirstOrDefault(candidate => candidate.Name == expression.FieldName);
         if (field is not null)
         {
+            EnsureStructFieldVisible(
+                definition,
+                field,
+                expression.Line,
+                expression.Column,
+                "read");
             if (_types.ContainsOwnedStorage(field.Type)
                 && !allowOwnedElementBorrow
                 && IndexedProjectionRoot(expression.Source) is { } indexedRoot)
@@ -7808,11 +9904,18 @@ internal sealed partial class SemanticCompiler
             allowPrintCall: false,
             allowReadIntCall,
             allowFlowBindingTarget: false);
+        RejectBorrowedOwnedStorageTransfers(
+            GetOwnedStorageTransferSourceNames(expression.Value, bindings, elementType),
+            expression.Value.Line,
+            expression.Value.Column,
+            "box storage",
+            bindings);
         var box = _types.Boxes.FirstOrDefault(candidate => candidate.ElementType == elementType)
             ?? throw Error(
                 expression.Line,
                 expression.Column,
                 $"type {FormatType(elementType)} cannot be boxed in this slice");
+        _boxExpressionTypes[expression] = box.Id;
         return box.Id;
     }
 
@@ -7850,8 +9953,13 @@ internal sealed partial class SemanticCompiler
         IReadOnlyDictionary<string, BoundType> bindings,
         bool allowReadIntCall)
     {
-        if (expression is null || expression is NumberExpression)
+        if (expression is null)
         {
+            return;
+        }
+        if (expression is NumberExpression && IsNumericType(expectedType))
+        {
+            ValidateNumericLiteralConversion(expression, expectedType, FormatType(expectedType));
             return;
         }
         var actualType = InferExpression(expression, functions, bindings,
@@ -7867,52 +9975,58 @@ internal sealed partial class SemanticCompiler
         AddExpression expression,
         IReadOnlyDictionary<string, BoundFunction> functions,
         IReadOnlyDictionary<string, BoundType> bindings,
-        bool allowReadIntCall)
+        bool allowReadIntCall,
+        IReadOnlySet<string>? mutableBindings = null)
     {
-        return InferIntegerBinaryExpression(expression.Left, expression.Right, functions, bindings, allowReadIntCall, "+");
+        return InferIntegerBinaryExpression(expression.Left, expression.Right, functions, bindings, allowReadIntCall, "+", mutableBindings);
     }
 
     private BoundType InferMultiplyExpression(
         MultiplyExpression expression,
         IReadOnlyDictionary<string, BoundFunction> functions,
         IReadOnlyDictionary<string, BoundType> bindings,
-        bool allowReadIntCall)
+        bool allowReadIntCall,
+        IReadOnlySet<string>? mutableBindings = null)
     {
-        return InferIntegerBinaryExpression(expression.Left, expression.Right, functions, bindings, allowReadIntCall, "*");
+        return InferIntegerBinaryExpression(expression.Left, expression.Right, functions, bindings, allowReadIntCall, "*", mutableBindings);
     }
 
     private BoundType InferSubtractExpression(
         SubtractExpression expression,
         IReadOnlyDictionary<string, BoundFunction> functions,
         IReadOnlyDictionary<string, BoundType> bindings,
-        bool allowReadIntCall)
+        bool allowReadIntCall,
+        IReadOnlySet<string>? mutableBindings = null)
     {
-        return InferIntegerBinaryExpression(expression.Left, expression.Right, functions, bindings, allowReadIntCall, "-");
+        return InferIntegerBinaryExpression(expression.Left, expression.Right, functions, bindings, allowReadIntCall, "-", mutableBindings);
     }
 
     private BoundType InferDivideExpression(
         DivideExpression expression,
         IReadOnlyDictionary<string, BoundFunction> functions,
         IReadOnlyDictionary<string, BoundType> bindings,
-        bool allowReadIntCall)
+        bool allowReadIntCall,
+        IReadOnlySet<string>? mutableBindings = null)
     {
-        return InferIntegerBinaryExpression(expression.Left, expression.Right, functions, bindings, allowReadIntCall, "/");
+        return InferIntegerBinaryExpression(expression.Left, expression.Right, functions, bindings, allowReadIntCall, "/", mutableBindings);
     }
 
     private BoundType InferModuloExpression(
         ModuloExpression expression,
         IReadOnlyDictionary<string, BoundFunction> functions,
         IReadOnlyDictionary<string, BoundType> bindings,
-        bool allowReadIntCall)
+        bool allowReadIntCall,
+        IReadOnlySet<string>? mutableBindings = null)
     {
-        return InferIntegerBinaryExpression(expression.Left, expression.Right, functions, bindings, allowReadIntCall, "%");
+        return InferIntegerBinaryExpression(expression.Left, expression.Right, functions, bindings, allowReadIntCall, "%", mutableBindings);
     }
 
     private BoundType InferNegateExpression(
         NegateExpression expression,
         IReadOnlyDictionary<string, BoundFunction> functions,
         IReadOnlyDictionary<string, BoundType> bindings,
-        bool allowReadIntCall)
+        bool allowReadIntCall,
+        IReadOnlySet<string>? mutableBindings = null)
     {
         var value = InferExpression(
             expression.Value,
@@ -7920,7 +10034,8 @@ internal sealed partial class SemanticCompiler
             bindings,
             allowPrintCall: false,
             allowReadIntCall,
-            allowFlowBindingTarget: false);
+            allowFlowBindingTarget: false,
+            mutableBindings: mutableBindings);
         if (!IsSignedIntegerType(value) && !IsFloatType(value))
         {
             throw Error(expression.Value.Line, expression.Value.Column, "operand of unary '-' must be a signed numeric value");
@@ -7935,23 +10050,16 @@ internal sealed partial class SemanticCompiler
         IReadOnlyDictionary<string, BoundFunction> functions,
         IReadOnlyDictionary<string, BoundType> bindings,
         bool allowReadIntCall,
-        string operatorText)
+        string operatorText,
+        IReadOnlySet<string>? mutableBindings = null)
     {
         var (left, right) = InferNumericOperands(
             leftExpression,
             rightExpression,
             functions,
             bindings,
-            allowReadIntCall);
-        if (left == BoundType.CodePoint)
-        {
-            throw Error(leftExpression.Line, leftExpression.Column,
-                $"CodePoint does not support '{operatorText}'; convert it to UInt32 before arithmetic");
-        }
-        if (!IsNumericType(left) || (operatorText == "%" && !IsIntegerType(left)))
-        {
-            throw Error(leftExpression.Line, leftExpression.Column, $"left operand of '{operatorText}' must be a compatible numeric value");
-        }
+            allowReadIntCall, mutableBindings);
+        ValidateNumericBinaryOperandDomain(left, leftExpression, operatorText);
 
         if (right != left)
         {
@@ -7964,11 +10072,26 @@ internal sealed partial class SemanticCompiler
         return left;
     }
 
+    private void ValidateNumericBinaryOperandDomain(BoundType type, Expression operand, string operatorText)
+    {
+        if (type == BoundType.CodePoint)
+        {
+            throw Error(operand.Line, operand.Column,
+                $"CodePoint does not support '{operatorText}'; convert it to UInt32 before arithmetic");
+        }
+        if (!IsNumericType(type) || (operatorText == "%" && !IsIntegerType(type)))
+        {
+            throw Error(operand.Line, operand.Column,
+                $"left operand of '{operatorText}' must be a compatible numeric value");
+        }
+    }
+
     private static bool TryGetNumericBinaryOperands(
         Expression expression,
         out Expression left,
         out Expression right,
-        out string operatorText)
+        out string operatorText,
+        IReadOnlySet<string>? mutableBindings = null)
     {
         (left, right, operatorText) = expression switch
         {
@@ -7989,10 +10112,11 @@ internal sealed partial class SemanticCompiler
         string operatorText,
         IReadOnlyDictionary<string, BoundFunction> functions,
         IReadOnlyDictionary<string, BoundType> bindings,
-        bool allowReadIntCall)
+        bool allowReadIntCall,
+        IReadOnlySet<string>? mutableBindings = null)
     {
-        var leftType = InferContextualValue(left, expectedType, functions, bindings, allowReadIntCall);
-        var rightType = InferContextualValue(right, expectedType, functions, bindings, allowReadIntCall);
+        var leftType = InferContextualValue(left, expectedType, functions, bindings, allowReadIntCall, mutableBindings);
+        var rightType = InferContextualValue(right, expectedType, functions, bindings, allowReadIntCall, mutableBindings);
         if (leftType != expectedType || rightType != expectedType)
         {
             var invalid = leftType != expectedType ? left : right;
@@ -8001,6 +10125,7 @@ internal sealed partial class SemanticCompiler
                 invalid.Column,
                 $"operands of '{operatorText}' must have type {FormatType(expectedType)} in this context");
         }
+        ValidateNumericBinaryOperandDomain(expectedType, left, operatorText);
         return expectedType;
     }
 
@@ -8008,14 +10133,34 @@ internal sealed partial class SemanticCompiler
         CompareExpression expression,
         IReadOnlyDictionary<string, BoundFunction> functions,
         IReadOnlyDictionary<string, BoundType> bindings,
-        bool allowReadIntCall)
+        bool allowReadIntCall,
+        IReadOnlySet<string>? mutableBindings = null)
     {
         var (left, right) = InferNumericOperands(
             expression.Left,
             expression.Right,
             functions,
             bindings,
-            allowReadIntCall);
+            allowReadIntCall, mutableBindings);
+
+        if (left == BoundType.Text || right == BoundType.Text)
+        {
+            if (expression.Operator is not (ComparisonOperator.Equal or ComparisonOperator.NotEqual))
+            {
+                throw Error(
+                    expression.Left.Line,
+                    expression.Left.Column,
+                    "Text supports content equality with '==' and '!='; ordering requires an explicit text comparison API");
+            }
+            if (left != BoundType.Text || right != BoundType.Text)
+            {
+                throw Error(
+                    expression.Right.Line,
+                    expression.Right.Column,
+                    $"Text equality requires Text on both sides; left is {FormatType(left)}, right is {FormatType(right)}");
+            }
+            return BoundType.Bool;
+        }
 
         if (!IsNumericType(left))
         {
@@ -8038,7 +10183,8 @@ internal sealed partial class SemanticCompiler
         Expression rightExpression,
         IReadOnlyDictionary<string, BoundFunction> functions,
         IReadOnlyDictionary<string, BoundType> bindings,
-        bool allowReadIntCall)
+        bool allowReadIntCall,
+        IReadOnlySet<string>? mutableBindings = null)
     {
         BoundType Infer(Expression expression) => InferExpression(
             expression,
@@ -8046,14 +10192,15 @@ internal sealed partial class SemanticCompiler
             bindings,
             allowPrintCall: false,
             allowReadIntCall,
-            allowFlowBindingTarget: false);
+            allowFlowBindingTarget: false,
+            mutableBindings: mutableBindings);
 
         if (IsContextualNumericExpression(rightExpression)
             && !IsContextualNumericExpression(leftExpression))
         {
             var left = Infer(leftExpression);
             var right = InferContextualValue(
-                rightExpression, left, functions, bindings, allowReadIntCall);
+                rightExpression, left, functions, bindings, allowReadIntCall, mutableBindings);
             return (left, right);
         }
         if (IsContextualNumericExpression(leftExpression)
@@ -8061,7 +10208,7 @@ internal sealed partial class SemanticCompiler
         {
             var right = Infer(rightExpression);
             var left = InferContextualValue(
-                leftExpression, right, functions, bindings, allowReadIntCall);
+                leftExpression, right, functions, bindings, allowReadIntCall, mutableBindings);
             return (left, right);
         }
 
@@ -8077,7 +10224,8 @@ internal sealed partial class SemanticCompiler
         IReadOnlyDictionary<string, BoundFunction> functions,
         IReadOnlyDictionary<string, BoundType> bindings,
         bool allowReadIntCall,
-        string operatorText)
+        string operatorText,
+        IReadOnlySet<string>? mutableBindings = null)
     {
         var left = InferExpression(
             leftExpression,
@@ -8085,14 +10233,16 @@ internal sealed partial class SemanticCompiler
             bindings,
             allowPrintCall: false,
             allowReadIntCall,
-            allowFlowBindingTarget: false);
+            allowFlowBindingTarget: false,
+            mutableBindings: mutableBindings);
         var right = InferExpression(
             rightExpression,
             functions,
             bindings,
             allowPrintCall: false,
             allowReadIntCall,
-            allowFlowBindingTarget: false);
+            allowFlowBindingTarget: false,
+            mutableBindings: mutableBindings);
 
         if (left != BoundType.Bool)
         {
@@ -8111,7 +10261,8 @@ internal sealed partial class SemanticCompiler
         NotExpression expression,
         IReadOnlyDictionary<string, BoundFunction> functions,
         IReadOnlyDictionary<string, BoundType> bindings,
-        bool allowReadIntCall)
+        bool allowReadIntCall,
+        IReadOnlySet<string>? mutableBindings = null)
     {
         var value = InferExpression(
             expression.Value,
@@ -8119,7 +10270,8 @@ internal sealed partial class SemanticCompiler
             bindings,
             allowPrintCall: false,
             allowReadIntCall,
-            allowFlowBindingTarget: false);
+            allowFlowBindingTarget: false,
+            mutableBindings: mutableBindings);
         if (value != BoundType.Bool)
         {
             throw Error(expression.Value.Line, expression.Value.Column, "'not' expects Bool");
@@ -8137,6 +10289,7 @@ internal sealed partial class SemanticCompiler
         IReadOnlySet<string>? mutableBindings = null,
         BoundType? expectedResultType = null)
     {
+        using var loopBorrowControl = BeginLoopBorrowControl(expression, bindings);
         if (expression.Else is not null
             && expression.Then.Statements.Count == 0
             && expression.Then.Value is null)
@@ -8148,10 +10301,6 @@ internal sealed partial class SemanticCompiler
                 "the success branch is empty; replace 'condition -> if {} else { ... }' with 'condition -> unless { ... }'");
         }
 
-        NoteLongControlCondition(
-            UnwrapUnlessCondition(expression),
-            expression.Line,
-            IsUnlessCondition(expression) ? "unless" : "if");
 
         var condition = InferExpression(
             expression.Condition,
@@ -8159,7 +10308,8 @@ internal sealed partial class SemanticCompiler
             bindings,
             allowPrintCall: false,
             allowReadIntCall,
-            allowFlowBindingTarget: false);
+            allowFlowBindingTarget: false,
+            mutableBindings: mutableBindings);
         if (condition != BoundType.Bool)
         {
             throw Error(expression.Condition.Line, expression.Condition.Column, "if expects Bool input");
@@ -8211,7 +10361,8 @@ internal sealed partial class SemanticCompiler
                 [],
                 0,
                 null,
-                _borrowedTextContinuationNames);
+                _borrowedTextContinuationNames,
+                bindings);
             return BoundType.Unit;
         }
 
@@ -8238,7 +10389,8 @@ internal sealed partial class SemanticCompiler
             [],
             0,
             null,
-            _borrowedTextContinuationNames);
+            _borrowedTextContinuationNames,
+            bindings);
         if (thenReachesJoin)
         {
             return thenType;
@@ -8259,6 +10411,7 @@ internal sealed partial class SemanticCompiler
         IReadOnlySet<string>? mutableBindings = null,
         BoundType? expectedResultType = null)
     {
+        using var loopBorrowControl = BeginLoopBorrowControl(expression, bindings);
         var hasSubjectConditions = expression.Arms.Any(arm => IsSubjectWhenCondition(arm.Condition));
         BoundType? subjectType = null;
         if (expression.Subject is not null)
@@ -8299,20 +10452,25 @@ internal sealed partial class SemanticCompiler
             {
                 NoteLongControlCondition(arm.Condition, arm.Body.Line, "when");
             }
-            var condition = expression.Subject is null && !hasSubjectConditions
-                ? InferExpression(
-                    arm.Condition,
-                    functions,
-                    bindings,
-                    allowPrintCall: false,
-                    allowReadIntCall,
-                    allowFlowBindingTarget: false)
-                : InferSubjectWhenCondition(
-                    arm.Condition,
-                    subjectType!.Value,
-                    functions,
-                    bindings,
-                    allowReadIntCall);
+            BoundType condition;
+            using (BeginLoopBorrowWhenCondition(arm.Body))
+            {
+                condition = expression.Subject is null && !hasSubjectConditions
+                    ? InferExpression(
+                        arm.Condition,
+                        functions,
+                        bindings,
+                        allowPrintCall: false,
+                        allowReadIntCall,
+                        allowFlowBindingTarget: false,
+                        mutableBindings: mutableBindings)
+                    : InferSubjectWhenCondition(
+                        arm.Condition,
+                        subjectType!.Value,
+                        functions,
+                        bindings,
+                        allowReadIntCall, mutableBindings);
+            }
             if (condition != BoundType.Bool)
             {
                 throw Error(arm.Condition.Line, arm.Condition.Column, "when arm condition must be Bool");
@@ -8403,7 +10561,8 @@ internal sealed partial class SemanticCompiler
             [],
             0,
             null,
-            _borrowedTextContinuationNames);
+            _borrowedTextContinuationNames,
+            bindings);
         return resultType ?? expectedResultType ?? BoundType.Unit;
     }
 
@@ -8412,13 +10571,16 @@ internal sealed partial class SemanticCompiler
         return condition is SubjectCompareExpression or SubjectRangeExpression;
     }
 
-    private static bool CanTransferOwnedEnumPayload(
+    private bool CanTransferOwnedEnumPayload(
         Expression subject,
         IReadOnlyDictionary<string, BoundType> bindings)
     {
         return subject switch
         {
-            NameExpression => true,
+            NameExpression name => _currentFunctionOuterBindings is null
+                || !_currentFunctionOuterBindings.TryGetValue(name.Name, out var parameterType)
+                || !_types.ContainsOwnedStorage(parameterType)
+                || _currentMoveInputNames.Contains(name.Name),
             FieldAccessExpression { Source: NameExpression owner } => !bindings.ContainsKey(owner.Name),
             FieldAccessExpression field => CanTransferOwnedEnumPayload(field.Source, bindings),
             _ => true
@@ -8433,6 +10595,16 @@ internal sealed partial class SemanticCompiler
     {
         foreach (var statement in body.Statements)
         {
+            if (statement is BindingStatement { Value: NameExpression boundName }
+                && string.Equals(boundName.Name, name, StringComparison.Ordinal))
+            {
+                return true;
+            }
+            if (statement is ReturnStatement { Value: NameExpression returnedName }
+                && string.Equals(returnedName.Name, name, StringComparison.Ordinal))
+            {
+                return true;
+            }
             var value = statement switch
             {
                 BindingStatement binding => binding.Value,
@@ -8450,9 +10622,11 @@ internal sealed partial class SemanticCompiler
             }
         }
 
-        return body.Value is not null
-            && GetOwnedParameterConsumedSourceNames(body.Value, functions, bindings)
-                .Contains(name, StringComparer.Ordinal);
+        return body.Value is NameExpression resultName
+                && string.Equals(resultName.Name, name, StringComparison.Ordinal)
+            || body.Value is not null
+                && GetOwnedParameterConsumedSourceNames(body.Value, functions, bindings)
+                    .Contains(name, StringComparer.Ordinal);
     }
 
     private BoundType InferEnumMatchExpression(
@@ -8464,6 +10638,7 @@ internal sealed partial class SemanticCompiler
         IReadOnlySet<string>? mutableBindings = null,
         BoundType? expectedResultType = null)
     {
+        using var loopBorrowControl = BeginLoopBorrowControl(expression, bindings);
         var subjectType = InferExpression(
             expression.Subject,
             functions,
@@ -8489,7 +10664,7 @@ internal sealed partial class SemanticCompiler
             var pattern = (EnumPatternExpression)arm.Condition;
             var patternType = subjectType;
             if (pattern.TypeName.Length > 0
-                && !_types.TryResolve(pattern.TypeName, out patternType)
+                && !_types.TryResolveInModule(pattern.TypeName, _currentModuleName, out patternType)
                 && (pattern.TypeName.StartsWith("Option<", StringComparison.Ordinal)
                     || pattern.TypeName.StartsWith("Result<", StringComparison.Ordinal)))
             {
@@ -8500,14 +10675,17 @@ internal sealed partial class SemanticCompiler
                 throw Error(
                     pattern.Line,
                     pattern.Column,
-                    $"pattern type '{pattern.TypeName}' does not match enum '{definition.Name}'");
+                    $"pattern type '{pattern.TypeName}' does not match enum '{definition.Name}'; "
+                    + $"change the pattern type to '{definition.Name}', or match the value that produces '{pattern.TypeName}'");
             }
 
             var variant = definition.Variants.FirstOrDefault(candidate => candidate.Name == pattern.VariantName)
                 ?? throw Error(
                     pattern.Line,
                     pattern.Column,
-                    $"enum '{definition.Name}' has no variant '{pattern.VariantName}'");
+                    $"enum '{definition.Name}' has no variant '{pattern.VariantName}'; "
+                    + $"use one of [{string.Join(", ", definition.Variants.Select(static candidate => candidate.Name))}], "
+                    + $"or match a value whose enum declares '{pattern.VariantName}'");
             if (!covered.Add(variant.Name))
             {
                 throw Error(pattern.Line, pattern.Column, $"variant '{definition.Name}.{variant.Name}' is matched more than once");
@@ -8517,7 +10695,7 @@ internal sealed partial class SemanticCompiler
             IReadOnlyList<string> patternReferenceBindings = [];
             if (variant.PayloadType is { } payloadType)
             {
-                if (pattern.BindingName is null)
+                if (pattern.BindingName is null && payloadType != BoundType.Unit)
                 {
                     throw Error(
                         pattern.Line,
@@ -8525,14 +10703,18 @@ internal sealed partial class SemanticCompiler
                         $"variant '{definition.Name}.{variant.Name}' requires a payload binding");
                 }
 
-                ValidateBindingName(pattern.BindingName, pattern.Line, pattern.Column);
-                armBindings[pattern.BindingName] = payloadType;
-                if (TypeContainsReadonlyReference(payloadType))
+                if (pattern.BindingName is { } bindingName)
                 {
-                    patternReferenceBindings = InstallReadonlyReferenceEnumPatternOrigins(
-                        expression.Subject,
-                        variant,
-                        pattern.BindingName);
+                    ValidateBindingName(bindingName, pattern.Line, pattern.Column);
+                    armBindings[bindingName] = payloadType;
+                    CaptureLoopBorrowPattern(arm.Body, expression.Subject, variant, bindingName);
+                    if (TypeContainsReadonlyReference(payloadType))
+                    {
+                        patternReferenceBindings = InstallReadonlyReferenceEnumPatternOrigins(
+                            expression.Subject,
+                            variant,
+                            bindingName);
+                    }
                 }
             }
             else if (pattern.BindingName is not null)
@@ -8545,9 +10727,25 @@ internal sealed partial class SemanticCompiler
 
             var armReachesJoin = BorrowBlockMayReachContinuation(arm.Body);
             var previousContinuation = _borrowedTextContinuationNames;
+            var previousTransferablePayloadNames = _currentTransferableEnumPayloadNames;
             BoundType armType;
             try
             {
+                // A pattern shadows outer names even when this subject only
+                // borrows its payload. Keep transfer authority local to the arm.
+                var armTransferablePayloadNames = new HashSet<string>(
+                    previousTransferablePayloadNames, StringComparer.Ordinal);
+                if (pattern.BindingName is { } payloadName)
+                {
+                    armTransferablePayloadNames.Remove(payloadName);
+                    if (variant.PayloadType is { } transferableType
+                        && _types.ContainsOwnedStorage(transferableType)
+                        && CanTransferOwnedEnumPayload(expression.Subject, bindings))
+                    {
+                        armTransferablePayloadNames.Add(payloadName);
+                    }
+                }
+                _currentTransferableEnumPayloadNames = armTransferablePayloadNames;
                 _borrowedTextContinuationNames = armReachesJoin
                     ? outerBorrowedContinuation
                     : new HashSet<string>(StringComparer.Ordinal);
@@ -8558,7 +10756,13 @@ internal sealed partial class SemanticCompiler
                     allowReadIntCall,
                     allowedOwnedOuterResultName,
                     mutableBindings,
-                    expectedResultType);
+                    expectedResultType,
+                    // The pattern is declared inside this arm. Its owned
+                    // payload may leave the arm only when the subject can
+                    // transfer it; a borrowed subject keeps the outer guard.
+                    ownedResultOuterBindings: CanTransferOwnedEnumPayload(expression.Subject, bindings)
+                        ? bindings
+                        : armBindings);
                 if (variant.PayloadType is { } ownedPayloadType
                     && _types.ContainsOwnedStorage(ownedPayloadType)
                     && pattern.BindingName is { } ownedPayloadName
@@ -8583,6 +10787,7 @@ internal sealed partial class SemanticCompiler
             finally
             {
                 RemoveReadonlyReferencePatternOrigins(patternReferenceBindings);
+                _currentTransferableEnumPayloadNames = previousTransferablePayloadNames;
                 _borrowedTextContinuationNames = previousContinuation;
             }
             if (armReachesJoin)
@@ -8660,7 +10865,8 @@ internal sealed partial class SemanticCompiler
             [],
             0,
             null,
-            _borrowedTextContinuationNames);
+            _borrowedTextContinuationNames,
+            bindings);
         return resultType ?? expectedResultType ?? BoundType.Unit;
     }
 
@@ -8669,19 +10875,21 @@ internal sealed partial class SemanticCompiler
         BoundType subjectType,
         IReadOnlyDictionary<string, BoundFunction> functions,
         IReadOnlyDictionary<string, BoundType> bindings,
-        bool allowReadIntCall)
+        bool allowReadIntCall,
+        IReadOnlySet<string>? mutableBindings = null)
     {
         if (condition is SubjectCompareExpression compare)
         {
             var right = IsNumericLiteralExpression(compare.Right)
-                ? InferContextualValue(compare.Right, subjectType, functions, bindings, allowReadIntCall)
+                ? InferContextualValue(compare.Right, subjectType, functions, bindings, allowReadIntCall, mutableBindings)
                 : InferExpression(
                     compare.Right,
                     functions,
                     bindings,
                     allowPrintCall: false,
                     allowReadIntCall,
-                    allowFlowBindingTarget: false);
+                    allowFlowBindingTarget: false,
+                    mutableBindings: mutableBindings);
             if (right != subjectType)
             {
                 throw Error(compare.Right.Line, compare.Right.Column,
@@ -8697,14 +10905,15 @@ internal sealed partial class SemanticCompiler
         }
 
         var start = IsNumericLiteralExpression(range.Start)
-            ? InferContextualValue(range.Start, subjectType, functions, bindings, allowReadIntCall)
+            ? InferContextualValue(range.Start, subjectType, functions, bindings, allowReadIntCall, mutableBindings)
             : InferExpression(
                 range.Start,
                 functions,
                 bindings,
                 allowPrintCall: false,
                 allowReadIntCall,
-                allowFlowBindingTarget: false);
+                allowFlowBindingTarget: false,
+                    mutableBindings: mutableBindings);
         if (start != subjectType)
         {
             throw Error(range.Start.Line, range.Start.Column,
@@ -8712,14 +10921,15 @@ internal sealed partial class SemanticCompiler
         }
 
         var end = IsNumericLiteralExpression(range.End)
-            ? InferContextualValue(range.End, subjectType, functions, bindings, allowReadIntCall)
+            ? InferContextualValue(range.End, subjectType, functions, bindings, allowReadIntCall, mutableBindings)
             : InferExpression(
                 range.End,
                 functions,
                 bindings,
                 allowPrintCall: false,
                 allowReadIntCall,
-                allowFlowBindingTarget: false);
+                allowFlowBindingTarget: false,
+                    mutableBindings: mutableBindings);
         if (end != subjectType)
         {
             throw Error(range.End.Line, range.End.Column,
@@ -8733,7 +10943,8 @@ internal sealed partial class SemanticCompiler
         FoldExpression expression,
         IReadOnlyDictionary<string, BoundFunction> functions,
         IReadOnlyDictionary<string, BoundType> bindings,
-        bool allowReadIntCall)
+        bool allowReadIntCall,
+        IReadOnlySet<string>? mutableBindings)
     {
         ValidateBindingName(expression.AccumulatorName, expression.Line, expression.Column);
         if (expression.ItemName != "it")
@@ -8790,7 +11001,7 @@ internal sealed partial class SemanticCompiler
                 allowPrintCall: false,
                 allowReadIntCall,
                 allowFlowBindingTarget: false);
-            if (!IsReadonlyIntViewCompatible(sourceType))
+            if (sourceType != BoundType.Range && !IsReadonlyIntViewCompatible(sourceType))
             {
                 throw Error(expression.Source.Line, expression.Source.Column, "fold expects a range or Int array input");
             }
@@ -8813,7 +11024,8 @@ internal sealed partial class SemanticCompiler
             [expression.AccumulatorName] = BoundType.Int,
             [expression.ItemName] = BoundType.Int
         };
-        var bodyType = InferBlockBody(expression.Body, functions, bodyBindings, allowReadIntCall);
+        var bodyType = InferBlockBody(expression.Body, functions, bodyBindings, allowReadIntCall,
+            mutableBindings: mutableBindings);
         if (bodyType != BoundType.Int)
         {
             throw Error(expression.Body.Line, expression.Body.Column, "fold body must return the next integer accumulator value");
@@ -8829,8 +11041,10 @@ internal sealed partial class SemanticCompiler
         bool allowReadIntCall,
         string? allowedOwnedOuterResultName = null,
         IReadOnlySet<string>? mutableBindings = null,
-        BoundType? expectedResultType = null)
+        BoundType? expectedResultType = null,
+        IReadOnlyDictionary<string, BoundType>? ownedResultOuterBindings = null)
     {
+        using var loopBorrowArm = BeginLoopBorrowArm(body, bindings);
         var parentMutableDeclarationsByName = _currentMutableDeclarationsByName is null
             ? null
             : new Dictionary<string, MutableBindingDeclaration>(
@@ -8861,11 +11075,13 @@ internal sealed partial class SemanticCompiler
             [],
             0,
             body.Value,
-            _borrowedTextContinuationNames);
+            _borrowedTextContinuationNames,
+            bodyBindings);
 
         var resultType = expectedResultType is { } expected
             && IsIntegerType(expected)
-            && IsContextualNumericExpression(body.Value)
+            && (IsContextualNumericExpression(body.Value)
+                || TryGetNumericBinaryOperands(body.Value, out _, out _, out _))
                 ? InferContextualValue(
                     body.Value,
                     expected,
@@ -8890,11 +11106,23 @@ internal sealed partial class SemanticCompiler
                 "static array block results are not supported yet; use a growable array or keep the static array inside the block");
         }
 
-        if (IsContainerType(resultType))
+        if (resultType == BoundType.Text
+            && TryGetBorrowedTextCallOrigins(body.Value, functions, bodyBindings, out var textOrigins))
         {
-            EnsureOwnedContainerCanLeaveBlock(
+            foreach (var origin in textOrigins)
+            {
+                if (!bindings.Keys.Any(name => CanonicalBorrowOriginName(name) == SplitBorrowPlace(origin)[0]))
+                    throw Error(body.Value.Line, body.Value.Column,
+                        $"borrowed origin '{origin}' cannot escape its block through a Text result");
+            }
+        }
+
+        if (_types.ContainsOwnedStorage(resultType))
+        {
+            EnsureOwnedValueCanLeaveBlock(
                 body.Value,
-                bindings,
+                resultType,
+                ownedResultOuterBindings ?? bindings,
                 bodyBindings,
                 allowedOwnedOuterResultName);
         }
@@ -8916,23 +11144,92 @@ internal sealed partial class SemanticCompiler
         BoundType? yieldInputType = null,
         IReadOnlySet<string>? mutableBindings = null)
     {
-        var firstTargetReadonlyBorrows = expression.Targets.Count > 0
-            && ((expression.Targets[0].Path.Count == 1
-                    && expression.Targets[0].Path[0] is "len" or "byte" or "slice")
-                || (TryGetFunction(expression.Targets[0].Path, functions, out var firstFunction)
-                    && firstFunction.InputType is not null
-                    && firstFunction.InputOwnership == BoundFunctionInputOwnership.Default));
-        var firstTargetConsumesOwned = expression.Targets.Count > 0
-            && TryGetFunction(expression.Targets[0].Path, functions, out var consumingFunction)
-            && consumingFunction.InputType is not null
-            && consumingFunction.InputOwnership == BoundFunctionInputOwnership.Move;
-        var currentType = InferFlowSource(
+        var parent = _expressionInferenceContext;
+        var context = ResolveExpressionInferenceContext(bindings, yieldInputType, mutableBindings);
+        _expressionInferenceContext = context;
+        try
+        {
+            return InferFlowExpressionCore(expression, functions, bindings, allowReadIntCall,
+                allowFlowBindingTarget, context.YieldInputType, context.MutableBindings);
+        }
+        finally
+        {
+            _expressionInferenceContext = parent;
+        }
+    }
+
+    private FlowResult InferFlowExpressionCore(
+        FlowExpression expression,
+        IReadOnlyDictionary<string, BoundFunction> functions,
+        IReadOnlyDictionary<string, BoundType> bindings,
+        bool allowReadIntCall,
+        bool allowFlowBindingTarget,
+        BoundType? yieldInputType,
+        IReadOnlySet<string>? mutableBindings)
+    {
+        allowReadIntCall &= _currentFunctionAllowsRuntimeCalls;
+        // Resolve a direct collection target before inferring literal elements.
+        // Otherwise a wide integer can fail the default Int bounds before its
+        // declared parameter element type ever reaches contextual inference.
+        BoundType? initialCollectionContext = expression.Source is ArrayLiteralExpression or ArrayRepeatExpression
+            && expression.Targets.Count > 0
+            && TryGetFunction(string.Join('.', expression.Targets[0].Path), functions, out var contextualTarget)
+            && contextualTarget.InputType is { } contextualSourceType
+            && TryGetContextualArrayElementType(contextualSourceType, out _)
+                ? contextualSourceType
+                : null;
+        var currentType = initialCollectionContext is { } initialElementContext
+                ? InferContextualValue(
+                    expression.Source,
+                    initialElementContext,
+                    functions,
+                    bindings,
+                    allowReadIntCall,
+                    mutableBindings)
+                : InferFlowSource(
             expression.Source,
             functions,
             bindings,
             allowReadIntCall,
             mutableBindings,
-            firstTargetReadonlyBorrows);
+            allowOwnedElementBorrow: true);
+        var firstTargetReadonlyBorrows = expression.Targets.Count > 0
+            && expression.Targets[0].Path.Count == 1
+            && expression.Targets[0].Path[0] is "len" or "byte" or "slice";
+        if (expression.Targets.Count > 0
+            && expression.Targets[0].Path.Count == 1
+            && expression.Targets[0].Path[0] == "yield"
+            && yieldInputType is { } declaredYieldType
+            && _types.IsReference(declaredYieldType))
+        {
+            firstTargetReadonlyBorrows = true;
+        }
+        var firstTargetConsumesOwned = _types.IsTask(currentType)
+            && expression.Targets.Count > 0
+            && expression.Targets[0].Path.Count == 1
+            && expression.Targets[0].Path[0] is "await" or "cancel"
+            && IsMoveConsumingContainerTransformExpression(expression, functions);
+        if (expression.Targets.Count > 0)
+        {
+            var firstTargetPath = string.Join('.', expression.Targets[0].Path);
+            if (TryResolveInstanceMethod(currentType, firstTargetPath, functions, out var firstFunction)
+                || TryGetFunction(firstTargetPath, functions, out firstFunction))
+            {
+                firstTargetReadonlyBorrows = firstFunction.InputType is not null
+                    && firstFunction.InputOwnership == BoundFunctionInputOwnership.Default;
+                firstTargetConsumesOwned = firstFunction.InputType is not null
+                    && firstFunction.InputOwnership == BoundFunctionInputOwnership.Move;
+            }
+        }
+        if (_types.ContainsOwnedStorage(currentType)
+            && IndexedProjectionRoot(expression.Source) is not null
+            && !firstTargetReadonlyBorrows)
+        {
+            throw Error(
+                expression.Source.Line,
+                expression.Source.Column,
+                $"indexing owned array element type {FormatType(currentType)} may only borrow it directly for a readonly call; use take to move it out");
+        }
         if (IsOwnedHeapType(currentType)
             && IsAnonymousOwnedHeapContainerExpression(expression.Source)
             && !firstTargetReadonlyBorrows
@@ -8956,7 +11253,9 @@ internal sealed partial class SemanticCompiler
                 continue;
             }
 
-            if (_types.IsDynTrait(currentType))
+            if (_types.IsDynTrait(currentType)
+                && (IsExplicitDynTraitDispatchTarget(currentType, path)
+                    || !TryGetFunction(path, functions, out _)))
             {
                 currentType = InferDynTraitDispatch(target, path, currentType);
                 continue;
@@ -8975,8 +11274,11 @@ internal sealed partial class SemanticCompiler
                 out var containerFlowResult))
             {
                 _resolvedContainerFlowTargets.Add(target);
-                if (containerFlowResult.Type == BoundType.Unit)
+                if (containerFlowResult.Type == BoundType.Unit && isLast)
                 {
+                    // A mutation can also be a block's terminal expression,
+                    // without an enclosing ExpressionStatement to record it.
+                    GetOwnedContainerMutationConsumedSourceNames(expression, bindings);
                     return containerFlowResult;
                 }
 
@@ -8999,7 +11301,7 @@ internal sealed partial class SemanticCompiler
                     throw Error(
                         target.Line,
                         target.Column,
-                        $"yield() is only valid inside a block function; current function is '{_currentFunctionName ?? "main"}'");
+                        $"yield() is only valid inside a block function; current function is '{_currentFunctionDeclarationName ?? "main"}'");
                 }
 
                 if (!isLast
@@ -9009,7 +11311,13 @@ internal sealed partial class SemanticCompiler
                     throw Error(target.Line, target.Column, "yield may only flow onward to emit");
                 }
 
-                if (currentType != yieldInputType.Value)
+                var yieldInputIsReference = _types.IsReference(yieldInputType.Value);
+                var yieldTypeMatches = BlockValueContractPolicy.AcceptsValue(
+                    currentType == yieldInputType.Value,
+                    yieldInputIsReference,
+                    yieldInputIsReference
+                        && currentType == _types.GetReference(yieldInputType.Value).ElementType);
+                if (!yieldTypeMatches)
                 {
                     throw Error(
                         expression.Line,
@@ -9067,27 +11375,58 @@ internal sealed partial class SemanticCompiler
                 return new FlowResult(BoundType.Unit, FlowEffect.None);
             }
 
-            if (TryGetFunction(path, functions, out var function)
-                || TryResolveInstanceMethod(currentType, path, functions, out function))
+            if (TryResolveInstanceMethod(currentType, path, functions, out var function)
+                || TryGetFunction(path, functions, out function))
             {
                 EnsureFunctionVisible(function, target.Line, target.Column);
                 EnsureAsyncRuntimeCallable(function, target.Line, target.Column, path);
+                if (string.Equals(function.Name, "sys.input.mouse.source", StringComparison.Ordinal))
+                {
+                    ValidateMouseEventCapacityLiteral(expression.Source);
+                }
                 if (function.Kind is not (
                         BoundFunctionKind.User
                         or BoundFunctionKind.Native
                         or BoundFunctionKind.RuntimeMouseEvents
+                        or BoundFunctionKind.RuntimeReadBytesAt
+                        or BoundFunctionKind.RuntimeWriteBytesAt
+                        or BoundFunctionKind.RuntimeReadBytesAtAsync
+                        or BoundFunctionKind.RuntimeWriteBytesAtAsync
                         or BoundFunctionKind.RuntimeSocketReceive
+                        or BoundFunctionKind.RuntimeSocketReceiveAppend
+                        or BoundFunctionKind.RuntimeSocketReceiveVectored
+                        or BoundFunctionKind.RuntimeSocketPeek
                         or BoundFunctionKind.RuntimeSocketSend
-                        or BoundFunctionKind.RuntimeSocketSendText)
-                    && target.Arguments.Count != 0)
+                        or BoundFunctionKind.RuntimeSocketSendRange
+                        or BoundFunctionKind.RuntimeSocketSendVectored
+                        or BoundFunctionKind.RuntimeSocketTryClone
+                        or BoundFunctionKind.RuntimeSocketSendText
+                        or BoundFunctionKind.RuntimeSocketSendTo
+                        or BoundFunctionKind.RuntimeSocketReceiveFrom
+                        or BoundFunctionKind.RuntimeSocketPeekFrom
+                        or BoundFunctionKind.RuntimeSocketClose
+                        or BoundFunctionKind.RuntimeSocketSetNonblocking
+                        or BoundFunctionKind.RuntimeSocketPoll
+                        or BoundFunctionKind.RuntimeSocketReactorWait
+                        or BoundFunctionKind.RuntimeSocketCompletionCreate
+                        or BoundFunctionKind.RuntimeSocketCompletionRegisterStream
+                        or BoundFunctionKind.RuntimeSocketCompletionRemoveStream
+                        or BoundFunctionKind.RuntimeSocketCompletionSubmit
+                        or BoundFunctionKind.RuntimeSocketCompletionCancel
+                        or BoundFunctionKind.RuntimeSocketCompletionDequeue
+                        or BoundFunctionKind.RuntimeSocketCompletionClose
+                        or BoundFunctionKind.RuntimeDnsLookup)
+                    && target.Arguments.Count != 0
+                    && (function.AdditionalParameters?.Count ?? 0) == 0)
                 {
                     throw Error(
                         target.Line,
                         target.Column,
-                        $"function value-flow target '{path}' does not accept additional arguments in this slice");
+                        $"function value-flow target '{path}' ({function.Kind}) does not accept additional arguments in this slice");
                 }
                 if (i == 0
                     && function.InputType is { } contextualInput
+                    && initialCollectionContext != contextualInput
                     && expression.Source is (ArrayLiteralExpression
                         or ArrayRepeatExpression
                         or DictionaryLiteralExpression))
@@ -9119,7 +11458,8 @@ internal sealed partial class SemanticCompiler
                         throw Error(expression.Line, expression.Column, $"{path} must be the final value-flow target");
                     }
 
-                    if (printerKind == BoundFunctionKind.RuntimePrintErrorLine
+                    if ((printerKind is BoundFunctionKind.RuntimePrintError
+                        or BoundFunctionKind.RuntimePrintErrorLine)
                         && currentType != BoundType.Text)
                     {
                         throw Error(
@@ -9128,7 +11468,8 @@ internal sealed partial class SemanticCompiler
                             $"{path} expects Text but received {FormatType(currentType)}");
                     }
                     EnsureDisplayable(currentType, expression.Line, expression.Column, path);
-                    if (printerKind == BoundFunctionKind.RuntimePrintErrorLine)
+                    if (printerKind is BoundFunctionKind.RuntimePrintError
+                        or BoundFunctionKind.RuntimePrintErrorLine)
                     {
                         _resolvedGenericCalls[target] = function;
                     }
@@ -9164,7 +11505,7 @@ internal sealed partial class SemanticCompiler
 
                         return new FlowResult(BoundType.Unit, FlowEffect.None);
                     case BoundFunctionKind.RuntimeWriteScalar:
-                        function = ResolveGenericSpecialization(function, currentType, functions, target);
+                        function = ResolveGenericSpecialization(function, currentType, functions, target, capturedBindings: bindings);
                         if (!isLast)
                         {
                             throw Error(expression.Line, expression.Column, $"{path} must be the final value-flow target");
@@ -9211,11 +11552,16 @@ internal sealed partial class SemanticCompiler
                             throw Error(expression.Line, expression.Column,
                                 $"{path} expects [UInt8; ~] but received {FormatType(currentType)}");
                         }
+                        MarkFixedLengthCandidateRequiresGrowable(
+                            expression.Source,
+                            function.InputType,
+                            currentType);
                         currentType = function.ReturnType;
                         continue;
                     case BoundFunctionKind.RuntimeMapSourcePath:
                     case BoundFunctionKind.RuntimePathText:
                         EnsureRuntimeInput(currentType, function, expression.Line, expression.Column, path);
+                        _resolvedGenericCalls[target] = function;
                         currentType = function.ReturnType;
                         continue;
                     case BoundFunctionKind.RuntimeOpenFileAsync:
@@ -9230,28 +11576,42 @@ internal sealed partial class SemanticCompiler
                         continue;
                     case BoundFunctionKind.RuntimeRunProcess:
                     case BoundFunctionKind.RuntimeRunProcessToFile:
+                    case BoundFunctionKind.RuntimeCollectProcess:
+                    case BoundFunctionKind.RuntimeSpawnProcess:
+                    case BoundFunctionKind.RuntimeWaitProcess:
+                    case BoundFunctionKind.RuntimePollChildProcess:
+                    case BoundFunctionKind.RuntimeKillChildProcess:
+                    case BoundFunctionKind.RuntimeChildProcessId:
+                    case BoundFunctionKind.RuntimeProcessIdValue:
                     case BoundFunctionKind.RuntimeReadDirectory:
                     case BoundFunctionKind.RuntimeCreateDirectory:
                     case BoundFunctionKind.RuntimePathQuery:
+                    case BoundFunctionKind.RuntimePathAbsolute:
                     case BoundFunctionKind.RuntimeSyncFile:
                     case BoundFunctionKind.RuntimeAtomicReplaceFile:
+                    case BoundFunctionKind.RuntimeCreateExclusiveFile:
+                    case BoundFunctionKind.RuntimeRemoveFile:
                     case BoundFunctionKind.RuntimeRangeStream:
                         MarkFixedLengthCandidateRequiresGrowable(
                             expression.Source,
                             function.InputType,
                             currentType);
                         EnsureRuntimeInput(currentType, function, expression.Line, expression.Column, path);
+                        ValidateAdditionalFunctionArguments(
+                            function,
+                            target.Arguments,
+                            functions,
+                            bindings,
+                            allowReadIntCall,
+                            mutableBindings,
+                            path,
+                            target.Line,
+                            target.Column);
+                        _resolvedGenericCalls[target] = function;
                         currentType = function.ReturnType;
                         continue;
                     case BoundFunctionKind.RuntimeMouseEvents:
-                        EnsureRuntimeIntrinsicAllowed(
-                            function,
-                            allowReadIntCall,
-                            expression.Line,
-                            expression.Column,
-                            path);
                         EnsureRuntimeInput(currentType, function, expression.Line, expression.Column, path);
-                        ValidateMouseEventCapacityLiteral(expression.Source);
                         ValidateAdditionalFunctionArguments(
                             function,
                             target.Arguments,
@@ -9260,20 +11620,108 @@ internal sealed partial class SemanticCompiler
                             allowReadIntCall,
                             mutableBindings,
                             path);
+                        _resolvedGenericCalls[target] = function;
                         currentType = function.ReturnType;
                         continue;
+                    case BoundFunctionKind.RuntimeReadBytesAtAsync:
+                    case BoundFunctionKind.RuntimeWriteBytesAtAsync:
+                    case BoundFunctionKind.RuntimeSocketCompletionDequeue:
+                        EnsureRuntimeInput(currentType, function, expression.Line, expression.Column, path);
+                        ValidateAdditionalFunctionArguments(
+                            function,
+                            target.Arguments,
+                            functions,
+                            bindings,
+                            allowReadIntCall,
+                            mutableBindings,
+                            path);
+                        _resolvedGenericCalls[target] = function;
+                        currentType = AsyncCallType(function);
+                        continue;
                     case BoundFunctionKind.RuntimeSocketListen:
+                    case BoundFunctionKind.RuntimeReadBytesAt:
+                    case BoundFunctionKind.RuntimeWriteBytesAt:
                     case BoundFunctionKind.RuntimeSocketAccept:
                     case BoundFunctionKind.RuntimeSocketConnect:
                     case BoundFunctionKind.RuntimeSocketReceive:
+                    case BoundFunctionKind.RuntimeSocketReceiveAppend:
+                    case BoundFunctionKind.RuntimeSocketReceiveVectored:
+                    case BoundFunctionKind.RuntimeSocketPeek:
                     case BoundFunctionKind.RuntimeSocketSend:
+                    case BoundFunctionKind.RuntimeSocketSendRange:
+                    case BoundFunctionKind.RuntimeSocketSendVectored:
+                    case BoundFunctionKind.RuntimeSocketTryClone:
                     case BoundFunctionKind.RuntimeSocketSendText:
                     case BoundFunctionKind.RuntimeSocketShutdown:
                     case BoundFunctionKind.RuntimeSocketBindDatagram:
                     case BoundFunctionKind.RuntimeSocketLocalPort:
+                    case BoundFunctionKind.RuntimeSocketLocalEndpoint:
+                    case BoundFunctionKind.RuntimeSocketRemoteEndpoint:
+                    case BoundFunctionKind.RuntimeSocketSetNoDelay:
+                    case BoundFunctionKind.RuntimeSocketNoDelay:
+                    case BoundFunctionKind.RuntimeSocketSetKeepAlive:
+                    case BoundFunctionKind.RuntimeSocketKeepAlive:
+                    case BoundFunctionKind.RuntimeSocketSetLinger:
+                    case BoundFunctionKind.RuntimeSocketLinger:
+                    case BoundFunctionKind.RuntimeSocketSetReadTimeout:
+                    case BoundFunctionKind.RuntimeSocketReadTimeout:
+                    case BoundFunctionKind.RuntimeSocketSetWriteTimeout:
+                    case BoundFunctionKind.RuntimeSocketWriteTimeout:
                     case BoundFunctionKind.RuntimeSocketSendTo:
                     case BoundFunctionKind.RuntimeSocketReceiveFrom:
+                    case BoundFunctionKind.RuntimeSocketPeekFrom:
+                    case BoundFunctionKind.RuntimeSocketClose:
+                    case BoundFunctionKind.RuntimeSocketSetNonblocking:
+                    case BoundFunctionKind.RuntimeSocketPoll:
+                    case BoundFunctionKind.RuntimeSocketReactorWait:
+                    case BoundFunctionKind.RuntimeSocketCompletionCreate:
+                    case BoundFunctionKind.RuntimeSocketCompletionRegisterStream:
+                    case BoundFunctionKind.RuntimeSocketCompletionRemoveStream:
+                    case BoundFunctionKind.RuntimeSocketCompletionSubmit:
+                    case BoundFunctionKind.RuntimeSocketCompletionCancel:
+                    case BoundFunctionKind.RuntimeSocketCompletionClose:
+                    case BoundFunctionKind.RuntimeDiagnosticSessionStart:
+                    case BoundFunctionKind.RuntimeDiagnosticSessionClose:
+                    case BoundFunctionKind.RuntimeDnsLookup:
                         EnsureRuntimeInput(currentType, function, expression.Line, expression.Column, path);
+                        ValidateAdditionalFunctionArguments(
+                            function,
+                            target.Arguments,
+                            functions,
+                            bindings,
+                            allowReadIntCall,
+                            mutableBindings,
+                            path);
+                        _resolvedGenericCalls[target] = function;
+                        currentType = function.ReturnType;
+                        continue;
+                    case BoundFunctionKind.RuntimeDiagnosticSessionSnapshot:
+                        if (function.IsValueGeneric && function.SpecializedValue is null)
+                        {
+                            function = ResolveValueGenericSpecialization(
+                                function, currentType, target.CompileTimeValueArgument, target, lexicalFunctions: functions, capturedBindings: bindings);
+                        }
+                        EnsureRuntimeInput(currentType, function, expression.Line, expression.Column, path);
+                        ValidateAdditionalFunctionArguments(
+                            function,
+                            target.Arguments,
+                            functions,
+                            bindings,
+                            allowReadIntCall,
+                            mutableBindings,
+                            path);
+                        _resolvedGenericCalls[target] = function;
+                        currentType = function.ReturnType;
+                        continue;
+                    case BoundFunctionKind.RuntimeDiagnosticSessionTrack:
+                        if (function.GenericParameterName is not null
+                            && function.SpecializedType is null)
+                        {
+                            function = ResolveGenericFlowSpecialization(
+                                function, currentType, target, functions, bindings, allowReadIntCall);
+                        }
+                        EnsureRuntimeInput(currentType, function, expression.Line, expression.Column, path);
+                        EnsureMutableBorrowFlowSource(expression.Source, path, mutableBindings);
                         ValidateAdditionalFunctionArguments(
                             function,
                             target.Arguments,
@@ -9303,8 +11751,8 @@ internal sealed partial class SemanticCompiler
                             && function.SpecializedValue is null)
                         {
                             function = function.IsValueGeneric
-                                ? ResolveValueGenericSpecialization(function, currentType, target.CompileTimeValueArgument, target)
-                                : ResolveGenericSpecialization(function, currentType, functions, target);
+                                ? ResolveValueGenericSpecialization(function, currentType, target.CompileTimeValueArgument, target, lexicalFunctions: functions, capturedBindings: bindings)
+                                : ResolveGenericFlowSpecialization(function, currentType, target, functions, bindings, allowReadIntCall);
                         }
                         else if (target.CompileTimeValueArgument is not null)
                         {
@@ -9357,7 +11805,7 @@ internal sealed partial class SemanticCompiler
 
                         if (FunctionMovesOwnedHeapInput(function))
                         {
-                            EnsureOwnedParameterFlowSource(expression.Source, path);
+                            EnsureOwnedParameterFlowSource(expression.Source, path, bindings, receivesOriginalSource: i == 0);
                         }
 
                         if (FunctionMutablyBorrowsInput(function))
@@ -9377,6 +11825,10 @@ internal sealed partial class SemanticCompiler
                 }
             }
 
+            if (target.OpenImportCandidates is { Count: > 1 } candidates)
+            {
+                throw Error(target.Line, target.Column, ImportDiagnostics.AmbiguousSymbol(path, candidates));
+            }
             throw Error(target.Line, target.Column, $"unknown value-flow target '{path}'");
         }
 
@@ -9443,6 +11895,20 @@ internal sealed partial class SemanticCompiler
         return dynType;
     }
 
+    private bool IsExplicitDynTraitDispatchTarget(BoundType dynType, string path)
+    {
+        var separator = path.LastIndexOf('.');
+        if (separator < 0)
+        {
+            return false;
+        }
+
+        var requestedTrait = path[..separator];
+        var canonicalTrait = _types.GetDynTrait(dynType).TraitName;
+        var shortTrait = canonicalTrait[(canonicalTrait.LastIndexOf('.') + 1)..];
+        return requestedTrait == canonicalTrait || requestedTrait == shortTrait;
+    }
+
     private BoundType InferDynTraitDispatch(FlowTarget target, string path, BoundType dynType)
     {
         if (target.TypeArgument is not null
@@ -9459,9 +11925,7 @@ internal sealed partial class SemanticCompiler
         var separator = path.LastIndexOf('.');
         var requestedTrait = separator < 0 ? "" : path[..separator];
         var methodName = separator < 0 ? path : path[(separator + 1)..];
-        if (requestedTrait.Length > 0
-            && requestedTrait != trait.Name
-            && requestedTrait != CanonicalTraitName(trait))
+        if (requestedTrait.Length > 0 && !IsExplicitDynTraitDispatchTarget(dynType, path))
         {
             throw Error(target.Line, target.Column,
                 $"dyn {definition.TraitName} cannot dispatch '{path}'");
@@ -9511,18 +11975,25 @@ internal sealed partial class SemanticCompiler
                 $"trait '{CanonicalTraitName(trait)}' is not dyn-compatible because it declares associated types");
         }
         var incompatible = trait.Methods.FirstOrDefault(method =>
-            method.SelfOwnership != BoundFunctionInputOwnership.Default
-            || method.ReturnType != BoundType.Int);
+            !DynTraitPolicy.DynTraitMethodCompatible(
+                method.SelfOwnership == BoundFunctionInputOwnership.Default,
+                method.AdditionalParameters.Count != 0,
+                method.ReturnType == BoundType.Int));
         if (incompatible is not null)
         {
             throw Error(line, column,
                 $"trait method '{CanonicalTraitName(trait)}.{incompatible.Name}' is not dyn-compatible; "
-                + "the current dyn slice requires readonly self and an Int return type");
+                + "the current dyn slice requires readonly self, no additional parameters, and an Int return type");
         }
     }
 
     private static string CanonicalTraitName(BoundTraitDefinition trait) =>
-        trait.ModuleName.Length == 0 ? trait.Name : trait.ModuleName + "." + trait.Name;
+        CanonicalTraitName(trait.Name, trait.ModuleName);
+
+    private static string CanonicalTraitName(string name, string moduleName) =>
+        moduleName.Length == 0 || name.StartsWith(moduleName + ".", StringComparison.Ordinal)
+            ? name
+            : moduleName + "." + name;
 
     private bool TryInferContainerFlowTarget(
         FlowExpression expression,
@@ -9537,6 +12008,11 @@ internal sealed partial class SemanticCompiler
         out FlowResult result)
     {
         result = new FlowResult(BoundType.Unit, FlowEffect.None);
+
+        if ((path is "len" or "capacity") && _types.IsReference(currentType))
+        {
+            currentType = _types.GetReference(currentType).ElementType;
+        }
 
         if (IsFileWriterType(currentType) && path == "syncAsync")
         {
@@ -9723,6 +12199,15 @@ internal sealed partial class SemanticCompiler
                 isAsync ? _types.GetOrAddTask(returnType) : returnType,
                 FlowEffect.None);
             return true;
+        }
+
+        // Declared call targets take precedence over spelling-based container intrinsics.
+        if ((TryResolveInstanceMethod(currentType, path, functions, out var declaredFunction)
+                || TryGetFunction(path, functions, out declaredFunction))
+            && declaredFunction.IsVisibleFrom(_currentModuleName)
+            && declaredFunction.Kind is BoundFunctionKind.User or BoundFunctionKind.Native)
+        {
+            return false;
         }
 
         switch (path)
@@ -9933,10 +12418,6 @@ internal sealed partial class SemanticCompiler
                 result = new FlowResult(BoundType.Bool, FlowEffect.None);
                 return true;
             case "insert" or "remove" when _types.IsSet(currentType):
-                if (!isLast)
-                {
-                    throw Error(target.Line, target.Column, $"Set {path} must be the final value-flow target");
-                }
                 EnsureMutableContainerSource(expression.Source, path, mutableBindings);
                 ValidateSetElementArgument(target, functions, bindings, allowReadIntCall);
                 result = new FlowResult(BoundType.Bool, FlowEffect.None);
@@ -9954,6 +12435,10 @@ internal sealed partial class SemanticCompiler
                 if (target.Arguments.Count != 1)
                 {
                     throw Error(target.Line, target.Column, "Text byte expects one UIntSize index");
+                }
+                if (target.Arguments[0] is NumberExpression)
+                {
+                    ValidateNumericLiteralConversion(target.Arguments[0], BoundType.UIntSize, "UIntSize");
                 }
                 var byteIndexType = target.Arguments[0] is NumberExpression
                     ? BoundType.UIntSize
@@ -9974,6 +12459,10 @@ internal sealed partial class SemanticCompiler
                 }
                 foreach (var argument in target.Arguments)
                 {
+                    if (argument is NumberExpression)
+                    {
+                        ValidateNumericLiteralConversion(argument, BoundType.UIntSize, "UIntSize");
+                    }
                     var argumentType = argument is NumberExpression
                         ? BoundType.UIntSize
                         : InferExpression(argument, functions, bindings,
@@ -10091,9 +12580,7 @@ internal sealed partial class SemanticCompiler
                 {
                     return false;
                 }
-                if (currentType != BoundType.DynamicIntArray
-                    && !_types.IsDynamicArray(currentType)
-                    && !_types.IsBoundedArray(currentType))
+                if (!TryGetArrayPushElementType(currentType, out var expectedPushedType))
                 {
                     return false;
                 }
@@ -10103,31 +12590,51 @@ internal sealed partial class SemanticCompiler
                     throw Error(target.Line, target.Column, "push must be the final value-flow target");
                 }
 
-                EnsureMutableContainerSource(expression.Source, "push", mutableBindings);
+                EnsureMutableContainerSource(
+                    expression.Source,
+                    "push",
+                    mutableBindings,
+                    allowProjection: true);
 
                 if (target.Arguments.Count != 1)
                 {
                     throw Error(target.Line, target.Column, "push expects exactly one argument");
                 }
 
-                var expectedPushedType = currentType == BoundType.DynamicIntArray
-                    ? BoundType.Int
-                    : _types.IsBoundedArray(currentType)
-                        ? _types.GetBoundedArray(currentType).ElementType
-                    : _types.GetDynamicArray(currentType).ElementType;
                 var pushedArgument = target.Arguments[0];
                 var pushedType = InferContextualValue(
                     pushedArgument,
                     expectedPushedType,
                     functions,
                     bindings,
-                    allowReadIntCall);
+                    allowReadIntCall,
+                    mutableBindings);
+                RejectDeferredTextStorage(pushedArgument, pushedType, "in array elements");
                 if (pushedType != expectedPushedType)
                 {
                     throw Error(
                         target.Arguments[0].Line,
                         target.Arguments[0].Column,
                         $"push expects {FormatType(expectedPushedType)}, got {FormatType(pushedType)}");
+                }
+                MarkFixedLengthCandidateRequiresGrowable(pushedArgument, expectedPushedType, pushedType);
+                if (_types.ContainsOwnedStorage(expectedPushedType))
+                {
+                    RejectBorrowedOwnedStorageTransfers(
+                        GetOwnedStorageTransferSourceNames(
+                            pushedArgument,
+                            bindings,
+                            expectedPushedType),
+                        pushedArgument.Line,
+                        pushedArgument.Column,
+                        "owned container storage");
+                }
+                if (TypeCanCarryBorrowedTextOrigin(expectedPushedType)
+                    && TryGetBorrowOriginReceiverBinding(expression.Source, bindings, out var receiver))
+                {
+                    CaptureLoopBorrowStore(receiver, pushedArgument, bindings, functions);
+                    if (TryGetBorrowedTextCallOrigins(pushedArgument, functions, bindings, out var storedOrigins))
+                        UnionBorrowOriginCarrier(_activeBorrowedTextOrigins, receiver, storedOrigins);
                 }
                 result = new FlowResult(BoundType.Unit, FlowEffect.None);
                 return true;
@@ -10155,6 +12662,7 @@ internal sealed partial class SemanticCompiler
                     functions,
                     bindings,
                     allowReadIntCall);
+                RejectDeferredTextStorage(target.Arguments[0], dequeArgumentType, "in deque elements");
                 if (dequeArgumentType != dequeElementType)
                 {
                     throw Error(target.Arguments[0].Line, target.Arguments[0].Column,
@@ -10251,6 +12759,40 @@ internal sealed partial class SemanticCompiler
                             : _types.GetDictionary(currentType).ValueType;
                 result = new FlowResult(takenType, FlowEffect.None);
                 return true;
+            case "exchange":
+                if (currentType != BoundType.DynamicIntArray
+                    && (!_types.IsDynamicArray(currentType)
+                        || _types.IsBinaryHeap(currentType)
+                        || _types.IsDeque(currentType)))
+                {
+                    return false;
+                }
+                if (!isLast)
+                {
+                    throw Error(target.Line, target.Column, "exchange must be the final value-flow target");
+                }
+                EnsureMutableContainerSource(expression.Source, "exchange", mutableBindings, allowProjection: true);
+                if (target.Arguments.Count != 2)
+                {
+                    throw Error(target.Line, target.Column, "exchange expects exactly two Int indices");
+                }
+                foreach (var argument in target.Arguments)
+                {
+                    var argumentType = InferExpression(
+                        argument,
+                        functions,
+                        bindings,
+                        allowPrintCall: false,
+                        allowReadIntCall,
+                        allowFlowBindingTarget: false);
+                    if (argumentType != BoundType.Int)
+                    {
+                        throw Error(argument.Line, argument.Column, "exchange indices must be Int");
+                    }
+                }
+                _containerIntrinsics[target] = ContainerIntrinsicKind.ArrayExchange;
+                result = new FlowResult(BoundType.Unit, FlowEffect.None);
+                return true;
             case "append":
                 if (currentType != BoundType.DynamicIntArray)
                 {
@@ -10281,6 +12823,7 @@ internal sealed partial class SemanticCompiler
                     throw Error(target.Arguments[0].Line, target.Arguments[0].Column, "append expects an Int value");
                 }
 
+                MarkFixedLengthCandidateRequiresGrowableOperation(expression.Source);
                 result = new FlowResult(BoundType.DynamicIntArray, FlowEffect.None);
                 return true;
             case "put" or "putIfAbsent":
@@ -10344,6 +12887,10 @@ internal sealed partial class SemanticCompiler
                         throw Error(argument.Line, argument.Column,
                             $"{path} expects {FormatType(putKeyType)} key and {FormatType(putValueType)} value arguments");
                     }
+                    RejectDeferredTextStorage(
+                        argument,
+                        argumentType,
+                        argumentIndex == 0 ? "in dictionary keys" : "in dictionary values");
                 }
 
                 result = new FlowResult(path == "putIfAbsent" ? BoundType.Bool : BoundType.Unit, FlowEffect.None);
@@ -10389,6 +12936,7 @@ internal sealed partial class SemanticCompiler
                     }
                 }
 
+                MarkFixedLengthCandidateRequiresGrowableOperation(expression.Source);
                 result = new FlowResult(currentType, FlowEffect.None);
                 return true;
             default:
@@ -10454,6 +13002,10 @@ internal sealed partial class SemanticCompiler
                 throw Error(argument.Line, argument.Column,
                     $"Set element must be {FormatType(expected)}, got {FormatType(actual)}");
             }
+            if (setTarget.Path.Count == 1 && setTarget.Path[0] == "insert")
+            {
+                RejectDeferredTextStorage(argument, actual, "in set elements");
+            }
         }
     }
 
@@ -10518,6 +13070,11 @@ internal sealed partial class SemanticCompiler
 
         EnsureFunctionVisible(function, expression.Line, expression.Column);
         EnsureAsyncRuntimeCallable(function, expression.Line, expression.Column, path);
+        if (string.Equals(function.Name, "sys.input.mouse.source", StringComparison.Ordinal)
+            && expression.Arguments.Count > 0)
+        {
+            ValidateMouseEventCapacityLiteral(expression.Arguments[0]);
+        }
 
         if (expression.Arguments.Count == 0
             && (function.Kind == BoundFunctionKind.RuntimePrintLine
@@ -10545,7 +13102,8 @@ internal sealed partial class SemanticCompiler
                 allowPrintCall: false,
                 allowReadIntCall,
                 allowFlowBindingTarget: false);
-            if (printerKind == BoundFunctionKind.RuntimePrintErrorLine
+            if ((printerKind is BoundFunctionKind.RuntimePrintError
+                or BoundFunctionKind.RuntimePrintErrorLine)
                 && valueType != BoundType.Text)
             {
                 throw Error(
@@ -10554,7 +13112,8 @@ internal sealed partial class SemanticCompiler
                     $"{path} expects Text but received {FormatType(valueType)}");
             }
             EnsureDisplayable(valueType, expression.Arguments[0].Line, expression.Arguments[0].Column, path);
-            if (printerKind == BoundFunctionKind.RuntimePrintErrorLine)
+            if (printerKind is BoundFunctionKind.RuntimePrintError
+                or BoundFunctionKind.RuntimePrintErrorLine)
             {
                 _resolvedGenericCalls[expression] = function;
             }
@@ -10624,6 +13183,10 @@ internal sealed partial class SemanticCompiler
                     throw Error(expression.Line, expression.Column,
                         $"{path} expects [UInt8; ~] but received {FormatType(byteOwnerType)}");
                 }
+                MarkFixedLengthCandidateRequiresGrowable(
+                    expression.Arguments[0],
+                    function.InputType,
+                    byteOwnerType);
                 return function.ReturnType;
             case BoundFunctionKind.RuntimeMapSourcePath:
             case BoundFunctionKind.RuntimePathText:
@@ -10645,6 +13208,7 @@ internal sealed partial class SemanticCompiler
                 {
                     EnsureRuntimeInput(sourcePathType, function, expression.Arguments[0].Line, expression.Arguments[0].Column, path);
                 }
+                _resolvedGenericCalls[expression] = function;
                 return function.ReturnType;
             case BoundFunctionKind.RuntimeOpenFileAsync:
             case BoundFunctionKind.RuntimeOpenWriteFileAsync:
@@ -10664,20 +13228,45 @@ internal sealed partial class SemanticCompiler
                 return AsyncCallType(function);
             case BoundFunctionKind.RuntimeRunProcess:
             case BoundFunctionKind.RuntimeRunProcessToFile:
+            case BoundFunctionKind.RuntimeCollectProcess:
+            case BoundFunctionKind.RuntimeSpawnProcess:
+            case BoundFunctionKind.RuntimeWaitProcess:
+            case BoundFunctionKind.RuntimePollChildProcess:
+            case BoundFunctionKind.RuntimeKillChildProcess:
+            case BoundFunctionKind.RuntimeChildProcessId:
+            case BoundFunctionKind.RuntimeProcessIdValue:
             case BoundFunctionKind.RuntimeSyncFile:
             case BoundFunctionKind.RuntimeAtomicReplaceFile:
-                if (expression.Arguments.Count != 1)
+            case BoundFunctionKind.RuntimeCreateExclusiveFile:
+            case BoundFunctionKind.RuntimeRemoveFile:
+                var processRequestArgumentCount = 1 + (function.AdditionalParameters?.Count ?? 0);
+                if (expression.Arguments.Count != processRequestArgumentCount)
                 {
-                    throw Error(expression.Line, expression.Column, $"{path} expects exactly one request");
+                    throw Error(expression.Line, expression.Column,
+                        processRequestArgumentCount == 1
+                            ? $"{path} expects exactly one request"
+                            : $"{path} expects {processRequestArgumentCount} argument(s)");
                 }
                 var argvType = InferExpression(
                     expression.Arguments[0], functions, bindings,
                     allowPrintCall: false, allowReadIntCall, allowFlowBindingTarget: false);
                 EnsureRuntimeInput(argvType, function, expression.Arguments[0].Line, expression.Arguments[0].Column, path);
+                ValidateAdditionalFunctionArguments(
+                    function,
+                    expression.Arguments.Skip(1).ToArray(),
+                    functions,
+                    bindings,
+                    allowReadIntCall,
+                    mutableBindings,
+                    path,
+                    expression.Line,
+                    expression.Column);
+                _resolvedGenericCalls[expression] = function;
                 return function.ReturnType;
             case BoundFunctionKind.RuntimeReadDirectory:
             case BoundFunctionKind.RuntimeCreateDirectory:
             case BoundFunctionKind.RuntimePathQuery:
+            case BoundFunctionKind.RuntimePathAbsolute:
             case BoundFunctionKind.RuntimeRangeStream:
                 if (expression.Arguments.Count != 1)
                 {
@@ -10731,8 +13320,16 @@ internal sealed partial class SemanticCompiler
                 }
 
                 return BoundType.Unit;
-            case BoundFunctionKind.RuntimeNowMillis:
             case BoundFunctionKind.RuntimePathStyle:
+                if (expression.Arguments.Count != 0)
+                {
+                    throw Error(expression.Line, expression.Column, $"{path} does not accept arguments");
+                }
+
+                return function.ReturnType;
+            case BoundFunctionKind.RuntimeNowMillis:
+            case BoundFunctionKind.RuntimeUtcNowMillis:
+            case BoundFunctionKind.RuntimeMonotonicSuspendPolicy:
             case BoundFunctionKind.RuntimeParallelWorkers:
             case BoundFunctionKind.RuntimeParallelPeakWorkers:
             case BoundFunctionKind.RuntimeReadStandardInputSourceText:
@@ -10758,15 +13355,14 @@ internal sealed partial class SemanticCompiler
 
                 return function.ReturnType;
             case BoundFunctionKind.RuntimeMouseEvents:
-                EnsureRuntimeIntrinsicAllowed(function, allowReadIntCall, expression.Line, expression.Column, path);
-                if (expression.Arguments.Count != 2)
+                if (expression.Arguments.Count != 1)
                 {
                     throw Error(
                         expression.Line,
                         expression.Column,
-                        $"{path} expects capacity and overflow arguments");
+                        $"{path} expects exactly one Source argument");
                 }
-                var capacityType = InferExpression(
+                var mouseSourceType = InferExpression(
                     expression.Arguments[0],
                     functions,
                     bindings,
@@ -10775,20 +13371,12 @@ internal sealed partial class SemanticCompiler
                     allowFlowBindingTarget: false,
                     mutableBindings: mutableBindings);
                 EnsureRuntimeInput(
-                    capacityType,
+                    mouseSourceType,
                     function,
                     expression.Arguments[0].Line,
                     expression.Arguments[0].Column,
                     path);
-                ValidateMouseEventCapacityLiteral(expression.Arguments[0]);
-                ValidateAdditionalFunctionArguments(
-                    function,
-                    expression.Arguments.Skip(1).ToArray(),
-                    functions,
-                    bindings,
-                    allowReadIntCall,
-                    mutableBindings,
-                    path);
+                _resolvedGenericCalls[expression] = function;
                 return function.ReturnType;
             case BoundFunctionKind.RuntimeSleep:
                 if (expression.Arguments.Count != 1)
@@ -10813,17 +13401,88 @@ internal sealed partial class SemanticCompiler
             case BoundFunctionKind.RuntimeWriteScalar:
                 return InferGenericCallExpression(
                     expression, function, functions, bindings, allowReadIntCall);
+            case BoundFunctionKind.RuntimeReadBytesAtAsync:
+            case BoundFunctionKind.RuntimeWriteBytesAtAsync:
+            case BoundFunctionKind.RuntimeSocketCompletionDequeue:
+                var fileArgumentCount = 1 + (function.AdditionalParameters?.Count ?? 0);
+                if (expression.Arguments.Count != fileArgumentCount)
+                {
+                    throw Error(
+                        expression.Line,
+                        expression.Column,
+                        $"{path} expects {fileArgumentCount} argument(s)");
+                }
+                var fileOwnerType = InferExpression(
+                    expression.Arguments[0],
+                    functions,
+                    bindings,
+                    allowPrintCall: false,
+                    allowReadIntCall,
+                    allowFlowBindingTarget: false,
+                    mutableBindings: mutableBindings);
+                EnsureRuntimeInput(
+                    fileOwnerType,
+                    function,
+                    expression.Arguments[0].Line,
+                    expression.Arguments[0].Column,
+                    path);
+                ValidateAdditionalFunctionArguments(
+                    function,
+                    expression.Arguments.Skip(1).ToArray(),
+                    functions,
+                    bindings,
+                    allowReadIntCall,
+                    mutableBindings,
+                    path);
+                _resolvedGenericCalls[expression] = function;
+                return AsyncCallType(function);
             case BoundFunctionKind.RuntimeSocketListen:
+            case BoundFunctionKind.RuntimeReadBytesAt:
+            case BoundFunctionKind.RuntimeWriteBytesAt:
             case BoundFunctionKind.RuntimeSocketAccept:
             case BoundFunctionKind.RuntimeSocketConnect:
             case BoundFunctionKind.RuntimeSocketReceive:
+            case BoundFunctionKind.RuntimeSocketReceiveAppend:
+            case BoundFunctionKind.RuntimeSocketReceiveVectored:
+            case BoundFunctionKind.RuntimeSocketPeek:
             case BoundFunctionKind.RuntimeSocketSend:
+            case BoundFunctionKind.RuntimeSocketSendRange:
+            case BoundFunctionKind.RuntimeSocketSendVectored:
+            case BoundFunctionKind.RuntimeSocketTryClone:
             case BoundFunctionKind.RuntimeSocketSendText:
             case BoundFunctionKind.RuntimeSocketShutdown:
             case BoundFunctionKind.RuntimeSocketBindDatagram:
             case BoundFunctionKind.RuntimeSocketLocalPort:
+            case BoundFunctionKind.RuntimeSocketLocalEndpoint:
+            case BoundFunctionKind.RuntimeSocketRemoteEndpoint:
+            case BoundFunctionKind.RuntimeSocketSetNoDelay:
+            case BoundFunctionKind.RuntimeSocketNoDelay:
+            case BoundFunctionKind.RuntimeSocketSetKeepAlive:
+            case BoundFunctionKind.RuntimeSocketKeepAlive:
+            case BoundFunctionKind.RuntimeSocketSetLinger:
+            case BoundFunctionKind.RuntimeSocketLinger:
+            case BoundFunctionKind.RuntimeSocketSetReadTimeout:
+            case BoundFunctionKind.RuntimeSocketReadTimeout:
+            case BoundFunctionKind.RuntimeSocketSetWriteTimeout:
+            case BoundFunctionKind.RuntimeSocketWriteTimeout:
             case BoundFunctionKind.RuntimeSocketSendTo:
             case BoundFunctionKind.RuntimeSocketReceiveFrom:
+            case BoundFunctionKind.RuntimeSocketPeekFrom:
+            case BoundFunctionKind.RuntimeSocketClose:
+            case BoundFunctionKind.RuntimeSocketSetNonblocking:
+            case BoundFunctionKind.RuntimeSocketPoll:
+            case BoundFunctionKind.RuntimeSocketReactorWait:
+            case BoundFunctionKind.RuntimeSocketCompletionCreate:
+            case BoundFunctionKind.RuntimeSocketCompletionRegisterStream:
+            case BoundFunctionKind.RuntimeSocketCompletionRemoveStream:
+            case BoundFunctionKind.RuntimeSocketCompletionSubmit:
+            case BoundFunctionKind.RuntimeSocketCompletionCancel:
+            case BoundFunctionKind.RuntimeSocketCompletionClose:
+            case BoundFunctionKind.RuntimeDiagnosticSessionStart:
+            case BoundFunctionKind.RuntimeDiagnosticSessionTrack:
+            case BoundFunctionKind.RuntimeDiagnosticSessionSnapshot:
+            case BoundFunctionKind.RuntimeDiagnosticSessionClose:
+            case BoundFunctionKind.RuntimeDnsLookup:
                 var socketArgumentCount = 1 + (function.AdditionalParameters?.Count ?? 0);
                 if (expression.Arguments.Count != socketArgumentCount)
                 {
@@ -10909,6 +13568,14 @@ internal sealed partial class SemanticCompiler
                         throw Error(expression.Line, expression.Column,
                             $"method '{path}' cannot receive {FormatType(receiverType.Value)}");
                     }
+                    ValidatePrimaryFunctionCallArgument(
+                        new NameExpression(receiverName, expression.Line, expression.Column),
+                        function,
+                        function.InputType.Value,
+                        receiverType.Value,
+                        bindings,
+                        mutableBindings,
+                        path);
                     ValidateAdditionalFunctionArguments(
                         function,
                         expression.Arguments,
@@ -10922,12 +13589,63 @@ internal sealed partial class SemanticCompiler
                     // that semantic result for code generation and reachability
                     // analysis just like generic and runtime calls.
                     _resolvedGenericCalls[expression] = function;
+                    _resolvedInstanceCallReceivers[expression] = receiverName;
                     return AsyncCallType(function);
                 }
 
-                return InferUserCallExpression(expression, function, functions, bindings, allowReadIntCall, mutableBindings, path);
+                var callType = InferUserCallExpression(
+                    expression, function, functions, bindings, allowReadIntCall, mutableBindings, path);
+                // Code generation and reachability must use the declaration
+                // selected in the caller's module, including namespaced main.
+                _resolvedGenericCalls[expression] = function;
+                return callType;
             default:
                 throw Error(expression.Line, expression.Column, $"unsupported function kind '{function.Kind}'");
+        }
+    }
+
+    private BoundFunction ResolveGenericFlowSpecialization(
+        BoundFunction template, BoundType inputType, FlowTarget target,
+        IReadOnlyDictionary<string, BoundFunction> functions,
+        IReadOnlyDictionary<string, BoundType> bindings, bool allowReadIntCall)
+    {
+        var names = GenericParameterNames(template);
+        var inferred = new Dictionary<string, BoundType>(StringComparer.Ordinal);
+        if (target.TypeArgument is { } explicitType)
+            inferred[names[0]] = ParseType(explicitType, target.Line, target.Column);
+        InferGenericArgument(template.InputTypeTemplate, template.InputType, inputType,
+            template, inferred, target.Line, target.Column);
+        var parameters = template.AdditionalParameters ?? [];
+        if (target.Arguments.Count != parameters.Count)
+            throw Error(target.Line, target.Column,
+                $"generic function '{template.Name}' expects {parameters.Count} additional argument(s)");
+        for (var index = 0; index < parameters.Count; index++)
+        {
+            var argument = target.Arguments[index];
+            var parameter = parameters[index];
+            InferGenericCallArgument(template, parameter.TypeTemplate, parameter.Type,
+                argument, inferred, functions, bindings, allowReadIntCall);
+        }
+        var missing = names.FirstOrDefault(name => !inferred.ContainsKey(name));
+        if (missing is not null)
+            throw Error(target.Line, target.Column,
+                $"generic function '{template.Name}' cannot infer type parameter '{missing}'");
+        var specialization = ResolveGenericSpecialization(template, inferred[names[0]], functions,
+            target, specializedInputType: inputType, explicitGenericTypes: inferred, capturedBindings: bindings);
+        RequireDiagnosticTrackTaskSpecialization(specialization, target.Line, target.Column);
+        return specialization;
+    }
+
+    private void RequireDiagnosticTrackTaskSpecialization(
+        BoundFunction function,
+        int line,
+        int column)
+    {
+        if (function.Kind == BoundFunctionKind.RuntimeDiagnosticSessionTrack
+            && (function.SpecializedType is not { } specializedType || !_types.IsTask(specializedType)))
+        {
+            throw Error(line, column,
+                "DiagnosticSession.track<T> requires T to be Task<U>; the moved owner is not consumed on rejection");
         }
     }
 
@@ -10947,40 +13665,15 @@ internal sealed partial class SemanticCompiler
 
         var inferredTypes = new Dictionary<string, BoundType>(StringComparer.Ordinal);
         var parameterNames = GenericParameterNames(template);
-        var actualType = InferExpression(
-            expression.Arguments[0],
-            functions,
-            bindings,
-            allowPrintCall: false,
-            allowReadIntCall,
-            allowFlowBindingTarget: false);
-        InferGenericArgument(
-            template.InputTypeTemplate,
-            template.InputType,
-            actualType,
-            template,
-            inferredTypes,
-            expression.Arguments[0].Line,
-            expression.Arguments[0].Column);
+        InferGenericCallArgument(template, template.InputTypeTemplate, template.InputType,
+            expression.Arguments[0], inferredTypes, functions, bindings, allowReadIntCall);
         var additionalParameters = template.AdditionalParameters ?? [];
         for (var index = 0; index < additionalParameters.Count; index++)
         {
             var argument = expression.Arguments[index + 1];
-            var argumentType = InferExpression(
-                argument,
-                functions,
-                bindings,
-                allowPrintCall: false,
-                allowReadIntCall,
-                allowFlowBindingTarget: false);
-            InferGenericArgument(
-                additionalParameters[index].TypeTemplate,
-                additionalParameters[index].Type,
-                argumentType,
-                template,
-                inferredTypes,
-                argument.Line,
-                argument.Column);
+            var parameter = additionalParameters[index];
+            InferGenericCallArgument(template, parameter.TypeTemplate, parameter.Type,
+                argument, inferredTypes, functions, bindings, allowReadIntCall);
         }
         var missing = parameterNames.FirstOrDefault(parameter => !inferredTypes.ContainsKey(parameter));
         if (missing is not null)
@@ -10993,7 +13686,7 @@ internal sealed partial class SemanticCompiler
             inferredTypes[parameterNames[0]],
             functions,
             expression,
-            explicitGenericTypes: inferredTypes);
+            explicitGenericTypes: inferredTypes, capturedBindings: bindings);
         return InferUserCallExpression(
             expression,
             specialization,
@@ -11002,6 +13695,38 @@ internal sealed partial class SemanticCompiler
             allowReadIntCall,
             mutableBindings: null,
             template.Name);
+    }
+
+    private void InferGenericCallArgument(
+        BoundFunction template,
+        string? typeTemplate,
+        BoundType? parameterType,
+        Expression argument,
+        Dictionary<string, BoundType> inferred,
+        IReadOnlyDictionary<string, BoundFunction> functions,
+        IReadOnlyDictionary<string, BoundType> bindings,
+        bool allowReadIntCall)
+    {
+        var names = GenericParameterNames(template);
+        BoundType? contextualType = null;
+        if (typeTemplate is not null
+            && names.Where(name => TypeSyntaxReferencesParameter(typeTemplate, name)).All(inferred.ContainsKey))
+        {
+            contextualType = ParseSpecializedFunctionType(typeTemplate, inferred, argument.Line, argument.Column);
+        }
+        else if (typeTemplate is null && parameterType is { } declaredType && names.All(inferred.ContainsKey))
+        {
+            contextualType = SubstituteGenericType(declaredType, template, inferred);
+        }
+        var actualType = contextualType is { } expectedType
+            ? InferContextualValue(argument, expectedType, functions, bindings, allowReadIntCall)
+            : InferExpression(argument, functions, bindings, allowPrintCall: false,
+                allowReadIntCall, allowFlowBindingTarget: false);
+        InferGenericArgument(typeTemplate, parameterType, actualType, template, inferred,
+            argument.Line, argument.Column);
+        // Revalidation uses the resulting environment for compatibility, but
+        // cannot make an argument's own type anchor retrospectively redundant.
+        _inferredGenericCallArguments.Add(argument);
     }
 
     private void InferGenericArgument(
@@ -11045,8 +13770,22 @@ internal sealed partial class SemanticCompiler
         BoundType? explicitSecondaryType = null,
         BoundType? explicitTertiaryType = null,
         IReadOnlyDictionary<string, BoundType>? explicitGenericTypes = null,
-        bool validateSpecialization = true)
+        bool validateSpecialization = true,
+        IReadOnlyDictionary<string, BoundType>? capturedBindings = null)
     {
+        if (template.Kind == BoundFunctionKind.RuntimeDiagnosticSessionTrack
+            && !_types.IsTask(actualType))
+        {
+            var (line, column) = callSite switch
+            {
+                FlowTarget target => (target.Line, target.Column),
+                Expression expression => (expression.Line, expression.Column),
+                _ => throw new InvalidOperationException("Task tracking specialization requires a source call site.")
+            };
+            throw Error(line, column,
+                "DiagnosticSession.track<T> requires T to be Task<U>; the moved owner is not consumed on rejection");
+        }
+
         var genericParameterNames = GenericParameterNames(template);
         var specializedGenericTypes = new Dictionary<string, BoundType>(StringComparer.Ordinal);
         if (genericParameterNames.Count > 0)
@@ -11077,8 +13816,7 @@ internal sealed partial class SemanticCompiler
             throw new SollangException(
                 $"generic file {operation} supports Bool, CodePoint, and fixed-width numeric scalars; got {FormatType(actualType)}");
         }
-        if (actualType is BoundType.Unit
-            or BoundType.IntSlice
+        if (actualType is BoundType.IntSlice
             or BoundType.StaticIntArray
             or BoundType.DynamicIntArray
             or BoundType.IntDictionaryView
@@ -11088,9 +13826,9 @@ internal sealed partial class SemanticCompiler
                 $"generic function '{template.Name}' does not yet support {FormatType(actualType)} specialization");
         }
 
-        BoundFunction? traitImplementation = null;
+        BoundTraitImplementation? traitImplementation = null;
         if (template.GenericTraitBound is { } traitBound
-            && !TryFindTraitImplementation(functions, traitBound, actualType, out traitImplementation))
+            && !TryFindTraitImplementation(traitBound, actualType, out traitImplementation))
         {
             throw new SollangException(
                 $"type {FormatType(actualType)} does not implement trait '{traitBound}' required by '{template.Name}'");
@@ -11101,14 +13839,14 @@ internal sealed partial class SemanticCompiler
             {
                 continue;
             }
-            BoundFunction? parameterTraitImplementation = null;
+            BoundTraitImplementation? parameterTraitImplementation = null;
             string? parameterTraitName = null;
             foreach (var constraint in parameter.Constraints)
             {
                 if (constraint.TraitName is { } requiredTrait && requiredTrait != "Int")
                 {
                     parameterTraitName = requiredTrait;
-                    if (!TryFindTraitImplementation(functions, requiredTrait, parameterType, out parameterTraitImplementation))
+                    if (!TryFindTraitImplementation(requiredTrait, parameterType, out parameterTraitImplementation))
                     {
                         throw new SollangException(
                             $"type {FormatType(parameterType)} does not implement trait '{requiredTrait}' required by '{template.Name}'");
@@ -11220,9 +13958,13 @@ internal sealed partial class SemanticCompiler
             throw new InvalidOperationException("generic specialization requires bound functions");
         }
 
-        if (!_boundFunctions.TryGetValue(specializedName, out var specialization))
+        var storageKey = SpecializationStorageKey(template, specializedName);
+        var signatureTypes = LexicalGenericTypeArguments(template);
+        foreach (var (name, type) in specializedGenericTypes)
+            signatureTypes[name] = type;
+        if (!_boundFunctions.TryGetValue(storageKey, out var specialization))
         {
-            specialization = template with
+            specialization = CloneGenericFunctionSyntax(template) with
             {
                 Name = specializedName,
                 Kind = template.Kind == BoundFunctionKind.User
@@ -11232,18 +13974,18 @@ internal sealed partial class SemanticCompiler
                 InputType = template.InputTypeTemplate is null
                     ? template.InputType is null ? null : specializedInputType ?? actualType
                     : ParseSpecializedFunctionType(
-                        template.InputTypeTemplate, specializedGenericTypes, template.Line, template.Column),
+                        template.InputTypeTemplate, signatureTypes, template.Line, template.Column),
                 ReturnType = template.ReturnTypeTemplate is null
                     ? SubstituteGenericType(template.ReturnType, template, specializedGenericTypes)
                     : ParseSpecializedFunctionType(
-                        template.ReturnTypeTemplate, specializedGenericTypes, template.Line, template.Column),
+                        template.ReturnTypeTemplate, signatureTypes, template.Line, template.Column),
                 AdditionalParameters = (template.AdditionalParameters ?? [])
                     .Select(parameter => parameter with
                     {
                         Type = parameter.TypeTemplate is null
                             ? SubstituteGenericType(parameter.Type, template, specializedGenericTypes)
                             : ParseSpecializedFunctionType(
-                                parameter.TypeTemplate, specializedGenericTypes, parameter.Line, parameter.Column)
+                                parameter.TypeTemplate, signatureTypes, parameter.Line, parameter.Column)
                     })
                     .ToArray(),
                 AdditionalBlockParameters = (template.AdditionalBlockParameters ?? [])
@@ -11257,32 +13999,105 @@ internal sealed partial class SemanticCompiler
                         ? null
                         : SubstituteGenericType(template.BlockInputType.Value, template, specializedGenericTypes)
                     : ParseSpecializedFunctionType(
-                        template.BlockInputTypeTemplate, specializedGenericTypes, template.Line, template.Column),
+                        template.BlockInputTypeTemplate, signatureTypes, template.Line, template.Column),
                 BlockResultType = template.BlockResultTypeTemplate is null
                     ? template.BlockResultType
                     : ParseSpecializedFunctionType(
-                        template.BlockResultTypeTemplate, specializedGenericTypes, template.Line, template.Column),
+                        template.BlockResultTypeTemplate, signatureTypes, template.Line, template.Column),
                 StreamElementType = template.StreamElementTypeTemplate is null
                     ? template.StreamElementType
                     : ParseSpecializedFunctionType(
-                        template.StreamElementTypeTemplate, specializedGenericTypes, template.Line, template.Column),
+                        template.StreamElementTypeTemplate, signatureTypes, template.Line, template.Column),
                 SpecializedType = actualType,
                 SpecializedSecondaryType = inferredSecondaryType,
                 SpecializedTertiaryType = inferredTertiaryType,
                 SpecializedGenericTypes = specializedGenericTypes
             };
-            _boundFunctions.Add(specializedName, specialization);
+            specialization = CompleteLexicalSpecialization(specialization);
+            _boundFunctions.Add(storageKey, specialization);
             if (validateSpecialization
                 && specialization.Kind is (BoundFunctionKind.User or BoundFunctionKind.UserBlock)
                 && _validatingGenericSpecializations.Add(specialization))
             {
-                ValidateGenericSpecialization(specialization, _boundFunctions);
+                ValidateGenericSpecialization(specialization,
+                    template.IsLocal ? functions : _boundFunctions, template.IsLocal ? capturedBindings : null);
             }
         }
 
         _resolvedGenericCalls[callSite] = specialization;
         return specialization;
     }
+
+    private static BoundFunction CloneGenericFunctionSyntax(BoundFunction template) => template with
+    {
+        Body = SyntaxCloner.Clone(template.Body),
+        BlockBody = template.BlockBody.Select(statement => SyntaxCloner.Clone(statement)!).ToArray(),
+        LocalFunctions = template.LocalFunctions.ToDictionary(
+            pair => pair.Key, pair => CloneGenericFunctionSyntax(pair.Value), StringComparer.Ordinal)
+    };
+
+    private static void BindLexicalChildren(BoundFunction parent)
+    {
+        foreach (var child in parent.LocalFunctions.Values)
+        {
+            child.LexicalParent = parent;
+            BindLexicalChildren(child);
+        }
+    }
+
+    private Dictionary<string, BoundType> LexicalGenericTypeArguments(BoundFunction function)
+    {
+        var context = function.LexicalParent is { } parent
+            ? LexicalGenericTypeArguments(parent)
+            : new Dictionary<string, BoundType>(StringComparer.Ordinal);
+        foreach (var (name, type) in function.SpecializedGenericTypes ?? new Dictionary<string, BoundType>())
+            context[name] = type;
+        if (function.GenericParameterName is { } primary && function.SpecializedType is { } primaryType)
+            context[primary] = primaryType;
+        if (function.SecondaryGenericParameterName is { } secondary && function.SpecializedSecondaryType is { } secondaryType)
+            context[secondary] = secondaryType;
+        if (function.TertiaryGenericParameterName is { } tertiary && function.SpecializedTertiaryType is { } tertiaryType)
+            context[tertiary] = tertiaryType;
+        return context;
+    }
+
+    private BoundFunction CompleteLexicalSpecialization(BoundFunction parent)
+    {
+        var context = LexicalGenericTypeArguments(parent);
+        var children = new Dictionary<string, BoundFunction>(StringComparer.Ordinal);
+        foreach (var (name, child) in parent.LocalFunctions)
+        {
+            var ownParameters = GenericParameterNames(child);
+            BoundType? Resolve(string? syntax, BoundType? current) =>
+                syntax is not null && !TypeSyntaxReferencesAnyParameter(syntax, ownParameters)
+                    ? ParseSpecializedFunctionType(syntax, context, child.Line, child.Column)
+                    : current;
+            var local = child with
+            {
+                InputType = Resolve(child.InputTypeTemplate, child.InputType),
+                ReturnType = Resolve(child.ReturnTypeTemplate, child.ReturnType)!.Value,
+                BlockInputType = Resolve(child.BlockInputTypeTemplate, child.BlockInputType),
+                BlockResultType = Resolve(child.BlockResultTypeTemplate, child.BlockResultType),
+                StreamElementType = Resolve(child.StreamElementTypeTemplate, child.StreamElementType),
+                AdditionalParameters = child.AdditionalParameters?.Select(parameter => parameter with
+                {
+                    Type = Resolve(parameter.TypeTemplate, parameter.Type)!.Value
+                }).ToArray()
+            };
+            local.LexicalParent = parent;
+            if (local.GenericParameterName is null)
+                local = CompleteLexicalSpecialization(local);
+            children.Add(name, local);
+        }
+        var result = parent with { LocalFunctions = children };
+        BindLexicalChildren(result);
+        return result;
+    }
+
+    private string SpecializationStorageKey(BoundFunction template, string specializedName) =>
+        template.IsLocal
+            ? "local:" + SemanticStableIdentity.Function(_types, template) + ":" + specializedName
+            : specializedName;
 
     private BoundType SubstituteGenericType(
         BoundType type,
@@ -11303,6 +14118,42 @@ internal sealed partial class SemanticCompiler
             var ok = SubstituteGenericType(resultTypes.Ok, primaryType, secondaryType, tertiaryType);
             var error = SubstituteGenericType(resultTypes.Error, primaryType, secondaryType, tertiaryType);
             return _types.GetOrAddResult(ok, error, $"Result<{FormatType(ok)}, {FormatType(error)}>");
+        }
+        if (_types.IsProduct(type))
+        {
+            var definition = _types.GetStruct(type);
+            var labels = _types.GetProductLabels(type);
+            var fields = definition.Fields.Select(field => (
+                Label: labels[field.Index],
+                Type: (TypeId)SubstituteGenericType(
+                    field.Type, primaryType, secondaryType, tertiaryType))).ToArray();
+            return _types.GetOrAddProduct(fields, definition.Name, definition.Line, definition.Column);
+        }
+        if (_types.IsStaticArray(type))
+        {
+            var definition = _types.GetStaticArray(type);
+            var element = SubstituteGenericType(definition.ElementType, primaryType, secondaryType, tertiaryType);
+            return definition.FixedLength is { } length
+                ? _types.GetOrAddFixedStaticArray(element, length)
+                : _types.GetOrAddStaticArray(element);
+        }
+        if (_types.IsDynamicArray(type))
+            return _types.GetOrAddDynamicArray(SubstituteGenericType(
+                _types.GetDynamicArray(type).ElementType, primaryType, secondaryType, tertiaryType));
+        if (_types.IsBoundedArray(type))
+        {
+            var definition = _types.GetBoundedArray(type);
+            return _types.GetOrAddBoundedArray(SubstituteGenericType(
+                definition.ElementType, primaryType, secondaryType, tertiaryType), definition.Capacity);
+        }
+        if (_types.IsDictionary(type))
+        {
+            var definition = _types.GetDictionary(type);
+            var key = SubstituteGenericType(definition.KeyType, primaryType, secondaryType, tertiaryType);
+            var value = SubstituteGenericType(definition.ValueType, primaryType, secondaryType, tertiaryType);
+            return _types.IsBoundedDictionary(type)
+                ? _types.GetOrAddBoundedDictionary(key, value, _types.GetBoundedDictionary(type).MaxEntries)
+                : _types.GetOrAddDictionary(key, value);
         }
         if (_types.TryGetTaskValue(type, out var taskValue))
         {
@@ -11368,6 +14219,41 @@ internal sealed partial class SemanticCompiler
             var error = SubstituteGenericType(resultTypes.Error, template, specializedTypes);
             return _types.GetOrAddResult(ok, error, $"Result<{FormatType(ok)}, {FormatType(error)}>");
         }
+        if (_types.IsProduct(type))
+        {
+            var definition = _types.GetStruct(type);
+            var labels = _types.GetProductLabels(type);
+            var fields = definition.Fields.Select(field => (
+                Label: labels[field.Index],
+                Type: (TypeId)SubstituteGenericType(field.Type, template, specializedTypes))).ToArray();
+            return _types.GetOrAddProduct(fields, definition.Name, definition.Line, definition.Column);
+        }
+        if (_types.IsStaticArray(type))
+        {
+            var definition = _types.GetStaticArray(type);
+            var element = SubstituteGenericType(definition.ElementType, template, specializedTypes);
+            return definition.FixedLength is { } length
+                ? _types.GetOrAddFixedStaticArray(element, length)
+                : _types.GetOrAddStaticArray(element);
+        }
+        if (_types.IsDynamicArray(type))
+            return _types.GetOrAddDynamicArray(SubstituteGenericType(
+                _types.GetDynamicArray(type).ElementType, template, specializedTypes));
+        if (_types.IsBoundedArray(type))
+        {
+            var definition = _types.GetBoundedArray(type);
+            return _types.GetOrAddBoundedArray(SubstituteGenericType(
+                definition.ElementType, template, specializedTypes), definition.Capacity);
+        }
+        if (_types.IsDictionary(type))
+        {
+            var definition = _types.GetDictionary(type);
+            var key = SubstituteGenericType(definition.KeyType, template, specializedTypes);
+            var value = SubstituteGenericType(definition.ValueType, template, specializedTypes);
+            return _types.IsBoundedDictionary(type)
+                ? _types.GetOrAddBoundedDictionary(key, value, _types.GetBoundedDictionary(type).MaxEntries)
+                : _types.GetOrAddDictionary(key, value);
+        }
         if (_types.TryGetTaskValue(type, out var taskValue))
         {
             return _types.GetOrAddTask(SubstituteGenericType(taskValue, template, specializedTypes));
@@ -11393,6 +14279,7 @@ internal sealed partial class SemanticCompiler
     private BoundType InferTypeApplicationExpression(
         TypeApplicationExpression expression,
         IReadOnlyDictionary<string, BoundFunction> functions,
+        IReadOnlyDictionary<string, BoundType> bindings,
         bool allowRuntimeCall)
     {
         var path = string.Join('.', expression.Path);
@@ -11524,7 +14411,7 @@ internal sealed partial class SemanticCompiler
             actualType,
             functions,
             expression,
-            explicitGenericTypes: specializedTypes));
+            explicitGenericTypes: specializedTypes, capturedBindings: bindings));
     }
 
     private BoundFunction ResolveValueGenericSpecialization(
@@ -11532,24 +14419,38 @@ internal sealed partial class SemanticCompiler
         BoundType actualType,
         int? valueArgument,
         object callSite,
-        bool validateSpecialization = true)
+        bool validateSpecialization = true,
+        IReadOnlyDictionary<string, BoundFunction>? lexicalFunctions = null,
+        IReadOnlyDictionary<string, BoundType>? capturedBindings = null)
     {
         if (valueArgument is null)
         {
             throw new SollangException(
                 $"value-generic function '{template.Name}' requires an explicit compile-time Int argument");
         }
-        BoundType? fixedArrayElementType = null;
-        if (template.HasValueGenericFixedArrayInput)
+        var fixedArrayInputTemplate = template.InputTypeTemplate;
+        while (fixedArrayInputTemplate?.StartsWith("ref ", StringComparison.Ordinal) == true)
         {
-            fixedArrayElementType = FixedArrayElementType(actualType);
+            fixedArrayInputTemplate = fixedArrayInputTemplate[4..];
+        }
+        var hasFixedArrayInputTemplate = fixedArrayInputTemplate?.StartsWith('[', StringComparison.Ordinal) == true
+            && fixedArrayInputTemplate.EndsWith($"; {template.GenericParameterName}]", StringComparison.Ordinal);
+        BoundType? fixedArrayElementType = null;
+        if (hasFixedArrayInputTemplate)
+        {
+            var arrayType = actualType;
+            while (_types.IsReference(arrayType))
+            {
+                arrayType = _types.GetReference(arrayType).ElementType;
+            }
+            fixedArrayElementType = FixedArrayElementType(arrayType);
             if (fixedArrayElementType is null)
             {
                 throw new SollangException(
                     $"value-generic function '{template.Name}' requires a fixed array input");
             }
 
-            var elementTypeSyntax = FixedArrayElementTypeSyntax(template.InputTypeTemplate!);
+            var elementTypeSyntax = FixedArrayElementTypeSyntax(fixedArrayInputTemplate!);
             if (elementTypeSyntax == template.SecondaryGenericParameterName)
             {
                 // The fixed array itself is sufficient to infer the element type;
@@ -11570,12 +14471,6 @@ internal sealed partial class SemanticCompiler
                 }
             }
         }
-        if (!template.HasValueGenericFixedArrayInput
-            && !CanPassFunctionArgument(actualType, template.InputType!.Value))
-        {
-            throw new SollangException(
-                $"function '{template.Name}' expects {FormatType(template.InputType!.Value)} but received {FormatType(actualType)}");
-        }
         if (_boundFunctions is null)
         {
             throw new InvalidOperationException("generic specialization requires bound functions");
@@ -11589,21 +14484,36 @@ internal sealed partial class SemanticCompiler
             specializedName += "$t" + ((int)specializedElementType).ToString(
                 System.Globalization.CultureInfo.InvariantCulture);
         }
-        if (!_boundFunctions.TryGetValue(specializedName, out var specialization))
+        var secondaryType = template.SecondaryGenericParameterName is { } secondaryName
+            && hasFixedArrayInputTemplate && FixedArrayElementTypeSyntax(fixedArrayInputTemplate!) == secondaryName
+                ? fixedArrayElementType
+                : null;
+        var tertiaryType = template.TertiaryGenericParameterName is { } tertiaryName
+            && hasFixedArrayInputTemplate && FixedArrayElementTypeSyntax(fixedArrayInputTemplate!) == tertiaryName
+                ? fixedArrayElementType
+                : null;
+        var primaryType = fixedArrayElementType ?? BoundType.Int;
+        var inputType = template.HasValueGenericFixedArrayInput ? actualType
+            : template.InputTypeTemplate is { } inputSyntax
+                ? SpecializeValueGenericType(template, inputSyntax, valueArgument.Value, primaryType, secondaryType, tertiaryType)
+                : template.InputType;
+        if (inputType is not { } expectedInput)
+            throw new SollangException($"value-generic function '{template.Name}' does not accept an input");
+        if (!CanPassFunctionArgument(actualType, expectedInput))
         {
-            var secondaryType = template.SecondaryGenericParameterName is { } secondaryName
-                && FixedArrayElementTypeSyntax(template.InputTypeTemplate!) == secondaryName
-                    ? fixedArrayElementType
-                    : null;
-            var tertiaryType = template.TertiaryGenericParameterName is { } tertiaryName
-                && FixedArrayElementTypeSyntax(template.InputTypeTemplate!) == tertiaryName
-                    ? fixedArrayElementType
-                    : null;
-            specialization = template with
+            throw new SollangException(
+                $"function '{template.Name}' expects {FormatType(expectedInput)} but received {FormatType(actualType)}");
+        }
+        var storageKey = SpecializationStorageKey(template, specializedName);
+        if (!_boundFunctions.TryGetValue(storageKey, out var specialization))
+        {
+            specialization = CloneGenericFunctionSyntax(template) with
             {
                 Name = specializedName,
-                InputType = template.HasValueGenericFixedArrayInput ? actualType : template.InputType,
-                ReturnType = SubstituteGenericType(
+                InputType = inputType,
+                ReturnType = template.ReturnTypeTemplate is { } returnSyntax
+                    ? SpecializeValueGenericType(template, returnSyntax, valueArgument.Value, primaryType, secondaryType, tertiaryType)
+                    : SubstituteGenericType(
                     template.ReturnType,
                     fixedArrayElementType ?? BoundType.Int,
                     secondaryType,
@@ -11611,17 +14521,58 @@ internal sealed partial class SemanticCompiler
                 SpecializedType = fixedArrayElementType,
                 SpecializedSecondaryType = secondaryType,
                 SpecializedTertiaryType = tertiaryType,
-                SpecializedValue = valueArgument.Value
+                SpecializedValue = valueArgument.Value,
+                AdditionalParameters = SpecializeValueGenericAdditionalParameters(
+                    template, valueArgument.Value, primaryType, secondaryType, tertiaryType)
             };
-            _boundFunctions.Add(specializedName, specialization);
-            if (validateSpecialization && _validatingGenericSpecializations.Add(specialization))
+            // A deferred value-generic declaration has no concrete input type.
+            // Check its actual signature for cold binding and cache restoration,
+            // including the path that deliberately skips body revalidation.
+            ValidateConcreteAsyncSignature(specialization);
+            specialization = CompleteLexicalSpecialization(specialization);
+            _boundFunctions.Add(storageKey, specialization);
+            if (validateSpecialization
+                && specialization.Kind is BoundFunctionKind.User or BoundFunctionKind.UserBlock
+                && _validatingGenericSpecializations.Add(specialization))
             {
-                ValidateGenericSpecialization(specialization, _boundFunctions);
+                ValidateGenericSpecialization(specialization,
+                    template.IsLocal ? lexicalFunctions ?? throw new InvalidOperationException("Local specialization requires its lexical function scope.") : _boundFunctions,
+                    template.IsLocal ? capturedBindings : null);
             }
         }
 
         _resolvedGenericCalls[callSite] = specialization;
         return specialization;
+    }
+
+    private IReadOnlyList<BoundFunctionParameter> SpecializeValueGenericAdditionalParameters(
+        BoundFunction template,
+        int value,
+        BoundType primaryType,
+        BoundType? secondaryType,
+        BoundType? tertiaryType)
+    {
+        return (template.AdditionalParameters ?? []).Select(parameter =>
+        {
+            if (parameter.TypeTemplate is not { } typeTemplate
+                || template.GenericParameterName is null)
+            {
+                return parameter;
+            }
+            var specializedType = SpecializeValueGenericType(template, typeTemplate, value, primaryType, secondaryType, tertiaryType);
+            return parameter with { Type = specializedType, TypeTemplate = null };
+        }).ToArray();
+    }
+
+    private BoundType SpecializeValueGenericType(
+        BoundFunction template, string syntax, int value, BoundType primaryType,
+        BoundType? secondaryType, BoundType? tertiaryType)
+    {
+        var specializedSyntax = syntax.Replace(
+            $"; {template.GenericParameterName}]", $"; {value.ToString(CultureInfo.InvariantCulture)}]", StringComparison.Ordinal);
+        return ParseSpecializedFunctionType(specializedSyntax, template.GenericParameterName, primaryType,
+            template.SecondaryGenericParameterName, secondaryType,
+            template.TertiaryGenericParameterName, tertiaryType, template.Line, template.Column);
     }
 
     private BoundType? FixedArrayElementType(BoundType type)
@@ -11633,7 +14584,7 @@ internal sealed partial class SemanticCompiler
 
     private static string FixedArrayElementTypeSyntax(string inputTypeTemplate)
     {
-        var separator = inputTypeTemplate.LastIndexOf(';');
+        var separator = FindEnclosedTypeSeparator(inputTypeTemplate, ';');
         if (inputTypeTemplate.Length < 4 || inputTypeTemplate[0] != '[' || separator <= 1)
         {
             throw new InvalidOperationException($"invalid fixed-array input template '{inputTypeTemplate}'");
@@ -11788,20 +14739,20 @@ internal sealed partial class SemanticCompiler
         out BoundType type)
     {
         type = default;
+        var interpolationScope = _currentInterpolationOwnershipScope;
+        var evaluatesInterpolation = interpolationScope is not null
+            && ReferenceEquals(bindings, interpolationScope.Bindings);
+        // Repeated type queries reuse this exact, already checked constructor's
+        // canonical result; they do not reevaluate its consumed payload place.
+        if (evaluatesInterpolation && interpolationScope!.EvaluatedConstructors.TryGetValue(expression, out type))
+            return true;
         if (expression.Path.Count < 2)
         {
             return false;
         }
         var typeName = string.Join('.', expression.Path.Take(expression.Path.Count - 1));
-        if (!_types.TryResolve(typeName, out type))
-        {
-            if (!typeName.StartsWith("Option<", StringComparison.Ordinal)
-                && !typeName.StartsWith("Result<", StringComparison.Ordinal))
-            {
-                return false;
-            }
-            type = ParseType(typeName, expression.Line, expression.Column);
-        }
+        if (!TryResolveConstructorType(typeName, expression.Line, expression.Column, out type))
+            return false;
         if (!_types.IsEnum(type))
         {
             return false;
@@ -11857,8 +14808,25 @@ internal sealed partial class SemanticCompiler
                     expression.Arguments[0].Column,
                     $"variant '{definition.Name}.{variant.Name}' expects {FormatType(payloadType)}, got {FormatType(actualType)}");
             }
+            RejectBorrowedOwnedStorageTransfers(
+                GetOwnedEnumConstructorTransfers(expression, bindings)
+                    .Where(transfer => !_currentTransferableEnumPayloadNames.Contains(transfer.OwnerName))
+                    .Select(static transfer => transfer.OwnerName),
+                expression.Arguments[0].Line,
+                expression.Arguments[0].Column,
+                "owned enum payload storage",
+                bindings);
         }
 
+        if (evaluatesInterpolation)
+        {
+            interpolationScope!.EvaluatedConstructors.Add(expression, type);
+            foreach (var transfer in GetOwnedEnumConstructorTransfers(expression, bindings))
+            {
+                if (transfer.FieldPath.Count == 0)
+                    interpolationScope.Bindings.Remove(transfer.OwnerName);
+            }
+        }
         return true;
     }
 
@@ -11904,13 +14872,14 @@ internal sealed partial class SemanticCompiler
             return false;
         }
 
-        if (!TryResolveInstanceMethod(type, path[1], functions, out function))
+        var valueType = _types.ReadValueType(type);
+        if (!TryResolveInstanceMethod(valueType, path[1], functions, out function))
         {
             return false;
         }
 
         receiverName = path[0];
-        receiverType = type;
+        receiverType = valueType;
         return true;
     }
 
@@ -11921,37 +14890,53 @@ internal sealed partial class SemanticCompiler
         out BoundFunction function)
     {
         function = null!;
-        if (!_types.IsStruct(receiverType))
-        {
-            return false;
-        }
-
-        var typeName = _types.GetStruct(receiverType).Name;
+        var receiverOwners = InherentReceiverOwners(receiverType);
         if (methodName.Contains('.', StringComparison.Ordinal))
         {
             var separator = methodName.LastIndexOf('.');
             var traitName = methodName[..separator];
             var memberName = methodName[(separator + 1)..];
-            return functions.TryGetValue(traitName + "." + typeName + "." + memberName, out function!)
-                && function.InputType == receiverType;
+            foreach (var owner in receiverOwners)
+            {
+                if (functions.TryGetValue(traitName + "." + owner.Name + "." + memberName, out function!)
+                    && function.InputType == owner.Type)
+                {
+                    return true;
+                }
+            }
+
+            // Open-import resolution can canonicalize an unqualified flow
+            // target before receiver dispatch. If that canonical global is not
+            // a trait implementation for this receiver, its final segment is
+            // still the instance-method name and must retain receiver priority.
+            methodName = memberName;
         }
 
-        var inherentName = typeName + "." + methodName;
-        if (functions.TryGetValue(inherentName, out function!) && function.InputType == receiverType)
+        foreach (var owner in receiverOwners)
         {
-            return true;
+            var inherentName = owner.Name + "." + methodName;
+            if (functions.TryGetValue(inherentName, out function!) && function.InputType == owner.Type)
+            {
+                return true;
+            }
+            if (_currentModuleName.Length > 0
+                && functions.TryGetValue(_currentModuleName + "." + inherentName, out function!)
+                && function.InputType == owner.Type)
+            {
+                return true;
+            }
         }
 
         var candidates = functions.Values
             .Where(candidate => candidate.TraitName is not null
-                && candidate.InputType == receiverType
+                && receiverOwners.Any(owner => candidate.InputType == owner.Type)
                 && candidate.Name.EndsWith("." + methodName, StringComparison.Ordinal))
             .Distinct()
             .ToArray();
         if (candidates.Length > 1)
         {
             throw new SollangException(
-                $"ambiguous trait member '{typeName}.{methodName}'; use 'value -> Trait.{methodName}'");
+                $"ambiguous trait member '{FormatType(receiverType)}.{methodName}'; use 'value -> Trait.{methodName}'");
         }
         if (candidates.Length == 1)
         {
@@ -11962,19 +14947,26 @@ internal sealed partial class SemanticCompiler
         return false;
     }
 
-    private static bool TryFindTraitImplementation(
-        IReadOnlyDictionary<string, BoundFunction> functions,
+    private (BoundType Type, string Name)[] InherentReceiverOwners(BoundType receiverType)
+    {
+        var exact = (Type: receiverType, Name: FormatType(receiverType));
+        if (_types.IsSlice(receiverType))
+        {
+            return [exact];
+        }
+        if (TryGetContextualArrayElementType(receiverType, out var elementType))
+        {
+            var sliceType = _types.GetOrAddSlice(elementType);
+            return [exact, (sliceType, FormatType(sliceType))];
+        }
+        return [exact];
+    }
+
+    private bool TryFindTraitImplementation(
         string traitName,
         BoundType receiverType,
-        out BoundFunction? implementation)
-    {
-        implementation = functions.Values
-            .Where(candidate => candidate.TraitName == traitName
-                && candidate.InputType == receiverType)
-            .Distinct()
-            .FirstOrDefault();
-        return implementation is not null;
-    }
+        out BoundTraitImplementation? implementation) =>
+        _traitImplementations.TryGetValue((traitName, receiverType), out implementation);
 
     private BoundType InferUserCallExpression(
         CallExpression expression,
@@ -11985,6 +14977,7 @@ internal sealed partial class SemanticCompiler
         IReadOnlySet<string>? mutableBindings,
         string path)
     {
+        mutableBindings = ResolveExpressionInferenceContext(bindings, null, mutableBindings).MutableBindings;
         if (IsMainOnlyRuntimeWrapper(function) && !allowReadIntCall)
         {
             throw Error(expression.Line, expression.Column, $"{path} is only valid in main for the current runtime slice");
@@ -12000,6 +14993,8 @@ internal sealed partial class SemanticCompiler
             }
             ValidateAdditionalFunctionArguments(function, expression.Arguments, functions, bindings,
                 allowReadIntCall, mutableBindings, path);
+            if (function.IsLocal)
+                _resolvedCaptureCalls[expression] = function;
             return AsyncCallType(function);
         }
 
@@ -12041,6 +15036,7 @@ internal sealed partial class SemanticCompiler
                     allowPrintCall: false,
                     allowReadIntCall,
                     allowFlowBindingTarget: false,
+                    mutableBindings: mutableBindings,
                     allowOwnedElementBorrow:
                         function.InputOwnership == BoundFunctionInputOwnership.Default);
         WarnRedundantNumericType(expression.Arguments[0], function.InputType.Value);
@@ -12059,30 +15055,9 @@ internal sealed partial class SemanticCompiler
                 expression.Column,
                 $"function '{path}' expects {FormatType(function.InputType.Value)} but received {FormatType(argumentType)}");
         }
-        MarkFixedLengthCandidateRequiresGrowable(
-            expression.Arguments[0],
-            function.InputType,
-            argumentType);
-        if (_types.IsReference(function.InputType.Value)
-            && !_types.IsReference(argumentType))
-        {
-            EnsureReferenceArgumentPlace(expression.Arguments[0], bindings, mutableBindings, path);
-        }
-
-        if (FunctionMovesOwnedHeapInput(function))
-        {
-            EnsureOwnedParameterCallArgument(expression.Arguments[0], path);
-        }
-
-        if (FunctionMutablyBorrowsInput(function))
-        {
-            EnsureMutableBorrowCallArgument(expression.Arguments[0], path, mutableBindings);
-        }
-
-        if (FunctionReadonlyBorrowsHeapInput(function, argumentType))
-        {
-            EnsureReadonlyBorrowCallArgument(expression.Arguments[0], path);
-        }
+        ValidatePrimaryFunctionCallArgument(
+            expression.Arguments[0], function, function.InputType.Value, argumentType,
+            bindings, mutableBindings, path);
 
         ValidateAdditionalFunctionArguments(
             function,
@@ -12093,7 +15068,37 @@ internal sealed partial class SemanticCompiler
             mutableBindings,
             path);
 
+        if (function.IsLocal)
+            _resolvedCaptureCalls[expression] = function;
         return AsyncCallType(function);
+    }
+
+    private void ValidatePrimaryFunctionCallArgument(
+        Expression argument,
+        BoundFunction function,
+        BoundType expectedType,
+        BoundType actualType,
+        IReadOnlyDictionary<string, BoundType> bindings,
+        IReadOnlySet<string>? mutableBindings,
+        string path)
+    {
+        MarkFixedLengthCandidateRequiresGrowable(argument, expectedType, actualType);
+        if (_types.IsReference(expectedType) && !_types.IsReference(actualType))
+        {
+            EnsureReferenceArgumentPlace(argument, bindings, mutableBindings, path);
+        }
+        if (FunctionMovesOwnedHeapInput(function))
+        {
+            EnsureOwnedParameterCallArgument(argument, path, bindings);
+        }
+        if (FunctionMutablyBorrowsInput(function))
+        {
+            EnsureMutableBorrowCallArgument(argument, path, mutableBindings);
+        }
+        if (FunctionReadonlyBorrowsHeapInput(function, actualType))
+        {
+            EnsureReadonlyBorrowCallArgument(argument, path);
+        }
     }
 
     private void ValidateAdditionalFunctionArguments(
@@ -12103,12 +15108,14 @@ internal sealed partial class SemanticCompiler
         IReadOnlyDictionary<string, BoundType> bindings,
         bool allowReadIntCall,
         IReadOnlySet<string>? mutableBindings,
-        string path)
+        string path,
+        int? callLine = null,
+        int? callColumn = null)
     {
         var parameters = function.AdditionalParameters ?? [];
         if (arguments.Count != parameters.Count)
         {
-            throw Error(function.Line, function.Column,
+            throw Error(callLine ?? function.Line, callColumn ?? function.Column,
                 $"function '{path}' expects {parameters.Count} additional argument(s)");
         }
 
@@ -12143,6 +15150,7 @@ internal sealed partial class SemanticCompiler
                         mutableBindings)
                     : InferExpression(argument, functions, bindings, allowPrintCall: false,
                     allowReadIntCall, allowFlowBindingTarget: false,
+                    mutableBindings: mutableBindings,
                     allowOwnedElementBorrow: parameter.Ownership == BoundFunctionInputOwnership.Default);
             WarnRedundantNumericType(argument, parameter.Type);
             if (actualType == parameter.Type && IsNumericLiteralExpression(argument))
@@ -12163,7 +15171,7 @@ internal sealed partial class SemanticCompiler
             }
             if (parameter.Ownership == BoundFunctionInputOwnership.Move)
             {
-                EnsureOwnedParameterCallArgument(argument, path);
+                EnsureOwnedParameterCallArgument(argument, path, bindings);
             }
             else if (parameter.Ownership == BoundFunctionInputOwnership.MutableBorrow)
             {
@@ -12181,9 +15189,9 @@ internal sealed partial class SemanticCompiler
 
     private void EnsureDisplayable(BoundType type, int line, int column, string path)
     {
-        if (type != BoundType.Text && !IsIntegerType(type))
+        if (type != BoundType.Text && type != BoundType.Bool && !IsIntegerType(type))
         {
-            throw Error(line, column, $"{path} expects Text or Int but received {FormatType(type)}");
+            throw Error(line, column, $"{path} expects Text, Int, or Bool but received {FormatType(type)}");
         }
     }
 
@@ -12191,6 +15199,7 @@ internal sealed partial class SemanticCompiler
     {
         if (function.Kind is BoundFunctionKind.RuntimePrint
             or BoundFunctionKind.RuntimePrintLine
+            or BoundFunctionKind.RuntimePrintError
             or BoundFunctionKind.RuntimePrintErrorLine)
         {
             kind = function.Kind;
@@ -12223,8 +15232,7 @@ internal sealed partial class SemanticCompiler
             or "sys.file.closeIntWriter"
             or "sys.file.openIntReader"
             or "sys.file.closestInt"
-            or "sys.file.closeIntReader"
-            or "sys.time.nowMillis";
+            or "sys.file.closeIntReader";
     }
 
     private void EnsureRuntimeIntrinsicAllowed(
@@ -12269,7 +15277,7 @@ internal sealed partial class SemanticCompiler
     {
         return bindings.TryGetValue(name, out var type)
             ? type
-            : throw Error(line, column, $"unknown binding '{name}'");
+            : throw UnknownBindingError(name, line, column);
     }
 
     private BoundType InferNameExpression(
@@ -12280,9 +15288,7 @@ internal sealed partial class SemanticCompiler
     {
         if (bindings.TryGetValue(expression.Name, out var type))
         {
-            return _types.IsReference(type)
-                ? _types.GetReference(type).ElementType
-                : type;
+            return _types.ReadValueType(type);
         }
 
         if (TryGetFunction(expression.Name, functions, out var function))
@@ -12302,7 +15308,17 @@ internal sealed partial class SemanticCompiler
                 $"zero-input function '{expression.Name}' must be called with parentheses: '{expression.Name}()'");
         }
 
-        throw Error(expression.Line, expression.Column, $"unknown binding '{expression.Name}'");
+        throw UnknownBindingError(expression.Name, expression.Line, expression.Column);
+    }
+
+    private SollangException UnknownBindingError(string name, int line, int column)
+    {
+        return Error(
+            line,
+            column,
+            $"unknown binding '{name}'; check its spelling and lexical scope. "
+            + "If the value was consumed by a move input, use the owner returned by that call, "
+            + "borrow it before the move, or create a new owner before reuse");
     }
 
     private void ValidateBindingName(string name, int line, int column)
@@ -12321,15 +15337,23 @@ internal sealed partial class SemanticCompiler
             return;
         }
 
-        if ((function.Kind == BoundFunctionKind.User
-                && (!function.IsStandardLibrary
-                    || function.Name is "sys.time.milliseconds" or "sys.time.seconds"))
+        if (function.Kind == BoundFunctionKind.User
             || function.Kind is BoundFunctionKind.RuntimeSleep
+                or BoundFunctionKind.RuntimeNowMillis
                 or BoundFunctionKind.RuntimeReadScalarAsync
+                or BoundFunctionKind.RuntimeReadBytesAtAsync
+                or BoundFunctionKind.RuntimeWriteBytesAtAsync
                 or BoundFunctionKind.RuntimeOpenFile
                 or BoundFunctionKind.RuntimeOpenWriteFile
                 or BoundFunctionKind.RuntimeOpenFileAsync
-                or BoundFunctionKind.RuntimeOpenWriteFileAsync)
+                or BoundFunctionKind.RuntimeOpenWriteFileAsync
+                or BoundFunctionKind.RuntimeDiagnosticSessionStart
+                or BoundFunctionKind.RuntimeDiagnosticSessionTrack
+                or BoundFunctionKind.RuntimeDiagnosticSessionSnapshot
+                or BoundFunctionKind.RuntimeDiagnosticSessionClose
+                or BoundFunctionKind.RuntimeSocketCompletionSubmit
+                or BoundFunctionKind.RuntimeSocketCompletionCancel
+                or BoundFunctionKind.RuntimeSocketCompletionDequeue)
         {
             return;
         }
@@ -12363,6 +15387,11 @@ internal sealed partial class SemanticCompiler
 
     private static IEnumerable<string> RequiredEffects(BoundFunction function)
     {
+        if (function.Effects is { Count: > 0 } declaredEffects)
+        {
+            return declaredEffects;
+        }
+
         if (function.Kind is BoundFunctionKind.User or BoundFunctionKind.UserBlock)
         {
             return function.Effects is { } effects ? effects : Array.Empty<string>();
@@ -12372,6 +15401,7 @@ internal sealed partial class SemanticCompiler
         {
             BoundFunctionKind.RuntimePrint
                 or BoundFunctionKind.RuntimePrintLine
+                or BoundFunctionKind.RuntimePrintError
                 or BoundFunctionKind.RuntimePrintErrorLine
                 or BoundFunctionKind.RuntimeFlushStandardOutput
                 or BoundFunctionKind.RuntimeReadInt => ["Console"],
@@ -12379,9 +15409,16 @@ internal sealed partial class SemanticCompiler
                 or BoundFunctionKind.RuntimeRandomBelow
                 or BoundFunctionKind.RuntimeSecureRandomBytes => ["Random"],
             BoundFunctionKind.RuntimeNowMillis
+                or BoundFunctionKind.RuntimeUtcNowMillis
                 or BoundFunctionKind.RuntimeSleep => ["Clock"],
             BoundFunctionKind.RuntimeArguments
-                or BoundFunctionKind.RuntimeRunProcess => ["Process"],
+                or BoundFunctionKind.RuntimeExitProcess
+                or BoundFunctionKind.RuntimeRunProcess
+                or BoundFunctionKind.RuntimeCollectProcess
+                or BoundFunctionKind.RuntimeSpawnProcess
+                or BoundFunctionKind.RuntimeWaitProcess
+                or BoundFunctionKind.RuntimePollChildProcess
+                or BoundFunctionKind.RuntimeKillChildProcess => ["Process"],
             BoundFunctionKind.RuntimeRunProcessToFile => ["Process", "File"],
             BoundFunctionKind.RuntimeEnvironment => ["Environment"],
             BoundFunctionKind.RuntimeOpenIntWriter
@@ -12399,9 +15436,17 @@ internal sealed partial class SemanticCompiler
                 or BoundFunctionKind.RuntimeOpenWriteFileAsync
                 or BoundFunctionKind.RuntimeWriteScalarAt
                 or BoundFunctionKind.RuntimeWriteScalarAtAsync
+                or BoundFunctionKind.RuntimeReadBytesAt
+                or BoundFunctionKind.RuntimeWriteBytesAt
+                or BoundFunctionKind.RuntimeReadBytesAtAsync
+                or BoundFunctionKind.RuntimeWriteBytesAtAsync
                 or BoundFunctionKind.RuntimeSyncFileAsync
                 or BoundFunctionKind.RuntimeSyncFile
                 or BoundFunctionKind.RuntimeAtomicReplaceFile
+                or BoundFunctionKind.RuntimeCreateExclusiveFile
+                or BoundFunctionKind.RuntimeRemoveFile
+                or BoundFunctionKind.RuntimeReadDirectory
+                or BoundFunctionKind.RuntimeCreateDirectory
                 or BoundFunctionKind.RuntimeMapSourceText
                 or BoundFunctionKind.RuntimeReadStandardInputSourceText
                 or BoundFunctionKind.RuntimeReadStandardInputChunk
@@ -12410,13 +15455,44 @@ internal sealed partial class SemanticCompiler
                 or BoundFunctionKind.RuntimeSocketAccept
                 or BoundFunctionKind.RuntimeSocketConnect
                 or BoundFunctionKind.RuntimeSocketReceive
+                or BoundFunctionKind.RuntimeSocketReceiveAppend
+                or BoundFunctionKind.RuntimeSocketReceiveVectored
+                or BoundFunctionKind.RuntimeSocketPeek
                 or BoundFunctionKind.RuntimeSocketSend
+                or BoundFunctionKind.RuntimeSocketSendRange
+                or BoundFunctionKind.RuntimeSocketSendVectored
+                or BoundFunctionKind.RuntimeSocketTryClone
                 or BoundFunctionKind.RuntimeSocketSendText
                 or BoundFunctionKind.RuntimeSocketShutdown
                 or BoundFunctionKind.RuntimeSocketBindDatagram
                 or BoundFunctionKind.RuntimeSocketLocalPort
+                or BoundFunctionKind.RuntimeSocketLocalEndpoint
+                or BoundFunctionKind.RuntimeSocketRemoteEndpoint
+                or BoundFunctionKind.RuntimeSocketSetNoDelay
+                or BoundFunctionKind.RuntimeSocketNoDelay
+                or BoundFunctionKind.RuntimeSocketSetKeepAlive
+                or BoundFunctionKind.RuntimeSocketKeepAlive
+                or BoundFunctionKind.RuntimeSocketSetLinger
+                or BoundFunctionKind.RuntimeSocketLinger
+                or BoundFunctionKind.RuntimeSocketSetReadTimeout
+                or BoundFunctionKind.RuntimeSocketReadTimeout
+                or BoundFunctionKind.RuntimeSocketSetWriteTimeout
+                or BoundFunctionKind.RuntimeSocketWriteTimeout
                 or BoundFunctionKind.RuntimeSocketSendTo
-                or BoundFunctionKind.RuntimeSocketReceiveFrom => ["Network"],
+                or BoundFunctionKind.RuntimeSocketReceiveFrom
+                or BoundFunctionKind.RuntimeSocketPeekFrom
+                or BoundFunctionKind.RuntimeSocketClose
+                or BoundFunctionKind.RuntimeSocketSetNonblocking
+                or BoundFunctionKind.RuntimeSocketPoll
+                or BoundFunctionKind.RuntimeSocketReactorWait
+                or BoundFunctionKind.RuntimeSocketCompletionCreate
+                or BoundFunctionKind.RuntimeSocketCompletionRegisterStream
+                or BoundFunctionKind.RuntimeSocketCompletionRemoveStream
+                or BoundFunctionKind.RuntimeSocketCompletionSubmit
+                or BoundFunctionKind.RuntimeSocketCompletionCancel
+                or BoundFunctionKind.RuntimeSocketCompletionDequeue
+                or BoundFunctionKind.RuntimeSocketCompletionClose
+                or BoundFunctionKind.RuntimeDnsLookup => ["Network"],
             _ => []
         };
     }
@@ -12456,6 +15532,7 @@ internal sealed partial class SemanticCompiler
             or "namespace"
             or "import"
             or "public"
+            or "opaque"
             or "struct"
             or "enum"
             or "trait"
@@ -12476,40 +15553,7 @@ internal sealed partial class SemanticCompiler
         IReadOnlyList<StructDeclaration> structDeclarations,
         IReadOnlyList<EnumDeclaration> enumDeclarations)
     {
-        var names = new Dictionary<string, TypeId>(StringComparer.Ordinal)
-        {
-            ["Unit"] = BoundType.Unit,
-            ["Text"] = BoundType.Text,
-            ["Int"] = BoundType.Int,
-            ["Int8"] = BoundType.Int8,
-            ["Int16"] = BoundType.Int16,
-            ["Int32"] = BoundType.Int,
-            ["Int64"] = BoundType.Int64,
-            ["Long"] = BoundType.Int64,
-            ["UInt8"] = BoundType.UInt8,
-            ["UInt16"] = BoundType.UInt16,
-            ["UInt32"] = BoundType.UInt32,
-            ["UInt64"] = BoundType.UInt64,
-            ["Size"] = BoundType.Size,
-            ["UIntSize"] = BoundType.UIntSize,
-            ["CodePoint"] = BoundType.CodePoint,
-            ["Range"] = BoundType.Range,
-            ["std.sequence.Range"] = BoundType.Range,
-            ["Arena"] = BoundType.Arena,
-            ["SourceText"] = BoundType.SourceText,
-            ["Arguments"] = BoundType.Arguments,
-            ["MappedBytes"] = BoundType.MappedBytes,
-            ["MutableMappedBytes"] = BoundType.MutableMappedBytes,
-            ["Float"] = BoundType.Float32,
-            ["Float32"] = BoundType.Float32,
-            ["Float64"] = BoundType.Float64,
-            ["Double"] = BoundType.Float64,
-            ["Bool"] = BoundType.Bool,
-            ["[Int]"] = BoundType.IntSlice,
-            ["[Int; ~]"] = BoundType.DynamicIntArray,
-            ["{Int: Int}"] = BoundType.IntDictionary,
-            ["[UInt8; ~]"] = TypeId.DynamicUInt8Array
-        };
+        var names = BuiltinTypeDefinitions.PredefinedTypeNames();
         var structTypes = new Dictionary<StructDeclaration, TypeId>(ReferenceEqualityComparer.Instance);
         var enumTypes = new Dictionary<EnumDeclaration, TypeId>(ReferenceEqualityComparer.Instance);
         var nextTypeId = (int)TypeId.FirstUserDefined;
@@ -12522,30 +15566,8 @@ internal sealed partial class SemanticCompiler
                 throw Error(declaration.Line, declaration.Column, $"type name '{declaration.Name}' is reserved");
             }
 
-            var id = string.Equals(
-                declaration.Name,
-                "sys.time.Duration",
-                StringComparison.Ordinal)
-                ? TypeId.Duration
-                : string.Equals(declaration.Name, "sys.file.File", StringComparison.Ordinal)
-                    ? TypeId.File
-                    : string.Equals(declaration.Name, "sys.file.FileWriter", StringComparison.Ordinal)
-                        ? TypeId.FileWriter
-                        : string.Equals(declaration.Name, "sys.file.SourceText", StringComparison.Ordinal)
-                            ? TypeId.SourceText
-                            : string.Equals(declaration.Name, "sys.process.RunToFileRequest", StringComparison.Ordinal)
-                                ? TypeId.RunToFileRequest
-                            : string.Equals(declaration.Name, "sys.file.AtomicReplaceRequest", StringComparison.Ordinal)
-                                ? TypeId.AtomicReplaceRequest
-                                : string.Equals(declaration.Name, "sys.path.Path", StringComparison.Ordinal)
-                                    ? TypeId.Path
-                                    : string.Equals(declaration.Name, "sys.directory.Raw", StringComparison.Ordinal)
-                                        ? TypeId.DirectoryRaw
-                                        : string.Equals(declaration.Name, "sys.directory.Entry", StringComparison.Ordinal)
-                                            ? TypeId.DirectoryEntry
-                                            : string.Equals(declaration.Name, "sys.event.MouseEvent", StringComparison.Ordinal)
-                                                ? TypeId.MouseEvent
-                                            : (TypeId)nextTypeId++;
+            var id = BuiltinTypeDefinitions.IntrinsicNominal(declaration.Name, enumeration: false)
+                ?? (TypeId)nextTypeId++;
             if (!names.TryAdd(declaration.Name, id))
             {
                 throw Error(declaration.Line, declaration.Column, $"type '{declaration.Name}' already exists");
@@ -12562,19 +15584,8 @@ internal sealed partial class SemanticCompiler
                 throw Error(declaration.Line, declaration.Column, $"type name '{declaration.Name}' is reserved");
             }
 
-            var id = string.Equals(declaration.Name, "sys.path.Style", StringComparison.Ordinal)
-                ? TypeId.PathStyle
-                : string.Equals(declaration.Name, "sys.directory.kind.Kind", StringComparison.Ordinal)
-                    ? TypeId.DirectoryEntryKind
-                    : string.Equals(declaration.Name, "sys.directory.RawResult", StringComparison.Ordinal)
-                        ? TypeId.DirectoryRawResult
-                        : string.Equals(declaration.Name, "sys.directory.ReadResult", StringComparison.Ordinal)
-                            ? TypeId.DirectoryReadResult
-                        : string.Equals(declaration.Name, "sys.event.MouseEventKind", StringComparison.Ordinal)
-                            ? TypeId.MouseEventKind
-                        : string.Equals(declaration.Name, "sys.event.EventOverflowPolicy", StringComparison.Ordinal)
-                            ? TypeId.EventOverflowPolicy
-                    : (TypeId)nextTypeId++;
+            var id = BuiltinTypeDefinitions.IntrinsicNominal(declaration.Name, enumeration: true)
+                ?? (TypeId)nextTypeId++;
             if (!names.TryAdd(declaration.Name, id))
             {
                 throw Error(declaration.Line, declaration.Column, $"type '{declaration.Name}' already exists");
@@ -12584,42 +15595,29 @@ internal sealed partial class SemanticCompiler
         }
 
         var boxes = new Dictionary<TypeId, BoundBoxDefinition>();
-        var predeclaredFixedStaticArrays = new Dictionary<TypeId, (TypeId ElementType, int Length)>
-        {
-            [TypeId.FixedUInt8Array12] = (TypeId.UInt8, 12),
-            [TypeId.FixedUInt8Array16] = (TypeId.UInt8, 16),
-            [TypeId.FixedUInt8Array32] = (TypeId.UInt8, 32)
-        };
-        var predeclaredFixedStaticArraysByShape = new Dictionary<(TypeId ElementType, int Length), TypeId>
-        {
-            [(TypeId.UInt8, 12)] = TypeId.FixedUInt8Array12,
-            [(TypeId.UInt8, 16)] = TypeId.FixedUInt8Array16,
-            [(TypeId.UInt8, 32)] = TypeId.FixedUInt8Array32
-        };
-        var predeclaredDynamicArrays = new Dictionary<TypeId, TypeId>
-        {
-            [TypeId.DynamicUInt8Array] = TypeId.UInt8,
-            [TypeId.DynamicDirectoryEntryArray] = TypeId.DirectoryEntry
-        };
-        var predeclaredDynamicArraysByElement = new Dictionary<TypeId, TypeId>
-        {
-            [TypeId.UInt8] = TypeId.DynamicUInt8Array,
-            [TypeId.DirectoryEntry] = TypeId.DynamicDirectoryEntryArray
-        };
+        var predeclaredFixedStaticArrays = StorageTypeDefinitions.FixedArrays(names);
+        var predeclaredFixedStaticArraysByShape = predeclaredFixedStaticArrays
+            .ToDictionary(item => item.Value, item => item.Key);
+        var predeclaredDynamicArrays = StorageTypeDefinitions.DynamicArrays(names);
+        var predeclaredDynamicArraysByElement = predeclaredDynamicArrays
+            .ToDictionary(item => item.Value, item => item.Key);
+        var predeclaredBitSets = new Dictionary<TypeId, int>();
+        var predeclaredBitSetsByCount = new Dictionary<int, TypeId>();
         var predeclaredBoundedArrays = new Dictionary<TypeId, (TypeId ElementType, int Capacity)>();
         var predeclaredBoundedArraysByShape = new Dictionary<(TypeId ElementType, int Capacity), TypeId>();
         var predeclaredBoundedDictionaries = new Dictionary<TypeId, (TypeId KeyType, TypeId ValueType, int MaxEntries)>();
         var predeclaredBoundedDictionariesByShape = new Dictionary<(TypeId KeyType, TypeId ValueType, int MaxEntries), TypeId>();
+        var predeclaredDictionaries = new Dictionary<TypeId, (TypeId KeyType, TypeId ValueType)>();
+        var predeclaredDictionariesByShape = new Dictionary<(TypeId KeyType, TypeId ValueType), TypeId>();
+        var declaredStructIds = structTypes.Values.ToHashSet();
+        var declaredEnumIds = enumTypes.Values.ToHashSet();
+        var declaredNames = structTypes.Select(item => KeyValuePair.Create(item.Value, item.Key.Name))
+            .Concat(enumTypes.Select(item => KeyValuePair.Create(item.Value, item.Key.Name)))
+            .ToDictionary(item => item.Key, item => item.Value);
         var boxableTypes = names
-            .Where(item => item.Value is TypeId.Int or TypeId.Bool or TypeId.Text
-                || (structTypes.Values.Contains(item.Value)
-                    && item.Value is not (TypeId.File or TypeId.FileWriter or TypeId.SourceText))
-                    && item.Value is not (TypeId.RunToFileRequest or TypeId.AtomicReplaceRequest)
-                || enumTypes.Values.Contains(item.Value))
-            .Where(item => item.Value is not (TypeId.Path or TypeId.PathStyle
-                or TypeId.DirectoryRaw or TypeId.DirectoryEntryKind or TypeId.DirectoryEntry
-                or TypeId.DirectoryRawResult or TypeId.DirectoryReadResult
-                or TypeId.MouseEvent or TypeId.MouseEventKind or TypeId.EventOverflowPolicy))
+            .Where(item => SemanticTypeRegistrationNames.BoxName(item.Key,
+                declaredStructIds.Contains(item.Value), declaredEnumIds.Contains(item.Value),
+                declaredNames.GetValueOrDefault(item.Value, string.Empty)))
             .OrderBy(item => (int)item.Value)
             .ToArray();
         foreach (var (name, elementType) in boxableTypes)
@@ -12633,6 +15631,16 @@ internal sealed partial class SemanticCompiler
 
         var references = new Dictionary<TypeId, BoundReferenceDefinition>();
         var referencesByElement = new Dictionary<TypeId, TypeId>();
+        var enums = new Dictionary<TypeId, BoundEnumDefinition>();
+        var declaredOptions = new Dictionary<TypeId, TypeId>();
+        var optionsByValue = new Dictionary<TypeId, TypeId>();
+        var declaredResults = new Dictionary<TypeId, (TypeId Ok, TypeId Error)>();
+        var resultsByShape = new Dictionary<(TypeId Ok, TypeId Error), TypeId>();
+        var structs = new Dictionary<TypeId, BoundStructDefinition>
+        {
+            [TypeId.Range] = BuiltinTypeDefinitions.Range()
+        };
+        var declaredProducts = new Dictionary<string, TypeId>(StringComparer.Ordinal);
 
         TypeId ResolveDefinitionType(string typeName, int line, int column)
         {
@@ -12640,7 +15648,82 @@ internal sealed partial class SemanticCompiler
             {
                 return known;
             }
-            if (TryResolveDefinitionDynamicArray(typeName, out var dynamicArray))
+            if (typeName.StartsWith('(') && typeName.EndsWith(')'))
+            {
+                var fields = ParseProductTypeFields(
+                    typeName,
+                    field => ResolveDefinitionType(field, line, column),
+                    line,
+                    column);
+                var shape = TypeDefinitionTable.ProductShape(fields);
+                if (declaredProducts.TryGetValue(shape, out var existing))
+                {
+                    names.TryAdd(typeName, existing);
+                    return existing;
+                }
+
+                var product = (TypeId)nextTypeId++;
+                var boundFields = fields.Select((field, index) => new BoundStructField(
+                    field.Label ?? $"_{index}", field.Type, index, line, column)).ToArray();
+                structs.Add(product, new BoundStructDefinition(
+                    product, typeName, boundFields, line, column,
+                    ModuleName: string.Empty, IsPublic: true, IsProduct: true,
+                    ProductLabels: Array.AsReadOnly(fields.Select(static field => field.Label).ToArray())));
+                declaredProducts.Add(shape, product);
+                names.TryAdd(typeName, product);
+                return product;
+            }
+            if (typeName.StartsWith("Option<", StringComparison.Ordinal) && typeName.EndsWith('>'))
+            {
+                var valueType = ResolveDefinitionType(typeName[7..^1].Trim(), line, column);
+                if (!optionsByValue.TryGetValue(valueType, out var option))
+                {
+                    option = (TypeId)nextTypeId++;
+                    optionsByValue.Add(valueType, option);
+                    declaredOptions.Add(option, valueType);
+                    enums.Add(option, TypeDefinitionTable.CreateOptionDefinition(option, valueType, typeName, 0)
+                        with { Line = line, Column = column });
+                }
+                names.TryAdd(typeName, option);
+                return option;
+            }
+            if (typeName.StartsWith("Result<", StringComparison.Ordinal) && typeName.EndsWith('>'))
+            {
+                var arguments = typeName[7..^1];
+                var separator = FindTopLevelTypeComma(arguments);
+                if (separator < 0)
+                {
+                    throw Error(line, column, "Result requires success and error types");
+                }
+                var ok = ResolveDefinitionType(arguments[..separator].Trim(), line, column);
+                var error = ResolveDefinitionType(arguments[(separator + 1)..].Trim(), line, column);
+                if (!resultsByShape.TryGetValue((ok, error), out var resultType))
+                {
+                    resultType = (TypeId)nextTypeId++;
+                    resultsByShape.Add((ok, error), resultType);
+                    declaredResults.Add(resultType, (ok, error));
+                    enums.Add(resultType, TypeDefinitionTable.CreateResultDefinition(resultType, ok, error, typeName, 0)
+                        with { Line = line, Column = column });
+                }
+                names.TryAdd(typeName, resultType);
+                return resultType;
+            }
+            if (typeName.StartsWith("BitSet<", StringComparison.Ordinal) && typeName.EndsWith('>'))
+            {
+                if (!int.TryParse(typeName[7..^1].Trim(), out var bitCount) || bitCount <= 0)
+                {
+                    throw Error(line, column, "BitSet size must be a positive integer literal");
+                }
+                if (!predeclaredBitSetsByCount.TryGetValue(bitCount, out var bitSet))
+                {
+                    bitSet = (TypeId)nextTypeId++;
+                    predeclaredBitSets.Add(bitSet, bitCount);
+                    predeclaredBitSetsByCount.Add(bitCount, bitSet);
+                }
+                names.TryAdd(typeName, bitSet);
+                return bitSet;
+            }
+            if (TryResolveDefinitionDynamicArray(typeName, line, column, out var dynamicArray))
             {
                 return dynamicArray;
             }
@@ -12656,14 +15739,16 @@ internal sealed partial class SemanticCompiler
             {
                 return boundedDictionary;
             }
+            if (TryResolveDefinitionDictionary(typeName, line, column, out var dictionary))
+                return dictionary;
             if (typeName.StartsWith("ref ", StringComparison.Ordinal))
             {
                 var elementName = typeName[4..].Trim();
-                if (!names.TryGetValue(elementName, out var elementType)
-                    || elementType == BoundType.Unit
+                var elementType = ResolveDefinitionType(elementName, line, column);
+                if (elementType == BoundType.Unit
                     || references.ContainsKey(elementType))
                 {
-                    throw Error(line, column, "ref requires a known non-reference value type");
+                    throw Error(line, column, "ref requires a non-reference value type");
                 }
                 if (referencesByElement.TryGetValue(elementType, out var existing))
                 {
@@ -12681,19 +15766,18 @@ internal sealed partial class SemanticCompiler
             throw Error(line, column, $"unknown type '{typeName}'");
         }
 
-        var structs = new Dictionary<TypeId, BoundStructDefinition>
+        // Runtime aliases and source-level Result annotations share one shape.
+        // Reserve those identities before resolving any user field annotation.
+        foreach (var declaration in enumDeclarations.Where(static declaration =>
+                     TypeDefinitionTable.IsRuntimeResultAlias(declaration.Name)))
         {
-            [TypeId.Range] = new BoundStructDefinition(
-                TypeId.Range,
-                "Range",
-                [
-                    new BoundStructField("start", TypeId.Int, 0, 0, 0),
-                    new BoundStructField("endInclusive", TypeId.Int, 1, 0, 0)
-                ],
-                0,
-                0,
-                IsPublic: true)
-        };
+            var ok = declaration.Variants.First(static variant => variant.Name == "Ok");
+            var error = declaration.Variants.First(static variant => variant.Name == "Err");
+            resultsByShape.TryAdd((
+                ResolveDefinitionType(ok.PayloadType!, ok.Line, ok.Column),
+                ResolveDefinitionType(error.PayloadType!, error.Line, error.Column)), enumTypes[declaration]);
+        }
+
         foreach (var declaration in structDeclarations)
         {
             _currentModuleName = declaration.ModuleName;
@@ -12724,7 +15808,13 @@ internal sealed partial class SemanticCompiler
                         $"struct field '{field.Name}' must be an inline value type");
                 }
 
-                fields.Add(new BoundStructField(field.Name, fieldType, index, field.Line, field.Column));
+                fields.Add(new BoundStructField(
+                    field.Name,
+                    fieldType,
+                    index,
+                    field.Line,
+                    field.Column,
+                    field.IsPublic));
             }
 
             var id = structTypes[declaration];
@@ -12742,7 +15832,6 @@ internal sealed partial class SemanticCompiler
                 declaration.NativeHandle));
         }
 
-        var enums = new Dictionary<TypeId, BoundEnumDefinition>();
         foreach (var declaration in enumDeclarations)
         {
             _currentModuleName = declaration.ModuleName;
@@ -12808,40 +15897,20 @@ internal sealed partial class SemanticCompiler
                 declaration.IsPublic));
         }
 
-        ValidateAcyclicValueTypes(structs, enums);
-        foreach (var (id, definition) in enums.ToArray())
-        {
-            var payloadBytes = definition.Variants
-                .Where(static variant => variant.PayloadType is not null)
-                .Select(variant => InlineSize(variant.PayloadType!.Value, structs, enums, boxes, references,
-                    predeclaredFixedStaticArrays, predeclaredDynamicArrays, predeclaredBoundedArrays, predeclaredBoundedDictionaries))
-                .DefaultIfEmpty(0)
-                .Max();
-            enums[id] = definition with { PayloadWords = (payloadBytes + 7) / 8 };
-        }
-
-        foreach (var (id, definition) in boxes.ToArray())
-        {
-            var size = InlineSize(definition.ElementType, structs, enums, boxes, references,
-                predeclaredFixedStaticArrays, predeclaredDynamicArrays, predeclaredBoundedArrays, predeclaredBoundedDictionaries);
-            boxes[id] = definition with
-            {
-                Size = size,
-                Alignment = Math.Min(Math.Max(size, 1), 8)
-            };
-        }
-
+        ValidateAcyclicValueTypes(structs, enums, predeclaredFixedStaticArrays,
+            predeclaredBoundedArrays, predeclaredBoundedDictionaries);
         var result = new TypeDefinitionTable(
             names,
             structs,
             enums,
             boxes,
             references,
-            _pointerBitWidth / 8);
-        result.RegisterFixedStaticArrays(predeclaredFixedStaticArrays);
-        result.RegisterDynamicArrays(predeclaredDynamicArrays);
-        result.RegisterBoundedArrays(predeclaredBoundedArrays);
-        result.RegisterBoundedDictionaries(predeclaredBoundedDictionaries);
+            _pointerBitWidth / 8,
+            declaredOptions,
+            declaredResults,
+            declaredProducts);
+        result.RegisterDeclaredLayouts(predeclaredFixedStaticArrays, predeclaredDynamicArrays,
+            predeclaredBoundedArrays, predeclaredBoundedDictionaries, predeclaredBitSets, predeclaredDictionaries);
         return result;
 
         bool TryResolveDefinitionFixedStaticArray(
@@ -12851,11 +15920,11 @@ internal sealed partial class SemanticCompiler
             out TypeId type)
         {
             type = default;
-            var separator = typeName.LastIndexOf(';');
+            var separator = FindEnclosedTypeSeparator(typeName, ';');
             if (!typeName.StartsWith('[', StringComparison.Ordinal)
                 || !typeName.EndsWith(']')
                 || separator <= 1
-                || typeName.Contains("; <=", StringComparison.Ordinal)
+                || FindBoundedTypeSeparator(typeName) >= 0
                 || typeName.EndsWith("; ~]", StringComparison.Ordinal))
             {
                 return false;
@@ -12867,7 +15936,8 @@ internal sealed partial class SemanticCompiler
             {
                 throw Error(line, column, "fixed array length must be a nonnegative integer literal");
             }
-            if (!names.TryGetValue(elementName, out var elementType) || elementType == BoundType.Unit)
+            var elementType = ResolveDefinitionType(elementName, line, column);
+            if (elementType == BoundType.Unit)
             {
                 return false;
             }
@@ -12885,7 +15955,7 @@ internal sealed partial class SemanticCompiler
             return true;
         }
 
-        bool TryResolveDefinitionDynamicArray(string typeName, out TypeId type)
+        bool TryResolveDefinitionDynamicArray(string typeName, int line, int column, out TypeId type)
         {
             type = default;
             if (!typeName.StartsWith('[', StringComparison.Ordinal)
@@ -12895,12 +15965,12 @@ internal sealed partial class SemanticCompiler
             }
 
             var elementName = typeName[1..^4].Trim();
-            if (!names.TryGetValue(elementName, out var elementType)
-                || elementType == BoundType.Unit)
+            var elementType = ResolveDefinitionType(elementName, line, column);
+            if (elementType == BoundType.Unit)
             {
                 return false;
             }
-            if (elementType == BoundType.Int)
+            if (Shared.TypeNamePolicy.SourceDynamicArrayIsImplicit(elementType == BoundType.Int))
             {
                 type = BoundType.DynamicIntArray;
                 return true;
@@ -12920,7 +15990,7 @@ internal sealed partial class SemanticCompiler
         bool TryResolveDefinitionBoundedArray(string typeName, int line, int column, out TypeId type)
         {
             type = default;
-            var separator = typeName.LastIndexOf("; <=", StringComparison.Ordinal);
+            var separator = FindBoundedTypeSeparator(typeName);
             if (!typeName.StartsWith('[', StringComparison.Ordinal)
                 || !typeName.EndsWith(']')
                 || separator <= 1)
@@ -12928,12 +15998,13 @@ internal sealed partial class SemanticCompiler
                 return false;
             }
             var elementName = typeName[1..separator].Trim();
-            var capacityText = typeName[(separator + 4)..^1].Trim();
+            var capacityText = typeName[(separator + 1)..^1].Trim()[2..].Trim();
             if (!int.TryParse(capacityText, out var capacity) || capacity <= 0)
             {
                 throw Error(line, column, "bounded array capacity must be a positive integer literal");
             }
-            if (!names.TryGetValue(elementName, out var elementType) || elementType == BoundType.Unit)
+            var elementType = ResolveDefinitionType(elementName, line, column);
+            if (elementType == BoundType.Unit)
             {
                 return false;
             }
@@ -12956,24 +16027,22 @@ internal sealed partial class SemanticCompiler
             {
                 return false;
             }
-            var keySeparator = typeName.IndexOf(':', StringComparison.Ordinal);
-            var capacitySeparator = typeName.LastIndexOf("; <=", StringComparison.Ordinal);
+            var keySeparator = FindEnclosedTypeSeparator(typeName, ':');
+            var capacitySeparator = FindBoundedTypeSeparator(typeName);
             if (keySeparator <= 1 || capacitySeparator <= keySeparator)
             {
                 return false;
             }
             var keyName = typeName[1..keySeparator].Trim();
             var valueName = typeName[(keySeparator + 1)..capacitySeparator].Trim();
-            var capacityText = typeName[(capacitySeparator + 4)..^1].Trim();
+            var capacityText = typeName[(capacitySeparator + 1)..^1].Trim()[2..].Trim();
             if (!int.TryParse(capacityText, out var capacity) || capacity <= 0)
             {
                 throw Error(line, column, "bounded dictionary capacity must be a positive integer literal");
             }
-            if (!names.TryGetValue(keyName, out var keyType)
-                || !names.TryGetValue(valueName, out var valueType))
-            {
-                return false;
-            }
+            var keyType = ResolveDefinitionType(keyName, line, column);
+            var valueType = ResolveDefinitionType(valueName, line, column);
+            _declaredDictionaryKeyChecks.Add((keyType, line, column, _currentModuleName));
             var shape = (keyType, valueType, capacity);
             if (predeclaredBoundedDictionariesByShape.TryGetValue(shape, out type))
             {
@@ -12985,11 +16054,37 @@ internal sealed partial class SemanticCompiler
             names.TryAdd(typeName, type);
             return true;
         }
+
+        bool TryResolveDefinitionDictionary(string typeName, int line, int column, out TypeId type)
+        {
+            type = default;
+            if (typeName.Length < 5 || typeName[0] != '{' || typeName[^1] != '}')
+                return false;
+            var separator = FindEnclosedTypeSeparator(typeName, ':');
+            if (separator <= 1 || FindBoundedTypeSeparator(typeName) >= 0)
+                return false;
+            var key = ResolveDefinitionType(typeName[1..separator].Trim(), line, column);
+            var value = ResolveDefinitionType(typeName[(separator + 1)..^1].Trim(), line, column);
+            _declaredDictionaryKeyChecks.Add((key, line, column, _currentModuleName));
+            if (Shared.TypeNamePolicy.SourceDictionaryIsImplicit(key == TypeId.Int, value == TypeId.Int))
+                type = TypeId.IntDictionary;
+            else if (!predeclaredDictionariesByShape.TryGetValue((key, value), out type))
+            {
+                type = (TypeId)nextTypeId++;
+                predeclaredDictionaries.Add(type, (key, value));
+                predeclaredDictionariesByShape.Add((key, value), type);
+            }
+            names.TryAdd(typeName, type);
+            return true;
+        }
     }
 
     private void ValidateAcyclicValueTypes(
         IReadOnlyDictionary<TypeId, BoundStructDefinition> structs,
-        IReadOnlyDictionary<TypeId, BoundEnumDefinition> enums)
+        IReadOnlyDictionary<TypeId, BoundEnumDefinition> enums,
+        IReadOnlyDictionary<TypeId, (TypeId ElementType, int Length)> fixedArrays,
+        IReadOnlyDictionary<TypeId, (TypeId ElementType, int Capacity)> boundedArrays,
+        IReadOnlyDictionary<TypeId, (TypeId KeyType, TypeId ValueType, int MaxEntries)> boundedDictionaries)
     {
         var states = new Dictionary<TypeId, int>();
         foreach (var definition in structs.Values)
@@ -13047,126 +16142,62 @@ internal sealed partial class SemanticCompiler
                 {
                     Visit(nestedEnum.Id, nestedEnum.Name, nestedEnum.Line, nestedEnum.Column);
                 }
+                else if (fixedArrays.TryGetValue(dependency, out var fixedArray) && fixedArray.Length > 0)
+                {
+                    VisitDependency(fixedArray.ElementType);
+                }
+                else if (boundedArrays.TryGetValue(dependency, out var boundedArray) && boundedArray.Capacity > 0)
+                {
+                    VisitDependency(boundedArray.ElementType);
+                }
+                else if (boundedDictionaries.TryGetValue(dependency, out var boundedDictionary) && boundedDictionary.MaxEntries > 0)
+                {
+                    VisitDependency(boundedDictionary.KeyType);
+                    VisitDependency(boundedDictionary.ValueType);
+                }
             }
         }
     }
 
-    private int InlineSize(
-        TypeId type,
-        IReadOnlyDictionary<TypeId, BoundStructDefinition> structs,
-        IReadOnlyDictionary<TypeId, BoundEnumDefinition> enums,
-        IReadOnlyDictionary<TypeId, BoundBoxDefinition> boxes,
-        IReadOnlyDictionary<TypeId, BoundReferenceDefinition> references,
-        IReadOnlyDictionary<TypeId, (TypeId ElementType, int Length)> fixedStaticArrays,
-        IReadOnlyDictionary<TypeId, TypeId> dynamicArrays,
-        IReadOnlyDictionary<TypeId, (TypeId ElementType, int Capacity)> boundedArrays,
-        IReadOnlyDictionary<TypeId, (TypeId KeyType, TypeId ValueType, int MaxEntries)> boundedDictionaries)
+    private BoundType ParseAssociatedType(string syntax, IReadOnlyDictionary<string, BoundType> bindings, int line, int column)
     {
-        if (boxes.ContainsKey(type) || references.ContainsKey(type))
+        var previous = _activeGenericTypeArguments;
+        try
         {
-            return 8;
+            _activeGenericTypeArguments = bindings;
+            return ParseType(syntax, line, column);
         }
-        if (type == TypeId.SourceText)
+        finally
         {
-            return 32;
+            _activeGenericTypeArguments = previous;
         }
-        if (type is TypeId.MappedBytes or TypeId.MutableMappedBytes)
-        {
-            return 40;
-        }
-
-        if (structs.TryGetValue(type, out var structure))
-        {
-            var offset = 0;
-            var maxAlignment = 1;
-            foreach (var field in structure.Fields)
-            {
-                var size = InlineSize(field.Type, structs, enums, boxes, references,
-                    fixedStaticArrays, dynamicArrays, boundedArrays, boundedDictionaries);
-                var alignment = Math.Min(Math.Max(size, 1), 8);
-                offset = AlignUp(offset, alignment);
-                offset += size;
-                maxAlignment = Math.Max(maxAlignment, alignment);
-            }
-
-            return AlignUp(offset, maxAlignment);
-        }
-
-        if (enums.TryGetValue(type, out var enumeration))
-        {
-            var payloadBytes = enumeration.Variants
-                .Where(static variant => variant.PayloadType is not null)
-                .Select(variant => InlineSize(variant.PayloadType!.Value, structs, enums, boxes, references,
-                    fixedStaticArrays, dynamicArrays, boundedArrays, boundedDictionaries))
-                .DefaultIfEmpty(0)
-                .Max();
-            return 8 + AlignUp(payloadBytes, 8);
-        }
-
-        if (dynamicArrays.ContainsKey(type))
-        {
-            return 3 * (_pointerBitWidth / 8);
-        }
-
-        if (fixedStaticArrays.ContainsKey(type))
-        {
-            return 2 * (_pointerBitWidth / 8);
-        }
-
-        if (boundedArrays.TryGetValue(type, out var boundedArray))
-        {
-            var elementSize = InlineSize(boundedArray.ElementType, structs, enums, boxes, references,
-                fixedStaticArrays, dynamicArrays, boundedArrays, boundedDictionaries);
-            var alignment = Math.Max(8, Math.Min(Math.Max(elementSize, 1), 8));
-            return AlignUp(checked(8 + checked(elementSize * boundedArray.Capacity)), alignment);
-        }
-
-        if (boundedDictionaries.TryGetValue(type, out var boundedDictionary))
-        {
-            var keySize = InlineSize(boundedDictionary.KeyType, structs, enums, boxes, references,
-                fixedStaticArrays, dynamicArrays, boundedArrays, boundedDictionaries);
-            var valueSize = InlineSize(boundedDictionary.ValueType, structs, enums, boxes, references,
-                fixedStaticArrays, dynamicArrays, boundedArrays, boundedDictionaries);
-            var keyAlignment = Math.Min(Math.Max(keySize, 1), 8);
-            var valueAlignment = Math.Min(Math.Max(valueSize, 1), 8);
-            var valueOffset = AlignUp(keySize, valueAlignment);
-            var stride = AlignUp(checked(valueOffset + valueSize), Math.Max(keyAlignment, valueAlignment));
-            var minimumBuckets = checked((boundedDictionary.MaxEntries * 8 + 6) / 7);
-            var buckets = 16;
-            while (buckets < minimumBuckets)
-            {
-                buckets = checked(buckets * 2);
-            }
-            var entriesOffset = AlignUp(buckets, Math.Max(keyAlignment, valueAlignment));
-            return AlignUp(checked(8 + entriesOffset + checked(buckets * stride)), 8);
-        }
-
-        return type switch
-        {
-            TypeId.Bool => 1,
-            TypeId.Int8 or TypeId.UInt8 => 1,
-            TypeId.Int16 or TypeId.UInt16 => 2,
-            TypeId.Int or TypeId.UInt32 or TypeId.Float32 => 4,
-            TypeId.CodePoint => 4,
-            TypeId.Int64 or TypeId.UInt64 or TypeId.Float64 => 8,
-            TypeId.Size or TypeId.UIntSize => _pointerBitWidth / 8,
-            TypeId.Text => 16,
-            TypeId.Arguments => 8,
-            TypeId.Arena => 24,
-            TypeId.SourceText => 32,
-            TypeId.MappedBytes or TypeId.MutableMappedBytes => 40,
-            TypeId.DynamicIntArray or TypeId.IntDictionary => 24,
-            _ => throw new InvalidOperationException($"type {type} has no inline size")
-        };
-    }
-
-    private int AlignUp(int value, int alignment)
-    {
-        return checked((value + alignment - 1) / alignment * alignment);
     }
 
     private BoundType ParseType(string typeName, int line, int column)
     {
+        var type = ParseTypeCore(typeName, line, column);
+        // Source spellings belong to the owner and its generic environment.
+        // A nested callee's signature must not replace the caller's aliases.
+        if (_currentFunctionTypeNames is not null
+            && ReferenceEquals(_activeGenericTypeArguments, _currentFunctionTypeNameBindings)
+            && StringComparer.Ordinal.Equals(_currentModuleName, _currentFunctionTypeNameModule))
+        {
+            _currentFunctionTypeNames[typeName.Trim()] = type;
+        }
+        return type;
+    }
+
+    private BoundType ParseTypeCore(string typeName, int line, int column)
+    {
+        if (typeName.StartsWith("box ", StringComparison.Ordinal))
+        {
+            var elementType = ParseType(typeName[4..].Trim(), line, column);
+            var definition = _types.Boxes.FirstOrDefault(box => box.ElementType == elementType);
+            if (definition is null)
+                throw Error(line, column, $"type {FormatType(elementType)} cannot be boxed in this slice");
+            EnsureTypeVisible(definition.Id, line, column);
+            return definition.Id;
+        }
         if (typeName.StartsWith("BitSet<", StringComparison.Ordinal) && typeName.EndsWith('>'))
         {
             var countText = typeName[7..^1].Trim();
@@ -13218,8 +16249,7 @@ internal sealed partial class SemanticCompiler
             var requestedName = typeName[4..].Trim();
             var declarations = _program.Traits
                 .Where(trait => trait.Name == requestedName
-                    || (trait.ModuleName.Length > 0
-                        && trait.ModuleName + "." + trait.Name == requestedName))
+                    || CanonicalTraitName(trait.Name, trait.ModuleName) == requestedName)
                 .ToArray();
             if (declarations.Length == 0)
             {
@@ -13235,9 +16265,7 @@ internal sealed partial class SemanticCompiler
                 throw Error(line, column,
                     $"trait '{declaration.Name}' is internal to module '{declaration.ModuleName}'");
             }
-            var canonicalName = declaration.ModuleName.Length == 0
-                ? declaration.Name
-                : declaration.ModuleName + "." + declaration.Name;
+            var canonicalName = CanonicalTraitName(declaration.Name, declaration.ModuleName);
             return _types.GetOrAddDynTrait(canonicalName);
         }
         if (typeName.StartsWith("ref ", StringComparison.Ordinal))
@@ -13297,19 +16325,19 @@ internal sealed partial class SemanticCompiler
         {
             var elementName = typeName[1..^4].Trim();
             var elementType = ParseType(elementName, line, column);
-            if (elementType == BoundType.Unit || IsNestedContainerElementType(elementType))
+            if (IsUnsupportedGrowableArrayElementType(elementType))
             {
-                throw Error(line, column, "growable array elements must be inline scalar or user values");
+                throw Error(line, column, "growable array elements must have a supported inline value layout");
             }
-            return elementType == BoundType.Int
+            return Shared.TypeNamePolicy.SourceDynamicArrayIsImplicit(elementType == BoundType.Int)
                 ? BoundType.DynamicIntArray
                 : _types.GetOrAddDynamicArray(elementType);
         }
         if (typeName.StartsWith('[', StringComparison.Ordinal)
             && typeName.EndsWith(']')
-            && typeName.LastIndexOf(';') is var fixedSeparator
+            && FindEnclosedTypeSeparator(typeName, ';') is var fixedSeparator
             && fixedSeparator > 1
-            && !typeName.Contains("; <=", StringComparison.Ordinal))
+            && FindBoundedTypeSeparator(typeName) < 0)
         {
             var elementName = typeName[1..fixedSeparator].Trim();
             var lengthText = typeName[(fixedSeparator + 1)..^1].Trim();
@@ -13318,7 +16346,7 @@ internal sealed partial class SemanticCompiler
                 throw Error(line, column, "fixed array length must be a nonnegative integer literal");
             }
             var elementType = ParseType(elementName, line, column);
-            if (elementType == BoundType.Unit || IsNestedContainerElementType(elementType))
+            if (IsUnsupportedInlineArrayElementType(elementType))
             {
                 throw Error(line, column, "fixed array elements must be inline scalar or user values");
             }
@@ -13326,11 +16354,11 @@ internal sealed partial class SemanticCompiler
         }
         if (typeName.StartsWith('[', StringComparison.Ordinal)
             && typeName.EndsWith(']')
-            && !typeName.Contains(';', StringComparison.Ordinal))
+            && FindEnclosedTypeSeparator(typeName, ';') < 0)
         {
             var elementName = typeName[1..^1].Trim();
             var elementType = ParseType(elementName, line, column);
-            if (elementType == BoundType.Unit || IsNestedContainerElementType(elementType))
+            if (IsUnsupportedInlineArrayElementType(elementType))
             {
                 throw Error(line, column, "readonly array views require inline scalar or user-value elements");
             }
@@ -13338,17 +16366,17 @@ internal sealed partial class SemanticCompiler
         }
         if (typeName.StartsWith('[', StringComparison.Ordinal)
             && typeName.EndsWith(']')
-            && typeName.LastIndexOf("; <=", StringComparison.Ordinal) is var boundedSeparator
+            && FindBoundedTypeSeparator(typeName) is var boundedSeparator
             && boundedSeparator > 1)
         {
             var elementName = typeName[1..boundedSeparator].Trim();
-            var capacityText = typeName[(boundedSeparator + 4)..^1].Trim();
+            var capacityText = typeName[(boundedSeparator + 1)..^1].Trim()[2..].Trim();
             if (!int.TryParse(capacityText, out var capacity) || capacity <= 0)
             {
                 throw Error(line, column, "bounded array capacity must be a positive integer literal");
             }
             var elementType = ParseType(elementName, line, column);
-            if (elementType == BoundType.Unit || IsNestedContainerElementType(elementType))
+            if (IsUnsupportedInlineArrayElementType(elementType))
             {
                 throw Error(line, column, "bounded array elements must be inline scalar or user values");
             }
@@ -13356,11 +16384,11 @@ internal sealed partial class SemanticCompiler
         }
         if (typeName.Length >= 5 && typeName[0] == '{' && typeName[^1] == '}')
         {
-            var separator = typeName.IndexOf(':', StringComparison.Ordinal);
+            var separator = FindEnclosedTypeSeparator(typeName, ':');
             if (separator > 1)
             {
                 var keyName = typeName[1..separator].Trim();
-                var dictionaryBoundedSeparator = typeName.LastIndexOf("; <=", StringComparison.Ordinal);
+                var dictionaryBoundedSeparator = FindBoundedTypeSeparator(typeName);
                 var valueEnd = dictionaryBoundedSeparator > separator ? dictionaryBoundedSeparator : typeName.Length - 1;
                 var valueName = typeName[(separator + 1)..valueEnd].Trim();
                 var keyType = ParseType(keyName, line, column);
@@ -13372,14 +16400,14 @@ internal sealed partial class SemanticCompiler
                 }
                 if (dictionaryBoundedSeparator > separator)
                 {
-                    var capacityText = typeName[(dictionaryBoundedSeparator + 4)..^1].Trim();
+                    var capacityText = typeName[(dictionaryBoundedSeparator + 1)..^1].Trim()[2..].Trim();
                     if (!int.TryParse(capacityText, out var capacity) || capacity <= 0)
                     {
                         throw Error(line, column, "bounded dictionary capacity must be a positive integer literal");
                     }
                     return _types.GetOrAddBoundedDictionary(keyType, valueType, capacity);
                 }
-                return keyType == BoundType.Int && valueType == BoundType.Int
+                return Shared.TypeNamePolicy.SourceDictionaryIsImplicit(keyType == BoundType.Int, valueType == BoundType.Int)
                     ? BoundType.IntDictionary
                     : _types.GetOrAddDictionary(keyType, valueType);
             }
@@ -13402,70 +16430,25 @@ internal sealed partial class SemanticCompiler
         int column,
         IReadOnlyList<string>? genericParameterNames = null)
     {
+        if (genericParameterName is not null && typeName == $"[Int; {genericParameterName}]")
+            return BoundType.IntSlice;
+
+        // Declaration signatures need the same recursive generic environment as
+        // specialization. A partial wrapper parser loses T inside ref/array and
+        // other nested constructors before the body can ever be specialized.
+        var context = new Dictionary<string, BoundType>(_activeGenericTypeArguments, StringComparer.Ordinal);
         if (genericParameterNames is not null)
         {
-            var genericIndex = -1;
             for (var index = 0; index < genericParameterNames.Count; index++)
-            {
-                if (typeName == genericParameterNames[index])
-                {
-                    genericIndex = index;
-                    break;
-                }
-            }
-            if (genericIndex >= 0)
-            {
-                return (BoundType)((int)BoundType.GenericParameter + genericIndex);
-            }
+                context[genericParameterNames[index]] = (BoundType)((int)BoundType.GenericParameter + index);
         }
-        if (genericParameterName is not null && typeName == genericParameterName)
-        {
-            return BoundType.GenericParameter;
-        }
-        if (secondaryGenericParameterName is not null && typeName == secondaryGenericParameterName)
-        {
-            return BoundType.SecondaryGenericParameter;
-        }
-        if (tertiaryGenericParameterName is not null && typeName == tertiaryGenericParameterName)
-        {
-            return BoundType.TertiaryGenericParameter;
-        }
-        if (genericParameterName is not null && typeName == $"[Int; {genericParameterName}]")
-        {
-            return BoundType.IntSlice;
-        }
-        if (typeName.StartsWith('(') && typeName.EndsWith(')'))
-        {
-            return ParseProductType(
-                typeName,
-                field => ParseFunctionType(field, genericParameterName,
-                    secondaryGenericParameterName, tertiaryGenericParameterName,
-                    line, column, genericParameterNames),
-                line,
-                column);
-        }
-        if (typeName.StartsWith("Option<", StringComparison.Ordinal) && typeName.EndsWith('>'))
-        {
-            var value = ParseFunctionType(typeName[7..^1].Trim(), genericParameterName,
-                secondaryGenericParameterName, tertiaryGenericParameterName, line, column, genericParameterNames);
-            return _types.GetOrAddOption(value, $"Option<{FormatType(value)}>");
-        }
-        if (typeName.StartsWith("Result<", StringComparison.Ordinal) && typeName.EndsWith('>'))
-        {
-            var arguments = typeName[7..^1];
-            var separator = FindTopLevelTypeComma(arguments);
-            if (separator < 0)
-            {
-                throw Error(line, column, "Result requires success and error types");
-            }
-            var ok = ParseFunctionType(arguments[..separator].Trim(), genericParameterName,
-                secondaryGenericParameterName, tertiaryGenericParameterName, line, column, genericParameterNames);
-            var error = ParseFunctionType(arguments[(separator + 1)..].Trim(), genericParameterName,
-                secondaryGenericParameterName, tertiaryGenericParameterName, line, column, genericParameterNames);
-            return _types.GetOrAddResult(ok, error, $"Result<{FormatType(ok)}, {FormatType(error)}>");
-        }
-
-        return ParseType(typeName, line, column);
+        if (genericParameterName is not null)
+            context[genericParameterName] = BoundType.GenericParameter;
+        if (secondaryGenericParameterName is not null)
+            context[secondaryGenericParameterName] = BoundType.SecondaryGenericParameter;
+        if (tertiaryGenericParameterName is not null)
+            context[tertiaryGenericParameterName] = BoundType.TertiaryGenericParameter;
+        return ParseAssociatedType(typeName.Trim(), context, line, column);
     }
 
     private BoundType ParseSpecializedFunctionType(
@@ -13474,60 +16457,13 @@ internal sealed partial class SemanticCompiler
         int line,
         int column)
     {
-        typeName = typeName.Trim();
-        if (specializedTypes.TryGetValue(typeName, out var specialized))
-        {
-            return specialized;
-        }
-        if (typeName.StartsWith('(') && typeName.EndsWith(')'))
-        {
-            return ParseProductType(
-                typeName,
-                field => ParseSpecializedFunctionType(field, specializedTypes, line, column),
-                line,
-                column);
-        }
-        if (typeName.StartsWith("Option<", StringComparison.Ordinal) && typeName.EndsWith('>'))
-        {
-            var value = ParseSpecializedFunctionType(typeName[7..^1], specializedTypes, line, column);
-            return _types.GetOrAddOption(value, $"Option<{FormatType(value)}>");
-        }
-        if (typeName.StartsWith("Result<", StringComparison.Ordinal) && typeName.EndsWith('>'))
-        {
-            var arguments = typeName[7..^1];
-            var separator = FindTopLevelTypeComma(arguments);
-            if (separator < 0) throw Error(line, column, "Result requires success and error types");
-            var ok = ParseSpecializedFunctionType(arguments[..separator], specializedTypes, line, column);
-            var error = ParseSpecializedFunctionType(arguments[(separator + 1)..], specializedTypes, line, column);
-            return _types.GetOrAddResult(ok, error, $"Result<{FormatType(ok)}, {FormatType(error)}>");
-        }
-        if (typeName.StartsWith('[', StringComparison.Ordinal)
-            && typeName.EndsWith("; ~]", StringComparison.Ordinal))
-        {
-            var element = ParseSpecializedFunctionType(typeName[1..^4], specializedTypes, line, column);
-            if (element == BoundType.Unit || IsNestedContainerElementType(element))
-                throw Error(line, column, "growable array elements must be inline scalar or user values");
-            return element == BoundType.Int
-                ? BoundType.DynamicIntArray
-                : _types.GetOrAddDynamicArray(element);
-        }
-        if (typeName.Length >= 5 && typeName[0] == '{' && typeName[^1] == '}')
-        {
-            var contents = typeName[1..^1];
-            var separator = FindTopLevelTypeColon(contents);
-            if (separator >= 0)
-            {
-                var key = ParseSpecializedFunctionType(contents[..separator], specializedTypes, line, column);
-                var value = ParseSpecializedFunctionType(contents[(separator + 1)..], specializedTypes, line, column);
-                if (!IsSupportedDictionaryKeyType(key))
-                    throw Error(line, column,
-                        $"dictionary key type {FormatType(key)} must implement Hash.hash: self -> Int and Eq.eq: self -> Int");
-                return key == BoundType.Int && value == BoundType.Int
-                    ? BoundType.IntDictionary
-                    : _types.GetOrAddDictionary(key, value);
-            }
-        }
-        return ParseType(typeName, line, column);
+        // The canonical parser owns every type constructor. Keep the generic
+        // environment installed throughout its recursive descent instead of
+        // duplicating a partial wrapper grammar and losing T at the fallback.
+        var context = new Dictionary<string, BoundType>(_activeGenericTypeArguments, StringComparer.Ordinal);
+        foreach (var (name, type) in specializedTypes)
+            context[name] = type;
+        return ParseAssociatedType(typeName.Trim(), context, line, column);
     }
 
     private BoundType ParseSpecializedFunctionType(
@@ -13541,102 +16477,24 @@ internal sealed partial class SemanticCompiler
         int line,
         int column)
     {
-        typeName = typeName.Trim();
-        if (genericParameterName is not null && typeName == genericParameterName)
+        var specializedTypes = new Dictionary<string, BoundType>(StringComparer.Ordinal);
+        if (genericParameterName is not null)
+            specializedTypes[genericParameterName] = primaryType;
+        if (secondaryGenericParameterName is not null)
         {
-            return primaryType;
+            if (secondaryType is { } second)
+                specializedTypes[secondaryGenericParameterName] = second;
+            else if (TypeSyntaxReferencesParameter(typeName, secondaryGenericParameterName))
+                throw Error(line, column, $"cannot infer type parameter '{secondaryGenericParameterName}'");
         }
-        if (secondaryGenericParameterName is not null && typeName == secondaryGenericParameterName)
+        if (tertiaryGenericParameterName is not null)
         {
-            return secondaryType ?? throw Error(
-                line,
-                column,
-                $"cannot infer type parameter '{secondaryGenericParameterName}'");
+            if (tertiaryType is { } third)
+                specializedTypes[tertiaryGenericParameterName] = third;
+            else if (TypeSyntaxReferencesParameter(typeName, tertiaryGenericParameterName))
+                throw Error(line, column, $"cannot infer type parameter '{tertiaryGenericParameterName}'");
         }
-        if (tertiaryGenericParameterName is not null && typeName == tertiaryGenericParameterName)
-        {
-            return tertiaryType ?? throw Error(
-                line,
-                column,
-                $"cannot infer type parameter '{tertiaryGenericParameterName}'");
-        }
-        if (typeName.StartsWith('(') && typeName.EndsWith(')'))
-        {
-            return ParseProductType(
-                typeName,
-                field => ParseSpecializedFunctionType(
-                    field, genericParameterName, primaryType,
-                    secondaryGenericParameterName, secondaryType,
-                    tertiaryGenericParameterName, tertiaryType, line, column),
-                line,
-                column);
-        }
-        if (typeName.StartsWith("Option<", StringComparison.Ordinal) && typeName.EndsWith('>'))
-        {
-            var value = ParseSpecializedFunctionType(
-                typeName[7..^1], genericParameterName, primaryType,
-                secondaryGenericParameterName, secondaryType,
-                tertiaryGenericParameterName, tertiaryType, line, column);
-            return _types.GetOrAddOption(value, $"Option<{FormatType(value)}>");
-        }
-        if (typeName.StartsWith("Result<", StringComparison.Ordinal) && typeName.EndsWith('>'))
-        {
-            var arguments = typeName[7..^1];
-            var separator = FindTopLevelTypeComma(arguments);
-            if (separator < 0)
-            {
-                throw Error(line, column, "Result requires success and error types");
-            }
-            var ok = ParseSpecializedFunctionType(
-                arguments[..separator], genericParameterName, primaryType,
-                secondaryGenericParameterName, secondaryType,
-                tertiaryGenericParameterName, tertiaryType, line, column);
-            var error = ParseSpecializedFunctionType(
-                arguments[(separator + 1)..], genericParameterName, primaryType,
-                secondaryGenericParameterName, secondaryType,
-                tertiaryGenericParameterName, tertiaryType, line, column);
-            return _types.GetOrAddResult(ok, error, $"Result<{FormatType(ok)}, {FormatType(error)}>");
-        }
-        if (typeName.StartsWith('[', StringComparison.Ordinal)
-            && typeName.EndsWith("; ~]", StringComparison.Ordinal))
-        {
-            var element = ParseSpecializedFunctionType(
-                typeName[1..^4], genericParameterName, primaryType,
-                secondaryGenericParameterName, secondaryType,
-                tertiaryGenericParameterName, tertiaryType, line, column);
-            if (element == BoundType.Unit || IsNestedContainerElementType(element))
-            {
-                throw Error(line, column, "growable array elements must be inline scalar or user values");
-            }
-            return element == BoundType.Int
-                ? BoundType.DynamicIntArray
-                : _types.GetOrAddDynamicArray(element);
-        }
-        if (typeName.Length >= 5 && typeName[0] == '{' && typeName[^1] == '}')
-        {
-            var separator = FindTopLevelTypeColon(typeName.AsSpan(1, typeName.Length - 2));
-            if (separator >= 0)
-            {
-                var contents = typeName[1..^1];
-                var key = ParseSpecializedFunctionType(
-                    contents[..separator], genericParameterName, primaryType,
-                    secondaryGenericParameterName, secondaryType,
-                    tertiaryGenericParameterName, tertiaryType, line, column);
-                var value = ParseSpecializedFunctionType(
-                    contents[(separator + 1)..], genericParameterName, primaryType,
-                    secondaryGenericParameterName, secondaryType,
-                    tertiaryGenericParameterName, tertiaryType, line, column);
-                if (!IsSupportedDictionaryKeyType(key))
-                {
-                    throw Error(line, column,
-                        $"dictionary key type {FormatType(key)} must implement Hash.hash: self -> Int and Eq.eq: self -> Int");
-                }
-                return key == BoundType.Int && value == BoundType.Int
-                    ? BoundType.IntDictionary
-                    : _types.GetOrAddDictionary(key, value);
-            }
-        }
-        return ParseType(typeName, line, column);
+        return ParseSpecializedFunctionType(typeName, specializedTypes, line, column);
     }
 
     private BoundType ParseProductType(
@@ -13645,15 +16503,28 @@ internal sealed partial class SemanticCompiler
         int line,
         int column)
     {
-        var contents = typeName[1..^1];
-        var parts = SplitTopLevelProductFields(contents);
+        var fields = ParseProductTypeFields(typeName, parseFieldType, line, column);
+        var displayName = "(" + string.Join(", ", fields.Select(field =>
+            field.Label is null
+                ? FormatType(field.Type)
+                : field.Label + ": " + FormatType(field.Type))) + ")";
+        return _types.GetOrAddProduct(fields, displayName, line, column);
+    }
+
+    private IReadOnlyList<(string? Label, T Type)> ParseProductTypeFields<T>(
+        string typeName,
+        Func<string, T> parseFieldType,
+        int line,
+        int column)
+    {
+        var parts = SplitTopLevelProductFields(typeName[1..^1]);
         if (parts.Count < 2)
         {
             throw Error(line, column, "product types require at least two fields");
         }
 
         var labels = new HashSet<string>(StringComparer.Ordinal);
-        var fields = new List<(string? Label, BoundType Type)>(parts.Count);
+        var fields = new List<(string? Label, T Type)>(parts.Count);
         foreach (var part in parts)
         {
             var separator = FindTopLevelTypeColon(part.AsSpan());
@@ -13670,63 +16541,17 @@ internal sealed partial class SemanticCompiler
             }
             fields.Add((label, parseFieldType(fieldText)));
         }
-
-        var displayName = "(" + string.Join(", ", fields.Select(field =>
-            field.Label is null
-                ? FormatType(field.Type)
-                : field.Label + ": " + FormatType(field.Type))) + ")";
-        return _types.GetOrAddProduct(fields, displayName, line, column);
+        return fields;
     }
 
     private static IReadOnlyList<string> SplitTopLevelProductFields(string text)
     {
-        var fields = new List<string>();
-        var start = 0;
-        var angleDepth = 0;
-        var squareDepth = 0;
-        var braceDepth = 0;
-        var parenDepth = 0;
-        for (var index = 0; index < text.Length; index++)
-        {
-            switch (text[index])
-            {
-                case '<': angleDepth++; break;
-                case '>': angleDepth--; break;
-                case '[': squareDepth++; break;
-                case ']': squareDepth--; break;
-                case '{': braceDepth++; break;
-                case '}': braceDepth--; break;
-                case '(': parenDepth++; break;
-                case ')': parenDepth--; break;
-                case ',' when angleDepth == 0 && squareDepth == 0 && braceDepth == 0 && parenDepth == 0:
-                    var field = text[start..index].Trim();
-                    if (field.Length != 0) fields.Add(field);
-                    start = index + 1;
-                    break;
-            }
-        }
-        var last = text[start..].Trim();
-        if (last.Length != 0) fields.Add(last);
-        return fields;
+        return SplitTopLevelTypeFields(text).Where(static field => field.Length != 0).ToArray();
     }
 
     private static int FindTopLevelTypeColon(ReadOnlySpan<char> text)
     {
-        var depth = 0;
-        for (var index = 0; index < text.Length; index++)
-        {
-            depth += text[index] switch
-            {
-                '[' or '{' or '<' => 1,
-                ']' or '}' or '>' => -1,
-                _ => 0
-            };
-            if (text[index] == ':' && depth == 0)
-            {
-                return index;
-            }
-        }
-        return -1;
+        return FindTopLevelTypeSeparator(text, ':');
     }
 
     private static bool TypeSyntaxReferencesParameter(string typeName, string? parameterName)
@@ -13761,21 +16586,7 @@ internal sealed partial class SemanticCompiler
 
     private static int FindTopLevelTypeComma(string text)
     {
-        var depth = 0;
-        for (var index = 0; index < text.Length; index++)
-        {
-            depth += text[index] switch
-            {
-                '[' or '{' or '<' => 1,
-                ']' or '}' or '>' => -1,
-                _ => 0
-            };
-            if (text[index] == ',' && depth == 0)
-            {
-                return index;
-            }
-        }
-        return -1;
+        return FindTopLevelTypeSeparator(text, ',');
     }
 
     private string FormatType(BoundType type)
@@ -13868,40 +16679,7 @@ internal sealed partial class SemanticCompiler
             return $"EventStream<{FormatType(eventStreamValue)}>";
         }
 
-        return type switch
-        {
-            BoundType.Unit => "Unit",
-            BoundType.Text => "Text",
-            BoundType.Int => "Int",
-            BoundType.Int8 => "Int8",
-            BoundType.Int16 => "Int16",
-            BoundType.Int64 => "Long",
-            BoundType.UInt8 => "UInt8",
-            BoundType.UInt16 => "UInt16",
-            BoundType.UInt32 => "UInt32",
-            BoundType.UInt64 => "UInt64",
-            BoundType.Size => "Size",
-            BoundType.UIntSize => "UIntSize",
-            BoundType.CodePoint => "CodePoint",
-            BoundType.Arena => "Arena",
-            BoundType.SourceText => "SourceText",
-            BoundType.Arguments => "Arguments",
-            BoundType.MappedBytes => "MappedBytes",
-            BoundType.MutableMappedBytes => "MutableMappedBytes",
-            BoundType.Float32 => "Float",
-            BoundType.Float64 => "Double",
-            BoundType.Bool => "Bool",
-            BoundType.IntSlice => "[Int]",
-            BoundType.StaticIntArray => "[Int; N]",
-            BoundType.StaticTextArray => "[Text; N]",
-            BoundType.DynamicIntArray => "[Int; ~]",
-            BoundType.IntDictionaryView => "{Int: Int}",
-            BoundType.IntDictionary => "{Int: Int}",
-            BoundType.GenericParameter => "generic parameter",
-            BoundType.SecondaryGenericParameter => "secondary generic parameter",
-            BoundType.TertiaryGenericParameter => "tertiary generic parameter",
-            _ => type.ToString()
-        };
+        return SemanticTypeDisplayNames.Builtin(type);
     }
 
     private bool IsContainerType(BoundType type)
@@ -13918,6 +16696,20 @@ internal sealed partial class SemanticCompiler
             || _types.IsDictionary(type)
             || _types.ContainsOwnedStorage(type);
     }
+
+    private bool IsUnsupportedGrowableArrayElementType(BoundType type)
+    {
+        // Growable owners have an inline pointer/length/capacity descriptor and recursive drop glue.
+        return type == BoundType.Unit
+            || (IsNestedContainerElementType(type)
+                && type != BoundType.DynamicIntArray
+                && !_types.IsDynamicArray(type)
+                && !_types.IsBoundedArray(type));
+    }
+
+    private bool IsUnsupportedInlineArrayElementType(BoundType type) =>
+        type == BoundType.Unit
+        || (IsNestedContainerElementType(type) && !_types.IsBoundedArray(type));
 
     private bool IsNestedContainerElementType(BoundType type)
     {
@@ -13968,7 +16760,8 @@ internal sealed partial class SemanticCompiler
 
     private bool IsReadonlyIntViewCompatible(BoundType type)
     {
-        return type is BoundType.IntSlice or BoundType.StaticIntArray or BoundType.DynamicIntArray;
+        return type is BoundType.IntSlice or BoundType.StaticIntArray or BoundType.DynamicIntArray
+            || (_types.IsStaticArray(type) && _types.GetStaticArray(type).ElementType == BoundType.Int);
     }
 
     private bool CanPassFunctionArgument(BoundType actualType, BoundType expectedType)
@@ -14008,6 +16801,12 @@ internal sealed partial class SemanticCompiler
             && TryGetContextualArrayElementType(actualType, out var actualElementType)
             && actualElementType == _types.GetSliceElement(declaredType))
         {
+            if (!IsIntegerType(actualElementType)
+                || !ArrayLiteralStorageFacts.HasStaticReadonlyBacking(expression))
+            {
+                throw Error(expression?.Line ?? 0, expression?.Column ?? 0,
+                    "cannot return local array storage as a readonly slice; declare an owned array return type instead");
+            }
             return true;
         }
         if (expression is null || !_types.IsReference(declaredType))
@@ -14093,7 +16892,9 @@ internal sealed partial class SemanticCompiler
 
     private void WarnRedundantNumericType(Expression expression, BoundType expectedType)
     {
-        if (!IsNumericType(expectedType)
+        if (_suppressRepeatedGenericNumericWarnings
+            || _inferredGenericCallArguments.Contains(expression)
+            || !IsNumericType(expectedType)
             || !IsExplicitNumericLiteralConversion(expression, expectedType)
             || expression is not CallExpression conversion)
         {
@@ -14122,20 +16923,6 @@ internal sealed partial class SemanticCompiler
     }
 
     private const int ControlConditionInlineLimit = 45;
-
-    private static bool IsUnlessCondition(IfExpression expression)
-    {
-        return expression.Condition is NotExpression notExpression
-            && notExpression.Line == expression.Line
-            && notExpression.Column == expression.Column;
-    }
-
-    private static Expression UnwrapUnlessCondition(IfExpression expression)
-    {
-        return IsUnlessCondition(expression)
-            ? ((NotExpression)expression.Condition).Value
-            : expression.Condition;
-    }
 
     private void NoteLongControlCondition(Expression condition, int controlLine, string role)
     {
@@ -14455,7 +17242,8 @@ internal sealed partial class SemanticCompiler
 
     private void RegisterFixedLengthArrayCandidate(BindingStatement binding, BoundType valueType)
     {
-        if (_currentFixedLengthArrayCandidates is null || !_types.IsDynamicArray(valueType))
+        if (_currentFixedLengthArrayCandidates is null || _currentFixedLengthArrayDeclarations is null
+            || (valueType != BoundType.DynamicIntArray && !_types.IsDynamicArray(valueType)))
         {
             return;
         }
@@ -14467,9 +17255,9 @@ internal sealed partial class SemanticCompiler
         };
         if (initialLength >= 0)
         {
-            _currentFixedLengthArrayCandidates.TryAdd(
-                binding.Name,
-                new FixedLengthArrayCandidate(binding.Name, binding.Line, binding.Column, initialLength));
+            var candidate = new FixedLengthArrayCandidate(binding.Name, binding.Line, binding.Column, initialLength);
+            _currentFixedLengthArrayCandidates[binding.Name] = candidate;
+            _currentFixedLengthArrayDeclarations.Add(candidate);
         }
     }
 
@@ -14494,11 +17282,11 @@ internal sealed partial class SemanticCompiler
 
     private void WarnFixedLengthGrowableArrays()
     {
-        if (_currentFixedLengthArrayCandidates is null)
+        if (_currentFixedLengthArrayDeclarations is null)
         {
             return;
         }
-        foreach (var candidate in _currentFixedLengthArrayCandidates.Values)
+        foreach (var candidate in _currentFixedLengthArrayDeclarations)
         {
             if (candidate.IsLengthUnknown || candidate.RequiresGrowableType || candidate.Length == 0)
             {
@@ -14525,8 +17313,10 @@ internal sealed partial class SemanticCompiler
         }
         if (expression is not NameExpression name
             || requiredType is null
-            || (!_types.IsDynamicArray(requiredType.Value) && !_types.IsBoundedArray(requiredType.Value))
-            || (!_types.IsDynamicArray(actualType) && !_types.IsBoundedArray(actualType))
+            || (requiredType.Value != BoundType.DynamicIntArray
+                && !_types.IsDynamicArray(requiredType.Value) && !_types.IsBoundedArray(requiredType.Value))
+            || (actualType != BoundType.DynamicIntArray
+                && !_types.IsDynamicArray(actualType) && !_types.IsBoundedArray(actualType))
             || candidates is null
             || !candidates.TryGetValue(name.Name, out var candidate))
         {
@@ -14588,9 +17378,37 @@ internal sealed partial class SemanticCompiler
         _types.IsStruct(type)
         && string.Equals(_types.GetStruct(type).Name, name, StringComparison.Ordinal);
 
+    private bool IsNamedEnumType(BoundType type, string name) =>
+        _types.IsEnum(type)
+        && string.Equals(_types.GetEnum(type).Name, name, StringComparison.Ordinal);
+
     private bool IsAsyncResultTypeSupported(BoundType type)
     {
         return type == BoundType.Unit || IsAsyncValueTypeSupported(type);
+    }
+
+    private const string AsyncSignatureRequirement =
+        "async functions require a transferable result, a sendable input, and a non-local user declaration; owned inputs must use move";
+
+    private bool IsAsyncSignatureTypeSupported(
+        BoundType? inputType,
+        BoundFunctionInputOwnership inputOwnership,
+        BoundType returnType,
+        IReadOnlyList<BoundFunctionParameter> additionalParameters) =>
+        IsAsyncResultTypeSupported(returnType)
+        && IsAsyncInputTypeSupported(inputType, inputOwnership)
+        && additionalParameters.All(parameter =>
+            IsAsyncInputTypeSupported(parameter.Type, parameter.Ownership));
+
+    private void ValidateConcreteAsyncSignature(BoundFunction function)
+    {
+        var isRuntimeIntrinsic = function.IsStandardLibrary && IsAsyncRuntimeIntrinsicKind(function.Kind);
+        if (function.IsAsync && !isRuntimeIntrinsic && !IsAsyncSignatureTypeSupported(
+                function.InputType, function.InputOwnership, function.ReturnType,
+                function.AdditionalParameters ?? []))
+        {
+            throw ErrorAtModule(function.Line, function.Column, function.ModuleName, AsyncSignatureRequirement);
+        }
     }
 
     private bool IsAsyncInputTypeSupported(
@@ -14673,6 +17491,10 @@ internal sealed partial class SemanticCompiler
             {
                 return IsValueTypeSupported(_types.GetDynamicArray(type).ElementType, allowSharedSourceText, visiting);
             }
+            if (_types.IsBoundedArray(type))
+            {
+                return IsValueTypeSupported(_types.GetBoundedArray(type).ElementType, allowSharedSourceText, visiting);
+            }
             if (_types.IsDictionary(type))
             {
                 var dictionary = _types.GetDictionary(type);
@@ -14712,6 +17534,7 @@ internal sealed partial class SemanticCompiler
             or FlowExpression
             or IfExpression
             or WhenExpression
+            or EnumMatchExpression
             || IsPayloadlessEnumVariantCreationExpression(expression)
             || IsZeroArgumentFunctionCreationExpression(expression)
             || IsAssociatedOwnedCreationExpression(expression)
@@ -14725,7 +17548,7 @@ internal sealed partial class SemanticCompiler
                 Source: NameExpression typeName,
                 FieldName: var variantName
             }
-            || !_types.TryResolve(typeName.Name, out var enumType)
+            || !_types.TryResolveInModule(typeName.Name, _currentModuleName, out var enumType)
             || !_types.IsEnum(enumType))
         {
             return false;
@@ -14792,18 +17615,28 @@ internal sealed partial class SemanticCompiler
             return false;
         }
 
+        var firstTarget = flow.Targets[0];
+        if (firstTarget.Path.Count == 1
+            && firstTarget.Path[0] is "await" or "cancel"
+            && !_resolvedGenericCalls.ContainsKey(firstTarget)
+            && (functions is null || !TryGetFunction(firstTarget.Path, functions, out _)))
+        {
+            return true;
+        }
+
         var lastTarget = flow.Targets[^1];
         if (lastTarget.Path.Count != 1)
         {
             return false;
         }
 
-        if (functions is not null && TryGetFunction(lastTarget.Path, functions, out _))
+        if (_resolvedGenericCalls.ContainsKey(lastTarget)
+            || (functions is not null && TryGetFunction(lastTarget.Path, functions, out _)))
         {
             return false;
         }
 
-        return lastTarget.Path[0] is "append" or "updated" or "await" or "cancel";
+        return lastTarget.Path[0] is "append" or "updated";
     }
 
     private string? GetMoveConsumingContainerSourceName(
@@ -14828,11 +17661,23 @@ internal sealed partial class SemanticCompiler
     private IReadOnlyList<string> GetOwnedAggregateLiteralSourceNames(
         Expression expression,
         IReadOnlyDictionary<string, BoundType> bindings,
+        BoundType? inferredAggregateType = null) =>
+        GetOwnedAggregateLiteralTransfers(expression, bindings, inferredAggregateType)
+            .Select(static transfer => transfer.OwnerName).Distinct(StringComparer.Ordinal).ToArray();
+
+    private IReadOnlyList<OwnedLiteralTransfer> GetOwnedAggregateLiteralTransfers(
+        Expression expression,
+        IReadOnlyDictionary<string, BoundType> bindings,
         BoundType? inferredAggregateType = null)
     {
-        var transferred = new List<string>();
+        var transferred = new List<OwnedLiteralTransfer>();
         switch (expression)
         {
+            case BoxExpression box
+                when (inferredAggregateType is { } boxType && _types.IsBox(boxType))
+                     || _boxExpressionTypes.TryGetValue(box, out boxType):
+                CollectOwnedLiteralSourceNames(box, boxType, bindings, transferred);
+                break;
             case StructLiteralExpression structure
                 when _types.TryResolve(structure.TypeName, out var structureType)
                      && _types.IsStruct(structureType):
@@ -14865,45 +17710,80 @@ internal sealed partial class SemanticCompiler
                 break;
         }
 
-        var duplicate = transferred
-            .GroupBy(static name => name, StringComparer.Ordinal)
-            .FirstOrDefault(static group => group.Count() > 1);
+        var duplicate = FindOverlappingOwnedLiteralTransfer(transferred);
         if (duplicate is not null)
         {
             throw Error(
                 expression.Line,
                 expression.Column,
-                $"owned binding '{duplicate.Key}' cannot initialize more than one aggregate position");
+                $"owned binding '{duplicate}' cannot initialize more than one aggregate position");
         }
         return transferred;
     }
 
     private string? GetMoveConsumingOwnedFieldOwnerName(
         Expression expression,
-        IReadOnlyDictionary<string, BoundType> bindings)
+        IReadOnlyDictionary<string, BoundType> bindings,
+        IReadOnlySet<string>? mutableBindings = null)
     {
-        if (expression is not FieldAccessExpression { Source: NameExpression owner } field
-            || !_currentMoveInputNames.Contains(owner.Name)
-            || !bindings.TryGetValue(owner.Name, out var ownerType)
-            || !_types.IsStruct(ownerType))
+        if (expression is FieldAccessExpression { Source: NameExpression directOwner } directField
+            && (_currentMoveInputNames.Contains(directOwner.Name)
+                || (mutableBindings?.Contains(directOwner.Name) ?? false))
+            && bindings.TryGetValue(directOwner.Name, out var directOwnerType)
+            && _types.IsStruct(directOwnerType)
+            && _types.GetStruct(directOwnerType).Fields.FirstOrDefault(candidate =>
+                string.Equals(candidate.Name, directField.FieldName, StringComparison.Ordinal)) is { } directDefinition
+            && _types.ContainsOwnedStorage(directDefinition.Type)
+            && !_types.RequiresFixedStorageCopy(directDefinition.Type))
+        {
+            return directOwner.Name;
+        }
+        if (expression is not FieldAccessExpression
+            || !TryGetBorrowPlace(expression, out var place))
         {
             return null;
         }
-
-        var fieldDefinition = _types.GetStruct(ownerType).Fields
-            .FirstOrDefault(candidate => candidate.Name == field.FieldName);
-        return fieldDefinition is not null && _types.ContainsOwnedStorage(fieldDefinition.Type)
-            ? owner.Name
-            : null;
+        var parts = SplitBorrowPlace(place);
+        if (parts.Count < 2)
+        {
+            return null;
+        }
+        var ownerName = ReferencePlaceRoot(expression);
+        if (ownerName is null || !bindings.TryGetValue(ownerName, out var currentType)
+            || ((_currentFunctionOuterBindings?.ContainsKey(ownerName) ?? false)
+                && !_currentMoveInputNames.Contains(ownerName)
+                && !(mutableBindings?.Contains(ownerName) ?? false)))
+        {
+            return null;
+        }
+        foreach (var fieldName in parts.Skip(1))
+        {
+            var semanticFieldName = fieldName.TrimStart('.');
+            if (!_types.IsStruct(currentType)
+                || _types.GetStruct(currentType).Fields.FirstOrDefault(field =>
+                    string.Equals(field.Name, semanticFieldName, StringComparison.Ordinal)) is not { } field)
+            {
+                return null;
+            }
+            currentType = field.Type;
+        }
+        return _types.ContainsOwnedStorage(currentType)
+            && !_types.RequiresFixedStorageCopy(currentType)
+                ? ownerName
+                : null;
     }
 
     private string? GetMoveConsumingOwnedFieldPlace(
         Expression expression,
-        IReadOnlyDictionary<string, BoundType> bindings)
+        IReadOnlyDictionary<string, BoundType> bindings,
+        IReadOnlySet<string>? mutableBindings = null)
     {
-        var ownerName = GetMoveConsumingOwnedFieldOwnerName(expression, bindings);
-        return ownerName is not null && expression is FieldAccessExpression field
-            ? $"{CanonicalBorrowOriginName(ownerName)}.{field.FieldName}"
+        var ownerName = GetMoveConsumingOwnedFieldOwnerName(
+            expression,
+            bindings,
+            mutableBindings);
+        return ownerName is not null && TryGetBorrowPlace(expression, out var place)
+            ? place
             : null;
     }
 
@@ -14945,13 +17825,16 @@ internal sealed partial class SemanticCompiler
             or TypedEmptyDictionaryExpression
             or BoxExpression
             or StructLiteralExpression
+            or ProductExpression
             or FieldAccessExpression { Source: TypeApplicationExpression }
             or CallExpression
+            or TypeApplicationExpression
             or FlowExpression
             or StreamJoinExpression
             or IfExpression
             or WhenExpression
-            or EnumMatchExpression)
+            or EnumMatchExpression
+            || IsPayloadlessEnumVariantCreationExpression(expression))
         {
             return;
         }
@@ -14960,6 +17843,99 @@ internal sealed partial class SemanticCompiler
             expression.Line,
             expression.Column,
             "owned container block results must be created in that block or moved from a block-local owner");
+    }
+
+    private void EnsureOwnedValueCanLeaveBlock(
+        Expression expression,
+        BoundType resultType,
+        IReadOnlyDictionary<string, BoundType> outerBindings,
+        IReadOnlyDictionary<string, BoundType> bodyBindings,
+        string? allowedOwnedOuterResultName)
+    {
+        // Fixed inline values can be copied without transferring their source.
+        // The runtime descriptor can still require independently owned backing.
+        if (_types.RequiresFixedStorageCopy(resultType)) return;
+
+        if (IsContainerType(resultType))
+        {
+            EnsureOwnedContainerCanLeaveBlock(
+                expression,
+                outerBindings,
+                bodyBindings,
+                allowedOwnedOuterResultName);
+        }
+
+        var transferred = new List<OwnedLiteralTransfer>();
+        CollectOwnedLiteralSourceNames(expression, resultType, bodyBindings, transferred);
+        var duplicate = FindOverlappingOwnedLiteralTransfer(transferred);
+        if (duplicate is not null)
+        {
+            throw Error(
+                expression.Line,
+                expression.Column,
+                $"owned binding '{duplicate}' cannot initialize more than one aggregate position");
+        }
+        foreach (var sourceName in transferred.Select(static transfer => transfer.OwnerName).Distinct(StringComparer.Ordinal))
+        {
+            if (!outerBindings.ContainsKey(sourceName)
+                || _currentMoveInputNames.Contains(sourceName)
+                || string.Equals(sourceName, allowedOwnedOuterResultName, StringComparison.Ordinal))
+            {
+                continue;
+            }
+
+            throw Error(
+                expression.Line,
+                expression.Column,
+                $"owned value '{sourceName}' is borrowed and cannot escape in an owned result; "
+                + $"declare the parameter as '{sourceName}: move ...' to transfer ownership, "
+                + "or keep the result borrowed/copy the value explicitly");
+        }
+    }
+
+    private IReadOnlyList<string> GetOwnedStorageTransferSourceNames(
+        Expression expression,
+        IReadOnlyDictionary<string, BoundType> bindings,
+        BoundType expectedType)
+    {
+        if (_types.RequiresFixedStorageCopy(expectedType)) return [];
+        var transfers = new List<OwnedLiteralTransfer>();
+        CollectOwnedLiteralSourceNames(expression, expectedType, bindings, transfers);
+        return transfers.Select(static transfer => transfer.OwnerName)
+            .Distinct(StringComparer.Ordinal).ToArray();
+    }
+
+    private void RejectBorrowedOwnedStorageTransfers(
+        IEnumerable<string> transferredNames,
+        int line,
+        int column,
+        string destination,
+        IReadOnlyDictionary<string, BoundType>? bindings = null)
+    {
+        foreach (var sourceName in transferredNames.Distinct(StringComparer.Ordinal))
+        {
+            var isOuterBinding = _currentFunctionOuterBindings is not null
+                && _currentFunctionOuterBindings.TryGetValue(sourceName, out _);
+            var sourceType = isOuterBinding ? _currentFunctionOuterBindings![sourceName]
+                : bindings is not null && bindings.TryGetValue(sourceName, out var localType)
+                    ? localType : default;
+            var isReference = _types.IsReference(sourceType);
+            if (isReference)
+                sourceType = _types.GetReference(sourceType).ElementType;
+            if ((!isOuterBinding && !isReference)
+                || !_types.ContainsOwnedStorage(sourceType)
+                || (!isReference && _currentMoveInputNames.Contains(sourceName)))
+            {
+                continue;
+            }
+
+            throw Error(
+                line,
+                column,
+                $"owned value '{sourceName}' is borrowed and cannot be stored in {destination}; "
+                + $"transfer ownership with a move input such as '{sourceName}: move ...', "
+                + "or store a borrowed view/copy the value explicitly");
+        }
     }
 
     private void EnsureBlockLocalOwner(
@@ -14992,15 +17968,18 @@ internal sealed partial class SemanticCompiler
         bool allowProjection = false)
     {
         if (allowProjection
-            && source is FieldAccessExpression { Source: NameExpression owner })
+            && source is FieldAccessExpression { Source: NameExpression owner } field)
         {
             MarkMutableBindingMutation(owner.Name);
             if (mutableBindings is null || !mutableBindings.Contains(owner.Name))
             {
+                var guidance = string.Equals(owner.Name.TrimEnd('!'), "self", StringComparison.Ordinal)
+                    ? $"{operation} mutates field '{field.FieldName}'; declare the method receiver as 'mut self'"
+                    : $"{operation} requires writable owner storage; change a readonly parameter from '{owner.Name.TrimEnd('!')}: Type' to '{owner.Name.TrimEnd('!')}: mut Type', or bind local owned storage with '=> {owner.Name.TrimEnd('!')}!'";
                 throw Error(
                     source.Line,
                     source.Column,
-                    $"{operation} requires a mutable owner binding; use '=> {owner.Name.TrimEnd('!')}!'");
+                    guidance);
             }
             RecordContainerOperation(owner.Name, operation);
             return;
@@ -15020,7 +17999,7 @@ internal sealed partial class SemanticCompiler
             throw Error(
                 source.Line,
                 source.Column,
-                $"{operation} requires a mutable owner binding; use '=> {name.Name.TrimEnd('!')}!'");
+                $"{operation} requires writable owner storage; change a readonly parameter from '{name.Name.TrimEnd('!')}: Type' to '{name.Name.TrimEnd('!')}: mut Type', declare an instance receiver as 'mut self', or bind local owned storage with '=> {name.Name.TrimEnd('!')}!'");
         }
         RecordContainerOperation(name.Name, operation);
     }
@@ -15036,9 +18015,49 @@ internal sealed partial class SemanticCompiler
         }
     }
 
-    private void EnsureOwnedParameterFlowSource(Expression source, string functionName)
+    private bool IsOwnedParameterSource(Expression source) =>
+        source is NameExpression
+        || source is FieldAccessExpression { Source: NameExpression owner } && _currentMoveInputNames.Contains(owner.Name)
+        || IsContainerCreationExpression(source);
+
+    private void RejectBorrowedOwnedMoveSource(
+        Expression source,
+        string functionName,
+        IReadOnlyDictionary<string, BoundType> bindings)
     {
-        if (source is not NameExpression && !IsContainerCreationExpression(source))
+        var root = ReferencePlaceRoot(source);
+        if (root is null || !bindings.TryGetValue(root, out var sourceType))
+            return;
+        var isReference = _types.IsReference(sourceType);
+        if (isReference)
+            sourceType = _types.GetReference(sourceType).ElementType;
+        if (!_types.ContainsOwnedStorage(sourceType))
+            return;
+        var isBorrowed = isReference || _activeReadonlyReferenceBindings.Contains(root)
+            || ((_currentFunctionOuterBindings?.ContainsKey(root) ?? false)
+                && !_currentMoveInputNames.Contains(root)
+                && !_currentTransferableEnumPayloadNames.Contains(root));
+        if (!isBorrowed)
+            return;
+        throw Error(
+            source.Line,
+            source.Column,
+            $"owned value '{root}' is borrowed and cannot be passed to move input of function '{functionName}'; "
+            + $"transfer ownership with a move input such as '{root}: move {FormatType(sourceType)}', "
+            + "or keep the called input readonly/copy the value explicitly");
+    }
+
+    private void EnsureOwnedParameterFlowSource(
+        Expression source,
+        string functionName,
+        IReadOnlyDictionary<string, BoundType> bindings,
+        bool receivesOriginalSource)
+    {
+        // Only the first edge receives the original binding. Later edges
+        // receive the preceding expression's result, including explicit copies.
+        if (receivesOriginalSource)
+            RejectBorrowedOwnedMoveSource(source, functionName, bindings);
+        if (!IsOwnedParameterSource(source))
         {
             throw Error(
                 source.Line,
@@ -15047,9 +18066,13 @@ internal sealed partial class SemanticCompiler
         }
     }
 
-    private void EnsureOwnedParameterCallArgument(Expression argument, string functionName)
+    private void EnsureOwnedParameterCallArgument(
+        Expression argument,
+        string functionName,
+        IReadOnlyDictionary<string, BoundType> bindings)
     {
-        if (argument is not NameExpression && !IsContainerCreationExpression(argument))
+        RejectBorrowedOwnedMoveSource(argument, functionName, bindings);
+        if (!IsOwnedParameterSource(argument))
         {
             throw Error(
                 argument.Line,
@@ -15064,7 +18087,7 @@ internal sealed partial class SemanticCompiler
         IReadOnlySet<string>? mutableBindings)
     {
         var root = ReferencePlaceRoot(source);
-        if (root is null)
+        if (root is null || !TryGetBorrowPlace(source, out var place))
         {
             throw Error(
                 source.Line,
@@ -15072,7 +18095,7 @@ internal sealed partial class SemanticCompiler
                 $"function '{functionName}' mutably borrows a container, so the flowed input must be a mutable owner place");
         }
 
-        EnsureMutableBorrowName(root, source.Line, source.Column, functionName, mutableBindings);
+        EnsureMutableBorrowName(root, place, source.Line, source.Column, functionName, mutableBindings);
     }
 
     private void EnsureMutableBorrowCallArgument(
@@ -15081,7 +18104,7 @@ internal sealed partial class SemanticCompiler
         IReadOnlySet<string>? mutableBindings)
     {
         var root = ReferencePlaceRoot(argument);
-        if (root is null)
+        if (root is null || !TryGetBorrowPlace(argument, out var place))
         {
             throw Error(
                 argument.Line,
@@ -15089,11 +18112,12 @@ internal sealed partial class SemanticCompiler
                 $"function '{functionName}' mutably borrows a container, so the argument must be a mutable owner place");
         }
 
-        EnsureMutableBorrowName(root, argument.Line, argument.Column, functionName, mutableBindings);
+        EnsureMutableBorrowName(root, place, argument.Line, argument.Column, functionName, mutableBindings);
     }
 
     private void EnsureMutableBorrowName(
         string name,
+        string place,
         int line,
         int column,
         string functionName,
@@ -15106,7 +18130,7 @@ internal sealed partial class SemanticCompiler
                 column,
                 $"function '{functionName}' mutably borrows a container; use a mutable owner binding such as '{name.TrimEnd('!')}!'");
         }
-        RejectBorrowedTextOriginMutation(name, line, column);
+        RejectBorrowedTextOriginMutation(place, line, column);
         MarkMutableBindingMutation(name);
         if (_currentFixedLengthArrayCandidates?.TryGetValue(name, out var candidate) == true)
         {
@@ -15136,7 +18160,7 @@ internal sealed partial class SemanticCompiler
             return [];
         }
 
-        var consumed = new List<string>();
+        var consumed = new List<OwnedLiteralTransfer>();
         if (_types.IsDynamicArray(containerType) || _types.IsBoundedArray(containerType))
         {
             var elementType = _types.IsBoundedArray(containerType)
@@ -15146,6 +18170,19 @@ internal sealed partial class SemanticCompiler
             {
                 if (target.Path.Count == 1
                     && target.Path[0] == "push"
+                    && target.Arguments.Count == 1)
+                {
+                    CollectOwnedLiteralSourceNames(target.Arguments[0], elementType, bindings, consumed);
+                }
+            }
+        }
+        else if (_types.IsSet(containerType))
+        {
+            var elementType = _types.GetSetElement(containerType);
+            foreach (var target in flow.Targets)
+            {
+                if (target.Path.Count == 1
+                    && target.Path[0] == "insert"
                     && target.Arguments.Count == 1)
                 {
                     CollectOwnedLiteralSourceNames(target.Arguments[0], elementType, bindings, consumed);
@@ -15166,51 +18203,107 @@ internal sealed partial class SemanticCompiler
                 }
             }
         }
-        var duplicatedOwner = consumed
-            .GroupBy(static name => name, StringComparer.Ordinal)
-            .FirstOrDefault(static group => group.Count() > 1);
+        var duplicatedOwner = FindOverlappingOwnedLiteralTransfer(consumed);
         if (duplicatedOwner is not null)
         {
             throw Error(
                 expression.Line,
                 expression.Column,
-                $"owned value '{duplicatedOwner.Key}' cannot be transferred into a container more than once");
+                $"owned value '{duplicatedOwner}' cannot be transferred into a container more than once");
         }
-        return consumed;
+        foreach (var transfer in consumed.Where(static transfer => transfer.FieldPath.Count > 0))
+        {
+            RejectBorrowedTextOriginMutation(
+                string.Join(".", new[] { transfer.OwnerName }.Concat(transfer.FieldPath)),
+                expression.Line,
+                expression.Column);
+        }
+        // Projected transfers retain the owner binding for live sibling fields.
+        // Code generation tracks and rejects reuse of the exact moved paths.
+        var transferredOwners = consumed.Where(static transfer => transfer.FieldPath.Count == 0)
+            .Select(static transfer => transfer.OwnerName).Distinct(StringComparer.Ordinal).ToArray();
+        // Preserve the transfers selected while typing the mutation. Branch
+        // joins must count an insertion just as they count a move parameter;
+        // the container receiver itself remains borrowed.
+        _ownedContainerMutationTransfers[expression] = transferredOwners;
+        return transferredOwners;
+    }
+
+    private sealed record OwnedLiteralTransfer(string OwnerName, IReadOnlyList<string> FieldPath);
+
+    private static string? FindOverlappingOwnedLiteralTransfer(IReadOnlyList<OwnedLiteralTransfer> transfers)
+    {
+        for (var index = 0; index < transfers.Count; index++)
+        {
+            var current = transfers[index];
+            for (var previousIndex = 0; previousIndex < index; previousIndex++)
+            {
+                var previous = transfers[previousIndex];
+                if (!string.Equals(current.OwnerName, previous.OwnerName, StringComparison.Ordinal))
+                {
+                    continue;
+                }
+
+                var commonLength = Math.Min(current.FieldPath.Count, previous.FieldPath.Count);
+                if (current.FieldPath.Take(commonLength).SequenceEqual(previous.FieldPath.Take(commonLength), StringComparer.Ordinal))
+                {
+                    // Equal paths and parent/child paths alias; disjoint siblings do not.
+                    return current.OwnerName;
+                }
+            }
+        }
+        return null;
     }
 
     private void CollectOwnedLiteralSourceNames(
         Expression expression,
         BoundType expectedType,
         IReadOnlyDictionary<string, BoundType> bindings,
-        List<string> consumed)
+        List<OwnedLiteralTransfer> consumed)
     {
-        if (!_types.ContainsOwnedStorage(expectedType))
+        if (!_types.ContainsOwnedStorage(expectedType) || _types.RequiresFixedStorageCopy(expectedType))
         {
+            return;
+        }
+        if (_types.IsBox(expectedType) && expression is BoxExpression box)
+        {
+            CollectOwnedLiteralSourceNames(box.Value, _types.GetBox(expectedType).ElementType, bindings, consumed);
             return;
         }
         if (expression is NameExpression name)
         {
-            if (bindings.TryGetValue(name.Name, out var sourceType) && sourceType == expectedType)
+            if (bindings.TryGetValue(name.Name, out var sourceType) && _types.ReadValueType(sourceType) == expectedType)
             {
-                consumed.Add(name.Name);
+                consumed.Add(new OwnedLiteralTransfer(name.Name, []));
             }
             return;
         }
-        if (expression is FieldAccessExpression
-            {
-                Source: NameExpression owner,
-                FieldName: var fieldName
-            }
-            && bindings.TryGetValue(owner.Name, out var ownerType)
-            && _types.IsStruct(ownerType)
-            && _types.GetStruct(ownerType).Fields.FirstOrDefault(field =>
-                string.Equals(field.Name, fieldName, StringComparison.Ordinal)) is { } sourceField
-            && sourceField.Type == expectedType
-            && _types.ContainsOwnedStorage(sourceField.Type))
+        if (expression is FieldAccessExpression && TryGetBorrowPlace(expression, out var place))
         {
-            consumed.Add(owner.Name);
-            return;
+            var parts = SplitBorrowPlace(place);
+            var ownerName = parts[0].TrimEnd('!');
+            if (bindings.TryGetValue(ownerName, out var projectedType))
+            {
+                projectedType = _types.ReadValueType(projectedType);
+                var fieldPath = new List<string>();
+                foreach (var part in parts.Skip(1))
+                {
+                    var fieldName = part.TrimStart('.');
+                    if (!_types.IsStruct(projectedType)
+                        || _types.GetStruct(projectedType).Fields.FirstOrDefault(field =>
+                            string.Equals(field.Name, fieldName, StringComparison.Ordinal)) is not { } field)
+                    {
+                        return;
+                    }
+                    fieldPath.Add(fieldName);
+                    projectedType = field.Type;
+                }
+                if (fieldPath.Count > 0 && projectedType == expectedType)
+                {
+                    consumed.Add(new OwnedLiteralTransfer(ownerName, fieldPath));
+                    return;
+                }
+            }
         }
         if ((_types.IsDynamicArray(expectedType) || _types.IsBoundedArray(expectedType))
             && expression is ArrayLiteralExpression array)
@@ -15266,7 +18359,9 @@ internal sealed partial class SemanticCompiler
         }
         foreach (var field in _types.GetStruct(expectedType).Fields)
         {
-            if (initializers.TryGetValue(field.Name, out var initializer))
+            if (initializers.TryGetValue(field.Name, out var initializer)
+                && !(_types.RequiresFixedStorageCopy(field.Type)
+                    && initializer is NameExpression or FieldAccessExpression))
             {
                 CollectOwnedLiteralSourceNames(initializer, field.Type, bindings, consumed);
             }
@@ -15278,6 +18373,33 @@ internal sealed partial class SemanticCompiler
         IReadOnlyDictionary<string, BoundFunction> functions,
         IReadOnlyDictionary<string, BoundType> bindings)
     {
+        if (expression is EnumMatchExpression { Subject: NameExpression subjectName } match
+            && bindings.TryGetValue(subjectName.Name, out var subjectType)
+            && _types.IsEnum(subjectType))
+        {
+            var definition = _types.GetEnum(subjectType);
+            foreach (var arm in match.Arms)
+            {
+                if (arm.Condition is not EnumPatternExpression { BindingName: { } payloadName } pattern
+                    || definition.Variants.FirstOrDefault(variant => variant.Name == pattern.VariantName)?.PayloadType
+                        is not { } payloadType
+                    || !_types.ContainsOwnedStorage(payloadType))
+                {
+                    continue;
+                }
+                var armBindings = new Dictionary<string, BoundType>(bindings, StringComparer.Ordinal)
+                {
+                    [payloadName] = payloadType
+                };
+                if (BlockConsumesOwnedBinding(arm.Body, payloadName, functions, armBindings))
+                {
+                    // Match emission removes a named subject when an arm
+                    // transfers its payload; preserve that identity here too.
+                    return [subjectName.Name];
+                }
+            }
+        }
+
         if (expression is TryExpression { Value: NameExpression attemptedName }
             && _currentMoveInputNames.Contains(attemptedName.Name))
         {
@@ -15289,62 +18411,104 @@ internal sealed partial class SemanticCompiler
             return GetOwnedParameterConsumedSourceNames(attempt.Value, functions, bindings);
         }
 
-        if (expression is CallExpression enumCall
-            && TryGetOwnedEnumConstructorSourceName(enumCall, out var enumSourceName))
+        if (expression is StringExpression text)
         {
-            return [enumSourceName];
+            return text.Segments.OfType<InterpolationSegment>()
+                .SelectMany(segment => GetOwnedParameterConsumedSourceNames(segment.Expression, functions, bindings))
+                .Distinct(StringComparer.Ordinal).ToArray();
         }
 
-        if (expression is CallExpression call
-            && TryGetFunction(call.Path, functions, out var callFunction)
-            && FunctionMovesOwnedHeapInput(callFunction)
-            && call.Arguments.Count == 1
-            && call.Arguments[0] is NameExpression argumentName)
+        if (expression is AddExpression add)
+            return GetOwnedParameterConsumedSourceNames(add.Left, functions, bindings)
+                .Concat(GetOwnedParameterConsumedSourceNames(add.Right, functions, bindings))
+                .Distinct(StringComparer.Ordinal).ToArray();
+
+        if (expression is CallExpression call)
         {
-            return [argumentName.Name];
+            var consumed = GetOwnedEnumConstructorTransfers(call, bindings)
+                .Where(static transfer => transfer.FieldPath.Count == 0)
+                .Select(static transfer => transfer.OwnerName).ToList();
+            if (_resolvedGenericCalls.TryGetValue(call, out var callFunction)
+                || TryGetFunction(call.Path, functions, out callFunction))
+            {
+                consumed.AddRange(GetCallNamedMoveArgumentNames(call, callFunction)
+                    .Where(name => bindings.TryGetValue(name, out var type)
+                        && _types.ContainsOwnedStorage(type)));
+            }
+            foreach (var argument in call.Arguments)
+                consumed.AddRange(GetOwnedParameterConsumedSourceNames(argument, functions, bindings));
+            return consumed.Distinct(StringComparer.Ordinal).ToArray();
         }
 
         if (expression is FlowExpression flow)
         {
-            var consumed = new List<string>();
+            var consumed = new List<string>(GetOwnedParameterConsumedSourceNames(flow.Source, functions, bindings));
+            foreach (var target in flow.Targets)
+                foreach (var argument in target.Arguments)
+                    consumed.AddRange(GetOwnedParameterConsumedSourceNames(argument, functions, bindings));
             var sourceType = flow.Source is NameExpression typedSource
                 && bindings.TryGetValue(typedSource.Name, out var resolvedSourceType)
                     ? resolvedSourceType
                     : (BoundType?)null;
-            foreach (var target in flow.Targets)
+            // Only the first edge receives flow.Source. Later move parameters
+            // consume the preceding call's result, not the original binding.
+            for (var targetIndex = 0; targetIndex < flow.Targets.Count; targetIndex++)
             {
+                var target = flow.Targets[targetIndex];
                 if (_resolvedContainerFlowTargets.Contains(target))
                 {
                     continue;
                 }
                 var path = string.Join('.', target.Path);
-                if ((TryGetFunction(target.Path, functions, out var targetFunction)
-                        || (sourceType is { } receiverType
-                            && TryResolveInstanceMethod(receiverType, path, functions, out targetFunction)))
-                    && FunctionMovesOwnedHeapInput(targetFunction)
-                    && flow.Source is NameExpression sourceName)
+                // Reuse the declaration selected by value-flow typing. Textual
+                // re-resolution can otherwise pick an unrelated same-name
+                // global and incorrectly consume an instance receiver.
+                if ((_resolvedGenericCalls.TryGetValue(target, out var targetFunction)
+                        || (targetIndex == 0 && sourceType is { } receiverType
+                            && TryResolveInstanceMethod(receiverType, path, functions, out targetFunction))
+                        || TryGetFunction(target.Path, functions, out targetFunction)))
                 {
-                    consumed.Add(sourceName.Name);
+                    if (targetIndex == 0 && FunctionMovesOwnedHeapInput(targetFunction)
+                        && flow.Source is NameExpression sourceName)
+                    {
+                        consumed.Add(sourceName.Name);
+                    }
+                    consumed.AddRange(GetDirectNamedMoveArgumentNames(
+                        targetFunction,
+                        target.Arguments,
+                        argumentsIncludePrimary: false,
+                        bindings));
                 }
             }
 
-            return consumed;
+            return consumed.Distinct(StringComparer.Ordinal).ToArray();
         }
 
         if (expression is BranchExpression branch
             && branch.Source is NameExpression branchSource
             && bindings.TryGetValue(branchSource.Name, out var branchSourceType))
         {
+            var consumed = new List<string>();
             foreach (var target in branch.Arms.SelectMany(static arm => arm.Targets.Take(1)))
             {
                 var path = string.Join('.', target.Path);
-                if ((TryGetFunction(target.Path, functions, out var targetFunction)
+                if ((_resolvedGenericCalls.TryGetValue(target, out var targetFunction)
+                        || TryGetFunction(target.Path, functions, out targetFunction)
                         || TryResolveInstanceMethod(branchSourceType, path, functions, out targetFunction))
-                    && FunctionMovesOwnedHeapInput(targetFunction))
+                    && targetFunction is not null)
                 {
-                    return [branchSource.Name];
+                    if (FunctionMovesOwnedHeapInput(targetFunction))
+                    {
+                        consumed.Add(branchSource.Name);
+                    }
+                    consumed.AddRange(GetDirectNamedMoveArgumentNames(
+                        targetFunction,
+                        target.Arguments,
+                        argumentsIncludePrimary: false,
+                        bindings));
                 }
             }
+            return consumed.Distinct(StringComparer.Ordinal).ToArray();
         }
 
         if (expression is PartitionExpression { Source: NameExpression partitionSource }
@@ -15386,7 +18550,8 @@ internal sealed partial class SemanticCompiler
             foreach (var pair in bindings)
             {
                 if (_types.ContainsOwnedStorage(pair.Value)
-                    && GetMoveInputDisposition(expression, pair.Key, functions, isResult: false)
+                    && GetMoveInputDisposition(expression, pair.Key, functions, isResult: false,
+                        copyResult: _types.RequiresFixedStorageCopy(pair.Value), continuingPathsOnly: true)
                     == MoveInputDisposition.Transferred)
                 {
                     consumed.Add(pair.Key);
@@ -15398,28 +18563,107 @@ internal sealed partial class SemanticCompiler
         return [];
     }
 
-    private bool TryGetOwnedEnumConstructorSourceName(CallExpression expression, out string sourceName)
+    private static bool IsAsyncRuntimeIntrinsicKind(BoundFunctionKind kind) => kind is
+        BoundFunctionKind.RuntimeSleep
+        or BoundFunctionKind.RuntimeReadScalarAsync
+        or BoundFunctionKind.RuntimeReadBytesAtAsync
+        or BoundFunctionKind.RuntimeWriteBytesAtAsync
+        or BoundFunctionKind.RuntimeOpenFileAsync
+        or BoundFunctionKind.RuntimeOpenWriteFileAsync
+        or BoundFunctionKind.RuntimeSocketCompletionDequeue;
+
+    private IReadOnlyList<string> GetDirectNamedMoveArgumentNames(
+        BoundFunction function,
+        IReadOnlyList<Expression> arguments,
+        bool argumentsIncludePrimary,
+        IReadOnlyDictionary<string, BoundType> bindings)
     {
-        sourceName = "";
-        if (expression.Path.Count < 2
-            || expression.Arguments.Count != 1
-            || expression.Arguments[0] is not NameExpression name)
+        return GetDirectNamedMoveArguments(function, arguments, argumentsIncludePrimary)
+            .Where(argument => bindings.TryGetValue(argument.Name, out var type)
+                && _types.ContainsOwnedStorage(type))
+            .Select(static argument => argument.Name).ToArray();
+    }
+
+    private IEnumerable<string> GetCallNamedMoveArgumentNames(CallExpression call, BoundFunction function)
+    {
+        var hasReceiver = _resolvedInstanceCallReceivers.TryGetValue(call, out var receiverName);
+        if (hasReceiver && FunctionMovesOwnedHeapInput(function))
+            yield return receiverName!;
+        foreach (var argument in GetDirectNamedMoveArguments(
+            function, call.Arguments, argumentsIncludePrimary: !hasReceiver))
+            yield return argument.Name;
+    }
+
+    private static IEnumerable<NameExpression> GetDirectNamedMoveArguments(
+        BoundFunction function,
+        IReadOnlyList<Expression> arguments,
+        bool argumentsIncludePrimary)
+    {
+        var argumentIndex = 0;
+        if (argumentsIncludePrimary && function.InputType is not null)
         {
-            return false;
+            if (function.InputOwnership == BoundFunctionInputOwnership.Move
+                && arguments.Count > 0
+                && arguments[0] is NameExpression primary)
+            {
+                yield return primary;
+            }
+            argumentIndex = 1;
         }
+        foreach (var parameter in function.AdditionalParameters ?? [])
+        {
+            if (argumentIndex >= arguments.Count)
+            {
+                break;
+            }
+            if (parameter.Ownership == BoundFunctionInputOwnership.Move
+                && arguments[argumentIndex] is NameExpression additional)
+            {
+                yield return additional;
+            }
+            argumentIndex++;
+        }
+    }
+
+    private IReadOnlyList<OwnedLiteralTransfer> GetOwnedEnumConstructorTransfers(
+        CallExpression expression,
+        IReadOnlyDictionary<string, BoundType> bindings)
+    {
+        if (expression.Path.Count < 2 || expression.Arguments.Count != 1)
+            return [];
         var typeName = string.Join('.', expression.Path.Take(expression.Path.Count - 1));
-        if (!_types.TryResolve(typeName, out var type) || !_types.IsEnum(type))
-        {
-            return false;
-        }
+        if (!TryResolveConstructorType(typeName, expression.Line, expression.Column, out var type) || !_types.IsEnum(type))
+            return [];
         var variant = _types.GetEnum(type).Variants
             .FirstOrDefault(candidate => candidate.Name == expression.Path[^1]);
         if (variant?.PayloadType is not { } payloadType || !_types.ContainsOwnedStorage(payloadType))
+            return [];
+
+        // Match views with a cleanup obligation transfer their owned backing;
+        // genuine readonly fixed-storage inputs keep it and supply a value copy.
+        var owner = ReferencePlaceRoot(expression.Arguments[0]);
+        if (_types.RequiresFixedStorageCopy(payloadType) && owner is not null
+            && !_currentTransferableEnumPayloadNames.Contains(owner)
+            && (_activeReadonlyReferenceBindings.Contains(owner)
+                || (bindings.TryGetValue(owner, out var ownerType) && _types.IsReference(ownerType))
+                || ((_currentFunctionOuterBindings?.ContainsKey(owner) ?? false)
+                    && !_currentMoveInputNames.Contains(owner))))
+            return [];
+
+        var transfers = new List<OwnedLiteralTransfer>();
+        var transferBindings = bindings;
+        if (owner is not null && bindings.TryGetValue(owner, out var referencedOwnerType)
+            && _types.IsReference(referencedOwnerType))
         {
-            return false;
+            // Reading a reference produces its element value, but does not grant
+            // ownership of that value. Preserve its root/path for the storage guard.
+            transferBindings = new Dictionary<string, BoundType>(bindings, StringComparer.Ordinal)
+            {
+                [owner] = _types.GetReference(referencedOwnerType).ElementType
+            };
         }
-        sourceName = name.Name;
-        return true;
+        CollectOwnedLiteralSourceNames(expression.Arguments[0], payloadType, transferBindings, transfers);
+        return transfers;
     }
 
     private void EnsureMoveInputReturnCoverage(
@@ -15441,14 +18685,21 @@ internal sealed partial class SemanticCompiler
         Expression expression,
         string inputName,
         IReadOnlyDictionary<string, BoundFunction> functions,
-        bool isResult)
+        bool isResult,
+        bool copyResult = false, bool continuingPathsOnly = false)
     {
         if (expression is TryExpression attempt)
         {
-            return GetMoveInputDisposition(attempt.Value, inputName, functions, isResult);
+            return GetMoveInputDisposition(attempt.Value, inputName, functions, isResult, copyResult, continuingPathsOnly);
         }
 
-        if (isResult && expression is NameExpression name && name.Name == inputName)
+        if (isResult && !copyResult && expression is NameExpression name && name.Name == inputName)
+        {
+            return MoveInputDisposition.Transferred;
+        }
+
+        if (_ownedContainerMutationTransfers.TryGetValue(expression, out var mutationTransfers)
+            && mutationTransfers.Contains(inputName, StringComparer.Ordinal))
         {
             return MoveInputDisposition.Transferred;
         }
@@ -15462,19 +18713,22 @@ internal sealed partial class SemanticCompiler
         }
 
         if (expression is CallExpression call
-            && TryGetFunction(call.Path, functions, out var callFunction)
-            && FunctionMovesOwnedHeapInput(callFunction)
-            && call.Arguments.Count == 1
-            && call.Arguments[0] is NameExpression argumentName
-            && argumentName.Name == inputName)
+            && (_resolvedGenericCalls.TryGetValue(call, out var callFunction)
+                || TryGetFunction(call.Path, functions, out callFunction))
+            && GetCallNamedMoveArgumentNames(call, callFunction).Contains(inputName, StringComparer.Ordinal))
         {
             return MoveInputDisposition.Transferred;
         }
 
         if (expression is FlowExpression flow
-            && flow.Source is NameExpression sourceName
-            && sourceName.Name == inputName
-            && flow.Targets.Any(target => IsOwnedParameterFlowTarget(target, functions)))
+            && ((flow.Source is NameExpression sourceName
+                    && sourceName.Name == inputName
+                    && flow.Targets.Take(1).Any(target => IsOwnedParameterFlowTarget(target, functions)))
+                || flow.Targets.Any(target => !_resolvedContainerFlowTargets.Contains(target)
+                    && (_resolvedGenericCalls.TryGetValue(target, out var targetFunction)
+                        || TryGetFunction(target.Path, functions, out targetFunction))
+                    && GetDirectNamedMoveArguments(targetFunction, target.Arguments, argumentsIncludePrimary: false)
+                        .Any(argument => argument.Name == inputName))))
         {
             return MoveInputDisposition.Transferred;
         }
@@ -15492,36 +18746,79 @@ internal sealed partial class SemanticCompiler
         if (expression is IfExpression conditional)
         {
             return CombineAlternativeMoveInputDispositions(
-                GetMoveInputDisposition(conditional.Then, inputName, functions),
+                GetMoveInputDisposition(conditional.Then, inputName, functions, copyResult, continuingPathsOnly),
                 conditional.Else is null
                     ? MoveInputDisposition.Retained
-                    : GetMoveInputDisposition(conditional.Else, inputName, functions));
+                    : GetMoveInputDisposition(conditional.Else, inputName, functions, copyResult, continuingPathsOnly));
         }
 
         if (expression is WhenExpression whenExpression)
         {
-            var disposition = GetMoveInputDisposition(
+            return GetSelectionMoveInputDisposition(
+                whenExpression.Subject,
+                whenExpression.Arms.Select(static arm => arm.Body),
                 whenExpression.Else,
-                inputName,
-                functions);
-            foreach (var arm in whenExpression.Arms)
-            {
-                disposition = CombineAlternativeMoveInputDispositions(
-                    disposition,
-                    GetMoveInputDisposition(arm.Body, inputName, functions));
-            }
+                inputName, functions, copyResult, continuingPathsOnly);
+        }
 
-            return disposition;
+        if (expression is EnumMatchExpression enumMatch)
+        {
+            return GetSelectionMoveInputDisposition(
+                enumMatch.Subject,
+                enumMatch.Arms.Select(static arm => arm.Body),
+                enumMatch.Else,
+                inputName, functions, copyResult, continuingPathsOnly);
         }
 
         return MoveInputDisposition.Retained;
     }
 
+    private MoveInputDisposition GetSelectionMoveInputDisposition(
+        Expression? subject,
+        IEnumerable<BlockBody> arms,
+        BlockBody? alternative,
+        string inputName,
+        IReadOnlyDictionary<string, BoundFunction> functions,
+        bool copyResult,
+        bool continuingPathsOnly)
+    {
+        // The subject runs before every arm. Its transfer remains visible on
+        // every continuation; an all-return enclosing block is excluded above.
+        if (subject is not null)
+        {
+            var subjectDisposition = GetMoveInputDisposition(
+                subject, inputName, functions, isResult: false,
+                copyResult: copyResult, continuingPathsOnly: continuingPathsOnly);
+            if (subjectDisposition != MoveInputDisposition.Retained)
+            {
+                return subjectDisposition;
+            }
+        }
+
+        var disposition = alternative is null
+            ? MoveInputDisposition.NoContinuation
+            : GetMoveInputDisposition(alternative, inputName, functions, copyResult, continuingPathsOnly);
+        foreach (var arm in arms)
+        {
+            disposition = CombineAlternativeMoveInputDispositions(
+                disposition,
+                GetMoveInputDisposition(arm, inputName, functions, copyResult, continuingPathsOnly));
+        }
+        return disposition;
+    }
+
     private MoveInputDisposition GetMoveInputDisposition(
         BlockBody body,
         string inputName,
-        IReadOnlyDictionary<string, BoundFunction> functions)
+        IReadOnlyDictionary<string, BoundFunction> functions,
+        bool copyResult = false, bool continuingPathsOnly = false)
     {
+        // Returning arms do not contribute an ownership state to the continuation.
+        if (continuingPathsOnly && !FunctionControlFlowFacts.MayReachContinuation(body))
+        {
+            return MoveInputDisposition.NoContinuation;
+        }
+
         var disposition = MoveInputDisposition.Retained;
         foreach (var statement in body.Statements)
         {
@@ -15542,7 +18839,7 @@ internal sealed partial class SemanticCompiler
                 expression,
                 inputName,
                 functions,
-                isResult: false);
+                isResult: false, copyResult: copyResult, continuingPathsOnly: continuingPathsOnly);
             if (statementDisposition != MoveInputDisposition.Retained)
             {
                 disposition = statementDisposition;
@@ -15555,14 +18852,22 @@ internal sealed partial class SemanticCompiler
             return disposition;
         }
 
-        return GetMoveInputDisposition(body.Value, inputName, functions, isResult: true);
+        return GetMoveInputDisposition(body.Value, inputName, functions, isResult: true, copyResult: copyResult, continuingPathsOnly: continuingPathsOnly);
     }
 
     private MoveInputDisposition CombineAlternativeMoveInputDispositions(
         MoveInputDisposition left,
         MoveInputDisposition right)
     {
-        return left == right ? left : MoveInputDisposition.Mixed;
+        if (left == MoveInputDisposition.NoContinuation) return right;
+        if (right == MoveInputDisposition.NoContinuation) return left;
+        var hasRetainedPath = left is MoveInputDisposition.Retained or MoveInputDisposition.Mixed
+            || right is MoveInputDisposition.Retained or MoveInputDisposition.Mixed;
+        var hasTransferredPath = left is MoveInputDisposition.Transferred or MoveInputDisposition.Mixed
+            || right is MoveInputDisposition.Transferred or MoveInputDisposition.Mixed;
+        return FunctionTypeBindingPolicy.MoveInputReturnCoverageInvalid(hasRetainedPath, hasTransferredPath)
+            ? MoveInputDisposition.Mixed
+            : left;
     }
 
     private void ValidateOwnedParameterConsumptionExpression(
@@ -15649,7 +18954,8 @@ internal sealed partial class SemanticCompiler
         foreach (var pair in bindings)
         {
             if (_types.ContainsOwnedStorage(pair.Value)
-                && GetMoveInputDisposition(expression, pair.Key, functions, isResult: false)
+                && GetMoveInputDisposition(expression, pair.Key, functions, isResult: false,
+                    copyResult: _types.RequiresFixedStorageCopy(pair.Value), continuingPathsOnly: true)
                 == MoveInputDisposition.Mixed)
             {
                 throw Error(
@@ -15773,13 +19079,9 @@ internal sealed partial class SemanticCompiler
         }
 
         bool result;
-        if (_types.IsStaticArray(type))
+        if (TryGetContextualArrayElementType(type, out var arrayElementType))
         {
-            result = TypeContains(_types.GetStaticArray(type).ElementType, expected, visiting);
-        }
-        else if (_types.IsDynamicArray(type))
-        {
-            result = TypeContains(_types.GetDynamicArray(type).ElementType, expected, visiting);
+            result = TypeContains(arrayElementType, expected, visiting);
         }
         else if (_types.IsDictionary(type))
         {
@@ -15890,6 +19192,15 @@ internal sealed partial class SemanticCompiler
             || (body.Value is not null && ContainsSliceFlow(body.Value));
     }
 
+    private void RejectDeferredTextStorage(Expression expression, BoundType type, string destination)
+    {
+        if (type == BoundType.Text && IsUnmaterializedDeferredText(expression))
+        {
+            throw Error(expression.Line, expression.Column,
+                $"deferred interpolation cannot be stored {destination}; materialize it into an explicit Arena owner");
+        }
+    }
+
     private static bool IsUnmaterializedDeferredText(Expression expression)
     {
         return expression switch
@@ -15977,7 +19288,8 @@ internal sealed partial class SemanticCompiler
         IReadOnlyDictionary<string, BoundFunction> functions)
     {
         return !_resolvedContainerFlowTargets.Contains(target)
-            && TryGetFunction(target.Path, functions, out var function)
+            && (_resolvedGenericCalls.TryGetValue(target, out var function)
+                || TryGetFunction(target.Path, functions, out function))
             && FunctionMovesOwnedHeapInput(function);
     }
 
@@ -16019,6 +19331,19 @@ internal sealed partial class SemanticCompiler
             .FirstOrDefault();
     }
 
+    private string? DirectOwnedBindingSourceName(
+        Expression expression,
+        IReadOnlyDictionary<string, BoundType> bindings)
+    {
+        return expression is NameExpression name
+            && bindings.TryGetValue(name.Name, out var type)
+            && _types.ContainsOwnedStorage(type)
+            && (_currentMoveInputNames.Contains(name.Name)
+                || _currentTransferableEnumPayloadNames.Contains(name.Name))
+                ? name.Name
+                : null;
+    }
+
     private string? MoveInputNameForExpression(Expression? expression)
     {
         var name = expression switch
@@ -16032,16 +19357,37 @@ internal sealed partial class SemanticCompiler
         return name is not null && _currentMoveInputNames.Contains(name) ? name : null;
     }
 
+    private bool IsMutableBorrowStorageType(BoundType type) =>
+        type is BoundType.DynamicIntArray or BoundType.IntDictionary or BoundType.Arena
+        || _types.IsDynamicArray(type)
+        || _types.IsStaticArray(type)
+        || _types.IsBoundedArray(type)
+        || _types.IsBitSet(type)
+        || _types.IsDictionary(type)
+        || _types.IsStruct(type);
+
     private bool FunctionMutablyBorrowsInput(BoundFunction function)
     {
         return function.InputOwnership == BoundFunctionInputOwnership.MutableBorrow
             && function.InputType is { } inputType
-            && (inputType is BoundType.DynamicIntArray or BoundType.IntDictionary or BoundType.Arena
-                || _types.IsDynamicArray(inputType)
-                || _types.IsStaticArray(inputType)
-                || _types.IsBoundedArray(inputType)
-                || _types.IsDictionary(inputType)
-                || _types.IsStruct(inputType));
+            && IsMutableBorrowStorageType(inputType);
+    }
+
+    private HashSet<string> MutableBorrowBindingNames(BoundFunction function)
+    {
+        var mutableBindings = new HashSet<string>(StringComparer.Ordinal);
+        if (FunctionMutablyBorrowsInput(function))
+        {
+            mutableBindings.Add(function.InputName ?? "it");
+        }
+        foreach (var parameter in function.AdditionalParameters ?? [])
+        {
+            if (parameter.Ownership == BoundFunctionInputOwnership.MutableBorrow)
+            {
+                mutableBindings.Add(parameter.Name);
+            }
+        }
+        return mutableBindings;
     }
 
     private bool FunctionReadonlyBorrowsHeapInput(BoundFunction function, BoundType actualType)
@@ -16080,10 +19426,7 @@ internal sealed partial class SemanticCompiler
 
     private void EnsureFunctionVisible(BoundFunction function, int line, int column)
     {
-        if (function.IsStandardLibrary
-            || function.IsLocal
-            || function.IsPublic
-            || function.ModuleName == _currentModuleName)
+        if (function.IsVisibleFrom(_currentModuleName))
         {
             return;
         }
@@ -16137,8 +19480,7 @@ internal sealed partial class SemanticCompiler
             var traitName = _types.GetDynTrait(type).TraitName;
             var trait = _traits.Values.FirstOrDefault(candidate =>
                 candidate.Name == traitName
-                || (candidate.ModuleName.Length > 0
-                    && candidate.ModuleName + "." + candidate.Name == traitName));
+                || CanonicalTraitName(candidate) == traitName);
             if (trait is not null)
             {
                 EnsureTraitVisible(trait, line, column);
@@ -16152,6 +19494,51 @@ internal sealed partial class SemanticCompiler
         }
 
         throw Error(line, column, $"type '{name}' is internal to module '{moduleName}'");
+    }
+
+    private void EnsureStructConstructionVisible(
+        BoundStructDefinition definition,
+        int line,
+        int column)
+    {
+        if (definition.ModuleName.Length == 0
+            || definition.ModuleName == _currentModuleName
+            || definition.IsProduct)
+        {
+            return;
+        }
+
+        var privateField = definition.Fields.FirstOrDefault(field => !field.IsPublic);
+        if (privateField is null)
+        {
+            return;
+        }
+
+        throw Error(
+            line,
+            column,
+            $"cannot construct struct '{definition.Name}' outside module '{definition.ModuleName}' because field '{privateField.Name}' is private; use its public factory or public instance methods");
+    }
+
+    private void EnsureStructFieldVisible(
+        BoundStructDefinition definition,
+        BoundStructField field,
+        int line,
+        int column,
+        string operation)
+    {
+        if (definition.ModuleName.Length == 0
+            || definition.ModuleName == _currentModuleName
+            || definition.IsProduct
+            || field.IsPublic)
+        {
+            return;
+        }
+
+        throw Error(
+            line,
+            column,
+            $"cannot {operation} private field '{field.Name}' of struct '{definition.Name}' outside module '{definition.ModuleName}'; use its public factory or public instance methods");
     }
 
     private string? ResolveFunctionTypeScope(string functionName)
@@ -16179,9 +19566,12 @@ internal sealed partial class SemanticCompiler
             && str.Segments.All(static segment => segment is TextSegment);
     }
 
-    private SollangException Error(int line, int column, string message)
+    private SollangException Error(int line, int column, string message) =>
+        ErrorAtModule(line, column, _currentModuleName, message);
+
+    private static SollangException ErrorAtModule(int line, int column, string moduleName, string message)
     {
-        var module = string.IsNullOrEmpty(_currentModuleName) ? "<main>" : _currentModuleName;
+        var module = string.IsNullOrEmpty(moduleName) ? "<main>" : moduleName;
         return new SollangException($"semantic error at {line}:{column}: [module '{module}'] {message}");
     }
 
@@ -16200,6 +19590,7 @@ internal sealed partial class SemanticCompiler
     {
         Retained,
         Transferred,
+        NoContinuation,
         Mixed
     }
 }
