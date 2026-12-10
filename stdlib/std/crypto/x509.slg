@@ -1,0 +1,880 @@
+namespace std.crypto.x509
+
+import std.crypto.ed25519
+import std.crypto.p256 as p256
+import std.crypto.rsa as rsa
+import std.crypto.sha256 as sha256
+import std.crypto.sha512 as sha512
+
+# RFC 5280 certificate decoding and server path validation for TLS 1.3.
+# A Certificate owns its DER bytes and records validated field ranges.
+# Signature algorithms: RSASSA-PKCS1-v1_5 and RSASSA-PSS over SHA-256/384/512,
+# ECDSA over P-256 with SHA-256/384, and Ed25519. Revocation, name
+# constraints, and policy processing are not implemented; a certificate that
+# marks any unsupported extension critical is rejected.
+public enum Error {
+    Malformed
+    UnsupportedAlgorithm
+    UnsupportedExtension
+    InvalidKey
+    NotYetValid
+    Expired
+    UnknownIssuer
+    InvalidSignature
+    NotAuthority
+    PathLength
+    KeyUsage
+    NameMismatch
+    ChainTooLong
+}
+
+struct Element {
+    tag: Int
+    start: Int
+    content: Int
+    end: Int
+}
+
+struct Extensions {
+    authority: Bool
+    pathLimit: Int
+    keyUsage: Int
+    serverAuth: Bool
+    namesStart: Int
+    namesEnd: Int
+}
+
+struct PublicKeyInfo {
+    kind: Int
+    keyStart: Int
+    keyEnd: Int
+    exponentStart: Int
+    exponentEnd: Int
+}
+
+public struct Certificate {
+    der: [UInt8; ~]
+    tbsStart: Int
+    tbsEnd: Int
+    issuerStart: Int
+    issuerEnd: Int
+    subjectStart: Int
+    subjectEnd: Int
+    notBefore: Int
+    notAfter: Int
+    keyKind: Int
+    keyStart: Int
+    keyEnd: Int
+    exponentStart: Int
+    exponentEnd: Int
+    algorithm: Int
+    signatureStart: Int
+    signatureEnd: Int
+    extensions: Extensions
+}
+
+public struct TrustStore {
+    anchors: [Certificate; ~]
+}
+
+rsaKind: -> Int => 1
+p256Kind: -> Int => 2
+ed25519Kind: -> Int => 3
+
+# Signature algorithm codes: 1-3 PKCS#1 v1.5, 4-6 PSS (SHA-256/384/512),
+# 7-8 ECDSA (SHA-256/384), 9 Ed25519.
+ed25519Algorithm: -> Int => 9
+
+readElement bytes: [UInt8], offset: Int, limit: Int -> Result<Element, Error> {
+    offset + 2 <= limit -> unless { Result<Element, Error>.Err(Error.Malformed) -> return }
+    Int(bytes[offset]) => tag
+    tag % 32 != 31 -> unless { Result<Element, Error>.Err(Error.Malformed) -> return }
+    Int(bytes[offset + 1]) => first
+    offset + 2 => content!
+    0 => length!
+    first < 128 -> if { first => length! } else {
+        first - 128 => octets
+        octets >= 1 and octets <= 3 and content! + octets <= limit
+            -> unless { Result<Element, Error>.Err(Error.Malformed) -> return }
+        bytes[content!] != 0 -> unless { Result<Element, Error>.Err(Error.Malformed) -> return }
+        0 => index!
+        index! < octets -> while {
+            length! * 256 + Int(bytes[content! + index!]) => length!
+            index! + 1 => index!
+        }
+        length! >= 128 -> unless { Result<Element, Error>.Err(Error.Malformed) -> return }
+        content! + octets => content!
+    }
+    content! + length! => end
+    end <= limit -> unless { Result<Element, Error>.Err(Error.Malformed) -> return }
+    Result<Element, Error>.Ok(Element { tag: tag, start: offset, content: content!, end: end })
+}
+
+expect bytes: [UInt8], offset: Int, limit: Int, tag: Int -> Result<Element, Error> {
+    readElement(bytes, offset, limit)? => element
+    element.tag == tag -> unless { Result<Element, Error>.Err(Error.Malformed) -> return }
+    Result<Element, Error>.Ok(element)
+}
+
+contentEquals bytes: [UInt8], element: Element, expected: [UInt8] -> Bool {
+    element.end - element.content == (expected -> len)
+        -> unless { false -> return }
+    0 => index!
+    index! < (expected -> len) -> while {
+        bytes[element.content + index!] == expected[index!]
+            -> unless { false -> return }
+        index! + 1 => index!
+    }
+    true
+}
+
+rangesEqual left: [UInt8], leftStart: Int, leftEnd: Int, right: [UInt8], rightStart: Int, rightEnd: Int -> Bool {
+    leftEnd - leftStart == rightEnd - rightStart -> unless { false -> return }
+    0 => index!
+    index! < leftEnd - leftStart -> while {
+        left[leftStart + index!] == right[rightStart + index!]
+            -> unless { false -> return }
+        index! + 1 => index!
+    }
+    true
+}
+
+copyRange bytes: [UInt8], start: Int, end: Int -> [UInt8; ~] {
+    [UInt8; ~] => output!
+    output! -> reserve(end - start)
+    start => index!
+    index! < end -> while {
+        output! -> push(bytes[index!])
+        index! + 1 => index!
+    }
+    output!
+}
+
+pkcs1Prefix: -> [UInt8] => [42, 134, 72, 134, 247, 13, 1, 1]
+ecdsaPrefix: -> [UInt8] => [42, 134, 72, 206, 61, 4, 3]
+sha2Prefix: -> [UInt8] => [96, 134, 72, 1, 101, 3, 4, 2]
+ecPublicKeyOid: -> [UInt8] => [42, 134, 72, 206, 61, 2, 1]
+prime256Oid: -> [UInt8] => [42, 134, 72, 206, 61, 3, 1, 7]
+ed25519Oid: -> [UInt8] => [43, 101, 112]
+serverAuthOid: -> [UInt8] => [43, 6, 1, 5, 5, 7, 3, 1]
+anyUsageOid: -> [UInt8] => [85, 29, 37, 0]
+
+# The last arc of an OID whose content is `prefix` plus one byte, or -1.
+oidSuffix bytes: [UInt8], element: Element, prefix: [UInt8] -> Int {
+    element.tag == 6 and element.end - element.content == (prefix -> len) + 1
+        -> unless { -1 -> return }
+    0 => index!
+    index! < (prefix -> len) -> while {
+        bytes[element.content + index!] == prefix[index!]
+            -> unless { -1 -> return }
+        index! + 1 => index!
+    }
+    Int(bytes[element.end - 1])
+}
+
+# Parameters after an algorithm OID must be absent or exactly NULL.
+absentOrNull bytes: [UInt8], offset: Int, end: Int -> Bool {
+    offset == end -> if { true -> return }
+    offset + 2 == end and bytes[offset] == 5 and bytes[offset + 1] == 0
+}
+
+# 1, 2 or 3 for a SHA-256/384/512 AlgorithmIdentifier, otherwise 0.
+hashAlgorithm bytes: [UInt8], element: Element -> Int {
+    element.tag == 48 -> unless { 0 -> return }
+    readElement(bytes, element.content, element.end) -> when {
+        Ok(oid) {
+            oidSuffix(bytes, oid, sha2Prefix()) => suffix
+            suffix >= 1 and suffix <= 3 and absentOrNull(bytes, oid.end, element.end)
+                -> if { suffix } else { 0 }
+        }
+        Err(failure) { 0 }
+    }
+}
+
+smallInteger bytes: [UInt8], element: Element -> Int {
+    element.tag == 2 and element.end - element.content >= 1 and element.end - element.content <= 2
+        -> unless { -1 -> return }
+    Int(bytes[element.content]) >= 128 -> if { -1 -> return }
+    0 => value!
+    element.content => index!
+    index! < element.end -> while {
+        value! * 256 + Int(bytes[index!]) => value!
+        index! + 1 => index!
+    }
+    value!
+}
+
+# RFC 4055 RSASSA-PSS-params with an explicit SHA-2 hash, MGF1 over the
+# same hash, a salt as long as the digest, and the default trailer.
+pssAlgorithm bytes: [UInt8], offset: Int, end: Int -> Result<Int, Error> {
+    expect(bytes, offset, end, 48)? => parameters
+    parameters.end == end -> unless { Result<Int, Error>.Err(Error.Malformed) -> return }
+    0 => hash!
+    0 => maskHash!
+    -1 => salt!
+    parameters.content => position!
+    position! < parameters.end -> while {
+        readElement(bytes, position!, parameters.end)? => field
+        readElement(bytes, field.content, field.end)? => inner
+        inner.end == field.end -> unless { Result<Int, Error>.Err(Error.Malformed) -> return }
+        field.tag == 160 -> if { hashAlgorithm(bytes, inner) => hash! }
+        field.tag == 161 -> if {
+            inner.tag == 48 -> unless { Result<Int, Error>.Err(Error.Malformed) -> return }
+            readElement(bytes, inner.content, inner.end)? => maskOid
+            oidSuffix(bytes, maskOid, [42, 134, 72, 134, 247, 13, 1, 1]) == 8
+                -> unless { Result<Int, Error>.Err(Error.UnsupportedAlgorithm) -> return }
+            readElement(bytes, maskOid.end, inner.end)? => maskParameters
+            maskParameters.end == inner.end -> unless { Result<Int, Error>.Err(Error.Malformed) -> return }
+            hashAlgorithm(bytes, maskParameters) => maskHash!
+        }
+        field.tag == 162 -> if { smallInteger(bytes, inner) => salt! }
+        field.tag == 163 -> if {
+            smallInteger(bytes, inner) == 1 -> unless { Result<Int, Error>.Err(Error.UnsupportedAlgorithm) -> return }
+        }
+        field.tag >= 160 and field.tag <= 163
+            -> unless { Result<Int, Error>.Err(Error.Malformed) -> return }
+        field.end => position!
+    }
+    hash! >= 1 and maskHash! == hash! and salt! == 16 + 16 * hash!
+        -> unless { Result<Int, Error>.Err(Error.UnsupportedAlgorithm) -> return }
+    Result<Int, Error>.Ok(3 + hash!)
+}
+
+signatureAlgorithm bytes: [UInt8], element: Element -> Result<Int, Error> {
+    element.tag == 48 -> unless { Result<Int, Error>.Err(Error.Malformed) -> return }
+    expect(bytes, element.content, element.end, 6)? => oid
+    oidSuffix(bytes, oid, pkcs1Prefix()) => pkcs1
+    pkcs1 >= 11 and pkcs1 <= 13 -> if {
+        absentOrNull(bytes, oid.end, element.end)
+            -> unless { Result<Int, Error>.Err(Error.Malformed) -> return }
+        Result<Int, Error>.Ok(pkcs1 - 10) -> return
+    }
+    pkcs1 == 10 -> if { pssAlgorithm(bytes, oid.end, element.end) -> return }
+    oidSuffix(bytes, oid, ecdsaPrefix()) => ecdsa
+    ecdsa == 2 or ecdsa == 3 -> if {
+        oid.end == element.end -> unless { Result<Int, Error>.Err(Error.Malformed) -> return }
+        Result<Int, Error>.Ok(ecdsa + 5) -> return
+    }
+    contentEquals(bytes, oid, ed25519Oid()) -> if {
+        oid.end == element.end -> unless { Result<Int, Error>.Err(Error.Malformed) -> return }
+        Result<Int, Error>.Ok(ed25519Algorithm()) -> return
+    }
+    Result<Int, Error>.Err(Error.UnsupportedAlgorithm)
+}
+
+# Positive INTEGER content range without its single sign octet.
+unsignedRange bytes: [UInt8], element: Element -> Result<Element, Error> {
+    element.tag == 2 and element.end > element.content
+        -> unless { Result<Element, Error>.Err(Error.Malformed) -> return }
+    Int(bytes[element.content]) < 128 -> unless { Result<Element, Error>.Err(Error.InvalidKey) -> return }
+    element.content => start!
+    bytes[start!] == 0 and start! + 1 < element.end
+        -> if {
+            Int(bytes[start! + 1]) >= 128 -> unless { Result<Element, Error>.Err(Error.Malformed) -> return }
+            start! + 1 => start!
+        }
+    Result<Element, Error>.Ok(Element { tag: 2, start: element.start, content: start!, end: element.end })
+}
+
+publicKeyInfo bytes: [UInt8], element: Element -> Result<PublicKeyInfo, Error> {
+    element.tag == 48 -> unless { Result<PublicKeyInfo, Error>.Err(Error.Malformed) -> return }
+    expect(bytes, element.content, element.end, 48)? => algorithm
+    expect(bytes, algorithm.content, algorithm.end, 6)? => oid
+    expect(bytes, algorithm.end, element.end, 3)? => bits
+    bits.end == element.end and bits.end - bits.content >= 2 and bytes[bits.content] == 0
+        -> unless { Result<PublicKeyInfo, Error>.Err(Error.Malformed) -> return }
+    oidSuffix(bytes, oid, pkcs1Prefix()) == 1 -> if {
+        absentOrNull(bytes, oid.end, algorithm.end)
+            -> unless { Result<PublicKeyInfo, Error>.Err(Error.Malformed) -> return }
+        expect(bytes, bits.content + 1, bits.end, 48)? => sequence
+        sequence.end == bits.end -> unless { Result<PublicKeyInfo, Error>.Err(Error.Malformed) -> return }
+        readElement(bytes, sequence.content, sequence.end)? => modulusElement
+        readElement(bytes, modulusElement.end, sequence.end)? => exponentElement
+        exponentElement.end == sequence.end -> unless { Result<PublicKeyInfo, Error>.Err(Error.Malformed) -> return }
+        unsignedRange(bytes, modulusElement)? => modulus
+        unsignedRange(bytes, exponentElement)? => exponent
+        rsa.preparePublicKey(copyRange(bytes, modulus.content, modulus.end), copyRange(bytes, exponent.content, exponent.end))
+            -> when {
+                Ok(key) { }
+                Err(failure) { Result<PublicKeyInfo, Error>.Err(Error.InvalidKey) -> return }
+            }
+        Result<PublicKeyInfo, Error>.Ok(
+        PublicKeyInfo {
+            kind: rsaKind()
+            keyStart: modulus.content
+            keyEnd: modulus.end
+            exponentStart: exponent.content
+            exponentEnd: exponent.end
+        }) -> return
+    }
+    contentEquals(bytes, oid, ecPublicKeyOid()) -> if {
+        expect(bytes, oid.end, algorithm.end, 6)? => curve
+        curve.end == algorithm.end and contentEquals(bytes, curve, prime256Oid())
+            -> unless { Result<PublicKeyInfo, Error>.Err(Error.UnsupportedAlgorithm) -> return }
+        copyRange(bytes, bits.content + 1, bits.end) -> p256.decodePublicKey -> when {
+            Ok(key) { }
+            Err(failure) { Result<PublicKeyInfo, Error>.Err(Error.InvalidKey) -> return }
+        }
+        Result<PublicKeyInfo, Error>.Ok(
+        PublicKeyInfo {
+            kind: p256Kind()
+            keyStart: bits.content + 1
+            keyEnd: bits.end
+            exponentStart: 0
+            exponentEnd: 0
+        }) -> return
+    }
+    contentEquals(bytes, oid, ed25519Oid()) -> if {
+        oid.end == algorithm.end and bits.end - bits.content == 33
+            -> unless { Result<PublicKeyInfo, Error>.Err(Error.InvalidKey) -> return }
+        Result<PublicKeyInfo, Error>.Ok(
+        PublicKeyInfo {
+            kind: ed25519Kind()
+            keyStart: bits.content + 1
+            keyEnd: bits.end
+            exponentStart: 0
+            exponentEnd: 0
+        }) -> return
+    }
+    Result<PublicKeyInfo, Error>.Err(Error.UnsupportedAlgorithm)
+}
+
+digits bytes: [UInt8], offset: Int, count: Int -> Int {
+    0 => value!
+    0 => index!
+    index! < count -> while {
+        Int(bytes[offset + index!]) => code
+        code >= 48 and code <= 57 -> unless { -1 -> return }
+        value! * 10 + code - 48 => value!
+        index! + 1 => index!
+    }
+    value!
+}
+
+daysInMonth year: Int, month: Int -> Int {
+    month == 2 -> if {
+        year % 4 == 0 and (year % 100 != 0 or year % 400 == 0)
+            -> if { 29 } else { 28 }
+    } else {
+        month == 4 or month == 6 or month == 9 or month == 11
+            -> if { 30 } else { 31 }
+    }
+}
+
+# UTCTime or GeneralizedTime in the RFC 5280 `Z` form as Unix seconds.
+parseTime bytes: [UInt8], element: Element -> Result<Int, Error> {
+    element.end - element.content => length
+    -1 => year!
+    element.content => offset!
+    element.tag == 23 and length == 13 -> if {
+        digits(bytes, offset!, 2) => short
+        short >= 0 -> if { short < 50 -> if { 2_000 + short => year! } else { 1_900 + short => year! } }
+        offset! + 2 => offset!
+    }
+    element.tag == 24 and length == 15 -> if {
+        digits(bytes, offset!, 4) => year!
+        offset! + 4 => offset!
+    }
+    year! >= 0 and bytes[element.end - 1] == 'Z'
+        -> unless { Result<Int, Error>.Err(Error.Malformed) -> return }
+    digits(bytes, offset!, 2) => month
+    digits(bytes, offset! + 2, 2) => day
+    digits(bytes, offset! + 4, 2) => hour
+    digits(bytes, offset! + 6, 2) => minute
+    digits(bytes, offset! + 8, 2) => second
+    month >= 1 and month <= 12 and day >= 1 and hour >= 0 and hour < 24 and minute >= 0 and minute < 60 and second >= 0 and second < 60
+        -> unless { Result<Int, Error>.Err(Error.Malformed) -> return }
+    day <= daysInMonth(year!, month) -> unless { Result<Int, Error>.Err(Error.Malformed) -> return }
+    month <= 2 -> if { year! - 1 } else { year! } => shifted
+    shifted / 400 => era
+    shifted - era * 400 => yearOfEra
+    (month + 9) % 12 => marchMonth
+    (153 * marchMonth + 2) / 5 + day - 1 => dayOfYear
+    yearOfEra * 365 + yearOfEra / 4 - yearOfEra / 100 + dayOfYear => dayOfEra
+    era * 146_097 + dayOfEra - 719_468 => days
+    Result<Int, Error>.Ok(days * 86_400 + hour * 3_600 + minute * 60 + second)
+}
+
+keyUsageBits bytes: [UInt8], element: Element -> Result<Int, Error> {
+    element.tag == 3 and element.end - element.content >= 2 and Int(bytes[element.content]) < 8
+        -> unless { Result<Int, Error>.Err(Error.Malformed) -> return }
+    Int(bytes[element.content + 1]) * 256 => value!
+    element.end - element.content >= 3 -> if { value! + Int(bytes[element.content + 2]) => value! }
+    Result<Int, Error>.Ok(value!)
+}
+
+extendedServerAuth bytes: [UInt8], element: Element -> Result<Bool, Error> {
+    element.tag == 48 and element.end > element.content
+        -> unless { Result<Bool, Error>.Err(Error.Malformed) -> return }
+    false => allowed!
+    element.content => position!
+    position! < element.end -> while {
+        expect(bytes, position!, element.end, 6)? => purpose
+        contentEquals(bytes, purpose, serverAuthOid()) or contentEquals(bytes, purpose, anyUsageOid())
+            -> if { true => allowed! }
+        purpose.end => position!
+    }
+    Result<Bool, Error>.Ok(allowed!)
+}
+
+parseExtensions bytes: [UInt8], field: Element -> Result<Extensions, Error> {
+    expect(bytes, field.content, field.end, 48)? => list
+    list.end == field.end and list.end > list.content
+        -> unless { Result<Extensions, Error>.Err(Error.Malformed) -> return }
+    false => authority!
+    -1 => pathLimit!
+    -1 => keyUsage!
+    true => serverAuth!
+    -1 => namesStart!
+    -1 => namesEnd!
+    0 => seen!
+    list.content => position!
+    position! < list.end -> while {
+        expect(bytes, position!, list.end, 48)? => extension
+        expect(bytes, extension.content, extension.end, 6)? => oid
+        false => critical!
+        readElement(bytes, oid.end, extension.end)? => next
+        next.content => valueStart!
+        next.end => valueEnd!
+        next.tag == 1 -> if {
+            next.end - next.content == 1 and bytes[next.content] == 255
+                -> unless { Result<Extensions, Error>.Err(Error.Malformed) -> return }
+            true => critical!
+            expect(bytes, next.end, extension.end, 4)? => value
+            value.content => valueStart!
+            value.end => valueEnd!
+        } else { next.tag == 4 -> unless { Result<Extensions, Error>.Err(Error.Malformed) -> return } }
+        valueEnd! == extension.end -> unless { Result<Extensions, Error>.Err(Error.Malformed) -> return }
+        oidSuffix(bytes, oid, [85, 29]) => known
+        known == 19 or known == 15 or known == 17 or known == 37
+            -> if {
+                seen! / (1 -> shiftFor(known)) % 2 == 0
+                    -> unless { Result<Extensions, Error>.Err(Error.Malformed) -> return }
+                seen! + (1 -> shiftFor(known)) => seen!
+                readElement(bytes, valueStart!, valueEnd!)? => body
+                body.end == valueEnd! -> unless { Result<Extensions, Error>.Err(Error.Malformed) -> return }
+                known == 19 -> if {
+                    body.tag == 48 -> unless { Result<Extensions, Error>.Err(Error.Malformed) -> return }
+                    body.content => inner!
+                    inner! < body.end -> if {
+                        readElement(bytes, inner!, body.end)? => first
+                        first.tag == 1 -> if {
+                            first.end - first.content == 1 and bytes[first.content] == 255
+                                -> unless { Result<Extensions, Error>.Err(Error.Malformed) -> return }
+                            true => authority!
+                            first.end => inner!
+                        }
+                    }
+                    inner! < body.end -> if {
+                        readElement(bytes, inner!, body.end)? => limit
+                        limit.end == body.end and authority! -> unless { Result<Extensions, Error>.Err(Error.Malformed) -> return }
+                        smallInteger(bytes, limit) => pathLimit!
+                        pathLimit! >= 0 -> unless { Result<Extensions, Error>.Err(Error.Malformed) -> return }
+                    }
+                }
+                known == 15 -> if { keyUsageBits(bytes, body)? => keyUsage! }
+                known == 17 -> if {
+                    body.tag == 48 and body.end > body.content
+                        -> unless { Result<Extensions, Error>.Err(Error.Malformed) -> return }
+                    body.content => namesStart!
+                    body.end => namesEnd!
+                }
+                known == 37 -> if { extendedServerAuth(bytes, body)? => serverAuth! }
+            } else {
+                critical! -> if { Result<Extensions, Error>.Err(Error.UnsupportedExtension) -> return }
+            }
+        extension.end => position!
+    }
+    Result<Extensions, Error>.Ok(
+    Extensions {
+        authority: authority!
+        pathLimit: pathLimit!
+        keyUsage: keyUsage!
+        serverAuth: serverAuth!
+        namesStart: namesStart!
+        namesEnd: namesEnd!
+    })
+}
+
+shiftFor base: Int, known: Int -> Int {
+    known == 19 -> if { base } else {
+        known == 15 -> if { base * 2 } else { known == 17 -> if { base * 4 } else { base * 8 } }
+    }
+}
+
+# Strict DER X.509 v1 or v3 certificate. The bytes are copied into the result.
+public decode der: [UInt8] -> Result<Certificate, Error> {
+    der -> len => length
+    expect(der, 0, length, 48)? => outer
+    outer.end == length -> unless { Result<Certificate, Error>.Err(Error.Malformed) -> return }
+    expect(der, outer.content, outer.end, 48)? => tbs
+    expect(der, tbs.end, outer.end, 48)? => algorithmElement
+    expect(der, algorithmElement.end, outer.end, 3)? => signatureBits
+    signatureBits.end == outer.end and signatureBits.end - signatureBits.content >= 2 and der[signatureBits.content] == 0
+        -> unless { Result<Certificate, Error>.Err(Error.Malformed) -> return }
+    signatureAlgorithm(der, algorithmElement)? => algorithm
+    tbs.content => position!
+    1 => version!
+    readElement(der, position!, tbs.end)? => first
+    first.tag == 160 -> if {
+        expect(der, first.content, first.end, 2)? => versionElement
+        versionElement.end == first.end and smallInteger(der, versionElement) == 2
+            -> unless { Result<Certificate, Error>.Err(Error.Malformed) -> return }
+        3 => version!
+        first.end => position!
+    }
+    expect(der, position!, tbs.end, 2)? => serial
+    expect(der, serial.end, tbs.end, 48)? => innerAlgorithm
+    rangesEqual(der, innerAlgorithm.start, innerAlgorithm.end, der, algorithmElement.start, algorithmElement.end)
+        -> unless { Result<Certificate, Error>.Err(Error.Malformed) -> return }
+    expect(der, innerAlgorithm.end, tbs.end, 48)? => issuer
+    expect(der, issuer.end, tbs.end, 48)? => validity
+    readElement(der, validity.content, validity.end)? => notBeforeElement
+    readElement(der, notBeforeElement.end, validity.end)? => notAfterElement
+    notAfterElement.end == validity.end -> unless { Result<Certificate, Error>.Err(Error.Malformed) -> return }
+    parseTime(der, notBeforeElement)? => notBefore
+    parseTime(der, notAfterElement)? => notAfter
+    expect(der, validity.end, tbs.end, 48)? => subject
+    readElement(der, subject.end, tbs.end)? => keyElement
+    publicKeyInfo(der, keyElement)? => key
+    Extensions {
+        authority: false
+        pathLimit: -1
+        keyUsage: -1
+        serverAuth: true
+        namesStart: -1
+        namesEnd: -1
+    } => extensions!
+    keyElement.end => fieldPosition!
+    fieldPosition! < tbs.end -> while {
+        readElement(der, fieldPosition!, tbs.end)? => field
+        version! == 3 and (field.tag == 161 or field.tag == 162 or field.tag == 163)
+            -> unless { Result<Certificate, Error>.Err(Error.Malformed) -> return }
+        field.tag == 163 -> if {
+            field.end == tbs.end -> unless { Result<Certificate, Error>.Err(Error.Malformed) -> return }
+            parseExtensions(der, field)? => extensions!
+        }
+        field.end => fieldPosition!
+    }
+    Result<Certificate, Error>.Ok(
+    Certificate {
+        der: copyRange(der, 0, length)
+        tbsStart: tbs.start
+        tbsEnd: tbs.end
+        issuerStart: issuer.start
+        issuerEnd: issuer.end
+        subjectStart: subject.start
+        subjectEnd: subject.end
+        notBefore: notBefore
+        notAfter: notAfter
+        keyKind: key.kind
+        keyStart: key.keyStart
+        keyEnd: key.keyEnd
+        exponentStart: key.exponentStart
+        exponentEnd: key.exponentEnd
+        algorithm: algorithm
+        signatureStart: signatureBits.content + 1
+        signatureEnd: signatureBits.end
+        extensions: extensions!
+    })
+}
+
+# DER `SEQUENCE { INTEGER r, INTEGER s }` as 64-byte big-endian `r || s`.
+ecdsaSignature bytes: [UInt8], start: Int, end: Int -> Result<[UInt8; ~], Error> {
+    expect(bytes, start, end, 48)? => sequence
+    sequence.end == end -> unless { Result<[UInt8; ~], Error>.Err(Error.InvalidSignature) -> return }
+    [UInt8; ~] => output!
+    sequence.content => position!
+    0 => part!
+    part! < 2 -> while {
+        expect(bytes, position!, sequence.end, 2)? => integer
+        unsignedRange(bytes, integer) -> when {
+            Ok(value) {
+                value.end - value.content <= 32 -> unless { Result<[UInt8; ~], Error>.Err(Error.InvalidSignature) -> return }
+                32 - (value.end - value.content) => padding!
+                padding! > 0 -> while {
+                    output! -> push(0)
+                    padding! - 1 => padding!
+                }
+                value.content => index!
+                index! < value.end -> while {
+                    output! -> push(bytes[index!])
+                    index! + 1 => index!
+                }
+            }
+            Err(failure) { Result<[UInt8; ~], Error>.Err(Error.InvalidSignature) -> return }
+        }
+        integer.end => position!
+        part! + 1 => part!
+    }
+    position! == sequence.end -> unless { Result<[UInt8; ~], Error>.Err(Error.InvalidSignature) -> return }
+    Result<[UInt8; ~], Error>.Ok(output!)
+}
+
+digestFor code: Int, message: [UInt8] -> [UInt8; ~] {
+    [UInt8; ~] => output!
+    code == 1 -> if {
+        sha256.create() => hasher!
+        hasher! -> update(message)
+        hasher! -> finish => digest
+        output! -> pushRange(digest)
+    }
+    code == 2 -> if { output! -> pushRange(message -> sha512.digest384) }
+    code == 3 -> if { output! -> pushRange(message -> sha512.digest) }
+    output!
+}
+
+pushRange output: mut [UInt8; ~], source: [UInt8] -> Unit {
+    0 => index!
+    index! < (source -> len) -> while {
+        output -> push(source[index!])
+        index! + 1 => index!
+    }
+}
+
+rsaHash code: Int -> rsa.Hash {
+    code == 1 -> if { rsa.Hash.Sha256 } else { code == 2 -> if { rsa.Hash.Sha384 } else { rsa.Hash.Sha512 } }
+}
+
+impl Certificate {
+    public isValidAt: self, unixSeconds: Int -> Bool {
+        unixSeconds >= self.notBefore and unixSeconds <= self.notAfter
+    }
+
+    # Whether this certificate's key verifies the signature on `child`.
+    public signs: self, child: Certificate -> Bool {
+        copyRange(child.der, child.tbsStart, child.tbsEnd) => message
+        copyRange(child.der, child.signatureStart, child.signatureEnd) => signature
+        child.algorithm => algorithm
+        algorithm <= 6 -> if {
+            self.keyKind == rsaKind() -> unless { false -> return }
+            copyRange(self.der, self.keyStart, self.keyEnd) => modulus
+            copyRange(self.der, self.exponentStart, self.exponentEnd) => exponent
+            rsa.preparePublicKey(modulus, exponent) -> when {
+                Ok(key) {
+                    algorithm <= 3 -> if {
+                        key -> verifyPkcs1(rsaHash(algorithm), digestFor(algorithm, message), signature)
+                    } else { key -> verifyPss(rsaHash(algorithm - 3), digestFor(algorithm - 3, message), signature) }
+                }
+                Err(failure) { false }
+            } => rsaValid
+            rsaValid -> return
+        }
+        algorithm <= 8 -> if {
+            self.keyKind == p256Kind() -> unless { false -> return }
+            ecdsaSignature(child.der, child.signatureStart, child.signatureEnd) -> when {
+                Ok(pair) {
+                    copyRange(self.der, self.keyStart, self.keyEnd) -> p256.decodePublicKey -> when {
+                        Ok(key) { key -> verify(digestFor(algorithm - 6, message), pair) }
+                        Err(failure) { false }
+                    }
+                }
+                Err(failure) { false }
+            } => ecdsaValid
+            ecdsaValid -> return
+        }
+        self.keyKind == ed25519Kind() -> unless { false -> return }
+        copyRange(self.der, self.keyStart, self.keyEnd) => publicKey
+        publicKey -> ed25519.verify(message, signature) -> when {
+            Ok(valid) { valid }
+            Err(failure) { false }
+        }
+    }
+
+    # RFC 6125 server identity: DNS names compare case-insensitively and a
+    # leading `*.` label matches exactly one non-empty host label. IPv4
+    # literals match only iPAddress entries. The subject common name is never
+    # consulted.
+    public matchesHost: self, host: Text -> Bool {
+        [UInt8; ~] => name!
+        UIntSize(0) => hostIndex!
+        hostIndex! < (host -> len) -> while {
+            name! -> push(host -> byte(hostIndex!) -> lower)
+            hostIndex! + 1 => hostIndex!
+        }
+        (name! -> len) > 0 and self.extensions.namesStart >= 0
+            -> unless { false -> return }
+        name! -> ipv4 => address
+        false => matched!
+        self.extensions.namesStart => position!
+        position! < self.extensions.namesEnd -> while {
+            readElement(self.der, position!, self.extensions.namesEnd) -> when {
+                Ok(entry) {
+                    (address -> len) == 4 and entry.tag == 135 and contentEquals(self.der, entry, address)
+                        -> if { true => matched! }
+                    (address -> len) == 0 and entry.tag == 130 and dnsMatches(self.der, entry, name!)
+                        -> if { true => matched! }
+                    entry.end => position!
+                }
+                Err(failure) { false -> return }
+            }
+        }
+        matched!
+    }
+}
+
+impl UInt8 {
+    lower: self -> UInt8 {
+        self >= 'A' and self <= 'Z' -> if { self + 32 } else { self }
+    }
+}
+
+impl [UInt8] {
+    # Four address bytes for a dotted-decimal IPv4 literal, otherwise empty.
+    ipv4: self -> [UInt8; ~] {
+        [UInt8; ~] => output!
+        0 => value!
+        0 => count!
+        0 => index!
+        index! <= (self -> len) -> while {
+            index! == (self -> len) or self[index!] == '.'
+                -> if {
+                    count! >= 1 and count! <= 3 and value! <= 255 and (output! -> len) < 4
+                        -> unless { [UInt8; ~] -> return }
+                    output! -> push(UInt8(value!))
+                    0 => value!
+                    0 => count!
+                } else {
+                    self[index!] >= '0' and self[index!] <= '9' -> unless { [UInt8; ~] -> return }
+                    value! * 10 + Int(self[index!]) - 48 => value!
+                    count! + 1 => count!
+                }
+            index! + 1 => index!
+        }
+        (output! -> len) == 4 -> unless { [UInt8; ~] -> return }
+        output!
+    }
+}
+
+dnsMatches bytes: [UInt8], entry: Element, host: [UInt8] -> Bool {
+    entry.end - entry.content => length
+    length > 0 -> unless { false -> return }
+    length >= 3 and bytes[entry.content] == '*' and bytes[entry.content + 1] == '.'
+        -> if {
+            0 => dot!
+            dot! < (host -> len) and host[dot!] != '.' -> while { dot! + 1 => dot! }
+            dot! > 0 and dot! < (host -> len) -> unless { false -> return }
+            (host -> len) - dot! == length - 1 -> unless { false -> return }
+            0 => suffixIndex!
+            suffixIndex! < length - 1 -> while {
+                (bytes[entry.content + 1 + suffixIndex!] -> lower) == host[dot! + suffixIndex!]
+                    -> unless { false -> return }
+                suffixIndex! + 1 => suffixIndex!
+            }
+            true -> return
+        }
+    length == (host -> len) -> unless { false -> return }
+    0 => index!
+    index! < length -> while {
+        (bytes[entry.content + index!] -> lower) == host[index!]
+            -> unless { false -> return }
+        index! + 1 => index!
+    }
+    true
+}
+
+public trustStore: -> TrustStore => TrustStore { anchors: [Certificate; ~] }
+
+maximumIntermediates: -> Int => 8
+
+namesIssuer issuer: Certificate, child: Certificate -> Bool {
+    rangesEqual(issuer.der, issuer.subjectStart, issuer.subjectEnd, child.der, child.issuerStart, child.issuerEnd)
+}
+
+# 0 when `issuer` is a valid CA issuer of `child` with `depth` intermediates
+# below it; otherwise the first failed check: 1 name, 7 signature, 8 not a CA,
+# 9 path length, 10 key usage, 11 validity.
+issuerStatus issuer: Certificate, child: Certificate, depth: Int, unixSeconds: Int -> Int {
+    namesIssuer(issuer, child) -> unless { 1 -> return }
+    issuer -> signs(child) -> unless { 7 -> return }
+    issuer.extensions.authority -> unless { 8 -> return }
+    issuer.extensions.pathLimit < 0 or issuer.extensions.pathLimit >= depth
+        -> unless { 9 -> return }
+    issuer.extensions.keyUsage < 0 or issuer.extensions.keyUsage / 1_024 % 2 == 1
+        -> unless { 10 -> return }
+    issuer -> isValidAt(unixSeconds) -> unless { 11 -> return }
+    0
+}
+
+# Trust anchors are trusted by name and key; only validity is checked.
+anchorStatus anchor: Certificate, child: Certificate, unixSeconds: Int -> Int {
+    namesIssuer(anchor, child) -> unless { 1 -> return }
+    anchor -> signs(child) -> unless { 7 -> return }
+    anchor -> isValidAt(unixSeconds) -> unless { 11 -> return }
+    0
+}
+
+failureError code: Int -> Error {
+    code == 7 -> if { Error.InvalidSignature -> return }
+    code == 8 -> if { Error.NotAuthority -> return }
+    code == 9 -> if { Error.PathLength -> return }
+    code == 10 -> if { Error.KeyUsage -> return }
+    code == 11 -> if { Error.Expired -> return }
+    Error.UnknownIssuer
+}
+
+impl TrustStore {
+    public add: mut self, certificate: move Certificate -> Unit {
+        self.anchors -> push(certificate)
+    }
+
+    public count: self -> Int => self.anchors -> len
+
+    anchorFor: self, child: Certificate, unixSeconds: Int -> Int {
+        1 => result!
+        0 => index!
+        index! < (self.anchors -> len) and result! != 0
+            -> while {
+                anchorStatus(self.anchors[index!], child, unixSeconds) => status
+                status == 0 or status > result! -> if { status => result! }
+                index! + 1 => index!
+            }
+        result!
+    }
+
+    # Validates `leaf` for `host` at `unixSeconds` through unordered
+    # `intermediates` to one of the trust anchors. Intermediates must be
+    # valid CA certificates whose key usage allows certificate signing and
+    # whose path length constraint admits the intermediates below them.
+    public verify: self, leaf: Certificate, intermediates: [Certificate], host: Text, unixSeconds: Int -> Result<Unit, Error> {
+        leaf.notBefore <= unixSeconds -> unless { Result<Unit, Error>.Err(Error.NotYetValid) -> return }
+        leaf.notAfter >= unixSeconds -> unless { Result<Unit, Error>.Err(Error.Expired) -> return }
+        leaf.extensions.serverAuth -> unless { Result<Unit, Error>.Err(Error.KeyUsage) -> return }
+        leaf.extensions.keyUsage < 0 or leaf.extensions.keyUsage / 32_768 % 2 == 1
+            -> unless { Result<Unit, Error>.Err(Error.KeyUsage) -> return }
+        leaf -> matchesHost(host) -> unless { Result<Unit, Error>.Err(Error.NameMismatch) -> return }
+        [Bool; ~] => used!
+        0 => fill!
+        fill! < (intermediates -> len) -> while {
+            used! -> push(false)
+            fill! + 1 => fill!
+        }
+        -1 => current!
+        0 => depth!
+        true -> while {
+            current! < 0 -> if { self -> anchorFor(leaf, unixSeconds) } else { self -> anchorFor(intermediates[current!], unixSeconds) }
+                => anchored
+            anchored == 0 -> if { Result<Unit, Error>.Ok -> return }
+            depth! < maximumIntermediates() -> unless { Result<Unit, Error>.Err(Error.ChainTooLong) -> return }
+            -1 => next!
+            anchored => failure!
+            0 => candidate!
+            candidate! < (intermediates -> len) and next! < 0
+                -> while {
+                    not used![candidate!] -> if {
+                        current! < 0 -> if {
+                            issuerStatus(intermediates[candidate!], leaf, depth!, unixSeconds)
+                        } else { issuerStatus(intermediates[candidate!], intermediates[current!], depth!, unixSeconds) } => status
+                        status == 0 -> if { candidate! => next! }
+                        status > failure! -> if { status => failure! }
+                    }
+                    candidate! + 1 => candidate!
+                }
+            next! < 0 -> if { Result<Unit, Error>.Err(failureError(failure!)) -> return }
+            true => used![next!]
+            next! => current!
+            depth! + 1 => depth!
+        }
+        Result<Unit, Error>.Err(Error.UnknownIssuer)
+    }
+}

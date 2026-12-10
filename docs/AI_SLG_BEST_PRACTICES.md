@@ -960,6 +960,9 @@ and check ECDSA with `public.verify(digest, signature)` on a precomputed hash.
 For RSA, prepare the key once with `rsa.preparePublicKey(modulus, exponent)`
 and call `key -> verifyPss(rsa.Hash.Sha256, digest, signature)` for TLS 1.3
 `CertificateVerify` or `verifyPkcs1` for X.509 certificate signatures.
+For X.509, decode each DER certificate with `x509.decode`, move anchors into
+`x509.trustStore()` with `add`, and call `store -> verify(leaf, intermediates,
+host, unixSeconds)`; never match the subject common name yourself.
 
 For bounded text matching, compile the borrowed pattern once into an immutable
 `std.text.glob.Pattern` or `std.text.regex.Pattern`, then call its instance
