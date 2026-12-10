@@ -949,6 +949,9 @@ For SHA-384 use `bytes -> sha512.digest384`. HMAC-SHA384 follows the same
 `hmac_sha384.create`, `update`, and `finish` instance flow and yields 48 bytes;
 derive TLS secrets with `prk -> hkdf_sha384.expand48(info)` rather than
 copying HKDF loops into protocol code.
+For ChaCha20-Poly1305, prepare the key once with `chacha20_poly1305.prepare`
+and call `seal` or `open` on that `Key`; match `Open.InvalidTag` before any
+plaintext is used.
 
 For bounded text matching, compile the borrowed pattern once into an immutable
 `std.text.glob.Pattern` or `std.text.regex.Pattern`, then call its instance

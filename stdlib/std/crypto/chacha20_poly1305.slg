@@ -1,0 +1,284 @@
+namespace std.crypto.chacha20_poly1305
+
+import std.crypto.bits
+
+# RFC 8439 ChaCha20-Poly1305 AEAD for TLS_CHACHA20_POLY1305_SHA256.
+public struct Sealed {
+    public ciphertext: [UInt8; ~]
+    public tag: [UInt8; 16]
+}
+
+public enum Open {
+    Plaintext([UInt8; ~])
+    InvalidTag(UInt64)
+}
+
+public struct Key {
+    words: [UInt32; 8]
+}
+
+word32 bytes: [UInt8], offset: Int -> UInt32 {
+    UInt32(bytes[offset]) + UInt32(bytes[offset + 1]) * 256 + UInt32(bytes[offset + 2]) * 65_536 + UInt32(bytes[offset + 3]) * 16_777_216
+}
+
+add32 left: UInt32, right: UInt32 -> UInt32 {
+    UInt32((UInt64(left) + UInt64(right)) % 4_294_967_296)
+}
+
+rotateLeft value: UInt32, place: UInt64, divisor: UInt64 -> UInt32 {
+    UInt32((UInt64(value) * place) % 4_294_967_296 + UInt64(value) / divisor)
+}
+
+quarter state: mut [UInt32; 16], a: Int, b: Int, c: Int, d: Int -> Unit {
+    add32(state[a], state[b]) => state[a]
+    state[d] -> bits.xor(state[a]) -> rotateLeft(65_536, 65_536) => state[d]
+    add32(state[c], state[d]) => state[c]
+    state[b] -> bits.xor(state[c]) -> rotateLeft(4_096, 1_048_576) => state[b]
+    add32(state[a], state[b]) => state[a]
+    state[d] -> bits.xor(state[a]) -> rotateLeft(256, 16_777_216) => state[d]
+    add32(state[c], state[d]) => state[c]
+    state[b] -> bits.xor(state[c]) -> rotateLeft(128, 33_554_432) => state[b]
+}
+
+block key: [UInt32; 8], counter: UInt32, nonce: [UInt8; 12] -> [UInt8; 64] {
+    [UInt32(0); 16] => initial!
+    1_634_760_805 => initial![0]
+    857_760_878 => initial![1]
+    2_036_477_234 => initial![2]
+    1_797_285_236 => initial![3]
+    0 => keyIndex!
+    keyIndex! < 8 -> while {
+        key[keyIndex!] => initial![4 + keyIndex!]
+        keyIndex! + 1 => keyIndex!
+    }
+    counter => initial![12]
+    nonce -> word32(0) => initial![13]
+    nonce -> word32(4) => initial![14]
+    nonce -> word32(8) => initial![15]
+    [UInt32(0); 16] => working!
+    0 => copyIndex!
+    copyIndex! < 16 -> while {
+        initial![copyIndex!] => working![copyIndex!]
+        copyIndex! + 1 => copyIndex!
+    }
+    0 => round!
+    round! < 10 -> while {
+        working! -> quarter(0, 4, 8, 12)
+        working! -> quarter(1, 5, 9, 13)
+        working! -> quarter(2, 6, 10, 14)
+        working! -> quarter(3, 7, 11, 15)
+        working! -> quarter(0, 5, 10, 15)
+        working! -> quarter(1, 6, 11, 12)
+        working! -> quarter(2, 7, 8, 13)
+        working! -> quarter(3, 4, 9, 14)
+        round! + 1 => round!
+    }
+    [UInt8(0); 64] => output!
+    0 => wordIndex!
+    wordIndex! < 16 -> while {
+        add32(working![wordIndex!], initial![wordIndex!]) => word
+        UInt8(word % 256) => output![wordIndex! * 4]
+        UInt8(word / 256 % 256) => output![wordIndex! * 4 + 1]
+        UInt8(word / 65_536 % 256) => output![wordIndex! * 4 + 2]
+        UInt8(word / 16_777_216) => output![wordIndex! * 4 + 3]
+        wordIndex! + 1 => wordIndex!
+    }
+    output!
+}
+
+xorStream key: [UInt32; 8], nonce: [UInt8; 12], input: [UInt8] -> [UInt8; ~] {
+    [UInt8; ~] => output!
+    output! -> reserve(input -> len)
+    UInt32(1) => counter!
+    0 => offset!
+    offset! < (input -> len) -> while {
+        block(key, counter!, nonce) => keystream
+        0 => index!
+        index! < 64 and offset! + index! < (input -> len)
+            -> while {
+                output! -> push(UInt8(UInt32(input[offset! + index!]) -> bits.xor(UInt32(keystream[index!]))))
+                index! + 1 => index!
+            }
+        offset! + 64 => offset!
+        counter! + 1 => counter!
+    }
+    output!
+}
+
+paddedByte bytes: [UInt8], index: Int -> UInt64 {
+    index < (bytes -> len) -> if { UInt64(bytes[index]) } else { UInt64(0) }
+}
+
+paddedWord bytes: [UInt8], index: Int -> UInt64 {
+    (bytes -> paddedByte(index)) + (bytes -> paddedByte(index + 1)) * 256 + (bytes -> paddedByte(index + 2)) * 65_536 + (bytes -> paddedByte(index + 3)) * 16_777_216
+}
+
+# Poly1305 keeps the 130-bit accumulator in five 26-bit limbs.
+limbMask: -> UInt64 => 67_108_864
+
+clampedLimbs oneTime: [UInt8; 64] -> [UInt64; 5] {
+    [UInt8(0); 16] => clamped!
+    0 => index!
+    index! < 16 -> while {
+        oneTime[index!] => clamped![index!]
+        index! + 1 => index!
+    }
+    clamped![3] % 16 => clamped![3]
+    clamped![7] % 16 => clamped![7]
+    clamped![11] % 16 => clamped![11]
+    clamped![15] % 16 => clamped![15]
+    clamped![4] - clamped![4] % 4 => clamped![4]
+    clamped![8] - clamped![8] % 4 => clamped![8]
+    clamped![12] - clamped![12] % 4 => clamped![12]
+    clamped! -> paddedWord(0) => t0
+    clamped! -> paddedWord(4) => t1
+    clamped! -> paddedWord(8) => t2
+    clamped! -> paddedWord(12) => t3
+    [UInt64(0); 5] => limbs!
+    t0 % limbMask() => limbs![0]
+    t0 / limbMask() + (t1 % 1_048_576) * 64 => limbs![1]
+    t1 / 1_048_576 + (t2 % 16_384) * 4_096 => limbs![2]
+    t2 / 16_384 + (t3 % 256) * 262_144 => limbs![3]
+    t3 / 256 => limbs![4]
+    limbs!
+}
+
+# Absorb data as zero-padded 16-byte blocks, as the AEAD MAC input requires.
+absorb accumulator: mut [UInt64; 5], r: [UInt64; 5], data: [UInt8] -> Unit {
+    r[1] * 5 => s1
+    r[2] * 5 => s2
+    r[3] * 5 => s3
+    r[4] * 5 => s4
+    0 => offset!
+    offset! < (data -> len) -> while {
+        data -> paddedWord(offset!) => t0
+        data -> paddedWord(offset! + 4) => t1
+        data -> paddedWord(offset! + 8) => t2
+        data -> paddedWord(offset! + 12) => t3
+        accumulator[0] + t0 % limbMask() => h0
+        accumulator[1] + t0 / limbMask() + (t1 % 1_048_576) * 64 => h1
+        accumulator[2] + t1 / 1_048_576 + (t2 % 16_384) * 4_096 => h2
+        accumulator[3] + t2 / 16_384 + (t3 % 256) * 262_144 => h3
+        accumulator[4] + t3 / 256 + 16_777_216 => h4
+        h0 * r[0] + h1 * s4 + h2 * s3 + h3 * s2 + h4 * s1 => d0
+        h0 * r[1] + h1 * r[0] + h2 * s4 + h3 * s3 + h4 * s2 => d1
+        h0 * r[2] + h1 * r[1] + h2 * r[0] + h3 * s4 + h4 * s3 => d2
+        h0 * r[3] + h1 * r[2] + h2 * r[1] + h3 * r[0] + h4 * s4 => d3
+        h0 * r[4] + h1 * r[3] + h2 * r[2] + h3 * r[1] + h4 * r[0] => d4
+        d1 + d0 / limbMask() => e1
+        d2 + e1 / limbMask() => e2
+        d3 + e2 / limbMask() => e3
+        d4 + e3 / limbMask() => e4
+        d0 % limbMask() + (e4 / limbMask()) * 5 => f0
+        f0 % limbMask() => accumulator[0]
+        e1 % limbMask() + f0 / limbMask() => accumulator[1]
+        e2 % limbMask() => accumulator[2]
+        e3 % limbMask() => accumulator[3]
+        e4 % limbMask() => accumulator[4]
+        offset! + 16 => offset!
+    }
+}
+
+finalTag accumulator: [UInt64; 5], oneTime: [UInt8; 64] -> [UInt8; 16] {
+    accumulator[1] / limbMask() + accumulator[2] => c2
+    c2 / limbMask() + accumulator[3] => c3
+    c3 / limbMask() + accumulator[4] => c4
+    accumulator[0] + (c4 / limbMask()) * 5 => c0
+    c0 / limbMask() + accumulator[1] % limbMask() => h1
+    c0 % limbMask() => h0
+    c2 % limbMask() => h2
+    c3 % limbMask() => h3
+    c4 % limbMask() => h4
+    h0 + 5 => g0
+    g0 / limbMask() + h1 => g1
+    g1 / limbMask() + h2 => g2
+    g2 / limbMask() + h3 => g3
+    g3 / limbMask() + h4 => g4
+    [h0, h1, h2, h3, h4] => limbs!
+    g4 >= limbMask() -> if {
+        [g0 % limbMask(), g1 % limbMask(), g2 % limbMask(), g3 % limbMask(), g4 - limbMask()] => reduced
+        0 => reducedIndex!
+        reducedIndex! < 5 -> while {
+            reduced[reducedIndex!] => limbs![reducedIndex!]
+            reducedIndex! + 1 => reducedIndex!
+        }
+    }
+    [UInt64(0); 4] => words!
+    limbs![0] + (limbs![1] % 64) * limbMask() => words![0]
+    limbs![1] / 64 + (limbs![2] % 4_096) * 1_048_576 => words![1]
+    limbs![2] / 4_096 + (limbs![3] % 262_144) * 16_384 => words![2]
+    limbs![3] / 262_144 + (limbs![4] % 16_777_216) * 256 => words![3]
+    [UInt8(0); 16] => tag!
+    UInt64(0) => carry!
+    0 => wordIndex!
+    wordIndex! < 4 -> while {
+        words![wordIndex!] + UInt64(oneTime -> word32(16 + wordIndex! * 4)) + carry! => sum
+        sum / 4_294_967_296 => carry!
+        sum % 4_294_967_296 => word
+        UInt8(word % 256) => tag![wordIndex! * 4]
+        UInt8(word / 256 % 256) => tag![wordIndex! * 4 + 1]
+        UInt8(word / 65_536 % 256) => tag![wordIndex! * 4 + 2]
+        UInt8(word / 16_777_216) => tag![wordIndex! * 4 + 3]
+        wordIndex! + 1 => wordIndex!
+    }
+    tag!
+}
+
+authenticate oneTime: [UInt8; 64], aad: [UInt8], ciphertext: [UInt8] -> [UInt8; 16] {
+    oneTime -> clampedLimbs => r
+    [UInt64(0); 5] => accumulator!
+    accumulator! -> absorb(r, aad)
+    accumulator! -> absorb(r, ciphertext)
+    [UInt8(0); 16] => lengths!
+    UInt64(aad -> len) => aadLength!
+    UInt64(ciphertext -> len) => ciphertextLength!
+    0 => lengthIndex!
+    lengthIndex! < 8 -> while {
+        UInt8(aadLength! % 256) => lengths![lengthIndex!]
+        UInt8(ciphertextLength! % 256) => lengths![8 + lengthIndex!]
+        aadLength! / 256 => aadLength!
+        ciphertextLength! / 256 => ciphertextLength!
+        lengthIndex! + 1 => lengthIndex!
+    }
+    accumulator! -> absorb(r, lengths!)
+    accumulator! -> finalTag(oneTime)
+}
+
+tagsEqual expected: [UInt8; 16], actual: [UInt8; 16] -> Bool {
+    UInt32(0) => difference!
+    0 => index!
+    index! < 16 -> while {
+        UInt32(expected[index!]) -> bits.xor(UInt32(actual[index!])) => byteDifference
+        difference! + byteDifference => difference!
+        index! + 1 => index!
+    }
+    difference! == 0
+}
+
+public prepare key: [UInt8; 32] -> Key {
+    [UInt32(0); 8] => words!
+    0 => index!
+    index! < 8 -> while {
+        key -> word32(index! * 4) => words![index!]
+        index! + 1 => index!
+    }
+    Key { words: words! }
+}
+
+impl Key {
+    public seal: self, nonce: [UInt8; 12], aad: [UInt8], plaintext: [UInt8] -> Sealed {
+        block(self.words, 0, nonce) => oneTime
+        xorStream(self.words, nonce, plaintext) => ciphertext
+        authenticate(oneTime, aad, ciphertext) => tag
+        Sealed { ciphertext: ciphertext, tag: tag }
+    }
+
+    public open: self, nonce: [UInt8; 12], aad: [UInt8], ciphertext: [UInt8], tag: [UInt8; 16] -> Open {
+        block(self.words, 0, nonce) => oneTime
+        authenticate(oneTime, aad, ciphertext) => expected
+        tagsEqual(expected, tag) -> unless {
+            Open.InvalidTag(0) -> return
+        }
+        Open.Plaintext(xorStream(self.words, nonce, ciphertext))
+    }
+}

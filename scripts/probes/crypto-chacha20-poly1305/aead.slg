@@ -1,0 +1,117 @@
+import std.crypto.chacha20_poly1305 as aead
+
+hexDigits: -> Text => "0123456789abcdef"
+
+show label: Text, bytes: [UInt8] -> Unit uses Console {
+    "$(label)=" -> print
+    0 => index!
+    index! < (bytes -> len) -> while {
+        Int(bytes[index!]) => value
+        hexDigits() -> slice(UIntSize(value / 16), 1) -> print
+        hexDigits() -> slice(UIntSize(value % 16), 1) -> print
+        index! + 1 => index!
+    }
+    "" -> println
+}
+
+pattern count: Int, start: Int, step: Int -> [UInt8; ~] {
+    [UInt8; ~] => bytes!
+    0 => index!
+    index! < count -> while {
+        bytes! -> push(UInt8((start + index! * step) % 256))
+        index! + 1 => index!
+    }
+    bytes!
+}
+
+ascii text: Text -> [UInt8; ~] {
+    [UInt8; ~] => bytes!
+    UIntSize(0) => index!
+    index! < (text -> len) -> while {
+        bytes! -> push(text -> byte(index!))
+        index! + 1 => index!
+    }
+    bytes!
+}
+
+key32 start: Int, step: Int -> [UInt8; 32] {
+    [UInt8(0); 32] => key!
+    0 => index!
+    index! < 32 -> while {
+        UInt8((start + index! * step) % 256) => key![index!]
+        index! + 1 => index!
+    }
+    key!
+}
+
+nonce12 start: Int, step: Int -> [UInt8; 12] {
+    [UInt8(0); 12] => nonce!
+    0 => index!
+    index! < 12 -> while {
+        UInt8((start + index! * step) % 256) => nonce![index!]
+        index! + 1 => index!
+    }
+    nonce!
+}
+
+sameBytes left: [UInt8], right: [UInt8] -> Bool {
+    (left -> len) != (right -> len) -> if { false -> return }
+    0 => index!
+    index! < (left -> len) -> while {
+        left[index!] != right[index!] -> if { false -> return }
+        index! + 1 => index!
+    }
+    true
+}
+
+openLabel result: aead.Open, expected: [UInt8] -> Text {
+    result -> when {
+        aead.Open.Plaintext(plaintext) => sameBytes(plaintext, expected) -> if { "true" } else { "mismatch" }
+        aead.Open.InvalidTag(_) => "rejected"
+    }
+}
+
+case key: aead.Key, nonce: [UInt8; 12], length: Int -> Unit uses Console {
+    pattern(length, 11, 5) => plaintext
+    pattern(length % 20, 90, 1) => aad
+    key -> seal(nonce, aad, plaintext) => sealed
+    "len$(length)-ciphertext" -> show(sealed.ciphertext)
+    "len$(length)-tag" -> show(sealed.tag)
+}
+
+main {
+    key32(128, 1) -> aead.prepare => rfcKey
+    [UInt8(7), 0, 0, 0, 64, 65, 66, 67, 68, 69, 70, 71] => rfcNonce
+    [UInt8(80), 81, 82, 83, 192, 193, 194, 195, 196, 197, 198, 199] => rfcAad
+    ascii("Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it.") => rfcPlaintext
+    rfcKey -> seal(rfcNonce, rfcAad, rfcPlaintext) => rfcSealed
+    "rfc8439-ciphertext" -> show(rfcSealed.ciphertext)
+    "rfc8439-tag" -> show(rfcSealed.tag)
+
+    key32(3, 7) -> aead.prepare => key
+    nonce12(200, 3) => nonce
+    [0, 1, 15, 16, 17, 63, 64, 65, 129] => lengths
+    0 => lengthIndex!
+    lengthIndex! < (lengths -> len) -> while {
+        key -> case(nonce, lengths[lengthIndex!])
+        lengthIndex! + 1 => lengthIndex!
+    }
+
+    rfcKey -> open(rfcNonce, rfcAad, rfcSealed.ciphertext, rfcSealed.tag) => opened
+    "open-roundtrip=$(openLabel(opened, rfcPlaintext))" -> println
+    rfcSealed.tag => badTag!
+    badTag![15] + 1 => badTag![15]
+    rfcKey -> open(rfcNonce, rfcAad, rfcSealed.ciphertext, badTag!) => badTagResult
+    "open-bad-tag=$(openLabel(badTagResult, rfcPlaintext))" -> println
+    pattern(0, 0, 0) => badCiphertext!
+    0 => copyIndex!
+    copyIndex! < (rfcSealed.ciphertext -> len) -> while {
+        badCiphertext! -> push(rfcSealed.ciphertext[copyIndex!])
+        copyIndex! + 1 => copyIndex!
+    }
+    badCiphertext![0] + 1 => badCiphertext![0]
+    rfcKey -> open(rfcNonce, rfcAad, badCiphertext!, rfcSealed.tag) => badCiphertextResult
+    "open-bad-ciphertext=$(openLabel(badCiphertextResult, rfcPlaintext))" -> println
+    rfcKey -> open(rfcNonce, rfcPlaintext, rfcSealed.ciphertext, rfcSealed.tag) => badAadResult
+    "open-bad-aad=$(openLabel(badAadResult, rfcPlaintext))" -> println
+}
