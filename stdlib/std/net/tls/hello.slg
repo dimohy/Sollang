@@ -581,6 +581,51 @@ impl RetrySelection {
         Option<Extension>.Some(Extension { kind: 44, data: data })
     }
 
+    replacementExtension: self, original: ClientHello, replacement: Option<KeyShare> -> Result<Option<Extension>, Int> {
+        self.requestedGroup -> when {
+            Some(group) {
+                original -> supportsGroup(group)? => supported
+                original -> keyShares? => shares
+                supported and not (shares -> containsGroup(group))
+                    -> unless { Result<Option<Extension>, Int>.Err(47) -> return }
+                replacement -> when {
+                    Some(share) {
+                        share.group == group -> unless { Result<Option<Extension>, Int>.Err(47) -> return }
+                        share.key -> len => size
+                        size >= 1 and size <= 65_529
+                            -> unless { Result<Option<Extension>, Int>.Err(80) -> return }
+                        [UInt8; ~] => data!
+                        data! -> write16(UInt16(size + 4))
+                        data! -> writeShare(share)
+                        Result<Option<Extension>, Int>.Ok(Option<Extension>.Some(Extension { kind: 51, data: data! }))
+                    }
+                    None { Result<Option<Extension>, Int>.Err(47) }
+                }
+            }
+            None {
+                replacement -> when {
+                    Some(share) { Result<Option<Extension>, Int>.Err(47) }
+                    None { Result<Option<Extension>, Int>.Ok(Option<Extension>.None) }
+                }
+            }
+        }
+    }
+
+    public rebuildClientHello: self, original: move ClientHello, replacement: Option<KeyShare> -> Result<ClientHello, Int> {
+        original -> offersSuite(self -> suiteCode)
+            -> unless { Result<ClientHello, Int>.Err(47) -> return }
+        findExtension(original.extensions, 44) < 0 and findExtension(original.extensions, 41) < 0
+            and findExtension(original.extensions, 42) < 0
+            -> unless { Result<ClientHello, Int>.Err(47) -> return }
+        findExtension(original.extensions, 51) => keyIndex
+        keyIndex >= 0 -> unless { Result<ClientHello, Int>.Err(109) -> return }
+        self -> replacementExtension(original, replacement)? => shareExtension
+        self -> cookieExtension => cookie
+        original => updated!
+        updated!.extensions -> applyRetryExtensions(keyIndex, shareExtension, cookie)
+        Result<ClientHello, Int>.Ok(updated!)
+    }
+
     validateCookieEcho: self, client: ClientHello -> Result<Unit, Int> {
         self.cookieData -> len => size
         findExtension(client.extensions, 44) => position
@@ -590,5 +635,16 @@ impl RetrySelection {
             and equalRange(self.cookieData, 0, client.extensions[position].data, 0, size)
             -> unless { Result<Unit, Int>.Err(47) -> return }
         Result<Unit, Int>.Ok
+    }
+}
+
+applyRetryExtensions extensions: mut [Extension; ~], keyIndex: Int, share: move Option<Extension>, cookie: move Option<Extension> -> Unit {
+    share -> when {
+        Some(extension) { extension => extensions[keyIndex] }
+        None {}
+    }
+    cookie -> when {
+        Some(extension) { extensions -> push(extension) }
+        None {}
     }
 }
