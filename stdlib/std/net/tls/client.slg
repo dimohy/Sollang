@@ -12,6 +12,12 @@ public struct Offer {
     local: share.Local
 }
 
+public struct RetriedOffer {
+    offer: Offer
+    selection: hello.RetrySelection
+    prefix: [UInt8; ~]
+}
+
 public struct ServerFlight {
     offer: hello.ClientHello
     suite: record.Suite
@@ -75,7 +81,42 @@ impl Offer {
     public acceptServerHello: move self, body: [UInt8] -> Result<ServerFlight, Int> {
         body -> hello.decodeServerHello? => server
         server -> validateTcp(self.hello)? => selection
-        self -> message? => transcript!
+        self -> message? => transcript
+        self -> finishHello(selection, body, transcript)
+    }
+
+    afterRetry: move self, selection: hello.RetrySelection -> Result<Offer, Int> uses Random {
+        selection -> group -> when {
+            Some(code) {
+                code -> share.decodeGroup -> when {
+                    Ok(group) { group }
+                    Err(error) { Result<Offer, Int>.Err(47) -> return }
+                } => group
+                freshKey(group)? => local
+                Option<hello.KeyShare>.Some(hello.KeyShare { group: code, key: local -> publicKey }) => replacement
+                selection -> rebuildClientHello(self.hello, replacement)? => updated
+                Result<Offer, Int>.Ok(Offer { hello: updated, local: local }) -> return
+            }
+            None {}
+        }
+        selection -> rebuildClientHello(self.hello, Option<hello.KeyShare>.None)? => updated
+        Result<Offer, Int>.Ok(Offer { hello: updated, local: self.local })
+    }
+
+    public retry: move self, body: [UInt8] -> Result<RetriedOffer, Int> uses Random {
+        body -> hello.decodeServerHello? => server
+        server -> validateTcpRetry(self.hello)? => selection
+        server.suite -> record.decodeSuite? => suite
+        self -> message? => first
+        first -> keys.retryMessageHash(suite)? => prefix!
+        UInt8(2) -> framing.encodeHandshake(body)? => received
+        prefix! -> append(received)
+        self -> afterRetry(selection)? => offer
+        Result<RetriedOffer, Int>.Ok(RetriedOffer { offer: offer, selection: selection, prefix: prefix! })
+    }
+
+    finishHello: move self, selection: hello.ServerSelection, body: [UInt8], prefix: move [UInt8; ~] -> Result<ServerFlight, Int> {
+        prefix => transcript!
         UInt8(2) -> framing.encodeHandshake(body)? => received
         transcript! -> append(received)
         transcript! -> keys.transcriptHash(selection.suite) => hash
@@ -93,6 +134,20 @@ impl Offer {
             reader: reader
             failure: 0
         })
+    }
+}
+
+impl RetriedOffer {
+    public message: self -> Result<[UInt8; ~], Int> => self.offer -> message
+
+    public acceptServerHello: move self, body: [UInt8] -> Result<ServerFlight, Int> {
+        body -> hello.decodeServerHello? => server
+        server -> isRetry -> if { Result<ServerFlight, Int>.Err(10) -> return }
+        server -> validateTcpAfterRetry(self.offer.hello, self.selection)? => selection
+        self -> message? => second
+        self.prefix => transcript!
+        transcript! -> append(second)
+        self.offer -> finishHello(selection, body, transcript!)
     }
 }
 

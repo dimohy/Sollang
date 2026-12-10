@@ -2904,6 +2904,14 @@ keys. `ServerFlight.openHandshake` uses a single advancing server-direction
 record reader and returns handshake fragments only; a record error or an
 unexpected content type is terminal. This step does not authenticate the
 server, release application data or open a socket.
+For a HelloRetryRequest, `Offer.retry` consumes the initial offer and
+returns a `RetriedOffer`. A cookie-only retry retains the private share;
+a group request generates a fresh share in precisely that group. Send
+`RetriedOffer.message()`, then consume the retried offer with
+`acceptServerHello`. It refuses another retry and changes to the negotiated
+suite. Both peers derive keys over `message_hash(ClientHello1)`,
+HelloRetryRequest, ClientHello2 and the final ServerHello, including each
+handshake header and excluding record headers.
 `decodeExtensions` reads one length-prefixed extension vector at the
 specified byte offsets (exclusive end). `encodeExtensions` returns the
 vector contents without its two-byte length prefix. Both reject duplicate
