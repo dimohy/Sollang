@@ -945,6 +945,11 @@ For HMAC-SHA256, flow the borrowed key into `hmac.create` to create a
 consume the hasher with `finish` to obtain all 32 MAC bytes. One-shot input
 uses the same instance API; there is no public `hmac.digest` wrapper.
 
+For SHA-384 use `bytes -> sha512.digest384`. HMAC-SHA384 follows the same
+`hmac_sha384.create`, `update`, and `finish` instance flow and yields 48 bytes;
+derive TLS secrets with `prk -> hkdf_sha384.expand48(info)` rather than
+copying HKDF loops into protocol code.
+
 For bounded text matching, compile the borrowed pattern once into an immutable
 `std.text.glob.Pattern` or `std.text.regex.Pattern`, then call its instance
 method. Keep work ceilings explicit. Regex search also receives its exact
