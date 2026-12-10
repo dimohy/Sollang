@@ -2865,6 +2865,15 @@ against `supported_groups` and validates the selected share.
 specified byte offsets (exclusive end). `encodeExtensions` returns the
 vector contents without its two-byte length prefix. Both reject duplicate
 extension kinds.
+`decodeEncryptedExtensions` and `EncryptedExtensions.encode` read and write
+the length-prefixed EncryptedExtensions body, excluding its handshake header.
+`EncryptedExtensions.validateTcp` checks server responses against the original
+ClientHello for the certificate-based TCP profile. It accepts an offered empty
+SNI acknowledgement, a well-formed server group list when groups were offered,
+and a single nonempty ALPN name that equals one of the client's offers byte
+for byte. It returns the selected name or `None` when ALPN was absent. The
+server group list does not affect key selection in this handshake. Other
+extensions fall outside this profile.
 `std.net.tls.framing` incrementally separates TLS records (five-byte header)
 and handshake messages (four-byte header) across fragmented or coalesced input.
 An `Inbox` returns `Pending` until a frame is available, then returns its
