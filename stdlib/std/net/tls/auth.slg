@@ -1,0 +1,76 @@
+namespace std.net.tls.auth
+
+import std.net.tls.record as record
+
+public enum Signer {
+    Client
+    Server
+}
+
+public struct CertificateVerify {
+    public scheme: UInt16
+    public signature: [UInt8; ~]
+}
+
+impl Signer {
+    public signatureInput: self, suite: record.Suite, transcriptHash: [UInt8] -> Result<[UInt8; ~], Int> {
+        (transcriptHash -> len) == (suite -> hashLength)
+            -> unless { Result<[UInt8; ~], Int>.Err(80) -> return }
+        self -> when {
+            Client { "TLS 1.3, client CertificateVerify" }
+            Server { "TLS 1.3, server CertificateVerify" }
+        } => context
+        [UInt8; ~] => input!
+        0 => index!
+        index! < 64 -> while {
+            input! -> push(32)
+            index! + 1 => index!
+        }
+        UIntSize(0) => offset!
+        offset! < (context -> len) -> while {
+            input! -> push(context -> byte(offset!))
+            offset! + 1 => offset!
+        }
+        input! -> push(0)
+        0 => index!
+        index! < (transcriptHash -> len) -> while {
+            input! -> push(transcriptHash[index!])
+            index! + 1 => index!
+        }
+        Result<[UInt8; ~], Int>.Ok(input!)
+    }
+}
+
+impl UInt16 {
+    public encodeCertificateVerify: self, signature: [UInt8] -> Result<[UInt8; ~], Int> {
+        signature -> len => size
+        size >= 1 and size <= 65_535 -> unless { Result<[UInt8; ~], Int>.Err(80) -> return }
+        [UInt8; ~] => body!
+        body! -> push(UInt8(self / 256))
+        body! -> push(UInt8(self % 256))
+        body! -> push(UInt8(size / 256))
+        body! -> push(UInt8(size % 256))
+        0 => index!
+        index! < size -> while {
+            body! -> push(signature[index!])
+            index! + 1 => index!
+        }
+        Result<[UInt8; ~], Int>.Ok(body!)
+    }
+}
+
+impl [UInt8] {
+    public decodeCertificateVerify: self -> Result<CertificateVerify, Int> {
+        (self -> len) >= 5 -> unless { Result<CertificateVerify, Int>.Err(50) -> return }
+        UInt16(self[0]) * 256 + UInt16(self[1]) => scheme
+        Int(self[2]) * 256 + Int(self[3]) => size
+        size == (self -> len) - 4 -> unless { Result<CertificateVerify, Int>.Err(50) -> return }
+        [UInt8; ~] => signature!
+        0 => index!
+        index! < size -> while {
+            signature! -> push(self[index! + 4])
+            index! + 1 => index!
+        }
+        Result<CertificateVerify, Int>.Ok(CertificateVerify { scheme: scheme, signature: signature! })
+    }
+}

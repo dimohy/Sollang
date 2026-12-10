@@ -2822,6 +2822,12 @@ handshake message that replaces it at the start of the transcript.
 `HandshakeSecrets.application` consumes the handshake state and
 derives the two application traffic secrets from the transcript hash through
 server Finished. Hash and traffic-secret lengths must match the suite.
+`std.net.tls.auth` encodes and decodes CertificateVerify bodies without
+the handshake header. It preserves the signature scheme code and requires
+an exactly framed nonempty signature vector. `Signer.signatureInput`
+constructs the role-specific TLS 1.3 signed message from a transcript hash
+of the negotiated suite's length. The handshake caller selects the scheme
+and verifies the signature and certificate chain separately.
 `std.net.tls.hello` decodes and encodes TLS 1.3 ClientHello and ServerHello
 bodies without the outer handshake header. It checks the legacy version and
 compression fields, session ID length, cipher-suite vector framing, and exact
