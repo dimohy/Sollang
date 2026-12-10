@@ -3922,9 +3922,31 @@ conversion. Each `reader -> read() -> await` reads one fragment and returns
 returns `Ready(AsyncResponse)`, which retains the head bytes, body policy, and
 connection semantics. A peer that closes before the head is complete returns
 `PeerClosed`. Cancelling the task while a read is parked consumes the reader.
-Its stream and buffers are released after the native completion drains, and
-the request is never replayed. Body reads on `AsyncResponse` are not yet
-asynchronous.
+Its stream and buffers are released after the native completion drains.
+
+`client -> beginSend(head, content, cancellation)` consumes the client,
+request head, and content array. It applies the same request checks as
+`send` and returns `Cancelled` before starting I/O if cancellation was already
+requested. Each `writer -> write() -> await` submits one bounded range of the
+head or body. `AsyncWriteProgress.NeedMore(writer)` carries the remaining
+work, and `Ready(reader)` carries the response head reader after all bytes
+are sent. The writer continues from the actual transferred byte count and
+skips empty content. Close an idle writer with `writer -> close`.
+
+`response -> openBody(bufferBytes)` consumes the `AsyncResponse` into an
+`AsyncBodyReader`. The positive buffer size specifies the minimum receive
+buffer size. The reader reuses the head backing bytes and decodes any
+over-read body bytes before submitting a socket read. Each
+`reader -> read(output) -> await` consumes the reader and the output array.
+`AsyncBodyRead` returns both owners and the shared decoder's progress. It
+appends decoded bytes to the output, reports EOF as completion for
+close-delimited bodies, and returns `PeerClosed` for premature EOF in a
+framed body. Close the reader with `reader -> close` when finished.
+
+While a write or body read is pending, its Task owns the operation, stream,
+and buffers. Cancelling the Task consumes those owners and closes the
+connection after the native completion drains. The async transport path
+never retransmits request bytes and does not return a connection to the pool.
 
 ## Numeric Expressions
 

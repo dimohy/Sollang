@@ -1,0 +1,357 @@
+import std.async.diagnostics as diagnostics
+import std.io.async as asyncio
+import std.net as net
+import std.net.http as http
+import std.net.http.body as body
+import std.net.http.client as client
+import std.net.http.request as request
+import std.net.socket as socket
+import std.time as time
+
+struct Connection {
+    client: client.Client
+    peer: socket.TcpStream
+}
+
+connection: -> Result<Connection, client.Error> uses Network {
+    socket.ListenOptions {
+        endpoint: net.loopback(0) -> unified
+        backlog: 4
+        reuseAddress: true
+    } -> listen -> when {
+        Err(error) { Result<Connection, client.Error>.Err(client.Error.Socket(error)) -> return }
+        Ok(listener) { listener }
+    } => listener
+    listener -> localEndpoint -> when {
+        Err(error) { Result<Connection, client.Error>.Err(client.Error.Socket(error)) -> return }
+        Ok(endpoint) { endpoint }
+    } => endpoint
+    http.limits(512, 128, 16, 64, 256) -> when {
+        Err(error) { Result<Connection, client.Error>.Err(client.Error.Http(error)) -> return }
+        Ok(limits) { limits }
+    } => limits
+    limits -> http.parser -> when {
+        Err(error) { Result<Connection, client.Error>.Err(client.Error.Http(error)) -> return }
+        Ok(parser) { parser }
+    } => parser
+    body.BodyLimits {
+        maxEncodedBytes: 512
+        maxDecodedBytes: 512
+        maxChunkLineBytes: 64
+        maxTrailerBytes: 128
+        maxTrailerFields: 4
+    } -> policy -> when {
+        Err(error) { Result<Connection, client.Error>.Err(client.Error.Http(error)) -> return }
+        Ok(policy) { policy }
+    } => policy
+    client.ClientOptions {
+        endpoint: endpoint
+        parser: parser
+        bodyPolicy: policy
+        maxHeadBytes: 512
+        bodyBufferBytes: 64
+    } -> connect? => connected
+    listener -> accept -> when {
+        Err(error) { Result<Connection, client.Error>.Err(client.Error.Socket(error)) }
+        Ok(peer) { Result<Connection, client.Error>.Ok(Connection { client: connected, peer: peer }) }
+    }
+}
+
+requestHead length: UIntSize -> Result<request.RequestHead, client.Error> {
+    request.RequestLimits {
+        maxHeadBytes: 512
+        maxFieldCount: 8
+        maxFieldNameBytes: 64
+        maxFieldValueBytes: 256
+    } -> policy -> when {
+        Err(error) { Result<request.RequestHead, client.Error>.Err(client.Error.Http(error)) -> return }
+        Ok(policy) { policy }
+    } => policy
+    policy -> request("POST", request.RequestTarget.Origin("/"), http.Version.Http11, "transfer.test", length, request.ConnectionMode.Close)
+        -> when {
+            Err(error) { Result<request.RequestHead, client.Error>.Err(client.Error.Http(error)) -> return }
+            Ok(writer) { writer }
+        } => writer
+    writer -> finish -> when {
+        Err(error) { Result<request.RequestHead, client.Error>.Err(client.Error.Http(error)) }
+        Ok(head) { Result<request.RequestHead, client.Error>.Ok(head) }
+    }
+}
+
+pause: -> async Unit uses Clock {
+    time.milliseconds(20) -> when {
+        Err(_) {}
+        Ok(duration) { duration -> sleep -> await }
+    }
+}
+
+emptySnapshot: -> diagnostics.TaskSnapshot => diagnostics.TaskSnapshot {
+    taskId: 0
+    parentTaskId: Option<UInt64>.None
+    lifecycle: diagnostics.Lifecycle.Pending
+    waitState: diagnostics.WaitState.None
+    awaitedTaskId: Option<UInt64>.None
+    timerDeadlineMillis: 0
+    suspension: Option<diagnostics.SuspensionLocator>.None
+}
+
+parked session: ref diagnostics.DiagnosticSession -> Bool {
+    [emptySnapshot(), emptySnapshot(), emptySnapshot(), emptySnapshot(), emptySnapshot()] => snapshots!
+    session -> snapshot<5>(snapshots!) => captured
+    snapshots![0].waitState -> when {
+        AwaitBlocked { captured.written > 1 }
+        else { false }
+    }
+}
+
+sendResponse peer: ref socket.TcpStream, text: Text -> Result<Unit, client.Error> uses Network {
+    peer -> sendText(text) -> when {
+        Err(error) { Result<Unit, client.Error>.Err(client.Error.Socket(error)) }
+        Ok(written) => written == (text -> len) -> if {
+            Result<Unit, client.Error>.Ok
+        } else { Result<Unit, client.Error>.Err(client.Error.PeerClosed) }
+    }
+}
+
+peerEnded peer: ref socket.TcpStream -> Result<Bool, client.Error> uses Network {
+    time.milliseconds(800) -> when {
+        Err(error) { Result<Bool, client.Error>.Err(client.Error.Deadline(error)) -> return }
+        Ok(wait) { wait }
+    } => wait
+    peer -> setReadTimeout(Option<time.Duration>.Some(wait)) -> when {
+        Err(error) { Result<Bool, client.Error>.Err(client.Error.Socket(error)) -> return }
+        Ok(_) {}
+    }
+    [UInt8; ~] => buffer!
+    buffer! -> reserve(65_536)
+    true -> while {
+        peer -> receiveInto(buffer!) -> when {
+            Err(error) {
+                error.kind -> when {
+                    ConnectionReset { Result<Bool, client.Error>.Ok(true) -> return }
+                    else { Result<Bool, client.Error>.Err(client.Error.Socket(error)) -> return }
+                }
+            }
+            Ok(count) => count == 0 -> if { Result<Bool, client.Error>.Ok(true) -> return }
+        }
+    }
+    Result<Bool, client.Error>.Ok(false)
+}
+
+receivedBody peer: ref socket.TcpStream -> Result<Bool, client.Error> uses Network {
+    [UInt8; ~] => wire!
+    wire! -> reserve(512)
+    0 => scanned!
+    0 => bodyStart!
+    true -> while {
+        peer -> receiveAppend(wire!) -> when {
+            Err(error) { Result<Bool, client.Error>.Err(client.Error.Socket(error)) -> return }
+            Ok(count) => count == 0 -> if { Result<Bool, client.Error>.Ok(false) -> return }
+        }
+        wire! -> len => length
+        bodyStart! == 0 and scanned! + 4 <= length -> while {
+            wire![scanned!] == 13 and wire![scanned! + 1] == 10
+                and wire![scanned! + 2] == 13 and wire![scanned! + 3] == 10
+                -> if { scanned! + 4 => bodyStart! }
+            scanned! + 1 => scanned!
+        }
+        bodyStart! > 0 and bodyStart! + 4 <= length -> if {
+            Result<Bool, client.Error>.Ok(length == bodyStart! + 4 and wire![bodyStart!] == 's'
+                and wire![bodyStart! + 1] == 'o' and wire![bodyStart! + 2] == 'l' and wire![bodyStart! + 3] == '!') -> return
+        }
+        length >= 512 -> if { Result<Bool, client.Error>.Ok(false) -> return }
+    }
+    Result<Bool, client.Error>.Ok(false)
+}
+
+normalWrite: -> async Result<Bool, client.Error> uses Network {
+    connection()? => pair
+    requestHead(4)? => head
+    [UInt8('s'), 'o', 'l', '!'; ~] => bytes
+    pair.client => connected
+    connected -> beginSend(head, bytes, asyncio.Cancellation { requested: false })? => writer
+    writer -> write -> await? => sentHead
+    sentHead -> when {
+        Ready(_) { Result<Bool, client.Error>.Ok(false) }
+        NeedMore(next) {
+            next -> write -> await? => sentBody
+            sentBody -> when {
+                NeedMore(_) { Result<Bool, client.Error>.Ok(false) }
+                Ready(_) { pair.peer -> receivedBody }
+            }
+        }
+    }
+}
+
+fillSendQueue connection: ref socket.TcpStream -> Result<Bool, client.Error> uses Network {
+    time.milliseconds(100) -> when {
+        Err(error) { Result<Bool, client.Error>.Err(client.Error.Deadline(error)) -> return }
+        Ok(wait) { wait }
+    } => wait
+    connection -> setWriteTimeout(Option<time.Duration>.Some(wait)) -> when {
+        Err(error) { Result<Bool, client.Error>.Err(client.Error.Socket(error)) -> return }
+        Ok(_) {}
+    }
+    1_048_576 => capacity
+    [UInt8; ~] => bytes!
+    bytes! -> reserve(capacity)
+    (bytes! -> len) < capacity -> while { bytes! -> push('x') }
+    0 => attempts!
+    false => full!
+    attempts! < 32 and not full! -> while {
+        connection -> sendRange(bytes!, 0, UIntSize(capacity)) -> when {
+            Err(error) => error.kind -> when {
+                TimedOut { true => full! }
+                WouldBlock { true => full! }
+                else { Result<Bool, client.Error>.Err(client.Error.Socket(error)) -> return }
+            }
+            Ok(sent) { sent == 0 => full! }
+        }
+        attempts! + 1 => attempts!
+    }
+    connection -> setWriteTimeout(Option<time.Duration>.None) -> when {
+        Err(error) { Result<Bool, client.Error>.Err(client.Error.Socket(error)) }
+        Ok(_) { Result<Bool, client.Error>.Ok(full!) }
+    }
+}
+
+struct BlockedWrite {
+    writer: client.AsyncRequestWriter
+    peer: socket.TcpStream
+    full: Bool
+}
+
+blockedWrite: -> Result<BlockedWrite, client.Error> uses Network {
+    connection()? => pair
+    pair.client => connected
+    connected.transport -> fillSendQueue? => full
+    requestHead(0)? => head
+    [UInt8; ~] => empty
+    connected -> beginSend(head, empty, asyncio.Cancellation { requested: false })? => writer
+    Result<BlockedWrite, client.Error>.Ok(BlockedWrite { writer: writer, peer: pair.peer, full: full })
+}
+
+cancelledWrite: -> async Result<Bool, client.Error> uses Network, Clock {
+    blockedWrite()? => blocked
+    blocked.writer => writer
+    diagnostics.startDiagnosticSession(diagnostics.DiagnosticLimits { maximumTrackedTasks: 5 }) -> when {
+        Err(_) {
+            writer -> close
+            Result<Bool, client.Error>.Ok(false)
+        }
+        Ok(session) {
+            session => session!
+            writer -> write => pending
+            session! -> track(pending) -> when {
+                Err(failure) {
+                    failure._0 -> cancel
+                    session! -> close => summary
+                    Result<Bool, client.Error>.Ok(false)
+                }
+                Ok(tracked) {
+                    pause() -> await
+                    session! -> parked => awaitingChild
+                    tracked -> cancel
+                    pause() -> await
+                    session! -> close -> when {
+                        Err(_) { Result<Bool, client.Error>.Ok(false) }
+                        Ok(_) => blocked.full and awaitingChild -> if { blocked.peer -> peerEnded } else { Result<Bool, client.Error>.Ok(false) }
+                    }
+                }
+            }
+        }
+    }
+}
+
+prepareBody connected: move client.Client, peer: ref socket.TcpStream, headText: Text -> Result<client.AsyncHeadReader, client.Error> uses Network {
+    requestHead(0)? => head
+    [UInt8; ~] => empty
+    connected -> send(head, empty)? => exchange
+    peer -> receive(512) -> when {
+        Err(error) { Result<Unit, client.Error>.Err(client.Error.Socket(error)) }
+        Ok(_) { Result<Unit, client.Error>.Ok }
+    }?
+    peer -> sendResponse(headText)?
+    exchange -> beginReceive(asyncio.Cancellation { requested: false })
+}
+
+bodyReader reader: move client.AsyncHeadReader -> async Result<client.AsyncBodyReader, client.Error> uses Network {
+    reader -> read -> await? => progress
+    progress -> when {
+        NeedMore(_) { Result<client.AsyncBodyReader, client.Error>.Err(client.Error.PeerClosed) }
+        Ready(response) { response -> openBody(64) }
+    }
+}
+
+normalBody: -> async Result<Bool, client.Error> uses Network, Clock {
+    connection()? => pair
+    pair.client => connected
+    connected -> prepareBody(pair.peer, "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\na")? => head
+    head -> bodyReader -> await? => reader
+    [UInt8; ~] => output
+    reader -> read(output) -> await? => first
+    first.reader => next
+    first.output => prefix
+    next -> read(prefix) => pending
+    pause() -> await
+    pair.peer -> sendResponse("bc")?
+    pending -> await? => last
+    (last.output -> len) == 3 and last.output[0] == 'a'
+        and last.output[1] == 'b' and last.output[2] == 'c' => correct
+    last.reader => finalReader
+    finalReader -> close
+    Result<Bool, client.Error>.Ok(correct and not first.progress.complete and last.progress.complete)
+}
+
+cancelledBody: -> async Result<Bool, client.Error> uses Network, Clock {
+    connection()? => pair
+    pair.client => connected
+    connected -> prepareBody(pair.peer, "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\n")? => head
+    head -> bodyReader -> await? => reader
+    diagnostics.startDiagnosticSession(diagnostics.DiagnosticLimits { maximumTrackedTasks: 5 }) -> when {
+        Err(_) { Result<Bool, client.Error>.Ok(false) }
+        Ok(session) {
+            session => session!
+            [UInt8; ~] => output
+            reader -> read(output) => pending
+            session! -> track(pending) -> when {
+                Err(failure) {
+                    failure._0 -> cancel
+                    session! -> close => summary
+                    Result<Bool, client.Error>.Ok(false)
+                }
+                Ok(tracked) {
+                    pause() -> await
+                    session! -> parked => awaitingChild
+                    tracked -> cancel
+                    pause() -> await
+                    session! -> close -> when {
+                        Err(_) { Result<Bool, client.Error>.Ok(false) }
+                        Ok(_) => awaitingChild -> if { pair.peer -> peerEnded } else { Result<Bool, client.Error>.Ok(false) }
+                    }
+                }
+            }
+        }
+    }
+}
+
+report label: Text, result: Result<Bool, client.Error> -> Unit uses Console {
+    result -> when {
+        Ok(passed) => passed -> if { label -> println } else { "check failed: $(label)" -> println }
+        Err(error) => error -> when {
+            Socket(cause) { "socket error: $(label) $(cause.code)" -> println }
+            else { "HTTP error: $(label)" -> println }
+        }
+    }
+}
+
+main {
+    normalWrite() -> await => written
+    report("async-write=complete", written)
+    cancelledWrite() -> await => stoppedWrite
+    report("async-write=parked-cancel-closed", stoppedWrite)
+    normalBody() -> await => body
+    report("async-body=complete", body)
+    cancelledBody() -> await => stoppedBody
+    report("async-body=parked-cancel-closed", stoppedBody)
+}

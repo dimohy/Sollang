@@ -30,12 +30,15 @@ $connectControlFixturePath = Join-Path $root $contract.connectControlFixture
 $connectControlExpectedPath = [System.IO.Path]::ChangeExtension($connectControlFixturePath, '.stdout.txt')
 $asyncHeadFixturePath = Join-Path $root $contract.asyncHeadFixture
 $asyncHeadExpectedPath = [System.IO.Path]::ChangeExtension($asyncHeadFixturePath, '.stdout.txt')
+$asyncTransferFixturePath = Join-Path $root $contract.asyncTransferFixture
+$asyncTransferExpectedPath = [System.IO.Path]::ChangeExtension($asyncTransferFixturePath, '.stdout.txt')
 $socketConnectFixturePath = Join-Path $root $contract.socketConnectFixture
 $socketConnectExpectedPath = [System.IO.Path]::ChangeExtension($socketConnectFixturePath, '.stdout.txt')
 foreach ($path in @(
     $fixturePath, $expectedPath, $poolFixturePath, $poolExpectedPath,
     $responseControlFixturePath, $responseControlExpectedPath, $sendControlFixturePath, $sendControlExpectedPath,
     $connectControlFixturePath, $connectControlExpectedPath, $asyncHeadFixturePath, $asyncHeadExpectedPath,
+    $asyncTransferFixturePath, $asyncTransferExpectedPath,
     $socketConnectFixturePath, $socketConnectExpectedPath
 )) {
     if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
@@ -71,6 +74,13 @@ foreach ($required in @(
     "public enum AsyncHeadProgress",
     "public beginReceive: move self, cancellation: asyncio.Cancellation",
     "public read: move self -> async Result<AsyncHeadProgress, Error>",
+    "public struct AsyncRequestWriter",
+    "public enum AsyncWriteProgress",
+    "public beginSend: move self, head: move request.RequestHead, content: move [UInt8; ~]",
+    "public write: move self -> async Result<AsyncWriteProgress, Error>",
+    "public struct AsyncBodyReader",
+    "public openBody: move self, bufferBytes: Int -> Result<AsyncBodyReader, Error>",
+    "public read: move self, output: move [UInt8; ~] -> async Result<AsyncBodyRead, Error>",
     "public finish: move self",
     "public retain: mut self, outcome: move ResponseOutcome",
     "samePoolEndpoint(endpoint, origin.endpoint)",
@@ -127,6 +137,13 @@ foreach ($required in @(
 )) {
     if (-not $asyncHeadFixture.Contains($required, [System.StringComparison]::Ordinal)) {
         throw "HTTP client async head fixture no longer proves: $required"
+    }
+}
+
+$asyncTransferFixture = [System.IO.File]::ReadAllText($asyncTransferFixturePath)
+foreach ($expected in [System.IO.File]::ReadLines($asyncTransferExpectedPath)) {
+    if (-not $asyncTransferFixture.Contains('"' + $expected + '"', [System.StringComparison]::Ordinal)) {
+        throw "HTTP client async transfer fixture no longer reports: $expected"
     }
 }
 

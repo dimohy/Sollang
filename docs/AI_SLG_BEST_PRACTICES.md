@@ -1906,6 +1906,12 @@ spinning -> cancel
 finiteTask -> await => result
 ```
 
+For HTTP/1.1, move the request into `Client.beginSend` and drive each
+`AsyncRequestWriter.write` until it returns the response head reader. Open an
+`AsyncResponse` into a body reader and pass the output owner to each read.
+The completed read returns the output and reader. Cancel the pending task
+to release its transport, or close the idle writer or body reader directly.
+
 Keep monotonic readings bound to their clock source. Build deadlines through
 the source instance, compare them only with a reading from that source, and
 propagate the typed different-clock error. Fixed and offset wall clocks do not

@@ -468,16 +468,25 @@ emitFunctionReturn functionIndex: Int, expressionStart: Int, functionEnd: Int, e
                     false => dropBindingHasInlineArrayAbi!
                     context.types[dropCandidate.typeId].kind == 4
                         -> if { true => dropBindingHasInlineArrayAbi! }
-                    (dropCandidate.flags != 1 or (dropCandidateDropValueIndex -> promotedFixedArrayCall(context, state)) >= 0)
+                    # Mutable fixed-array slots hold the descriptor, never the
+                    # inline elements, so every mutable binding reloads through it.
+                    (dropBindingHasInlineArrayAbi! and dropCandidate.flags == 1)
+                        or ((dropCandidate.flags != 1 or (dropCandidateDropValueIndex -> promotedFixedArrayCall(context, state)) >= 0)
                         and dropBindingHasInlineArrayAbi!
                         and dropCandidateDropValueIndex >= 0
                         and dropCandidateDropValueIndex < (context.ir -> len)
-                        and (context.ir[dropCandidateDropValueIndex].kind == 14 or (dropCandidateDropValueIndex -> promotedFixedArrayCall(context, state)) >= 0)
+                        and (context.ir[dropCandidateDropValueIndex].kind == 14 or (dropCandidateDropValueIndex -> promotedFixedArrayCall(context, state)) >= 0))
                         -> if {
                             true => dropBindingNeedsInlineArrayReload!
+                            dropCandidate.flags == 1 and dropAsyncRoot < 0
+                                -> if {
+                                    "  %drop$(dropIndex! -> valueNameId(state))_current = load %sollang.int_slice, ptr %slot$(dropCandidateRoot! -> valueNameId(state)), align 8" -> println
+                                }
                             "  %dropfixedbinding$(dropIndex! -> valueNameId(state))_data = extractvalue %sollang.int_slice " -> print
                             dropAsyncRoot >= 0 -> if { "%drop$(dropIndex! -> valueNameId(state))_restored" -> print } else {
-                                "%v$(dropCandidateDropValueIndex -> valueNameId(state))" -> print
+                                dropCandidate.flags == 1 -> if { "%drop$(dropIndex! -> valueNameId(state))_current" -> print } else {
+                                    "%v$(dropCandidateDropValueIndex -> valueNameId(state))" -> print
+                                }
                             }
                             ", 0" -> println
                             "  %dropfixedbinding$(dropIndex! -> valueNameId(state)) = load " -> print
@@ -528,6 +537,7 @@ emitFunctionReturn functionIndex: Int, expressionStart: Int, functionEnd: Int, e
                     # The element destructor consumes inline values, not their
                     # descriptor backing. Heap literal storage has a separate owner.
                     dropBindingNeedsInlineArrayReload!
+                        and dropCandidateDropValueIndex >= 0
                         and context.ir[dropCandidateDropValueIndex].kind == 14
                         and (dropCandidateDropValueIndex -> fixedArrayLiteralNeedsHeap(context, state))
                         -> if {

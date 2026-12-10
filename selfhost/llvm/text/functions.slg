@@ -311,7 +311,7 @@ asyncFrameBindingRoot bindingIndex: Int, functionIndex: Int, context: ref emitte
     -1
 }
 
-asyncPointHasBinding point: typedIr.CoroutineSuspendPoint, bindingIndex: Int, context: ref emitterContext.EmitContext, state: ref CoreEmitterState -> Bool {
+asyncPointHasSlot point: typedIr.CoroutineSuspendPoint, bindingIndex: Int, context: ref emitterContext.EmitContext, state: ref CoreEmitterState -> Bool {
     context.ir[bindingIndex] => binding
     false => found!
     state.coroutine.slots -> each slot {
@@ -319,6 +319,12 @@ asyncPointHasBinding point: typedIr.CoroutineSuspendPoint, bindingIndex: Int, co
             and slot.sourceModule == binding.sourceModule and slot.symbol == binding.symbol
             -> if { true => found! }
     }
+    found!
+}
+
+asyncPointHasBinding point: typedIr.CoroutineSuspendPoint, bindingIndex: Int, context: ref emitterContext.EmitContext, state: ref CoreEmitterState -> Bool {
+    context.ir[bindingIndex] => binding
+    point -> asyncPointHasSlot(bindingIndex, context, state) => found!
     found! -> if {
         context.nodes[context.ranges[point.sourceModule].astStart + point.awaitAst].start => suspensionStart
         context.moves -> each transfer {
@@ -660,6 +666,13 @@ emitAsyncFrameTransfer point: typedIr.CoroutineSuspendPoint, loading: Bool, cont
                         offset! + 1 => offset!
                     }
             }
+        # A binding moved before this suspension is not spilled, but its
+        # entry-initialized cleanup flag would otherwise revive on resume.
+        loading and (bindingIndex! -> asyncFrameBindingRoot(point.functionIr, context, state)) == bindingIndex!
+            and (bindingIndex! -> asyncFrameHasOwnershipFlag(context, state))
+            and (point -> asyncPointHasSlot(bindingIndex!, context, state))
+            and not (point -> asyncPointHasBinding(bindingIndex!, context, state))
+            -> if { "  store i1 false, ptr %v$(bindingIndex! -> valueNameId(state))_owned, align 1" -> println }
         bindingIndex! + 1 => bindingIndex!
     }
     loading -> if {
@@ -980,7 +993,48 @@ emitAsyncCancelledTaskSpills point: typedIr.CoroutineSuspendPoint, context: ref 
                         "  br i1 %async_cancel_spill_ok$(point.state)_$(bindingIndex!), label %async_cancel_spill_done$(point.state)_$(bindingIndex!), label %async_cancel_invalid" -> println
                         "async_cancel_spill_done$(point.state)_$(bindingIndex!):" -> println
                     } else {
-                        cancelledBinding.typeId >= 0 and (cancelledBinding.typeId -> semanticTypeOwns(context, state))
+                        false => spillPartiallyMoved!
+                        cancelledBinding.parent => spillMoveRegion!
+                        cancelledBinding.typeId >= 0 and (cancelledBinding -> isNominalStructType)
+                            and ((bindingIndex! -> projectedEnumMatchFields(context, state)) -> len) == 0
+                            -> if {
+                                context.nodes[context.ranges[cancelledBinding.sourceModule].astStart + point.awaitAst].start => spillSuspendStart
+                                context.moves -> each spillMove {
+                                    spillMove.memberIr >= 0 and spillMove.bindingIr == bindingIndex!
+                                        and (context.ir[spillMove.siteIr] -> sourceStart(context, state)) < spillSuspendStart
+                                        -> if {
+                                            true => spillPartiallyMoved!
+                                            spillMove.regionIr => spillMoveRegion!
+                                        }
+                                }
+                            }
+                        # Like C# `movedOwnedFields`, fields moved out before the
+                        # suspension belong to their new owners; drop only the rest.
+                        spillPartiallyMoved! and ownsPatternPayload
+                            and not (cancelledBinding -> typedIr.isBorrowedAsyncExpressionBinding)
+                            -> if {
+                                910000000 + (point.state + 1) * 10000 + bindingIndex! => spillDropRoot
+                                "  %dropg$(spillDropRoot)_p0 = freeze " -> print
+                                cancelledBinding -> writeMaterializedValueAbiType(context, state)
+                                " %async_cancel_owned_value$(point.state)_$(bindingIndex!)" -> println
+                                DropGlueRequest {
+                                    typeId: cancelledBinding.typeId
+                                    typeOrigin: cancelledBinding.typeOrigin
+                                    typeModule: cancelledBinding.typeModule
+                                    typeSymbol: cancelledBinding.typeSymbol
+                                    valueKind: 2
+                                    valueIndex: -1
+                                    nameRoot: spillDropRoot
+                                    pathCode: 0
+                                    bindingIndex: bindingIndex!
+                                    regionIndex: spillMoveRegion!
+                                    beforeAst: point.awaitAst
+                                    parentTask: -1
+                                    fieldOrdinal: -1
+                                    hasPartialMoves: true
+                                } -> emitDropGlue(-1, context, state)
+                            }
+                        not spillPartiallyMoved! and cancelledBinding.typeId >= 0 and (cancelledBinding.typeId -> semanticTypeOwns(context, state))
                             and ownsPatternPayload and not (cancelledBinding -> typedIr.isBorrowedAsyncExpressionBinding)
                             -> if {
                                 context.types[cancelledBinding.typeId].kind == 4

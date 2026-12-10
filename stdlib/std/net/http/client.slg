@@ -113,6 +113,18 @@ public struct AsyncHeadReader {
     requestConnection: request.ConnectionMode
 }
 
+public struct AsyncRequestWriter {
+    reader: AsyncHeadReader
+    pending: [UInt8; ~]
+    content: Option<[UInt8; ~]>
+    offset: UIntSize
+}
+
+public enum AsyncWriteProgress {
+    NeedMore(AsyncRequestWriter)
+    Ready(AsyncHeadReader)
+}
+
 public enum AsyncHeadProgress {
     NeedMore(AsyncHeadReader)
     Ready(AsyncResponse)
@@ -125,6 +137,32 @@ public struct AsyncResponse {
     public bodyPolicy: body.BodyPolicy
     public semantics: request.ResponseSemantics
     public requestConnection: request.ConnectionMode
+}
+
+public struct AsyncBodyReader {
+    channel: asyncSocket.AsyncStream
+    buffer: [UInt8; ~]
+    cursor: UIntSize
+    available: UIntSize
+    decoder: body.BodyDecoder
+    untilClose: Bool
+    eof: Bool
+}
+
+public struct AsyncBodyRead {
+    public reader: AsyncBodyReader
+    public output: [UInt8; ~]
+    public progress: body.BodyProgress
+}
+
+struct AsyncBodyPending {
+    reader: AsyncBodyReader
+    output: [UInt8; ~]
+}
+
+enum AsyncBodyStep {
+    Buffered(AsyncBodyRead)
+    Pending(AsyncBodyPending)
 }
 
 public struct ResponseBody {
@@ -336,6 +374,18 @@ clientDecoder plan: body.BodyPlan -> Result<body.BodyDecoder, Error> {
     plan -> decoder -> when {
         Err(error) { Result<body.BodyDecoder, Error>.Err(model.Error.Http(error)) }
         Ok(value) { Result<body.BodyDecoder, Error>.Ok(value) }
+    }
+}
+
+responsePlan policy: body.BodyPolicy, semantics: request.ResponseSemantics, head: ref http.ResponseHead -> Result<body.BodyPlan, Error> {
+    semantics -> when {
+        Standard { policy -> responseContext("GET") }
+        Head { policy -> responseContext("HEAD") }
+        Connect { policy -> responseContext("CONNECT") }
+    } => context
+    context -> plan(head) -> when {
+        Err(error) { Result<body.BodyPlan, Error>.Err(model.Error.Http(error)) }
+        Ok(plan) { Result<body.BodyPlan, Error>.Ok(plan) }
     }
 }
 
@@ -582,8 +632,96 @@ impl Client {
         Result<Exchange, Error>.Ok(exchange)
     }
 
+    public beginSend: move self, head: move request.RequestHead, content: move [UInt8; ~], cancellation: asyncio.Cancellation -> Result<AsyncRequestWriter, Error> uses Network {
+        UIntSize(content -> len) => length
+        self -> prepareHead(head, length)? => outgoing
+        self -> intoExchange(outgoing.semantics, outgoing.connection) => exchange
+        exchange -> beginReceive(cancellation)? => reader
+        Result<AsyncRequestWriter, Error>.Ok(AsyncRequestWriter {
+            reader: reader
+            pending: outgoing.bytes
+            content: Option<[UInt8; ~]>.Some(content)
+            offset: 0
+        })
+    }
+
     public close: move self -> Unit uses Network {
         self.transport -> close
+    }
+}
+
+writeFragment completion: move Result<asyncSocket.WriteSuccess, asyncSocket.WriteFailure> -> Result<asyncSocket.WriteSuccess, Error> => completion -> when {
+    Err(failure) { Result<asyncSocket.WriteSuccess, Error>.Err(model.Error.Socket(failure.error)) }
+    Ok(written) => written.count == 0 -> if {
+        Result<asyncSocket.WriteSuccess, Error>.Err(model.Error.Socket(socket.SocketError {
+            kind: socket.SocketErrorKind.WriteZero
+            code: 0
+        }))
+    } else { Result<asyncSocket.WriteSuccess, Error>.Ok(written) }
+}
+
+requestWriteProgress reader: move AsyncHeadReader, pending: move [UInt8; ~], content: move Option<[UInt8; ~]>, offset: UIntSize -> AsyncWriteProgress {
+    offset < UIntSize(pending -> len) -> if {
+        model.AsyncWriteProgress.NeedMore(AsyncRequestWriter {
+            reader: reader
+            pending: pending
+            content: content
+            offset: offset
+        }) -> return
+    }
+    content -> when {
+        Some(bytes) {
+            (bytes -> len) == 0 -> if { model.AsyncWriteProgress.Ready(reader) -> return }
+            model.AsyncWriteProgress.NeedMore(AsyncRequestWriter {
+                reader: reader
+                pending: bytes
+                content: Option<[UInt8; ~]>.None
+                offset: 0
+            })
+        }
+        None { model.AsyncWriteProgress.Ready(reader) }
+    }
+}
+
+impl AsyncRequestWriter {
+    # One write owns the stream and its buffers until it completes or is cancelled.
+    public write: move self -> async Result<AsyncWriteProgress, Error> uses Network {
+        self.offset => offset
+        self.content => content
+        self.pending => pending
+        self.reader => reader
+        reader.parser => parser
+        reader.bodyPolicy => bodyPolicy
+        reader.maxHeadBytes => maxHeadBytes
+        reader.semantics => semantics
+        reader.requestConnection => requestConnection
+        reader.bytes => bytes
+        reader.scratch => scratch
+        reader.channel => channel
+        UIntSize(pending -> len) - offset => remaining
+        remaining > 1_048_576 -> if { UIntSize(1_048_576) } else { remaining } => count
+        channel -> writeRangeAsync(pending, offset, count, asyncio.Cancellation { requested: false }) => waiting
+        waiting -> await => completion
+        completion -> writeFragment? => written
+        written.buffer => returnedBuffer
+        AsyncHeadReader {
+            channel: written.channel
+            bytes: bytes
+            scratch: scratch
+            parser: parser
+            bodyPolicy: bodyPolicy
+            maxHeadBytes: maxHeadBytes
+            semantics: semantics
+            requestConnection: requestConnection
+        } => next
+        requestWriteProgress(next, returnedBuffer, content, offset + written.count) => progress
+        Result<AsyncWriteProgress, Error>.Ok(progress)
+    }
+
+    public close: move self -> Unit uses Network {
+        self.reader => reader
+        reader.channel => channel
+        channel -> close
     }
 }
 
@@ -733,15 +871,7 @@ impl Response {
 
     public openBody: move self -> Result<ResponseBody, Error> {
         self => response
-        response.semantics -> when {
-            Standard { response.bodyPolicy -> responseContext("GET") }
-            Head { response.bodyPolicy -> responseContext("HEAD") }
-            Connect { response.bodyPolicy -> responseContext("CONNECT") }
-        } => context
-        context -> plan(response.head) -> when {
-            Err(error) { Result<ResponseBody, Error>.Err(model.Error.Http(error)) -> return }
-            Ok(value) { value }
-        } => plan
+        responsePlan(response.bodyPolicy, response.semantics, response.head)? => plan
         plan.framing -> when {
             UntilClose { true }
             else { false }
@@ -773,6 +903,115 @@ impl Response {
             eof: false
             origin: response.origin
         })
+    }
+}
+
+impl AsyncResponse {
+    public openBody: move self, bufferBytes: Int -> Result<AsyncBodyReader, Error> {
+        bufferBytes > 0 -> unless {
+            Result<AsyncBodyReader, Error>.Err(model.Error.InvalidBufferSize) -> return
+        }
+        responsePlan(self.bodyPolicy, self.semantics, self.head)? => plan
+        plan.framing -> when {
+            UntilClose { true }
+            else { false }
+        } => untilClose
+        plan -> clientDecoder? => decoder
+        self.head.bodyStart => cursor
+        self.bytes => buffer!
+        UIntSize(buffer! -> len) => available
+        buffer! -> reserve(bufferBytes)
+        (buffer! -> len) < bufferBytes -> while { buffer! -> push(0) }
+        Result<AsyncBodyReader, Error>.Ok(AsyncBodyReader {
+            channel: self.channel
+            buffer: buffer!
+            cursor: cursor
+            available: available
+            decoder: decoder
+            untilClose: untilClose
+            eof: false
+        })
+    }
+}
+
+decodeAsyncBody decoder: mut body.BodyDecoder, buffer: ref [UInt8; ~], cursor: UIntSize, available: UIntSize, output: mut [UInt8; ~] -> Result<body.BodyProgress, Error> {
+    decoder -> writeRange(buffer, cursor, available - cursor, output) -> when {
+        Err(error) { Result<body.BodyProgress, Error>.Err(model.Error.Http(error)) }
+        Ok(progress) { Result<body.BodyProgress, Error>.Ok(progress) }
+    }
+}
+
+endAsyncBody: -> body.BodyProgress => body.BodyProgress { consumed: 0, produced: 0, complete: true }
+
+prepareAsyncBody reader: move AsyncBodyReader, output: move [UInt8; ~] -> Result<AsyncBodyStep, Error> {
+    reader => state!
+    output => output!
+    state!.eof -> if { endAsyncBody() } else {
+        decodeAsyncBody(state!.decoder, state!.buffer, state!.cursor, state!.available, output!)?
+    } => progress
+    progress.complete or state!.cursor < state!.available
+        -> if {
+            state!.cursor + progress.consumed => state!.cursor
+            Result<AsyncBodyStep, Error>.Ok(AsyncBodyStep.Buffered(AsyncBodyRead {
+                reader: state!
+                output: output!
+                progress: progress
+            })) -> return
+        }
+    Result<AsyncBodyStep, Error>.Ok(AsyncBodyStep.Pending(AsyncBodyPending {
+        reader: state!
+        output: output!
+    }))
+}
+
+completeAsyncBody completion: move Result<asyncSocket.ReadSuccess, asyncSocket.ReadFailure>, decoder: move body.BodyDecoder, untilClose: Bool, output: move [UInt8; ~] -> Result<AsyncBodyRead, Error> {
+    completion -> when {
+        Err(failure) { Result<AsyncBodyRead, Error>.Err(model.Error.Socket(failure.error)) }
+        Ok(received) {
+            received.end and not untilClose -> if { Result<AsyncBodyRead, Error>.Err(model.Error.PeerClosed) -> return }
+            decoder => state!
+            output => output!
+            received.end -> if { endAsyncBody() } else {
+                decodeAsyncBody(state!, received.buffer, 0, received.count, output!)?
+            } => progress
+            Result<AsyncBodyRead, Error>.Ok(AsyncBodyRead {
+                reader: AsyncBodyReader {
+                    channel: received.channel
+                    buffer: received.buffer
+                    cursor: progress.consumed
+                    available: received.count
+                    decoder: state!
+                    untilClose: untilClose
+                    eof: received.end
+                }
+                output: output!
+                progress: progress
+            })
+        }
+    }
+}
+
+impl AsyncBodyReader {
+    public read: move self, output: move [UInt8; ~] -> async Result<AsyncBodyRead, Error> uses Network {
+        self -> prepareAsyncBody(output)? => step
+        step -> when {
+            Buffered(buffered) { Result<AsyncBodyRead, Error>.Ok(buffered) }
+            Pending(pending) {
+                pending.reader => state
+                pending.output => destination
+                state.decoder => decoder
+                state.untilClose => untilClose
+                state.channel => channel
+                state.buffer => buffer
+                channel -> readIntoAsync(buffer, asyncio.Cancellation { requested: false }) => waiting
+                waiting -> await => completion
+                completion -> completeAsyncBody(decoder, untilClose, destination)
+            }
+        }
+    }
+
+    public close: move self -> Unit uses Network {
+        self.channel -> close
     }
 }
 
