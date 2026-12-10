@@ -1,0 +1,116 @@
+import std.net.tls.hello as hello
+
+extension kind: UInt16, input: [UInt8] -> hello.Extension {
+    [UInt8; ~] => data!
+    0 => index!
+    index! < (input -> len) -> while {
+        data! -> push(input[index!])
+        index! + 1 => index!
+    }
+    hello.Extension { kind: kind, data: data! }
+}
+
+client keyShares: [UInt8], cookie: [UInt8] -> hello.ClientHello {
+    [hello.Extension; ~] => extensions!
+    extensions! -> push(extension(43, [2, 3, 4]))
+    extensions! -> push(extension(10, [0, 4, 0, 29, 0, 23]))
+    extensions! -> push(extension(51, keyShares))
+    (cookie -> len) > 0 -> if { extensions! -> push(extension(44, cookie)) }
+    [UInt16; ~] => suites!
+    suites! -> push(4_865)
+    suites! -> push(4_866)
+    hello.ClientHello {
+        random: [0; 32]
+        sessionId: [UInt8; ~]
+        suites: suites!
+        extensions: extensions!
+    }
+}
+
+server random: [UInt8; 32], suite: UInt16, keyShare: [UInt8], cookie: [UInt8] -> hello.ServerHello {
+    [hello.Extension; ~] => extensions!
+    extensions! -> push(extension(43, [3, 4]))
+    (keyShare -> len) > 0 -> if { extensions! -> push(extension(51, keyShare)) }
+    (cookie -> len) > 0 -> if { extensions! -> push(extension(44, cookie)) }
+    hello.ServerHello {
+        random: random
+        sessionId: [UInt8; ~]
+        suite: suite
+        extensions: extensions!
+    }
+}
+
+show passed: Bool, label: Text -> Unit uses Console {
+    passed -> if { "$label: PASS" -> println } else { "$label: FAIL" -> println }
+}
+
+rejectRetry reply: hello.ServerHello, offer: hello.ClientHello, expected: Int, label: Text -> Unit uses Console {
+    reply -> validateTcpRetry(offer) -> when {
+        Ok(selection) { false -> show(label) }
+        Err(alert) { (alert == expected) -> show(label) }
+    }
+}
+
+rejectFinal reply: hello.ServerHello, offer: hello.ClientHello, retry: hello.RetrySelection, label: Text -> Unit uses Console {
+    reply -> validateTcpAfterRetry(offer, retry) -> when {
+        Ok(selection) { false -> show(label) }
+        Err(alert) { (alert == 47) -> show(label) }
+    }
+}
+
+run: -> Result<Unit, Int> uses Console {
+    hello.retryRandom() => marker
+    [UInt8(1); 32] => random
+    [UInt8(0), 1, 5] => cookie
+    [UInt8(0), 5, 0, 29, 0, 1, 1] => firstShare
+    [UInt8(0), 5, 0, 23, 0, 1, 2] => secondShare
+    client(firstShare, []) => initial
+    client(secondShare, cookie) => updated
+    server(marker, 4_865, [0, 23], cookie) => retry
+    retry -> validateTcpRetry(initial)? => selection
+    selection -> group -> when {
+        Some(group) { (group == 23 and (selection -> suiteCode) == 4_865) -> show("retain retry suite and group") }
+        None { false -> show("retain retry suite and group") }
+    }
+    selection -> cookieExtension -> when {
+        Some(value) {
+            (value.kind == 44 and (value.data -> len) == 3 and value.data[2] == 5) -> show("retain exact retry cookie")
+        }
+        None { false -> show("retain exact retry cookie") }
+    }
+    server(random, 4_865, [0, 23, 0, 1, 3], []) => final
+    final -> validateTcpAfterRetry(updated, selection)? => accepted
+    (accepted.share.group == 23) -> show("accept final selection after group and cookie retry")
+
+    server(random, 4_866, [0, 23, 0, 1, 3], []) => changedSuite
+    changedSuite -> rejectFinal(updated, selection, "reject final cipher suite change")
+    final -> rejectFinal(client(secondShare, []), selection, "reject missing cookie echo")
+    final -> rejectFinal(client(secondShare, [0, 1, 6]), selection, "reject changed cookie echo")
+    client([0, 10, 0, 29, 0, 1, 1, 0, 23, 0, 1, 2], cookie) => extraShare
+    final -> rejectFinal(extraShare, selection, "reject additional share after group retry")
+    server(random, 4_865, [0, 29, 0, 1, 3], []) => originalGroupReply
+    originalGroupReply -> rejectFinal(client(firstShare, cookie), selection, "reject final group change")
+
+    server(marker, 4_865, [], cookie) -> validateTcpRetry(initial)? => cookieOnly
+    originalGroupReply -> validateTcpAfterRetry(client(firstShare, cookie), cookieOnly)? => originalGroup
+    (originalGroup.share.group == 29) -> show("accept cookie-only retry")
+    server(marker, 4_865, [0, 23], []) -> validateTcpRetry(initial)? => groupOnly
+    final -> validateTcpAfterRetry(client(secondShare, []), groupOnly)? => selectedGroup
+    (selectedGroup.share.group == 23) -> show("accept group-only retry")
+    final -> rejectFinal(updated, groupOnly, "reject unexpected cookie after group-only retry")
+
+    server(marker, 4_865, [], []) -> rejectRetry(initial, 47, "reject retry that requests no change")
+    server(marker, 4_865, [0, 29], cookie) -> rejectRetry(initial, 47, "reject a previously offered share")
+    server(marker, 4_865, [0, 24], cookie) -> rejectRetry(initial, 47, "reject a group absent from supported groups")
+    server(marker, 4_865, [], [0, 2, 1]) -> rejectRetry(initial, 50, "reject malformed retry cookie")
+    server(marker, 4_865, [], [0, 0]) -> rejectRetry(initial, 50, "reject empty retry cookie")
+    final -> rejectRetry(initial, 10, "reject ordinary server hello on retry path")
+    Result<Unit, Int>.Ok
+}
+
+main {
+    run() -> when {
+        Ok {}
+        Err(alert) { false -> show("invalid fixture") }
+    }
+}

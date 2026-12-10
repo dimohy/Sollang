@@ -2869,6 +2869,15 @@ It rejects repeated or unpermitted server extensions. The result carries the
 decoded record suite and peer share. The key exchange validates the peer key
 material, and a handshake that received a retry also checks consistency with
 that retry.
+`ServerHello.validateTcpRetry` checks the retry against the original
+ClientHello. A group request must name an advertised group for which the client
+sent no share. A cookie must contain a nonempty, exactly framed opaque value.
+At least one request must change the next ClientHello. The returned
+`RetrySelection` retains the suite, optional group, and exact cookie
+extension bytes. `ServerHello.validateTcpAfterRetry` checks the cookie echo,
+requires exactly the new share when a group was requested, and verifies
+that the final suite and group agree with the retry. The handshake caller
+constructs the replacement ClientHello and admits only one retry.
 `decodeExtensions` reads one length-prefixed extension vector at the
 specified byte offsets (exclusive end). `encodeExtensions` returns the
 vector contents without its two-byte length prefix. Both reject duplicate
