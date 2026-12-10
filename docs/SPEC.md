@@ -2816,6 +2816,12 @@ data from the current transcript hash and the sender's handshake traffic
 secret. `HandshakeSecrets.application` consumes the handshake state and
 derives the two application traffic secrets from the transcript hash through
 server Finished. Hash and traffic-secret lengths must match the suite.
+`std.net.tls.hello` decodes and encodes TLS 1.3 ClientHello and ServerHello
+bodies without the outer handshake header. It checks the legacy version and
+compression fields, session ID length, cipher-suite vector framing, and exact
+extension lengths, rejecting repeated extensions. It preserves suite values
+and extension order, including unknown extensions, for the handshake state
+to apply its negotiation rules.
 Ed25519 and X25519 key operations borrow byte views as receivers. QUIC
 header classification, packet opening, and TLS handshake message encoding
 use their byte inputs as receivers. Batch frame encoding mutates the supplied

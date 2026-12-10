@@ -1,0 +1,198 @@
+namespace std.net.tls.hello
+
+import std.crypto.bits as bits
+
+public struct Extension {
+    public kind: UInt16
+    public data: [UInt8; ~]
+}
+
+public struct ClientHello {
+    public random: [UInt8; 32]
+    public sessionId: [UInt8; ~]
+    public suites: [UInt16; ~]
+    public extensions: [Extension; ~]
+}
+
+public struct ServerHello {
+    public random: [UInt8; 32]
+    public sessionId: [UInt8; ~]
+    public suite: UInt16
+    public extensions: [Extension; ~]
+}
+
+append output: mut [UInt8; ~], source: [UInt8] -> Unit {
+    0 => index!
+    index! < (source -> len) -> while {
+        output -> push(source[index!])
+        index! + 1 => index!
+    }
+}
+
+write16 output: mut [UInt8; ~], value: UInt16 -> Unit {
+    output -> push(UInt8(value / 256))
+    output -> push(UInt8(value % 256))
+}
+
+read16 bytes: [UInt8], offset: Int -> UInt16 {
+    UInt16(bytes[offset]) * 256 + UInt16(bytes[offset + 1])
+}
+
+copyRange bytes: [UInt8], offset: Int, length: Int -> [UInt8; ~] {
+    [UInt8; ~] => output!
+    0 => index!
+    index! < length -> while {
+        output! -> push(bytes[offset + index!])
+        index! + 1 => index!
+    }
+    output!
+}
+
+unique seen: mut [UInt32; 2_048], kind: UInt16 -> Bool {
+    Int(kind) / 32 => index
+    UInt32(Int(kind) % 32) -> bits.powerOfTwo => mask
+    (seen[index] -> bits.and(mask)) != 0 -> if { false -> return }
+    seen[index] + mask => seen[index]
+    true
+}
+
+parseExtensions bytes: [UInt8], offset: Int -> Result<[Extension; ~], Int> {
+    (bytes -> len) - offset >= 2 -> unless { Result<[Extension; ~], Int>.Err(50) -> return }
+    read16(bytes, offset) => length
+    offset + 2 => cursor!
+    cursor! + Int(length) == (bytes -> len) -> unless { Result<[Extension; ~], Int>.Err(50) -> return }
+    [UInt32(0); 2_048] => seen!
+    [Extension; ~] => extensions!
+    cursor! < (bytes -> len) -> while {
+        (bytes -> len) - cursor! >= 4 -> unless { Result<[Extension; ~], Int>.Err(50) -> return }
+        read16(bytes, cursor!) => kind
+        read16(bytes, cursor! + 2) => size
+        (bytes -> len) - cursor! - 4 >= Int(size) -> unless { Result<[Extension; ~], Int>.Err(50) -> return }
+        seen! -> unique(kind) -> unless { Result<[Extension; ~], Int>.Err(47) -> return }
+        copyRange(bytes, cursor! + 4, Int(size)) => data
+        extensions! -> push(Extension { kind: kind, data: data })
+        cursor! + 4 + Int(size) => cursor!
+    }
+    Result<[Extension; ~], Int>.Ok(extensions!)
+}
+
+encodeExtensions extensions: [Extension] -> Result<[UInt8; ~], Int> {
+    [UInt32(0); 2_048] => seen!
+    [UInt8; ~] => output!
+    0 => index!
+    index! < (extensions -> len) -> while {
+        extensions[index!].kind => kind
+        extensions[index!].data -> len => size
+        size <= 65_535 - (output! -> len) - 4 -> unless { Result<[UInt8; ~], Int>.Err(50) -> return }
+        seen! -> unique(kind) -> unless { Result<[UInt8; ~], Int>.Err(47) -> return }
+        output! -> write16(kind)
+        output! -> write16(UInt16(size))
+        output! -> append(extensions[index!].data)
+        index! + 1 => index!
+    }
+    Result<[UInt8; ~], Int>.Ok(output!)
+}
+
+writePrefix output: mut [UInt8; ~], random: [UInt8; 32], sessionId: [UInt8] -> Unit {
+    output -> write16(771)
+    output -> append(random)
+    output -> push(UInt8(sessionId -> len))
+    output -> append(sessionId)
+}
+
+readRandom body: [UInt8] -> [UInt8; 32] {
+    [UInt8(0); 32] => random!
+    0 => index!
+    index! < 32 -> while {
+        body[index! + 2] => random![index!]
+        index! + 1 => index!
+    }
+    random!
+}
+
+impl [UInt8] {
+    public decodeClientHello: self -> Result<ClientHello, Int> {
+        (self -> len) >= 35 -> unless { Result<ClientHello, Int>.Err(50) -> return }
+        read16(self, 0) == 771 -> unless { Result<ClientHello, Int>.Err(47) -> return }
+        Int(self[34]) => sessionLength
+        sessionLength <= 32 -> unless { Result<ClientHello, Int>.Err(47) -> return }
+        35 + sessionLength => suiteOffset
+        (self -> len) - suiteOffset >= 2 -> unless { Result<ClientHello, Int>.Err(50) -> return }
+        Int(read16(self, suiteOffset)) => suiteBytes
+        suiteBytes >= 2 and suiteBytes % 2 == 0 -> unless { Result<ClientHello, Int>.Err(50) -> return }
+        suiteOffset + 2 + suiteBytes => compressionOffset
+        (self -> len) - compressionOffset >= 2 -> unless { Result<ClientHello, Int>.Err(50) -> return }
+        self[compressionOffset] == 1 and self[compressionOffset + 1] == 0
+            -> unless {
+                Result<ClientHello, Int>.Err(47) -> return
+            }
+        parseExtensions(self, compressionOffset + 2)? => extensions
+        [UInt16; ~] => suites!
+        suiteOffset + 2 => position!
+        position! < compressionOffset -> while {
+            suites! -> push(read16(self, position!))
+            position! + 2 => position!
+        }
+        copyRange(self, 35, sessionLength) => sessionId
+        Result<ClientHello, Int>.Ok(ClientHello {
+            random: readRandom(self)
+            sessionId: sessionId
+            suites: suites!
+            extensions: extensions
+        })
+    }
+
+    public decodeServerHello: self -> Result<ServerHello, Int> {
+        (self -> len) >= 35 -> unless { Result<ServerHello, Int>.Err(50) -> return }
+        read16(self, 0) == 771 -> unless { Result<ServerHello, Int>.Err(47) -> return }
+        Int(self[34]) => sessionLength
+        sessionLength <= 32 -> unless { Result<ServerHello, Int>.Err(47) -> return }
+        35 + sessionLength => suiteOffset
+        (self -> len) - suiteOffset >= 3 -> unless { Result<ServerHello, Int>.Err(50) -> return }
+        self[suiteOffset + 2] == 0 -> unless { Result<ServerHello, Int>.Err(47) -> return }
+        parseExtensions(self, suiteOffset + 3)? => extensions
+        copyRange(self, 35, sessionLength) => sessionId
+        Result<ServerHello, Int>.Ok(ServerHello {
+            random: readRandom(self)
+            sessionId: sessionId
+            suite: read16(self, suiteOffset)
+            extensions: extensions
+        })
+    }
+}
+
+impl ClientHello {
+    public encode: self -> Result<[UInt8; ~], Int> {
+        (self.sessionId -> len) <= 32 -> unless { Result<[UInt8; ~], Int>.Err(47) -> return }
+        self.suites -> len => count
+        count >= 1 and count <= 32_767 -> unless { Result<[UInt8; ~], Int>.Err(50) -> return }
+        encodeExtensions(self.extensions)? => encoded
+        [UInt8; ~] => output!
+        output! -> writePrefix(self.random, self.sessionId)
+        output! -> write16(UInt16(count * 2))
+        0 => index!
+        index! < count -> while {
+            output! -> write16(self.suites[index!])
+            index! + 1 => index!
+        }
+        output! -> push(1)
+        output! -> push(0)
+        output! -> write16(UInt16(encoded -> len))
+        output! -> append(encoded)
+        Result<[UInt8; ~], Int>.Ok(output!)
+    }
+}
+
+impl ServerHello {
+    public encode: self -> Result<[UInt8; ~], Int> {
+        (self.sessionId -> len) <= 32 -> unless { Result<[UInt8; ~], Int>.Err(47) -> return }
+        encodeExtensions(self.extensions)? => encoded
+        [UInt8; ~] => output!
+        output! -> writePrefix(self.random, self.sessionId)
+        output! -> write16(self.suite)
+        output! -> push(0)
+        output! -> write16(UInt16(encoded -> len))
+        output! -> append(encoded)
+        Result<[UInt8; ~], Int>.Ok(output!)
+    }
+}

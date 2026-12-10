@@ -1,0 +1,87 @@
+import std.encoding.hex as hex
+import std.net.tls.hello as hello
+
+decode text: Text -> Result<[UInt8; ~], hex.Error> {
+    [UInt8; ~] => encoded!
+    UIntSize(0) => index!
+    index! < (text -> len) -> while {
+        encoded! -> push(text -> byte(index!))
+        index! + 1 => index!
+    }
+    hex.lower() -> decode(encoded!, 128)
+}
+
+equal left: [UInt8], right: [UInt8] -> Bool {
+    (left -> len) == (right -> len) -> unless { false -> return }
+    0 => index!
+    index! < (left -> len) -> while {
+        left[index!] == right[index!] -> unless { false -> return }
+        index! + 1 => index!
+    }
+    true
+}
+
+show passed: Bool, label: Text -> Unit uses Console {
+    passed -> if { "$label: PASS" -> println } else { "$label: FAIL" -> println }
+}
+
+client input: [UInt8] -> Result<Unit, Int> uses Console {
+    input -> hello.decodeClientHello? => parsed
+    (parsed.sessionId -> len) == 2 and parsed.sessionId[1] == 187 and parsed.random[31] == 31
+        and (parsed.suites -> len) == 2 and parsed.suites[0] == 4_865 and parsed.suites[1] == 4_866
+        and (parsed.extensions -> len) == 2 and parsed.extensions[0].kind == 43 and parsed.extensions[1].kind == 64_250
+        => correct
+    correct -> show("client fields")
+    parsed -> encode? => encoded
+    equal(input, encoded) -> show("client exact bytes")
+    Result<Unit, Int>.Ok
+}
+
+server input: [UInt8] -> Result<Unit, Int> uses Console {
+    input -> hello.decodeServerHello? => parsed
+    (parsed.sessionId -> len) == 2 and parsed.sessionId[0] == 170 and parsed.random[31] == 31
+        and parsed.suite == 4_866 and (parsed.extensions -> len) == 1 and parsed.extensions[0].kind == 43
+        and (parsed.extensions[0].data -> len) == 2 and parsed.extensions[0].data[1] == 4
+        => correct
+    correct -> show("server fields")
+    parsed -> encode? => encoded
+    equal(input, encoded) -> show("server exact bytes")
+    Result<Unit, Int>.Ok
+}
+
+invalidClient input: [UInt8], expected: Int, label: Text -> Unit uses Console {
+    input -> hello.decodeClientHello -> when {
+        Ok(parsed) { false -> show(label) }
+        Err(alert) { (alert == expected) -> show(label) }
+    }
+}
+
+report outcome: move Result<Unit, Int> -> Unit uses Console {
+    outcome -> when {
+        Ok {}
+        Err(alert) { false -> show("unexpected alert") }
+    }
+}
+
+run: -> Result<Unit, hex.Error> uses Console {
+    "0303000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f02aabb0004130113020100000b002b0003020304fafa0000" -> decode? => clientBytes!
+    "0303000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f02aabb1302000006002b00020304" -> decode? => serverBytes
+    clientBytes! -> client -> report
+    serverBytes -> server -> report
+    clientBytes! -> len => originalSize
+    clientBytes! -> push(0)
+    clientBytes! -> invalidClient(50, "trailing bytes")
+    clientBytes! -> push(43)
+    clientBytes! -> push(0)
+    clientBytes! -> push(0)
+    15 => clientBytes![originalSize - 12]
+    clientBytes! -> invalidClient(47, "duplicate extension")
+    Result<Unit, hex.Error>.Ok
+}
+
+main {
+    run() -> when {
+        Ok {}
+        Err(error) { false -> show("invalid fixture") }
+    }
+}
