@@ -1,0 +1,144 @@
+import std.crypto.p256 as p256
+
+hexDigits: -> Text => "0123456789abcdef"
+
+show label: Text, bytes: [UInt8] -> Unit uses Console {
+    "$(label)=" -> print
+    0 => index!
+    index! < (bytes -> len) -> while {
+        Int(bytes[index!]) => value
+        hexDigits() -> slice(UIntSize(value / 16), 1) -> print
+        hexDigits() -> slice(UIntSize(value % 16), 1) -> print
+        index! + 1 => index!
+    }
+    "" -> println
+}
+
+nibble code: UInt8 -> UInt8 {
+    code >= 97 -> if { code - 87 } else { code - 48 }
+}
+
+hex text: Text -> [UInt8; ~] {
+    [UInt8; ~] => bytes!
+    UIntSize(0) => index!
+    index! < (text -> len) -> while {
+        nibble(text -> byte(index!)) * 16 + nibble(text -> byte(index! + 1)) => value
+        bytes! -> push(value)
+        index! + 2 => index!
+    }
+    bytes!
+}
+
+errorName error: p256.Error -> Text => error -> when {
+    InvalidLength { "InvalidLength" }
+    InvalidPoint { "InvalidPoint" }
+    InvalidScalar { "InvalidScalar" }
+}
+
+showDecode label: Text, bytes: [UInt8] -> Unit uses Console {
+    bytes -> p256.decodePublicKey -> when {
+        Ok(key) { "$(label)=ok" -> println }
+        Err(error) { "$(label)=$(errorName(error))" -> println }
+    }
+}
+
+showPrivate label: Text, bytes: [UInt8] -> Unit uses Console {
+    bytes -> p256.preparePrivateKey -> when {
+        Ok(key) { "$(label)=ok" -> println }
+        Err(error) { "$(label)=$(errorName(error))" -> println }
+    }
+}
+
+agree: -> Result<Bool, p256.Error> uses Random {
+    p256.generatePrivateKey() -> when {
+        Ok(first) {
+            p256.generatePrivateKey() -> when {
+                Ok(second) {
+                    first -> publicKey => firstPublic
+                    second -> publicKey => secondPublic
+                    first -> sharedSecret(secondPublic) => left
+                    second -> sharedSecret(firstPublic) => right
+                    0 => index!
+                    true => same!
+                    index! < 32 -> while {
+                        left[index!] == right[index!] and same! => same!
+                        index! + 1 => index!
+                    }
+                    Result<Bool, p256.Error>.Ok(same!)
+                }
+                Err(error) { Result<Bool, p256.Error>.Ok(false) }
+            }
+        }
+        Err(error) { Result<Bool, p256.Error>.Ok(false) }
+    }
+}
+
+checks: -> Result<Bool, p256.Error> uses Console, Random {
+    hex("2bd806c97f0e00af1a1fc3328fa763a9269723c8db8fac4f93af71db186d6e91") -> p256.preparePrivateKey? => alice
+    hex("81b637d8fcd2c6da6359e6963113a1170de795e4b725b84d1e0b4cfd9ec58cea") -> p256.preparePrivateKey? => bob
+    alice -> publicKey => alicePublic
+    bob -> publicKey => bobPublic
+    "alice-public" -> show(alicePublic -> encode)
+    "bob-public" -> show(bobPublic -> encode)
+    "shared-ab" -> show(alice -> sharedSecret(bobPublic))
+    "shared-ba" -> show(bob -> sharedSecret(alicePublic))
+
+    "04fead1b7f9f4e4b0b18c5c699a9fb0896ad3ead3583771ea654ef4e4e1e69a3f2c5a982a85bdad21ca76ce4db6330cefb9bff095e27f8b8325c540eb3c3c3c12c" => aliceText
+    hex(aliceText) -> p256.decodePublicKey? => decoded
+    "6db708461c9a11b04c61184f8e75db25d3d8c465e9f71d15c7e15d08331a243f" => digest256Text
+    hex(digest256Text) => digest256
+    "dfd348b87b1572e2830338e7aac2a8fffc0f614cc332a4bbbe9e10c3469ab07d9834b3faaec1fc16f721318381e631cb" => digest384Text
+    hex(digest384Text) => digest384
+    "7261b75169c2c2cfe662810e876406148deb9c4ff6dfccb624b25978a137229f192de1c8ac0badede67c14346341baece5b5bd58c07ebbc04e7a7db23da75288" => sig256Text
+    hex(sig256Text) => sig256
+    "b14583bb385d396315ee98e7627f76aefc9b3bb2d0118724417f9581dbabcf5fd0d9cf55b7c77b6ce3237c1f26525c28bdc7cd720e70f2adf0a977808631059c" => sig384Text
+    "7261b75169c2c2cfe662810e876406148deb9c4ff6dfccb624b25978a137229fe6d21e3653f452131983ebcb9cbe4512d7313d54e698e2c4a53f4d10bebbd2c9" => highSText
+    "verify-sha256=$(decoded -> verify(digest256, sig256))" -> println
+    "verify-sha384=$(decoded -> verify(digest384, hex(sig384Text)))" -> println
+    "verify-high-s=$(decoded -> verify(digest256, hex(highSText)))" -> println
+    hex(digest256Text) => wrongDigest!
+    wrongDigest![0] + 1 => wrongDigest![0]
+    "verify-wrong-digest=$(decoded -> verify(wrongDigest!, sig256))" -> println
+    "verify-wrong-key=$(bobPublic -> verify(digest256, sig256))" -> println
+    hex(sig256Text) => tampered!
+    tampered![63] + 1 => tampered![63]
+    "verify-tampered-s=$(decoded -> verify(digest256, tampered!))" -> println
+    hex(sig256Text) => zeroR!
+    0 => index!
+    index! < 32 -> while {
+        0 => zeroR![index!]
+        index! + 1 => index!
+    }
+    "verify-zero-r=$(decoded -> verify(digest256, zeroR!))" -> println
+    hex("ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551") => order
+    hex(sig256Text) => orderS!
+    0 => orderIndex!
+    orderIndex! < 32 -> while {
+        order[orderIndex!] => orderS![32 + orderIndex!]
+        orderIndex! + 1 => orderIndex!
+    }
+    "verify-order-s=$(decoded -> verify(digest256, orderS!))" -> println
+    "verify-short=$(decoded -> verify(digest256, digest256))" -> println
+
+    hex(aliceText) => badPrefix!
+    5 => badPrefix![0]
+    "decode-prefix" -> showDecode(badPrefix!)
+    "decode-length" -> showDecode(digest256)
+    "04ffffffff00000001000000000000000000000000ffffffffffffffffffffffffc5a982a85bdad21ca76ce4db6330cefb9bff095e27f8b8325c540eb3c3c3c12c" => primeXText
+    "decode-x-range" -> showDecode(hex(primeXText))
+    hex(aliceText) => offCurve!
+    offCurve![64] + 1 => offCurve![64]
+    "decode-off-curve" -> showDecode(offCurve!)
+    "private-zero" -> showPrivate([0; 32])
+    "private-order" -> showPrivate(order)
+    "private-length" -> showPrivate(digest384)
+    "random-agree=$(agree()?)" -> println
+    Result<Bool, p256.Error>.Ok(true)
+}
+
+main {
+    checks() -> when {
+        Ok(done) { }
+        Err(error) { "error=$(errorName(error))" -> println }
+    }
+}

@@ -3796,6 +3796,23 @@ matching GCM `Key` for `TLS_AES_256_GCM_SHA384`; `seal` and `open` are shared
 with AES-128-GCM. CPU-specialized `encryptBlock` kernels accelerate only the
 176-byte AES-128 schedule and run the portable rounds for every other length.
 
+`std.crypto.p256` implements NIST P-256 (secp256r1) for TLS 1.3 key exchange
+and X.509 signature verification. `decodePublicKey(bytes: [UInt8]) ->
+Result<PublicKey, Error>` accepts only the 65-byte SEC 1 uncompressed form
+`0x04 || X || Y`, rejects coordinates not below p and points off
+`y^2 = x^3 - 3x + b`, and returns `InvalidLength` or `InvalidPoint`.
+`preparePrivateKey(bytes: [UInt8])` takes a 32-byte big-endian scalar in
+`[1, n - 1]`; `generatePrivateKey() uses Random` draws secure bytes and
+rejects scalars outside that range. `PrivateKey.publicKey` returns `d * G`,
+and `PrivateKey.sharedSecret(peer)` returns the 32-byte big-endian affine X
+coordinate of `d * Q` as the raw ECDH secret. `PublicKey.encode` writes the
+65-byte uncompressed form. `PublicKey.verify(digest: [UInt8], signature:
+[UInt8]) -> Bool` checks a 64-byte `r || s` ECDSA signature; digests longer
+than 32 bytes use their leftmost 256 bits. Scalar multiplication walks a
+fixed 256-step ladder with arithmetic point selection, but point addition
+still branches on exceptional inputs, so callers must not treat the module as
+a constant-time side-channel boundary.
+
 The current purpose-oriented file and random libraries follow the same wrapper
 pattern:
 
