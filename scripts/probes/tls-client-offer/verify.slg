@@ -120,6 +120,90 @@ receive flight: mut client.ServerFlight, wire: [UInt8] -> Result<[UInt8; ~], Int
     flight -> openHandshake(header, body)
 }
 
+append bytes: mut [UInt8; ~], input: [UInt8] -> Unit {
+    0 => i!
+    i! < (input -> len) -> while {
+        bytes -> push(input[i!])
+        i! + 1 => i!
+    }
+}
+
+serverBody random: [UInt8; 32], suite: record.Suite, extensions: move [hello.Extension; ~] -> Result<[UInt8; ~], Int> {
+    hello.ServerHello { random: random, sessionId: [UInt8; ~], suite: suite -> code, extensions: extensions } => reply
+    reply -> encode
+}
+
+replyFor key: hello.KeyShare, suite: record.Suite -> Result<[UInt8; ~], Int> {
+    [hello.Extension; ~] => extensions!
+    extensions! -> push(extension(43, [3, 4]))
+    extensions! -> push(key -> encodeServerShare?)
+    serverBody([9; 32], suite, extensions!)
+}
+
+retryBody groupChange: Bool, suite: record.Suite -> Result<[UInt8; ~], Int> {
+    [hello.Extension; ~] => extensions!
+    extensions! -> push(extension(43, [3, 4]))
+    groupChange -> if { extensions! -> push(extension(51, [0, 23])) }
+    extensions! -> push(extension(44, [0, 2, 55, 66]))
+    serverBody(hello.retryRandom(), suite, extensions!)
+}
+
+retryExchange groupChange: Bool, group: share.Group, suite: record.Suite, label: Text -> Result<Unit, Int> uses Random, Console {
+    client.start("peer.test", hello.protocols(), share.Group.X25519)? => start
+    start -> message? => first
+    groupChange -> retryBody(suite)? => retry
+    start -> retry(retry)? => retried
+    retried -> message? => second
+    part(first, 4, first -> len) -> hello.decodeClientHello? => original
+    original -> keyShares? => originalShares
+    part(second, 4, second -> len) -> hello.decodeClientHello? => offer
+    offer -> keyShares? => shares
+    same(original.random, offer.random) and (shares -> len) == 1
+        and shares[0].group == (group -> code)
+        and (groupChange or same(originalShares[0].key, shares[0].key))
+        => preserved
+    preserved -> show("retain random and honor requested share change")
+    has(offer, 44, [0, 2, 55, 66]) -> show("echo exact retry cookie")
+    group -> localKey? => server
+    hello.KeyShare { group: group -> code, key: server -> publicKey } => key
+    key -> replyFor(suite)? => final
+    retried -> acceptServerHello(final)? => flight!
+    first -> keys.transcriptHash(suite) => hash
+    [UInt8; ~] => transcript!
+    [UInt8(254), 0, 0, UInt8(hash -> len)] => hashHeader
+    transcript! -> append(hashHeader)
+    transcript! -> append(hash)
+    transcript! -> append(UInt8(2) -> framing.encodeHandshake(retry)?)
+    transcript! -> append(second)
+    transcript! -> append(UInt8(2) -> framing.encodeHandshake(final)?)
+    serverKeys(server, shares[0].key, suite, transcript!)? => secrets
+    record.protection(suite, secrets.traffic.server)? => sender!
+    [UInt8(8), 0, 0, 2, 0, 0] => ee
+    sender! -> seal(22, ee)? => wire
+    receive(flight!, wire)? => decrypted
+    same(decrypted, ee) -> show(label)
+    Result<Unit, Int>.Ok
+}
+
+rejectRetries: -> Result<Unit, Int> uses Random, Console {
+    record.Suite.Aes128GcmSha256 => suite
+    retryBody(false, suite)? => retry
+    client.start("", hello.protocols(), share.Group.X25519)? -> retry(retry)? => once
+    once -> acceptServerHello(retry) -> when {
+        Ok(flight) { false -> show("reject second HelloRetryRequest") }
+        Err(alert) { (alert == 10) -> show("reject second HelloRetryRequest") }
+    }
+    client.start("", hello.protocols(), share.Group.X25519)? -> retry(retry)? => another
+    share.Group.X25519 -> localKey? => local
+    hello.KeyShare { group: 29, key: local -> publicKey } => key
+    key -> replyFor(record.Suite.ChaCha20Poly1305Sha256)? => changed
+    another -> acceptServerHello(changed) -> when {
+        Ok(flight) { false -> show("reject changed final suite before agreement") }
+        Err(alert) { (alert == 47) -> show("reject changed final suite before agreement") }
+    }
+    Result<Unit, Int>.Ok
+}
+
 exchange group: share.Group, suite: record.Suite, label: Text -> Result<Unit, Int> uses Random, Console {
     client.start("peer.test", hello.protocols(), group)? => start
     start -> message? => first!
@@ -132,18 +216,10 @@ exchange group: share.Group, suite: record.Suite, label: Text -> Result<Unit, In
         -> show("single ephemeral share and three suites")
     group -> localKey? => server
     hello.KeyShare { group: group -> code, key: server -> publicKey } => key
-    [hello.Extension; ~] => extensions!
-    extensions! -> push(extension(43, [3, 4]))
-    extensions! -> push(key -> encodeServerShare?)
-    hello.ServerHello { random: [9; 32], sessionId: [UInt8; ~], suite: suite -> code, extensions: extensions! } => reply
-    reply -> encode? => body
+    key -> replyFor(suite)? => body
     start -> acceptServerHello(body)? => flight!
     UInt8(2) -> framing.encodeHandshake(body)? => second
-    0 => i!
-    i! < (second -> len) -> while {
-        first! -> push(second[i!])
-        i! + 1 => i!
-    }
+    first! -> append(second)
     serverKeys(server, shares[0].key, suite, first!)? => secrets
     record.protection(suite, secrets.traffic.server)? => sender!
     [UInt8(8), 0, 0, 2, 0, 0] => ee
@@ -174,4 +250,7 @@ main {
     options() -> report
     exchange(share.Group.X25519, record.Suite.Aes128GcmSha256, "X25519 and SHA-256 handshake record") -> report
     exchange(share.Group.P256, record.Suite.Aes256GcmSha384, "P-256 and SHA-384 handshake record") -> report
+    retryExchange(false, share.Group.X25519, record.Suite.ChaCha20Poly1305Sha256, "cookie-only retry preserves key and SHA-256 transcript") -> report
+    retryExchange(true, share.Group.P256, record.Suite.Aes256GcmSha384, "group retry replaces key and uses SHA-384 transcript") -> report
+    rejectRetries() -> report
 }
