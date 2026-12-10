@@ -299,9 +299,9 @@ P2 HTTP transport progress: `std.net.tls.hello` now parses and encodes the TLS
 1.3 EncryptedExtensions body and validates the server's ALPN selection against
 the ClientHello. It checks the ServerHello suite, echoed session ID and key
 share against the offer, builds the second ClientHello from validated retry
-parameters, and verifies the retry through the final ServerHello. Both compilers match the Hello,
-server selection and retry probes on Windows and Linux, including Linux
-AddressSanitizer. Connecting the handshake to TCP is pending.
+parameters, and verifies the retry through the final ServerHello. The client
+can now send its generated offer to a transport and derive handshake keys from
+an ordinary ServerHello; it does not yet provide an authenticated TCP stream.
 
 P2 text data and paths status refinement: `std.text.glob.Pattern` now provides
 a pure, bounded, case-sensitive whole-text wildcard matcher over borrowed UTF-8.

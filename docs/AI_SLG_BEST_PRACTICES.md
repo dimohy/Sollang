@@ -963,6 +963,11 @@ and call `key -> verifyPss(rsa.Hash.Sha256, digest, signature)` for TLS 1.3
 For X.509, decode each DER certificate with `x509.decode`, move anchors into
 `x509.trustStore()` with `add`, and call `store -> verify(leaf, intermediates,
 host, unixSeconds)`; never match the subject common name yourself.
+For a TLS client offer, add opaque ALPN names to `hello.protocols()` and
+start once with `client.start(serverName, protocols, group)`. Send the
+handshake bytes from that offer's `message()` and consume the same offer
+when processing ServerHello. Opening handshake records proves neither the
+server's identity nor completion of the handshake.
 
 For bounded text matching, compile the borrowed pattern once into an immutable
 `std.text.glob.Pattern` or `std.text.regex.Pattern`, then call its instance

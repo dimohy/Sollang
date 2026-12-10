@@ -2885,6 +2885,25 @@ cookie-only retry preserves the key-share extension and requires an absent
 replacement. The original random, session ID, suite order and unrelated
 extension bytes are preserved. The caller generates fresh key material for
 a requested group.
+`hello.protocols()` builds an ordered ALPN offer. `Protocols.add` accepts
+opaque names of 1–255 bytes and refuses additions that exceed the extension
+length without changing the existing list. `KeyShare.clientHello` builds the
+certificate-based TCP offer with the supplied 32-byte random, an empty legacy
+session ID, all three record suites, X25519 and P-256, one public share and
+the five implemented CertificateVerify schemes. An empty server name omits
+SNI; a nonempty name must be an ASCII DNS hostname with no trailing dot or
+IP literal. An empty ALPN list omits the extension. The complete extension
+vector must fit its 16-bit length.
+`std.net.tls.client.start(serverName, protocols, group)` generates both
+the random and a fresh private share using the OS random source. `Offer.message`
+returns the ClientHello with its handshake header, not a record header.
+`Offer.acceptServerHello` consumes the offer and checks a non-retry
+ServerHello body against it before performing key agreement. The ordered
+ClientHello and ServerHello handshake messages determine the handshake traffic
+keys. `ServerFlight.openHandshake` uses a single advancing server-direction
+record reader and returns handshake fragments only; a record error or an
+unexpected content type is terminal. This step does not authenticate the
+server, release application data or open a socket.
 `decodeExtensions` reads one length-prefixed extension vector at the
 specified byte offsets (exclusive end). `encodeExtensions` returns the
 vector contents without its two-byte length prefix. Both reject duplicate

@@ -1,0 +1,177 @@
+import std.net.tls.client as client
+import std.net.tls.framing as framing
+import std.net.tls.hello as hello
+import std.net.tls.key_share as share
+import std.net.tls.keys as keys
+import std.net.tls.record as record
+
+show passed: Bool, label: Text -> Unit uses Console {
+    passed -> if { "$label: PASS" -> println } else { "$label: FAIL" -> println }
+}
+
+part bytes: [UInt8], start: Int, end: Int -> [UInt8; ~] {
+    [UInt8; ~] => result!
+    start => i!
+    i! < end -> while {
+        result! -> push(bytes[i!])
+        i! + 1 => i!
+    }
+    result!
+}
+
+extension kind: UInt16, data: [UInt8] -> hello.Extension {
+    hello.Extension { kind: kind, data: part(data, 0, data -> len) }
+}
+
+same left: [UInt8], right: [UInt8] -> Bool {
+    (left -> len) == (right -> len) -> unless { false -> return }
+    0 => i!
+    i! < (left -> len) -> while {
+        left[i!] == right[i!] -> unless { false -> return }
+        i! + 1 => i!
+    }
+    true
+}
+
+has offer: hello.ClientHello, kind: UInt16, data: [UInt8] -> Bool {
+    0 => i!
+    i! < (offer.extensions -> len) -> while {
+        offer.extensions[i!].kind == kind
+            -> if { same(offer.extensions[i!].data, data) -> return }
+        i! + 1 => i!
+    }
+    false
+}
+
+rejectName key: hello.KeyShare, name: Text, protocols: hello.Protocols, label: Text -> Unit uses Console {
+    key -> clientHello([0; 32], name, protocols) -> when {
+        Ok(offer) { false -> show(label) }
+        Err(alert) { (alert == 47) -> show(label) }
+    }
+}
+
+options: -> Result<Unit, Int> uses Console {
+    hello.protocols() => protocols!
+    protocols! -> add([]) -> when {
+        Ok { false -> show("refuse empty ALPN name") }
+        Err(alert) { (alert == 47) -> show("refuse empty ALPN name") }
+    }
+    [UInt8(0); 256] => oversized
+    protocols! -> add(oversized) -> when {
+        Ok { false -> show("refuse ALPN name over 255 bytes") }
+        Err(alert) { (alert == 47) -> show("refuse ALPN name over 255 bytes") }
+    }
+    [UInt8(9); 32] => bytes
+    hello.KeyShare { group: 29, key: part(bytes, 0, 32) } => key
+    key -> clientHello([0; 32], "", protocols!)? => plain
+    ((plain.extensions -> len) == 4) -> show("omit unconfigured SNI and ALPN")
+    key -> rejectName("127.0.0.1", protocols!, "refuse IP literal in SNI")
+    key -> rejectName("bad-.test", protocols!, "refuse invalid DNS label")
+    key -> rejectName("a..b", protocols!, "refuse empty DNS label")
+    protocols! -> add([104, 50])?
+    protocols! -> add([0, 255])?
+    key -> clientHello([1; 32], "A.test", protocols!)? => named
+    has(named, 0, [0, 9, 0, 0, 6, 65, 46, 116, 101, 115, 116]) -> show("encode exact DNS name")
+    has(named, 16, [0, 6, 2, 104, 50, 2, 0, 255]) -> show("preserve ALPN order and opaque bytes")
+    has(named, 13, [0, 10, 8, 7, 4, 3, 8, 4, 8, 5, 8, 6]) -> show("offer implemented signature schemes")
+    [UInt8(65); 255] => longest
+    hello.protocols() => full!
+    0 => i!
+    i! < 255 -> while {
+        full! -> add(longest)?
+        i! + 1 => i!
+    }
+    [UInt8(66); 252] => last
+    full! -> add(last)?
+    full! -> add([1]) -> when {
+        Ok { false -> show("bound aggregate protocol names") }
+        Err(alert) { (alert == 47) -> show("bound aggregate protocol names") }
+    }
+    key -> clientHello([0; 32], "", full!) -> when {
+        Ok(offer) { false -> show("bound complete extension vector") }
+        Err(alert) { (alert == 47) -> show("bound complete extension vector") }
+    }
+    Result<Unit, Int>.Ok
+}
+
+localKey group: share.Group -> Result<share.Local, Int> uses Random {
+    group -> generate -> when {
+        Ok(local) { Result<share.Local, Int>.Ok(local) }
+        Err(error) { Result<share.Local, Int>.Err(80) }
+    }
+}
+
+serverKeys local: move share.Local, peer: [UInt8], suite: record.Suite, transcript: [UInt8] -> Result<keys.HandshakeSecrets, Int> {
+    local -> agree(peer) -> when {
+        Ok(secret) {
+            transcript -> keys.transcriptHash(suite) => hash
+            secret -> keys.handshake(suite, hash) -> when {
+                Ok(secrets) { Result<keys.HandshakeSecrets, Int>.Ok(secrets) }
+                Err(error) { Result<keys.HandshakeSecrets, Int>.Err(80) }
+            }
+        }
+        Err(error) { Result<keys.HandshakeSecrets, Int>.Err(47) }
+    }
+}
+
+receive flight: mut client.ServerFlight, wire: [UInt8] -> Result<[UInt8; ~], Int> {
+    part(wire, 0, 5) => header
+    part(wire, 5, wire -> len) => body
+    flight -> openHandshake(header, body)
+}
+
+exchange group: share.Group, suite: record.Suite, label: Text -> Result<Unit, Int> uses Random, Console {
+    client.start("peer.test", hello.protocols(), group)? => start
+    start -> message? => first!
+    Int(first![1]) * 65_536 + Int(first![2]) * 256 + Int(first![3]) => size
+    (first![0] == 1 and size == (first! -> len) - 4) -> show("framed ClientHello")
+    part(first!, 4, first! -> len) -> hello.decodeClientHello? => offer
+    offer -> keyShares? => shares
+    ((shares -> len) == 1 and shares[0].group == (group -> code)
+        and (offer.sessionId -> len) == 0 and (offer.suites -> len) == 3)
+        -> show("single ephemeral share and three suites")
+    group -> localKey? => server
+    hello.KeyShare { group: group -> code, key: server -> publicKey } => key
+    [hello.Extension; ~] => extensions!
+    extensions! -> push(extension(43, [3, 4]))
+    extensions! -> push(key -> encodeServerShare?)
+    hello.ServerHello { random: [9; 32], sessionId: [UInt8; ~], suite: suite -> code, extensions: extensions! } => reply
+    reply -> encode? => body
+    start -> acceptServerHello(body)? => flight!
+    UInt8(2) -> framing.encodeHandshake(body)? => second
+    0 => i!
+    i! < (second -> len) -> while {
+        first! -> push(second[i!])
+        i! + 1 => i!
+    }
+    serverKeys(server, shares[0].key, suite, first!)? => secrets
+    record.protection(suite, secrets.traffic.server)? => sender!
+    [UInt8(8), 0, 0, 2, 0, 0] => ee
+    sender! -> seal(22, ee)? => wire
+    receive(flight!, wire)? => decrypted
+    same(decrypted, ee) -> show(label)
+    sender! -> seal(23, [1])? => early
+    receive(flight!, early) -> when {
+        Ok(data) { false -> show("refuse application data before authentication") }
+        Err(alert) { (alert == 10) -> show("refuse application data before authentication") }
+    }
+    sender! -> seal(22, ee)? => late
+    receive(flight!, late) -> when {
+        Ok(data) { false -> show("failed handshake reader stays closed") }
+        Err(alert) { (alert == 10) -> show("failed handshake reader stays closed") }
+    }
+    Result<Unit, Int>.Ok
+}
+
+report outcome: move Result<Unit, Int> -> Unit uses Console {
+    outcome -> when {
+        Ok {}
+        Err(alert) { "unexpected alert $alert" -> println }
+    }
+}
+
+main {
+    options() -> report
+    exchange(share.Group.X25519, record.Suite.Aes128GcmSha256, "X25519 and SHA-256 handshake record") -> report
+    exchange(share.Group.P256, record.Suite.Aes256GcmSha384, "P-256 and SHA-384 handshake record") -> report
+}

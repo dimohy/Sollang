@@ -1,0 +1,116 @@
+namespace std.net.tls.client
+
+import std.crypto.random as random
+import std.net.tls.framing as framing
+import std.net.tls.hello as hello
+import std.net.tls.key_share as share
+import std.net.tls.keys as keys
+import std.net.tls.record as record
+
+public struct Offer {
+    hello: hello.ClientHello
+    local: share.Local
+}
+
+public struct ServerFlight {
+    offer: hello.ClientHello
+    suite: record.Suite
+    transcript: [UInt8; ~]
+    secrets: keys.HandshakeSecrets
+    reader: record.Protection
+    failure: Int
+}
+
+freshRandom: -> Result<[UInt8; 32], Int> uses Random {
+    random.secure() -> bytes(32) -> when {
+        Ok(bytes) {
+            [UInt8(0); 32] => random!
+            0 => index!
+            index! < 32 -> while {
+                bytes[index!] => random![index!]
+                index! + 1 => index!
+            }
+            Result<[UInt8; 32], Int>.Ok(random!)
+        }
+        Err(error) { Result<[UInt8; 32], Int>.Err(80) }
+    }
+}
+
+freshKey group: share.Group -> Result<share.Local, Int> uses Random {
+    group -> generate -> when {
+        Ok(local) { Result<share.Local, Int>.Ok(local) }
+        Err(error) { Result<share.Local, Int>.Err(80) }
+    }
+}
+
+public start serverName: Text, protocols: hello.Protocols, group: share.Group -> Result<Offer, Int> uses Random {
+    freshRandom()? => random
+    freshKey(group)? => local
+    hello.KeyShare { group: group -> code, key: local -> publicKey } => key
+    key -> clientHello(random, serverName, protocols)? => offer
+    Result<Offer, Int>.Ok(Offer { hello: offer, local: local })
+}
+
+append bytes: mut [UInt8; ~], input: [UInt8] -> Unit {
+    0 => index!
+    index! < (input -> len) -> while {
+        bytes -> push(input[index!])
+        index! + 1 => index!
+    }
+}
+
+sharedSecret local: move share.Local, peer: [UInt8] -> Result<[UInt8; 32], Int> {
+    local -> agree(peer) -> when {
+        Ok(secret) { Result<[UInt8; 32], Int>.Ok(secret) }
+        Err(error) { Result<[UInt8; 32], Int>.Err(47) }
+    }
+}
+
+impl Offer {
+    public message: self -> Result<[UInt8; ~], Int> {
+        self.hello -> encode? => body
+        UInt8(1) -> framing.encodeHandshake(body)
+    }
+
+    public acceptServerHello: move self, body: [UInt8] -> Result<ServerFlight, Int> {
+        body -> hello.decodeServerHello? => server
+        server -> validateTcp(self.hello)? => selection
+        self -> message? => transcript!
+        UInt8(2) -> framing.encodeHandshake(body)? => received
+        transcript! -> append(received)
+        transcript! -> keys.transcriptHash(selection.suite) => hash
+        sharedSecret(self.local, selection.share.key)? => secret
+        secret -> keys.handshake(selection.suite, hash) -> when {
+            Ok(value) { value }
+            Err(error) { Result<ServerFlight, Int>.Err(80) -> return }
+        } => secrets
+        record.protection(selection.suite, secrets.traffic.server)? => reader
+        Result<ServerFlight, Int>.Ok(ServerFlight {
+            offer: self.hello
+            suite: selection.suite
+            transcript: transcript!
+            secrets: secrets
+            reader: reader
+            failure: 0
+        })
+    }
+}
+
+impl ServerFlight {
+    public openHandshake: mut self, header: [UInt8], payload: [UInt8] -> Result<[UInt8; ~], Int> {
+        self.failure == 0 -> unless { Result<[UInt8; ~], Int>.Err(self.failure) -> return }
+        self.reader -> open(header, payload) -> when {
+            Ok(inner) {
+                inner.contentType == 22 -> unless {
+                    10 => self.failure
+                    Result<[UInt8; ~], Int>.Err(10) -> return
+                }
+                Result<[UInt8; ~], Int>.Ok(inner.content)
+            }
+            Err(alert) {
+                alert => self.failure
+                Result<[UInt8; ~], Int>.Err(alert)
+            }
+        }
+    }
+}
