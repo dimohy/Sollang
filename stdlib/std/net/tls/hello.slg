@@ -1,6 +1,7 @@
 namespace std.net.tls.hello
 
 import std.crypto.bits as bits
+import std.net as net
 import std.net.tls.record as record
 
 public struct Extension {
@@ -30,6 +31,12 @@ public struct KeyShare {
     public group: UInt16
     public key: [UInt8; ~]
 }
+
+public struct Protocols {
+    names: [UInt8; ~]
+}
+
+public protocols: -> Protocols => Protocols { names: [UInt8; ~] }
 
 public struct ServerSelection {
     public suite: record.Suite
@@ -226,6 +233,50 @@ impl [KeyShare] {
 }
 
 impl KeyShare {
+    singleClientShare: self -> Result<Extension, Int> {
+        self.key -> len => size
+        size >= 1 and size <= 65_529 -> unless { Result<Extension, Int>.Err(80) -> return }
+        [UInt8; ~] => data!
+        data! -> write16(UInt16(size + 4))
+        data! -> writeShare(self)
+        Result<Extension, Int>.Ok(Extension { kind: 51, data: data! })
+    }
+
+    public clientHello: self, random: [UInt8; 32], serverName: Text, protocols: Protocols -> Result<ClientHello, Int> {
+        self.group == 29 and (self.key -> len) == 32
+            or (self.group == 23 and (self.key -> len) == 65 and self.key[0] == 4)
+            -> unless { Result<ClientHello, Int>.Err(47) -> return }
+        [Extension; ~] => extensions!
+        (serverName -> len) > 0 -> if { extensions! -> push(serverNameExtension(serverName)?) }
+        extensions! -> push(extension(43, [2, 3, 4]))
+        extensions! -> push(extension(10, [0, 4, 0, 29, 0, 23]))
+        extensions! -> push(extension(13, [0, 10, 8, 7, 4, 3, 8, 4, 8, 5, 8, 6]))
+        extensions! -> push(self -> singleClientShare?)
+        (protocols.names -> len) > 0 -> if {
+            65_535 - 6 => room!
+            0 => index!
+            index! < (extensions! -> len) -> while {
+                room! - 4 - (extensions![index!].data -> len) => room!
+                index! + 1 => index!
+            }
+            (protocols.names -> len) <= room! -> unless { Result<ClientHello, Int>.Err(47) -> return }
+            [UInt8; ~] => names!
+            names! -> write16(UInt16(protocols.names -> len))
+            names! -> append(protocols.names)
+            extensions! -> push(Extension { kind: 16, data: names! })
+        }
+        [UInt16; ~] => suites!
+        suites! -> push(record.Suite.Aes128GcmSha256 -> code)
+        suites! -> push(record.Suite.Aes256GcmSha384 -> code)
+        suites! -> push(record.Suite.ChaCha20Poly1305Sha256 -> code)
+        Result<ClientHello, Int>.Ok(ClientHello {
+            random: random
+            sessionId: [UInt8; ~]
+            suites: suites!
+            extensions: extensions!
+        })
+    }
+
     public encodeServerShare: self -> Result<Extension, Int> {
         self.key -> len => size
         size >= 1 and size <= 65_531 -> unless { Result<Extension, Int>.Err(80) -> return }
@@ -233,6 +284,55 @@ impl KeyShare {
         data! -> writeShare(self)
         Result<Extension, Int>.Ok(Extension { kind: 51, data: data! })
     }
+}
+
+impl Protocols {
+    public add: mut self, name: [UInt8] -> Result<Unit, Int> {
+        name -> len => size
+        size >= 1 and size <= 255 and size <= 65_532 - (self.names -> len)
+            -> unless { Result<Unit, Int>.Err(47) -> return }
+        self.names -> push(UInt8(size))
+        self.names -> append(name)
+        Result<Unit, Int>.Ok
+    }
+}
+
+extension kind: UInt16, bytes: [UInt8] -> Extension {
+    Extension { kind: kind, data: copyRange(bytes, 0, bytes -> len) }
+}
+
+serverNameExtension name: Text -> Result<Extension, Int> {
+    name -> len => size
+    size >= 1 and size <= 253 -> unless { Result<Extension, Int>.Err(47) -> return }
+    net.parseIpv4(name) -> when {
+        Ok(address) { Result<Extension, Int>.Err(47) -> return }
+        Err(error) {}
+    }
+    [UInt8; ~] => data!
+    data! -> write16(UInt16(size + 3))
+    data! -> push(0)
+    data! -> write16(UInt16(size))
+    0 => labelSize!
+    UIntSize(0) => index!
+    index! < size -> while {
+        name -> byte(index!) => byte
+        byte == '.' -> if {
+            labelSize! > 0 and (name -> byte(index! - 1)) != '-'
+                -> unless { Result<Extension, Int>.Err(47) -> return }
+            0 => labelSize!
+        } else {
+            byte >= 'A' and byte <= 'Z' or (byte >= 'a' and byte <= 'z')
+                or (byte >= '0' and byte <= '9') or (byte == '-' and labelSize! > 0)
+                -> unless { Result<Extension, Int>.Err(47) -> return }
+            labelSize! + 1 => labelSize!
+            labelSize! <= 63 -> unless { Result<Extension, Int>.Err(47) -> return }
+        }
+        data! -> push(byte)
+        index! + 1 => index!
+    }
+    labelSize! > 0 and (name -> byte(size - 1)) != '-'
+        -> unless { Result<Extension, Int>.Err(47) -> return }
+    Result<Extension, Int>.Ok(Extension { kind: 0, data: data! })
 }
 
 writePrefix output: mut [UInt8; ~], random: [UInt8; 32], sessionId: [UInt8] -> Unit {
@@ -591,13 +691,8 @@ impl RetrySelection {
                 replacement -> when {
                     Some(share) {
                         share.group == group -> unless { Result<Option<Extension>, Int>.Err(47) -> return }
-                        share.key -> len => size
-                        size >= 1 and size <= 65_529
-                            -> unless { Result<Option<Extension>, Int>.Err(80) -> return }
-                        [UInt8; ~] => data!
-                        data! -> write16(UInt16(size + 4))
-                        data! -> writeShare(share)
-                        Result<Option<Extension>, Int>.Ok(Option<Extension>.Some(Extension { kind: 51, data: data! }))
+                        share -> singleClientShare? => extension
+                        Result<Option<Extension>, Int>.Ok(Option<Extension>.Some(extension))
                     }
                     None { Result<Option<Extension>, Int>.Err(47) }
                 }
