@@ -6,12 +6,15 @@ import std.crypto.sha256 as sha256
 import std.crypto.sha512 as sha512
 import std.crypto.tls13_hkdf as hkdf
 import std.crypto.tls13_keys as keys256
+import std.net.tls.framing as framing
 import std.net.tls.record as record
 
 public enum Error {
     SharedSecretLength
     TranscriptHashLength
     TrafficSecretLength
+    VerifyDataLength
+    VerifyDataMismatch
 }
 
 public struct TrafficSecrets {
@@ -63,6 +66,11 @@ impl [UInt8] {
         hasher! -> finish -> copyBytes
     }
 
+    public retryMessageHash: self, suite: record.Suite -> Result<[UInt8; ~], Int> {
+        self -> transcriptHash(suite) => hash
+        UInt8(254) -> framing.encodeHandshake(hash)
+    }
+
     public handshake: self, suite: record.Suite, helloHash: [UInt8] -> Result<HandshakeSecrets, Error> {
         (self -> len) == 32 -> unless { Result<HandshakeSecrets, Error>.Err(Error.SharedSecretLength) -> return }
         suite -> hashLength => size
@@ -91,6 +99,21 @@ impl [UInt8] {
         }
         self -> keys256.finishedVerifyDataFromHash(hash) -> copyBytes => verifyData
         Result<[UInt8; ~], Error>.Ok(verifyData)
+    }
+
+    public verifyFinished: self, suite: record.Suite, hash: [UInt8], received: [UInt8] -> Result<Unit, Error> {
+        (received -> len) == (suite -> hashLength)
+            -> unless { Result<Unit, Error>.Err(Error.VerifyDataLength) -> return }
+        self -> finished(suite, hash)? => expected
+        0 => difference!
+        0 => index!
+        index! < (expected -> len) -> while {
+            Int(expected[index!]) - Int(received[index!]) => delta
+            difference! + delta * delta => difference!
+            index! + 1 => index!
+        }
+        difference! == 0 -> unless { Result<Unit, Error>.Err(Error.VerifyDataMismatch) -> return }
+        Result<Unit, Error>.Ok
     }
 }
 
