@@ -2813,7 +2813,13 @@ using SHA-256 or SHA-384 as selected by the cipher suite. A 32-byte
 X25519 or P-256 shared secret and the transcript hash through ServerHello
 produce the two handshake traffic secrets. `finished` derives the verify
 data from the current transcript hash and the sender's handshake traffic
-secret. `HandshakeSecrets.application` consumes the handshake state and
+secret. `verifyFinished` checks that the received body has the negotiated
+hash length and compares every byte against the derived data before
+reporting a mismatch. For HelloRetryRequest, `retryMessageHash` hashes
+the entire first ClientHello handshake message (including its handshake
+header but not any record header) and returns the synthetic `message_hash`
+handshake message that replaces it at the start of the transcript.
+`HandshakeSecrets.application` consumes the handshake state and
 derives the two application traffic secrets from the transcript hash through
 server Finished. Hash and traffic-secret lengths must match the suite.
 `std.net.tls.hello` decodes and encodes TLS 1.3 ClientHello and ServerHello

@@ -3,7 +3,7 @@ import std.net.tls.keys as keys
 import std.net.tls.record as record
 
 matches bytes: [UInt8], expected: Text -> Bool {
-    hex.lower() -> encode(bytes, 96) -> when {
+    hex.lower() -> encode(bytes, Int(expected -> len)) -> when {
         Ok(encoded) {
             (encoded -> len) == Int(expected -> len) -> unless { false -> return }
             0 => index!
@@ -18,8 +18,19 @@ matches bytes: [UInt8], expected: Text -> Bool {
     }
 }
 
+showCheck passed: Bool, label: Text -> Unit uses Console {
+    passed -> if { "$label: PASS" -> println } else { "$label: FAIL" -> println }
+}
+
 show bytes: [UInt8], expected: Text, label: Text -> Unit uses Console {
-    bytes -> matches(expected) -> if { "$label: PASS" -> println } else { "$label: FAIL" -> println }
+    bytes -> matches(expected) -> showCheck(label)
+}
+
+checkRetry transcript: [UInt8], suite: record.Suite, expected: Text -> Unit uses Console {
+    transcript -> keys.retryMessageHash(suite) -> when {
+        Ok(wire) { wire -> show(expected, "retry message_hash") }
+        Err(error) { false -> showCheck("retry message_hash") }
+    }
 }
 
 check suite: record.Suite, hello: Text, clientHandshake: Text, serverHandshake: Text, finished: Text, clientApplication: Text, serverApplication: Text -> Result<Unit, keys.Error> uses Console {
@@ -37,8 +48,34 @@ check suite: record.Suite, hello: Text, clientHandshake: Text, serverHandshake: 
     secrets.traffic.server -> show(serverHandshake, "server handshake")
     [UInt8('a'), 'u', 't', 'h', 'e', 'n', 't', 'i', 'c', 'a', 't', 'e'] => authenticationTranscript
     authenticationTranscript -> keys.transcriptHash(suite) => beforeFinished
-    secrets.traffic.server -> keys.finished(suite, beforeFinished)? => verifyData
-    verifyData -> show(finished, "finished")
+    secrets.traffic.server -> keys.finished(suite, beforeFinished)? => verifyData!
+    verifyData! -> show(finished, "finished")
+    secrets.traffic.server -> keys.verifyFinished(suite, beforeFinished, verifyData!) -> when {
+        Ok { true -> showCheck("accept Finished") }
+        Err(error) { false -> showCheck("accept Finished") }
+    }
+    (verifyData! -> len) - 1 => last
+    UInt8((Int(verifyData![last]) + 1) % 256) => verifyData![last]
+    UInt8((Int(verifyData![0]) + 255) % 256) => verifyData![0]
+    secrets.traffic.server -> keys.verifyFinished(suite, beforeFinished, verifyData!) -> when {
+        Ok { false -> showCheck("reject changed Finished") }
+        Err(error) {
+            error -> when {
+                VerifyDataMismatch { true -> showCheck("reject changed Finished") }
+                else { false -> showCheck("reject changed Finished") }
+            }
+        }
+    }
+    [UInt8; ~] => empty
+    secrets.traffic.server -> keys.verifyFinished(suite, beforeFinished, empty) -> when {
+        Ok { false -> showCheck("reject empty Finished") }
+        Err(error) {
+            error -> when {
+                VerifyDataLength { true -> showCheck("reject empty Finished") }
+                else { false -> showCheck("reject empty Finished") }
+            }
+        }
+    }
     [UInt8('f'), 'i', 'n', 'i', 's', 'h', 'e', 'd'] => finishedTranscript
     finishedTranscript -> keys.transcriptHash(suite) => afterFinished
     secrets -> application(afterFinished)? => traffic
@@ -79,6 +116,11 @@ rejectLengths: -> Unit uses Console {
 }
 
 main {
+    [UInt8(1), 0, 0, 5, 'h', 'e', 'l', 'l', 'o'] => transcript
+    checkRetry(transcript, record.Suite.Aes128GcmSha256,
+    "fe00002031d2d0dec01f745d03f3e0276770808a07addbba7d513d89c9bc1700f3c1ea65")
+    checkRetry(transcript, record.Suite.Aes256GcmSha384,
+    "fe00003067438f10641633de8cdfb35c6bd59752eec0893864a2f2e0dee1cf5b8f121170252f51eee49ceb3b98ed59dd543eefa2")
     check(record.Suite.Aes128GcmSha256,
     "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824",
     "3880495558367311dfeed5ade48f246091afb29edb63126d6768a6293574b11c",
