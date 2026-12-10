@@ -5576,10 +5576,30 @@ emitDiagnosticSnapshotCall nodeIndex: Int, ownerIndex: Int, context: ref emitter
         process.exit(1)
     }
     "snap$(nodeIndex -> valueNameId(state))_output" -> emitMutableBorrowPlace(outputParameter, outputIndex, ownerIndex, context, state)
+    node.operand0 -> aggregateValueIndex(context, state) => receiver
+    context.ir[receiver] -> referenceValueTypeId(context, state) => referencedSession
+    receiver -> referenceParameterValueIsMaterialized(ownerIndex, context, state) => receiverLoaded
+    referencedSession >= 0 and not receiverLoaded
+        -> if {
+            "  %snap$(nodeIndex -> valueNameId(state))_receiver = load " -> print
+            referencedSession -> writeAggregateFieldTypeId(context, state)
+            ", ptr " -> print
+            ownerIndex -> writeForwardedReferenceValue(receiver, context, state)
+            ", align $(context.typeAligns[referencedSession])" -> println
+        }
     "  %snap$(nodeIndex -> valueNameId(state))_token = extractvalue " -> print
-    context.ir[node.operand0] -> writeIrType(context, state)
-    " " -> print
-    node.operand0 -> writeValue(ownerIndex, context, state)
+    referencedSession >= 0 -> if {
+        referencedSession -> writeAggregateFieldTypeId(context, state)
+        receiverLoaded -> if {
+            " %v$(receiver -> valueNameId(state))" -> print
+        } else {
+            " %snap$(nodeIndex -> valueNameId(state))_receiver" -> print
+        }
+    } else {
+        context.ir[receiver] -> writeIrType(context, state)
+        " " -> print
+        receiver -> writeValue(ownerIndex, context, state)
+    }
     ", 0" -> println
     "  %snap$(nodeIndex -> valueNameId(state))_session = inttoptr i64 %snap$(nodeIndex -> valueNameId(state))_token to ptr" -> println
     "snap$(nodeIndex -> valueNameId(state))_count" -> emitDiagnosticRecordLoad("snap$(nodeIndex -> valueNameId(state))_session", 16, "i64")

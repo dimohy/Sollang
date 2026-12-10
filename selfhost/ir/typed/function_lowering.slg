@@ -1438,6 +1438,16 @@ planGenericCallsWithTemplates nodes: ref [TypedIrNode; ~], prepared: ref semanti
                             (call -> resolvedDeclaredRuntimeOpcode(prepared)) == -325
                                 -> if { argument -> canonicalTaskArgumentType(nodes, types) => actualTypeId! }
                             actualTypeId! != argument.typeId -> if { true => argumentIdentityChanged! }
+                            # A readonly receiver can be read through a reference.
+                            # Specialize the declared value type, keeping the
+                            # reference on the argument node for the ABI load.
+                            argumentOrdinal! == 0 and function.operand1 >= 0
+                                -> if {
+                                    nodes[function.operand1] => receiver
+                                    types -> typeIds.materializedReadTypeId(actualTypeId!) => valueType
+                                    receiver.flags % 4 == 0 and valueType == receiver.typeId
+                                        -> if { valueType => actualTypeId! }
+                                }
                             actuals! -> push(actualTypeId!)
                             argumentOrdinal! == 0 -> if {
                                 call.operand1 => argumentIndex!

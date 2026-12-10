@@ -653,7 +653,7 @@ internal sealed partial class LlvmEmitter
                 HasOwnershipFlag: _borrowedOwnedTransferFlags.ContainsKey(name)));
         }
         foreach (var hidden in _asyncHiddenScopes.Concat(
-                     _asyncScopeSnapshots.Select(scope => new AsyncHiddenScope(scope, []))))
+                     _asyncScopeSnapshots.Select(scope => new AsyncHiddenScope(scope, [], OwnsBindings: false))))
         {
             foreach (var (name, value) in hidden.Scope.Locals)
             {
@@ -672,9 +672,12 @@ internal sealed partial class LlvmEmitter
                 bindings.AddRange(hidden.Mirrors
                     .Where(scope => AsyncScopeSharesBinding(hidden.Scope, name, scope, name))
                     .Select(scope => CaptureAsyncScopeBinding(scope, name)));
-                var owns = hidden.Scope.BorrowedOwnedTransferFlags.ContainsKey(name)
-                    || (!hidden.Scope.BorrowedOwnedLocals.Contains(name)
-                        && !hidden.Scope.BorrowedMutableLocals.Contains(name));
+                // Lexical snapshots are needed to restore sibling paths. Their
+                // values may already have moved on the path that suspended.
+                var owns = hidden.OwnsBindings
+                    && (hidden.Scope.BorrowedOwnedTransferFlags.ContainsKey(name)
+                        || (!hidden.Scope.BorrowedOwnedLocals.Contains(name)
+                            && !hidden.Scope.BorrowedMutableLocals.Contains(name)));
                 var existing = spillPlans.FindIndex(plan =>
                     AsyncSpillSharesBinding(plan, hidden.Scope, name, value, mutable));
                 if (existing >= 0)
@@ -2154,7 +2157,8 @@ internal sealed partial class LlvmEmitter
         string? ScalarSlot, string? StructSlot, MutableContainerSlot? ContainerSlot,
         string? OwnershipFlag);
 
-    private sealed record AsyncHiddenScope(LocalScope Scope, IReadOnlyList<LocalScope> Mirrors);
+    private sealed record AsyncHiddenScope(
+        LocalScope Scope, IReadOnlyList<LocalScope> Mirrors, bool OwnsBindings = true);
 
     private readonly Stack<AsyncHiddenScope> _asyncHiddenScopes = new();
 
