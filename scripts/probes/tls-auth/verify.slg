@@ -54,6 +54,57 @@ reject body: [UInt8], label: Text -> Unit uses Console {
     }
 }
 
+equal left: [UInt8], right: [UInt8] -> Bool {
+    (left -> len) == (right -> len) -> unless { false -> return }
+    0 => index!
+    index! < (left -> len) -> while {
+        left[index!] == right[index!] -> unless { false -> return }
+        index! + 1 => index!
+    }
+    true
+}
+
+checkCertificate body: [UInt8] -> Result<Unit, Int> uses Console {
+    body -> auth.decodeCertificate(2)? => message
+    (message.requestContext -> len) == 1 and message.requestContext[0] == 77
+        and (message.entries -> len) == 2 and (message.entries[0].der -> len) == 2
+        and (message.entries[1].der -> len) == 1 and (message.entries[0].extensions -> len) == 1
+        and message.entries[0].extensions[0].kind == 64_010
+        and message.entries[0].extensions[0].data[0] == 77 => restored
+    restored -> show("preserve ordered certificates and extensions")
+    message -> encode? => encoded
+    equal(body, encoded) -> show("Certificate exact bytes")
+    Result<Unit, Int>.Ok
+}
+
+badCertificate body: [UInt8], limit: Int, expected: Int, label: Text -> Unit uses Console {
+    body -> auth.decodeCertificate(limit) -> when {
+        Ok(decoded) { false -> show(label) }
+        Err(alert) { (alert == expected) -> show(label) }
+    }
+}
+
+certificateCases: -> Unit uses Console {
+    [UInt8(1), 77, 0, 0, 18, 0, 0, 2, 48, 0, 0, 5, 250, 10, 0, 1, 77, 0, 0, 1, 48, 0, 0] => chain!
+    checkCertificate(chain!) -> when {
+        Ok {}
+        Err(alert) { false -> show("Certificate round trip") }
+    }
+    badCertificate(chain!, 1, 42, "reject certificate count over limit")
+    6 => chain![11]
+    badCertificate(chain!, 2, 50, "reject malformed certificate extension vector")
+    5 => chain![11]
+    19 => chain![4]
+    badCertificate(chain!, 2, 50, "reject incorrect certificate list size")
+    [UInt8(4), 77, 0, 0] => badContext
+    badCertificate(badContext, 1, 50, "reject truncated request context")
+    [UInt8(0), 0, 0, 0] => emptyChain
+    emptyChain -> auth.decodeCertificate(0) -> when {
+        Ok(decoded) { ((decoded.entries -> len) == 0) -> show("accept structurally empty certificate list") }
+        Err(alert) { false -> show("accept structurally empty certificate list") }
+    }
+}
+
 main {
     [UInt8(127); 32] => sha256
     [UInt8(173); 48] => sha384
@@ -80,4 +131,5 @@ main {
         Ok(body) { false -> show("refuse empty signature on encode") }
         Err(alert) { (alert == 80) -> show("refuse empty signature on encode") }
     }
+    certificateCases()
 }

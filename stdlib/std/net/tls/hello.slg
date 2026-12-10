@@ -71,18 +71,20 @@ unique seen: mut [UInt32; 2_048], kind: UInt16 -> Bool {
     true
 }
 
-parseExtensions bytes: [UInt8], offset: Int -> Result<[Extension; ~], Int> {
-    (bytes -> len) - offset >= 2 -> unless { Result<[Extension; ~], Int>.Err(50) -> return }
+public decodeExtensions bytes: [UInt8], offset: Int, end: Int -> Result<[Extension; ~], Int> {
+    offset >= 0 and end >= offset and end <= (bytes -> len)
+        -> unless { Result<[Extension; ~], Int>.Err(50) -> return }
+    end - offset >= 2 -> unless { Result<[Extension; ~], Int>.Err(50) -> return }
     read16(bytes, offset) => length
     offset + 2 => cursor!
-    cursor! + Int(length) == (bytes -> len) -> unless { Result<[Extension; ~], Int>.Err(50) -> return }
+    end - cursor! == Int(length) -> unless { Result<[Extension; ~], Int>.Err(50) -> return }
     [UInt32(0); 2_048] => seen!
     [Extension; ~] => extensions!
-    cursor! < (bytes -> len) -> while {
-        (bytes -> len) - cursor! >= 4 -> unless { Result<[Extension; ~], Int>.Err(50) -> return }
+    cursor! < end -> while {
+        end - cursor! >= 4 -> unless { Result<[Extension; ~], Int>.Err(50) -> return }
         read16(bytes, cursor!) => kind
         read16(bytes, cursor! + 2) => size
-        (bytes -> len) - cursor! - 4 >= Int(size) -> unless { Result<[Extension; ~], Int>.Err(50) -> return }
+        end - cursor! - 4 >= Int(size) -> unless { Result<[Extension; ~], Int>.Err(50) -> return }
         seen! -> unique(kind) -> unless { Result<[Extension; ~], Int>.Err(47) -> return }
         copyRange(bytes, cursor! + 4, Int(size)) => data
         extensions! -> push(Extension { kind: kind, data: data })
@@ -91,7 +93,7 @@ parseExtensions bytes: [UInt8], offset: Int -> Result<[Extension; ~], Int> {
     Result<[Extension; ~], Int>.Ok(extensions!)
 }
 
-encodeExtensions extensions: [Extension] -> Result<[UInt8; ~], Int> {
+public encodeExtensions extensions: [Extension] -> Result<[UInt8; ~], Int> {
     [UInt32(0); 2_048] => seen!
     [UInt8; ~] => output!
     0 => index!
@@ -141,7 +143,7 @@ impl [UInt8] {
             -> unless {
                 Result<ClientHello, Int>.Err(47) -> return
             }
-        parseExtensions(self, compressionOffset + 2)? => extensions
+        decodeExtensions(self, compressionOffset + 2, self -> len)? => extensions
         [UInt16; ~] => suites!
         suiteOffset + 2 => position!
         position! < compressionOffset -> while {
@@ -165,7 +167,7 @@ impl [UInt8] {
         35 + sessionLength => suiteOffset
         (self -> len) - suiteOffset >= 3 -> unless { Result<ServerHello, Int>.Err(50) -> return }
         self[suiteOffset + 2] == 0 -> unless { Result<ServerHello, Int>.Err(47) -> return }
-        parseExtensions(self, suiteOffset + 3)? => extensions
+        decodeExtensions(self, suiteOffset + 3, self -> len)? => extensions
         copyRange(self, 35, sessionLength) => sessionId
         Result<ServerHello, Int>.Ok(ServerHello {
             random: readRandom(self)
