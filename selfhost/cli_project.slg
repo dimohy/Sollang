@@ -1,6 +1,9 @@
 namespace sollang.compiler.cli_project
 
 import sollang.compiler.project
+import sollang.compiler.cli_git as git
+import sollang.compiler.cli_package_cache as cache
+import sollang.compiler.cli_registry as registry
 import sollang.compiler.manifest_diagnostics as manifestDiagnostics
 import sollang.compiler.package_versions as versions
 import sollang.compiler.source_root as sourceRoot
@@ -186,34 +189,88 @@ cycleDiagnostic current: Int, parents: [Int; ~], names: [path.Path; ~], storage:
     source -> slice(0, source -> len) -> materialize(storage)
 }
 
-# Appends every transitive path-dependency source closure once.
-# Status: 0 valid, 20 non-path dependency, 21 invalid dependency manifest,
-# 22 dependency does not expose its same-named product,
-# 24 dependency cycle, 25 dependency/project name mismatch,
-# 26 dependency version requirement mismatch, 27 canonical-path query,
-# 28 dependency manifest open, 29 dependency manifest syntax.
-public resolvePathGraph option: Text, sources: mut [path.Path; ~], packageManifests: mut [path.Path; ~], packageNames: mut [path.Path; ~], packageVersions: mut [path.Path; ~], style: path.Style, diagnosticStorage: mut Arena -> PathGraphResult uses File {
+localPackageOrigin style: path.Style -> project.PackageOrigin {
+    project.PackageOrigin { tree: "" -> path.fromText(style), source: "" -> path.fromText(style), checksum: "" -> path.fromText(style) }
+}
+
+copyPackageOrigin origin: ref project.PackageOrigin, style: path.Style -> project.PackageOrigin {
+    project.PackageOrigin { tree: origin.tree -> pathText -> path.fromText(style), source: origin.source -> pathText -> path.fromText(style), checksum: origin.checksum -> pathText -> path.fromText(style) }
+}
+
+public struct PackageGraphOptions {
+    public cacheDirectory: Text
+    public allowVersioned: Bool
+    public useExistingLock: Bool
+    public locked: Bool
+}
+
+pathGraphOptions: -> PackageGraphOptions => PackageGraphOptions {
+    cacheDirectory: ""
+    allowVersioned: false
+    useExistingLock: false
+    locked: false
+}
+
+prepareDependencyCache root: Text, style: path.Style -> Result<path.Path, Text> uses File {
+    root -> path.fromText(style) => base
+    ".sollang" -> path.fromText(style) => stateName
+    "dependencies" -> path.fromText(style) => dependenciesName
+    base -> joinDiscovered(stateName) => stateDirectory
+    stateDirectory -> joinDiscovered(dependenciesName) => dependencyCache
+    stateDirectory -> pathText => stateDirectoryText
+    dependencyCache -> pathText => cacheRootText
+    stateDirectoryText -> cache.prepareCacheRoot(cacheRootText, style)
+        -> unless { Result<path.Path, Text>.Err("cannot prepare the dependency cache") -> return }
+    Result<path.Path, Text>.Ok(dependencyCache)
+}
+
+resolveGitDependency location: Text, revision: Text, cacheRoot: Text, style: path.Style -> Result<project.PackageOrigin, Text> uses File, Process {
+    Arena(0) => revisionStorage!
+    revision -> git.canonicalRevision(revisionStorage!) => commit
+    git.GitRequest { location: location, revision: commit, cacheRoot: cacheRoot, style: style }
+        -> git.materializePackage -> when {
+            Err(error) { Result<project.PackageOrigin, Text>.Err(error) }
+            Ok(resolved) {
+                Arena(0) => sourceStorage!
+                "git:$location#$commit" -> materialize(sourceStorage!) => identity
+                Arena(0) => digestStorage!
+                resolved.checksum -> cache.checksumText(digestStorage!) => digest
+                resolved.directory -> pathText => tree
+                Result<project.PackageOrigin, Text>.Ok(project.PackageOrigin { tree: tree -> path.fromText(style), source: identity -> path.fromText(style), checksum: digest -> path.fromText(style) })
+            }
+        }
+}
+
+public resolvePathGraph option: Text, sources: mut [path.Path; ~], packageManifests: mut [path.Path; ~], packageNames: mut [path.Path; ~], packageVersions: mut [path.Path; ~], style: path.Style, diagnosticStorage: mut Arena -> PathGraphResult uses File, Process {
     [path.Path; ~] => members
     [Int; ~] => order
-    option -> resolvePathGraphCore(members, order, sources, packageManifests, packageNames, packageVersions, true, style, diagnosticStorage)
+    [project.PackageOrigin; ~] => origins!
+    option -> resolvePathGraphCore(members, order, sources, packageManifests, packageNames, packageVersions, origins!, pathGraphOptions(), true, style, diagnosticStorage)
 }
 
-public resolveWorkspacePathGraph option: Text, members: ref [path.Path; ~], order: [Int; ~], sources: mut [path.Path; ~], packageManifests: mut [path.Path; ~], packageNames: mut [path.Path; ~], packageVersions: mut [path.Path; ~], style: path.Style, diagnosticStorage: mut Arena -> PathGraphResult uses File {
-    option -> resolvePathGraphCore(members, order, sources, packageManifests, packageNames, packageVersions, true, style, diagnosticStorage)
+public resolveWorkspacePathGraph option: Text, members: ref [path.Path; ~], order: [Int; ~], sources: mut [path.Path; ~], packageManifests: mut [path.Path; ~], packageNames: mut [path.Path; ~], packageVersions: mut [path.Path; ~], style: path.Style, diagnosticStorage: mut Arena -> PathGraphResult uses File, Process {
+    [project.PackageOrigin; ~] => origins!
+    option -> resolvePathGraphCore(members, order, sources, packageManifests, packageNames, packageVersions, origins!, pathGraphOptions(), true, style, diagnosticStorage)
 }
 
-public resolveWorkspaceGraph option: Text, members: ref [path.Path; ~], order: [Int; ~], packageManifests: mut [path.Path; ~], packageNames: mut [path.Path; ~], packageVersions: mut [path.Path; ~], style: path.Style, diagnosticStorage: mut Arena -> PathGraphResult uses File {
+public resolveWorkspaceGraph option: Text, members: ref [path.Path; ~], order: [Int; ~], packageManifests: mut [path.Path; ~], packageNames: mut [path.Path; ~], packageVersions: mut [path.Path; ~], style: path.Style, diagnosticStorage: mut Arena -> PathGraphResult uses File, Process {
     [path.Path; ~] => sources!
-    option -> resolvePathGraphCore(members, order, sources!, packageManifests, packageNames, packageVersions, false, style, diagnosticStorage)
+    [project.PackageOrigin; ~] => origins!
+    option -> resolvePathGraphCore(members, order, sources!, packageManifests, packageNames, packageVersions, origins!, pathGraphOptions(), false, style, diagnosticStorage)
 }
 
-public resolveGraph option: Text, packageManifests: mut [path.Path; ~], packageNames: mut [path.Path; ~], packageVersions: mut [path.Path; ~], style: path.Style, diagnosticStorage: mut Arena -> PathGraphResult uses File {
+public resolveGraph option: Text, packageManifests: mut [path.Path; ~], packageNames: mut [path.Path; ~], packageVersions: mut [path.Path; ~], style: path.Style, diagnosticStorage: mut Arena -> PathGraphResult uses File, Process {
     [path.Path; ~] => members
     [Int; ~] => order
     option -> resolveWorkspaceGraph(members, order, packageManifests, packageNames, packageVersions, style, diagnosticStorage)
 }
 
-resolvePathGraphCore option: Text, workspaceMembers: ref [path.Path; ~], workspaceOrder: [Int; ~], sources: mut [path.Path; ~], packageManifests: mut [path.Path; ~], packageNames: mut [path.Path; ~], packageVersions: mut [path.Path; ~], collectSources: Bool, style: path.Style, diagnosticStorage: mut Arena -> PathGraphResult uses File {
+public resolvePackageGraph option: Text, members: ref [path.Path; ~], order: [Int; ~], packageManifests: mut [path.Path; ~], packageNames: mut [path.Path; ~], packageVersions: mut [path.Path; ~], origins: mut [project.PackageOrigin; ~], options: PackageGraphOptions, style: path.Style, diagnosticStorage: mut Arena -> PathGraphResult uses File, Process {
+    [path.Path; ~] => sources!
+    option -> resolvePathGraphCore(members, order, sources!, packageManifests, packageNames, packageVersions, origins, options, false, style, diagnosticStorage)
+}
+
+resolvePathGraphCore option: Text, workspaceMembers: ref [path.Path; ~], workspaceOrder: [Int; ~], sources: mut [path.Path; ~], packageManifests: mut [path.Path; ~], packageNames: mut [path.Path; ~], packageVersions: mut [path.Path; ~], packageOrigins: mut [project.PackageOrigin; ~], options: PackageGraphOptions, collectSources: Bool, style: path.Style, diagnosticStorage: mut Arena -> PathGraphResult uses File, Process {
     [path.Path; ~] => manifests!
     0 => status!
     option -> normalizedManifestOwnedPath(style) -> when {
@@ -235,8 +292,9 @@ resolvePathGraphCore option: Text, workspaceMembers: ref [path.Path; ~], workspa
     actualNames! -> push("" -> path.fromText(style))
     [Bool; ~] => visited!
     visited! -> push(false)
-    [Int; ~] => queuedSourceKinds!
-    queuedSourceKinds! -> push(1)
+    [project.PackageOrigin; ~] => queuedOrigins!
+    queuedOrigins! -> push(localPackageOrigin(style))
+    (options.cacheDirectory -> len) > 0 -> if { options.cacheDirectory } else { firstManifest -> directoryOf } => cacheBase
     [Int; ~] => pending!
     [Int; ~] => parents!
     parents! -> push(-1)
@@ -254,7 +312,7 @@ resolvePathGraphCore option: Text, workspaceMembers: ref [path.Path; ~], workspa
                 canonicalManifests! -> push(memberManifest -> path.fromText(style))
                 actualNames! -> push("" -> path.fromText(style))
                 visited! -> push(false)
-                queuedSourceKinds! -> push(1)
+                queuedOrigins! -> push(localPackageOrigin(style))
                 parents! -> push(-1)
                 expectedNames! -> push("" -> path.fromText(style))
                 requirements! -> push("" -> path.fromText(style))
@@ -268,7 +326,6 @@ resolvePathGraphCore option: Text, workspaceMembers: ref [path.Path; ~], workspa
         -> while {
             pending! -> take((pending! -> len) - 1) => nextEntry
             nextEntry => processed!
-            queuedSourceKinds![processed!] != 1 -> if { 20 => status! }
             status! == 0 -> if {
                 manifests![processed!] -> pathText => queuedManifestText
                 queuedManifestText -> path.fromText(style) => manifestPath
@@ -411,6 +468,7 @@ resolvePathGraphCore option: Text, workspaceMembers: ref [path.Path; ~], workspa
                             packageNames -> push(packageName -> path.fromText(style))
                             source -> spanText(parsed.version) => packageVersion
                             packageVersions -> push(packageVersion -> path.fromText(style))
+                            packageOrigins -> push(queuedOrigins![processed!] -> copyPackageOrigin(style))
                         }
 
                         collectSources and status! == 0 and not skipCurrent! and processed! > 0
@@ -435,64 +493,70 @@ resolvePathGraphCore option: Text, workspaceMembers: ref [path.Path; ~], workspa
                         status! == 0 and not skipCurrent! and dependencyCursor! >= 0
                             -> while {
                                 order[dependencyCursor!] => dependencyIndex
-                                validatedDependencySources![dependencyIndex].kind != 1
+                                validatedDependencySources![dependencyIndex].kind => sourceKind
+                                validatedDependencySources![dependencyIndex].normalized -> file.borrowBytes => normalizedSource
+                                normalizedSource -> slice(0, normalizedSource -> len) => location
+                                source -> spanText(parsed.dependencies[dependencyIndex].name) => dependencyName
+                                parsed.dependencies[dependencyIndex].version => requirementSpan
+                                requirementSpan.length > 0 -> if {
+                                    source -> spanText(requirementSpan)
+                                } else { "*" } => dependencyRequirement
+                                options.allowVersioned and (sourceKind == 2 or sourceKind == 3)
                                     -> if {
-                                        manifests! -> len => entryIndex
-                                        pending! -> push(entryIndex)
-                                        validatedDependencySources![dependencyIndex].normalized -> file.borrowBytes => normalizedSource
-                                        normalizedSource -> slice(0, normalizedSource -> len) => sourceText
-                                        manifests! -> push(sourceText -> path.fromText(style))
-                                        canonicalManifests! -> push(sourceText -> path.fromText(style))
-                                        actualNames! -> push("" -> path.fromText(style))
-                                        visited! -> push(false)
-                                        queuedSourceKinds! -> push(validatedDependencySources![dependencyIndex].kind)
-                                        parents! -> push(processed!)
-                                        source -> spanText(parsed.dependencies[dependencyIndex].name) => dependencyName
-                                        expectedNames! -> push(dependencyName -> path.fromText(style))
-                                        parsed.dependencies[dependencyIndex].version.length > 0
-                                            -> if {
-                                                source -> spanText(parsed.dependencies[dependencyIndex].version)
-                                            } else { "*" } => dependencyRequirement
-                                        requirements! -> push(dependencyRequirement -> path.fromText(style))
-                                    } else {
-                                        validatedDependencySources![dependencyIndex].normalized -> file.borrowBytes => normalizedSource
-                                        normalizedSource -> slice(0, normalizedSource -> len) => dependencyDirectory
-                                        dependencyDirectory -> manifestOwnedPath(style) -> when {
-                                            Ok(dependencyManifest) {
-                                                Result<path.Path, Text>.Ok(dependencyManifest) -> when {
-                                                    Ok(normalized) {
-                                                        normalized -> pathText => dependencyManifestText
-                                                        manifests! -> len => entryIndex
-                                                        pending! -> push(entryIndex)
-                                                        manifests! -> push(dependencyManifestText -> path.fromText(style))
-                                                        canonicalManifests! -> push(dependencyManifestText -> path.fromText(style))
-                                                        actualNames! -> push("" -> path.fromText(style))
-                                                        visited! -> push(false)
-                                                        queuedSourceKinds! -> push(1)
-                                                        parents! -> push(processed!)
-                                                        source -> spanText(parsed.dependencies[dependencyIndex].name) => dependencyName
-                                                        expectedNames! -> push(dependencyName -> path.fromText(style))
-                                                        parsed.dependencies[dependencyIndex].version.length > 0
-                                                            -> if {
-                                                                source -> spanText(parsed.dependencies[dependencyIndex].version)
-                                                            } else {
-                                                                "*"
-                                                            } => dependencyRequirement
-                                                        requirements! -> push(dependencyRequirement -> path.fromText(style))
-                                                        unitValue()
-                                                    }
-                                                    Err(_) {
-                                                        27 => status!
-                                                        unitValue()
-                                                    }
+                                        cacheBase -> prepareDependencyCache(style) -> when {
+                                            Err(error) { Result<project.PackageOrigin, Text>.Err(error) }
+                                            Ok(cacheRoot) {
+                                                cacheRoot -> pathText => cacheDirectory
+                                                sourceKind == 2 -> if {
+                                                    source -> spanText(parsed.dependencies[dependencyIndex].revision) => revision
+                                                    location -> resolveGitDependency(revision, cacheDirectory, style)
+                                                } else {
+                                                    registry.Request { name: dependencyName, location: location, requirement: dependencyRequirement, root: cacheBase, useLock: options.useExistingLock, locked: options.locked, style: style }
+                                                        -> registry.materializeRegistry(cacheDirectory)
                                                 }
                                             }
-                                            Err(_) {
-                                                27 => status!
-                                                unitValue()
+                                        } -> when {
+                                            Ok(value) { value }
+                                            Err(error) {
+                                                "cannot resolve dependency '$dependencyName': $error" -> materialize(diagnosticStorage) => message
+                                                PathGraphResult { status: 20, manifestStatus: 0, parserDiagnostic: manifestDiagnostics.none(), validationKind: 0, validationProductIndex: -1, validationDependencyIndex: dependencyIndex, diagnostic: message, nativeFailure: DependencyPathFailure.None, normalizationError: "" } -> return
                                             }
                                         }
+                                    } else {
+                                        sourceKind != 1 -> if { 20 => status! }
+                                        queuedOrigins![processed!] -> copyPackageOrigin(style)
+                                    } => dependencyOrigin
+                                status! == 0 -> if {
+                                    dependencyOrigin.tree -> pathText => tree
+                                    sourceKind != 1 -> if { tree } else { location } => dependencyDirectory
+                                    sourceKind == 1 and (tree -> len) > 0
+                                        -> if {
+                                            dependencyDirectory -> path.fromText(style) => candidate
+                                            dependencyOrigin.tree -> containsLexically(candidate) -> when {
+                                                Ok(within) { within }
+                                                Err(_) { false }
+                                            } -> unless {
+                                                "path dependency escapes its package source tree: $dependencyDirectory" -> materialize(diagnosticStorage) => message
+                                                PathGraphResult { status: 27, manifestStatus: 0, parserDiagnostic: manifestDiagnostics.none(), validationKind: 0, validationProductIndex: -1, validationDependencyIndex: dependencyIndex, diagnostic: message, nativeFailure: DependencyPathFailure.None, normalizationError: "" } -> return
+                                            }
+                                        }
+                                    dependencyDirectory -> manifestOwnedPath(style) -> when {
+                                        Ok(dependencyManifest) {
+                                            dependencyManifest -> pathText => dependencyManifestText
+                                            manifests! -> len => entryIndex
+                                            pending! -> push(entryIndex)
+                                            manifests! -> push(dependencyManifestText -> path.fromText(style))
+                                            canonicalManifests! -> push(dependencyManifestText -> path.fromText(style))
+                                            actualNames! -> push("" -> path.fromText(style))
+                                            visited! -> push(false)
+                                            queuedOrigins! -> push(dependencyOrigin -> copyPackageOrigin(style))
+                                            parents! -> push(processed!)
+                                            expectedNames! -> push(dependencyName -> path.fromText(style))
+                                            requirements! -> push(dependencyRequirement -> path.fromText(style))
+                                        }
+                                        Err(_) { 27 => status! }
                                     }
+                                }
                                 dependencyCursor! - 1 => dependencyCursor!
                             }
                     }
@@ -503,7 +567,7 @@ resolvePathGraphCore option: Text, workspaceMembers: ref [path.Path; ~], workspa
     PathGraphResult { status: status!, manifestStatus: 0, parserDiagnostic: manifestDiagnostics.none(), validationKind: 0, validationProductIndex: -1, validationDependencyIndex: -1, diagnostic: "", nativeFailure: DependencyPathFailure.None, normalizationError: "" }
 }
 
-public appendDependencySources option: Text, sources: mut [path.Path; ~], style: path.Style, diagnosticStorage: mut Arena -> PathGraphResult uses File {
+public appendDependencySources option: Text, sources: mut [path.Path; ~], style: path.Style, diagnosticStorage: mut Arena -> PathGraphResult uses File, Process {
     [path.Path; ~] => packageManifests!
     [path.Path; ~] => packageNames!
     [path.Path; ~] => packageVersions!
@@ -678,17 +742,34 @@ sourceFailure kind: Int, sourceKind: Int, failure: DependencyPathFailure -> Depe
     DependencySourceValidation { kind: kind, sourceKind: sourceKind, normalized: [UInt8; ~], nativeFailure: failure }
 }
 
-# Registry local locations become file URIs; git local locations remain paths.
+gitWindowsAbsoluteLocation value: Text, style: path.Style -> Bool {
+    style -> when {
+        Posix { false }
+        Windows {
+            (value -> len) < 2 -> if { false -> return }
+            value -> byte(UIntSize(0)) => first
+            value -> byte(UIntSize(1)) => second
+            (first == 47 or first == 92) and (second == 47 or second == 92)
+                -> if { true -> return }
+            (value -> len) < 3 or second != 58 -> if { false -> return }
+            value -> byte(UIntSize(2)) => separator
+            (separator == 47 or separator == 92) and ((first >= 65 and first <= 90) or (first >= 97 and first <= 122))
+        }
+    }
+}
+
+# Registry local locations and absolute Windows Git locations use file URIs.
 localDependencySource value: Text, directory: Text, style: path.Style, registry: Bool, sourceKind: Int -> DependencySourceValidation {
     value -> fullDependencyPath(directory, style) -> when {
         Err(error) { sourceFailure(128, sourceKind, error) -> return }
         Ok(local) {
             local -> pathText => localText
             [UInt8; ~] => normalized!
-            not registry -> if {
-                localText -> appendSourceBytes(0, localText -> len, normalized!)
-                DependencySourceValidation { kind: 0, sourceKind: sourceKind, normalized: normalized!, nativeFailure: DependencyPathFailure.None } -> return
-            }
+            not registry and not (sourceKind == 2 and (value -> gitWindowsAbsoluteLocation(style)))
+                -> if {
+                    localText -> appendSourceBytes(0, localText -> len, normalized!)
+                    DependencySourceValidation { kind: 0, sourceKind: sourceKind, normalized: normalized!, nativeFailure: DependencyPathFailure.None } -> return
+                }
             [UInt8; ~] => pathBytes!
             UIntSize(0) => index!
             index! < (localText -> len) -> while {
@@ -700,19 +781,21 @@ localDependencySource value: Text, directory: Text, style: path.Style, registry:
                 Err(error) { sourceFailure(128, 3, DependencyPathFailure.FileUriEncoding(error)) -> return }
                 Ok(encoded) {
                     "file://" -> appendSourceBytes(0, 7, normalized!)
-                    (encoded -> len) > 0 and encoded[0] != '/' -> if { normalized! -> push('/') }
-                    0 => encodedIndex!
+                    (encoded -> len) >= 2 and encoded[0] == '/' and encoded[1] == '/' => unc
+                    not unc and (encoded -> len) > 0 and encoded[0] != '/'
+                        -> if { normalized! -> push('/') }
+                    unc -> if { 2 } else { 0 } => encodedIndex!
                     encodedIndex! < (encoded -> len) -> while {
                         normalized! -> push(encoded[encodedIndex!])
                         encodedIndex! + 1 => encodedIndex!
                     }
                 }
             }
-            (normalized! -> len) > 0 and normalized![(normalized! -> len) - 1] == '/'
+            registry and (normalized! -> len) > 0 and normalized![(normalized! -> len) - 1] == '/'
                 -> while {
                     normalized! -> take((normalized! -> len) - 1) => removed
                 }
-            DependencySourceValidation { kind: 0, sourceKind: 3, normalized: normalized!, nativeFailure: DependencyPathFailure.None } -> return
+            DependencySourceValidation { kind: 0, sourceKind: sourceKind, normalized: normalized!, nativeFailure: DependencyPathFailure.None } -> return
         }
     }
 }

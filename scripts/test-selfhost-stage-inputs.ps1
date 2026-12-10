@@ -18,7 +18,6 @@ $checkRuntime = -not [string]::IsNullOrWhiteSpace($Compiler)
 if ($checkRuntime) {
     $Compiler = (Resolve-Path -LiteralPath $Compiler -ErrorAction Stop).Path
     $ManagedCompiler = (Resolve-Path -LiteralPath $ManagedCompiler -ErrorAction Stop).Path
-    $clang = (Resolve-Path -LiteralPath (Join-Path $repo '.tools/llvm-22.1.8/bin/clang.exe') -ErrorAction Stop).Path
 }
 $output = [IO.Path]::GetFullPath($OutputDirectory)
 if (Test-Path -LiteralPath $output) { throw "test output already exists: $output" }
@@ -44,7 +43,7 @@ function Assert-StageInputRejection([string]$Name, [scriptblock]$Action) {
     try { & $Action | Out-Null } catch { $rejected = $true }
     Assert-StageInput $Name $rejected
 }
-$result = @{schemaVersion=1;status='running';completed=0;total=$(if ($checkRuntime) { 13 } else { 10 });checks=@();claimsStagePassed=$false}
+$result = @{schemaVersion=1;status='running';completed=0;total=$(if ($checkRuntime) { 15 } else { 12 });checks=@();claimsStagePassed=$false}
 try {
     $graph = Get-SelfhostStageCompilationInputs -RepositoryRoot $fixture -Jobs 4
     Assert-StageInput 'explicit-standard-library-mode' ($graph.EmissionArguments[0] -ceq 'windows-stdlib' -and $graph.EmissionArguments[1] -ceq (Join-Path $fixture 'stdlib'))
@@ -70,10 +69,39 @@ try {
         $tokens = $null
         $errors = $null
         $ast = [Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot $name), [ref]$tokens, [ref]$errors)
-        $resolver = @($ast.FindAll({param($node) $node -is [Management.Automation.Language.CommandAst] -and $node.GetCommandName() -ceq 'Get-SelfhostStageCompilationInputs'}, $true))
-        $emission = @($ast.FindAll({param($node) $node -is [Management.Automation.Language.MemberExpressionAst] -and $node.Member.Value -ceq 'EmissionArguments'}, $true))
-        Assert-StageInput ($name+'-consumes-resolved-command') ($errors.Count -eq 0 -and $resolver.Count -eq 1 -and $emission.Count -eq 1)
+        $mainInput = @($ast.FindAll({param($node)
+            $node -is [Management.Automation.Language.AssignmentStatementAst] -and
+            $node.Left -is [Management.Automation.Language.VariableExpressionAst] -and
+            $node.Left.VariablePath.UserPath -ceq 'stageCompilationInputs'
+        }, $true))
+        $resolver = @($mainInput | ForEach-Object {
+            $_.Right.FindAll({param($node)
+                $node -is [Management.Automation.Language.CommandAst] -and
+                $node.GetCommandName() -ceq 'Get-SelfhostStageCompilationInputs'
+            }, $true)
+        })
+        $emission = @($ast.FindAll({param($node)
+            $node -is [Management.Automation.Language.MemberExpressionAst] -and
+            $node.Member.Value -ceq 'EmissionArguments' -and
+            $node.Expression -is [Management.Automation.Language.VariableExpressionAst] -and
+            $node.Expression.VariablePath.UserPath -ceq 'stageCompilationInputs'
+        }, $true))
+        Assert-StageInput ($name+'-consumes-resolved-command') ($errors.Count -eq 0 -and $mainInput.Count -eq 1 -and $resolver.Count -eq 1 -and $emission.Count -eq 1)
     }
+    $windowsInputs = Get-SelfhostStageCompilationInputs -RepositoryRoot $repo -HostPlatform windows
+    $linuxInputs = Get-SelfhostStageCompilationInputs -RepositoryRoot $repo -HostPlatform linux
+    $windowsAdapters = @('windows_poll.slg', 'windows_processors.slg')
+    $linuxAdapters = @('linux_poll.slg', 'linux_processors.slg')
+    $expectedLinux = @(foreach ($path in $windowsInputs.CompilerSources) {
+        $index = [Array]::IndexOf($windowsAdapters, [IO.Path]::GetFileName($path))
+        if ($index -ge 0) { Join-Path (Split-Path -Parent $path) $linuxAdapters[$index] } else { $path }
+    })
+    Assert-StageInput 'linux-host-adapters-keep-source-order' (
+        $linuxInputs.EmissionArguments[0] -ceq 'linux-stdlib' -and
+        ($expectedLinux -join [char]10) -ceq ($linuxInputs.CompilerSources -join [char]10))
+    Assert-StageInput 'linux-host-adapters-are-fingerprinted' (
+        @($linuxInputs.FingerprintPaths | Where-Object { [IO.Path]::GetFileName($_) -in $linuxAdapters }).Count -eq 2 -and
+        @($linuxInputs.FingerprintPaths | Where-Object { [IO.Path]::GetFileName($_) -in $windowsAdapters }).Count -eq 0)
     if ($checkRuntime) {
         $runtimeFixture = Join-Path $output 'runtime-fixture'
         $runtimeManifests = Join-Path $runtimeFixture 'tests/Sollang.ExampleTests/Fixtures'
@@ -103,14 +131,19 @@ try {
         $managedRun = Invoke-StageInputProbe 'managed-run' $managedProgram @()
         Assert-StageInput 'managed-standard-library-reference' ($managedRun.ExitCode -eq 0 -and $managedRun.Stderr.Length -eq 0 -and $managedRun.Stdout -ceq 'stage-inputs')
         $raw = Invoke-StageInputProbe 'legacy-raw-package' $Compiler (@('windows', (Join-Path $runtimeFixture 'app.slg')) + $runtimeGraph.RuntimeSources)
-        Assert-StageInput 'legacy-package-does-not-import-standard-print' ($raw.ExitCode -ne 0 -and ($raw.Stdout+$raw.Stderr).Contains("unknown value-flow target 'print'"))
+        Assert-StageInput 'legacy-package-cannot-declare-system-runtime' (
+            $raw.ExitCode -eq 1 -and ($raw.Stdout + $raw.Stderr).Contains(
+                "[module 'sys.process'] the sys namespace is reserved for the standard library"))
         $emitted = Invoke-StageInputProbe 'standard-library-emission' $Compiler $runtimeGraph.EmissionArguments
         if ($emitted.ExitCode -ne 0 -or $emitted.Stderr.Length -ne 0) { throw 'Stage input full standard library emission failed' }
         $llvmPath = Join-Path $output 'native.ll'
         [IO.File]::WriteAllText($llvmPath, $emitted.Stdout, [Text.UTF8Encoding]::new($false))
         $nativeProgram = Join-Path $output 'native.exe'
-        $linked = Invoke-StageInputProbe 'native-link' $clang @('-Wno-override-module', $llvmPath, '-o', $nativeProgram, '-lshell32', '-lbcrypt', '-lws2_32')
-        if ($linked.ExitCode -ne 0 -or $linked.Stderr.Length -ne 0) { throw 'Stage input native link failed' }
+        $nativeBuild = Invoke-StageInputProbe 'native-build' $Compiler @(
+            'build', (Join-Path $runtimeFixture 'app.slg'), '-o', $nativeProgram,
+            '--stdlib', $runtimeGraph.StandardLibraryRoot, '--llvm', (Join-Path $repo '.tools/llvm-22.1.8'),
+            '--target', 'windows-x64', '-O0', '--jobs', '1')
+        if ($nativeBuild.ExitCode -ne 0 -or $nativeBuild.Stderr.Length -ne 0) { throw 'Stage input native build failed' }
         $nativeRun = Invoke-StageInputProbe 'native-run' $nativeProgram @()
         Assert-StageInput 'resolved-standard-library-runtime-matches-reference' ($nativeRun.ExitCode -eq 0 -and $nativeRun.Stderr.Length -eq 0 -and $nativeRun.Stdout -ceq $managedRun.Stdout)
     }

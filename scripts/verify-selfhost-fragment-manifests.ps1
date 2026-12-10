@@ -16,7 +16,8 @@ function Assert-FragmentOrder {
         [Parameter(Mandatory)][AllowEmptyString()][string[]]$Lines,
         [Parameter(Mandatory)][string]$Owner,
         [Parameter(Mandatory)][string]$Fragment,
-        [Parameter(Mandatory)][string]$Identity
+        [Parameter(Mandatory)][string]$Identity,
+        [string[]]$InterveningSources = @()
     )
 
     $ownerIndexes = @()
@@ -37,8 +38,18 @@ function Assert-FragmentOrder {
     if ($fragmentIndexes.Count -ne 1) {
         throw "$Identity is missing fragment '$Fragment' after '$Owner'."
     }
-    if ($fragmentIndexes[0] -ne $ownerIndexes[0] + 1) {
-        throw "$Identity must place '$Fragment' immediately after '$Owner'."
+    $ownerIndex = $ownerIndexes[0]
+    $fragmentIndex = $fragmentIndexes[0]
+    $gap = $fragmentIndex - $ownerIndex - 1
+    if ($gap -ne 0) {
+        if ($gap -lt 0 -or $gap -ne $InterveningSources.Length) {
+            throw "$Identity must place '$Fragment' after '$Owner' with only its declared intervening sources."
+        }
+        for ($index = 0; $index -lt $gap; $index++) {
+            if ($Lines[$ownerIndex + 1 + $index] -cne $InterveningSources[$index]) {
+                throw "$Identity has an unexpected source before '$Fragment': $($Lines[$ownerIndex + 1 + $index])."
+            }
+        }
     }
     return $true
 }
@@ -50,15 +61,21 @@ $controlFragment = "fragment.slg"
 if (-not (Assert-FragmentOrder -Lines @($controlOwner, $controlFragment) -Owner $controlOwner -Fragment $controlFragment -Identity "positive control")) {
     throw "Selfhost fragment positive control did not find its owner."
 }
+$orderedSources = @('first.slg', 'second.slg')
+if (-not (Assert-FragmentOrder -Lines (@($controlOwner) + $orderedSources + @($controlFragment)) -Owner $controlOwner -Fragment $controlFragment -Identity 'ordered sources control' -InterveningSources $orderedSources)) {
+    throw 'Selfhost fragment ordered sources control did not find its owner.'
+}
 foreach ($control in @(
     @($controlOwner, $controlOwner, $controlFragment),
     @($controlFragment),
     @($controlOwner),
-    @($controlOwner, "middle.slg", $controlFragment)
+    @($controlOwner, "middle.slg", $controlFragment),
+    @($controlOwner, $orderedSources[1], $orderedSources[0], $controlFragment),
+    @($controlFragment, $controlOwner)
 )) {
     $rejected = $false
     try {
-        Assert-FragmentOrder -Lines $control -Owner $controlOwner -Fragment $controlFragment -Identity "negative control" | Out-Null
+        Assert-FragmentOrder -Lines $control -Owner $controlOwner -Fragment $controlFragment -Identity "negative control" -InterveningSources $orderedSources | Out-Null
     } catch {
         $rejected = $true
     }
@@ -77,7 +94,9 @@ foreach ($entry in $contract.fragments) {
         throw "Every selfhost fragment contract requires owner, fragment, and defectId."
     }
     if ($entry.expectedManifests -lt 1) { throw "Invalid expected manifest count for '$($entry.fragment)'." }
-    foreach ($source in @($entry.owner, $entry.fragment)) {
+    $interveningSources = @()
+    if ($entry.PSObject.Properties['interveningSources']) { $interveningSources = @($entry.interveningSources) }
+    foreach ($source in (@($entry.owner, $entry.fragment) + $interveningSources)) {
         if (-not (Test-Path -LiteralPath (Join-Path $repositoryRoot $source) -PathType Leaf)) {
             throw "Selfhost fragment source is missing: $source"
         }
@@ -85,7 +104,7 @@ foreach ($entry in $contract.fragments) {
     $affected = 0
     foreach ($manifestPath in $manifestPaths) {
         $lines = [IO.File]::ReadAllLines($manifestPath.FullName)
-        if (Assert-FragmentOrder -Lines $lines -Owner $entry.owner -Fragment $entry.fragment -Identity $manifestPath.FullName) {
+        if (Assert-FragmentOrder -Lines $lines -Owner $entry.owner -Fragment $entry.fragment -Identity $manifestPath.FullName -InterveningSources $interveningSources) {
             $affected += 1
         }
     }

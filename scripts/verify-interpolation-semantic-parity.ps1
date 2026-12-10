@@ -255,6 +255,15 @@ function Assert-ExactStderrReport([object]$Report, [int]$Total, [string]$Compile
     }
     foreach ($case in $Report.cases) {
         $pair = Get-Content -LiteralPath (Join-Path $root $case.receipt) -Raw | ConvertFrom-Json
+        $expectedInput = $pair.expected
+        if ($contract.PSObject.Properties['historicalExactExpectedInputs']) {
+            $retained = @($contract.historicalExactExpectedInputs | Where-Object receipt -ceq $case.receipt)
+            if ($retained.Count -gt 1) { throw "ambiguous archived stderr oracle: $($case.receipt)" }
+            if ($retained.Count -eq 1) {
+                if ($retained[0].expectedSha256 -cne $pair.expectedSha256) { throw "archived stderr oracle identity changed: $($case.receipt)" }
+                $expectedInput = $retained[0].path
+            }
+        }
         $managedLog = Resolve-CompilerEvidencePath -RepositoryRoot $root -LiteralPath $pair.logs.managedStderr
         $selfhostLog = Resolve-CompilerEvidencePath -RepositoryRoot $root -LiteralPath $pair.logs.selfhostStderr
         $managedStderr = [IO.File]::ReadAllText($managedLog).Replace("`r`n", "`n")
@@ -264,7 +273,7 @@ function Assert-ExactStderrReport([object]$Report, [int]$Total, [string]$Compile
             $pair.selfhostCompilerSha256 -cne $CompilerSha256 -or
             $pair.managedCompilerSha256 -cne $case.managedCompilerSha256 -or
             (Get-CompilerEvidenceHash -RepositoryRoot $root -ArchivedNativeBuild -LiteralPath $pair.source -Algorithm SHA256).Hash -cne $pair.sourceSha256 -or
-            (Get-CompilerEvidenceHash -RepositoryRoot $root -ArchivedNativeBuild -LiteralPath $pair.expected -Algorithm SHA256).Hash -cne $pair.expectedSha256 -or
+            (Get-CompilerEvidenceHash -RepositoryRoot $root -LiteralPath $expectedInput -Algorithm SHA256).Hash -cne $pair.expectedSha256 -or
             (Get-CompilerEvidenceHash -RepositoryRoot $root -ArchivedManagedExecutionRecord $case.receipt -LiteralPath $pair.managedCompilerPath -Algorithm SHA256).Hash -cne $pair.managedCompilerSha256 -or
             (Get-CompilerEvidenceHash -RepositoryRoot $root -ArchivedNativeBuild -LiteralPath $pair.selfhostCompilerPath -Algorithm SHA256).Hash -cne $pair.selfhostCompilerSha256 -or
             [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($managedStderr))) -cne $case.managedStderrSha256 -or
@@ -330,10 +339,16 @@ $unknownScopeSources = @('src/Sollang.Compiler/Semantics/SemanticCompiler.cs', '
 if (@($unknownScopeComparison.sourceHashes.PSObject.Properties).Count -ne $unknownScopeSources.Count) {
     throw 'CURRENT_UNKNOWN_SOURCE_COMPARISON_INVALID'
 }
+$unknownProofRoot = $root
+if ($currentUnknown.PSObject.Properties['sourceProofRepositoryRoot']) {
+    $unknownProofRoot = (Resolve-Path -LiteralPath $currentUnknown.sourceProofRepositoryRoot -ErrorAction Stop).Path
+}
 foreach ($source in $unknownScopeSources) {
-    $sourceHash = Get-CompilerEvidencePinnedHash -RepositoryRoot $root -InputHashes $unknownScopeComparison.sourceHashes -LiteralPath $source
-    if ((Get-FileHash -LiteralPath (Join-Path $root $source) -Algorithm SHA256).Hash -cne $sourceHash -or
-        (Get-CompilerEvidencePinnedHash -RepositoryRoot $root -InputHashes $unknownScopePaired.inputHashes -LiteralPath $source) -cne $sourceHash) {
+    $proofSource = Join-Path $unknownProofRoot $source
+    $sourceHash = Get-CompilerEvidencePinnedHash -RepositoryRoot $unknownProofRoot -InputHashes $unknownScopeComparison.sourceHashes -LiteralPath $proofSource
+    if ((Get-FileHash -LiteralPath $proofSource -Algorithm SHA256).Hash -cne $sourceHash -or
+        (Get-FileHash -LiteralPath (Join-Path $root $source) -Algorithm SHA256).Hash -cne $sourceHash -or
+        (Get-CompilerEvidencePinnedHash -RepositoryRoot $unknownProofRoot -InputHashes $unknownScopePaired.inputHashes -LiteralPath $proofSource) -cne $sourceHash) {
         throw 'CURRENT_UNKNOWN_SOURCE_COMPARISON_INVALID'
     }
 }
@@ -794,7 +809,7 @@ if ($containerUnit.status -cne 'passed' -or $containerUnit.focusedPassed -cne '3
     $containerRetained.completed -ne 5 -or $containerRetained.total -ne 5 -or
     -not $semanticInference.Contains('intrinsicFlowReceiverSupported', [StringComparison]::Ordinal) -or
     -not $semanticInference.Contains('node.opcode -> intrinsicFlowReceiverSupported(receiverType)', [StringComparison]::Ordinal) -or
-    -not $emitterPreparation.Contains('interpolationInference.intrinsicFlowResultBuiltinByNode(streamPlan, recursiveTypes!, analysisInterpolations,', [StringComparison]::Ordinal)) {
+    -not $emitterPreparation.Contains('prepared -> interpolationInference.intrinsicFlowResultBuiltinByNode(streamPlan, recursiveTypes!, analysisInterpolations!,', [StringComparison]::Ordinal)) {
     throw 'len/capacity receiver dispatch lacks source, semantic, or paired runtime proof'
 }
 foreach ($receiptPath in $containerUnit.negativePair) {
@@ -1895,47 +1910,53 @@ if ($mismatchedSourcePaths.Count -gt 0) {
         @(Compare-Object @($mismatchedSourcePaths | Sort-Object) @($currentProof.historicalDriftPaths | Sort-Object)).Count -ne 0) {
         throw "current interpolation source proof does not cover exact historical drift: $($mismatchedSourcePaths -join ', ')"
     }
-    $currentPairPath = [IO.Path]::GetFullPath($currentProof.pairResult, $root)
-    $currentPair = Get-Content -LiteralPath $currentPairPath -Raw | ConvertFrom-Json
-    $currentManagedPath = [IO.Path]::GetFullPath($currentProof.managedResult, $root)
-    $currentManaged = Get-Content -LiteralPath $currentManagedPath -Raw | ConvertFrom-Json
-    $fixtureProofPath = Join-Path $root $currentProof.fixtureProof
-    $fixtureProof = Get-Content -LiteralPath $fixtureProofPath -Raw | ConvertFrom-Json
-    if ((Get-FileHash -LiteralPath $currentPairPath -Algorithm SHA256).Hash -cne $currentProof.pairResultSha256 -or
-        (Get-FileHash -LiteralPath $currentManagedPath -Algorithm SHA256).Hash -cne $currentProof.managedResultSha256 -or
-        (Get-CompilerEvidenceHash -RepositoryRoot $root -ArchivedNativeBuild -LiteralPath $fixtureProofPath -Algorithm SHA256).Hash -cne $currentProof.fixtureProofSha256 -or
-        $currentPair.status -cne 'passed' -or $currentPair.mode -cne 'paired' -or -not $currentPair.inputsStable -or -not $currentPair.processesStopped -or
-        $currentPair.completed -ne 1 -or $currentPair.total -ne 1 -or
-        $currentManaged.status -cne 'passed' -or $currentManaged.mode -cne 'managed' -or -not $currentManaged.inputsStable -or -not $currentManaged.processesStopped -or
-        $currentManaged.completed -ne 1 -or $currentManaged.total -ne 1 -or
-        $fixtureProof.status -cne 'passed' -or
-        $fixtureProof.currentCompilerSha256 -cne $currentProof.selfhostCompilerSha256 -or
-        @($fixtureProof.focusedSuiteProofs).Count -ne 1 -or
-        [IO.Path]::GetFullPath($fixtureProof.focusedSuiteProofs[0].paired.path, $root) -cne $currentPairPath -or
-        [IO.Path]::GetFullPath($fixtureProof.focusedSuiteProofs[0].managed.path, $root) -cne $currentManagedPath) {
-        throw 'current interpolation source proof is not bound to the completed exact suite pair'
-    }
-    & python -X utf8 (Join-Path $PSScriptRoot 'verify-context-fixture-source-closure.py') --receipt $fixtureProofPath
-    if ($LASTEXITCODE -ne 0) { throw 'Current original four context invariants or producer source proof is invalid' }
-    foreach ($entry in $currentProof.sources) {
-        $sourcePath = (Resolve-Path -LiteralPath (Join-Path $root $entry.path)).Path
-        $actualHash = (Get-CompilerEvidenceHash -RepositoryRoot $root -ArchivedNativeBuild -LiteralPath $sourcePath -Algorithm SHA256).Hash
-        if ($actualHash -cne $entry.sha256) {
-            throw "current interpolation source changed after proof: $($entry.path)"
+    if ($currentProof.PSObject.Properties['suitePairedResult']) {
+        & python -X utf8 (Join-Path $PSScriptRoot 'interpolation_current_source.py') --contract $resolvedContractPath
+        if ($LASTEXITCODE -ne 0) { throw 'Current original four context invariants or producer source proof is invalid' }
+        foreach ($entry in $currentProof.sources) { $verifiedCurrentHashes[$entry.path] = $entry.sha256 }
+    } else {
+        $currentPairPath = [IO.Path]::GetFullPath($currentProof.pairResult, $root)
+        $currentPair = Get-Content -LiteralPath $currentPairPath -Raw | ConvertFrom-Json
+        $currentManagedPath = [IO.Path]::GetFullPath($currentProof.managedResult, $root)
+        $currentManaged = Get-Content -LiteralPath $currentManagedPath -Raw | ConvertFrom-Json
+        $fixtureProofPath = Join-Path $root $currentProof.fixtureProof
+        $fixtureProof = Get-Content -LiteralPath $fixtureProofPath -Raw | ConvertFrom-Json
+        if ((Get-FileHash -LiteralPath $currentPairPath -Algorithm SHA256).Hash -cne $currentProof.pairResultSha256 -or
+            (Get-FileHash -LiteralPath $currentManagedPath -Algorithm SHA256).Hash -cne $currentProof.managedResultSha256 -or
+            (Get-CompilerEvidenceHash -RepositoryRoot $root -ArchivedNativeBuild -LiteralPath $fixtureProofPath -Algorithm SHA256).Hash -cne $currentProof.fixtureProofSha256 -or
+            $currentPair.status -cne 'passed' -or $currentPair.mode -cne 'paired' -or -not $currentPair.inputsStable -or -not $currentPair.processesStopped -or
+            $currentPair.completed -ne 1 -or $currentPair.total -ne 1 -or
+            $currentManaged.status -cne 'passed' -or $currentManaged.mode -cne 'managed' -or -not $currentManaged.inputsStable -or -not $currentManaged.processesStopped -or
+            $currentManaged.completed -ne 1 -or $currentManaged.total -ne 1 -or
+            $fixtureProof.status -cne 'passed' -or
+            $fixtureProof.currentCompilerSha256 -cne $currentProof.selfhostCompilerSha256 -or
+            @($fixtureProof.focusedSuiteProofs).Count -ne 1 -or
+            [IO.Path]::GetFullPath($fixtureProof.focusedSuiteProofs[0].paired.path, $root) -cne $currentPairPath -or
+            [IO.Path]::GetFullPath($fixtureProof.focusedSuiteProofs[0].managed.path, $root) -cne $currentManagedPath) {
+            throw 'current interpolation source proof is not bound to the completed exact suite pair'
         }
-        $verifiedCurrentHashes[$entry.path] = $actualHash
-        if ($entry.kind -ceq 'paired-source') {
-            if ([IO.Path]::GetExtension($entry.path) -cnotin @('.slg', '.cs')) {
-                throw "Invalid executable source identity kind: $($entry.path)"
+        & python -X utf8 (Join-Path $PSScriptRoot 'verify-context-fixture-source-closure.py') --receipt $fixtureProofPath
+        if ($LASTEXITCODE -ne 0) { throw 'Current original four context invariants or producer source proof is invalid' }
+        foreach ($entry in $currentProof.sources) {
+            $sourcePath = (Resolve-Path -LiteralPath (Join-Path $root $entry.path)).Path
+            $actualHash = (Get-CompilerEvidenceHash -RepositoryRoot $root -ArchivedNativeBuild -LiteralPath $sourcePath -Algorithm SHA256).Hash
+            if ($actualHash -cne $entry.sha256) {
+                throw "current interpolation source changed after proof: $($entry.path)"
             }
-            $pairedHash = (Get-CompilerEvidencePinnedHash -RepositoryRoot $root -InputHashes $currentPair.inputHashes -LiteralPath $sourcePath)
-            $managedHash = (Get-CompilerEvidencePinnedHash -RepositoryRoot $root -InputHashes $currentManaged.inputHashes -LiteralPath $sourcePath)
-            if ($pairedHash -cne $actualHash -or $managedHash -cne $actualHash) {
-                throw "current interpolation source was not a stable paired input: $($entry.path)"
+            $verifiedCurrentHashes[$entry.path] = $actualHash
+            if ($entry.kind -ceq 'paired-source') {
+                if ([IO.Path]::GetExtension($entry.path) -cnotin @('.slg', '.cs')) {
+                    throw "Invalid executable source identity kind: $($entry.path)"
+                }
+                $pairedHash = (Get-CompilerEvidencePinnedHash -RepositoryRoot $root -InputHashes $currentPair.inputHashes -LiteralPath $sourcePath)
+                $managedHash = (Get-CompilerEvidencePinnedHash -RepositoryRoot $root -InputHashes $currentManaged.inputHashes -LiteralPath $sourcePath)
+                if ($pairedHash -cne $actualHash -or $managedHash -cne $actualHash) {
+                    throw "current interpolation source was not a stable paired input: $($entry.path)"
+                }
+            } elseif ($entry.kind -cne 'document' -or
+                $entry.path -cnotin @('docs/SPEC.md', 'docs/AI_SLG_BEST_PRACTICES.md')) {
+                throw "unsupported current interpolation source proof kind: $($entry.kind)"
             }
-        } elseif ($entry.kind -cne 'document' -or
-            $entry.path -cnotin @('docs/SPEC.md', 'docs/AI_SLG_BEST_PRACTICES.md')) {
-            throw "unsupported current interpolation source proof kind: $($entry.kind)"
         }
     }
 }
@@ -2392,14 +2413,19 @@ $currentTopologyPath = [IO.Path]::GetFullPath($currentTopologyReference.proof, $
 $currentTopology = Get-Content -LiteralPath $currentTopologyPath -Raw | ConvertFrom-Json
 $currentTopologyCompiler = [IO.Path]::GetFullPath($currentTopologyReference.compiler, $root)
 $topologyFixture = '1824-c527-indexed-member-interpolation-topology'
-$topologySourcePath = (Resolve-Path -LiteralPath (Join-Path $root "examples/regression/$topologyFixture.slg")).Path
+$topologyRelativeSource = "examples/regression/$topologyFixture.slg"
+$topologySourcePath = (Resolve-Path -LiteralPath (Join-Path $root $topologyRelativeSource)).Path
+$topologyOriginalSource = $topologySourcePath
+if ($contract.PSObject.Properties['indexedMemberTopologyOriginalRepositoryRoot']) {
+    $topologyOriginalSource = [IO.Path]::GetFullPath($topologyRelativeSource, $contract.indexedMemberTopologyOriginalRepositoryRoot)
+}
 $topologyExpected = [IO.File]::ReadAllText((Join-Path $root "examples/regression/expected/$topologyFixture.stdout.txt")).Replace("`r`n", "`n")
 if ($currentTopology.status -cne 'passed' -or $currentTopology.completed -ne 1 -or $currentTopology.total -ne 1 -or
     -not $currentTopology.inputsStable -or -not $currentTopology.processesStopped -or @($currentTopology.runs).Count -ne 2 -or
     (Get-FileHash -LiteralPath $currentTopologyCompiler -Algorithm SHA256).Hash -cne $currentTopologyReference.compilerSha256 -or
     (Get-CompilerEvidencePinnedHash -RepositoryRoot $root -InputHashes $currentTopology.inputHashesStart -LiteralPath $currentTopologyCompiler) -cne $currentTopologyReference.compilerSha256 -or
     $topology.actualStdout.Replace("`r`n", "`n") -cne $topologyExpected -or
-    (Get-CompilerEvidencePinnedHash -RepositoryRoot $root -InputHashes $topology.inputHashes -LiteralPath $topologySourcePath) -cne (Get-FileHash -LiteralPath $topologySourcePath -Algorithm SHA256).Hash) {
+    (Get-CompilerEvidencePinnedHash -RepositoryRoot $root -InputHashes $topology.inputHashes -LiteralPath $topologyOriginalSource) -cne (Get-FileHash -LiteralPath $topologySourcePath -Algorithm SHA256).Hash) {
     throw 'CURRENT_INDEXED_MEMBER_TOPOLOGY_PROOF_INCOMPLETE'
 }
 foreach ($hashedInput in $currentTopology.inputHashesStart.PSObject.Properties) {
@@ -2591,7 +2617,7 @@ if ($managedSemantic -notmatch '(?s)private bool TryInferNumericConversion\(.*?!
     $interpolationLowering -notmatch '"CodePoint", "Float", "Float32", "Float64", "Double"' -or
     $interpolationLowering -notmatch '14, 19, 20, 21, 22' -or
     $interpolationLowering -match '"CodePoint", "Bool"' -or
-    $semanticInference -notmatch 'canonical == 20 or canonical == 21' -or
+    $semanticInference -notmatch 'conversion\.typeSymbol -> typeIds\.canonicalBuiltinSymbol => targetBuiltin\s+targetBuiltin == 20 or targetBuiltin == 21 -> if \{' -or
     $interpolationCodegen -notmatch '"sitofp"' -or
     $interpolationCodegen -notmatch '"uitofp"' -or
     $interpolationCodegen -notmatch '"fptrunc "' -or

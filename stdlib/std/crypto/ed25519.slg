@@ -59,7 +59,7 @@ baseY: -> [UInt64; 16] => [
 basePoint: -> Point {
     baseX() => x
     baseY() => y
-    field.multiply(x, y) => t
+    x -> field.multiply(y) => t
     Point { x: x, y: y, z: field.one(), t: t }
 }
 
@@ -68,19 +68,19 @@ identity: -> Point {
 }
 
 pointAdd left: ref Point, right: ref Point -> Point {
-    field.subtract(left.y, left.x) -> field.multiply(field.subtract(right.y, right.x)) => a
-    field.add(left.y, left.x) -> field.multiply(field.add(right.y, right.x)) => b
-    field.multiply(left.t, right.t) -> field.multiply(curveDoubled()) => c
-    field.multiply(left.z, right.z) -> field.multiplySmall(2) => d
-    field.subtract(b, a) => e
-    field.subtract(d, c) => f
-    field.add(d, c) => g
-    field.add(b, a) => h
+    left.y -> field.subtract(left.x) -> field.multiply(right.y -> field.subtract(right.x)) => a
+    left.y -> field.add(left.x) -> field.multiply(right.y -> field.add(right.x)) => b
+    left.t -> field.multiply(right.t) -> field.multiply(curveDoubled()) => c
+    left.z -> field.multiply(right.z) -> field.multiplySmall(2) => d
+    b -> field.subtract(a) => e
+    d -> field.subtract(c) => f
+    d -> field.add(c) => g
+    b -> field.add(a) => h
     Point {
-        x: field.multiply(e, f)
-        y: field.multiply(g, h)
-        z: field.multiply(f, g)
-        t: field.multiply(e, h)
+        x: e -> field.multiply(f)
+        y: g -> field.multiply(h)
+        z: f -> field.multiply(g)
+        t: e -> field.multiply(h)
     }
 }
 
@@ -112,11 +112,11 @@ pointMultiply scalar: [UInt8], point: move Point -> Point {
 }
 
 encodePoint point: ref Point -> [UInt8; 32] {
-    field.invert(point.z) => inverseZ
-    field.multiply(point.x, inverseZ) => x
-    field.multiply(point.y, inverseZ) => y
-    field.encode(y) => output!
-    field.encode(x) => xBytes
+    point.z -> field.invert => inverseZ
+    point.x -> field.multiply(inverseZ) => x
+    point.y -> field.multiply(inverseZ) => y
+    y -> field.encode => output!
+    x -> field.encode => xBytes
     output![31] + UInt8((xBytes[0] % 2) * 128) => output![31]
     output!
 }
@@ -136,10 +136,10 @@ powerForSquareRoot value: [UInt64] -> [UInt64; 16] {
     field.one() => result!
     251 => bitIndex!
     bitIndex! >= 0 -> while {
-        field.square(result!) => squared
+        result! -> field.square => squared
         result! -> field.replace(squared)
         bitIndex! >= 1 -> if {
-            field.multiply(result!, value) => multiplied
+            result! -> field.multiply(value) => multiplied
             result! -> field.replace(multiplied)
         }
         bitIndex! - 1 => bitIndex!
@@ -160,7 +160,7 @@ decodePoint encoded: [UInt8] -> Result<Point, Error> {
     yBytes![31] / 128 => sign
     yBytes![31] % 128 => yBytes![31]
     field.decode(yBytes!) => y
-    field.encode(y) => canonical
+    y -> field.encode => canonical
     true => canonicalY!
     0 => compareIndex!
     compareIndex! < 32 -> while {
@@ -172,30 +172,30 @@ decodePoint encoded: [UInt8] -> Result<Point, Error> {
         Result<Point, Error>.Err(Error { kind: errors.Kind.NonCanonical }) -> return
     }
 
-    field.square(y) => ySquared
-    field.subtract(ySquared, field.one()) => numerator
-    field.add(field.multiply(curveD(), ySquared), field.one()) => denominator
-    field.multiply(numerator, field.invert(denominator)) => xSquared
+    y -> field.square => ySquared
+    ySquared -> field.subtract(field.one()) => numerator
+    curveD() -> field.multiply(ySquared) -> field.add(field.one()) => denominator
+    numerator -> field.multiply(denominator -> field.invert) => xSquared
     powerForSquareRoot(xSquared) => xCandidate!
-    field.equal(field.square(xCandidate!), xSquared)
+    xCandidate! -> field.square -> field.equal(xSquared)
         -> unless {
-            field.multiply(xCandidate!, sqrtMinusOne()) => adjusted
+            xCandidate! -> field.multiply(sqrtMinusOne()) => adjusted
             xCandidate! -> field.replace(adjusted)
         }
-    field.equal(field.square(xCandidate!), xSquared)
+    xCandidate! -> field.square -> field.equal(xSquared)
         -> unless {
             Result<Point, Error>.Err(Error { kind: errors.Kind.InvalidPoint }) -> return
         }
-    field.encode(xCandidate!) => xBytes
+    xCandidate! -> field.encode => xBytes
     (xBytes[0] % 2) != sign -> if {
-        field.subtract(field.zeros(), xCandidate!) => negated
+        field.zeros() -> field.subtract(xCandidate!) => negated
         xCandidate! -> field.replace(negated)
     }
-    field.equal(xCandidate!, field.zeros()) and sign == 1
+    (xCandidate! -> field.equal(field.zeros())) and sign == 1
         -> if {
             Result<Point, Error>.Err(Error { kind: errors.Kind.InvalidPoint }) -> return
         }
-    field.multiply(xCandidate!, y) => t
+    xCandidate! -> field.multiply(y) => t
     Point {
         x: xCandidate!
         y: y
@@ -315,83 +315,85 @@ hashParts first: [UInt8], second: [UInt8], third: [UInt8] -> [UInt8; 64] {
     joined! -> sha512.digest
 }
 
-public publicKey seed: [UInt8] -> Result<[UInt8; 32], Error> {
-    (seed -> len) == 32 -> unless {
-        Result<[UInt8; 32], Error>.Err(Error { kind: errors.Kind.InvalidLength }) -> return
-    }
-    seed -> sha512.digest => expanded!
-    expanded![0] - expanded![0] % 8 => expanded![0]
-    expanded![31] % 64 + 64 => expanded![31]
-    scalarZeros() => privateScalar!
-    0 => index!
-    index! < 32 -> while {
-        expanded![index!] => privateScalar![index!]
-        index! + 1 => index!
-    }
-    pointMultiply(privateScalar!, basePoint()) => publicPoint
-    Result<[UInt8; 32], Error>.Ok(encodePoint(publicPoint))
-}
-
-public sign seed: [UInt8], message: [UInt8] -> Result<[UInt8; 64], Error> {
-    publicKey(seed)? => publicBytes
-    seed -> sha512.digest => expanded!
-    expanded![0] - expanded![0] % 8 => expanded![0]
-    expanded![31] % 64 + 64 => expanded![31]
-    scalarZeros() => privateScalar!
-    scalarZeros() => prefix!
-    0 => index!
-    index! < 32 -> while {
-        expanded![index!] => privateScalar![index!]
-        expanded![index! + 32] => prefix![index!]
-        index! + 1 => index!
-    }
-    hashParts(prefix!, [], message) -> scalarReduce => nonce
-    pointMultiply(nonce, basePoint()) => noncePoint
-    encodePoint(noncePoint) => encodedNonce
-    hashParts(encodedNonce, publicBytes, message) -> scalarReduce => challenge
-    scalarAdd(nonce, scalarMultiply(challenge, scalarReduce(privateScalar!))) => response
-    signatureZeros() => signature!
-    0 => outputIndex!
-    outputIndex! < 32 -> while {
-        encodedNonce[outputIndex!] => signature![outputIndex!]
-        response[outputIndex!] => signature![outputIndex! + 32]
-        outputIndex! + 1 => outputIndex!
-    }
-    Result<[UInt8; 64], Error>.Ok(signature!)
-}
-
-public verify publicBytes: [UInt8], message: [UInt8], signature: [UInt8] -> Result<Bool, Error> {
-    (publicBytes -> len) == 32 and (signature -> len) == 64
-        -> unless {
-            Result<Bool, Error>.Err(Error { kind: errors.Kind.InvalidLength }) -> return
+impl [UInt8] {
+    public publicKey: self -> Result<[UInt8; 32], Error> {
+        (self -> len) == 32 -> unless {
+            Result<[UInt8; 32], Error>.Err(Error { kind: errors.Kind.InvalidLength }) -> return
         }
-    scalarZeros() => response!
-    field.byteZeros() => encodedNonce!
-    0 => index!
-    index! < 32 -> while {
-        signature[index!] => encodedNonce![index!]
-        signature[index! + 32] => response![index!]
-        index! + 1 => index!
+        self -> sha512.digest => expanded!
+        expanded![0] - expanded![0] % 8 => expanded![0]
+        expanded![31] % 64 + 64 => expanded![31]
+        scalarZeros() => privateScalar!
+        0 => index!
+        index! < 32 -> while {
+            expanded![index!] => privateScalar![index!]
+            index! + 1 => index!
+        }
+        pointMultiply(privateScalar!, basePoint()) => publicPoint
+        Result<[UInt8; 32], Error>.Ok(encodePoint(publicPoint))
     }
-    scalarGreaterOrEqual(response!, order()) -> if {
-        Result<Bool, Error>.Err(Error { kind: errors.Kind.InvalidScalar }) -> return
+
+    public sign: self, message: [UInt8] -> Result<[UInt8; 64], Error> {
+        self -> publicKey? => publicBytes
+        self -> sha512.digest => expanded!
+        expanded![0] - expanded![0] % 8 => expanded![0]
+        expanded![31] % 64 + 64 => expanded![31]
+        scalarZeros() => privateScalar!
+        scalarZeros() => prefix!
+        0 => index!
+        index! < 32 -> while {
+            expanded![index!] => privateScalar![index!]
+            expanded![index! + 32] => prefix![index!]
+            index! + 1 => index!
+        }
+        hashParts(prefix!, [], message) -> scalarReduce => nonce
+        pointMultiply(nonce, basePoint()) => noncePoint
+        encodePoint(noncePoint) => encodedNonce
+        hashParts(encodedNonce, publicBytes, message) -> scalarReduce => challenge
+        scalarAdd(nonce, scalarMultiply(challenge, scalarReduce(privateScalar!))) => response
+        signatureZeros() => signature!
+        0 => outputIndex!
+        outputIndex! < 32 -> while {
+            encodedNonce[outputIndex!] => signature![outputIndex!]
+            response[outputIndex!] => signature![outputIndex! + 32]
+            outputIndex! + 1 => outputIndex!
+        }
+        Result<[UInt8; 64], Error>.Ok(signature!)
     }
-    decodePoint(publicBytes)? => publicPoint
-    decodePoint(encodedNonce!)? => noncePoint
-    hashParts(encodedNonce!, publicBytes, message) -> scalarReduce => challenge
-    pointMultiply(response!, basePoint()) => left
-    pointMultiply(challenge, publicPoint) => challengedPublic
-    pointAdd(noncePoint, challengedPublic) => right
-    encodePoint(left) => leftBytes
-    encodePoint(right) => rightBytes
-    true => valid!
-    0 => compareIndex!
-    compareIndex! < 32 -> while {
-        leftBytes[compareIndex!] == rightBytes[compareIndex!]
-            -> unless { false => valid! }
-        compareIndex! + 1 => compareIndex!
+
+    public verify: self, message: [UInt8], signature: [UInt8] -> Result<Bool, Error> {
+        (self -> len) == 32 and (signature -> len) == 64
+            -> unless {
+                Result<Bool, Error>.Err(Error { kind: errors.Kind.InvalidLength }) -> return
+            }
+        scalarZeros() => response!
+        field.byteZeros() => encodedNonce!
+        0 => index!
+        index! < 32 -> while {
+            signature[index!] => encodedNonce![index!]
+            signature[index! + 32] => response![index!]
+            index! + 1 => index!
+        }
+        scalarGreaterOrEqual(response!, order()) -> if {
+            Result<Bool, Error>.Err(Error { kind: errors.Kind.InvalidScalar }) -> return
+        }
+        decodePoint(self)? => publicPoint
+        decodePoint(encodedNonce!)? => noncePoint
+        hashParts(encodedNonce!, self, message) -> scalarReduce => challenge
+        pointMultiply(response!, basePoint()) => left
+        pointMultiply(challenge, publicPoint) => challengedPublic
+        pointAdd(noncePoint, challengedPublic) => right
+        encodePoint(left) => leftBytes
+        encodePoint(right) => rightBytes
+        true => valid!
+        0 => compareIndex!
+        compareIndex! < 32 -> while {
+            leftBytes[compareIndex!] == rightBytes[compareIndex!]
+                -> unless { false => valid! }
+            compareIndex! + 1 => compareIndex!
+        }
+        Result<Bool, Error>.Ok(valid!)
     }
-    Result<Bool, Error>.Ok(valid!)
 }
 
 public generateSeed: -> Result<[UInt8; 32], random.Error> uses Random {

@@ -20,7 +20,7 @@ import sollang.compiler.syntax
 import syntax.generated.slg as grammar
 import sys.file as file
 
-inferredBodyIsStatement kind: Int -> Bool {
+public inferredBodyIsStatement kind: Int -> Bool {
     kind == 7 or kind == 9 or kind == 31
         or kind == 45 or kind == 46 or kind == 47
         or kind == 48 or kind == 53 or kind == 54
@@ -178,6 +178,14 @@ indexUserBlockResultRoots package: ref analysis.PackageAnalysis -> [Int; ~] {
                 }
             index! + 1 => index!
         }
+    }
+    0 => owner!
+    owner! < (roots! -> len) -> while {
+        roots![owner!] => root
+        # A binding at the end of a callback is a statement, even when its
+        # initializer has the declared callback result type.
+        root >= 0 and package.nodes[root].kind == 9 -> if { -1 => roots![owner!] }
+        owner! + 1 => owner!
     }
     roots!
 }
@@ -1593,32 +1601,36 @@ resolvePaths prepared: semanticContext.SemanticSnapshot, types: mut [typeIds.Sem
                                             eachCollectionType.kind == 7 and eachCollectionType.origin == 4 and (eachCollectionType.symbol == 3 or eachCollectionType.symbol == 4 or eachCollectionType.symbol == 5) and eachCollectionType.first >= 0 and eachCollectionType.first < (types -> len)
                                                 -> if { eachCollectionType.first => eachElementType! }
                                             collectionRoleKind == 4 -> if { 2 => eachElementType! }
-                                            eachElementType! < 0 -> if {
-                                                expressions[eachSourceExpression!] => eachStreamSourceExpression
-                                                eachStreamSourceExpression.astNode => eachStreamProducerAst!
-                                                0 => eachStreamNameSearch!
-                                                eachStreamNameSearch! < eachReferenceRange.nameCount
-                                                    -> while {
-                                                        prepared.package.names[eachReferenceRange.nameStart + eachStreamNameSearch!] => eachStreamName
-                                                        eachStreamName.astNode == eachStreamSourceExpression.astNode
-                                                            -> if {
-                                                                prepared.package.symbols[eachReferenceRange.symbolStart + eachStreamName.symbol].astNode => eachStreamProducerAst!
-                                                            }
-                                                        eachStreamNameSearch! + 1 => eachStreamNameSearch!
-                                                    }
-                                                0 => eachStreamCallSearch!
-                                                eachStreamCallSearch! < (prepared.calls -> len)
-                                                    -> while {
-                                                        prepared.calls[eachStreamCallSearch!] => eachStreamCall
-                                                        eachStreamCall.status == 0 and eachStreamCall.sourceModule == eachReferenceSource! and eachStreamCall.callAst == eachStreamProducerAst! and eachStreamCall.targetSourceModule >= 0
-                                                            -> if {
-                                                                prepared.package.ranges[eachStreamCall.targetSourceModule] => eachStreamTargetRange
-                                                                prepared.package.symbols[eachStreamTargetRange.symbolStart + eachStreamCall.functionSymbol] => eachStreamFunction
-                                                                eachStreamFunction.flags / 64 % 2 == 1 -> if { eachStreamSourceExpression.typeId => eachElementType! }
-                                                            }
-                                                        eachStreamCallSearch! + 1 => eachStreamCallSearch!
-                                                    }
+                                            collectionRoleKind >= 5 -> if {
+                                                types -> typeIds.dictionaryIterationElementTypeId(eachCollectionTypeId!, collectionRoleKind == 5) => eachElementType!
                                             }
+                                            eachElementType! < 0 and collectionRoleKind < 5
+                                                -> if {
+                                                    expressions[eachSourceExpression!] => eachStreamSourceExpression
+                                                    eachStreamSourceExpression.astNode => eachStreamProducerAst!
+                                                    0 => eachStreamNameSearch!
+                                                    eachStreamNameSearch! < eachReferenceRange.nameCount
+                                                        -> while {
+                                                            prepared.package.names[eachReferenceRange.nameStart + eachStreamNameSearch!] => eachStreamName
+                                                            eachStreamName.astNode == eachStreamSourceExpression.astNode
+                                                                -> if {
+                                                                    prepared.package.symbols[eachReferenceRange.symbolStart + eachStreamName.symbol].astNode => eachStreamProducerAst!
+                                                                }
+                                                            eachStreamNameSearch! + 1 => eachStreamNameSearch!
+                                                        }
+                                                    0 => eachStreamCallSearch!
+                                                    eachStreamCallSearch! < (prepared.calls -> len)
+                                                        -> while {
+                                                            prepared.calls[eachStreamCallSearch!] => eachStreamCall
+                                                            eachStreamCall.status == 0 and eachStreamCall.sourceModule == eachReferenceSource! and eachStreamCall.callAst == eachStreamProducerAst! and eachStreamCall.targetSourceModule >= 0
+                                                                -> if {
+                                                                    prepared.package.ranges[eachStreamCall.targetSourceModule] => eachStreamTargetRange
+                                                                    prepared.package.symbols[eachStreamTargetRange.symbolStart + eachStreamCall.functionSymbol] => eachStreamFunction
+                                                                    eachStreamFunction.flags / 64 % 2 == 1 -> if { eachStreamSourceExpression.typeId => eachElementType! }
+                                                                }
+                                                            eachStreamCallSearch! + 1 => eachStreamCallSearch!
+                                                        }
+                                                }
                                             eachElementType! >= 0 -> if {
                                                 eachReferenceRange.astStart + eachReference.astNode => eachReferenceGlobalAst
                                                 ExpressionTypeId { sourceModule: eachReferenceSource!, astNode: eachReference.astNode, typeId: eachElementType!, status: 0 } => eachExactType

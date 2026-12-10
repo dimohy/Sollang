@@ -321,7 +321,7 @@ emitCompletedFileRead namePrefix: Text, awaited: typedIr.TypedIrNode, context: r
     " %$(namePrefix)_file_result, ptr %$(namePrefix)_task_result_address, align 8" -> println
 }
 
-# Scalar writes succeed only after the worker reports a full transfer.
+# Scalar writes require a full transfer. Sync reports zero bytes and the platform status.
 emitCompletedFileWrite namePrefix: Text, resultTypeId: Int, context: ref emitterContext.EmitContext, state: ref CoreEmitterState -> Unit uses Console {
     "  %$(namePrefix)_file_write_result_slot = alloca " -> print
     resultTypeId -> writeSemanticTypeId(context, state)
@@ -544,6 +544,7 @@ emitCompletedRuntimeTaskResult resultIndex: Int, producerIndex: Int, namePrefix:
     context.ir[producerIndex].opcode -> typedIr.isAsyncFileReadOpcode
         -> if { namePrefix -> emitCompletedFileRead(context.ir[resultIndex], context, state) }
     context.ir[producerIndex].opcode == typedIr.asyncFileWriteOpcode()
+        or context.ir[producerIndex].opcode == typedIr.asyncFileSyncOpcode()
         -> if { namePrefix -> emitCompletedFileWrite(context.ir[resultIndex].typeId, context, state) }
     context.ir[producerIndex].opcode -> typedIr.isAsyncFileOpenOpcode
         -> if { namePrefix -> emitCompletedFileOpen(producerIndex -> fileTaskResultType(context), context, state) }
@@ -822,7 +823,7 @@ usesReachableResizeRuntime context: ref emitterContext.EmitContext, state: ref C
     nodeIndex! < (context.ir -> len) -> while {
         context.ir[nodeIndex!] => node
         (nodeIndex! -> irNodeReachable(context, state))
-            and (node.opcode == -271 or (node.opcode == -229 and node.operand0 >= 0 and node.operand1 >= 0))
+            and ((node.opcode == -271 or node.opcode == -419) or (node.opcode == -229 and node.operand0 >= 0 and node.operand1 >= 0))
             -> if { true -> return }
         nodeIndex! + 1 => nodeIndex!
     }
@@ -898,16 +899,26 @@ usesReachablePathAbsolute context: ref emitterContext.EmitContext, state: ref Co
 
 emitWasmRuntimeTargetDiagnostics context: ref emitterContext.EmitContext, state: ref CoreEmitterState -> Int uses Console {
     context -> usesReachablePathAbsolute(state) -> if {
-        "; sollang semantic error: directory traversal is unavailable on the current target" -> println
+        "sollang: directory traversal is unavailable on the current target" -> println
         1 -> return
     }
+    context -> diagnostics.usesEnvironmentRuntimeWithReachability(state.frozenReachableFunctions)
+        -> if {
+            "sollang: environment access is unavailable on the current target" -> println
+            1 -> return
+        }
+    context -> diagnostics.usesProcessRuntimeWithReachability(state.frozenReachableFunctions)
+        -> if {
+            "sollang: child processes are unavailable on the current target" -> println
+            1 -> return
+        }
     context -> usesReachableAsyncFileRuntime(state)
         -> if {
-            "; sollang semantic error: asynchronous file I/O is unavailable on wasm32-browser; use a host-provided file adapter" -> println
+            "sollang: asynchronous file I/O is unavailable on wasm32-browser; use a host-provided file adapter" -> println
             1 -> return
         }
     context -> usesReachableAsyncRuntime(state) -> if {
-        "; sollang semantic error: async functions are unavailable on the current target" -> println
+        "sollang: async functions are unavailable on the current target" -> println
         1 -> return
     }
     0
@@ -3097,12 +3108,12 @@ emitMutableBorrowPlace label: Text, mutableParameterIndex: Int, mutableValueInde
 emitMutableBorrowArgumentValues argumentIndex: Int, callIndex: Int, ownerIndex: Int, ordinal: Int, context: ref emitterContext.EmitContext, state: ref CoreEmitterState -> Unit uses Console {
     argumentIndex >= 0
         and ((callIndex -> callTargetParameter(ordinal, context, state)) >= 0
-        or ((context.ir[callIndex].opcode == -272 or context.ir[callIndex].opcode == -287 or context.ir[callIndex].opcode == -290 or context.ir[callIndex].opcode == -291 or context.ir[callIndex].opcode == -292) and ordinal == 1)
+        or ((context.ir[callIndex].opcode -> typedIr.isSocketMutableBorrowOpcode) and ordinal == 1)
         or (not (callIndex -> callHasResolvedFunctionTarget(context, state))
         and (context.ir[argumentIndex].parent == callIndex or argumentIndex == context.ir[callIndex].operand0)))
         -> if {
             callIndex -> callTargetParameter(ordinal, context, state) => mutableParameterIndex
-            ((context.ir[callIndex].opcode == -272 or context.ir[callIndex].opcode == -287 or context.ir[callIndex].opcode == -290 or context.ir[callIndex].opcode == -291 or context.ir[callIndex].opcode == -292) and ordinal == 1) => intrinsicMutableBorrow
+            ((context.ir[callIndex].opcode -> typedIr.isSocketMutableBorrowOpcode) and ordinal == 1) => intrinsicMutableBorrow
             (intrinsicMutableBorrow
                 or (mutableParameterIndex >= 0
                 and context.ir[mutableParameterIndex].flags / 2 % 2 == 1))
@@ -3748,8 +3759,17 @@ writeReadOperand argumentIndex: Int, ownerIndex: Int, context: ref emitterContex
         }
 }
 
-emitBuiltinNumericConversion nodeIndex: Int, ownerIndex: Int, context: ref emitterContext.EmitContext, state: ref CoreEmitterState -> Unit uses Console, Process {
+emitDirectNumericConversion nodeIndex: Int, ownerIndex: Int, context: ref emitterContext.EmitContext, state: ref CoreEmitterState -> Unit uses Console, Process {
     context.ir[nodeIndex] => conversion
+    conversion -> typedIr.isFloatBitCastCall -> if {
+        conversion.operand0 -> aggregateValueIndex(context, state) => operand
+        "  %v$(nodeIndex -> valueNameId(state)) = bitcast " -> print
+        operand -> writeReadOperand(ownerIndex, context, state)
+        " to " -> print
+        conversion -> writeIrType(context, state)
+        "" -> println
+        return
+    }
     conversion -> typedIr.isBuiltinFloatConversionCall
         -> if {
             nodeIndex -> emitBuiltinFloatConversion(ownerIndex, context, state)

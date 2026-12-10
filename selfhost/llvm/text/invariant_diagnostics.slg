@@ -154,15 +154,7 @@ emitIrInvariantDiagnostics context: ref emitterContext.EmitContext -> Unit uses 
                 context.sources[sourceModule] -> slice(diagnosticAst.start, diagnosticAst.length) => diagnosticExpression
                 invariantCode == 57 -> if {
                     context -> streamJoinInputContract(node) => joinContract
-                    joinContract.code == 1 -> if {
-                        "; sollang compiler error S057: $diagnosticExpression expects a product of at least two streams (source $sourceModule, byte $(diagnosticAst.start), length $(diagnosticAst.length))" -> println
-                    } else {
-                        joinContract.code == 2 -> if {
-                            "; sollang compiler error S057: $diagnosticExpression input field at ordinal $(joinContract.fieldOrdinal) must be Stream<T> or EventStream<T>; provide a stream producer for every field (source $sourceModule, byte $(diagnosticAst.start), length $(diagnosticAst.length))" -> println
-                        } else {
-                            "; sollang compiler error S057: $diagnosticExpression input field at ordinal $(joinContract.fieldOrdinal) has a different stream type; merge and concat require matching stream element types (source $sourceModule, byte $(diagnosticAst.start), length $(diagnosticAst.length))" -> println
-                        }
-                    }
+                    context -> diagnostics.emitStreamJoinInputDiagnostic(node, diagnosticExpression, joinContract.fieldIndex, joinContract.firstElementType, joinContract.elementType)
                 }
                 invariantCode != 57 -> if {
                     invariantCode == 55 -> if {
@@ -883,7 +875,7 @@ emitIrInvariantDiagnostics context: ref emitterContext.EmitContext -> Unit uses 
                                                                                                                                                                                                         "; sollang compiler error S041: value binding or control type disagrees with its canonical produced value at ir $diagnosticIrIndex (kind $(node.kind), symbol $(node.symbol), type $(node.typeId)/$(bindingDiagnosticNodeTypeOrigin!)/$(bindingDiagnosticNodeTypeModule!)/$(bindingDiagnosticNodeTypeSymbol!), canonicalType $(bindingDiagnosticType!), then/value $(bindingDiagnosticValue!)/$(bindingDiagnosticValueSymbol!)/$(bindingDiagnosticValueType!)/$(bindingDiagnosticValueTypeOrigin!)/$(bindingDiagnosticValueTypeModule!)/$(bindingDiagnosticValueTypeSymbol!), else $(bindingDiagnosticElseValue!)/$(bindingDiagnosticElseValueType!), source $sourceModule, ast $astNode, byte $(diagnosticAst.start), length $(diagnosticAst.length))" -> println
                                                                                                                                                                                                     } else {
                                                                                                                                                                                                         invariantCode == 54 -> if {
-                                                                                                                                                                                                            "; sollang compiler error S054: cannot bind a unit value at ir $diagnosticIrIndex (initializer $(node.operand0), source $sourceModule, ast $astNode, byte $(diagnosticAst.start), length $(diagnosticAst.length)); remove the binding when only effects are needed, or make every continuing branch end in a concrete value of the same type" -> println
+                                                                                                                                                                                                            context -> diagnostics.emitUnitBindingDiagnostic(node)
                                                                                                                                                                                                         } else {
                                                                                                                                                                                                             invariantCode == 56 -> if {
                                                                                                                                                                                                                 "; sollang compiler verification failure V012: array exchange lost one of its two canonical Int index operands before LLVM emission at ir $diagnosticIrIndex (receiver $(node.operand0), left $(node.operand1), source $sourceModule, ast $astNode, byte $(diagnosticAst.start), length $(diagnosticAst.length)); repair the exchange Typed IR operand chain instead of emitting a partial mutation" -> println

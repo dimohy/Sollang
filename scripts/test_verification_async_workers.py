@@ -48,6 +48,63 @@ class GenericWorkerContractTests(unittest.TestCase):
         self.assertEqual(len(validate_workers((worker(10) + worker(20)).replace('\n', '\r\n'), SPEC)), 2)
 
 
+class CanonicalWorkerTests(unittest.TestCase):
+    SPEC = dict(sourceQualifiedName='probes.example.format', copies=2, resumeStates=[1, 2])
+
+    @staticmethod
+    def worker(index, managed=False):
+        name = 'sollang_fn_$' + f'probes.example.format${index}'.encode().hex().upper()
+        text = worker(index).replace(f'sollang_m144_s1_g{index}', name)
+        text = text.replace('define i1', 'define internal i1')
+        if managed:
+            text = text.replace('(ptr %control) {', '(ptr %control) #0 {')
+            text = text.replace('%async_resume_state,', '%async_resume_state7,')
+            text = text.replace('%async_state_invalid', '%bb_async_state_invalid3')
+            text = text.replace('%async_state_start', '%bb_async_state_start0')
+            text = text.replace('async_resume1', 'bb_async_cfg_resume1').replace('async_resume2', 'bb_async_cfg_resume2')
+        return text
+
+    def test_native_and_managed_names_preserve_all_worker_conditions(self):
+        for managed in (False, True):
+            with self.subTest(managed=managed):
+                rows = validate_workers(self.worker(2, managed) + self.worker(3, managed), self.SPEC)
+                self.assertEqual([r['parkCount'] for r in rows], [2, 2])
+                self.assertEqual([r['resumeStates'] for r in rows], [[1, 2], [1, 2]])
+
+    def test_exact_source_and_generic_instances_are_required(self):
+        text = self.worker(2) + self.worker(3)
+        for replacement in ('probes.other.format', 'probes.example.formatExtra'):
+            with self.subTest(replacement=replacement), self.assertRaisesRegex(ValueError, 'COPY_COUNT'):
+                validate_workers(text, dict(self.SPEC, sourceQualifiedName=replacement))
+        plain = self.worker(2).replace('666F726D61742432', '666F726D6174')
+        with self.assertRaisesRegex(ValueError, 'COPY_COUNT'):
+            validate_workers(plain + self.worker(3), self.SPEC)
+
+    def test_missing_or_duplicate_instance_is_not_two_copies(self):
+        for text in (self.worker(2), self.worker(2) * 2):
+            with self.subTest(text=text[:80]), self.assertRaisesRegex(ValueError, 'COPY_COUNT'):
+                validate_workers(text, self.SPEC)
+
+    def test_canonical_first_copy_cannot_block_or_skip_a_resume_or_park(self):
+        text = self.worker(2) + self.worker(3)
+        changes = [('i32 2, label %async_resume2', '', 'RESUME_STATES'),
+                   ('async_resume1:\n', '', 'RESUME_LABEL'),
+                   ('call void @sollang_task_park_on(', 'call void @other(', 'PARK_COUNT'),
+                   ('label %async_resume2', 'label %async_resume1', 'RESUME_STATES'),
+                   ('switch i32 %async_resume_state', 'switch i32 %other', 'DISPATCH')]
+        for before, after, failure in changes:
+            with self.subTest(failure=failure), self.assertRaisesRegex(ValueError, failure):
+                validate_workers(text.replace(before, after, 1), self.SPEC)
+
+    def test_ambiguous_or_invalid_selector_cannot_fall_back(self):
+        for spec in (dict(self.SPEC, sourceSymbol=1), dict(self.SPEC, sourceQualifiedName=''),
+                     dict(self.SPEC, sourceQualifiedName='probes..format'),
+                     dict(self.SPEC, sourceQualifiedName='probes.example.format$2'),
+                     dict(self.SPEC, ignored=True)):
+            with self.subTest(spec=spec), self.assertRaisesRegex(ValueError, 'CONTRACT_INVALID'):
+                validate_worker_contract(spec)
+
+
 class RuntimeSelectionTests(unittest.TestCase):
     @staticmethod
     def module(file_worker, io_completion):

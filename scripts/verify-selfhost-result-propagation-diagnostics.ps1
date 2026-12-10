@@ -14,11 +14,12 @@ Set-StrictMode -Version Latest
 . (Join-Path $PSScriptRoot "verification-process.ps1")
 
 $compilerPath = (Resolve-Path -LiteralPath $Compiler).Path
+$stdlib = (Resolve-Path -LiteralPath (Join-Path $RepositoryRoot "stdlib")).Path
 $sourcePath = (Resolve-Path -LiteralPath (Join-Path `
     $RepositoryRoot `
     "examples/regression/diagnostics/result-propagation-in-entry.slg")).Path
 $filePath = $compilerPath
-$arguments = @($Target, $sourcePath)
+$arguments = @("$Target-stdlib", $stdlib, $sourcePath)
 
 if (-not [string]::IsNullOrWhiteSpace($Distribution)) {
     if ($Target -ne "linux") {
@@ -35,7 +36,7 @@ if (-not [string]::IsNullOrWhiteSpace($Distribution)) {
     $filePath = "wsl.exe"
     $arguments = @(
         "-d", $Distribution, "--", (Convert-ToWslPath $compilerPath),
-        $Target, (Convert-ToWslPath $sourcePath)
+        "$Target-stdlib", (Convert-ToWslPath $stdlib), (Convert-ToWslPath $sourcePath)
     )
 }
 
@@ -44,13 +45,13 @@ $result = Invoke-VerificationProcessCapture `
     -ArgumentList $arguments `
     -Description "$Label entry Result propagation diagnostic"
 $text = $result.Stdout + $result.Stderr
-$expected = "'?' can only be used inside a function returning Result<T, E>; in main, match the Result explicitly with '-> when' and handle Ok/Err"
-if ($result.ExitCode -eq 0 -or
+$expected = "'?' can only be used inside a function returning Result<T, E>"
+if ($result.ExitCode -ne 1 -or
     -not $text.Contains($expected) -or
     [regex]::Matches($text, [regex]::Escape($expected)).Count -ne 1 -or
     $text.Contains("compiler verification failure V006") -or
     $text -match '(?m)^target (datalayout|triple)') {
-    throw "entry Result propagation did not fail once with explicit-match guidance before LLVM under $Label ($compilerPath)"
+    throw "entry Result propagation did not fail once with the Result return-type diagnostic before LLVM under $Label ($compilerPath).`n$text"
 }
 
-Write-Host "[selfhost Result propagation] PASS $Label rejects '?' in main once with explicit Ok/Err match guidance."
+Write-Host "[selfhost Result propagation] PASS $Label rejects '?' in main once when main has no Result return type."

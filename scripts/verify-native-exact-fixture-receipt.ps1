@@ -40,7 +40,8 @@ try {
         -not $contract.platformEnvironment.windows.contentHashedTools.Contains("lld-link.exe") -or
         $contract.platformEnvironment.linux.unidentifiedEnvironmentPolicy -cne "rebuild" -or
         $contract.publicationOrder[-1] -cne "publish-input-receipt-as-commit-marker" -or
-        -not $contract.reuseRules.Contains("execute-cached-binary-and-compare-exact-output")) {
+        -not $contract.windowsRuntimePass.requiresExitZeroAndStoppedProcesses -or
+        -not $contract.reuseRules.Contains("reuse-exact-execution-when-runtime-pass-and-artifact-receipts-match")) {
         throw "native exact fixture receipt contract is incomplete or incompatible"
     }
 

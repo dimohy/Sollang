@@ -16,11 +16,40 @@ main {
         """"; ~
     ] => sources
     sources -> typedIr.lower => ir
+    -1 => lengthBindingIndex!
+    0 => lengthBindings!
+    0 => intLengthBindings!
     0 => index!
     ir -> each node {
-        node.astNode >= 38 -> if {
-            "ir = $(index!),$(node.kind),$(node.parent),$(node.astNode),$(node.symbol),$(node.typeOrigin),$(node.typeSymbol),$(node.opcode),$(node.operand0),$(node.operand1),$(node.nextOperand)" -> println
+        node.kind == 17 and node.operand0 >= 0 -> if {
+            ir[node.operand0] => value
+            value.opcode == -201 -> if {
+                lengthBindings! + 1 => lengthBindings!
+                index! => lengthBindingIndex!
+                node.typeOrigin == 1 and node.typeSymbol == 2
+                    and value.typeOrigin == 1 and value.typeSymbol == 2
+                    -> if { intLengthBindings! + 1 => intLengthBindings! }
+            }
         }
         index! + 1 => index!
     }
+
+    0 => lengthArguments!
+    0 => intLengthArguments!
+    lengthBindingIndex! >= 0 -> if {
+        ir -> each node {
+            node.kind == 5 and node.parent >= 0
+                and node.operand0 == lengthBindingIndex!
+                -> if {
+                    ir[node.parent] => parent
+                    parent.kind == 6 -> if {
+                        lengthArguments! + 1 => lengthArguments!
+                        node.typeOrigin == 1 and node.typeSymbol == 2
+                            -> if { intLengthArguments! + 1 => intLengthArguments! }
+                    }
+                }
+        }
+    }
+    "length binding = $(lengthBindings!),$(intLengthBindings!)" -> println
+    "length call argument = $(lengthArguments!),$(intLengthArguments!)" -> println
 }

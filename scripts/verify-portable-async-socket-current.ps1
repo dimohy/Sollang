@@ -111,7 +111,7 @@ foreach ($case in $cases) {
     Exit-IfCancellationRequested
     $source = Join-Path $root $case.source
     $exe = Join-Path $output ($case.id + '.exe')
-    $llvm = [IO.Path]::ChangeExtension($exe, '.ll')
+    $llvm = $exe + '.ll'
     $bitcode = [IO.Path]::ChangeExtension($exe, '.bc')
     $expected = [string]$case.expected[0]
     $compileArguments = @('build', $source, '-o', $exe, '--target', 'windows-x64', '--llvm', $llvmRoot)

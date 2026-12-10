@@ -1,0 +1,177 @@
+import std.text.json as json
+import std.text.json.error as jsonErrors
+import sys.file as file
+
+enum Operation {
+    Add
+    Subtract
+    Multiply
+    Rescale
+}
+
+showDecimal label: Text, value: json.FixedDecimal -> Result<Unit, json.Error> uses Console {
+    json.writer(32, 2)? => writer!
+    writer! -> fixedDecimal(value)?
+    writer! -> intoBytes? => bytes
+    bytes -> file.borrowBytes => source
+    "$label=$(value -> coefficient),$(source -> slice(0, source -> len))" -> println
+    Result<Unit, json.Error>.Ok
+}
+
+showJsonError label: Text, error: json.Error -> Unit uses Console {
+    error.kind -> when {
+        RoundingRequired { "RoundingRequired" }
+        NumberOutOfRange { "Overflow" }
+        WrongTokenKind { "WrongTokenKind" }
+        InvalidNumber { "InvalidNumber" }
+        OutputLimitExceeded { "OutputLimitExceeded" }
+        else { "UnexpectedError" }
+    } => reason
+    "$label=$reason" -> println
+}
+
+showDecimalError label: Text, error: json.DecimalError -> Unit uses Console {
+    error -> when {
+        RoundingRequired { "RoundingRequired" }
+        Overflow { "Overflow" }
+        InvalidPolicy { "InvalidPolicy" }
+        IncompatibleOperands { "IncompatibleOperands" }
+    } => reason
+    "$label=$reason" -> println
+}
+
+readDecimal lexeme: Text, policy: json.DecimalPolicy -> Result<json.FixedDecimal, json.Error> {
+    json.limits(256, 2, 8, 256)? => limits
+    json.reader(lexeme, limits)? => reader!
+    reader! -> next? => token
+    reader! -> fixedDecimal(token, policy)
+}
+
+reportDecimal label: Text, value: json.FixedDecimal -> Unit uses Console {
+    showDecimal(label, value) -> when {
+        Ok(_) { }
+        Err(error) { showJsonError(label, error) }
+    }
+}
+
+conversion label: Text, lexeme: Text, precision: UInt8, scale: UInt8, rounding: json.RoundingMode -> Unit uses Console {
+    json.decimalPolicy(precision, scale, rounding) -> when {
+        Ok(policy) {
+            readDecimal(lexeme, policy) -> when {
+                Ok(value) { reportDecimal(label, value) }
+                Err(error) { showJsonError(label, error) }
+            }
+        }
+        Err(error) { showDecimalError(label, error) }
+    }
+}
+
+evaluate operation: Operation, left: Int64, right: Int64, operandPrecision: UInt8, operandScale: UInt8, precision: UInt8, scale: UInt8, rounding: json.RoundingMode -> Result<json.FixedDecimal, json.DecimalError> {
+    json.fixedDecimal(left, operandPrecision, operandScale)? => lhs
+    json.fixedDecimal(right, operandPrecision, operandScale)? => rhs
+    json.decimalPolicy(precision, scale, rounding)? => policy
+    operation -> when {
+        Add { lhs -> add(rhs) }
+        Subtract { lhs -> subtract(rhs) }
+        Multiply { lhs -> multiply(rhs, policy) }
+        Rescale { lhs -> rescale(policy) }
+    }
+}
+
+arithmetic label: Text, operation: Operation, left: Int64, right: Int64, operandPrecision: UInt8, operandScale: UInt8, precision: UInt8, scale: UInt8, rounding: json.RoundingMode -> Unit uses Console {
+    evaluate(operation, left, right, operandPrecision, operandScale, precision, scale, rounding) -> when {
+        Ok(value) { reportDecimal(label, value) }
+        Err(error) { showDecimalError(label, error) }
+    }
+}
+
+tokenAndWriterChecks policy: json.DecimalPolicy -> Result<Unit, json.Error> uses Console {
+    json.limits(64, 4, 16, 32)? => limits
+    json.reader("[1.25,2]", limits)? => reader!
+    reader! -> next? => opening
+    reader! -> next? => first
+    reader! -> fixedDecimal(first, policy)? => value
+    reportDecimal("borrowed-token", value)
+    reader! -> next? => next
+    "next-token=$(reader! -> int64(next)?)" -> println
+
+    json.Token {
+        kind: json.TokenKind.Number
+        start: first.start
+        length: first.length + 1
+        contentStart: first.contentStart
+        contentLength: first.contentLength
+        decodedLength: first.decodedLength
+        depth: first.depth
+    } => forged
+    reader! -> fixedDecimal(forged, policy) -> when {
+        Ok(_) { "forged-token=unexpected" -> println }
+        Err(error) { showJsonError("forged-token", error) }
+    }
+
+    json.reader("1.25", limits)? => source!
+    source! -> document? => document
+    json.valueFixedDecimal(document.values[document.root], policy)? => owned
+    reportDecimal("owned-value", owned)
+
+    json.writer(2, 2)? => writer!
+    writer! -> fixedDecimal(owned) -> when {
+        Ok(_) { "writer-limit=unexpected" -> println }
+        Err(error) { showJsonError("writer-limit", error) }
+    }
+    "writer-unchanged=$((writer! -> byteCount) == 0)" -> println
+    writer! -> int64(7)?
+    writer! -> intoBytes? => bytes
+    bytes -> file.borrowBytes => output
+    "writer-retry=$(output -> slice(0, output -> len))" -> println
+    Result<Unit, json.Error>.Ok
+}
+
+conversion("exact-fraction", "12.34", 5, 2, json.RoundingMode.Exact)
+conversion("integer-scale", "12", 5, 2, json.RoundingMode.Exact)
+conversion("negative-zero", "-0", 5, 2, json.RoundingMode.Exact)
+conversion("redundant-fraction-zero", "1.2300", 5, 2, json.RoundingMode.Exact)
+conversion("exact-required", "1.234", 5, 2, json.RoundingMode.Exact)
+conversion("ties-even-up", "1.235", 5, 2, json.RoundingMode.NearestTiesToEven)
+conversion("ties-even-down", "1.245", 5, 2, json.RoundingMode.NearestTiesToEven)
+conversion("ties-even-negative", "-1.235", 5, 2, json.RoundingMode.NearestTiesToEven)
+conversion("toward-zero-positive", "1.239", 5, 2, json.RoundingMode.TowardZero)
+conversion("toward-zero-negative", "-1.239", 5, 2, json.RoundingMode.TowardZero)
+conversion("toward-positive-positive", "1.231", 5, 2, json.RoundingMode.TowardPositive)
+conversion("toward-positive-negative", "-1.231", 5, 2, json.RoundingMode.TowardPositive)
+conversion("toward-negative-positive", "1.231", 5, 2, json.RoundingMode.TowardNegative)
+conversion("toward-negative-negative", "-1.231", 5, 2, json.RoundingMode.TowardNegative)
+conversion("positive-boundary", "999.99", 5, 2, json.RoundingMode.Exact)
+conversion("positive-overflow", "1000", 5, 2, json.RoundingMode.Exact)
+conversion("rounding-overflow", "9.999", 3, 2, json.RoundingMode.NearestTiesToEven)
+conversion("positive-exponent", "1e2", 5, 2, json.RoundingMode.Exact)
+conversion("negative-exponent", "1e-2", 5, 2, json.RoundingMode.Exact)
+conversion("negative-exponent-rounding", "1e-3", 5, 2, json.RoundingMode.Exact)
+conversion("precision18-boundary", "999999999999999999", 18, 0, json.RoundingMode.Exact)
+conversion("precision18-overflow", "1000000000000000000", 18, 0, json.RoundingMode.Exact)
+arithmetic("add-exact", Operation.Add, 120, 230, 5, 2, 5, 2, json.RoundingMode.Exact)
+arithmetic("subtract-exact", Operation.Subtract, -100, 250, 5, 2, 5, 2, json.RoundingMode.Exact)
+arithmetic("add-overflow", Operation.Add, 99999, 1, 5, 2, 5, 2, json.RoundingMode.Exact)
+arithmetic("multiply-exact", Operation.Multiply, 120, 200, 6, 2, 6, 2, json.RoundingMode.Exact)
+arithmetic("multiply-ties-even", Operation.Multiply, 123, 150, 6, 2, 6, 2, json.RoundingMode.NearestTiesToEven)
+arithmetic("rescale-exact-required", Operation.Rescale, 12345, 0, 5, 3, 5, 2, json.RoundingMode.Exact)
+conversion("long-sticky", "0.50000000000000000000000001", 1, 0, json.RoundingMode.NearestTiesToEven)
+conversion("huge-positive-exponent", "1e9999999999999999999999999999999", 18, 18, json.RoundingMode.TowardZero)
+conversion("huge-negative-exponent", "-1e-9999999999999999999999999999999", 18, 18, json.RoundingMode.TowardNegative)
+conversion("zero-huge-exponent", "-0e9999999999999999999999999999999", 5, 2, json.RoundingMode.Exact)
+conversion("exponent-cancellation", "0.000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000125e91", 5, 2, json.RoundingMode.Exact)
+conversion("overflow-and-discard", "1000.001", 5, 2, json.RoundingMode.Exact)
+conversion("wide-parse-overflow", "184467440737095516160000", 18, 0, json.RoundingMode.TowardZero)
+arithmetic("wide-product-nearest", Operation.Multiply, -999999999999999999, 999999999999999999, 18, 18, 18, 18, json.RoundingMode.NearestTiesToEven)
+arithmetic("wide-product-directed", Operation.Multiply, -999999999999999999, 999999999999999999, 18, 18, 18, 18, json.RoundingMode.TowardNegative)
+arithmetic("wide-product-exact", Operation.Multiply, -999999999999999999, 999999999999999999, 18, 18, 18, 18, json.RoundingMode.Exact)
+
+json.decimalPolicy(5, 2, json.RoundingMode.Exact) -> when {
+    Ok(policy) {
+        tokenAndWriterChecks(policy) -> when {
+            Ok(_) { }
+            Err(error) { showJsonError("token-check", error) }
+        }
+    }
+    Err(error) { showDecimalError("policy", error) }
+}

@@ -83,6 +83,19 @@ try {
     if (-not $failureObserved) {
         throw "checked-process negative control did not reject a nonzero exit code"
     }
+    [System.IO.File]::WriteAllText($captureProbePath, "[Console]::Error.Write('capture-err'); exit 7")
+    $failureObserved = $false
+    try {
+        Invoke-VerificationProcess -FilePath $powerShellPath -ArgumentList @("-NoProfile", "-File", $captureProbePath) -Description "single-stream negative control" -TimeoutMilliseconds 5000 | Out-Null
+    } catch {
+        if ($_.Exception.Message -notlike "single-stream negative control failed with exit code 7*capture-err") {
+            throw
+        }
+        $failureObserved = $true
+    }
+    if (-not $failureObserved) {
+        throw "checked-process negative control did not preserve the only diagnostic stream"
+    }
 }
 finally {
     Remove-Item -LiteralPath $captureProbePath -ErrorAction SilentlyContinue

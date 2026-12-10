@@ -74,8 +74,9 @@ toWslPath value: Text, storage: mut Arena -> Result<Text, Text> uses File {
 
 # Match WslLinuxLinker: compile a target object, link on the Linux host, then
 # grant execute permission only for an executable product.
-public linkLinux clang: Text, llvmPath: Text, objectPath: Text, output: Text, optimization: Text, hostTarget: Int, sharedLibrary: Bool -> Int uses Console, File, Process {
-    [clang, "-target", "x86_64-unknown-linux-gnu", optimization, "-fno-addrsig"; ~] => compile!
+public linkLinux clang: Text, llvmPath: Text, objectPath: Text, output: Text, optimization: Text, hostTarget: Int, target: Int, sharedLibrary: Bool -> Int uses Console, File, Process {
+    target == 3 -> if { "aarch64-unknown-linux-gnu" } else { "x86_64-unknown-linux-gnu" } => triple
+    [clang, "-target", triple, optimization, "-fno-addrsig"; ~] => compile!
     sharedLibrary -> if { compile! -> push("-fPIC") }
     ["-c", llvmPath, "-o", objectPath] -> each argument { compile! -> push(argument) }
     compile! -> runLinker => compileCode
@@ -97,9 +98,15 @@ public linkLinux clang: Text, llvmPath: Text, objectPath: Text, output: Text, op
                 -1 -> return }
         }
     } else { output } => linuxOutput
+    target == hostTarget or (target == 1 and hostTarget == 0)
+        -> if { "cc" } else {
+            target == 3 -> if { "aarch64-linux-gnu-gcc" } else { "x86_64-linux-gnu-gcc" }
+        } => linker
     hostTarget == 0 -> if {
-        ["wsl.exe", "--exec", "cc"] -> each argument { link! -> push(argument) }
-    } else { link! -> push("cc") }
+        ["wsl.exe", "--exec"] -> each argument { link! -> push(argument) }
+        linker != "cc" -> if { link! -> push("env") }
+    }
+    link! -> push(linker)
     sharedLibrary -> if { link! -> push("-shared") }
     [linuxObject, "-ldl", "-Wl,--gc-sections", "-s", "-o", linuxOutput]
         -> each argument { link! -> push(argument) }

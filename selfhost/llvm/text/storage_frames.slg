@@ -4,6 +4,7 @@ import sollang.compiler.llvm.emitter.context as emitterContext
 import sollang.compiler.ir.typed as typedIr
 import sollang.compiler.semantic.storage_placement_merge as frameMerge
 import sollang.compiler.semantic.storage_placement_package as storagePackage
+import sollang.compiler.semantic.type_ids as typeIds
 import sys.process as process
 
 # Placement owns readonly admission. The committed runtime element layout still
@@ -145,16 +146,83 @@ isDirectFixedIntStorage nodeIndex: Int, context: ref emitterContext.EmitContext,
     element.kind == 1 and element.origin == 1 and element.symbol == 2
 }
 
+isLocalRecordFixedMember node: typedIr.TypedIrNode, context: ref emitterContext.EmitContext -> Bool {
+    node.sourceModule < 0 or node.sourceModule >= (context.ranges -> len)
+        -> if { false -> return }
+    context.ranges[node.sourceModule] => range
+    node.astNode < 0 or node.astNode >= range.astCount
+        -> if { false -> return }
+    context.nodes[range.astStart + node.astNode] => source
+    source.kind != 37 or source.parent < 0 -> if { false -> return }
+    context.nodes[range.astStart + source.parent] => field
+    field.kind != 40 or field.parent < 0 -> if { false -> return }
+    context.nodes[range.astStart + field.parent] => record
+    record.kind != 39 or record.parent < 0 -> if { false -> return }
+    context.nodes[range.astStart + record.parent] => binding
+    binding.kind == 9 and binding.flags % 2 == 0
+}
+
+# A source plan for a direct literal was sized for Int. Only the local record
+# field path admits a contextual non-Int layout into the fixed-array frame.
+fixedLiteralFrameAllocation nodeIndex: Int, context: ref emitterContext.EmitContext, state: ref CoreEmitterState -> Option<frameMerge.Allocation> uses Console, Process {
+    nodeIndex < 0 or nodeIndex >= (context.ir -> len)
+        -> if { Option<frameMerge.Allocation>.None -> return }
+    context.ir[nodeIndex] => node
+    node.kind != 14 or not (node -> isFixedArrayType)
+        -> if { Option<frameMerge.Allocation>.None -> return }
+    (nodeIndex -> isDirectFixedIntStorage(context, state)) or (node -> isLocalRecordFixedMember(context))
+        -> unless { Option<frameMerge.Allocation>.None -> return }
+    nodeIndex -> checkedStorageAllocation(context) -> when {
+        None { Option<frameMerge.Allocation>.None }
+        Some(allocation) {
+            0 => operands!
+            node.operand0 => operand!
+            operand! >= 0 -> while {
+                operands! + 1 => operands!
+                context.ir[operand!].nextOperand => operand!
+            }
+            node -> arrayLiteralLength(operands!, context) => length
+            length > 0 -> if { length } else { 1 } => capacity
+            capacity -> arrayStorageByteLength(node -> arrayElementSize(context, state)) => bytes
+            Int64(allocation.size) < bytes -> if {
+                "; sollang compiler error S052: PLACEMENT_FIXED_PAYLOAD_SIZE $nodeIndex" -> println
+                process.exit(1)
+            }
+            Option<frameMerge.Allocation>.Some(allocation)
+        }
+    }
+}
+
 emitFixedStorageLifetimeStart nodeIndex: Int, context: ref emitterContext.EmitContext, state: ref CoreEmitterState -> Unit uses Console, Process {
-    nodeIndex -> isDirectFixedIntStorage(context, state)
-        -> if {
-            nodeIndex -> checkedStorageAllocation(context) -> when {
-                None { }
-                Some(allocation) {
-                    "  call void @llvm.lifetime.start.p0(i64 $(allocation.size), ptr %stack_slot$(allocation.slot))" -> println
+    nodeIndex -> fixedLiteralFrameAllocation(context, state) -> when {
+        None { }
+        Some(allocation) {
+            "  call void @llvm.lifetime.start.p0(i64 $(allocation.size), ptr %stack_slot$(allocation.slot))" -> println
+        }
+    }
+}
+
+isFrameBackedLocalRecord valueIndex: Int, context: ref emitterContext.EmitContext, state: ref CoreEmitterState -> Bool uses Console, Process {
+    valueIndex < 0 or valueIndex >= (context.ir -> len)
+        -> if { false -> return }
+    context.ir[valueIndex] => value
+    valueIndex => literal!
+    value.kind == 17 and value.flags == 0 -> if { value.operand0 => literal! }
+    literal! < 0 or literal! >= (context.ir -> len) or context.ir[literal!].kind != 12
+        -> if { false -> return }
+    context.ir[literal!].operand0 => member!
+    member! >= 0 -> while {
+        context.ir[member!] => field
+        field.kind == 14 and (field -> isFixedArrayType)
+            -> if {
+                member! -> fixedLiteralFrameAllocation(context, state) -> when {
+                    None { }
+                    Some(_) { true -> return }
                 }
             }
-        }
+        field.nextOperand => member!
+    }
+    false
 }
 
 # Match the allocation source inside the concrete owning function. Neither an
@@ -240,6 +308,7 @@ isPlannedIntDictionaryPayload valueIndex: Int, context: ref emitterContext.EmitC
 isPlannedContainerPayload valueIndex: Int, context: ref emitterContext.EmitContext, state: ref CoreEmitterState -> Bool uses Console, Process {
     (valueIndex -> isPlannedDynamicIntPayload(context, state))
         or (valueIndex -> isPlannedIntDictionaryPayload(context, state))
+        or (valueIndex -> isFrameBackedLocalRecord(context, state))
 }
 
 emitDictionaryLiteralStorage nodeIndex: Int, capacity: Int64, layout: DictionaryEntryLayout, ownerIndex: Int, context: ref emitterContext.EmitContext, state: ref CoreEmitterState -> Unit uses Console, Process {
@@ -304,6 +373,27 @@ emitMutableStorageSlot bindingIndex: Int, context: ref emitterContext.EmitContex
             "  %slot$(bindingIndex -> valueNameId(state)) = getelementptr i8, ptr %stack_slot$(allocation.slot), i64 0" -> println
         }
     }
+}
+
+emitMutableRecordReferenceRead bindingIndex: Int, rootIndex: Int, ownerIndex: Int, context: ref emitterContext.EmitContext, state: ref CoreEmitterState -> Bool uses Console, Process {
+    context.ir[bindingIndex].operand0 => valueIndex
+    context.ir[valueIndex] => value
+    context.ir[rootIndex] => root
+    value.kind != 5 -> if { false -> return }
+    value -> referenceValueTypeId(context, state) => readTypeId
+    readTypeId < 0 or readTypeId != (root -> effectiveTypeId(context, state))
+        -> if { false -> return }
+    context.types[readTypeId] => readType
+    not ((root -> isNominalStructType) or (readType -> typeIds.isBuiltinStruct)
+        or (readType.kind == 7 and readType.origin == 0))
+        -> if { false -> return }
+    "  %v$(bindingIndex -> valueNameId(state))_mutable_ref = load " -> print
+    root -> writeIrType(context, state)
+    ", ptr " -> print
+    ownerIndex -> writeForwardedReferenceValue(valueIndex, context, state)
+    ", align " -> print
+    root -> storageAlign(context, state) -> writeDecimalLine
+    true
 }
 
 emitMutableHeaderStart bindingIndex: Int, context: ref emitterContext.EmitContext -> Unit uses Console, Process {

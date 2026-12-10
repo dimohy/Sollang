@@ -7,7 +7,7 @@
     "$schema": { "const": "portable-async-socket-adapter.schema.json" },
     "schemaVersion": { "const": 1 },
     "item": { "const": "Portable memory I/O" },
-    "status": { "const": "implementation-in-progress" },
+    "status": { "enum": ["implementation-in-progress", "focused-verified"] },
     "module": { "const": "std.io.socket" },
     "probeLayer": { "const": "existing-std.net.socket-completion-api" },
     "implementationClaim": { "const": true },
@@ -103,10 +103,12 @@
       "type": "array", "minItems": 5, "maxItems": 5,
       "items": {
         "type": "object", "additionalProperties": false,
-        "required": ["id", "behavior"],
+        "required": ["id", "behavior", "source", "expected"],
         "properties": {
           "id": { "pattern": "^N0[1-5]$" },
-          "behavior": { "type": "string", "minLength": 1 }
+          "behavior": { "type": "string", "minLength": 1 },
+          "source": { "type": "string", "pattern": "^(scripts/probes/portable-memory-io/|examples/regression/diagnostics/).+\\.slg$" },
+          "expected": { "type": "string", "pattern": "^(scripts/probes/portable-memory-io/|examples/regression/diagnostics/).+\\.stderr\\.contains\\.txt$" }
         }
       }
     },
@@ -119,5 +121,15 @@
         "requiredBeforeImplementation": { "const": true }
       }
     }
-  }
+  },
+  "allOf": [
+    {
+      "if": { "properties": { "status": { "const": "focused-verified" } } },
+      "then": {
+        "properties": {
+          "matrix": { "properties": { "cases": { "items": { "properties": { "status": { "const": "passed" } } } } } }
+        }
+      }
+    }
+  ]
 }

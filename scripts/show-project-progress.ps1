@@ -81,18 +81,28 @@ function Get-FocusedGateOutcome {
     if ($Gate.total -le 0 -or $Gate.completed -lt 0 -or $Gate.completed -gt $Gate.total) {
         throw "invalid active focused gate count: $($Gate.name)"
     }
-    if ($Gate.status -cnotin @('pending', 'active', 'complete', 'blocked', 'failed', 'stale-failed', 'stale-passed',
-            'focused-paired-passed-production-abi-failure')) {
+    $focusedPassStatuses = @(
+        'passed', 'focused-qualified', 'current-focused-qualified',
+        'current-focused-qualified-final-pending', 'current-focused-candidate-fixed-final-pending',
+        'focused-paired-passed-production-abi-failure'
+    )
+    $knownStatuses = @(
+        'pending', 'active', 'running', 'in-progress', 'complete', 'blocked', 'failed',
+        'stale-failed', 'stale-passed', 'cancelled', 'cancelled-invalid-plan', 'superseded-before-native',
+        'failed-native-whole180-timeout', 'current-dictionary-owner-native-original-timed-out'
+    ) + $focusedPassStatuses
+    if ($Gate.status -cnotin $knownStatuses) {
         throw "unsupported active focused gate status '$($Gate.status)': $($Gate.name)"
     }
-    $productionFailed = $Gate.status -ceq 'focused-paired-passed-production-abi-failure'
-    if (($Gate.status -ceq 'complete' -or $productionFailed) -and $Gate.completed -ne $Gate.total) {
+    $focusedPassed = $Gate.status -cin $focusedPassStatuses
+    $aggregateComplete = $Gate.status -ceq 'complete'
+    if (($aggregateComplete -or $focusedPassed) -and $Gate.completed -ne $Gate.total) {
         throw "passed focused cases require completed equals total: $($Gate.name)"
     }
     [ordered]@{
-        aggregateComplete = $Gate.status -ceq 'complete'
-        completionScope = if ($productionFailed) { 'focused-cases-only' } else { 'declared-gate' }
-        productionStatus = if ($productionFailed) { 'failed-abi' } else { 'not-reported' }
+        aggregateComplete = $aggregateComplete
+        completionScope = if ($focusedPassed) { 'focused-cases-only' } else { 'declared-gate' }
+        productionStatus = if ($Gate.status -ceq 'focused-paired-passed-production-abi-failure') { 'failed-abi' } else { 'not-reported' }
     }
 }
 
@@ -402,10 +412,26 @@ if ($null -ne $activeGoal) {
     foreach ($phaseName in $latestUnitByPhase.Keys) {
         $phase = $phases | Where-Object phase -ceq $phaseName
         $unit = $latestUnitByPhase[$phaseName]
-        if ($phase.latestUnit -cne $unit.id -or
-            @($phase.evidence) -cnotcontains $unit.evidence) {
-            throw "implementation parity phase does not reflect the latest unit: $phaseName $($unit.id)"
+        if ($phase.latestUnit -ceq $unit.id -and
+            @($phase.evidence) -ccontains $unit.evidence) {
+            continue
         }
+        if ($phase.PSObject.Properties['historicalEvidence']) {
+            $reference = $phase.historicalEvidence
+            $index = [Array]::IndexOf($phases, $phase)
+            $archivePath = Join-Path $RepositoryRoot $reference.path
+            if ($reference.jsonPointer -ceq "/phaseMapping/$index/evidence" -and
+                (Test-Path -LiteralPath $archivePath -PathType Leaf) -and
+                (Get-FileHash -LiteralPath $archivePath -Algorithm SHA256).Hash -ceq $reference.sha256) {
+                $archive = Get-Content -LiteralPath $archivePath -Raw | ConvertFrom-Json
+                $archivedPhase = $archive.phaseMapping[$index]
+                if ($archivedPhase.phase -ceq $phaseName -and $archivedPhase.latestUnit -ceq $unit.id -and
+                    @($archivedPhase.evidence) -ccontains $unit.evidence) {
+                    continue
+                }
+            }
+        }
+        throw "implementation parity phase does not reflect the latest unit: $phaseName $($unit.id)"
     }
     $semanticPhase = $phases | Where-Object phase -ceq 'semantic-analysis'
     if ($semanticPhase.aligned -ceq 'complete' -and
@@ -435,9 +461,27 @@ if ($null -ne $activeGoal) {
                 throw "active focused gate evidence is missing: $($gate.name)"
             }
             $gateEvidence = Get-Content -LiteralPath $gateEvidencePath -Raw | ConvertFrom-Json
+            $gateSteps = @()
+            if ($null -ne $gateEvidence -and $gateEvidence.PSObject.Properties['steps']) {
+                $gateSteps = @($gateEvidence.steps | Where-Object { $null -ne $_ })
+            }
+            if ($gate.PSObject.Properties['evidenceProjection']) {
+                $projection = $gate.evidenceProjection
+                if ((Get-FileHash -LiteralPath $gateEvidencePath -Algorithm SHA256).Hash -cne $projection.sourceSha256) {
+                    throw "active focused gate evidence changed after its case projection: $($gate.name)"
+                }
+                $gateSteps = @($projection.steps)
+                if (@($gateSteps.id | Where-Object { $_ } | Sort-Object -Unique).Count -ne $gateSteps.Count) {
+                    throw "active focused gate case projection has missing or duplicate IDs: $($gate.name)"
+                }
+            }
+            if ($null -eq $gateEvidence -or -not $gateEvidence.PSObject.Properties['completed'] -or
+                -not $gateEvidence.PSObject.Properties['total'] -or $gateSteps.Count -eq 0) {
+                throw "active focused gate evidence lacks counts or per-case steps: $($gate.name) ($($gate.evidence))"
+            }
             if ($gateEvidence.completed -ne $gate.completed -or $gateEvidence.total -ne $gate.total -or
-                @($gateEvidence.steps).Count -ne $gate.total -or
-                @($gateEvidence.steps | Where-Object status -ceq 'complete').Count -ne $gate.completed) {
+                $gateSteps.Count -ne $gate.total -or
+                @($gateSteps | Where-Object status -ceq 'complete').Count -ne $gate.completed) {
                 throw "active focused gate evidence count disagrees: $($gate.name)"
             }
         }

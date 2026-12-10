@@ -1,0 +1,40 @@
+struct Registration {
+    declared: [Int; ~]
+    used: [Int; ~]
+}
+
+registeredUses enabled: Bool -> Result<[Int; ~], Int> {
+    enabled -> if {
+        [Int; ~] => uses!
+        uses! -> push(8)
+        Result<[Int; ~], Int>.Ok(uses!)
+    } else {
+        Result<[Int; ~], Int>.Err(2)
+    }
+}
+
+registerUses registration: move Registration, enabled: Bool -> Result<Registration, Int> {
+    registeredUses(enabled) -> when {
+        Err(code) { Result<Registration, Int>.Err(code) }
+        Ok(uses) {
+            registration => result!
+            uses => result!.used
+            Result<Registration, Int>.Ok(result!)
+        }
+    }
+}
+
+reportControl enabled: Bool -> Unit uses Console {
+    [Int; ~] => declarations!
+    declarations! -> push(5)
+    Registration { declared: declarations!, used: [Int; ~] } => registration
+    registration -> registerUses(enabled) -> when {
+        Err(code) { "error=$code" -> println }
+        Ok(result) { "declared=$(result.declared[0]) used=$(result.used[0])" -> println }
+    }
+}
+
+main {
+    reportControl(false)
+    reportControl(true)
+}

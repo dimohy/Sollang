@@ -3,6 +3,7 @@ namespace sollang.compiler.semantic.diagnostics
 import sollang.compiler.lexer as lexer
 import sollang.compiler.ast as ast
 import sollang.compiler.ir.interpolation as interpolation
+import sollang.compiler.ir.stream as streamIr
 import sollang.compiler.ir.typed as typedIr
 import sollang.compiler.semantic.analysis as analysis
 import sollang.compiler.semantic.calls as calls
@@ -33,10 +34,59 @@ public struct MissingEnumVariant {
     public variantTag: Int
 }
 
-public missingEnumVariants prepared: ref semanticContext.SemanticSnapshot, resolved: ref expressionTypeIds.ExpressionTypeIdSet -> [MissingEnumVariant; ~] {
+public struct UnknownEnumPattern {
+    public sourceModule: Int
+    public astNode: Int
+    public typeId: Int
+    public explicitFamily: Int
+    public explicitFirst: Int
+    public explicitSecond: Int
+}
+
+public struct EnumSelectionDiagnostics {
+    public missing: [MissingEnumVariant; ~]
+    public unknown: UnknownEnumPattern
+}
+
+explicitStandardEnumPattern prepared: ref semanticContext.SemanticSnapshot, resolved: ref expressionTypeIds.ExpressionTypeIdSet, sourceModule: Int, patternAst: Int, subjectId: Int, firstChild: ref [Int; ~], nextChild: ref [Int; ~] -> UnknownEnumPattern {
+    UnknownEnumPattern { sourceModule: -1, astNode: -1, typeId: -1, explicitFamily: -1, explicitFirst: -1, explicitSecond: -1 } => valid
+    prepared.package.ranges[sourceModule] => range
+    prepared.package.nodes[range.astStart + patternAst] => pattern
+    prepared.package.tokens[range.tokenStart + pattern.firstToken] => head
+    prepared.package.sources[sourceModule] -> slice(head.span.start, head.span.length) => name
+    name == "Option" -> if { 0 } else { name == "Result" -> if { 1 } else { -1 } } => family
+    firstChild[range.astStart + patternAst] => firstAst
+    family < 0 or firstAst < 0 or prepared.package.nodes[firstAst].kind != 12
+        -> if { valid -> return }
+    resolved.referenceIndexByTypeAst[firstAst] => first
+    first < 0 or resolved.references[first].status != 0
+        -> if { valid -> return }
+    resolved.references[first].typeId => firstType
+    -1 => secondType!
+    family == 1 -> if {
+        nextChild[firstAst] => secondAst
+        secondAst < 0 or prepared.package.nodes[secondAst].kind != 12
+            -> if { valid -> return }
+        resolved.referenceIndexByTypeAst[secondAst] => second
+        second < 0 or resolved.references[second].status != 0
+            -> if { valid -> return }
+        resolved.references[second].typeId => secondType!
+    }
+    resolved.types[subjectId] => subject
+    subject.symbol == family and subject.first == firstType and (family == 0 or subject.second == secondType!)
+        -> if { valid -> return }
+    UnknownEnumPattern { sourceModule: sourceModule, astNode: patternAst, typeId: subjectId,
+        explicitFamily: family, explicitFirst: firstType, explicitSecond: secondType! }
+}
+
+public enumSelectionDiagnostics prepared: ref semanticContext.SemanticSnapshot, resolved: ref expressionTypeIds.ExpressionTypeIdSet -> EnumSelectionDiagnostics {
     prepared.package -> expressionTypeIds.indexContextualRecords => subjectChildren
     [Int; ~] => typeByAst!
-    prepared.package.nodes -> each node { typeByAst! -> push(-1) }
+    [Bool; ~] => matchedPattern!
+    prepared.package.nodes -> each node {
+        typeByAst! -> push(-1)
+        matchedPattern! -> push(false)
+    }
     resolved.expressions -> each expression {
         expression.status == 0 and expression.typeId >= 0
             -> if {
@@ -45,6 +95,7 @@ public missingEnumVariants prepared: ref semanticContext.SemanticSnapshot, resol
             }
     }
     [MissingEnumVariant; ~] => missing!
+    UnknownEnumPattern { sourceModule: -1, astNode: -1, typeId: -1, explicitFamily: -1, explicitFirst: -1, explicitSecond: -1 } => unknown!
     prepared.package.ranges -> each range {
         0 => selectionAst!
         selectionAst! < range.astCount -> while {
@@ -77,7 +128,7 @@ public missingEnumVariants prepared: ref semanticContext.SemanticSnapshot, resol
                                 -> if { true => hasElse! }
                             child! + 1 => child!
                         }
-                        not hasElse! and (standard or ownerSource! >= 0)
+                        standard or ownerSource! >= 0
                             -> if {
                                 standard -> if { 2 } else { prepared.package.ranges[ownerSource!].symbolCount } => candidates
                                 0 => variant!
@@ -112,24 +163,48 @@ public missingEnumVariants prepared: ref semanticContext.SemanticSnapshot, resol
                                                         -> if {
                                                             prepared.package.tokens[range.tokenStart + pattern.payloadToken] => token
                                                             (prepared.package.sources[range.sourceModule] -> slice(token.span.start, token.span.length)) == variantName!
-                                                                -> if { true => covered! }
+                                                                -> if {
+                                                                    true => covered!
+                                                                    true => matchedPattern![range.astStart + patternAst!]
+                                                                }
                                                         }
                                                 }
                                             patternAst! + 1 => patternAst!
                                         }
-                                        not covered! -> if {
+                                        not hasElse! and not covered! -> if {
                                             missing! -> push(MissingEnumVariant { sourceModule: range.sourceModule, astNode: selectionAst!, typeId: enumTypeId, variantSymbol: variantSymbol!, variantTag: variant! })
                                         }
                                     }
                                     variant! + 1 => variant!
                                 }
+                                0 => patternAst!
+                                patternAst! < range.astCount and unknown!.sourceModule < 0
+                                    -> while {
+                                        range.astStart + patternAst! => globalPattern
+                                        prepared.package.nodes[globalPattern] => pattern
+                                        pattern.kind == 59 and pattern.parent >= 0 and pattern.payloadToken >= 0
+                                            -> if {
+                                                prepared.package -> expressionTypeIds.enumPatternArmAst(range.sourceModule, patternAst!) => armAst
+                                                armAst >= 0 and prepared.package.nodes[range.astStart + armAst].parent == selectionAst!
+                                                    -> if {
+                                                        standard -> if {
+                                                            prepared -> explicitStandardEnumPattern(resolved, range.sourceModule, patternAst!, enumTypeId, subjectChildren.firstChild, subjectChildren.nextChild) => unknown!
+                                                        }
+                                                        unknown!.sourceModule < 0 and not matchedPattern![globalPattern]
+                                                            -> if {
+                                                                UnknownEnumPattern { sourceModule: range.sourceModule, astNode: patternAst!, typeId: enumTypeId, explicitFamily: -1, explicitFirst: -1, explicitSecond: -1 } => unknown!
+                                                            }
+                                                    }
+                                            }
+                                        patternAst! + 1 => patternAst!
+                                    }
                             }
                     }
                 }
             selectionAst! + 1 => selectionAst!
         }
     }
-    missing!
+    EnumSelectionDiagnostics { missing: missing!, unknown: unknown! }
 }
 
 public struct SemanticDiagnostic {
@@ -277,6 +352,7 @@ public firstInferredInputConflict prepared: ref semanticContext.SemanticSnapshot
 # Code 13 rejects an unresolved inferred return before lowering.
 # Code 14 rejects an indexed read whose concrete index has the wrong type.
 # Code 15 rejects a heterogeneous ordinary array element before lowering.
+# Code 16 rejects an unresolved element type written in a typed empty array.
 public struct BindingDeclarationDiagnostic {
     public code: Int
     public sourceModule: Int
@@ -702,6 +778,40 @@ arrayDiagnosticOrder package: ref analysis.PackageAnalysis, sourceModule: Int, f
     -1
 }
 
+# Ordinary local bodies are checked after statements and before the final value.
+# Reuse the body-value classifier; only the remaining closing brace and trivia
+# may follow a final direct value, including its line terminator.
+# Block-function admission keeps its own order.
+diagnosticIsFinalFunctionValue package: ref analysis.PackageAnalysis, sourceModule: Int, astNode: Int, functionAst: Int -> Bool {
+    package.ranges[sourceModule] => range
+    0 => symbolIndex!
+    symbolIndex! < range.symbolCount -> while {
+        package.symbols[range.symbolStart + symbolIndex!] => declaration
+        (declaration.kind == 7 or declaration.kind == 31)
+            and declaration.astNode == functionAst and declaration.blockTypeNode >= 0
+            -> if { false -> return }
+        symbolIndex! + 1 => symbolIndex!
+    }
+    astNode => root!
+    root! >= 0 and package.nodes[range.astStart + root!].parent != functionAst
+        -> while { package.nodes[range.astStart + root!].parent => root! }
+    root! < 0 -> if { false -> return }
+    package.nodes[range.astStart + root!] => value
+    value.kind -> expressionTypeIds.inferredBodyIsStatement
+        -> if { false -> return }
+    package.nodes[range.astStart + functionAst] => function
+    value.firstToken + value.tokenCount => token!
+    token! < function.firstToken + function.tokenCount
+        -> while {
+            package.tokens[range.tokenStart + token!].kind => kind
+            kind != grammar.tokenIdRightBrace() and kind != grammar.tokenIdNewLine()
+                and kind != grammar.triviaIdWhitespace() and kind != grammar.triviaIdComment()
+                -> if { false -> return }
+            token! + 1 => token!
+        }
+    true
+}
+
 # Function bodies precede main. Within a body, initializer errors precede a
 # collision at that same statement; distinct statements retain source order.
 public diagnosticOriginBefore package: ref analysis.PackageAnalysis, sourceModule: Int, astNode: Int, otherSource: Int, otherAst: Int -> Bool {
@@ -713,7 +823,13 @@ public diagnosticOriginBefore package: ref analysis.PackageAnalysis, sourceModul
     sourceModule != otherSource -> if { sourceModule < otherSource -> return }
     package.ranges[sourceModule] => range
     function >= 0 and otherFunction >= 0 and function != otherFunction
-        -> if { package.nodes[range.astStart + function].start < package.nodes[range.astStart + otherFunction].start -> return }
+        -> if {
+            package -> declarationAncestor(sourceModule, function, otherFunction)
+                -> if { not (package -> diagnosticIsFinalFunctionValue(sourceModule, astNode, function)) -> return }
+            package -> declarationAncestor(sourceModule, otherFunction, function)
+                -> if { package -> diagnosticIsFinalFunctionValue(sourceModule, otherAst, otherFunction) -> return }
+            package.nodes[range.astStart + function].start < package.nodes[range.astStart + otherFunction].start -> return
+        }
     package -> arrayDiagnosticOrder(sourceModule, astNode, otherAst) => arrayOrder
     arrayOrder >= 0 -> if { arrayOrder == 1 -> return }
     package -> diagnosticBindingOrigin(sourceModule, astNode) => origin
@@ -898,7 +1014,12 @@ firstIndexedOperandDiagnostic prepared: ref semanticContext.SemanticSnapshot, re
                                     }
                                     invalidAst! >= 0 and (prepared.package -> diagnosticOriginBefore(range.sourceModule, invalidAst!, selected!.sourceModule, selected!.valueAst))
                                         -> if {
-                                            prepared.package.nodes[range.astStart + invalidAst!].firstToken => token
+                                            prepared.package.nodes[range.astStart + invalidAst!] => operandNode
+                                            # The index diagnostic points at the operator for binary, indexed and propagated operands.
+                                            code! == 14 and operandNode.payloadToken >= 0
+                                                and ((operandNode.kind >= 18 and operandNode.kind <= 21)
+                                                or operandNode.kind == 41 or operandNode.kind == 82)
+                                                -> if { operandNode.payloadToken } else { operandNode.firstToken } => token
                                             BindingDeclarationDiagnostic { code: code!, sourceModule: range.sourceModule, bindingAst: assignmentAst!, valueAst: invalidAst!, nameToken: token, expectedTypeId: expectedType!, actualTypeId: actualType! } => selected!
                                         }
                                 }
@@ -978,13 +1099,22 @@ firstArrayLiteralOperandDiagnostic prepared: ref semanticContext.SemanticSnapsho
                 -> if {
                     -1 => expected!
                     typeByAst[global] => arrayType
+                    firstChild![global] => element!
+                    arrayType < 0 and element! >= 0 -> if {
+                        prepared.package.nodes[element!] => typePath
+                        typePath.kind == 16 and typePath.tokenCount == 1
+                            and (prepared.package -> diagnosticOriginBefore(range.sourceModule, arrayAst!, selected!.sourceModule, selected!.valueAst))
+                            -> if {
+                                prepared.package.nodes[global] => array
+                                BindingDeclarationDiagnostic { code: 16, sourceModule: range.sourceModule, bindingAst: arrayAst!, valueAst: element! - range.astStart, nameToken: array.firstToken, expectedTypeId: -1, actualTypeId: -1 } => selected!
+                            }
+                    }
                     arrayType >= 0 and arrayType < (resolved.types -> len)
                         -> if {
                             resolved.types[arrayType] => owner
                             owner.kind == 2 or owner.kind == 3 or owner.kind == 4 or owner.kind == 12
                                 -> if { owner.first => expected! }
                         }
-                    firstChild![global] => element!
                     element! >= 0 -> while {
                         prepared.package.nodes[element!] => value
                         value.kind != 12 and value.kind != 16 -> if {
@@ -1097,6 +1227,32 @@ public firstBindingDeclarationDiagnostic prepared: ref semanticContext.SemanticS
                 prepared.package.nodes[range.astStart + call.callAst] => node
                 prepared.package -> diagnosticBindingOrigin(call.sourceModule, call.callAst) => binding
                 BindingDeclarationDiagnostic { code: 9, sourceModule: call.sourceModule, bindingAst: binding, valueAst: call.callAst, nameToken: node.payloadToken, expectedTypeId: -1, actualTypeId: -1 } => selected!
+            }
+    }
+    prepared.qualified -> each path {
+        path.status == 0 and path.targetModule >= 0 and path.targetSymbol >= 0
+            -> if {
+                prepared.modules[path.targetModule].sourceIndex => targetSource
+                prepared.package.ranges[targetSource] => targetRange
+                prepared.package.symbols[targetRange.symbolStart + path.targetSymbol] => variant
+                variant.kind == 27 and variant.typeNode < 0
+                    -> if {
+                        prepared.package.ranges[path.sourceModule] => range
+                        prepared.package.nodes[range.astStart + path.pathAst] => name
+                        name.kind == 16 and name.parent >= 0
+                            -> if {
+                                prepared.package.nodes[range.astStart + name.parent] => call
+                                prepared.callIndexByAst[range.astStart + name.parent] => callIndex
+                                call.kind == 11 and call.start == name.start and callIndex >= 0
+                                    and prepared.calls[callIndex].status == 2
+                                    and (prepared -> declarationBodyIsActive(resolved, path.sourceModule, name.parent))
+                                    and (prepared.package -> diagnosticOriginBefore(path.sourceModule, name.parent, selected!.sourceModule, selected!.valueAst))
+                                    -> if {
+                                        prepared.package -> diagnosticBindingOrigin(path.sourceModule, name.parent) => binding
+                                        BindingDeclarationDiagnostic { code: 17, sourceModule: path.sourceModule, bindingAst: binding, valueAst: name.parent, nameToken: name.firstToken, expectedTypeId: -1, actualTypeId: -1 } => selected!
+                                    }
+                            }
+                    }
             }
     }
     prepared.calls -> each call {
@@ -1649,7 +1805,7 @@ firstPreparedPrivateNominalDiagnostic prepared: ref semanticContext.SemanticSnap
                             -> if {
                                 prepared.package.symbols[targetRange.symbolStart + candidate.targetSymbol] => declaration
                                 prepared.package.ranges[candidate.sourceModule] => range
-                                declaration.parent < 0 and (declaration.kind == 3 or declaration.kind == 4)
+                                (declaration.kind == 3 or (declaration.kind == 4 and declaration.parent < 0))
                                     and candidate.pathAst >= 0 and candidate.pathAst < range.astCount
                                     -> if {
                                         prepared.package.nodes[range.astStart + candidate.pathAst] => path
@@ -1785,43 +1941,18 @@ firstPreparedArraySignatureDiagnostic prepared: ref semanticContext.SemanticSnap
     SignatureTypeDiagnostic { code: 0, sourceModule: -1, functionSymbol: -1, typeAst: -1, nameToken: -1, genericToken: -1 }
 }
 
-preparedSignatureHasUnboundTypeParameter prepared: ref semanticContext.SemanticSnapshot, root: Int -> Bool {
-    [root,; ~] => pending!
-    [Int; ~] => visited!
-    0 => cursor!
-    cursor! < (pending! -> len) -> while {
-        pending![cursor!] => typeId
-        false => seen!
-        visited! -> each previous { previous == typeId -> if { true => seen! } }
-        not seen! and typeId >= 0 and typeId < (prepared.semantic.types -> len)
-            -> if {
-                visited! -> push(typeId)
-                prepared.semantic.types[typeId] => type
-                type.kind == 1 and type.origin == 3 -> if { true -> return }
-                type.containsParameter -> if {
-                    type.first >= 0 -> if { pending! -> push(type.first) }
-                    type.second >= 0 -> if { pending! -> push(type.second) }
-                    prepared.semantic.fields -> each field {
-                        field.ownerType == typeId -> if { pending! -> push(field.fieldType) }
-                    }
-                }
-            }
-        cursor! + 1 => cursor!
-    }
-    # Symbolic array lengths are value parameters, not unsendable type values.
-    false
-}
-
 firstPreparedAsyncDeclarationDiagnostic prepared: ref semanticContext.SemanticSnapshot -> SignatureTypeDiagnostic {
     [Int; ~] => referenceByAst!
     prepared.package.nodes -> each node { referenceByAst! -> push(-1) }
-    prepared.semantic.references -> each reference {
+    0..< (prepared.semantic.references -> len) -> each index {
+        prepared.semantic.references[index] => reference
         reference.status == 0 and reference.typeAst >= 0
             -> if {
                 prepared.package.ranges[reference.sourceModule] => range
-                reference.typeId => referenceByAst![range.astStart + reference.typeAst]
+                index => referenceByAst![range.astStart + reference.typeAst]
             }
     }
+    typeIds.enumPayloadEdges(prepared.semantic.types, prepared.semantic.references, prepared.package.ranges, prepared.package.symbols, referenceByAst!) => payloadEdges
     prepared.package.ranges -> each range {
         0 => functionIndex!
         functionIndex! < range.symbolCount -> while {
@@ -1853,23 +1984,36 @@ firstPreparedAsyncDeclarationDiagnostic prepared: ref semanticContext.SemanticSn
                     }
                     function.flags / 128 % 2 == 0 and not deferredValueGeneric!
                         -> if {
-                            [function.typeNode, function.secondaryTypeNode,; ~] => roots!
-                            0 => parameterIndex!
-                            parameterIndex! < range.symbolCount -> while {
-                                prepared.package.symbols[range.symbolStart + parameterIndex!] => parameter
-                                parameter.kind == 35 and parameter.parent == functionIndex!
-                                    -> if { roots! -> push(parameter.typeNode) }
-                                parameterIndex! + 1 => parameterIndex!
-                            }
-                            roots! -> each root {
-                                root >= 0 and root < range.astCount -> if {
-                                    referenceByAst![range.astStart + root] => typeId
-                                    typeId >= 0 and typeId < (prepared.semantic.types -> len)
-                                        and (prepared -> preparedSignatureHasUnboundTypeParameter(typeId))
-                                        -> if {
-                                            SignatureTypeDiagnostic { code: 23, sourceModule: range.sourceModule, functionSymbol: functionIndex!, typeAst: root, nameToken: function.nameToken, genericToken: -1 } -> return
-                                        }
+                            function.secondaryTypeNode => returnTypeAst!
+                            returnTypeAst! < 0 and function.flags / 32 % 2 == 0
+                                -> if { function.typeNode => returnTypeAst! }
+                            returnTypeAst! >= 0 and returnTypeAst! < range.astCount
+                                -> if {
+                                    referenceByAst![range.astStart + returnTypeAst!] => resultReference
+                                    resultReference >= 0 -> if {
+                                        prepared.semantic.references[resultReference].typeId => resultType
+                                        not (prepared -> semanticContext.typeIsAsyncTransferable(prepared.semantic.types, prepared.semantic.fields, payloadEdges, resultType))
+                                            -> if {
+                                                SignatureTypeDiagnostic { code: 23, sourceModule: range.sourceModule, functionSymbol: functionIndex!, typeAst: returnTypeAst!, nameToken: function.nameToken, genericToken: -1 } -> return
+                                            }
+                                    }
                                 }
+                            prepared.package -> semanticContext.functionParameterSymbolsInSourceOrder(range.sourceModule, functionIndex!) => parameters
+                            parameters -> each parameterIndex {
+                                prepared.package.symbols[range.symbolStart + parameterIndex] => parameter
+                                parameter.typeNode >= 0 and parameter.typeNode < range.astCount
+                                    -> if {
+                                        referenceByAst![range.astStart + parameter.typeNode] => inputReference
+                                        inputReference >= 0 -> if {
+                                            prepared.semantic.references[inputReference].typeId => inputType
+                                            parameter.flags / 2 % 2 == 1
+                                                or not (prepared -> semanticContext.typeIsAsyncTransferable(prepared.semantic.types, prepared.semantic.fields, payloadEdges, inputType))
+                                                or (parameter.flags % 2 == 0 and (prepared -> semanticContext.typeContainsOwnedStorage(prepared.semantic.types, inputType)))
+                                                -> if {
+                                                    SignatureTypeDiagnostic { code: 23, sourceModule: range.sourceModule, functionSymbol: functionIndex!, typeAst: parameter.typeNode, nameToken: function.nameToken, genericToken: -1 } -> return
+                                                }
+                                        }
+                                    }
                             }
                         }
                 }
@@ -1939,12 +2083,120 @@ public firstConcreteAsyncOwnedInputDiagnostic prepared: ref semanticContext.Sema
     SignatureTypeDiagnostic { code: 0, sourceModule: -1, functionSymbol: -1, typeAst: -1, nameToken: -1, genericToken: -1 }
 }
 
+sourceHasNativeBody package: ref analysis.PackageAnalysis, range: analysis.SourceAnalysisRange, node: ast.AstNode, source: Text -> Bool {
+    node.cstRuleId == grammar.ruleIdNativeFunctionDeclaration()
+        -> if { true -> return }
+    0 => significant!
+    node.firstToken + node.tokenCount - 1 => cursor!
+    cursor! >= node.firstToken -> while {
+        package.tokens[range.tokenStart + cursor!] => token
+        token.kind != grammar.tokenIdNewLine() and token.kind < grammar.triviaIdWhitespace()
+            -> if {
+                significant! == 0 and token.kind != grammar.tokenIdString()
+                    -> if { false -> return }
+                significant! == 1 and (token.kind != grammar.tokenIdIdentifier()
+                    or (source -> slice(token.span.start, token.span.length)) != "native")
+                    -> if { false -> return }
+                significant! == 2 -> if { (token.kind == grammar.tokenIdEqual()) -> return }
+                significant! + 1 => significant!
+            }
+        cursor! - 1 => cursor!
+    }
+    false
+}
+
+preparedNativeAbiTypeSafe prepared: ref semanticContext.SemanticSnapshot, typeId: Int, signature: Bool -> Bool {
+    typeId < 0 or typeId >= (prepared.semantic.types -> len)
+        -> if { false -> return }
+    prepared.semantic.types[typeId] => declared
+    declared.kind == 1 and declared.origin == 1
+        -> if { declared.symbol -> typeIds.nativeAbiFixedScalarSymbol(signature) -> return }
+    declared.kind == 8 and signature -> if {
+        declared.first < 0 or declared.first >= (prepared.semantic.types -> len)
+            -> if { false -> return }
+        prepared.semantic.types[declared.first] => element
+        # A native handle uses the same borrowed ABI argument as a managed
+        # ABI struct. Keep the handle declaration check on the referent.
+        element.kind == 9 -> if {
+            prepared -> preparedNativeAbiTypeSafe(declared.first, true) -> return
+        }
+        element.kind != 1 or (element.origin != 0 and element.origin != 2)
+            -> if { false -> return }
+        prepared -> preparedNativeAbiTypeSafe(declared.first, false) -> return
+    }
+    declared.module < 0 or declared.module >= (prepared.package.ranges -> len)
+        -> if { false -> return }
+    prepared.package.ranges[declared.module] => range
+    declared.symbol < 0 or declared.symbol >= range.symbolCount
+        -> if { false -> return }
+    prepared.package.symbols[range.symbolStart + declared.symbol] => symbol
+    (declared.kind == 1 and symbol.kind == 3 and symbol.flags / 256 % 2 == 1)
+        or (signature and declared.kind == 9 and symbol.flags / 65536 % 2 == 1)
+}
+
+firstPreparedNativeAbiDiagnostic prepared: ref semanticContext.SemanticSnapshot -> SignatureTypeDiagnostic {
+    prepared.semantic.fields -> each field {
+        field.status == 0 and field.ownerType >= 0 and field.fieldSymbol >= 0
+            and (prepared -> preparedNativeAbiTypeSafe(field.ownerType, false))
+            and not (prepared -> preparedNativeAbiTypeSafe(field.fieldType, false))
+            -> if {
+                prepared.package.ranges[field.sourceModule] => range
+                prepared.package.symbols[range.symbolStart + field.fieldSymbol] => declaration
+                declaration.kind == 26 and declaration.parent >= 0
+                    -> if {
+                        prepared.package.symbols[range.symbolStart + declaration.parent] => owner
+                        owner.kind == 3 and owner.flags / 256 % 2 == 1
+                            -> if {
+                                SignatureTypeDiagnostic { code: 27, sourceModule: field.sourceModule, functionSymbol: declaration.parent, typeAst: declaration.typeNode, nameToken: declaration.nameToken, genericToken: -1 } -> return
+                            }
+                    }
+            }
+    }
+    prepared.package.ranges -> each range {
+        prepared.package.sources[range.sourceModule] -> slice(UIntSize(0), prepared.package.sources[range.sourceModule] -> len) => source
+        0..<range.symbolCount -> each index {
+            prepared.package.symbols[range.symbolStart + index] => function
+            function.kind == 7 and function.astNode >= 0 and function.nameToken >= 0
+                -> if {
+                    prepared.package.nodes[range.astStart + function.astNode] => node
+                    prepared.package -> sourceHasNativeBody(range, node, source)
+                        -> if {
+                            prepared.package -> semanticContext.functionParameterSymbolsInSourceOrder(range.sourceModule, index) => parameters
+                            0..<Int(parameters -> len) -> each ordinal {
+                                prepared.package.symbols[range.symbolStart + parameters[ordinal]] => parameter
+                                prepared.semantic.references -> each reference {
+                                    reference.sourceModule == range.sourceModule and reference.typeAst == parameter.typeNode and reference.status == 0
+                                        and not (prepared -> preparedNativeAbiTypeSafe(reference.typeId, true))
+                                        -> if {
+                                            ordinal == 0 -> if { 25 } else { 28 } => code
+                                            ordinal == 0 -> if { function.nameToken } else { parameter.nameToken } => location
+                                            SignatureTypeDiagnostic { code: code, sourceModule: range.sourceModule, functionSymbol: index, typeAst: parameter.typeNode, nameToken: location, genericToken: parameter.nameToken } -> return
+                                        }
+                                }
+                            }
+                            function.secondaryTypeNode >= 0 -> if { function.secondaryTypeNode } else { function.typeNode } => resultType
+                            prepared.semantic.references -> each reference {
+                                reference.sourceModule == range.sourceModule and reference.typeAst == resultType and reference.status == 0
+                                    and not (prepared -> preparedNativeAbiTypeSafe(reference.typeId, true))
+                                    -> if {
+                                        SignatureTypeDiagnostic { code: 26, sourceModule: range.sourceModule, functionSymbol: index, typeAst: resultType, nameToken: function.nameToken, genericToken: -1 } -> return
+                                    }
+                            }
+                        }
+                }
+        }
+    }
+    SignatureTypeDiagnostic { code: 0, sourceModule: -1, functionSymbol: -1, typeAst: -1, nameToken: -1, genericToken: -1 }
+}
+
 public firstPreparedSignatureTypeDiagnostic prepared: ref semanticContext.SemanticSnapshot -> SignatureTypeDiagnostic {
     prepared -> firstPreparedNominalSignatureDiagnostic => nominalDiagnostic
     # Import ambiguity is a path-resolution error before semantic admission.
     nominalDiagnostic.code == 9 -> if { nominalDiagnostic -> return }
     prepared -> firstPreparedValueLayoutDiagnostic => layoutDiagnostic
     layoutDiagnostic.code != 0 -> if { layoutDiagnostic -> return }
+    prepared -> firstPreparedNativeAbiDiagnostic => nativeAbiDiagnostic
+    nativeAbiDiagnostic.code != 0 -> if { nativeAbiDiagnostic -> return }
     prepared -> firstPreparedExplicitSignatureTypeDiagnostic => explicitDiagnostic
     explicitDiagnostic.code != 0 -> if { explicitDiagnostic -> return }
     prepared -> firstPreparedArraySignatureDiagnostic => arrayDiagnostic
@@ -2316,6 +2568,57 @@ public firstMemberFieldCollision package: ref analysis.PackageAnalysis, ir: ref 
     MemberFieldCollisionDiagnostic { sourceModule: -1, functionSymbol: -1, ownerType: -1 }
 }
 
+sameNamespaceBareFunctionStatus prepared: ref semanticContext.SemanticSnapshot, sourceModule: Int, name: Text -> Int {
+    prepared.modules[sourceModule] => current
+    current.pathLength == 0 -> if { -1 -> return }
+    prepared.modules -> each sibling {
+        sibling.sourceIndex != sourceModule and sibling.pathHash == current.pathHash
+            and modules.sameLogicalAnalyzedSource(prepared.package.sources, prepared.modules, sourceModule, sibling.sourceIndex, prepared.package.tokens, prepared.package.ranges)
+            -> if {
+                prepared.package.ranges[sibling.sourceIndex] => range
+                0 => symbolIndex!
+                symbolIndex! < range.symbolCount -> while {
+                    prepared.package.symbols[range.symbolStart + symbolIndex!] => symbol
+                    symbol.kind == 7 and symbol.parent < 0 and symbol.nameToken >= 0
+                        and not (symbol -> symbols.hasQualifiedFunctionName(prepared.package.tokens, range.tokenStart, range.tokenCount))
+                        -> if {
+                            prepared.package.tokens[range.tokenStart + symbol.nameToken] => token
+                            prepared.package.sources[sibling.sourceIndex] -> slice(token.span.start, token.span.length) => declaredName
+                            declaredName == name -> if {
+                                prepared.package.nodes[range.astStart + symbol.astNode].secondaryToken >= 0
+                                    -> if { 1 } else { 0 } => status
+                                status -> return
+                            }
+                        }
+                    symbolIndex! + 1 => symbolIndex!
+                }
+            }
+    }
+    -1
+}
+
+# A bare interpolation read still sees top-level functions in its logical
+# namespace. A binding or a local declaration takes precedence.
+public classifySameNamespaceInterpolationNames prepared: ref semanticContext.SemanticSnapshot, nodes: mut [interpolation.InterpolationNode; ~] -> Unit {
+    prepared.interpolationRanges -> each range {
+        range.nodeStart => nodeIndex!
+        nodeIndex! < range.nodeStart + range.nodeCount
+            -> while {
+                nodes[nodeIndex!] => node!
+                node!.kind == 1 and node!.parent < 0 and node!.symbol < 0 and node!.bareFunctionStatus < 0
+                    -> if {
+                        prepared.package.sources[range.sourceModule] -> slice(node!.payloadStart, node!.payloadLength) => name
+                        prepared -> sameNamespaceBareFunctionStatus(range.sourceModule, name) => status
+                        status >= 0 -> if {
+                            status => node!.bareFunctionStatus
+                            node! => nodes[nodeIndex!]
+                        }
+                    }
+                nodeIndex! + 1 => nodeIndex!
+            }
+    }
+}
+
 public unresolvedInterpolationBindingByNode nodes: ref [interpolation.InterpolationNode; ~], uninvokedAssociatedMembers: ref [Bool; ~], missingAssociatedMembers: ref [Bool; ~], localEnumMemberStatusByNode: ref [Int; ~] -> [Bool; ~] {
     [Bool; ~] => associatedOwners!
     nodes -> each node { associatedOwners! -> push(false) }
@@ -2527,6 +2830,25 @@ public struct ConsumedBindingReadDiagnostic {
     public sourceModule: Int
     public astNode: Int
     public span: syntax.SourceSpan
+}
+
+public firstConsumedBindingReadBefore package: ref analysis.PackageAnalysis, reads: ref [ConsumedBindingReadDiagnostic; ~], sourceModule: Int, astNode: Int -> Int {
+    -1 => selected!
+    -1 => selectedSource!
+    -1 => selectedAst!
+    0 => index!
+    reads -> each read {
+        read.astNode >= 0
+            and (package -> diagnosticOriginBefore(read.sourceModule, read.astNode, sourceModule, astNode))
+            and (package -> diagnosticOriginBefore(read.sourceModule, read.astNode, selectedSource!, selectedAst!))
+            -> if {
+                index! => selected!
+                read.sourceModule => selectedSource!
+                read.astNode => selectedAst!
+            }
+        index! + 1 => index!
+    }
+    selected!
 }
 
 # The semantic snapshot marks definite same-block reads after a declared move
@@ -2792,20 +3114,23 @@ public struct ExpressionOperandDiagnostic {
     # reports missing or ambiguous source provenance.
     # Codes 83/84 report ordinary membership arity/argument type before Result.
     # operatorKind retains the operation; operandTypeSymbol is its shared code.
+    # Code 85 carries the rejected numeric conversion's operand type.
     public operandTypeSymbol: Int
     public operandTypeId: Int
     public firstTypeId: Int
 }
 
-# Expression inference owns a consumed-name failure before statement admission.
+# Infer the statement operand or flow receiver before admitting the enclosing operation.
 # Late ownership facts may arrive after the preliminary operand decision.
-public resolveStatementConsumedRead package: ref analysis.PackageAnalysis, diagnostic: ExpressionOperandDiagnostic, consumedReads: ref [ConsumedBindingReadDiagnostic; ~] -> ExpressionOperandDiagnostic {
-    diagnostic.code != 31 -> if { diagnostic -> return }
+public resolveExpressionConsumedRead package: ref analysis.PackageAnalysis, diagnostic: ExpressionOperandDiagnostic, consumedReads: ref [ConsumedBindingReadDiagnostic; ~] -> ExpressionOperandDiagnostic {
+    diagnostic.code != 31 and diagnostic.code != 111
+        -> if { diagnostic -> return }
     0 => readIndex!
     readIndex! < (consumedReads -> len) -> while {
         consumedReads[readIndex!] => read
         read.sourceModule == diagnostic.sourceModule
-            and (package -> declarationAncestor(diagnostic.sourceModule, diagnostic.astNode, read.astNode))
+            and ((diagnostic.code == 31 and (package -> declarationAncestor(diagnostic.sourceModule, diagnostic.astNode, read.astNode)))
+            or (diagnostic.code == 111 and (package -> flowReceiverContains(diagnostic.sourceModule, diagnostic.astNode, read.astNode))))
             -> if {
                 ExpressionOperandDiagnostic {
                     code: 0
@@ -2834,6 +3159,8 @@ public struct RedundantNumericConversion {
 public struct NumericCallArgumentDiagnostic {
     # 5 identifies a concrete value passed to a generic box input.
     # 6/7 identify async file writer arity/unsupported scalar diagnostics.
+    # 8 identifies arguments supplied to the zero-argument syncAsync member.
+    # 15 identifies a readonly reference passed to a runtime primary value input.
     public code: Int
     public sourceModule: Int
     public argumentAst: Int
@@ -2846,6 +3173,8 @@ public struct NumericCallArgumentDiagnostic {
     public expectedTypeId: Int
     public actualTypeId: Int
 }
+
+public numericCallIntrinsicReferenceMismatchCode: -> Int { 15 }
 
 # C# validates a numeric literal against the declared call parameter before
 # lowering. Preserve that source decision even when later IR retags the value.
@@ -2996,8 +3325,17 @@ public firstOwnedIndexReadDiagnostic prepared: ref semanticContext.SemanticSnaps
         0 => flowAst!
         flowAst! < range.astCount -> while {
             sourceByAst[range.astStart + flowAst!] => sourceAst
-            sourceAst >= 0 and (source -> calls.readonlyIntrinsicFlowSource(range.sourceModule, flowAst!, prepared.package.nodes, range.astStart, range.astCount, prepared.package.tokens, range.tokenStart, prepared.calls))
-                -> if { true => readonlyByAst![range.astStart + sourceAst] }
+            sourceAst >= 0 -> if {
+                resolved.types -> typeIds.materializedReadTypeId(typeByAst![range.astStart + sourceAst]) => receiverId
+                false => canonicalSourceText!
+                receiverId >= 0 and receiverId < (resolved.types -> len)
+                    -> if {
+                        resolved.types[receiverId] => receiver
+                        receiver.kind == 1 and receiver.origin == 1 and receiver.symbol == 24 => canonicalSourceText!
+                    }
+                source -> calls.readonlyIntrinsicFlowSource(range.sourceModule, flowAst!, prepared.package.nodes, range.astStart, range.astCount, prepared.package.tokens, range.tokenStart, prepared.calls, canonicalSourceText!)
+                    -> if { true => readonlyByAst![range.astStart + sourceAst] }
+            }
             flowAst! + 1 => flowAst!
         }
     }
@@ -3381,6 +3719,19 @@ public firstDeclarationRootDiagnostic package: ref analysis.PackageAnalysis, bin
     package -> firstDeclarationRootDiagnosticWithOwnedBinding(binding, literal, argument, nominal, ownership, dictionaryKey, ownedIndex, arity, -1, -1, 0, -1, -1, 0, -1)
 }
 
+flowReceiverContains package: ref analysis.PackageAnalysis, sourceModule: Int, flowAst: Int, valueAst: Int -> Bool {
+    package.ranges[sourceModule] => range
+    package.nodes[range.astStart + flowAst] => flow
+    flow.kind != 10 -> if { false -> return }
+    valueAst => cursor!
+    cursor! >= 0 and cursor! != flowAst -> while {
+        package.nodes[range.astStart + cursor!] => node
+        node.parent == flowAst -> if { node.start == flow.start -> return }
+        node.parent => cursor!
+    }
+    false
+}
+
 public firstDeclarationRootDiagnosticWithOwnedBinding package: ref analysis.PackageAnalysis, binding: BindingDeclarationDiagnostic, literal: NumericCallLiteralDiagnostic, argument: NumericCallArgumentDiagnostic, nominal: NominalFieldMismatchDiagnostic, ownership: CallOwnershipDiagnostic, dictionaryKey: DictionaryKeyDiagnostic, ownedIndex: OwnedIndexReadDiagnostic, arity: CallArityDiagnostic, ownedSource: Int, ownedAst: Int, ownedCode: Int, contextualSource: Int, contextualAst: Int, contextualCode: Int, contextualOwnerAst: Int -> Int {
     0 => selected!
     -1 => source!
@@ -3431,7 +3782,11 @@ public firstDeclarationRootDiagnosticWithOwnedBinding package: ref analysis.Pack
             binding.sourceModule => source!
             binding.valueAst => location!
         }
-    arity.sourceModule >= 0 and (package -> diagnosticOriginBefore(arity.sourceModule, arity.callAst, source!, location!))
+    # Infer the flow receiver before checking the target's additional arguments.
+    selected! == 5 and binding.code == 14 and binding.sourceModule == arity.sourceModule and arity.callAst >= 0
+        and (package -> flowReceiverContains(arity.sourceModule, arity.callAst, binding.bindingAst)) => receiverIndexPrecedesArity
+    arity.sourceModule >= 0 and not receiverIndexPrecedesArity
+        and (package -> diagnosticOriginBefore(arity.sourceModule, arity.callAst, source!, location!))
         -> if {
             9 => selected!
             arity.sourceModule => source!
@@ -3456,6 +3811,16 @@ public firstDeclarationRootDiagnosticWithOwnedBinding package: ref analysis.Pack
                     contextualSource => source!
                     contextualOrigin! => location!
                 }
+        }
+    # A rejected index or Unit block call owns its enclosing result binding.
+    (contextualCode == 92 or contextualCode == 93 or contextualCode == 94) and contextualSource >= 0 and selected! == 5
+        and binding.sourceModule == contextualSource
+        and (binding.valueAst == contextualAst or binding.bindingAst == contextualAst
+        or (package -> declarationAncestor(contextualSource, binding.bindingAst, contextualAst)))
+        -> if {
+            11 => selected!
+            contextualSource => source!
+            contextualAst => location!
         }
     # Argument contract validation follows inference of that argument.
     (contextualCode == 40 or contextualCode == 71) and contextualSource >= 0 and selected! == 3
@@ -3500,9 +3865,10 @@ public firstDeclarationRootDiagnosticWithOwnedBinding package: ref analysis.Pack
             package -> diagnosticBindingOrigin(source!, location!) => selectedBinding
             selectedBinding == ownedAst -> if { true => ownedSameBinding! }
         }
-        # C# E17/E36 checks precede initializer inference. E34 follows it and
-        # the existing collision/type checks, so existing roots win that tie.
-        ownedEarlier or (ownedSameBinding! and (ownedCode == 17 or ownedCode == 36 or ownedCode == 38))
+        # A borrowed array element fails in initializer inference, before the
+        # enclosing binding accepts its result. Other binding checks retain
+        # their established order.
+        ownedEarlier or (ownedSameBinding! and (ownedCode == 17 or ownedCode == 31 or ownedCode == 36 or ownedCode == 38))
             -> if { 10 => selected! }
     }
     selected!
@@ -3897,8 +4263,7 @@ public firstFinalNumericLiteralDiagnostic prepared: ref semanticContext.Semantic
     ir -> each call {
         # A canonical numeric conversion checks its source literal before
         # the enclosing expression, even when IR already carries the target type.
-        call.kind == 6 and call.symbol == -1 and call.targetModule < 0
-            and call.typeOrigin == 1 and call.typeSymbol >= 2 and call.typeSymbol <= 14
+        (call -> typedIr.isBuiltinIntegerConversionCall)
             and call.operand0 >= 0 and call.operand0 < (ir -> len)
             and call.sourceModule >= 0 and call.sourceModule < (prepared.package.ranges -> len)
             -> if {
@@ -4348,9 +4713,10 @@ numericCallArgumentMismatch package: ref analysis.PackageAnalysis, resolved: ref
             package.symbols[targetRange.symbolStart + argument.functionSymbol] => target
             target.flags / 128 % 2 == 1 and target.astNode >= 0 and target.astNode < targetRange.astCount
                 and package.nodes[targetRange.astStart + target.astNode].cstRuleId != grammar.ruleIdNativeFunctionDeclaration()
-                -> if { 8 => mismatchCode! }
+                -> if { numericCallIntrinsicReferenceMismatchCode() => mismatchCode! }
         }
-    mismatchCode! == 8 -> if { argument.argumentAst => diagnosticAst! }
+    mismatchCode! == numericCallIntrinsicReferenceMismatchCode()
+        -> if { argument.argumentAst => diagnosticAst! }
     NumericCallArgumentDiagnostic {
         code: mismatchCode!
         sourceModule: argument.sourceModule
@@ -4397,92 +4763,120 @@ firstFileScalarArgumentDiagnostic package: ref analysis.PackageAnalysis, resolve
                 -> if {
                     package.nodes[range.astStart + targetAst] => target
                     package.sources[range.sourceModule] -> slice(target.start, target.length) => name
-                    name == "writeAt" or name == "writeAtAsync" -> if {
-                        name == "writeAtAsync" => asyncWrite
-                        resolved.types -> typeIds.materializedReadTypeId(typeByAst![flowSources[globalCall]]) => receiverTypeId
-                        receiverTypeId >= 0 and receiverTypeId < (resolved.types -> len)
-                            -> if {
-                                resolved.types[receiverTypeId] => receiver
-                                receiver.kind == 1 and (receiver.origin == 0 or receiver.origin == 2)
-                                    and receiver.module >= 0 and receiver.symbol >= 0
-                                    -> if {
-                                        package.ranges[receiver.module] => receiverRange
-                                        identities[receiver.module] => identity
-                                        package.symbols[receiverRange.symbolStart + receiver.symbol] => declaration
-                                        package.tokens[receiverRange.tokenStart + declaration.nameToken] => token
-                                        package.sources[receiver.module] -> slice(identity.pathStart, identity.pathLength) => moduleName
-                                        package.sources[receiver.module] -> slice(token.span.start, token.span.length) => typeName
-                                        moduleName == "sys.file" and typeName == "FileWriter"
-                                            -> if {
-                                                calls.ModuleCallResolution { sourceModule: range.sourceModule, callAst: callAst!, origin: 0, targetModule: -1, targetSourceModule: -1, functionSymbol: -1, status: 0 } => intrinsic
-                                                package -> semanticContext.callArgumentAsts(intrinsic, flowSources) => arguments
-                                                asyncWrite and (arguments -> len) != 3 -> if {
-                                                    emptyNumericCallArgumentDiagnostic() => diagnostic!
-                                                    6 => diagnostic!.code
-                                                    range.sourceModule => diagnostic!.sourceModule
-                                                    targetAst => diagnostic!.argumentAst
-                                                    callAst! => diagnostic!.callAst
-                                                    diagnostic! -> return
-                                                }
-                                                (arguments -> len) == 3 -> if {
-                                                    -1 => scalarType!
-                                                    resolved.references -> each reference {
-                                                        reference.sourceModule == range.sourceModule and reference.status == 0 and reference.typeAst >= 0
-                                                            -> if {
-                                                                package.nodes[range.astStart + reference.typeAst] => typeNode
-                                                                typeNode.kind == 12 and typeNode.parent >= 0 -> if {
-                                                                    package.nodes[range.astStart + typeNode.parent] => parent
-                                                                    typeNode.parent == callAst! or (parent.parent == callAst! and parent.start > call.start and (parent.kind == 11 or parent.kind == 77))
-                                                                        -> if { reference.typeId => scalarType! }
+                    name == "readAt" or name == "readAtAsync" or name == "writeAt" or name == "writeAtAsync" or name == "syncAsync"
+                        -> if {
+                            name == "readAt" or name == "readAtAsync" => reading
+                            name == "writeAtAsync" => asyncWrite
+                            name == "syncAsync" => asyncSync
+                            resolved.types -> typeIds.materializedReadTypeId(typeByAst![flowSources[globalCall]]) => receiverTypeId
+                            receiverTypeId >= 0 and receiverTypeId < (resolved.types -> len)
+                                -> if {
+                                    resolved.types[receiverTypeId] => receiver
+                                    receiver.kind == 1 and (receiver.origin == 0 or receiver.origin == 2)
+                                        and receiver.module >= 0 and receiver.symbol >= 0
+                                        -> if {
+                                            package.ranges[receiver.module] => receiverRange
+                                            identities[receiver.module] => identity
+                                            package.symbols[receiverRange.symbolStart + receiver.symbol] => declaration
+                                            package.tokens[receiverRange.tokenStart + declaration.nameToken] => token
+                                            package.sources[receiver.module] -> slice(identity.pathStart, identity.pathLength) => moduleName
+                                            package.sources[receiver.module] -> slice(token.span.start, token.span.length) => typeName
+                                            moduleName == "sys.file" and ((reading and typeName == "File") or (not reading and typeName == "FileWriter"))
+                                                -> if {
+                                                    calls.ModuleCallResolution { sourceModule: range.sourceModule, callAst: callAst!, origin: 0, targetModule: -1, targetSourceModule: -1, functionSymbol: -1, status: 0 } => intrinsic
+                                                    package -> semanticContext.callArgumentAsts(intrinsic, flowSources) => arguments
+                                                    asyncSync -> if {
+                                                        false => hasTypeArguments!
+                                                        resolved.references -> each reference {
+                                                            reference.sourceModule == range.sourceModule and reference.typeAst >= 0
+                                                                -> if {
+                                                                    package.nodes[range.astStart + reference.typeAst] => typeNode
+                                                                    typeNode.kind == 12 and typeNode.parent >= 0 -> if {
+                                                                        package.nodes[range.astStart + typeNode.parent] => parent
+                                                                        typeNode.parent == callAst! or (parent.parent == callAst! and parent.start > call.start and (parent.kind == 11 or parent.kind == 77))
+                                                                            -> if { true => hasTypeArguments! }
+                                                                    }
                                                                 }
-                                                            }
-                                                    }
-                                                    asyncWrite -> if {
-                                                        scalarType! < 0 -> if {
-                                                            resolved.types -> typeIds.materializedReadTypeId(typeByAst![arguments[1]]) => scalarType!
                                                         }
-                                                        scalarType! >= 0 and scalarType! < (resolved.types -> len)
-                                                            -> if {
-                                                                resolved.types[scalarType!] => scalar
-                                                                scalar.kind == 1 and scalar.origin == 1
-                                                                    and ((scalar.symbol >= 2 and scalar.symbol <= 14)
-                                                                    or (scalar.symbol >= 19 and scalar.symbol <= 23)) => supportedScalar
-                                                                not supportedScalar -> if {
-                                                                    emptyNumericCallArgumentDiagnostic() => diagnostic!
-                                                                    7 => diagnostic!.code
-                                                                    range.sourceModule => diagnostic!.sourceModule
-                                                                    arguments[1] - range.astStart => diagnostic!.argumentAst
-                                                                    callAst! => diagnostic!.callAst
-                                                                    scalarType! => diagnostic!.actualTypeId
-                                                                    diagnostic! -> return
+                                                        (arguments -> len) != 1 or hasTypeArguments! -> if {
+                                                            emptyNumericCallArgumentDiagnostic() => diagnostic!
+                                                            8 => diagnostic!.code
+                                                            range.sourceModule => diagnostic!.sourceModule
+                                                            targetAst => diagnostic!.argumentAst
+                                                            callAst! => diagnostic!.callAst
+                                                            diagnostic! -> return
+                                                        }
+                                                    }
+                                                    asyncWrite and (arguments -> len) != 3 -> if {
+                                                        emptyNumericCallArgumentDiagnostic() => diagnostic!
+                                                        6 => diagnostic!.code
+                                                        range.sourceModule => diagnostic!.sourceModule
+                                                        targetAst => diagnostic!.argumentAst
+                                                        callAst! => diagnostic!.callAst
+                                                        diagnostic! -> return
+                                                    }
+                                                    (reading and (arguments -> len) == 2) or (not reading and (arguments -> len) == 3)
+                                                        -> if {
+                                                            -1 => scalarType!
+                                                            resolved.references -> each reference {
+                                                                reference.sourceModule == range.sourceModule and reference.status == 0 and reference.typeAst >= 0
+                                                                    -> if {
+                                                                        package.nodes[range.astStart + reference.typeAst] => typeNode
+                                                                        typeNode.kind == 12 and typeNode.parent >= 0 -> if {
+                                                                            package.nodes[range.astStart + typeNode.parent] => parent
+                                                                            typeNode.parent == callAst! or (parent.parent == callAst! and parent.start > call.start and (parent.kind == 11 or parent.kind == 77))
+                                                                                -> if { reference.typeId => scalarType! }
+                                                                        }
+                                                                    }
+                                                            }
+                                                            reading or not asyncSync -> if {
+                                                                not reading and scalarType! < 0 -> if {
+                                                                    resolved.types -> typeIds.materializedReadTypeId(typeByAst![arguments[1]]) => scalarType!
                                                                 }
+                                                                scalarType! >= 0 and scalarType! < (resolved.types -> len)
+                                                                    -> if {
+                                                                        resolved.types[scalarType!] => scalar
+                                                                        scalar.kind == 1 and scalar.origin == 1
+                                                                            and ((scalar.symbol >= 2 and scalar.symbol <= 14)
+                                                                            or (scalar.symbol >= 19 and scalar.symbol <= 23)) => supportedScalar
+                                                                        not supportedScalar -> if {
+                                                                            emptyNumericCallArgumentDiagnostic() => diagnostic!
+                                                                            reading -> if { 13 } else { asyncWrite -> if { 7 } else { 14 } } => diagnostic!.code
+                                                                            range.sourceModule => diagnostic!.sourceModule
+                                                                            reading -> if { targetAst } else { arguments[1] - range.astStart } => diagnostic!.argumentAst
+                                                                            callAst! => diagnostic!.callAst
+                                                                            scalarType! => diagnostic!.actualTypeId
+                                                                            diagnostic! -> return
+                                                                        }
+                                                                    }
                                                             }
-                                                    }
-                                                    1 => ordinal!
-                                                    ordinal! <= 2 -> while {
-                                                        arguments[ordinal!] => argumentGlobal
-                                                        package.nodes[argumentGlobal] => argument
-                                                        scalarType! => expected!
-                                                        ordinal! == 2 -> if { 11 => expected! }
-                                                        resolved.types -> typeIds.materializedReadTypeId(typeByAst![argumentGlobal]) => actual
-                                                        argument.kind != 14 and expected! >= 0 and actual >= 0 and actual != expected!
-                                                            -> if {
-                                                                emptyNumericCallArgumentDiagnostic() => diagnostic!
-                                                                ordinal! + 2 => diagnostic!.code
-                                                                range.sourceModule => diagnostic!.sourceModule
-                                                                argumentGlobal - range.astStart => diagnostic!.argumentAst
-                                                                callAst! => diagnostic!.callAst
-                                                                expected! => diagnostic!.expectedTypeId
-                                                                actual => diagnostic!.actualTypeId
-                                                                diagnostic! -> return
+                                                            1 => ordinal!
+                                                            reading -> if { 1 } else { 2 } => offsetOrdinal
+                                                            ordinal! <= offsetOrdinal -> while {
+                                                                arguments[ordinal!] => argumentGlobal
+                                                                package.nodes[argumentGlobal] => argument
+                                                                scalarType! => expected!
+                                                                ordinal! == offsetOrdinal -> if { resolved.types -> typeIds.builtinTypeId(11) => expected! }
+                                                                resolved.types -> typeIds.materializedReadTypeId(typeByAst![argumentGlobal]) => actual
+                                                                ordinal! == offsetOrdinal and argument.kind == 22 and argument.operatorKind == grammar.tokenIdMinus() => negativeOffset
+                                                                argument.kind != 14 and expected! >= 0 and (negativeOffset or (actual >= 0 and actual != expected!))
+                                                                    -> if {
+                                                                        emptyNumericCallArgumentDiagnostic() => diagnostic!
+                                                                        ordinal! == offsetOrdinal -> if { 4 } else { 3 } => diagnostic!.code
+                                                                        range.sourceModule => diagnostic!.sourceModule
+                                                                        argumentGlobal - range.astStart => diagnostic!.argumentAst
+                                                                        callAst! => diagnostic!.callAst
+                                                                        expected! => diagnostic!.expectedTypeId
+                                                                        actual => diagnostic!.actualTypeId
+                                                                        diagnostic! -> return
+                                                                    }
+                                                                ordinal! + 1 => ordinal!
                                                             }
-                                                        ordinal! + 1 => ordinal!
-                                                    }
+                                                        }
                                                 }
-                                            }
-                                    }
-                            }
-                    }
+                                        }
+                                }
+                        }
                 }
             callAst! + 1 => callAst!
         }
@@ -4724,6 +5118,43 @@ public redundantNumericConversions package: ref analysis.PackageAnalysis, resolv
             astIndex! + 1 => astIndex!
         }
     }
+    package.ranges -> each range {
+        0 => symbolIndex!
+        symbolIndex! < range.symbolCount -> while {
+            package.symbols[range.symbolStart + symbolIndex!] => declaration
+            (declaration.kind == 7 or declaration.kind == 31) and declaration.astNode >= 0
+                -> if {
+                    package.nodes[range.astStart + declaration.astNode] => function
+                    declaration.secondaryTypeNode => returnTypeAst!
+                    declaration.kind == 31 and function.secondaryToken >= 0
+                        -> if { declaration.typeNode => returnTypeAst! }
+                    returnTypeAst! < 0 and declaration.flags / 32 % 2 == 0
+                        -> if { declaration.typeNode => returnTypeAst! }
+                    returnTypeAst! >= 0 and returnTypeAst! < range.astCount
+                        -> if {
+                            resolved.referenceIndexByTypeAst[range.astStart + returnTypeAst!] => returnReference
+                            returnReference >= 0 and resolved.references[returnReference].status == 0
+                                -> if {
+                                    resolved.references[returnReference].typeId => expectedTypeId
+                                    firstChildByAst![range.astStart + declaration.astNode] => body!
+                                    body! >= 0 -> while {
+                                        package.nodes[body!] => value
+                                        value.kind == 11 -> if {
+                                            ast.previousSignificant(package.tokens, range.tokenStart + value.firstToken, range.tokenStart + function.firstToken) => separator
+                                            separator >= range.tokenStart + function.firstToken
+                                                and package.tokens[separator].kind == grammar.tokenIdFatArrow()
+                                                -> if {
+                                                    package -> appendContextualNumericWarning(resolved, range.sourceModule, body! - range.astStart, expectedTypeId, typeIdByAst![body!], firstChildByAst!, nextChildByAst!, typeIdByAst!, warnings!)
+                                                }
+                                        }
+                                        nextChildByAst![body!] => body!
+                                    }
+                                }
+                        }
+                }
+            symbolIndex! + 1 => symbolIndex!
+        }
+    }
     resolved.callArguments -> each argument {
         package -> appendCallArgumentNumericWarning(resolved, argument, firstChildByAst!, nextChildByAst!, typeIdByAst!, warnings!)
     }
@@ -4948,6 +5379,13 @@ expressionDiagnosticPrecedes package: ref analysis.PackageAnalysis, fields: ref 
         -> if {
             candidate.sourceModule < selected.sourceModule -> return
         }
+    # Function body phases belong to the common diagnostic origin authority.
+    # Keep the expression-specific priorities below inside one function only.
+    package -> diagnosticFunctionOrigin(candidate.sourceModule, candidate.astNode) => candidateFunction
+    package -> diagnosticFunctionOrigin(selected.sourceModule, selected.astNode) => selectedFunction
+    candidateFunction != selectedFunction -> if {
+        package -> diagnosticOriginBefore(candidate.sourceModule, candidate.astNode, selected.sourceModule, selected.astNode) -> return
+    }
     # Committed call authority is checked before evaluating its arguments.
     candidate.astNode == selected.astNode and candidate.code == 48
         and (selected.code == 47 or selected.code == 32)
@@ -4971,6 +5409,13 @@ expressionDiagnosticPrecedes package: ref analysis.PackageAnalysis, fields: ref 
     package -> rangeStartPrecedesEndName(candidate, selected)
         -> if { true -> return }
     package -> rangeStartPrecedesEndName(selected, candidate)
+        -> if { false -> return }
+    # Partition binds the route item only after the upstream source is valid.
+    candidate.code == 103
+        and (package -> declarationAncestor(candidate.sourceModule, candidate.astNode, selected.astNode))
+        -> if { true -> return }
+    selected.code == 103
+        and (package -> declarationAncestor(candidate.sourceModule, selected.astNode, candidate.astNode))
         -> if { false -> return }
     package.ranges[candidate.sourceModule] => range
     package.nodes[range.astStart + candidate.astNode].parent => ancestor!
@@ -5394,6 +5839,25 @@ contextualRecordDiagnostic package: ref analysis.PackageAnalysis, prepared: ref 
         literalAst! < range.astCount -> while {
             range.astStart + literalAst! => literalGlobal
             typeByAst[literalGlobal] => ownerType
+            package.nodes[literalGlobal].kind == 39
+                and (package -> expressionTypeIds.nominalStructType(resolved.types, ownerType))
+                and (prepared -> declarationBodyIsActive(resolved, range.sourceModule, literalAst!))
+                -> if {
+                    firstChild[literalGlobal] => initializer!
+                    initializer! >= 0 -> while {
+                        package.nodes[initializer!].kind == 40
+                            -> if {
+                                package -> expressionTypeIds.contextualRecordField(resolved.fields, firstField!, nextField!, ownerType, range.sourceModule, initializer! - range.astStart) => field
+                                firstChild[initializer!] => value
+                                field >= 0 and value >= 0
+                                    -> if {
+                                        package -> contextualArrayDiagnostic(prepared, resolved, typeByAst, firstChild, nextChild, pointerBitWidth, range.sourceModule, literalAst!, value, ownerType, field, resolved.fields[field].fieldType) => decision
+                                        decision.code > 0 -> if { decision -> return }
+                                    }
+                            }
+                        nextChild[initializer!] => initializer!
+                    }
+                }
             package.nodes[literalGlobal].kind == 38
                 and (package -> expressionTypeIds.nominalStructType(resolved.types, ownerType))
                 and (prepared -> declarationBodyIsActive(resolved, range.sourceModule, literalAst!))
@@ -5627,6 +6091,33 @@ public appendFunctionDeclarationName source: Text, tokens: ref [syntax.SyntaxTok
     }
 }
 
+duplicateParameterToken package: ref analysis.PackageAnalysis, range: analysis.SourceAnalysisRange, first: Int, next: ref [Int; ~] -> Int {
+    -1 => duplicate!
+    first => parameter!
+    package.sources[range.sourceModule] -> slice(UIntSize(0), package.sources[range.sourceModule] -> len) => source
+    parameter! >= 0 -> while {
+        package.symbols[range.symbolStart + parameter!] => declaration
+        declaration.nameToken => nameIndex
+        package.tokens[range.tokenStart + nameIndex] => name
+        declaration.flags / 262144 % 2 == 1 -> if { "it" } else { source -> slice(name.span.start, name.span.length) } => nameText
+        next[parameter!] => other!
+        other! >= 0 -> while {
+            package.symbols[range.symbolStart + other!] => otherDeclaration
+            otherDeclaration.nameToken => otherIndex
+            package.tokens[range.tokenStart + otherIndex] => otherName
+            otherDeclaration.flags / 262144 % 2 == 1 -> if { "it" } else { source -> slice(otherName.span.start, otherName.span.length) } => otherText
+            nameText == otherText
+                -> if {
+                    nameIndex > otherIndex -> if { nameIndex } else { otherIndex } => repeated
+                    duplicate! < 0 or repeated < duplicate! -> if { repeated => duplicate! }
+                }
+            next[other!] => other!
+        }
+        next[parameter!] => parameter!
+    }
+    duplicate!
+}
+
 functionNameDiagnostic prepared: ref semanticContext.SemanticSnapshot, declaredEffects: ref effects.DeclaredEffectIndex, includeLocal: Bool -> ExpressionOperandDiagnostic {
     ExpressionOperandDiagnostic { code: 0, sourceModule: -1, astNode: -1, operandAst: -1, operatorKind: -1, locationOffset: 0, operandTypeSymbol: -1, operandTypeId: -1, firstTypeId: -1 } => valid
     [UInt8; ~] => declarationNames!
@@ -5641,6 +6132,25 @@ functionNameDiagnostic prepared: ref semanticContext.SemanticSnapshot, declaredE
     }
     prepared.package.ranges -> each range {
         prepared.modules[range.sourceModule].pathLength > 0 => namespaced
+        [Int; ~] => firstParameter!
+        [Int; ~] => nextParameter!
+        0..<range.symbolCount -> each slot {
+            firstParameter! -> push(-1)
+            nextParameter! -> push(-1)
+        }
+        0..<range.symbolCount -> each index {
+            prepared.package.symbols[range.symbolStart + index] => parameter
+            parameter.kind == 35 and parameter.parent >= 0 and parameter.parent < range.symbolCount and parameter.nameToken >= 0
+                -> if {
+                    prepared.package.symbols[range.symbolStart + parameter.parent] => owner
+                    parameter.nameToken != owner.blockNameToken
+                        and not (parameter.flags / 512 % 2 == 1 and parameter.flags / 16384 % 2 == 1)
+                        -> if {
+                            firstParameter![parameter.parent] => nextParameter![index]
+                            index => firstParameter![parameter.parent]
+                        }
+                }
+        }
         0 => symbolIndex!
         symbolIndex! < range.symbolCount -> while {
             prepared.package.symbols[range.symbolStart + symbolIndex!] => symbol
@@ -5711,6 +6221,24 @@ functionNameDiagnostic prepared: ref semanticContext.SemanticSnapshot, declaredE
                             operandTypeId: -1
                             firstTypeId: -1
                         } -> return
+                    }
+                    firstParameter![symbolIndex!] => first
+                    first >= 0 and nextParameter![first] >= 0 -> if {
+                        prepared.package -> duplicateParameterToken(range, first, nextParameter!) => duplicate
+                        duplicate >= 0 -> if {
+                            prepared.package.tokens[range.tokenStart + duplicate] => parameterName
+                            ExpressionOperandDiagnostic {
+                                code: 101
+                                sourceModule: range.sourceModule
+                                astNode: symbol.astNode
+                                operandAst: symbol.astNode
+                                operatorKind: -1
+                                locationOffset: parameterName.span.start
+                                operandTypeSymbol: duplicate
+                                operandTypeId: -1
+                                firstTypeId: -1
+                            } -> return
+                        }
                     }
                 }
             symbolIndex! + 1 => symbolIndex!
@@ -5992,6 +6520,40 @@ positiveCollectionCapacityLiteral source: ref Text, argument: ast.AstNode, point
     nonzero! and (source -> numericLiteralRange.integerLiteralStatus(argument.start, argument.start + argument.length, 6, pointerBitWidth, false, false, 0, 1)) == 1
 }
 
+firstImplicitWhenSubjectDiagnostic package: ref analysis.PackageAnalysis, ir: ref [typedIr.TypedIrNode; ~] -> ExpressionOperandDiagnostic {
+    ir -> each control {
+        (control.kind == 33 or control.kind == 34) and control.sourceModule >= 0
+            -> if {
+                package.ranges[control.sourceModule] => range
+                package.nodes[range.astStart + control.astNode] => whenAst
+                control.kind == 34 => hasIntegerSubject
+                whenAst.kind == 57 -> if { hasIntegerSubject -> if { control.operand1 } else { control.operand0 } } else { -1 } => firstArm
+                firstArm => armIndex!
+                armIndex! >= 0 and ir[armIndex!].kind == 19 -> while {
+                    ir[armIndex!] => arm
+                    package.nodes[range.astStart + arm.astNode] => armAst
+                    armAst.kind == 58 and arm.operand0 >= 0 -> if {
+                        ir[arm.operand0] => condition
+                        package.nodes[range.astStart + condition.astNode] => conditionAst
+                        conditionAst -> ast.isImplicitSubjectWhenCondition => implicitCondition
+                        (hasIntegerSubject and not implicitCondition) or (implicitCondition and not hasIntegerSubject)
+                            -> if {
+                                hasIntegerSubject -> if { 87 } else { 86 } => code
+                                hasIntegerSubject -> if { conditionAst.start } else { whenAst.start } => offset
+                                ExpressionOperandDiagnostic {
+                                    code: code, sourceModule: control.sourceModule, astNode: control.astNode,
+                                    operandAst: condition.astNode, operatorKind: -1, locationOffset: offset,
+                                    operandTypeSymbol: -1, operandTypeId: -1, firstTypeId: -1
+                                } -> return
+                            }
+                    }
+                    arm.nextOperand => armIndex!
+                }
+            }
+    }
+    ExpressionOperandDiagnostic { code: 0, sourceModule: -1, astNode: -1, operandAst: -1, operatorKind: -1, locationOffset: 0, operandTypeSymbol: -1, operandTypeId: -1, firstTypeId: -1 }
+}
+
 public firstExpressionOperandDiagnostic package: ref analysis.PackageAnalysis, prepared: ref semanticContext.SemanticSnapshot, resolved: ref expressionTypeIds.ExpressionTypeIdSet, ir: ref [typedIr.TypedIrNode; ~], mutableNames: ref [UnresolvedMutableNameDiagnostic; ~], pointerBitWidth: Int -> ExpressionOperandDiagnostic {
     # C# binds every declaration (including local declarations) before bodies.
     prepared -> effects.indexDeclaredEffects => declaredEffects
@@ -6026,6 +6588,29 @@ public firstExpressionOperandDiagnostic package: ref analysis.PackageAnalysis, p
     }
     firstQualifiedBlockReceiverDiagnostic(prepared, resolved, ir) => receiverDiagnostic
     receiverDiagnostic.code > 0 -> if { receiverDiagnostic -> return }
+    ir -> each call {
+        call.kind == 6 and (call.opcode -> typedIr.isDictionaryIterationOpcode)
+            and call.operand0 >= 0 and call.astNode >= 0
+            -> if {
+                call.opcode == typedIr.dictionaryEachKeyOpcode() => bindKey
+                resolved.types -> typeIds.dictionaryIterationElementTypeId(ir[call.operand0].typeId, bindKey) => elementTypeId
+                elementTypeId < 0 -> if {
+                    package.ranges[call.sourceModule] => range
+                    package.nodes[range.astStart + call.astNode] => node
+                    ExpressionOperandDiagnostic {
+                        code: 88
+                        sourceModule: call.sourceModule
+                        astNode: call.astNode
+                        operandAst: ir[call.operand0].astNode
+                        operatorKind: call.opcode
+                        locationOffset: node.start
+                        operandTypeSymbol: -1
+                        operandTypeId: -1
+                        firstTypeId: -1
+                    } -> return
+                }
+            }
+    }
     # A producer's declared yield input is checked before its caller callback.
     # Instantiated source facts are captured before callback role remapping.
     resolved.userBlockYieldInputs -> each input {
@@ -6201,6 +6786,394 @@ public firstExpressionOperandDiagnostic package: ref analysis.PackageAnalysis, p
         childSource! + 1 => childSource!
     }
     package -> contextualRecordDiagnostic(prepared, resolved, typeIdByAst!, firstChildByAst!, nextChildByAst!, pointerBitWidth) => selected!
+    package -> semanticContext.indexDirectCallReceiversByAst => directReceivers
+    [Bool; ~] => valueGenericBySymbol!
+    package.symbols -> each declaration { valueGenericBySymbol! -> push(false) }
+    package.ranges -> each range {
+        0 => index!
+        index! < range.symbolCount -> while {
+            package.symbols[range.symbolStart + index!] => parameter
+            parameter.kind == 32 and parameter.parent >= 0 and parameter.nameToken >= 0
+                -> if {
+                    range.symbolStart + parameter.parent => owner
+                    package.symbols[owner] => function
+                    (function.kind == 7 or function.kind == 31)
+                        and (package -> analysis.declaresIntegerValueGeneric(range.sourceModule, function.astNode, parameter.nameToken))
+                        -> if { true => valueGenericBySymbol![owner] }
+                }
+            index! + 1 => index!
+        }
+    }
+    ir -> each call {
+        call.kind == 6 and call.sourceModule >= 0 and call.astNode >= 0
+            and call.targetModule >= 0 and call.targetModule < (package.ranges -> len) and call.symbol >= 0
+            and (prepared -> declarationBodyIsActive(resolved, call.sourceModule, call.astNode))
+            -> if {
+                package.ranges[call.targetModule] => target
+                call.symbol < target.symbolCount and valueGenericBySymbol![target.symbolStart + call.symbol]
+                    -> if {
+                        package.ranges[call.sourceModule] => range
+                        call.astNode -> ast.explicitNumericGenericArgumentToken(range.astStart, range.astCount, range.tokenStart, package.nodes, package.tokens) => argument
+                        argument < 0 -> if {
+                            ExpressionOperandDiagnostic {
+                                code: 111, sourceModule: call.sourceModule, astNode: call.astNode, operandAst: call.astNode,
+                                operatorKind: call.targetModule, locationOffset: package.nodes[range.astStart + call.astNode].start,
+                                operandTypeSymbol: call.symbol, operandTypeId: -1, firstTypeId: -1
+                            } => candidate
+                            package -> expressionDiagnosticPrecedes(resolved.fields, candidate, selected!)
+                                -> if { candidate => selected! }
+                        }
+                    }
+            }
+    }
+    prepared.calls -> each call {
+        call.status == 0 and call.sourceModule >= 0 and call.sourceModule < (package.ranges -> len)
+            and call.targetSourceModule >= 0 and call.targetSourceModule < (package.ranges -> len)
+            and call.functionSymbol >= 0
+            -> if {
+                package.ranges[call.sourceModule] => range
+                package.ranges[call.targetSourceModule] => target
+                call.callAst >= 0 and call.callAst < range.astCount and call.functionSymbol < target.symbolCount
+                    -> if {
+                        range.astStart + call.callAst => globalCall
+                        package.nodes[globalCall] => node
+                        directReceivers[globalCall] => receiver
+                        package.symbols[target.symbolStart + call.functionSymbol] => method
+                        receiver >= 0 and node.cstRuleId == grammar.ruleIdCallExpression()
+                            and method.kind == 31 and method.parent >= 0
+                            and package.symbols[target.symbolStart + method.parent].kind == 6
+                            and firstChildByAst![globalCall] == range.astStart + receiver
+                            and nextChildByAst![range.astStart + receiver] < 0
+                            and (prepared -> declarationBodyIsActive(resolved, call.sourceModule, call.callAst))
+                            -> if {
+                                package -> semanticContext.functionParameterSymbolsInSourceOrder(call.targetSourceModule, call.functionSymbol) => parameters
+                                (parameters -> len) == 1 -> if {
+                                    ExpressionOperandDiagnostic {
+                                        code: 100
+                                        sourceModule: call.sourceModule
+                                        astNode: call.callAst
+                                        operandAst: receiver
+                                        operatorKind: call.targetSourceModule
+                                        locationOffset: node.start
+                                        operandTypeSymbol: call.functionSymbol
+                                        operandTypeId: -1
+                                        firstTypeId: -1
+                                    } => candidate
+                                    package -> expressionDiagnosticPrecedes(resolved.fields, candidate, selected!)
+                                        -> if { candidate => selected! }
+                                }
+                            }
+                    }
+            }
+    }
+    [Bool; ~] => streamConsumerStopByAst!
+    package.nodes -> each node { streamConsumerStopByAst! -> push(false) }
+    ir -> each transfer {
+        transfer.kind == 30 and transfer.sourceModule >= 0
+            and transfer.sourceModule < (package.ranges -> len) and transfer.astNode >= 0
+            -> if {
+                package.ranges[transfer.sourceModule] => range
+                range.astStart + transfer.astNode => global
+                transfer.astNode < range.astCount and package.nodes[global].kind == 62
+                    -> if {
+                        transfer.parent => ancestor!
+                        ancestor! >= 0 and ancestor! < (ir -> len) -> while {
+                            ir[ancestor!] => owner
+                            owner.kind == 0 or owner.kind == 1 or owner.kind == 11
+                                -> if { break }
+                            ancestor! -> typedIr.isRuntimeStreamCallback(ir)
+                                -> if {
+                                    true => streamConsumerStopByAst![global]
+                                    break
+                                }
+                            owner.kind == 6 and owner.opcode == -208 -> if {
+                                owner.operand0 -> streamIr.resolveProducer(ir) => producer
+                                producer >= 0 and producer < (ir -> len) -> if {
+                                    ir[producer].typeId => typeId
+                                    typeId >= 0 and typeId < (resolved.types -> len)
+                                        -> if {
+                                            resolved.types[typeId] => type
+                                            type.kind == 7 and type.origin == 4 and (type.symbol == 3 or type.symbol == 4)
+                                                -> if {
+                                                    true => streamConsumerStopByAst![global]
+                                                    break
+                                                }
+                                        }
+                                }
+                            }
+                            owner.parent => ancestor!
+                        }
+                    }
+            }
+        transfer.kind == 6 and transfer.opcode == -209 and transfer.operand1 >= 0
+            and transfer.sourceModule >= 0 and transfer.astNode >= 0
+            and (prepared -> declarationBodyIsActive(resolved, transfer.sourceModule, transfer.astNode))
+            -> if {
+                ir[transfer.operand1] => tail
+                tail.astNode >= 0 and tail.sourceModule == transfer.sourceModule and tail.typeId >= 0
+                    and tail.typeId < (resolved.types -> len) -> if {
+                        resolved.types[tail.typeId] => result
+                        not result.containsParameter and not (result.kind == 7 and result.origin == 4 and result.symbol == 1)
+                            -> if {
+                                package -> expressionDiagnosticOffset(sourceAstByExpression, tail.sourceModule, tail.astNode) => offset
+                                ExpressionOperandDiagnostic {
+                                    code: 109, sourceModule: transfer.sourceModule, astNode: transfer.astNode,
+                                    operandAst: tail.astNode, operatorKind: -1, locationOffset: offset,
+                                    operandTypeSymbol: -1, operandTypeId: -1, firstTypeId: -1
+                                } => candidate
+                                package -> expressionDiagnosticPrecedes(resolved.fields, candidate, selected!)
+                                    -> if { candidate => selected! }
+                            }
+                    }
+            }
+        transfer.kind == 30 and transfer.operand0 >= 0 and transfer.sourceModule >= 0
+            and transfer.astNode >= 0 and (prepared -> declarationBodyIsActive(resolved, transfer.sourceModule, transfer.astNode))
+            -> if {
+                ir[transfer.operand0] => unresolved
+                unresolved.kind == 6 and unresolved.opcode == -1 and unresolved.symbol < 0 and unresolved.targetModule < 0
+                    and unresolved.astNode >= 0 and unresolved.sourceModule == transfer.sourceModule
+                    -> if {
+                        package.ranges[unresolved.sourceModule] => range
+                        prepared.directFlowTargetPathByAst[range.astStart + unresolved.astNode] => pathAst
+                        pathAst >= 0 -> if {
+                            package.nodes[range.astStart + pathAst] => path
+                            ExpressionOperandDiagnostic {
+                                code: 110, sourceModule: transfer.sourceModule, astNode: transfer.astNode,
+                                operandAst: pathAst, operatorKind: -1, locationOffset: path.start,
+                                operandTypeSymbol: -1, operandTypeId: -1, firstTypeId: -1
+                            } => candidate
+                            package -> expressionDiagnosticPrecedes(resolved.fields, candidate, selected!)
+                                -> if { candidate => selected! }
+                        }
+                    }
+            }
+        (transfer.kind == 36 or transfer.kind == 37) and transfer.operand0 >= 0 and transfer.operand1 >= 0
+            and transfer.sourceModule >= 0 and transfer.astNode >= 0
+            and (prepared -> declarationBodyIsActive(resolved, transfer.sourceModule, transfer.astNode))
+            -> if {
+                package.ranges[transfer.sourceModule] => range
+                package.nodes[range.astStart + transfer.astNode] => tap
+                ir[transfer.operand1] => side
+                tap.kind == 76 and side.kind == 6 and side.targetModule >= 0
+                    and side.targetModule < (package.ranges -> len) and side.symbol >= 0
+                    -> if {
+                        package.ranges[side.targetModule] => target
+                        side.symbol < target.symbolCount
+                            and package.symbols[target.symbolStart + side.symbol].flags % 2 == 1
+                            and (prepared -> semanticContext.typeContainsOwnedStorageWithFields(resolved.types, resolved.fields, ir[transfer.operand0].typeId))
+                            -> if {
+                                ExpressionOperandDiagnostic {
+                                    code: 108, sourceModule: transfer.sourceModule, astNode: transfer.astNode,
+                                    operandAst: transfer.astNode, operatorKind: -1, locationOffset: tap.start,
+                                    operandTypeSymbol: -1, operandTypeId: -1, firstTypeId: -1
+                                } => candidate
+                                package -> expressionDiagnosticPrecedes(resolved.fields, candidate, selected!)
+                                    -> if { candidate => selected! }
+                            }
+                    }
+            }
+        (transfer.kind == 6 or transfer.kind == 9)
+            and (transfer.opcode == typedIr.asyncFileOpenReadOpcode() or transfer.opcode == typedIr.asyncFileOpenWriteOpcode())
+            and transfer.operand0 >= 0 and transfer.operand0 < (ir -> len)
+            and transfer.sourceModule >= 0 and transfer.sourceModule < (package.ranges -> len)
+            and transfer.astNode >= 0 and (prepared -> declarationBodyIsActive(resolved, transfer.sourceModule, transfer.astNode))
+            -> if {
+                ir[transfer.operand0] => path
+                resolved.types -> typeIds.materializedReadTypeId(path.typeId) => actual
+                actual >= 0 and actual < (resolved.types -> len) and not resolved.types[actual].containsParameter
+                    and actual != (resolved.types -> typeIds.builtinTypeId(1))
+                    and path.sourceModule == transfer.sourceModule and path.astNode >= 0
+                    -> if {
+                        package.ranges[transfer.sourceModule] => range
+                        package.nodes[range.astStart + path.astNode] => expression
+                        ExpressionOperandDiagnostic {
+                            code: 105
+                            sourceModule: transfer.sourceModule
+                            astNode: transfer.astNode
+                            operandAst: path.astNode
+                            operatorKind: transfer.opcode
+                            locationOffset: expression.start
+                            operandTypeSymbol: -1
+                            operandTypeId: actual
+                            firstTypeId: -1
+                        } => candidate
+                        package -> expressionDiagnosticPrecedes(resolved.fields, candidate, selected!)
+                            -> if { candidate => selected! }
+                    }
+            }
+        (transfer.kind == 40 or transfer.kind == 41) and transfer.operand0 >= 0 and transfer.operand0 < (ir -> len)
+            and transfer.sourceModule >= 0 and transfer.sourceModule < (package.ranges -> len)
+            and transfer.astNode >= 0 and (prepared -> declarationBodyIsActive(resolved, transfer.sourceModule, transfer.astNode))
+            -> if {
+                ir[transfer.operand0] => operand
+                resolved.types -> typeIds.materializedReadTypeId(operand.typeId) => actual
+                actual >= 0 and actual < (resolved.types -> len) and not resolved.types[actual].containsParameter
+                    and operand.sourceModule == transfer.sourceModule and operand.astNode >= 0
+                    -> if {
+                        resolved.types[actual] => actualType
+                        transfer.kind == 40 -> if {
+                            not (actualType.kind == 7 and actualType.origin == 4 and (actualType.symbol == 3 or actualType.symbol == 4))
+                                and not (transfer.operand0 -> typedIr.hasSourceStreamProducer(ir, prepared))
+                        } else {
+                            not (actualType.kind == 1 and actualType.origin == 1 and actualType.symbol == 23)
+                        } => invalid
+                        invalid -> if {
+                            package.ranges[transfer.sourceModule] => range
+                            package.nodes[range.astStart + operand.astNode] => expression
+                            transfer.kind == 40 -> if { 103 } else { 104 } => code
+                            ExpressionOperandDiagnostic {
+                                code: code
+                                sourceModule: transfer.sourceModule
+                                astNode: transfer.astNode
+                                operandAst: operand.astNode
+                                operatorKind: -1
+                                locationOffset: expression.start
+                                operandTypeSymbol: -1
+                                operandTypeId: actual
+                                firstTypeId: -1
+                            } => candidate
+                            package -> expressionDiagnosticPrecedes(resolved.fields, candidate, selected!)
+                                -> if { candidate => selected! }
+                        }
+                    }
+            }
+        transfer.kind == 26 and transfer.opcode == 1 and transfer.typeId >= 0 and transfer.typeId < (resolved.types -> len)
+            and transfer.operand0 >= 0 and transfer.operand0 < (ir -> len)
+            and transfer.sourceModule >= 0 and transfer.sourceModule < (package.ranges -> len)
+            and transfer.astNode >= 0 and (prepared -> declarationBodyIsActive(resolved, transfer.sourceModule, transfer.astNode))
+            -> if {
+                resolved.types[transfer.typeId] => optionType
+                optionType.kind == 7 and optionType.origin == 4 and optionType.symbol == 0
+                    and optionType.status == 0 and not optionType.containsParameter
+                    -> if {
+                        ir[transfer.operand0] => payload
+                        resolved.types -> typeIds.materializedReadTypeId(payload.typeId) => actual
+                        resolved.types -> typeIds.materializedReadTypeId(optionType.first) => expected
+                        actual >= 0 and actual != expected and not resolved.types[actual].containsParameter
+                            and payload.sourceModule == transfer.sourceModule and payload.astNode >= 0
+                            -> if {
+                                package.ranges[transfer.sourceModule] => range
+                                package.nodes[range.astStart + payload.astNode] => value
+                                ExpressionOperandDiagnostic {
+                                    code: 102
+                                    sourceModule: transfer.sourceModule
+                                    astNode: transfer.astNode
+                                    operandAst: payload.astNode
+                                    operatorKind: transfer.typeId
+                                    locationOffset: value.start
+                                    operandTypeSymbol: -1
+                                    operandTypeId: expected
+                                    firstTypeId: actual
+                                } => candidate
+                                package -> expressionDiagnosticPrecedes(resolved.fields, candidate, selected!)
+                                    -> if { candidate => selected! }
+                            }
+                    }
+            }
+        # Both transfers use the resolved lexical loop target, including
+        # direct iteration blocks whose AST is not a while node.
+        (transfer.kind == 21 or transfer.kind == 22)
+            and transfer.sourceModule >= 0 and transfer.sourceModule < (package.ranges -> len)
+            and transfer.astNode >= 0
+            and (prepared -> declarationBodyIsActive(resolved, transfer.sourceModule, transfer.astNode))
+            -> if {
+                package.ranges[transfer.sourceModule] => range
+                package.nodes[range.astStart + transfer.astNode] => statement
+                0 => code!
+                statement.start => offset!
+                -1 => conditionType!
+                transfer.operand0 < 0 -> if {
+                    transfer.kind == 22 -> if {
+                        97 => code!
+                        package.tokens[range.tokenStart + statement.payloadToken].span.start => offset!
+                    } else { 99 => code! }
+                } else {
+                    transfer.kind == 22 -> if {
+                        firstChildByAst![range.astStart + transfer.astNode] => condition
+                        condition >= 0 -> if {
+                            typeIdByAst![condition] => conditionType!
+                            conditionType! >= 0 -> if {
+                                resolved.types[conditionType!] => type
+                                not (type.kind == 1 and type.origin == 1 and type.symbol == 23)
+                                    -> if {
+                                        98 => code!
+                                        package.nodes[condition].start => offset!
+                                    }
+                            }
+                        }
+                    }
+                }
+                code! > 0 -> if {
+                    ExpressionOperandDiagnostic {
+                        code: code!
+                        sourceModule: transfer.sourceModule
+                        astNode: transfer.astNode
+                        operandAst: -1
+                        operatorKind: transfer.opcode
+                        locationOffset: offset!
+                        operandTypeSymbol: -1
+                        operandTypeId: conditionType!
+                        firstTypeId: -1
+                    } => candidate
+                    package -> expressionDiagnosticPrecedes(resolved.fields, candidate, selected!)
+                        -> if { candidate => selected! }
+                }
+            }
+    }
+    prepared.qualified -> each qualifiedPath {
+        qualifiedPath.status == 0 and qualifiedPath.targetModule >= 0 and qualifiedPath.targetModule < (prepared.modules -> len)
+            and (prepared -> declarationBodyIsActive(resolved, qualifiedPath.sourceModule, qualifiedPath.pathAst))
+            -> if {
+                package.ranges[qualifiedPath.sourceModule] => range
+                package.nodes[range.astStart + qualifiedPath.pathAst] => path
+                prepared.modules[qualifiedPath.targetModule].sourceIndex => targetSource
+                targetSource >= 0 and targetSource < (package.ranges -> len) and qualifiedPath.targetSymbol >= 0
+                    -> if {
+                        package.ranges[targetSource] => targetRange
+                        package.symbols[targetRange.symbolStart + qualifiedPath.targetSymbol] => declaration
+                        (path.kind == 36 or path.kind == 16) and (declaration.kind == 7 or declaration.kind == 31)
+                            and ((targetSource != qualifiedPath.sourceModule and declaration.parent < 0)
+                            or (declaration.parent >= 0 and package.symbols[targetRange.symbolStart + declaration.parent].kind == 6))
+                            and not (package.tokens -> calls.hasExplicitQualifiedInvocation(range.tokenStart, range.tokenCount, path.firstToken + path.tokenCount))
+                            -> if {
+                                true => isBarePath!
+                                path.firstToken => token!
+                                token! < path.firstToken + path.tokenCount and isBarePath!
+                                    -> while {
+                                        package.tokens[range.tokenStart + token!].kind => kind
+                                        kind != grammar.tokenIdIdentifier() and kind != grammar.tokenIdDot()
+                                            and kind != grammar.triviaIdWhitespace() and kind != grammar.triviaIdComment()
+                                            -> if { false => isBarePath! }
+                                        token! + 1 => token!
+                                    }
+                                path.parent >= 0 -> if {
+                                    package.nodes[range.astStart + path.parent] => parent
+                                    parent.kind == 11 and parent.start == path.start
+                                        -> if { false => isBarePath! }
+                                }
+                                package -> semanticContext.functionParameterSymbolsInSourceOrder(targetSource, qualifiedPath.targetSymbol) => parameters
+                                isBarePath! and (parameters -> len) == 0 -> if {
+                                    ExpressionOperandDiagnostic {
+                                        code: 28
+                                        sourceModule: qualifiedPath.sourceModule
+                                        astNode: qualifiedPath.pathAst
+                                        operandAst: qualifiedPath.pathAst
+                                        operatorKind: 7
+                                        locationOffset: path.start
+                                        operandTypeSymbol: qualifiedPath.targetSymbol
+                                        operandTypeId: -1
+                                        firstTypeId: targetSource
+                                    } => candidate
+                                    package -> expressionDiagnosticPrecedes(resolved.fields, candidate, selected!)
+                                        -> if { candidate => selected! }
+                                }
+                            }
+                    }
+            }
+    }
+    package -> firstImplicitWhenSubjectDiagnostic(ir) => implicitWhenDiagnostic
+    implicitWhenDiagnostic.code > 0 and (package -> expressionDiagnosticPrecedes(resolved.fields, implicitWhenDiagnostic, selected!))
+        -> if { implicitWhenDiagnostic => selected! }
     package -> contextualArrayArgumentDiagnostic(prepared, resolved, typeIdByAst!, firstChildByAst!, nextChildByAst!, pointerBitWidth) => arrayArgumentDiagnostic
     arrayArgumentDiagnostic.code > 0 and (package -> expressionDiagnosticPrecedes(resolved.fields, arrayArgumentDiagnostic, selected!))
         -> if { arrayArgumentDiagnostic => selected! }
@@ -6339,18 +7312,72 @@ public firstExpressionOperandDiagnostic package: ref analysis.PackageAnalysis, p
                     astIndex! + 1 => astIndex!
                     continue
                 }
+            logical.kind == 61 or logical.kind == 62 -> if {
+                logical.parent => owner!
+                false => stream!
+                owner! >= 0 -> while {
+                    package.nodes[range.astStart + owner!] => declaration
+                    declaration.kind == 7 or declaration.kind == 31 or declaration.kind == 8
+                        -> if {
+                            declaration.flags / 64 % 2 == 1 => stream!
+                            break
+                        }
+                    declaration.parent => owner!
+                }
+                not stream!
+                    and (logical.kind == 61 or not streamConsumerStopByAst![range.astStart + astIndex!])
+                    -> if {
+                        logical.kind == 61 -> if { 106 } else { 107 } => code
+                        logical.kind == 61 and logical.payloadToken >= 0
+                            -> if { package.tokens[range.tokenStart + logical.payloadToken].span.start } else { logical.start } => offset
+                        ExpressionOperandDiagnostic {
+                            code: code, sourceModule: sourceIndex!, astNode: astIndex!,
+                            operandAst: astIndex!, operatorKind: -1, locationOffset: offset,
+                            operandTypeSymbol: -1, operandTypeId: -1, firstTypeId: -1
+                        } => candidate
+                        package -> expressionDiagnosticPrecedes(resolved.fields, candidate, selected!)
+                            -> if { candidate => selected! }
+                    }
+            }
             logical.kind == 11 and logical.payloadToken >= 0
                 -> if {
+                    firstChildByAst![range.astStart + astIndex!] => callPath
+                    callPath >= 0 and package.nodes[callPath].kind == 16 and package.nodes[callPath].tokenCount == 1
+                        -> if {
+                            package.tokens[range.tokenStart + logical.payloadToken] => targetToken
+                            sourceText -> slice(targetToken.span.start, targetToken.span.length) -> typeIds.builtinSymbolByName => targetBuiltin
+                            nextChildByAst![callPath] => argumentAst
+                            (targetBuiltin -> typeIds.isNumericBuiltinSymbol) and argumentAst >= 0 and nextChildByAst![argumentAst] < 0
+                                -> if {
+                                    resolved.types -> typeIds.materializedReadTypeId(typeIdByAst![argumentAst]) => actualTypeId
+                                    actualTypeId >= 0 and actualTypeId < (resolved.types -> len)
+                                        -> if {
+                                            resolved.types[actualTypeId] => actualType
+                                            not (actualType.kind == 1 and actualType.origin == 1 and (actualType.symbol -> typeIds.isNumericBuiltinSymbol))
+                                                -> if {
+                                                    ExpressionOperandDiagnostic {
+                                                        code: 85, sourceModule: sourceIndex!, astNode: astIndex!,
+                                                        operandAst: argumentAst - range.astStart, operatorKind: targetBuiltin,
+                                                        locationOffset: package.nodes[argumentAst].start,
+                                                        operandTypeSymbol: -1, operandTypeId: actualTypeId, firstTypeId: -1
+                                                    } => candidate
+                                                    package -> expressionDiagnosticPrecedes(resolved.fields, candidate, selected!)
+                                                        -> if { candidate => selected! }
+                                                }
+                                        }
+                                }
+                        }
                     typeIdByAst![range.astStart + astIndex!] => constructorTypeId
                     constructorTypeId >= 0 and constructorTypeId < (resolved.types -> len)
                         -> if {
                             resolved.types[constructorTypeId] => constructorType
                             constructorType.kind == 7 and constructorType.origin == 4
-                                and (constructorType.symbol == 6 or constructorType.symbol == 7)
+                                and (constructorType.symbol == 5 or constructorType.symbol == 6 or constructorType.symbol == 7)
                                 -> if {
                                     package.tokens[range.tokenStart + logical.payloadToken] => constructorToken
                                     sourceText -> slice(constructorToken.span.start, constructorToken.span.length) => constructorName
-                                    (constructorType.symbol == 6 and constructorName == "Deque")
+                                    (constructorType.symbol == 5 and constructorName == "Set")
+                                        or (constructorType.symbol == 6 and constructorName == "Deque")
                                         or (constructorType.symbol == 7 and constructorName == "BinaryHeap")
                                         -> if {
                                             0 => typeArgumentCount!
@@ -6572,6 +7599,45 @@ public firstExpressionOperandDiagnostic package: ref analysis.PackageAnalysis, p
                             }
                         }
                 }
+            logical.kind == 11 and logical.cstRuleId == grammar.ruleIdTypeApplicationExpression()
+                and logical.payloadToken >= 0
+                and (prepared -> declarationBodyIsActive(resolved, sourceIndex!, astIndex!))
+                -> if {
+                    package.tokens[range.tokenStart + logical.payloadToken] => constructor
+                    (sourceText -> slice(constructor.span.start, constructor.span.length)) == "BitSet"
+                        -> if {
+                            false => inTypeArguments!
+                            false => inValueArguments!
+                            false => hasNumericExtent!
+                            -1 => bitCount!
+                            0 => valueArguments!
+                            logical.payloadToken + 1 => token!
+                            token! < logical.firstToken + logical.tokenCount
+                                -> while {
+                                    package.tokens[range.tokenStart + token!] => current
+                                    current.kind == grammar.tokenIdLess() -> if { true => inTypeArguments! }
+                                    current.kind == grammar.tokenIdGreater() -> if { false => inTypeArguments! }
+                                    inTypeArguments! and current.kind == grammar.tokenIdNumber()
+                                        -> if {
+                                            true => hasNumericExtent!
+                                            sourceText -> syntax.numericExtentTokenValue(current) => bitCount!
+                                        }
+                                    current.kind == grammar.tokenIdLeftParen()
+                                        -> if { true => inValueArguments! } else {
+                                            inValueArguments! and current.kind != grammar.tokenIdRightParen()
+                                                and current.kind != grammar.tokenIdNewLine() and current.kind < grammar.triviaIdWhitespace()
+                                                -> if { valueArguments! + 1 => valueArguments! }
+                                        }
+                                    token! + 1 => token!
+                                }
+                            hasNumericExtent! and (bitCount! <= 0 or valueArguments! > 0)
+                                -> if {
+                                    ExpressionOperandDiagnostic { code: 94, sourceModule: sourceIndex!, astNode: astIndex!, operandAst: astIndex!, operatorKind: -1, locationOffset: logical.start, operandTypeSymbol: -1, operandTypeId: -1, firstTypeId: -1 } => candidate
+                                    package -> expressionDiagnosticPrecedes(resolved.fields, candidate, selected!)
+                                        -> if { candidate => selected! }
+                                }
+                        }
+                }
             -1 => bareFunctionStatus!
             logical.kind == 15 -> if {
                 prepared.callIndexByAst[range.astStart + astIndex!] => nameCallIndex
@@ -6635,7 +7701,8 @@ public firstExpressionOperandDiagnostic package: ref analysis.PackageAnalysis, p
                 -1 => materializeTarget!
                 -1 => materializeCall!
                 -1 => arenaTargetAst!
-                -1 => capacityTargetAst!
+                -1 => collectionTargetAst!
+                0 => collectionOpcode!
                 firstChildByAst![flowGlobal] => flowChild!
                 flowChild! >= 0 -> while {
                     package.nodes[flowChild!] => child
@@ -6646,7 +7713,16 @@ public firstExpressionOperandDiagnostic package: ref analysis.PackageAnalysis, p
                         sourceText -> slice(nameToken.span.start, nameToken.span.length)
                             => targetName
                         targetName == "materialize" -> if { flowChild! => materializeTarget! }
-                        targetName == "capacity" -> if { flowChild! => capacityTargetAst! }
+                        0 => opcode!
+                        targetName == "len" -> if { -101 => opcode! }
+                        targetName == "byte" -> if { -202 => opcode! }
+                        targetName == "slice" -> if { -203 => opcode! }
+                        targetName == "capacity" -> if { -236 => opcode! }
+                        targetName == "reserve" -> if { -271 => opcode! }
+                        opcode! != 0 -> if {
+                            flowChild! => collectionTargetAst!
+                            opcode! => collectionOpcode!
+                        }
                         (targetName -> calls.rawArenaIntrinsic).operation > 0
                             -> if {
                                 flowChild! - range.astStart => arenaTargetAst!
@@ -6669,25 +7745,32 @@ public firstExpressionOperandDiagnostic package: ref analysis.PackageAnalysis, p
                     selectedCall.status == 0 and selectedCall.targetSourceModule >= 0
                         and selectedCall.functionSymbol >= 0 -> if { true => declaredArenaTarget! }
                 }
-                # Like the managed capacity branch, builtin spelling alone does
-                # not admit a receiver. Declared functions keep call precedence.
-                flowSource! >= 0 and capacityTargetAst! >= 0 and not declaredArenaTarget!
+                # Builtin spelling alone does not admit a receiver. Declared
+                # functions keep precedence over the missing-intrinsic error.
+                flowSource! >= 0 and collectionTargetAst! >= 0 and not declaredArenaTarget!
                     -> if {
                         resolved.types -> typeIds.materializedReadTypeId(typeIdByAst![flowSource!])
-                            => capacityReceiverTypeId
-                        capacityReceiverTypeId >= 0
-                            and (-236 -> typeIds.collectionFlowResultBuiltinSymbol(resolved.types[capacityReceiverTypeId])) < 0
-                            -> if {
-                                package.nodes[capacityTargetAst!] => capacityTarget
-                                ExpressionOperandDiagnostic {
-                                    code: 67, sourceModule: sourceIndex!, astNode: astIndex!
-                                    operandAst: capacityTargetAst! - range.astStart, operatorKind: -236
-                                    locationOffset: capacityTarget.start
-                                    operandTypeSymbol: -1, operandTypeId: capacityReceiverTypeId, firstTypeId: -1
-                                } => candidate
-                                package -> expressionDiagnosticPrecedes(resolved.fields, candidate, selected!)
-                                    -> if { candidate => selected! }
+                            => collectionReceiverTypeId
+                        false => invalidReceiver!
+                        collectionReceiverTypeId >= 0 -> if {
+                            resolved.types[collectionReceiverTypeId] => receiver
+                            collectionOpcode! == -271 -> if {
+                                receiver.kind == 12 or receiver.kind == 13 => invalidReceiver!
+                            } else {
+                                (collectionOpcode! -> typeIds.collectionFlowResultBuiltinSymbol(receiver)) < 0 => invalidReceiver!
                             }
+                        }
+                        invalidReceiver! -> if {
+                            package.nodes[collectionTargetAst!] => collectionTarget
+                            ExpressionOperandDiagnostic {
+                                code: 67, sourceModule: sourceIndex!, astNode: astIndex!
+                                operandAst: collectionTargetAst! - range.astStart, operatorKind: collectionOpcode!
+                                locationOffset: collectionTarget.start
+                                operandTypeSymbol: -1, operandTypeId: collectionReceiverTypeId, firstTypeId: -1
+                            } => candidate
+                            package -> expressionDiagnosticPrecedes(resolved.fields, candidate, selected!)
+                                -> if { candidate => selected! }
+                        }
                     }
                 flowSource! >= 0 and arenaTargetAst >= 0 and not declaredArenaTarget!
                     -> if {
@@ -7126,7 +8209,8 @@ public firstExpressionOperandDiagnostic package: ref analysis.PackageAnalysis, p
             logical.parent >= 0 and logical.parent < range.astCount
                 -> if {
                     package.nodes[range.astStart + logical.parent] => rangeParent
-                    rangeParent.cstRuleId == grammar.ruleIdSubjectWhenCondition()
+                    (rangeParent.cstRuleId == grammar.ruleIdWhenArm() and rangeParent.start == logical.start)
+                        or rangeParent.cstRuleId == grammar.ruleIdSubjectWhenCondition()
                         or (rangeParent.cstRuleId == grammar.ruleIdSubjectWhenArm()
                         and rangeParent.start == logical.start)
                         => subjectRange!
@@ -7608,9 +8692,66 @@ public firstExpressionOperandDiagnostic package: ref analysis.PackageAnalysis, p
         }
     }
 
+    ir -> each expression {
+        expression.astNode >= 0 and expression.sourceModule >= 0 and expression.kind == 15
+            and (prepared -> declarationBodyIsActive(resolved, expression.sourceModule, expression.astNode))
+            -> if {
+                package.ranges[expression.sourceModule] => range
+                expression.operand0 >= 0
+                    -> if {
+                        ir[expression.operand0] => owner
+                        resolved.types -> typeIds.materializedReadTypeId(owner.typeId) => ownerTypeId
+                        ownerTypeId >= 0 and owner.astNode >= 0 -> if {
+                            resolved.types[ownerTypeId] => ownerType
+                            ownerType.kind == 7 and ownerType.origin == 4
+                                and (ownerType.symbol == 5 or ownerType.symbol == 6 or ownerType.symbol == 7)
+                                -> if {
+                                    package.nodes[range.astStart + owner.astNode].start => offset
+                                    ExpressionOperandDiagnostic { code: 92, sourceModule: expression.sourceModule, astNode: expression.astNode, operandAst: owner.astNode, operatorKind: -1, locationOffset: offset, operandTypeSymbol: -1, operandTypeId: ownerTypeId, firstTypeId: -1 } => candidate
+                                    package -> expressionDiagnosticPrecedes(resolved.fields, candidate, selected!)
+                                        -> if { candidate => selected! }
+                                }
+                        }
+                    }
+
+            }
+    }
+
     # Callback results use the same declared type decision as the C# binder.
     # Unit callbacks bind statements without requiring a terminal value.
     resolved.userBlockContracts -> each contract {
+        prepared -> declarationBodyIsActive(resolved, contract.sourceModule, contract.callAst)
+            -> if {
+                package.ranges[contract.sourceModule] => caller
+                package.nodes[caller.astStart + contract.callAst] => call
+                call.secondaryToken >= 0 or (call.parent >= 0 and package.nodes[caller.astStart + call.parent].kind == 48)
+                    -> if {
+                        package.ranges[contract.targetSourceModule] => callee
+                        package.symbols[callee.symbolStart + contract.functionSymbol] => function
+                        function.secondaryTypeNode => returnAst!
+                        returnAst! < 0 and function.flags / 32 % 2 == 0
+                            -> if { function.typeNode => returnAst! }
+                        returnAst! >= 0 and returnAst! < callee.astCount
+                            -> if {
+                                resolved.referenceIndexByTypeAst[callee.astStart + returnAst!] => reference
+                                reference >= 0 and resolved.references[reference].status == 0
+                                    -> if {
+                                        resolved.references[reference].typeId => returnTypeId
+                                        returnTypeId >= 0 and returnTypeId < (resolved.types -> len)
+                                            -> if {
+                                                resolved.types[returnTypeId] => result
+                                                result.kind == 1 and result.origin == 1 and result.symbol == 0
+                                                    -> if {
+                                                        package.tokens[caller.tokenStart + call.payloadToken].span.start => offset
+                                                        ExpressionOperandDiagnostic { code: 93, sourceModule: contract.sourceModule, astNode: contract.callAst, operandAst: contract.callAst, operatorKind: -1, locationOffset: offset, operandTypeSymbol: -1, operandTypeId: -1, firstTypeId: -1 } => candidate
+                                                        package -> expressionDiagnosticPrecedes(resolved.fields, candidate, selected!)
+                                                            -> if { candidate => selected! }
+                                                    }
+                                            }
+                                    }
+                            }
+                    }
+            }
         (prepared -> declarationBodyIsActive(resolved, contract.sourceModule, contract.callAst))
             and contract.expectedResultTypeId >= 0 and contract.expectedResultTypeId < (resolved.types -> len)
             -> if {
@@ -7622,8 +8763,12 @@ public firstExpressionOperandDiagnostic package: ref analysis.PackageAnalysis, p
                                 not blockValueContract.acceptsValue(contract.actualResultTypeId == contract.expectedResultTypeId, false, false)
                                     -> if {
                                         package.ranges[contract.sourceModule] => range
-                                        contract.resultAst >= 0 -> if { contract.resultAst } else { contract.callAst } => locationAst
-                                        package -> expressionDiagnosticOffset(sourceAstByExpression, contract.sourceModule, locationAst) => locationOffset
+                                        contract.resultAst >= 0 -> if {
+                                            package -> expressionDiagnosticOffset(sourceAstByExpression, contract.sourceModule, contract.resultAst)
+                                        } else {
+                                            package.nodes[range.astStart + contract.callAst] => call
+                                            package.tokens[range.tokenStart + call.payloadToken].span.start
+                                        } => locationOffset
                                         ExpressionOperandDiagnostic { code: 74, sourceModule: contract.sourceModule, astNode: contract.callAst, operandAst: contract.resultAst, operatorKind: contract.targetSourceModule, locationOffset: locationOffset, operandTypeSymbol: contract.functionSymbol, operandTypeId: contract.expectedResultTypeId, firstTypeId: contract.actualResultTypeId } => candidate
                                         package -> expressionDiagnosticPrecedes(resolved.fields, candidate, selected!)
                                             -> if { candidate => selected! }
@@ -7811,14 +8956,15 @@ taskFlowContract prepared: ref semanticContext.SemanticSnapshot, resolved: ref e
         -> if { diagnostic } else { previous }
 }
 
-# Match C#: first reject unbound owners, then check push finality, place and arity.
+# Match C#: first reject unbound owners, then check push finality, place, arity and element type.
 collectionFlowContract prepared: ref semanticContext.SemanticSnapshot, resolved: ref expressionTypeIds.ExpressionTypeIdSet, sourceModule: Int, flowAst: Int, flowSource: Int, typesByAst: ref [Int; ~], sourceAsts: ref [Int; ~], symbolsByAst: ref [Int; ~], firstChild: ref [Int; ~], nextChild: ref [Int; ~], previous: ExpressionOperandDiagnostic -> ExpressionOperandDiagnostic {
     flowSource < 0 -> if { previous -> return }
     resolved.types -> typeIds.materializedReadTypeId(typesByAst[flowSource]) => receiverTypeId
     receiverTypeId < 0 or receiverTypeId >= (resolved.types -> len)
         -> if { previous -> return }
     resolved.types[receiverTypeId] => receiverType
-    not (receiverType.kind == 7 and receiverType.origin == 4
+    receiverType.kind == 5 or receiverType.kind == 13 => dictionaryTarget
+    receiverType.kind != 3 and receiverType.kind != 12 and not dictionaryTarget and not (receiverType.kind == 7 and receiverType.origin == 4
         and (receiverType.symbol == 6 or receiverType.symbol == 7))
         -> if { previous -> return }
     prepared.package.ranges[sourceModule] => range
@@ -7850,6 +8996,69 @@ collectionFlowContract prepared: ref semanticContext.SemanticSnapshot, resolved:
         -> if { previous -> return }
     prepared.package.tokens[range.tokenStart + target.payloadToken] => token
     prepared.package.sources[sourceModule] -> slice(token.span.start, token.span.length) => name
+    receiverType.kind == 3 and target.tokenCount == 1 and name == "pushAll"
+        and (callIndex < 0 or prepared.calls[callIndex].functionSymbol < 0)
+        -> if {
+            prepared.package.nodes[globalFlow] => flow
+            prepared.package.nodes[flowSource] => receiver
+            0 => failure!
+            target.start => offset!
+            flow.parent >= 0 -> if {
+                prepared.package.nodes[range.astStart + flow.parent] => parent
+                parent.kind == 10 and parent.start == flow.start
+                    -> if { 1 => failure! }
+            }
+            failure! == 0 -> if {
+                receiver.kind != 15 -> if {
+                    2 => failure!
+                    receiver.start => offset!
+                } else {
+                    symbolsByAst[flowSource] => receiverSymbol
+                    receiverSymbol < 0 or not (prepared.package -> mutableBorrowOwnerSymbol(sourceModule, prepared.package.symbols[receiverSymbol]))
+                        -> if {
+                            3 => failure!
+                            receiver.start => offset!
+                        }
+                }
+            }
+            failure! == 0 -> if {
+                -1 => argument!
+                0 => argumentCount!
+                targetCall! >= 0 -> if {
+                    firstChild[targetCall!] => childArgument!
+                    childArgument! >= 0 -> while {
+                        childArgument! != targetPath! -> if {
+                            childArgument! => argument!
+                            argumentCount! + 1 => argumentCount!
+                        }
+                        nextChild[childArgument!] => childArgument!
+                    }
+                }
+                argumentCount! != 1 -> if {
+                    4 => failure!
+                } else {
+                    typesByAst[argument!] => sourceTypeId
+                    sourceTypeId >= 0 -> if {
+                        resolved.types[sourceTypeId] => sourceType
+                        sourceType.kind != 4 or sourceType.first != receiverType.first
+                            -> if {
+                                5 => failure!
+                                prepared.package.nodes[argument!].start => offset!
+                            } else {
+                                prepared -> semanticContext.typeContainsOwnedStorageWithFields(resolved.types, resolved.fields, receiverType.first)
+                                    -> if { 6 => failure! }
+                            }
+                    }
+                }
+            }
+            failure! == 0 -> if { previous -> return }
+            ExpressionOperandDiagnostic { code: 89, sourceModule: sourceModule, astNode: flowAst,
+                operandAst: flowSource - range.astStart, operatorKind: failure!, locationOffset: offset!,
+                operandTypeSymbol: -1, operandTypeId: receiverType.first, firstTypeId: -1 } => diagnostic
+            prepared.package -> expressionDiagnosticPrecedes(resolved.fields, diagnostic, previous)
+                -> if { diagnostic -> return }
+            previous -> return
+        }
     prepared.package.nodes[flowSource] => receiver
     flowSource => root!
     flowSource => ownerRoot!
@@ -7898,8 +9107,10 @@ collectionFlowContract prepared: ref semanticContext.SemanticSnapshot, resolved:
                     -> if { diagnostic -> return }
             }
         }
-    receiverType.symbol != 7 -> if { previous -> return }
-    not readonlyTarget! and not consumingTarget!
+    receiverType.kind == 3 or receiverType.kind == 12 => arrayTarget
+    not arrayTarget and not dictionaryTarget and receiverType.symbol != 7
+        -> if { previous -> return }
+    not arrayTarget and not dictionaryTarget and not readonlyTarget! and not consumingTarget!
         and prepared.package.nodes[ownerRoot!].kind != 15
         and prepared.package.nodes[ownerRoot!].kind != 16
         -> if {
@@ -7912,9 +9123,12 @@ collectionFlowContract prepared: ref semanticContext.SemanticSnapshot, resolved:
                 -> if { diagnostic -> return }
             previous -> return
         }
-    declaredTarget! or target.tokenCount != 1 or name != "push"
+    name == "push" and not dictionaryTarget => pushing
+    name == "take" and (arrayTarget or dictionaryTarget) => taking
+    dictionaryTarget and (name == "put" or name == "putIfAbsent") => inserting
+    declaredTarget! or target.tokenCount != 1 or not (pushing or taking or inserting)
         -> if { previous -> return }
-    receiver.kind == 36 -> if {
+    receiver.kind == 36 and not inserting -> if {
         sourceAsts[flowSource] => receiverSource
         receiverSource >= 0 -> if { range.astStart + receiverSource => root! } else { -1 => root! }
     }
@@ -7925,7 +9139,7 @@ collectionFlowContract prepared: ref semanticContext.SemanticSnapshot, resolved:
         prepared.package -> ordinaryFieldDiagnosticOffset(sourceAsts, sourceModule, flowSource - range.astStart) => offset!
     }
     prepared.package.nodes[globalFlow] => flow
-    flow.parent >= 0 -> if {
+    not taking and flow.parent >= 0 -> if {
         prepared.package.nodes[range.astStart + flow.parent] => parent
         parent.kind == 10 and parent.start == flow.start
             -> if {
@@ -7941,25 +9155,50 @@ collectionFlowContract prepared: ref semanticContext.SemanticSnapshot, resolved:
             not (prepared.package -> mutableBorrowOwnerSymbol(sourceModule, prepared.package.symbols[symbolsByAst[root!]]))
                 -> if { 61 => failure! }
         }
-    failure! == 0 -> if {
+    failure! == 0 and not inserting -> if {
+        -1 => pushedArgument!
         0 => argumentCount!
         targetCall! >= 0 -> if {
             firstChild[targetCall!] => argument!
             argument! >= 0 -> while {
-                argument! != targetPath! -> if { argumentCount! + 1 => argumentCount! }
+                argument! != targetPath! -> if {
+                    argument! => pushedArgument!
+                    argumentCount! + 1 => argumentCount!
+                }
                 nextChild[argument!] => argument!
             }
         }
         argumentCount! != 1 -> if {
             60 => failure!
             target.start => offset!
+        } else {
+            typesByAst[pushedArgument!] => actual
+            taking and arrayTarget -> if { resolved.types -> typeIds.builtinTypeId(2) } else { receiverType.first } => expected
+            actual >= 0 and expected >= 0
+                and not (resolved.types -> indexedOperandTypesMatch(actual, expected))
+                and (taking or not (prepared.package -> arrayElementUsesNumericLiteralContext(resolved.types, firstChild, pushedArgument!, expected, sourceModule)))
+                -> if {
+                    pushedArgument! - range.astStart => argumentAst
+                    prepared.package -> expressionDiagnosticOffset(sourceAsts, sourceModule, argumentAst) => argumentOffset
+                    ExpressionOperandDiagnostic {
+                        code: taking -> if { 96 } else { 95 }, sourceModule: sourceModule,
+                        astNode: taking -> if { argumentAst } else { flowAst }, operandAst: argumentAst,
+                        operatorKind: -252, locationOffset: argumentOffset, operandTypeSymbol: -1,
+                        operandTypeId: actual, firstTypeId: expected
+                    } => diagnostic
+                    prepared.package -> expressionDiagnosticPrecedes(resolved.fields, diagnostic, previous)
+                        -> if { diagnostic -> return }
+                }
         }
     }
     failure! == 0 -> if { previous -> return }
+    -252 => operation!
+    taking -> if { -213 => operation! }
+    inserting -> if { name == "put" -> if { -223 } else { -303 } => operation! }
     ExpressionOperandDiagnostic {
         code: failure!, sourceModule: sourceModule,
         astNode: flowSource - range.astStart, operandAst: root! - range.astStart,
-        operatorKind: -252, locationOffset: offset!,
+        operatorKind: operation!, locationOffset: offset!,
         operandTypeSymbol: failureKind!, operandTypeId: receiverTypeId, firstTypeId: -1
     } => diagnostic
     prepared.package -> expressionDiagnosticPrecedes(resolved.fields, diagnostic, previous)
@@ -8030,10 +9269,12 @@ public firstParallelBranchDiagnostic prepared: ref semanticContext.SemanticSnaps
     prepared -> effects.indexDeclaredEffects => declaredEffects
     [Bool; ~] => effectful!
     [Int; ~] => typeByAst!
+    [Int; ~] => branchTypeByAst!
     [Int; ~] => firstArgument!
     prepared.package.nodes -> each node {
         effectful! -> push(false)
         typeByAst! -> push(-1)
+        branchTypeByAst! -> push(-1)
         firstArgument! -> push(-1)
     }
     0 => effectIndex!
@@ -8048,6 +9289,22 @@ public firstParallelBranchDiagnostic prepared: ref semanticContext.SemanticSnaps
             prepared.package.ranges[value.sourceModule] => range
             value.typeId => typeByAst![range.astStart + value.astNode]
         }
+    }
+    ir -> each node {
+        (node.kind == 37 or node.kind == 39) and node.astNode >= 0
+            and node.sourceModule >= 0 and node.sourceModule < (prepared.package.ranges -> len)
+            -> if {
+                prepared.package.ranges[node.sourceModule] => range
+                node.astNode < range.astCount -> if {
+                    range.astStart + node.astNode => globalAst
+                    node.kind == 39 -> if {
+                        node.typeId => branchTypeByAst![globalAst]
+                    } else {
+                        node.operand1 >= 0 and node.operand1 < (ir -> len)
+                            -> if { ir[node.operand1].typeId => branchTypeByAst![globalAst] }
+                    }
+                }
+            }
     }
     [Int; ~] => nextArgument!
     0 => argumentIndex!
@@ -8068,11 +9325,16 @@ public firstParallelBranchDiagnostic prepared: ref semanticContext.SemanticSnaps
         0 => branchAst!
         branchAst! < range.astCount -> while {
             range.astStart + branchAst! => branchGlobal
-            prepared.package.nodes[branchGlobal].kind == 74
+            prepared.package.nodes[branchGlobal].kind => branchKind
+            branchKind == 74 => isParallel
+            (branchKind == 73 or isParallel)
                 and (prepared -> declarationBodyIsActive(resolved, range.sourceModule, branchAst!))
                 -> if {
                     prepared.package.sources[range.sourceModule] -> slice(UIntSize(0), prepared.package.sources[range.sourceModule] -> len) => source
                     false => sourceChecked!
+                    false => sourceOwnsStorage!
+                    -1 => consumingArm!
+                    false => hasMutableArm!
                     children.firstChild[branchGlobal] => armGlobal!
                     armGlobal! >= 0 -> while {
                         prepared.package.nodes[armGlobal!] => arm
@@ -8092,20 +9354,26 @@ public firstParallelBranchDiagnostic prepared: ref semanticContext.SemanticSnaps
                                 not sourceChecked! -> if {
                                     true => sourceChecked!
                                     expressionSources[firstStage!] => sourceAst
+                                    branchTypeByAst![branchGlobal] => sourceExpressionType!
+                                    false => sourceIsTask!
                                     sourceAst >= 0 -> if {
-                                        typeByAst![range.astStart + sourceAst] => sourceExpressionType
-                                        sourceExpressionType >= 0 -> if {
-                                            resolved.types -> typeIds.materializedReadTypeId(sourceExpressionType) => sourceType
-                                            resolved.types[sourceType] => sourceContract
-                                            sourceContract.kind == 7 and sourceContract.origin == 4 and sourceContract.symbol == 2 => canonicalTask
-                                            taskValues[range.astStart + sourceAst] or canonicalTask => sourceIsTask
-                                            sourceIsTask or (prepared -> semanticContext.typeContainsOwnedStorageWithFields(resolved.types, resolved.fields, sourceType)) => ownsStorage
-                                            not sourceIsTask and (prepared -> semanticContext.typeIsParallelShareable(resolved.types, resolved.fields, payloadEdges, sourceType)) => sharedTypeSupported
-                                            branchPolicy.parallelBranchSourceAllowed(ownsStorage, sharedTypeSupported)
+                                        range.astStart + sourceAst => sourceGlobal
+                                        typeByAst![sourceGlobal] >= 0 -> if { typeByAst![sourceGlobal] => sourceExpressionType! }
+                                        taskValues[sourceGlobal] => sourceIsTask!
+                                    }
+                                    sourceExpressionType! >= 0 -> if {
+                                        resolved.types -> typeIds.materializedReadTypeId(sourceExpressionType!) => sourceType
+                                        resolved.types[sourceType] => sourceContract
+                                        sourceContract.kind == 7 and sourceContract.origin == 4 and sourceContract.symbol == 2 => canonicalTask
+                                        sourceIsTask! or canonicalTask => sourceIsTask!
+                                        sourceIsTask! or (prepared -> semanticContext.typeContainsOwnedStorageWithFields(resolved.types, resolved.fields, sourceType)) => sourceOwnsStorage!
+                                        isParallel -> if {
+                                            not sourceIsTask! and (prepared -> semanticContext.typeIsParallelShareable(resolved.types, resolved.fields, payloadEdges, sourceType)) => sharedTypeSupported
+                                            branchPolicy.parallelBranchSourceAllowed(sourceOwnsStorage!, sharedTypeSupported)
                                                 -> unless {
                                                     parallelBranchFailure(7, range.sourceModule, branchAst!, -1, -1, 0, 0, -1, -1) => failure!
                                                     sourceType => failure!.sourceTypeId
-                                                    sourceIsTask and not canonicalTask => failure!.sourceTaskPayload
+                                                    sourceIsTask! and not canonicalTask => failure!.sourceTaskPayload
                                                     failure! -> return
                                                 }
                                         }
@@ -8129,17 +9397,28 @@ public firstParallelBranchDiagnostic prepared: ref semanticContext.SemanticSnaps
                                             requiredMode => mode!
                                         }
                                 }
-                                not (branchPolicy.parallelBranchInputAllowed(mode! == 3, mode! == 2))
+                                isParallel and not (branchPolicy.parallelBranchInputAllowed(mode! == 3, mode! == 2))
                                     -> if { parallelBranchFailure(2, range.sourceModule, armAst, firstTargetAst, firstPath, mode!, 0, -1, -1) -> return }
+                                sourceOwnsStorage! and mode! == 3 and consumingArm! >= 0
+                                    -> if { parallelBranchFailure(10, range.sourceModule, armAst, consumingArm!, -1, mode!, 0, -1, -1) -> return }
+                                mode! == 2 -> if {
+                                    hasMutableArm!
+                                        -> if { parallelBranchFailure(11, range.sourceModule, armAst, -1, -1, mode!, 0, -1, -1) -> return }
+                                    true => hasMutableArm!
+                                }
+                                sourceOwnsStorage! and consumingArm! >= 0
+                                    -> if { parallelBranchFailure(9, range.sourceModule, armAst, consumingArm!, -1, mode!, 0, -1, -1) -> return }
+                                sourceOwnsStorage! and mode! == 3 -> if { armAst => consumingArm! }
                                 # C# infers the complete arm flow before checking
                                 # its result or any target's parallel effects.
                                 arity.sourceModule == range.sourceModule
                                     and (prepared.package -> declarationAncestor(range.sourceModule, armAst, arity.callAst))
                                     -> if { parallelBranchFailure(8, range.sourceModule, armAst, arity.callAst, arity.targetPathAst, mode!, 0, -1, -1) -> return }
-                                typeByAst![lastStage!] => resultType
-                                resultType >= 0 and resolved.types[resultType].kind == 1 and resolved.types[resultType].origin == 1 and resolved.types[resultType].symbol == 0
+                                typeByAst![lastStage!] => resultType!
+                                resultType! < 0 -> if { branchTypeByAst![armGlobal!] => resultType! }
+                                resultType! >= 0 and resolved.types[resultType!].kind == 1 and resolved.types[resultType!].origin == 1 and resolved.types[resultType!].symbol == 0
                                     -> if { parallelBranchFailure(6, range.sourceModule, armAst, firstTargetAst, firstPath, mode!, 0, -1, -1) -> return }
-                                firstStage! => stage!
+                                isParallel -> if { firstStage! } else { -1 } => stage!
                                 stage! >= 0 -> while {
                                     prepared.package.nodes[stage!].kind == 77 -> if {
                                         stage! - range.astStart => targetAst

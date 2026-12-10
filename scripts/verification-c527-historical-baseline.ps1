@@ -13,6 +13,43 @@ function Convert-C527Pins([string]$Root, [object]$Pins) {
     }
     return ,$map
 }
+function Assert-C527RequalifiedCurrentSources([string]$Repo, [object]$Historical, [object]$Reference) {
+    $path = [IO.Path]::GetFullPath($Reference.path, $Repo)
+    $artifactPrefix = [IO.Path]::GetFullPath('artifacts', $Repo) + [IO.Path]::DirectorySeparatorChar
+    Assert-C527Baseline ($path.StartsWith($artifactPrefix, [StringComparison]::OrdinalIgnoreCase) -and
+        (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash -ceq $Reference.sha256) 'C527_CURRENT_REQUALIFICATION_IDENTITY_INVALID'
+    $pair = Get-Content -LiteralPath $path -Raw | ConvertFrom-Json
+    $count = @($Historical.originalControls).Count
+    Assert-C527Baseline ($pair.status -ceq 'passed' -and $pair.inputsStable -eq $true -and $pair.processesStopped -eq $true -and
+        $pair.completed -eq $count -and $pair.total -eq $count -and @($pair.runs).Count -eq 2 * $count) 'C527_CURRENT_REQUALIFICATION_INCOMPLETE'
+    $start = Convert-C527Pins $Repo $pair.inputHashesStart
+    $end = Convert-C527Pins $Repo $pair.inputHashesEnd
+    foreach ($source in $Historical.currentSourceHashes.PSObject.Properties) {
+        $file = [IO.Path]::GetFullPath($source.Name, $Repo)
+        $currentHash = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash
+        Assert-C527Baseline ($start.ContainsKey($file) -and $end.ContainsKey($file) -and
+            $start[$file] -ceq $currentHash -and $end[$file] -ceq $currentHash) 'C527_CURRENT_REQUALIFICATION_SOURCE_CHANGED'
+    }
+    foreach ($side in @('managed', 'selfhost')) {
+        $compiler = $Reference.compilers.$side
+        $product = [IO.Path]::GetFullPath($compiler.path, $Repo)
+        Assert-C527Baseline ($start.ContainsKey($product) -and $end.ContainsKey($product) -and
+            $start[$product] -ceq $compiler.sha256 -and $end[$product] -ceq $compiler.sha256 -and
+            (Get-FileHash -LiteralPath $product -Algorithm SHA256).Hash -ceq $compiler.sha256) 'C527_CURRENT_REQUALIFICATION_COMPILER_CHANGED'
+        foreach ($oracle in $Historical.originalControls) {
+            $runs = @($pair.runs | Where-Object { $_.fixture -ceq $oracle.fixture -and $_.compiler -ceq $side })
+            $leaf = "$($oracle.fixture).$side.native"
+            $stderr = Join-Path (Split-Path -Parent $path) "$leaf.stderr.txt"
+            $stdout = Join-Path (Split-Path -Parent $path) "$leaf.stdout.txt"
+            $text = [IO.File]::ReadAllText($stdout).Replace(([string][char]13 + [char]10), [string][char]10)
+            $expected = [IO.File]::ReadAllText((Join-Path $Repo $oracle.oracle)).Replace(([string][char]13 + [char]10), [string][char]10)
+            Assert-C527Baseline ($runs.Count -eq 1 -and $runs[0].compilerSha256 -ceq $compiler.sha256 -and
+                $runs[0].sourceSha256 -ceq $oracle.sourceSha256 -and $runs[0].buildExit -eq 0 -and
+                $runs[0].llvmAsExit -eq 0 -and $runs[0].directCallExit -eq 0 -and $runs[0].nativeExit -eq 0 -and
+                (Get-Item -LiteralPath $stderr).Length -eq 0 -and $text -ceq $expected) 'C527_CURRENT_REQUALIFICATION_ORACLE_CHANGED'
+        }
+    }
+}
 function Get-C527HistoricalBaselineText {
     [CmdletBinding()]
     param([Parameter(Mandatory)][string]$RepositoryRoot,
@@ -143,8 +180,12 @@ function Get-C527HistoricalBaselineText {
                 $case[0].buildStderr -ceq '' -and $case[0].runStderr -ceq '') 'C527_REPLAY_ORIGINAL_ORACLE_CHANGED'
         }
     }
-    foreach ($source in $q.currentSourceHashes.PSObject.Properties) {
-        Assert-C527Baseline ((Get-FileHash -LiteralPath (Join-Path $repo $source.Name) -Algorithm SHA256).Hash -ceq $source.Value) 'C527_REPLAY_CURRENT_SOURCE_CHANGED'
+    if ($Authority.PSObject.Properties['currentSourceRequalification']) {
+        Assert-C527RequalifiedCurrentSources -Repo $repo -Historical $q -Reference $Authority.currentSourceRequalification
+    } else {
+        foreach ($source in $q.currentSourceHashes.PSObject.Properties) {
+            Assert-C527Baseline ((Get-FileHash -LiteralPath (Join-Path $repo $source.Name) -Algorithm SHA256).Hash -ceq $source.Value) 'C527_REPLAY_CURRENT_SOURCE_CHANGED'
+        }
     }
     $stdout = [IO.File]::ReadAllText((Join-Path $repo $q.runtimeStdout)).Replace(([string][char]13 + [char]10), [string][char]10)
     Assert-C527Baseline ($stdout -ceq $badOutput -and (Get-Item -LiteralPath (Join-Path $repo $q.runtimeStderr)).Length -eq 0) 'C527_REPLAY_BAD_RUNTIME_NOT_OBSERVED'

@@ -1,5 +1,9 @@
 [CmdletBinding()]
-param([string]$RepositoryRoot = (Split-Path -Parent $PSScriptRoot))
+param(
+    [string]$RepositoryRoot = (Split-Path -Parent $PSScriptRoot),
+    [string]$Compiler,
+    [switch]$ContractOnly
+)
 
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
@@ -10,7 +14,10 @@ $fixture = Join-Path $root 'scripts/probes/json-typed-model/model-mapping.slg'
 $expectedPath = Join-Path $root 'scripts/probes/json-typed-model/model-mapping.stdout.txt'
 $writerFixture = Join-Path $root 'scripts/probes/json-typed-model/model-writing.slg'
 $writerExpectedPath = Join-Path $root 'scripts/probes/json-typed-model/model-writing.stdout.txt'
-$compiler = Join-Path $root 'src/Sollang.Compiler/bin/Release/net11.0/Sollang.Compiler.dll'
+if ([string]::IsNullOrWhiteSpace($Compiler)) {
+    $Compiler = Join-Path $root 'src/Sollang.Compiler/bin/Release/net11.0/Sollang.Compiler.dll'
+}
+$compiler = [IO.Path]::GetFullPath($Compiler)
 $llvm = Join-Path $root '.tools/llvm-22.1.8'
 $formatter = Join-Path $root 'scripts/format-authoritative-slg.ps1'
 $closure = Join-Path $root 'scripts/verify-llvm-direct-call-closure.ps1'
@@ -32,7 +39,12 @@ $candidateVerifiers = @(
 $output = Join-Path $root ('artifacts/scratch/json-typed-model-' + [Guid]::NewGuid().ToString('N'))
 [IO.Directory]::CreateDirectory($output) | Out-Null
 $resultPath = Join-Path $output 'result.json'
-$record = [ordered]@{ schemaVersion = 1; status = 'running'; completed = 0; total = 5; checks = @(); failureIds = @(); selfhost = 'pending-stable-candidate' }
+$record = [ordered]@{
+    schemaVersion = 1; status = 'running'; completed = 0
+    scope = if ($ContractOnly) { 'contract-only' } else { 'contract-and-managed-runtime' }
+    total = if ($ContractOnly) { 3 } else { 5 }
+    checks = @(); failureIds = @()
+}
 
 function Write-Record {
     [IO.File]::WriteAllText($resultPath, (($record | ConvertTo-Json -Depth 8) + "`n"), [Text.UTF8Encoding]::new($false))
@@ -73,7 +85,7 @@ function Normalize-ActualOutput([string]$Text) {
 }
 
 $expectedContract = [ordered]@{
-    schemaVersion = 5
+    schemaVersion = 8
     scope = 'owned-flat-json-model-and-lossless-number-lexemes'
     module = 'stdlib/std/text/json.slg'
     fixture = 'scripts/probes/json-typed-model/model-mapping.slg'
@@ -82,7 +94,7 @@ $expectedContract = [ordered]@{
     writerExpected = 'scripts/probes/json-typed-model/model-writing.stdout.txt'
     typedModel = [ordered]@{
         storage = 'flat-value-arena-with-indexed-array-items-and-object-members'
-        userDefinedMapping = 'not-provided-in-production'
+        userDefinedMapping = 'explicit-object-schema-with-caller-defined-nominal-adapters'
         variants = @('Null', 'Boolean', 'Number', 'String', 'Array', 'Object')
         strings = 'decoded-owned-utf8-bytes'
         publicTokenAuthentication = 'source span, quote, content span, decoded length, UTF-8, escapes, and surrogate pairs are revalidated before reserve or decode'
@@ -105,31 +117,49 @@ $expectedContract = [ordered]@{
             'owned generic JSON value tree reader',
             'validated transactional generic JSON value tree writer',
             'lossless RFC 8259 number lexemes',
-            'exact int64 and uint64 opt-in conversions'
+            'exact int64 and uint64 opt-in conversions',
+            'explicit bounded user-schema mapping',
+            'fixed-decimal conversion and exact intermediate arithmetic',
+            'finite binary32 and binary64 conversion and shortest round-trip writing'
         )
     }
-    candidateContracts = @(
-        [ordered]@{
+    productionMapping = [ordered]@{
+        module = 'stdlib/std/text/json/schema.slg'
+        fixture = 'scripts/probes/json-schema-mapping/production.slg'
+        expected = 'scripts/probes/json-schema-mapping/production.stdout.txt'
+        prototype = [ordered]@{
             capabilityId = 'schema-driven-user-mapping'
             contract = 'scripts/contracts/json-schema-mapping.json'
             verifier = 'scripts/verify-json-schema-mapping.ps1'
-        },
-        [ordered]@{
-            capabilityId = 'float32-float64-conversion'
-            contract = 'scripts/contracts/json-float-conversion.json'
-            verifier = 'scripts/verify-json-float-conversion.ps1'
-        },
-        [ordered]@{
+        }
+    }
+    productionFixedDecimal = [ordered]@{
+        fixture = 'scripts/probes/json-fixed-decimal/production.slg'
+        expected = 'scripts/probes/json-fixed-decimal/production.stdout.txt'
+        reference = 'scripts/contracts/json-fixed-decimal-reference.json'
+        prototype = [ordered]@{
             capabilityId = 'fixed-decimal-conversion'
             contract = 'scripts/contracts/json-fixed-decimal.json'
             verifier = 'scripts/verify-json-fixed-decimal.ps1'
         }
-    )
+    }
+    productionFloat = [ordered]@{
+        fixture = 'scripts/probes/json-float-conversion/production.slg'
+        expected = 'scripts/probes/json-float-conversion/production.stdout.txt'
+        reference = 'scripts/contracts/json-float-reference.json'
+        prototype = [ordered]@{
+            capabilityId = 'float32-float64-conversion'
+            contract = 'scripts/contracts/json-float-conversion.json'
+            verifier = 'scripts/verify-json-float-conversion.ps1'
+        }
+    }
+    candidateContracts = @()
     numbers = [ordered]@{
         modelRepresentation = 'owned-exact-rfc8259-utf8-lexeme'
         int64 = 'explicit-exact-range-checked-integer-lexeme-only'
         uint64 = 'explicit-exact-range-checked-nonnegative-integer-lexeme-only'
-        nonFinite = 'rejected-by-rfc8259-lexer'
+        nonFinite = 'rejected-by-rfc8259-lexer-and-finite-float-conversion'
+        float32Float64 = 'explicit-round-ties-to-even-preserves-negative-zero-and-subnormals'
     }
     existingFixtureAssessment = @(
         [ordered]@{ fixture = 1036; covers = 'strict-token-reader'; typedModel = $false; floatingDecimalPolicy = $false },
@@ -153,7 +183,20 @@ $expectedContract = [ordered]@{
 }
 
 try {
+    $mappingModule = Join-Path $root $expectedContract.productionMapping.module
+    $mappingFixture = Join-Path $root $expectedContract.productionMapping.fixture
+    $mappingExpected = Join-Path $root $expectedContract.productionMapping.expected
+    $decimalFixture = Join-Path $root $expectedContract.productionFixedDecimal.fixture
+    $decimalExpected = Join-Path $root $expectedContract.productionFixedDecimal.expected
+    $decimalReference = Join-Path $root $expectedContract.productionFixedDecimal.reference
+    $floatFixture = Join-Path $root $expectedContract.productionFloat.fixture
+    $floatExpected = Join-Path $root $expectedContract.productionFloat.expected
+    $floatReference = Join-Path $root $expectedContract.productionFloat.reference
+    $floatCore = Join-Path $root 'stdlib/sys/float/decimal.slg'
     $inputs = @($contractPath, $module, $fixture, $expectedPath, $writerFixture, $writerExpectedPath,
+        $mappingModule, $mappingFixture, $mappingExpected,
+        $decimalFixture, $decimalExpected, $decimalReference, (Join-Path $root 'stdlib/std/text/json/error.slg'),
+        $floatFixture, $floatExpected, $floatReference, $floatCore,
         $compiler, $formatter, $closure, $candidateSchema, $candidateNegative, $candidateIdMismatchNegative,
         $candidateUnknownCompletionNegative, $candidateVerifierUnknownNegative, $PSCommandPath) + $candidateContracts + $candidateVerifiers
     $distinctInputs = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
@@ -171,14 +214,16 @@ try {
         $hashes[$writerExpectedPath] -cne '3ACE53374C0BEC5900D29797A4DBA58A39D0AC51DF2F706B5E3041C648DFC978') {
         throw 'JSON model-writer source/expected tuple differs from the independent executable contract'
     }
-    $record.capabilityBoundary = 'owned-json-value-arena-reader-writer only; user-defined schema/model mapping is not implemented'
+    $record.capabilityBoundary = 'owned JSON model, explicit user-schema mapping, fixed decimal, and finite binary floating conversion'
     $contract = Get-Content -LiteralPath $contractPath -Raw | ConvertFrom-Json
     $actualContract = $contract | ConvertTo-Json -Depth 8 -Compress
     $canonicalExpected = $expectedContract | ConvertTo-Json -Depth 8 -Compress
     if ($actualContract -cne $canonicalExpected) { throw 'JSON typed-model contract differs from the independent authoritative matrix' }
+    $expectedCandidates = @($expectedContract.productionMapping.prototype) +
+        @($expectedContract.productionFloat.prototype) + @($expectedContract.productionFixedDecimal.prototype)
     for ($candidateIndex = 0; $candidateIndex -lt $candidateContracts.Count; $candidateIndex++) {
         $candidate = Get-Content -Raw -LiteralPath $candidateContracts[$candidateIndex] | ConvertFrom-Json
-        $expectedCandidate = $expectedContract.candidateContracts[$candidateIndex]
+        $expectedCandidate = $expectedCandidates[$candidateIndex]
         if (-not (Test-Json -LiteralPath $candidateContracts[$candidateIndex] -SchemaFile $candidateSchema -ErrorAction SilentlyContinue) -or
             $candidate.productionImplemented -ne $false -or
             -not (Test-CandidateLinkage $candidate $expectedCandidate $candidateContracts[$candidateIndex] $candidateVerifiers[$candidateIndex])) {
@@ -196,7 +241,7 @@ try {
     }
     $mismatchedCandidate = Get-Content -Raw -LiteralPath $candidateIdMismatchNegative | ConvertFrom-Json
     if (-not (Test-Json -LiteralPath $candidateIdMismatchNegative -SchemaFile $candidateSchema -ErrorAction SilentlyContinue) -or
-        (Test-CandidateLinkage $mismatchedCandidate $expectedContract.candidateContracts[0] $candidateContracts[0] $candidateVerifiers[0])) {
+        (Test-CandidateLinkage $mismatchedCandidate $expectedContract.productionMapping.prototype $candidateContracts[0] $candidateVerifiers[0])) {
         throw 'JSON candidate parent/detail capability mismatch negative control failed'
     }
     $reference = @(
@@ -215,6 +260,20 @@ try {
         throw 'JSON typed-model expected output byte hash differs from the independent reference'
     }
     Read-CanonicalExpected $writerExpectedPath | Out-Null
+    Read-CanonicalExpected $mappingExpected | Out-Null
+    $decimalLines = (Read-CanonicalExpected $decimalExpected).Split("`n")
+    $numberReference = Get-Content -LiteralPath $decimalReference -Raw | ConvertFrom-Json
+    $decimalCases = @($numberReference.conversions) + @($numberReference.arithmetic)
+    if ($decimalCases.Count -ne 28 -or $decimalLines.Count -lt $decimalCases.Count) {
+        throw 'JSON decimal executable reference count drifted'
+    }
+    for ($i = 0; $i -lt $decimalCases.Count; $i++) {
+        $case = $decimalCases[$i]
+        $outcome = if ($case.outcome -ceq 'ok') { "$($case.coefficient),$($case.canonical)" } else { $case.outcome }
+        if ($decimalLines[$i] -cne "$($case.id)=$outcome") {
+            throw "JSON decimal executable reference differs for $($case.id)"
+        }
+    }
     Complete-Check 'exact-contract-matrix'
 
     $source = Get-Content -LiteralPath $module -Raw
@@ -222,46 +281,50 @@ try {
         'public enum ValueKind', 'public struct Member', 'public struct Value', 'public struct Document',
         'public document: mut self -> Result<Document, Error>', 'public document: mut self, value: ref Document -> Result<Unit, Error>',
         'validateModelValue', 'appendEncodedModelValue', 'ownedNumberBytes', 'errors.Kind.InvalidModel',
-        'not silently round them to Float32/Float64', 'negative-zero policy',
+        'public enum FloatPolicy', 'FiniteTiesToEven',
+        'public float32: self, token: Token, policy: FloatPolicy -> Result<Float32, Error>',
+        'public float64: self, token: Token, policy: FloatPolicy -> Result<Float64, Error>',
+        'public float32: mut self, value: Float32, policy: FloatPolicy -> Result<Unit, Error>',
+        'public float64: mut self, value: Float64, policy: FloatPolicy -> Result<Unit, Error>',
         'scanString(token.start, tokenEnd', 'token.decodedLength == authenticated.decodedLength')) {
         if (-not $source.Contains($required, [StringComparison]::Ordinal)) { throw "JSON typed-model source contract missing: $required" }
     }
     foreach ($shape in @(
         '(?ms)public enum ValueKind \{\s*Null\s*Boolean\s*Number\s*String\s*Array\s*Object\s*\}',
         '(?ms)public struct Member \{\s*public name: \[UInt8; ~\]\s*public value: Int\s*\}',
-        '(?ms)public struct Value \{\s*public kind: ValueKind\s*public boolean: Bool\s*public bytes: \[UInt8; ~\]\s*public items: \[Int; ~\]\s*public members: \[Member; ~\]\s*\}',
+        '(?ms)public struct Value \{\s*public kind: ValueKind\s*public sourceStart: UIntSize\s*public sourceEnd: UIntSize\s*public boolean: Bool\s*public bytes: \[UInt8; ~\]\s*public items: \[Int; ~\]\s*public members: \[Member; ~\]\s*\}',
         '(?ms)public struct Document \{\s*public values: \[Value; ~\]\s*public root: Int\s*\}'
     )) {
         if ($source -cnotmatch $shape) { throw "JSON typed-model source layout differs from the independent structural contract: $shape" }
     }
-    if ($source -cmatch '(?m)^\s*public\s+(float32|float64|decimal)\b') {
-        throw 'JSON source exposes an uncontracted floating or decimal conversion API'
-    }
     Complete-Check 'source-surface-and-number-policy'
 
-    & $formatter -Check -Source @($module, $fixture, $writerFixture)
+    & $formatter -Check -Compiler $compiler -Source @($module, $fixture, $writerFixture,
+        $mappingModule, $mappingFixture, $decimalFixture, $floatFixture, $floatCore)
     if ($LASTEXITCODE -ne 0) { throw 'JSON typed-model authoritative format failed' }
     Complete-Check 'authoritative-format'
 
-    $exe = Join-Path $output 'json-typed-model.exe'
-    $actual = (& dotnet $compiler run $fixture --llvm $llvm -o $exe --keep-temps 2>&1) -join "`n"
-    $exitCode = $LASTEXITCODE
-    [IO.File]::WriteAllText((Join-Path $output 'managed.log'), $actual + "`n")
-    $expected = $publishedExpected
-    if ($exitCode -ne 0 -or (Normalize-ActualOutput $actual) -cne $expected) {
-        throw "JSON typed-model managed exact execution failed or emitted diagnostics: $actual"
-    }
-    $record.executableSha256 = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash
-    Complete-Check 'managed-native-exact'
+    if (-not $ContractOnly) {
+        $exe = Join-Path $output 'json-typed-model.exe'
+        $actual = (& dotnet $compiler run $fixture --llvm $llvm -o $exe --keep-temps 2>&1) -join "`n"
+        $exitCode = $LASTEXITCODE
+        [IO.File]::WriteAllText((Join-Path $output 'managed.log'), $actual + "`n")
+        $expected = $publishedExpected
+        if ($exitCode -ne 0 -or (Normalize-ActualOutput $actual) -cne $expected) {
+            throw "JSON typed-model managed exact execution failed or emitted diagnostics: $actual"
+        }
+        $record.executableSha256 = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash
+        Complete-Check 'managed-native-exact'
 
-    $ir = [IO.Path]::ChangeExtension($exe, '.ll')
-    $bc = [IO.Path]::ChangeExtension($exe, '.bc')
-    & (Join-Path $llvm 'bin/llvm-as.exe') $ir -o $bc
-    if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $bc -PathType Leaf)) { throw 'JSON typed-model LLVM assembly failed' }
-    & $closure -LlvmPath $ir
-    if ($LASTEXITCODE -ne 0) { throw 'JSON typed-model direct-call closure failed' }
-    $record.llvmSha256 = (Get-FileHash -LiteralPath $ir -Algorithm SHA256).Hash
-    Complete-Check 'llvm-assembly-and-direct-call-closure'
+        $ir = $exe + '.ll'
+        $bc = $exe + '.bc'
+        & (Join-Path $llvm 'bin/llvm-as.exe') $ir -o $bc
+        if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $bc -PathType Leaf)) { throw 'JSON typed-model LLVM assembly failed' }
+        & $closure -LlvmPath $ir
+        if ($LASTEXITCODE -ne 0) { throw 'JSON typed-model direct-call closure failed' }
+        $record.llvmSha256 = (Get-FileHash -LiteralPath $ir -Algorithm SHA256).Hash
+        Complete-Check 'llvm-assembly-and-direct-call-closure'
+    }
 
     foreach ($path in $hashes.Keys) {
         if ((Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash -cne $hashes[$path]) { throw "JSON typed-model input changed during verification: $path" }

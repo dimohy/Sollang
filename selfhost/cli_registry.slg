@@ -1,0 +1,389 @@
+namespace sollang.compiler.cli_registry
+
+import sollang.compiler.cli_package_cache as cache
+import sollang.compiler.package_lock as locks
+import sollang.compiler.package_versions as versions
+import sollang.compiler.project
+import sollang.compiler.registry_archive as archive
+import sollang.compiler.registry_index as index
+import std.crypto.sha256 as sha
+import std.uri as uri
+import std.uri.percent as percent
+import sys.file as file
+import sys.path as path
+import sys.process as process
+
+public struct Request {
+    public name: Text
+    public location: Text
+    public requirement: Text
+    public root: Text
+    public useLock: Bool
+    public locked: Bool
+    public style: path.Style
+}
+
+struct Selection {
+    version: path.Path
+    checksum: path.Path
+}
+
+lastByte source: Text, marker: UInt8 -> UIntSize {
+    source -> len => position!
+    position! > 0 -> while {
+        position! - 1 => position!
+        (source -> byte(position!)) == marker -> if { position! -> return }
+    }
+    source -> len
+}
+
+ownsSelection version: Text, checksum: Text, style: path.Style -> Selection {
+    Selection { version: version -> path.fromText(style), checksum: checksum -> path.fromText(style) }
+}
+
+unselected style: path.Style -> Selection => ownsSelection("", "", style)
+
+lockedSelection request: Request -> Result<Selection, Text> uses File {
+    not request.useLock -> if { Result<Selection, Text>.Ok(unselected(request.style)) -> return }
+    Arena(0) => storage!
+    "$(request.root)/sollang.lock" -> materialize(storage!) => lockFile
+    lockFile -> archive.readBounded(4_194_304) -> when {
+        Err(_) {
+            request.locked -> if { Result<Selection, Text>.Err("package lock is missing or unreadable") -> return }
+            Result<Selection, Text>.Ok(unselected(request.style))
+        }
+        Ok(bytes) {
+            request -> parseLockPin(bytes) -> when {
+                Err(code) {
+                    code == 1 -> if { "package lock has invalid registry entries" } else { "package lock has no compatible registry resolution" } => message
+                    Result<Selection, Text>.Err(message)
+                }
+                Ok(pin) { Result<Selection, Text>.Ok(pin) }
+            }
+        }
+    }
+}
+
+parseLockPin request: Request, bytes: ref [UInt8; ~] -> Result<Selection, Int> {
+    bytes -> file.borrowBytes => lockSource
+    lockSource -> slice(0, lockSource -> len) => text
+    text -> locks.parse => parsed
+    parsed.status != 0 -> if {
+        request.locked -> if { Result<Selection, Int>.Err(1) -> return }
+        Result<Selection, Int>.Ok(unselected(request.style)) -> return
+    }
+    parsed.registryPins -> each pin {
+        text -> slice(pin.id.start, pin.id.length) => id
+        id -> lastByte(64) => at
+        id -> slice(0, at) => name
+        name == request.name -> if {
+            text -> slice(pin.source.start, pin.source.length) => source
+            source -> lastByte(35) => separator
+            source -> slice(9, separator - 9) => location
+            id -> slice(at + 1, (id -> len) - at - 1) => version
+            source -> slice(separator + 1, (source -> len) - separator - 1) => sourceVersion
+            request.requirement -> versions.accepts(version) => allowed
+            version -> versions.parse => parsedVersion
+            parsedVersion.preLength == 0 or (request.requirement -> lastByte(45)) < (request.requirement -> len)
+                => allowsPrerelease
+            location == request.location and version == sourceVersion and allowed.accepted and allowsPrerelease
+                -> if {
+                    text -> slice(pin.checksum.start, pin.checksum.length) => checksum
+                    Result<Selection, Int>.Ok(ownsSelection(version, checksum, request.style)) -> return
+                }
+        }
+    }
+    request.locked -> if { Result<Selection, Int>.Err(2) -> return }
+    Result<Selection, Int>.Ok(unselected(request.style))
+}
+
+copyBytes value: Text -> [UInt8; ~] {
+    [UInt8; ~] => bytes!
+    UIntSize(0) => index!
+    index! < (value -> len) -> while {
+        bytes! -> push(value -> byte(index!))
+        index! + 1 => index!
+    }
+    bytes!
+}
+
+segmentText value: Text, storage: mut Arena -> Text {
+    value -> copyBytes => bytes
+    percent.unreserved() -> encode(bytes, Int(value -> len) * 3) -> when {
+        Err(_) { "" }
+        Ok(encoded) {
+            encoded -> file.borrowBytes => view
+            view -> slice(0, view -> len) -> materialize(storage)
+        }
+    }
+}
+
+localPath resource: uri.Reference, style: path.Style, storage: mut Arena -> Result<Text, Text> {
+    resource -> pathText -> copyBytes => encoded
+    percent.path() -> decode(encoded, 65_536) -> when {
+        Err(_) { Result<Text, Text>.Err("invalid file registry path") }
+        Ok(decoded) {
+            decoded -> file.borrowBytes => bytes
+            (bytes -> len) > 2 and (bytes -> byte(0)) == '/' and (bytes -> byte(2)) == ':' => drivePath
+            style -> when {
+                Windows => drivePath
+                Posix => false
+            } -> if { UIntSize(1) } else { UIntSize(0) } => start
+            bytes -> slice(start, (bytes -> len) - start) => value
+            resource.authority -> when {
+                Absent { Result<Text, Text>.Ok(value -> materialize(storage)) }
+                Present(authority) {
+                    authority.host -> when {
+                        Registered(host) {
+                            resource.source -> slice(host.start, host.length) => hostName
+                            host.length == 0 or hostName == "localhost"
+                                -> if { Result<Text, Text>.Ok(value -> materialize(storage)) } else { Result<Text, Text>.Ok("//$hostName$value" -> materialize(storage)) }
+                        }
+                        else { Result<Text, Text>.Err("unsupported file registry host") }
+                    }
+                }
+            }
+        }
+    }
+}
+
+startsWith value: Text, prefix: Text -> Bool {
+    (value -> len) >= (prefix -> len) => matches!
+    UIntSize(0) => offset!
+    matches! and offset! < (prefix -> len) -> while {
+        (value -> byte(offset!)) == (prefix -> byte(offset!)) => matches!
+        offset! + 1 => offset!
+    }
+    matches!
+}
+
+resourceBytes request: Request, name: Text, maximum: Int, temporary: Text -> Result<[UInt8; ~], Text> uses File, Process {
+    Arena(0) => segmentStorage!
+    request.name -> segmentText(segmentStorage!) => packageName
+    Arena(0) => uriStorage!
+    "$(request.location)/v1/$packageName/$name" -> materialize(uriStorage!) => address
+    address -> startsWith("file://") -> if {
+        address -> uri.parse(Int(address -> len)) -> when {
+            Err(_) { Result<[UInt8; ~], Text>.Err("invalid registry resource URI") -> return }
+            Ok(reference) {
+                Arena(0) => localStorage!
+                reference -> localPath(request.style, localStorage!) -> when {
+                    Err(error) { Result<[UInt8; ~], Text>.Err(error) -> return }
+                    Ok(local) { local -> archive.readBounded(maximum) -> return }
+                }
+            }
+        }
+    }
+    not (address -> startsWith("https://"))
+        -> if { Result<[UInt8; ~], Text>.Err("registry resource must use HTTPS or file") -> return }
+    Arena(0) => maximumStorage!
+    "$maximum" -> materialize(maximumStorage!) => maximumText
+    process.command("curl") => command!
+    ["--disable", "--silent", "--fail", "--location", "--max-time", "60",
+    "--max-filesize", maximumText, "--proto", "=https", "--proto-redir", "=https",
+    "--output", temporary, "--", address; ~] => curlArguments!
+    command! -> args(curlArguments!)
+    command! -> stdin(process.Input.Null)
+    command! -> stdout(process.Output.Null)
+    command! -> status -> when {
+        Err(_) { Result<[UInt8; ~], Text>.Err("cannot start HTTPS registry download") -> return }
+        Ok(status) {
+            not (status -> succeeded) -> if {
+                temporary -> file.removePath => removed
+                Result<[UInt8; ~], Text>.Err("registry HTTPS request failed") -> return
+            }
+        }
+    }
+    temporary -> archive.readBounded(maximum) => data
+    temporary -> file.removePath => removed
+    data
+}
+
+selectLatest request: Request, packageRoot: Text -> Result<Selection, Text> uses File, Process {
+    Arena(0) => temporaryStorage!
+    "$packageRoot/index.native-download" -> materialize(temporaryStorage!) => temporary
+    request -> resourceBytes("index.slg", 4_194_304, temporary) -> when {
+        Err(error) { Result<Selection, Text>.Err(error) }
+        Ok(bytes) {
+            request -> parseIndexSelection(bytes) -> when {
+                Err(code) {
+                    code == 1 -> if { "invalid registry index or package name" } else { "registry has no non-yanked compatible version" } => message
+                    Result<Selection, Text>.Err(message)
+                }
+                Ok(selection) { Result<Selection, Text>.Ok(selection) }
+            }
+        }
+    }
+}
+
+parseIndexSelection request: Request, bytes: ref [UInt8; ~] -> Result<Selection, Int> {
+    bytes -> file.borrowBytes => indexSource
+    indexSource -> slice(0, indexSource -> len) => indexText
+    indexText -> index.select(request.requirement) => selected
+    indexText -> slice(selected.packageName.start, selected.packageName.length) => name
+    selected.status != 0 or name != request.name
+        -> if { Result<Selection, Int>.Err(1) -> return }
+    selected.available == 0
+        -> if { Result<Selection, Int>.Err(2) -> return }
+    indexText -> slice(selected.selectedVersion.start, selected.selectedVersion.length) => version
+    indexText -> slice(selected.selectedChecksum.start, selected.selectedChecksum.length) => checksum
+    Result<Selection, Int>.Ok(ownsSelection(version, checksum, request.style))
+}
+
+sameDigest archiveBytes: ref [UInt8; ~], checksum: Text -> Bool {
+    sha.create() => hasher!
+    hasher! -> update(archiveBytes)
+    hasher! -> finish => digest
+    Arena(0) => storage!
+    digest -> cache.checksumText(storage!) => actual
+    actual == checksum
+}
+
+writeArchive name: Text, bytes: ref [UInt8; ~] -> Bool uses File {
+    name -> file.openWrite -> when {
+        Err(_) { false }
+        Ok(writer) {
+            writer -> writeRangeAt(bytes, 0, UIntSize(bytes -> len), 0) -> when {
+                Err(_) { false }
+                Ok(count) { count == UIntSize(bytes -> len) and (writer -> file.sync) }
+            }
+        }
+    }
+}
+
+exists name: Text -> Bool uses File {
+    name -> file.openRead -> when {
+        Err(_) { false }
+        Ok(_) { true }
+    }
+}
+
+loadArchive request: Request, name: Text, archivePath: Text, checksum: Text -> Result<[UInt8; ~], Text> uses File, Process {
+    archivePath -> exists -> if {
+        archivePath -> archive.readBounded(268_435_456) -> when {
+            Err(error) { Result<[UInt8; ~], Text>.Err(error) -> return }
+            Ok(bytes) {
+                bytes -> sameDigest(checksum)
+                    -> unless { Result<[UInt8; ~], Text>.Err("registry archive checksum mismatch") -> return }
+                Result<[UInt8; ~], Text>.Ok(bytes) -> return
+            }
+        }
+    }
+    Arena(0) => downloadStorage!
+    "$(archivePath).native-download" -> materialize(downloadStorage!) => download
+    Arena(0) => fileStorage!
+    "$(archivePath).native-stage" -> materialize(fileStorage!) => temporary
+    request -> resourceBytes(name, 268_435_456, download) -> when {
+        Err(error) { Result<[UInt8; ~], Text>.Err(error) }
+        Ok(bytes) {
+            bytes -> sameDigest(checksum)
+                -> unless { Result<[UInt8; ~], Text>.Err("registry archive checksum mismatch") -> return }
+            temporary -> writeArchive(bytes)
+                -> unless { Result<[UInt8; ~], Text>.Err("cannot stage registry archive") -> return }
+            file.AtomicReplaceRequest { temporary: temporary, destination: archivePath } -> file.atomicReplace
+                -> unless { Result<[UInt8; ~], Text>.Err("cannot publish registry archive") -> return }
+            Result<[UInt8; ~], Text>.Ok(bytes)
+        }
+    }
+}
+
+materializeSource request: Request, root: Text, version: Text, checksum: Text -> Result<project.PackageOrigin, Text> uses File, Process {
+    Arena(0) => archivePathStorage!
+    "$root/package.zip" -> materialize(archivePathStorage!) => archivePath
+    Arena(0) => archiveNameStorage!
+    "$(version).zip" -> materialize(archiveNameStorage!) => name
+    request -> loadArchive(name, archivePath, checksum) -> when {
+        Err(error) { Result<project.PackageOrigin, Text>.Err(error) -> return }
+        Ok(loaded) { loaded }
+    } => bytes
+    Arena(0) => sourceStorage!
+    "$root/source" -> materialize(sourceStorage!) => source
+    Arena(0) => markerStorage!
+    "$root/source.sha256" -> materialize(markerStorage!) => marker
+    source -> cache.existingDirectory(request.style)
+        -> if {
+            source -> cache.readCachedDigest(marker, request.style) -> when {
+                Err(error) { Result<project.PackageOrigin, Text>.Err(error) -> return }
+                Ok(_) {}
+            }
+        } else {
+            Arena(0) => stageStorage!
+            "$root/source.native-stage" -> materialize(stageStorage!) => stage
+            stage -> cache.existingDirectory(request.style)
+                -> if { Result<project.PackageOrigin, Text>.Err("registry source staging directory is occupied") -> return }
+            stage -> cache.createDirectory(request.style)
+                -> unless { Result<project.PackageOrigin, Text>.Err("cannot prepare registry extraction directory") -> return }
+            bytes -> archive.extract(stage, request.style) -> when {
+                Err(error) { Result<project.PackageOrigin, Text>.Err(error -> archive.errorText) -> return }
+                Ok(_) {}
+            }
+            stage -> cache.treeDigest(request.style) -> when {
+                Err(error) { Result<project.PackageOrigin, Text>.Err(error) -> return }
+                Ok(digest) {
+                    Arena(0) => temporaryStorage!
+                    "$(marker).native-stage" -> materialize(temporaryStorage!) => temporary
+                    digest -> cache.writeChecksum(temporary)
+                        -> unless { Result<project.PackageOrigin, Text>.Err("cannot stage registry source checksum") -> return }
+                    file.AtomicReplaceRequest { temporary: temporary, destination: marker } -> file.atomicReplace
+                        -> unless { Result<project.PackageOrigin, Text>.Err("cannot publish registry source checksum") -> return }
+                    file.AtomicReplaceRequest { temporary: stage, destination: source } -> file.atomicReplace
+                        -> unless { Result<project.PackageOrigin, Text>.Err("cannot publish registry source directory") -> return }
+                }
+            }
+        }
+    Arena(0) => identityStorage!
+    "registry:$(request.location)#$version" -> materialize(identityStorage!) => sourceIdentity
+    Result<project.PackageOrigin, Text>.Ok(project.PackageOrigin {
+        tree: source -> path.fromText(request.style)
+        source: sourceIdentity -> path.fromText(request.style)
+        checksum: checksum -> path.fromText(request.style)
+    })
+}
+
+checksumDirectory versionDirectory: Text, checksum: Text, storage: mut Arena -> Text {
+    checksum -> slice(7, 64) => key
+    "$versionDirectory/$key" -> materialize(storage)
+}
+
+public materializeRegistry request: Request, cacheRoot: Text -> Result<project.PackageOrigin, Text> uses File, Process {
+    Arena(0) => keyStorage!
+    request.location -> cache.locationDigest -> cache.hexDigest(32, keyStorage!) => key
+    Arena(0) => registryStorage!
+    "$cacheRoot/registry" -> materialize(registryStorage!) => registryDirectory
+    Arena(0) => locationStorage!
+    "$registryDirectory/$key" -> materialize(locationStorage!) => locationDirectory
+    Arena(0) => nameStorage!
+    "$locationDirectory/$(request.name)" -> materialize(nameStorage!) => nameDirectory
+    registryDirectory -> cache.createDirectory(request.style) and (locationDirectory -> cache.createDirectory(request.style))
+        and (nameDirectory -> cache.createDirectory(request.style))
+        -> unless { Result<project.PackageOrigin, Text>.Err("cannot prepare registry dependency cache") -> return }
+    request -> lockedSelection -> when {
+        Err(error) { Result<project.PackageOrigin, Text>.Err(error) -> return }
+        Ok(pin) { pin }
+    } => pin
+    (pin.version -> byteCount) > 0 -> if {
+        pin.version -> pathText => pinnedVersion
+        pin.checksum -> pathText => pinnedChecksum
+        ownsSelection(pinnedVersion, pinnedChecksum, request.style)
+    } else {
+        request -> selectLatest(nameDirectory) -> when {
+            Err(error) { Result<project.PackageOrigin, Text>.Err(error) -> return }
+            Ok(selected) { selected }
+        }
+    } => selected
+    selected.version -> pathText => version
+    selected.checksum -> pathText => checksum
+    # Archive bytes already authenticate the extracted source. Make their full
+    # digest the cache key and keep the lock's registry and version identity.
+    Arena(0) => packageStorage!
+    registryDirectory -> checksumDirectory(checksum, packageStorage!) => packageDirectory
+    packageDirectory -> cache.createDirectory(request.style)
+        -> unless { Result<project.PackageOrigin, Text>.Err("cannot prepare registry package directory") -> return }
+    Arena(0) => transactionStorage!
+    "$packageDirectory/native-cache.lock" -> materialize(transactionStorage!) => transaction
+    (transaction -> file.createExclusive) != 1
+        -> if { Result<project.PackageOrigin, Text>.Err("registry package cache is busy") -> return }
+    request -> materializeSource(packageDirectory, version, checksum) => resolved
+    transaction -> file.removePath => removed
+    resolved
+}

@@ -1,0 +1,89 @@
+import std.net as net
+import std.net.http as http
+import std.net.http.server as server
+import std.net.socket as socket
+import std.uri as uri
+
+endpointFromUri source: Text, fallbackPort: UInt16 -> Option<net.Endpoint> {
+    uri.parse(source, 128) -> when {
+        Err(_) { Option<net.Endpoint>.None }
+        Ok(reference) { reference.authority -> when {
+                Absent { Option<net.Endpoint>.None }
+                Present(authority) { authority -> numericEndpoint(fallbackPort) }
+        } }
+    }
+}
+
+ipv4Matches: -> Bool {
+    endpointFromUri("https://10.20.30.40:8443/", 80) -> when {
+        None { false }
+        Some(endpoint) { endpoint -> when {
+                V4(value) {
+                    value.port == 8_443
+                        and value.address.a == 10 and value.address.b == 20
+                        and value.address.c == 30 and value.address.d == 40
+                }
+                V6(_) { false }
+        } }
+    }
+}
+
+ipv6Matches: -> Bool {
+    endpointFromUri("https://[2001:db8::1234]/", 443) -> when {
+        None { false }
+        Some(endpoint) { endpoint -> when {
+                V4(_) { false }
+                V6(value) {
+                    value.port == 443 and value.flowInfo == 0 and value.scopeId == 0
+                        and value.address.a == 8_193 and value.address.b == 3_512
+                        and value.address.h == 4_660
+                }
+        } }
+    }
+}
+
+hasNoEndpoint source: Text -> Bool => endpointFromUri(source, 443) -> when {
+    None { true }
+    Some(_) { false }
+}
+
+listenFromNumericUri: -> Bool uses Network {
+    endpointFromUri("http://[::1]:0/", 8_080) -> when {
+        None { false }
+        Some(endpoint) {
+            (endpoint -> port) != 0 -> if { false -> return }
+            http.limits(1_024, 256, 16, 64, 512) -> when {
+                Err(_) { false }
+                Ok(requestLimits) {
+                    server.ServerOptions {
+                        listener: socket.ListenOptions { endpoint: endpoint, backlog: 8, reuseAddress: true }
+                        requestLimits: requestLimits
+                    } -> listen -> when {
+                        Err(_) { false }
+                        Ok(service) {
+                            service -> localEndpoint => observed
+                            service -> close
+                            observed -> when {
+                                Err(_) { false }
+                                Ok(bound) { bound -> when {
+                                        V4(_) { false }
+                                        V6(value) { value.port != 0 and (value.address -> isLoopback) }
+                                } }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+main {
+    hasNoEndpoint("https://example.invalid/") => registered
+    hasNoEndpoint("/relative/") => relative
+    "uri-ipv4=$(ipv4Matches())" -> println
+    "uri-ipv6=$(ipv6Matches())" -> println
+    "uri-registered-name=$registered" -> println
+    "uri-relative=$relative" -> println
+    "uri-http-loopback=$(listenFromNumericUri())" -> println
+}

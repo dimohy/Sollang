@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
+using System.Globalization;
 using System.IO.Compression;
 using System.Security.Cryptography;
 using System.Text;
@@ -100,6 +101,7 @@ string? explicitCompilerPath = null;
 string? selfHostCompilerBuildDirectory = null;
 string? selfHostProductionRoot = null;
 string? resultOutputDirectory = null;
+string? registryFixtureSource = null;
 string? baselineCandidatePlan = null;
 string[]? comparisonResults = null;
 // LLVM-backed cases spend a meaningful part of their lifetime in child
@@ -107,6 +109,7 @@ string[]? comparisonResults = null;
 // repository feedback loop. Keep the cap bounded for memory predictability,
 // while allowing current development machines to overlap up to 16 cases.
 var jobs = Math.Min(Environment.ProcessorCount, 16);
+int? compilerJobs = null;
 for (var argumentIndex = 0; argumentIndex < args.Length; argumentIndex++)
 {
     switch (args[argumentIndex])
@@ -179,6 +182,14 @@ for (var argumentIndex = 0; argumentIndex < args.Length; argumentIndex++)
             }
             resultOutputDirectory = args[argumentIndex];
             break;
+        case "--registry-fixture-source":
+            if (++argumentIndex >= args.Length || string.IsNullOrWhiteSpace(args[argumentIndex]))
+            {
+                Console.Error.WriteLine("--registry-fixture-source requires an existing local test registry directory.");
+                return 2;
+            }
+            registryFixtureSource = Path.GetFullPath(args[argumentIndex]);
+            break;
         case "--selfhost-driver-build":
             if (++argumentIndex >= args.Length || string.IsNullOrWhiteSpace(args[argumentIndex]))
             {
@@ -228,9 +239,19 @@ for (var argumentIndex = 0; argumentIndex < args.Length; argumentIndex++)
                 return 2;
             }
             break;
+        case "--compiler-jobs":
+            if (++argumentIndex >= args.Length
+                || !int.TryParse(args[argumentIndex], NumberStyles.None, CultureInfo.InvariantCulture, out var workerLimit)
+                || workerLimit < 1)
+            {
+                Console.Error.WriteLine("--compiler-jobs requires a positive integer for fixture builds.");
+                return 2;
+            }
+            compilerJobs = workerLimit;
+            break;
         default:
             Console.Error.WriteLine($"Unknown test option: {args[argumentIndex]}");
-            Console.Error.WriteLine("Usage: dotnet run --project tests/Sollang.ExampleTests -- [--filter <fragment>]... [--exact <name>]... [--affected <path>]... [--suite fast|reference|semantic|selfhost|llvm|full] [--target windows-x64|linux-x64] [--wsl-distribution <name>] [--compiler <path>] [--output-directory <new-directory>] [--compare-results <managed.json> <native.json>] [--skip-bootstrap] [--update-expected] [--compare-compilers] [--jobs <count>]");
+            Console.Error.WriteLine("Usage: dotnet run --project tests/Sollang.ExampleTests -- [--filter <fragment>]... [--exact <name>]... [--affected <path>]... [--suite fast|reference|semantic|selfhost|llvm|full] [--target windows-x64|linux-x64] [--wsl-distribution <name>] [--compiler <path>] [--output-directory <new-directory>] [--compare-results <managed.json> <native.json>] [--skip-bootstrap] [--registry-fixture-source <directory>] [--update-expected] [--compare-compilers] [--jobs <count>] [--compiler-jobs <count>]");
             return 2;
     }
 }
@@ -556,6 +577,21 @@ if (baselineCandidatePlan is not null)
         return 2;
     }
 }
+var usesRegistryFixture = expectedFiles.Any(file => Path.GetFileName(file) is
+    "443-registry-dependency.stdout.txt" or "444-registry-lock-pin.stdout.txt");
+string[] registryFixtureInputs = [];
+if (registryFixtureSource is not null)
+{
+    var packageDirectory = Path.Combine(registryFixtureSource, "v1", "remote");
+    if (!usesRegistryFixture || !Directory.Exists(packageDirectory)
+        || !File.Exists(Path.Combine(packageDirectory, "index.slg")))
+    {
+        Console.Error.WriteLine("A shared registry fixture requires a selected registry case and an existing v1/remote index.");
+        return 2;
+    }
+    registryFixtureInputs = Directory.GetFiles(packageDirectory, "*.zip")
+        .Append(Path.Combine(packageDirectory, "index.slg")).Order(StringComparer.Ordinal).ToArray();
+}
 if (reusedSelfHostCompiler is not null && !expectedFiles.Any(IsReusableSelfHostCompilerTest))
 {
     Console.Error.WriteLine("--selfhost-driver-build was supplied but the selected catalog has no reusable selfhost compiler cases.");
@@ -570,7 +606,8 @@ if (resultOutputDirectory is not null)
 {
     try
     {
-        var inputs = CollectResultInputs(repoRoot, expectedDir, diagnosticDir, expectedFiles, diagnosticFiles, testTarget);
+        var inputs = CollectResultInputs(repoRoot, expectedDir, diagnosticDir, expectedFiles, diagnosticFiles, testTarget)
+            .Concat(registryFixtureInputs);
         results = new ExampleTestResults(resultOutputDirectory, compilerDll, TestTargetName(testTarget),
             expectedFiles.Select(file => Path.GetFileName(file)[..^".stdout.txt".Length])
                 .Concat(diagnosticFiles.Select(file => "diagnostic/" + Path.GetFileNameWithoutExtension(file))).ToArray(),
@@ -746,10 +783,9 @@ if (expectedFiles.Any(file => string.Equals(
 {
     PrepareGitDependencyFixture(baseArtifactsDir);
 }
-if (expectedFiles.Any(file => Path.GetFileName(file) is
-        "443-registry-dependency.stdout.txt" or "444-registry-lock-pin.stdout.txt"))
+if (usesRegistryFixture)
 {
-    PrepareRegistryDependencyFixture(baseArtifactsDir, compilerDll, repoRoot);
+    PrepareRegistryDependencyFixture(baseArtifactsDir, compilerDll, repoRoot, registryFixtureSource);
 }
 if (testTarget == TestTarget.WindowsX64
     && expectedFiles.Any(file => string.Equals(
@@ -809,8 +845,17 @@ void ReportCompleted(string name, bool passed, TimeSpan elapsed)
     }
 }
 
+// Run tracked native cases in the opposite order within each priority group.
+// The case mutex still protects shared fixtures and outputs across runners.
+var reverseNativeCases = resultOutputDirectory is not null
+    && !LlvmAssertions.IsManagedProducer(compilerDll);
+var expectedExecutionOrder = reverseNativeCases
+    ? expectedFiles.OrderByDescending(IsExpensiveSelfHostLlvmTest)
+        .ThenByDescending(static file => file, StringComparer.Ordinal).ToArray()
+    : expectedFiles;
+
 Parallel.ForEach(
-    Partitioner.Create(expectedFiles, loadBalance: true),
+    Partitioner.Create(expectedExecutionOrder, loadBalance: true),
     new ParallelOptions { MaxDegreeOfParallelism = jobs },
     expectedFile =>
 {
@@ -908,9 +953,11 @@ Parallel.ForEach(
         var driverArguments = new List<string> { selfHostMode };
         if (File.Exists(selfHostRootPath))
         {
-            var sourceRoot = File.ReadLines(selfHostRootPath)
-                .First(static line => !string.IsNullOrWhiteSpace(line))
-                .Trim();
+            var roots = File.ReadLines(selfHostRootPath)
+                .Where(static line => !string.IsNullOrWhiteSpace(line))
+                .Select(static line => line.Trim())
+                .ToArray();
+            var sourceRoot = roots[0];
             // A root can supply canonical providers to explicit raw fixture sources.
             // Root-only fixtures keep their existing discovery/entry-point contract.
             var hasExplicitSources = outerSource.Contains("\"\"\"", StringComparison.Ordinal);
@@ -926,6 +973,10 @@ Parallel.ForEach(
                     .Order(StringComparer.Ordinal)
                     .Concat(explicitSources)
                     .ToArray();
+            }
+            else if (roots.Length == 2 && selfHostMode == "windows")
+            {
+                driverArguments.Add(Path.GetFullPath(roots[1], repoRoot));
             }
         }
         else
@@ -1007,7 +1058,8 @@ Parallel.ForEach(
     var build = RunCompiler(
         compilerArguments,
         input: null,
-        repoRoot);
+        repoRoot,
+        workerLimit: compilerJobs);
 
     if (build.ExitCode != 0)
     {
@@ -1062,7 +1114,7 @@ Parallel.ForEach(
         };
         var wasmUnexpectedWarningsPath = Path.Combine(artifactsDir, name + ".wasm32.unexpected-warnings.log");
         File.Delete(wasmUnexpectedWarningsPath);
-        var wasmBuild = RunCompiler(wasmArguments, input: null, repoRoot);
+        var wasmBuild = RunCompiler(wasmArguments, input: null, repoRoot, workerLimit: compilerJobs);
         var wasmLlvmError = string.Empty;
         if (wasmBuild.ExitCode != 0
             || !LlvmAssertions.Verify(
@@ -1190,13 +1242,14 @@ Parallel.ForEach(
                     .Select(static line => line.Trim())
                     .ToArray()
                 : [];
-            var productionLink = reusableSelfHostTest && linkedTarget == TestTarget.WindowsX64
-                && Regex.IsMatch(actual, @"^\s*define\b[^@\r\n]*@sollang_start\s*\(", RegexOptions.Multiline)
+            var usesWindowsEntry = linkedTarget == TestTarget.WindowsX64
+                && Regex.IsMatch(actual, @"^\s*define\b[^@\r\n]*@sollang_start\s*\(", RegexOptions.Multiline);
+            var productionLink = usesWindowsEntry
                 ? reusedSelfHostCompiler?.WindowsLinkArguments
                 : null;
             ProcessResult link;
-            var explicitWindowsLink = productionLink is not null && linkArguments.Length != 0
-                ? WindowsFixtureLink.Create(productionLink, actual, linkArguments)
+            var explicitWindowsLink = usesWindowsEntry && (productionLink is null || linkArguments.Length != 0)
+                ? WindowsFixtureLink.Create(productionLink?[2] ?? compilerDll, productionLink?[4] ?? llvmDir, actual, linkArguments)
                 : null;
             if (explicitWindowsLink is not null)
             {
@@ -1287,7 +1340,8 @@ Parallel.ForEach(
                     "-O0",
                     "--keep-temps"
                 ]);
-                var referenceBuild = RunCompiler(referenceArguments, input: null, repoRoot, role: "reference-compile");
+                var referenceBuild = RunCompiler(referenceArguments, input: null, repoRoot,
+                    role: "reference-compile", workerLimit: compilerJobs);
                 if (referenceBuild.ExitCode != 0)
                 {
                     Console.Error.WriteLine($"FAIL {name}: C# reference compiler failed during differential verification");
@@ -1438,7 +1492,8 @@ Parallel.ForEach(diagnosticFiles, new ParallelOptions { MaxDegreeOfParallelism =
     var build = RunCompiler(
         diagnosticArguments,
         input: null,
-        repoRoot);
+        repoRoot,
+        workerLimit: compilerJobs);
     var expectedDiagnostic = Normalize(File.ReadAllText(expectedPath, Encoding.UTF8)).Trim();
     var actualDiagnostic = Normalize(build.Stdout + build.Stderr);
     if (build.ExitCode == 0 || !actualDiagnostic.Contains(expectedDiagnostic, StringComparison.Ordinal))
@@ -1996,6 +2051,12 @@ static void PrepareGitDependencyFixture(string artifactsDir)
         Path.Combine(remote, "base", "src", "base.slg"),
         "namespace base\n\npublic addOne value: Int -> Int { value + 1 }\n",
         new UTF8Encoding(false));
+    // Keep the commit and manifest identical across paired artifact directories.
+    var gitDates = new Dictionary<string, string>(StringComparer.Ordinal)
+    {
+        ["GIT_AUTHOR_DATE"] = "2024-01-01T00:00:00Z",
+        ["GIT_COMMITTER_DATE"] = "2024-01-01T00:00:00Z"
+    };
     foreach (var command in new[]
     {
         new[] { "init", "--quiet" },
@@ -2005,7 +2066,7 @@ static void PrepareGitDependencyFixture(string artifactsDir)
         new[] { "commit", "--quiet", "-m", "fixture" }
     })
     {
-        var result = Run("git", command, input: null, remote);
+        var result = Run("git", command, input: null, remote, environment: gitDates);
         if (result.ExitCode != 0)
         {
             throw new InvalidOperationException($"failed to prepare Git dependency fixture: {result.Stderr}");
@@ -2017,10 +2078,9 @@ static void PrepareGitDependencyFixture(string artifactsDir)
         throw new InvalidOperationException($"failed to read Git dependency fixture revision: {revisionResult.Stderr}");
     }
     var revision = revisionResult.Stdout.Trim();
-    var portableRemote = remote.Replace('\\', '/');
     File.WriteAllText(
         Path.Combine(app, "sollang.project"),
-        $"project {{\n    name: \"git_app\"\n    version: \"0.1.0\"\n    root: \"src/main.slg\"\n    dependencies: {{\n        remote: {{ git: \"{portableRemote}\", rev: \"{revision}\", version: \"^1.2.0\" }}\n    }}\n}}\n",
+        $"project {{\n    name: \"git_app\"\n    version: \"0.1.0\"\n    root: \"src/main.slg\"\n    dependencies: {{\n        remote: {{ git: \"../remote\", rev: \"{revision}\", version: \"^1.2.0\" }}\n    }}\n}}\n",
         new UTF8Encoding(false));
     File.WriteAllText(
         Path.Combine(app, "src", "main.slg"),
@@ -2031,7 +2091,8 @@ static void PrepareGitDependencyFixture(string artifactsDir)
 static void PrepareRegistryDependencyFixture(
     string artifactsDir,
     string compilerDll,
-    string repoRoot)
+    string repoRoot,
+    string? registryFixtureSource)
 {
     var root = Path.Combine(artifactsDir, "443-registry-dependency");
     if (Directory.Exists(root))
@@ -2042,9 +2103,9 @@ static void PrepareRegistryDependencyFixture(
         }
         Directory.Delete(root, recursive: true);
     }
-    var registry = Path.Combine(root, "registry");
+    var registry = registryFixtureSource ?? Path.Combine(root, "registry");
     var packageDirectory = Path.Combine(registry, "v1", "remote");
-    Directory.CreateDirectory(packageDirectory);
+    if (registryFixtureSource is null) Directory.CreateDirectory(packageDirectory);
     var versions = new[]
     {
         (Version: "1.1.0", Value: 41, Yanked: false),
@@ -2055,34 +2116,40 @@ static void PrepareRegistryDependencyFixture(
     var checksums = new Dictionary<string, string>(StringComparer.Ordinal);
     foreach (var version in versions)
     {
-        var source = Path.Combine(root, "package-" + version.Version);
-        Directory.CreateDirectory(Path.Combine(source, "src"));
-        File.WriteAllText(
-            Path.Combine(source, "sollang.project"),
-            $"project {{\n    name: \"remote\"\n    version: \"{version.Version}\"\n    root: \"src/remote.slg\"\n}}\n",
-            new UTF8Encoding(false));
-        File.WriteAllText(
-            Path.Combine(source, "src", "remote.slg"),
-            $"namespace remote\n\npublic answer: -> Int => {version.Value}\n",
-            new UTF8Encoding(false));
         var archive = Path.Combine(packageDirectory, version.Version + ".zip");
-        ZipFile.CreateFromDirectory(source, archive, CompressionLevel.NoCompression, includeBaseDirectory: false);
+        if (registryFixtureSource is null)
+        {
+            var source = Path.Combine(root, "package-" + version.Version);
+            Directory.CreateDirectory(Path.Combine(source, "src"));
+            File.WriteAllText(
+                Path.Combine(source, "sollang.project"),
+                $"project {{\n    name: \"remote\"\n    version: \"{version.Version}\"\n    root: \"src/remote.slg\"\n}}\n",
+                new UTF8Encoding(false));
+            File.WriteAllText(
+                Path.Combine(source, "src", "remote.slg"),
+                $"namespace remote\n\npublic answer: -> Int => {version.Value}\n",
+                new UTF8Encoding(false));
+            ZipFile.CreateFromDirectory(source, archive, CompressionLevel.NoCompression, includeBaseDirectory: false);
+        }
         checksums[version.Version] = "sha256:"
             + Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(archive))).ToLowerInvariant();
     }
-    var index = new StringBuilder("registry {\n    package: \"remote\"\n    versions: [\n");
-    foreach (var version in versions)
+    if (registryFixtureSource is null)
     {
-        index.Append("        { version: \"")
-            .Append(version.Version)
-            .Append("\", checksum: \"")
-            .Append(checksums[version.Version])
-            .Append("\", yanked: ")
-            .Append(version.Yanked ? "true" : "false")
-            .AppendLine(" }");
+        var index = new StringBuilder("registry {\n    package: \"remote\"\n    versions: [\n");
+        foreach (var version in versions)
+        {
+            index.Append("        { version: \"")
+                .Append(version.Version)
+                .Append("\", checksum: \"")
+                .Append(checksums[version.Version])
+                .Append("\", yanked: ")
+                .Append(version.Yanked ? "true" : "false")
+                .AppendLine(" }");
+        }
+        index.Append("    ]\n}\n");
+        File.WriteAllText(Path.Combine(packageDirectory, "index.slg"), index.ToString(), new UTF8Encoding(false));
     }
-    index.Append("    ]\n}\n");
-    File.WriteAllText(Path.Combine(packageDirectory, "index.slg"), index.ToString(), new UTF8Encoding(false));
 
     var registryLocation = new Uri(registry).AbsoluteUri.TrimEnd('/');
     var appLatest = Path.Combine(root, "app-latest");
@@ -2196,7 +2263,8 @@ static ProcessResult RunCompiler(
     string? input,
     string workingDirectory,
     bool relayOutput = false,
-    string role = "compile")
+    string role = "compile",
+    int? workerLimit = null)
 {
     var actualArguments = compilerArguments.ToList();
     if (!string.Equals(Path.GetExtension(actualArguments[0]), ".dll", StringComparison.OrdinalIgnoreCase)
@@ -2204,6 +2272,11 @@ static ProcessResult RunCompiler(
         && !actualArguments.Contains("--stdlib", StringComparer.Ordinal))
     {
         actualArguments.AddRange(["--stdlib", Path.Combine(FindRepositoryRoot(workingDirectory), "stdlib")]);
+    }
+    if (workerLimit is { } workers && actualArguments.Count > 1 && actualArguments[1] == "build"
+        && !actualArguments.Contains("--jobs", StringComparer.Ordinal))
+    {
+        actualArguments.AddRange(["--jobs", workers.ToString(CultureInfo.InvariantCulture)]);
     }
     var invocation = CreateCompilerInvocation(actualArguments);
     return Run(invocation.FileName, invocation.Arguments, input, workingDirectory, relayOutput: relayOutput, role: role);

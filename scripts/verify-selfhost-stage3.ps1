@@ -1,4 +1,4 @@
-﻿param(
+param(
     [switch]$RebuildStage2,
     [ValidateSet("Slg", "ManagedRecovery")]
     [string]$SeedMode = "Slg",
@@ -9,7 +9,10 @@
     [string]$CancellationRequestPath = "",
     [string]$CancellationRunId = "",
     [string]$CancellationAcknowledgementPath = "",
-    [string]$CompilerLinkBridgeProof = ""
+    [string]$CompilerLinkBridgeProof = "",
+    [string]$ManagedLinkCompiler = "",
+    [string]$ExactArtifactRoot = "",
+    [string]$StageArtifactRoot = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -20,6 +23,8 @@ $ErrorActionPreference = "Stop"
 . (Join-Path $PSScriptRoot "input-fingerprint-stability.ps1")
 . (Join-Path $PSScriptRoot "verification-process.ps1")
 . (Join-Path $PSScriptRoot "selfhost-stage-inputs.ps1")
+. (Join-Path $PSScriptRoot "selfhost-windows-llvm-link.ps1")
+. (Join-Path $PSScriptRoot "windows-stage-shared-runtime.ps1")
 $cancellationValues = @($CancellationRequestPath, $CancellationRunId, $CancellationAcknowledgementPath)
 if (@($cancellationValues | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }).Count -notin @(0, 3)) {
     throw 'CancellationRequestPath, CancellationRunId, and CancellationAcknowledgementPath must be supplied together'
@@ -45,12 +50,18 @@ $bridgePreflight = $bridgePreflightJson | ConvertFrom-Json
 $aesVerificationInputs = @($bridgePreflight.inputPaths) + @(
     (Join-Path $PSScriptRoot 'verify-selfhost-stage2.ps1'),
     (Join-Path $PSScriptRoot 'verify-selfhost-stage3.ps1'),
+    (Join-Path $PSScriptRoot 'verify-selfhost-static-readonly-array.ps1'),
+    (Join-Path $PSScriptRoot 'verify-selfhost-late-type-sealing.ps1'),
+    (Join-Path $PSScriptRoot 'verify-selfhost-parallel-callback-llvm.ps1'),
+    (Join-Path $PSScriptRoot 'contracts/late-type-sealing.sources.txt'),
     (Join-Path $PSScriptRoot 'invoke-detached-selfhost-verification.ps1'))
 $selfHostVerificationLock = Enter-SelfHostVerificationLock
 try {
 
 $repoRoot = Split-Path -Parent $PSScriptRoot
-$artifactsDir = Join-Path $repoRoot "artifacts\example-tests"
+$artifactsDir = Resolve-WindowsStageExactArtifactRoot -RepositoryRoot $repoRoot `
+    -DefaultRoot (Join-Path $repoRoot "artifacts\example-tests") -ExplicitRoot $StageArtifactRoot
+$exactRoot = Resolve-WindowsStageExactArtifactRoot -RepositoryRoot $repoRoot -DefaultRoot $artifactsDir -ExplicitRoot $ExactArtifactRoot
 $manifestPath = Join-Path $repoRoot "tests\Sollang.ExampleTests\Fixtures\selfhost-sollangc-driver.sources.txt"
 $runtimeManifestPath = Join-Path $repoRoot "tests\Sollang.ExampleTests\Fixtures\selfhost-compiler-runtime.sources.txt"
 $stage1Path = Join-Path $artifactsDir "selfhost-stage1-verification.exe"
@@ -76,7 +87,6 @@ $publishedStage3Path = $stage3Path
 $stage3ErrorPath = Join-Path $artifactsDir "selfhost-stage3.err.log"
 $llvmRoot = Join-Path $repoRoot ".tools\llvm-22.1.8"
 $llvmAsPath = Join-Path $llvmRoot "bin\llvm-as.exe"
-$clangPath = Join-Path $llvmRoot "bin\clang.exe"
 $stdlibRoot = Join-Path $repoRoot "stdlib"
 $resultPropagationControlSource = Join-Path $repoRoot "examples\regression\1017-quic-friendly-ipv4-endpoints.slg"
 $socketEndpointObservationSource = Join-Path $repoRoot "examples\regression\1117-socket-endpoint-observation.slg"
@@ -95,14 +105,15 @@ function Get-NormalizedHash {
 }
 
 function Get-ContentFingerprint {
-    param([string[]]$Paths)
+    param([string[]]$Paths, [hashtable]$ArchivedInputPaths = @{})
 
     $hash = [System.Security.Cryptography.IncrementalHash]::CreateHash(
         [System.Security.Cryptography.HashAlgorithmName]::SHA256)
     foreach ($path in $Paths) {
         $relative = [System.IO.Path]::GetRelativePath($repoRoot, $path).Replace("\", "/")
         $hash.AppendData([System.Text.Encoding]::UTF8.GetBytes("$relative`0"))
-        $hash.AppendData([System.IO.File]::ReadAllBytes($path))
+        $readPath = if ($ArchivedInputPaths.ContainsKey($path)) { $ArchivedInputPaths[$path] } else { $path }
+        $hash.AppendData([System.IO.File]::ReadAllBytes($readPath))
     }
     return [Convert]::ToHexString($hash.GetHashAndReset())
 }
@@ -145,9 +156,7 @@ Assert-VerificationCancellationNotRequested
 Assert-VerificationCancellationNotRequested
 & (Join-Path $PSScriptRoot "verify-emit-context-constructor-closure.ps1") -RepositoryRoot $repoRoot
 Assert-VerificationCancellationNotRequested
-& (Join-Path $PSScriptRoot "verify-selfhost-compiler-contracts.ps1") -RepositoryRoot $repoRoot
-Assert-VerificationCancellationNotRequested
-& (Join-Path $PSScriptRoot "verify-quic-frame-consumers.ps1") -RepositoryRoot $repoRoot -Jobs 3
+& (Join-Path $PSScriptRoot "verify-selfhost-compiler-contracts.ps1") -RepositoryRoot $repoRoot -CompilerStagePreflight -StaticAssertionsOnly
 Assert-VerificationCancellationNotRequested
 & (Join-Path $PSScriptRoot "verify-gzip-stream-api-contract.ps1") -RepositoryRoot $repoRoot
 Assert-VerificationCancellationNotRequested
@@ -156,8 +165,6 @@ Assert-VerificationCancellationNotRequested
 & (Join-Path $PSScriptRoot "verify-brotli-foundation-contract.ps1") -RepositoryRoot $repoRoot
 Assert-VerificationCancellationNotRequested
 & (Join-Path $PSScriptRoot "verify-http-body-framing-contract.ps1") -RepositoryRoot $repoRoot
-Assert-VerificationCancellationNotRequested
-& (Join-Path $PSScriptRoot "verify-portable-memory-io-contract.ps1") -RepositoryRoot $repoRoot
 Assert-VerificationCancellationNotRequested
 & (Join-Path $PSScriptRoot "verify-http-response-writing-contract.ps1") -RepositoryRoot $repoRoot
 Assert-VerificationCancellationNotRequested
@@ -173,12 +180,33 @@ Assert-VerificationCancellationNotRequested
 Assert-VerificationCancellationNotRequested
 & (Join-Path $PSScriptRoot "format-authoritative-slg.ps1") -Check
 
-Write-Host "[stage3 policy] Fail fast on managed source-style and formatter contracts."
-Assert-VerificationCancellationNotRequested
-& dotnet run `
-    --project (Join-Path $repoRoot "tests\Sollang.ExampleTests\Sollang.ExampleTests.csproj") `
-    -c Release `
-    -- `
+function Invoke-Stage3ManagedChecks {
+    param([string[]]$VerifiedStage2Fixtures = @())
+    function Invoke-Stage3ManagedFixtures {
+        $sourceArguments = @($args)
+        $selected = [Collections.Generic.List[string]]::new()
+        for ($index = 0; $index -lt $sourceArguments.Count - 2; $index += 2) {
+            if ($sourceArguments[$index] -cne '--exact') { throw "Invalid Windows Stage3 fixture selection." }
+            $fixture = $sourceArguments[$index + 1]
+            if ($fixture -cnotin $VerifiedStage2Fixtures) {
+                $selected.Add('--exact')
+                $selected.Add($fixture)
+            }
+        }
+        $reused = ($sourceArguments.Count - 2 - $selected.Count) / 2
+        if ($reused -gt 0) {
+            Write-Host "[stage3 shared execution] Reuse $reused managed fixtures verified by Windows Stage2."
+        }
+        if ($selected.Count -gt 0) {
+            [string[]]$buildArguments = if ($VerifiedStage2Fixtures.Count -gt 0) { @('--no-build') } else { @() }
+            [string[]]$runnerArguments = if ($VerifiedStage2Fixtures.Count -gt 0) { @('--skip-bootstrap') } else { @() }
+            Assert-VerificationCancellationNotRequested
+            & dotnet run --project (Join-Path $repoRoot "tests/Sollang.ExampleTests/Sollang.ExampleTests.csproj") -c Release @buildArguments -- @runnerArguments @selected --jobs 2
+            if ($LASTEXITCODE -ne 0) { throw "Windows Stage3 managed fixture verification failed (exit $LASTEXITCODE)." }
+        }
+    }
+    Assert-VerificationCancellationNotRequested
+    Invoke-Stage3ManagedFixtures `
     --exact 787-selfhost-file-write-match-subject-ir `
     --exact 1000-selfhost-partition-route-type-invariant `
     --exact 1081-control-condition-inline-limit-accepted `
@@ -577,12 +605,61 @@ Assert-VerificationCancellationNotRequested
     --exact 1015-quic-p2p-peer-record `
     --exact 854-set-key-only `
     --exact 377-selfhost-llvm-source-text-worker-transfer `
-    --jobs 4
-if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-Assert-VerificationCancellationNotRequested
-& (Join-Path $PSScriptRoot "verify-managed-owned-call-cleanup.ps1") -RepositoryRoot $repoRoot
-Assert-VerificationCancellationNotRequested
-Write-Host "[stage3 policy] PASS managed fail-fast contracts; native fixed-point proof remains required."
+    --jobs 2
+    if (-not $VerifiedStage2Fixtures.Count) {
+        Assert-VerificationCancellationNotRequested
+        & (Join-Path $PSScriptRoot "verify-managed-owned-call-cleanup.ps1") -RepositoryRoot $repoRoot
+    }
+    Assert-VerificationCancellationNotRequested
+}
+
+$stage2SnapshotPath = $env:SOLLANG_WINDOWS_STAGE2_REUSE_SNAPSHOT
+$stage2ArchivedVerifiers = @{}
+$legacyManagedExact = $null
+if ($stage2SnapshotPath) {
+    if ($RebuildStage2) { throw "A prior Stage2 snapshot cannot be used with -RebuildStage2." }
+    $snapshotPath = [IO.Path]::GetFullPath($stage2SnapshotPath)
+    $snapshotDirectory = Resolve-WindowsStageExactArtifactRoot -RepositoryRoot $repoRoot -DefaultRoot $artifactsDir `
+        -ExplicitRoot ([IO.Path]::GetDirectoryName($snapshotPath))
+    $snapshot = Get-Content -LiteralPath $snapshotPath -Raw | ConvertFrom-Json -AsHashtable
+    $allowedScripts = @('verify-selfhost-stage2.ps1', 'verify-selfhost-stage3.ps1', 'windows-stage-shared-runtime.ps1', 'native-exact-fixture-receipt.ps1')
+    if ($snapshot.schemaVersion -ne 1 -or $snapshot.priorScriptFiles.Count -ne $allowedScripts.Count) {
+        throw "Invalid prior Windows Stage2 verifier snapshot."
+    }
+    foreach ($name in $allowedScripts) {
+        $entry = $snapshot.priorScriptFiles[$name]
+        $archivePath = Join-Path $snapshotDirectory $name
+        if (-not $entry -or $entry.path -ine $archivePath -or (Get-FileHash -LiteralPath $archivePath).Hash -cne $entry.sha256) {
+            throw "Prior Windows Stage2 verifier snapshot changed: $name"
+        }
+        $stage2ArchivedVerifiers[(Join-Path $PSScriptRoot $name)] = $archivePath
+    }
+    $completionPath = $snapshot.stage2Completion.path
+    $completion = Get-Content -LiteralPath $completionPath -Raw | ConvertFrom-Json -AsHashtable
+    if ((Get-FileHash -LiteralPath $completionPath).Hash -cne $snapshot.stage2Completion.sha256 -or
+        $completion.verification -cne 'Stage2' -or $completion.runId -cne $snapshot.stage2RunId -or
+        $completion.status -cne 'passed' -or $completion.exitCode -ne 0 -or
+        @($completion.failureIds).Count -ne 0 -or @($completion.orphanProcessIds).Count -ne 0) {
+        throw "The prior Windows Stage2 snapshot has no clean completion record."
+    }
+    $managedLogPath = $completion.logPath
+    if ((Get-FileHash -LiteralPath $managedLogPath).Hash -cne $snapshot.stage2ManagedLogSha256) {
+        throw "Prior Windows Stage2 managed verification log changed."
+    }
+    $verifiedFixtures = @(Get-WindowsStageManagedExactFixtures -Stage2Script $stage2ArchivedVerifiers[(Join-Path $PSScriptRoot 'verify-selfhost-stage2.ps1')])
+    $managedLog = Get-Content -LiteralPath $managedLogPath -Raw
+    $stageMarker = '[stage2 7/7] Compare C# reference and native Sollang compiler runtime behavior.'
+    $stage7Line = $managedLog.IndexOf($stageMarker, [StringComparison]::Ordinal)
+    if ($stage7Line -lt 0) { throw "Prior Windows Stage2 managed verification did not run." }
+    $managedLog = $managedLog.Substring($stage7Line)
+    $managedPasses = @([regex]::Matches($managedLog, '(?m)^\[\d+/(?<total>\d+)\] PASS (?<case>\S+) \(') | Where-Object {
+        [int]$_.Groups['total'].Value -eq $verifiedFixtures.Count
+    } | ForEach-Object { $_.Groups['case'].Value } | Sort-Object -Unique -CaseSensitive)
+    if ($managedPasses.Count -ne $verifiedFixtures.Count -or @($verifiedFixtures | Where-Object { $_ -cnotin $managedPasses }).Count) {
+        throw "Prior Windows Stage2 managed verification log does not cover exactly the recorded fixtures."
+    }
+    $legacyManagedExact = [pscustomobject]@{ Fixtures = $verifiedFixtures; InputHashes = $snapshot.managedInputHashes }
+}
 
 if ($RebuildStage2) {
     Write-Host "[stage3 1/3] Rebuild and verify stage 2."
@@ -592,7 +669,8 @@ if ($RebuildStage2) {
         "$CancellationAcknowledgementPath.stage2"
     }
     Assert-VerificationCancellationNotRequested
-    & (Join-Path $PSScriptRoot "verify-selfhost-stage2.ps1") -CompilerLinkBridgeProof $CompilerLinkBridgeProof -Rebuild -Stage2BuildJobs $Jobs -SeedMode $SeedMode -SlgSeedCompiler $SlgSeedCompiler `
+    & (Join-Path $PSScriptRoot "verify-selfhost-stage2.ps1") -CompilerLinkBridgeProof $CompilerLinkBridgeProof -ManagedLinkCompiler $ManagedLinkCompiler `
+        -StageArtifactRoot $StageArtifactRoot -ExactArtifactRoot $ExactArtifactRoot -Rebuild -Stage2BuildJobs $Jobs -SeedMode $SeedMode -SlgSeedCompiler $SlgSeedCompiler `
         -CancellationRequestPath $CancellationRequestPath -CancellationRunId $CancellationRunId `
         -CancellationAcknowledgementPath $stage2CancellationAcknowledgementPath
     Assert-VerificationCancellationNotRequested
@@ -609,9 +687,12 @@ if (-not (Test-Stage2ArtifactReceipt `
     throw "stage 2 artifacts are missing, empty, or differ from their completion receipt; rerun with -RebuildStage2"
 }
 
+# Managed verification and an optional Stage2 rebuild can regenerate the default linker assembly.
+$windowsLlvmLink = New-SelfhostWindowsLlvmLinkPlan -RepositoryRoot $repoRoot -BridgePath $bridgePreflight.bridge -LlvmRoot $llvmRoot -ManagedCompilerPath $ManagedLinkCompiler
+$aesVerificationInputs += $windowsLlvmLink.Inputs
 $sourcePaths = @($stageCompilationInputs.CompilerSources + $stageCompilationInputs.StandardLibrarySources)
 $fingerprintInputs = @($stage1Path) + $stageCompilationInputs.FingerprintPaths + $aesVerificationInputs
-$currentStage2Fingerprint = Get-ContentFingerprint $fingerprintInputs
+$currentStage2Fingerprint = Get-ContentFingerprint $fingerprintInputs -ArchivedInputPaths $stage2ArchivedVerifiers
 if (-not (Test-Path -LiteralPath $stage2FingerprintPath) -or
     [System.IO.File]::ReadAllText($stage2FingerprintPath).Trim() -ne $currentStage2Fingerprint) {
     throw "stage 2 input fingerprint differs; rerun with -RebuildStage2"
@@ -711,8 +792,7 @@ if ($stage2Hash -ne $stage3Hash) {
 }
 if (-not $ResumeCandidate) {
     Assert-VerificationCancellationNotRequested
-    & $clangPath -Wno-override-module $stage3LlvmPath -O1 -o $stage3Path -lws2_32 -lshell32 -lbcrypt
-    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    Invoke-SelfhostWindowsLlvmLink -LinkPlan $windowsLlvmLink -LlvmPath $stage3LlvmPath -ExecutablePath $stage3Path -Optimization '-O1' -Jobs $Jobs
     Write-Stage2ArtifactReceipt `
         -LlvmPath $stage3LlvmPath `
         -BitcodePath $stage3BitcodePath `
@@ -720,10 +800,101 @@ if (-not $ResumeCandidate) {
         -ReceiptPath $stage3CandidateArtifactReceiptPath
     [System.IO.File]::WriteAllText($stage3CandidateFingerprintPath, (Get-Stage3CandidateInputFingerprint))
 }
-foreach ($exactGeneration in @(
-    [ordered]@{ Name = "stage2"; Compiler = $stage2Path },
-    [ordered]@{ Name = "stage3"; Compiler = $stage3Path }
-)) {
+$stage2Execution = Get-WindowsStageExecutionIdentity -ExecutablePath $stage2Path
+$stage3Execution = Get-WindowsStageExecutionIdentity -ExecutablePath $stage3Path
+if ($stage2SnapshotPath -and $snapshot.stage2ArtifactSha256 -cne $stage2Execution.ArtifactSha256) {
+    throw "The prior Windows Stage2 snapshot refers to a different executable."
+}
+$sameArtifact = $stage2Execution.ArtifactSha256 -ceq $stage3Execution.ArtifactSha256
+$sameWindowsImage = $stage2Execution.ExecutionSha256 -ne "" -and
+    $stage2Execution.ExecutionSha256 -ceq $stage3Execution.ExecutionSha256
+$sharedExecution = $sameArtifact -or $sameWindowsImage
+$executionGenerations = @(
+    if (-not $sharedExecution) {
+        [ordered]@{ Name = "stage2"; Compiler = $stage2Path; CompilerSha256 = $stage2Execution.ArtifactSha256 }
+    }
+    [ordered]@{ Name = "stage3"; Compiler = $stage3Path; CompilerSha256 = $stage3Execution.ArtifactSha256 }
+)
+$exactDirectory = Join-Path $exactRoot "stage3-exact"
+[IO.Directory]::CreateDirectory($exactDirectory) | Out-Null
+$exactBatchVerifier = Join-Path $repoRoot "scripts/verify-native-exact-fixture-batch.ps1"
+$fixtureParameter = (Get-Command $exactBatchVerifier).ScriptBlock.Ast.ParamBlock.Parameters |
+    Where-Object { $_.Name.VariablePath.UserPath -ceq "Fixture" }
+$exactFixtures = @($fixtureParameter.DefaultValue.SafeGetValue())
+$sharedRuntime = $null
+$stage2ExactDirectory = Join-Path $exactRoot 'stage2-exact'
+if ($sharedExecution -and [IO.File]::Exists((Join-Path $stage2ExactDirectory 'shared-runtime.json'))) {
+    $sharedRuntimeInputs = Get-WindowsStageSharedRuntimeInputs -RepositoryRoot $repoRoot -Compiler $stage3Path `
+        -StdlibRoot $stdlibRoot -LlvmRoot $llvmRoot -Jobs $Jobs -LinkInputs (@($bridgePreflight.inputPaths) + @($windowsLlvmLink.Inputs)) `
+        -ArchivedInputPaths $stage2ArchivedVerifiers
+    $sharedRuntime = Get-WindowsStageSharedRuntimeReuse -RepositoryRoot $repoRoot -ExactDirectory $stage2ExactDirectory `
+        -Stage2CompilerSha256 $stage2Execution.ArtifactSha256 -CurrentInputs $sharedRuntimeInputs
+}
+if ($sharedExecution -and $stage2SnapshotPath -and $null -eq $sharedRuntime) {
+    throw 'The identical Windows Stage3 image needs the verified prior Stage2 runtime receipt before tests can continue.'
+}
+$managedProof = if ($null -ne $legacyManagedExact) { $legacyManagedExact } elseif ($null -ne $sharedRuntime) { $sharedRuntime.ManagedExact }
+$verifiedManagedFixtures = @()
+$managedStage2Script = Join-Path $PSScriptRoot 'verify-selfhost-stage2.ps1'
+if ($stage2ArchivedVerifiers.ContainsKey($managedStage2Script)) { $managedStage2Script = $stage2ArchivedVerifiers[$managedStage2Script] }
+$expectedManagedFixtures = @(Get-WindowsStageManagedExactFixtures -Stage2Script $managedStage2Script)
+if ($null -ne $sharedRuntime -and $null -ne $managedProof -and
+    ($managedProof.Fixtures -join "`n") -ceq ($expectedManagedFixtures -join "`n") -and
+    (Test-WindowsStageManagedRunnerInputs -Expected $managedProof.InputHashes -Current (Get-WindowsStageManagedRunnerInputs -RepositoryRoot $repoRoot))) {
+    $verifiedManagedFixtures = @($managedProof.Fixtures)
+}
+if ($verifiedManagedFixtures.Count) {
+    Write-Host "[stage3 shared execution] Reuse the Windows Stage2 QUIC frame consumer checks."
+} else {
+    Assert-VerificationCancellationNotRequested
+    & (Join-Path $PSScriptRoot "verify-quic-frame-consumers.ps1") -RepositoryRoot $repoRoot -Jobs 3
+}
+if ($null -eq $sharedRuntime -or -not $verifiedManagedFixtures.Count) {
+    Assert-VerificationCancellationNotRequested
+    & (Join-Path $PSScriptRoot "verify-portable-memory-io-contract.ps1") -RepositoryRoot $repoRoot
+}
+Invoke-Stage3ManagedChecks -VerifiedStage2Fixtures $verifiedManagedFixtures
+if ($verifiedManagedFixtures.Count -and
+    -not (Test-WindowsStageManagedRunnerInputs -Expected $managedProof.InputHashes -Current (Get-WindowsStageManagedRunnerInputs -RepositoryRoot $repoRoot))) {
+    throw "Windows Stage3 managed verification inputs changed during execution."
+}
+$exactPlan = [ordered]@{
+    schemaVersion = 1
+    startedAtUtc = [datetime]::UtcNow.ToString("o")
+    fixturesPerGeneration = $exactFixtures.Count
+    stage2SharesStage3Execution = $sharedExecution
+    stage2ArtifactSha256 = $stage2Execution.ArtifactSha256
+    stage3ArtifactSha256 = $stage3Execution.ArtifactSha256
+    executionSha256 = if ($sameArtifact) { $stage3Execution.ArtifactSha256 } elseif ($sameWindowsImage) { $stage3Execution.ExecutionSha256 } else { "" }
+    generations = @($executionGenerations)
+    stage2RuntimeReceipt = if ($null -ne $sharedRuntime) { $sharedRuntime.ProofPath } else { $null }
+    managedStage2FixturesEligibleForReuse = @($verifiedManagedFixtures)
+}
+$exactPlanPath = Join-Path $exactDirectory "stage3-execution-plan.json"
+[IO.File]::WriteAllText("$exactPlanPath.new", ($exactPlan | ConvertTo-Json -Depth 4))
+[IO.File]::Move("$exactPlanPath.new", $exactPlanPath, $true)
+if ($sharedExecution -and $null -eq $sharedRuntime) {
+    Write-Host "[stage3 shared execution] Stage2 and Stage3 have the same executable image for the common suite. Run it with Stage3."
+}
+foreach ($exactGeneration in $executionGenerations) {
+    Assert-VerificationCancellationNotRequested
+    if ($null -ne $sharedRuntime) {
+        $priorExact = $sharedRuntime.Reports.exact
+        $report = $priorExact.Record
+        $report.label = $exactGeneration.Name
+        $report.compilerSha256 = $exactGeneration.CompilerSha256
+        $report.reusedExecution = [ordered]@{
+            path = $priorExact.Path; sha256 = $priorExact.Sha256
+            compilerSha256 = $stage2Execution.ArtifactSha256; inputSha256 = $sharedRuntimeInputs.InputSha256
+        }
+        Copy-Item -LiteralPath $sharedRuntime.Reports.arguments.Path `
+            -Destination (Join-Path $artifactsDir 'stage3-arguments-runtime-stage3.json') -Force
+        Copy-Item -LiteralPath $sharedRuntime.Reports.ownedArray.Path `
+            -Destination (Join-Path $artifactsDir 'stage3-owned-array-cleanup-stage3.json') -Force
+        Write-VerificationExecutionRecord -Path (Join-Path $exactDirectory 'stage3-batch-results.json') -Record $report
+        Write-Host "[stage3 shared execution] Reuse the Windows Stage2 diagnostics, runtime audits, and $($exactFixtures.Count) exact fixtures."
+        continue
+    }
     Assert-VerificationCancellationNotRequested
     & (Join-Path $PSScriptRoot "verify-selfhost-private-field-diagnostics.ps1") `
         -Compiler $exactGeneration.Compiler `
@@ -733,6 +904,8 @@ foreach ($exactGeneration in @(
     Assert-VerificationCancellationNotRequested
     & (Join-Path $PSScriptRoot "verify-selfhost-trait-ownership-diagnostics.ps1") `
         -Compiler $exactGeneration.Compiler `
+        -StandardLibrary $stdlibRoot `
+        -UseRegressionExpectations `
         -RepositoryRoot $repoRoot
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     Assert-VerificationCancellationNotRequested
@@ -744,6 +917,7 @@ foreach ($exactGeneration in @(
     Assert-VerificationCancellationNotRequested
     & (Join-Path $PSScriptRoot "verify-selfhost-owned-array-cleanup.ps1") `
         -Compiler $exactGeneration.Compiler `
+        -ReuseVerifiedResult `
         -RepositoryRoot $repoRoot `
         -LlvmRoot $llvmRoot
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -761,124 +935,105 @@ foreach ($exactGeneration in @(
     Copy-Item -LiteralPath $cleanupReport `
         -Destination (Join-Path $artifactsDir "stage3-owned-array-cleanup-$($exactGeneration.Name).json") -Force
     Assert-VerificationCancellationNotRequested
-    & (Join-Path $PSScriptRoot "verify-native-exact-fixture-batch.ps1") `
+    & $exactBatchVerifier `
         -Compiler $exactGeneration.Compiler `
         -Label $exactGeneration.Name `
+        -CompilerLinkBridgeProof $CompilerLinkBridgeProof `
         -LlvmRoot $llvmRoot `
         -StdlibRoot $stdlibRoot `
         -RepositoryRoot $repoRoot `
-        -OutputDirectory (Join-Path $artifactsDir "stage3-exact") `
+        -OutputDirectory $exactDirectory `
+        -Fixture $exactFixtures `
         -Jobs $Jobs
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 }
-Assert-VerificationCancellationNotRequested
-& (Join-Path $PSScriptRoot "verify-native-set-intrinsics.ps1") `
-    -Compiler $stage3Path `
-    -Label "stage3-candidate" `
-    -LlvmHome $llvmRoot
-if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-Assert-VerificationCancellationNotRequested
-& (Join-Path $PSScriptRoot "verify-managed-cpu-aes-dispatch.ps1") `
-    -Label "stage3-managed" `
-    -LlvmHome $llvmRoot
-if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-Assert-VerificationCancellationNotRequested
-& (Join-Path $PSScriptRoot "verify-selfhost-cpu-aes-dispatch.ps1") `
-    -CompilerLinkBridgeProof $CompilerLinkBridgeProof `
-    -Compiler $stage3Path `
-    -Label "stage3-candidate" `
-    -LlvmHome $llvmRoot
-if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-Assert-VerificationCancellationNotRequested
-& (Join-Path $PSScriptRoot "verify-cpu-aes-dispatch-differential.ps1") `
-    -CompilerLinkBridgeProof $CompilerLinkBridgeProof `
-    -SelfhostCompiler $stage3Path `
-    -LlvmHome $llvmRoot
-if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-Assert-VerificationCancellationNotRequested
-& (Join-Path $PSScriptRoot "verify-selfhost-static-readonly-array.ps1") `
-    -Compiler $stage3Path `
-    -Label "stage3-candidate" `
-    -LlvmHome $llvmRoot
-if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-Assert-VerificationCancellationNotRequested
-& (Join-Path $PSScriptRoot "verify-selfhost-late-type-sealing.ps1") `
-    -Compiler $stage3Path `
-    -Label "stage3-candidate" `
-    -LlvmHome $llvmRoot
-if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-foreach ($processGeneration in @(
-    [ordered]@{ Name = "stage2"; Compiler = $stage2Path },
-    [ordered]@{ Name = "stage3"; Compiler = $stage3Path }
-)) {
+if ($null -eq $sharedRuntime) {
     Assert-VerificationCancellationNotRequested
-    & (Join-Path $PSScriptRoot "verify-native-process-child-lifecycle.ps1") `
-        -Compiler $processGeneration.Compiler `
-        -Label $processGeneration.Name `
+    & (Join-Path $PSScriptRoot "verify-native-set-intrinsics.ps1") `
+        -Compiler $stage3Path `
+        -Label "stage3-candidate" `
+        -LinkPlan $windowsLlvmLink
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    Assert-VerificationCancellationNotRequested
+    & (Join-Path $PSScriptRoot "verify-managed-cpu-aes-dispatch.ps1") `
+        -Label "stage3-managed" `
+        -LlvmHome $llvmRoot
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    Assert-VerificationCancellationNotRequested
+    & (Join-Path $PSScriptRoot "verify-selfhost-cpu-aes-dispatch.ps1") `
+        -CompilerLinkBridgeProof $CompilerLinkBridgeProof `
+        -Compiler $stage3Path `
+        -Label "stage3-candidate" `
+        -LlvmHome $llvmRoot
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    Assert-VerificationCancellationNotRequested
+    & (Join-Path $PSScriptRoot "verify-cpu-aes-dispatch-differential.ps1") `
+        -CompilerLinkBridgeProof $CompilerLinkBridgeProof `
+        -SelfhostCompiler $stage3Path `
+        -LlvmHome $llvmRoot
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    Assert-VerificationCancellationNotRequested
+    & (Join-Path $PSScriptRoot "verify-selfhost-static-readonly-array.ps1") `
+        -Compiler $stage3Path `
+        -Label "stage3-candidate" `
+        -LinkPlan $windowsLlvmLink
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    Assert-VerificationCancellationNotRequested
+    & (Join-Path $PSScriptRoot "verify-selfhost-late-type-sealing.ps1") `
+        -Compiler $stage3Path `
+        -Label "stage3-candidate" `
+        -LinkPlan $windowsLlvmLink
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    foreach ($processGeneration in $executionGenerations) {
+        Assert-VerificationCancellationNotRequested
+        & (Join-Path $PSScriptRoot "verify-native-process-child-lifecycle.ps1") `
+            -Compiler $processGeneration.Compiler `
+            -Label $processGeneration.Name `
+            -LlvmHome $llvmRoot `
+            -StdlibRoot $stdlibRoot `
+            -RepositoryRoot $repoRoot `
+            -OutputDirectory $artifactsDir `
+            -Jobs $Jobs
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    }
+    Assert-VerificationCancellationNotRequested
+    & (Join-Path $PSScriptRoot "verify-native-quic-endpoint-ownership.ps1") `
+        -Compiler $stage3Path `
+        -Label "stage3-candidate" `
         -LlvmHome $llvmRoot `
         -StdlibRoot $stdlibRoot `
         -RepositoryRoot $repoRoot `
-        -OutputDirectory $artifactsDir `
         -Jobs $Jobs
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-}
-Assert-VerificationCancellationNotRequested
-& (Join-Path $PSScriptRoot "verify-native-quic-endpoint-ownership.ps1") `
-    -Compiler $stage3Path `
-    -Label "stage3-candidate" `
-    -LlvmHome $llvmRoot `
-    -StdlibRoot $stdlibRoot `
-    -RepositoryRoot $repoRoot `
-    -Jobs $Jobs
-if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-Assert-VerificationCancellationNotRequested
-& (Join-Path $PSScriptRoot "verify-selfhost-owned-block-result-diagnostics.ps1") `
-    -Compiler $stage2Path `
-    -RepositoryRoot $repoRoot
-Assert-VerificationCancellationNotRequested
-& (Join-Path $PSScriptRoot "verify-selfhost-owned-block-result-diagnostics.ps1") `
-    -Compiler $stage3Path `
-    -RepositoryRoot $repoRoot
-Assert-VerificationCancellationNotRequested
-& (Join-Path $PSScriptRoot "verify-selfhost-owned-container-rebind-diagnostic.ps1") `
-    -Compiler $stage2Path `
-    -RepositoryRoot $repoRoot
-Assert-VerificationCancellationNotRequested
-& (Join-Path $PSScriptRoot "verify-selfhost-owned-container-rebind-diagnostic.ps1") `
-    -Compiler $stage3Path `
-    -RepositoryRoot $repoRoot
-Assert-VerificationCancellationNotRequested
-& (Join-Path $PSScriptRoot "verify-selfhost-semantic-parity-diagnostics.ps1") `
-    -Compiler $stage2Path `
-    -RepositoryRoot $repoRoot
-Assert-VerificationCancellationNotRequested
-& (Join-Path $PSScriptRoot "verify-selfhost-semantic-parity-diagnostics.ps1") `
-    -Compiler $stage3Path `
-    -RepositoryRoot $repoRoot
-foreach ($diagnosticCompiler in @(
-    [ordered]@{ Name = "stage2"; Path = $stage2Path },
-    [ordered]@{ Name = "stage3"; Path = $stage3Path }
-)) {
-    Assert-VerificationCancellationNotRequested
-    & (Join-Path $PSScriptRoot "verify-selfhost-unresolved-call-diagnostic.ps1") `
-        -Compiler $diagnosticCompiler.Path `
-        -Label $diagnosticCompiler.Name `
-        -RepositoryRoot $repoRoot
-    Assert-VerificationCancellationNotRequested
-    & (Join-Path $PSScriptRoot "verify-selfhost-result-propagation-diagnostics.ps1") `
-        -Compiler $diagnosticCompiler.Path `
-        -Label $diagnosticCompiler.Name `
-        -RepositoryRoot $repoRoot
+    foreach ($diagnosticCheck in @(
+        "verify-selfhost-owned-block-result-diagnostics.ps1",
+        "verify-selfhost-owned-container-rebind-diagnostic.ps1",
+        "verify-selfhost-semantic-parity-diagnostics.ps1"
+    )) {
+        foreach ($generation in $executionGenerations) {
+            Assert-VerificationCancellationNotRequested
+            & (Join-Path $PSScriptRoot $diagnosticCheck) -Compiler $generation.Compiler -RepositoryRoot $repoRoot
+        }
+    }
+    foreach ($diagnosticCompiler in $executionGenerations) {
+        Assert-VerificationCancellationNotRequested
+        & (Join-Path $PSScriptRoot "verify-selfhost-unresolved-call-diagnostic.ps1") `
+            -Compiler $diagnosticCompiler.Compiler `
+            -Label $diagnosticCompiler.Name `
+            -RepositoryRoot $repoRoot
+        Assert-VerificationCancellationNotRequested
+        & (Join-Path $PSScriptRoot "verify-selfhost-result-propagation-diagnostics.ps1") `
+            -Compiler $diagnosticCompiler.Compiler `
+            -Label $diagnosticCompiler.Name `
+            -RepositoryRoot $repoRoot
+    }
 }
 $prepareSources = @(
     (Join-Path $repoRoot "examples\regression\1086-crc32-policy-hasher-instances.slg"),
     (Join-Path $repoRoot "stdlib\std\hash\crc32.slg")
 )
 $prepareOutputs = [System.Collections.Generic.List[string]]::new()
-foreach ($generation in @(
-    [ordered]@{ Name = "stage2"; Compiler = $stage2Path },
-    [ordered]@{ Name = "stage3"; Compiler = $stage3Path }
-)) {
+foreach ($generation in $executionGenerations) {
     $prepareOutput = Join-Path $artifactsDir "$($generation.Name)-check-prepare.txt"
     $prepareError = Join-Path $artifactsDir "$($generation.Name)-check-prepare.err"
     Assert-VerificationCancellationNotRequested
@@ -904,161 +1059,151 @@ foreach ($generation in @(
     }
     $prepareOutputs.Add($prepareSummary)
 }
-if ($prepareOutputs[0] -ne $prepareOutputs[1]) {
+if (-not $sharedExecution -and $prepareOutputs[0] -ne $prepareOutputs[1]) {
     throw "stage-2 and stage-3 semantic prepare summaries differ"
 }
-$socketEndpointOutputs = [System.Collections.Generic.List[string]]::new()
-foreach ($generation in @(
-    [ordered]@{ Name = "stage2"; Compiler = $stage2Path },
-    [ordered]@{ Name = "stage3"; Compiler = $stage3Path }
-)) {
-    $socketExecutable = Join-Path $artifactsDir "$($generation.Name)-check-socket-endpoint-observation.exe"
-    $socketLlvm = $socketExecutable + ".ll"
-    $socketOutput = Join-Path $artifactsDir "$($generation.Name)-check-socket-endpoint-observation.stdout.txt"
-    $socketError = Join-Path $artifactsDir "$($generation.Name)-check-socket-endpoint-observation.stderr.txt"
-    Remove-Item -LiteralPath $socketExecutable, $socketLlvm, $socketOutput, $socketError -ErrorAction SilentlyContinue
-    Assert-VerificationCancellationNotRequested
-    $socketBuild = Start-Process `
-        -FilePath $generation.Compiler `
-        -ArgumentList @(
-            "build", $socketEndpointObservationSource,
-            "-o", $socketExecutable,
-            "--target", "windows-x64",
-            "--llvm", $llvmRoot,
-            "--stdlib", $stdlibRoot,
-            "--jobs", $Jobs.ToString([System.Globalization.CultureInfo]::InvariantCulture),
-            "-O1", "--keep-temps") `
-        -RedirectStandardOutput $socketOutput `
-        -RedirectStandardError $socketError `
-        -WindowStyle Hidden `
-        -PassThru
-    Wait-VerificationProcess $socketBuild "$($generation.Name) socket endpoint observation build"
-    if ($socketBuild.ExitCode -ne 0) {
-        throw "$($generation.Name) socket endpoint observation build failed.`n$([System.IO.File]::ReadAllText($socketError))"
+if ($null -eq $sharedRuntime) {
+    $socketEndpointOutputs = [System.Collections.Generic.List[string]]::new()
+    foreach ($generation in $executionGenerations) {
+        $socketExecutable = Join-Path $artifactsDir "$($generation.Name)-check-socket-endpoint-observation.exe"
+        $socketLlvm = $socketExecutable + ".ll"
+        $socketOutput = Join-Path $artifactsDir "$($generation.Name)-check-socket-endpoint-observation.stdout.txt"
+        $socketError = Join-Path $artifactsDir "$($generation.Name)-check-socket-endpoint-observation.stderr.txt"
+        Remove-Item -LiteralPath $socketExecutable, $socketLlvm, $socketOutput, $socketError -ErrorAction SilentlyContinue
+        Assert-VerificationCancellationNotRequested
+        $socketBuild = Start-Process `
+            -FilePath $generation.Compiler `
+            -ArgumentList @(
+                "build", $socketEndpointObservationSource,
+                "-o", $socketExecutable,
+                "--target", "windows-x64",
+                "--llvm", $llvmRoot,
+                "--stdlib", $stdlibRoot,
+                "--jobs", $Jobs.ToString([System.Globalization.CultureInfo]::InvariantCulture),
+                "-O1", "--keep-temps") `
+            -RedirectStandardOutput $socketOutput `
+            -RedirectStandardError $socketError `
+            -WindowStyle Hidden `
+            -PassThru
+        Wait-VerificationProcess $socketBuild "$($generation.Name) socket endpoint observation build"
+        if ($socketBuild.ExitCode -ne 0) {
+            throw "$($generation.Name) socket endpoint observation build failed.`n$([System.IO.File]::ReadAllText($socketError))"
+        }
+        if (-not (Test-Path $socketLlvm) -or -not (Test-Path $socketExecutable)) {
+            throw "$($generation.Name) socket endpoint observation artifacts are incomplete"
+        }
+        Assert-VerificationCancellationNotRequested
+        & $llvmAsPath $socketLlvm -o ([System.IO.Path]::ChangeExtension($socketExecutable, ".bc"))
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        Assert-VerificationCancellationNotRequested
+        $socketRun = Invoke-VerificationProcessCapture `
+            -FilePath $socketExecutable `
+            -Description "$($generation.Name) socket endpoint observation executable"
+        $socketActual = $socketRun.Stdout.TrimEnd("`r", "`n")
+        if ($socketRun.ExitCode -ne 0 -or $socketActual -ne "socket-endpoints=ok") {
+            throw "$($generation.Name) socket endpoint observation execution failed: '$socketActual'"
+        }
+        $socketEndpointOutputs.Add($socketActual)
     }
-    if (-not (Test-Path $socketLlvm) -or -not (Test-Path $socketExecutable)) {
-        throw "$($generation.Name) socket endpoint observation artifacts are incomplete"
+    if (-not $sharedExecution -and $socketEndpointOutputs[0] -ne $socketEndpointOutputs[1]) {
+        throw "stage-2 and stage-3 socket endpoint observation results differ"
     }
-    Assert-VerificationCancellationNotRequested
-    & $llvmAsPath $socketLlvm -o ([System.IO.Path]::ChangeExtension($socketExecutable, ".bc"))
-    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-    Assert-VerificationCancellationNotRequested
-    $socketRun = Invoke-VerificationProcessCapture `
-        -FilePath $socketExecutable `
-        -Description "$($generation.Name) socket endpoint observation executable"
-    $socketActual = $socketRun.Stdout.TrimEnd("`r", "`n")
-    if ($socketRun.ExitCode -ne 0 -or $socketActual -ne "socket-endpoints=ok") {
-        throw "$($generation.Name) socket endpoint observation execution failed: '$socketActual'"
+    $socketNoDelayExpectedText = [System.IO.File]::ReadAllText($socketNoDelayExpected).Replace("`r`n", "`n").TrimEnd("`n")
+    $socketNoDelayOutputs = [System.Collections.Generic.List[string]]::new()
+    foreach ($generation in $executionGenerations) {
+        $socketNoDelayExecutable = Join-Path $artifactsDir "$($generation.Name)-check-socket-no-delay.exe"
+        $socketNoDelayLlvm = $socketNoDelayExecutable + ".ll"
+        $socketNoDelayOutput = Join-Path $artifactsDir "$($generation.Name)-check-socket-no-delay.stdout.txt"
+        $socketNoDelayError = Join-Path $artifactsDir "$($generation.Name)-check-socket-no-delay.stderr.txt"
+        Remove-Item -LiteralPath $socketNoDelayExecutable, $socketNoDelayLlvm, $socketNoDelayOutput, $socketNoDelayError -ErrorAction SilentlyContinue
+        Assert-VerificationCancellationNotRequested
+        $socketNoDelayBuild = Start-Process `
+            -FilePath $generation.Compiler `
+            -ArgumentList @(
+                "build", $socketNoDelaySource,
+                "-o", $socketNoDelayExecutable,
+                "--target", "windows-x64",
+                "--llvm", $llvmRoot,
+                "--stdlib", $stdlibRoot,
+                "--jobs", $Jobs.ToString([System.Globalization.CultureInfo]::InvariantCulture),
+                "-O1", "--keep-temps") `
+            -RedirectStandardOutput $socketNoDelayOutput `
+            -RedirectStandardError $socketNoDelayError `
+            -WindowStyle Hidden `
+            -PassThru
+        Wait-VerificationProcess $socketNoDelayBuild "$($generation.Name) socket no-delay build"
+        if ($socketNoDelayBuild.ExitCode -ne 0) {
+            throw "$($generation.Name) socket no-delay build failed.`n$([System.IO.File]::ReadAllText($socketNoDelayError))"
+        }
+        if (-not (Test-Path $socketNoDelayLlvm) -or -not (Test-Path $socketNoDelayExecutable)) {
+            throw "$($generation.Name) socket no-delay artifacts are incomplete"
+        }
+        Assert-VerificationCancellationNotRequested
+        & $llvmAsPath $socketNoDelayLlvm -o ([System.IO.Path]::ChangeExtension($socketNoDelayExecutable, ".bc"))
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        Assert-VerificationCancellationNotRequested
+        $socketNoDelayRun = Invoke-VerificationProcessCapture `
+            -FilePath $socketNoDelayExecutable `
+            -Description "$($generation.Name) socket no-delay executable"
+        $socketNoDelayActual = $socketNoDelayRun.Stdout.Replace("`r`n", "`n").TrimEnd("`n")
+        if ($socketNoDelayRun.ExitCode -ne 0 -or $socketNoDelayActual -ne $socketNoDelayExpectedText) {
+            throw "$($generation.Name) socket no-delay execution failed: '$socketNoDelayActual'"
+        }
+        $socketNoDelayOutputs.Add($socketNoDelayActual)
     }
-    $socketEndpointOutputs.Add($socketActual)
-}
-if ($socketEndpointOutputs[0] -ne $socketEndpointOutputs[1]) {
-    throw "stage-2 and stage-3 socket endpoint observation results differ"
-}
-$socketNoDelayExpectedText = [System.IO.File]::ReadAllText($socketNoDelayExpected).Replace("`r`n", "`n").TrimEnd("`n")
-$socketNoDelayOutputs = [System.Collections.Generic.List[string]]::new()
-foreach ($generation in @(
-    [ordered]@{ Name = "stage2"; Compiler = $stage2Path },
-    [ordered]@{ Name = "stage3"; Compiler = $stage3Path }
-)) {
-    $socketNoDelayExecutable = Join-Path $artifactsDir "$($generation.Name)-check-socket-no-delay.exe"
-    $socketNoDelayLlvm = $socketNoDelayExecutable + ".ll"
-    $socketNoDelayOutput = Join-Path $artifactsDir "$($generation.Name)-check-socket-no-delay.stdout.txt"
-    $socketNoDelayError = Join-Path $artifactsDir "$($generation.Name)-check-socket-no-delay.stderr.txt"
-    Remove-Item -LiteralPath $socketNoDelayExecutable, $socketNoDelayLlvm, $socketNoDelayOutput, $socketNoDelayError -ErrorAction SilentlyContinue
-    Assert-VerificationCancellationNotRequested
-    $socketNoDelayBuild = Start-Process `
-        -FilePath $generation.Compiler `
-        -ArgumentList @(
-            "build", $socketNoDelaySource,
-            "-o", $socketNoDelayExecutable,
-            "--target", "windows-x64",
-            "--llvm", $llvmRoot,
-            "--stdlib", $stdlibRoot,
-            "--jobs", $Jobs.ToString([System.Globalization.CultureInfo]::InvariantCulture),
-            "-O1", "--keep-temps") `
-        -RedirectStandardOutput $socketNoDelayOutput `
-        -RedirectStandardError $socketNoDelayError `
-        -WindowStyle Hidden `
-        -PassThru
-    Wait-VerificationProcess $socketNoDelayBuild "$($generation.Name) socket no-delay build"
-    if ($socketNoDelayBuild.ExitCode -ne 0) {
-        throw "$($generation.Name) socket no-delay build failed.`n$([System.IO.File]::ReadAllText($socketNoDelayError))"
+    if (-not $sharedExecution -and $socketNoDelayOutputs[0] -ne $socketNoDelayOutputs[1]) {
+        throw "stage-2 and stage-3 socket no-delay results differ"
     }
-    if (-not (Test-Path $socketNoDelayLlvm) -or -not (Test-Path $socketNoDelayExecutable)) {
-        throw "$($generation.Name) socket no-delay artifacts are incomplete"
+    foreach ($generation in $executionGenerations) {
+        Assert-VerificationCancellationNotRequested
+        & (Join-Path $PSScriptRoot "verify-native-socket-timeouts.ps1") `
+            -Compiler $generation.Compiler `
+            -Label $generation.Name `
+            -Platform windows `
+            -LlvmRoot $llvmRoot `
+            -StdlibRoot $stdlibRoot `
+            -RepositoryRoot $repoRoot `
+            -OutputDirectory $artifactsDir `
+            -Jobs $Jobs
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        Assert-VerificationCancellationNotRequested
+        & (Join-Path $PSScriptRoot "verify-native-mutable-parameter-indexing-batch.ps1") `
+            -Compiler $generation.Compiler `
+            -Label $generation.Name `
+            -Platform windows `
+            -LlvmRoot $llvmRoot `
+            -StdlibRoot $stdlibRoot `
+            -RepositoryRoot $repoRoot `
+            -OutputDirectory $artifactsDir `
+            -Jobs $Jobs
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        Assert-VerificationCancellationNotRequested
+        & (Join-Path $PSScriptRoot "verify-native-interpolation-reference-arguments.ps1") `
+            -Compiler $generation.Compiler `
+            -Label $generation.Name `
+            -Platform windows `
+            -LlvmRoot $llvmRoot `
+            -StdlibRoot $stdlibRoot `
+            -RepositoryRoot $repoRoot `
+            -OutputDirectory $artifactsDir `
+            -Jobs $Jobs
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        Assert-VerificationCancellationNotRequested
+        & (Join-Path $PSScriptRoot "verify-native-projected-reference-places.ps1") `
+            -Compiler $generation.Compiler `
+            -Label $generation.Name `
+            -Platform windows `
+            -LlvmRoot $llvmRoot `
+            -StdlibRoot $stdlibRoot `
+            -RepositoryRoot $repoRoot `
+            -OutputDirectory $artifactsDir `
+            -Jobs $Jobs
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     }
-    Assert-VerificationCancellationNotRequested
-    & $llvmAsPath $socketNoDelayLlvm -o ([System.IO.Path]::ChangeExtension($socketNoDelayExecutable, ".bc"))
-    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-    Assert-VerificationCancellationNotRequested
-    $socketNoDelayRun = Invoke-VerificationProcessCapture `
-        -FilePath $socketNoDelayExecutable `
-        -Description "$($generation.Name) socket no-delay executable"
-    $socketNoDelayActual = $socketNoDelayRun.Stdout.Replace("`r`n", "`n").TrimEnd("`n")
-    if ($socketNoDelayRun.ExitCode -ne 0 -or $socketNoDelayActual -ne $socketNoDelayExpectedText) {
-        throw "$($generation.Name) socket no-delay execution failed: '$socketNoDelayActual'"
-    }
-    $socketNoDelayOutputs.Add($socketNoDelayActual)
-}
-if ($socketNoDelayOutputs[0] -ne $socketNoDelayOutputs[1]) {
-    throw "stage-2 and stage-3 socket no-delay results differ"
-}
-foreach ($generation in @(
-    [ordered]@{ Name = "stage2"; Compiler = $stage2Path },
-    [ordered]@{ Name = "stage3"; Compiler = $stage3Path }
-)) {
-    Assert-VerificationCancellationNotRequested
-    & (Join-Path $PSScriptRoot "verify-native-socket-timeouts.ps1") `
-        -Compiler $generation.Compiler `
-        -Label $generation.Name `
-        -Platform windows `
-        -LlvmRoot $llvmRoot `
-        -StdlibRoot $stdlibRoot `
-        -RepositoryRoot $repoRoot `
-        -OutputDirectory $artifactsDir `
-        -Jobs $Jobs
-    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-    Assert-VerificationCancellationNotRequested
-    & (Join-Path $PSScriptRoot "verify-native-mutable-parameter-indexing-batch.ps1") `
-        -Compiler $generation.Compiler `
-        -Label $generation.Name `
-        -Platform windows `
-        -LlvmRoot $llvmRoot `
-        -StdlibRoot $stdlibRoot `
-        -RepositoryRoot $repoRoot `
-        -OutputDirectory $artifactsDir `
-        -Jobs $Jobs
-    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-    Assert-VerificationCancellationNotRequested
-    & (Join-Path $PSScriptRoot "verify-native-interpolation-reference-arguments.ps1") `
-        -Compiler $generation.Compiler `
-        -Label $generation.Name `
-        -Platform windows `
-        -LlvmRoot $llvmRoot `
-        -StdlibRoot $stdlibRoot `
-        -RepositoryRoot $repoRoot `
-        -OutputDirectory $artifactsDir `
-        -Jobs $Jobs
-    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-    Assert-VerificationCancellationNotRequested
-    & (Join-Path $PSScriptRoot "verify-native-projected-reference-places.ps1") `
-        -Compiler $generation.Compiler `
-        -Label $generation.Name `
-        -Platform windows `
-        -LlvmRoot $llvmRoot `
-        -StdlibRoot $stdlibRoot `
-        -RepositoryRoot $repoRoot `
-        -OutputDirectory $artifactsDir `
-        -Jobs $Jobs
-    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 }
 $timeExpected = [System.IO.File]::ReadAllText($timeCheckedArithmeticExpected).Replace("`r`n", "`n").TrimEnd("`n")
 $timeOutputs = [System.Collections.Generic.List[string]]::new()
-foreach ($generation in @(
-    [ordered]@{ Name = "stage2"; Compiler = $stage2Path },
-    [ordered]@{ Name = "stage3"; Compiler = $stage3Path }
-)) {
+foreach ($generation in $executionGenerations) {
     $timeExecutable = Join-Path $artifactsDir "$($generation.Name)-check-time-arithmetic.exe"
     $timeLlvm = $timeExecutable + ".ll"
     $timeOutput = Join-Path $artifactsDir "$($generation.Name)-check-time-arithmetic.stdout.txt"
@@ -1099,14 +1244,11 @@ foreach ($generation in @(
     }
     $timeOutputs.Add($timeActual)
 }
-if ($timeOutputs[0] -ne $timeOutputs[1]) {
+if (-not $sharedExecution -and $timeOutputs[0] -ne $timeOutputs[1]) {
     throw "stage-2 and stage-3 time arithmetic results differ"
 }
 $publicStdlibOutputs = [System.Collections.Generic.List[string]]::new()
-foreach ($generation in @(
-    [ordered]@{ Name = "stage2"; Compiler = $stage2Path },
-    [ordered]@{ Name = "stage3"; Compiler = $stage3Path }
-)) {
+foreach ($generation in $executionGenerations) {
     $publicStdlibOutput = Join-Path $artifactsDir "$($generation.Name)-check-public-stdlib.ll"
     $publicStdlibError = Join-Path $artifactsDir "$($generation.Name)-check-public-stdlib.err"
     Assert-VerificationCancellationNotRequested
@@ -1131,51 +1273,69 @@ foreach ($generation in @(
     }
     $publicStdlibOutputs.Add((Get-NormalizedHash $publicStdlibOutput))
 }
-if ($publicStdlibOutputs[0] -ne $publicStdlibOutputs[1]) {
+if (-not $sharedExecution -and $publicStdlibOutputs[0] -ne $publicStdlibOutputs[1]) {
     throw "stage-2 and stage-3 public stdlib source-root LLVM differs"
 }
-$resultPropagationExecutable = Join-Path $artifactsDir "stage3-check-result-propagation-control.exe"
-$resultPropagationOutput = Join-Path $artifactsDir "stage3-check-result-propagation-control.stdout.txt"
-$resultPropagationError = Join-Path $artifactsDir "stage3-check-result-propagation-control.stderr.txt"
-Assert-VerificationCancellationNotRequested
-$resultPropagationBuild = Start-Process `
-    -FilePath $stage3Path `
-    -ArgumentList @(
-        "build", $resultPropagationControlSource,
-        "-o", $resultPropagationExecutable,
-        "--target", "windows-x64",
-        "--llvm", $llvmRoot,
-        "--stdlib", $stdlibRoot,
-        "--jobs", $Jobs.ToString([System.Globalization.CultureInfo]::InvariantCulture),
-        "-O1", "--keep-temps") `
-    -RedirectStandardOutput $resultPropagationOutput `
-    -RedirectStandardError $resultPropagationError `
-    -PassThru `
-    -WindowStyle Hidden
-Wait-VerificationProcess $resultPropagationBuild "stage3 Result propagation control build"
-if ($resultPropagationBuild.ExitCode -ne 0) {
-    throw "stage-3 Result propagation control build failed.`n$([System.IO.File]::ReadAllText($resultPropagationError))"
+if ($sharedExecution -and (
+    (Get-FileHash -LiteralPath $stage2Path -Algorithm SHA256).Hash -cne $stage2Execution.ArtifactSha256 -or
+    (Get-FileHash -LiteralPath $stage3Path -Algorithm SHA256).Hash -cne $stage3Execution.ArtifactSha256)) {
+    throw "Stage2 or Stage3 executable changed during shared verification"
 }
-Assert-VerificationCancellationNotRequested
-& $llvmAsPath ($resultPropagationExecutable + ".ll") -o ([System.IO.Path]::ChangeExtension($resultPropagationExecutable, ".bc"))
-if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-Assert-VerificationCancellationNotRequested
-$resultPropagationRun = Invoke-VerificationProcessCapture `
-    -FilePath $resultPropagationExecutable `
-    -Description "stage3 Result propagation control executable"
-$resultPropagationActual = $resultPropagationRun.Stdout.TrimEnd("`r", "`n")
-if ($resultPropagationRun.ExitCode -ne 0 -or $resultPropagationActual -ne "quic-endpoint=ok") {
-    throw "stage-3 Result propagation control-order execution failed: expected 'quic-endpoint=ok', actual '$resultPropagationActual'"
+if ($null -eq $sharedRuntime) {
+    $resultPropagationExecutable = Join-Path $artifactsDir "stage3-check-result-propagation-control.exe"
+    $resultPropagationOutput = Join-Path $artifactsDir "stage3-check-result-propagation-control.stdout.txt"
+    $resultPropagationError = Join-Path $artifactsDir "stage3-check-result-propagation-control.stderr.txt"
+    Assert-VerificationCancellationNotRequested
+    $resultPropagationBuild = Start-Process `
+        -FilePath $stage3Path `
+        -ArgumentList @(
+            "build", $resultPropagationControlSource,
+            "-o", $resultPropagationExecutable,
+            "--target", "windows-x64",
+            "--llvm", $llvmRoot,
+            "--stdlib", $stdlibRoot,
+            "--jobs", $Jobs.ToString([System.Globalization.CultureInfo]::InvariantCulture),
+            "-O1", "--keep-temps") `
+        -RedirectStandardOutput $resultPropagationOutput `
+        -RedirectStandardError $resultPropagationError `
+        -PassThru `
+        -WindowStyle Hidden
+    Wait-VerificationProcess $resultPropagationBuild "stage3 Result propagation control build"
+    if ($resultPropagationBuild.ExitCode -ne 0) {
+        throw "stage-3 Result propagation control build failed.`n$([System.IO.File]::ReadAllText($resultPropagationError))"
+    }
+    Assert-VerificationCancellationNotRequested
+    & $llvmAsPath ($resultPropagationExecutable + ".ll") -o ([System.IO.Path]::ChangeExtension($resultPropagationExecutable, ".bc"))
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    Assert-VerificationCancellationNotRequested
+    $resultPropagationRun = Invoke-VerificationProcessCapture `
+        -FilePath $resultPropagationExecutable `
+        -Description "stage3 Result propagation control executable"
+    $resultPropagationActual = $resultPropagationRun.Stdout.TrimEnd("`r", "`n")
+    if ($resultPropagationRun.ExitCode -ne 0 -or $resultPropagationActual -ne "quic-endpoint=ok") {
+        throw "stage-3 Result propagation control-order execution failed: expected 'quic-endpoint=ok', actual '$resultPropagationActual'"
+    }
+    Assert-VerificationCancellationNotRequested
+    & (Join-Path $PSScriptRoot "verify-native-source-style.ps1") -Compiler $stage3Path
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    Assert-VerificationCancellationNotRequested
+    & (Join-Path $PSScriptRoot "verify-native-cli-format.ps1") -Compiler $stage3Path
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    Assert-VerificationCancellationNotRequested
+    & (Join-Path $PSScriptRoot "verify-native-binary-codecs.ps1") -Compiler $stage3Path -LlvmHome $llvmRoot
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 }
-Assert-VerificationCancellationNotRequested
-& (Join-Path $PSScriptRoot "verify-native-source-style.ps1") -Compiler $stage3Path
-if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-Assert-VerificationCancellationNotRequested
-& (Join-Path $PSScriptRoot "verify-native-cli-format.ps1") -Compiler $stage3Path
-if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-Assert-VerificationCancellationNotRequested
-& (Join-Path $PSScriptRoot "verify-native-binary-codecs.ps1") -Compiler $stage3Path -LlvmHome $llvmRoot
-if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+if ($null -ne $sharedRuntime) {
+    $sharedRuntimeEnd = Get-WindowsStageSharedRuntimeInputs -RepositoryRoot $repoRoot -Compiler $stage3Path `
+        -StdlibRoot $stdlibRoot -LlvmRoot $llvmRoot -Jobs $Jobs -LinkInputs (@($bridgePreflight.inputPaths) + @($windowsLlvmLink.Inputs)) `
+        -ArchivedInputPaths $stage2ArchivedVerifiers
+    $confirmedReuse = Get-WindowsStageSharedRuntimeReuse -RepositoryRoot $repoRoot -ExactDirectory $stage2ExactDirectory `
+        -Stage2CompilerSha256 $stage2Execution.ArtifactSha256 -CurrentInputs $sharedRuntimeEnd
+    if ($sharedRuntimeEnd.CompilerSha256 -cne $stage3Execution.ArtifactSha256 -or
+        $sharedRuntimeEnd.InputSha256 -cne $sharedRuntimeInputs.InputSha256 -or $null -eq $confirmedReuse) {
+        throw 'Windows Stage2 shared runtime evidence changed during Stage3 verification.'
+    }
+}
 Assert-InputFingerprintStable `
     -ExpectedFingerprint ([System.IO.File]::ReadAllText($stage3CandidateFingerprintPath)) `
     -CurrentFingerprint (Get-Stage3CandidateInputFingerprint) `

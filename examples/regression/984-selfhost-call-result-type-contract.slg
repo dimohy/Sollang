@@ -2,13 +2,13 @@ import sollang.compiler.ir.typed as typedIr
 
 main {
     [
-        """
-        highNibble value: UInt8 -> UInt16 => UInt16(value) / 16
+    """
+    highNibble value: UInt8 -> UInt16 => UInt16(value) / 16
 
-        main {
-            255 -> highNibble -> println
-        }
-        """; ~
+    main {
+        255 -> highNibble -> println
+    }
+    """; ~
     ] -> typedIr.lower => ir
     -1 => functionTypeId!
     -1 => callTypeId!
@@ -18,17 +18,17 @@ main {
         ir[index!] => node
         node.kind == 0 and node.symbol == 0 -> if { node.typeId => functionTypeId! }
         node.kind == 6 and node.symbol == 0 -> if { node.typeId => callTypeId! }
-        (node.kind == 8 and node.operand0 >= 0 and node.operand1 >= 0)
+        node.kind == 8 and node.operand0 >= 0 and node.operand1 >= 0
             -> if {
-            (node.typeId == ir[node.operand0].typeId and node.typeId == ir[node.operand1].typeId)
-                -> if { true => binaryWidthContract! }
-        }
+                node.typeId == ir[node.operand0].typeId and node.typeId == ir[node.operand1].typeId
+                    -> if { true => binaryWidthContract! }
+            }
         index! + 1 => index!
     }
-    (functionTypeId! >= 0 and functionTypeId! == callTypeId! and binaryWidthContract!)
+    functionTypeId! >= 0 and functionTypeId! == callTypeId! and binaryWidthContract!
         -> if {
-        "call-result-type-contract=true"
-    } else {
-        "call-result-type-contract=false"
-    } -> println
+            "call-result-type-contract=true"
+        } else {
+            "call-result-type-contract=false"
+        } -> println
 }

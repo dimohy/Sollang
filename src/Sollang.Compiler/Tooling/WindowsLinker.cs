@@ -76,11 +76,15 @@ internal sealed class WindowsLinker(LlvmToolchain toolchain)
         var bitcodePath = Path.Combine(workDir, outputName + ".partition-input.bc");
         var partitionPrefix = Path.Combine(workDir, outputName + ".partition.bc");
 
-        // Optimize across function boundaries before splitting the module;
-        // isolated partitions cannot recover those interprocedural opportunities.
+        // O1 runs IR optimization on the parallel partitions. O2 and O3 also
+        // optimize the whole module before splitting to expose interprocedural work.
+        string[] preparationOnlyArguments = optimizationLevel == "-O1"
+            ? PolicyArguments(WindowsLinkPolicy.BitcodePreparationOnlyArguments())
+            : [];
         Run(toolchain.Clang,
         [
             .. PolicyArguments(WindowsLinkPolicy.BitcodeArguments(), optimizationLevel),
+            .. preparationOnlyArguments,
             "-c", llPath, "-o", bitcodePath
         ]);
         Run(toolchain.LlvmSplit,

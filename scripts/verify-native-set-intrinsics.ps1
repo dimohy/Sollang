@@ -5,25 +5,23 @@ param(
     [Parameter(Mandatory)]
     [ValidatePattern('^[a-z0-9-]+$')]
     [string]$Label,
-    [string]$LlvmHome = ""
+    [Parameter(Mandatory)]
+    [hashtable]$LinkPlan
 )
 
 $ErrorActionPreference = "Stop"
 Set-StrictMode -Version Latest
 . (Join-Path $PSScriptRoot "verification-process.ps1")
+. (Join-Path $PSScriptRoot "selfhost-windows-llvm-link.ps1")
 
 $repoRoot = Split-Path -Parent $PSScriptRoot
-if ([string]::IsNullOrWhiteSpace($LlvmHome)) {
-    $LlvmHome = Join-Path $repoRoot ".tools\llvm-22.1.8"
-}
 $Compiler = [System.IO.Path]::GetFullPath($Compiler)
-$LlvmHome = [System.IO.Path]::GetFullPath($LlvmHome)
-$llvmAs = Join-Path $LlvmHome "bin\llvm-as.exe"
-$clang = Join-Path $LlvmHome "bin\clang.exe"
+$llvmAs = Join-Path $LinkPlan.LlvmRoot "bin\llvm-as.exe"
+$stdlibRoot = Join-Path $repoRoot "stdlib"
 $source = Join-Path $repoRoot "examples\regression\854-set-key-only.slg"
 $expectedPath = Join-Path $repoRoot "examples\regression\expected\854-set-key-only.stdout.txt"
 $forbiddenPath = Join-Path $repoRoot "examples\regression\expected\854-set-key-only.selfhost.llvm.not-contains.txt"
-foreach ($required in @($Compiler, $llvmAs, $clang, $source, $expectedPath, $forbiddenPath)) {
+foreach ($required in @($Compiler, $llvmAs, $source, $expectedPath, $forbiddenPath)) {
     if (-not (Test-Path -LiteralPath $required -PathType Leaf)) {
         throw "native Set intrinsic dependency is missing: $required"
     }
@@ -37,21 +35,12 @@ $executablePath = Join-Path $artifacts "$Label.exe"
 $errorPath = Join-Path $artifacts "$Label.err"
 Remove-Item -LiteralPath $llvmPath, $bitcodePath, $executablePath, $errorPath -ErrorAction SilentlyContinue
 
-$compile = Start-Process `
+Invoke-VerificationProcessToFile `
     -FilePath $Compiler `
-    -ArgumentList @("windows", $source) `
-    -WorkingDirectory $repoRoot `
-    -RedirectStandardOutput $llvmPath `
-    -RedirectStandardError $errorPath `
-    -WindowStyle Hidden `
-    -PassThru
-Wait-VerificationProcess $compile "$Label Set intrinsic compiler emission"
-if ($compile.ExitCode -ne 0) {
-    $details = if (Test-Path -LiteralPath $errorPath) {
-        [System.IO.File]::ReadAllText($errorPath)
-    } else { "" }
-    throw "$Label compiler failed Set intrinsic emission with exit code $($compile.ExitCode).`n$details"
-}
+    -ArgumentList @("windows-stdlib", ('"{0}"' -f $stdlibRoot), ('"{0}"' -f $source)) `
+    -Description "$Label Set intrinsic compiler emission" `
+    -OutputPath $llvmPath `
+    -ErrorPath $errorPath
 $missingLlvm = -not (Test-Path -LiteralPath $llvmPath -PathType Leaf)
 if (-not $missingLlvm) {
     $missingLlvm = (Get-Item -LiteralPath $llvmPath).Length -eq 0
@@ -76,8 +65,7 @@ foreach ($pattern in $forbiddenPatterns) {
 if (-not $?) { throw "$Label LLVM direct-call closure verification failed" }
 & $llvmAs $llvmPath -o $bitcodePath
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-& $clang -Wno-override-module $llvmPath -O1 -o $executablePath -lws2_32 -lshell32 -lbcrypt
-if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+Invoke-SelfhostWindowsLlvmLink -LinkPlan $LinkPlan -LlvmPath $llvmPath -ExecutablePath $executablePath -Optimization '-O1'
 
 $run = Invoke-VerificationProcessCapture `
     -FilePath $executablePath `

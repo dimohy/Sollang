@@ -63,6 +63,20 @@ class LlvmObservationTests(unittest.TestCase):
         self.assertEqual(result["status"], "failed")
         self.assertTrue(all(not c["passed"] for c in result["checks"]))
 
+    def test_pattern_requires_the_same_value_and_rejects_mixed_predicates(self):
+        case = self.data["fixtures"][0]
+        case["checks"] = [{"id": "same-value", "pattern": r"(?m)^(%v\d+) \1$", "expected": True}]
+        self.save(self.contract, self.data)
+        self.llvm.write_text("%v41 %v41\n", encoding="utf-8", newline="\n")
+        proof, _, _ = self.proof()
+        self.assertEqual(evidence.verify_proof(self.root, self.contract, proof)["fixtures"],
+                         {"fixture": {"same-value": True}})
+        self.llvm.write_text("%v41 %v42\n", encoding="utf-8", newline="\n")
+        self.assertEqual(evidence.observe(self.root, self.contract, "fixture", self.llvm, self.compiler)["status"], "failed")
+        case["checks"][0]["text"] = "%v41"
+        with self.assertRaisesRegex(ValueError, "LLVM_OBSERVATION_CHECK_INVALID"):
+            evidence.contract_cases(self.root, self.data)
+
     def test_contract_rejects_type_coercion_duplicates_and_path_escape(self):
         for change in ("string-bool", "duplicate", "escape"):
             with self.subTest(change=change):

@@ -203,7 +203,94 @@ heapExpression nodeIndex: Int, frame: Int, source: Text, prepared: ref semanticC
     false
 }
 
-public build frameAst: Int, source: Text, prepared: ref semanticContext.SemanticSnapshot, facts: ref expressionTypes.ExpressionTypeIdSet, sourceModule: Int, indexed: ref sourceIndex.SourceIndex, units: ref sourceUnits.UnitPlan -> Result<FramePlan, Error> {
+hasLocalFunctions frameAst: Int, astStart: Int, indexed: ref sourceIndex.SourceIndex, prepared: ref semanticContext.SemanticSnapshot -> Bool {
+    prepared.package.nodes[astStart + frameAst] => frame
+    frame.parent >= 0 and indexed.frameOwner[frame.parent] >= 0
+        -> if { true -> return }
+    frame.start + frame.length => frameEnd
+    frameAst + 1 => index!
+    index! < indexed.astCount and prepared.package.nodes[astStart + index!].start < frameEnd
+        -> while {
+            index! == indexed.frameOwner[index!] -> if {
+                prepared.package.nodes[astStart + index!].parent => enclosing
+                enclosing >= 0 and indexed.frameOwner[enclosing] == frameAst
+                    -> if { true -> return }
+            }
+            index! + 1 => index!
+        }
+    false
+}
+
+localRecordStorage binding: Int, literal: Int, source: Text, prepared: ref semanticContext.SemanticSnapshot, facts: ref expressionTypes.ExpressionTypeIdSet, ownedTypes: ref [Bool; ~], typeSizes: ref [Int; ~], sourceModule: Int, indexed: ref sourceIndex.SourceIndex, units: ref sourceUnits.UnitPlan -> Option<placement.Candidate> {
+    prepared.package.ranges[sourceModule] => range
+    prepared.package.nodes[range.astStart + literal].kind != 39
+        -> if { Option<placement.Candidate>.None -> return }
+    -1 => ownerType!
+    facts.expressions -> each expression {
+        expression.sourceModule == sourceModule and expression.astNode == literal and expression.status == 0
+            -> if { expression.typeId => ownerType! }
+    }
+    ownerType! < 0 or ownerType! >= (facts.types -> len)
+        -> if { Option<placement.Candidate>.None -> return }
+    prepared -> semanticContext.nominalTypeIsOwnedResource(facts.types[ownerType!])
+        -> if { Option<placement.Candidate>.None -> return }
+
+    -1 => ownedField!
+    0 => fieldIndex!
+    fieldIndex! < (facts.fields -> len) -> while {
+        facts.fields[fieldIndex!] => field
+        field.ownerType == ownerType! and field.status == 0 and field.fieldType >= 0
+            and field.fieldType < (ownedTypes -> len) and ownedTypes[field.fieldType]
+            -> if {
+                ownedField! >= 0 -> if { Option<placement.Candidate>.None -> return }
+                fieldIndex! => ownedField!
+            }
+        fieldIndex! + 1 => fieldIndex!
+    }
+    ownedField! < 0 -> if { Option<placement.Candidate>.None -> return }
+    facts.fields[ownedField!] => field
+    facts.types[field.fieldType] => array
+    array.kind != 4 or array.length <= 0 or array.first < 0
+        or array.first >= (ownedTypes -> len) or array.first >= (typeSizes -> len) or ownedTypes[array.first]
+        or field.sourceModule < 0 or field.fieldSymbol < 0
+        -> if { Option<placement.Candidate>.None -> return }
+    typeSizes[array.first] => elementSize
+    elementSize <= 0 or array.length > placement.frameBudgetBytes() / elementSize
+        -> if { Option<placement.Candidate>.None -> return }
+
+    prepared.package.ranges[field.sourceModule] => declaration
+    prepared.package.symbols[declaration.symbolStart + field.fieldSymbol] => fieldSymbol
+    prepared.package.tokens[declaration.tokenStart + fieldSymbol.nameToken] => name
+    prepared.package.sources[field.sourceModule] -> slice(name.span.start, name.span.length) => fieldName
+    indexed.firstChild[literal] => initializer!
+    initializer! >= 0 -> while {
+        prepared.package.nodes[range.astStart + initializer!] => member
+        member.kind == 40 -> if {
+            prepared.package.tokens[range.tokenStart + member.payloadToken] => label
+            (source -> slice(label.span.start, label.span.length)) == fieldName
+                -> if {
+                    initializer! -> valueChild(prepared, sourceModule, indexed) => repeatValue
+                    repeatValue < 0 or prepared.package.nodes[range.astStart + repeatValue].kind != 37
+                        -> if { Option<placement.Candidate>.None -> return }
+                    prepared.package -> typeIds.arrayStorageSyntax(sourceModule, repeatValue) => storage
+                    repeatValue -> valueChild(prepared, sourceModule, indexed) => seed
+                    not storage.isRepeat or storage.length != array.length or seed < 0
+                        or prepared.package.nodes[range.astStart + seed].kind != 14
+                        -> if { Option<placement.Candidate>.None -> return }
+                    binding -> ownerUses.readonlyRecordField(fieldName, array.first, source, prepared, facts, sourceModule, indexed, units)
+                        -> unless { Option<placement.Candidate>.None -> return }
+                    units.scopeByAst[binding] -> scopeEnd(units.frameByAst[binding], units) => ending
+                    ending < 0 -> if { Option<placement.Candidate>.None -> return }
+                    placement.Candidate { source: repeatValue, size: array.length * elementSize, start: units.positionByAst[binding], end: units.positionByAst[ending], endUnit: ending, automaticEnd: true } => candidate
+                    Option<placement.Candidate>.Some(candidate) -> return
+                }
+        }
+        indexed.nextSibling[initializer!] => initializer!
+    }
+    Option<placement.Candidate>.None
+}
+
+public build frameAst: Int, source: Text, prepared: ref semanticContext.SemanticSnapshot, facts: ref expressionTypes.ExpressionTypeIdSet, ownedTypes: ref [Bool; ~], typeSizes: ref [Int; ~], sourceModule: Int, indexed: ref sourceIndex.SourceIndex, units: ref sourceUnits.UnitPlan -> Result<FramePlan, Error> {
     sourceModule < 0 or sourceModule >= (prepared.package.ranges -> len)
         or frameAst < 0 or frameAst >= indexed.astCount
         or (units.positionByAst -> len) != indexed.astCount
@@ -217,6 +304,7 @@ public build frameAst: Int, source: Text, prepared: ref semanticContext.Semantic
         -> if { Error.InvalidFrame -> Result<FramePlan, Error>.Err -> return }
     [placement.Candidate; ~] => candidates!
     frame.flags / 8 % 2 == 0 -> if {
+        frameAst -> hasLocalFunctions(range.astStart, indexed, prepared) => localFunctions
         units.units -> each unit {
             prepared.package.nodes[range.astStart + unit.astNode] => binding
             unit.frameAst == frameAst and binding.kind == 9
@@ -250,6 +338,13 @@ public build frameAst: Int, source: Text, prepared: ref semanticContext.Semantic
                                         }
                                     }
                             } }
+                        }
+                    binding.flags % 2 == 0 and not localFunctions
+                        -> if {
+                            unit.astNode -> localRecordStorage(value, source, prepared, facts, ownedTypes, typeSizes, sourceModule, indexed, units) -> when {
+                                None { }
+                                Some(candidate) { candidates! -> push(candidate) }
+                            }
                         }
                     binding.flags % 2 == 1 and (value -> heapExpression(frameAst, source, prepared, facts, sourceModule, indexed, units))
                         -> if {

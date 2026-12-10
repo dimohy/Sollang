@@ -98,6 +98,15 @@ the executable and LLVM sidecar are two separate publications, not one atomic
 pair. Output-path claims and stages are owned by the invocation and released
 when it finishes.
 
+On Windows, the PE process entry calls the ordinary `sollang_start` program
+function, then calls `ExitProcess` with its returned status. Program cleanup and
+output flushing finish inside `sollang_start` before process termination. A
+return from the initial operating-system thread alone does not complete the
+program while another native thread remains alive. The callable program entry
+continues to return its status to embedding and audit callers; shared libraries
+do not contain a PE process entry. Linux and browser entry contracts retain
+their target-specific return behavior.
+
 Structured control flow is retained through typed IR. An `if` owns ordered
 `then` and optional `else` regions plus its Bool condition. LLVM lowering then
 creates explicit basic blocks and branches; it creates a merge `phi` only when
@@ -540,6 +549,8 @@ Notes:
   `[value,; ~]`; `[T; ~]` remains the typed-empty form. The comma removes the
   value/type ambiguity in the same way a trailing comma distinguishes a
   one-element tuple in languages that provide tuple literals.
+  A named element type that cannot be resolved in the typed-empty form is a
+  semantic error before LLVM generation.
 - Semicolons are not statement separators. The array surface uses `;` for
   repeated fixed arrays such as `[0; 8]`, growable seeds such as `[1, 2; ~]`,
   and typed-empty growable arrays such as `[Int; ~]`.
@@ -886,15 +897,29 @@ Notes:
   and linking it with WSL `cc`; a Linux host uses its local `cc`. Executable
   products linked through WSL receive execute permission; shared libraries
   retain their shared-link contract.
+  `linux-arm64` emits AArch64 ELF. A Windows x64 build uses
+  `aarch64-linux-gnu-gcc` through WSL to link the AArch64 object.
+  A Linux x64 build invokes that cross linker directly. ARM64 shared-library
+  interfaces use the `linux-arm64` target name in their file name and header.
+  The Linux runtime uses the AArch64 directory metadata layout and futex
+  syscall number. Native C calls that pass or return aggregates by value
+  require additional AAPCS64 lowering and are rejected before linking.
+  On AArch64, AES uses the hardware path when the Linux capabilities include
+  both NEON and AES. Without those capabilities it uses the portable AES
+  implementation.
   `wasm32-browser` compiles a WebAssembly object and links it with `wasm-ld`,
   exporting `sollang_start`, `sollang_alloc`, and memory without a native entry
   point. The `sollang_browser_write(ptr, len)` host import returns a nonzero
   success flag, including for zero-length writes, and zero on failure. The
   runtime publishes the requested byte length only on success, rejects lengths
   above `2147483647` before the import, and preserves any prior output failure.
-  All three targets use common checked preparation and target-keyed
+  All targets use common checked preparation and target-keyed
   semantic and codegen cache admission. A target-specific linker does not
   replace source, interface, type, diagnostic, or cache validation.
+  Blocking prepared-source diagnostics and product target/export checks run
+  before codegen cache request capture or lookup. Cache state must not replace
+  a source error with an internal metadata-capture failure. Invalid source
+  produces its source diagnostic before LLVM output or product staging.
   `run` requires the current native host target before build work begins;
   cross-target build support does not imply cross-target process execution.
   Windows import-library exports are shared by the C# and self-host linkers.
@@ -905,6 +930,9 @@ Notes:
   `2147483647` are rejected before generation. The C# Windows linker bounds
   concurrent optimization processes while retaining its small LLVM partitions;
   explicit CLI configuration takes precedence over `SOLLANG_NATIVE_JOBS`.
+  For partitioned Windows builds, `-O1` prepares bitcode before the split and
+  optimizes the partitions in parallel. `-O2` and `-O3` also optimize the whole
+  module before the split. A single module is optimized directly at its requested level.
 - A workspace build without `-o` writes to
   `build/<target>/<package>/<product>` under the workspace root, with the same
   target suffix rules. The workspace manifest is part of incremental input
@@ -1024,8 +1052,11 @@ source form without changing semantics:
   applies to that element as well. A declared numeric call parameter
   supplies context to a bare numeric literal, including literal-valued `if`
   branches. Branch context follows the final value recursively through nested
-  branches; earlier statements and trailing whitespace or comments do not
-  change that context. The same range check applies to ordinary and instance calls:
+  branches for scalar integer results. Array-valued branch results infer their
+  own element types before joining, so a function's declared array result does
+  not make the first explicit numeric conversion within an arm redundant.
+  Earlier statements and trailing whitespace or comments do not change scalar
+  branch context. The same range check applies to ordinary and instance calls:
   integer and character literals must fit the declared parameter type, and an
   out-of-range literal reports its value and destination bounds. Negative zero
   fits an unsigned destination because its value is zero. An explicit literal
@@ -1195,8 +1226,8 @@ contracts. Raw-string formatting preserves the value for every supported
 delimiter width, including shorter quote runs and whitespace inside multiline
 literals. Runtime mouse workers, terminal parsing, bounded queue operations,
 context allocation and lifecycle cleanup consume the same compiled definitions
-on Windows and Linux. Platform adapters retain declaration ownership, including
-the Linux `write` declaration when text output has not already declared it.
+on Windows and Linux. The Linux platform preamble declares each shared POSIX
+function once for the combined requirements of the reachable runtimes.
 Async IO queues, file worker operations, cancellation-safe completion publication,
 completion draining and task cleanup also share compiled runtime definitions.
 The compatibility reader retains its platform storage behind the same read ABI;
@@ -1590,8 +1621,12 @@ Every non-enum subject arm is then synchronized to that canonical subject even
 when both operands are already populated. S013 rejects a stale left operand,
 not only a missing one.
 Binding/control aliases and arithmetic values must preserve one canonical LLVM
-storage class through final Typed IR. S041 rejects stale aggregate projections;
-S042 and S044 reject scalar receivers for `len` and `capacity`; S043 rejects a
+storage class through final Typed IR. A mutable binding initialized by reading
+a borrowed name of a copyable struct stores the read value in its own slot.
+The initializer retains its reference type for the load. Reads of the new
+binding use the slot's value type, and field writes affect the copy.
+S041 checks that the initializer's referenced type, the slot type, and its
+direct reads agree, and rejects stale aggregate projections. S042 and S044 reject scalar receivers for `len` and `capacity`; S043 rejects a
 dotted member whose base crosses its structural source span or becomes scalar.
 S045 rejects a partition route product unless every field preserves the exact
 canonical `Stream<T>` or `EventStream<T>` wrapper of the partition source.
@@ -1667,6 +1702,9 @@ Digit separators and leading zeros do not create distinct value identities.
 Different explicit values remain distinct when their concrete types coincide.
 The call target owns its generic clause; comparisons in ordinary arguments
 or preceding flow inputs do not supply value-generic arguments.
+Infer the primary flow source before specializing a target's value parameters.
+A consumed binding read in that source takes precedence over a missing value
+argument at the target.
 A value parameter constrained by `where N: Int` has type `Int` in body
 expressions, including conditional results, before IR specialization.
 An explicit integer value argument belongs to the concrete function's
@@ -2447,6 +2485,10 @@ newline. `eprintln` appends the platform line ending. Both require Text and the
 Console effect; neither changes the selected output stream or line policy as a
 fallback.
 
+The WebAssembly browser target sends these bytes to the host error writer and
+uses a line feed for the line ending. The normal console writer remains a
+separate host import.
+
 The compiler loads the standard library before user code and globally imports
 the public `sys.io` functions:
 
@@ -2463,6 +2505,15 @@ print   -> sys.io.print
 println -> sys.io.println
 readInt -> sys.io.readInt
 ```
+
+On Windows, ordinary stdout uses a shared 1 MiB buffer, including writes
+through a source function's explicit runtime context. A full buffer flushes
+before another write would exceed its capacity; larger individual writes use
+the checked direct path. A console newline and normal process completion flush
+pending output. A fatal allocation trap does not flush pending stdout.
+Explicit handles remain authoritative, and tagged parallel output stays in its
+item-owned sink. Flushing the shared buffer is serialized; an OS write failure
+retains the fatal failure behavior.
 
 The legacy `readInt` prompt operation reads at most 64 input bytes, accepts
 ASCII decimal digits surrounded only by space, tab, CR, or LF, and narrows the
@@ -2590,6 +2641,10 @@ owners alive until one terminal completion wins. The completion drain then joins
 the waiter and releases each retained slot, stream, descriptor, context, and
 reactor allocation exactly once. The existing `Reactor.waitInto` remains the
 separate bounded `WSAPoll`/`poll` readiness operation.
+
+On `wasm32-browser`, the completion reactor capability diagnostic identifies
+asynchronous socket completion and directs callers to a host-provided network
+adapter.
 
 The managed completion-reactor acceptance matrix covers 22 contract cases with
 24 probes across Windows, Linux, browser rejection, and cross-target ownership,
@@ -2733,6 +2788,19 @@ crypto bit operations are qualified `UInt32` or `UInt64` instance methods, and
 QUIC packet-threshold and congestion-window arithmetic are qualified `UInt64`
 instance methods. Their scalar receivers add no owner, allocation, copy, or
 compatibility wrapper.
+The `std.crypto.field25519` arithmetic methods borrow sixteen-limb
+`[UInt64]` views. Replacement and normalization mutate the caller's
+`[UInt64; 16]` receiver in place. Construction and byte decoding remain
+module functions.
+TLS 1.3 label expansion, key derivation, and traffic-secret updates borrow the
+secret as a `[UInt8]` receiver. Returned key material uses fixed-array storage.
+QUIC traffic-secret callers use the same update method through
+`std.crypto.tls13_keys`.
+Ed25519 and X25519 key operations borrow byte views as receivers. QUIC
+header classification, packet opening, and TLS handshake message encoding
+use their byte inputs as receivers. Batch frame encoding mutates the supplied
+frame array, and version negotiation takes a readonly view of the local
+version preference order.
 QUIC scalar wire values likewise own packet-number restoration/truncation,
 varint and typed framing encoders, reserved-version classification, transport
 parameter emission, stream-identity validation, and Initial/Handshake header
@@ -3031,6 +3099,13 @@ must parse as IPv4 and are not silently reclassified as registered names.
 The parser retains the original authority span privately for serialization;
 obtain authority values through `parse` rather than constructing them externally.
 
+`Authority.numericEndpoint(fallbackPort)` returns an owned
+`Option<std.net.Endpoint>`. IPv4 and IPv6 literals reuse their parsed address
+values, and an explicit port, including zero, takes precedence over the
+caller's fallback. The IPv6 endpoint has zero flow information and scope ID.
+Registered names return `None` and remain available for explicit DNS resolution.
+The endpoint carries no URI spans or source-text borrow.
+
 `std.uri.percent` provides immutable component-specific `Codec` values for
 unreserved, user-info, registered-name, path-segment, path, query, and fragment
 rules. Planning and encode/decode are instance operations with a required
@@ -3103,6 +3178,61 @@ number-writing path, including both 64-bit range boundaries. `intoBytes: move
 self` requires one complete document and transfers the existing output buffer
 without copying it. Parsing and generation perform no ambient file, network,
 locale, reflection, or hidden serialization work.
+
+`FixedDecimal` represents a signed integer coefficient at a declared base-ten
+scale. Precision is 1 through 18, scale is 0 through precision, and the
+coefficient magnitude must be below ten raised to the declared precision.
+`fixedDecimal` and `decimalPolicy` validate these bounds. Zero has no sign.
+
+`Reader.fixedDecimal(token, policy)` validates a complete number token without
+moving the cursor. `valueFixedDecimal` applies the same conversion to an owned
+JSON number. A policy declares one rounding mode: `Exact`, `NearestTiesToEven`,
+`TowardZero`, `TowardPositive`, or `TowardNegative`. An exact conversion that
+discards nonzero digits reports `RoundingRequired`. A coefficient outside the
+precision bound after rounding reports `NumberOutOfRange`.
+
+`FixedDecimal.add` and `subtract` require identical precision and scale.
+`multiply` and `rescale` take an explicit result policy and round once after
+exact arithmetic. `Writer.fixedDecimal` writes the declared scale in fixed
+notation, including trailing zeros. It checks the output limit before changing
+writer state. Conversion and arithmetic operate on integer digits and require
+no floating-point or locale services.
+
+`Reader.float32` and `Reader.float64` accept a number token with
+`FloatPolicy.FiniteTiesToEven`. They validate the entire lexeme without moving
+the reader and round to the nearest IEEE 754 value, with ties going to even.
+They preserve negative zero and subnormal results. A result that rounds to
+infinity, or a nonzero lexeme that rounds to zero, reports `NumberOutOfRange`.
+
+`Writer.float32` and `Writer.float64` take the same policy. They write the
+shortest decimal digit sequence that round-trips to the original IEEE value,
+using `0` or `-0` for zero and lowercase `e` for scientific notation. The
+exponent has no plus sign or leading zeros. Nonfinite inputs report
+`NumberOutOfRange`. The writer checks the encoded length and output limit
+before changing its bytes or structure.
+
+`std.text.json.schema` maps a parsed JSON object to a caller-defined nominal
+type. Build an `ObjectSchema` from ordered `Field` declarations. Each field
+specifies its UTF-8 name, JSON value kind, whether it is required, and any
+allowed string tags. Construction rejects duplicate names or enum tags and
+tags on other value kinds. The schema chooses whether to reject or skip
+unknown input members.
+
+`ObjectSchema.bind` borrows a `Document` and fills caller-owned index slots in
+schema order. It matches decoded names byte for byte, accepts any input member
+order, and rejects duplicate known members even when skipping unknown names.
+It validates required fields, value kinds, allowed tags, and the total bytes
+of selected non-enum scalar payloads against the caller's limit. The caller
+uses the indices after a successful bind, supplies defaults for missing
+optional fields (index `-1`), and owns any explicit payload copies. A failed
+bind preserves the document. Scratch slots can be reused by the next call.
+
+On output, a nominal adapter stages a `Document` whose members follow schema
+order. `ObjectSchema.write` checks their order and membership before invoking
+`Writer.documentWithin`. That method uses the same whole-document validation
+as `Writer.document` and also bounds the encoded staging bytes independently
+of the writer's remaining output limit. A failed write preserves the writer's
+bytes and structural state.
 
 `std.text.csv` provides a bounded UTF-8 field stream over borrowed `Text`.
 `standard()` creates a `Format` with CRLF record delimiters and unconstrained
@@ -3218,6 +3348,12 @@ by PADDING, and replies with the server Initial key direction. Fixtures 929 and
 933 prove the in-memory and real UDP roundtrips on Windows and Linux; these are
 foundational self-interoperability checks, not yet independent QUIC endpoint
 interoperability.
+
+`std.net.quic.protection` prepares reusable header and packet keys with
+`prepareHeader` and `preparePacket`. `HeaderKey.mask(sample)` produces the
+header mask. `iv -> protection.packetNonce(packetNumber)` borrows a 12-byte IV
+to derive the packet nonce. `PreparedPacketKey.seal` and `PreparedPacketKey.open`
+use the same operation on their stored IV.
 
 `std.net.quic.handshake_engine` applies the negotiated TLS handshake traffic
 secret to v1/v2 Handshake long-header packets. `std.net.quic.application_engine`
@@ -3725,6 +3861,58 @@ consuming the decoder. Use it only when an affine aggregate such as
 aggregate exactly once; ordinary standalone decoder callers should keep using
 consuming `finish()`.
 
+## HTTP/1.1 Client Connection Pool
+
+`std.net.Endpoint.connectWithin(duration)` establishes a TCP connection to a
+numeric endpoint within a relative time budget. A zero duration returns
+`TimedOut` before opening a socket. The runtime waits for a pending connect,
+reads the socket's completion error, and restores blocking mode on success.
+A failed connection attempt closes the socket.
+
+`std.net.http.client.PoolOptions.open()` creates a synchronous pool with
+explicit parsing, body, buffer, and idle-connection limits. Send an already
+prepared request with `pool! -> send(endpoint, head, body)`. An idle connection
+is eligible only when its numeric endpoint and the exact Host authority bytes
+match the request. The numeric endpoint includes the port and, for IPv6, its
+scope and flow information.
+
+The caller owns the resulting exchange and response body. After draining the
+body, pass its successful `finish()` outcome to `pool! -> retain(outcome)`.
+A closed response contributes no idle connection. When capacity is full,
+retaining a reusable connection closes the oldest idle connection. Zero
+capacity closes returned connections immediately. Consuming `close()` closes
+all idle connections. The idle limit applies to retained connections.
+Operations that fail after a send return the error without replaying the
+request.
+
+The synchronous HTTP/1.1 client accepts an explicit
+`std.net.http.client.IoControl` containing a system-monotonic `Deadline` and
+an `std.io.async.Cancellation` value. Use
+`options -> connectBefore(control)` to establish a connection and
+`client -> sendBefore(head, content, control)` to bound the request write.
+`pool! -> sendBefore(endpoint, head, content, control)` uses the same deadline
+for any new connection and the request write. Cancellation or expiration
+before checkout leaves idle connections in the pool. A controlled write uses
+the remaining time for each bounded write and advances by the bytes actually
+sent. Success restores the previous socket write timeout. A failure closes the transport without
+replaying the request.
+
+Use
+`exchange -> receiveBefore(control)` for the head and
+`reader -> readIntoBefore(output!, control)` for a body read. A successful
+body read returns `BodyRead`, which carries the reader for the next call
+and its `progress`. Pass the same deadline to bound multiple reads.
+
+A cancellation value with `requested: true` returns `Cancelled` before
+waiting. An elapsed deadline returns `TimedOut`. A deadline from a
+different clock returns `Deadline` with the clock error. The timed head
+read uses the remaining time for each fragment. Successful operations
+restore the socket's previous read timeout. A failed operation consumes
+the exchange or reader and closes the transport. Pass the same control to
+the connect, send, and receive operations to share one deadline. Cancellation
+uses the supplied value and cannot interrupt a synchronous socket call in
+flight.
+
 ## Numeric Expressions
 
 Numeric expressions use stable, fixed-width primitives:
@@ -3749,6 +3937,11 @@ Numeric rules:
 - Constructor-like conversions such as `Int8(value)` and `Float32(value)` are
   explicit. Literal range failures are compile errors and runtime integer
   narrowing performs a bounds check.
+- `sys.float.bits32` and `bits64` expose the IEEE 754 bit patterns of
+  `Float32` and `Float64` as `UInt32` and `UInt64`. The corresponding
+  `fromBits32` and `fromBits64` require those exact unsigned widths and
+  preserve every bit, including the sign of zero and NaN payloads.
+  These effect-free operations lower to a scalar LLVM `bitcast`.
 - Binary arithmetic requires equal numeric operand types; Sollang does not
   silently widen, narrow, or change signedness. `%` is integer-only and unary
   `-` rejects unsigned values. `CodePoint` requires an explicit conversion to
@@ -3932,6 +4125,8 @@ semantic error rather than an implicit pointer copy.
 Returning a borrowed payload as an owning arm result is also rejected, including
 inside an unused function declaration. Result checks preserve transfer authority
 from named owners, fresh owned temporaries and explicitly moved inputs.
+When a field projection would transfer storage from a borrowed owner into an
+owned result, the diagnostic identifies the borrowed owner.
 The transferable case also permits `Ok(payload) { payload => owner!; ... }`:
 this creates a new mutable owner by one explicit move, not a copy or a wholesale
 replacement of an existing mutable container. The old payload and consumed
@@ -4001,6 +4196,10 @@ rejected as an overlapping field access before the branch-state comparison.
 Result constructors
 consume named owned payloads and transfer their single drop obligation into the
 new enum value.
+Inspecting a named owned enum through a match does not transfer its payload.
+The original owner remains responsible for cleanup, including an early return
+from an inspecting arm. A match that transfers the payload takes over its
+cleanup on the arms of that match.
 When a returned match consumes an outer owner on one arm, cleanup on the other
 arm uses that arm's complete moved-field state and drops only live fields.
 A canonical function return may select the match directly beneath its syntax
@@ -4579,6 +4778,12 @@ Container rules:
   lasts only for the call expression. Binding, returning, storing, or mutating
   through the indexed result or one of its projections is rejected. Use
   `owner! -> take(indexOrKey) => value!` to transfer ownership out explicitly.
+  A `take` cannot invalidate a place with a borrowed `Text` view or a readonly
+  reference that has a reachable later use. For arrays, the selected element
+  includes the receiver's field projections. Distinct constant indices are
+  disjoint, and a dynamic index may overlap any element. Dictionary `take`
+  checks for live loans across the receiver's entries because removal can
+  relocate the remaining entries.
   Passing an owned indexed result to a mutable input reports the rejected
   index read at its bracket before checking the root binding's mutability.
   A readonly call through one or more field/index projections rooted in a named
@@ -5849,6 +6054,9 @@ declaration binding before their effect clauses and bodies. Names qualified by
 an explicit path or a top-level namespace retain their full identity; a local
 function still owns its bare declared name. Earlier declaration errors precede
 later declarations, including local functions, before body diagnostics.
+An ordinary function checks its statement body, then its local function bodies,
+then its final value expression and return compatibility. Sibling local functions
+and independent functions retain declaration order.
 The current runtime aliases for random seeding/sampling and integer-file I/O
 retain the internal visibility of their `sys.random` and `sys.file` wrappers.
 Check that visibility before caller capabilities or operand expressions. The
@@ -6455,6 +6663,11 @@ Requirements:
   preferred over runtime heap conversion.
 - Handle partial writes and API failures explicitly.
 
+Windows COM declarations accept standard GUID spellings `N`, `D`, `B`,
+`P`, and `X` for both CLSIDs and IIDs. Equivalent spellings produce the
+same Windows ABI bytes. Invalid GUID strings are diagnosed at the interface
+declaration before native code generation.
+
 Windows COM registered activation uses `CoCreateInstance` with class context
 `23`; an explicit server selects its direct class-factory path instead.
 Native linking includes optional Windows import libraries when the emitted LLVM
@@ -6624,11 +6837,25 @@ and the cumulative input and loop sample shown above.
 Current backend:
 
 - targets: Windows x64, Linux x64, and browser WebAssembly
+- x64 native CPU dispatch records a process-stable mask from the supported
+  CPUID leaves. AVX, AVX2, VAES, and VPCLMULQDQ require OSXSAVE and both XMM
+  and YMM state in XCR0. The AES-128, GHASH, and SHA-256 resolvers share this cached
+  mask. GHASH selects carry-less multiplication only when SSE2, AES, and
+  PCLMULQDQ are usable. Otherwise, it uses the portable field multiplication
+  with the same block format and authentication result. SHA-256 uses the
+  SHA instructions with SSE2 when available. Both SHA-256 paths consume the
+  same round constants and 64-byte blocks and update the same eight state
+  words. Buffering and padding use the common Hasher implementation.
+  Browser output stays on the baseline and does not emit the x64 detector.
 - LLVM toolchain: LLVM 22.1.8, downloaded under `.tools` by `scripts/sollang.ps1`
 - lexer: generated from `syntax/sollang.lexer` by a Roslyn incremental source
   generator
 - parser: generated from `syntax/sollang.grammar` by a Roslyn incremental source
   generator
+- generated grammar rule identities follow declaration order. Append new rules
+  after existing declarations to keep their numeric identities stable. Changing
+  an existing identity requires an explicitly approved, versioned parser ABI
+  migration.
 - semantics: zero-argument and one-input function declarations, including
   default `it` inputs, explicit input names, local function scopes, standard
   library loading, global aliases for `sys.io`, built-in block-function calls,
@@ -6778,7 +7005,14 @@ Current backend:
   the C# encoder/parser and SLG projection. They retain nominal struct/enum
   identity, builtin enum spelling, exact product labels and recursively encoded
   element types. Runtime Result aliases follow the compiled alias-name catalog
-  and their actual Ok/Err payload annotations. Label and function-frame lengths
+  and their actual Ok/Err payload annotations.
+  Structural product interning uses ordered field types and exact labels across
+  declaration-chain and field-registry representations. Repeated specialization
+  reuses the existing concrete identity independently of construction order.
+  A field-metadata projection may expose that identity's existing declaration
+  edges, but must not change its chain, existing fields, or source identities.
+  Specialization must not publish an unused duplicate product as an intermediate.
+  Label and function-frame lengths
   count UTF-16 code units even though stored field bytes are UTF-8. Display names
   and arena coordinates do not replace these structural identities.
   Bound function identity framing follows the compiled header and tail part
@@ -7069,7 +7303,8 @@ Current backend:
 - platform runtime layer: `LlvmRuntimePlatform` owns the target triple, native
   entry point name, external OS declarations, stdin/stdout handle setup, and
   byte-level `sollang_write`/`sollang_read_stdin` primitives
-- Windows entry point: `sollang_start`
+- Windows executable entry point: `sollang_process_start` calls the Sollang
+  startup function `sollang_start` and passes its return status to `ExitProcess`.
 - Windows imports: `GetStdHandle`, `ReadFile`, `WriteFile`
 - Windows linker: `lld-link`
 - Windows CRT: none

@@ -12,11 +12,14 @@ public struct RegistrySelection {
     public selectedMajor: Int
     public selectedMinor: Int
     public selectedPatch: Int
+    public packageName: TextSpan
+    public selectedVersion: TextSpan
+    public selectedChecksum: TextSpan
 }
 
-struct TextSpan {
-    start: UIntSize
-    length: UIntSize
+public struct TextSpan {
+    public start: UIntSize
+    public length: UIntSize
 }
 
 textIs source: Text, token: syntax.SyntaxToken, expected: Text -> Bool {
@@ -83,7 +86,10 @@ public select source: Text, requirement: Text -> RegistrySelection {
     0 => versionCount!
     0 => available!
     false => selected!
+    TextSpan { start: 0, length: 0 } => packageName!
     "" => selectedText!
+    TextSpan { start: 0, length: 0 } => selectedVersion!
+    TextSpan { start: 0, length: 0 } => selectedChecksum!
     0 => selectedMajor!
     0 => selectedMinor!
     0 => selectedPatch!
@@ -105,7 +111,11 @@ public select source: Text, requirement: Text -> RegistrySelection {
             -> if { index! + 1 => index! } else { 3 => status! }
         index! -> skipSeparators(tokens!) => index!
         tokens![index!].kind == grammar.tokenIdString()
-            -> if { index! + 1 => index! } else { 3 => status! }
+            -> if {
+                tokens![index!].span => nameSpan
+                TextSpan { start: nameSpan.start + 1, length: nameSpan.length - 2 } => packageName!
+                index! + 1 => index!
+            } else { 3 => status! }
     }
     status! == 0 -> if {
         index! -> skipSeparators(tokens!) => index!
@@ -127,6 +137,8 @@ public select source: Text, requirement: Text -> RegistrySelection {
                 false => yanked!
                 false => candidatePrerelease!
                 "" => candidateText!
+                TextSpan { start: 0, length: 0 } => candidateVersion!
+                TextSpan { start: 0, length: 0 } => candidateChecksum!
                 status! == 0 -> if {
                     index! -> skipSeparators(tokens!) => index!
                     tokens![index!].kind == grammar.tokenIdIdentifier() and (source -> textIs(tokens![index!], "version"))
@@ -139,6 +151,7 @@ public select source: Text, requirement: Text -> RegistrySelection {
                         -> if {
                             tokens![index!] => versionToken
                             TextSpan { start: versionToken.span.start + 1, length: versionToken.span.length - 2 } => versionSpan
+                            versionSpan => candidateVersion!
                             source -> slice(versionSpan.start, versionSpan.length) => candidateText!
                             candidateText! -> versions.parse => parsedCandidate
                             parsedCandidate.status != 0 -> if { 8 => status! }
@@ -167,7 +180,11 @@ public select source: Text, requirement: Text -> RegistrySelection {
                         -> if { index! + 1 => index! } else { 10 => status! }
                     index! -> skipSeparators(tokens!) => index!
                     tokens![index!].kind == grammar.tokenIdString() and (source -> validChecksum(tokens![index!]))
-                        -> if { index! + 1 => index! } else { 10 => status! }
+                        -> if {
+                            tokens![index!].span => checksumSpan
+                            TextSpan { start: checksumSpan.start + 1, length: checksumSpan.length - 2 } => candidateChecksum!
+                            index! + 1 => index!
+                        } else { 10 => status! }
                 }
                 status! == 0 -> if {
                     index! -> skipSeparators(tokens!) => index!
@@ -203,6 +220,8 @@ public select source: Text, requirement: Text -> RegistrySelection {
                                     -> if {
                                         true => selected!
                                         candidateText! => selectedText!
+                                        candidateVersion! => selectedVersion!
+                                        candidateChecksum! => selectedChecksum!
                                         selectableVersion.major => selectedMajor!
                                         selectableVersion.minor => selectedMinor!
                                         selectableVersion.patch => selectedPatch!
@@ -229,5 +248,8 @@ public select source: Text, requirement: Text -> RegistrySelection {
         selectedMajor: selectedMajor!
         selectedMinor: selectedMinor!
         selectedPatch: selectedPatch!
+        packageName: packageName!
+        selectedVersion: selectedVersion!
+        selectedChecksum: selectedChecksum!
     }
 }

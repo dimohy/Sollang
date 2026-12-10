@@ -256,28 +256,44 @@ main {
     "stdlib/sys/runtime/sequence.slg",
     "stdlib/sys/runtime/socket.slg",
     "stdlib/sys/runtime/time.slg",
-    "stdlib/sys/text.slg",
-    ; ~
+    "stdlib/sys/text.slg"; ~
     ] => fullPaths
     fullPaths -> semanticContext.prepareFiles => fullPrepared
     fullPrepared -> expressionTypeIds.resolveContext => fullTypes
     fullPrepared -> typedIr.lowerResolvedContextParallel(fullTypes) => fullIr
+    -1 => clientModule!
+    fullPrepared.modules -> each identity {
+        fullPrepared.package.sources[identity.sourceIndex] -> slice(identity.pathStart, identity.pathLength) => namespaceName
+        namespaceName == "std.net.http.client" -> if { identity.sourceIndex => clientModule! }
+    }
     false => fullValid!
     false => fullMember!
     -1 => fullSubjectKind!
-    0 => fullIndex!
-    fullIndex! < (fullIr -> len) -> while {
-        fullIr[fullIndex!] => node
-        node.sourceModule == 59 and node.astNode == 1262 and node.kind == 13
-            -> if { true => fullMember! }
-        node.sourceModule == 59 and node.astNode == 1264 and node.kind == 27
-            -> if {
-                node.operand0 >= 0 -> if {
-                    fullIr[node.operand0].kind => fullSubjectKind!
-                    fullSubjectKind! == 13 -> if { true => fullValid! }
+    clientModule! >= 0 -> if {
+        clientModule! => clientSourceModule
+        fullPrepared.package.ranges[clientSourceModule] => clientRange
+        fullIr -> each node {
+            node.sourceModule == clientSourceModule and node.astNode >= 0 and node.astNode < clientRange.astCount
+                -> if {
+                    node.kind == 13 -> if {
+                        fullPrepared.package.nodes[clientRange.astStart + node.astNode] => memberAst
+                        fullPrepared.package.sources[clientSourceModule] -> slice(memberAst.start, memberAst.length) => member
+                        member == "plan.framing" -> if { true => fullMember! }
+                    }
+                    node.kind == 27 and node.operand0 >= 0 -> if {
+                        fullIr[node.operand0] => subject
+                        subject.sourceModule == clientSourceModule and subject.astNode >= 0 and subject.astNode < clientRange.astCount
+                            -> if {
+                                fullPrepared.package.nodes[clientRange.astStart + subject.astNode] => subjectAst
+                                fullPrepared.package.sources[clientSourceModule] -> slice(subjectAst.start, subjectAst.length) => subjectText
+                                subjectText == "plan.framing" -> if {
+                                    subject.kind => fullSubjectKind!
+                                    subject.kind == 13 -> if { true => fullValid! }
+                                }
+                            }
+                    }
                 }
-            }
-        fullIndex! + 1 => fullIndex!
+        }
     }
     "full-result-bound-member-subject=$(fullValid!)" -> println
     "full-member=$(fullMember!),subject-kind=$(fullSubjectKind!)" -> println

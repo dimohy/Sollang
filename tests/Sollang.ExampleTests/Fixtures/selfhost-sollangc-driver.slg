@@ -15,6 +15,7 @@ import sollang.compiler.semantic.module_cache as moduleCache
 import sollang.compiler.semantic.module_cache_io as moduleCacheIo
 import sollang.compiler.semantic.ownership_check as ownershipCheck
 import sollang.compiler.semantic.type_ids as typeIds
+import sollang.compiler.project as packageProject
 import sollang.compiler.cli_project as cliProject
 import sollang.compiler.manifest_entry as manifestEntry
 import sollang.compiler.cli_package_lock as cliLock
@@ -222,7 +223,7 @@ printHelp: -> Unit uses Console {
 }
 
 printBuildUsage: -> Unit uses Console {
-    "sollang: usage: sollang build [<source.slg> ... | --project <sollang.project|directory> | --workspace <sollang.workspace|directory> --package <name>] [--product <name>] [-o <output>] [--target windows-x64|linux-x64|wasm32-browser] [--library] [--llvm <dir>] [--jobs <positive-integer>] [-O0|-O1|-O2|-O3] [--keep-temps] [--locked]" -> runtime.eprintln
+    "sollang: usage: sollang build [<source.slg> ... | --project <sollang.project|directory> | --workspace <sollang.workspace|directory> --package <name>] [--product <name>] [-o <output>] [--target windows-x64|linux-x64|linux-arm64|wasm32-browser] [--library] [--llvm <dir>] [--jobs <positive-integer>] [-O0|-O1|-O2|-O3] [--keep-temps] [--locked]" -> runtime.eprintln
 }
 
 exitFailure: -> Unit uses Process {
@@ -384,9 +385,14 @@ emitWasmRoot pathStart: UIntSize -> Unit uses Console, File, Process {
 
 emitWindowsRoot pathStart: UIntSize -> Unit uses Console, File, Process {
     sys.process.arguments() => arguments
-    arguments[pathStart] -> path.fromText(path.Style.Windows) => root
-    arguments -> len => explicitStart
-    llvmRoot.emitCheckedRoot(root, explicitStart, 0) => diagnosticCount
+    arguments[pathStart] -> path.fromText(path.nativeStyle()) => root
+    arguments -> len => argumentCount
+    pathStart + 1 < argumentCount -> if {
+        arguments[pathStart + 1] -> path.fromText(path.nativeStyle()) => libraryRoot
+        llvmRoot.emitCheckedWindowsRoots(root, libraryRoot)
+    } else {
+        llvmRoot.emitCheckedRoot(root, argumentCount, 0)
+    } => diagnosticCount
     diagnosticCount > 0 -> if { exitFailure() }
 }
 
@@ -825,7 +831,7 @@ runCodegenUnits: -> Unit uses Console {
         }
 }
 
-buildWindows pathStart: UIntSize -> Unit uses Console, File, Process, Environment {
+buildWindows pathStart: UIntSize -> Unit uses Clock, Console, File, Process, Environment {
     sys.process.arguments() => arguments
     pathStart -> collectBuildPaths => sourcePaths
     [arguments[0], "windows"; ~] => emitArgv!
@@ -894,18 +900,20 @@ nativeTargetMode target: Int -> Text {
 }
 
 nativeCliTargetMode target: Int -> Text {
-    target == 0 -> if {
-        "windows-stdlib"
-    } else {
-        target == 1 -> if { "linux-stdlib" } else { "wasm-stdlib" }
+    target -> when {
+        == 0 => "windows-stdlib"
+        == 1 => "linux-stdlib"
+        == 3 => "linux-arm64-stdlib"
+        else => "wasm-stdlib"
     }
 }
 
 nativeTargetName target: Int -> Text {
-    target == 0 -> if {
-        "windows-x64"
-    } else {
-        target == 1 -> if { "linux-x64" } else { "wasm32-browser" }
+    target -> when {
+        == 0 => "windows-x64"
+        == 1 => "linux-x64"
+        == 3 => "linux-arm64"
+        else => "wasm32-browser"
     }
 }
 
@@ -916,7 +924,9 @@ parseNativeTarget value: Text -> Int {
         value -> textEquals("linux-x64") -> if {
             1
         } else {
-            value -> textEquals("wasm32-browser") -> if { 2 } else { -1 }
+            value -> textEquals("wasm32-browser") -> if { 2 } else {
+                value -> textEquals("linux-arm64") -> if { 3 } else { -1 }
+            }
         }
     }
 }
@@ -974,7 +984,7 @@ nativeWindowsToolsAvailable llvmHome: Text, hostTarget: Int -> Bool uses Console
     true
 }
 
-linkNativeWindows llvmHome: Text, hostTarget: Int, llvmPath: Text, output: Text, optimization: Text, jobs: Text, sharedLibrary: Bool -> Int uses Console, File, Process, Environment {
+linkNativeWindows llvmHome: Text, hostTarget: Int, llvmPath: Text, output: Text, optimization: Text, jobs: Text, sharedLibrary: Bool -> Int uses Clock, Console, File, Process, Environment {
     Arena(0) => clangStorage!
     llvmHome -> toolchain.executablePath("clang", hostTarget, clangStorage!) => clang
     Arena(0) => linkerStorage!
@@ -1237,7 +1247,7 @@ nativeLibraryInterfacePath output: Text, target: Int, storage: mut Arena -> Text
     output -> nativeOutputName => fileName
     fileName -> nativeFileStem => stem
     0 => skip!
-    target == 1 and (stem -> len) > 3
+    (target == 1 or target == 3) and (stem -> len) > 3
         and (stem -> byte(0)) == 108 and (stem -> byte(1)) == 105 and (stem -> byte(2)) == 98
         -> if { 3 => skip! }
     stem -> slice(UIntSize(skip!), (stem -> len) - UIntSize(skip!)) => name
@@ -1258,7 +1268,7 @@ nativeLibraryOutputValid output: Text, target: Int -> Bool uses Console {
             and (name -> len) >= 3 and (name -> byte((name -> len) - 3)) == 46
             and (name -> byte((name -> len) - 2)) == 115 and (name -> byte((name -> len) - 1)) == 111
             -> unless {
-                "sollang: a linux-x64 library output must use the conventional 'lib<name>.so' form" -> runtime.eprintln
+                "sollang: a $(target -> nativeTargetName) library output must use the conventional 'lib<name>.so' form" -> runtime.eprintln
                 false -> return
             }
     }
@@ -1389,7 +1399,7 @@ validateNativeCodegenStage stage: Text -> Bool uses Console, File {
     }
 }
 
-executeNativeBuildCore sources: [Text; ~], output: Text, llvmHome: Text, stdlibOption: Text, optimization: Text, target: Int, hostTarget: Int, jobs: Text, keepTemps: Bool, quiet: Bool, emitterMode: Text, emitterArguments: [Text; ~], includeStdlibRoot: Bool, sharedLibrary: Bool -> Int uses Console, File, Process, Environment {
+executeNativeBuildCore sources: [Text; ~], output: Text, llvmHome: Text, stdlibOption: Text, optimization: Text, target: Int, hostTarget: Int, jobs: Text, keepTemps: Bool, quiet: Bool, emitterMode: Text, emitterArguments: [Text; ~], includeStdlibRoot: Bool, sharedLibrary: Bool -> Int uses Clock, Console, File, Process, Environment {
 
     process.arguments() => arguments
     arguments[0] -> executableDirectory => compilerDirectory
@@ -1445,10 +1455,17 @@ executeNativeBuildCore sources: [Text; ~], output: Text, llvmHome: Text, stdlibO
     emitArgv! -> push(arguments[0])
     includeStdlibRoot -> if {
         sharedLibrary -> if {
-            target == 0 -> if { "windows-library-stdlib-cache" } else { "linux-library-stdlib-cache" }
+            target -> when {
+                == 0 => "windows-library-stdlib-cache"
+                == 3 => "linux-arm64-library-stdlib-cache"
+                else => "linux-library-stdlib-cache"
+            }
         } else {
-            target == 0 -> if { "windows-stdlib-cache" } else {
-                target == 1 -> if { "linux-stdlib-cache" } else { "wasm-stdlib-cache" }
+            target -> when {
+                == 0 => "windows-stdlib-cache"
+                == 1 => "linux-stdlib-cache"
+                == 3 => "linux-arm64-stdlib-cache"
+                else => "wasm-stdlib-cache"
             }
         } => cachedMode
         emitArgv! -> push(cachedMode)
@@ -1494,8 +1511,8 @@ executeNativeBuildCore sources: [Text; ~], output: Text, llvmHome: Text, stdlibO
         Arena(0) => wasmLdStorage!
         llvmHome -> toolchain.executablePath("wasm-ld", hostTarget, wasmLdStorage!) => wasmLd
         clangPath -> toolchain.linkWasmBrowser(wasmLd, llvmStage, objectStage, executableStage, optimization)
-    } else { target == 1 -> if {
-            clangPath -> toolchain.linkLinux(llvmStage, objectStage, executableStage, optimization, hostTarget, sharedLibrary)
+    } else { target == 1 or target == 3 -> if {
+            clangPath -> toolchain.linkLinux(llvmStage, objectStage, executableStage, optimization, hostTarget, target, sharedLibrary)
         } else {
             llvmHome -> linkNativeWindows(hostTarget, llvmStage, executableStage, optimization, jobs, sharedLibrary)
     } } => clangCode
@@ -1571,7 +1588,7 @@ executeNativeBuildCore sources: [Text; ~], output: Text, llvmHome: Text, stdlibO
     0
 }
 
-executeNativeBuild sources: [Text; ~], output: Text, llvmHome: Text, stdlibOption: Text, optimization: Text, target: Int, hostTarget: Int, jobs: Text, keepTemps: Bool, quiet: Bool, emitterMode: Text, emitterArguments: [Text; ~], includeStdlibRoot: Bool, sharedLibrary: Bool -> Int uses Console, File, Process, Environment {
+executeNativeBuild sources: [Text; ~], output: Text, llvmHome: Text, stdlibOption: Text, optimization: Text, target: Int, hostTarget: Int, jobs: Text, keepTemps: Bool, quiet: Bool, emitterMode: Text, emitterArguments: [Text; ~], includeStdlibRoot: Bool, sharedLibrary: Bool -> Int uses Clock, Console, File, Process, Environment {
     Arena(0) => interfacePathStorage!
     output -> nativeLibraryInterfacePath(target, interfacePathStorage!) => interfacePath
     Arena(0) => interfaceLockStorage!
@@ -1609,7 +1626,7 @@ executeNativeBuild sources: [Text; ~], output: Text, llvmHome: Text, stdlibOptio
     result
 }
 
-executeNativePathBuild sources: [path.Path; ~], output: Text, llvmHome: Text, stdlibOption: Text, optimization: Text, target: Int, hostTarget: Int, jobs: Text, keepTemps: Bool, quiet: Bool, sharedLibrary: Bool -> Int uses Console, File, Process, Environment {
+executeNativePathBuild sources: [path.Path; ~], output: Text, llvmHome: Text, stdlibOption: Text, optimization: Text, target: Int, hostTarget: Int, jobs: Text, keepTemps: Bool, quiet: Bool, sharedLibrary: Bool -> Int uses Clock, Console, File, Process, Environment {
     [Text; ~] => sourceTexts!
     0 => sourceIndex!
     sourceIndex! < (sources -> len) -> while {
@@ -1629,7 +1646,7 @@ executeNativeProgram output: Text, programArguments: [Text; ~] -> Int uses Proce
     runCommand -> run -> processCode
 }
 
-runNativePathCli sources: [path.Path; ~], defaultSource: Text, outputOption: Text, llvmHome: Text, stdlibRoot: Text, optimization: Text, target: Int, hostTarget: Int, jobs: Text, keepTemps: Bool, runAfterBuild: Bool, programArguments: [Text; ~], sharedLibrary: Bool -> Int uses Console, File, Process, Environment {
+runNativePathCli sources: [path.Path; ~], defaultSource: Text, outputOption: Text, llvmHome: Text, stdlibRoot: Text, optimization: Text, target: Int, hostTarget: Int, jobs: Text, keepTemps: Bool, runAfterBuild: Bool, programArguments: [Text; ~], sharedLibrary: Bool -> Int uses Clock, Console, File, Process, Environment {
     Arena(0) => outputStorage!
     (outputOption -> len) > 0 -> if {
         sources -> executeNativePathBuild(outputOption, llvmHome, stdlibRoot, optimization, target, hostTarget, jobs, keepTemps, runAfterBuild, sharedLibrary) => buildCode
@@ -1655,7 +1672,7 @@ runNativePathCli sources: [path.Path; ~], defaultSource: Text, outputOption: Tex
     }
 }
 
-runNativeWorkspaceProduct workspace: ref cliWorkspace.WorkspaceInput, productOption: Text, locked: Bool, outputOption: Text, llvmHome: Text, stdlibRoot: Text, optimization: Text, target: Int, hostTarget: Int, jobs: Text, keepTemps: Bool, runAfterBuild: Bool, programArguments: [Text; ~], sharedLibrary: Bool -> Int uses Console, File, Process, Environment {
+runNativeWorkspaceProduct workspace: ref cliWorkspace.WorkspaceInput, productOption: Text, locked: Bool, outputOption: Text, llvmHome: Text, stdlibRoot: Text, optimization: Text, target: Int, hostTarget: Int, jobs: Text, keepTemps: Bool, runAfterBuild: Bool, programArguments: [Text; ~], sharedLibrary: Bool -> Int uses Clock, Console, File, Process, Environment {
     hostTarget == 0 -> if { path.Style.Windows } else { path.Style.Posix } => hostStyle
     workspace.sourceDirectory -> cliLock.destinationAt(hostStyle) => destination
     Arena(0) => snapshotStorage!
@@ -1676,13 +1693,14 @@ runNativeWorkspaceProduct workspace: ref cliWorkspace.WorkspaceInput, productOpt
     [path.Path; ~] => names!
     [path.Path; ~] => versions!
     Arena(0) => graphStorage!
-    workspace.projectOption -> cliProject.resolveWorkspaceGraph(workspace.memberManifests, workspace.memberOrder, manifests!, names!, versions!, hostStyle, graphStorage!) => graph
+    [packageProject.PackageOrigin; ~] => origins!
+    workspace.projectOption -> cliProject.resolvePackageGraph(workspace.memberManifests, workspace.memberOrder, manifests!, names!, versions!, origins!, cliProject.PackageGraphOptions { cacheDirectory: workspace.sourceDirectory, allowVersioned: true, useExistingLock: true, locked: locked }, hostStyle, graphStorage!) => graph
     graph.status != 0 -> if {
         "sollang: $(graph.diagnostic)" -> runtime.eprintln
         1 -> return
     }
     Arena(0) => lockStorage!
-    workspace.sourceDirectory -> cliLock.ensureAt(manifests!, names!, versions!, locked, hostStyle, lockStorage!) => lock
+    workspace.sourceDirectory -> cliLock.ensureGraphAt(manifests!, names!, versions!, origins!, locked, true, hostStyle, lockStorage!) => lock
     lock.status != 0 -> if {
         "sollang: $(lock.diagnostic)" -> runtime.eprintln
         1 -> return
@@ -1723,21 +1741,24 @@ runNativeWorkspaceProduct workspace: ref cliWorkspace.WorkspaceInput, productOpt
     sources.sources -> runNativePathCli(input.source, output, llvmHome, stdlibRoot, optimization, target, hostTarget, jobs, keepTemps, runAfterBuild, programArguments, sharedLibrary)
 }
 
-runNativeProjectSourceGraph projectOption: Text, projectInput: cliProject.ProjectInput, locked: Bool, outputOption: Text, llvmHome: Text, stdlibRoot: Text, optimization: Text, target: Int, hostTarget: Int, jobs: Text, keepTemps: Bool, runAfterBuild: Bool, programArguments: [Text; ~], sharedLibrary: Bool -> Int uses Console, File, Process, Environment {
+runNativeProjectSourceGraph projectOption: Text, projectInput: cliProject.ProjectInput, locked: Bool, outputOption: Text, llvmHome: Text, stdlibRoot: Text, optimization: Text, target: Int, hostTarget: Int, jobs: Text, keepTemps: Bool, runAfterBuild: Bool, programArguments: [Text; ~], sharedLibrary: Bool -> Int uses Clock, Console, File, Process, Environment {
     hostTarget == 0 -> if { path.Style.Windows } else { path.Style.Posix } => hostStyle
-    [path.Path; ~] => graphRoots!
+    [path.Path; ~] => members
+    [Int; ~] => order
     [path.Path; ~] => packageManifests!
     [path.Path; ~] => packageNames!
     [path.Path; ~] => packageVersions!
     Arena(0) => graphStorage!
-    projectOption -> cliProject.resolvePathGraph(graphRoots!, packageManifests!, packageNames!, packageVersions!, hostStyle, graphStorage!) => graph
+    [packageProject.PackageOrigin; ~] => origins!
+    projectOption -> cliProject.resolvePackageGraph(members, order, packageManifests!, packageNames!, packageVersions!, origins!, cliProject.PackageGraphOptions { cacheDirectory: projectInput.projectDirectory, allowVersioned: true, useExistingLock: true, locked: locked }, hostStyle, graphStorage!) => graph
     graph.status != 0 -> if {
         "sollang: $(graph.diagnostic)" -> runtime.eprintln
         1 -> return
     }
-    packageManifests! -> cliLock.ensure(packageNames!, packageVersions!, locked, false, hostStyle) => dependencyStatus
-    dependencyStatus != 0 -> if {
-        "sollang: native project dependency graph failed (status $dependencyStatus)" -> println
+    Arena(0) => lockStorage!
+    projectInput.projectDirectory -> cliLock.ensureGraphAt(packageManifests!, packageNames!, packageVersions!, origins!, locked, false, hostStyle, lockStorage!) => dependencyLock
+    dependencyLock.status != 0 -> if {
+        "sollang: $(dependencyLock.diagnostic)" -> runtime.eprintln
         1 -> return
     }
     Arena(0) => sourceStorage!
@@ -1749,7 +1770,7 @@ runNativeProjectSourceGraph projectOption: Text, projectInput: cliProject.Projec
     sources.sources -> runNativePathCli(projectInput.source, outputOption, llvmHome, stdlibRoot, optimization, target, hostTarget, jobs, keepTemps, runAfterBuild, programArguments, sharedLibrary)
 }
 
-runNativeSelectedProduct projectOption: Text, projectInput: cliProject.ProjectInput, includeDependencies: Bool, locked: Bool, outputOption: Text, llvmHome: Text, stdlibRoot: Text, optimization: Text, target: Int, hostTarget: Int, jobs: Text, keepTemps: Bool, runAfterBuild: Bool, programArguments: [Text; ~], sharedLibrary: Bool -> Int uses Console, File, Process, Environment {
+runNativeSelectedProduct projectOption: Text, projectInput: cliProject.ProjectInput, includeDependencies: Bool, locked: Bool, outputOption: Text, llvmHome: Text, stdlibRoot: Text, optimization: Text, target: Int, hostTarget: Int, jobs: Text, keepTemps: Bool, runAfterBuild: Bool, programArguments: [Text; ~], sharedLibrary: Bool -> Int uses Clock, Console, File, Process, Environment {
     includeDependencies -> if {
         projectOption -> runNativeProjectSourceGraph(projectInput, locked, outputOption, llvmHome, stdlibRoot, optimization, target, hostTarget, jobs, keepTemps, runAfterBuild, programArguments, sharedLibrary) -> return
     }
@@ -1758,7 +1779,7 @@ runNativeSelectedProduct projectOption: Text, projectInput: cliProject.ProjectIn
     productSources! -> runNativePathCli(projectInput.source, outputOption, llvmHome, stdlibRoot, optimization, target, hostTarget, jobs, keepTemps, runAfterBuild, programArguments, sharedLibrary)
 }
 
-runNativeProjectDirectory projectOption: Text, projectInput: cliProject.ProjectInput, sourceDirectory: Text, includeDependencies: Bool, locked: Bool, outputOption: Text, llvmHome: Text, stdlibRoot: Text, optimization: Text, target: Int, hostTarget: Int, jobs: Text, keepTemps: Bool, runAfterBuild: Bool, programArguments: [Text; ~], sharedLibrary: Bool -> Int uses Console, File, Process, Environment {
+runNativeProjectDirectory projectOption: Text, projectInput: cliProject.ProjectInput, sourceDirectory: Text, includeDependencies: Bool, locked: Bool, outputOption: Text, llvmHome: Text, stdlibRoot: Text, optimization: Text, target: Int, hostTarget: Int, jobs: Text, keepTemps: Bool, runAfterBuild: Bool, programArguments: [Text; ~], sharedLibrary: Bool -> Int uses Clock, Console, File, Process, Environment {
     includeDependencies -> if {
         projectOption -> runNativeProjectSourceGraph(projectInput, locked, outputOption, llvmHome, stdlibRoot, optimization, target, hostTarget, jobs, keepTemps, runAfterBuild, programArguments, sharedLibrary) -> return
     }
@@ -1840,6 +1861,7 @@ runNativeResolve hostTarget: Int -> Int uses Console, File, Process {
         "sollang: no sollang.project or sollang.workspace was found" -> runtime.eprintln
         1 -> return
     }
+    [packageProject.PackageOrigin; ~] => origins!
     [path.Path; ~] => packageManifests!
     [path.Path; ~] => packageNames!
     [path.Path; ~] => packageVersions!
@@ -1854,9 +1876,11 @@ runNativeResolve hostTarget: Int -> Int uses Console, File, Process {
             1 -> return
         }
         input.sourceDirectory => rootDirectory!
-        input.projectOption -> cliProject.resolveWorkspaceGraph(input.memberManifests, input.memberOrder, packageManifests!, packageNames!, packageVersions!, hostStyle, graphStorage!)
+        input.projectOption -> cliProject.resolvePackageGraph(input.memberManifests, input.memberOrder, packageManifests!, packageNames!, packageVersions!, origins!, cliProject.PackageGraphOptions { cacheDirectory: input.sourceDirectory, allowVersioned: true, useExistingLock: false, locked: false }, hostStyle, graphStorage!)
     } else {
-        projectOption! -> cliProject.resolveGraph(packageManifests!, packageNames!, packageVersions!, hostStyle, graphStorage!)
+        [path.Path; ~] => members
+        [Int; ~] => order
+        projectOption! -> cliProject.resolvePackageGraph(members, order, packageManifests!, packageNames!, packageVersions!, origins!, cliProject.PackageGraphOptions { cacheDirectory: "", allowVersioned: true, useExistingLock: false, locked: false }, hostStyle, graphStorage!)
     } => graph
     graph.status != 0 -> if {
         "sollang: $(graph.diagnostic)" -> runtime.eprintln
@@ -1871,7 +1895,7 @@ runNativeResolve hostTarget: Int -> Int uses Console, File, Process {
         }
     } else { rootDirectory! -> path.fromText(hostStyle) } => rootDirectoryPath
     rootDirectoryPath -> pathText => resolvedRootDirectory
-    resolvedRootDirectory -> cliLock.ensureAt(packageManifests!, packageNames!, packageVersions!, false, hostStyle, graphStorage!) => lockResult
+    resolvedRootDirectory -> cliLock.ensureGraphAt(packageManifests!, packageNames!, packageVersions!, origins!, false, true, hostStyle, graphStorage!) => lockResult
     lockResult.status != 0 -> if {
         (lockResult.diagnostic -> len) > 0 -> if {
             "sollang: $(lockResult.diagnostic)" -> runtime.eprintln
@@ -1943,7 +1967,7 @@ testOutputName projectName: Text, explicitSources: [Text; ~] -> Text {
     source -> slice(nameStart!, nameEnd! - nameStart!)
 }
 
-runNativeTest hostTarget: Int -> Int uses Console, File, Process, Environment {
+runNativeTest hostTarget: Int -> Int uses Clock, Console, File, Process, Environment {
     process.arguments() => arguments
     [Text; ~] => explicitSources!
     "" => projectOption!
@@ -2104,7 +2128,7 @@ runNativeTest hostTarget: Int -> Int uses Console, File, Process, Environment {
     output -> executeNativeProgram(programArguments)
 }
 
-runNativeCli runAfterBuild: Bool, hostTarget: Int -> Int uses Console, File, Process, Environment {
+runNativeCli runAfterBuild: Bool, hostTarget: Int -> Int uses Clock, Console, File, Process, Environment {
     process.arguments() => arguments
     arguments -> len => argumentCount
     [Text; ~] => sources!
@@ -2279,7 +2303,7 @@ runNativeCli runAfterBuild: Bool, hostTarget: Int -> Int uses Console, File, Pro
         1 -> return
     }
     library! and target! == 2 -> if {
-        "sollang: --library currently supports windows-x64 and linux-x64" -> println
+        "sollang: --library currently supports windows-x64, linux-x64, and linux-arm64" -> println
         1 -> return
     }
     library! and (outputOption! -> len) > 0 -> if {
@@ -2369,7 +2393,7 @@ runNativeCli runAfterBuild: Bool, hostTarget: Int -> Int uses Console, File, Pro
     }
 }
 
-runInternalCompilerCommand command: Text, pathStart: UIntSize -> Bool uses Console, File, Process, Environment {
+runInternalCompilerCommand command: Text, pathStart: UIntSize -> Bool uses Clock, Console, File, Process, Environment {
     command -> textEquals("llvm-codegen-units") -> if {
         runCodegenUnits()
         true -> return
@@ -2561,7 +2585,7 @@ runInternalCompilerCommand command: Text, pathStart: UIntSize -> Bool uses Conso
     false
 }
 
-dispatchArguments: -> Unit uses Console, File, Process, Environment {
+dispatchArguments: -> Unit uses Clock, Console, File, Process, Environment {
     sys.process.arguments() => arguments
     (arguments -> len) == 2 -> if {
         (arguments[1] -> textEquals("--version")) or (arguments[1] -> textEquals("-v"))
@@ -2649,6 +2673,7 @@ main {
     arguments[1] -> textEquals("build-windows") -> if { 5 => optionStart! }
     (arguments[1] -> textEquals("windows-stdlib"))
         or (arguments[1] -> textEquals("linux-stdlib"))
+        or (arguments[1] -> textEquals("linux-arm64-stdlib"))
         or (arguments[1] -> textEquals("wasm-stdlib"))
         -> if { 3 => optionStart! }
     (arguments[1] -> textEquals("test-windows-stdlib"))
@@ -2658,10 +2683,12 @@ main {
         or (arguments[1] -> textEquals("test-linux"))
         -> if { 4 => optionStart! }
     (arguments[1] -> textEquals("windows-stdlib-cache")) or (arguments[1] -> textEquals("linux-stdlib-cache"))
+        or (arguments[1] -> textEquals("linux-arm64-stdlib-cache"))
         or (arguments[1] -> textEquals("wasm-stdlib-cache"))
         -> if { 6 => optionStart! }
     (arguments[1] -> textEquals("windows-library-stdlib-cache"))
         or (arguments[1] -> textEquals("linux-library-stdlib-cache"))
+        or (arguments[1] -> textEquals("linux-arm64-library-stdlib-cache"))
         -> if { 8 => optionStart! }
     optionStart! -> requestedWorkerLimit => workers!
     workers! < 0 -> if {
@@ -2700,6 +2727,11 @@ main {
             1 -> emitCachedLibraryRootAndFiles
             process.exit(0)
         }
+    arguments[1] -> textEquals("linux-arm64-library-stdlib-cache")
+        -> if {
+            3 -> emitCachedLibraryRootAndFiles
+            process.exit(0)
+        }
     arguments[1] -> textEquals("windows-stdlib-cache")
         -> if {
             emitCachedRootAndFiles(0)
@@ -2708,6 +2740,11 @@ main {
     arguments[1] -> textEquals("linux-stdlib-cache")
         -> if {
             emitCachedRootAndFiles(1)
+            process.exit(0)
+        }
+    arguments[1] -> textEquals("linux-arm64-stdlib-cache")
+        -> if {
+            emitCachedRootAndFiles(3)
             process.exit(0)
         }
     arguments[1] -> textEquals("wasm-stdlib-cache")
@@ -2724,6 +2761,11 @@ main {
         UIntSize(2) -> emitRootAndFiles(1)
         process.exit(0)
     }
+    arguments[1] -> textEquals("linux-arm64-stdlib")
+        -> if {
+            UIntSize(2) -> emitRootAndFiles(3)
+            process.exit(0)
+        }
     arguments[1] -> textEquals("wasm-stdlib") -> if {
         UIntSize(2) -> emitRootAndFiles(2)
         process.exit(0)

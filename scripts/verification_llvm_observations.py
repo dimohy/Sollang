@@ -4,6 +4,7 @@ import argparse
 import hashlib
 import importlib.util
 import json
+import re
 from pathlib import Path
 
 
@@ -40,11 +41,19 @@ def contract_cases(root, contract):
         require(isinstance(checks, list) and checks, "LLVM_OBSERVATION_CHECKS_MISSING")
         identifiers = set()
         for check in checks:
-            require(set(check) == {"id", "text", "expected"}
+            predicate_fields = set(check) & {"text", "pattern"}
+            require(len(predicate_fields) == 1
+                    and set(check) == {"id", "expected"} | predicate_fields
                     and isinstance(check["id"], str) and check["id"]
                     and check["id"] not in identifiers
-                    and isinstance(check["text"], str) and check["text"]
                     and type(check["expected"]) is bool, "LLVM_OBSERVATION_CHECK_INVALID")
+            predicate = check[next(iter(predicate_fields))]
+            require(isinstance(predicate, str) and predicate, "LLVM_OBSERVATION_CHECK_INVALID")
+            if "pattern" in check:
+                try:
+                    re.compile(predicate)
+                except re.error as error:
+                    raise ValueError("LLVM_OBSERVATION_PATTERN_INVALID") from error
             identifiers.add(check["id"])
         if "runtime" in case:
             runtime = case["runtime"]
@@ -63,9 +72,13 @@ def observe(root, contract_path, fixture, llvm_path, compiler):
     case = contract_cases(root, read(contract_path))[fixture]
     payload = llvm_path.read_bytes()
     text = payload.decode("utf-8-sig")
-    checks = [{**check, "contains": check["text"] in text,
-               "passed": (check["text"] in text) == check["expected"]}
-              for check in case["checks"]]
+    checks = []
+    for check in case["checks"]:
+        if "pattern" in check:
+            matches = re.search(check["pattern"], text) is not None
+        else:
+            matches = check["text"] in text
+        checks.append({**check, "contains": matches, "passed": matches == check["expected"]})
     return {"schemaVersion": 1, "fixture": fixture,
             "contractPath": str(contract_path.resolve()), "contractSha256": sha(contract_path),
             "sourcePath": str(local(root, case["source"])),

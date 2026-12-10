@@ -4,9 +4,28 @@ import sollang.compiler.semantic.context as semanticContext
 main {
     [
         """
+        namespace sys.io
+        public println value: Text -> Unit {}
+        public readInt prompt: Text -> Int uses Console => 0
+        """,
+        """
+        namespace sys.runtime
+        public nowMillis: -> Long = intrinsic
+        """,
+        """
+        namespace sys.runtime
+        public randomBelow maxExclusive: Int -> Int = intrinsic
+        """,
+        """
+        namespace sys.runtime
+        public writeInt value: Int -> Unit = intrinsic
+        """,
+        """
         namespace app
 
         import lib
+        import sys.runtime as rt
+        import sys.io as io
 
         relay text: Text -> Unit {
             text -> lib.announce
@@ -24,19 +43,19 @@ main {
         }
 
         clocked: -> Long {
-            nowMillis()
+            rt.nowMillis()
         }
 
         draw max: Int -> Int {
-            max -> randomBelow
+            max -> rt.randomBelow
         }
 
         store value: Int -> Unit {
-            value -> writeInt
+            value -> rt.writeInt
         }
 
         ask prompt: Text -> Int {
-            prompt -> readInt
+            prompt -> io.readInt
         }
 
         inspect value: Int -> Int {
@@ -73,11 +92,15 @@ main {
         }
         """; ~
     ] => sources
-    sources -> semanticContext.prepare => prepared
+    sources -> semanticContext.prepareWithStandardLibrarySources(4) => prepared
     prepared -> effects.analyzeContext => result
-    "effect functions = $(result.functions -> len)" -> println
+    0 => functionCount!
     result.functions -> each fact {
-        "effect = $(fact.sourceModule),$(fact.functionSymbol),$(fact.mask)" -> println
+        fact.sourceModule >= 4 -> if { functionCount! + 1 => functionCount! }
+    }
+    "effect functions = $(functionCount!)" -> println
+    result.functions -> each fact {
+        fact.sourceModule >= 4 -> if { "effect = $(fact.sourceModule - 4),$(fact.functionSymbol),$(fact.mask)" -> println }
     }
     "effect diagnostics = $(result.diagnostics -> len)" -> println
     result.diagnostics -> each diagnostic {

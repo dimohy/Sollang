@@ -14,6 +14,7 @@ spec = importlib.util.spec_from_file_location(
 authority = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(authority)
 ROOT = Path(__file__).resolve().parent.parent
+NEGATIVE_PARSING_RUNNER = "scripts/verify-compiler-parity-negative-fixture.ps1"
 
 
 def require(condition, code):
@@ -46,7 +47,47 @@ def pins(values, binary=None, cleanup=None):
             require(expected == binary["sha256"], "EXECUTABLE_CHANGED")
             authority.validate_fixture_binary(ROOT, binary, cleanup)
         else:
-            require(authority.file_hash(local(name)) == expected, "INPUT_CHANGED: " + name)
+            require(authority.file_hash(authority.phase_input_file(ROOT, name, expected)) == expected,
+                    "INPUT_CHANGED: " + name)
+
+
+def archive_locations():
+    """Return verified physical locations without changing recorded identities."""
+    manifest = read(ROOT / 'artifacts/verification/archives/fixture-locations.json')
+    require(manifest.get('schemaVersion') == 1, 'ARCHIVE_LOCATION_SCHEMA')
+    result = {}
+    for item in manifest['files']:
+        logical = authority.phase_path(ROOT, item['original'])
+        physical = local(item['original'])
+        require(physical.is_relative_to(ROOT / 'artifacts/verification/archives')
+                and authority.file_hash(physical) == item['sha256'], 'ARCHIVE_LOCATION_IDENTITY')
+        result[str(logical)] = {'physical': str(physical), 'reference': {
+            'path': logical.relative_to(ROOT).as_posix(), 'sha256': item['sha256']}}
+    return result
+
+
+def admit_original_context(context, proof):
+    """Current source review and original runtime tool bytes stay distinct."""
+    from verification_observations import PRODUCER_TOOLS
+    current = context['InputHashes']
+    frozen = proof['wholeFixtureInputHashesStart']
+    extra = set(frozen) - set(current)
+    # The last negative parsing fixture can complete the side record. Its
+    # runner is pinned by that record and the negative outcomes it produced.
+    require(frozen == proof['wholeFixtureInputHashesEnd'] and set(current) <= set(frozen)
+            and (not extra or (context.get('Contract', {}).get('phase') == 'parsing'
+                               and extra == {NEGATIVE_PARSING_RUNNER})),
+            'READONLY_INPUT_MEMBERSHIP')
+    for name, digest in current.items():
+        if digest != frozen[name]:
+            require(name in PRODUCER_TOOLS, 'READONLY_NONPRODUCER_INPUT_CHANGED: ' + name)
+            require(authority.file_hash(local(name)) == digest, 'READONLY_CURRENT_PRODUCER_CHANGED')
+            authority.phase_input_file(ROOT, name, frozen[name])
+    result = dict(context)
+    result['InputHashes'] = {name: frozen[name] for name in current}
+    if extra:
+        result['NegativeParsingRunnerHash'] = frozen[NEGATIVE_PARSING_RUNNER]
+    return result
 
 
 def compiler_runtime_pins(values, binary):
@@ -83,7 +124,12 @@ def verify(context, record_path):
     require(contract == context["Contract"], "CONTEXT_CONTRACT")
     side = context["CompilerSide"]
     require(side in ("managed", "selfhost"), "SIDE")
+    from verification_phase_observations import verify_context_record
+    observation = verify_context_record(ROOT, context, record_path)
+    if observation is not None:
+        return observation
     proof = read(record_path)
+    context = admit_original_context(context, proof)
     authority.phase_terminal_success(proof)
     count = len(contract["cases"])
     require(proof.get("status") == "passed" and proof.get("mode") == "phase-exhaustive"
@@ -96,11 +142,15 @@ def verify(context, record_path):
     reference_path(context["RunnerReference"])
     require(proof["sourceHashesStart"] == proof["sourceHashesEnd"]
             == context["SideSourceHashes"], "SOURCE_SCOPE")
+    record_inputs = context["InputHashes"].copy()
+    negative_runner_hash = context.get("NegativeParsingRunnerHash")
+    if negative_runner_hash is not None:
+        record_inputs[NEGATIVE_PARSING_RUNNER] = negative_runner_hash
     require(proof["wholeFixtureInputHashesStart"] == proof["wholeFixtureInputHashesEnd"]
-            == context["InputHashes"], "INPUT_SCOPE")
+            == record_inputs, "INPUT_SCOPE")
     require(proof["compilerRuntimeHashesStart"] == proof["compilerRuntimeHashesEnd"]
             == context["CompilerRuntimeHashes"], "RUNTIME_SCOPE")
-    pins(context["InputHashes"])
+    pins(record_inputs)
     compiler_runtime_pins(context["CompilerRuntimeHashes"], context["CompilerBinary"])
     binaries = {side: contract["compilerBinaries"][side]}
     require(proof["compilerBinaries"] == binaries, "COMPILER")
@@ -151,6 +201,8 @@ def verify(context, record_path):
                 result = authority.validate_build_stdout(local(outcome["stdoutRecord"]["path"]).read_bytes(), product, side)
                 require(result["semanticStdout"] == expected["stdout"], "BUILD_STDOUT")
             inputs = outcome["inputHashesStart"]
+            if negative_runner_hash is not None and stage == "compile" and expected["exitCode"] != 0:
+                require(inputs.get(NEGATIVE_PARSING_RUNNER) == negative_runner_hash, "NEGATIVE_RUNNER_INPUT")
             require(inputs == outcome["inputHashesEnd"]
                     and all(inputs.get(k) == v for k, v in context["InputHashes"].items())
                     and outcome["compilerRuntimeHashesStart"] == outcome["compilerRuntimeHashesEnd"]
@@ -160,7 +212,7 @@ def verify(context, record_path):
                 compiler = str(local(binaries[side]["path"]))
                 offset = 1 if compiler.lower().endswith(".dll") else 0
                 require(process["command"][offset] == compiler
-                        and str(local(case["fixture"]["path"])) in process["command"], "COMPILE_COMMAND")
+                        and str(authority.phase_path(ROOT, case["fixture"]["path"])) in process["command"], "COMPILE_COMMAND")
                 if expected["exitCode"] == 0:
                     compiled = outcome["outputBinary"]
                     authority.validate_fixture_binary(ROOT, compiled, outcome.get("artifactCleanupEvidence"))
@@ -178,8 +230,8 @@ def verify(context, record_path):
                 cmd = process["command"]
                 require(len(cmd) == offset + 6 and cmd[offset:offset + 2] == ["grammar", "build"]
                         and Path(cmd[offset - 1]).resolve() == local(binaries[side]["path"])
-                        and Path(cmd[offset + 2]).resolve() == local(grammar["lexer"]["path"])
-                        and Path(cmd[offset + 3]).resolve() == local(grammar["grammar"]["path"])
+                        and Path(cmd[offset + 2]).resolve() == authority.phase_path(ROOT, grammar["lexer"]["path"])
+                        and Path(cmd[offset + 3]).resolve() == authority.phase_path(ROOT, grammar["grammar"]["path"])
                         and cmd[offset + 4] == "-o" and not Path(cmd[-1]).exists()
                         and Path(cmd[-1]).resolve() == Path(str(local(stages[stage]["path"]))
                             [:-len(".grammar.json")] + ".generated.slg").resolve()
@@ -191,6 +243,12 @@ def verify(context, record_path):
 def verify_pair(context, native_path, paired_path):
     context = authority.normalize_phase_digest_fields(context)
     require(context["CompilerSide"] == "selfhost", "PAIRED_SIDE")
+    if read(paired_path).get("executionEvidenceModel"):
+        from verification_phase_observations import verify_paired
+        proof = verify_paired(ROOT, paired_path)
+        require(local(proof["sideRecords"]["selfhost"]["path"]) == native_path.resolve(), "PAIRED_NATIVE_SUBSTITUTED")
+        return {"pairedCompleted": proof["completed"], "pairedTotal": proof["total"],
+                "pairedRecord": str(paired_path), "pairedRecordSha256": authority.file_hash(paired_path)}
     native, paired = read(native_path), read(paired_path)
     comparison = linked(context["SourceComparisonReference"])
     managed = linked(comparison["managedFirstRecord"])
@@ -224,9 +282,15 @@ def verify_pair(context, native_path, paired_path):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--record", required=True, type=Path)
+    parser.add_argument("--record", type=Path)
+    parser.add_argument("--archive-locations", action="store_true")
     parser.add_argument("--paired-record", type=Path)
     args = parser.parse_args()
+    if args.archive_locations:
+        require(args.record is None and args.paired_record is None, 'ARCHIVE_LOCATION_MODE')
+        print(json.dumps(archive_locations()))
+        sys.exit(0)
+    require(args.record is not None, 'RECORD_REQUIRED')
     context = json.loads(sys.stdin.buffer.read().decode("utf-8-sig"))
     before = authority.file_hash(args.record)
     result = verify(context, args.record.resolve())

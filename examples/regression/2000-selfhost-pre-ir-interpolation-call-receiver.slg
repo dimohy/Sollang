@@ -23,36 +23,41 @@ main {
     }
     """; ~
     ] => sources
-    sources -> semanticContext.prepare => prepared
-    prepared -> expressionTypeIds.resolveContext => resolved
-    0 => unresolvedFlowCallCount!
-    0 => lexicalReceiverCount!
+    sources -> semanticContext.prepare -> expressionTypeIds.resolveCallContext => callContext
+    callContext.prepared => prepared
+    callContext.types => resolved
+    prepared.package -> semanticContext.indexFlowSourcesByAst => flowSources
+    0 => retainedFlowCallCount!
+    0 => receiverCount!
     0 => preIrReceiverTypeCount!
-    0 => nodeIndex!
-    nodeIndex! < (prepared.interpolations -> len)
-        -> while {
-            prepared.interpolations[nodeIndex!] => call
-            call.kind == 10 and call.operand0 >= 0 -> if {
-                unresolvedFlowCallCount! + 1 => unresolvedFlowCallCount!
-                prepared.interpolations[call.operand0] => receiver
-                receiver.kind == 1 and receiver.symbol >= 0 -> if {
-                    lexicalReceiverCount! + 1 => lexicalReceiverCount!
-                    prepared.interpolationRanges -> each range {
-                        nodeIndex! >= range.nodeStart and nodeIndex! < range.nodeStart + range.nodeCount
-                            -> if {
-                                prepared.package.ranges[range.sourceModule] => sourceRange
-                                sourceRange.symbolStart + receiver.symbol => globalSymbol
-                                resolved.lexicalBindingTypeBySymbol[globalSymbol] >= 0
-                                    -> if {
-                                        preIrReceiverTypeCount! + 1 => preIrReceiverTypeCount!
-                                    }
+    prepared.calls -> each call {
+        call.status == 0 and call.sourceModule == 0 and call.targetSourceModule == 1 and call.functionSymbol >= 0
+            -> if {
+                prepared.package.ranges[call.targetSourceModule] => declarationRange
+                prepared.package.symbols[declarationRange.symbolStart + call.functionSymbol] => declaration
+                prepared.package.tokens[declarationRange.tokenStart + declaration.nameToken] => nameToken
+                prepared.package.sources[call.targetSourceModule] -> slice(nameToken.span.start, nameToken.span.length) => name
+                declaration.kind == 31 and name == "value" -> if {
+                    prepared.package.ranges[call.sourceModule] => sourceRange
+                    flowSources[sourceRange.astStart + call.callAst] => receiverAst
+                    receiverAst >= 0 -> if {
+                        retainedFlowCallCount! + 1 => retainedFlowCallCount!
+                        prepared.package.nodes[receiverAst] => receiver
+                        prepared.package.sources[call.sourceModule] -> slice(receiver.start, receiver.length) => spelling
+                        receiver.kind == 15 and spelling == "token" -> if {
+                            receiverCount! + 1 => receiverCount!
+                            resolved.expressions -> each expression {
+                                expression.sourceModule == call.sourceModule
+                                    and expression.astNode == receiverAst - sourceRange.astStart
+                                    and expression.typeId >= 0 and expression.status == 0
+                                    -> if { preIrReceiverTypeCount! + 1 => preIrReceiverTypeCount! }
                             }
+                        }
                     }
                 }
             }
-            nodeIndex! + 1 => nodeIndex!
-        }
-    unresolvedFlowCallCount! -> println
-    lexicalReceiverCount! -> println
+    }
+    retainedFlowCallCount! -> println
+    receiverCount! -> println
     preIrReceiverTypeCount! -> println
 }

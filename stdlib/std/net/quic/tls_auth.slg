@@ -80,40 +80,44 @@ clientContext: -> [UInt8] => [
 67, 101, 114, 116, 105, 102, 105, 99, 97, 116, 101, 86, 101, 114, 105, 102, 121
 ]
 
-public certificateVerifyInput server: Bool, transcriptHash: [UInt8; 32] -> [UInt8; 130] {
-    [UInt8(0); 130] => output!
-    0 => index!
-    index! < 64 -> while {
-        32 => output![index!]
-        index! + 1 => index!
+impl Bool {
+    public certificateVerifyInput: self, transcriptHash: [UInt8; 32] -> [UInt8; 130] {
+        [UInt8(0); 130] => output!
+        0 => index!
+        index! < 64 -> while {
+            32 => output![index!]
+            index! + 1 => index!
+        }
+        self -> if { serverContext() } else { clientContext() } => context
+        0 => contextIndex!
+        contextIndex! < 33 -> while {
+            context[contextIndex!] => output![64 + contextIndex!]
+            contextIndex! + 1 => contextIndex!
+        }
+        0 => hashIndex!
+        hashIndex! < 32 -> while {
+            transcriptHash[hashIndex!] => output![98 + hashIndex!]
+            hashIndex! + 1 => hashIndex!
+        }
+        output!
     }
-    server -> if { serverContext() } else { clientContext() } => context
-    0 => contextIndex!
-    contextIndex! < 33 -> while {
-        context[contextIndex!] => output![64 + contextIndex!]
-        contextIndex! + 1 => contextIndex!
-    }
-    0 => hashIndex!
-    hashIndex! < 32 -> while {
-        transcriptHash[hashIndex!] => output![98 + hashIndex!]
-        hashIndex! + 1 => hashIndex!
-    }
-    output!
 }
 
-public encodeCertificate der: [UInt8] -> Result<[UInt8; ~], errors.Error> {
-    (der -> len) > 0 and (der -> len) <= 16_777_210
-        -> unless {
-            Result<[UInt8; ~], errors.Error>.Err(error(80)) -> return
-        }
-    UInt32(der -> len) => certificateLength
-    [UInt8; ~] => body!
-    body! -> push(0)
-    body! -> appendUInt24(certificateLength + 5)
-    body! -> appendUInt24(certificateLength)
-    body! -> appendBytes(der)
-    body! -> appendUInt16(0)
-    handshake.certificate() -> handshake.encode(body!)
+impl [UInt8] {
+    public encodeCertificate: self -> Result<[UInt8; ~], errors.Error> {
+        (self -> len) > 0 and (self -> len) <= 16_777_210
+            -> unless {
+                Result<[UInt8; ~], errors.Error>.Err(error(80)) -> return
+            }
+        UInt32(self -> len) => certificateLength
+        [UInt8; ~] => body!
+        body! -> push(0)
+        body! -> appendUInt24(certificateLength + 5)
+        body! -> appendUInt24(certificateLength)
+        body! -> appendBytes(self)
+        body! -> appendUInt16(0)
+        handshake.certificate() -> handshake.encode(body!)
+    }
 }
 
 public decodeCertificate bytes: [UInt8] -> Result<Certificate, errors.Error> {
@@ -187,38 +191,40 @@ public decodeCertificateVerify bytes: [UInt8] -> Result<CertificateVerify, error
     })
 }
 
-public signCertificateVerify seed: [UInt8], server: Bool, transcriptHash: [UInt8; 32] -> Result<[UInt8; ~], errors.Error> {
-    certificateVerifyInput(server, transcriptHash) => signedInput
-    ed25519.sign(seed, signedInput) -> when {
-        Ok(signature) { ed25519SignatureScheme() -> encodeCertificateVerify(signature) }
-        Err(signError) { Result<[UInt8; ~], errors.Error>.Err(error(80)) }
-    }
-}
-
-public verifyCertificateVerify publicKey: [UInt8], server: Bool, transcriptHash: [UInt8; 32], message: [UInt8] -> Result<Unit, errors.Error> {
-    decodeCertificateVerify(message)? => decoded
-    decoded.algorithm == ed25519SignatureScheme() and (decoded.signature -> len) == 64
-        -> unless {
-            Result<Unit, errors.Error>.Err(error(47)) -> return
+impl [UInt8] {
+    public signCertificateVerify: self, server: Bool, transcriptHash: [UInt8; 32] -> Result<[UInt8; ~], errors.Error> {
+        server -> certificateVerifyInput(transcriptHash) => signedInput
+        self -> ed25519.sign(signedInput) -> when {
+            Ok(signature) { ed25519SignatureScheme() -> encodeCertificateVerify(signature) }
+            Err(signError) { Result<[UInt8; ~], errors.Error>.Err(error(80)) }
         }
-    certificateVerifyInput(server, transcriptHash) => signedInput
-    ed25519.verify(publicKey, signedInput, decoded.signature) -> when {
-        Ok(valid) {
-            valid -> if {
-                Result<Unit, errors.Error>.Ok
-            } else {
-                Result<Unit, errors.Error>.Err(error(51))
+    }
+
+    public verifyCertificateVerify: self, server: Bool, transcriptHash: [UInt8; 32], message: [UInt8] -> Result<Unit, errors.Error> {
+        decodeCertificateVerify(message)? => decoded
+        decoded.algorithm == ed25519SignatureScheme() and (decoded.signature -> len) == 64
+            -> unless {
+                Result<Unit, errors.Error>.Err(error(47)) -> return
             }
+        server -> certificateVerifyInput(transcriptHash) => signedInput
+        self -> ed25519.verify(signedInput, decoded.signature) -> when {
+            Ok(valid) {
+                valid -> if {
+                    Result<Unit, errors.Error>.Ok
+                } else {
+                    Result<Unit, errors.Error>.Err(error(51))
+                }
+            }
+            Err(verifyError) { Result<Unit, errors.Error>.Err(error(51)) }
         }
-        Err(verifyError) { Result<Unit, errors.Error>.Err(error(51)) }
     }
-}
 
-public encodeFinished verifyData: [UInt8] -> Result<[UInt8; ~], errors.Error> {
-    (verifyData -> len) == 32 -> unless {
-        Result<[UInt8; ~], errors.Error>.Err(error(47)) -> return
+    public encodeFinished: self -> Result<[UInt8; ~], errors.Error> {
+        (self -> len) == 32 -> unless {
+            Result<[UInt8; ~], errors.Error>.Err(error(47)) -> return
+        }
+        handshake.finished() -> handshake.encode(self)
     }
-    handshake.finished() -> handshake.encode(verifyData)
 }
 
 public decodeFinished bytes: [UInt8] -> Result<[UInt8; 32], errors.Error> {
@@ -239,12 +245,14 @@ public decodeFinished bytes: [UInt8] -> Result<[UInt8; 32], errors.Error> {
     Result<[UInt8; 32], errors.Error>.Ok(output!)
 }
 
-public verifyFinished expected: [UInt8; 32], actual: [UInt8; 32] -> Bool {
-    UInt32(0) => difference!
-    0 => index!
-    index! < 32 -> while {
-        difference! + (UInt32(expected[index!]) -> bits.xor(UInt32(actual[index!]))) => difference!
-        index! + 1 => index!
+impl [UInt8; 32] {
+    public verifyFinished: self, actual: [UInt8; 32] -> Bool {
+        UInt32(0) => difference!
+        0 => index!
+        index! < 32 -> while {
+            difference! + (UInt32(self[index!]) -> bits.xor(UInt32(actual[index!]))) => difference!
+            index! + 1 => index!
+        }
+        difference! == 0
     }
-    difference! == 0
 }

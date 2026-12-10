@@ -1,0 +1,53 @@
+import sollang.compiler.semantic.analysis as analysis
+import sollang.compiler.semantic.diagnostics as diagnostics
+import sollang.compiler.semantic.type_ids as typeIds
+import sys.file as file
+import sys.process as process
+
+writeSelection package: ref analysis.PackageAnalysis, tag: Text, astNode: Int -> Unit uses Console {
+    astNode < 0 -> if {
+        "$tag none" -> println
+        return
+    }
+    package.ranges[0] => range
+    package.nodes[range.astStart + astNode] => node
+    package.tokens[range.tokenStart + node.payloadToken] => token
+    package.sources[0] -> slice(token.span.start, token.span.length) => name
+    "$tag $name" -> println
+}
+
+main {
+    process.arguments() => arguments
+    (arguments -> len) != 2 -> if { process.exit(1) }
+    [file.mapText(arguments[1]),; ~] -> analysis.analyzeSources => package
+    package.ranges[0] => range
+    [typeIds.NominalField; ~] => fields
+    diagnostics.ExpressionOperandDiagnostic {
+        code: 0, sourceModule: -1, astNode: -1, operandAst: -1,
+        operatorKind: -1, locationOffset: 0, operandTypeSymbol: -1,
+        operandTypeId: -1, firstTypeId: -1
+    } => selected!
+    -1 => common!
+    0 => index!
+    index! < range.astCount -> while {
+        package.nodes[range.astStart + index!] => node
+        node.kind == 15 and node.payloadToken >= 0 -> if {
+            package.tokens[range.tokenStart + node.payloadToken] => token
+            package.sources[0] -> slice(token.span.start, token.span.length) => name
+            (name -> len) >= 7 and (name -> slice(0, 7)) == "missing"
+                -> if {
+                    diagnostics.ExpressionOperandDiagnostic {
+                        code: 23, sourceModule: 0, astNode: index!, operandAst: index!,
+                        operatorKind: -1, locationOffset: token.span.start,
+                        operandTypeSymbol: -1, operandTypeId: -1, firstTypeId: -1
+                    } => candidate
+                    package -> diagnostics.chooseExpressionOperandDiagnostic(fields, candidate, selected!) => selected!
+                    common! < 0 or (package -> diagnostics.diagnosticOriginBefore(0, index!, 0, common!))
+                        -> if { index! => common! }
+                }
+        }
+        index! + 1 => index!
+    }
+    package -> writeSelection("operand", selected!.astNode)
+    package -> writeSelection("common", common!)
+}

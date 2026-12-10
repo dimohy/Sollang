@@ -5,6 +5,7 @@ param(
 
 $ErrorActionPreference = "Stop"
 Set-StrictMode -Version Latest
+. (Join-Path $PSScriptRoot 'linux-stage-runtime-inputs.ps1')
 $root = [System.IO.Path]::GetFullPath($RepositoryRoot)
 $contractPath = Join-Path $root "scripts\contracts\zstd-foundation.json"
 $schemaPath = Join-Path $root "scripts\contracts\zstd-foundation.schema.json"
@@ -260,6 +261,7 @@ foreach ($required in @(
 }
 
 $nativeBatch = [System.IO.File]::ReadAllText((Join-Path $root "scripts\verify-native-exact-fixture-batch.ps1"))
+$linuxStageExact = [System.IO.File]::ReadAllText((Join-Path $root 'scripts/linux-stage-exact-fixtures.ps1'))
 foreach ($fixtureName in @($contract.fixture, $contract.compressedLiteralFixture, $contract.huffmanFixture, $contract.fseFixture, $contract.sequenceFixture, $contract.compressedFseFixture, $contract.hashFixture)) {
     if (-not $nativeBatch.Contains($fixtureName, [System.StringComparison]::Ordinal)) {
         throw "native exact batch does not retain $fixtureName"
@@ -275,14 +277,12 @@ foreach ($gateName in @(
     if (-not $gate.Contains("verify-zstd-foundation-contract.ps1", [System.StringComparison]::Ordinal)) {
         throw "$gateName does not run the Zstandard contract preflight"
     }
-    if (-not $gate.Contains("verify-native-exact-fixture-batch.ps1", [System.StringComparison]::Ordinal) -or
-        -not $nativeBatch.Contains($contract.fixture, [System.StringComparison]::Ordinal) -or
-        -not $nativeBatch.Contains($contract.compressedLiteralFixture, [System.StringComparison]::Ordinal) -or
-        -not $nativeBatch.Contains($contract.huffmanFixture, [System.StringComparison]::Ordinal) -or
-        -not $nativeBatch.Contains($contract.fseFixture, [System.StringComparison]::Ordinal) -or
-        -not $nativeBatch.Contains($contract.sequenceFixture, [System.StringComparison]::Ordinal) -or
-        -not $nativeBatch.Contains($contract.compressedFseFixture, [System.StringComparison]::Ordinal) -or
-        -not $nativeBatch.Contains($contract.hashFixture, [System.StringComparison]::Ordinal)) {
+    $runsNativeBatch = if ($gateName -cmatch '^verify-selfhost-stage([23])-linux\.ps1$') {
+        Test-LinuxStageExactBatchRoute -StageSource $gate -RunnerSource $linuxStageExact -Label "linux-stage$($Matches[1])"
+    } else {
+        $gate.Contains("verify-native-exact-fixture-batch.ps1", [System.StringComparison]::Ordinal)
+    }
+    if (-not $runsNativeBatch) {
         throw "$gateName does not retain every contracted Zstandard fixture"
     }
 }

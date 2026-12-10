@@ -5,6 +5,7 @@ import sollang.compiler.lexer as lexer
 import sollang.compiler.ir.interpolation as interpolationIr
 import sollang.compiler.ir.typed as typedIr
 import sollang.compiler.llvm.emitter.context as emitterContext
+import sollang.compiler.llvm.emitter.com_runtime as comRuntime
 import sollang.compiler.llvm.emitter.type_queries as typeQueries
 import sollang.compiler.semantic.library_imports as libraryImports
 import sollang.compiler.semantic.analysis as analysis
@@ -1093,9 +1094,10 @@ public usesIntInterpolation context: ref emitterContext.EmitContext -> Bool {
                                     interpolationNode.kind == 1 -> if {
                                         context -> streamRoleOutputCapabilities(argument.sourceModule, interpolationNode.symbol) => roleCapabilities
                                         roleCapabilities % 2 == 1 -> if { true => usesInterpolation! }
-                                        argument.sourceModule -> emitterContext.directEachRoleSourceIr(interpolationNode.symbol, outputArgumentIndex, context) => directEachSource
-                                        directEachSource >= 0 -> if {
-                                            context.ir[directEachSource] -> typeQueries.directEachElementTypeId(context) => directEachTypeId
+                                        argument.sourceModule -> emitterContext.directEachRoleIterationIr(interpolationNode.symbol, outputArgumentIndex, context) => directIteration
+                                        directIteration >= 0 -> if {
+                                            context.ir[directIteration] => iteration
+                                            context.ir[iteration.operand0] -> typeQueries.directIterationElementTypeId(iteration.opcode, context) => directEachTypeId
                                             directEachTypeId >= 0 and directEachTypeId < (context.types -> len)
                                                 -> if {
                                                     context.types[directEachTypeId] => directEachType
@@ -1237,9 +1239,10 @@ public usesBoolInterpolation context: ref emitterContext.EmitContext -> Bool {
                                     interpolationNode.kind == 1 -> if {
                                         context -> streamRoleOutputCapabilities(argument.sourceModule, interpolationNode.symbol) => roleCapabilities
                                         roleCapabilities / 2 % 2 == 1 -> if { true => usesInterpolation! }
-                                        argument.sourceModule -> emitterContext.directEachRoleSourceIr(interpolationNode.symbol, outputArgumentIndex, context) => directEachSource
-                                        directEachSource >= 0 -> if {
-                                            context.ir[directEachSource] -> typeQueries.directEachElementTypeId(context) => directEachTypeId
+                                        argument.sourceModule -> emitterContext.directEachRoleIterationIr(interpolationNode.symbol, outputArgumentIndex, context) => directIteration
+                                        directIteration >= 0 -> if {
+                                            context.ir[directIteration] => iteration
+                                            context.ir[iteration.operand0] -> typeQueries.directIterationElementTypeId(iteration.opcode, context) => directEachTypeId
                                             directEachTypeId >= 0 and directEachTypeId < (context.types -> len)
                                                 -> if {
                                                     context.types[directEachTypeId] => directEachType
@@ -1706,18 +1709,25 @@ emitBorrowedTextOriginPlace context: ref emitterContext.EmitContext, placeIr: In
 
 emitReadonlyReferenceLoanPath context: ref emitterContext.EmitContext, loan: ref ownershipCheck.ReadonlyReferenceLoan -> Unit uses Console {
     loan.path -> each step {
-        step.kind == 2 -> if {
-            step.ordinal == 0 -> if { "[Some]" -> print } else {
-                step.ordinal == 1 -> if { "[Ok]" -> print } else { "[Err]" -> print }
-            }
+        step.kind == 3 -> if {
+            context.ranges[step.sourceModule] => range
+            context.tokens[range.tokenStart + step.nameToken] => variant
+            context.sources[step.sourceModule] -> slice(variant.span.start, variant.span.length) => name
+            "[$name]" -> print
         } else {
-            step.kind == 0 -> if {
-                context.ranges[step.sourceModule] => fieldRange
-                context.tokens[fieldRange.tokenStart + step.nameToken] => fieldName
-                "." -> print
-                context.sources[step.sourceModule] -> slice(fieldName.span.start, fieldName.span.length) -> print
+            step.kind == 2 -> if {
+                step.ordinal == 0 -> if { "[Some]" -> print } else {
+                    step.ordinal == 1 -> if { "[Ok]" -> print } else { "[Err]" -> print }
+                }
             } else {
-                "._$(step.ordinal)" -> print
+                step.kind == 0 -> if {
+                    context.ranges[step.sourceModule] => fieldRange
+                    context.tokens[fieldRange.tokenStart + step.nameToken] => fieldName
+                    "." -> print
+                    context.sources[step.sourceModule] -> slice(fieldName.span.start, fieldName.span.length) -> print
+                } else {
+                    "._$(step.ordinal)" -> print
+                }
             }
         }
     }
@@ -1733,7 +1743,9 @@ emitBorrowedTextOriginMutationDiagnostic context: ref emitterContext.EmitContext
         }
     context.ir[diagnostic.actualSymbol] => borrowed
     context.ranges[borrowed.sourceModule] => borrowedRange
-    context.tokens[borrowedRange.tokenStart + borrowed.payloadToken] => borrowedToken
+    borrowed.kind == 29 and borrowed.symbol >= 0
+        -> if { context.symbols[borrowedRange.symbolStart + borrowed.symbol].nameToken } else { borrowed.payloadToken } => nameToken
+    context.tokens[borrowedRange.tokenStart + nameToken] => borrowedToken
     context.sources[borrowed.sourceModule] -> slice(borrowedToken.span.start, borrowedToken.span.length) => borrowedName
     context.sources[diagnostic.sourceModule] -> syntaxDiagnostics.sourceLocation(diagnostic.span.start) => location
     context -> semanticDiagnosticModuleText(diagnostic.sourceModule) => moduleName
@@ -1824,6 +1836,11 @@ emitBorrowedOwnedStorageOrResultDiagnostic context: ref emitterContext.EmitConte
     "sollang: semantic error at $(location.line):$(location.column): [module '" -> print
     moduleName -> emitCanonicalDiagnosticModuleName
     "'] " -> print
+    diagnostic.code == 26 and diagnostic.expectedOrigin == 5
+        -> if {
+            "owned value '$name' is borrowed and cannot be stored in an owned temporary aggregate used as a flowed input; declare read-only request fields or helper parameters as 'ref T'; transfer ownership with a move input such as '$name: move ...', or store a borrowed view/copy the value explicitly" -> println
+            return
+        }
     diagnostic.code == 31 -> if {
         "borrowed owned value '$name' cannot be copied into array storage; transfer an owned value instead" -> println
     } else {
@@ -1987,8 +2004,17 @@ emitFirstOwnedBindingDiagnostic context: ref emitterContext.EmitContext -> Unit 
             context -> emitAggregateTransferOverlapDiagnostic(diagnostic)
             return
         }
+    (diagnostic.code == 25 and diagnostic.expectedOrigin == 1)
+        or (diagnostic.code == 31 and diagnostic.expectedOrigin == 8)
+        or (diagnostic.code == 26 and diagnostic.expectedOrigin == 5)
+        -> if {
+            context -> emitBorrowedOwnedStorageOrResultDiagnostic(diagnostic)
+            return
+        }
     diagnostic.actualSymbol => bindingIr!
     diagnostic.code == 36 -> if { diagnostic.expectedSymbol => bindingIr! }
+    diagnostic.code == 26 and diagnostic.expectedOrigin == 3
+        -> if { diagnostic.expectedModule => bindingIr! }
     diagnostic.code == 38 -> if {
         bindingIr! >= 0 and bindingIr! < (context.ir -> len)
             -> unless {
@@ -2035,6 +2061,11 @@ emitFirstOwnedBindingDiagnostic context: ref emitterContext.EmitContext -> Unit 
         context -> emitOwnedBindingCreationDiagnostic(diagnostic)
         return
     }
+    diagnostic.code == 26 and diagnostic.expectedOrigin == 3
+        -> if {
+            context -> emitBorrowedOwnedStorageOrResultDiagnostic(diagnostic)
+            return
+        }
     diagnostic.code == 17 or diagnostic.code == 36 or diagnostic.code == 38
         -> unless {
             emitOwnedBindingRootInvariant()
@@ -2327,6 +2358,7 @@ emitFunctionReturnCompatibility context: ref emitterContext.EmitContext, diagnos
         expectedBodyType -> emitBoxOperandTypeName(context)
         " but received " -> print
     } else {
+        declaration.blockTypeNode >= 0 -> if { "block " -> print }
         "function '" -> print
         context -> emitBorrowedTextDeclarationName(diagnostic.sourceModule, diagnostic.functionSymbol)
         "' returns " -> print
@@ -2428,7 +2460,22 @@ borrowedTextBodyPrecedesReturn context: ref emitterContext.EmitContext, diagnost
     owner! >= 0 and owner! < range.astCount and edges! < range.astCount
         -> while {
             context.nodes[range.astStart + owner!] => node
-            node.kind == 7 or node.kind == 31 -> if { node.start < returnStart -> return }
+            node.kind == 7 or node.kind == 31 -> if {
+                # Local bodies are validated before the enclosing final value
+                # and its return guard, but not before an explicit return.
+                (diagnostic -> functionReturnDiagnosticPhase) >= 2
+                    -> if {
+                        node.parent => returnAncestor!
+                        0 => nestedEdges!
+                        returnAncestor! >= 0 and returnAncestor! < range.astCount and nestedEdges! < range.astCount
+                            -> while {
+                                returnAncestor! == returnFunction.astNode -> if { true -> return }
+                                context.nodes[range.astStart + returnAncestor!].parent => returnAncestor!
+                                nestedEdges! + 1 => nestedEdges!
+                            }
+                    }
+                node.start < returnStart -> return
+            }
             node.parent => owner!
             edges! + 1 => edges!
         }
@@ -2445,6 +2492,10 @@ borrowedTextDeclarationRootPrecedes context: ref emitterContext.EmitContext, dia
     root == 7 -> if { context -> borrowedTextBodyPrecedesReturn(diagnostic, context.dictionaryKeyDiagnostic.sourceModule, context.dictionaryKeyDiagnostic.locationAst) -> return }
     root == 8 -> if { context -> borrowedTextBodyPrecedesReturn(diagnostic, context.ownedIndexReadDiagnostic.sourceModule, context.ownedIndexReadDiagnostic.indexAst) -> return }
     root == 9 -> if { context -> borrowedTextBodyPrecedesReturn(diagnostic, context.callArityDiagnostic.sourceModule, context.callArityDiagnostic.callAst) -> return }
+    root == 12 -> if {
+        context.consumedBindingReads[0] => read
+        context -> borrowedTextBodyPrecedesReturn(diagnostic, read.sourceModule, read.astNode) -> return
+    }
     root == 10 and context.firstOwnedBindingDiagnostic >= 0
         -> if {
             context.ownershipDiagnostics[context.firstOwnedBindingDiagnostic] => owned
@@ -2582,7 +2633,7 @@ parallelCaptureBindingName bindingIndex: Int, context: ref emitterContext.EmitCo
     context.sources[binding.sourceModule] -> slice(token.span.start, token.span.length)
 }
 
-firstParallelBranchCapture context: ref emitterContext.EmitContext -> Int {
+firstParallelCapture context: ref emitterContext.EmitContext -> Int {
     -1 => selected!
     0 => index!
     index! < (context.ownershipDiagnostics -> len)
@@ -2610,16 +2661,18 @@ firstParallelBranchCapture context: ref emitterContext.EmitContext -> Int {
     selected!
 }
 
-emitParallelBranchCapture diagnostic: ownershipCheck.OwnershipDiagnostic, context: ref emitterContext.EmitContext -> Unit uses Console {
-    context.ir[diagnostic.expectedOrigin] => branch
-    context.ranges[branch.sourceModule] => range
-    context.nodes[range.astStart + branch.astNode] => branchAst
-    context -> emitInitializerSemanticPrefixAtOffset(branch.sourceModule, branch.astNode, branchAst.start)
+emitParallelCapture diagnostic: ownershipCheck.OwnershipDiagnostic, context: ref emitterContext.EmitContext -> Unit uses Console {
+    context.ir[diagnostic.expectedOrigin] => call
+    context.ranges[call.sourceModule] => range
+    context.nodes[range.astStart + call.astNode] => callAst
+    call.kind == 38 -> if { callAst.start } else { context.tokens[range.tokenStart + callAst.payloadToken].span.start } => offset
+    context -> emitInitializerSemanticPrefixAtOffset(call.sourceModule, call.astNode, offset)
+    call.kind == 38 -> if { "parallel branch" } else { "parallel callback" } => subject
     diagnostic.expectedModule -> parallelCaptureBindingName(context) => name
     diagnostic.code == 18 -> if {
-        "parallel branch cannot capture mutable binding '$(name)!'" -> println
+        "$subject cannot capture mutable binding '$(name)!'" -> println
     } else {
-        "parallel branch cannot capture non-sendable binding '$name' of type " -> print
+        "$subject cannot capture non-sendable binding '$name' of type " -> print
         context.ir[diagnostic.expectedModule] => binding
         (binding -> typedIr.isAsyncTaskValue(context.ir))
             and not (binding.typeKind == 7 and binding.typeOrigin == 4 and binding.typeSymbol == 2) => taskPayload
@@ -2631,9 +2684,9 @@ emitParallelBranchCapture diagnostic: ownershipCheck.OwnershipDiagnostic, contex
 }
 
 public emitOwnershipDiagnostics context: ref emitterContext.EmitContext -> Unit uses Console {
-    context -> firstParallelBranchCapture => branchCapture
-    branchCapture >= 0 -> if {
-        context.ownershipDiagnostics[branchCapture] -> emitParallelBranchCapture(context)
+    context -> firstParallelCapture => capture
+    capture >= 0 -> if {
+        context.ownershipDiagnostics[capture] -> emitParallelCapture(context)
         return
     }
     0 => diagnosticIndex!
@@ -2651,6 +2704,17 @@ public emitOwnershipDiagnostics context: ref emitterContext.EmitContext -> Unit 
                 }
             diagnostic.code == ownershipCheck.borrowedTextBlockEscapeCode()
                 -> if { context -> emitBorrowedTextReturnEscape(diagnostic) }
+            diagnostic.code == ownershipCheck.asyncLoopContinueOwnershipCode()
+                -> if {
+                    context.ir[diagnostic.expectedSymbol] => binding
+                    context.ranges[diagnostic.sourceModule] => range
+                    context.symbols[range.symbolStart + binding.symbol] => bindingSymbol
+                    context.tokens[range.tokenStart + bindingSymbol.nameToken] => token
+                    context.sources[diagnostic.sourceModule] -> slice(token.span.start, token.span.length) => name
+                    "sollang: binding '$name' has inconsistent ownership across async branch paths in '" -> print
+                    context -> emitBorrowedTextDeclarationName(diagnostic.sourceModule, diagnostic.functionSymbol)
+                    "'" -> println
+                }
             diagnostic.code == ownershipCheck.aggregateTransferOverlapCode()
                 -> if { context -> emitAggregateTransferOverlapDiagnostic(diagnostic) }
             diagnostic.code == ownershipCheck.diagnosticTrackTaskArgumentCode()
@@ -2683,7 +2747,11 @@ public emitOwnershipDiagnostics context: ref emitterContext.EmitContext -> Unit 
 
             # Borrowed-return failures are selected once with their body error
             # dependencies by emitBlockingDiagnostics, not appended here.
-            diagnostic.code == 42 -> if { context -> emitBorrowedOwnedMoveDiagnostic(diagnostic) }
+            # A rejected move call ends reference checking at that source use.
+            diagnostic.code == 42 -> if {
+                context -> emitBorrowedOwnedMoveDiagnostic(diagnostic)
+                return
+            }
             diagnostic.code == 41 -> if {
                 context -> emitBorrowedOwnedStorageOrResultDiagnostic(diagnostic)
             } else {
@@ -2737,6 +2805,7 @@ public emitOwnershipDiagnostics context: ref emitterContext.EmitContext -> Unit 
                     "' consumes an owned container, so the " -> print
                     diagnostic.expectedSymbol > 0 or context.nodes[callRange.astStart + ownedCall.astNode].kind == 11
                         -> if { "argument must be a named owner" -> println } else { "flowed input must be a named owner" -> println }
+                    return
                 }
                 diagnostic.code == 17 -> if {
                     diagnostic.span => diagnosticSpan
@@ -2756,7 +2825,12 @@ public emitOwnershipDiagnostics context: ref emitterContext.EmitContext -> Unit 
                             context.ir[diagnostic.actualSymbol] => overlappingField
                             context.ranges[overlappingField.sourceModule] => overlappingFieldRange
                             context.nodes[overlappingFieldRange.astStart + overlappingField.astNode] => overlappingFieldAst
-                            "owned field '" -> print
+                            context.ir -> ownershipCheck.resolvedPlaceRootBinding(diagnostic.actualSymbol) => root
+                            root >= 0 and context.ir[root].operand0 >= 0 and context.ir[context.ir[root].operand0].kind == 40 => partitionRoute
+                            partitionRoute -> if {
+                                context -> emitInitializerSemanticPrefixAtOffset(overlappingField.sourceModule, overlappingField.astNode, overlappingFieldAst.start)
+                                "partition route '" -> print
+                            } else { "owned field '" -> print }
                             overlappingFieldAst.firstToken => overlappingFieldTokenIndex!
                             overlappingFieldTokenIndex! < overlappingFieldAst.firstToken + overlappingFieldAst.tokenCount
                                 -> while {
@@ -2769,7 +2843,7 @@ public emitOwnershipDiagnostics context: ref emitterContext.EmitContext -> Unit 
                                         }
                                     overlappingFieldTokenIndex! + 1 => overlappingFieldTokenIndex!
                                 }
-                            "' overlaps an already moved field" -> println
+                            partitionRoute -> if { "' must be consumed exactly once" } else { "' overlaps an already moved field" } -> println
                         }
                     diagnostic.code == 18 -> if {
                         diagnostic.span => diagnosticSpan
@@ -2830,7 +2904,8 @@ public emitOwnershipDiagnostics context: ref emitterContext.EmitContext -> Unit 
                                                                     context.nodes[ownedBlockRange.astStart + ownedBlockCall.astNode] => ownedBlockAst
                                                                     context.tokens[ownedBlockRange.tokenStart + ownedBlockAst.payloadToken] => ownedBlockNameToken
                                                                     context.sources[ownedBlockCall.sourceModule] -> slice(ownedBlockNameToken.span.start, ownedBlockNameToken.span.length) => ownedBlockName
-                                                                    "; sollang error[E27]: owned result of block function '$ownedBlockName' must be bound with '=> name' (source $(diagnostic.sourceModule), byte $(diagnostic.span.start), length $(diagnostic.span.length)); bind the result and return or transfer that named owner" -> println
+                                                                    context -> emitInitializerSemanticPrefixAtOffset(diagnostic.sourceModule, ownedBlockCall.astNode, ownedBlockNameToken.span.start)
+                                                                    "owned result of block function '$ownedBlockName' must be bound with '=> name'" -> println
                                                                 } else {
                                                                     diagnostic.code == 31 -> if {
                                                                         diagnostic.expectedOrigin == 8 -> if {
@@ -3397,6 +3472,7 @@ public emitInterpolationDiagnostics context: ref emitterContext.EmitContext -> U
                     context.interpolations -> semanticDiagnostics.interpolationCallTargetLocation(context.sources[sourceModule], nodeIndex!) => location
                     context -> emitInterpolationSemanticPrefixAt(nodeIndex!, sourceModule, location)
                     interpolationNode.qualifiedReceiverStatus == 2
+                        or interpolationNode.payloadStart == interpolationNode.callNameStart
                         -> if {
                             "unknown function or method '$name'" -> println
                         } else {
@@ -3523,8 +3599,8 @@ public emitInterpolationDiagnostics context: ref emitterContext.EmitContext -> U
                 and context.invalidCollectionIndexExpectedTypeByNode[nodeIndex!] < 0
                 -> if {
                     context -> interpolationSourceModule(nodeIndex!) => sourceModule
-                    context.interpolations[interpolationNode.operand1] => index
-                    "; sollang semantic error: index must be UIntSize (source $sourceModule, byte $(index.payloadStart), length $(index.payloadLength))" -> println
+                    context -> emitInterpolationSemanticPrefix(interpolationNode.operand1, sourceModule)
+                    "index must be UIntSize" -> println
                 }
             context.unsupportedIndexOwnerTypeByNode[nodeIndex!] >= 0
                 -> if {
@@ -3546,8 +3622,8 @@ public emitInterpolationDiagnostics context: ref emitterContext.EmitContext -> U
                 and context.invalidCollectionIndexExpectedTypeByNode[nodeIndex!] < 0
                 -> if {
                     context -> interpolationSourceModule(nodeIndex!) => sourceModule
-                    context.interpolations[interpolationNode.operand1] => index
-                    "; sollang semantic error: index must be UIntSize (source $sourceModule, byte $(index.payloadStart), length $(index.payloadLength))" -> println
+                    context -> emitInterpolationSemanticPrefix(interpolationNode.operand1, sourceModule)
+                    "index must be UIntSize" -> println
                 }
             context.invalidCollectionIndexExpectedTypeByNode[nodeIndex!] >= 0
                 -> if {
@@ -4112,7 +4188,11 @@ emitOpenImportAmbiguity context: ref emitterContext.EmitContext, call: calls.Mod
         importIndex! + 1 => importIndex!
     }
     (matchingImports! -> len) > 1 -> if {
-        "; sollang semantic error: imported symbol '$name' is ambiguous between " -> print
+        context -> semanticSourceOffsetLocation(call.sourceModule, nameToken.span.start) => location
+        context -> semanticDiagnosticModuleText(call.sourceModule) => moduleName
+        "sollang: semantic error at $(location.line):$(location.column): [module '" -> print
+        moduleName -> emitCanonicalDiagnosticModuleName
+        "'] imported symbol '$name' is ambiguous between " -> print
         0 => matchIndex!
         matchIndex! < (matchingImports! -> len) -> while {
             matchIndex! > 0 -> if { ", " -> print }
@@ -4126,8 +4206,29 @@ emitOpenImportAmbiguity context: ref emitterContext.EmitContext, call: calls.Mod
         context.tokens[sourceRange.tokenStart + firstEdge.aliasToken] => firstAlias
         "; use a qualified name such as '" -> print
         source -> slice(firstAlias.span.start, firstAlias.span.length) -> print
-        ".$name' or an import alias for the module (source $(call.sourceModule), byte $(nameToken.span.start), length $(nameToken.span.length))" -> println
+        ".$name' or an import alias for the module" -> println
         true -> return
+    }
+    false
+}
+
+emitFirstOpenImportAmbiguity context: ref emitterContext.EmitContext -> Bool uses Console {
+    0 => callIndex!
+    callIndex! < (context.calls -> len) -> while {
+        context.calls[callIndex!] => call
+        call.status == 2 and (context -> isBlockingUnresolvedCall(callIndex!))
+            -> if {
+                context.ranges[call.sourceModule] => range
+                context -> unresolvedCallNameToken(callIndex!) => nameIndex
+                nameIndex >= 0 and nameIndex < range.tokenCount
+                    -> if {
+                        context.tokens[range.tokenStart + nameIndex] => token
+                        context.sources[call.sourceModule] -> slice(token.span.start, token.span.length) => name
+                        context -> emitOpenImportAmbiguity(call, token, name)
+                            -> if { true -> return }
+                    }
+            }
+        callIndex! + 1 => callIndex!
     }
     false
 }
@@ -4205,7 +4306,7 @@ emitCallDiagnostic context: ref emitterContext.EmitContext, callIndex: Int -> Un
                                 "; sollang semantic error: unresolved instance call target '$name'; the identifier after '->' is the method name, while the identifier after '=>' is the result binding; use an existing instance method name before '?' (source $(call.sourceModule), byte $nameStart, length $nameLength)" -> println
                             } else {
                                 callNode.kind == 10 -> if {
-                                    context.sources[call.sourceModule] -> syntaxDiagnostics.sourceLocation(nameStart) => location
+                                    context -> semanticSourceOffsetLocation(call.sourceModule, nameStart) => location
                                     context -> semanticDiagnosticModuleText(call.sourceModule) => moduleName
                                     "sollang: semantic error at $(location.line):$(location.column): [module '" -> print
                                     moduleName -> emitCanonicalDiagnosticModuleName
@@ -4232,10 +4333,7 @@ public emitCallDiagnostics context: ref emitterContext.EmitContext -> Unit uses 
 }
 
 public nativeAbiFixedScalarSymbol symbol: Int, allowUnit: Bool -> Bool {
-    symbol -> typeIds.canonicalBuiltinSymbol => canonical
-    (allowUnit and canonical == 0) or canonical == 2 or canonical == 3
-        or canonical == 4 or canonical == 6 or canonical == 8 or canonical == 9
-        or canonical == 10 or canonical == 11 or canonical == 20 or canonical == 21
+    symbol -> typeIds.nativeAbiFixedScalarSymbol(allowUnit)
 }
 
 public nativeAbiStructTypeSafe context: ref emitterContext.EmitContext, typeId: Int, depth: Int -> Bool {
@@ -4300,6 +4398,44 @@ public nativeAbiOpaqueHandleTypeSafe context: ref emitterContext.EmitContext, ty
                 }
         }
     safe!
+}
+
+opaqueHandleFieldReadDiagnostic context: ref emitterContext.EmitContext, writeDiagnostic: Bool -> Int uses Console {
+    context.ir -> each read {
+        read.kind == 13 and read.opcode == grammar.tokenIdDot()
+            and read.operand0 >= 0 and read.operand0 < (context.ir -> len)
+            -> if {
+                context.types -> typeIds.materializedReadTypeId(context.ir[read.operand0].typeId) => baseType!
+                baseType! >= 0 and baseType! < (context.types -> len)
+                    and context.types[baseType!].kind == 6
+                    -> if { context.types[baseType!].first => baseType! }
+                baseType! >= 0 and baseType! < (context.types -> len)
+                    and context.types[baseType!].kind == 9 -> if {
+                        writeDiagnostic -> if {
+                            context.types[baseType!] => handle
+                            handle.origin == 2 -> if { context.modules[handle.module].sourceIndex } else { handle.module } => ownerSource
+                            context.ranges[ownerSource] => ownerRange
+                            context.symbols[ownerRange.symbolStart + handle.symbol] => declaration
+                            context.tokens[ownerRange.tokenStart + declaration.nameToken] => name
+                            context.nodes[ownerRange.astStart + declaration.astNode] => handleAst
+                            context.nodes[ownerRange.astStart + handleAst.parent] => externalAst
+                            context.tokens[ownerRange.tokenStart + externalAst.payloadToken] => alias
+                            context.sources[ownerSource] -> slice(alias.span.start, alias.span.length) => aliasName
+                            context.sources[ownerSource] -> slice(name.span.start, name.span.length) => typeName
+                            context -> emitInitializerSemanticPrefix(read.sourceModule, read.astNode)
+                            "opaque handle '" -> print
+                            context -> semanticDiagnosticModuleText(ownerSource) => ownerModule
+                            ownerModule != "<main>" -> if {
+                                ownerModule -> emitCanonicalDiagnosticModuleName
+                                "." -> print
+                            }
+                            "$(aliasName).$(typeName)' does not expose its raw value" -> println
+                        }
+                        1 -> return
+                    }
+            }
+    }
+    0
 }
 
 public nativeHandleForgeryCount context: ref emitterContext.EmitContext -> Int {
@@ -4562,6 +4698,69 @@ public nativeInteropFunctionCount context: ref emitterContext.EmitContext -> Int
     count!
 }
 
+nativeArm64ByValueAggregate context: ref emitterContext.EmitContext, parameter: typedIr.TypedIrNode -> Bool {
+    parameter.flags / 2 % 2 == 0 and (context -> nativeAbiStructTypeSafe(parameter.typeId, 0))
+}
+
+public requiresNativeArm64AggregateAbi context: ref emitterContext.EmitContext -> Bool {
+    context.ir -> each function {
+        context -> isNativeLibraryFunction(function) -> if {
+            context -> nativeAbiPhysicalResult(function) => result
+            (context -> nativeAbiStructTypeSafe(result.typeId, 0))
+                or (function.operand1 >= 0 and (context -> nativeArm64ByValueAggregate(context.ir[function.operand1])))
+                -> if { true -> return }
+            function.nextOperand => parameterIndex!
+            parameterIndex! >= 0 -> while {
+                context.ir[parameterIndex!] => parameter
+                context -> nativeArm64ByValueAggregate(parameter)
+                    -> if { true -> return }
+                parameter.nextOperand => parameterIndex!
+            }
+        }
+    }
+    false
+}
+
+comGuidInvalid source: Text, token: syntax.SyntaxToken -> Bool {
+    source -> comRuntime.guidTokenParts(token) -> when {
+        Some(_) { false }
+        None { true }
+    }
+}
+
+comGuidDiagnostic context: ref emitterContext.EmitContext, writeDiagnostic: Bool -> Int uses Console {
+    context.ranges -> each range {
+        0 => index!
+        index! < range.symbolCount -> while {
+            context.symbols[range.symbolStart + index!] => declaration
+            declaration.kind == 3 and declaration.flags / 512 % 2 == 1
+                -> if {
+                    context.nodes[range.astStart + declaration.astNode] => interfaceAst
+                    context.nodes[range.astStart + interfaceAst.parent] => classAst
+                    context.tokens[range.tokenStart + classAst.secondaryToken] => clsid
+                    context.tokens[range.tokenStart + interfaceAst.secondaryToken] => iid
+                    context.sources[range.sourceModule] -> slice(UIntSize(0), context.sources[range.sourceModule] -> len) => source
+                    source -> comGuidInvalid(clsid) => invalidClass
+                    invalidClass or (source -> comGuidInvalid(iid))
+                        -> if {
+                            writeDiagnostic -> if {
+                                invalidClass -> if { clsid } else { iid } => invalid
+                                invalidClass -> if { "CLSID" } else { "IID" } => role
+                                source -> syntax.rawStringTokenLayout(invalid) => literal
+                                source -> slice(literal.contentStart, literal.contentEnd - literal.contentStart) => spelling
+                                context.tokens[range.tokenStart + declaration.nameToken] => name
+                                context -> emitInitializerSemanticPrefixAtOffset(range.sourceModule, declaration.astNode, name.span.start)
+                                "invalid COM $role '$spelling'" -> println
+                            }
+                            1 -> return
+                        }
+                }
+            index! + 1 => index!
+        }
+    }
+    0
+}
+
 public comInteropFunctionCount context: ref emitterContext.EmitContext -> Int {
     0 => count!
     0 => symbolIndex!
@@ -4574,6 +4773,39 @@ public comInteropFunctionCount context: ref emitterContext.EmitContext -> Int {
         symbolIndex! + 1 => symbolIndex!
     }
     count!
+}
+
+comMethodResultIsValid context: ref emitterContext.EmitContext, typeId: Int -> Bool {
+    typeId < 0 -> if { false -> return }
+    context.types[typeId] => resultType
+    resultType.kind != 7 or resultType.origin != 4 or resultType.symbol != 1
+        -> if { false -> return }
+    resultType.first < 0 or resultType.second < 0
+        -> if { false -> return }
+    context.types[resultType.first] => success
+    context.types[resultType.second] => failure
+    failure.kind == 1 and failure.origin == 1 and (failure.symbol -> typeIds.canonicalBuiltinSymbol) == 2
+        and success.kind == 1 and success.origin == 1 and (success.symbol -> nativeAbiFixedScalarSymbol(true))
+}
+
+public isComMethod function: typedIr.TypedIrNode -> Bool {
+    function.kind == 0 and function.flags / 512 % 2 == 1
+        and function.flags / 4096 % 2 == 0 and function.flags / 8192 % 2 == 0
+        and function.flags / 131072 % 2 == 0
+}
+
+comMethodResultDiagnostic context: ref emitterContext.EmitContext, writeDiagnostic: Bool -> Int uses Console {
+    context.ir -> each function {
+        (function -> isComMethod) and not (context -> comMethodResultIsValid(function.typeId))
+            -> if {
+                writeDiagnostic -> if {
+                    context -> emitInitializerSemanticPrefix(function.sourceModule, function.astNode)
+                    "COM methods must return Result<Unit, Int32> or Result<fixed-width scalar, Int32>" -> println
+                }
+                1 -> return
+            }
+    }
+    0
 }
 
 public emitWasmNativeInteropDiagnostic: -> Unit uses Console {
@@ -5028,20 +5260,23 @@ resultPropagationDiagnosticSelected context: ref emitterContext.EmitContext -> B
     false
 }
 
+emitResultPropagationOwnerMessage propagationIndex: Int, context: ref emitterContext.EmitContext, sourceModule: Int, locationOffset: UIntSize -> Unit uses Console {
+    propagationIndex -> emitResultPropagationSemanticPrefix(context)
+    propagationIndex -> resultPropagationOwner(context) => owner
+    context -> sourceOffsetInterpolationRoot(sourceModule, locationOffset) => fragmentRoot
+    (owner >= 0 and owner < (context.ir -> len) and context.ir[owner].kind == 0) or fragmentRoot >= 0
+        -> if {
+            "'?' can only be used inside a function returning Result<T, E>" -> println
+            return
+        }
+    "'?' can only be used inside a function returning Result<T, E>; in main, match the Result explicitly with '-> when' and handle Ok/Err" -> println
+}
+
 emitSelectedResultPropagationDiagnostic context: ref emitterContext.EmitContext, diagnostic: semanticDiagnostics.ExpressionOperandDiagnostic -> Unit uses Console {
     diagnostic.operandTypeSymbol => propagationIndex
     context.ir[propagationIndex] => propagation
     diagnostic.operatorKind == 2 -> if {
-        propagationIndex -> resultPropagationOwner(context) => owner
-        context -> sourceOffsetInterpolationRoot(diagnostic.sourceModule, diagnostic.locationOffset) => fragmentRoot
-        (owner >= 0 and context.ir[owner].kind == 0) or fragmentRoot >= 0
-            -> if {
-                propagationIndex -> emitResultPropagationSemanticPrefix(context)
-                "'?' can only be used inside a function returning Result<T, E>" -> println
-                return
-            }
-        propagationIndex -> emitResultPropagationSemanticPrefix(context)
-        "'?' can only be used inside a function returning Result<T, E>; in main, match the Result explicitly with '-> when' and handle Ok/Err" -> println
+        propagationIndex -> emitResultPropagationOwnerMessage(context, diagnostic.sourceModule, diagnostic.locationOffset)
         return
     }
     propagationIndex -> emitResultPropagationSemanticPrefix(context)
@@ -5182,7 +5417,7 @@ public emitResultPropagationOwnerDiagnostics context: ref emitterContext.EmitCon
             and not (propagationIndex! -> resultPropagationHasResultOwner(context))
             -> if {
                 context.nodes[context.ranges[propagation.sourceModule].astStart + propagation.astNode] => propagationAst
-                "; sollang semantic error: '?' can only be used inside a function returning Result<T, E>; in main, match the Result explicitly with '-> when' and handle Ok/Err (source $(propagation.sourceModule), byte $(propagationAst.start), length $(propagationAst.length))" -> println
+                propagationIndex! -> emitResultPropagationOwnerMessage(context, propagation.sourceModule, propagationAst.start)
             }
         propagationIndex! + 1 => propagationIndex!
     }
@@ -5306,8 +5541,10 @@ public emitReturnOutsideFunctionDiagnostics context: ref emitterContext.EmitCont
                     candidate.astNode >= 0 and candidate.astNode < sourceRange.astCount
                         -> if {
                             context.nodes[sourceRange.astStart + candidate.astNode] => returnAst
-                            candidate.sourceModule => sourceModule
-                            "; sollang semantic error: 'return' is only valid inside a value or Unit function (source $sourceModule, byte $(returnAst.start), length $(returnAst.length))" -> println
+                            returnAst.payloadToken >= 0
+                                -> if { context.tokens[sourceRange.tokenStart + returnAst.payloadToken].span.start } else { returnAst.start } => offset
+                            context -> emitInitializerSemanticPrefixAtOffset(candidate.sourceModule, candidate.astNode, offset)
+                            "'return' is only valid inside a value or Unit function" -> println
                         }
                 } else {
                     candidate.sourceModule >= 0 and candidate.sourceModule < (context.ranges -> len)
@@ -5328,6 +5565,13 @@ public emitReturnOutsideFunctionDiagnostics context: ref emitterContext.EmitCont
         }
         returnIndex! + 1 => returnIndex!
     }
+}
+
+public emitGenericFileScalarTypeDiagnostic context: ref emitterContext.EmitContext, reading: Bool, scalarType: Int -> Unit uses Console {
+    reading -> if { "read" } else { "write" } => operation
+    "sollang: generic file $operation supports Bool, CodePoint, and fixed-width numeric scalars; got " -> print
+    scalarType -> emitBoxOperandTypeName(context)
+    println()
 }
 
 emitBoxOperandTypeName typeId: Int, context: ref emitterContext.EmitContext -> Unit uses Console {
@@ -5484,6 +5728,75 @@ emitNumericCallLiteralDiagnostic context: ref emitterContext.EmitContext -> Unit
     context -> emitNumericLiteralDiagnostic(context.numericCallLiteralDiagnostic)
 }
 
+public emitUnitBindingDiagnostic context: ref emitterContext.EmitContext, binding: typedIr.TypedIrNode -> Unit uses Console {
+    context.ranges[binding.sourceModule] => range
+    context.nodes[range.astStart + binding.astNode] => node
+    node.start => offset!
+    binding.payloadToken >= 0 and binding.payloadToken < range.tokenCount
+        -> if {
+            context.tokens[range.tokenStart + binding.payloadToken].span.start => offset!
+        }
+    context -> emitInitializerSemanticPrefixAtOffset(binding.sourceModule, binding.astNode, offset!)
+    "cannot bind a unit value; remove the binding when only effects are needed, or make every continuing branch end in a concrete value of the same type" -> println
+}
+
+public emitStreamJoinInputDiagnostic context: ref emitterContext.EmitContext, join: typedIr.TypedIrNode, policy: Text, fieldIndex: Int, firstElementType: Int, elementType: Int -> Unit uses Console {
+    context.ranges[join.sourceModule] => range
+    join.astNode => locationAst!
+    firstElementType < 0 and join.operand0 >= 0 and join.operand0 < (context.ir -> len)
+        -> if {
+            context.ir[join.operand0] => input
+            input.sourceModule == join.sourceModule and input.astNode >= 0
+                -> if { input.astNode => locationAst! }
+        }
+    context.nodes[range.astStart + locationAst!] => locationNode
+    context -> emitInitializerSemanticPrefixAtOffset(join.sourceModule, locationAst!, locationNode.start)
+    fieldIndex < 0 -> if {
+        "$policy expects a product of at least two streams" -> println
+        return
+    }
+    context.fields[fieldIndex] => field
+    context.types -> typeIds.materializedReadTypeId(field.fieldType) => fieldType
+    "$policy " -> print
+    firstElementType < 0 -> if {
+        "input field '" -> print
+    } else {
+        "requires identical element types; field '" -> print
+    }
+    field.labelToken >= 0 -> if {
+        context.ranges[field.sourceModule] => fieldRange
+        context.tokens[fieldRange.tokenStart + field.labelToken] => token
+        context.sources[field.sourceModule] -> slice(token.span.start, token.span.length) -> print
+    } else {
+        "_$(field.ordinal)" -> print
+    }
+    firstElementType < 0 -> if {
+        "' must be Stream<T> or EventStream<T> but received " -> print
+        fieldType >= 0 and fieldType < (context.types -> len)
+            -> if {
+                fieldType -> emitBoxOperandTypeName(context)
+            } else {
+                "an unresolved type" -> print
+            }
+    } else {
+        "' is " -> print
+        elementType -> emitBoxOperandTypeName(context)
+        " instead of " -> print
+        firstElementType -> emitBoxOperandTypeName(context)
+    }
+    println()
+}
+
+emitNumericLiteralSpelling spelling: Text -> Unit uses Console {
+    UIntSize(0) => index!
+    index! < (spelling -> len) -> while {
+        (spelling -> byte(index!)) != 95 -> if {
+            spelling -> slice(index!, 1) -> print
+        }
+        index! + 1 => index!
+    }
+}
+
 emitNumericLiteralDiagnostic context: ref emitterContext.EmitContext, diagnostic: semanticDiagnostics.NumericCallLiteralDiagnostic -> Unit uses Console {
     diagnostic.code == 0 -> if { return }
     context.ranges[diagnostic.sourceModule] => sourceRange
@@ -5520,7 +5833,9 @@ emitNumericLiteralDiagnostic context: ref emitterContext.EmitContext, diagnostic
                         None { context.sources[diagnostic.sourceModule] -> slice(literalNode.start, literalNode.length) -> print }
                     }
                 } else {
-                    context.sources[diagnostic.sourceModule] -> slice(literalNode.start, literalNode.length) -> print
+                    context.sources[diagnostic.sourceModule]
+                        -> slice(literalNode.start, literalNode.length)
+                        -> emitNumericLiteralSpelling
                 }
         }
     }
@@ -5550,19 +5865,39 @@ emitNumericCallArgumentDiagnostic context: ref emitterContext.EmitContext -> Uni
         -> if { return }
     context.numericCallArgumentDiagnostic => diagnostic
     diagnostic.code == 0 -> if { return }
-    diagnostic.code == 6 or diagnostic.code == 7 -> if {
-        context.ranges[diagnostic.sourceModule] => range
-        context.nodes[range.astStart + diagnostic.argumentAst] => argument
-        context -> emitInitializerSemanticPrefixAtOffset(diagnostic.sourceModule, diagnostic.argumentAst, argument.start)
-        diagnostic.code == 6 -> if {
-            "writeAtAsync expects a scalar value and one UInt64 byte offset" -> println
-        } else {
-            "writeAtAsync supports Bool, CodePoint, and numeric scalars; got " -> print
+    diagnostic.code == 13 or diagnostic.code == 14
+        -> if {
+            context.ranges[diagnostic.sourceModule] => range
+            context.nodes[range.astStart + diagnostic.argumentAst] => argument
+            context -> emitInitializerSemanticPrefixAtOffset(diagnostic.sourceModule, diagnostic.argumentAst, argument.start)
+            diagnostic.code == 13 -> if {
+                context.sources[diagnostic.sourceModule] -> slice(argument.start, argument.length) => name
+                "$name supports Bool, CodePoint, and fixed-width numeric scalars; got " -> print
+            } else {
+                "writeAt supports Bool, CodePoint, and numeric scalars; got " -> print
+            }
             diagnostic.actualTypeId -> emitBoxOperandTypeName(context)
             println()
+            return
         }
-        return
-    }
+    diagnostic.code == 6 or diagnostic.code == 7 or diagnostic.code == 8
+        -> if {
+            context.ranges[diagnostic.sourceModule] => range
+            context.nodes[range.astStart + diagnostic.argumentAst] => argument
+            context -> emitInitializerSemanticPrefixAtOffset(diagnostic.sourceModule, diagnostic.argumentAst, argument.start)
+            diagnostic.code == 8 -> if {
+                "syncAsync takes no arguments or type arguments" -> println
+                return
+            }
+            diagnostic.code == 6 -> if {
+                "writeAtAsync expects a scalar value and one UInt64 byte offset" -> println
+            } else {
+                "writeAtAsync supports Bool, CodePoint, and numeric scalars; got " -> print
+                diagnostic.actualTypeId -> emitBoxOperandTypeName(context)
+                println()
+            }
+            return
+        }
     diagnostic.code == 3 or diagnostic.code == 4 -> if {
         context.ranges[diagnostic.sourceModule] => range
         context.nodes[range.astStart + diagnostic.argumentAst] => argument
@@ -5610,6 +5945,16 @@ emitNumericCallArgumentDiagnostic context: ref emitterContext.EmitContext -> Uni
         diagnostic.actualTypeId -> emitBoxOperandTypeName(context)
         println() -> return
     }
+    context.modules[diagnostic.targetSourceModule] => targetIdentity
+    diagnostic.parameterOrdinal == 0 and functionName! == "sleep"
+        and (declarationSource -> slice(targetIdentity.pathStart, targetIdentity.pathLength)) == "std.time"
+        -> if {
+            "std.time.Duration.sleep expects " -> print
+            diagnostic.expectedTypeId -> emitBoxOperandTypeName(context)
+            " but received " -> print
+            diagnostic.actualTypeId -> emitBoxOperandTypeName(context)
+            println() -> return
+        }
     diagnostic.parameterOrdinal == 0 and diagnostic.callAst >= 0
         -> if {
             0 => calleeAst!
@@ -5633,7 +5978,8 @@ emitNumericCallArgumentDiagnostic context: ref emitterContext.EmitContext -> Uni
                 childAst! + 1 => childAst!
             }
         }
-    diagnostic.code != 8 -> if { "function '" -> print }
+    diagnostic.code == semanticDiagnostics.numericCallIntrinsicReferenceMismatchCode() => intrinsicReferenceMismatch
+    not intrinsicReferenceMismatch -> if { "function '" -> print }
     directPathAst! >= 0 -> if {
         calls.ModuleCallResolution {
             sourceModule: diagnostic.sourceModule, callAst: diagnostic.callAst,
@@ -5645,15 +5991,14 @@ emitNumericCallArgumentDiagnostic context: ref emitterContext.EmitContext -> Uni
     } else {
         diagnostic.parameterOrdinal == 0 and diagnostic.callAst >= 0
             and not modules.sameLogicalSource(context.sources, context.modules, diagnostic.sourceModule, diagnostic.targetSourceModule, context.tokens, context.ranges)
-            and context.modules[diagnostic.targetSourceModule].pathLength > 0
+            and targetIdentity.pathLength > 0
             -> if {
-                context.modules[diagnostic.targetSourceModule] => targetIdentity
                 declarationSource -> slice(targetIdentity.pathStart, targetIdentity.pathLength) -> print
                 "." -> print
                 declarationSource -> slice(functionToken.span.start, functionToken.span.length) -> print
             } else { functionName! -> print }
     }
-    diagnostic.code == 8 -> if { " " -> print } else { "' " -> print }
+    intrinsicReferenceMismatch -> if { " " -> print } else { "' " -> print }
     diagnostic.parameterOrdinal > 0 -> if { "parameter '$parameterName' " -> print }
     "expects " -> print
     diagnostic.expectedTypeId -> emitBoxOperandTypeName(context)
@@ -5728,6 +6073,183 @@ semanticSourceOffsetLocation context: ref emitterContext.EmitContext, sourceModu
 emitExpressionOperandDiagnostics context: ref emitterContext.EmitContext -> Unit uses Console {
     context -> numericCallLiteralOverridesUnary -> if { return }
     context.expressionOperandDiagnostic => diagnostic
+    diagnostic.code == 111 -> if {
+        context.ranges[diagnostic.operatorKind] => range
+        context.symbols[range.symbolStart + diagnostic.operandTypeSymbol] => function
+        context.tokens[range.tokenStart + function.nameToken] => token
+        context.sources[diagnostic.operatorKind] -> slice(token.span.start, token.span.length) => name
+        "sollang: value-generic function '$name' requires an explicit compile-time Int argument" -> println
+        return
+    }
+    diagnostic.code == 109 or diagnostic.code == 110
+        -> if {
+            context -> semanticSourceOffsetLocation(diagnostic.sourceModule, diagnostic.locationOffset) => location
+            context -> emitExpressionSemanticPrefix(diagnostic, location)
+            diagnostic.code == 109 -> if {
+                "tryParallel callback must return Result<R, E>" -> println
+            } else {
+                context.ranges[diagnostic.sourceModule] => range
+                context.nodes[range.astStart + diagnostic.operandAst] => target
+                context.sources[diagnostic.sourceModule] -> slice(target.start, target.length) => name
+                # The operand of postfix '?' is the unresolved flow call, not its result binding.
+                "unresolved instance call target '$name'; the identifier after '->' is the method name, while the identifier after '=>' is the result binding; use an existing instance method name before '?'" -> println
+            }
+            return
+        }
+    diagnostic.code >= 106 and diagnostic.code <= 108
+        -> if {
+            context -> semanticSourceOffsetLocation(diagnostic.sourceModule, diagnostic.locationOffset) => location
+            context -> emitExpressionSemanticPrefix(diagnostic, location)
+            diagnostic.code -> when {
+                == 106 => "state bindings are valid only inside stream functions"
+                == 107 => "'stop' is valid only inside a stream function"
+                else => "tap cannot preserve an affine input after a move; use a readonly or mutable borrow target"
+            } -> println
+            return
+        }
+    diagnostic.code == 105 -> if {
+        context -> semanticSourceOffsetLocation(diagnostic.sourceModule, diagnostic.locationOffset) => location
+        context -> emitExpressionSemanticPrefix(diagnostic, location)
+        diagnostic.operatorKind == typedIr.asyncFileOpenReadOpcode()
+            -> if { "openReadAsync" } else { "openWriteAsync" } => name
+        "sys.file.$name expects Text but received " -> print
+        diagnostic.operandTypeId -> emitBoxOperandTypeName(context)
+        "" -> println
+        return
+    }
+    diagnostic.code == 103 or diagnostic.code == 104
+        -> if {
+            context -> semanticSourceOffsetLocation(diagnostic.sourceModule, diagnostic.locationOffset) => location
+            context -> emitExpressionSemanticPrefix(diagnostic, location)
+            diagnostic.code == 103 -> if {
+                "partition expects Stream<T> or EventStream<T> but received " -> print
+            } else {
+                context.ranges[diagnostic.sourceModule] => range
+                context.nodes[range.astStart + diagnostic.astNode] => arm
+                context.tokens[range.tokenStart + arm.firstToken] => label
+                context.sources[diagnostic.sourceModule] -> slice(label.span.start, label.span.length) => name
+                "partition route '$name' predicate must be Bool but received " -> print
+            }
+            diagnostic.operandTypeId -> emitBoxOperandTypeName(context)
+            "" -> println
+            return
+        }
+    diagnostic.code == 102 -> if {
+        context -> semanticSourceOffsetLocation(diagnostic.sourceModule, diagnostic.locationOffset) => location
+        context -> emitExpressionSemanticPrefix(diagnostic, location)
+        "variant '" -> print
+        diagnostic.operatorKind -> emitBoxOperandTypeName(context)
+        ".Some' expects " -> print
+        diagnostic.operandTypeId -> emitBoxOperandTypeName(context)
+        ", got " -> print
+        diagnostic.firstTypeId -> emitBoxOperandTypeName(context)
+        "" -> println
+        return
+    }
+    diagnostic.code == 101 -> if {
+        context.ranges[diagnostic.sourceModule] => range
+        context.tokens[range.tokenStart + diagnostic.operandTypeSymbol] => parameter
+        context.sources[diagnostic.sourceModule] -> slice(parameter.span.start, parameter.span.length) => name
+        context -> semanticSourceOffsetLocation(diagnostic.sourceModule, diagnostic.locationOffset) => location
+        context -> emitExpressionSemanticPrefix(diagnostic, location)
+        "function parameter '$name' is declared more than once" -> println
+        return
+    }
+    diagnostic.code == 100 -> if {
+        context.ranges[diagnostic.sourceModule] => caller
+        context.nodes[caller.astStart + diagnostic.operandAst] => receiver
+        context.tokens[caller.tokenStart + receiver.firstToken] => receiverToken
+        context.sources[diagnostic.sourceModule] -> slice(receiverToken.span.start, receiverToken.span.length) => receiverName
+        context.ranges[diagnostic.operatorKind] => target
+        context.symbols[target.symbolStart + diagnostic.operandTypeSymbol] => method
+        context.tokens[target.tokenStart + method.nameToken] => methodToken
+        context.sources[diagnostic.operatorKind] -> slice(methodToken.span.start, methodToken.span.length) => methodName
+        context -> semanticSourceOffsetLocation(diagnostic.sourceModule, diagnostic.locationOffset) => location
+        context -> emitExpressionSemanticPrefix(diagnostic, location)
+        "zero-argument method '$receiverName.$methodName' uses property syntax without parentheses: '$receiverName.$methodName'" -> println
+        return
+    }
+    diagnostic.code == 97 or diagnostic.code == 98 or diagnostic.code == 99
+        -> if {
+            context -> semanticSourceOffsetLocation(diagnostic.sourceModule, diagnostic.locationOffset) => location
+            context -> emitExpressionSemanticPrefix(diagnostic, location)
+            diagnostic.code == 97 or diagnostic.code == 99
+                -> if {
+                    diagnostic.operatorKind == 1 -> if { "continue" } else { "break" } => command
+                    diagnostic.code == 97 -> if { " guard" } else { "" } => guard
+                    "'$command'$guard is only valid inside a loop" -> println
+                } else {
+                    "loop-control guard requires Bool but received " -> print
+                    diagnostic.operandTypeId -> emitBoxOperandTypeName(context)
+                    println()
+                }
+            return
+        }
+    diagnostic.code == 95 or diagnostic.code == 96
+        -> if {
+            context -> semanticSourceOffsetLocation(diagnostic.sourceModule, diagnostic.locationOffset) => location
+            context -> emitExpressionSemanticPrefix(diagnostic, location)
+            diagnostic.code == 96 -> if {
+                "take expects " -> print
+                diagnostic.firstTypeId -> emitBoxOperandTypeName(context)
+                " as its index or key" -> println
+                return
+            }
+            "push expects " -> print
+            diagnostic.firstTypeId -> emitBoxOperandTypeName(context)
+            ", got " -> print
+            diagnostic.operandTypeId -> emitBoxOperandTypeName(context)
+            "" -> println
+            return
+        }
+    diagnostic.code == 89 -> if {
+        context.sources[diagnostic.sourceModule] -> syntaxDiagnostics.sourceLocation(diagnostic.locationOffset) => location
+        context -> emitExpressionSemanticPrefix(diagnostic, location)
+        diagnostic.operatorKind -> when {
+            == 1 { "pushAll must be the final value-flow target" -> println }
+            == 2 { "pushAll requires a named mutable container binding" -> println }
+            == 3 { "pushAll requires writable owner storage" -> println }
+            == 4 { "pushAll expects one fixed-array source" -> println }
+            == 5 {
+                "pushAll expects a fixed array of " -> print
+                diagnostic.operandTypeId -> writeDictionaryPutTypeName(context)
+                "" -> println
+            }
+            else { "pushAll currently requires copyable elements; owned elements require an explicit move bulk operation" -> println }
+        }
+        return
+    }
+    diagnostic.code == 88 -> if {
+        context -> semanticSourceOffsetLocation(diagnostic.sourceModule, diagnostic.locationOffset) => location
+        context -> emitExpressionSemanticPrefix(diagnostic, location)
+        diagnostic.operatorKind == typedIr.dictionaryEachKeyOpcode()
+            -> if { "eachKey" -> print } else { "eachValue" -> print }
+        " expects a dictionary input" -> println
+        return
+    }
+    diagnostic.code == 86 or diagnostic.code == 87
+        -> if {
+            context -> semanticSourceOffsetLocation(diagnostic.sourceModule, diagnostic.locationOffset) => location
+            context -> emitExpressionSemanticPrefix(diagnostic, location)
+            diagnostic.code == 86 -> if {
+                "subject-style when without an explicit subject requires the default integer input 'it'" -> println
+            } else {
+                "value-flow when arm must start with a comparison operator or range" -> println
+            }
+            return
+        }
+    diagnostic.code == 85 -> if {
+        context.ranges[diagnostic.sourceModule] => range
+        context.nodes[range.astStart + diagnostic.astNode] => call
+        context.tokens[range.tokenStart + call.payloadToken] => targetToken
+        context.sources[diagnostic.sourceModule] -> slice(targetToken.span.start, targetToken.span.length) => targetName
+        context -> semanticSourceOffsetLocation(diagnostic.sourceModule, diagnostic.locationOffset) => location
+        context -> emitSemanticPrefixAtLocation(diagnostic.sourceModule, location)
+        "numeric conversion '$targetName' expects a numeric value, got " -> print
+        diagnostic.operandTypeId -> emitBoxOperandTypeName(context)
+        println()
+        return
+    }
     diagnostic.code == 83 or diagnostic.code == 84
         -> if {
             context -> semanticSourceOffsetLocation(diagnostic.sourceModule, diagnostic.locationOffset) => location
@@ -5782,7 +6304,11 @@ emitExpressionOperandDiagnostics context: ref emitterContext.EmitContext -> Unit
         -> if {
             context.sources[diagnostic.sourceModule] -> syntaxDiagnostics.sourceLocation(diagnostic.locationOffset) => location
             context -> emitExpressionSemanticPrefix(diagnostic, location)
-            diagnostic.operatorKind == 6 -> if { "Deque" -> print } else { "BinaryHeap" -> print }
+            diagnostic.operatorKind -> when {
+                == 5 => "Set"
+                == 6 => "Deque"
+                else => "BinaryHeap"
+            } -> print
             diagnostic.code == 78 -> if {
                 " capacity must currently be a positive Int literal" -> println
             } else {
@@ -5817,6 +6343,28 @@ emitExpressionOperandDiagnostics context: ref emitterContext.EmitContext -> Unit
         "" -> println
         return
     }
+    diagnostic.code == 94 -> if {
+        context.sources[diagnostic.sourceModule] -> syntaxDiagnostics.sourceLocation(diagnostic.locationOffset) => location
+        context -> emitExpressionSemanticPrefix(diagnostic, location)
+        "BitSet requires one positive compile-time size and no runtime arguments" -> println
+        return
+    }
+    diagnostic.code == 92 or diagnostic.code == 93
+        -> if {
+            context.sources[diagnostic.sourceModule] -> syntaxDiagnostics.sourceLocation(diagnostic.locationOffset) => location
+            context -> emitExpressionSemanticPrefix(diagnostic, location)
+            diagnostic.code == 92 -> if {
+                diagnostic.operandTypeId -> emitBoxOperandTypeName(context)
+                " preserves its invariant and does not support indexing" -> println
+            } else {
+                context.ranges[diagnostic.sourceModule] => range
+                context.nodes[range.astStart + diagnostic.astNode] => call
+                context.tokens[range.tokenStart + call.payloadToken] => token
+                context.sources[diagnostic.sourceModule] -> slice(token.span.start, token.span.length) => name
+                "Unit block function '$name' cannot bind a result" -> println
+            }
+            return
+        }
     diagnostic.code == 74 -> if {
         context.sources[diagnostic.sourceModule] -> syntaxDiagnostics.sourceLocation(diagnostic.locationOffset) => location
         context -> emitExpressionSemanticPrefix(diagnostic, location)
@@ -5879,9 +6427,20 @@ emitExpressionOperandDiagnostics context: ref emitterContext.EmitContext -> Unit
                 context.sources[diagnostic.sourceModule] -> syntaxDiagnostics.sourceLocation(diagnostic.locationOffset)
             } => location
             context -> emitExpressionSemanticPrefix(diagnostic, location)
+            diagnostic.code == 67 and diagnostic.operatorKind == -271
+                -> if {
+                    "reserve is not available on bounded inline collections; their capacity is part of the type" -> println
+                    return
+                }
             diagnostic.operatorKind -> when {
+                == -101 { "len" }
+                == -202 { "byte" }
+                == -203 { "slice" }
                 == -236 { "capacity" }
                 == -252 { "push" }
+                == -213 { "take" }
+                == -223 { "put" }
+                == -303 { "putIfAbsent" }
                 == 1 { "alloc" }
                 == 2 { "used" }
                 == 3 { "store" }
@@ -5889,6 +6448,15 @@ emitExpressionOperandDiagnostics context: ref emitterContext.EmitContext -> Unit
                 else { "reset" }
             } => operation
             diagnostic.code == 60 -> if {
+                diagnostic.operatorKind == -213 -> if {
+                    "take expects exactly one index or key argument" -> println
+                    return
+                }
+                diagnostic.operatorKind == -223 or diagnostic.operatorKind == -303
+                    -> if {
+                        "$operation must be the final value-flow target" -> println
+                        return
+                    }
                 diagnostic.operatorKind == -252 -> if {
                     diagnostic.operandTypeSymbol == 1 -> if {
                         "push must be the final value-flow target" -> println
@@ -5913,7 +6481,7 @@ emitExpressionOperandDiagnostics context: ref emitterContext.EmitContext -> Unit
                     -> if { nameLength! - 1 => nameLength! }
                 ownerName -> slice(UIntSize(0), nameLength!) => name
                 context.nodes[range.astStart + diagnostic.astNode] => receiver
-                diagnostic.operatorKind == -252 and receiver.kind == 36
+                (diagnostic.operatorKind == -252 or diagnostic.operatorKind == -213) and receiver.kind == 36
                     -> if {
                         name == "self" -> if {
                             context.tokens -> typeIds.memberNameToken(range.tokenStart, receiver.payloadToken, receiver.firstToken + receiver.tokenCount) => memberNameToken
@@ -6123,8 +6691,13 @@ emitExpressionOperandDiagnostics context: ref emitterContext.EmitContext -> Unit
             context.sources[diagnostic.sourceModule] -> syntaxDiagnostics.sourceLocation(diagnostic.locationOffset) => location
             context -> emitExpressionSemanticPrefix(diagnostic, location)
             "function '" -> print
-            moduleName -> emitCanonicalDiagnosticModuleName
-            ".$name' is internal to module '" -> print
+            target.kind == 31 -> if {
+                context -> emitBorrowedTextDeclarationName(call.targetSourceModule, call.functionSymbol)
+            } else {
+                moduleName -> emitCanonicalDiagnosticModuleName
+                ".$name" -> print
+            }
+            "' is internal to module '" -> print
             moduleName -> emitCanonicalDiagnosticModuleName
             "'" -> println
             return
@@ -6186,10 +6759,24 @@ emitExpressionOperandDiagnostics context: ref emitterContext.EmitContext -> Unit
         diagnostic.code == 28 -> if {
             context.ranges[diagnostic.sourceModule] => sourceRange
             context.nodes[sourceRange.astStart + diagnostic.operandAst] => nameAst
-            context.tokens[sourceRange.tokenStart + nameAst.payloadToken] => nameToken
-            context.sources[diagnostic.sourceModule] -> slice(nameToken.span.start, nameToken.span.length) => name
-            context.sources[diagnostic.sourceModule] -> syntaxDiagnostics.sourceLocation(diagnostic.locationOffset) => nameLocation
+            context.sources[diagnostic.sourceModule] => source
+            source -> syntaxDiagnostics.sourceLocation(diagnostic.locationOffset) => nameLocation
             context -> emitExpressionSemanticPrefix(diagnostic, nameLocation)
+            diagnostic.operatorKind == 7 -> if {
+                calls.ModuleCallResolution {
+                    sourceModule: diagnostic.sourceModule, callAst: diagnostic.astNode, origin: 0,
+                    targetModule: diagnostic.firstTypeId, targetSourceModule: diagnostic.firstTypeId,
+                    functionSymbol: diagnostic.operandTypeSymbol, status: 0
+                } => call
+                "zero-input function '" -> print
+                context -> emitSemanticCallPathName(call, diagnostic.operandAst, false)
+                "' must be called with parentheses: '" -> print
+                context -> emitSemanticCallPathName(call, diagnostic.operandAst, false)
+                "()'" -> println
+                return
+            }
+            context.tokens[sourceRange.tokenStart + nameAst.payloadToken] => nameToken
+            source -> slice(nameToken.span.start, nameToken.span.length) => name
             diagnostic.operatorKind == 4 -> if {
                 "function '$name' expects an argument and must use call or flow syntax" -> println
             } else {
@@ -6344,12 +6931,14 @@ emitExpressionOperandDiagnostics context: ref emitterContext.EmitContext -> Unit
                         "mapped file size must be UInt64 or an integer literal"
                     }
                 } => mapClauseMessage
-                "; sollang error[E29]: $mapClauseMessage at $(mapClauseLocation.line):$(mapClauseLocation.column) (source $(diagnostic.sourceModule), ast $(diagnostic.astNode))" -> println
+                context -> emitExpressionSemanticPrefix(diagnostic, mapClauseLocation)
+                mapClauseMessage -> println
                 return
             }
         diagnostic.code == 11 -> if {
             context.sources[diagnostic.sourceModule] -> syntaxDiagnostics.sourceLocation(diagnostic.locationOffset) => mapBindingLocation
-            "; sollang error[E29]: map write requires a mutable owner binding; use '=> name!' at $(mapBindingLocation.line):$(mapBindingLocation.column) (source $(diagnostic.sourceModule), ast $(diagnostic.astNode))" -> println
+            context -> emitExpressionSemanticPrefix(diagnostic, mapBindingLocation)
+            "map write requires a mutable owner binding; use '=> name!'" -> println
             return
         }
         diagnostic.code == 12 -> if {
@@ -6558,6 +7147,60 @@ enumExhaustivenessDiagnosticCount context: ref emitterContext.EmitContext -> Int
     count!
 }
 
+emitExplicitStandardEnumPattern context: ref emitterContext.EmitContext, diagnostic: semanticDiagnostics.UnknownEnumPattern -> Unit uses Console {
+    diagnostic.explicitFamily == 0 -> if { "Option<" } else { "Result<" } -> print
+    diagnostic.explicitFirst -> emitBoxOperandTypeName(context)
+    diagnostic.explicitFamily == 1 -> if {
+        ", " -> print
+        diagnostic.explicitSecond -> emitBoxOperandTypeName(context)
+    }
+    ">" -> print
+}
+
+emitUnknownEnumPattern context: ref emitterContext.EmitContext -> Unit uses Console {
+    context.unknownEnumPattern => diagnostic
+    context -> emitInitializerSemanticPrefix(diagnostic.sourceModule, diagnostic.astNode)
+    diagnostic.explicitFamily >= 0 -> if {
+        "pattern type '" -> print
+        context -> emitExplicitStandardEnumPattern(diagnostic)
+        "' does not match enum '" -> print
+        diagnostic.typeId -> emitBoxOperandTypeName(context)
+        "'; change the pattern type to '" -> print
+        diagnostic.typeId -> emitBoxOperandTypeName(context)
+        "', or match the value that produces '" -> print
+        context -> emitExplicitStandardEnumPattern(diagnostic)
+        "'" -> println
+        return
+    }
+    context.ranges[diagnostic.sourceModule] => range
+    context.nodes[range.astStart + diagnostic.astNode] => pattern
+    context.tokens[range.tokenStart + pattern.payloadToken] => token
+    context.sources[diagnostic.sourceModule] -> slice(token.span.start, token.span.length) => patternName
+    context.types[diagnostic.typeId] => subject
+    "enum '" -> print
+    diagnostic.typeId -> emitBoxOperandTypeName(context)
+    "' has no variant '$patternName'; use one of [" -> print
+    subject.kind == 7 and subject.origin == 4 -> if {
+        subject.symbol == 0 -> if { "Some, None" } else { "Ok, Err" } -> print
+    } else {
+        context.ranges[subject.module] => owner
+        false => printed!
+        0 => index!
+        index! < owner.symbolCount -> while {
+            context.symbols[owner.symbolStart + index!] => variant
+            variant.kind == 27 and variant.parent == subject.symbol
+                -> if {
+                    printed! -> if { ", " -> print }
+                    context.tokens[owner.tokenStart + variant.nameToken] => name
+                    context.sources[subject.module] -> slice(name.span.start, name.span.length) -> print
+                    true => printed!
+                }
+            index! + 1 => index!
+        }
+    }
+    "], or match a value whose enum declares '$patternName'" -> println
+}
+
 emitEnumExhaustivenessDiagnostics context: ref emitterContext.EmitContext -> Unit uses Console {
     -1 => source!
     -1 => selection!
@@ -6735,7 +7378,8 @@ emitPrivateFieldOperationDiagnostics context: ref emitterContext.EmitContext -> 
                 context.sources[ownerSource] -> slice(privateFieldNameToken.span.start, privateFieldNameToken.span.length) => privateFieldName
                 node.kind -> when {
                     == 12 {
-                        "; sollang semantic error: cannot construct struct '" -> print
+                        context -> emitInitializerSemanticPrefixAtOffset(node.sourceModule, node.astNode, operationAst.start)
+                        "cannot construct struct '" -> print
                         moduleName -> emitCanonicalDiagnosticModuleName
                         ".$ownerName' outside module '" -> print
                         moduleName -> emitCanonicalDiagnosticModuleName
@@ -6752,7 +7396,8 @@ emitPrivateFieldOperationDiagnostics context: ref emitterContext.EmitContext -> 
                             }
                         context.tokens[sourceRange.tokenStart + fieldToken!] => fieldNameToken
                         context.sources[node.sourceModule] -> slice(fieldNameToken.span.start, fieldNameToken.span.length) => fieldName
-                        "; sollang semantic error: cannot read private field '$fieldName' of struct '" -> print
+                        context -> emitInitializerSemanticPrefixAtOffset(node.sourceModule, node.astNode, operationAst.start)
+                        "cannot read private field '$fieldName' of struct '" -> print
                         moduleName -> emitCanonicalDiagnosticModuleName
                         ".$ownerName' outside module '" -> print
                         moduleName -> emitCanonicalDiagnosticModuleName
@@ -6761,7 +7406,9 @@ emitPrivateFieldOperationDiagnostics context: ref emitterContext.EmitContext -> 
                     else {
                         context.tokens[sourceRange.tokenStart + operationAst.secondaryToken] => fieldNameToken
                         context.sources[node.sourceModule] -> slice(fieldNameToken.span.start, fieldNameToken.span.length) => fieldName
-                        "; sollang semantic error: cannot write private field '$fieldName' of struct '" -> print
+                        context.tokens[sourceRange.tokenStart + operationAst.payloadToken] => ownerToken
+                        context -> emitInitializerSemanticPrefixAtOffset(node.sourceModule, node.astNode, ownerToken.span.start)
+                        "cannot write private field '$fieldName' of struct '" -> print
                         moduleName -> emitCanonicalDiagnosticModuleName
                         ".$ownerName' outside module '" -> print
                         moduleName -> emitCanonicalDiagnosticModuleName
@@ -6880,12 +7527,17 @@ signatureTypeMatches leftSource: Int, leftAst: Int, rightSource: Int, rightAst: 
         }
     leftSource -> signatureTypeId(leftAst, context) => leftId
     rightSource -> signatureTypeId(rightAst, context) => rightId
-    leftId >= 0 and leftId == rightId -> if { true -> return }
     rightSource -> signatureTypeTerm(rightAst, context) => rightTermIndex
-    leftTermIndex < 0 or rightTermIndex < 0 -> if { false -> return }
+    leftTermIndex < 0 or rightTermIndex < 0 -> if { leftId >= 0 and leftId == rightId -> return }
     context.typeTerms[leftTermIndex] => leftTerm
     context.typeTerms[rightTermIndex] => rightTerm
-    leftTerm.kind != rightTerm.kind or leftTerm.kind == 1
+    leftTerm.kind != rightTerm.kind -> if { false -> return }
+    (leftTerm.lengthToken < 0 and rightTerm.lengthToken >= 0) or (leftTerm.lengthToken >= 0 and rightTerm.lengthToken < 0)
+        -> if { false -> return }
+    leftTerm.lengthToken >= 0 and not (leftSource -> sourceTokensEqual(leftTerm.lengthToken, rightSource, rightTerm.lengthToken, context))
+        -> if { false -> return }
+    leftId >= 0 and leftId == rightId -> if { true -> return }
+    leftTerm.kind == 1
         -> if { false -> return }
     leftTerm.kind == 11 -> if {
         (leftTerm.nameToken < 0 and rightTerm.nameToken >= 0) or (leftTerm.nameToken >= 0 and rightTerm.nameToken < 0)
@@ -6899,10 +7551,6 @@ signatureTypeMatches leftSource: Int, leftAst: Int, rightSource: Int, rightAst: 
         leftIdentity == -1 or leftIdentity != rightIdentity
             -> if { false -> return }
     }
-    (leftTerm.lengthToken < 0 and rightTerm.lengthToken >= 0) or (leftTerm.lengthToken >= 0 and rightTerm.lengthToken < 0)
-        -> if { false -> return }
-    leftTerm.lengthToken >= 0 and not (leftSource -> sourceTokensEqual(leftTerm.lengthToken, rightSource, rightTerm.lengthToken, context))
-        -> if { false -> return }
     context.ranges[leftSource] => leftRange
     context.ranges[rightSource] => rightRange
     [leftTerm.firstArgument, leftTerm.secondArgument] => leftArguments
@@ -7605,7 +8253,7 @@ struct FixedArrayCallFunctionSelection {
     valueGenericTemplate: Int
 }
 
-fixedArrayCallDiagnostics context: ref emitterContext.EmitContext, writeDiagnostics: Bool -> Int uses Console {
+fixedArrayCallDiagnostics context: ref emitterContext.EmitContext, writeDiagnostics: Bool, valueGenericOnly: Bool -> Int uses Console {
     context.ir -> typedIr.functionDeclarationIrs => functionCandidates
     {UInt64: FixedArrayCallFunctionSelection; 16~} => functionsByIdentity!
     context.ir -> each query {
@@ -7655,57 +8303,41 @@ fixedArrayCallDiagnostics context: ref emitterContext.EmitContext, writeDiagnost
                     context.ir[call.operand0].typeId => valueGenericActualId!
                     valueGenericActualId! >= 0 and context.types[valueGenericActualId!].kind == 8
                         -> if { context.types[valueGenericActualId!].first => valueGenericActualId! }
-                    -1 => valueGenericLength!
                     context.ranges[call.sourceModule] => valueGenericCallRange
-                    context.nodes[valueGenericCallRange.astStart + call.astNode] => valueGenericCallAst
-                    false => inValueGenericArguments!
-                    valueGenericCallAst.firstToken => valueGenericTokenIndex!
-                    valueGenericTokenIndex! < valueGenericCallAst.firstToken + valueGenericCallAst.tokenCount
-                        -> while {
-                            context.tokens[valueGenericCallRange.tokenStart + valueGenericTokenIndex!] => valueGenericToken
-                            valueGenericToken.kind == grammar.tokenIdLess()
-                                -> if { true => inValueGenericArguments! }
-                            inValueGenericArguments! and valueGenericLength! < 0
-                                and valueGenericToken.kind == grammar.tokenIdNumber()
-                                -> if {
-                                    context.sources[call.sourceModule] -> syntax.numericExtentTokenValue(valueGenericToken) => valueGenericLength!
-                                }
-                            valueGenericToken.kind == grammar.tokenIdGreater()
-                                -> if { false => inValueGenericArguments! }
-                            valueGenericTokenIndex! + 1 => valueGenericTokenIndex!
-                        }
+                    call.astNode -> ast.explicitNumericGenericArgumentToken(valueGenericCallRange.astStart, valueGenericCallRange.astCount, valueGenericCallRange.tokenStart, context.nodes, context.tokens) => valueToken
+                    valueToken >= 0 -> if {
+                        context.sources[call.sourceModule] -> syntax.numericExtentTokenValue(context.tokens[valueGenericCallRange.tokenStart + valueToken])
+                    } else { -1 } => valueGenericLength
+                    context.ranges[call.targetModule] => valueGenericTargetRange
+                    context.symbols[valueGenericTargetRange.symbolStart + call.symbol] => valueGenericFunction
+                    context.tokens[valueGenericTargetRange.tokenStart + valueGenericFunction.nameToken] => valueGenericNameToken
+                    context.sources[call.targetModule] -> slice(valueGenericNameToken.span.start, valueGenericNameToken.span.length) => valueGenericName
                     valueGenericActualId! >= 0 -> if {
                         context.types[valueGenericActualId!] => valueGenericActual
                         valueGenericActual.kind != 4 -> if {
                             count! + 1 => count!
                             writeDiagnostics -> if {
-                                context.ranges[call.targetModule] => valueGenericTargetRange
-                                context.symbols[valueGenericTargetRange.symbolStart + call.symbol] => valueGenericFunction
-                                context.tokens[valueGenericTargetRange.tokenStart + valueGenericFunction.nameToken] => valueGenericNameToken
-                                context.sources[call.targetModule] -> slice(valueGenericNameToken.span.start, valueGenericNameToken.span.length) => valueGenericName
-                                "; sollang semantic error: value-generic function '$valueGenericName' requires a fixed array input" -> println
+                                "sollang: value-generic function '$valueGenericName' requires a fixed array input" -> println
                             }
                         } else {
-                            valueGenericLength! >= 0 and valueGenericActual.length >= 0
-                                and valueGenericActual.length != valueGenericLength!
+                            valueGenericLength >= 0 and valueGenericActual.length >= 0
+                                and valueGenericActual.length != valueGenericLength
                                 -> if {
                                     count! + 1 => count!
                                     writeDiagnostics -> if {
-                                        "; sollang semantic error: value-generic function expects [" -> print
-                                        valueGenericActual.first >= 0
-                                            and context.types[valueGenericActual.first].kind == 1
-                                            and context.types[valueGenericActual.first].origin == 1
-                                            -> if { context.types[valueGenericActual.first].symbol -> writeNativeAbiTypeName } else { "type#$(valueGenericActual.first)" -> print }
-                                        "; $(valueGenericLength!)] but received [" -> print
-                                        valueGenericActual.first >= 0
-                                            and context.types[valueGenericActual.first].kind == 1
-                                            and context.types[valueGenericActual.first].origin == 1
-                                            -> if { context.types[valueGenericActual.first].symbol -> writeNativeAbiTypeName } else { "type#$(valueGenericActual.first)" -> print }
+                                        "sollang: function '$valueGenericName' expects [" -> print
+                                        valueGenericActual.first -> emitBoxOperandTypeName(context)
+                                        "; $valueGenericLength] but received [" -> print
+                                        valueGenericActual.first -> emitBoxOperandTypeName(context)
                                         "; $(valueGenericActual.length)]" -> println
                                     }
                                 }
                         }
                     }
+                }
+                valueGenericOnly -> if {
+                    callIndex! + 1 => callIndex!
+                    continue
                 }
                 context -> emitterContext.genericFunctionForCall(callIndex!) => functionIndex!
                 functionIndex! < 0 -> if {
@@ -7795,6 +8427,17 @@ writeDictionaryPutTypeName typeId: Int, context: ref emitterContext.EmitContext 
 
 # This semantic gate owns dictionary put argument compatibility for every
 # checked target. The same scan counts and prints failures before LLVM output.
+dictionaryPutTargetOffset context: ref emitterContext.EmitContext, operation: typedIr.TypedIrNode -> UIntSize {
+    context.ranges[operation.sourceModule] => range
+    context.nodes[range.astStart + operation.astNode] => flow
+    0..<range.astCount -> each child {
+        context.nodes[range.astStart + child] => path
+        path.parent == operation.astNode and path.kind == 16 and path.start > flow.start
+            -> if { path.start -> return }
+    }
+    flow.start
+}
+
 dictionaryPutArgumentDiagnostics context: ref emitterContext.EmitContext, writeDiagnostics: Bool -> Int uses Console {
     0 => failures!
     0 => nodeIndex!
@@ -7829,32 +8472,36 @@ dictionaryPutArgumentDiagnostics context: ref emitterContext.EmitContext, writeD
                                 arityMismatch! -> if {
                                     failures! + 1 => failures!
                                     writeDiagnostics -> if {
-                                        "; sollang semantic error: " -> print
+                                        context -> dictionaryPutTargetOffset(operation) => offset
+                                        context -> emitInitializerSemanticPrefixAtOffset(operation.sourceModule, operation.astNode, offset)
                                         operation.opcode == -223 -> if { "put" -> print } else { "putIfAbsent" -> print }
-                                        " expects key and value arguments (source $(operation.sourceModule))" -> println
+                                        " expects key and value arguments" -> println
                                     }
                                 }
-                                false => mismatch!
+                                -1 => mismatch!
                                 not arityMismatch! -> if {
                                     context.ir[keyIndex] => key
                                     context.ir[valueIndex!] => value
                                     key.typeId >= 0 and key.typeId < (context.types -> len)
                                         and not (dictionaryType!.first -> initializerTypesMatch(key.typeId, context))
-                                        -> if { true => mismatch! }
-                                    value.typeId >= 0 and value.typeId < (context.types -> len)
+                                        -> if { keyIndex => mismatch! }
+                                    mismatch! < 0 and value.typeId >= 0 and value.typeId < (context.types -> len)
                                         and not (dictionaryType!.second -> initializerTypesMatch(value.typeId, context))
-                                        -> if { true => mismatch! }
+                                        -> if { valueIndex! => mismatch! }
                                 }
-                                not arityMismatch! and mismatch! -> if {
+                                mismatch! >= 0 -> if {
                                     failures! + 1 => failures!
                                     writeDiagnostics -> if {
-                                        "; sollang semantic error: " -> print
+                                        context.ir[mismatch!] => argument
+                                        context.ranges[argument.sourceModule] => range
+                                        context.nodes[range.astStart + argument.astNode] => valueAst
+                                        context -> emitInitializerSemanticPrefixAtOffset(argument.sourceModule, argument.astNode, valueAst.start)
                                         operation.opcode == -223 -> if { "put" -> print } else { "putIfAbsent" -> print }
                                         " expects " -> print
                                         dictionaryType!.first -> writeDictionaryPutTypeName(context)
                                         " key and " -> print
                                         dictionaryType!.second -> writeDictionaryPutTypeName(context)
-                                        " value arguments (source $(operation.sourceModule))" -> println
+                                        " value arguments" -> println
                                     }
                                 }
                             }
@@ -7972,6 +8619,7 @@ public analyzeNominalInitializers context: ref emitterContext.EmitContext, quali
                                     sourceModule: operand!.sourceModule
                                     astNode: operand!.astNode
                                     fieldOrdinal: conversion.typeSymbol
+                                    actualTypeId: -1
                                 })
                             }
                         }
@@ -8070,6 +8718,7 @@ public analyzeNominalInitializers context: ref emitterContext.EmitContext, quali
                                 sourceModule: resolution.sourceModule
                                 astNode: resolution.pathAst
                                 fieldOrdinal: ownerRange.symbolStart + enumOwnerSymbol!
+                                actualTypeId: -1
                             })
                         }
                     }
@@ -8172,6 +8821,7 @@ public analyzeNominalInitializers context: ref emitterContext.EmitContext, quali
                                             sourceModule: payload.sourceModule
                                             astNode: payload.astNode
                                             fieldOrdinal: declaredPayloadType.symbol
+                                            actualTypeId: -1
                                         })
                                     }
                                 }
@@ -8184,6 +8834,7 @@ public analyzeNominalInitializers context: ref emitterContext.EmitContext, quali
                                         sourceModule: literal.sourceModule
                                         astNode: payload.astNode
                                         fieldOrdinal: literalIndex!
+                                        actualTypeId: -1
                                     })
                                 }
                         }
@@ -8197,7 +8848,10 @@ public analyzeNominalInitializers context: ref emitterContext.EmitContext, quali
                 context.nodes[globalLiteral] => literalSyntax
                 literalSyntax.kind == 39 or literalSyntax.kind == 38
                     -> if {
+                        literalSyntax.kind == 38 or literalSyntax.cstRuleId == grammar.ruleIdContextualStructLiteral() => contextual
                         0 => initialized!
+                        -1 => unknownField!
+                        failures! -> len => initialFailures
                         firstChild![globalLiteral] => initializerIndex!
                         literal.operand0 => valueIndex!
                         initializerIndex! >= 0 -> while {
@@ -8214,6 +8868,7 @@ public analyzeNominalInitializers context: ref emitterContext.EmitContext, quali
                                                 sourceModule: literal.sourceModule
                                                 astNode: initializerIndex! - range.astStart
                                                 fieldOrdinal: literal.typeId
+                                                actualTypeId: -1
                                             })
                                         }
                                     }
@@ -8262,12 +8917,17 @@ public analyzeNominalInitializers context: ref emitterContext.EmitContext, quali
                                     }
                                     matched! < 0 and (literalSyntax.kind == 39 or initializer.kind == 15)
                                         -> if {
-                                            failures! -> push(emitterContext.InitializerDiagnostic { code: 1, sourceModule: literal.sourceModule, astNode: initializerIndex! - range.astStart, fieldOrdinal: -1 })
+                                            contextual -> if {
+                                                unknownField! < 0 -> if { initializerIndex! - range.astStart => unknownField! }
+                                            } else {
+                                                failures! -> push(emitterContext.InitializerDiagnostic { code: 1, sourceModule: literal.sourceModule, astNode: initializerIndex! - range.astStart, fieldOrdinal: -1, actualTypeId: -1 })
+                                            }
                                         }
                                     matched! >= 0 -> if {
                                         context.fields[matched!] => field
                                         seenAtLiteral![matched!] == literalIndex! -> if {
-                                            failures! -> push(emitterContext.InitializerDiagnostic { code: 2, sourceModule: literal.sourceModule, astNode: initializerIndex! - range.astStart, fieldOrdinal: field.ordinal })
+                                            contextual -> if { 15 } else { 2 } => code
+                                            failures! -> push(emitterContext.InitializerDiagnostic { code: code, sourceModule: literal.sourceModule, astNode: initializerIndex! - range.astStart, fieldOrdinal: field.ordinal, actualTypeId: -1 })
                                         }
                                         literalIndex! => seenAtLiteral![matched!]
                                         valueIndex! >= 0 -> if {
@@ -8284,12 +8944,18 @@ public analyzeNominalInitializers context: ref emitterContext.EmitContext, quali
                                                             -> if {
                                                                 9 => fieldDiagnosticCode!
                                                                 fieldLiteralStatus == 2 -> if { 11 => fieldDiagnosticCode! }
-                                                                failures! -> push(emitterContext.InitializerDiagnostic { code: fieldDiagnosticCode!, sourceModule: value.sourceModule, astNode: value.astNode, fieldOrdinal: declaredFieldType.symbol })
+                                                                failures! -> push(emitterContext.InitializerDiagnostic { code: fieldDiagnosticCode!, sourceModule: value.sourceModule, astNode: value.astNode, fieldOrdinal: declaredFieldType.symbol, actualTypeId: -1 })
                                                             }
                                                     } else {
                                                         not (field.fieldType -> initializerTypesMatch(value.typeId, context))
                                                             -> if {
-                                                                failures! -> push(emitterContext.InitializerDiagnostic { code: 3, sourceModule: literal.sourceModule, astNode: initializerIndex! - range.astStart, fieldOrdinal: field.ordinal })
+                                                                field.fieldSymbol >= 0 and value.astNode >= 0
+                                                                    -> if {
+                                                                        contextual -> if { 13 } else { 3 } => code
+                                                                        failures! -> push(emitterContext.InitializerDiagnostic { code: code, sourceModule: value.sourceModule, astNode: value.astNode, fieldOrdinal: matched!, actualTypeId: value.typeId })
+                                                                    } else {
+                                                                        failures! -> push(emitterContext.InitializerDiagnostic { code: 3, sourceModule: literal.sourceModule, astNode: initializerIndex! - range.astStart, fieldOrdinal: field.ordinal, actualTypeId: -1 })
+                                                                    }
                                                             }
                                                     }
                                             }
@@ -8305,13 +8971,29 @@ public analyzeNominalInitializers context: ref emitterContext.EmitContext, quali
                                 }
                         }
                         0 => declared!
+                        -1 => missingField!
                         firstField![literal.typeId] => fieldIndex!
                         fieldIndex! >= 0 -> while {
+                            context.fields[fieldIndex!] => field
+                            field.fieldSymbol >= 0 and seenAtLiteral![fieldIndex!] != literalIndex!
+                                and (missingField! < 0 or field.ordinal < context.fields[missingField!].ordinal)
+                                -> if { fieldIndex! => missingField! }
                             declared! + 1 => declared!
                             nextField![fieldIndex!] => fieldIndex!
                         }
-                        initialized! != declared! -> if {
-                            failures! -> push(emitterContext.InitializerDiagnostic { code: 4, sourceModule: literal.sourceModule, astNode: literal.astNode, fieldOrdinal: -1 })
+                        contextual -> if {
+                            missingField! >= 0 -> if {
+                                failures! -> push(emitterContext.InitializerDiagnostic { code: 12, sourceModule: literal.sourceModule, astNode: literal.astNode, fieldOrdinal: missingField!, actualTypeId: -1 })
+                            } else {
+                                unknownField! >= 0 and (failures! -> len) == initialFailures
+                                    -> if {
+                                        failures! -> push(emitterContext.InitializerDiagnostic { code: 16, sourceModule: literal.sourceModule, astNode: unknownField!, fieldOrdinal: -1, actualTypeId: literal.typeId })
+                                    }
+                            }
+                        } else {
+                            initialized! != declared! -> if {
+                                failures! -> push(emitterContext.InitializerDiagnostic { code: 4, sourceModule: literal.sourceModule, astNode: literal.astNode, fieldOrdinal: missingField!, actualTypeId: -1 })
+                            }
                         }
                     }
             }
@@ -8345,6 +9027,7 @@ public analyzeNominalInitializers context: ref emitterContext.EmitContext, quali
                                                 sourceModule: value.sourceModule
                                                 astNode: value.astNode
                                                 fieldOrdinal: ordinal!
+                                                actualTypeId: -1
                                             })
                                         }
                                     value.nextOperand => elementIndex!
@@ -8473,6 +9156,21 @@ emitNominalInitializerDiagnostics context: ref emitterContext.EmitContext -> Uni
         println() -> return
     }
     context.initializerDiagnostics -> each failure {
+        failure.code == 15 or failure.code == 16 -> if {
+            context.ranges[failure.sourceModule] => range
+            context.nodes[range.astStart + failure.astNode] => field
+            context.tokens[range.tokenStart + field.payloadToken] => token
+            context.sources[failure.sourceModule] -> slice(token.span.start, token.span.length) => name
+            context -> emitInitializerSemanticPrefixAtOffset(failure.sourceModule, failure.astNode, token.span.start)
+            failure.code == 15 -> if {
+                "field '$name' is initialized more than once" -> println
+            } else {
+                "struct '" -> print
+                failure.actualTypeId -> emitBoxOperandTypeName(context)
+                "' has no field '$name'" -> println
+            }
+            return
+        }
         failure.code == 1 -> if {
             context.ranges[failure.sourceModule] => range
             context.nodes[range.astStart + failure.astNode] => initializer
@@ -8491,26 +9189,59 @@ emitNominalInitializerDiagnostics context: ref emitterContext.EmitContext -> Uni
             context.sources[ownerType.module] -> slice(ownerNameToken.span.start, ownerNameToken.span.length) => ownerName
             "; sollang semantic error: contextual $ownerName literal field name must be an identifier (source $(failure.sourceModule)); use a declared field identifier" -> println
         }
-        failure.code == 3 -> if {
-            context.ranges[failure.sourceModule] => range
-            context.nodes[range.astStart + failure.astNode] => initializer
-            "; sollang semantic error: struct initializer field type mismatch (source $(failure.sourceModule), field $(failure.fieldOrdinal)); match the declared field type and ownership; source span byte $(initializer.start), length $(initializer.length)" -> println
-        }
+        failure.code == 12 or failure.code == 13 or (failure.code == 3 and failure.actualTypeId >= 0)
+            -> if {
+                context.fields[failure.fieldOrdinal] => field
+                context.ranges[field.sourceModule] => fieldRange
+                context.symbols[fieldRange.symbolStart + field.fieldSymbol] => fieldSymbol
+                context.tokens[fieldRange.tokenStart + fieldSymbol.nameToken] => fieldToken
+                context.sources[field.sourceModule] -> slice(fieldToken.span.start, fieldToken.span.length) => fieldName
+                context -> emitInitializerSemanticPrefix(failure.sourceModule, failure.astNode)
+                failure.code == 12 -> if {
+                    "contextual " -> print
+                    field.ownerType -> emitBoxOperandTypeName(context)
+                    " literal is missing field '$fieldName'" -> println
+                } else {
+                    "field '" -> print
+                    failure.code == 13 -> if {
+                        field.ownerType -> emitBoxOperandTypeName(context)
+                        "." -> print
+                    }
+                    "$fieldName' expects " -> print
+                    field.fieldType -> emitBoxOperandTypeName(context)
+                    ", got " -> print
+                    failure.actualTypeId -> emitBoxOperandTypeName(context)
+                    println()
+                }
+            }
+        failure.code == 3 and failure.actualTypeId < 0
+            -> if {
+                context.ranges[failure.sourceModule] => range
+                context.nodes[range.astStart + failure.astNode] => initializer
+                "; sollang semantic error: struct initializer field type mismatch (source $(failure.sourceModule), field $(failure.fieldOrdinal)); match the declared field type and ownership; source span byte $(initializer.start), length $(initializer.length)" -> println
+            }
         failure.code == 4 -> if {
-            "; sollang semantic error: struct initializer field count mismatch (source $(failure.sourceModule)); initialize each declared field exactly once" -> println
+            failure.fieldOrdinal >= 0 -> if {
+                context.fields[failure.fieldOrdinal] => field
+                context.ranges[field.sourceModule] => fieldRange
+                context.symbols[fieldRange.symbolStart + field.fieldSymbol] => fieldSymbol
+                context.tokens[fieldRange.tokenStart + fieldSymbol.nameToken] => token
+                context.sources[field.sourceModule] -> slice(token.span.start, token.span.length) => name
+                context -> emitInitializerSemanticPrefix(failure.sourceModule, failure.astNode)
+                "struct '" -> print
+                field.ownerType -> emitBoxOperandTypeName(context)
+                "' requires field '$name' to be initialized" -> println
+            } else {
+                "; sollang semantic error: struct initializer field count mismatch (source $(failure.sourceModule)); initialize each declared field exactly once" -> println
+            }
         }
         failure.code == 9 or failure.code == 11 -> if {
             context.ranges[failure.sourceModule] => range
             context.nodes[range.astStart + failure.astNode] => literal
             context.sources[failure.sourceModule] -> slice(literal.start, literal.length) => spelling
-            "; sollang semantic error: numeric literal " -> print
-            UIntSize(0) => spellingIndex!
-            spellingIndex! < (spelling -> len) -> while {
-                (spelling -> byte(spellingIndex!)) != 95 -> if {
-                    spelling -> slice(spellingIndex!, 1) -> print
-                }
-                spellingIndex! + 1 => spellingIndex!
-            }
+            context -> emitInitializerSemanticPrefixAtOffset(failure.sourceModule, failure.astNode, literal.start)
+            "numeric literal " -> print
+            spelling -> emitNumericLiteralSpelling
             failure.code == 11 -> if {
                 " is a Unicode surrogate and cannot be a CodePoint" -> println
             } else {
@@ -8807,7 +9538,11 @@ public codePointNumericDiagnostics context: ref emitterContext.EmitContext, writ
                     -> if {
                         failures! + 1 => failures!
                         writeDiagnostics -> if {
-                            "; sollang semantic error: CodePoint conversion requires an integer Unicode scalar value" -> println
+                            argument.astNode >= 0 and argument.sourceModule >= 0
+                                -> if {
+                                    context -> emitInitializerSemanticPrefix(argument.sourceModule, argument.astNode)
+                                } else { "sollang: semantic error: " -> print }
+                            "CodePoint conversion requires an integer Unicode scalar value" -> println
                         }
                     }
             }
@@ -8932,6 +9667,209 @@ duplicateFunctionPrecedesSignature context: ref emitterContext.EmitContext -> Bo
     diagnostic.locationOffset <= token.span.start
 }
 
+firstGenericConstraintMismatchPlan context: ref emitterContext.EmitContext -> Int {
+    -1 => candidate!
+    0 => index!
+    index! < (context.genericCallPlans -> len) and candidate! < 0
+        -> while {
+            context.genericCallPlans[index!].constraintMismatch.symbol >= 0
+                -> if { index! => candidate! }
+            index! + 1 => index!
+        }
+    candidate! < 0 -> if { -1 -> return }
+
+    context -> reachableFunctions => reachable
+    candidate! => index!
+    index! < (context.genericCallPlans -> len) -> while {
+        context.genericCallPlans[index!].constraintMismatch.symbol >= 0
+            -> if {
+                context.genericCallPlans[index!].callNode => callNode
+                context.genericCallPlans[index!].interpolationNode => interpolationNode
+                context.genericCallPlans[index!].ownerFunction => ownerFunction
+                callNode >= 0 -> if {
+                    callNode -> nodeInReachableFunction(reachable, context)
+                        -> if { index! -> return }
+                } else {
+                    interpolationNode >= 0
+                        and context.activeInterpolationBodyByNode[interpolationNode]
+                        and (ownerFunction < 0 or reachable[ownerFunction])
+                        -> if { index! -> return }
+                }
+            }
+        index! + 1 => index!
+    }
+    -1
+}
+
+emitGenericConstraintMismatch context: ref emitterContext.EmitContext, planIndex: Int -> Unit uses Console {
+    context.genericCallPlans[planIndex].constraintMismatch => mismatch
+    context.genericCallPlans[planIndex].templateNode => templateNode
+    context.ir[templateNode] => function
+    mismatch.traitIdentity >= 0 -> if {
+        "sollang: type " -> print
+        mismatch.ownerType -> emitBoxOperandTypeName(context)
+        " does not implement trait '" -> print
+        context.ranges -> each traitRange {
+            mismatch.traitIdentity >= traitRange.symbolStart and mismatch.traitIdentity < traitRange.symbolStart + traitRange.symbolCount
+                -> if {
+                    context -> emitBorrowedTextDeclarationName(traitRange.sourceModule, mismatch.traitIdentity - traitRange.symbolStart)
+                }
+        }
+        "' required by '" -> print
+        context -> emitBorrowedTextDeclarationName(function.sourceModule, function.symbol)
+        "'" -> println
+        return
+    }
+    context.ranges[function.sourceModule] => range
+    context.sources[function.sourceModule] => source
+    context.symbols[range.symbolStart + mismatch.symbol] => equality
+    context.tokens[range.tokenStart + equality.nameToken] => parameter
+    mismatch.memberToken < 0 -> if {
+        context.ir[context.genericCallPlans[planIndex].callNode] => call
+        context.ranges[call.sourceModule] => callRange
+        context.nodes[callRange.astStart + call.astNode] => callAst
+        callAst.start => offset!
+        callAst.kind == 10 -> if {
+            0..<callRange.astCount -> each child {
+                context.nodes[callRange.astStart + child] => target
+                target.parent == call.astNode and target.kind == 16 and target.start > callAst.start
+                    -> if { target.start => offset! }
+            }
+        }
+        context -> emitInitializerSemanticPrefixAtOffset(call.sourceModule, call.astNode, offset!)
+        "generic function '" -> print
+        context -> emitBorrowedTextDeclarationName(function.sourceModule, function.symbol)
+        "' cannot infer type parameter '" -> print
+        source -> slice(parameter.span.start, parameter.span.length) -> print
+        "'" -> println
+        return
+    }
+    context.tokens[range.tokenStart + mismatch.memberToken] => member
+    context.nodes[range.astStart + equality.typeNode] => required
+
+    "sollang: type " -> print
+    mismatch.ownerType -> emitBoxOperandTypeName(context)
+    " does not satisfy associated type constraint '" -> print
+    source -> slice(parameter.span.start, parameter.span.length) -> print
+    "." -> print
+    source -> slice(member.span.start, member.span.length) -> print
+    " == " -> print
+    source -> slice(required.start, required.length) -> print
+    "' required by '" -> print
+    context -> emitBorrowedTextDeclarationName(function.sourceModule, function.symbol)
+    "'" -> println
+}
+
+unusedStreamJoinDiagnostic context: ref emitterContext.EmitContext, writeDiagnostic: Bool -> Bool uses Console {
+    context.streamPlan.junctions -> each junction {
+        junction.kind == 2 and junction.status > 0 -> if {
+            context.ir[junction.junctionIr] => join
+            join.parent => owner!
+            owner! >= 0 and context.ir[owner!].kind != 17
+                -> if { context.ir[owner!].parent => owner! }
+            owner! >= 0 and context.ir[owner!].kind == 17 and context.ir[owner!].operand0 == junction.junctionIr
+                -> if {
+                    false => read!
+                    context.ir -> each use {
+                        use.kind == 5 and use.operand0 == owner! -> if { true => read! }
+                    }
+                    not read! -> if {
+                        writeDiagnostic -> if {
+                            context.ir[owner!] => binding
+                            context.ranges[join.sourceModule] => range
+                            context.tokens[range.tokenStart + binding.payloadToken] => nameToken
+                            context.tokens[range.tokenStart + join.payloadToken] => policyToken
+                            context.sources[join.sourceModule] => source
+                            source -> slice(nameToken.span.start, nameToken.span.length) => name
+                            source -> slice(policyToken.span.start, policyToken.span.length) => policy
+                            context -> emitInitializerSemanticPrefixAtOffset(join.sourceModule, join.astNode, policyToken.span.start)
+                            "$policy binding '$name' must be consumed exactly once" -> println
+                        }
+                        true -> return
+                    }
+                }
+        }
+    }
+    false
+}
+
+partitionRouteDiagnostic context: ref emitterContext.EmitContext, writeDiagnostic: Bool -> Bool uses Console {
+    (context.streamPlan.junctions -> len) == 0 -> if { false -> return }
+    # An unresolved field retains its spelling and owning binding in Typed IR.
+    context.ir -> each member {
+        member.kind == 13 and member.symbol < 0 and member.operand0 >= 0
+            and member.payloadToken >= 0 and member.astNode >= 0
+            -> if {
+                context.ir[member.operand0] => receiver
+                receiver.kind == 5 and receiver.operand0 >= 0
+                    -> if {
+                        context.ir[receiver.operand0] => binding
+                        binding.kind == 17 and binding.operand0 >= 0 and binding.payloadToken >= 0
+                            and context.ir[binding.operand0].kind == 40 -> if {
+                                context.ranges[member.sourceModule] => range
+                                context.nodes[range.astStart + member.astNode] => field
+                                context.tokens -> typeIds.memberNameToken(range.tokenStart, member.payloadToken, field.firstToken + field.tokenCount) => routeToken
+                                routeToken >= 0 -> if {
+                                    writeDiagnostic -> if {
+                                        context.ranges[binding.sourceModule] => bindingRange
+                                        context.tokens[range.tokenStart + routeToken] => label
+                                        context.tokens[bindingRange.tokenStart + binding.payloadToken] => name
+                                        context.sources[member.sourceModule] -> slice(label.span.start, label.span.length) => route
+                                        context.sources[binding.sourceModule] -> slice(name.span.start, name.span.length) => owner
+                                        context -> emitInitializerSemanticPrefixAtOffset(member.sourceModule, member.astNode, field.start)
+                                        "partition '$owner' has no route '$route'" -> println
+                                    }
+                                    true -> return
+                                }
+                            }
+                    }
+            }
+    }
+    context.streamPlan.junctions -> each junction {
+        junction.kind == 1 and junction.status > 0 -> if {
+            context.ir[junction.junctionIr] => partition
+            partition.parent => ownerIndex!
+            ownerIndex! >= 0 and context.ir[ownerIndex!].kind != 17
+                -> if {
+                    context.ir[ownerIndex!].parent => ownerIndex!
+                }
+            ownerIndex! >= 0 and context.ir[ownerIndex!].kind == 17
+                and context.ir[ownerIndex!].operand0 == junction.junctionIr
+                -> if {
+                    context.ir[ownerIndex!] => binding
+                    context.ranges[partition.sourceModule] => range
+                    context.sources[partition.sourceModule] => source
+                    false => foundMissing!
+                    junction.routeStart => index!
+                    index! < junction.routeStart + junction.routeCount
+                        -> while {
+                            context.streamPlan.partitionRoutes[index!] => route
+                            route.terminalIr < 0 -> if {
+                                not writeDiagnostic -> if { true -> return }
+                                not foundMissing! -> if {
+                                    context.tokens[range.tokenStart + binding.payloadToken] => token
+                                    source -> slice(token.span.start, token.span.length) => name
+                                    context.nodes[range.astStart + partition.astNode] => expression
+                                    context -> emitInitializerSemanticPrefixAtOffset(partition.sourceModule, partition.astNode, expression.start)
+                                    "partition binding '$name' must consume every route exactly once; missing: " -> print
+                                    true => foundMissing!
+                                } else { ", " -> print }
+                                context.ir[route.routeIr] => declaration
+                                context.tokens[range.tokenStart + declaration.payloadToken] => label
+                                source -> slice(label.span.start, label.span.length) -> print
+                            }
+                            index! + 1 => index!
+                        }
+                    foundMissing! -> if {
+                        "" -> println
+                        true -> return
+                    }
+                }
+        }
+    }
+    false
+}
+
 public blockingDiagnosticCount context: ref emitterContext.EmitContext -> Int uses Console {
     context.libraries.diagnosticCount > 0
         -> if { context.libraries.diagnosticCount -> return }
@@ -8939,21 +9877,32 @@ public blockingDiagnosticCount context: ref emitterContext.EmitContext -> Int us
         -> if { 1 -> return }
     context.signatureTypeDiagnostic.sourceModule >= 0 or context.inferredInputConflict.sourceModule >= 0
         -> if { 1 -> return }
+    context -> comGuidDiagnostic(false) => invalidComGuid
+    invalidComGuid > 0 -> if { invalidComGuid -> return }
     context -> globalFunctionAliasAdmissionDiagnostics(false) => aliasFailures
     aliasFailures > 0 -> if { aliasFailures -> return }
     context.parallelBranchDiagnostic.code > 0 -> if { 1 -> return }
+    context.unknownEnumPattern.sourceModule >= 0 -> if { 1 -> return }
     context.firstDeclarationRootDiagnostic > 0
         -> if { 1 -> return }
+    context -> opaqueHandleFieldReadDiagnostic(false) => opaqueReadFailures
+    opaqueReadFailures > 0 -> if { opaqueReadFailures -> return }
     context -> resultPropagationDiagnosticSelected
         -> if { 1 -> return }
     (context -> firstBorrowedTextReturnDiagnostic) >= 0
         -> if { 1 -> return }
     context.expressionOperandDiagnostic.code == 24 or context.expressionOperandDiagnostic.code == 26 or context.expressionOperandDiagnostic.code == 27 or context.expressionOperandDiagnostic.code == 28 or context.expressionOperandDiagnostic.code == 29 or context.expressionOperandDiagnostic.code == 30 or context.expressionOperandDiagnostic.code == 75 or context.expressionOperandDiagnostic.code == 76
         -> if { 1 -> return }
+    context.expressionOperandDiagnostic.code >= 92 and context.expressionOperandDiagnostic.code <= 94
+        -> if { 1 -> return }
+    context -> partitionRouteDiagnostic(false) -> if { 1 -> return }
+    context -> unusedStreamJoinDiagnostic(false) -> if { 1 -> return }
+    (context -> firstGenericConstraintMismatchPlan) >= 0
+        -> if { 1 -> return }
     context.nominalFieldMismatch.sourceModule >= 0
         -> if { 1 } else { context.initializerDiagnostics -> len } => initializerFailures
     context -> traitSignatureDiagnostics(false) => signatureFailures
-    context -> fixedArrayCallDiagnostics(false) => fixedArrayFailures
+    context -> fixedArrayCallDiagnostics(false, false) => fixedArrayFailures
     context -> dynCompatibilityDiagnostics(false) => dynFailures
     context -> dictionaryPutArgumentDiagnostics(false) => dictionaryPutFailures
     context -> boundedDictionaryInitializerDiagnostics(false) => boundedDictionaryFailures
@@ -9059,6 +10008,8 @@ public blockingDiagnosticCount context: ref emitterContext.EmitContext -> Int us
     count! + invalidLibraryImports => count!
     context -> nativeAbiUnsafeTypeCount => invalidNativeAbiTypes
     count! + invalidNativeAbiTypes => count!
+    context -> comMethodResultDiagnostic(false) => invalidComResult
+    count! + invalidComResult => count!
     context -> nativeHandleForgeryCount => nativeHandleForgeries
     count! + nativeHandleForgeries => count!
     context -> resultPropagationNonResultOperandCount => invalidResultOperands
@@ -9165,7 +10116,16 @@ emitCallArityDiagnostic context: ref emitterContext.EmitContext -> Unit uses Con
     context.sources[diagnostic.targetSourceModule] -> syntaxDiagnostics.sourceLocation(nameToken.span.start) => location
     "sollang: semantic error at $(location.line):$(location.column): [module '" -> print
     moduleName -> emitCanonicalDiagnosticModuleName
-    "'] function '$name' expects $(diagnostic.expectedAdditionalArguments) additional argument(s)" -> println
+    "'] function '" -> print
+    directCall.kind == 10 and (context -> sourceOffsetInterpolationRoot(diagnostic.sourceModule, directCall.start)) >= 0
+        -> if {
+            context -> semanticDiagnosticModuleText(diagnostic.targetSourceModule) => targetModule
+            targetModule != "<main>" -> if {
+                targetModule -> emitCanonicalDiagnosticModuleName
+                "." -> print
+            }
+        }
+    "$name' expects $(diagnostic.expectedAdditionalArguments) additional argument(s)" -> println
 }
 
 public emitBlockingDiagnostics context: ref emitterContext.EmitContext -> Unit uses Console {
@@ -9195,13 +10155,30 @@ public emitBlockingDiagnostics context: ref emitterContext.EmitContext -> Unit u
             context -> emitSignatureTypeDiagnostic
             return
         }
+    context -> traitSignatureDiagnostics(true) => earlyTraitFailure
+    earlyTraitFailure > 0 -> if { return }
+    context -> comGuidDiagnostic(true) => invalidComGuid
+    invalidComGuid > 0 -> if { return }
     context -> globalFunctionAliasAdmissionDiagnostics(true) => aliasFailures
     aliasFailures > 0 -> if { return }
+    context -> emitFirstOpenImportAmbiguity -> if { return }
+    (context.expressionOperandDiagnostic.code >= 103 and context.expressionOperandDiagnostic.code <= 111)
+        or context.expressionOperandDiagnostic.code == 93
+        -> if {
+            context -> emitExpressionOperandDiagnostics
+            return
+        }
+    context -> fixedArrayCallDiagnostics(true, true) => valueGenericFailures
+    valueGenericFailures > 0 -> if { return }
     context.parallelBranchDiagnostic.code > 0 -> if {
         context -> emitParallelBranchDiagnostic
         return
     }
     context -> emitBorrowedTextReturnDiagnostic -> if { return }
+    context.unknownEnumPattern.sourceModule >= 0 -> if {
+        context -> emitUnknownEnumPattern
+        return
+    }
     context.firstDeclarationRootDiagnostic == 2 -> if {
         context -> mouseCapacityOverridesNumericLiteral => mouseCall
         mouseCall >= 0 -> if {
@@ -9252,6 +10229,12 @@ public emitBlockingDiagnostics context: ref emitterContext.EmitContext -> Unit u
         context -> emitFirstOwnedBindingDiagnostic
         return
     }
+    context.firstDeclarationRootDiagnostic == 12 -> if {
+        context -> emitConsumedBindingReadDiagnostic(context.consumedBindingReads[0])
+        return
+    }
+    context -> opaqueHandleFieldReadDiagnostic(true) => opaqueReadFailures
+    opaqueReadFailures > 0 -> if { return }
     context -> resultPropagationDiagnosticSelected
         -> if {
             context -> emitExpressionOperandDiagnostics
@@ -9262,12 +10245,23 @@ public emitBlockingDiagnostics context: ref emitterContext.EmitContext -> Unit u
             context -> emitExpressionOperandDiagnostics
             return
         }
+    context.expressionOperandDiagnostic.code >= 92 and context.expressionOperandDiagnostic.code <= 94
+        -> if {
+            context -> emitExpressionOperandDiagnostics
+            return
+        }
+    context -> firstGenericConstraintMismatchPlan => constraintMismatch
+    constraintMismatch >= 0 -> if {
+        context -> emitGenericConstraintMismatch(constraintMismatch)
+        return
+    }
+    context -> partitionRouteDiagnostic(true) -> if { return }
+    context -> unusedStreamJoinDiagnostic(true) -> if { return }
     context -> emitUnresolvedMutableNameDiagnostics
     context -> emitConsumedBindingReadDiagnostics
     context -> emitNominalInitializerDiagnostics
     context -> codePointNumericDiagnostics(true) => codePointFailures
-    context -> traitSignatureDiagnostics(true) => traitFailures
-    context -> fixedArrayCallDiagnostics(true) => fixedArrayFailures
+    context -> fixedArrayCallDiagnostics(true, false) => fixedArrayFailures
     context -> dynCompatibilityDiagnostics(true) => dynFailures
     context -> dictionaryPutArgumentDiagnostics(true) => dictionaryPutFailures
     context -> boundedDictionaryInitializerDiagnostics(true) => boundedDictionaryFailures
@@ -9280,6 +10274,7 @@ public emitBlockingDiagnostics context: ref emitterContext.EmitContext -> Unit u
     context -> emitModuleImportDiagnostics
     context -> emitLibraryImportDiagnostics
     context -> emitNativeAbiDiagnostics
+    context -> comMethodResultDiagnostic(true) => ignoredComResultDiagnosticCount
     context -> emitNativeHandleForgeryDiagnostics
     context -> emitResultPropagationOperandDiagnostics
     context -> emitResultPropagationOwnerDiagnostics
@@ -9366,7 +10361,9 @@ emitCallOwnershipDiagnostic context: ref emitterContext.EmitContext -> Unit uses
     context.callOwnershipDiagnostic => diagnostic
     context.ranges[diagnostic.sourceModule] => range
     context.nodes[range.astStart + diagnostic.argumentAst] => argument
-    context.sources[diagnostic.sourceModule] -> syntaxDiagnostics.sourceLocation(argument.start) => location
+    diagnostic.code == 4 and (argument.kind == 36 or argument.kind == 41) and argument.payloadToken >= 0
+        -> if { context.tokens[range.tokenStart + argument.payloadToken].span.start } else { argument.start } => offset
+    context.sources[diagnostic.sourceModule] -> syntaxDiagnostics.sourceLocation(offset) => location
     context -> semanticDiagnosticModuleText(diagnostic.sourceModule) => moduleName
     diagnostic.code == 4 -> if {
         "sollang: semantic error at $(location.line):$(location.column): [module '" -> print
@@ -9414,7 +10411,8 @@ emitBindingDeclarationDiagnostic context: ref emitterContext.EmitContext -> Unit
         return
     }
     diagnostic.code == 14 -> if {
-        "sollang: semantic error at $(location.line):$(location.column): [module '" -> print
+        context -> semanticSourceOffsetLocation(diagnostic.sourceModule, token.span.start) => indexLocation
+        "sollang: semantic error at $(indexLocation.line):$(indexLocation.column): [module '" -> print
         moduleName -> emitCanonicalDiagnosticModuleName
         "'] index must be " -> print
         diagnostic.expectedTypeId -> emitBoxOperandTypeName(context)
@@ -9429,6 +10427,15 @@ emitBindingDeclarationDiagnostic context: ref emitterContext.EmitContext -> Unit
         ", got " -> print
         diagnostic.actualTypeId -> emitBoxOperandTypeName(context)
         "" -> println
+        return
+    }
+    diagnostic.code == 16 -> if {
+        "sollang: semantic error at $(location.line):$(location.column): [module '" -> print
+        moduleName -> emitCanonicalDiagnosticModuleName
+        "'] unknown type '" -> print
+        context.nodes[range.astStart + diagnostic.valueAst] => typePath
+        context.sources[diagnostic.sourceModule] -> emitDeclaredTypeSpelling(context.tokens, range.tokenStart, typePath)
+        "'" -> println
         return
     }
     diagnostic.code == 11 or diagnostic.code == 12
@@ -9448,51 +10455,60 @@ emitBindingDeclarationDiagnostic context: ref emitterContext.EmitContext -> Unit
         "'] binding name '$(name)' is reserved" -> println
         return
     }
-    diagnostic.code == 2 or diagnostic.code == 9 -> if {
-        "sollang: semantic error at $(location.line):$(location.column): [module '" -> print
-        moduleName -> emitCanonicalDiagnosticModuleName
-        "'] " -> print
-        diagnostic.code == 9 -> if {
-            context.libraryCalls -> each libraryCall {
-                libraryCall.status == 3 and libraryCall.sourceModule == diagnostic.sourceModule
-                    and libraryCall.callAst == diagnostic.valueAst
-                    -> if {
-                        context.libraries.bindings[libraryCall.bindingIndex] => binding
-                        context.modules[binding.sourceModule] => owner
-                        context.sources[binding.sourceModule] -> slice(owner.pathStart, owner.pathLength) => ownerName
-                        context.ranges[binding.sourceModule] => bindingRange
-                        context.tokens[bindingRange.tokenStart + binding.aliasToken] => alias
-                        context.sources[binding.sourceModule] -> slice(alias.span.start, alias.span.length) => aliasName
-                        context.libraries.interfaces[binding.interfaceIndex].strings -> file.borrowBytes => strings
-                        context.libraries.interfaces[binding.interfaceIndex].exports[libraryCall.exportIndex].name => exportName
-                        strings -> slice(exportName.start, exportName.length) => memberName
-                        "function '$(ownerName).$(aliasName).$(memberName)' is internal to module '$(ownerName)'" -> println
-                        return
-                    }
+    diagnostic.code == 2 or diagnostic.code == 9 or diagnostic.code == 17
+        -> if {
+            "sollang: semantic error at $(location.line):$(location.column): [module '" -> print
+            moduleName -> emitCanonicalDiagnosticModuleName
+            "'] " -> print
+            diagnostic.code == 9 -> if {
+                context.libraryCalls -> each libraryCall {
+                    libraryCall.status == 3 and libraryCall.sourceModule == diagnostic.sourceModule
+                        and libraryCall.callAst == diagnostic.valueAst
+                        -> if {
+                            context.libraries.bindings[libraryCall.bindingIndex] => binding
+                            context.modules[binding.sourceModule] => owner
+                            context.sources[binding.sourceModule] -> slice(owner.pathStart, owner.pathLength) => ownerName
+                            context.ranges[binding.sourceModule] => bindingRange
+                            context.tokens[bindingRange.tokenStart + binding.aliasToken] => alias
+                            context.sources[binding.sourceModule] -> slice(alias.span.start, alias.span.length) => aliasName
+                            context.libraries.interfaces[binding.interfaceIndex].strings -> file.borrowBytes => strings
+                            context.libraries.interfaces[binding.interfaceIndex].exports[libraryCall.exportIndex].name => exportName
+                            strings -> slice(exportName.start, exportName.length) => memberName
+                            "function '$(ownerName).$(aliasName).$(memberName)' is internal to module '$(ownerName)'" -> println
+                            return
+                        }
+                }
             }
-        }
-        diagnostic.code == 2 -> if { "unknown function or method '" -> print } else { "function '" -> print }
-        -1 => selectedCall!
-        0 => callIndex!
-        callIndex! < (context.calls -> len) -> while {
-            context.calls[callIndex!] => call
-            call.sourceModule == diagnostic.sourceModule and call.callAst == diagnostic.valueAst
-                -> if { callIndex! => selectedCall! }
-            callIndex! + 1 => callIndex!
-        }
-        selectedCall! < 0 -> if {
-            "sollang: compiler invariant [SEMANTIC_CALL_DIAGNOSTIC_IDENTITY_MISSING]" -> println
+            diagnostic.code -> when {
+                == 2 { "unknown function or method '" -> print }
+                == 17 { "payload-free variant '" -> print }
+                else { "function '" -> print }
+            }
+            -1 => selectedCall!
+            0 => callIndex!
+            callIndex! < (context.calls -> len) -> while {
+                context.calls[callIndex!] => call
+                call.sourceModule == diagnostic.sourceModule and call.callAst == diagnostic.valueAst
+                    -> if { callIndex! => selectedCall! }
+                callIndex! + 1 => callIndex!
+            }
+            selectedCall! < 0 -> if {
+                "sollang: compiler invariant [SEMANTIC_CALL_DIAGNOSTIC_IDENTITY_MISSING]" -> println
+                return
+            }
+            context.calls[selectedCall!] => call
+            context -> emitSemanticCallPathName(call, diagnostic.valueAst, false)
+            diagnostic.code == 17 -> if {
+                "' uses member syntax without parentheses" -> println
+                return
+            }
+            diagnostic.code == 2 -> if { "'" -> println } else {
+                context.modules[call.targetModule] => targetIdentity
+                context.sources[targetIdentity.sourceIndex] -> slice(targetIdentity.pathStart, targetIdentity.pathLength) => targetModuleName
+                "' is internal to module '$targetModuleName'" -> println
+            }
             return
         }
-        context.calls[selectedCall!] => call
-        context -> emitSemanticCallPathName(call, diagnostic.valueAst, false)
-        diagnostic.code == 2 -> if { "'" -> println } else {
-            context.modules[call.targetModule] => targetIdentity
-            context.sources[targetIdentity.sourceIndex] -> slice(targetIdentity.pathStart, targetIdentity.pathLength) => targetModuleName
-            "' is internal to module '$targetModuleName'" -> println
-        }
-        return
-    }
     diagnostic.code >= 3 and diagnostic.code <= 8
         -> if {
             "append expects exactly one Int argument" => message!
@@ -9771,7 +10787,7 @@ emitParallelBranchDiagnostic context: ref emitterContext.EmitContext -> Unit use
     "sollang: semantic error at $(location.line):$(location.column): [module '" -> print
     moduleName -> emitCanonicalDiagnosticModuleName
     "'] " -> print
-    diagnostic.code != 1 and diagnostic.code != 6
+    diagnostic.code >= 2 and diagnostic.code <= 5
         -> if { "parallel " -> print }
     "branch arm '$label' " -> print
     diagnostic.code == 1 -> if {
@@ -9796,6 +10812,19 @@ emitParallelBranchDiagnostic context: ref emitterContext.EmitContext -> Unit use
     }
     diagnostic.code == 5 -> if { "contains an unresolved flow target" -> println -> return }
     diagnostic.code == 6 -> if { "must produce a value" -> println -> return }
+    diagnostic.code == 9 or diagnostic.code == 10
+        -> if {
+            context.nodes[range.astStart + diagnostic.targetAst] => previousArm
+            context.tokens[range.tokenStart + previousArm.payloadToken] => previousToken
+            context.sources[diagnostic.sourceModule] -> slice(previousToken.span.start, previousToken.span.length) => previousLabel
+            diagnostic.code == 9 -> if {
+                "starts after affine input consumption in arm '$previousLabel'" -> println
+            } else {
+                "duplicates an affine input already consumed by arm '$previousLabel'" -> println
+            }
+            return
+        }
+    diagnostic.code == 11 -> if { "has an overlapping mutable borrow" -> println -> return }
     context.nodes[range.astStart + diagnostic.targetPathAst] => targetPath
     context.sources[diagnostic.sourceModule] -> slice(targetPath.start, targetPath.length) -> print
     diagnostic.code == 1 -> if {

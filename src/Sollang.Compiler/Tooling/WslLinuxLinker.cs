@@ -1,10 +1,11 @@
 using System.Diagnostics;
+using System.Runtime.InteropServices;
 using System.Text;
 using Sollang.Compiler.Diagnostics;
 
 namespace Sollang.Compiler.Tooling;
 
-internal sealed class WslLinuxLinker(LlvmToolchain toolchain)
+internal sealed class WslLinuxLinker(LlvmToolchain toolchain, CompilationTarget target)
 {
     public void LinkLlvmIr(
         string llPath,
@@ -13,11 +14,14 @@ internal sealed class WslLinuxLinker(LlvmToolchain toolchain)
         string? optimizationLevel,
         bool sharedLibrary = false)
     {
+        var arm64 = target == CompilationTarget.LinuxArm64;
+        var nativeArm64 = RuntimeInformation.OSArchitecture == Architecture.Arm64;
+        var linker = arm64 == nativeArm64 ? "cc" : arm64 ? "aarch64-linux-gnu-gcc" : "x86_64-linux-gnu-gcc";
         var objectPath = Path.Combine(workDir, Path.GetFileNameWithoutExtension(outputPath) + ".o");
         Run(toolchain.Clang,
         [
             "-target",
-            "x86_64-unknown-linux-gnu",
+            arm64 ? "aarch64-unknown-linux-gnu" : "x86_64-unknown-linux-gnu",
             optimizationLevel ?? "-Oz",
             "-fno-addrsig",
             ..(sharedLibrary ? ["-fPIC"] : Array.Empty<string>()),
@@ -32,7 +36,7 @@ internal sealed class WslLinuxLinker(LlvmToolchain toolchain)
             var linkArguments = new List<string>
             {
                 "--exec",
-                "cc",
+                linker,
                 ToWslPath(objectPath),
                 "-ldl",
                 "-Wl,--gc-sections",
@@ -43,6 +47,10 @@ internal sealed class WslLinuxLinker(LlvmToolchain toolchain)
             if (sharedLibrary)
             {
                 linkArguments.Insert(3, "-shared");
+            }
+            if (linker != "cc")
+            {
+                linkArguments.Insert(1, "env");
             }
             Run("wsl.exe", linkArguments);
 
@@ -72,7 +80,7 @@ internal sealed class WslLinuxLinker(LlvmToolchain toolchain)
             {
                 linkArguments.Insert(0, "-shared");
             }
-            Run("cc", linkArguments);
+            Run(linker, linkArguments);
         }
     }
 

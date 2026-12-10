@@ -16,6 +16,126 @@ public struct QualifiedResolution {
     public status: Int
 }
 
+public hasLocalNestedStructs package: ref analysis.PackageAnalysis, sourceIndex: Int -> Bool {
+    package.ranges[sourceIndex] => range
+    0 => index!
+    index! < range.symbolCount -> while {
+        package.symbols[range.symbolStart + index!] => symbol
+        symbol.kind == 3 and symbol.parent >= 0 and package.symbols[range.symbolStart + symbol.parent].kind == 3
+            -> if { true -> return }
+        index! + 1 => index!
+    }
+    false
+}
+
+localStructChild package: ref analysis.PackageAnalysis, sourceIndex: Int, owner: Int, nameToken: Int -> Int {
+    package.ranges[sourceIndex] => range
+    nameToken < 0 or nameToken >= range.tokenCount
+        -> if { -1 -> return }
+    package.tokens[range.tokenStart + nameToken] => name
+    package.sources[sourceIndex] -> slice(name.span.start, name.span.length) => spelling
+    0 => candidateIndex!
+    candidateIndex! < range.symbolCount -> while {
+        package.symbols[range.symbolStart + candidateIndex!] => candidate
+        candidate.kind == 3 and candidate.parent == owner and candidate.nameToken >= 0
+            -> if {
+                package.tokens[range.tokenStart + candidate.nameToken] => declaration
+                (package.sources[sourceIndex] -> slice(declaration.span.start, declaration.span.length)) == spelling
+                    -> if { candidateIndex! -> return }
+            }
+        candidateIndex! + 1 => candidateIndex!
+    }
+    -1
+}
+
+localStructPath package: ref analysis.PackageAnalysis, sourceIndex: Int, firstToken: Int, lastToken: Int -> Int {
+    package.ranges[sourceIndex] => range
+    -1 => owner!
+    firstToken => tokenIndex!
+    tokenIndex! <= lastToken -> while {
+        package.tokens[range.tokenStart + tokenIndex!] => token
+        token.kind == grammar.tokenIdIdentifier() -> if {
+            package -> localStructChild(sourceIndex, owner!, tokenIndex!) => owner!
+            owner! < 0 -> if { -1 -> return }
+        } else {
+            token.kind != grammar.tokenIdDot() and token.kind != grammar.triviaIdWhitespace()
+                and token.kind != grammar.triviaIdComment() -> if { -1 -> return }
+        }
+        tokenIndex! + 1 => tokenIndex!
+    }
+    owner!
+}
+
+localStructScope package: ref analysis.PackageAnalysis, sourceIndex: Int, useAst: Int -> Int {
+    package.ranges[sourceIndex] => range
+    useAst => ancestor!
+    ancestor! >= 0 and ancestor! < range.astCount
+        -> while {
+            package.nodes[range.astStart + ancestor!] => node
+            node.kind == 3 -> if {
+                0 => symbolIndex!
+                symbolIndex! < range.symbolCount -> while {
+                    package.symbols[range.symbolStart + symbolIndex!] => symbol
+                    symbol.kind == 3 and symbol.astNode == ancestor!
+                        -> if { symbolIndex! -> return }
+                    symbolIndex! + 1 => symbolIndex!
+                }
+            }
+            node.kind == 6 -> if {
+                -1 => owner!
+                ancestor! + 1 => headerIndex!
+                headerIndex! < range.astCount and package.nodes[range.astStart + headerIndex!].start < node.start + node.length
+                    -> while {
+                        package.nodes[range.astStart + headerIndex!] => header
+                        header.parent == ancestor! and header.kind == 16
+                            -> if {
+                                package -> localStructPath(sourceIndex, header.firstToken, header.firstToken + header.tokenCount - 1) => owner!
+                            }
+                        headerIndex! + 1 => headerIndex!
+                    }
+                owner! -> return
+            }
+            node.parent => ancestor!
+        }
+    -1
+}
+
+public lexicalNestedStruct package: ref analysis.PackageAnalysis, sourceIndex: Int, useAst: Int, nameToken: Int -> Int {
+    package.ranges[sourceIndex] => range
+    package -> localStructScope(sourceIndex, useAst) => owner!
+    owner! >= 0 -> while {
+        package -> localStructChild(sourceIndex, owner!, nameToken) => nested
+        nested >= 0 -> if { nested -> return }
+        package.symbols[range.symbolStart + owner!].parent => owner!
+    }
+    -1
+}
+
+public structLiteralHasQualifiedName package: ref analysis.PackageAnalysis, sourceIndex: Int, literal: ast.AstNode -> Bool {
+    package.ranges[sourceIndex] => range
+    literal.firstToken => index!
+    index! < literal.firstToken + literal.tokenCount
+        -> while {
+            package.tokens[range.tokenStart + index!].kind => tokenKind
+            tokenKind == grammar.tokenIdLeftBrace() -> if { false -> return }
+            tokenKind == grammar.tokenIdDot() -> if { true -> return }
+            index! + 1 => index!
+        }
+    false
+}
+
+localNestedStructIsVisible package: ref analysis.PackageAnalysis, sourceIndex: Int, useAst: Int, symbolIndex: Int -> Bool {
+    package.ranges[sourceIndex] => range
+    package.symbols[range.symbolStart + symbolIndex] => declaration
+    declaration.flags / 4 % 2 == 1 -> if { true -> return }
+    package -> localStructScope(sourceIndex, useAst) => owner!
+    owner! >= 0 -> while {
+        owner! == declaration.parent -> if { true -> return }
+        package.symbols[range.symbolStart + owner!].parent => owner!
+    }
+    false
+}
+
 struct QualifiedFunctionDeclaration {
     sourceModule: Int
     moduleIndex: Int
@@ -149,6 +269,7 @@ public resolveAnalyzed package: analysis.PackageAnalysis -> [QualifiedResolution
     imports -> len => importCount
     0 => sourceIndex!
     sourceIndex! < sourceCount -> while {
+        package -> hasLocalNestedStructs(sourceIndex!) => hasNestedStructs
         package.sources[sourceIndex!] -> len => sourceLength
         package.sources[sourceIndex!] -> slice(UIntSize(0), sourceLength) => source
         package.ranges[sourceIndex!] => sourceRange
@@ -559,6 +680,16 @@ public resolveAnalyzed package: analysis.PackageAnalysis -> [QualifiedResolution
                             }
                         # A local nominal type owns its inherent functions; it is
                         # not a namespace alias or a runtime receiver.
+                        hasNestedStructs and not localVariantResolved! and currentModule! >= 0
+                            -> if {
+                                package -> localStructPath(sourceIndex!, firstIdentifier!, lastIdentifier!) => nested
+                                nested >= 0 -> if {
+                                    package -> localNestedStructIsVisible(sourceIndex!, pathAstIndex!, nested) => visible
+                                    results! -> push(QualifiedResolution { sourceModule: sourceIndex!, pathAst: pathAstIndex!, targetModule: currentModule!, targetSymbol: nested, status: visible
+                                            -> if { 0 } else { 3 } })
+                                    true => localVariantResolved!
+                                }
+                            }
                         not localVariantResolved! and identifierCount! == 2 and currentModule! >= 0
                             -> if {
                                 package -> localNominalFunction(sourceIndex!, firstIdentifier!, lastIdentifier!) => localFunction

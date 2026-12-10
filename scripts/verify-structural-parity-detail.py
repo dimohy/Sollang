@@ -208,7 +208,7 @@ def phase_path(root, relative):
     return path
 
 
-def validate_fixture_binary(root, reference, cleanup_evidence=None):
+def validate_fixture_binary(root, reference, cleanup_evidence=None, *, archived_inputs=None):
     """Accept live bytes or an owned, completed cleanup; never missing evidence."""
     require(isinstance(reference, dict) and set(reference) == {"path", "sha256"},
             "invalid fixture binary identity")
@@ -238,7 +238,10 @@ def validate_fixture_binary(root, reference, cleanup_evidence=None):
             "fixture cleanup belongs to another repository")
     from completed_artifact_plan import validate_plan
     try:
-        validate_plan(plan)
+        if archived_inputs is None:
+            validate_plan(plan)
+        else:
+            validate_plan(plan, archived_inputs=archived_inputs, completed_execution=execution)
     except (ValueError, OSError, KeyError) as error:
         raise PhaseClosureError("fixture cleanup plan invalid: " + str(error)) from error
     require(execution.get("schemaVersion") == 1 and execution.get("status") == "completed"
@@ -269,8 +272,99 @@ def validate_fixture_binary(root, reference, cleanup_evidence=None):
 
 def phase_local_file(root, relative):
     path = phase_path(root, relative)
-    require(path.is_file(), f"missing file: {relative}")
-    return path
+    if path.is_file():
+        return path
+    # Retired fixtures keep their original recorded identity and frozen digest.
+    # Only their byte-identical physical location may change after cleanup.
+    locations = root / "artifacts/verification/archives/fixture-locations.json"
+    require(locations.is_file(), f"missing file: {relative}")
+    manifest = json.loads(locations.read_text(encoding="utf-8-sig"))
+    require(manifest.get("schemaVersion") == 1, "invalid fixture location schema")
+    files = manifest.get("files")
+    retired_names = manifest.get("retiredRoots")
+    require(isinstance(files, list) and bool(files)
+            and isinstance(retired_names, list) and bool(retired_names)
+            and all(isinstance(name, str) for name in retired_names),
+            "invalid fixture location manifest")
+    require(all(isinstance(item, dict)
+                and all(isinstance(item.get(key), str) for key in ("original", "current", "sha256", "kind"))
+                and len(item["sha256"]) == 64
+                and all(c in "0123456789abcdefABCDEF" for c in item["sha256"]) for item in files),
+            "invalid fixture location entry")
+    names = [item["original"] for item in files]
+    require(len(names) == len(set(names)), "duplicate fixture location")
+    matches = [item for item in files if phase_path(root, item["original"]) == path]
+    require(len(matches) == 1, f"missing file: {relative}")
+    item = matches[0]
+    retired = [phase_path(root, name) for name in retired_names]
+    scratch = (root / "artifacts/scratch").resolve()
+    require(any(old.is_relative_to(scratch) and old != scratch and not old.exists()
+                and path.is_relative_to(old) for old in retired),
+            "fixture location is not within an absent retired root")
+    allowed = ((item.get("kind") == "source-fixture" and path.suffix in (".slg", ".grammar", ".lexer"))
+               or (item.get("kind") == "expected-diagnostic" and path.name.endswith(".stderr.contains.txt"))
+               or (item.get("kind") == "verification-record" and path.suffix in (".json", ".stdout", ".stderr")))
+    require(allowed, "fixture location cannot substitute a product or producer")
+    located = phase_path(root, item["current"])
+    require(located.is_relative_to((root / "artifacts/verification/archives").resolve())
+            and located.is_file(), "invalid archived fixture location")
+    require(file_hash(located).lower() == item["sha256"].lower(), "relocated fixture content differs")
+    return located
+
+
+def phase_input_file(root, relative, expected_hash, *, phase=None):
+    """Verify runtime input identity, including the already sealed producer set."""
+    path = phase_local_file(root, relative)
+    if file_hash(path).lower() == expected_hash.lower():
+        return path
+    from verification_observations import PRODUCER_TOOLS
+    name = phase_path(root, relative).relative_to(root.resolve()).as_posix()
+    # Verification consumers preserve their exact prior bytes. These explicit
+    # paths cannot replace compiler sources, fixtures, oracles or executables.
+    readonly_consumers = {'scripts/completed_artifact_plan.py', 'scripts/verification_phase_intake.py',
+        'scripts/verification_stdlib_source_preflight.py', 'scripts/verify-c385-preir-call-numeric.py',
+        'scripts/verification_source_proof.py',
+        'scripts/phase_responsibility_coverage.py', 'scripts/phase_ownership_coverage.py'}
+    if name in readonly_consumers:
+        registry_path = root / 'artifacts/verification/snapshots/readonly-consumer-origins.json'
+        require(registry_path.is_file(), 'read-only consumer origin registry missing')
+        registry = json.loads(registry_path.read_text(encoding='utf-8-sig'))
+        require(registry.get('schemaVersion') == 1
+                and set(registry.get('tools', {})) == readonly_consumers,
+                'read-only consumer origin scope differs')
+        matches = [item for item in registry['tools'][name]
+                   if item['sha256'].lower() == expected_hash.lower()]
+        require(len(matches) == 1, 'original read-only consumer identity missing or ambiguous')
+        original = phase_path(root, matches[0]['path'])
+        require(original.is_relative_to((root / 'artifacts/verification/snapshots').resolve())
+                and original.name == path.name and original.is_file()
+                and file_hash(original).lower() == expected_hash.lower(),
+                'original read-only consumer bytes changed')
+        return original
+    # The parsing batch used these exact execution tools before adopting the
+    # source-phase runner. Preserve their byte identity for that phase only.
+    parsing_batch_tools = {
+        'scripts/native-exact-fixture-receipt.ps1',
+        'scripts/verify-native-exact-fixture-batch.ps1',
+        'scripts/verify-native-exact-fixture.ps1',
+    }
+    require(name in PRODUCER_TOOLS or (phase == 'parsing' and name in parsing_batch_tools),
+            "case execution input changed")
+    registry_path = root / "artifacts/verification/snapshots/producer-origins.json"
+    require(registry_path.is_file(), "producer origin registry missing")
+    registry = json.loads(registry_path.read_text(encoding="utf-8-sig"))
+    tools = registry.get("tools", {})
+    require(registry.get("schemaVersion") == 1 and isinstance(tools, dict)
+            and PRODUCER_TOOLS <= tools.keys() <= (PRODUCER_TOOLS | parsing_batch_tools),
+            "producer origin scope differs")
+    matches = [item for item in tools.get(name, ())
+               if item["sha256"].lower() == expected_hash.lower()]
+    require(len(matches) == 1, "original producer identity missing or ambiguous")
+    original = phase_path(root, matches[0]["path"])
+    require(original.is_relative_to((root / "artifacts/verification/snapshots").resolve())
+            and original.name == path.name and original.is_file()
+            and file_hash(original).lower() == expected_hash.lower(), "original producer bytes changed")
+    return original
 
 
 def phase_terminal_success(value):
@@ -332,6 +426,176 @@ def validate_parsing_generation(root, generation_path):
     return shared_hashes
 
 
+def validate_retained_parsing_build(root, view, binary, source_hashes, shared_hashes, generation_path):
+    """Authenticate the original build behind a parsing view of a retained product."""
+    generation = phase_local_file(root, generation_path)
+    require(view.get('actualManagedGenerationRecord') == {'path': generation_path, 'sha256': file_hash(generation)},
+            'retained parsing build generation changed')
+    reference = view.get('actualBuildRecord')
+    require(isinstance(reference, dict), 'retained parsing build record missing')
+    actual_path = phase_local_file(root, reference.get('path', ''))
+    require(file_hash(actual_path) == reference.get('sha256'), 'retained parsing build record changed')
+    actual = normalize_phase_digest_fields(json.loads(actual_path.read_text(encoding='utf-8-sig')))
+    require(actual.get('status') == 'passed' and actual.get('inputsStable') is True,
+            'retained parsing build did not pass')
+    require(view.get('directlyPinnedCompiledSources') == source_hashes, 'retained parsing compiler source scope differs')
+
+    if view['compilerSide'] == 'managed':
+        require(actual.get('exitCode') == 0 and actual.get('processesStopped') is True
+                and actual.get('managedCompilerDllSha256') == binary['sha256']
+                and phase_path(root, actual.get('managedDll', '')) == phase_path(root, binary['path']),
+                'retained managed parsing compiler differs')
+        inputs = actual.get('inputHashes', {})
+        execution_path = phase_local_file(root, actual.get('execution', ''))
+        require(execution_path.parent == actual_path.parent, 'retained managed parsing execution owner differs')
+        execution = normalize_phase_digest_fields(json.loads(execution_path.read_text(encoding='utf-8-sig')))
+        processes = execution.get('processes', [])
+        builds = [process for process in processes if process.get('command', [])[1:2] == ['build']]
+        require(execution.get('status') == 'passed' and execution.get('inputsStable') is True
+                and execution.get('processesStopped') is True and len(builds) == 1
+                and all(process.get('exit') == 0 and process.get('shutdownConfirmed') is True for process in processes),
+                'retained managed parsing process is unverified')
+        command = builds[0]['command']
+        require(command.count('--artifacts-path') == 1 and command.index('--artifacts-path') + 1 < len(command),
+                'retained managed parsing build command differs')
+        artifact_root = phase_path(root, command[command.index('--artifacts-path') + 1])
+        require(artifact_root.is_relative_to(actual_path.parent)
+                and phase_path(root, binary['path']).is_relative_to(artifact_root / 'bin'),
+                'retained managed parsing build artifacts differ')
+        generated = artifact_root / 'obj/Sollang.Compiler/generated'
+        public_generated = Path('src/Sollang.Compiler/obj/generated')
+        for name in PARSING_DERIVED:
+            if Path(name).is_relative_to(public_generated):
+                built_output = generated / Path(name).relative_to(public_generated)
+                require(built_output.is_file() and file_hash(built_output) == shared_hashes[name],
+                        'retained managed parser or lexer product differs')
+        source_hashes = {**source_hashes, **{name: shared_hashes[name] for name in ('syntax/sollang.lexer', 'syntax/sollang.grammar')}}
+    else:
+        require(actual.get('compilerSha256') == binary['sha256'] and actual.get('steps', {}).get('build') == 0
+                and actual.get('inputHashesStart') == actual.get('inputHashesEnd'),
+                'retained native parsing compiler differs')
+        inputs = actual.get('inputHashesStart', {})
+        source_hashes = {**source_hashes, 'syntax/generated/sollang_grammar.slg': shared_hashes['syntax/generated/sollang_grammar.slg']}
+
+    actual_inputs = {(root / path).resolve(): digest for path, digest in inputs.items()}
+    require(all(actual_inputs.get(phase_path(root, path)) == digest for path, digest in source_hashes.items()),
+            'retained parsing build did not pin the reviewed compiler and grammar inputs')
+
+
+def preflight_original_scope_builds(value, phase, root, sides):
+    """Check the canonical build links before refreshing runtime observations."""
+    binaries = value.get('compilerBinaries')
+    require(isinstance(binaries, dict) and set(binaries) == set(sides),
+            'original scope compiler sides differ')
+    for side, binary in binaries.items():
+        require(isinstance(binary, dict)
+                and set(binary) == {'path', 'sha256', 'buildRecord', 'buildRecordSha256'},
+                'original scope compiler build linkage missing')
+        path = phase_local_file(root, binary['buildRecord'])
+        require(file_hash(path).upper() == binary['buildRecordSha256'].upper(),
+                'original scope compiler build record changed')
+        build = normalize_phase_digest_fields(json.loads(path.read_text(encoding='utf-8-sig')))
+        require(build.get('status') == 'passed' and build.get('phase') == phase
+                and build.get('compilerSide') == side
+                and build.get('binary') == {'path': binary['path'], 'sha256': binary['sha256'].upper()},
+                'original scope compiler build differs')
+
+
+def preflight_phase_source_hashes(rows, root):
+    """Reject known stale source inputs before traversing every runtime proof.
+
+    The complete inventory, supporting-source coverage and all hashes are still
+    checked below. This early check neither admits a phase nor caches a result.
+    """
+    for row in rows:
+        if row['status'] != 'complete':
+            continue
+        inventory = row['decisionInventory']
+        require(inventory.get('status') == 'reviewed' and bool(inventory.get('decisions')),
+                f"phase has no reviewed decision inventory: {row.get('phase')}")
+        relative = inventory.get('sourceComparisonRecord')
+        require(isinstance(relative, str) and bool(relative), 'missing proof record')
+        comparison = normalize_phase_digest_fields(json.loads(
+            phase_local_file(root, relative).read_text(encoding='utf-8-sig')))
+        require(comparison.get('status') == 'compared' and comparison.get('phase') == row['phase'],
+                f'record status/phase mismatch: {relative}')
+        hashes = comparison.get('sourceHashes')
+        require(isinstance(hashes, dict) and bool(hashes), 'source comparison is stale')
+        for source, expected in hashes.items():
+            require(file_hash(phase_local_file(root, source)) == expected,
+                    f"source comparison is stale: {row['phase']}: {source}")
+
+
+def preflight_phase_record_inputs(rows, root):
+    """Reject changed execution producers before expensive source/fixture review."""
+    checked = 0
+    for row in rows:
+        if row['status'] != 'complete':
+            continue
+        inventory = row['decisionInventory']
+        require(inventory.get('status') == 'reviewed' and bool(inventory.get('decisions')),
+                f"phase has no reviewed decision inventory: {row.get('phase')}")
+        if row.get('phase') == 'semantic-analysis':
+            from verification_required_scope import phase_scope_preflight
+            association = inventory.get('currentSourceAssociation')
+            phase_scope_preflight(root, {'phase': 'semantic-analysis',
+                'decisionIds': inventory['requiredDecisionIds'],
+                'requiredOriginalScopeBindings': inventory.get('requiredOriginalScopeBindings')},
+                current_source_root=root if association else None,
+                current_source_association=association)
+        for field in ('managedFirstRecord', 'pairedRecord'):
+            name = inventory.get(field)
+            require(isinstance(name, str) and bool(name), 'missing proof record')
+            value = json.loads(phase_local_file(root, name).read_text(encoding='utf-8-sig'))
+            if value.get('executionEvidenceModel') == 'required-original-scope-observations-v1':
+                preflight_original_scope_builds(value, row['phase'], root,
+                    ('managed',) if field == 'managedFirstRecord' else ('managed', 'selfhost'))
+            references = value.get('executionInputs')
+            require(isinstance(references, dict) and set(references) == {'runner', 'contract'},
+                    'missing runner or contract execution linkage')
+            for reference in references.values():
+                try:
+                    path = phase_input_file(root, reference['path'], reference['sha256'], phase=row['phase'])
+                except PhaseClosureError as error:
+                    raise PhaseClosureError('runner or contract changed: ' + str(error)) from error
+                require(file_hash(path).lower() == reference['sha256'].lower(),
+                        'runner or contract changed')
+            checked += 1
+    return checked
+
+
+def validate_phase_observation_model(root, inventory, managed, paired):
+    require(managed.get('executionEvidenceModel') == paired.get('executionEvidenceModel'),
+            'managed and paired observation models differ')
+    from phase_original_observations import MODEL as original_scope_model
+    from phase_type_coverage import MODEL as type_scope_model
+    from phase_expression_coverage import MODEL as expression_scope_model
+    from phase_responsibility_coverage import MODEL as responsibility_scope_model
+    from phase_llvm_coverage import MODEL as llvm_scope_model
+    from phase_requalified_coverage import MODEL as requalified_scope_model
+    from phase_retained_coverage import MODEL as retained_scope_model
+    if paired.get('executionEvidenceModel') == type_scope_model:
+        from phase_type_coverage import validate_canonical
+    elif paired.get('executionEvidenceModel') == expression_scope_model:
+        from phase_expression_coverage import validate_canonical
+    elif paired.get('executionEvidenceModel') == responsibility_scope_model:
+        if paired.get('phase') == 'ownership':
+            from phase_ownership_coverage import validate_canonical
+        else:
+            from phase_responsibility_coverage import validate_canonical
+    elif paired.get('executionEvidenceModel') == original_scope_model:
+        from phase_original_coverage import validate_canonical
+    elif paired.get('executionEvidenceModel') == llvm_scope_model:
+        from phase_llvm_coverage import validate_canonical
+    elif paired.get('executionEvidenceModel') == requalified_scope_model:
+        from phase_requalified_coverage import validate_canonical
+    elif paired.get('executionEvidenceModel') == retained_scope_model:
+        from phase_retained_coverage import validate_canonical
+    else:
+        from verification_phase_observations import validate_canonical
+    return validate_canonical(root, inventory)
+
+
 def validate_phase_closure(detail, phases, root):
     """Validate promotion without executing compilers or trusting recorded hashes."""
     require(detail["schemaVersion"] == 2, "phase closure requires schema version 2")
@@ -346,6 +610,8 @@ def validate_phase_closure(detail, phases, root):
             "phase inventory must retain all seven phases")
     require([row["phase"] for row in rows] == [phase["phase"] for phase in phases],
             "phase mapping and progress differ")
+    preflight_phase_source_hashes(rows, root)
+    preflight_phase_record_inputs(rows, root)
 
     def local_file(relative):
         return phase_local_file(root, relative)
@@ -435,7 +701,12 @@ def validate_phase_closure(detail, phases, root):
         link(paired, "sourceComparisonRecord", inventory["sourceComparisonRecord"])
         require(paired.get("mode") == requirements["compiledProofMode"], "focused proof cannot close a phase")
         expected_managed = {**{p: source_hashes[p] for p in side_sources["managed"]}, **shared_hashes}
+        observation_proof = validate_phase_observation_model(root, inventory, managed, paired)
         for proof, expected in ((managed, expected_managed), (paired, {**source_hashes, **shared_hashes})):
+            if observation_proof:
+                require(proof.get("sourceHashesStart") == proof.get("sourceHashesEnd") == expected
+                        and proof.get("decisionIds") == required_ids, "observation source or decision scope differs")
+                continue
             if phase == "parsing":
                 link(proof, "generationRecord", generation_path)
             terminal_success(proof)
@@ -456,7 +727,8 @@ def validate_phase_closure(detail, phases, root):
                     "missing runner or contract execution linkage")
             execution_hashes = {}
             for reference in execution_inputs.values():
-                require(file_hash(local_file(reference["path"])) == reference["sha256"],
+                path = phase_input_file(root, reference["path"], reference["sha256"], phase=phase)
+                require(file_hash(path) == reference["sha256"],
                         "runner or contract changed")
                 execution_hashes[reference["path"]] = reference["sha256"]
             execution_contract = normalize_phase_digest_fields(json.loads(local_file(execution_inputs["contract"]["path"]).read_text(encoding="utf-8-sig")))
@@ -535,7 +807,7 @@ def validate_phase_closure(detail, phases, root):
                                 offset = 2 if proof["compilerBinaries"][side]["path"].lower().endswith(".dll") else 1
                                 require(len(command) > offset and command[offset] == "build"
                                         and Path(command[offset - 1]).resolve() == local_file(proof["compilerBinaries"][side]["path"])
-                                        and str(local_file(expected_case["fixture"]["path"])) in command
+                                        and str(phase_path(root, expected_case["fixture"]["path"])) in command
                                         and len(output_flags) == 1 and output_flags[0] + 1 < len(command)
                                         and Path(command[output_flags[0] + 1]).resolve() == product,
                                         "build stdout product command differs")
@@ -574,7 +846,8 @@ def validate_phase_closure(detail, phases, root):
                                 require(expected_hash == compiled_output["sha256"], "case ran another executable")
                                 validate_fixture_binary(root, compiled_output, outcome.get("artifactCleanupEvidence"))
                             else:
-                                require(file_hash(local_file(input_path)) == expected_hash,
+                                path = phase_input_file(root, input_path, expected_hash, phase=phase)
+                                require(file_hash(path) == expected_hash,
                                         "case execution input changed")
                         required_inputs = {**execution_hashes, fixture["path"]: fixture["sha256"]}
                         require(all(inputs.get(path) == sha for path, sha in required_inputs.items()),
@@ -602,8 +875,8 @@ def validate_phase_closure(detail, phases, root):
                             require(len(command) == offset + 6
                                     and Path(command[offset-1]).resolve() == local_file(binary["path"])
                                     and command[offset:offset+2] == ["grammar", "build"]
-                                    and Path(command[offset+2]).resolve() == local_file(command_case["lexer"]["path"])
-                                    and Path(command[offset+3]).resolve() == local_file(fixture["path"])
+                                    and Path(command[offset+2]).resolve() == phase_path(root, command_case["lexer"]["path"])
+                                    and Path(command[offset+3]).resolve() == phase_path(root, fixture["path"])
                                     and command[offset+4] == "-o", "grammar command was substituted")
                             generated = Path(command[-1]).resolve()
                             expected_generated = Path(str(outcome_path)[:-len(".grammar.json")] + ".generated.slg").resolve()
@@ -650,7 +923,11 @@ def validate_phase_closure(detail, phases, root):
                     "incomplete compiler build")
             expected = {**{p: source_hashes[p] for p in side_sources[side]}, **shared_hashes}
             if phase == "parsing":
-                link(build, "generationRecord", generation_path)
+                if "generationRecord" in build:
+                    link(build, "generationRecord", generation_path)
+                else:
+                    validate_retained_parsing_build(root, build, binary,
+                        {p: source_hashes[p] for p in side_sources[side]}, shared_hashes, generation_path)
             require(build.get("inputStable") is True and build.get("compilerSide") == side,
                     "unstable compiler build")
             require(build.get("sourceHashesStart") == expected == build.get("sourceHashesEnd"),

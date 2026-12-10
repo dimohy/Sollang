@@ -32,6 +32,7 @@ internal sealed partial class WindowsLlvmRuntimePlatform
         functions.AppendLine("declare dllimport i32 @getsockopt(i64, i32, i32, ptr, ptr)");
         functions.AppendLine("declare dllimport i32 @ioctlsocket(i64, i32, ptr)");
         functions.AppendLine("declare dllimport i32 @WSAPoll(ptr, i32, i32)");
+        functions.AppendLine("declare dllimport i32 @select(i32, ptr, ptr, ptr, ptr)");
         functions.AppendLine("declare dllimport i32 @GetAddrInfoW(ptr, ptr, ptr, ptr)");
         functions.AppendLine("declare dllimport void @FreeAddrInfoW(ptr)");
         functions.AppendLine();
@@ -618,6 +619,21 @@ internal sealed partial class WindowsLlvmRuntimePlatform
 
         define internal %sollang.socket_result @sollang_platform_socket_connect(ptr %endpoint) #0 {
         entry:
+          %result = call %sollang.socket_result @sollang_platform_socket_connect_within(ptr %endpoint, i64 -1)
+          ret %sollang.socket_result %result
+        }
+
+        define internal %sollang.socket_result @sollang_platform_socket_connect_within(ptr %endpoint, i64 %milliseconds) #0 {
+        entry:
+          %timed = icmp sge i64 %milliseconds, 0
+          %expired = icmp eq i64 %milliseconds, 0
+          br i1 %expired, label %timeout_error, label %initialize
+
+        timeout_error:
+          %timeout_result = call %sollang.socket_result @sollang_socket_result(i64 -1, i32 5, i32 10060)
+          ret %sollang.socket_result %timeout_result
+
+        initialize:
           %started = call i32 @sollang_winsock_ensure_started()
           %start_ok = icmp eq i32 %started, 0
           br i1 %start_ok, label %parse, label %start_failed
@@ -634,23 +650,56 @@ internal sealed partial class WindowsLlvmRuntimePlatform
           br i1 %address_valid, label %create, label %invalid_address
 
         create:
-          %socket = call i64 @WSASocketW(i32 %family, i32 1, i32 6, ptr null, i32 0, i32 129)
-          %created = icmp ne i64 %socket, -1
-          br i1 %created, label %connect_socket, label %create_failed
+          %handle = call i64 @WSASocketW(i32 %family, i32 1, i32 6, ptr null, i32 0, i32 129)
+          %created = icmp ne i64 %handle, -1
+          br i1 %created, label %configure, label %create_failed
+
+        configure:
+          br i1 %timed, label %nonblocking, label %connect_socket
+
+        nonblocking:
+          %set_mode = call %sollang.socket_result @sollang_platform_socket_set_nonblocking(i64 %handle, i1 true)
+          %set_kind = extractvalue %sollang.socket_result %set_mode, 1
+          %set_ok = icmp slt i32 %set_kind, 0
+          br i1 %set_ok, label %connect_socket, label %close_failure
 
         connect_socket:
           %is_ipv4 = icmp eq i32 %family, 2
           %address_size = select i1 %is_ipv4, i32 16, i32 28
-          %connect_status = call i32 @connect(i64 %socket, ptr %socket_address, i32 %address_size)
+          %connect_status = call i32 @connect(i64 %handle, ptr %socket_address, i32 %address_size)
           %connect_ok = icmp eq i32 %connect_status, 0
-          br i1 %connect_ok, label %success, label %connect_failed
+          br i1 %connect_ok, label %connected, label %connect_failed
 
         connect_failed:
           %connect_error = call i32 @WSAGetLastError()
-          %close_failed_socket = call i32 @closesocket(i64 %socket)
+          %pending = icmp eq i32 %connect_error, 10035
+          %should_wait = and i1 %pending, %timed
+          br i1 %should_wait, label %wait, label %close_connect_error
+
+        close_connect_error:
           %connect_kind = call i32 @sollang_socket_error_kind(i32 %connect_error)
           %connect_result = call %sollang.socket_result @sollang_socket_result(i64 -1, i32 %connect_kind, i32 %connect_error)
-          ret %sollang.socket_result %connect_result
+          br label %close_failure
+
+        wait:
+          %wait_result = call %sollang.socket_result @sollang_socket_wait_connect(i64 %handle, i64 %milliseconds)
+          %wait_kind = extractvalue %sollang.socket_result %wait_result, 1
+          %wait_ok = icmp slt i32 %wait_kind, 0
+          br i1 %wait_ok, label %connected, label %close_failure
+
+        connected:
+          br i1 %timed, label %restore_blocking, label %success
+
+        restore_blocking:
+          %restore_mode = call %sollang.socket_result @sollang_platform_socket_set_nonblocking(i64 %handle, i1 false)
+          %restore_kind = extractvalue %sollang.socket_result %restore_mode, 1
+          %restore_ok = icmp slt i32 %restore_kind, 0
+          br i1 %restore_ok, label %success, label %close_failure
+
+        close_failure:
+          %failure = phi %sollang.socket_result [ %set_mode, %nonblocking ], [ %connect_result, %close_connect_error ], [ %wait_result, %wait ], [ %restore_mode, %restore_blocking ]
+          %closed = call i32 @closesocket(i64 %handle)
+          ret %sollang.socket_result %failure
 
         create_failed:
           %create_error = call i32 @WSAGetLastError()
@@ -663,8 +712,75 @@ internal sealed partial class WindowsLlvmRuntimePlatform
           ret %sollang.socket_result %address_result
 
         success:
-          %success_result = call %sollang.socket_result @sollang_socket_result(i64 %socket, i32 -1, i32 0)
+          %success_result = call %sollang.socket_result @sollang_socket_result(i64 %handle, i32 -1, i32 0)
           ret %sollang.socket_result %success_result
+        }
+
+        define internal %sollang.socket_result @sollang_socket_wait_connect(i64 %handle, i64 %milliseconds) #0 {
+        entry:
+          %writable = alloca { i32, [64 x i64] }, align 8
+          %exceptional = alloca { i32, [64 x i64] }, align 8
+          %timeout = alloca { i32, i32 }, align 4
+          store { i32, [64 x i64] } zeroinitializer, ptr %writable, align 8
+          store { i32, [64 x i64] } zeroinitializer, ptr %exceptional, align 8
+          store i32 1, ptr %writable, align 4
+          store i32 1, ptr %exceptional, align 4
+          %write_socket = getelementptr inbounds { i32, [64 x i64] }, ptr %writable, i32 0, i32 1, i32 0
+          %error_socket = getelementptr inbounds { i32, [64 x i64] }, ptr %exceptional, i32 0, i32 1, i32 0
+          store i64 %handle, ptr %write_socket, align 8
+          store i64 %handle, ptr %error_socket, align 8
+          %seconds = udiv i64 %milliseconds, 1000
+          %seconds_overflow = icmp ugt i64 %seconds, 2147483647
+          %bounded_seconds = select i1 %seconds_overflow, i64 2147483647, i64 %seconds
+          %seconds32 = trunc i64 %bounded_seconds to i32
+          store i32 %seconds32, ptr %timeout, align 4
+          %remainder = urem i64 %milliseconds, 1000
+          %micros_wide = mul nuw i64 %remainder, 1000
+          %micros = trunc i64 %micros_wide to i32
+          %micros_address = getelementptr inbounds { i32, i32 }, ptr %timeout, i32 0, i32 1
+          store i32 %micros, ptr %micros_address, align 4
+          %status = call i32 @select(i32 0, ptr null, ptr %writable, ptr %exceptional, ptr %timeout)
+          %wait_failed = icmp slt i32 %status, 0
+          br i1 %wait_failed, label %wait_error, label %has_event
+
+        wait_error:
+          %error = call i32 @WSAGetLastError()
+          br label %failure
+
+        has_event:
+          %ready = icmp ne i32 %status, 0
+          br i1 %ready, label %check_error, label %timeout_error
+
+        check_error:
+          %value_slot = alloca i32, align 4
+          %length = alloca i32, align 4
+          store i32 0, ptr %value_slot, align 4
+          store i32 4, ptr %length, align 4
+          %query = call i32 @getsockopt(i64 %handle, i32 65535, i32 4103, ptr %value_slot, ptr %length)
+          %query_ok = icmp eq i32 %query, 0
+          br i1 %query_ok, label %resolve, label %query_failure
+
+        query_failure:
+          %query_error = call i32 @WSAGetLastError()
+          br label %failure
+
+        resolve:
+          %connect_error = load i32, ptr %value_slot, align 4
+          %connected = icmp eq i32 %connect_error, 0
+          br i1 %connected, label %success, label %failure
+
+        timeout_error:
+          br label %failure
+
+        failure:
+          %failure_code = phi i32 [ %error, %wait_error ], [ %query_error, %query_failure ], [ %connect_error, %resolve ], [ 10060, %timeout_error ]
+          %failure_kind = call i32 @sollang_socket_error_kind(i32 %failure_code)
+          %failure_result = call %sollang.socket_result @sollang_socket_result(i64 -1, i32 %failure_kind, i32 %failure_code)
+          ret %sollang.socket_result %failure_result
+
+        success:
+          %result = call %sollang.socket_result @sollang_socket_result(i64 0, i32 -1, i32 0)
+          ret %sollang.socket_result %result
         }
 
         define internal %sollang.socket_result @sollang_platform_socket_accept(i64 %listener) #0 {

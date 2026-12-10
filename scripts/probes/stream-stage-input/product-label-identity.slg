@@ -1,0 +1,120 @@
+import sollang.compiler.semantic.type_ids as typeIds
+import sollang.compiler.semantic.analysis as analysis
+import sys.process as process
+
+leaf symbol: Int, parameter: Bool -> typeIds.SemanticType {
+    parameter -> if { 3 } else { 1 } => origin
+    typeIds.SemanticType { kind: 1, origin: origin, module: 0, symbol: symbol, first: -1, second: -1, length: -1, lengthHash: 0, containsParameter: parameter, status: 0 }
+}
+
+field element: Int, next: Int, parameter: Bool, label: UInt64 -> typeIds.SemanticType {
+    typeIds.SemanticType { kind: 11, origin: -1, module: -1, symbol: -1, first: element, second: next, length: -1, lengthHash: label, containsParameter: parameter, status: 0 }
+}
+
+product first: Int -> typeIds.SemanticType {
+    typeIds.SemanticType { kind: 10, origin: -1, module: -1, symbol: -1, first: first, second: -1, length: 2, lengthHash: 0, containsParameter: true, status: 0 }
+}
+
+labelToken package: ref analysis.PackageAnalysis, sourceModule: Int, name: Text -> Int {
+    package.ranges[sourceModule] => range
+    0..<range.tokenCount -> each index {
+        package.tokens[range.tokenStart + index] => token
+        package.sources[sourceModule] -> slice(token.span.start, token.span.length) == name
+            -> if { index -> return }
+    }
+    -1
+}
+
+labelHash package: ref analysis.PackageAnalysis, sourceModule: Int, index: Int -> UInt64 {
+    package.tokens[package.ranges[sourceModule].tokenStart + index] => token
+    UInt64(1469598103934665603) => hash!
+    UIntSize(0) => offset!
+    offset! < token.span.length -> while {
+        hash! * 1099511628211 + UInt64(package.sources[sourceModule] -> byte(token.span.start + offset!)) => hash!
+        offset! + 1 => offset!
+    }
+    hash!
+}
+
+addFields fields: mut [typeIds.NominalField; ~], owner: Int, sourceModule: Int, first: Int, second: Int -> Unit {
+    fields -> push(typeIds.NominalField { ownerType: owner, sourceModule: sourceModule, ownerSymbol: -1, fieldSymbol: -1, labelToken: first, ordinal: 0, fieldType: 0, status: 0 })
+    fields -> push(typeIds.NominalField { ownerType: owner, sourceModule: sourceModule, ownerSymbol: -1, fieldSymbol: -1, labelToken: second, ordinal: 1, fieldType: 2, status: 0 })
+}
+
+main {
+    ["namespace labels.first\nmain { (value: 1, count: 2, different: 3) => sample }", "namespace labels.second\nmain { (value: 1, count: 2, different: 3) => sample }"; ~] => sources
+    sources -> analysis.analyze => package
+    package -> labelToken(0, "value") => value0
+    package -> labelToken(0, "count") => count0
+    package -> labelToken(0, "different") => different0
+    package -> labelToken(1, "value") => value1
+    package -> labelToken(1, "count") => count1
+    value0 < 0 or count0 < 0 or different0 < 0 or value1 < 0 or count1 < 0
+        -> if { process.exit(1) }
+    package -> labelHash(0, value0) => valueHash
+    package -> labelHash(0, count0) => countHash
+    [leaf(0, true), leaf(8, false), leaf(2, false), field(2, -1, false, countHash), field(0, 3, true, valueHash), product(4), product(-1); ~] => types!
+    [typeIds.NominalField; ~] => fields!
+    fields! -> addFields(5, 0, value0, count0)
+    fields! -> addFields(6, 1, value1, count1)
+    [0,; ~] => templates
+    [1,; ~] => actuals
+    types! -> typeIds.specializeManyInto(templates, actuals, 5) => declared
+    declared.status != 0 -> if { process.exit(2) }
+    types![declared.root].first => originalChain
+    types! -> typeIds.specializeFieldsInto(fields!, package, templates, actuals, 6, 0, -1) => shared
+    shared.status != 0 or shared.root != declared.root or types![shared.root].first != originalChain
+        -> if { process.exit(3) }
+    "labels:shared=true" -> println
+    types! -> len => differentTemplate
+    types! -> push(product(-1))
+    fields! -> addFields(differentTemplate, 0, different0, count0)
+    types! -> typeIds.specializeFieldsInto(fields!, package, templates, actuals, differentTemplate, 0, -1) => different
+    different.status != 0 or different.root == shared.root
+        -> if { process.exit(4) }
+    "labels:distinct=true" -> println
+    [2,; ~] => integerActuals
+    types! -> typeIds.specializeFieldsInto(fields!, package, templates, integerActuals, 6, 0, -1) => integer
+    integer.status != 0 or integer.root == shared.root or integer.root == different.root
+        -> if { process.exit(5) }
+    "types:distinct=true" -> println
+    types! -> len => swappedTemplate
+    types! -> push(product(-1))
+    fields! -> addFields(swappedTemplate, 0, count0, value0)
+    types! -> typeIds.specializeFieldsInto(fields!, package, templates, actuals, swappedTemplate, 0, -1) => swapped
+    swapped.status != 0 or swapped.root == shared.root or swapped.root == different.root
+        -> if { process.exit(6) }
+    "order:distinct=true" -> println
+    types! -> typeIds.specializeFieldsInto(fields!, package, templates, actuals, 6, 0, -1) => repeated
+    repeated.status != 0 or repeated.root != shared.root
+        -> if { process.exit(7) }
+    0 => ownedFields!
+    fields! -> each item {
+        item.ownerType == shared.root -> if {
+            ownedFields! + 1 => ownedFields!
+            item.sourceModule != 1 or item.status != 0 -> if { process.exit(8) }
+            item.ordinal == 0 and (item.fieldType != 1 or item.labelToken != value1)
+                -> if { process.exit(8) }
+            item.ordinal == 1 and (item.fieldType != 2 or item.labelToken != count1)
+                -> if { process.exit(8) }
+        }
+    }
+    0 => products!
+    types! -> each type {
+        type.kind == 10 and not type.containsParameter
+            -> if { products! + 1 => products! }
+    }
+    ownedFields! != 2 or products! != 4 or types![5].first != 4 or types![6].first != -1
+        -> if { process.exit(9) }
+    "metadata:stable=true" -> println
+    # A deliberately conflicting label provenance must not authorize reuse.
+    types! -> len => ambiguousHead
+    types! -> push(field(0, 3, true, valueHash))
+    types! -> len => ambiguousOwner
+    types! -> push(product(ambiguousHead))
+    fields! -> addFields(ambiguousOwner, 0, different0, count0)
+    types! -> typeIds.specializeFieldsInto(fields!, package, templates, actuals, 6, 0, -1) => ambiguous
+    ambiguous.status != 0 or ambiguous.root == shared.root or types![ambiguous.root].first != -1
+        -> if { process.exit(10) }
+    "ambiguous:not-reused=true" -> println
+}

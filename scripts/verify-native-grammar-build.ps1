@@ -5,7 +5,8 @@ param(
     [string]$OutputDirectory = "",
     [ValidateSet("windows-x64", "linux-x64")]
     [string]$Target = "windows-x64",
-    [string]$Distribution = "Ubuntu"
+    [string]$Distribution = "Ubuntu",
+    [string[]]$ReusableCompilerDirectories
 )
 
 $ErrorActionPreference = "Stop"
@@ -27,7 +28,7 @@ $artifacts = [IO.Path]::GetFullPath($OutputDirectory)
 if (Test-Path -LiteralPath $artifacts) {
     throw "GRAMMAR_OUTPUT_ALREADY_EXISTS: $artifacts"
 }
-Initialize-ArtifactOutput -OutputDirectory $artifacts
+Initialize-ArtifactOutput -OutputDirectory $artifacts -ReusableCompilerDirectories $ReusableCompilerDirectories
 $casesRoot = Join-Path $artifacts "cases"
 New-Item -ItemType Directory -Path $casesRoot -Force | Out-Null
 $utf8 = [Text.UTF8Encoding]::new($false)
@@ -313,7 +314,7 @@ $verificationPassed = $true
     if ($verificationPassed -and -not $passed) { throw 'GRAMMAR_VERIFICATION_COMPLETION_INVALID' }
     if ($passed) {
         try {
-            Complete-VerifiedArtifactOutput -OutputDirectory $artifacts
+            Complete-VerifiedArtifactOutput -OutputDirectory $artifacts -ReusableCompilerDirectories $ReusableCompilerDirectories
         } catch {
             $result.status = 'failed'
             $result.failure = $_.Exception.Message

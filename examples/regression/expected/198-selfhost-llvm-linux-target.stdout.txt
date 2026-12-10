@@ -1,6 +1,40 @@
 target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"
 target triple = "x86_64-unknown-linux-gnu"
+declare ptr @malloc(i64)
+declare void @free(ptr)
+define internal ptr @sollang_alloc(i64 %bytes) {
+entry:
+  %value = call ptr @malloc(i64 %bytes)
+  ret ptr %value
+}
+define internal void @sollang_free(ptr %value) {
+entry:
+  %is_null = icmp eq ptr %value, null
+  br i1 %is_null, label %done, label %release
+release:
+  call void @free(ptr %value)
+  br label %done
+done:
+  ret void
+}
+declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1 immarg)
+@sollang_bool_true_bytes = private constant [4 x i8] c"true"
+@sollang_bool_false_bytes = private constant [5 x i8] c"false"
+declare void @llvm.lifetime.start.p0(i64 immarg, ptr nocapture)
+declare void @llvm.lifetime.end.p0(i64 immarg, ptr nocapture)
+%sollang.int_slice = type { ptr, i64 }
 define i32 @main() {
 entry:
-  ret i32 0
+  %stdin = inttoptr i64 0 to ptr
+  %stdout = inttoptr i64 1 to ptr
+  %written = alloca i32, align 4
+  %read = alloca i32, align 4
+  %ok_state = alloca i1, align 1
+  store i32 0, ptr %written, align 4
+  store i32 0, ptr %read, align 4
+  store i1 true, ptr %ok_state, align 1
+  %context_ok = load i1, ptr %ok_state, align 1
+  %exit_code = select i1 %context_ok, i32 0, i32 1
+  ret i32 %exit_code
 }
+attributes #0 = { nounwind }

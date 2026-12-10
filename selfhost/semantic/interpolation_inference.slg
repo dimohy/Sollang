@@ -123,10 +123,11 @@ public callArgumentDiagnosticsByNode prepared: ref semanticContext.SemanticSnaps
                                     -> if { -1 => literalTypeId! }
                                 argument.argumentNode => literalIndex!
                                 value.kind == 9 -> if {
-                                    value.typeSymbol -> numericBuiltinSymbol -> if {
-                                        resolved.types -> typeIds.builtinTypeId(value.typeSymbol) => literalTypeId!
-                                        value.operand0 => literalIndex!
-                                    }
+                                    value.typeSymbol -> typeIds.isNumericBuiltinSymbol
+                                        -> if {
+                                            resolved.types -> typeIds.builtinTypeId(value.typeSymbol) => literalTypeId!
+                                            value.operand0 => literalIndex!
+                                        }
                                 }
                                 literalIndex! => literalExpression
                                 false => negative!
@@ -143,7 +144,7 @@ public callArgumentDiagnosticsByNode prepared: ref semanticContext.SemanticSnaps
                                 literalIndex! >= 0 and literalTypeId! >= 0
                                     and prepared.interpolations[literalIndex!].kind == 0
                                     and resolved.types[literalTypeId!].kind == 1 and resolved.types[literalTypeId!].origin == 1
-                                    and (resolved.types[literalTypeId!].symbol -> numericBuiltinSymbol)
+                                    and (resolved.types[literalTypeId!].symbol -> typeIds.isNumericBuiltinSymbol)
                                     -> if {
                                         prepared.interpolations[literalIndex!] => literal
                                         prepared.package.sources[argument.sourceModule] -> len => sourceLength
@@ -2272,7 +2273,7 @@ public numericLiteralContextByNode prepared: ref semanticContext.SemanticSnapsho
                                 -> if { comparisonDecision.leftTypeId => expectedType! }
                             expectedType! >= 0 and expectedType! < (types -> len)
                                 and types[expectedType!].kind == 1 and types[expectedType!].origin == 1
-                                and (types[expectedType!].symbol -> numericBuiltinSymbol)
+                                and (types[expectedType!].symbol -> typeIds.isNumericBuiltinSymbol)
                                 -> if {
                                     leftLiteral -> if { binary.operand0 } else { binary.operand1 } => literalIndex
                                     prepared -> sourceModuleAt(nodeIndex!) => sourceModule
@@ -2312,21 +2313,13 @@ public numericLiteralContextByNode prepared: ref semanticContext.SemanticSnapsho
     contexts!
 }
 
-numericBuiltinSymbol symbol: Int -> Bool {
-    symbol -> typeIds.canonicalBuiltinSymbol => canonical
-    canonical == 2 or canonical == 3 or canonical == 4 or canonical == 6
-        or canonical == 8 or canonical == 9 or canonical == 10 or canonical == 11
-        or canonical == 12 or canonical == 13 or canonical == 14
-        or canonical == 20 or canonical == 21
-}
-
 public invalidNumericConversionArityByNode prepared: ref semanticContext.SemanticSnapshot -> [Bool; ~] {
     [Bool; ~] => invalidByNode!
     0 => nodeIndex!
     nodeIndex! < (prepared.interpolations -> len)
         -> while {
             prepared.interpolations[nodeIndex!] => node
-            node.kind == 9 and (node.typeSymbol -> numericBuiltinSymbol)
+            node.kind == 9 and (node.typeSymbol -> typeIds.isNumericBuiltinSymbol)
                 and (node.operand0 < 0 or node.operand1 >= 0) => invalid
             invalidByNode! -> push(invalid)
             nodeIndex! + 1 => nodeIndex!
@@ -2344,7 +2337,7 @@ public invalidNumericConversionTypeByNode prepared: ref semanticContext.Semantic
             -1 => invalidTypeId!
             prepared.interpolations[nodeIndex!] => node
             node.kind == 9 and node.operand0 >= 0 and node.operand1 < 0
-                and (node.typeSymbol -> numericBuiltinSymbol)
+                and (node.typeSymbol -> typeIds.isNumericBuiltinSymbol)
                 -> if {
                     prepared -> sourceModuleAt(nodeIndex!) => sourceModule
                     sourceModule >= 0 -> if {
@@ -2354,7 +2347,7 @@ public invalidNumericConversionTypeByNode prepared: ref semanticContext.Semantic
                                 types[operandTypeId] => operandType
                                 operandType.kind == 1 and operandType.origin == 1
                                     -> if {
-                                        not (operandType.symbol -> numericBuiltinSymbol)
+                                        not (operandType.symbol -> typeIds.isNumericBuiltinSymbol)
                                             -> if { operandTypeId => invalidTypeId! }
                                     } else { operandTypeId => invalidTypeId! }
                             }
@@ -2478,7 +2471,7 @@ public numericConversionResultTypeByNode prepared: ref semanticContext.SemanticS
         -> while {
             -1 => resultTypeId!
             prepared.interpolations[nodeIndex!] => conversion
-            conversion.kind == 9 and (conversion.typeSymbol -> numericBuiltinSymbol)
+            conversion.kind == 9 and (conversion.typeSymbol -> typeIds.isNumericBuiltinSymbol)
                 and not invalidArity[nodeIndex!]
                 and invalidOperandType[nodeIndex!] < 0
                 and not invalidCodePointFloat[nodeIndex!]
@@ -2550,7 +2543,7 @@ preIrDirectBinaryTypeId prepared: ref semanticContext.SemanticSnapshot, bindingF
 
 preIrDirectConversionTypeId prepared: ref semanticContext.SemanticSnapshot, bindingFacts: ref expressionTypeIds.ExpressionTypeIdSet, memberTypes: ref [Int; ~], computedTypes: ref [Int; ~], invalidArity: ref [Bool; ~], invalidLiteral: ref [Int; ~], nodeIndex: Int -> Int {
     prepared.interpolations[nodeIndex] => conversion
-    conversion.kind != 9 or not (conversion.typeSymbol -> numericBuiltinSymbol)
+    conversion.kind != 9 or not (conversion.typeSymbol -> typeIds.isNumericBuiltinSymbol)
         or invalidArity[nodeIndex] or invalidLiteral[nodeIndex] >= 0
         -> if { -1 -> return }
     prepared -> preIrComposedOperandTypeId(bindingFacts, memberTypes, computedTypes, nodeIndex, conversion.operand0) => operandTypeId
@@ -2558,7 +2551,7 @@ preIrDirectConversionTypeId prepared: ref semanticContext.SemanticSnapshot, bind
         -> if { -1 -> return }
     bindingFacts.types[operandTypeId] => operandType
     operandType.kind != 1 or operandType.origin != 1
-        or not (operandType.symbol -> numericBuiltinSymbol)
+        or not (operandType.symbol -> typeIds.isNumericBuiltinSymbol)
         -> if { -1 -> return }
     operandType.symbol -> typeIds.canonicalBuiltinSymbol => operandBuiltin
     conversion.typeSymbol == 14 and (operandBuiltin == 20 or operandBuiltin == 21)

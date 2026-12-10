@@ -54,6 +54,38 @@ public linuxX64: -> TargetDescriptor {
     }
 }
 
+public linuxArm64: -> TargetDescriptor {
+    """
+    target triple = "aarch64-unknown-linux-gnu"
+    """ => tripleLine
+    """
+    target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i8:8:32-i16:16:32-i64:64-i128:128-n32:64-S128-Fn32"
+    """ => dataLayoutLine
+    TargetDescriptor {
+        tripleLine: tripleLine
+        dataLayoutLine: dataLayoutLine
+        pointerBitWidth: 64
+        objectFormat: 2
+        architecture: 2
+        dispatchPolicy: 1
+        requiredFeatures: 65_536
+        allowedFeatures: 983_048
+        forbiddenFeatures: 0
+    }
+}
+
+public linux arm64: Bool -> TargetDescriptor {
+    arm64 -> if { linuxArm64() } else { linuxX64() }
+}
+
+public name target: ref TargetDescriptor -> Text {
+    target.objectFormat -> when {
+        == 1 => "windows-x64"
+        == 2 => target.architecture == 2 -> if { "linux-arm64" } else { "linux-x64" }
+        else => "wasm32-browser"
+    }
+}
+
 public wasm32Browser: -> TargetDescriptor {
     """
     target triple = "wasm32-unknown-unknown-wasm"

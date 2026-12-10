@@ -69,9 +69,11 @@ def validate(repo, proof_path):
             if not path.is_absolute():
                 path = repo / path
             path = path.resolve()
-            require(path.is_file() and isinstance(expected, str)
-                    and sha(path) == expected.upper(),
-                    "STDLIB_SOURCE_PREFLIGHT_INPUT_DRIFT: " + str(path))
+            failure = "STDLIB_SOURCE_PREFLIGHT_INPUT_DRIFT: " + str(path)
+            require(path.is_file() and isinstance(expected, str), failure)
+            if sha(path) != expected.upper():
+                from completed_artifact_plan import sealed_verification_tool
+                require(sealed_verification_tool(repo, path, expected) is not None, failure)
             result[path] = expected.upper()
         return result
     inputs = pinned(proof.get("inputHashes"))

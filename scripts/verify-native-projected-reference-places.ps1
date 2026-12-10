@@ -92,10 +92,14 @@ if (-not (Test-Path -LiteralPath $executablePath -PathType Leaf) -or
 }
 
 $llvm = [System.IO.File]::ReadAllText($llvmPath)
+# The first indexed hop can carry a step prefix in the current emitter.
+# Compare the same member/index/member chain under both spellings.
+$llvm = [regex]::Replace($llvm, '(%callref[0-9]+_arg0)_step1_(?=(?:array|data|index)\b)', '$1_')
 $cursor = 0
 foreach ($pattern in ([System.IO.File]::ReadAllLines($orderedRegexPath) |
     Where-Object { -not [string]::IsNullOrWhiteSpace($_) })) {
-    $match = ([regex]::new($pattern)).Match($llvm, $cursor)
+    $nominalPattern = $pattern.Replace('\.m[0-9]+_s[0-9]+', '\.(?:m[0-9]+_s[0-9]+|x[0-9A-F]+)')
+    $match = ([regex]::new($nominalPattern)).Match($llvm, $cursor)
     if (-not $match.Success) {
         throw "$Label projected-reference LLVM did not match ordered regex '$pattern' after byte $cursor"
     }

@@ -24,6 +24,10 @@ compiler build is not permission to delete a product needed by its pending
 tests. Its partition temporary files can be removed after build verification;
 the caller closes the rest of the output after its tests finish.
 
+Check changed authoritative SLG source with the existing format verifier
+before a compiler build or frozen sweep. Run the full authoritative formatting
+check before the expensive Stage2 and Stage3 compiler preflight.
+
 Compiler changes follow a strict implementation order. Implement each feature or
 fix in the C# compiler first and verify its focused C# behavior. Then compare
 the corresponding C# and SLG source structure, branches, logic, and diagnostic
@@ -32,6 +36,23 @@ match those decisions, then compile and run focused paired cases and related
 controls. Only after all units are resolved, run one exhaustive C# versus SLG
 comparison and the Stage2/Stage3 gates. A reproduced mismatch or a rule name
 alone does not authorize starting the self-host build before source comparison.
+
+During a frozen sweep, keep the built C# and native SLG pair fixed and run the
+remaining scope while recording each failure and unverified result. Continue
+past case failures while execution and input integrity permit. At the end of
+the sweep, group failures by root cause, verify repairs with focused cases and
+related controls, and rebuild once for the accumulated compiler changes.
+Reuse still-valid first-sweep evidence and continue any unfinished scope.
+
+After the first sweep reaches 2708/2708, start a clean exhaustive sweep on one
+current C# and SLG compiler pair. For failures observed in this exhaustive
+phase, compare the last passing and failing compiler products, fixture inputs,
+environment, and actual outputs. If an earlier repair broke a different case,
+identify the change and fix the shared compiler rule or test contract that made
+the repair incomplete. Verify the original case, the newly failing case, and
+related working controls together, and retain a check that catches the
+interaction. Finish the interrupted sweep, then require a clean 2708/2708 on
+one latest compiler pair before Stage2/Stage3.
 
 During an ongoing Sollang goal, every intermediate status update must include
 separate measured `completed/total (percent)` values for compiler stabilization,

@@ -4,6 +4,7 @@ import json
 import tempfile
 from pathlib import Path
 import unittest
+from unittest.mock import patch
 
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -64,13 +65,13 @@ class ContextTimeoutAuthorityTests(unittest.TestCase):
         self.assertEqual(runner.native_build_timeout(contract, "managed"), (180, []))
 
     def test_renaming_private_case_does_not_bypass_source_admission(self):
-        source = "artifacts/scratch/resume-20261006-owner-continuation22/array-layout-live-types-focused212.slg"
+        source = "scripts/contracts/fixtures/private-array-layout-live-types.slg"
         contract = {"cases": [{"id": "renamed-case", "source": source}]}
         with self.assertRaisesRegex(ValueError, "PRIVATE_COMPILER_WORKLOAD_REQUIRES_SEPARATE_BUDGET"):
             runner.native_build_timeout(contract)
 
     def test_copying_private_fixture_does_not_bypass_admission(self):
-        original = ROOT / "artifacts/scratch/resume-20261006-owner-continuation22/array-layout-live-types-focused212.slg"
+        original = ROOT / "scripts/contracts/fixtures/private-array-layout-live-types.slg"
         with tempfile.NamedTemporaryFile(dir=ROOT / "artifacts/scratch", suffix=".slg", delete=False) as copied:
             copied.write(original.read_bytes())
         try:
@@ -84,6 +85,13 @@ class ContextTimeoutAuthorityTests(unittest.TestCase):
         contract = {"cases": [{"id": "499-selfhost-transitive-nonsendable-parallel-capture",
             "source": "examples/regression/499-selfhost-transitive-nonsendable-parallel-capture.slg"}]}
         self.assertEqual(runner.native_build_timeout(contract), (180, []))
+
+    def test_missing_private_fixture_cannot_disable_budget_admission(self):
+        contract = {"cases": [{"id": "renamed-copy",
+                               "source": "examples/regression/83-process-arguments.slg"}]}
+        with patch.object(runner, "sha", side_effect=FileNotFoundError("private fixture missing")):
+            with self.assertRaises(FileNotFoundError):
+                runner.native_build_timeout(contract)
 
 
 if __name__ == "__main__":

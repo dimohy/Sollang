@@ -112,6 +112,13 @@ $sliceGenerated = "namespace Sollang.Compiler.CodeGen;`ninternal sealed partial 
 $sliceGeneratedPath = Join-Path $output 'ReadonlyTextSliceProduction.cs'
 [IO.File]::WriteAllText($sliceGeneratedPath, $sliceGenerated)
 $sliceHarness = Join-Path $repo 'scripts/contracts/fixtures/readonly-text-slice-harness.cs'
+$typeNamePolicy = Join-Path $repo 'src/Sollang.Compiler/Shared/Policies/TypeNamePolicy.cs'
+$policyAttribute = Join-Path $repo 'src/Sollang.Compiler/Shared/SelfHostPolicyAttribute.cs'
+foreach ($dependency in @($typeNamePolicy, $policyAttribute)) {
+    if (-not (Test-Path -LiteralPath $dependency -PathType Leaf)) {
+        throw "generic type context production policy dependency is missing: $dependency"
+    }
+}
 $project = @"
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
@@ -124,6 +131,8 @@ $project = @"
     <Compile Include="$harness" />
     <Compile Include="$delimiterSource" />
     <Compile Include="$sliceHarness" />
+    <Compile Include="$typeNamePolicy" />
+    <Compile Include="$policyAttribute" />
   </ItemGroup>
 </Project>
 "@
@@ -145,6 +154,10 @@ $evidence = [ordered]@{
     compilerSha256 = (Get-FileHash -LiteralPath $compiler -Algorithm SHA256).Hash
     wrapperSha256 = (Get-FileHash -LiteralPath $wrapper -Algorithm SHA256).Hash
     extractedMethodsSha256 = (Get-FileHash -LiteralPath (Join-Path $output 'ProductionMethods.cs') -Algorithm SHA256).Hash
+    productionPolicyHashes = @{
+        typeNamePolicy = (Get-FileHash -LiteralPath $typeNamePolicy -Algorithm SHA256).Hash
+        policyAttribute = (Get-FileHash -LiteralPath $policyAttribute -Algorithm SHA256).Hash
+    }
     inferenceCallsiteCount = [regex]::Matches($source, 'if \(TryGetBorrowedGenericElement\(typeTemplate, actualType, line, column,').Count
     integration = 'pending-accumulated-compiler-verification-including-named-owner-and-temporary-reference-calls'
     namedOwnerExpectedStdout = @{ '1719' = "2`n2"; '1720' = "42`ntext" }

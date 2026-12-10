@@ -79,7 +79,7 @@ internal sealed partial class SemanticCompiler
             if (function.Body is not null && TryInferBorrowedTextOrigins(function.Body, functions, sources, out var origins))
                 returned.UnionWith(origins);
             if (returned.Count > 0)
-                throw Error(function.Line, function.Column,
+                throw ErrorAtModule(function.Line, function.Column, function.ModuleName,
                     $"readonly slice parameter '{string.Join(", ", returned)}' cannot escape beyond the call; return an owned copy instead");
         }
     }

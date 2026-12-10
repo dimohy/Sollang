@@ -128,7 +128,7 @@ impl State {
             Result<[UInt8; ~], errors.Error>.Err(error(10)) -> return
         }
         self.transcript -> hash => transcriptHash
-        auth.signCertificateVerify(seed, true, transcriptHash) -> when {
+        seed -> auth.signCertificateVerify(true, transcriptHash) -> when {
             Ok(message) {
                 self.transcript -> append(message)
                 phases.Phase.SendServerFinished => self.phase
@@ -148,7 +148,7 @@ impl State {
         }
         auth.decodeFinished(message) -> when {
             Ok(actualVerifyData) {
-                auth.verifyFinished(expectedVerifyData, actualVerifyData)
+                expectedVerifyData -> auth.verifyFinished(actualVerifyData)
                     -> unless {
                         phases.Phase.Failed => self.phase
                         Result<Unit, errors.Error>.Err(error(51)) -> return

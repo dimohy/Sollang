@@ -638,17 +638,61 @@ isDeferredTemplateReceiverCall context: ref emitterContext.EmitContext, irIndex:
 }
 struct StreamJoinInputContract {
     code: Int
-    fieldOrdinal: Int
+    fieldIndex: Int
+    firstElementType: Int
+    elementType: Int
 }
+
+# User stream calls retain their declared producer identity while their
+# continuation IR carries the element type. Follow the product field's value
+# to that producer before classifying a field as a non-stream.
+sourceStreamJoinElement context: ref emitterContext.EmitContext, product: typedIr.TypedIrNode, ordinal: Int -> Int {
+    product.kind != 35 -> if { -1 -> return }
+    product.operand0 => source!
+    0 => field!
+    source! >= 0 and source! < (context.ir -> len) and field! < ordinal
+        -> while {
+            context.ir[source!].nextOperand => source!
+            field! + 1 => field!
+        }
+    0 => depth!
+    source! >= 0 and source! < (context.ir -> len) and depth! < (context.ir -> len)
+        -> while {
+            context.ir[source!] => value
+            value.kind == 5 or value.kind == 17 or value.kind == 36
+                or (value.kind == 19 and value.opcode == -227 and value.symbol == -2)
+                -> if {
+                    value.operand0 => source!
+                } else {
+                    (value.kind == 6 or (value.kind == 19 and value.opcode == -227))
+                        and value.targetModule >= 0 and value.targetModule < (context.ranges -> len)
+                        and value.symbol >= 0
+                        -> if {
+                            context.ranges[value.targetModule] => range
+                            value.symbol < range.symbolCount
+                                and (context.symbols[range.symbolStart + value.symbol] -> symbols.isUserStreamFunction)
+                                -> if { context.types -> typeIds.materializedReadTypeId(value.typeId) -> return }
+                        }
+                    -1 -> return
+                }
+            depth! + 1 => depth!
+        }
+    -1
+}
+
 streamJoinInputContract context: ref emitterContext.EmitContext, join: typedIr.TypedIrNode -> StreamJoinInputContract {
     join.operand0 < 0 or join.operand0 >= (context.ir -> len)
-        -> if { StreamJoinInputContract { code: 1, fieldOrdinal: -1 } -> return }
-    context.types -> typeIds.materializedReadTypeId(context.ir[join.operand0].typeId) => productType
+        -> if { StreamJoinInputContract { code: 1, fieldIndex: -1, firstElementType: -1, elementType: -1 } -> return }
+    context.ir[join.operand0] => product
+    context.types -> typeIds.materializedReadTypeId(product.typeId) => productType
     productType < 0 or productType >= (context.types -> len)
-        -> if { StreamJoinInputContract { code: 1, fieldOrdinal: -1 } -> return }
+        -> if { StreamJoinInputContract { code: 1, fieldIndex: -1, firstElementType: -1, elementType: -1 } -> return }
     context.types[productType].kind != 10 or context.types[productType].length < 2
-        -> if { StreamJoinInputContract { code: 1, fieldOrdinal: -1 } -> return }
+        -> if { StreamJoinInputContract { code: 1, fieldIndex: -1, firstElementType: -1, elementType: -1 } -> return }
     -1 => firstElementType!
+    -1 => mismatchField!
+    -1 => mismatchElement!
+    -1 => unmaterializedField!
     0 => fieldIndex!
     fieldIndex! < (context.fields -> len) -> while {
         context.fields[fieldIndex!] => field
@@ -656,19 +700,36 @@ streamJoinInputContract context: ref emitterContext.EmitContext, join: typedIr.T
             -> if {
                 context.types -> typeIds.materializedReadTypeId(field.fieldType) => fieldType
                 fieldType < 0 or fieldType >= (context.types -> len)
-                    -> if { StreamJoinInputContract { code: 2, fieldOrdinal: field.ordinal } -> return }
+                    -> if { StreamJoinInputContract { code: 2, fieldIndex: fieldIndex!, firstElementType: -1, elementType: -1 } -> return }
                 context.types[fieldType] => streamType
-                streamType.kind != 7 or streamType.origin != 4 or (streamType.symbol != 3 and streamType.symbol != 4)
-                    -> if { StreamJoinInputContract { code: 2, fieldOrdinal: field.ordinal } -> return }
-                context.types -> typeIds.materializedReadTypeId(streamType.first) => elementType
+                streamType.kind == 7 and streamType.origin == 4 and (streamType.symbol == 3 or streamType.symbol == 4) => materialized
+                materialized -> if {
+                    context.types -> typeIds.materializedReadTypeId(streamType.first)
+                } else {
+                    context -> sourceStreamJoinElement(product, field.ordinal)
+                } => elementType
+                elementType < 0
+                    -> if { StreamJoinInputContract { code: 2, fieldIndex: fieldIndex!, firstElementType: -1, elementType: -1 } -> return }
+                not materialized and unmaterializedField! < 0
+                    -> if { fieldIndex! => unmaterializedField! }
                 firstElementType! < 0 -> if { elementType => firstElementType! } else {
-                    (join.opcode == 1 or join.opcode == 2) and elementType != firstElementType!
-                        -> if { StreamJoinInputContract { code: 3, fieldOrdinal: field.ordinal } -> return }
+                    (join.opcode == 1 or join.opcode == 2) and elementType != firstElementType! and mismatchField! < 0
+                        -> if {
+                            fieldIndex! => mismatchField!
+                            elementType => mismatchElement!
+                        }
                 }
             }
         fieldIndex! + 1 => fieldIndex!
     }
-    StreamJoinInputContract { code: 0, fieldOrdinal: -1 }
+    mismatchField! >= 0 -> if {
+        StreamJoinInputContract { code: 3, fieldIndex: mismatchField!, firstElementType: firstElementType!, elementType: mismatchElement! } -> return
+    }
+    # LLVM join inputs still require a materialized stream value.
+    unmaterializedField! >= 0 -> if {
+        StreamJoinInputContract { code: 2, fieldIndex: unmaterializedField!, firstElementType: -1, elementType: -1 } -> return
+    }
+    StreamJoinInputContract { code: 0, fieldIndex: -1, firstElementType: -1, elementType: -1 }
 }
 # A real await reads exactly T from Task<T>. Ordinary aliases preserve the
 # whole value, so neither a non-await read nor a wrong payload type qualifies.
@@ -1448,8 +1509,8 @@ public irInvariantCode context: ref emitterContext.EmitContext, irIndex: Int, fu
         }
     # A binding and every direct read of it share one canonical value type.
     # A Result binding followed by `?` stores its success payload. A copied
-    # stream primary input stores the exact producer element. Both projections
-    # require their own canonical contract rather than a general type exemption.
+    # stream primary input stores the exact producer element. A mutable record
+    # copy stores the exact value read through its readonly initializer.
     # Any other stale type would make LLVM print one type for an SSA producer
     # and another type for the value that consumes it.
     code! == 0
@@ -1463,7 +1524,7 @@ public irInvariantCode context: ref emitterContext.EmitContext, irIndex: Int, fu
         and node.typeId != context.ir[node.operand0].typeId
         -> if {
             context.ir[node.operand0].typeId => bindingInitializerTypeId
-            false => bindingPayloadUnwrap!
+            node -> typedIr.bindingKeepsMaterializedReadType(context.ir[node.operand0], context.types) => bindingPayloadUnwrap!
             (node -> irScalarIntegerWidth(context)) > 0
                 and (context.ir[node.operand0] -> irScalarIntegerWidth(context)) > 0
                 -> if {
@@ -1512,8 +1573,10 @@ public irInvariantCode context: ref emitterContext.EmitContext, irIndex: Int, fu
         and context.ir[context.ir[node.operand0].operand0].typeId >= 0
         and node.typeId != context.ir[context.ir[node.operand0].operand0].typeId
         -> if {
-            context.ir[node.operand0].operand0 => bindingReadInitializerIndex
-            false => bindingReadCompatible!
+            context.ir[node.operand0] => bindingReadOwner
+            bindingReadOwner.operand0 => bindingReadInitializerIndex
+            (bindingReadOwner.typeId == node.typeId
+                and (bindingReadOwner -> typedIr.bindingKeepsMaterializedReadType(context.ir[bindingReadInitializerIndex], context.types))) => bindingReadCompatible!
             (node -> irScalarIntegerWidth(context)) > 0
                 and (context.ir[bindingReadInitializerIndex] -> irScalarIntegerWidth(context)) > 0
                 -> if {
@@ -1553,7 +1616,6 @@ public irInvariantCode context: ref emitterContext.EmitContext, irIndex: Int, fu
                 }
             context -> canonicalTaskAwaitRead(irIndex, bindingReadInitializerTypeId)
                 -> if { true => bindingReadCompatible! }
-            context.ir[node.operand0] => bindingReadOwner
             bindingReadOwner.typeId == node.typeId
                 and (bindingReadOwner -> typedIr.isPrimaryStreamInputBinding(context.ranges, context.symbols))
                 -> if {
@@ -1842,7 +1904,7 @@ public irInvariantCode context: ref emitterContext.EmitContext, irIndex: Int, fu
         or node.opcode == -254
         or node.opcode == -255
         or node.opcode == -257
-        or node.opcode == -271
+        or (node.opcode == -271 or node.opcode == -419)
         or (node -> typedIr.isArrayExchangeIntrinsicCall))
         and node.operand0 >= 0
         and node.operand0 < irCount

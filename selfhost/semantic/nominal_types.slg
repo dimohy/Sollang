@@ -5,6 +5,7 @@ import sollang.compiler.lexer as lexer
 import sollang.compiler.semantic.analysis as analysis
 import sollang.compiler.semantic.modules as modules
 import sollang.compiler.semantic.module_resolve as moduleResolve
+import sollang.compiler.semantic.qualified as qualified
 import sollang.compiler.semantic.symbols as symbols
 import sollang.compiler.semantic.type_ids as typeIds
 import sollang.compiler.semantic.type_resolve as typeResolve
@@ -37,6 +38,7 @@ public resolveAnalyzed package: analysis.PackageAnalysis -> [NominalType; ~] {
     [NominalType; ~] => results!
     0 => sourceIndex!
     sourceIndex! < (package.sources -> len) -> while {
+        package -> qualified.hasLocalNestedStructs(sourceIndex!) => hasNestedStructs
         package.sources[sourceIndex!] -> len => sourceLength
         package.sources[sourceIndex!] -> slice(UIntSize(0), sourceLength) => source
         package.ranges[sourceIndex!] => sourceRange
@@ -148,6 +150,9 @@ public resolveAnalyzed package: analysis.PackageAnalysis -> [NominalType; ~] {
                                 typeOwnerFunction! < 0 -> if { package.nodes[sourceRange.astStart + ownerAst!].parent => ownerAst! }
                             }
                             -1 => localSymbol!
+                            hasNestedStructs -> if {
+                                package -> qualified.lexicalNestedStruct(sourceIndex!, typeUse.astNode, nameToken!) => localSymbol!
+                            }
                             0 => symbolIndex!
                             symbolIndex! < sourceRange.symbolCount and localSymbol! < 0
                                 -> while {

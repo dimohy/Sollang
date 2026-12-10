@@ -1,7 +1,8 @@
-﻿[CmdletBinding()]
+[CmdletBinding()]
 param(
     [string]$RepositoryRoot = (Split-Path -Parent $PSScriptRoot),
     [switch]$StaticAssertionsOnly,
+    [switch]$CompilerStagePreflight,
     [switch]$CollectStaticAssertionFailures,
     [string]$LlvmEmitterSplitAbiOutputDirectory = ''
 )
@@ -27,6 +28,79 @@ function Invoke-CheckedContract {
     if (-not $succeeded) {
         throw "Self-host compiler child contract failed: $Name"
     }
+}
+
+function Get-StageProcessContractInputs {
+    param([string[]]$Files, [int]$ExitRaceIterations)
+
+    $hostFiles = @(
+        (Get-Process -Id $PID).Path
+        [System.Management.Automation.PSObject].Assembly.Location
+        [System.Diagnostics.Process].Assembly.Location
+        $env:ComSpec
+    )
+    $fileHashes = [ordered]@{}
+    foreach ($path in ($Files + $hostFiles)) {
+        $file = Get-FileHash -LiteralPath $path -Algorithm SHA256
+        $fileHashes[$file.Path] = $file.Hash
+    }
+    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+    try {
+        [ordered]@{
+            schemaVersion = 1
+            files = $fileHashes
+            os = [Environment]::OSVersion.Version.ToString()
+            runtime = [Environment]::Version.ToString()
+            architecture = [System.Runtime.InteropServices.RuntimeInformation]::ProcessArchitecture.ToString()
+            userSid = $identity.User.Value
+            tempDirectory = [IO.Path]::GetFullPath([IO.Path]::GetTempPath())
+            exitRaceIterations = $ExitRaceIterations
+        } | ConvertTo-Json -Depth 4 -Compress
+    } finally {
+        $identity.Dispose()
+    }
+}
+
+function Invoke-StageProcessContracts {
+    param(
+        [Parameter(Mandatory)][string]$ProcessContract,
+        [Parameter(Mandatory)][string]$ExitRaceContract,
+        [Parameter(Mandatory)][string]$ReceiptPath
+    )
+
+    $processHelper = Join-Path (Split-Path -Parent $ProcessContract) 'verification-process.ps1'
+    $iterations = 3
+    $inputFiles = @($ProcessContract, $ExitRaceContract, $processHelper)
+    $inputs = Get-StageProcessContractInputs -Files $inputFiles -ExitRaceIterations $iterations
+    if ([IO.File]::Exists($ReceiptPath)) {
+        try {
+            $receipt = Get-Content -LiteralPath $ReceiptPath -Raw | ConvertFrom-Json -AsHashtable
+            if ($receipt -is [System.Collections.IDictionary] -and
+                $receipt['status'] -ceq 'passed' -and $receipt['inputs'] -ceq $inputs) {
+                Write-Host '[stage process contracts] REUSE Windows process and exit-race checks.'
+                return
+            }
+        } catch [System.ArgumentException] {
+            Write-Verbose "Discarding invalid stage process receipt: $ReceiptPath"
+        } catch [System.IO.IOException] {
+            Write-Verbose "Could not read stage process receipt: $ReceiptPath"
+        }
+    }
+
+    & $ProcessContract
+    if (-not $?) { throw 'Stage process contract failed' }
+    & $ExitRaceContract -Iterations $iterations
+    if (-not $?) { throw 'Stage process exit-race contract failed' }
+    if ((Get-StageProcessContractInputs -Files $inputFiles -ExitRaceIterations $iterations) -cne $inputs) {
+        throw 'Stage process contract inputs changed during verification'
+    }
+
+    . $processHelper
+    [IO.Directory]::CreateDirectory((Split-Path -Parent $ReceiptPath)) | Out-Null
+    Write-VerificationExecutionRecord -Path $ReceiptPath -Record ([ordered]@{
+        status = 'passed'
+        inputs = $inputs
+    })
 }
 
 $RepositoryRoot = [System.IO.Path]::GetFullPath($RepositoryRoot)
@@ -568,6 +642,8 @@ $browserStage2Runner = [IO.File]::ReadAllText($browserStage2RunnerPath)
 $browserProgramRunner = [IO.File]::ReadAllText($browserProgramRunnerPath)
 $linuxStage2 = [IO.File]::ReadAllText($linuxStage2Path)
 $linuxStage3 = [IO.File]::ReadAllText($linuxStage3Path)
+$linuxStageExactFixtures = [IO.File]::ReadAllText((Join-Path $RepositoryRoot 'scripts/linux-stage-exact-fixtures.ps1'))
+$stageArtifactReceipt = [IO.File]::ReadAllText((Join-Path $RepositoryRoot 'scripts/stage2-artifact-receipt.ps1'))
 $directCallClosure = [IO.File]::ReadAllText($directCallClosurePath)
 $nativeBinaryVerifier = [IO.File]::ReadAllText($nativeBinaryVerifierPath)
 $nativeSetVerifier = [IO.File]::ReadAllText($nativeSetVerifierPath)
@@ -957,7 +1033,7 @@ Assert-Contains $interpolationIr "complete projected value must become operand0"
 Assert-Contains $interpolationIr "and not (source -> isRawStringToken(stringToken))" "raw strings bypass interpolation lowering"
 Assert-NotMatches $interpolationIr '(?s)flowTarget\.parent == fragmentAstIndex! and flowTarget\.kind == 36\s*-> if \{ true => flowQualifiedTarget! \}' "broad interpolation member-path target classification"
 Assert-Contains $projectedInterpolationCallFixture '"$(outer.inner -> read)" -> println' "projected interpolation executable fixture"
-Assert-Matches $projectedInterpolationCallCounts '(?m)^1\t%v\[0-9\]\+_expression\[0-9\]\+ = call i32 @sollang_x[0-9A-F]+\\\(' "projected interpolation direct-call count fixture"
+Assert-Matches $projectedInterpolationCallCounts '(?m)^1\t%v\[0-9\]\+ = call i32 @sollang_fn_Inner_read\\\(' "projected interpolation direct-call count fixture"
 Assert-Contains $projectedInterpolationCallOrder '= extractvalue %sollang\.struct' "projected interpolation receiver-before-call ordering fixture"
 Assert-Contains $projectedInterpolationCallOrder 'call void @sollang_runtime_print_i32' "projected interpolation call-before-format ordering fixture"
 Assert-Contains $projectedInterpolationTopologyFixture "and interpolations[node.operand0].kind == 5" "projected interpolation call-to-member topology fixture"
@@ -1096,10 +1172,24 @@ Assert-Contains $grammar 'rule ValueFlowComparisonExpression = ValueFlowExpressi
 Assert-Contains $grammar 'rule ValueFlowExpression = EqualityExpression' "value flow preserves compare-then-flow"
 Assert-Contains $valueFlowPrecedenceFixture 'true and "abc" -> sameText("abc")' "logical right-hand value-flow fixture"
 Assert-Contains $valueFlowPrecedenceFixture '"abc" -> len == 3 and rightFlow' "flow-result comparison fixture"
-Assert-Contains $generatedGrammar 'public ruleIdAbiMarker: -> Int => 117' "ABI marker grammar rule retains its generated identity"
-Assert-Contains $generatedGrammar 'public ruleIdTopLevelDeclaration: -> Int => 118' "top-level declaration follows the ABI marker"
-Assert-Contains $generatedGrammar 'public ruleIdValueFlowComparisonExpression: -> Int => 119' "value-flow comparison rule follows top-level declarations"
-Assert-Contains $generatedGrammar 'public ruleIdValueFlowExpression: -> Int => 120' "value-flow rule follows value-flow comparison"
+Assert-Contains $generatedGrammar 'public ruleIdAbiMarker: -> Int => 116' "ABI marker grammar rule retains its generated identity"
+Assert-Contains $generatedGrammar 'public ruleIdTopLevelDeclaration: -> Int => 117' "top-level declaration retains its generated identity"
+Assert-Contains $generatedGrammar 'public ruleIdValueFlowComparisonExpression: -> Int => 118' "value-flow comparison retains its generated identity"
+Assert-Contains $generatedGrammar 'public ruleIdValueFlowExpression: -> Int => 119' "value-flow rule retains its generated identity"
+Assert-Contains $generatedGrammar 'public ruleIdCharacterExpression: -> Int => 124' "character literal retains its generated identity"
+Assert-Contains $generatedGrammar 'public ruleIdBoolExpression: -> Int => 125' "boolean literal uses the appended rule identity"
+$grammarInventoryPath = Join-Path $RepositoryRoot 'scripts/contracts/ai-slg-best-practices.json'
+$grammarInventory = @((Get-Content -LiteralPath $grammarInventoryPath -Raw | ConvertFrom-Json).grammarRuleInventory)
+$generatedIdentities = [regex]::Matches($generatedGrammar, '(?m)^public ruleId(\w+): -> Int => (\d+)\r?$')
+if ($generatedIdentities.Count -ne $grammarInventory.Count) {
+    throw 'Generated grammar rule identities do not cover the ordered grammar inventory.'
+}
+for ($index = 0; $index -lt $grammarInventory.Count; $index++) {
+    $identity = $generatedIdentities[$index]
+    if ($identity.Groups[1].Value -cne $grammarInventory[$index] -or [int]$identity.Groups[2].Value -ne $index) {
+        throw "Generated grammar rule identity differs at index ${index}: $($grammarInventory[$index])."
+    }
+}
 Assert-Contains $ast 'typeApplicationNode.ruleId == grammar.ruleIdStandardGenericEnumFlowTarget()' "standard generic enum flow owns its balanced type angles"
 Assert-Matches $ast '(?s)node\.ruleId == grammar\.ruleIdFlowExpression\(\).*?node\.ruleId == grammar\.ruleIdValueFlowExpression\(\).*?candidateOperator == grammar\.tokenIdArrow\(\).*?arrowOwnedByDirectChild.*?not arrowOwnedByDirectChild! -> if \{.*?10 => astKind!' "only the CST node that directly owns an arrow becomes its semantic flow owner"
 Assert-NotContains $ast 'arrowChildSearch' "flow-owner selection stays constant-time instead of rescanning the CST"
@@ -1261,9 +1351,8 @@ Assert-Matches $typedResolvedContextNormalize 'sourceMatches\(name\.span\.start,
 Assert-Matches $typedResolvedContextNormalize 'sourceMatches\(name\.span\.start, name\.span\.length, "keepAlive"\)\s+-> if \{ -294 => call!\.opcode \}' "socket keepAlive canonical intrinsic opcode identity"
 Assert-Matches $typedResolvedContextNormalize 'sourceMatches\(name\.span\.start, name\.span\.length, "setLinger"\)\s+-> if \{ -295 => call!\.opcode \}' "socket setLinger canonical intrinsic opcode identity"
 Assert-Matches $typedResolvedContextNormalize 'sourceMatches\(name\.span\.start, name\.span\.length, "linger"\)\s+-> if \{ -296 => call!\.opcode \}' "socket linger canonical intrinsic opcode identity"
-Assert-Contains $coreCalls "context.ir[callIndex].opcode == -287" "socket receiveFromInto mutable-buffer ABI"
-Assert-Contains $coreCalls "context.ir[callIndex].opcode == -291" "socket peekFromInto mutable-buffer ABI"
-Assert-Contains $coreCalls "context.ir[callIndex].opcode == -292" "socket peekInto mutable-buffer ABI"
+Assert-Contains $coreCalls '(context.ir[callIndex].opcode -> typedIr.isSocketMutableBorrowOpcode) and ordinal == 1' "socket call lowering uses the mutable-buffer ABI for the buffer argument"
+Assert-Matches $typed 'public isSocketMutableBorrowOpcode opcode: Int -> Bool \{(?=[^}]*\bopcode == -287\b)(?=[^}]*\bopcode == -291\b)(?=[^}]*\bopcode == -292\b)[^}]+\}' "mutable-buffer ABI includes receiveFromInto, peekFromInto, and peekInto"
 Assert-Contains $platformIo '@sollang_platform_socket_receive_from(i64 %v$(request.callIndex -> valueNameId(state))_socket_handle, ptr %v$(request.callIndex -> valueNameId(state))_socket_receive_buffer, i64 %v$(request.callIndex -> valueNameId(state))_socket_receive_capacity' "socket receiveFromInto direct platform call"
 Assert-Contains $platformIo 'writeSocketReceiverType valueIndex: Int' "reference-backed socket receiver canonical type writer"
 Assert-Contains $platformIo 'writeSocketReceiverValue valueIndex: Int' "reference-backed socket receiver materialized SSA writer"
@@ -1334,7 +1423,9 @@ foreach ($socketPolicyFunction in @(
         Register-StaticAssertionFailure "managed/self-host socket-policy runtime differs for $socketPolicyFunction"
     }
 }
-Assert-Contains $typedCore "knownReserveExpression! -> if { -271 => expressionOpcode! }" "collection reserve opcode"
+Assert-Matches $typedOrdinaryFunction 'false => knownReserveExpression!\s+-271 => collectionStorageOpcode!' "ordinary function collection reserve opcode default"
+Assert-Matches $typedOrdinaryFunction 'true => knownReserveExpression!\s+flowOpcode => collectionStorageOpcode!' "ordinary function collection storage uses the resolved opcode"
+Assert-Contains $typedOrdinaryFunction 'knownReserveExpression! -> if { collectionStorageOpcode! => expressionOpcode! }' "ordinary function collection storage opcode reaches the expression"
 Assert-Contains $typedCore 'if { -275 => opcode! }' "compiler stream take opcode"
 Assert-Contains $typedCore 'if { -276 => opcode! }' "compiler stream skip opcode"
 Assert-Contains $typedCore 'expressionStreamSliceOpcode => expressionOpcode!' "function stream-slice identity"
@@ -1379,11 +1470,16 @@ Assert-Contains $coreCalls 'E18 rejects mutable bindings and E19 rejects' "seman
 Assert-Contains $coreCalls 'capture -> writeCaptureAbiType(context, state)' "parallel capture environment uses the shared capture ABI"
 Assert-Matches $coreCalls '(?s)writeCaptureAbiType binding:.*?binding -> captureUsesBorrowAbi\(context, state\).*?"ptr" -> print.*?binding -> writeMaterializedValueAbiType\(context, state\)' "shared capture ABI preserves borrow pointers and value carriers"
 Assert-Contains $coreCalls 'CaptureValueRequest { callerIndex: ownerIndex, callIndex: parallelIndex, interpolationIndex: -1, bindingIndex: captureBindingIndex, captureIndex: captureIndex! } -> writeCaptureArgumentValue(context, state)' "parallel scalar and readonly-reference captures use shared value transport"
-Assert-Matches $text '(?s)emitCodegenFunction functionIndex:.*?usesAes and \(functionIndex -> isAes128EncryptBlockFunction\(context, state\)\)\s+-> if \{ functionIndex -> emitAes128FunctionSet\(context, state\) -> return \}\s+functionIndex -> emitFunction\(context, state\)' "shared function emission chooses AES specialization before ordinary body"
-Assert-MatchCount $text 'groups.functions\[index!\] -> emitCodegenFunction\(context, state, usesAes\)' 1 "logical module emits ordered functions through shared dispatch"
-Assert-Matches $text '(?s)emitCodegenModule groupIndex:.*?groups.starts\[groupIndex\] => first\s+first \+ groups.lengths\[groupIndex\] => end\s+first => index!\s+index! < end -> while \{\s+groups.functions\[index!\] -> emitCodegenFunction\(context, state, usesAes\) => functionEnd\s+index! \+ 1 => index!' "logical module bounds keep AES and ordinary functions in one serial unit"
+$cryptoDispatch = '(?s)emitCodegenFunction functionIndex:[^\n]+crypto: CpuCryptoFeatures[^\n]+\{\s+' +
+    'crypto\.aes and \(functionIndex -> isAes128EncryptBlockFunction\(context, state\)\)\s+-> if \{ functionIndex -> emitAes128FunctionSet\(context, state\) -> return \}\s+' +
+    'crypto\.ghash and \(functionIndex -> isGHashMultiplyFunction\(context, state\)\)\s+-> if \{ functionIndex -> emitGHashFunctionSet\(context, state\) -> return \}\s+' +
+    'crypto\.sha256 and \(functionIndex -> isSha256CompressFunction\(context, state\)\)\s+-> if \{ functionIndex -> emitSha256FunctionSet\(context, state\) -> return \}\s+' +
+    'functionIndex -> emitFunction\(context, state\)'
+Assert-Matches $text $cryptoDispatch "shared function emission selects AES, GHASH, and SHA-256 before the ordinary body"
+Assert-MatchCount $text 'groups\.functions\[index!\] -> emitCodegenFunction\(context, state, crypto\)' 1 "logical module emits ordered functions through shared dispatch"
+Assert-Matches $text '(?s)emitCodegenModule groupIndex:.*?groups\.starts\[groupIndex\] => first\s+first \+ groups\.lengths\[groupIndex\] => end\s+first => index!\s+index! < end -> while \{\s+groups\.functions\[index!\] -> emitCodegenFunction\(context, state, crypto\) => functionEnd\s+index! \+ 1 => index!' "logical module bounds keep crypto and ordinary functions in one serial unit"
 Assert-NotMatches $text '(?s)emitCodegenModule groupIndex:(?:(?!\nemitCoreWithEntry).)*?-> parallel' "logical module function bodies remain serial"
-Assert-Matches $text '(?s)moduleIndices! -> parallel groupIndex \{\s+groupIndex -> emitCodegenModule\(groups, context, state, usesAes128Specialization, streamed\)\s+\} => moduleEmissionEnds\s+streamed -> if \{ context -> beginPreparedCodegenBoundary\(2\)' "parallel dispatch owns whole logical modules before the entry boundary"
+Assert-Matches $text '(?s)groups\.functions -> cpuCryptoFeatures\(context, state\) => crypto.*?moduleIndices! -> parallel groupIndex \{\s+groupIndex -> emitCodegenModule\(groups, context, state, crypto, streamed\)\s+\} => moduleEmissionEnds\s+streamed -> if \{ context -> beginPreparedCodegenBoundary\(2\)' "parallel dispatch shares CPU crypto features and owns whole logical modules before the entry boundary"
 Assert-NotContains $text 'emitSelectedFunction' "function-emission callbacks do not add the crashing scalar-selection capture"
 Assert-Contains $text 'parallelCallbackCapture -> writeCaptureAbiType(context, state)' "parallel callback load uses the shared capture ABI"
 Assert-Contains $text 'parallelCallbackArgument -> writeCaptureAbiType(context, state)' "parallel callback argument uses the shared capture ABI"
@@ -1720,8 +1816,8 @@ Assert-Contains $stage2Verifier '-Fixture $stage1SeedLightFixtures' "Stage2 seed
 Assert-Matches $stage2Verifier '(?s)\$stage1SeedCanaryFixtures = @\(\s*"1201-parallel-move-parameter"\s*"1398-selfhost-borrowed-enum-payload-lifetime"\s*"1403-selfhost-fresh-directory-payload-cleanup"\s*"1451-dictionary-absent-instance-result"\s*"1452-each-call-result-record-type"\s*"1453-each-push-return-alias"\s*"1480-direct-repeat-readonly-slice"\s*"1481-resolved-call-early-return-cleanup"\s*"1482-signed-unary-contexts"\s*"1497-narrow-integer-parameter-print"\s*"1496-wide-integer-array-flow-context"\s*\)' "Stage2 seed fails early for incompatible enum payload cleanup or dictionary insertion capability"
 Assert-Matches $stage2Verifier '(?s)-Label "stage1-seed-canary".*?-Fixture \$stage1SeedCanaryFixtures.*?-Jobs \$Stage2BuildJobs.*?if \(\$LASTEXITCODE -ne 0\) \{ exit \$LASTEXITCODE \}.*?-Label "stage1-seed-heavy".*?-MinimumCompilerJobs \$Stage2BuildJobs.*?-Label "stage1-seed"' "Stage2 seed canary gates the full-budget heavy partition and cache-compatible light partition"
 Assert-Contains $stage2Verifier 'verify-native-exact-fixture-batch.ps1' "Stage2 seed exact uses bounded parallel verification"
-Assert-Matches $stage2Verifier '(?s)-Compiler \$stage2Path `\s+-Label "stage2" `\s+-LlvmRoot' "Windows Stage2 consumes the complete authoritative native-exact fixture plan"
-Assert-Matches $stage3Verifier '(?s)-Compiler \$exactGeneration\.Compiler `\s+-Label \$exactGeneration\.Name `\s+-LlvmRoot' "Windows Stage2/Stage3 consume the complete authoritative native-exact fixture plan"
+Assert-Matches $stage2Verifier '(?s)-Compiler \$stage2Path `\s+-Label "stage2" `\s+-CompilerLinkBridgeProof \$CompilerLinkBridgeProof `\s+-LlvmRoot' "Windows Stage2 consumes the complete authoritative native-exact fixture plan"
+Assert-Matches $stage3Verifier '(?s)-Compiler \$exactGeneration\.Compiler `\s+-Label \$exactGeneration\.Name `\s+-CompilerLinkBridgeProof \$CompilerLinkBridgeProof `\s+-LlvmRoot' "Windows Stage2/Stage3 consume the complete authoritative native-exact fixture plan"
 Assert-Contains $grammar 'ControlFlowExpressionStatement | BlockFunctionCallStatement | ExpressionStatement' "block-function statements precede committing general expressions"
 Assert-Contains $grammar ') NewLine* lookahead(Arrow))* (NewLine* Arrow notKeyword("if") notKeyword("unless") notKeyword("while")' "self-host block callback preserves value-flow prefixes and rejects while control"
 $blockCallbackRule = ($grammar -split "`n" | Where-Object { $_.StartsWith('rule BlockFunctionCallStatement = ') }) -join "`n"
@@ -1841,13 +1937,15 @@ Assert-Contains $foundation "childTypeMatches!" "block result control requires e
 Assert-Contains $coreCalls "directBlockResultControl == nodeIndex" "block-contained control value-use integration"
 Assert-Contains $coreCalls "resolved! -> directBlockResultControlIndex(regionIndex" "region result consumes the direct block control merge"
 Assert-Contains $coreCalls "nodeIndex -> controlResultShapeComplete(0, context, state)" "control result materialization requires a complete nested shape"
-Assert-Contains $foundation "sourceModule -> emitterContext.directEachRoleSourceIr(node.symbol, context)" "direct iteration interpolation delegates owner identity"
-Assert-Contains $emitterContext "eachCandidate.opcode -> typedIr.isDirectIterationOpcode" "shared direct iteration owner classifier"
-Assert-Contains $foundation "node -> directEachRoleTypeId(sourceModule, context, state)" "direct each-role interpolation type integration"
+Assert-Contains $foundation "sourceModule -> emitterContext.directEachRoleOwner(node.symbol, lexicalUseIndex, context)" "direct iteration interpolation resolves the owner at the lexical use"
+Assert-Matches $emitterContext 'candidate\.kind == 6 and \(candidate\.opcode -> typedIr\.isDirectIterationOpcode\)\s+and candidate\.sourceModule == sourceModule and candidate\.astNode == role\.astNode' "shared direct iteration owner requires the same source and lexical role"
+Assert-Contains $foundation "node -> directEachRoleTypeId(sourceModule, beforeIndex, context, state)" "direct each-role interpolation type integration"
 Assert-Contains $foundation "plannedStreamPipeline(context, state)) < 0" "direct each-role exclusion of planned stream terminals"
-Assert-Contains $foundation '"%each_role_m$(sourceModule)_s$(node.symbol)" -> print' "direct collection each-role alias value"
-Assert-Contains $processRuntime "not hasCloseDeclaration" "Linux process close declaration ownership"
-Assert-Contains $textContext "or needsSocketRuntime" "Linux shared close declaration detection"
+Assert-Contains $foundation '"%each_role_m$(sourceModule)_s$(node.symbol)_loop$(roleOwner -> valueNameId(state))" -> print' "direct collection each-role value is tied to its lexical loop"
+Assert-Contains $foundation '"%each_role_m$(sourceModule)_s$(node.symbol)_at$(beforeIndex)" -> print' "async direct iteration role is tied to its materialized use"
+Assert-NotContains $processRuntime 'declare i32 @close(i32)' "Linux process runtime relies on the shared close declaration"
+Assert-Matches $sharedLlvmRuntime 'public emitLinuxSharedDeclarations[^\r\n]*\{\s*needsClose -> if \{ "declare i32 @close\(i32\)" -> println \}' "Linux shared runtime owns the close declaration"
+Assert-Matches $textContext 'llvmRuntime\.emitLinuxSharedDeclarations\(\s*capturesParallelOutput or needsSocketRuntime or needsMouseEventsRuntime\s+or needsProcessRuntime or needsOwnedFileRuntime or needsSourceTextRuntime\s+or needsMappedBytesRuntime or runtimeModule! >= 0,' "Linux shared close declaration covers its target runtime users"
 Assert-Matches $textContext 'needsOwnedFileRuntime or needsSourceTextRuntime or needsProcessRuntime or runtimeModule! >= 0\s*-> if \{\s*"declare dllimport ptr @CreateFileA' "Windows process CreateFile declaration closure"
 Assert-Contains $receiverMetadataFixture '"""' "raw multiline embedded Sollang source fixture"
 Assert-Contains $receiverMetadataFixture "struct EnvironmentChange {" "natural embedded Sollang source body"
@@ -1872,7 +1970,7 @@ Assert-Contains $functions 'expressionIndex -> emitFoldExpression(functionIndex,
 Assert-Contains $entryExpressions 'entryExpressionIndex -> emitFoldExpression(functionIndex, entryEnd, entryOrder, context, state)' "entry fold uses the shared emitter"
 Assert-Matches $functions '(?s)emitFoldExpression expressionIndex:.*?typeIds.materializedReadTypeId\(foldStorageTypeId\) => foldReadTypeId.*?context.types\[foldReadTypeId\].kind == 2 or context.types\[foldReadTypeId\].kind == 4 => foldSourceIsView.*?foldSourceIsView.*?ptr, i64' "shared fold emitter materializes fixed-array view carriers"
 Assert-Contains $emitterDiagnostics "value-generic function '`$valueGenericName' requires a fixed array input" "selfhost value-generic fixed-array-required diagnostic"
-Assert-Contains $emitterDiagnostics '"; $(valueGenericLength!)] but received [" -> print' "selfhost value-generic fixed-array-size diagnostic"
+Assert-Contains $emitterDiagnostics '"; $valueGenericLength] but received [" -> print' "selfhost value-generic fixed-array-size diagnostic"
 Assert-Contains $semanticContext 'current -> typeIds.inheritsChildOwnedStorage -> if {' "aggregate ownership delegates canonical recursive element classification"
 Assert-Contains $semanticContext 'current -> typeIds.hasDirectOwnedStorage' "aggregate ownership checks direct storage before child traversal"
 Assert-Contains $typeIds 'type.kind == 3 or type.kind == 4 or type.kind == 5' "canonical ownership classifies fixed-array storage directly"
@@ -1880,8 +1978,7 @@ Assert-Contains $typeIds 'or (type.kind == 7 and type.origin == 4 and (type.symb
 Assert-Contains $semanticContext "current.first >= 0 -> if { pending! -> push(current.first) }" "fixed-array element ownership is traversed"
 Assert-Contains $semanticOwnership 'prepared -> semanticContext.typeContainsOwnedStorage(types, typeId)' "ownership analysis uses the canonical semantic ownership query"
 Assert-Contains $typed 'prepared -> semanticContext.typeContainsOwnedStorage(types, value.typeId)' "Typed IR moves use the canonical semantic ownership query"
-Assert-Contains $semanticOwnership 'not referenceBorrowUsedAfterMutation! -> if {' "E23 index/call mutation falls back to field-sensitive carrier liveness"
-Assert-Matches $semanticOwnership '(?s)referenceBindingUsedAfterIndexSite\(typed, referenceBindingIndex!, referenceMutationIndex\) => referenceBorrowUsedAfterMutation!.*?not referenceBorrowUsedAfterMutation! -> if \{.*?borrowedBindingPathUsedAfterSite\(typed, referenceBindingIndex!, referenceMutationIndex, referenceBindingCarrierType!, terminatingControls, referenceLoan.path, referenceViewTypes!, callFunctionIndex.irIndex\) => referenceBorrowUsedAfterMutation!' "E23 follows exact live payload loan paths after carrier direct use"
+Assert-Matches $semanticOwnership 'prepared -> liveBorrowedBindingAfterSite\(typed, referenceBindingIndex!, referenceMutationIndex, referenceBindingCarrierType!, terminatingControls, referenceLoan\.path, referenceViewTypes!, callFunctionIndex\.irIndex\) => liveReference!\s+liveReference! < 0 and \(referenceMutation\.kind == 6 or referenceMutation\.kind == 24 or referenceTakeIr >= 0\)\s+and \(referenceLoan\.path -> len\) == 0\s+and \(prepared -> referenceBindingUsedAfterIndexSite\(typed, referenceBindingIndex!, referenceMutationIndex\)\)\s+-> if \{ referenceBindingIndex! => liveReference! \}' "E23 follows the exact payload loan and only uses whole-binding liveness for an empty loan path"
 Assert-Contains $storedArrayReferenceDiagnostic "`$result.ExitCode -ne 1" "stored-array E23 validator rejects abnormal compiler termination"
 Assert-Contains $storedArrayReferenceDiagnostic "`$matches.Count -ne 1" "stored-array E23 validator requires exactly one source diagnostic"
 Assert-Contains $storedArrayReferenceDiagnostic 'S052|compiler-integrity defect|^target (datalayout|triple)' "stored-array E23 validator rejects late backend failure"
@@ -1924,16 +2021,17 @@ Assert-Contains $emitterDiagnostics "enumExhaustivenessDiagnosticCount" "enum ex
 Assert-Contains $emitterDiagnostics "right operand of '" "actionable logical operand diagnostic"
 Assert-Contains $emitterDiagnostics 'semantic error at $(location.line):$(location.column):' "shared semantic diagnostic prefix retains source coordinates"
 Assert-Contains $emitterDiagnostics "non-exhaustive enum when; missing " "canonical enum exhaustiveness diagnostic names missing variants"
-Assert-Contains $semanticDiagnostics "public missingEnumVariants" "enum coverage is computed from semantic source facts"
+Assert-Contains $semanticDiagnostics "public enumSelectionDiagnostics prepared: ref semanticContext.SemanticSnapshot" "enum coverage is computed from semantic source facts"
 Assert-Contains $emitterContext "public missingEnumVariants: [semanticDiagnostics.MissingEnumVariant; ~]" "enum renderer receives semantic coverage facts"
-Assert-Matches $textContext 'semanticDiagnostics\.missingEnumVariants\(recursiveTypes!\) => missingEnumVariants\s+prepared -> lowerPreparedIr' "enum coverage is fixed before Typed IR lowering"
+Assert-Matches $textContext 'prepared -> semanticDiagnostics\.enumSelectionDiagnostics\(recursiveTypes!\) => enumSelections\s+prepared -> lowerPreparedIr' "enum coverage is fixed before Typed IR lowering"
+Assert-Contains $textContext 'missingEnumVariants: enumSelections.missing' "the emitter keeps the precomputed missing enum variants"
 Assert-Contains $semanticParityDiagnostic 'logical-and-flow-result' "logical operand parity fixture"
 Assert-Contains $semanticParityDiagnostic '1546-logical-flow-bool' "logical Bool flow positive fixture"
 Assert-Contains $semanticParityDiagnostic 'enum-non-exhaustive' "enum exhaustiveness parity fixture"
 Assert-Contains $stage2Verifier 'verify-selfhost-semantic-parity-diagnostics.ps1' "Stage2 semantic parity gate"
 Assert-Contains $stage3Verifier 'verify-selfhost-semantic-parity-diagnostics.ps1' "Stage3 semantic parity gate"
 Assert-Contains $semanticOwnership "and ownedEscapeParent.operand1 == ownedEscapeChild!" "container value operand ownership boundary"
-Assert-Matches $semanticOwnership 'ownedEscapeParent\.kind == 6\s*-> if \{\s*false => ownershipPreserved!' "ordinary call result ownership-origin boundary"
+Assert-Matches $semanticOwnership 'ownedEscapeParent\.kind == 6\s*-> if \{\s*ownedEscapeParent\.flags / 524288 % 2 == 1\s+and ownedEscapeParent\.operand0 == ownedEscapeChild!\s+and typed\[ownedEscapeChild!\]\.kind == 12\s+-> if \{[^}]*true => reachesOwnedFlowAggregate![^}]*\}\s*false => ownershipPreserved!' "ordinary call results have their own ownership origin, with an explicit flow-aggregate edge"
 Assert-Contains $semanticOwnership "and (prepared -> semanticTypeContainsOwnedStorageCached(types, fields, ownedStorageByType!, ownedEscapeParent.typeId))" "owned-only aggregate escape uses the cached canonical query"
 Assert-Contains $semanticOwnership "and (prepared -> semanticTypeContainsOwnedStorageCached(types, fields, ownedStorageByType!, typed[partialMove.memberIr].typeId))" "owned-only partial-move uses the cached canonical query"
 Assert-Contains $borrowedOwnedFixture "borrowed-push-blocked=" "selfhost borrowed container-store regression"
@@ -2166,7 +2264,9 @@ Assert-Contains $stage1GenerationSchema '"focusedExpectedPath": {' "Stage1 gener
 Assert-Contains $stage1GenerationSchema '"focusedExpectedSha256": {' "Stage1 generation focused expected hash provenance"
 Assert-Contains $incrementalVerifier 'focusedFixtureRootSha256 = @($fixtureRoots | ForEach-Object {' "incremental generation records exact focused root hashes"
 Assert-Contains $incrementalVerifier 'focusedFixtureFingerprint = $fixtureHash' "incremental generation records expanded focused source fingerprint"
-Assert-Contains $incrementalVerifier 'focusedExpectedSha256 = (Get-FileHash -LiteralPath $expectedPath -Algorithm SHA256).Hash' "incremental generation records focused expected hash"
+Assert-Contains $incrementalVerifier 'focusedExpectedSha256 = $expectedHash' "incremental generation records focused expected hash"
+Assert-Contains $incrementalVerifier '(Get-FileHash -LiteralPath $expectedPath -Algorithm SHA256).Hash -cne $expectedHash' "incremental generation rejects focused expected output drift"
+Assert-Contains $incrementalVerifier '(Get-ContentFingerprint $fixturePaths) -cne $fixtureHash' "incremental generation rejects focused source drift"
 Assert-Contains $directOwnedFieldBindingContract '"id": "P3"' "C341 fixed-storage direct-binding copy positive"
 Assert-Contains $directOwnedFieldBindingContract '"source": "examples/regression/1746-fixed-field-direct-binding-copy.slg"' "C341 fixed-storage source-reuse fixture"
 Assert-Contains $directOwnedFieldBindingContract '"id": "N2B"' "C341 symmetric child-after-parent overlap negative"
@@ -2194,8 +2294,14 @@ Assert-Contains $verificationProcessExitRace 'live-to-exited snapshots and no ch
 Assert-Contains $emitContextClosureVerifier 'missing=[' "EmitContext constructor closure failure identity"
 Assert-Contains $emitContextClosureContract 'missing=\[second\]' "EmitContext constructor missing-field negative control"
 Assert-Matches $stage3Verifier '(?s)verify-emit-context-constructor-closure\.ps1.*?verify-selfhost-compiler-contracts\.ps1' "Stage3 checks EmitContext constructor closure before compiler contracts"
-& $verificationProcessContractPath
-& $verificationProcessExitRacePath -Iterations 3
+if ($IsWindows -and $CompilerStagePreflight) {
+    Invoke-StageProcessContracts -ProcessContract $verificationProcessContractPath `
+        -ExitRaceContract $verificationProcessExitRacePath `
+        -ReceiptPath (Join-Path $RepositoryRoot 'artifacts/example-tests/selfhost-stage-process-contracts.json')
+} else {
+    & $verificationProcessContractPath
+    & $verificationProcessExitRacePath -Iterations 3
+}
 & $emitContextClosureContractPath -RepositoryRoot $RepositoryRoot
 & $profileSchemaContractPath
 & $compilerEmissionProfileContractPath
@@ -2230,7 +2336,7 @@ Assert-Matches $textOutputRuntime '(?s)public emitWasmTextRuntime.*?%data_status
 Assert-Matches $textOutputRuntime '(?s)public emitWasmTextRuntime.*?%ok = phi i1 \[ %data_ok, %entry \], \[ %combined, %write_newline \].*?%previous = load i1, ptr %ok_state, align 1\s+%next = and i1 %previous, %ok\s+store i1 %next, ptr %ok_state, align 1' "WASM print failures remain sticky"
 Assert-Contains $textOutputRuntime "declare i32 @sollang_browser_eprint(ptr, i32)" "WASM stderr host boundary"
 Assert-Contains $textOutputRuntime "define internal void @sollang_runtime_eprint" "WASM stderr runtime helper"
-Assert-Contains $directCallClosure "sollang_runtime_[-a-zA-Z`$._0-9]+" "target-runtime direct-call closure"
+Assert-Contains $directCallClosure '(?:runtime|fn_sys_runtime)_[-a-zA-Z$._0-9]+' "target-runtime direct-call closure"
 Assert-Contains $incrementalVerifier 'verify-selfhost-compiler-contracts.ps1' "pre-build compiler contract gate"
 Assert-Contains $incrementalVerifier 'format-authoritative-slg.ps1") -Check' "incremental pre-emission authoritative format gate"
 $eachCallResultGateCount = ([regex]::Matches($incrementalVerifier, 'verify-each-call-result-source-selection\.ps1')).Count
@@ -2244,7 +2350,7 @@ Assert-Contains $incrementalVerifier 'verify-llvm-direct-call-closure.ps1' "focu
 Assert-Contains $incrementalVerifier '. (Join-Path $PSScriptRoot "verification-process.ps1")' "shared bounded verification process helper"
 Assert-Contains $incrementalVerifier '[int]$CompilerTimeoutMilliseconds = 3600000' "measured bounded selfhost compiler emission default"
 Assert-Contains $nativeExactFixtureVerifier '[ValidateRange(1000, 180000)][int]$TimeoutMilliseconds = 180000' "native exact fixture measured timeout default"
-Assert-MatchCount $nativeExactFixtureVerifier '-TimeoutMilliseconds \(Get-NativeExactRemainingCaseMilliseconds\)' 8 "native exact fixture timeout routing"
+Assert-MatchCount $nativeExactFixtureVerifier '-TimeoutMilliseconds \(Get-NativeExactRemainingCaseMilliseconds\)' 12 "native exact fixture timeout routing"
 Assert-Contains $nativeExactFixtureBatchVerifier '[ValidateRange(1000, 180000)][int]$TimeoutMilliseconds = 180000' "native exact batch measured timeout default"
 Assert-Matches $nativeExactFixtureBatchVerifier '(?s)\$caseParameters = \[ordered\]@\{.*?TimeoutMilliseconds=\$using:TimeoutMilliseconds.*?\$transcript = Invoke-NativeExactBudgetedFixture -VerifierPath \$using:verifierPath -Parameters \$caseParameters' "native exact batch timeout routing"
 $sharedTimeoutDefaults = ([regex]::Matches($verificationProcess, '\[int\]\$TimeoutMilliseconds = 3600000')).Count
@@ -2294,7 +2400,10 @@ Assert-Matches $coreCalls 'resolved! >= 0\s+and resolved! < \(context\.ir -> len
 Assert-Contains $coreCalls 'resolved! >= 0 and resolved! < (context.ir -> len) => commonArmRootOpen!' "missing enum arm result sentinel guard"
 Assert-Contains $textOutputRuntime '%redirected_offset = phi i32' "self-host Windows redirected stdout short-write loop"
 Assert-Contains $textOutputRuntime '%console_offset = phi i32' "self-host Windows console stdout short-write loop"
-Assert-MatchCount $textOutputRuntime '%succeeded = icmp ne i32 %ok, 0' 5 "self-host stdout chunk, flush and direct-write failure gates"
+Assert-Matches $textOutputRuntime '%succeeded = icmp ne i32 %ok, 0\s+br i1 %succeeded, label %advance, label %failure' "self-host stdout chunk stops at a failed write"
+Assert-Matches $textOutputRuntime '%succeeded = icmp ne i32 %ok, 0\s+br i1 %succeeded, label %clear, label %failure' "self-host stdout flush clears its buffer only after success"
+Assert-MatchCount $textOutputRuntime '%succeeded = icmp ne i32 %ok, 0\s+br i1 %succeeded, label %direct_done, label %direct_failure' 2 "self-host low-level stdout and stderr direct-write failure gates"
+Assert-Matches $textOutputRuntime '%direct_succeeded = icmp ne i32 %direct_ok, 0\s+br i1 %direct_succeeded, label %done, label %failure\s+failure:\s+call void @llvm\.trap\(\)' "self-host buffered stdout traps on a failed direct write"
 Assert-Matches $textOutputRuntime '(?s)%ok = call i32 @sollang_write_stream_chunk.*?%succeeded = icmp ne i32 %ok, 0.*?br i1 %succeeded, label %advance, label %failure' "shared stream chunk writer propagates failure before advancing"
 Assert-Contains $managedWindowsProcessRuntime '%redirected_offset = phi i32' "managed Windows redirected stdout short-write loop"
 Assert-Contains $managedWindowsProcessRuntime '%console_offset = phi i32' "managed Windows console stdout short-write loop"
@@ -2315,7 +2424,7 @@ if ($sourceWorkerGoldenProbeOffset -lt 0 -or $sourceWorkerGoldenProbeOffset -gt 
 Assert-NotContains $stage2Verifier '--update-expected' "Stage2 verification never mutates golden output"
 Assert-Contains $typedValueAliases 'sealLateValueAliasTypes nodes: mut [TypedIrNode; ~], prepared: ref semanticContext.SemanticSnapshot -> Unit' "late value alias type sealing helper"
 Assert-Contains $typedValueAliases 'sealLateResolvedCallResultTypes nodes: mut [TypedIrNode; ~]' "late resolved call result type sealing helper"
-Assert-Contains $typedValueAliases 'mayRefreshValueAlias binding: ref TypedIrNode, value: ref TypedIrNode -> Bool' "canonical value alias no-downgrade authority"
+Assert-Contains $typedValueAliases 'mayRefreshValueAlias binding: ref TypedIrNode, value: ref TypedIrNode, types: ref [typeIds.SemanticType; ~] -> Bool' "canonical value alias no-downgrade authority"
 Assert-Contains $typedValueAliases 'canonicalMutableBindingBySymbol![canonicalMutableGlobalSymbol]' "linear exact-symbol mutable rebind type index"
 Assert-Contains $typedValueAliases 'nodes[nodes[binding!.operand0].operand0].operand0 == bindingIndex!' "mutable rebind authority is limited to an exact self-referential Result cycle"
 Assert-Contains $typedFunctionLowering 'sealLateGrowablePushCollisions results: mut [TypedIrNode; ~]' "late growable push collision recovery helper"
@@ -2323,7 +2432,7 @@ Assert-Contains $typedFunctionLowering 'arm.kind == 19 -> if { arm.nextOperand =
 Assert-Contains $typedFunctionLowering 'types[growablePushReceiverTypeId!].kind == 3' "late push collision recovery requires a canonical growable-array receiver"
 Assert-Contains $typedFunctionLowering 'resolvedFlowIntrinsicOpcode(prepared, growablePush!.sourceModule, growablePush!.astNode)' "late push collision recovery preserves selected callee identity"
 Assert-Contains $typedResolvedContextFinalize 'nodes -> sealLateGrowablePushCollisions(prepared, frozenRecursiveSemanticTypes)' "late push collision recovery follows final nominal member sealing"
-Assert-Contains $typedResolvedContextNormalize 'postIndexBinding! -> mayRefreshValueAlias(postIndexBindingValue)' "post-index value alias no-downgrade gate"
+Assert-Contains $typedResolvedContextNormalize 'postIndexBinding! -> mayRefreshValueAlias(postIndexBindingValue, frozenRecursiveSemanticTypes)' "post-index value alias no-downgrade gate"
 Assert-MatchCount $typedResolvedContextFinalize 'nodes -> sealLateResolvedCallResultTypes' 4 "bounded late resolved call result type sealing rounds"
 Assert-Matches $typedFunctionLowering 'finalProjectedMethod!\.opcode == -1\s+or finalProjectedMethod!\.opcode == -225\s+or finalProjectedMethod!\.opcode == -226\s+or finalProjectedMethod!\.opcode == -215\s+or finalProjectedMethod!\.opcode == -230' "provisional path and generic trait opcode final declaration resolution"
 Assert-MatchCount $typedCore 'nodes -> sealPathRuntimeOpcodes\(prepared\)' 3 "path opcode identity validation checkpoints"
@@ -2333,7 +2442,8 @@ Assert-Matches $typedValueAliases '(?s)sealLateResultPropagations nodes: mut \[T
 Assert-MatchCount $typedResolvedContextFinalize 'nodes -> sealLateValueAliasTypes' 12 "Result producers, projected-control aliases, and final arithmetic reads seal after propagation"
 Assert-Contains $lateTypeSealingVerifier 'scripts\contracts\late-type-sealing.sources.txt' "late type sealing uses one authoritative focused source manifest"
 Assert-Contains $lateTypeSealingVerifier 'verify-source-manifest-closure.ps1' "late type sealing rejects an incomplete focused source closure before compilation"
-Assert-Contains $lateTypeSealingVerifier '$compileOutput$compileErrors' "late type sealing failure reports stdout diagnostics as well as stderr"
+Assert-Contains $lateTypeSealingVerifier 'Invoke-VerificationProcessToFile' "late type sealing uses the bounded emission helper"
+Assert-Contains $verificationProcess '$details = ($standardError + $standardOutput).Trim()' "late type sealing failure reports stdout diagnostics as well as stderr"
 Assert-Contains $invariants 'context.ir[node.operand0].kind == 17' "immutable binding read type invariant classification"
 Assert-Contains $invariants 'node.opcode == -1 or node.opcode == -215 or node.opcode == -230' "ordinary and provisional path unresolved call identity invariant"
 Assert-Contains $invariantDiagnostics 'compiler verification failure V010: immutable value binding read disagrees with its canonical binding' "immutable binding read type mismatch compiler diagnostic"
@@ -2347,7 +2457,8 @@ Assert-Contains $invariantDiagnostics 'do not rewrite the valid `when` expressio
 Assert-Contains $invariants 'and context.ir[node.operand0].typeOrigin == 1' "Unit value binding canonical initializer origin invariant"
 Assert-Contains $invariants 'and context.ir[node.operand0].typeSymbol == 0' "Unit value binding canonical initializer symbol invariant"
 Assert-Contains $invariants 'if { 54 => code! }' "Unit value binding pre-LLVM invariant"
-Assert-Contains $invariantDiagnostics 'sollang compiler error S054: cannot bind a unit value' "Unit value binding actionable diagnostic"
+Assert-Contains $invariantDiagnostics 'context -> diagnostics.emitUnitBindingDiagnostic(node)' "Unit value binding uses the shared semantic diagnostic"
+Assert-Matches $emitterDiagnostics 'emitInitializerSemanticPrefixAtOffset\(binding\.sourceModule, binding\.astNode, offset!\)\s+"cannot bind a unit value; remove the binding when only effects are needed, or make every continuing branch end in a concrete value of the same type" -> println' "Unit value binding identifies the source and matches the managed diagnostic"
 Assert-Matches $typedResolvedContextFinalize '(?s)settleLateFinalFunctionControlResults.*?candidate\.kind == 18.*?candidate\.kind == 27.*?candidate\.kind == 33.*?candidate\.kind == 34.*?ancestorNode\.kind == 19.*?candidateStart > selectedStart!.*?selectedResult! => functionBody!\.operand0' "late function result convergence selects only the latest top-level type-compatible control"
 Assert-Contains $typedResolvedContextFinalize 'nodes -> settleLateFinalFunctionControlResults(prepared)' "late function result convergence runs after final control typing"
 Assert-Contains $typedResolvedContextFinalize 'sealFinalFunctionReturnAncestors nodes:' "final implicit return ancestor authority"
@@ -2363,7 +2474,6 @@ Assert-Contains $functionReturns 'expressionEmitted[returnValueIndex! - expressi
 Assert-Contains $functionReturns 'preScheduledReturnCandidate.parent != function.operand0' "nested same-type argument still permits scheduler replacement"
 Assert-Contains $coreCalls 'aggregateWrapper.operand0 => resolved!' "transparent aggregate wrapper exact direct value authority"
 Assert-Contains $coreCalls 'aggregateWrapper -> sameCanonicalIrType(directAggregateValue)' "transparent aggregate wrapper exact canonical type guard"
-Assert-Contains $invariantDiagnostics 'remove the binding when only effects are needed' "Unit value binding effect-only repair guidance"
 Assert-Contains $containers 'sollang compiler verification failure V007: while value request escaped canonical Typed IR bounds' "while value writer reports invalid producer edges before indexing"
 Assert-Contains $coreCalls 'referencePlaceRootBindingForEmission' "captured readonly projection root resolver"
 Assert-Contains $coreCalls 'capturedRoot.sourceModule == context.ir[rootRead!].sourceModule' "captured readonly root source identity"
@@ -2405,7 +2515,7 @@ if ($linuxCharacterLiteralSeedGate -lt 0 -or $linuxLateArraySeedGate -lt 0 -or $
 Assert-Contains $linuxStage2 '-Fixture "1731-character-literals"' "Linux character-literal seed capability fixture"
 Assert-Contains $linuxStage2 '-CompilerHost windows' "Linux Stage1 seed exact gate declares its Windows compiler host"
 Assert-Contains $linuxStage2 '-CompilationMode raw-llvm' "Linux Stage1 seed exact gate uses the explicit raw Linux LLVM path"
-Assert-Contains $linuxStage2 '-AdditionalSource $compilerRuntimeSources' "Linux Stage1 seed exact gate includes its runtime source closure"
+Assert-Contains $linuxStage2 '-Manifest $manifestPath -SourcePath $stageInputs.StandardLibrarySources' "Linux Stage2 checks the compiler and standard library source closure"
 Assert-Contains $exampleRunner 'FAIL reusable native sollangc bootstrap emitted a warning or note' "native bootstrap warning and note zero gate"
 Assert-Contains $exampleRunner 'CompilerDiagnosticAssertions.Verify(build.Stdout, build.Stderr, exactCompilerStderr' "example compiler invokes the shared exact diagnostic gate"
 Assert-Contains $managedCompilerDiagnosticAssertions 'unexpected Sollang compiler warning or note' "shared example compiler warning and note zero gate"
@@ -2413,8 +2523,12 @@ Assert-Contains $managedCompilerDiagnosticAssertions '(?m)^(?:warning S|note N)\
 Assert-Contains $stage2Verifier 'verify-llvm-direct-call-closure.ps1' "Stage2 LLVM direct-call closure gate"
 Assert-Contains $stage2Verifier 'selfhost-stage2-runtime-intrinsic-abi-separation.slg' "Stage2 runtime intrinsic ABI separation source"
 Assert-Contains $stage2Verifier 'stage-2 classified a bodyless runtime intrinsic as a foreign native-library call target' "Stage2 runtime intrinsic ABI separation gate"
-Assert-Contains $stage2Verifier '$windowsRuntimeLibraries = @("-lshell32", "-lbcrypt", "-lws2_32")' "Stage2 Windows runtime link contract"
-Assert-MatchCount $stage2Verifier '@windowsRuntimeLibraries' 7 "Stage2 runtime and compiler link-contract use"
+$stageWindowsLinker = [IO.File]::ReadAllText((Join-Path $RepositoryRoot 'scripts/selfhost-windows-llvm-link.ps1'))
+Assert-Contains $stageWindowsLinker '$LinkPlan.Bridge, ''link'', $LinkPlan.Compiler, $LinkPlan.CompilerSha256' "stage Windows production-link command"
+Assert-Contains $stageWindowsLinker '[IO.File]::Move($candidate, $ExecutablePath, $true)' "stage Windows link replacement after success"
+Assert-MatchCount $stage2Verifier '(?m)^\s*Invoke-SelfhostWindowsLlvmLink -LinkPlan \$windowsLlvmLink' 9 "Stage2 runtime and compiler production links"
+Assert-MatchCount $stage3Verifier '(?m)^\s*Invoke-SelfhostWindowsLlvmLink -LinkPlan \$windowsLlvmLink' 1 "Stage3 compiler production link"
+Assert-NotMatches ($stage2Verifier + $stage3Verifier) '(?m)^\s*& \$clangPath -Wno-override-module' "stage Windows raw LLVM links use the production-link bridge"
 Assert-Contains $stage2Verifier 'Assert-InputFingerprintStable' "Stage2 promotion input-stability gate"
 Assert-Contains $stage2Verifier 'verify-selfhost-owned-block-result-diagnostics.ps1' "Stage2 E27 parity gate"
 Assert-Contains $stage2Verifier 'verify-selfhost-unresolved-call-diagnostic.ps1' "Stage2 unresolved-call negative-control gate"
@@ -2456,7 +2570,7 @@ Assert-Contains $stage2Verifier 'verify-native-process-child-lifecycle.ps1' "Sta
 Assert-Contains $stage2Verifier 'verify-native-quic-endpoint-ownership.ps1' "Stage2 partial move and QUIC Endpoint routing gate"
 Assert-Contains $stage2Verifier 'Wait-VerificationProcess' "Stage2 bounded subprocess gate"
 Assert-NotMatches $stage2Verifier '\.WaitForExit\(\s*\)' "Stage2 unbounded subprocess wait"
-Assert-Matches $stage2Verifier '(?s)\$stage2WasRebuilt = \$true.*?verify-native-set-intrinsics\.ps1.*?\$stage2Llvm = ' "Stage2 Set gate runs before later candidate inspection"
+Assert-Matches $stage2Verifier '(?ms)\$stage2WasRebuilt = \$true.*?^& \(Join-Path \$PSScriptRoot "verify-native-set-intrinsics\.ps1"\).*?^& \(Join-Path \$PSScriptRoot "verify-selfhost-parallel-callback-llvm\.ps1"\)' "Stage2 Set gate runs before later candidate inspection"
 Assert-Contains $stage3Verifier 'verify-selfhost-compiler-contracts.ps1' "Stage3 pre-build compiler contract gate"
 Assert-Contains $stage3Verifier 'format-authoritative-slg.ps1") -Check' "Stage3 pre-emission authoritative format gate"
 Assert-Contains $stage3Verifier 'verify-llvm-direct-call-closure.ps1' "Stage3 LLVM direct-call closure gate"
@@ -2476,8 +2590,9 @@ Assert-Contains $stage3SeedProvenanceContract 'path escapes the repository' "Sta
 Assert-Contains $stage3Verifier 'verify-selfhost-owned-block-result-diagnostics.ps1' "Stage3 E27 parity gate"
 Assert-Contains $stage3Verifier 'verify-selfhost-unresolved-call-diagnostic.ps1' "Stage3 unresolved-call negative-control gate"
 Assert-Contains $stage3Verifier 'verify-selfhost-result-propagation-diagnostics.ps1' "Stage3 Result propagation owner diagnostic gate"
-Assert-Contains $stage3Verifier 'Name = "stage2"; Path = $stage2Path' "Stage3 Stage2 unresolved-call diagnostic parity"
-Assert-Contains $stage3Verifier 'Name = "stage3"; Path = $stage3Path' "Stage3 candidate unresolved-call diagnostic parity"
+Assert-Contains $stage3Verifier 'Name = "stage2"; Compiler = $stage2Path' "Stage3 retains Stage2 execution when executable identities differ"
+Assert-Contains $stage3Verifier 'Name = "stage3"; Compiler = $stage3Path' "Stage3 always verifies the candidate executable"
+Assert-Contains $stage3Verifier 'foreach ($diagnosticCompiler in $executionGenerations)' "Stage3 unresolved-call diagnostics follow the common execution plan"
 Assert-Contains $stage3Verifier '-Label $diagnosticCompiler.Name' "Stage3 unresolved-call generation label"
 Assert-Contains $linuxStage2 'verify-selfhost-unresolved-call-diagnostic.ps1' "Linux Stage2 unresolved-call negative-control gate"
 Assert-Contains $linuxStage2 'verify-selfhost-result-propagation-diagnostics.ps1' "Linux Stage2 Result propagation owner diagnostic gate"
@@ -2489,8 +2604,9 @@ Assert-Contains $linuxStage3 'verify-selfhost-unresolved-call-diagnostic.ps1' "L
 Assert-Contains $linuxStage3 'verify-selfhost-result-propagation-diagnostics.ps1' "Linux Stage3 Result propagation owner diagnostic gate"
 Assert-MatchCount $linuxStage3 'verify-selfhost-trait-ownership-diagnostics\.ps1' 1 "Linux Stage3 fixed-point trait signature diagnostic loop"
 Assert-Contains $linuxStage3 '-Fixture $traitContractFixtures' "Linux Stage3 focused trait signature selection"
-Assert-Contains $linuxStage3 'Name = "linux-stage2"; Path = $stage2Path' "Linux Stage3 Stage2 unresolved-call diagnostic parity"
-Assert-Contains $linuxStage3 'Name = "linux-stage3"; Path = $stage3Path' "Linux Stage3 candidate unresolved-call diagnostic parity"
+Assert-Contains $linuxStage3 '$commonExecution = Get-LinuxStageCommonExecution -Stage2Path $stage2Path -Stage3Path $stage3Path' "Linux Stage3 binds exact Stage2 and Stage3 compiler identities for common diagnostics"
+Assert-Matches $stageArtifactReceipt 'if \(-not \$shared\) \{\s*\[pscustomobject\]@\{ Name = ''linux-stage2''; Compiler = \$Stage2Path \}\s*\}\s*\[pscustomobject\]@\{ Name = ''linux-stage3''; Compiler = \$Stage3Path \}' "Linux diagnostic execution keeps both distinct compiler products"
+Assert-Matches $linuxStage3 'foreach \(\$diagnosticCompiler in \$commonExecution\.Generations\) \{\s*& \(Join-Path \$PSScriptRoot "verify-selfhost-unresolved-call-diagnostic\.ps1"\) `\s*-Compiler \$diagnosticCompiler\.Compiler `\s*-Label \$diagnosticCompiler\.Name' "Linux unresolved-call diagnostics execute on the selected compiler products"
 Assert-Contains $traitOwnershipDiagnosticVerifier "[ValidateSet('windows', 'linux')]" "trait diagnostics explicit target contract"
 Assert-Contains $traitOwnershipDiagnosticVerifier "Convert-ToTraitDiagnosticWslPath" "trait diagnostics WSL path boundary"
 Assert-Contains $traitOwnershipDiagnosticVerifier "@('-d', `$Distribution, '--'" "trait diagnostics WSL compiler execution"
@@ -2592,8 +2708,11 @@ Assert-Contains $stage2Verifier 'verify-native-mutable-parameter-indexing-batch.
 Assert-Contains $stage3Verifier 'verify-native-mutable-parameter-indexing-batch.ps1' "Windows Stage2/Stage3 bounded checked-index batch"
 Assert-Contains $linuxStage2 'verify-native-mutable-parameter-indexing-batch.ps1' "Linux Stage2 bounded checked-index batch"
 Assert-Contains $linuxStage3 'verify-native-mutable-parameter-indexing-batch.ps1' "Linux Stage2/Stage3 bounded checked-index batch"
-Assert-Contains $linuxStage2 'verify-native-exact-fixture-batch.ps1' "Linux Stage2 exact 1184 through 1189 batch"
-Assert-Contains $linuxStage3 'verify-native-exact-fixture-batch.ps1' "Linux Stage3 exact 1184 through 1189 batch"
+Assert-Matches $linuxStage2 'linux-stage-exact-fixtures\.ps1"\) `\s*-Compiler \$stage2Path `\s*-Label "linux-stage2"' "Linux Stage2 uses the shared exact fixture batch"
+Assert-Matches $linuxStage3 'linux-stage-exact-fixtures\.ps1"\) `\s*-Compiler \$stage3Path `\s*-Label "linux-stage3"' "Linux Stage3 uses the shared exact fixture batch"
+Assert-Contains $linuxStageExactFixtures '$batch = Join-Path $PSScriptRoot ''verify-native-exact-fixture-batch.ps1''' "Linux exact fixture wrapper locates the authoritative batch"
+Assert-Contains $linuxStageExactFixtures '$fixtures = @($fixtureParameter.DefaultValue.SafeGetValue())' "Linux exact fixture wrapper uses the authoritative batch case list"
+Assert-Matches $linuxStageExactFixtures '(?m)^& \$batch -Compiler \$Compiler -Label \$Label -Platform linux[^\r\n]+\r?\n[^\r\n]+\r?\n[^\r\n]+-Fixture \$fixtures' "Linux exact fixture wrapper executes that case list with the selected compiler"
 Assert-Contains $linuxStage2 'verify-verification-process-contract.ps1' "Linux Stage2 WSL pipe-capture preflight"
 Assert-Contains $linuxStage3 'verify-verification-process-contract.ps1' "Linux Stage3 WSL pipe-capture preflight"
 Assert-Contains $nativeSocketTimeoutVerifier '1142-socket-timeout-instance.slg' "socket-timeout fixture source"
@@ -2713,8 +2832,9 @@ Assert-Contains $nativeExactFixtureVerifier 'Invoke-VerificationProcessCapture `
 Assert-Contains $nativeExactFixtureVerifier '[ValidateSet("", "windows", "linux")][string]$CompilerHost' "native exact explicit compiler host"
 Assert-Contains $nativeExactFixtureVerifier '[ValidateSet("native-build", "raw-llvm")][string]$CompilationMode' "native exact explicit compilation mode"
 Assert-Contains $nativeExactFixtureVerifier 'native-build requires CompilerHost to match Platform' "native exact rejects cross-host native linking"
-Assert-Contains $nativeExactFixtureVerifier 'raw-llvm currently requires CompilerHost windows and Platform linux' "native exact limits raw cross-emission to the supported host and target"
-Assert-Contains $nativeExactFixtureVerifier '@("linux", "--jobs", $jobText) + $sourcePaths' "native exact Windows seed emits Linux LLVM without unsupported cross-target CLI linking"
+Assert-Contains $nativeExactFixtureVerifier 'raw-llvm requires CompilerHost windows' "native exact limits raw emission to the supported host"
+Assert-Contains $nativeExactFixtureVerifier 'Windows raw-llvm requires a native compiler and a compiler link bridge proof' "direct Windows LLVM keeps the production link proof"
+Assert-Contains $nativeExactFixtureVerifier '@("linux-stdlib", $stdlibPath, "--jobs", $jobText) + $sourcePaths' "native exact Windows seed emits Linux LLVM with the standard library root"
 Assert-Contains $nativeExactFixtureVerifier '"--target=x86_64-unknown-linux-gnu", "-c", $llvmPath' "native exact Windows seed cross-compiles a Linux object"
 Assert-Contains $nativeExactFixtureVerifier '"-d", $Distribution, "--", "gcc"' "native exact Windows seed links the Linux object inside WSL"
 Assert-Contains $nativeExactFixtureVerifier '"-pthread", "-o"' "native exact Linux raw link includes the runtime thread dependency"
@@ -2728,7 +2848,7 @@ Assert-Contains $nativeExactFixtureVerifier 'Assert-NativeExactLlvmContracts -Ll
 Assert-Contains $nativeExactFixtureVerifier 'Assert-NativeExactCompilerDiagnostics -Stdout $build.Stdout -Stderr $build.Stderr' "native exact invokes the shared diagnostic gate"
 Assert-Contains $nativeExactSharedContracts '(?m)^(?:warning S|note N)\d+\b' "native exact shared warning and note zero gate"
 Assert-Contains $nativeExactFixtureVerifier 'Test-NativeExactFixtureReceipt `' "native exact cache requires current input and output identities"
-Assert-Contains $nativeExactFixtureVerifier 'cached artifacts authenticated and exact execution revalidated' "native exact cache still executes the verified binary"
+Assert-Contains $nativeExactFixtureVerifier 'cached artifacts authenticated and prior exact execution reused' "native exact reuses verified runtime results"
 Assert-Contains $nativeExactFixtureVerifier 'Get-CurrentWindowsExactInputFingerprint' "native exact rechecks inputs before reuse or publication"
 Assert-Contains $nativeExactFixtureVerifier 'Publish-NativeExactFixtureReceipt `' "native exact publishes output and input receipts after execution"
 Assert-Matches $nativeExactFixtureVerifier '(?s)if \(-not \$reuseVerifiedArtifacts\) \{.*?verify-llvm-direct-call-closure\.ps1.*?Invoke-VerificationProcessCapture.*?\$run = if.*?Publish-NativeExactFixtureReceipt' "native exact receipt publication follows build, LLVM validation, and execution"
@@ -2738,8 +2858,9 @@ Assert-Contains $nativeFormatVerifier 'native-format-multiline-parentheses-unfor
 Assert-Contains $nativeFormatVerifier 'native-format-multiline-parentheses-formatted.slg' "native multiline N002 formatter output"
 Assert-Contains $nativeFormatVerifier 'multiline control-parenthesis idempotence' "native multiline N002 formatter idempotence gate"
 Assert-Contains $interpolationReferenceFixture '"$(item -> entryNumber)" -> println' "interpolation readonly-reference call shape"
-Assert-Contains $interpolationReferenceSelfhostCounts '_arg0_ref = alloca %sollang\.struct' "interpolation readonly-reference entry slot contract"
-Assert-Contains $interpolationReferenceSelfhostCounts ("0`t" + 'call i32 @sollang_m[0-9]+_s[0-9]+\(ptr %v[0-9]+\)') "interpolation aggregate-as-pointer rejection contract"
+Assert-Contains $interpolationReferenceSelfhostCounts ' = alloca (?<type>%sollang\.struct\.' "interpolation readonly-reference entry slot contract"
+Assert-Contains $interpolationReferenceSelfhostCounts 'ptr \k<ref>_address\)' "interpolation call receives the address derived from the stored aggregate"
+Assert-Contains $interpolationReferenceSelfhostCounts ("0`t" + '(?m)^  %v\d+ = call i32 @sollang_fn_entryNumber\([^\r\n]*, ptr %v\d+\)') "interpolation aggregate-as-pointer rejection contract"
 Assert-Contains $interpolationReferenceSelfhostOrder 'store %sollang\.struct' "interpolation readonly-reference initialization order"
 Assert-Contains $nativeInterpolationReferenceVerifier '"--jobs", $Jobs.ToString' "interpolation-reference explicit compiler job budget"
 Assert-Contains $foundation 'interpolationCallArgumentNeedsReferenceSlot' "interpolation readonly-reference ABI classification"
@@ -2770,20 +2891,20 @@ Assert-Contains $nativeMutableParameterBatchVerifier '-Fixture $fixtureName' "ch
 Assert-Contains $nativeMutableParameterVerifier '$Fixture.selfhost.llvm.regex-counts.txt' "mutable-parameter freshness count contract routing"
 Assert-Contains $nativeMutableParameterVerifier '$Fixture.selfhost.llvm.ordered-regex.txt' "mutable-parameter freshness instruction-order contract routing"
 Assert-Contains $mutableParameterFixture 'documents[index] -> documentTextLength' "mutable-parameter freshness regression shape"
-Assert-Contains $mutableParameterSelfhostCounts '%callref[0-9]+_arg0_length = load i64, ptr %arg_mut_len_addr' "mutable-reference current-length contract"
-Assert-Contains $mutableParameterSelfhostCounts ("0`t" + '%callref[0-9]+_arg0_length = extractvalue') "mutable-reference stale-length rejection contract"
+Assert-Contains $mutableParameterSelfhostCounts '%callref[0-9]+_arg0_step0_length = load i64, ptr %arg_mut_len_addr' "mutable-reference current-length contract"
+Assert-Contains $mutableParameterSelfhostCounts ("0`t" + '%callref[0-9]+_arg0_step0_length = extractvalue') "mutable-reference stale-length rejection contract"
 Assert-Contains $mutableParameterSelfhostOrder '%v[0-9]+_in_bounds = icmp ult' "mutable value pre-load bounds contract"
 Assert-Contains $secondMutableParameterFixture 'dispatch offset: Int, documents: mut [Document; ~]' "second mutable-parameter freshness regression shape"
-Assert-Contains $secondMutableParameterSelfhostCounts '%callref[0-9]+_arg0_length = load i64, ptr %arg1_mut_len_addr' "second mutable-reference current-length contract"
-Assert-Contains $secondMutableParameterSelfhostCounts ("0`t" + '%callref[0-9]+_arg0_length = extractvalue') "second mutable-reference stale-length rejection contract"
+Assert-Contains $secondMutableParameterSelfhostCounts '%callref[0-9]+_arg0_step0_length = load i64, ptr %arg1_mut_len_addr' "second mutable-reference current-length contract"
+Assert-Contains $secondMutableParameterSelfhostCounts ("0`t" + '%callref[0-9]+_arg0_step0_length = extractvalue') "second mutable-reference stale-length rejection contract"
 Assert-Contains $secondMutableParameterSelfhostOrder '%v[0-9]+_in_bounds = icmp ult' "second mutable value pre-load bounds contract"
 Assert-Contains $controlRegionMutableParameterFixture 'enabled -> if' "control-region mutable-parameter freshness regression shape"
-Assert-Contains $controlRegionMutableParameterSelfhostCounts '%callref[0-9]+_arg0_length = load i64, ptr %arg_mut_len_addr' "control-region mutable-reference current-length contract"
-Assert-Contains $controlRegionMutableParameterSelfhostCounts ("0`t" + '%callref[0-9]+_arg0_length = extractvalue') "control-region mutable-reference stale-length rejection contract"
+Assert-Contains $controlRegionMutableParameterSelfhostCounts '%callref[0-9]+_arg0_step0_length = load i64, ptr %arg_mut_len_addr' "control-region mutable-reference current-length contract"
+Assert-Contains $controlRegionMutableParameterSelfhostCounts ("0`t" + '%callref[0-9]+_arg0_step0_length = extractvalue') "control-region mutable-reference stale-length rejection contract"
 Assert-Contains $controlRegionMutableParameterSelfhostOrder '%v[0-9]+_in_bounds = icmp ult' "control-region mutable value pre-load bounds contract"
 Assert-Contains $whileRegionMutableParameterFixture 'iteration! < (documents[index] -> documentTextLength)' "while-region mutable-parameter freshness regression shape"
 Assert-Contains $whileRegionMutableParameterSelfhostCounts '%while[0-9]+_v[0-9]+_length = load i64, ptr %arg_mut_len_addr' "while-region current-length contract"
-Assert-Contains $whileRegionMutableParameterSelfhostCounts ("0`t" + '%callref[0-9]+_arg0_length = extractvalue') "while-region mutable-reference stale-length rejection contract"
+Assert-Contains $whileRegionMutableParameterSelfhostCounts ("0`t" + '%callref[0-9]+_arg0_step0_length = extractvalue') "while-region mutable-reference stale-length rejection contract"
 Assert-Contains $whileRegionMutableParameterSelfhostOrder '%while[0-9]+_v[0-9]+_in_bounds = icmp ult' "while-region pre-load bounds contract"
 Assert-Contains $mutableParameterMatrixFixture 'dispatchSecond offset: Int, documents: mut [Document; ~]' "mutable-parameter matrix second-ordinal shape"
 Assert-Contains $mutableParameterMatrixFixture 'dispatchControl documents: mut [Document; ~], enabled: Bool' "mutable-parameter matrix control-region shape"
@@ -2843,11 +2964,11 @@ Assert-Contains $linuxStage2 'Assert-VerifiedStage3SeedProvenance' "Linux Stage2
 Assert-NotContains $linuxStage2 'dotnet run' "Linux Stage2 managed bootstrap"
 Assert-Contains $linuxStage2 'selfhost-stage2-linux.inputs.sha256' "Linux Stage2 content input fingerprint"
 Assert-Contains $linuxStage2 'selfhost-stage2-linux.outputs.sha256' "Linux Stage2 output artifact receipt"
-Assert-MatchCount $linuxStage2 '-AdditionalArtifacts\s+@\{\s*object\s*=' 6 "Linux Stage2 object receipt coverage"
+Assert-MatchCount $linuxStage2 '-AdditionalArtifacts\s+@\{\s*object\s*=' 5 "Linux Stage2 direct object receipt coverage"
 Assert-Contains $linuxStage2 'Get-CandidateArtifactPath' "Linux Stage2 candidate-only generation"
 Assert-Contains $linuxStage2 '[switch]$ResumeCandidate' "Linux Stage2 authenticated candidate resume option"
 Assert-Contains $linuxStage2 'RESUME receipt-bound Linux Stage2 candidate' "Linux Stage2 candidate resume path"
-Assert-Contains $linuxStage2 '-AdditionalArtifacts @{ object = $stage2CandidateObjectPath }' "Linux Stage2 resumed object receipt authentication"
+Assert-Matches $linuxStage2 '(?s)function Assert-LinuxStage2Candidate\s*\{\s*\$artifacts = @\{[^}]*AdditionalArtifacts = @\{ object = \$stage2CandidateObjectPath \}[^}]*\}\s*if \(-not \(Test-Stage2ArtifactReceipt @artifacts\)' "Linux Stage2 resumed object receipt authentication"
 Assert-Contains $linuxStage2 'Assert-InputFingerprintStable' "Linux Stage2 pre-promotion input stability"
 Assert-NotContains $linuxStage2 '.LastWriteTimeUtc' "Linux Stage2 timestamp cache authority"
 Assert-Contains $linuxStage2 'Wait-VerificationProcess' "Linux Stage2 bounded subprocess gate"
@@ -2897,9 +3018,9 @@ Assert-Contains $browserStage2ArtifactVerifier 'Test-Stage2ArtifactReceipt' "bro
 Assert-Contains $browserStage2ArtifactVerifier 'Get-BrowserStage2InputFingerprint' "browser artifact current input fingerprint verification"
 Assert-Contains $browserStage2ArtifactVerifier 'published browser compiler differs from the verified Stage2 artifact' "browser public artifact equality verification"
 Assert-Contains $browserStage2 'browser compiler artifact is missing, mutated, or stale' "browser compiler stale reuse fail-fast guidance"
-Assert-Contains $browserStage2 '(@("format", "--check") + $browserSources)' "browser compiler complete source-format gate"
+Assert-Contains $browserStage2 '($compilerLauncherArguments + @("format", "--check") + $compilerSources)' "browser compiler complete source-format gate"
 Assert-Contains $browserStage2 'verify-selfhost-stage3-artifacts.ps1' "browser compiler current native fixed-point preflight"
-Assert-Contains $browserStage2 '-Platform windows' "browser compiler Windows fixed-point platform"
+Assert-Contains $browserStage2 '-Platform $seedPlatform' "browser compiler fixed-point platform follows the selected host"
 Assert-Contains $browserStage2 '$AllowUnpromotedCandidate -ne $focusedMode' "focused browser candidate requires an explicit single-fixture mode"
 Assert-Contains $browserStage2 'Assert-BrowserCompilerOutputRoot' "browser compiler uses the shared output-scope boundary"
 Assert-Contains $browserOutputScope '$candidate.Equals($root' "browser output scope accepts the artifact root itself"
@@ -2932,7 +3053,10 @@ Assert-Contains $browserStage2 'examples\regression\diagnostics\return-outside-f
 Assert-Contains $emitterDiagnostics 'returnOutsideFunctionCount' "selfhost return-outside-function semantic gate"
 Assert-Contains $emitterDiagnostics "'return' is only valid inside a value or Unit function" "selfhost return-outside-function repair guidance"
 Assert-Contains $emitterDiagnostics 'resultPropagationOutsideResultFunctionCount' "selfhost Result propagation owner semantic gate"
-Assert-Contains $emitterDiagnostics "in main, match the Result explicitly with '-> when' and handle Ok/Err" "selfhost entry Result propagation repair guidance"
+Assert-Contains $emitterDiagnostics 'propagationIndex! -> emitResultPropagationOwnerMessage(context, propagation.sourceModule, propagationAst.start)' "selfhost entry Result propagation passes its original source offset to the diagnostic"
+Assert-Matches $emitterDiagnostics 'emitResultPropagationOwnerMessage[^\r\n]*\{\s*propagationIndex -> emitResultPropagationSemanticPrefix\(context\)' "shared Result propagation owner diagnostic emits the source prefix"
+Assert-Contains $emitterDiagnostics '"''?'' can only be used inside a function returning Result<T, E>" -> println' "Result propagation matches the managed function diagnostic"
+Assert-Contains $emitterDiagnostics '"''?'' can only be used inside a function returning Result<T, E>; in main, match the Result explicitly with ''-> when'' and handle Ok/Err" -> println' "Result propagation preserves the entry-point diagnostic guidance"
 Assert-Contains $resultPropagationDiagnosticVerifier 'result-propagation-in-entry.slg' "selfhost entry Result propagation negative fixture"
 Assert-Contains $resultPropagationDiagnosticVerifier 'compiler verification failure V006' "selfhost entry Result propagation invariant-cascade rejection"
 Assert-Contains $semanticContext 'calls.resolveModulesTypedPrepared(semanticSet, moduleIdentities, importEdges, resolvedImports, qualifiedResults)' "semantic context typed multi-fragment resolver reuses prepared module facts"
@@ -2965,10 +3089,16 @@ Assert-Contains $browserProgramRunner 'const copyLength = Math.min(previousLengt
 Assert-NotMatches $browserProgramRunner 'sollang_browser_realloc:\s*\(_pointer, length\)\s*=>\s*allocate\(length\)' "browser program discarding realloc"
 Assert-Contains $linuxStage2 'verify-llvm-direct-call-closure.ps1' "Linux Stage2 LLVM direct-call closure gate"
 Assert-Contains $linuxStage2 '854-set-key-only.selfhost.llvm.not-contains.txt' "Linux Stage2 Set intrinsic candidate gate"
+Assert-Contains $linuxStage2 '"linux-stdlib", $stdlibRoot, $setKeyOnlySource' "Linux Stage2 host Set standard-library source contract"
+Assert-Contains $linuxStage2 '"linux-stdlib", (Convert-ToWslPath $stdlibRoot), (Convert-ToWslPath $setKeyOnlySource)' "Linux Stage2 guest Set standard-library source contract"
 Assert-Contains $linuxStage3 'verify-llvm-direct-call-closure.ps1' "Linux Stage3 LLVM direct-call closure gate"
 Assert-Contains $linuxStage3 '854-set-key-only.selfhost.llvm.not-contains.txt' "Linux Stage3 Set intrinsic candidate gate"
 Assert-Contains $nativeBinaryVerifier 'verify-llvm-direct-call-closure.ps1' "native binary LLVM direct-call closure gate"
 Assert-Contains $nativeSetVerifier '854-set-key-only.selfhost.llvm.not-contains.txt' "native Set unresolved-sentinel negative contract"
+Assert-Contains $nativeSetVerifier '"windows-stdlib", ' "native Set standard-library source contract"
+Assert-Contains $nativeSetVerifier 'Invoke-SelfhostWindowsLlvmLink -LinkPlan $LinkPlan' "native Set production Windows linker"
+Assert-Contains $nativeSetVerifier 'Invoke-VerificationProcessToFile' "native Set bounded compiler emission"
+Assert-NotMatches $nativeSetVerifier '\s-Wait\b|\.WaitForExit\(\s*\)' "native Set unbounded subprocess wait"
 Assert-Contains $nativeSetVerifier 'verify-llvm-direct-call-closure.ps1' "native Set LLVM direct-call closure gate"
 Assert-Contains $nativeSetVerifier 'if (-not $?)' "PowerShell-native Set closure gate status"
 Assert-Contains $nativeQuicEndpointOwnershipVerifier 'verify-llvm-direct-call-closure.ps1' "native QUIC Endpoint ownership direct-call closure gate"
@@ -2982,7 +3112,7 @@ foreach ($quicOwnershipGate in @(
     Assert-Contains $quicOwnershipGate.Text '[native QUIC Endpoint ownership $completedCases/$totalCases] PASS' "$($quicOwnershipGate.Name) QUIC ownership live pass progress"
 }
 Assert-Contains $unresolvedCallDiagnosticVerifier 'unknown-value-flow-target.slg' "unresolved-call diagnostic fixture"
-Assert-Contains $unresolvedCallDiagnosticVerifier "unresolved call target 'println2'" "exact unresolved-call diagnostic"
+Assert-Contains $unresolvedCallDiagnosticVerifier "unknown value-flow target 'println2'" "exact unresolved-call diagnostic"
 Assert-Contains $unresolvedCallDiagnosticVerifier 'open-import-ambiguous.slg' "open-import ambiguity diagnostic fixture"
 Assert-Contains $unresolvedCallDiagnosticVerifier 'open-import-ambiguous.stderr.contains.txt' "open-import ambiguity expected guidance"
 Assert-Contains $unresolvedCallDiagnosticVerifier '[regex]::Matches' "single unresolved-call diagnostic gate"
@@ -2991,15 +3121,15 @@ Assert-Contains $unresolvedCallDiagnosticVerifier 'Invoke-VerificationProcessCap
 Assert-Contains $unresolvedCallDiagnosticVerifier '[ValidateSet("windows", "linux")]' "unresolved-call target contract"
 Assert-Contains $unresolvedCallDiagnosticVerifier '"-d", $Distribution, "--"' "unresolved-call WSL compiler execution"
 foreach ($boundedVerifier in @(
-    [ordered]@{ Name = "native Set"; Text = $nativeSetVerifier },
-    [ordered]@{ Name = "native binary"; Text = $nativeBinaryVerifier },
-    [ordered]@{ Name = "native source style"; Text = $nativeSourceStyleVerifier },
-    [ordered]@{ Name = "native format"; Text = $nativeFormatVerifier },
-    [ordered]@{ Name = "owned block diagnostic"; Text = $ownedBlockVerifier }
+    [ordered]@{ Name = "native binary"; Text = $nativeBinaryVerifier; Command = 'Invoke-VerificationProcessCapture' },
+    [ordered]@{ Name = "native source style"; Text = $nativeSourceStyleVerifier; Command = 'Invoke-VerificationProcessCapture' },
+    [ordered]@{ Name = "native format"; Text = $nativeFormatVerifier; Command = 'Wait-VerificationProcess' },
+    [ordered]@{ Name = "owned block diagnostic"; Text = $ownedBlockVerifier; Command = 'Invoke-VerificationProcessCapture' }
 )) {
-    Assert-Contains $boundedVerifier.Text 'Wait-VerificationProcess' "$($boundedVerifier.Name) bounded subprocess gate"
+    Assert-Contains $boundedVerifier.Text $boundedVerifier.Command "$($boundedVerifier.Name) bounded subprocess gate"
     Assert-NotMatches $boundedVerifier.Text '\s-Wait\b|\.WaitForExit\(\s*\)' "$($boundedVerifier.Name) unbounded subprocess wait"
 }
+Assert-Matches $verificationProcess '(?ms)^function Invoke-VerificationProcessCapture\s*\{(?:(?!^function ).)*?Wait-VerificationProcess\s+`\s*-Process \$process\s+`\s*-Description \$Description\s+`\s*-TimeoutMilliseconds \$TimeoutMilliseconds' "bounded capture forwards its timeout to the common process wait"
 Assert-NotMatches $stage3Verifier '(?m)^\s*&\s+\$stage3Path\s+build\b' "Stage3 direct unbounded compiler build"
 Assert-NotMatches $stage2Verifier '(?m)=\s*\(&\s+\$[A-Za-z][A-Za-z0-9]*Executable\b' "Stage2 direct unbounded fixture execution"
 Assert-NotMatches $stage3Verifier '(?m)=\s*\(&\s+\$[A-Za-z][A-Za-z0-9]*Executable\b' "Stage3 direct unbounded fixture execution"
@@ -3504,10 +3634,16 @@ if (-not $childFailureRejected) {
 
 $repositoryParameters = @{ RepositoryRoot = $RepositoryRoot }
 Invoke-CheckedContract -Name "verify-formal-exact-source-closures.ps1" -Parameters $repositoryParameters
+Invoke-CheckedContract -Name "test-project-stage-progress-projection.ps1" -Parameters $repositoryParameters
+Invoke-CheckedContract -Name "test-project-focused-gate-projection.ps1" -Parameters $repositoryParameters
+Invoke-CheckedContract -Name "test-llvm-emitter-split-abi-contract.ps1" -Parameters $repositoryParameters
+# Stage verification checks the live ledger and runs its own compiler fixtures.
+# The standalone audit also revalidates the historical interpolation records.
+Invoke-CheckedContract -Name "verify-project-progress.ps1" -Parameters @{
+    RepositoryRoot = $RepositoryRoot
+    ProjectionOnly = $CompilerStagePreflight
+}
 foreach ($name in @(
-    "test-project-focused-gate-projection.ps1"
-    "test-llvm-emitter-split-abi-contract.ps1"
-    "verify-project-progress.ps1"
     "verify-ai-slg-best-practices.ps1"
     "verify-process-child-try-wait-contract.ps1"
     "verify-process-child-kill-contract.ps1"
@@ -3521,7 +3657,10 @@ foreach ($name in @(
     "verify-struct-field-migration.ps1"
     "verify-uri-normalization-contract.ps1"
     "verify-expression-lowering-parity.ps1"
+    "verify-quic-stream-api-contract.ps1"
+    "verify-cpu-target-contract.ps1"
 )) {
+    if ($CompilerStagePreflight -and $name -ceq "verify-http-server-contract.ps1") { continue }
     Invoke-CheckedContract -Name $name -Parameters $repositoryParameters
 }
 Invoke-CheckedContract -Name "verify-native-exact-source-closure-contract.ps1"
@@ -3533,6 +3672,8 @@ foreach ($name in @(
     "verify-llvm-no-allocation-audit.ps1"
     "verify-portable-memory-io-contract.ps1"
 )) {
+    # Every formal stage runs the portable I/O contract directly with its library checks.
+    if ($CompilerStagePreflight -and $name -ceq "verify-portable-memory-io-contract.ps1") { continue }
     Invoke-CheckedContract -Name $name -Parameters $repositoryParameters
 }
 
@@ -3575,8 +3716,6 @@ if ([string]::IsNullOrWhiteSpace($LlvmEmitterSplitAbiOutputDirectory)) {
 foreach ($name in @(
     "verify-selfhost-llvm-function-diff.ps1"
     "verify-selfhost-stage3-seed-provenance.ps1"
-    "verify-quic-stream-api-contract.ps1"
-    "verify-cpu-target-contract.ps1"
 )) {
     Invoke-CheckedContract -Name $name -Parameters $repositoryParameters
 }

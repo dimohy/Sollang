@@ -40,6 +40,13 @@ Assert-Rejected { Assert-ProjectFocusedGateProjection $control.goal $control.led
 $control = New-Control
 $control.goal.currentFocusedGate.completed = 0
 Assert-Rejected { Assert-ProjectFocusedGateProjection $control.goal $control.ledger $control.history } 'PROJECT_CURRENT_FOCUSED_GATE_INVALID'
+$control = New-Control
+$unselectedGate = @($control.goal.focusedGates | Where-Object name -cne $control.ledger.currentFocusedGate)[0]
+$unselectedGate.status = 'changed-projected-status'
+Assert-Rejected { Assert-ProjectFocusedGateProjection $control.goal $control.ledger $control.history } "PROJECT_FOCUSED_GATE_ROW_CHANGED: $($unselectedGate.name) (status)"
+$control = New-Control
+$control.goal.focusedGates = @($control.goal.focusedGates | Where-Object name -cne $unselectedGate.name)
+Assert-Rejected { Assert-ProjectFocusedGateProjection $control.goal $control.ledger $control.history } 'PROJECT_FOCUSED_GATE_LIST_INVALID'
 $showPath = Join-Path $RepositoryRoot 'scripts/show-project-progress.ps1'
 $showAst = [Management.Automation.Language.Parser]::ParseFile($showPath, [ref]$tokens, [ref]$errors)
 if ($errors.Count) { throw 'Project progress renderer has syntax errors' }
@@ -54,4 +61,4 @@ foreach ($kind in @('missing', 'blank', 'non-string')) {
     else { $work.steps[0].label = 42 }
     Assert-Rejected { Assert-ProjectCurrentWorkStepLabels $work } 'PROJECT_CURRENT_STEP_LABEL_REQUIRED'
 }
-@{ status = 'passed'; completed = 10; total = 10; currentAndHistoricalScopesPreserved = $true; currentWorkLabelsChecked = $true } | ConvertTo-Json
+@{ status = 'passed'; completed = 12; total = 12; currentAndHistoricalScopesPreserved = $true; currentWorkLabelsChecked = $true } | ConvertTo-Json

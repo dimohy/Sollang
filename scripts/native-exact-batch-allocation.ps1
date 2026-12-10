@@ -52,7 +52,7 @@ function Get-NativeExactBatchAllocation {
         [ValidateRange(1, 64)][int]$MinimumCompilerJobs = 1,
         [string]$ExpectedSourcesRoot = (Join-Path (Split-Path $PSScriptRoot -Parent) "examples\regression\expected"),
         [System.Collections.IDictionary]$EstimatedCostByFixture,
-        [ValidateRange(2, 2147483647)][int]$HeavySourceThreshold = 42
+        [ValidateRange(2, 2147483647)][int]$HeavySourceThreshold = 40
     )
 
     if ($Fixture.Count -eq 0) {

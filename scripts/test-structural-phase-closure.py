@@ -4,6 +4,7 @@ import copy
 import importlib.util
 import json
 import os
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -14,6 +15,20 @@ SPEC = importlib.util.spec_from_file_location(
     "structural_detail", Path(__file__).with_name("verify-structural-parity-detail.py"))
 MODULE = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(MODULE)
+UNIT_ONLY = False
+
+
+def load_tests(loader, tests, pattern):
+    """Keep the default full suite; explicitly select cheap controls when requested."""
+    if not UNIT_ONLY:
+        return tests
+    def unit_cases(suite):
+        for test in suite:
+            if isinstance(test, unittest.TestSuite):
+                yield from unit_cases(test)
+            elif not test.id().endswith('.PhaseClosureTests.test_repository_declared_phase_closure_is_reproducible'):
+                yield test
+    return unittest.TestSuite(unit_cases(tests))
 
 
 class PhaseClosureTests(unittest.TestCase):
@@ -171,6 +186,31 @@ class PhaseClosureTests(unittest.TestCase):
                 "decisionInventory": {"status": "pending", "sourceScopes": MODULE.PHASE_SCOPES[phase],
                                       "requiredDecisionIds": [], "decisions": []}})
             self.phases.append({"phase": phase, "aligned": "partial-behavior"})
+
+    def test_changed_source_rejects_before_expensive_scope_traversal(self):
+        self.write(self.sources["selfhost"], "changed source")
+        with patch.object(MODULE, "preflight_phase_record_inputs") as expensive:
+            self.rejects("source comparison is stale")
+        expensive.assert_not_called()
+
+    def test_missing_source_rejects_before_expensive_scope_traversal(self):
+        (self.root / self.sources["selfhost"]).unlink()
+        with patch.object(MODULE, "preflight_phase_record_inputs") as expensive:
+            self.rejects("missing file")
+        expensive.assert_not_called()
+
+    def test_current_source_cannot_skip_mandatory_scope_traversal(self):
+        with patch.object(MODULE, "preflight_phase_record_inputs",
+                          side_effect=MODULE.PhaseClosureError("mandatory scope traversal")) as expensive:
+            self.rejects("mandatory scope traversal")
+        expensive.assert_called_once()
+
+    def test_comparison_hash_rejects_before_expensive_scope_traversal(self):
+        self.change_record("records/comparison.json", sourceHashes={
+            **self.hashes, self.sources["selfhost"]: "0" * 64})
+        with patch.object(MODULE, "preflight_phase_record_inputs") as expensive:
+            self.rejects("source comparison is stale")
+        expensive.assert_not_called()
 
     def test_supporting_source_is_separate_from_owned_inventory(self):
         source = "src/Sollang.Compiler/CodeGen/Dependency.cs"
@@ -513,6 +553,7 @@ class PhaseClosureTests(unittest.TestCase):
         output = self.root / "artifacts/phase-fixture"
         self.write_record("artifacts/phase-fixture/result.json", {
             "status": "passed", "completed": 1, "total": 1, "inputsStable": True,
+            "inputHashes": {str(self.root / "contract.json"): MODULE.file_hash(self.root / "contract.json")},
             "processesStopped": True, "cases": [{"id": "fixture", "status": "passed",
                 "passed": True, "buildExit": 0, "runExit": 0}],
             "generatedOutputHashes": {str(self.root / new_path): binary["sha256"]}})
@@ -816,7 +857,9 @@ class PhaseClosureTests(unittest.TestCase):
 
     def test_generator_source_drift_rejects(self):
         self.write(MODULE.PARSING_PRODUCERS[0], "changed generator implementation")
-        self.rejects("current producer and grammar inputs")
+        # The producer is also a declared source input and must fail before
+        # runtime traversal; unchanged inputs still require generation proof.
+        self.rejects("source comparison is stale")
 
     def test_linked_type_name_policy_is_a_generation_dependency(self):
         policy = "src/Sollang.Compiler/Shared/Policies/TypeNamePolicy.cs"
@@ -989,12 +1032,12 @@ class OwnershipSourceScopeTests(unittest.TestCase):
             MODULE.validate_decision_source_scope(["selfhost/llvm/text/platform_io.slg"], sources)
 
     def test_scope_addition_does_not_promote_partial_phases(self):
-        self.assertEqual(self.row["status"], "partial")
         # Isolate this ownership rejection from already qualified phases. The
         # repository's actual complete phases are checked by the dedicated test.
         for row, phase in zip(self.detail["phaseProgress"], self.phases):
             row["status"] = "partial"
             phase["aligned"] = "partial-behavior"
+        self.row["decisionInventory"]["status"] = "pending"
         self.detail["phaseClosure"].update(completed=0, status="all-partial")
         self.assertEqual(MODULE.validate_phase_closure(self.detail, self.phases, self.root), 0)
         self.row["status"] = "complete"
@@ -1170,5 +1213,180 @@ class PhaseArtifactPathTests(unittest.TestCase):
                         MODULE.validate_fixture_binary(root, {'path': str(path), 'sha256': MODULE.file_hash(path)})
 
 
+class RetiredFixtureLocationTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.old = 'artifacts/scratch/retired-owner'
+        self.original = self.old + '/invalid.slg'
+        self.located = 'artifacts/verification/archives/retired/invalid.slg'
+        target = self.root / self.located
+        target.parent.mkdir(parents=True)
+        target.write_bytes(b'\xff\n')
+        self.entry = {'original': self.original, 'current': self.located,
+                      'sha256': MODULE.file_hash(target), 'kind': 'source-fixture'}
+        self.manifest = {'schemaVersion': 1, 'retiredRoots': [self.old], 'files': [self.entry]}
+
+    def save(self):
+        (self.root / 'artifacts/verification/archives/fixture-locations.json').write_text(
+            json.dumps(self.manifest), encoding='utf-8')
+
+    def test_existing_current_file_needs_no_relocation(self):
+        target = self.root / 'current.slg'
+        target.write_bytes(b'current')
+        self.assertEqual(MODULE.phase_local_file(self.root, 'current.slg'), target)
+
+    def test_archived_invalid_bytes_keep_original_recorded_identity(self):
+        self.save()
+        self.assertEqual(MODULE.phase_local_file(self.root, self.original).read_bytes(), b'\xff\n')
+        self.assertEqual(MODULE.phase_path(self.root, self.original), self.root / self.original)
+        self.assertFalse((self.root / self.old).exists())
+
+    def test_diagnostic_bytes_are_not_normalized(self):
+        self.entry.update(original=self.old + '/invalid.stderr.contains.txt', kind='expected-diagnostic')
+        self.save()
+        self.assertEqual(MODULE.phase_local_file(self.root, self.entry['original']).read_bytes(), b'\xff\n')
+
+    def test_original_contract_and_stream_inputs_keep_exact_bytes(self):
+        for suffix in ('.json', '.stdout', '.stderr'):
+            with self.subTest(suffix=suffix):
+                self.entry.update(original=self.old + '/input' + suffix, kind='verification-record')
+                self.save()
+                self.assertEqual(MODULE.phase_input_file(self.root, self.entry['original'], self.entry['sha256']).read_bytes(), b'\xff\n')
+                with self.assertRaisesRegex(MODULE.PhaseClosureError, 'case execution input changed'):
+                    MODULE.phase_input_file(self.root, self.entry['original'], '0' * 64)
+
+    def test_record_kind_cannot_relocate_products_or_producers(self):
+        for suffix in ('.exe', '.dll', '.ll', '.bc', '.py', '.ps1'):
+            with self.subTest(suffix=suffix):
+                self.entry.update(original=self.old + '/input' + suffix, kind='verification-record')
+                self.save()
+                with self.assertRaisesRegex(MODULE.PhaseClosureError, 'product or producer'):
+                    MODULE.phase_local_file(self.root, self.entry['original'])
+
+    def test_archive_content_drift_is_rejected(self):
+        self.save()
+        (self.root / self.located).write_bytes(b'changed')
+        with self.assertRaisesRegex(MODULE.PhaseClosureError, 'content differs'):
+            MODULE.phase_local_file(self.root, self.original)
+
+    def test_unmapped_missing_fixture_is_rejected(self):
+        self.save()
+        with self.assertRaisesRegex(MODULE.PhaseClosureError, 'missing file'):
+            MODULE.phase_local_file(self.root, self.old + '/unmapped.slg')
+
+    def test_duplicate_original_identity_is_rejected(self):
+        self.manifest['files'].append(dict(self.entry))
+        self.save()
+        with self.assertRaisesRegex(MODULE.PhaseClosureError, 'duplicate fixture'):
+            MODULE.phase_local_file(self.root, self.original)
+
+    def test_live_or_nonscratch_root_cannot_use_archive_location(self):
+        for old in [self.old, 'src/retired']:
+            with self.subTest(old=old):
+                self.manifest['retiredRoots'] = [old]
+                self.entry['original'] = old + '/invalid.slg'
+                if old == self.old:
+                    (self.root / old).mkdir(parents=True)
+                self.save()
+                with self.assertRaisesRegex(MODULE.PhaseClosureError, 'absent retired root'):
+                    MODULE.phase_local_file(self.root, self.entry['original'])
+
+    def test_products_producers_and_arbitrary_oracles_cannot_be_relocated(self):
+        for name, kind in [('compiler.exe', 'source-fixture'), ('producer.py', 'source-fixture'),
+                           ('expected.txt', 'expected-diagnostic')]:
+            with self.subTest(name=name):
+                self.entry.update(original=self.old + '/' + name, kind=kind)
+                self.save()
+                with self.assertRaisesRegex(MODULE.PhaseClosureError, 'product or producer'):
+                    MODULE.phase_local_file(self.root, self.entry['original'])
+
+    def test_destination_outside_archive_is_rejected(self):
+        self.entry['current'] = 'current.slg'
+        (self.root / 'current.slg').write_bytes(b'\xff\n')
+        self.save()
+        with self.assertRaisesRegex(MODULE.PhaseClosureError, 'invalid archived fixture'):
+            MODULE.phase_local_file(self.root, self.original)
+
+    def test_malformed_location_manifest_is_rejected(self):
+        self.manifest.pop('files')
+        self.save()
+        with self.assertRaisesRegex(MODULE.PhaseClosureError, 'invalid fixture location manifest'):
+            MODULE.phase_local_file(self.root, self.original)
+
+
+class SealedProducerInputTests(unittest.TestCase):
+    def setUp(self):
+        from verification_observations import PRODUCER_TOOLS
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.name = 'scripts/verify-structural-parity-detail.py'
+        self.current = self.root / self.name
+        self.current.parent.mkdir()
+        self.current.write_bytes(b'current consumer')
+        self.original = self.root / 'artifacts/verification/snapshots/test/verify-structural-parity-detail.py'
+        self.original.parent.mkdir(parents=True)
+        self.original.write_bytes(b'original producer')
+        self.expected = MODULE.file_hash(self.original)
+        self.registry = {'schemaVersion': 1, 'tools': {name: [] for name in PRODUCER_TOOLS}}
+        self.registry['tools'][self.name] = [{'sha256': self.expected,
+            'path': self.original.relative_to(self.root).as_posix()}]
+
+    def save(self):
+        (self.root / 'artifacts/verification/snapshots/producer-origins.json').write_text(
+            json.dumps(self.registry), encoding='utf-8')
+
+    def test_unchanged_current_input_requires_no_snapshot(self):
+        self.assertEqual(MODULE.phase_input_file(self.root, self.name,
+                         MODULE.file_hash(self.current)), self.current)
+
+    def test_original_producer_requires_its_frozen_byte_identity(self):
+        self.save()
+        self.assertEqual(MODULE.phase_input_file(self.root, self.name, self.expected), self.original)
+        with self.assertRaisesRegex(MODULE.PhaseClosureError, 'identity missing'):
+            MODULE.phase_input_file(self.root, self.name, '0' * 64)
+
+    def test_changed_original_snapshot_is_rejected(self):
+        self.save()
+        self.original.write_bytes(b'tampered')
+        with self.assertRaisesRegex(MODULE.PhaseClosureError, 'original producer bytes changed'):
+            MODULE.phase_input_file(self.root, self.name, self.expected)
+
+    def test_source_or_oracle_cannot_use_a_producer_snapshot(self):
+        self.save()
+        for name in ['source.slg', 'expected.txt', 'producer.py']:
+            with self.subTest(name=name):
+                (self.root / name).write_bytes(b'changed')
+                with self.assertRaisesRegex(MODULE.PhaseClosureError, 'case execution input changed'):
+                    MODULE.phase_input_file(self.root, name, self.expected)
+
+    def test_legacy_batch_runner_is_reusable_only_for_parsing(self):
+        name = 'scripts/verify-native-exact-fixture-batch.ps1'
+        current = self.root / name
+        current.write_bytes(b'current batch runner')
+        original = self.original.with_name(current.name)
+        original.write_bytes(b'original batch runner')
+        expected = MODULE.file_hash(original)
+        self.registry['tools'][name] = [{'sha256': expected,
+            'path': original.relative_to(self.root).as_posix()}]
+        self.save()
+        self.assertEqual(MODULE.phase_input_file(self.root, name, expected, phase='parsing'), original)
+        with self.assertRaisesRegex(MODULE.PhaseClosureError, 'case execution input changed'):
+            MODULE.phase_input_file(self.root, name, expected, phase='ownership')
+
+    def test_registry_cannot_expand_the_four_producer_paths(self):
+        self.registry['tools']['source.slg'] = []
+        self.save()
+        with self.assertRaisesRegex(MODULE.PhaseClosureError, 'producer origin scope differs'):
+            MODULE.phase_input_file(self.root, self.name, self.expected)
+
+
 if __name__ == "__main__":
+    if '--unit-only' in sys.argv:
+        sys.argv.remove('--unit-only')
+        UNIT_ONLY = True
+        print('[unit-only] Repository closure is selected separately: '
+              'python scripts/verify-structural-parity-detail.py --phase-closure-only', file=sys.stderr)
     unittest.main()

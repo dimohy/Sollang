@@ -11,7 +11,6 @@ internal static class LlvmAssertions
     internal static (string Contains, string NotContains, string RegexCounts) SelectPaths(
         string expectedDirectory, string name, string target, bool managedProducer)
     {
-        var producer = managedProducer ? "csharp" : "slg";
         string PathFor(string suffix, string? family = null) => Path.Combine(expectedDirectory,
             name + (family is null ? "" : "." + family) + suffix);
         string Select(string suffix, string? family = null)
@@ -19,16 +18,20 @@ internal static class LlvmAssertions
             var targetPath = PathFor("." + target + suffix, family);
             return target == "linux-x64" && File.Exists(targetPath) ? targetPath : PathFor(suffix, family);
         }
-        var producerPaths = (Contains: Select(".llvm.contains.txt", producer),
-            NotContains: Select(".llvm.not-contains.txt", producer),
-            RegexCounts: Select(".llvm.regex-counts.txt", producer));
-        if (!File.Exists(producerPaths.Contains) && !File.Exists(producerPaths.NotContains)
-            && !File.Exists(producerPaths.RegexCounts))
-            return SelectCommonPaths(expectedDirectory, name, target);
-        if (!new[] { producerPaths.Contains, producerPaths.NotContains, producerPaths.RegexCounts }
-            .SelectMany(ReadAssertions).Any())
-            throw new InvalidDataException("Producer-specific LLVM assertions must not be empty.");
-        return producerPaths;
+        string[] families = managedProducer ? ["csharp"] : ["slg", "selfhost"];
+        foreach (var family in families)
+        {
+            var producerPaths = (Contains: Select(".llvm.contains.txt", family),
+                NotContains: Select(".llvm.not-contains.txt", family),
+                RegexCounts: Select(".llvm.regex-counts.txt", family));
+            string[] paths = [producerPaths.Contains, producerPaths.NotContains, producerPaths.RegexCounts];
+            if (!paths.Any(File.Exists))
+                continue;
+            if (!paths.SelectMany(ReadAssertions).Any())
+                throw new InvalidDataException("Producer-specific LLVM assertions must not be empty.");
+            return producerPaths;
+        }
+        return SelectCommonPaths(expectedDirectory, name, target);
     }
 
     internal static (string Contains, string NotContains, string RegexCounts) SelectCommonPaths(
@@ -57,12 +60,14 @@ internal static class LlvmAssertions
             return false;
         }
 
-        var llvm = NormalizeCollectionControlNames(NormalizeHeapAllocationNames(
-            NormalizeLlvmTypeIdentities(File.ReadAllText(llvmPath, Encoding.UTF8))));
+        var raw = File.ReadAllText(llvmPath, Encoding.UTF8);
+        var llvm = NormalizeCollectionControlNames(NormalizeHeapAllocationNames(NormalizeLlvmTypeIdentities(raw)));
+        var rawContains = UsesRawSelfhostAssertions(containsPath);
+        var rawNotContains = UsesRawSelfhostAssertions(notContainsPath);
         foreach (var expected in ReadAssertions(containsPath))
         {
-            var normalizedExpected = NormalizeLlvmTypeIdentities(expected);
-            if (!llvm.Contains(normalizedExpected, StringComparison.Ordinal))
+            var normalExpected = rawContains ? expected : NormalizeLlvmTypeIdentities(expected);
+            if (!(rawContains ? raw : llvm).Contains(normalExpected, StringComparison.Ordinal))
             {
                 error = $"LLVM does not contain '{expected}'";
                 return false;
@@ -71,8 +76,8 @@ internal static class LlvmAssertions
 
         foreach (var forbidden in ReadAssertions(notContainsPath))
         {
-            var normalizedForbidden = NormalizeLlvmTypeIdentities(forbidden);
-            if (llvm.Contains(normalizedForbidden, StringComparison.Ordinal))
+            var normalForbidden = rawNotContains ? forbidden : NormalizeLlvmTypeIdentities(forbidden);
+            if ((rawNotContains ? raw : llvm).Contains(normalForbidden, StringComparison.Ordinal))
             {
                 error = $"LLVM unexpectedly contains '{forbidden}'";
                 return false;
@@ -88,7 +93,10 @@ internal static class LlvmAssertions
             error = "Shared LLVM regex-count assertions must not be empty.";
             return false;
         }
-        foreach (var assertion in ReadAssertions(regexCountsPath).Concat(sharedAssertions))
+        var primaryLlvm = UsesRawSelfhostAssertions(regexCountsPath) ? raw : llvm;
+        var primary = ReadAssertions(regexCountsPath).Select(rule => (Rule: rule, Llvm: primaryLlvm));
+        var shared = sharedAssertions.Select(rule => (Rule: rule, Llvm: llvm));
+        foreach (var (assertion, candidate) in primary.Concat(shared))
         {
             var separator = assertion.IndexOf('\t');
             if (separator <= 0
@@ -100,7 +108,7 @@ internal static class LlvmAssertions
             }
             var pattern = assertion[(separator + 1)..];
             var actualCount = Regex.Matches(
-                llvm,
+                candidate,
                 pattern,
                 RegexOptions.CultureInvariant).Count;
             if (actualCount != expectedCount)
@@ -112,6 +120,13 @@ internal static class LlvmAssertions
 
         error = "";
         return true;
+    }
+
+    private static bool UsesRawSelfhostAssertions(string path)
+    {
+        var name = Path.GetFileName(path);
+        return name.Contains(".selfhost.llvm.", StringComparison.Ordinal)
+            || name.Contains(".selfhost.linux-x64.llvm.", StringComparison.Ordinal);
     }
 
     internal static string? SharedRegexCountsPath(string regexCountsPath)

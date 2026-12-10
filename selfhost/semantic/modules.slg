@@ -266,6 +266,18 @@ public identitiesAnalyzed package: analysis.PackageAnalysis -> [ModuleIdentity; 
 }
 
 
+# In a parsed import, the last identifier is the explicit alias or the
+# terminal component of the module path.
+public importAliasToken tokens: ref [syntax.SyntaxToken; ~], tokenStart: Int, declaration: ast.AstNode -> Int {
+    declaration.firstToken + declaration.tokenCount - 1 => index!
+    index! >= declaration.firstToken -> while {
+        tokens[tokenStart + index!].kind == grammar.tokenIdIdentifier()
+            -> if { index! -> return }
+        index! - 1 => index!
+    }
+    -1
+}
+
 public importsAnalyzed package: analysis.PackageAnalysis -> [ImportEdge; ~] {
     [ImportEdge; ~] => edges!
     package.sources -> len => sourceCount
@@ -282,8 +294,6 @@ public importsAnalyzed package: analysis.PackageAnalysis -> [ImportEdge; ~] {
                 UInt64(0) => targetHash!
                 UIntSize(0) => importStart!
                 UIntSize(0) => importLength!
-                -1 => aliasToken!
-                -1 => defaultAliasToken!
                 0 => pathIndex!
                 pathIndex! < nodeCount -> while {
                     package.nodes[sourceRange.astStart + pathIndex!] => pathNode
@@ -296,10 +306,6 @@ public importsAnalyzed package: analysis.PackageAnalysis -> [ImportEdge; ~] {
                             pathNode.firstToken + pathNode.tokenCount => importPathEnd
                             importPathToken! < importPathEnd -> while {
                                 package.tokens[sourceRange.tokenStart + importPathToken!] => token
-                                token.kind == grammar.tokenIdIdentifier()
-                                    -> if {
-                                        importPathToken! => defaultAliasToken!
-                                    }
                                 token.kind != grammar.triviaIdWhitespace() and token.kind != grammar.triviaIdComment()
                                     -> if {
                                         UIntSize(0) => importByte!
@@ -316,38 +322,13 @@ public importsAnalyzed package: analysis.PackageAnalysis -> [ImportEdge; ~] {
                             pathIndex! + 1 => pathIndex!
                         }
                 }
-                false => afterAs!
-                node.firstToken => importToken!
-                node.firstToken + node.tokenCount => importTokenEnd
-                importToken! < importTokenEnd -> while {
-                    package.tokens[sourceRange.tokenStart + importToken!] => token
-                    afterAs! -> if {
-                        token.kind == grammar.tokenIdIdentifier()
-                            -> if {
-                                importToken! => aliasToken!
-                                importTokenEnd => importToken!
-                            } else {
-                                importToken! + 1 => importToken!
-                            }
-                    } else {
-                        token.kind == grammar.tokenIdIdentifier()
-                            -> if {
-                                token.span.length == 2 -> if {
-                                    source -> byte(token.span.start) => asByte0
-                                    source -> byte(token.span.start + 1) => asByte1
-                                    asByte0 == 97 and asByte1 == 115 -> if { true => afterAs! }
-                                }
-                            }
-                        importToken! + 1 => importToken!
-                    }
-                }
-                aliasToken! < 0 -> if { defaultAliasToken! => aliasToken! }
+                package.tokens -> importAliasToken(sourceRange.tokenStart, node) => aliasToken
                 ImportEdge {
                     sourceModule: sourceIndex!
                     targetHash: targetHash!
                     pathStart: importStart!
                     pathLength: importLength!
-                    aliasToken: aliasToken!
+                    aliasToken: aliasToken
                 } => edge
                 edges! -> push(edge)
             }

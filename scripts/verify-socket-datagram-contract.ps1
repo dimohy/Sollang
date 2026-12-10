@@ -23,6 +23,7 @@ $linuxRuntime = Read-Authority "src/Sollang.Compiler/CodeGen/LinuxLlvmRuntimePla
 $selfhostRuntime = Read-Authority "selfhost/llvm/emitter/socket_runtime.slg"
 $selfhostEmitter = Read-Authority "selfhost/llvm/text/platform_io.slg"
 $linker = Read-Authority "src/Sollang.Compiler/Tooling/WindowsLinker.cs"
+$linkPolicy = Read-Authority "src/Sollang.Compiler/Shared/Policies/WindowsLinkPolicy.cs"
 
 Require $publicSocket "public struct Datagram {" "allocating datagram value"
 Require $publicSocket "public struct DatagramReceipt {" "caller-buffer datagram receipt"
@@ -43,7 +44,8 @@ if ([regex]::Matches($selfhostRuntime, 'ptr %endpoint, ptr %truncated\) #0').Cou
     throw "self-host Windows and Linux receive_from ABI must expose truncation output"
 }
 Require $selfhostEmitter '_socket_datagram_truncated_address' "self-host truncation output storage"
-Require $selfhostEmitter '_socket_datagram_receipt1, i1 %v$(request.callIndex)_socket_datagram_truncated, 2' "self-host receipt truncation field"
-Require $linker "            WSARecvFrom" "Windows WSARecvFrom linker export"
+Require $selfhostEmitter '_socket_datagram_receipt1, i1 %v$(request.callIndex -> valueNameId(state))_socket_datagram_truncated, 2' "self-host receipt truncation field"
+Require $linker 'WindowsLinkPolicy.ImportLibraries().Split' "Windows linker consumes the shared import policy"
+Require $linkPolicy ',WSARecvFrom,' "Windows WSARecvFrom linker export"
 
 Write-Host "[socket datagram] PASS explicit truncation on allocated and caller-buffer instance receives, Windows/Linux direct lowering, self-host parity, and linker export."

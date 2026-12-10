@@ -36,7 +36,7 @@ public enum Error {
 
 # Concrete IR function indexes are the owner keys. Several concrete functions
 # may retain the same source AST; they still receive distinct frame records.
-public build prepared: ref semanticContext.SemanticSnapshot, facts: ref expressionTypes.ExpressionTypeIdSet, ir: ref [typedIr.TypedIrNode; ~], pool: ref inlineFrames.Pool -> Result<Table, Error> {
+public build prepared: ref semanticContext.SemanticSnapshot, facts: ref expressionTypes.ExpressionTypeIdSet, ownedTypes: ref [Bool; ~], typeSizes: ref [Int; ~], ir: ref [typedIr.TypedIrNode; ~], pool: ref inlineFrames.Pool -> Result<Table, Error> {
     [Int; ~] => byFunction!
     [Int; ~] => next!
     [Int; ~] => first!
@@ -94,7 +94,7 @@ public build prepared: ref semanticContext.SemanticSnapshot, facts: ref expressi
                             Ok(units) {
                                 first![sourceModule!] => function!
                                 function! >= 0 -> while {
-                                    ir[function!].astNode -> callers.build(source, prepared, facts, sourceModule!, indexed, units, pool) -> when {
+                                    ir[function!].astNode -> callers.build(source, prepared, facts, ownedTypes, typeSizes, sourceModule!, indexed, units, pool) -> when {
                                         Err(_) { Error.InvalidCaller(function!) -> Result<Table, Error>.Err -> return }
                                         Ok(plan) {
                                             frames! -> len => byFunction![function!]
@@ -143,9 +143,9 @@ public frameForNode nodeIndex: Int, ir: ref [typedIr.TypedIrNode; ~], table: ref
 
 # Freeze the source-owned inline pool and caller table at the same final IR
 # boundary. The returned table owns its flattened data, not the temporary pool.
-public buildWithInlineFrames prepared: ref semanticContext.SemanticSnapshot, facts: ref expressionTypes.ExpressionTypeIdSet, ir: ref [typedIr.TypedIrNode; ~] -> Result<Table, Error> {
-    prepared -> inlineFrames.build(facts) -> when {
+public buildWithInlineFrames prepared: ref semanticContext.SemanticSnapshot, facts: ref expressionTypes.ExpressionTypeIdSet, ownedTypes: ref [Bool; ~], typeSizes: ref [Int; ~], ir: ref [typedIr.TypedIrNode; ~] -> Result<Table, Error> {
+    prepared -> inlineFrames.build(facts, ownedTypes, typeSizes) -> when {
         Err(_) { Error.InvalidInlinePool -> Result<Table, Error>.Err }
-        Ok(pool) { prepared -> build(facts, ir, pool) }
+        Ok(pool) { prepared -> build(facts, ownedTypes, typeSizes, ir, pool) }
     }
 }

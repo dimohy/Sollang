@@ -10,6 +10,7 @@ $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 $root = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
 . (Join-Path $PSScriptRoot 'verification-process.ps1')
+. (Join-Path $PSScriptRoot 'verification-compiler-build.ps1')
 $compilerPath = if ([IO.Path]::IsPathRooted($Compiler)) { [IO.Path]::GetFullPath($Compiler) } else { [IO.Path]::GetFullPath((Join-Path $root $Compiler)) }
 $output = if ([IO.Path]::IsPathRooted($OutputDirectory)) { [IO.Path]::GetFullPath($OutputDirectory) } else { [IO.Path]::GetFullPath((Join-Path $root $OutputDirectory)) }
 $fixture = Join-Path $root 'scripts/probes/socket-completion/l03-partial-send.slg'
@@ -17,7 +18,9 @@ $expectedPath = Join-Path $root 'scripts/probes/socket-completion/l03-partial-se
 $schemaPath = Join-Path $root 'scripts/contracts/socket-completion-l03-result.schema.json'
 $formatVerifier = Join-Path $root 'scripts/format-authoritative-slg.ps1'
 $closureVerifier = Join-Path $root 'scripts/verify-llvm-direct-call-closure.ps1'
-$inputs = @($PSCommandPath, $schemaPath, $formatVerifier, $closureVerifier, $fixture, $expectedPath,
+$inputs = @((Join-Path $PSScriptRoot 'verification-compiler-build.ps1'),
+    (Join-Path $PSScriptRoot 'contracts/verification-compiler-build.json'),
+    $PSCommandPath, $schemaPath, $formatVerifier, $closureVerifier, $fixture, $expectedPath,
     (Join-Path $root 'stdlib/std/net/socket.slg'), (Join-Path $root 'stdlib/sys/runtime/socket.slg'),
     (Join-Path $root 'src/Sollang.Compiler/CodeGen/LlvmEmitter.Socket.cs'),
     (Join-Path $root 'src/Sollang.Compiler/CodeGen/LinuxLlvmRuntimePlatform.cs'),
@@ -46,9 +49,10 @@ $formatExitCode = $null; $compileExitCode = $null; $compileDiagnosticsClean = $f
 $stdout = @(); $stderr = ''; $orphanProcessIds = @()
 $irAssertions = [ordered]@{ directSendPresent = $false; rangeOffsetApplied = $false; rangeLengthApplied = $false; payloadCopyFree = $false; ownerTransferVerified = $false }
 try {
-    $format = Invoke-VerificationProcessCapture -FilePath 'pwsh' -ArgumentList @('-NoProfile', '-File', $formatVerifier, '-Check', '-Source', $fixture) -WorkingDirectory $root -Description 'L03 format' -TimeoutMilliseconds 120000
+    $format = Invoke-VerificationProcessCapture -FilePath 'pwsh' -ArgumentList @('-NoProfile', '-File', $formatVerifier, '-Compiler', $compilerPath, '-Check', '-Source', $fixture) -WorkingDirectory $root -Description 'L03 format' -TimeoutMilliseconds 120000
     $formatExitCode = $format.ExitCode; if ($formatExitCode -ne 0) { Add-Failure 'L03_FORMAT' }
-    $compile = Invoke-VerificationProcessCapture -FilePath 'dotnet' -ArgumentList @($compilerPath, 'build', $fixture, '-o', $exe, '--target', 'linux-x64', '-O0', '--keep-temps') -WorkingDirectory $root -Description 'L03 compile' -TimeoutMilliseconds 120000
+    $compile = Invoke-VerificationCompilerBuild -Compiler $compilerPath -Source $fixture -Output $exe `
+        -Target 'linux-x64' -WorkingDirectory $root -Description 'L03 compile' -Distribution $Distribution
     $compileExitCode = $compile.ExitCode; $compileText = $compile.Stdout + "`n" + $compile.Stderr
     $compileDiagnosticsClean = [string]::IsNullOrWhiteSpace($compile.Stderr) -and -not [regex]::IsMatch($compileText, '(?im)^(warning|note|error)\b')
     if ($compileExitCode -ne 0 -or -not (Test-Path -LiteralPath $llvm -PathType Leaf)) { Add-Failure 'L03_COMPILE' }
@@ -59,12 +63,13 @@ try {
         $closure = Invoke-VerificationProcessCapture -FilePath 'pwsh' -ArgumentList @('-NoProfile', '-File', $closureVerifier, '-LlvmPath', $llvm) -WorkingDirectory $root -Description 'L03 V004' -TimeoutMilliseconds 120000
         $closureExitCode = $closure.ExitCode; if ($closureExitCode -ne 0) { Add-Failure 'L03_V004' }
         $ir = [IO.File]::ReadAllText($llvm)
-        $submit = Get-FunctionBody $ir 'sollang_platform_socket_completion_submit'
+        $submit = Get-FunctionBody $ir 'sollang_platform_socket_completion_submit_locked'
         $waiter = Get-FunctionBody $ir 'sollang_socket_completion_waiter'
-        $dequeue = Get-FunctionBody $ir 'sollang_platform_socket_completion_dequeue'
-        $irAssertions.directSendPresent = $submit.Contains('call i64 @send(i32 %registered_socket, ptr %data, i64 %range_length, i32 0)', [StringComparison]::Ordinal)
+        $dequeue = Get-FunctionBody $ir 'sollang_platform_socket_completion_dequeue_locked'
+        # Linux MSG_DONTWAIT | MSG_NOSIGNAL keeps the bounded send nonblocking and suppresses SIGPIPE.
+        $irAssertions.directSendPresent = $submit.Contains('call i64 @send(i32 %registered_socket, ptr %data, i64 %range_length, i32 16448)', [StringComparison]::Ordinal)
         $irAssertions.rangeOffsetApplied = $submit.Contains('getelementptr i8, ptr %buffer, i64 %range_offset', [StringComparison]::Ordinal)
-        $irAssertions.rangeLengthApplied = $submit.Contains('i64 %range_length, i32 0)', [StringComparison]::Ordinal)
+        $irAssertions.rangeLengthApplied = $submit.Contains('ptr %data, i64 %range_length, i32 16448)', [StringComparison]::Ordinal)
         $irAssertions.payloadCopyFree = ($submit + $waiter + $dequeue) -notmatch '@llvm\.(?:memcpy|memmove)'
         $irAssertions.ownerTransferVerified = $dequeue.Contains('store ptr %entry_buffer, ptr %descriptor_buffer_slot', [StringComparison]::Ordinal) -and $dequeue.Contains('store ptr null, ptr %entry_buffer_slot', [StringComparison]::Ordinal)
         foreach ($entry in $irAssertions.GetEnumerator()) { if (-not $entry.Value) { Add-Failure ("L03_IR_" + $entry.Key.ToUpperInvariant()) } }

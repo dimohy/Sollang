@@ -9,11 +9,18 @@ public struct PackageLock {
     public status: Int
     public packages: Int
     public dependencies: Int
+    public registryPins: [RegistryPin; ~]
 }
 
-struct TextSpan {
-    start: UIntSize
-    length: UIntSize
+public struct TextSpan {
+    public start: UIntSize
+    public length: UIntSize
+}
+
+public struct RegistryPin {
+    public id: TextSpan
+    public source: TextSpan
+    public checksum: TextSpan
 }
 
 textIs source: Text, token: syntax.SyntaxToken, expected: Text -> Bool {
@@ -144,6 +151,7 @@ public parse source: Text -> PackageLock {
             -> if { tokens! -> push(token) }
     }
     [TextSpan; ~] => ids!
+    [RegistryPin; ~] => registryPins!
     0 => status!
     0 => packages!
     0 => dependencies!
@@ -187,6 +195,10 @@ public parse source: Text -> PackageLock {
         status! == 0 and tokens![index!].kind != grammar.tokenIdRightBracket()
             -> while {
                 false => remoteSource!
+                false => registrySource!
+                TextSpan { start: 0, length: 0 } => packageId!
+                TextSpan { start: 0, length: 0 } => registryValue!
+                TextSpan { start: 0, length: 0 } => registryChecksum!
                 tokens![index!].kind == grammar.tokenIdLeftBrace()
                     -> if { index! + 1 => index! } else { 7 => status! }
                 status! == 0 -> if {
@@ -201,6 +213,7 @@ public parse source: Text -> PackageLock {
                         -> if {
                             tokens![index!] => idToken
                             TextSpan { start: idToken.span.start + 1, length: idToken.span.length - 2 } => id
+                            id => packageId!
                             not (source -> validPackageId(id)) -> if { 9 => status! }
                             false => duplicate!
                             0 => idIndex!
@@ -235,6 +248,8 @@ public parse source: Text -> PackageLock {
                                     } else {
                                         source -> validRegistrySource(sourceValue) -> if {
                                             true => remoteSource!
+                                            true => registrySource!
+                                            sourceValue => registryValue!
                                             index! + 1 => index!
                                         } else { 12 => status! }
                                     }
@@ -254,7 +269,10 @@ public parse source: Text -> PackageLock {
                             -> if {
                                 tokens![index!] => checksumToken
                                 TextSpan { start: checksumToken.span.start + 1, length: checksumToken.span.length - 2 } => checksumValue
-                                source -> validChecksum(checksumValue) -> if { index! + 1 => index! } else { 12 => status! }
+                                source -> validChecksum(checksumValue) -> if {
+                                    checksumValue => registryChecksum!
+                                    index! + 1 => index!
+                                } else { 12 => status! }
                             } else { 12 => status! }
                         index! -> skipSeparators(tokens!) => index!
                     }
@@ -288,6 +306,9 @@ public parse source: Text -> PackageLock {
                         -> if {
                             index! + 1 => index!
                             packages! + 1 => packages!
+                            registrySource! -> if {
+                                registryPins! -> push(RegistryPin { id: packageId!, source: registryValue!, checksum: registryChecksum! })
+                            }
                         } else { 7 => status! }
                     index! -> skipSeparators(tokens!) => index!
                 }
@@ -302,5 +323,5 @@ public parse source: Text -> PackageLock {
         tokens![index!].kind != grammar.tokenIdEnd()
             -> if { 16 => status! }
     }
-    PackageLock { status: status!, packages: packages!, dependencies: dependencies! }
+    PackageLock { status: status!, packages: packages!, dependencies: dependencies!, registryPins: registryPins! }
 }

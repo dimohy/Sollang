@@ -3,6 +3,7 @@
 import hashlib
 import json
 import subprocess
+import sys
 from pathlib import Path
 
 
@@ -19,24 +20,31 @@ def validate_sources(paths: list[str] | tuple[str, ...], *, contract_path: Path 
     contract = json.loads(contract_path.read_text(encoding='utf-8-sig'))
     proof = json.loads((ROOT / contract['currentSourceProofEvidence']).read_text(encoding="utf-8-sig"))
     assert proof['schemaVersion'] == 2
-    pair_path = (ROOT / proof["pairResult"]).resolve()
-    pair = json.loads(pair_path.read_text(encoding="utf-8-sig"))
-    managed_path = (ROOT / proof['managedResult']).resolve()
-    managed = json.loads(managed_path.read_text(encoding='utf-8-sig'))
     fixture_path = ROOT / proof["fixtureProof"]
     fixture = json.loads(fixture_path.read_text(encoding="utf-8-sig"))
-    assert proof["status"] == pair["status"] == fixture["status"] == "passed"
-    assert pair["inputsStable"] and pair['processesStopped'] and sha(pair_path) == proof["pairResultSha256"]
-    assert sha(managed_path) == proof['managedResultSha256']
+    assert proof["status"] == fixture["status"] == "passed"
     assert sha(fixture_path) == proof["fixtureProofSha256"]
-    assert len(fixture['focusedSuiteProofs']) == 1
-    references = fixture['focusedSuiteProofs'][0]
-    assert (ROOT / references['paired']['path']).resolve() == pair_path
-    assert (ROOT / references['managed']['path']).resolve() == managed_path
     compiler = Path(fixture['currentCompiler']).resolve()
     assert sha(compiler) == proof['selfhostCompilerSha256'] == fixture['currentCompilerSha256']
-    validate_focused_suite(ROOT, references, compiler,
-        suite_required_inputs(ROOT, fixture['currentSourceHashes'], fixture['currentManifestHashes']))
+    if "suitePairedResult" in proof:
+        pair_input_hashes, managed_input_hashes = validate_suite_pair(proof, fixture)
+        subprocess.run([sys.executable, str(ROOT / "scripts/verify-context-fixture-source-closure.py"),
+                        "--receipt", str(fixture_path)], cwd=ROOT, check=True)
+    else:
+        pair_path = (ROOT / proof["pairResult"]).resolve()
+        pair = json.loads(pair_path.read_text(encoding="utf-8-sig"))
+        managed_path = (ROOT / proof['managedResult']).resolve()
+        managed = json.loads(managed_path.read_text(encoding='utf-8-sig'))
+        assert pair["status"] == "passed" and pair["inputsStable"] and pair["processesStopped"]
+        assert sha(pair_path) == proof["pairResultSha256"]
+        assert sha(managed_path) == proof['managedResultSha256']
+        assert len(fixture['focusedSuiteProofs']) == 1
+        references = fixture['focusedSuiteProofs'][0]
+        assert (ROOT / references['paired']['path']).resolve() == pair_path
+        assert (ROOT / references['managed']['path']).resolve() == managed_path
+        validate_focused_suite(ROOT, references, compiler,
+            suite_required_inputs(ROOT, fixture['currentSourceHashes'], fixture['currentManifestHashes']))
+        pair_input_hashes, managed_input_hashes = pair["inputHashes"], managed["inputHashes"]
     entries = {row["path"]: row for row in proof["sources"]}
     assert len(entries) == len(proof["sources"])
     assert set(entries) == set(proof['historicalDriftPaths'])
@@ -49,9 +57,35 @@ def validate_sources(paths: list[str] | tuple[str, ...], *, contract_path: Path 
         if entry["kind"] == "paired-source":
             key = str(source)
             assert source.suffix in ('.slg', '.cs')
-            assert pair["inputHashes"][key] == managed["inputHashes"][key] == digest, relative
+            assert pair_input_hashes[key] == managed_input_hashes[key] == digest, relative
         else:
             assert entry["kind"] == "document" and relative in ('docs/SPEC.md', 'docs/AI_SLG_BEST_PRACTICES.md'), relative
+
+
+def validate_suite_pair(proof: dict, fixture: dict) -> tuple[dict, dict]:
+    from context_suite_evidence import SUITE, FIXTURES
+
+    path = (ROOT / proof["suitePairedResult"]).resolve()
+    assert path.is_relative_to(ROOT / "artifacts") and sha(path) == proof["suitePairedResultSha256"]
+    assert [(ROOT / entry).resolve() for entry in fixture["suitePairedProofs"]] == [path]
+    result = json.loads(path.read_text(encoding="utf-8-sig"))
+    assert result["status"] == "passed" and result["inputsStable"] and result["processesStopped"]
+    assert result["completed"] == result["total"] == 1
+    start, end = result["inputHashesStart"], result["inputHashesEnd"]
+    assert start == end
+    assert all(sha(Path(source)) == digest for source, digest in start.items())
+    runs = result["runs"]
+    assert len(runs) == 2 and {row["compiler"] for row in runs} == {"managed", "selfhost"}
+    expected = (ROOT / f"examples/regression/expected/{SUITE}.stdout.txt").read_text(encoding="utf-8-sig")
+    lines = expected.splitlines()
+    assert all(lines.count(f"{name}:begin") == lines.count(f"{name}:end") == 1 for name in FIXTURES)
+    for run in runs:
+        assert run["fixture"] == SUITE
+        assert all(run[key] == 0 for key in ("buildExit", "llvmAsExit", "directCallExit", "nativeExit"))
+        prefix = path.parent / f"{SUITE}.{run['compiler']}.native"
+        assert prefix.with_name(prefix.name + ".stdout.txt").read_text(encoding="utf-8-sig") == expected
+        assert not prefix.with_name(prefix.name + ".stderr.txt").read_bytes()
+    return start, end
 
 
 def historical_compiler_hash(value: str, *, build_record: str | None = None,
@@ -83,3 +117,12 @@ def historical_compiler_hash(value: str, *, build_record: str | None = None,
     identity = json.loads(result.stdout)
     assert identity['IdentitySource'] == 'recorded-native-build'
     return identity['Hash']
+
+
+if __name__ == "__main__":
+    import argparse
+
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--contract", type=Path, required=True)
+    args = parser.parse_args()
+    validate_sources([], contract_path=args.contract.resolve())

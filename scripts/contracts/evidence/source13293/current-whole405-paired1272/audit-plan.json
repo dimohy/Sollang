@@ -1,0 +1,91 @@
+{
+  "schemaVersion": 1,
+  "runId": "sollang-current-whole810-readonly-post-audit1268",
+  "task": {
+    "kind": "simple-task",
+    "summary": "Verify all actual current810 receipts after the single full comparison without rerunning tests"
+  },
+  "workflowId": "simple-task",
+  "selectionReason": "Original unchanged405 per compiler must be completed before this workflow. Reuse existing fingerprint/receipt validators to check actual compiler, stdlib, tools, exact per-case argument settings, source/expected files, and LLVM/bitcode/executable hashes after actual810 successful closed processes. Check current actual-build birth inputs and431 reviewed sources. No test or build is executed again and no source-phase credit is inferred.",
+  "scopeAuthorized": true,
+  "omittedStages": [],
+  "stages": [
+    {
+      "id": "act",
+      "inputs": [
+        "W:\\MyWorks\\Sollang\\artifacts\\scratch\\resume-20261113\\junction-arity521\\envelope553\\candidate554\\whole-state1245.json",
+        "W:\\MyWorks\\Sollang\\artifacts\\scratch\\resume-20261113\\junction-arity521\\envelope553\\candidate554\\whole-admission1245.json",
+        "W:\\MyWorks\\Sollang\\artifacts\\scratch\\resume-20261113\\junction-arity521\\envelope553\\candidate554\\source-comparison1234.json"
+      ],
+      "actions": [
+        {
+          "executable": "python",
+          "args": [
+            "-c",
+            "import json,sys,hashlib;from pathlib import Path;sys.path.insert(0,'scripts');import completed_artifact_plan as a;b=Path('artifacts/scratch/resume-20261113/junction-arity521/envelope553/candidate554');assert json.loads((b/'whole-state1245.json').read_bytes())['status']=='completed';c=json.loads((b/'source-comparison1234.json').read_bytes());assert all(hashlib.sha256(Path(k).read_bytes()).hexdigest().upper()==v for k,v in c['sourceHashes'].items());assert all(a.completed(json.loads((b/n).read_bytes())) and a.current_input_failure(Path.cwd(),json.loads((b/n).read_bytes())) is None for n in ['managed752/result.json','native1234/result.json']);print('CURRENT_FULL810_CLOSED_SOURCE_AND_BUILD_BIRTH_INPUTS_CURRENT')"
+          ],
+          "cwd": "W:\\MyWorks\\Sollang",
+          "label": "Require all810 actual outcomes closed and current source/build provenance",
+          "timeoutMs": 20000
+        },
+        {
+          "executable": "pwsh",
+          "args": [
+            "-NoProfile",
+            "-Command",
+            "$ErrorActionPreference='Stop'\nSet-StrictMode -Version Latest\n. './scripts/native-exact-fixture-receipt.ps1'\n$repo=(Get-Location).Path\n$b='W:\\MyWorks\\Sollang\\artifacts\\scratch\\resume-20261113\\junction-arity521\\envelope553\\candidate554'\n$admission=Get-Content -LiteralPath (Join-Path $b 'whole-admission1245.json') -Raw|ConvertFrom-Json\n$rows=@()\nforeach($side in @('managed','selfhost')){\n $directory=Join-Path (Join-Path $repo 'artifacts/w1245') $side\n $batch=Get-Content -LiteralPath (Join-Path $directory \"$side-batch-results.json\") -Raw|ConvertFrom-Json\n if($batch.state -cne 'passed' -or $batch.passed -ne 405 -or $batch.total -ne 405 -or $batch.failed -ne 0){throw 'WHOLE_BATCH_NOT_CLOSED'}\n $compiler=if($side -ceq 'managed'){Join-Path $b 'managed752/compiler/Sollang.Compiler.dll'}else{Join-Path $b 'native1234/compiler.exe'}\n $common=Get-NativeExactWindowsCommonInputFingerprint -RepositoryRoot $repo -CompilerPath $compiler -StdlibRoot (Join-Path $repo 'stdlib') -LlvmRoot (Join-Path $repo '.tools/llvm-22.1.8')\n if($common -cne $batch.commonInputFingerprint){throw 'WHOLE_COMMON_INPUT_FINGERPRINT_CHANGED'}\n $cases=@()\n foreach($fixture in $admission.wholeFixturePlan){\n  $records=@(Get-ChildItem -LiteralPath $directory -File -Filter \"$side-$fixture.case-*.execution.json\")\n  if($records.Count -ne 1){throw 'WHOLE_CASE_PROCESS_RECORD_COUNT'}\n  $execution=Get-Content -LiteralPath $records[0].FullName -Raw|ConvertFrom-Json\n  if($execution.status -cne 'passed' -or $execution.exit -ne 0 -or -not $execution.processesStopped){throw 'WHOLE_CASE_NOT_PASSED_AND_STOPPED'}\n  $argsList=@($execution.command)\n  $jobs=[int]$argsList[[Array]::IndexOf($argsList,'-Jobs')+1]\n  $distribution=[string]$argsList[[Array]::IndexOf($argsList,'-Distribution')+1]\n  $lengthIndex=[Array]::IndexOf($argsList,'-ExpectedStdoutLength')\n  $length=if($lengthIndex -ge 0){[long]$argsList[$lengthIndex+1]}else{[long]0}\n  if([Array]::IndexOf($argsList,'-AdditionalSource') -ge 0){throw 'UNEXPECTED_ADDITIONAL_SOURCE_SCOPE'}\n  $source=Join-Path $repo \"examples/regression/$fixture.slg\"\n  $expectedRoot=Join-Path $repo 'examples/regression/expected'\n  $manifest=Join-Path $expectedRoot \"$fixture.sources.txt\"\n  $sources=if(Test-Path -LiteralPath $manifest){@([IO.File]::ReadAllLines($manifest)|Where-Object {-not [string]::IsNullOrWhiteSpace($_)}|ForEach-Object {(Resolve-Path -LiteralPath (Join-Path $repo $_.Trim())).Path})}else{@((Resolve-Path -LiteralPath $source).Path)}\n  $contracts=[Collections.Generic.List[string]]::new()\n  foreach($suffix in @('.compiler.stderr.exact.txt','.args.txt','.sources.txt')){$path=Join-Path $expectedRoot ($fixture+$suffix);if(Test-Path -LiteralPath $path){$contracts.Add((Resolve-Path -LiteralPath $path).Path)}}\n  if($length -eq 0){$contracts.Add((Resolve-Path -LiteralPath (Join-Path $expectedRoot \"$fixture.stdout.txt\")).Path)}\n  $llvmContracts=Get-NativeExactLlvmContracts -ExpectedRoot $expectedRoot -Fixture $fixture -CompilerIsManagedDll ($side -ceq 'managed') -CompilerSide '' -PhaseContractProvided $false\n  foreach($path in $llvmContracts.InputPaths){$contracts.Add((Resolve-Path -LiteralPath $path).Path)}\n  $inputs=@($sources)+@($contracts)\n  $fingerprint=Get-NativeExactPerFixtureInputFingerprint -RepositoryRoot $repo -CommonFingerprint $common -Fixture $fixture -Label $side -Platform windows -Distribution $distribution -Jobs $jobs -ExpectedStdoutLength $length -InputPath $inputs\n  $exe=Join-Path $directory \"$side-exact-$fixture.exe\"\n  if(-not(Test-NativeExactFixtureReceipt -InputFingerprint $fingerprint -InputReceiptPath ($exe+'.inputs.sha256') -LlvmPath ($exe+'.ll') -BitcodePath ($exe+'.bc') -ExecutablePath $exe -OutputReceiptPath ($exe+'.outputs.sha256'))){throw \"WHOLE_CASE_RECEIPT_OR_INPUT_DRIFT: $fixture\"}\n  $cases+=@{id=$fixture;caseExecution=$records[0].FullName;inputFingerprint=$fingerprint;outputReceipt=$exe+'.outputs.sha256'}\n }\n $rows+=@{side=$side;completed=$cases.Count;total=405;commonInputFingerprint=$common;cases=$cases}\n}\n@{status='passed';observedAtUtc=[DateTime]::UtcNow.ToString('o');rows=$rows;newRuntimeExecutions=0;claimsGoalComplete=$false}|ConvertTo-Json -Depth 12|Set-Content -LiteralPath 'W:\\MyWorks\\Sollang\\artifacts\\scratch\\resume-20261113\\junction-arity521\\envelope553\\candidate554\\whole-output-audit1268.json' -Encoding utf8\nWrite-Output 'CURRENT810_INPUT_FINGERPRINTS_AND_LLVM_BITCODE_EXECUTABLE_RECEIPTS_VERIFIED'\n"
+          ],
+          "cwd": "W:\\MyWorks\\Sollang",
+          "label": "Read-only check810 original input and generated-product receipts using existing validators",
+          "timeoutMs": 240000
+        }
+      ],
+      "checks": [
+        {
+          "id": "all810-receipts",
+          "command": {
+            "executable": "python",
+            "args": [
+              "-c",
+              "import json,sys;from pathlib import Path;r=json.loads(Path(sys.argv[1]).read_bytes());assert r['status']=='passed' and len(r['rows'])==2 and all(x['completed']==x['total']==len(x['cases'])==405 for x in r['rows']);assert r['newRuntimeExecutions']==0;print('ONE_CURRENT_FULL_COMPARISON_REUSED_WITH_STRICT_RECEIPT_AUDIT')",
+              "W:\\MyWorks\\Sollang\\artifacts\\scratch\\resume-20261113\\junction-arity521\\envelope553\\candidate554\\whole-output-audit1268.json"
+            ],
+            "cwd": "W:\\MyWorks\\Sollang",
+            "label": "Require both405 receipt audits with zero new runtime executions",
+            "timeoutMs": 10000
+          }
+        }
+      ],
+      "repairs": [],
+      "maxAttempts": 1,
+      "maxDurationMs": 280000
+    },
+    {
+      "id": "verify",
+      "inputs": [
+        "W:\\MyWorks\\Sollang\\artifacts\\scratch\\resume-20261113\\junction-arity521\\envelope553\\candidate554\\whole-state1245.json",
+        "W:\\MyWorks\\Sollang\\artifacts\\scratch\\resume-20261113\\junction-arity521\\envelope553\\candidate554\\whole-admission1245.json"
+      ],
+      "actions": [],
+      "checks": [
+        {
+          "id": "durable-whole-receipts",
+          "command": {
+            "executable": "python",
+            "args": [
+              "-c",
+              "import json,sys;from pathlib import Path;r=json.loads(Path(sys.argv[1]).read_bytes());assert r['status']=='passed' and len(r['rows'])==2 and all(x['completed']==x['total']==len(x['cases'])==405 for x in r['rows']);assert r['newRuntimeExecutions']==0;print('ONE_CURRENT_FULL_COMPARISON_REUSED_WITH_STRICT_RECEIPT_AUDIT')",
+              "W:\\MyWorks\\Sollang\\artifacts\\scratch\\resume-20261113\\junction-arity521\\envelope553\\candidate554\\whole-output-audit1268.json"
+            ],
+            "cwd": "W:\\MyWorks\\Sollang",
+            "label": "Verify durable receipt audit before shared phase consumption",
+            "timeoutMs": 10000
+          }
+        }
+      ],
+      "repairs": [],
+      "maxAttempts": 1,
+      "maxDurationMs": 20000
+    }
+  ]
+}

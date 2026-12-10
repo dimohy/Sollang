@@ -1,0 +1,151 @@
+import std.text.json as json
+import std.text.json.schema as schema
+import sys.file as file
+
+enum Role {
+    Admin
+    Viewer
+}
+
+struct User {
+    name: [UInt8; ~]
+    active: Bool
+    role: Role
+}
+
+userSchema unknown: schema.UnknownMembers -> Result<schema.ObjectSchema, schema.Error> {
+    [schema.Field; ~] => fields!
+    fields! -> push(schema.Field { name: "name", kind: json.ValueKind.String, required: true, enumTags: [Text; ~] })
+    fields! -> push(schema.Field { name: "active", kind: json.ValueKind.Boolean, required: false, enumTags: [Text; ~] })
+    [Text; ~] => tags!
+    tags! -> push("admin")
+    tags! -> push("viewer")
+    fields! -> push(schema.Field { name: "role", kind: json.ValueKind.String, required: true, enumTags: tags! })
+    schema.objectSchema(fields!, unknown)
+}
+
+decodeUser plan: ref schema.ObjectSchema, input: ref json.Document, scratch: mut [Int; ~], maxBytes: Int -> Result<User, schema.Error> {
+    plan -> bind(input, scratch, maxBytes)?
+    [UInt8; ~] => name!
+    input.values[scratch[0]].bytes -> len => length
+    name! -> reserve(length)
+    0 => index!
+    index! < length -> while {
+        name! -> push(input.values[scratch[0]].bytes[index!])
+        index! + 1 => index!
+    }
+    scratch[1] >= 0 -> if { input.values[scratch[1]].boolean } else { false } => active
+    input.values[scratch[2]].bytes[0] == 'a' -> if { Role.Admin } else { Role.Viewer } => role
+    Result<User, schema.Error>.Ok(User { name: name!, active: active, role: role })
+}
+
+errorName error: schema.Error -> Text {
+    error -> when {
+        InvalidSchema { "InvalidSchema" }
+        WrongRoot { "WrongRoot" }
+        InvalidMember { "InvalidMember" }
+        ScratchSize { "ScratchSize" }
+        MissingRequired { "MissingRequired" }
+        DuplicateField { "DuplicateField" }
+        UnknownField { "UnknownField" }
+        NonCanonicalOrder { "NonCanonicalOrder" }
+        WrongKind { "WrongKind" }
+        UnknownEnumTag { "UnknownEnumTag" }
+        OwnedByteLimitExceeded { "OwnedByteLimitExceeded" }
+        WriteFailure(_) { "WriteFailure" }
+    }
+}
+
+document text: Text, limits: json.Limits -> Result<json.Document, json.Error> {
+    json.reader(text, limits)? => reader!
+    reader! -> document
+}
+
+showBinding label: Text, plan: ref schema.ObjectSchema, input: ref json.Document, scratch: mut [Int; ~], maxBytes: Int -> Unit uses Console {
+    plan -> bind(input, scratch, maxBytes) -> when {
+        Ok(_) { "$label=ok" -> println }
+        Err(error) { "$label=$(error -> errorName)" -> println }
+    }
+}
+
+showWrite label: Text, plan: ref schema.ObjectSchema, input: ref json.Document, scratch: mut [Int; ~], output: mut json.Writer, maxBytes: Int -> Unit uses Console {
+    plan -> write(input, scratch, output, maxBytes) -> when {
+        Ok(_) { "$label=ok" -> println }
+        Err(error) { "$label=$(error -> errorName)" -> println }
+    }
+}
+
+run reject: ref schema.ObjectSchema, skip: ref schema.ObjectSchema -> Result<Unit, json.Error> uses Console {
+    json.limits(256, 8, 64, 64)? => limits
+    [Int; ~] => slots!
+    0 => index!
+    index! < (reject -> fieldCount) -> while {
+        slots! -> push(-1)
+        index! + 1 => index!
+    }
+
+    document("""{"role":"admin","active":true,"name":"Sol"}""", limits)? => reordered
+    decodeUser(reject, reordered, slots!, 3) -> when {
+        Ok(user) {
+            user.role -> when { Admin { "admin" } Viewer { "viewer" } } => role
+            "positive=$(user.name -> len),$(user.active),$role" -> println
+        }
+        Err(error) { "positive=$(error -> errorName)" -> println }
+    }
+    document("""{"name":"Sol","role":"viewer"}""", limits)? => optional
+    decodeUser(reject, optional, slots!, 3) -> when {
+        Ok(user) { "optional=$(user.active)" -> println }
+        Err(error) { "optional=$(error -> errorName)" -> println }
+    }
+    document("""{"name":"Sol"}""", limits)? => missing
+    showBinding("missing", reject, missing, slots!, 3)
+    document("""{"name":"Sol","role":"admin","na\u006de":"Sol"}""", limits)? => duplicate
+    showBinding("duplicate", skip, duplicate, slots!, 3)
+    document("""{"name":"Sol","role":"admin","extra":[1,2]}""", limits)? => unknown
+    showBinding("unknown-reject", reject, unknown, slots!, 3)
+    showBinding("unknown-skip", skip, unknown, slots!, 3)
+    document("""{"name":"Sol","role":"Admin"}""", limits)? => unknownTag
+    showBinding("enum", reject, unknownTag, slots!, 3)
+    document("""{"name":"Sol","role":"admin","active":1}""", limits)? => wrongKind
+    showBinding("kind", reject, wrongKind, slots!, 3)
+    showBinding("reader-bound", reject, reordered, slots!, 2)
+    showBinding("reader-after-failure", reject, reordered, slots!, 3)
+    document("[]", limits)? => wrongRoot
+    showBinding("root", reject, wrongRoot, slots!, 3)
+    [Int; ~] => small!
+    showBinding("scratch", reject, reordered, small!, 3)
+
+    document("""{"name":"Sol","active":true,"role":"admin"}""", limits)? => staged
+    json.writer(128, 8)? => writer!
+    showWrite("writer-order", reject, reordered, slots!, writer!, 128)
+    showWrite("writer-staging-bound", reject, staged, slots!, writer!, 12)
+    "writer-unchanged=$((writer! -> byteCount) == 0 and (writer! -> depth) == 0)" -> println
+    showWrite("writer-retry", reject, staged, slots!, writer!, 128)
+    writer! -> intoBytes? => bytes
+    file.borrowBytes(bytes) => written
+    "write=$(written -> slice(0, written -> len))" -> println
+
+    json.writer(12, 8)? => smallWriter!
+    showWrite("writer-output-bound", reject, staged, slots!, smallWriter!, 128)
+    "writer-output-unchanged=$((smallWriter! -> byteCount) == 0)" -> println
+    Result<Unit, json.Error>.Ok
+}
+
+tryProductionMapping: -> Unit uses Console {
+    userSchema(schema.UnknownMembers.Reject) -> when {
+        Ok(reject) {
+            userSchema(schema.UnknownMembers.Skip) -> when {
+                Ok(skip) {
+                    run(reject, skip) -> when {
+                        Ok(_) { }
+                        Err(error) { "json-error=$(error.offset)" -> println }
+                    }
+                }
+                Err(error) { "skip-schema=$(error -> errorName)" -> println }
+            }
+        }
+        Err(error) { "reject-schema=$(error -> errorName)" -> println }
+    }
+}
+
+tryProductionMapping()

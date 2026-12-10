@@ -292,76 +292,78 @@ alpnData alpn: [UInt8] -> [UInt8; ~] {
     data!
 }
 
-public encodeClientHello random: [UInt8], serverName: [UInt8], alpn: [UInt8], keyShare: [UInt8], transportParameters: [UInt8] -> Result<[UInt8; ~], errors.Error> {
-    validateRandomKeyShare(random, keyShare)?
-    validateAlpn(alpn)?
-    serverName -> serverNameData? => encodedServerName
-    alpn -> alpnData => encodedAlpn
-    keyShare -> clientKeyShare => encodedKeyShare
+impl [UInt8] {
+    public encodeClientHello: self, serverName: [UInt8], alpn: [UInt8], keyShare: [UInt8], transportParameters: [UInt8] -> Result<[UInt8; ~], errors.Error> {
+        validateRandomKeyShare(self, keyShare)?
+        validateAlpn(alpn)?
+        serverName -> serverNameData? => encodedServerName
+        alpn -> alpnData => encodedAlpn
+        keyShare -> clientKeyShare => encodedKeyShare
 
-    [UInt8; ~] => extensions!
-    extensions! -> appendExtension(handshake.serverNameExtension(), encodedServerName)?
-    extensions! -> appendExtension(handshake.supportedVersionsExtension(), supportedVersionsClient())?
-    extensions! -> appendExtension(handshake.signatureAlgorithmsExtension(), signatureAlgorithms())?
-    extensions! -> appendExtension(handshake.alpnExtension(), encodedAlpn)?
-    extensions! -> appendExtension(handshake.keyShareExtension(), encodedKeyShare)?
-    extensions! -> appendExtension(handshake.quicTransportParametersExtension(), transportParameters)?
+        [UInt8; ~] => extensions!
+        extensions! -> appendExtension(handshake.serverNameExtension(), encodedServerName)?
+        extensions! -> appendExtension(handshake.supportedVersionsExtension(), supportedVersionsClient())?
+        extensions! -> appendExtension(handshake.signatureAlgorithmsExtension(), signatureAlgorithms())?
+        extensions! -> appendExtension(handshake.alpnExtension(), encodedAlpn)?
+        extensions! -> appendExtension(handshake.keyShareExtension(), encodedKeyShare)?
+        extensions! -> appendExtension(handshake.quicTransportParametersExtension(), transportParameters)?
 
-    (extensions! -> len) <= 65_535 -> unless {
-        Result<[UInt8; ~], errors.Error>.Err(error(80)) -> return
+        (extensions! -> len) <= 65_535 -> unless {
+            Result<[UInt8; ~], errors.Error>.Err(error(80)) -> return
+        }
+        [UInt8; ~] => body!
+        body! -> appendUInt16(771)
+        body! -> appendBytes(self)
+        body! -> push(0)
+        body! -> appendUInt16(2)
+        body! -> appendUInt16(aes128GcmSha256())
+        body! -> push(1)
+        body! -> push(0)
+        body! -> appendUInt16(UInt16(extensions! -> len))
+        body! -> appendBytes(extensions!)
+        handshake.clientHello() -> handshake.encode(body!)
     }
-    [UInt8; ~] => body!
-    body! -> appendUInt16(771)
-    body! -> appendBytes(random)
-    body! -> push(0)
-    body! -> appendUInt16(2)
-    body! -> appendUInt16(aes128GcmSha256())
-    body! -> push(1)
-    body! -> push(0)
-    body! -> appendUInt16(UInt16(extensions! -> len))
-    body! -> appendBytes(extensions!)
-    handshake.clientHello() -> handshake.encode(body!)
-}
 
-public encodeServerHelloWithSession random: [UInt8], keyShare: [UInt8], legacySessionId: [UInt8] -> Result<[UInt8; ~], errors.Error> {
-    validateRandomKeyShare(random, keyShare)?
-    (legacySessionId -> len) <= 32 -> unless {
-        Result<[UInt8; ~], errors.Error>.Err(error(47)) -> return
+    public encodeServerHelloWithSession: self, keyShare: [UInt8], legacySessionId: [UInt8] -> Result<[UInt8; ~], errors.Error> {
+        validateRandomKeyShare(self, keyShare)?
+        (legacySessionId -> len) <= 32 -> unless {
+            Result<[UInt8; ~], errors.Error>.Err(error(47)) -> return
+        }
+        keyShare -> serverKeyShare => encodedKeyShare
+        [UInt8; ~] => extensions!
+        extensions! -> appendExtension(handshake.supportedVersionsExtension(), supportedVersionsServer())?
+        extensions! -> appendExtension(handshake.keyShareExtension(), encodedKeyShare)?
+
+        [UInt8; ~] => body!
+        body! -> appendUInt16(771)
+        body! -> appendBytes(self)
+        body! -> push(UInt8(legacySessionId -> len))
+        body! -> appendBytes(legacySessionId)
+        body! -> appendUInt16(aes128GcmSha256())
+        body! -> push(0)
+        body! -> appendUInt16(UInt16(extensions! -> len))
+        body! -> appendBytes(extensions!)
+        handshake.serverHello() -> handshake.encode(body!)
     }
-    keyShare -> serverKeyShare => encodedKeyShare
-    [UInt8; ~] => extensions!
-    extensions! -> appendExtension(handshake.supportedVersionsExtension(), supportedVersionsServer())?
-    extensions! -> appendExtension(handshake.keyShareExtension(), encodedKeyShare)?
 
-    [UInt8; ~] => body!
-    body! -> appendUInt16(771)
-    body! -> appendBytes(random)
-    body! -> push(UInt8(legacySessionId -> len))
-    body! -> appendBytes(legacySessionId)
-    body! -> appendUInt16(aes128GcmSha256())
-    body! -> push(0)
-    body! -> appendUInt16(UInt16(extensions! -> len))
-    body! -> appendBytes(extensions!)
-    handshake.serverHello() -> handshake.encode(body!)
-}
-
-public encodeServerHello random: [UInt8], keyShare: [UInt8] -> Result<[UInt8; ~], errors.Error> {
-    encodeServerHelloWithSession(random, keyShare, [])
-}
-
-public encodeEncryptedExtensions alpn: [UInt8], transportParameters: [UInt8] -> Result<[UInt8; ~], errors.Error> {
-    validateAlpn(alpn)?
-    alpn -> alpnData => encodedAlpn
-    [UInt8; ~] => extensions!
-    extensions! -> appendExtension(handshake.alpnExtension(), encodedAlpn)?
-    extensions! -> appendExtension(handshake.quicTransportParametersExtension(), transportParameters)?
-    (extensions! -> len) <= 65_535 -> unless {
-        Result<[UInt8; ~], errors.Error>.Err(error(80)) -> return
+    public encodeServerHello: self, keyShare: [UInt8] -> Result<[UInt8; ~], errors.Error> {
+        self -> encodeServerHelloWithSession(keyShare, [])
     }
-    [UInt8; ~] => body!
-    body! -> appendUInt16(UInt16(extensions! -> len))
-    body! -> appendBytes(extensions!)
-    handshake.encryptedExtensions() -> handshake.encode(body!)
+
+    public encodeEncryptedExtensions: self, transportParameters: [UInt8] -> Result<[UInt8; ~], errors.Error> {
+        validateAlpn(self)?
+        self -> alpnData => encodedAlpn
+        [UInt8; ~] => extensions!
+        extensions! -> appendExtension(handshake.alpnExtension(), encodedAlpn)?
+        extensions! -> appendExtension(handshake.quicTransportParametersExtension(), transportParameters)?
+        (extensions! -> len) <= 65_535 -> unless {
+            Result<[UInt8; ~], errors.Error>.Err(error(80)) -> return
+        }
+        [UInt8; ~] => body!
+        body! -> appendUInt16(UInt16(extensions! -> len))
+        body! -> appendBytes(extensions!)
+        handshake.encryptedExtensions() -> handshake.encode(body!)
+    }
 }
 
 public decodeClientHello bytes: [UInt8] -> Result<ClientHello, errors.Error> {

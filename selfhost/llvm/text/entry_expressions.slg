@@ -604,7 +604,7 @@ planEntryExpressionOrder functionIndex: Int, entryEnd: Int, context: ref emitter
                             }
                         entryScheduleReady! and (entryScheduleNode.kind == 9 or entryScheduleNode.kind == 6) and entryScheduleNode.opcode == -203 and entryScheduleNode.operand1 >= 0 and context.ir[entryScheduleNode.operand1].nextOperand > functionIndex and context.ir[entryScheduleNode.operand1].nextOperand < entryEnd and not entryScheduled![context.ir[entryScheduleNode.operand1].nextOperand - functionIndex - 1]
                             -> if { false => entryScheduleReady! }
-                        entryScheduleReady! and ((entryScheduleNode.kind == 9 and (entryScheduleNode.opcode == -204 or entryScheduleNode.opcode == -213 or entryScheduleNode.opcode == -241 or entryScheduleNode.opcode == -242 or entryScheduleNode.opcode == -246 or entryScheduleNode.opcode == -247 or entryScheduleNode.opcode == -252)) or (entryScheduleNode -> typedIr.isSetIntrinsicCall) or (entryScheduleNode -> typedIr.isArrayExchangeIntrinsicCall) or (entryScheduleNode -> typedIr.isOwnedContainerTransform)) and entryScheduleNode.operand1 >= 0
+                        entryScheduleReady! and ((entryScheduleNode.kind == 9 and (entryScheduleNode.opcode == -204 or entryScheduleNode.opcode == -213 or entryScheduleNode.opcode == -241 or entryScheduleNode.opcode == -242 or entryScheduleNode.opcode == -246 or entryScheduleNode.opcode == -247 or entryScheduleNode.opcode == -252 or entryScheduleNode.opcode == -419)) or (entryScheduleNode -> typedIr.isSetIntrinsicCall) or (entryScheduleNode -> typedIr.isArrayExchangeIntrinsicCall) or (entryScheduleNode -> typedIr.isOwnedContainerTransform)) and entryScheduleNode.operand1 >= 0
                             -> if {
                                 entryScheduleNode.operand1 -> aggregateValueIndex(context, state) => entrySchedulePushValue
                                 entrySchedulePushValue > functionIndex and entrySchedulePushValue < entryEnd and not entryScheduled![entrySchedulePushValue - functionIndex - 1]
@@ -1815,7 +1815,7 @@ emitEntryValueExpression entryExpressionIndex: Int, functionIndex: Int, entryEnd
             entryExpressionIndex -> emitCapacityIntrinsic(functionIndex, context, state)
         }
     (entryExpression.kind == 9 or entryExpression.kind == 6)
-        and entryExpression.opcode == -271
+        and (entryExpression.opcode == -271 or entryExpression.opcode == -419)
         and entryExpression.operand0 >= 0
         and entryExpression.operand1 >= 0
         -> if {
@@ -2158,6 +2158,7 @@ emitEntryValueExpression entryExpressionIndex: Int, functionIndex: Int, entryEnd
             entryExpressionIndex -> mutableBindingRoot(context, state) => entryMutableRoot
             context.ir[entryMutableRoot] => entryMutableBinding
             entryExpressionIndex -> emitMutableHeaderStart(context)
+            entryExpressionIndex -> emitMutableRecordReferenceRead(entryMutableRoot, functionIndex, context, state) => copiedMutableReference
             context.ir[entryExpression.operand0] => entryMutableValue
             entryMutableBinding -> integerNodeWidth(context, state) => entryMutableTargetWidth
             entryMutableValue -> integerNodeWidth(context, state) => entryMutableSourceWidth
@@ -2182,7 +2183,14 @@ emitEntryValueExpression entryExpressionIndex: Int, functionIndex: Int, entryEnd
                         (context.sources[entryMutableValue.sourceModule] -> byte(entryMutableToken.span.start)) == 116
                             -> if { "1" -> print } else { "0" -> print }
                     }
-                } else { castEntryMutableValue -> if { "%v$(entryExpressionIndex -> valueNameId(state))_mutable_cast" -> print } else { entryExpression.operand0 -> writeValue(functionIndex, context, state) } }
+                } else {
+                    castEntryMutableValue -> if { "%v$(entryExpressionIndex -> valueNameId(state))_mutable_cast" -> print } else {
+                        copiedMutableReference
+                            -> if { "%v$(entryExpressionIndex -> valueNameId(state))_mutable_ref" -> print } else {
+                                entryExpression.operand0 -> writeValue(functionIndex, context, state)
+                            }
+                    }
+                }
             ", ptr %slot$(entryMutableRoot -> valueNameId(state)), align " -> print
             entryMutableBinding -> storageAlign(context, state) -> writeDecimalLine
         }
@@ -3316,9 +3324,9 @@ emitEntryOperationExpression entryExpressionIndex: Int, functionIndex: Int, entr
                                 -> if { "true)" -> println } else { "false)" -> println }
                         }
                 } else {
-                    entryExpression -> typedIr.isBuiltinNumericConversionCall
+                    entryExpression -> typedIr.isDirectNumericConversionCall
                         -> if {
-                            entryExpressionIndex -> emitBuiltinNumericConversion(functionIndex, context, state)
+                            entryExpressionIndex -> emitDirectNumericConversion(functionIndex, context, state)
                         } else {
                             entryExpressionIndex -> isNativePathStyleCall(context, state)
                                 -> if {

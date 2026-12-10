@@ -7,7 +7,8 @@ function Get-BrowserStage2InputFingerprint {
         [Parameter(Mandatory)][string]$BuildScriptPath,
         [Parameter(Mandatory)][string]$LlvmAsPath,
         [Parameter(Mandatory)][string]$ClangPath,
-        [Parameter(Mandatory)][string]$WasmLdPath
+        [Parameter(Mandatory)][string]$WasmLdPath,
+        [string[]]$StandardLibrarySources = @()
     )
 
     $root = [System.IO.Path]::GetFullPath($RepositoryRoot)
@@ -27,6 +28,10 @@ function Get-BrowserStage2InputFingerprint {
         if (-not [string]::IsNullOrWhiteSpace($entry)) {
             [void]$orderedPaths.Add((Resolve-Path (Join-Path $root $entry.Trim())).Path)
         }
+    }
+
+    foreach ($path in $StandardLibrarySources) {
+        [void]$orderedPaths.Add([System.IO.Path]::GetFullPath($path))
     }
 
     $buildScript = [System.IO.File]::ReadAllText($BuildScriptPath)

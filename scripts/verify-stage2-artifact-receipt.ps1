@@ -44,6 +44,11 @@ try {
     [System.IO.File]::WriteAllText($metadataPath, "metadata")
     [System.IO.File]::WriteAllText($objectPath, "object")
     [System.IO.File]::WriteAllText($executablePath, "executable")
+    $invalidImage = Get-WindowsStageExecutionIdentity -ExecutablePath $executablePath
+    if ($invalidImage.ArtifactSha256 -cne (Get-FileHash -LiteralPath $executablePath -Algorithm SHA256).Hash -or
+        $invalidImage.ExecutionSha256 -cne "") {
+        throw "non-PE input did not retain only its raw execution artifact hash"
+    }
     Write-Stage2ArtifactReceipt `
         -LlvmPath $llvmPath `
         -BitcodePath $bitcodePath `

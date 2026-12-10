@@ -51,42 +51,14 @@ public resolvePrepared source: Text, nodes: ref [ast.AstNode; ~], symbolTable: r
                     referenceSuffixToken! + 1 => referenceSuffixToken!
                 }
 
-            -1 => lexicalScope!
-            nameAst.parent => ownerAst!
-            ownerAst! >= 0 and lexicalScope! < 0 -> while {
-                0 => ownerSymbolIndex!
-                ownerSymbolIndex! < symbolCount -> while {
-                    symbolTable[ownerSymbolIndex!] => ownerCandidate
-                    ownerCandidate.kind != 35 and ownerCandidate.astNode == ownerAst!
-                        -> if {
-                            ownerSymbolIndex! => lexicalScope!
-                            symbolCount => ownerSymbolIndex!
-                        } else {
-                            ownerSymbolIndex! + 1 => ownerSymbolIndex!
-                        }
-                }
-                lexicalScope! < 0 -> if {
-                    nodes[ownerAst!].parent => ownerAst!
-                }
-            }
-
+            nodes -> symbols.nearestLexicalScope(symbolTable, nameAst.parent) => lexicalScope
+            nodes -> symbols.enclosingValueBindingAst(nameAst.parent) => bindingOwnerAst
             -1 => resolvedSymbol!
-            lexicalScope! => searchScope!
+            lexicalScope => searchScope!
             false => scopesDone!
             resolvedSymbol! < 0 and not scopesDone! -> while {
                 -1 => nearestSymbol!
                 UIntSize(0) => nearestStart!
-                -1 => bindingOwnerAst!
-                nameAst.parent => referenceOwnerAst!
-                referenceOwnerAst! >= 0 and bindingOwnerAst! < 0
-                    -> while {
-                        nodes[referenceOwnerAst!].kind == 9 or nodes[referenceOwnerAst!].kind == 61
-                            -> if {
-                                referenceOwnerAst! => bindingOwnerAst!
-                            } else {
-                                nodes[referenceOwnerAst!].parent => referenceOwnerAst!
-                            }
-                    }
                 0 => candidateSymbolIndex!
                 candidateSymbolIndex! < symbolCount -> while {
                     symbolTable[candidateSymbolIndex!] => candidate
@@ -143,9 +115,9 @@ public resolvePrepared source: Text, nodes: ref [ast.AstNode; ~], symbolTable: r
                                 # Permit that outer-function capture without making
                                 # ordinary same-scope forward references visible.
                                 false => forwardFunctionCapture!
-                                (candidate.kind == 9 or candidate.kind == 61) and lexicalScope! >= 0 and searchScope! >= 0 and lexicalScope! != searchScope!
+                                (candidate.kind == 9 or candidate.kind == 61) and lexicalScope >= 0 and searchScope! >= 0 and lexicalScope != searchScope!
                                     -> if {
-                                        lexicalScope! => referenceFunctionScope!
+                                        lexicalScope => referenceFunctionScope!
                                         false => referenceFunctionFound!
                                         referenceFunctionScope! >= 0 and not referenceFunctionFound!
                                             -> while {
@@ -165,7 +137,7 @@ public resolvePrepared source: Text, nodes: ref [ast.AstNode; ~], symbolTable: r
                                                 true => forwardFunctionCapture!
                                             }
                                     }
-                                (candidateVisible! or forwardFunctionCapture!) and (candidate.kind == 35 or candidateStart < nameAst.start or forwardFunctionCapture!) and candidate.astNode != bindingOwnerAst!
+                                (candidateVisible! or forwardFunctionCapture!) and (candidate.kind == 35 or candidateStart < nameAst.start or forwardFunctionCapture!) and candidate.astNode != bindingOwnerAst
                                     -> if {
                                         nearestSymbol! < 0 or candidateStart >= nearestStart!
                                             -> if {

@@ -14,6 +14,9 @@ $function = $ast.Find({param($node) $node -is [Management.Automation.Language.Fu
 $referencesFunction=$ast.Find({param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and
     $node.Name -ceq 'Assert-RetainedExactCaseReferences'},$true)
 . ([scriptblock]::Create($referencesFunction.Extent.Text))
+$selectionFunction=$ast.Find({param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and
+    $node.Name -ceq 'Get-NativeResumeSuccessfulRows'},$true)
+. ([scriptblock]::Create($selectionFunction.Extent.Text))
 
 $repositoryPath = [IO.Path]::GetFullPath($OutputDirectory)
 if (Test-Path -LiteralPath $repositoryPath) { throw 'RESUME_TEST_FRESH_OUTPUT_REQUIRED' }
@@ -23,6 +26,7 @@ $originalOutput = Join-Path $repositoryPath 'products'
 [void][IO.Directory]::CreateDirectory($originalOutput)
 $compilerPath = Join-Path $repositoryPath 'compiler.exe'
 $fixtureName = 'resume-control'
+$stdlibSourcePaths = @()
 $source = Join-Path $repositoryPath "examples/regression/$fixtureName.slg"
 $stdout = Join-Path $expected "$fixtureName.stdout.txt"
 $diagnostic = Join-Path $expected "$fixtureName.compiler.stderr.exact.txt"
@@ -79,6 +83,26 @@ Copy-Item -LiteralPath $recordPath -Destination $duplicate
 Check-Control 'ambiguous-completion' 'NATIVE_RESUME_CASE_COMPLETION_AMBIGUOUS'
 Remove-Item -LiteralPath $duplicate
 Check-Control 'restored-control'
+
+$plan = @('already-passed','failed-case','not-started')
+$retry = [ordered]@{state='failed';total=3;completed=2;passed=1;failed=1;missing=1;phaseFixturePlan=$plan;results=@(
+    [pscustomobject]@{Fixture='already-passed';Success=$true;Error=''},
+    [pscustomobject]@{Fixture='failed-case';Success=$false;Error='execution failed'})}
+$kept = @(Get-NativeResumeSuccessfulRows $retry $plan 'INVALID_RETRY_REPORT')
+if ($kept.Count -ne 1 -or $kept[0].Fixture -cne 'already-passed') { throw 'RETRY_SELECTED_WRONG_ROWS' }
+$results.Add([pscustomobject]@{name='failed-run-retains-only-passed-case';passed=$true})
+
+$retry.results[1].Fixture = 'already-passed'
+$rejected = $false
+try { $null = Get-NativeResumeSuccessfulRows $retry $plan 'INVALID_RETRY_REPORT' }
+catch { if ($_.Exception.Message -cne 'INVALID_RETRY_REPORT') { throw }; $rejected = $true }
+if (-not $rejected) { throw 'RETRY_ACCEPTED_DUPLICATE_CASE' }
+$results.Add([pscustomobject]@{name='reject-duplicate-report-row';passed=$true})
+
+$retry.state='cancelled'; $retry.results=@(); $retry.completed=0; $retry.passed=0; $retry.failed=0; $retry.missing=3
+if (@(Get-NativeResumeSuccessfulRows $retry $plan 'INVALID_RETRY_REPORT').Count -ne 0) { throw 'RETRY_ADMITTED_EMPTY_REPORT_ROW' }
+$results.Add([pscustomobject]@{name='cancelled-before-first-case';passed=$true})
+
 $result=[ordered]@{schemaVersion=1;status='passed';completed=$results.Count;total=$results.Count;
     compilerExecutions=0;syntheticProcessRecords=$true;cases=@($results)}
 [IO.File]::WriteAllText((Join-Path $repositoryPath 'result.json'),($result|ConvertTo-Json -Depth 8))

@@ -24,6 +24,8 @@ internal static class LlvmAssertionTests
         }
         void Verify(string id, string llvm, bool accepted)
         {
+            if (!accepted && llvm == original)
+                throw new InvalidOperationException("LLVM assertion mutation changed no input: " + id);
             var path = Path.Combine(directory, id + ".ll");
             File.WriteAllText(path, llvm);
             var actual = LlvmAssertions.Verify(path, paths.Contains, paths.NotContains, paths.RegexCounts, out var error);
@@ -84,6 +86,18 @@ internal static class LlvmAssertionTests
             Check("csharp-original-selector", managed.Contains == Path.Combine(expectedDirectory, name + ".llvm.contains.txt"));
             var common = LlvmAssertions.SelectPaths(expectedDirectory, "509-readonly-reference-last-use", "windows-x64", false);
             Check("common-assertions-preserved", common.Contains.EndsWith("509-readonly-reference-last-use.llvm.contains.txt", StringComparison.Ordinal));
+            var legacy = LlvmAssertions.SelectPaths(expectedDirectory, "1363-socket-udp-peek-from-into", "windows-x64", false);
+            var rawFixture = Path.Combine(directory, "legacy-raw-enum.ll");
+            var legacyChecks = Path.Combine(directory, "legacy-raw-enum.selfhost.llvm.regex-counts.txt");
+            File.WriteAllText(rawFixture, "%sollang.enum.t14 = type { i32 }");
+            File.WriteAllText(legacyChecks, "1\t" + @"^%sollang\.enum\.t[0-9]+ = type");
+            Check("legacy-selfhost-raw-identity", legacy.Contains.EndsWith(".selfhost.llvm.contains.txt", StringComparison.Ordinal)
+                && legacy.RegexCounts.EndsWith(".selfhost.llvm.regex-counts.txt", StringComparison.Ordinal)
+                && LlvmAssertions.Verify(rawFixture, rawFixture + ".contains", rawFixture + ".not-contains",
+                    legacyChecks, out _));
+            File.WriteAllText(rawFixture, "%sollang.enum.# = type { i32 }");
+            if (LlvmAssertions.Verify(rawFixture, rawFixture + ".contains", rawFixture + ".not-contains", legacyChecks, out _))
+                throw new InvalidOperationException("Legacy LLVM assertion accepted normalized type identities.");
             var emptyDirectory = Path.Combine(directory, "empty-override");
             Directory.CreateDirectory(emptyDirectory);
             File.WriteAllText(Path.Combine(emptyDirectory, name + ".slg.llvm.regex-counts.txt"), "");
@@ -101,17 +115,37 @@ internal static class LlvmAssertionTests
             }
             else
             {
-                Verify("missing-specialization", ReplaceFirst(@"(?ms)^define i32 @sollang_m144_s5_g\d+\([^\r\n]+\r?\n.*?^\}\r?\n", ""), false);
-                var calls = Regex.Matches(original, @"call i32 (?<target>@sollang_m144_s5_g\d+)\(%sollang\.int_slice (?<argument>%v\d+)\)");
+                const string lengthSymbol = @"@sollang_fn_\$66697865644C656E6774682476[0-9A-F]+";
+                const string firstSymbol = @"@sollang_fn_\$66697273742476[0-9A-F]+";
+                const string context = @"ptr %stdin, ptr %stdout, ptr %written, ptr %read, ptr %ok_state, ";
+                Verify("missing-specialization", ReplaceFirst(@"(?ms)^define internal i32 " + lengthSymbol + @"\([^\r\n]+\r?\n.*?^\}\r?\n", ""), false);
+                var calls = Regex.Matches(original, @"call i32 (?<target>" + lengthSymbol + @")\(" + context + @"%sollang\.int_slice (?<argument>%v\d+)\)");
                 if (calls.Count != 5) throw new InvalidOperationException("Expected five pinned specialization calls.");
                 var second = calls[1].Groups["target"];
                 Verify("duplicate-target", original[..second.Index] + calls[0].Groups["target"].Value + original[(second.Index + second.Length)..], false);
                 var firstArgument = calls[0].Groups["argument"];
                 Verify("wrong-type-binding", original[..firstArgument.Index] + calls[2].Groups["argument"].Value + original[(firstArgument.Index + firstArgument.Length)..], false);
-                Verify("unspecialized-template", original + "\ndeclare i32 @sollang_m144_s5(%sollang.int_slice)\n", false);
-                Verify("wrong-first-load", ReplaceFirst(@"(?s)(define %sollang\.text @sollang_m144_s9_g\d+\([^\n]+\n(?:(?!\n\}).)*?load )%sollang\.text", "${1}i32"), false);
+                Verify("unspecialized-template", original + "\ndeclare i32 @sollang_fn_fixedLength(%sollang.int_slice)\n", false);
+                Verify("wrong-first-load", ReplaceFirst(@"(?s)(define internal %sollang\.text " + firstSymbol + @"\([^\n]+\n(?:(?!\n\}).)*?load )%sollang\.text", "${1}i32"), false);
                 Verify("wrong-length-binding", ReplaceFirst(@"(= insertvalue %sollang\.int_slice %v\d+_0, i64 )3(, 1)", "${1}4${2}"), false);
-                Verify("wrong-fixed-length-result", ReplaceFirst(@"(?s)(define i32 @sollang_m144_s5_g\d+\(%sollang\.int_slice %arg\) \{.*?ret i32 )%v\d+", "${1}999"), false);
+                Verify("wrong-fixed-length-result", ReplaceFirst(@"(?s)(define internal i32 " + lengthSymbol + @"\([^\n]+\n(?:(?!\n\}).)*?ret i32 )%v\d+", "${1}999"), false);
+                string MutateFirst(string pattern, string replacement) => ReplaceFirst(
+                    @"(?s)(define internal %sollang\.text " + firstSymbol + @"\([^\n]+\n(?:(?!\n\}).)*?)" + pattern,
+                    "${1}" + replacement);
+                Verify("missing-bounds-check", MutateFirst(@"icmp ult i64 0,", "icmp slt i64 0,"), false);
+                Verify("missing-bounds-trap", MutateFirst(@"call void @llvm\.trap\(\)", "; removed bounds trap"), false);
+                Verify("wrong-first-index", MutateFirst(@"(getelementptr %sollang\.text, ptr %v\d+_data, i64 )0", "${2}1"), false);
+                Verify("wrong-first-return", MutateFirst(@"ret %sollang\.text %v\d+", "ret %sollang.text zeroinitializer"), false);
+                Verify("missing-runtime-context", ReplaceFirst(
+                    @"(call i32 " + lengthSymbol + @"\()ptr %stdin, ", "${1}"), false);
+                var unchangedRejected = false;
+                try { Verify("unchanged-negative", original, false); }
+                catch (InvalidOperationException error) when (error.Message.StartsWith(
+                    "LLVM assertion mutation changed no input:", StringComparison.Ordinal))
+                {
+                    unchangedRejected = true;
+                }
+                Check("unchanged-negative-rejected", unchangedRejected);
             }
             }
         }
@@ -119,7 +153,8 @@ internal static class LlvmAssertionTests
         AtomicResultFile.Write(resultPath, JsonSerializer.Serialize(new
         {
             status = failure is null ? "passed" : "failed", completed = cases.Count,
-            total = name == "2546-enum-nested-aggregate-layout" ? 8 : name == "52-multi-file-modules" ? 9 : 12,
+            total = name == "51-fixed-array-value-generics" ? 19
+                : name == "2546-enum-nested-aggregate-layout" ? 8 : name == "52-multi-file-modules" ? 10 : 12,
             cases, failure
         }, new JsonSerializerOptions { WriteIndented = true }));
         return failure is null ? 0 : 1;

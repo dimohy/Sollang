@@ -524,13 +524,14 @@ internal static class SollangLibraryManifest
     {
         CompilationTarget.WindowsX64 => "windows-x64",
         CompilationTarget.LinuxX64 => "linux-x64",
+        CompilationTarget.LinuxArm64 => "linux-arm64",
         CompilationTarget.Wasm32Browser => "wasm32-browser",
         _ => throw new SollangException($"unsupported target '{target}'")
     };
 
     private static string RuntimeLibraryPath(string path, CompilationTarget target)
     {
-        if (target != CompilationTarget.LinuxX64 || !OperatingSystem.IsWindows())
+        if (!target.IsLinux() || !OperatingSystem.IsWindows())
         {
             return path;
         }

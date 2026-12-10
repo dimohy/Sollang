@@ -5,12 +5,13 @@ const { values: options, positionals } = parseArgs({
   allowPositionals: true,
   options: {
     "write-status": { type: "string", default: "1" },
-    "expected-exit": { type: "string", default: "0" }
+    "expected-exit": { type: "string", default: "0" },
+    "expected-stderr": { type: "string" }
   }
 });
 const [wasmPath, expectedPath, inputPath] = positionals;
 if (!wasmPath || !expectedPath || positionals.length > 3) {
-  throw new Error("usage: verify-browser-program.mjs <program.wasm> <expected.txt> [input.txt] [--write-status int32] [--expected-exit int32]");
+  throw new Error("usage: verify-browser-program.mjs <program.wasm> <expected.txt> [input.txt] [--write-status int32] [--expected-exit int32] [--expected-stderr path]");
 }
 function int32Option(name) {
   const text = options[name];
@@ -25,6 +26,8 @@ const expectedExit = int32Option("expected-exit");
 
 const decoder = new TextDecoder();
 const chunks = [];
+const errorChunks = [];
+const expectedErrorPath = options["expected-stderr"];
 const encoder = new TextEncoder();
 const inputLines = inputPath
   ? fs.readFileSync(inputPath, "utf8").replace(/\r\n?/g, "\n").split("\n")
@@ -60,8 +63,17 @@ function reallocate(rawPointer, rawLength) {
   return replacement;
 }
 
+class BrowserExit {
+  constructor(code) {
+    this.code = code;
+  }
+}
+
 const { instance } = await WebAssembly.instantiate(fs.readFileSync(wasmPath), {
   env: {
+    exit(code) {
+      throw new BrowserExit(code);
+    },
     sollang_browser_alloc: allocate,
     sollang_browser_realloc: reallocate,
     memset(pointer, value, length) {
@@ -92,7 +104,12 @@ const { instance } = await WebAssembly.instantiate(fs.readFileSync(wasmPath), {
       return writeStatus;
     },
     sollang_browser_eprint(pointer, length) {
-      process.stderr.write(decoder.decode(new Uint8Array(memory.buffer, pointer, length)));
+      const bytes = new Uint8Array(memory.buffer, pointer, length);
+      if (expectedErrorPath) {
+        errorChunks.push(Buffer.from(bytes));
+      } else {
+        process.stderr.write(decoder.decode(bytes));
+      }
       return 1;
     },
     sollang_browser_panic(pointer, length) {
@@ -104,7 +121,13 @@ const { instance } = await WebAssembly.instantiate(fs.readFileSync(wasmPath), {
 
 memory = instance.exports.memory;
 heapCursor = memory.buffer.byteLength;
-const exitCode = instance.exports.sollang_start();
+let exitCode;
+try {
+  exitCode = instance.exports.sollang_start();
+} catch (error) {
+  if (!(error instanceof BrowserExit)) throw error;
+  exitCode = error.code;
+}
 const actual = chunks.map(chunk => decoder.decode(chunk, { stream: true })).join("")
   + decoder.decode();
 const expected = fs.readFileSync(expectedPath, "utf8").replaceAll("\r\n", "\n");
@@ -116,6 +139,13 @@ if (exitCode !== expectedExit || normalizedActual !== normalizedExpected) {
     `browser program mismatch: exit=${exitCode}\n`
     + `expected:\n${expected}\nactual:\n${actual}`
   );
+}
+
+if (expectedErrorPath) {
+  const expectedError = Buffer.from(fs.readFileSync(expectedErrorPath, "utf8").replaceAll("\r\n", "\n"));
+  if (!Buffer.concat(errorChunks).equals(expectedError)) {
+    throw new Error("browser program standard error differs from its expected bytes");
+  }
 }
 
 console.log(`PASS browser program: ${actual.length} output characters`);

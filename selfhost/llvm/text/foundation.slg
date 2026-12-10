@@ -237,6 +237,10 @@ emitHoistedControlAllocas ownerIndex: Int, startIndex: Int, endIndex: Int, inclu
                     "  %arg$(pathOwnedParameterIndex!)_owned = alloca i1, align 1" -> println
                     "  store i1 true, ptr %arg$(pathOwnedParameterIndex!)_owned, align 1" -> println
                 }
+            pathOwnedParameterIndex! -> projectedEnumMatchFields(context, state) -> each field {
+                "  %arg$(pathOwnedParameterIndex!)_field$(field)_owned = alloca i1, align 1" -> println
+                "  store i1 true, ptr %arg$(pathOwnedParameterIndex!)_field$(field)_owned, align 1" -> println
+            }
             pathOwnedParameterOrdinal! + 1 => pathOwnedParameterOrdinal!
             context -> parameterIndexAtOrdinal(ownerIndex, pathOwnedParameterOrdinal!) => pathOwnedParameterIndex!
         }
@@ -270,6 +274,16 @@ emitHoistedControlAllocas ownerIndex: Int, startIndex: Int, endIndex: Int, inclu
                 not (nodeIndex! -> asyncIntIteratorIsPersistent(context, state))
                     -> if {
                         "  %each$(nodeIndex! -> valueNameId(state))_index_slot = alloca i64, align 8" -> println
+                        node.opcode -> typedIr.isDictionaryIterationOpcode
+                            -> if {
+                                context.ir[node.operand0] => source
+                                source -> boundedDictionaryValueTypeId(context) => boundedTypeId
+                                boundedTypeId >= 0 and source.typeId == boundedTypeId
+                                    -> if {
+                                        boundedTypeId -> boundedDictionaryLayoutForType(context) => layout
+                                        "  %each$(nodeIndex! -> valueNameId(state))_owner = alloca %sollang.bounded_dictionary.t$(boundedTypeId), align $(layout.align)" -> println
+                                    }
+                            }
                         (context.ir[node.operand0] -> typeQueries.isRange(context)) or node.opcode == typedIr.repeatOpcode()
                             -> if {
                                 "  %each$(nodeIndex! -> valueNameId(state))_limit_slot = alloca i64, align 8" -> println
@@ -289,16 +303,13 @@ emitHoistedControlAllocas ownerIndex: Int, startIndex: Int, endIndex: Int, inclu
                     and context.types[node.typeId].length >= 0
                     -> if { context.types[node.typeId].length => fixedArrayLength! }
                 fixedArrayLength! * (node -> arrayElementSize(context, state)) => fixedArrayByteLength
-                nodeIndex! -> isDirectFixedIntStorage(context, state)
-                    -> if {
-                        nodeIndex! -> checkedStorageAllocation(context) -> when {
-                            None { }
-                            Some(allocation) { "  %v$(nodeIndex! -> valueNameId(state))_data = getelementptr i8, ptr %stack_slot$(allocation.slot), i64 0" -> println }
-                        }
-                    } else {
+                nodeIndex! -> fixedLiteralFrameAllocation(context, state) -> when {
+                    Some(allocation) { "  %v$(nodeIndex! -> valueNameId(state))_data = getelementptr i8, ptr %stack_slot$(allocation.slot), i64 0" -> println }
+                    None {
                         "  %v$(nodeIndex! -> valueNameId(state))_data = alloca [$fixedArrayByteLength x i8], align " -> print
                         node -> arrayElementAlign(context, state) -> writeDecimalLine
                     }
+                }
             }
         node.kind == 14 and (nodeIndex! -> isPlannedDynamicIntPayload(context, state))
             -> if { nodeIndex! -> emitDynamicIntStorageAlias(context, state) }
@@ -1245,9 +1256,10 @@ writeDirectEachRoleValue node: interpolation.InterpolationNode, sourceModule: In
 
 directEachRoleTypeId node: interpolation.InterpolationNode, sourceModule: Int, beforeIndex: Int, context: ref emitterContext.EmitContext, state: ref CoreEmitterState -> Int {
     node -> interpolationLexicalUseIndex(sourceModule, beforeIndex, context, state) => lexicalUseIndex
-    sourceModule -> emitterContext.directEachRoleSourceIr(node.symbol, lexicalUseIndex, context) => sourceIr
-    sourceIr >= 0 -> if {
-        context.ir[sourceIr] -> directEachElementTypeId(context, state)
+    sourceModule -> emitterContext.directEachRoleIterationIr(node.symbol, lexicalUseIndex, context) => iterationIr
+    iterationIr >= 0 -> if {
+        context.ir[iterationIr] => iteration
+        context.ir[iteration.operand0] -> typeQueries.directIterationElementTypeId(iteration.opcode, context)
     } else { -1 }
 }
 
@@ -1360,12 +1372,8 @@ controlResultShapeComplete controlIndex: Int, depth: Int, context: ref emitterCo
 
 # Arguments exposes borrowed Text values through its runtime view, not an
 # addressable array of Text descriptors. Keep the role ABI shared everywhere.
-directEachElementTypeId source: typedIr.TypedIrNode, context: ref emitterContext.EmitContext, state: ref CoreEmitterState -> Int {
-    source -> typeQueries.directEachElementTypeId(context)
-}
-
-writeDirectEachElementType source: typedIr.TypedIrNode, context: ref emitterContext.EmitContext, state: ref CoreEmitterState -> Unit uses Console {
-    source -> directEachElementTypeId(context, state) => elementTypeId
+writeDirectEachElementType source: typedIr.TypedIrNode, opcode: Int, context: ref emitterContext.EmitContext, state: ref CoreEmitterState -> Unit uses Console {
+    source -> typeQueries.directIterationElementTypeId(opcode, context) => elementTypeId
     elementTypeId >= 0 -> if { elementTypeId -> writeSemanticTypeId(context, state) } else {
         source -> writeArrayElementType(context, state)
     }
@@ -1383,7 +1391,7 @@ emitDirectEachRoleAliases eachIndex: Int, eachSource: typedIr.TypedIrNode, conte
                 and (eachNode.sourceModule -> symbolUsedInInterpolation(eachRoleSymbolIndex!, context))
                 -> if {
                     "  %each_role_m$(eachNode.sourceModule)_s$(eachRoleSymbolIndex!)_loop$(eachIndex -> valueNameId(state)) = freeze " -> print
-                    eachSource -> writeDirectEachElementType(context, state)
+                    eachSource -> writeDirectEachElementType(eachNode.opcode, context, state)
                     " %each$(eachIndex -> valueNameId(state))_item" -> println
                 }
             eachRoleSymbolIndex! + 1 => eachRoleSymbolIndex!
@@ -3567,6 +3575,33 @@ writeInterpolationCallTarget labelIndex: Int, nodeIndex: Int, functionIndex: Int
     "(" -> print
 }
 
+writeInterpolationUnprojectedArgument labelIndex: Int, argumentIndex: Int, parameterTypeId: Int, nodes: ref [interpolation.InterpolationNode; ~], sourceModule: Int, ownerIndex: Int, beforeIndex: Int, context: ref emitterContext.EmitContext, state: ref CoreEmitterState -> Unit uses Console, Process {
+    context.types[parameterTypeId] => parameterType
+    argumentIndex -> interpolationReferenceReadTypeId(nodes, sourceModule, ownerIndex, beforeIndex, context, state) => readTypeId
+    parameterType.kind != 8 and readTypeId >= 0 and readTypeId == parameterTypeId
+        -> if {
+            "%v$(labelIndex -> valueNameId(state))_expression$(argumentIndex)_reference_value" -> print
+            return
+        }
+    parameterType.symbol -> typeIds.canonicalBuiltinSymbol => builtin
+    parameterType.kind == 1 and parameterType.origin == 1 and (builtin == 20 or builtin == 21)
+        -> if {
+            labelIndex -> writeInterpolationFloatScalarValue(argumentIndex, builtin, nodes, sourceModule, ownerIndex, beforeIndex, context, state)
+            return
+        }
+    nodes[argumentIndex] => argument
+    argument.kind == 4 -> if {
+        (context.sources[sourceModule] -> byte(argument.payloadStart)) == 116
+            -> if { "1" -> print } else { "0" -> print }
+        return
+    }
+    argument.kind == 0 -> if {
+        argument -> writeInterpolationIntegerLiteral(sourceModule, context)
+        return
+    }
+    labelIndex -> writeInterpolationValue(argumentIndex, nodes, sourceModule, ownerIndex, beforeIndex, context, state)
+}
+
 emitInterpolationIndexBounds labelIndex: Int, nodeIndex: Int, category: Text, state: ref CoreEmitterState -> Unit uses Console {
     "  %v$(labelIndex -> valueNameId(state))_expression$(nodeIndex)_in_bounds = icmp ult i64 %v$(labelIndex -> valueNameId(state))_expression$(nodeIndex)_index, %v$(labelIndex -> valueNameId(state))_expression$(nodeIndex)_length" -> println
     "  br i1 %v$(labelIndex -> valueNameId(state))_expression$(nodeIndex)_in_bounds, label %interpolation$(labelIndex -> valueNameId(state))_$(category)$(nodeIndex)_valid, label %interpolation$(labelIndex -> valueNameId(state))_$(category)$(nodeIndex)_invalid" -> println
@@ -3703,6 +3738,19 @@ emitInterpolationIntrinsic labelIndex: Int, nodeIndex: Int, nodes: ref [interpol
         nodeIndex -> interpolationCallTargetFunction(nodes, sourceModule, ownerIndex, beforeIndex, context, state) => callTargetFunction
         callTargetFunction >= 0 -> if {
             context.ir[callTargetFunction] => callTarget
+            callTarget.opcode == typedIr.floatBitCastOpcode()
+                -> if {
+                    nodeIndex -> interpolationCallArgumentAt(0, nodes) => argumentIndex
+                    context.ir[callTarget.operand1] => parameter
+                    "  %v$(labelIndex -> valueNameId(state))_expression$(nodeIndex) = bitcast " -> print
+                    parameter -> writeIrType(context, state)
+                    " " -> print
+                    labelIndex -> writeInterpolationUnprojectedArgument(argumentIndex, parameter.typeId, nodes, sourceModule, ownerIndex, beforeIndex, context, state)
+                    " to " -> print
+                    callTarget -> writeIrType(context, state)
+                    "" -> println
+                    return
+                }
             callTargetFunction -> interpolationBoundedFunctionResultTypeId(context, state) => boundedCallResult
             callTarget.operand1 => projectionParameterIndex!
             node -> interpolationCallArgumentLimit => argumentLimit
@@ -3819,7 +3867,6 @@ emitInterpolationIntrinsic labelIndex: Int, nodeIndex: Int, nodes: ref [interpol
                             callParameter -> writeMaterializedValueAbiType(context, state)
                         } else { callParameter -> writeMaterializedValueAbiType(context, state) }
                         " " -> print
-                        nodes[callArgumentIndex!] => callArgument
                         boundedArgument -> if {
                             "%v$(labelIndex -> valueNameId(state))_expression$(nodeIndex)_arg$(callArgumentOrdinal!)_bounded" -> print
                         } else { callArgumentIndex! -> interpolationCallArgumentNeedsReferenceSlot(
@@ -3841,27 +3888,7 @@ emitInterpolationIntrinsic labelIndex: Int, nodeIndex: Int, nodes: ref [interpol
                                 state) -> if {
                                     "%v$(labelIndex -> valueNameId(state))_expression$(nodeIndex)_arg$(callArgumentOrdinal!)_slice" -> print
                                 } else {
-                                    context.types[callParameter.typeId] => parameterType
-                                    callArgumentIndex! -> interpolationReferenceReadTypeId(nodes, sourceModule, ownerIndex, beforeIndex, context, state) => argumentReadTypeId
-                                    parameterType.kind != 8 and argumentReadTypeId >= 0 and argumentReadTypeId == callParameter.typeId
-                                        -> if {
-                                            "%v$(labelIndex -> valueNameId(state))_expression$(callArgumentIndex!)_reference_value" -> print
-                                        } else { parameterType.kind == 1 and parameterType.origin == 1
-                                                and ((parameterType.symbol -> typeIds.canonicalBuiltinSymbol) == 20
-                                                or (parameterType.symbol -> typeIds.canonicalBuiltinSymbol) == 21)
-                                                -> if {
-                                                    labelIndex -> writeInterpolationFloatScalarValue(callArgumentIndex!, parameterType.symbol -> typeIds.canonicalBuiltinSymbol, nodes, sourceModule, ownerIndex, beforeIndex, context, state)
-                                                } else { callArgument.kind == 0 or callArgument.kind == 4
-                                                        -> if {
-                                                            callArgument.kind == 4 -> if {
-                                                                (context.sources[sourceModule] -> byte(callArgument.payloadStart)) == 116
-                                                                    -> if { "1" -> print } else { "0" -> print }
-                                                            } else { callArgument -> writeInterpolationIntegerLiteral(sourceModule, context) }
-                                                        } else {
-                                                            labelIndex -> writeInterpolationValue(callArgumentIndex!, nodes, sourceModule, ownerIndex, beforeIndex, context, state)
-                                                        }
-                                                }
-                                        }
+                                    labelIndex -> writeInterpolationUnprojectedArgument(callArgumentIndex!, callParameter.typeId, nodes, sourceModule, ownerIndex, beforeIndex, context, state)
                                 }
                             }
                         }
@@ -4377,19 +4404,21 @@ emitInterpolationIntrinsic labelIndex: Int, nodeIndex: Int, nodes: ref [interpol
                     labelIndex -> emitInterpolationDictionaryIndex(nodeIndex, nodes, sourceModule, ownerIndex, beforeIndex, indexedContainerTypeId!, indexedReference!, context, state)
                 }
             indexedContainerTypeId! >= 0 and indexedElementTypeId >= 0
-                and (context.types[indexedContainerTypeId!].kind == 3
+                and (context.types[indexedContainerTypeId!].kind == 2
+                or context.types[indexedContainerTypeId!].kind == 3
                 or context.types[indexedContainerTypeId!].kind == 4
                 or context.types[indexedContainerTypeId!].kind == 12
                 or (context.types[indexedContainerTypeId!].kind == 1 and context.types[indexedContainerTypeId!].origin == 1 and context.types[indexedContainerTypeId!].symbol == 1))
                 -> if {
                     context.types[indexedContainerTypeId!] => indexedContainerType
+                    indexedContainerType.kind == 2 or indexedContainerType.kind == 4 => indexedUsesSliceCarrier
                     indexedReference! and indexedContainerType.kind == 12
                         -> if {
                             Arena(0) => prefixStorage!
                             "v$(labelIndex -> valueNameId(state))_expression$(nodeIndex)_source" -> materialize(prefixStorage!) => prefix
                             prefix -> emitInterpolationBoundedReference(labelIndex, node.operand0, indexedContainerTypeId!, nodes, sourceModule, ownerIndex, beforeIndex, context, state)
                         }
-                    indexedReference! and indexedContainerType.kind != 4 and indexedContainerType.kind != 12
+                    indexedReference! and not indexedUsesSliceCarrier and indexedContainerType.kind != 12
                         -> if {
                             "  %v$(labelIndex -> valueNameId(state))_expression$(nodeIndex)_source = load " -> print
                             indexedContainerTypeId! -> writeSemanticTypeId(context, state)
@@ -4397,19 +4426,18 @@ emitInterpolationIntrinsic labelIndex: Int, nodeIndex: Int, nodes: ref [interpol
                             labelIndex -> writeInterpolationValue(node.operand0, nodes, sourceModule, ownerIndex, beforeIndex, context, state)
                             ", align 8" -> println
                         }
-                    # Fixed fields and ordinary fixed-array values share the
-                    # pointer/length carrier used by the runtime ABI.
-                    indexedContainerType.kind == 4 and indexedReference!
+                    # Fixed arrays and static views share the pointer/length carrier.
+                    indexedUsesSliceCarrier and indexedReference!
                         -> if {
                             "  %v$(labelIndex -> valueNameId(state))_expression$(nodeIndex)_carrier = load %sollang.int_slice, ptr " -> print
                             labelIndex -> writeInterpolationValue(node.operand0, nodes, sourceModule, ownerIndex, beforeIndex, context, state)
                             ", align 8" -> println
                         }
                     "  %v$(labelIndex -> valueNameId(state))_expression$(nodeIndex)_data = extractvalue " -> print
-                    indexedContainerType.kind == 4 -> if { "%sollang.int_slice" -> print } else { indexedContainerTypeId! -> writeInterpolationRuntimeTypeId(context, state) }
+                    indexedUsesSliceCarrier -> if { "%sollang.int_slice" -> print } else { indexedContainerTypeId! -> writeInterpolationRuntimeTypeId(context, state) }
                     " " -> print
                     indexedReference! -> if {
-                        indexedContainerType.kind == 4 -> if { "%v$(labelIndex -> valueNameId(state))_expression$(nodeIndex)_carrier" -> print } else { "%v$(labelIndex -> valueNameId(state))_expression$(nodeIndex)_source" -> print }
+                        indexedUsesSliceCarrier -> if { "%v$(labelIndex -> valueNameId(state))_expression$(nodeIndex)_carrier" -> print } else { "%v$(labelIndex -> valueNameId(state))_expression$(nodeIndex)_source" -> print }
                     } else {
                         labelIndex -> writeInterpolationValue(node.operand0, nodes, sourceModule, ownerIndex, beforeIndex, context, state)
                     }
@@ -4426,10 +4454,10 @@ emitInterpolationIntrinsic labelIndex: Int, nodeIndex: Int, nodes: ref [interpol
                     indexedSubscriptWidth! < 64 -> if { " to i64" -> print }
                     "" -> println
                     "  %v$(labelIndex -> valueNameId(state))_expression$(nodeIndex)_length = extractvalue " -> print
-                    indexedContainerType.kind == 4 -> if { "%sollang.int_slice" -> print } else { indexedContainerTypeId! -> writeInterpolationRuntimeTypeId(context, state) }
+                    indexedUsesSliceCarrier -> if { "%sollang.int_slice" -> print } else { indexedContainerTypeId! -> writeInterpolationRuntimeTypeId(context, state) }
                     " " -> print
                     indexedReference! -> if {
-                        indexedContainerType.kind == 4 -> if { "%v$(labelIndex -> valueNameId(state))_expression$(nodeIndex)_carrier" -> print } else { "%v$(labelIndex -> valueNameId(state))_expression$(nodeIndex)_source" -> print }
+                        indexedUsesSliceCarrier -> if { "%v$(labelIndex -> valueNameId(state))_expression$(nodeIndex)_carrier" -> print } else { "%v$(labelIndex -> valueNameId(state))_expression$(nodeIndex)_source" -> print }
                     } else {
                         labelIndex -> writeInterpolationValue(node.operand0, nodes, sourceModule, ownerIndex, beforeIndex, context, state)
                     }
@@ -4500,15 +4528,18 @@ isFixedArrayType node: typedIr.TypedIrNode -> Bool {
     node -> typeQueries.isFixedArray
 }
 
-# C# promotes a direct binding literal only when its element layout is known
-# by the syntax-only placement analysis. Call arguments need independent storage.
+# A checked frame allocation covers either a direct literal or the sole owned
+# field of a local record. Other fixed values use their existing backing rule.
 fixedArrayLiteralNeedsHeap nodeIndex: Int, context: ref emitterContext.EmitContext, state: ref CoreEmitterState -> Bool uses Console, Process {
-    nodeIndex -> isDirectFixedIntStorage(context, state)
+    nodeIndex >= 0 and nodeIndex < (context.ir -> len)
+        and context.ir[nodeIndex].kind == 14 and (context.ir[nodeIndex] -> isFixedArrayType)
         -> if {
-            nodeIndex -> checkedStorageAllocation(context) -> when {
-                None { true -> return }
+            nodeIndex -> fixedLiteralFrameAllocation(context, state) -> when {
+                None { }
                 Some(_) { false -> return }
             }
+            nodeIndex -> isDirectFixedIntStorage(context, state)
+                -> if { true -> return }
         }
     nodeIndex >= 0 and nodeIndex < (context.ir -> len)
         and (context.ir[nodeIndex] -> arrayRepeatHasValueCount(context))
@@ -4703,8 +4734,9 @@ isDirectTextEachSource source: typedIr.TypedIrNode, context: ref emitterContext.
     } else { false }
 }
 
-emitDirectEachEnd eachIndex: Int, bodyTerminated: Bool, context: ref emitterContext.EmitContext, state: ref CoreEmitterState -> Unit uses Console {
+emitDirectEachEnd eachIndex: Int, bodyTerminated: Bool, context: ref emitterContext.EmitContext, state: ref CoreEmitterState -> Unit uses Console, Process {
     not bodyTerminated -> if {
+        OwnedDropRequest { regionIndex: eachIndex, beforeAst: -1, edgeIndex: eachIndex * 10 + 7, transferredSymbol: -1 } -> emitOwnedDrops([Int; ~], context, state)
         eachIndex -> streamPipelineOwner(context) => pipeline
         pipeline >= 0 -> if {
             "  %each$(eachIndex -> valueNameId(state))_stream_cancelled = load i1, ptr %stream_scope$(pipeline -> valueNameId(state))_cancelled, align 1" -> println
@@ -4730,6 +4762,57 @@ emitDirectEachEnd eachIndex: Int, bodyTerminated: Bool, context: ref emitterCont
         }
     "  br label %each$(eachIndex -> valueNameId(state))_header" -> println
     "each$(eachIndex -> valueNameId(state))_exit:" -> println
+}
+
+emitDirectDictionaryEachStorage prefix: Text, sourceIndex: Int, ownerIndex: Int, ownerTypeId: Int, context: ref emitterContext.EmitContext, state: ref CoreEmitterState -> Unit uses Console, Process {
+    context.ir[sourceIndex] => source
+    context.types[ownerTypeId] => dictionary
+    dictionary.kind == 13 -> if {
+        ownerTypeId -> boundedDictionaryLayoutForType(context) => layout
+        source.typeId == ownerTypeId -> if {
+            "  store %sollang.bounded_dictionary.t$(ownerTypeId) " -> print
+            sourceIndex -> writeValue(ownerIndex, context, state)
+            ", ptr %$(prefix)_owner, align $(layout.align)" -> println
+        } else {
+            "  %$(prefix)_owner = freeze ptr " -> print
+            sourceIndex -> writeValue(ownerIndex, context, state)
+            "" -> println
+        }
+        prefix -> emitBoundedDictionaryStoragePointer("%$(prefix)_owner", ownerTypeId)
+        "  %$(prefix)_controls = getelementptr i8, ptr %$(prefix)_storage, i64 0" -> println
+        "  %$(prefix)_length = add i64 0, $(layout.bucketCapacity)" -> println
+        return
+    }
+    "  %$(prefix)_source = " -> print
+    source.typeId == ownerTypeId -> if { "freeze %sollang.int_dictionary " -> print } else { "load %sollang.int_dictionary, ptr " -> print }
+    sourceIndex -> writeValue(ownerIndex, context, state)
+    source.typeId != ownerTypeId -> if { ", align 8" -> print }
+    "" -> println
+    "  %$(prefix)_storage = extractvalue %sollang.int_dictionary %$(prefix)_source, 0" -> println
+    "  %$(prefix)_length = extractvalue %sollang.int_dictionary %$(prefix)_source, 2" -> println
+    dictionary.first -> dictionaryEntryLayoutForTypeIds(dictionary.second, source.typeModule, source.typeSymbol, context, state) => layout
+    prefix -> emitGrowableDictionaryPointers("%$(prefix)_storage", "%$(prefix)_length", layout)
+}
+
+emitDirectDictionaryEachItem prefix: Text, source: typedIr.TypedIrNode, dictionaryTypeId: Int, bindKey: Bool, context: ref emitterContext.EmitContext, state: ref CoreEmitterState -> Unit uses Console {
+    context.types[dictionaryTypeId] => dictionary
+    context.types -> typeIds.dictionaryIterationElementTypeId(dictionaryTypeId, bindKey) => itemTypeId
+    dictionary.kind == 13 -> if {
+        dictionaryTypeId -> boundedDictionaryLayoutForType(context) => boundedLayout
+        bindKey -> if { 0 } else { boundedLayout.valueOffset } => offset
+        "$(prefix)_entry" -> emitBoundedDictionaryEntryPointer("%$(prefix)_storage", "%$(prefix)_index", offset, boundedLayout)
+    } else {
+        dictionary.first -> dictionaryEntryLayoutForTypeIds(dictionary.second, source.typeModule, source.typeSymbol, context, state) => layout
+        bindKey -> if { 0 } else { layout.valueOffset } => offset
+        "$(prefix)_entry" -> emitDictionaryEntryPointer("%$(prefix)_storage", "%$(prefix)_index", "%$(prefix)_entries_offset", offset, layout.stride)
+    }
+    context.types[itemTypeId] -> aggregateFieldLayout(context.typeSizes[itemTypeId], context.typeAligns[itemTypeId]) => itemLayout
+    "  %$(prefix)_item" -> print
+    context.types[itemTypeId].kind == 12 -> if { "_bounded_value" -> print }
+    " = load " -> print
+    itemTypeId -> writeAggregateFieldTypeId(context, state)
+    ", ptr %$(prefix)_entry_ptr, align $(itemLayout.align)" -> println
+    "$(prefix)_item" -> emitStoredBoundedValueHandle(itemTypeId, context, state)
 }
 
 # One direct-each implementation is shared by functions, main, and control arms.
@@ -4782,6 +4865,10 @@ emitDirectEachStart eachIndex: Int, ownerIndex: Int, ownerStart: Int, ownerEnd: 
         "  %each$(eachIndex -> valueNameId(state))_item = trunc i64 %each$(eachIndex -> valueNameId(state))_index to i32" -> println
     } else {
         eachSource -> isSetCollection(context) => eachSet
+        eachNode.opcode -> typedIr.isDictionaryIterationOpcode => eachDictionary
+        eachSet or eachDictionary => eachHashCollection
+        Arena(0) => prefixStorage!
+        "each$(eachIndex -> valueNameId(state))" -> materialize(prefixStorage!) => prefix
         false => eachReadonlyReference!
         eachSource.typeId => eachContainerTypeId!
         eachContainerTypeId! >= 0 and context.types[eachContainerTypeId!].kind == 8
@@ -4797,40 +4884,44 @@ emitDirectEachStart eachIndex: Int, ownerIndex: Int, ownerStart: Int, ownerEnd: 
                         ", align 8" -> println
                     }
             }
-        eachArguments -> if {
-            "  %each$(eachIndex -> valueNameId(state))_length = call i64 @sollang_argument_count()" -> println
+        eachDictionary -> if {
+            prefix -> emitDirectDictionaryEachStorage(eachNode.operand0, ownerIndex, eachContainerTypeId!, context, state)
         } else {
-            eachSet -> if {
-                "  %each$(eachIndex -> valueNameId(state))_storage = extractvalue %sollang.int_dictionary " -> print
-                eachReadonlyReference! -> if { "%each$(eachIndex -> valueNameId(state))_source" -> print } else {
-                    eachNode.operand0 -> writeValue(ownerIndex, context, state)
-                }
-                ", 0" -> println
-                "  %each$(eachIndex -> valueNameId(state))_length = extractvalue %sollang.int_dictionary " -> print
-                eachReadonlyReference! -> if { "%each$(eachIndex -> valueNameId(state))_source" -> print } else {
-                    eachNode.operand0 -> writeValue(ownerIndex, context, state)
-                }
-                ", 2" -> println
-                context.types[eachContainerTypeId!].first => eachSetElementType
-                context.typeSizes[eachSetElementType] -> dictionaryEntryLayout(context.typeAligns[eachSetElementType], 0, 1) => eachSetEntryLayout
-                "each$(eachIndex -> valueNameId(state))" -> emitGrowableDictionaryPointers("%each$(eachIndex -> valueNameId(state))_storage", "%each$(eachIndex -> valueNameId(state))_length", eachSetEntryLayout)
+            eachArguments -> if {
+                "  %each$(eachIndex -> valueNameId(state))_length = call i64 @sollang_argument_count()" -> println
             } else {
-                "  %each$(eachIndex -> valueNameId(state))_data = extractvalue " -> print
-                eachContainerTypeId! -> writeArrayViewType(context, state)
-                " " -> print
-                eachReadonlyReference! -> if { "%each$(eachIndex -> valueNameId(state))_source" -> print } else {
-                    eachSource.kind == 5 and owner.operand1 >= 0 and eachSource.symbol == context.ir[owner.operand1].symbol
-                        -> if { "%arg" -> print } else { "%v$(eachNode.operand0 -> valueNameId(state))" -> print }
+                eachSet -> if {
+                    "  %each$(eachIndex -> valueNameId(state))_storage = extractvalue %sollang.int_dictionary " -> print
+                    eachReadonlyReference! -> if { "%each$(eachIndex -> valueNameId(state))_source" -> print } else {
+                        eachNode.operand0 -> writeValue(ownerIndex, context, state)
+                    }
+                    ", 0" -> println
+                    "  %each$(eachIndex -> valueNameId(state))_length = extractvalue %sollang.int_dictionary " -> print
+                    eachReadonlyReference! -> if { "%each$(eachIndex -> valueNameId(state))_source" -> print } else {
+                        eachNode.operand0 -> writeValue(ownerIndex, context, state)
+                    }
+                    ", 2" -> println
+                    context.types[eachContainerTypeId!].first => eachSetElementType
+                    context.typeSizes[eachSetElementType] -> dictionaryEntryLayout(context.typeAligns[eachSetElementType], 0, 1) => eachSetEntryLayout
+                    "each$(eachIndex -> valueNameId(state))" -> emitGrowableDictionaryPointers("%each$(eachIndex -> valueNameId(state))_storage", "%each$(eachIndex -> valueNameId(state))_length", eachSetEntryLayout)
+                } else {
+                    "  %each$(eachIndex -> valueNameId(state))_data = extractvalue " -> print
+                    eachContainerTypeId! -> writeArrayViewType(context, state)
+                    " " -> print
+                    eachReadonlyReference! -> if { "%each$(eachIndex -> valueNameId(state))_source" -> print } else {
+                        eachSource.kind == 5 and owner.operand1 >= 0 and eachSource.symbol == context.ir[owner.operand1].symbol
+                            -> if { "%arg" -> print } else { "%v$(eachNode.operand0 -> valueNameId(state))" -> print }
+                    }
+                    ", 0" -> println
+                    "  %each$(eachIndex -> valueNameId(state))_length = extractvalue " -> print
+                    eachContainerTypeId! -> writeArrayViewType(context, state)
+                    " " -> print
+                    eachReadonlyReference! -> if { "%each$(eachIndex -> valueNameId(state))_source" -> print } else {
+                        eachSource.kind == 5 and owner.operand1 >= 0 and eachSource.symbol == context.ir[owner.operand1].symbol
+                            -> if { "%arg" -> print } else { "%v$(eachNode.operand0 -> valueNameId(state))" -> print }
+                    }
+                    ", 1" -> println
                 }
-                ", 0" -> println
-                "  %each$(eachIndex -> valueNameId(state))_length = extractvalue " -> print
-                eachContainerTypeId! -> writeArrayViewType(context, state)
-                " " -> print
-                eachReadonlyReference! -> if { "%each$(eachIndex -> valueNameId(state))_source" -> print } else {
-                    eachSource.kind == 5 and owner.operand1 >= 0 and eachSource.symbol == context.ir[owner.operand1].symbol
-                        -> if { "%arg" -> print } else { "%v$(eachNode.operand0 -> valueNameId(state))" -> print }
-                }
-                ", 1" -> println
             }
         }
         "  store i64 0, ptr %each$(eachIndex -> valueNameId(state))_index_slot, align 8" -> println
@@ -4840,7 +4931,7 @@ emitDirectEachStart eachIndex: Int, ownerIndex: Int, ownerStart: Int, ownerEnd: 
         "  %each$(eachIndex -> valueNameId(state))_done = icmp " -> print
         eachText -> if { "uge" -> print } else { "eq" -> print }
         " i64 %each$(eachIndex -> valueNameId(state))_index, %each$(eachIndex -> valueNameId(state))_length" -> println
-        eachSet -> if {
+        eachHashCollection -> if {
             "  br i1 %each$(eachIndex -> valueNameId(state))_done, label %each$(eachIndex -> valueNameId(state))_exit, label %each$(eachIndex -> valueNameId(state))_check" -> println
             "each$(eachIndex -> valueNameId(state))_check:" -> println
             "  %each$(eachIndex -> valueNameId(state))_control_ptr = getelementptr i8, ptr %each$(eachIndex -> valueNameId(state))_controls, i64 %each$(eachIndex -> valueNameId(state))_index" -> println
@@ -4851,29 +4942,33 @@ emitDirectEachStart eachIndex: Int, ownerIndex: Int, ownerStart: Int, ownerEnd: 
             "  br i1 %each$(eachIndex -> valueNameId(state))_done, label %each$(eachIndex -> valueNameId(state))_exit, label %each$(eachIndex -> valueNameId(state))_body" -> println
         }
         "each$(eachIndex -> valueNameId(state))_body:" -> println
-        eachArguments -> if {
-            "  %each$(eachIndex -> valueNameId(state))_item = call %sollang.text @sollang_argument(i64 %each$(eachIndex -> valueNameId(state))_index)" -> println
+        eachDictionary -> if {
+            prefix -> emitDirectDictionaryEachItem(eachSource, eachContainerTypeId!, eachNode.opcode == typedIr.dictionaryEachKeyOpcode(), context, state)
         } else {
-            eachText -> if {
-                "  %each$(eachIndex -> valueNameId(state))_utf8 = call i64 @sollang_utf8_decode(ptr %each$(eachIndex -> valueNameId(state))_data, i64 %each$(eachIndex -> valueNameId(state))_length, i64 %each$(eachIndex -> valueNameId(state))_index)" -> println
-                "  %each$(eachIndex -> valueNameId(state))_valid = icmp ne i64 %each$(eachIndex -> valueNameId(state))_utf8, -1" -> println
-                "  br i1 %each$(eachIndex -> valueNameId(state))_valid, label %each$(eachIndex -> valueNameId(state))_decoded, label %each$(eachIndex -> valueNameId(state))_invalid" -> println
-                "each$(eachIndex -> valueNameId(state))_invalid:" -> println
-                "  call void @llvm.trap()" -> println
-                "  unreachable" -> println
-                "each$(eachIndex -> valueNameId(state))_decoded:" -> println
-                "  %each$(eachIndex -> valueNameId(state))_item = trunc i64 %each$(eachIndex -> valueNameId(state))_utf8 to i32" -> println
-                "  %each$(eachIndex -> valueNameId(state))_width = lshr i64 %each$(eachIndex -> valueNameId(state))_utf8, 32" -> println
+            eachArguments -> if {
+                "  %each$(eachIndex -> valueNameId(state))_item = call %sollang.text @sollang_argument(i64 %each$(eachIndex -> valueNameId(state))_index)" -> println
             } else {
-                "  %each$(eachIndex -> valueNameId(state))_item_ptr = getelementptr " -> print
-                eachSource -> writeArrayElementType(context, state)
-                ", ptr " -> print
-                eachSet -> if { "%each$(eachIndex -> valueNameId(state))_keys" -> print } else { "%each$(eachIndex -> valueNameId(state))_data" -> print }
-                ", i64 %each$(eachIndex -> valueNameId(state))_index" -> println
-                "  %each$(eachIndex -> valueNameId(state))_item = load " -> print
-                eachSource -> writeArrayElementType(context, state)
-                ", ptr %each$(eachIndex -> valueNameId(state))_item_ptr, align " -> print
-                eachSource -> arrayElementAlign(context, state) -> writeDecimalLine
+                eachText -> if {
+                    "  %each$(eachIndex -> valueNameId(state))_utf8 = call i64 @sollang_utf8_decode(ptr %each$(eachIndex -> valueNameId(state))_data, i64 %each$(eachIndex -> valueNameId(state))_length, i64 %each$(eachIndex -> valueNameId(state))_index)" -> println
+                    "  %each$(eachIndex -> valueNameId(state))_valid = icmp ne i64 %each$(eachIndex -> valueNameId(state))_utf8, -1" -> println
+                    "  br i1 %each$(eachIndex -> valueNameId(state))_valid, label %each$(eachIndex -> valueNameId(state))_decoded, label %each$(eachIndex -> valueNameId(state))_invalid" -> println
+                    "each$(eachIndex -> valueNameId(state))_invalid:" -> println
+                    "  call void @llvm.trap()" -> println
+                    "  unreachable" -> println
+                    "each$(eachIndex -> valueNameId(state))_decoded:" -> println
+                    "  %each$(eachIndex -> valueNameId(state))_item = trunc i64 %each$(eachIndex -> valueNameId(state))_utf8 to i32" -> println
+                    "  %each$(eachIndex -> valueNameId(state))_width = lshr i64 %each$(eachIndex -> valueNameId(state))_utf8, 32" -> println
+                } else {
+                    "  %each$(eachIndex -> valueNameId(state))_item_ptr = getelementptr " -> print
+                    eachSource -> writeArrayElementType(context, state)
+                    ", ptr " -> print
+                    eachSet -> if { "%each$(eachIndex -> valueNameId(state))_keys" -> print } else { "%each$(eachIndex -> valueNameId(state))_data" -> print }
+                    ", i64 %each$(eachIndex -> valueNameId(state))_index" -> println
+                    "  %each$(eachIndex -> valueNameId(state))_item = load " -> print
+                    eachSource -> writeArrayElementType(context, state)
+                    ", ptr %each$(eachIndex -> valueNameId(state))_item_ptr, align " -> print
+                    eachSource -> arrayElementAlign(context, state) -> writeDecimalLine
+                }
             }
         }
     }
@@ -4886,7 +4981,7 @@ emitDirectEachStart eachIndex: Int, ownerIndex: Int, ownerStart: Int, ownerEnd: 
             and (eachRoleUseIndex! -> eachRoleOwner(context)) == eachIndex
             -> if {
                 "  %v$(eachRoleUseIndex! -> valueNameId(state)) = freeze " -> print
-                eachSource -> writeDirectEachElementType(context, state)
+                eachSource -> writeDirectEachElementType(eachNode.opcode, context, state)
                 " %each$(eachIndex -> valueNameId(state))_item" -> println
             }
         eachRoleUseIndex! + 1 => eachRoleUseIndex!

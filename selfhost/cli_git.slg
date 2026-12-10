@@ -1,0 +1,179 @@
+namespace sollang.compiler.cli_git
+
+import sollang.compiler.cli_package_cache as cache
+import sys.file as file
+import sys.path as path
+import sys.process as process
+
+public struct GitRequest {
+    public location: Text
+    public revision: Text
+    public cacheRoot: Text
+    public style: path.Style
+}
+
+public struct GitSource {
+    public directory: path.Path
+    public checksum: [UInt8; 32]
+}
+
+gitStatus args: [Text; ~], workDirectory: Text, output: Text, style: path.Style, indexPath: Text -> Bool uses Process, File {
+    process.command("git") => command!
+    style -> when {
+        Windows {
+            command! -> arg("-c")
+            command! -> arg("core.longpaths=true")
+        }
+        Posix {}
+    }
+    command! -> workingDirectory(workDirectory)
+    command! -> stdin(process.Input.Null)
+    (indexPath -> len) > 0 -> if { command! -> setEnvironment("GIT_INDEX_FILE", indexPath) }
+    args -> each arg { command! -> arg(arg) }
+    (output -> len) > 0 -> if {
+        command! -> statusToFile(output) -> when {
+            Ok(status) { status -> succeeded }
+            Err(_) { false }
+        }
+    } else {
+        command! -> stdout(process.Output.Null)
+        command! -> status -> when {
+            Ok(status) { status -> succeeded }
+            Err(_) { false }
+        }
+    }
+}
+
+matchesGitRevision output: Text, revision: Text -> Bool uses File {
+    cache.readCheckBytes(output) -> when {
+        Err(_) { false }
+        Ok(content) {
+            revision -> len => length
+            content.count < length or content.count == 96
+                -> if { false -> return }
+            UIntSize(0) => index!
+            index! < length -> while {
+                revision -> byte(index!) => expected
+                expected >= 65 and expected <= 70 -> if { expected + 32 } else { expected } => hex
+                content.data[Int(index!)] != hex -> if { false -> return }
+                index! + 1 => index!
+            }
+            index! < content.count -> while {
+                content.data[Int(index!)] => suffix
+                suffix != 10 and suffix != 13 -> if { false -> return }
+                index! + 1 => index!
+            }
+            true
+        }
+    }
+}
+
+readCachedDirectory directoryName: Text, checksumFile: Text, style: path.Style -> Result<GitSource, Text> uses File {
+    directoryName -> cache.readCachedDigest(checksumFile, style) -> when {
+        Err(error) { Result<GitSource, Text>.Err(error) }
+        Ok(digest) { Result<GitSource, Text>.Ok(GitSource { directory: directoryName -> path.fromText(style), checksum: digest }) }
+    }
+}
+
+materializeLocked request: GitRequest, ownerDirectory: Text, revisionDirectory: Text, source: Text, checksum: Text -> Result<GitSource, Text> uses File, Process {
+    cache.existingDirectory(source, request.style)
+        -> if { readCachedDirectory(source, checksum, request.style) -> return }
+    Arena(0) => repositoryStorage!
+    "$ownerDirectory/repository.native.git" -> materialize(repositoryStorage!) => repository
+    not cache.existingDirectory(repository, request.style)
+        -> if {
+            gitStatus(["init", "--quiet", "--bare", repository; ~], ownerDirectory, "", request.style, "")
+                -> unless { Result<GitSource, Text>.Err("git dependency initialization failed") -> return }
+        }
+    gitStatus(["--git-dir", repository, "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "--depth=1", "--", request.location, request.revision; ~], repository, "", request.style, "")
+        -> unless { Result<GitSource, Text>.Err("git dependency fetch failed") -> return }
+    Arena(0) => verificationStorage!
+    "$revisionDirectory/verified-revision" -> materialize(verificationStorage!) => commitOutput
+    Arena(0) => commitPathStorage!
+    "$(request.revision)^{commit}" -> materialize(commitPathStorage!) => commit
+    gitStatus(["--git-dir", repository, "rev-parse", "--verify", commit; ~], repository, commitOutput, request.style, "")
+        and matchesGitRevision(commitOutput, request.revision)
+        -> unless { Result<GitSource, Text>.Err("git dependency resolved to a different revision") -> return }
+    Arena(0) => stagingStorage!
+    "$revisionDirectory/source.native-stage" -> materialize(stagingStorage!) => stage
+    Arena(0) => indexPathStorage!
+    "$revisionDirectory/source.native-index" -> materialize(indexPathStorage!) => index
+    cache.existingDirectory(stage, request.style)
+        -> if {
+            Result<GitSource, Text>.Err("previous Git dependency checkout left an incomplete staging directory") -> return
+        }
+    cache.createDirectory(stage, request.style) -> unless { Result<GitSource, Text>.Err("cannot prepare Git dependency staging directory") -> return }
+    gitStatus(["--git-dir", repository, "read-tree", request.revision; ~], repository, "", request.style, index)
+        -> unless { Result<GitSource, Text>.Err("cannot read the Git dependency tree") -> return }
+    Arena(0) => prefixPathStorage!
+    "--prefix=$stage/" -> materialize(prefixPathStorage!) => prefix
+    gitStatus(["--git-dir", repository, "--work-tree", repository, "checkout-index", "--all", "--force", prefix; ~], repository, "", request.style, index)
+        -> unless { Result<GitSource, Text>.Err("cannot materialize the Git dependency tree") -> return }
+    cache.treeDigest(stage, request.style) -> when {
+        Err(error) { Result<GitSource, Text>.Err(error) }
+        Ok(digest) {
+            # Publish the verified marker before the source tree becomes visible.
+            Arena(0) => markerPathStorage!
+            "$(checksum).native-stage" -> materialize(markerPathStorage!) => marker
+            digest -> cache.writeChecksum(marker)
+                -> unless { Result<GitSource, Text>.Err("cannot stage the Git dependency checksum") -> return }
+            file.AtomicReplaceRequest { temporary: marker, destination: checksum } -> file.atomicReplace
+                -> unless { Result<GitSource, Text>.Err("cannot publish the Git dependency checksum") -> return }
+            file.AtomicReplaceRequest { temporary: stage, destination: source } -> file.atomicReplace
+                -> unless {
+                    cache.existingDirectory(source, request.style)
+                        -> if { readCachedDirectory(source, checksum, request.style) -> return }
+                    Result<GitSource, Text>.Err("cannot publish the Git dependency source tree") -> return
+                }
+            Result<GitSource, Text>.Ok(GitSource { directory: source -> path.fromText(request.style), checksum: digest })
+        }
+    }
+}
+
+public materializePackage request: GitRequest -> Result<GitSource, Text> uses File, Process {
+    request.revision -> len => revisionLength
+    revisionLength != 40 and revisionLength != 64
+        -> if { Result<GitSource, Text>.Err("Git revision must be a full commit hash") -> return }
+    UIntSize(0) => revisionOffset!
+    revisionOffset! < revisionLength -> while {
+        request.revision -> byte(revisionOffset!) => digit
+        not ((digit >= 48 and digit <= 57) or (digit >= 65 and digit <= 70) or (digit >= 97 and digit <= 102))
+            -> if { Result<GitSource, Text>.Err("Git revision must be a full commit hash") -> return }
+        revisionOffset! + 1 => revisionOffset!
+    }
+    Arena(0) => storage!
+    request.location -> cache.locationDigest -> cache.hexDigest(32, storage!) => locationKey
+    Arena(0) => gitDirectoryPathStorage!
+    "$(request.cacheRoot)/git" -> materialize(gitDirectoryPathStorage!) => gitDirectory
+    Arena(0) => ownerDirectoryPathStorage!
+    "$gitDirectory/$locationKey" -> materialize(ownerDirectoryPathStorage!) => ownerDirectory
+    Arena(0) => revisionDirectoryPathStorage!
+    "$ownerDirectory/$(request.revision)" -> materialize(revisionDirectoryPathStorage!) => revisionDirectory
+    Arena(0) => sourcePathStorage!
+    "$revisionDirectory/source" -> materialize(sourcePathStorage!) => source
+    Arena(0) => checksumPathStorage!
+    "$revisionDirectory/source.sha256" -> materialize(checksumPathStorage!) => checksum
+    cache.createDirectory(gitDirectory, request.style) and cache.createDirectory(ownerDirectory, request.style)
+        and cache.createDirectory(revisionDirectory, request.style)
+        -> unless { Result<GitSource, Text>.Err("cannot prepare the Git dependency cache") -> return }
+    Arena(0) => transactionPathStorage!
+    "$revisionDirectory/native-cache.lock" -> materialize(transactionPathStorage!) => transaction
+    (transaction -> file.createExclusive) != 1
+        -> if { Result<GitSource, Text>.Err("Git dependency cache is busy") -> return }
+    materializeLocked(request, ownerDirectory, revisionDirectory, source, checksum) => result
+    transaction -> file.removePath => removed
+    result
+}
+
+public canonicalRevision revision: Text, storage: mut Arena -> Text {
+    [UInt8; ~] => bytes!
+    UIntSize(0) => offset!
+    offset! < (revision -> len) -> while {
+        revision -> byte(offset!) => digit
+        digit >= 65 and digit <= 70 -> if { digit + 32 } else { digit } => lower
+        bytes! -> push(lower)
+        offset! + 1 => offset!
+    }
+    bytes! -> file.borrowBytes => view
+    view -> slice(0, view -> len) -> materialize(storage)
+}

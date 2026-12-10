@@ -18,7 +18,7 @@ error code: UInt64 -> errors.Error {
 }
 
 verifyServerCertificate state: mut State, transcriptHash: [UInt8; 32], message: [UInt8] -> Result<Unit, errors.Error> {
-    auth.verifyCertificateVerify(state.serverPublicKey, true, transcriptHash, message) -> when {
+    state.serverPublicKey -> auth.verifyCertificateVerify(true, transcriptHash, message) -> when {
         Err(verifyError) {
             phases.Phase.Failed => state.phase
             Result<Unit, errors.Error>.Err(verifyError)
@@ -208,7 +208,7 @@ impl State {
         }
         auth.decodeFinished(message) -> when {
             Ok(actualVerifyData) {
-                auth.verifyFinished(expectedVerifyData, actualVerifyData)
+                expectedVerifyData -> auth.verifyFinished(actualVerifyData)
                     -> unless {
                         phases.Phase.Failed => self.phase
                         Result<Unit, errors.Error>.Err(error(51)) -> return

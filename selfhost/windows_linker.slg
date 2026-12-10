@@ -297,7 +297,7 @@ objectArguments request: Request, input: Text, output: Text, partition: Bool -> 
     argv!
 }
 
-compilePartitions request: Request, plan: Plan, objects: ref [paths.Path; ~], storage: mut Arena -> Result<Unit, Failure> uses Console, File, Process {
+compilePartitions request: Request, plan: Plan, objects: ref [paths.Path; ~], storage: mut Arena -> Result<Unit, Failure> uses Clock, Console, File, Process {
     request.workDirectory => directory
     request.outputPath -> outputStem => name
     Arena(0) => bitcodeStorage!
@@ -306,6 +306,9 @@ compilePartitions request: Request, plan: Plan, objects: ref [paths.Path; ~], st
     "$directory/$name.partition.bc" -> materialize(prefixStorage!) => prefix
     [request.clang,; ~] => optimize!
     policy.bitcodeArguments() -> arguments(request.optimization) -> each argument { optimize! -> push(argument) }
+    request.optimization == "-O1" -> if {
+        policy.bitcodePreparationOnlyArguments() -> arguments(request.optimization) -> each argument { optimize! -> push(argument) }
+    }
     ["-c", request.llvmPath, "-o", bitcode] -> each argument { optimize! -> push(argument) }
     optimize! -> runTool(bitcode, storage) -> when {
         Ok {}
@@ -396,7 +399,7 @@ compilePartitions request: Request, plan: Plan, objects: ref [paths.Path; ~], st
     Result<Unit, Failure>.Ok
 }
 
-compileObjects request: Request, plan: Plan, objects: mut [paths.Path; ~], storage: mut Arena -> Result<Unit, Failure> uses Console, File, Process {
+compileObjects request: Request, plan: Plan, objects: mut [paths.Path; ~], storage: mut Arena -> Result<Unit, Failure> uses Clock, Console, File, Process {
     request.workDirectory => directory
     request.outputPath -> outputStem => name
     plan.partitions == 1 -> if {
@@ -419,7 +422,7 @@ compileObjects request: Request, plan: Plan, objects: mut [paths.Path; ~], stora
     request -> compilePartitions(plan, objects, storage)
 }
 
-public link request: Request, storage: mut Arena -> Result<Unit, Failure> uses Console, File, Process {
+public link request: Request, storage: mut Arena -> Result<Unit, Failure> uses Clock, Console, File, Process {
     [paths.Path; ~] => libraries!
     request.llvmLib -> createImports(request.llvmPath, request.workDirectory, libraries!, storage) -> when {
         Ok {}

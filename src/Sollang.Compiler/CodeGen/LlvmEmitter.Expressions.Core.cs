@@ -208,10 +208,6 @@ internal sealed partial class LlvmEmitter
 
     private string EmitWriteTextValue(RuntimeText text, string ok, bool standardError)
     {
-        if (standardError && _platform is WasmBrowserLlvmRuntimePlatform)
-        {
-            throw new SollangException("standard error output is unavailable on wasm32-browser");
-        }
         var write = NextTemp("write");
         var writer = standardError ? "sollang_write_stderr" : "sollang_write";
         var arguments = standardError
@@ -563,7 +559,20 @@ internal sealed partial class LlvmEmitter
             return new RuntimeInt(specializedValue.ToString(CultureInfo.InvariantCulture));
         }
         if (!allowPartialOwner && _movedOwnedStructFields.TryGetValue(expression.Name, out var movedFields) && movedFields.Count > 0)
-            throw new SollangException($"owned binding '{expression.Name}' is partially moved; use only live sibling fields");
+        {
+            var line = expression.Line;
+            var column = expression.Column;
+            if (_statementContinuations.TryPeek(out var continuation)
+                && ReferenceEquals(continuation.Function, _currentFunction)
+                && continuation.Statements[continuation.Start - 1] is BindingStatement binding)
+            {
+                line = binding.Line;
+                column = binding.Column;
+            }
+            var module = _currentFunction is { ModuleName.Length: > 0 } function ? function.ModuleName : "<main>";
+            throw new SollangException(
+                $"semantic error at {line}:{column}: [module '{module}'] owned binding '{expression.Name}' is partially moved; use only live sibling fields");
+        }
         if (_locals.ContainsKey(expression.Name))
         {
             var value = ResolveLocal(expression.Name);

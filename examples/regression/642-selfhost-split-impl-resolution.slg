@@ -3,9 +3,11 @@ import sollang.compiler.ir.typed as typedIr
 
 main {
     [
-        "examples/regression/637-same-module-split-impl-main.slg",
-        "examples/regression/sample/split_impl_type.slg",
-        "examples/regression/sample/split_impl_methods.slg"; ~
+    "examples/regression/637-same-module-split-impl-main.slg",
+    "examples/regression/sample/split_impl_type.slg",
+    "examples/regression/sample/split_impl_methods.slg",
+    "stdlib/sys/io.slg",
+    "stdlib/sys/runtime/console.slg"; ~
     ] => paths
     paths -> semanticContext.prepareFiles => prepared
 
@@ -13,15 +15,15 @@ main {
     0 => sourceIndex!
     sourceIndex! < (prepared.package.ranges -> len)
         -> while {
-        prepared.package.ranges[sourceIndex!] => range
-        0 => symbolIndex!
-        symbolIndex! < range.symbolCount -> while {
-            prepared.package.symbols[range.symbolStart + symbolIndex!] => symbol
-            symbol.kind == 31 -> if { methodCount! + 1 => methodCount! }
-            symbolIndex! + 1 => symbolIndex!
+            prepared.package.ranges[sourceIndex!] => range
+            0 => symbolIndex!
+            symbolIndex! < range.symbolCount -> while {
+                prepared.package.symbols[range.symbolStart + symbolIndex!] => symbol
+                symbol.kind == 31 -> if { methodCount! + 1 => methodCount! }
+                symbolIndex! + 1 => symbolIndex!
+            }
+            sourceIndex! + 1 => sourceIndex!
         }
-        sourceIndex! + 1 => sourceIndex!
-    }
 
     -1 => mainTargetSource!
     -1 => mainFunction!
@@ -31,15 +33,15 @@ main {
     callIndex! < (prepared.calls -> len) -> while {
         prepared.calls[callIndex!] => call
         call.status != 0 -> if { failedCalls! + 1 => failedCalls! }
-        (call.sourceModule == 0 and call.functionSymbol >= 0)
+        call.sourceModule == 0 and call.targetSourceModule == 2 and call.functionSymbol >= 0
             -> if {
-            call.targetSourceModule => mainTargetSource!
-            call.functionSymbol => mainFunction!
-        }
-        (call.sourceModule == 2 and call.functionSymbol >= 0)
+                call.targetSourceModule => mainTargetSource!
+                call.functionSymbol => mainFunction!
+            }
+        call.sourceModule == 2 and call.functionSymbol >= 0
             -> if {
-            call.functionSymbol => innerFunction!
-        }
+                call.functionSymbol => innerFunction!
+            }
         callIndex! + 1 => callIndex!
     }
     "split impl = $(mainTargetSource!),$(mainFunction!),$(innerFunction!),$(methodCount!),$(failedCalls!)" -> println
@@ -54,18 +56,18 @@ main {
     0 => irIndex!
     irIndex! < (ir -> len) -> while {
         ir[irIndex!] => node
-        (node.kind == 0 and node.sourceModule == 2 and node.symbol == 1)
+        node.kind == 0 and node.sourceModule == 2 and node.symbol == 1
             -> if {
-            node.operand1 => doubleParameter!
-        }
-        (node.kind == 6 and node.sourceModule == 0 and node.targetModule == 2 and node.symbol == 2)
+                node.operand1 => doubleParameter!
+            }
+        node.kind == 6 and node.sourceModule == 0 and node.targetModule == 2 and node.symbol == 2
             -> if {
-            node.operand0 => mainReceiver!
-        }
-        (node.kind == 6 and node.sourceModule == 2 and node.targetModule == 2 and node.symbol == 1)
+                node.operand0 => mainReceiver!
+            }
+        node.kind == 6 and node.sourceModule == 2 and node.targetModule == 2 and node.symbol == 1
             -> if {
-            node.operand0 => innerReceiver!
-        }
+                node.operand0 => innerReceiver!
+            }
         node.kind == 13 and node.sourceModule == 2 -> if {
             irIndex! => memberNode!
             node.operand0 => memberOwner!

@@ -80,8 +80,8 @@ try {
     Save-Result
     $production = [IO.File]::ReadAllText($source).Replace("`r`n", "`n")
     $helperSignature = 'knownBorrowedSourceTextDrop request: DropGlueRequest, context: ref emitterContext.EmitContext -> Bool {'
-    $normalSignature = 'emitDropGlue request: DropGlueRequest, edgeNodeIndex: Int, context: ref emitterContext.EmitContext, state: ref CoreEmitterState -> Unit uses Console {'
-    $enumSignature = 'emitEnumPayloadDrop request: EnumPayloadDropRequest, context: ref emitterContext.EmitContext, state: ref CoreEmitterState -> Unit uses Console {'
+    $normalSignature = 'emitDropGlue request: DropGlueRequest, edgeNodeIndex: Int, context: ref emitterContext.EmitContext, state: ref CoreEmitterState -> Unit uses Console, Process {'
+    $enumSignature = 'emitEnumPayloadDrop request: EnumPayloadDropRequest, context: ref emitterContext.EmitContext, state: ref CoreEmitterState -> Unit uses Console, Process {'
     $helper = Get-SlgFunction $production $helperSignature
     $normal = Get-SlgFunction $production $normalSignature
     $enum = Get-SlgFunction $production $enumSignature

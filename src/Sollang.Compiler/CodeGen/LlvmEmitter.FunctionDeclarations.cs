@@ -317,7 +317,7 @@ internal sealed partial class LlvmEmitter
         }
     }
 
-    private void EmitUnitFunction(BoundFunction function)
+    private void EmitUnitFunction(BoundFunction function, string? symbolOverride = null)
     {
         var previousFunctions = _currentFunctions;
         _currentFunctions = FunctionScope(function);
@@ -325,7 +325,7 @@ internal sealed partial class LlvmEmitter
         SelectStackFrame(function);
         try
         {
-            EmitFunctionLine($"{FunctionRuntimeContextPolicy.FunctionDefinitionPrefix()}void {SymbolForFunction(function)}({ParameterListForFunction(function)}) #0 {{");
+            EmitFunctionLine($"{FunctionRuntimeContextPolicy.FunctionDefinitionPrefix()}void {symbolOverride ?? SymbolForFunction(function)}({ParameterListForFunction(function)}) #0 {{");
             EmitFunctionLine("entry:");
             EmitStackFrameAllocations();
             _currentBlockLabel = "entry";

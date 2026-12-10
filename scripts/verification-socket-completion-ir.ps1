@@ -61,13 +61,13 @@ function Get-VerificationSocketCancelBlock {
     return $match.Groups['body'].Value
 }
 
-function Get-VerificationSocketReleaseCall {
-    param([Parameter(Mandatory)][ValidateSet('managed', 'native')][string]$CompilerKind,
+function Get-VerificationSocketReleaseIndex {
+    param([Parameter(Mandatory)][AllowEmptyString()][string]$Body,
           [Parameter(Mandatory)][ValidatePattern('^%[A-Za-z_][A-Za-z0-9_]*$')][string]$Operand)
-    # The managed emitter owns the instrumentable allocation wrapper; the
-    # separate SLG emitter calls the platform C allocator directly.
-    $symbol = if ($CompilerKind -ceq 'managed') { 'sollang_free' } else { 'free' }
-    return "call void @$symbol(ptr $Operand)"
+    $call = '(?m)^[ \t]*call void @(?:sollang_free|free)\(ptr ' + [regex]::Escape($Operand) + '\)[ \t]*\r?$'
+    $releases = [regex]::Matches($Body, $call)
+    if ($releases.Count -ne 1) { return -1 }
+    return $releases[0].Index
 }
 
 function Test-VerificationSocketCancelRequest {

@@ -11,27 +11,12 @@ clientSourceConnectionId: -> [UInt8] => [17, 18, 19, 20, 21, 22, 23, 24]
 serverSourceConnectionId: -> [UInt8] => [33, 34, 35, 36, 37, 38, 39, 40]
 
 check: -> Result<Bool, errors.Error> {
-    hello.encodeClientHello(
-    randomBytes(),
-    [115, 111, 108, 108, 97, 110, 103, 45, 112, 101, 101, 114],
-    [104, 51],
-    clientKeyShare(),
-    [1])? => clientHello
-    initial.encodeClientInitial(
-    keys.version2(),
-    originalDestinationConnectionId(),
-    clientSourceConnectionId(),
-    0,
-    clientHello)? => clientPacket
-    initial.acceptClientInitial(clientPacket, 0)? => accepted
-    hello.encodeServerHello(randomBytes(), serverKeyShare())? => serverHello
+    randomBytes() -> hello.encodeClientHello([115, 111, 108, 108, 97, 110, 103, 45, 112, 101, 101, 114], [104, 51], clientKeyShare(), [1])? => clientHello
+    keys.version2() -> initial.encodeClientInitial(originalDestinationConnectionId(), clientSourceConnectionId(), 0, clientHello)? => clientPacket
+    clientPacket -> initial.acceptClientInitial(0)? => accepted
+    randomBytes() -> hello.encodeServerHello(serverKeyShare())? => serverHello
     accepted -> initial.encodeServerInitial(serverSourceConnectionId(), 0, serverHello)? => serverPacket
-    initial.openServerInitial(
-    serverPacket,
-    keys.version2(),
-    originalDestinationConnectionId(),
-    clientSourceConnectionId(),
-    0)? => opened
+    serverPacket -> initial.openServerInitial(keys.version2(), originalDestinationConnectionId(), clientSourceConnectionId(), 0)? => opened
     Result<Bool, errors.Error>.Ok(
     (clientPacket -> len) >= 1_200
         and accepted.version == keys.version2()

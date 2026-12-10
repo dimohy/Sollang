@@ -1,0 +1,21 @@
+libraryName name: Text, target: Int, storage: mut Arena -> Text {
+    target == 0 -> if { "$name.dll" -> materialize(storage) } else { "lib$name.so" -> materialize(storage) }
+}
+
+printProduct productName: Text, target: Int, sharedLibrary: Bool -> Unit uses Console {
+    "build" => packageDirectory
+    "/" => separator
+    target == 0 -> if { ".exe" } else { "" } => suffix
+    Arena(0) => outputStorage!
+    sharedLibrary -> if {
+        Arena(0) => fileNameStorage!
+        productName -> libraryName(target, fileNameStorage!) => fileName
+        "$packageDirectory$separator$fileName" -> materialize(outputStorage!)
+    } else { "$packageDirectory$separator$productName$suffix" -> materialize(outputStorage!) } => output
+    output -> println
+}
+
+main {
+    "test" -> printProduct(0, true)
+    "test" -> printProduct(0, false)
+}

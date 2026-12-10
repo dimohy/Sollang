@@ -312,6 +312,16 @@ emitResultPropagationValue tryIndex: Int, operandIndex: Int, parentIndex: Int, t
                 }
             context.ir[tryCleanupAncestor!].parent => tryCleanupAncestor!
         }
+    -1 => propagatedSymbol!
+    not borrowedResult -> if {
+        operandIndex -> ownedValueSourceIndex(context, state) => sourceIndex
+        sourceIndex >= 0 and sourceIndex < (context.ir -> len)
+            -> if {
+                context.ir[sourceIndex] => source
+                source.kind == 5 -> if { source.symbol => propagatedSymbol! }
+            }
+    }
+    ownerIndex -> emitReturnParameterDrops(tryIndex, operandIndex, propagatedSymbol!, context, state)
     owner.flags / 8 % 2 == 1 -> if {
         ownerIndex -> emitAsyncFunctionCompletion(tryIndex, "%try$(tryIndex -> valueNameId(state))_return_value", context, state)
     } else {
@@ -1402,6 +1412,7 @@ emitEnumMatchWithSubjectDomain matchIndex: Int, conditionIndex: Int, emissionOrd
     context.ir[matchIndex] => match
     match.operand0 -> materializedEnumSubject(context, state) => subject
     matchIndex -> enumMatchOwnsPayload(context, state) => matchOwnsSubject
+    matchIndex -> projectedEnumMatchParameter(context, state) => projectedParameter
     matchIndex => matchOwner!
     matchOwner! >= 0 and context.ir[matchOwner!].kind != 0 and context.ir[matchOwner!].kind != 11
         -> while {
@@ -1523,6 +1534,7 @@ emitEnumMatchWithSubjectDomain matchIndex: Int, conditionIndex: Int, emissionOrd
         false => armBindingTransferred!
         false => armBindingCopied!
         armBindingIndex -> patternBindingNeedsOwnershipFlag(context, state) => armBindingHasOwnershipFlag
+        armBindingIndex -> asyncFrameBindingRoot(matchOwner!, context, state) => patternFrameRoot
         armBindingIndex >= 0 -> if {
             context.ir[armBindingIndex] => armBinding
             not (armBinding.typeOrigin == 1 and armBinding.typeSymbol == 0)
@@ -1555,7 +1567,12 @@ emitEnumMatchWithSubjectDomain matchIndex: Int, conditionIndex: Int, emissionOrd
             armBindingHasOwnershipFlag -> if {
                 "  store i1 true, ptr %v$(armBindingIndex -> valueNameId(state))_owned, align 1" -> println
             }
-            armBindingIndex -> asyncFrameBindingRoot(matchOwner!, context, state) => patternFrameRoot
+            projectedParameter >= 0 and armBinding.symbol >= 0
+                and armBinding.typeId >= 0 and (armBinding.typeId -> semanticTypeOwns(context, state))
+                -> if {
+                    context.ir[match.operand0].symbol => field
+                    "  store i1 false, ptr %arg$(projectedParameter)_field$(field)_owned, align 1" -> println
+                }
             patternFrameRoot >= 0 -> if {
                 "  store " -> print
                 armBinding -> writeIrType(context, state)
@@ -1670,15 +1687,18 @@ emitEnumMatchWithSubjectDomain matchIndex: Int, conditionIndex: Int, emissionOrd
                                 convertsArmInteger -> if { "%match$(matchIndex)_arm$(armOrdinal!)_result_value" -> print } else {
                                     directArmPayload -> if { "%v$(matchIndex -> valueNameId(state))_arm$(armOrdinal!)_direct_value" -> print } else {
                                         emptyPayloadlessArm -> if { "zeroinitializer" -> print } else {
-                                            armValueUsesBlockBinding -> if { "%v$(armBindingIndex -> valueNameId(state))" -> print } else {
-                                                armValue.kind == 3 or armValue.kind == 4 -> if {
-                                                    armValue -> sourceToken(context, state) => armValueToken
-                                                    armValue.kind == 3 -> if { armValue -> writeIntegerLiteral(context, state) } else {
-                                                        (context.sources[armValue.sourceModule] -> byte(armValueToken.span.start)) == 116
-                                                            -> if { "1" -> print } else { "0" -> print }
-                                                    }
-                                                } else { armValueIndex -> writeValue(matchOwner!, context, state) }
-                                            }
+                                            # A frame-backed name read was emitted in the active continuation.
+                                            # The original payload SSA value does not dominate a resumed arm.
+                                            armValueUsesBlockBinding and patternFrameRoot < 0
+                                                -> if { "%v$(armBindingIndex -> valueNameId(state))" -> print } else {
+                                                    armValue.kind == 3 or armValue.kind == 4 -> if {
+                                                        armValue -> sourceToken(context, state) => armValueToken
+                                                        armValue.kind == 3 -> if { armValue -> writeIntegerLiteral(context, state) } else {
+                                                            (context.sources[armValue.sourceModule] -> byte(armValueToken.span.start)) == 116
+                                                                -> if { "1" -> print } else { "0" -> print }
+                                                        }
+                                                    } else { armValueIndex -> writeValue(matchOwner!, context, state) }
+                                                }
                                         }
                                     }
                                 }

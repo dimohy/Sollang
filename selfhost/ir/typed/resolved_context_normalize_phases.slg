@@ -744,12 +744,16 @@ normalizeResolvedBindings nodes: mut [TypedIrNode; ~], prepared: ref semanticCon
                             canonicalGlobalWrapperValue! => canonicalBinding!.operand0
                         }
                     }
-                nodes[canonicalGlobalValueIndex!].typeId => canonicalBinding!.typeId
-                nodes[canonicalGlobalValueIndex!].typeKind => canonicalBinding!.typeKind
-                nodes[canonicalGlobalValueIndex!].typeOrigin => canonicalBinding!.typeOrigin
-                nodes[canonicalGlobalValueIndex!].typeModule => canonicalBinding!.typeModule
-                nodes[canonicalGlobalValueIndex!].typeSymbol => canonicalBinding!.typeSymbol
-                nodes[canonicalGlobalValueIndex!].typeFlags => canonicalBinding!.typeFlags
+                nodes[canonicalGlobalValueIndex!] => canonicalGlobalValue
+                not (canonicalBinding! -> bindingKeepsMaterializedReadType(canonicalGlobalValue, frozenRecursiveSemanticTypes))
+                    -> if {
+                        canonicalGlobalValue.typeId => canonicalBinding!.typeId
+                        canonicalGlobalValue.typeKind => canonicalBinding!.typeKind
+                        canonicalGlobalValue.typeOrigin => canonicalBinding!.typeOrigin
+                        canonicalGlobalValue.typeModule => canonicalBinding!.typeModule
+                        canonicalGlobalValue.typeSymbol => canonicalBinding!.typeSymbol
+                        canonicalGlobalValue.typeFlags => canonicalBinding!.typeFlags
+                    }
                 canonicalBinding! => nodes[canonicalBindingIndex!]
             }
         canonicalBindingIndex! + 1 => canonicalBindingIndex!
@@ -1204,7 +1208,7 @@ normalizeResolvedPatterns nodes: mut [TypedIrNode; ~], prepared: ref semanticCon
         finalizedBinding!.kind == 17 and finalizedBinding!.operand0 >= 0
             -> if {
                 nodes[finalizedBinding!.operand0] => finalizedBindingValue
-                finalizedBinding! -> mayRefreshValueAlias(finalizedBindingValue)
+                finalizedBinding! -> mayRefreshValueAlias(finalizedBindingValue, frozenRecursiveSemanticTypes)
                     -> if {
                         finalizedBindingValue.typeId => finalizedBinding!.typeId
                         finalizedBindingValue.typeKind => finalizedBinding!.typeKind
@@ -1544,7 +1548,7 @@ normalizeResolvedControls nodes: mut [TypedIrNode; ~], prepared: ref semanticCon
         postIndexBinding!.kind == 17 and postIndexBinding!.operand0 >= 0
             -> if {
                 nodes[postIndexBinding!.operand0] => postIndexBindingValue
-                postIndexBinding! -> mayRefreshValueAlias(postIndexBindingValue)
+                postIndexBinding! -> mayRefreshValueAlias(postIndexBindingValue, frozenRecursiveSemanticTypes)
                     -> if {
                         postIndexBindingValue.typeId => postIndexBinding!.typeId
                         postIndexBindingValue.typeKind => postIndexBinding!.typeKind
@@ -2198,6 +2202,8 @@ normalizeResolvedSocketRuntime nodes: mut [TypedIrNode; ~], prepared: ref semant
                                     source -> sourceMatches(name.span.start, name.span.length, "accept")
                                         -> if { -259 => call!.opcode }
                                     source -> sourceMatches(name.span.start, name.span.length, "connect")
+                                        -> if { -260 => call!.opcode }
+                                    source -> sourceMatches(name.span.start, name.span.length, "connectWithin")
                                         -> if { -260 => call!.opcode }
                                     source -> sourceMatches(name.span.start, name.span.length, "receive")
                                         -> if { -261 => call!.opcode }
@@ -3403,6 +3409,8 @@ normalizeResolvedLateBindings nodes: mut [TypedIrNode; ~], prepared: ref semanti
                             }
                         lateBindingUsesTry! -> if { lateBindingInitializerType.first => lateBindingCanonicalTypeId! }
                     }
+                lateBindingType! -> bindingKeepsMaterializedReadType(lateBindingInitializer, frozenRecursiveSemanticTypes)
+                    -> if { lateBindingType!.typeId => lateBindingCanonicalTypeId! }
                 frozenRecursiveSemanticTypes[lateBindingCanonicalTypeId!] => lateBindingCanonicalType
                 lateBindingCanonicalTypeId! => lateBindingType!.typeId
                 lateBindingCanonicalType.kind => lateBindingType!.typeKind

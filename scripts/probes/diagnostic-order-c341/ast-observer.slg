@@ -1,0 +1,54 @@
+import sollang.compiler.semantic.analysis as analysis
+import sollang.compiler.semantic.diagnostics as diagnostics
+
+main {
+    """
+    struct Owner { bytes: [UInt8; ~] }
+    struct Holder { owner: Owner }
+    
+    inspect holder: Holder -> Int {
+        run unit: Unit -> Int {
+            holder.owner => moved
+            moved.bytes -> len
+        }
+        Unit -> run
+    }
+    
+    main {
+        Holder { owner: Owner { bytes: [1; ~] } } -> inspect -> println
+    }
+    """ => source
+    [source,; ~] -> analysis.analyze => package
+    package.ranges[0] => range
+    -1 => moved!
+    -1 => unit!
+    0 => index!
+    index! < range.astCount -> while {
+        package.nodes[range.astStart + index!] => node
+        "node $(index!) $(node.kind) $(node.parent) $(node.start) $(node.length) $(node.firstToken) $(node.tokenCount) $(node.payloadToken)" -> println
+        node.payloadToken >= 0 -> if {
+            package.tokens[range.tokenStart + node.payloadToken] => token
+            package.sources[0] -> slice(token.span.start, token.span.length) => name
+            "payload $name" -> println
+            node.kind == 9 and name == "moved" -> if { index! => moved! }
+            node.kind == 15 and name == "Unit" -> if { index! => unit! }
+        }
+        index! + 1 => index!
+    }
+    0 => symbol!
+    symbol! < range.symbolCount -> while {
+        package.symbols[range.symbolStart + symbol!] => declaration
+        "symbol $(symbol!) $(declaration.kind) $(declaration.astNode) $(declaration.blockTypeNode)" -> println
+        symbol! + 1 => symbol!
+    }
+    0 => tokenIndex!
+    tokenIndex! < range.tokenCount -> while {
+        package.tokens[range.tokenStart + tokenIndex!] => token
+        "token $(tokenIndex!) $(token.kind) $(token.span.start) $(token.span.length)" -> println
+        tokenIndex! + 1 => tokenIndex!
+    }
+    moved! >= 0 and unit! >= 0 -> if {
+        package -> diagnostics.diagnosticOriginBefore(0, moved!, 0, unit!) => before
+        "moved-before-unit $before" -> println
+    }
+}

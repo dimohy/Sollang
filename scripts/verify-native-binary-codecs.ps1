@@ -18,8 +18,8 @@ if ([string]::IsNullOrWhiteSpace($LlvmHome)) {
 $Compiler = [System.IO.Path]::GetFullPath($Compiler)
 $LlvmHome = [System.IO.Path]::GetFullPath($LlvmHome)
 $llvmAs = Join-Path $LlvmHome "bin\llvm-as.exe"
-$clang = Join-Path $LlvmHome "bin\clang.exe"
-foreach ($required in @($Compiler, $llvmAs, $clang)) {
+$stdlibRoot = Join-Path $repoRoot 'stdlib'
+foreach ($required in @($Compiler, $llvmAs)) {
     if (-not (Test-Path -LiteralPath $required -PathType Leaf)) {
         throw "native binary-codec dependency is missing: $required"
     }
@@ -28,37 +28,29 @@ foreach ($required in @($Compiler, $llvmAs, $clang)) {
 $artifacts = Join-Path $repoRoot "artifacts\native-binary-codecs"
 New-Item -ItemType Directory -Path $artifacts -Force | Out-Null
 
-function Invoke-CompilerToFile {
+function Invoke-CodecBuild {
     param(
-        [string[]]$Arguments,
-        [string]$OutputPath,
-        [string]$ErrorPath
+        [string]$Source,
+        [string]$Executable,
+        [string]$Optimization
     )
 
-    $process = Start-Process `
+    $process = Invoke-VerificationProcessCapture `
         -FilePath $Compiler `
-        -ArgumentList $Arguments `
+        -ArgumentList @('build', $Source, '-o', $Executable, '--target', 'windows-x64', '--llvm', $LlvmHome,
+            '--stdlib', $stdlibRoot, "-$Optimization", '--keep-temps') `
         -WorkingDirectory $repoRoot `
-        -RedirectStandardOutput $OutputPath `
-        -RedirectStandardError $ErrorPath `
-        -WindowStyle Hidden `
-        -PassThru
-    Wait-VerificationProcess $process "native binary compiler emission"
+        -Description "native binary codec $Optimization build"
     if ($process.ExitCode -ne 0) {
-        $stdoutDetails = if (Test-Path -LiteralPath $OutputPath) {
-            [System.IO.File]::ReadAllText($OutputPath)
-        } else { "" }
-        $stderrDetails = if (Test-Path -LiteralPath $ErrorPath) {
-            [System.IO.File]::ReadAllText($ErrorPath)
-        } else { "" }
-        throw "native compiler exited with $($process.ExitCode).`nstdout:`n$stdoutDetails`nstderr:`n$stderrDetails"
+        throw "native compiler exited with $($process.ExitCode).`n$($process.Stdout)$($process.Stderr)"
     }
-    $diagnostics = if (Test-Path -LiteralPath $ErrorPath) {
-        [System.IO.File]::ReadAllText($ErrorPath)
-    } else { "" }
-    if (-not [string]::IsNullOrWhiteSpace($diagnostics)) {
-        throw "native compiler emitted diagnostics for a passing binary-codec fixture.`n$diagnostics"
+    if (-not [string]::IsNullOrWhiteSpace($process.Stderr)) {
+        throw "native compiler emitted diagnostics for a passing binary-codec fixture.`n$($process.Stderr)"
     }
+    $llvmPath = "$Executable.ll"
+    & (Join-Path $PSScriptRoot 'verify-llvm-direct-call-closure.ps1') -LlvmPath $llvmPath
+    & $llvmAs $llvmPath -o "$Executable.bc"
+    if ($LASTEXITCODE -ne 0) { throw "native codec LLVM assembly failed: $llvmPath" }
 }
 
 function Assert-NormalizedOutput {
@@ -84,57 +76,38 @@ function Assert-NormalizedOutput {
 $cases = @(
     [ordered]@{
         Name = "binary"
-        Sources = @(
-            (Join-Path $repoRoot "examples\regression\1085-binary-reader-writer-instances.slg"),
-            (Join-Path $repoRoot "stdlib\std\encoding\binary.slg"),
-            (Join-Path $repoRoot "stdlib\std\encoding\binary\error.slg")
-        )
+        Source = Join-Path $repoRoot "examples\regression\1085-binary-reader-writer-instances.slg"
         Expected = Join-Path $repoRoot "examples\regression\expected\1085-binary-reader-writer-instances.stdout.txt"
         RequireAllocationFreeStart = $false
     },
     [ordered]@{
         Name = "crc32"
-        Sources = @(
-            (Join-Path $repoRoot "examples\regression\1086-crc32-policy-hasher-instances.slg"),
-            (Join-Path $repoRoot "stdlib\std\hash\crc32.slg")
-        )
+        Source = Join-Path $repoRoot "examples\regression\1086-crc32-policy-hasher-instances.slg"
         Expected = Join-Path $repoRoot "examples\regression\expected\1086-crc32-policy-hasher-instances.stdout.txt"
         RequireAllocationFreeStart = $false
     },
     [ordered]@{
         Name = "crc32-fixed"
-        Sources = @(
-            (Join-Path $repoRoot "examples\regression\1087-crc32-fixed-input-instance-o0.slg"),
-            (Join-Path $repoRoot "stdlib\std\hash\crc32.slg")
-        )
+        Source = Join-Path $repoRoot "examples\regression\1087-crc32-fixed-input-instance-o0.slg"
         Expected = Join-Path $repoRoot "examples\regression\expected\1087-crc32-fixed-input-instance-o0.stdout.txt"
         RequireAllocationFreeStart = $true
+        FixedPayloadBytes = 9
     },
     [ordered]@{
         Name = "uint32-interpolation"
-        Sources = @(
-            (Join-Path $repoRoot "examples\regression\1089-unsigned32-interpolation-contexts.slg")
-        )
+        Source = Join-Path $repoRoot "examples\regression\1089-unsigned32-interpolation-contexts.slg"
         Expected = Join-Path $repoRoot "examples\regression\expected\1089-unsigned32-interpolation-contexts.stdout.txt"
         RequireAllocationFreeStart = $false
     },
     [ordered]@{
         Name = "gzip-crc32-parity"
-        Sources = @(
-            (Join-Path $repoRoot "examples\regression\1090-gzip-public-crc32-parity.slg"),
-            (Join-Path $repoRoot "stdlib\std\compress\gzip.slg"),
-            (Join-Path $repoRoot "stdlib\std\compress\gzip\error.slg"),
-            (Join-Path $repoRoot "stdlib\std\compress\gzip\decoder_phase.slg"),
-            (Join-Path $repoRoot "stdlib\std\hash\crc32.slg")
-        )
+        Source = Join-Path $repoRoot "examples\regression\1090-gzip-public-crc32-parity.slg"
         Expected = Join-Path $repoRoot "examples\regression\expected\1090-gzip-public-crc32-parity.stdout.txt"
         RequireAllocationFreeStart = $false
     },
     [ordered]@{
         Name = "interpolation-chained-enum-method"
-        Sources = @(
-            (Join-Path $repoRoot "examples\regression\1092-interpolation-chained-enum-method.slg")
-        )
+        Source = Join-Path $repoRoot "examples\regression\1092-interpolation-chained-enum-method.slg"
         Expected = Join-Path $repoRoot "examples\regression\expected\1092-interpolation-chained-enum-method.stdout.txt"
         RequireAllocationFreeStart = $false
     }
@@ -144,12 +117,9 @@ $caseIndex = 0
 foreach ($case in $cases) {
     $caseIndex++
     Write-Host "[native binary $caseIndex/$($cases.Count)] Emit and verify $($case.Name)."
-    $llvmPath = Join-Path $artifacts "$($case.Name).ll"
-    $errorPath = Join-Path $artifacts "$($case.Name).err"
-    Invoke-CompilerToFile (@("windows") + $case.Sources) $llvmPath $errorPath
-    & (Join-Path $PSScriptRoot "verify-llvm-direct-call-closure.ps1") -LlvmPath $llvmPath
-    & $llvmAs $llvmPath -o (Join-Path $artifacts "$($case.Name).bc")
-    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    $unoptimizedExecutable = Join-Path $artifacts "$($case.Name)-O0.exe"
+    Invoke-CodecBuild -Source $case.Source -Executable $unoptimizedExecutable -Optimization 'O0'
+    $llvmPath = "$unoptimizedExecutable.ll"
     if ($case.RequireAllocationFreeStart) {
         $llvmLines = [System.IO.File]::ReadAllLines($llvmPath)
         $startLine = -1
@@ -192,13 +162,13 @@ foreach ($case in $cases) {
             $reachableName = $pendingFunctions.Pop()
             if (-not $visitedFunctions.Add($reachableName)) { continue }
             $reachableBody = $functionBodies[$reachableName]
-            if ($reachableBody -match 'call (?:ptr|void) @(?:sollang_alloc|sollang_free|malloc|free)') {
+            if ($reachableBody -match '\b(?:call|invoke) [^\r\n]*@(?:sollang_alloc|sollang_free|malloc|free)\(') {
                 throw "$($case.Name) reachable instance path allocates or frees heap memory at O0 in '$reachableName'"
             }
-            if ($reachableBody -match 'call [^\r\n]*%[A-Za-z0-9_.]+\(') {
+            if ($reachableBody -match '\b(?:call|invoke) [^\r\n]*%[A-Za-z0-9_.$]+\(') {
                 throw "$($case.Name) reachable instance path uses indirect dispatch at O0 in '$reachableName'"
             }
-            foreach ($callMatch in [regex]::Matches($reachableBody, 'call [^\r\n]*@(sollang_(?:m\d+_s\d+|fn_[A-Za-z0-9_.]+))\(')) {
+            foreach ($callMatch in [regex]::Matches($reachableBody, '\b(?:call|invoke) [^\r\n]*@([A-Za-z0-9_.$]+)\(')) {
                 $calledName = $callMatch.Groups[1].Value
                 if ($functionBodies.ContainsKey($calledName) -and -not $visitedFunctions.Contains($calledName)) {
                     $pendingFunctions.Push($calledName)
@@ -208,11 +178,16 @@ foreach ($case in $cases) {
         $startLines = $llvmLines[$startLine..$startEnd]
         $firstLoopLabel = -1
         $fixedPayloadAllocas = @()
+        $payloadBytes = $case.FixedPayloadBytes
+        $literalPayload = "\[${payloadBytes} x i8\]"
+        $plannedSlots = [regex]::Matches($startBody, "call void @llvm\.lifetime\.start\.p0\(i64 $payloadBytes, ptr (%stack_slot\d+)\)") |
+            ForEach-Object { $_.Groups[1].Value } | Sort-Object -Unique
         for ($bodyLineIndex = 0; $bodyLineIndex -lt $startLines.Count; $bodyLineIndex++) {
             if ($firstLoopLabel -lt 0 -and $startLines[$bodyLineIndex] -match '^while\d+_header:$') {
                 $firstLoopLabel = $bodyLineIndex
             }
-            if ($startLines[$bodyLineIndex] -match '_data = alloca \[\d+ x i8\]') {
+            if ($startLines[$bodyLineIndex] -match "_data = alloca $literalPayload" -or
+                ($startLines[$bodyLineIndex] -match "^\s*(%stack_slot\d+) = alloca $literalPayload" -and $Matches[1] -cin $plannedSlots)) {
                 $fixedPayloadAllocas += $bodyLineIndex
             }
         }
@@ -224,12 +199,10 @@ foreach ($case in $cases) {
         }
     }
 
-    foreach ($optimization in @("O0", "O2")) {
-        $executable = Join-Path $artifacts "$($case.Name)-$optimization.exe"
-        & $clang $llvmPath "-$optimization" -Werror -Wno-override-module -o $executable
-        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-        Assert-NormalizedOutput $executable $case.Expected "$($case.Name) $optimization"
-    }
+    Assert-NormalizedOutput $unoptimizedExecutable $case.Expected "$($case.Name) O0"
+    $optimizedExecutable = Join-Path $artifacts "$($case.Name)-O2.exe"
+    Invoke-CodecBuild -Source $case.Source -Executable $optimizedExecutable -Optimization 'O2'
+    Assert-NormalizedOutput $optimizedExecutable $case.Expected "$($case.Name) O2"
 }
 
 Write-Host "[native binary] PASS binary, CRC32, GZIP checksum parity, UInt32 interpolation, and chained enum-method interpolation at O0/O2; fixed-input Hasher path is heap-allocation-free, direct-dispatch, and function-entry-hoisted at O0."

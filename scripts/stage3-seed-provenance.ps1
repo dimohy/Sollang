@@ -1,4 +1,5 @@
 Set-StrictMode -Version Latest
+. (Join-Path $PSScriptRoot 'windows-stage-shared-runtime.ps1')
 
 function Get-Stage3SeedProvenancePath {
     param([Parameter(Mandatory)][string]$SeedPath)
@@ -24,10 +25,31 @@ function Get-Stage3SeedRelativePath {
     $root = [System.IO.Path]::GetFullPath($RepositoryRoot)
     $fullPath = [System.IO.Path]::GetFullPath($Path)
     $relative = [System.IO.Path]::GetRelativePath($root, $fullPath).Replace("\", "/")
-    if ($relative -eq ".." -or $relative.StartsWith("../", [System.StringComparison]::Ordinal)) {
-        throw "Stage3 seed provenance path escapes the repository: $fullPath"
+    if ([IO.Path]::IsPathRooted($relative) -or $relative -eq ".." -or $relative.StartsWith("../", [StringComparison]::Ordinal)) {
+        return Resolve-Stage3SeedExternalArtifactPath $RepositoryRoot $fullPath
     }
     return $relative
+}
+
+function Resolve-Stage3SeedExternalArtifactPath {
+    param([Parameter(Mandatory)][string]$RepositoryRoot, [Parameter(Mandatory)][string]$Path)
+
+    $externalRoot = if ($IsWindows) { Get-WindowsStageExternalArtifactRoot }
+    if (-not $externalRoot -or -not [IO.Path]::IsPathFullyQualified($Path)) {
+        throw "Stage3 seed provenance path escapes the repository and approved artifact root: $Path"
+    }
+    $fullPath = [IO.Path]::GetFullPath($Path)
+    $prefix = [IO.Path]::TrimEndingDirectorySeparator($externalRoot) + [IO.Path]::DirectorySeparatorChar
+    if (-not $fullPath.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)) {
+        throw "Stage3 seed provenance path escapes the repository and approved artifact root: $Path"
+    }
+    $parent = [IO.Path]::GetDirectoryName($fullPath)
+    $null = Resolve-WindowsStageExactArtifactRoot -RepositoryRoot $RepositoryRoot -DefaultRoot $externalRoot -ExplicitRoot $parent
+    $file = Get-Item -LiteralPath $fullPath -ErrorAction Stop
+    if ($file.PSIsContainer -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        throw "Stage3 seed provenance artifact is not a regular file: $fullPath"
+    }
+    return $fullPath
 }
 
 function Resolve-Stage3SeedProvenancePath {
@@ -37,7 +59,7 @@ function Resolve-Stage3SeedProvenancePath {
     )
 
     if ([System.IO.Path]::IsPathRooted($RelativePath)) {
-        throw "Stage3 seed provenance paths must be repository-relative: $RelativePath"
+        return Resolve-Stage3SeedExternalArtifactPath $RepositoryRoot $RelativePath
     }
     $root = [System.IO.Path]::GetFullPath($RepositoryRoot)
     $resolved = [System.IO.Path]::GetFullPath((Join-Path $root $RelativePath))

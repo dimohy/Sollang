@@ -6,44 +6,60 @@ import sollang.compiler.llvm.text as llvm
 # LLVM.
 main {
     [
-    """
-    invalidPush values: [Text; ~] -> Unit {
-        values -> push("llvm")
-    }
-
-    invalidTake values: [Int; ~] -> Int {
-        values -> take(0)
-    }
-
-    invalidPut values: {Text: Int} -> Unit {
-        values -> put("parser", 1)
-    }
-
-    invalidReserve values: [Int; ~] -> Unit {
-        values -> reserve(4)
-    }
-
-    struct Buffer {
-        values: [Int; ~]
-    }
-
-    impl Buffer {
-        reserveMore: mut self -> Unit {
-            self.values -> reserve(4)
+        """
+        invalidPush values: [Text; ~] -> Unit {
+            values -> push("llvm")
         }
-    }
 
-    struct DictBuffer {
-        values: {Text: Int}
-    }
+        main { }
+        """,
+        """
+        invalidTake values: [Int; ~] -> Int {
+            values -> take(0)
+        }
 
-    impl DictBuffer {
-        takeValue: mut self -> Int => self.values -> take("parser")
-    }
+        main { }
+        """,
+        """
+        invalidPut values: {Text: Int} -> Unit {
+            values -> put("parser", 1)
+        }
 
-    main { }
-    """; ~
-    ] => sources
-    sources -> llvm.emitChecked => diagnostics
-    "readonly collection mutation diagnostics = $diagnostics" -> println
+        main { }
+        """,
+        """
+        invalidReserve values: [Int; ~] -> Unit {
+            values -> reserve(4)
+        }
+
+        main { }
+        """,
+        """
+        struct Buffer {
+            values: [Int; ~]
+        }
+
+        impl Buffer {
+            reserveMore: mut self -> Unit {
+                self.values -> reserve(4)
+            }
+        }
+
+        struct DictBuffer {
+            values: {Text: Int}
+        }
+
+        impl DictBuffer {
+            takeValue: mut self -> Int => self.values -> take("parser")
+        }
+
+        main { }
+        """
+    ] => cases
+    0 => diagnostics!
+    cases -> each source {
+        [source,; ~] -> llvm.emitChecked => count
+        diagnostics! + count => diagnostics!
+    }
+    "readonly collection mutation diagnostics = $(diagnostics!)" -> println
 }

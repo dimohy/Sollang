@@ -125,10 +125,29 @@ internal sealed class ExampleTestResults
             if (File.Exists(path)) Add(Path.GetFullPath(path));
             else if (Directory.Exists(path) && index > 0 && arguments[index - 1] is "--project" or "--workspace")
                 foreach (var file in Directory.EnumerateFiles(path, "*", SearchOption.AllDirectories)
-                    .Where(file => Path.GetExtension(file) is ".slg" or ".project" or ".workspace" or ".lock")) Add(file);
+                    .Where(file => Path.GetExtension(file) is ".slg" or ".project" or ".workspace"
+                        || Path.GetExtension(file) == ".lock" && !IsDependencyCacheMutex(file)
+                        || IsRegistryArchive(file))) Add(file);
         }
         return hashes;
     }
+
+    private static bool IsDependencyCacheMutex(string file)
+    {
+        var name = Path.GetFileName(file);
+        return name is "cache.lock" or "native-cache.lock"
+            && file.Contains($"{Path.DirectorySeparatorChar}.sollang{Path.DirectorySeparatorChar}dependencies{Path.DirectorySeparatorChar}",
+                StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool IsRegistryCachePath(string file) =>
+        file.Contains($"{Path.DirectorySeparatorChar}.sollang{Path.DirectorySeparatorChar}dependencies{Path.DirectorySeparatorChar}registry{Path.DirectorySeparatorChar}",
+            StringComparison.OrdinalIgnoreCase);
+
+    private static bool IsRegistryArchive(string file) =>
+        Path.GetFileName(file) == "package.zip" && IsRegistryCachePath(file)
+        && Path.GetFileName(Path.GetDirectoryName(file)) is { Length: 64 } key
+        && key.All(char.IsAsciiHexDigit);
 
     internal static ProcessRecord? Started(Process process, string fileName,
         IReadOnlyList<string> arguments, string workingDirectory, string? input,
@@ -332,8 +351,7 @@ internal sealed class ExampleTestResults
                 using var rightCase = ReadCase(rightCases[index], right);
                 var a = leftCase.RootElement;
                 var b = rightCase.RootElement;
-                if (a.GetProperty("oracle").GetRawText() != b.GetProperty("oracle").GetRawText())
-                    throw new InvalidOperationException("Comparison oracle declarations differ");
+                CompareOracleDeclarations(a, b, left, right);
                 if (!SourcePins(a, left.GetProperty("outputDirectory").GetString()!)
                     .SequenceEqual(SourcePins(b, right.GetProperty("outputDirectory").GetString()!)))
                     throw new InvalidOperationException($"Actual command source inputs differ: {a.GetProperty("id").GetString()}");
@@ -388,19 +406,83 @@ internal sealed class ExampleTestResults
         }
     }
 
+    private static void CompareOracleDeclarations(JsonElement leftCase, JsonElement rightCase,
+        JsonElement managed, JsonElement native)
+    {
+        var left = leftCase.GetProperty("oracle");
+        var right = rightCase.GetProperty("oracle");
+        if (left.GetRawText() == right.GetRawText())
+            return;
+
+        var kind = left.GetProperty("kind").GetString();
+        var path = left.GetProperty("expectedPath").GetString();
+        var managedRequiresLlvm = left.GetProperty("requiredLlvmAssertions").GetBoolean();
+        var nativeRequiresLlvm = right.GetProperty("requiredLlvmAssertions").GetBoolean();
+        if (kind is not ("runtime" or "compile-only") || kind != right.GetProperty("kind").GetString()
+            || string.IsNullOrEmpty(path) || path != right.GetProperty("expectedPath").GetString()
+            || managedRequiresLlvm == nativeRequiresLlvm
+            || left.EnumerateObject().Count() != 3 || right.EnumerateObject().Count() != 3)
+            throw new InvalidOperationException("Comparison oracle declarations differ");
+
+        var name = leftCase.GetProperty("id").GetString()!;
+        if (managedRequiresLlvm != HasPinnedLlvmAssertions(managed, name, path)
+            || nativeRequiresLlvm != HasPinnedLlvmAssertions(native, name, path))
+            throw new InvalidOperationException($"Comparison LLVM assertion declarations differ from pinned inputs: {name}");
+    }
+
+    private static bool HasPinnedLlvmAssertions(JsonElement record, string name, string expectedPath)
+    {
+        var inputs = record.GetProperty("fixtureInputHashes");
+        var runInputs = record.GetProperty("inputHashes");
+        bool IsPinned(string path) => inputs.TryGetProperty(path, out var fixtureDigest)
+            && runInputs.TryGetProperty(path, out var runDigest)
+            && fixtureDigest.GetString() == runDigest.GetString();
+        if (!IsPinned(expectedPath))
+            throw new InvalidOperationException($"Comparison output expectation is not pinned: {name}");
+        var compiler = record.GetProperty("compiler").GetString()!;
+        var (contains, notContains, counts) = LlvmAssertions.SelectPaths(Path.GetDirectoryName(expectedPath)!,
+            name, record.GetProperty("target").GetString()!, LlvmAssertions.IsManagedProducer(compiler));
+        var assertions = new[] { contains, notContains, counts }.Where(File.Exists).ToArray();
+        if (assertions.Any(path => !IsPinned(path)))
+            throw new InvalidOperationException($"Comparison LLVM assertion inputs are not pinned: {name}");
+        return assertions.Length != 0;
+    }
+
     private static IEnumerable<string> SourcePins(JsonElement results, string output)
     {
         var sources = new Dictionary<string, string>(StringComparer.Ordinal);
         foreach (var process in results.GetProperty("processes").EnumerateArray())
-            foreach (var pin in process.GetProperty("commandInputHashes").EnumerateObject())
-                if (Path.GetExtension(pin.Name) is ".slg" or ".project" or ".workspace" or ".lock" or ".h" or ".hpp")
+        {
+            var commandInputs = process.GetProperty("commandInputHashes");
+            var archives = commandInputs.EnumerateObject().Where(pin => IsRegistryArchive(pin.Name))
+                .Select(pin => (Path: pin.Name, Hash: pin.Value.GetString()!)).ToArray();
+            foreach (var pin in commandInputs.EnumerateObject())
+            {
+                string? key = null;
+                if (IsRegistryCachePath(pin.Name))
                 {
-                    var key = pin.Name.StartsWith(output + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)
-                        ? "<output>/" + Path.GetRelativePath(output, pin.Name) : pin.Name;
-                    // Multiple compiler stages may intentionally mutate generated
-                    // lock state; keep every distinct observed input, not last-win.
-                    sources[key + "=" + pin.Value.GetString()] = pin.Value.GetString()!;
+                    foreach (var archive in archives)
+                    {
+                        var source = Path.Combine(Path.GetDirectoryName(archive.Path)!, "source");
+                        if (pin.Name == archive.Path)
+                        {
+                            key = $"<registry>/{archive.Hash}/package.zip";
+                            break;
+                        }
+                        if (pin.Name.StartsWith(source + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
+                        {
+                            key = $"<registry>/{archive.Hash}/source/" + Path.GetRelativePath(source, pin.Name);
+                            break;
+                        }
+                    }
                 }
+                if (key is null && Path.GetExtension(pin.Name) is ".slg" or ".project" or ".workspace" or ".lock" or ".h" or ".hpp")
+                    key = pin.Name.StartsWith(output + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)
+                        ? "<output>/" + Path.GetRelativePath(output, pin.Name) : pin.Name;
+                // Keep every distinct observed input, including lock changes between stages.
+                if (key is not null) sources[key + "=" + pin.Value.GetString()] = pin.Value.GetString()!;
+            }
+        }
         return sources.Keys.Order(StringComparer.Ordinal);
     }
 

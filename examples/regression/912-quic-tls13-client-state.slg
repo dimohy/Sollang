@@ -47,19 +47,19 @@ serverCertificate: -> [UInt8] => [
 ]
 
 run: -> Result<Unit, errors.Error> uses Console {
-    hello.encodeClientHello(randomBytes(), [97], [104, 51], keyShare(), [1])? => clientHello
+    randomBytes() -> hello.encodeClientHello([97], [104, 51], keyShare(), [1])? => clientHello
     clientHello -> clientState.create? => state!
-    hello.encodeServerHello(randomBytes(), keyShare())? => serverHello
-    hello.encodeEncryptedExtensions([104, 51], [2])? => encryptedExtensions
+    randomBytes() -> hello.encodeServerHello(keyShare())? => serverHello
+    [UInt8(104), 51] -> hello.encodeEncryptedExtensions([2])? => encryptedExtensions
     serverCertificate() => certificateDer
-    auth.encodeCertificate(certificateDer)? => certificate
-    auth.encodeFinished(finishedData())? => serverFinished
-    auth.encodeFinished(finishedData())? => clientFinished
+    certificateDer -> auth.encodeCertificate? => certificate
+    finishedData() -> auth.encodeFinished? => serverFinished
+    finishedData() -> auth.encodeFinished? => clientFinished
     state! -> acceptServerMessage(serverHello)?
     state! -> acceptServerMessage(encryptedExtensions)?
     state! -> acceptServerCertificate(certificate, certificateDer, [115, 111, 108, 108, 97, 110, 103, 45, 112, 101, 101, 114])?
     state! -> transcriptHash => certificateTranscriptHash
-    auth.signCertificateVerify(serverSeed(), true, certificateTranscriptHash)? => certificateVerify
+    serverSeed() -> auth.signCertificateVerify(true, certificateTranscriptHash)? => certificateVerify
     state! -> acceptServerCertificateVerify(certificateVerify)?
     state! -> acceptServerFinished(serverFinished, finishedData())?
     state! -> markClientFinished(clientFinished)?

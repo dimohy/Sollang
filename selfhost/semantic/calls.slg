@@ -12,7 +12,7 @@ import sollang.compiler.syntax as syntax
 import syntax.generated.slg as grammar
 
 # Both resolution paths use the same source invocation boundary.
-hasExplicitQualifiedInvocation tokens: ref [syntax.SyntaxToken; ~], tokenStart: Int, tokenCount: Int, afterPathToken: Int -> Bool {
+public hasExplicitQualifiedInvocation tokens: ref [syntax.SyntaxToken; ~], tokenStart: Int, tokenCount: Int, afterPathToken: Int -> Bool {
     afterPathToken => invocationToken!
     invocationToken! < tokenCount
         and (tokens[tokenStart + invocationToken!].kind == grammar.triviaIdWhitespace()
@@ -106,11 +106,15 @@ public struct TypedMethodQualifier {
 
 # Builtin flow borrowing follows the C# first-target decision. A committed
 # declaration (including mut/move shadows) takes precedence over the builtin.
-public readonlyIntrinsicFlowSource source: Text, sourceModule: Int, flowAst: Int, nodes: ref [ast.AstNode; ~], nodeOffset: Int, nodeCount: Int, tokens: ref [syntax.SyntaxToken; ~], tokenOffset: Int, resolved: ref [ModuleCallResolution; ~] -> Bool {
+public readonlyIntrinsicFlowSource source: Text, sourceModule: Int, flowAst: Int, nodes: ref [ast.AstNode; ~], nodeOffset: Int, nodeCount: Int, tokens: ref [syntax.SyntaxToken; ~], tokenOffset: Int, resolved: ref [ModuleCallResolution; ~], canonicalSourceText: Bool -> Bool {
     nodes[nodeOffset + flowAst].kind != 10 -> if { false -> return }
+    false => deferredNominalRejection!
     resolved -> each call {
         call.sourceModule == sourceModule and call.callAst == flowAst
-            -> if { false -> return }
+            -> if {
+                canonicalSourceText and call.status == 7 and call.functionSymbol == -1
+                    -> if { true => deferredNominalRejection! } else { false -> return }
+            }
     }
     -1 => firstTarget!
     0 => index!
@@ -133,13 +137,16 @@ public readonlyIntrinsicFlowSource source: Text, sourceModule: Int, flowAst: Int
             tokenIndex! + 1 => tokenIndex!
         }
     tokens[tokenOffset + target.payloadToken] => name
+    source -> slice(name.span.start, name.span.length) => targetName
+    targetName == "len" or targetName == "byte" or targetName == "slice" => textMember
+    # Completed typing identifies SourceText's intrinsic even if a restored
+    # call context retained a preliminary nominal-member rejection.
+    deferredNominalRejection! -> if { textMember -> return }
     # Arena operations retain their storage owner. Writable access and live
     # loans are checked independently; even mutating operations do not move it.
-    source -> slice(name.span.start, name.span.length) -> rawArenaIntrinsic => arenaIntrinsic
+    targetName -> rawArenaIntrinsic => arenaIntrinsic
     arenaIntrinsic.operation > 0 -> if { true -> return }
-    (TokenNameRequest { source: source, token: name, expected: "len" } -> tokenNameIs)
-        or (TokenNameRequest { source: source, token: name, expected: "byte" } -> tokenNameIs)
-        or (TokenNameRequest { source: source, token: name, expected: "slice" } -> tokenNameIs)
+    textMember
 }
 
 struct TokenNameRequest {
@@ -586,6 +593,10 @@ intrinsicFlowTarget request: RuntimeNameRequest -> Bool {
     false => intrinsic!
     TokenNameRequest { source: request.source, token: request.token, expected: "each" } -> tokenNameIs
         -> if { true => intrinsic! }
+    TokenNameRequest { source: request.source, token: request.token, expected: "eachKey" } -> tokenNameIs
+        -> if { true => intrinsic! }
+    TokenNameRequest { source: request.source, token: request.token, expected: "eachValue" } -> tokenNameIs
+        -> if { true => intrinsic! }
     TokenNameRequest { source: request.source, token: request.token, expected: "repeat" } -> tokenNameIs
         -> if { true => intrinsic! }
     TokenNameRequest { source: request.source, token: request.token, expected: "yield" } -> tokenNameIs
@@ -625,6 +636,8 @@ intrinsicFlowTarget request: RuntimeNameRequest -> Bool {
     TokenNameRequest { source: request.source, token: request.token, expected: "reserve" } -> tokenNameIs
         -> if { true => intrinsic! }
     TokenNameRequest { source: request.source, token: request.token, expected: "push" } -> tokenNameIs
+        -> if { true => intrinsic! }
+    TokenNameRequest { source: request.source, token: request.token, expected: "pushAll" } -> tokenNameIs
         -> if { true => intrinsic! }
     TokenNameRequest { source: request.source, token: request.token, expected: "take" } -> tokenNameIs
         -> if { true => intrinsic! }
@@ -940,7 +953,13 @@ resolveLexicalFunction source: Text, nodes: ref [ast.AstNode; ~], tokens: ref [s
 
 # Compiler-provided scalar File members belong to the canonical resource
 # receiver, before a same-name free function can infer generic arguments.
-compilerProvidedFileScalarReceiver package: ref analysis.PackageAnalysis, identities: ref [modules.ModuleIdentity; ~], types: ref [typeIds.SemanticType; ~], receiverTypeId: Int, writer: Bool -> Bool {
+public fileSyncAsyncSymbol: -> Int => -352
+
+public isResolvedFileSyncAsync call: ModuleCallResolution -> Bool {
+    call.status == 6 and call.functionSymbol == fileSyncAsyncSymbol()
+}
+
+public compilerProvidedFileScalarReceiver package: ref analysis.PackageAnalysis, identities: ref [modules.ModuleIdentity; ~], types: ref [typeIds.SemanticType; ~], receiverTypeId: Int, writer: Bool -> Bool {
     types -> typeIds.materializedReadTypeId(receiverTypeId) => typeId
     typeId < 0 or typeId >= (types -> len) -> if { false -> return }
     types[typeId] => receiver
@@ -1584,37 +1603,38 @@ public resolveModulesTypedWithDeclarationFactsWithExecutionMode package: analysi
     0 => resultIndex!
     resultIndex! < (results! -> len) -> while {
         results![resultIndex!] => result
-        result.status != 6 -> if {
-            false => duplicateError!
-            (package.nodes -> len) => errorBucket!
-            result.status == 5 -> if {
-                result.sourceModule >= 0 and result.sourceModule < (package.ranges -> len)
-                    -> if {
-                        package.ranges[result.sourceModule] => errorRange
-                        result.callAst >= 0 and result.callAst < errorRange.astCount
-                            and errorRange.astStart >= 0 and errorRange.astStart < (package.nodes -> len)
-                            and result.callAst < (package.nodes -> len) - errorRange.astStart
-                            -> if { errorRange.astStart + result.callAst => errorBucket! }
-                    }
-                firstErrorByAst![errorBucket!] => previousError!
-                previousError! >= 0 and not duplicateError! -> while {
-                    filteredResults![previousError!] => previous
-                    previous.status == 5 and previous.sourceModule == result.sourceModule
-                        and previous.callAst == result.callAst and previous.functionSymbol == result.functionSymbol
-                        -> if { true => duplicateError! }
-                    nextErrorByResult![previousError!] => previousError!
-                }
-            }
-            not duplicateError! -> if {
-                filteredResults! -> len => acceptedIndex
-                filteredResults! -> push(result)
-                nextErrorByResult! -> push(-1)
+        result.status != 6 or (result -> isResolvedFileSyncAsync)
+            -> if {
+                false => duplicateError!
+                (package.nodes -> len) => errorBucket!
                 result.status == 5 -> if {
-                    firstErrorByAst![errorBucket!] => nextErrorByResult![acceptedIndex]
-                    acceptedIndex => firstErrorByAst![errorBucket!]
+                    result.sourceModule >= 0 and result.sourceModule < (package.ranges -> len)
+                        -> if {
+                            package.ranges[result.sourceModule] => errorRange
+                            result.callAst >= 0 and result.callAst < errorRange.astCount
+                                and errorRange.astStart >= 0 and errorRange.astStart < (package.nodes -> len)
+                                and result.callAst < (package.nodes -> len) - errorRange.astStart
+                                -> if { errorRange.astStart + result.callAst => errorBucket! }
+                        }
+                    firstErrorByAst![errorBucket!] => previousError!
+                    previousError! >= 0 and not duplicateError! -> while {
+                        filteredResults![previousError!] => previous
+                        previous.status == 5 and previous.sourceModule == result.sourceModule
+                            and previous.callAst == result.callAst and previous.functionSymbol == result.functionSymbol
+                            -> if { true => duplicateError! }
+                        nextErrorByResult![previousError!] => previousError!
+                    }
+                }
+                not duplicateError! -> if {
+                    filteredResults! -> len => acceptedIndex
+                    filteredResults! -> push(result)
+                    nextErrorByResult! -> push(-1)
+                    result.status == 5 -> if {
+                        firstErrorByAst![errorBucket!] => nextErrorByResult![acceptedIndex]
+                        acceptedIndex => firstErrorByAst![errorBucket!]
+                    }
                 }
             }
-        }
         resultIndex! + 1 => resultIndex!
     }
     filteredResults! -> commitAnalyzedGlobalFunctionAliases(package, identities)

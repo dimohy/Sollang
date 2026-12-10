@@ -49,7 +49,7 @@ function Assert-NegotiationContract([string]$Source, [string]$Fixture) {
 function Assert-HandshakeCandidateContract([string]$Source) {
     $body = Get-SlgFunctionBody $Source 'handshakeCandidate bytes: [UInt8] -> Result<Bool, QuicError>'
     foreach ($expected in @(
-        'packets.longHeaderKind(bytes) -> when',
+        'bytes -> packets.longHeaderKind -> when',
         'Err(error) { Result<Bool, QuicError>.Err(protocolFailure(error)) }',
         'Result<Bool, QuicError>.Ok(kind == 0 or kind == 2)'
     )) { Assert-Contains $body $expected 'coalesced handshake candidate function body' }

@@ -15,12 +15,12 @@ operatorOpcodeValid opcode: Int -> Bool {
 # wrappers, missing operands, or syntax opcodes to LLVM lowering.
 main {
     [
-        "tests/Sollang.ExampleTests/Fixtures/selfhost-stage2-directory-create.slg",
-        "stdlib/sys/process.slg",
-        "stdlib/sys/path.slg",
-        "selfhost/runtime/file.slg",
-        "stdlib/sys/directory.slg",
-        "stdlib/sys/directory/kind.slg"; ~
+    "tests/Sollang.ExampleTests/Fixtures/selfhost-stage2-directory-create.slg",
+    "stdlib/sys/process.slg",
+    "stdlib/sys/path.slg",
+    "selfhost/runtime/file.slg",
+    "stdlib/sys/directory.slg",
+    "stdlib/sys/directory/kind.slg"; ~
     ] => sourcePaths
     sourcePaths -> semanticContext.prepareFiles => prepared
     prepared -> typedIr.lowerContext => ir
@@ -29,27 +29,44 @@ main {
     index! < (ir -> len) -> while {
         ir[index!] => node
         node.kind == 7 -> if {
-            (node.operand0 < 0 or node.operand0 >= (ir -> len))
+            node.operand0 < 0 or node.operand0 >= (ir -> len)
                 -> if {
-                invalid! + 1 => invalid!
-            } else {
-                ir[node.operand0] => operand
-                operand.kind == 9 and operand.opcode == -1 -> if { invalid! + 1 => invalid! }
-            }
-        }
-        node.kind == 8 -> if {
-            (node.operand0 < 0 or node.operand0 >= (ir -> len)
-                or node.operand1 < 0 or node.operand1 >= (ir -> len)
-                or not (node.opcode -> operatorOpcodeValid)) -> if {
-                invalid! + 1 => invalid!
-            } else {
-                ir[node.operand0] => left
-                ir[node.operand1] => right
-                ((left.kind == 9 and left.opcode == -1)
-                    or (right.kind == 9 and right.opcode == -1)) -> if {
                     invalid! + 1 => invalid!
+                } else {
+                    ir[node.operand0] => operand
+                    operand.kind == 9 and operand.opcode == -1 -> if { invalid! + 1 => invalid! }
+                }
+        }
+        false => enumPattern!
+        node.kind == 8
+            and node.sourceModule >= 0 and node.sourceModule < (prepared.package.ranges -> len)
+            and node.parent >= 0 and node.parent < (ir -> len)
+            and node.operand0 >= 0 and node.operand0 < (ir -> len)
+            and node.operand1 == -1
+            -> if {
+                prepared.package.ranges[node.sourceModule] => sourceRange
+                node.astNode >= 0 and node.astNode < sourceRange.astCount
+                    -> if {
+                    prepared.package.nodes[sourceRange.astStart + node.astNode] => sourceNode
+                    ir[node.parent] => parent
+                    ir[node.operand0] => value
+                    sourceNode.kind == 70 and parent.kind == 19 and value.kind == 29
+                        -> if { true => enumPattern! }
                 }
             }
+        node.kind == 8 and not enumPattern! -> if {
+            node.operand0 < 0 or node.operand0 >= (ir -> len)
+                or node.operand1 < 0 or node.operand1 >= (ir -> len)
+                or not (node.opcode -> operatorOpcodeValid) -> if {
+                    invalid! + 1 => invalid!
+                } else {
+                    ir[node.operand0] => left
+                    ir[node.operand1] => right
+                    (left.kind == 9 and left.opcode == -1)
+                        or (right.kind == 9 and right.opcode == -1) -> if {
+                            invalid! + 1 => invalid!
+                        }
+                }
         }
         index! + 1 => index!
     }

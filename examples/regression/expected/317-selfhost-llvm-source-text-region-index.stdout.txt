@@ -1,122 +1,137 @@
 target datalayout = "e-m:w-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"
 target triple = "x86_64-pc-windows-msvc"
-declare dllimport ptr @CreateFileA(ptr, i32, i32, ptr, i32, i32, ptr)
-declare dllimport ptr @CreateFileW(ptr, i32, i32, ptr, i32, i32, ptr)
-declare dllimport i32 @MultiByteToWideChar(i32, i32, ptr, i32, ptr, i32)
-declare dllimport i32 @CloseHandle(ptr)
-%sollang.source_text = type { ptr, i64, ptr, i64 }
-%sollang.array.i32 = type { ptr, i64, i64 }
-declare ptr @malloc(i64)
-declare void @free(ptr)
-declare void @llvm.trap()
-%sollang.text = type { ptr, i64 }
-define i32 @main() {
+declare ptr @GetProcessHeap()
+declare ptr @HeapAlloc(ptr, i32, i64)
+declare i32 @HeapFree(ptr, i32, ptr)
+define internal ptr @sollang_alloc(i64 %bytes) {
 entry:
-  ret i32 0
+  %heap = call ptr @GetProcessHeap()
+  %value = call ptr @HeapAlloc(ptr %heap, i32 0, i64 %bytes)
+  ret ptr %value
 }
-define internal i32 @sollang_windows_utf8_path(ptr %data, i64 %length, ptr %wide, i32 %capacity) {
+define internal void @sollang_free(ptr %value) {
 entry:
-  %positive = icmp ugt i64 %length, 0
-  %fits_i32 = icmp ule i64 %length, 2147483647
-  %length_valid = and i1 %positive, %fits_i32
-  br i1 %length_valid, label %check, label %failure
-check:
-  %index = phi i64 [ 0, %entry ], [ %next, %advance ]
-  %done = icmp eq i64 %index, %length
-  br i1 %done, label %convert, label %inspect
-inspect:
-  %byte_ptr = getelementptr i8, ptr %data, i64 %index
-  %byte = load i8, ptr %byte_ptr, align 1
-  %nul = icmp eq i8 %byte, 0
-  br i1 %nul, label %failure, label %advance
-advance:
-  %next = add i64 %index, 1
-  br label %check
-convert:
-  %length32 = trunc i64 %length to i32
-  %room = sub i32 %capacity, 1
-  %converted = call i32 @MultiByteToWideChar(i32 65001, i32 8, ptr %data, i32 %length32, ptr %wide, i32 %room)
-  %converted_ok = icmp sgt i32 %converted, 0
-  br i1 %converted_ok, label %terminate, label %failure
-terminate:
-  %zero = getelementptr i16, ptr %wide, i32 %converted
-  store i16 0, ptr %zero, align 2
-  ret i32 1
-failure:
-  ret i32 0
-}
-declare dllimport i32 @GetFileSizeEx(ptr, ptr)
-declare dllimport ptr @CreateFileMappingA(ptr, ptr, i32, i32, i32, ptr)
-declare dllimport ptr @MapViewOfFile(ptr, i32, i32, i32, i64)
-declare dllimport i32 @UnmapViewOfFile(ptr)
-define %sollang.source_text @sollang_runtime_map_text(%sollang.text %path) {
-entry:
-  %path_data = extractvalue %sollang.text %path, 0
-  %path_length = extractvalue %sollang.text %path, 1
-  %buffer = alloca [260 x i16], align 2
-  %buffer_ptr = getelementptr inbounds [260 x i16], ptr %buffer, i64 0, i64 0
-  %path_ok = call i32 @sollang_windows_utf8_path(ptr %path_data, i64 %path_length, ptr %buffer_ptr, i32 260)
-  %valid = icmp ne i32 %path_ok, 0
-  br i1 %valid, label %open, label %failure
-open:
-  %file = call ptr @CreateFileW(ptr %buffer_ptr, i32 -2147483648, i32 1, ptr null, i32 3, i32 128, ptr null)
-  %file_value = ptrtoint ptr %file to i64
-  %opened = icmp ne i64 %file_value, -1
-  br i1 %opened, label %size, label %failure
-size:
-  %size_slot = alloca i64, align 8
-  %size_status = call i32 @GetFileSizeEx(ptr %file, ptr %size_slot)
-  %size_ok = icmp ne i32 %size_status, 0
-  br i1 %size_ok, label %size_known, label %close_failure
-size_known:
-  %length = load i64, ptr %size_slot, align 8
-  %empty = icmp eq i64 %length, 0
-  br i1 %empty, label %empty_success, label %mapping
-empty_success:
-  %empty_closed = call i32 @CloseHandle(ptr %file)
-  ret %sollang.source_text zeroinitializer
-mapping:
-  %mapping_handle = call ptr @CreateFileMappingA(ptr %file, ptr null, i32 2, i32 0, i32 0, ptr null)
-  %mapping_ok = icmp ne ptr %mapping_handle, null
-  br i1 %mapping_ok, label %view, label %close_failure
-view:
-  %base = call ptr @MapViewOfFile(ptr %mapping_handle, i32 4, i32 0, i32 0, i64 %length)
-  %base_ok = icmp ne ptr %base, null
-  br i1 %base_ok, label %success, label %mapping_failure
-success:
-  %mapping_closed = call i32 @CloseHandle(ptr %mapping_handle)
-  %file_closed = call i32 @CloseHandle(ptr %file)
-  %result0 = insertvalue %sollang.source_text poison, ptr %base, 0
-  %result1 = insertvalue %sollang.source_text %result0, i64 %length, 1
-  %result2 = insertvalue %sollang.source_text %result1, ptr %base, 2
-  %result3 = insertvalue %sollang.source_text %result2, i64 %length, 3
-  ret %sollang.source_text %result3
-mapping_failure:
-  %failed_mapping_closed = call i32 @CloseHandle(ptr %mapping_handle)
-  br label %close_failure
-close_failure:
-  %failed_file_closed = call i32 @CloseHandle(ptr %file)
-  br label %failure
-failure:
-  call void @llvm.trap()
-  unreachable
-}
-
-define void @sollang_runtime_unmap_text(%sollang.source_text %source) {
-entry:
-  %base = extractvalue %sollang.source_text %source, 2
-  %owned = icmp ne ptr %base, null
-  br i1 %owned, label %release, label %done
+  %is_null = icmp eq ptr %value, null
+  br i1 %is_null, label %done, label %release
 release:
-  %length = extractvalue %sollang.source_text %source, 3
-  %heap_owned = icmp eq i64 %length, -1
-  br i1 %heap_owned, label %free_owned, label %unmap
-free_owned:
-  call void @free(ptr %base)
-  br label %done
-unmap:
-  %ignored = call i32 @UnmapViewOfFile(ptr %base)
+  %heap = call ptr @GetProcessHeap()
+  %ignored = call i32 @HeapFree(ptr %heap, i32 0, ptr %value)
   br label %done
 done:
   ret void
 }
+declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1 immarg)
+@sollang_bool_true_bytes = private constant [4 x i8] c"true"
+@sollang_bool_false_bytes = private constant [5 x i8] c"false"
+%sollang.source_text = type { ptr, i64, ptr, i64 }
+%sollang.struct.x087379732E66696C650103010A536F757263655465787400 = type {  }
+@_fltused = global i32 0
+define dso_local ptr @memset(ptr %dest, i32 %value, i64 %count) #0 {
+entry:
+  %byte = trunc i32 %value to i8
+  br label %loop
+
+loop:
+  %i = phi i64 [ 0, %entry ], [ %next, %body ]
+  %active = icmp ult i64 %i, %count
+  br i1 %active, label %body, label %done
+
+body:
+  %slot = getelementptr i8, ptr %dest, i64 %i
+  store i8 %byte, ptr %slot, align 1
+  %next = add i64 %i, 1
+  br label %loop
+
+done:
+  ret ptr %dest
+}
+
+define dso_local ptr @memcpy(ptr %dest, ptr %source, i64 %count) #0 {
+entry:
+  br label %loop
+
+loop:
+  %i = phi i64 [ 0, %entry ], [ %next, %body ]
+  %active = icmp ult i64 %i, %count
+  br i1 %active, label %body, label %done
+
+body:
+  %src_slot = getelementptr i8, ptr %source, i64 %i
+  %dst_slot = getelementptr i8, ptr %dest, i64 %i
+  %byte = load i8, ptr %src_slot, align 1
+  store i8 %byte, ptr %dst_slot, align 1
+  %next = add i64 %i, 1
+  br label %loop
+
+done:
+  ret ptr %dest
+}
+
+define dso_local ptr @memmove(ptr %dest, ptr %source, i64 %count) #0 {
+entry:
+  %same = icmp eq ptr %dest, %source
+  %empty = icmp eq i64 %count, 0
+  %done_early = or i1 %same, %empty
+  br i1 %done_early, label %done, label %choose_direction
+
+choose_direction:
+  %forward = icmp ult ptr %dest, %source
+  br i1 %forward, label %forward_loop, label %backward_loop
+
+forward_loop:
+  %forward_i = phi i64 [ 0, %choose_direction ], [ %forward_next, %forward_body ]
+  %forward_active = icmp ult i64 %forward_i, %count
+  br i1 %forward_active, label %forward_body, label %done
+
+forward_body:
+  %forward_src = getelementptr i8, ptr %source, i64 %forward_i
+  %forward_dst = getelementptr i8, ptr %dest, i64 %forward_i
+  %forward_byte = load i8, ptr %forward_src, align 1
+  store i8 %forward_byte, ptr %forward_dst, align 1
+  %forward_next = add i64 %forward_i, 1
+  br label %forward_loop
+
+backward_loop:
+  %backward_i = phi i64 [ %count, %choose_direction ], [ %backward_next, %backward_body ]
+  %backward_active = icmp ugt i64 %backward_i, 0
+  br i1 %backward_active, label %backward_body, label %done
+
+backward_body:
+  %backward_next = sub i64 %backward_i, 1
+  %backward_src = getelementptr i8, ptr %source, i64 %backward_next
+  %backward_dst = getelementptr i8, ptr %dest, i64 %backward_next
+  %backward_byte = load i8, ptr %backward_src, align 1
+  store i8 %backward_byte, ptr %backward_dst, align 1
+  br label %backward_loop
+
+done:
+  ret ptr %dest
+}
+declare void @llvm.lifetime.start.p0(i64 immarg, ptr nocapture)
+declare void @llvm.lifetime.end.p0(i64 immarg, ptr nocapture)
+%sollang.int_slice = type { ptr, i64 }
+%sollang.array.i32 = type { ptr, i64, i64 }
+declare void @llvm.trap()
+declare dllimport void @ExitProcess(i32)
+define i32 @sollang_start() {
+entry:
+  %stdin = call ptr @GetStdHandle(i32 -10)
+  %stdout = call ptr @GetStdHandle(i32 -11)
+  %written = alloca i32, align 4
+  %read = alloca i32, align 4
+  %ok_state = alloca i1, align 1
+  store i32 0, ptr %written, align 4
+  store i32 0, ptr %read, align 4
+  store i1 true, ptr %ok_state, align 1
+  %context_ok = load i1, ptr %ok_state, align 1
+  %exit_code = select i1 %context_ok, i32 0, i32 1
+  ret i32 %exit_code
+}
+define void @sollang_process_start() noreturn {
+entry:
+  %code = call i32 @sollang_start()
+  call void @ExitProcess(i32 %code)
+  unreachable
+}
+attributes #0 = { nounwind }
+declare dllimport ptr @GetStdHandle(i32)

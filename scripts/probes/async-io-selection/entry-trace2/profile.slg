@@ -1108,6 +1108,16 @@ emitPreparedLinuxContextWithUnitStream context: ref emitterContext.EmitContext, 
                     "declare i32 @pthread_create(ptr, ptr, ptr, ptr)" -> println
                     "declare i32 @pthread_join(i64, ptr)" -> println
                 }
+            llvmRuntime.emitLinuxSharedDeclarations(
+            capturesParallelOutput or needsSocketRuntime or needsMouseEventsRuntime
+                or needsProcessRuntime or needsOwnedFileRuntime or needsSourceTextRuntime
+                or needsMappedBytesRuntime or runtimeModule! >= 0,
+            needsSocketRuntime or needsMouseEventsRuntime or needsIoCompletionRuntime,
+            capturesParallelOutput or needsMouseEventsRuntime or needsIoCompletionRuntime
+                or needsProcessCapture or needsStandardInputSourceTextRuntime or runtimeModule! >= 0,
+            usesTextOutput or capturesParallelOutput or needsMouseEventsRuntime
+                or needsIoCompletionRuntime or runtimeModule! >= 0,
+            capturesParallelOutput or needsMouseEventsRuntime or needsIoCompletionRuntime)
             needsConcurrentStreamJoins or needsSocketCompletionRuntime
                 -> if {
                     "declare i32 @pthread_mutex_init(ptr, ptr)" -> println
@@ -1144,32 +1154,12 @@ emitPreparedLinuxContextWithUnitStream context: ref emitterContext.EmitContext, 
                 -> if { "declare i64 @strlen(ptr)" -> println }
             needsSocketRuntime -> if { socketRuntime.emitLinuxRuntime() }
             needsSocketCompletionRuntime -> if { socketRuntime.emitLinuxCompletionRuntime() }
-            needsIoCompletionRuntime -> if {
-                not capturesParallelOutput and not needsMouseEventsRuntime
-                    -> if { "declare i32 @eventfd(i32, i32)" -> println }
-                not needsSocketRuntime and not needsMouseEventsRuntime
-                    -> if { "declare i32 @poll(ptr, i64, i32)" -> println }
-                not needsProcessCapture and not needsMouseEventsRuntime and not needsStandardInputSourceTextRuntime
-                    -> if { "declare i64 @read(i32, ptr, i64)" -> println }
-                not usesTextOutput and not capturesParallelOutput and not needsMouseEventsRuntime
-                    -> if { "declare i64 @write(i32, ptr, i64)" -> println }
-            }
             needsDnsRuntime -> if { dnsRuntime.emitLinuxRuntime() }
             needsEnvironmentRuntime -> if { environmentRuntime.emitLinuxRuntime() }
-            needsMouseEventsRuntime -> if { usesTextOutput -> mouseEventRuntime.emitLinuxMouseEventRuntime }
-            capturesParallelOutput
-                or needsSocketRuntime
-                or (needsMouseEventsRuntime and usesTextOutput)
-                => hasCloseDeclaration
-            capturesParallelOutput or (needsMouseEventsRuntime and usesTextOutput)
-                => hasReadDeclaration
-            needsProcessRuntime -> if {
-                hasCloseDeclaration -> processRuntime.emitLinuxProcessRuntime
-            }
+            needsMouseEventsRuntime -> if { mouseEventRuntime.emitLinuxMouseEventRuntime() }
+            needsProcessRuntime -> if { processRuntime.emitLinuxProcessRuntime() }
             needsProcessCapture -> if {
                 "declare i32 @pipe2(ptr, i32)" -> println
-                not hasReadDeclaration
-                    -> if { "declare i64 @read(i32, ptr, i64)" -> println }
                 processRuntime.emitLinuxProcessCaptureRuntime()
             }
             needsDirectoryRuntime -> if { llvmRuntime.emitLinuxDirectory() }
@@ -1180,7 +1170,7 @@ emitPreparedLinuxContextWithUnitStream context: ref emitterContext.EmitContext, 
             }
             runtimeModule! >= 0 -> if {
                 runtimeModule! -> runtimeFunctionSymbolsForEmission(context, state) => runtimeSymbols
-                runtimeSymbols -> llvmRuntime.emitLinux(not (hasReadDeclaration or needsMouseEventsRuntime or needsProcessCapture or needsStandardInputSourceTextRuntime or needsIoCompletionRuntime), not (usesTextOutput or capturesParallelOutput or needsMouseEventsRuntime or needsIoCompletionRuntime), not (needsSourceTextRuntime or needsMappedBytesRuntime), not (needsProcessRuntime or needsOwnedFileRuntime or needsSourceTextRuntime or needsMappedBytesRuntime), not (hasCloseDeclaration or needsMouseEventsRuntime or needsProcessRuntime or needsOwnedFileRuntime or needsSourceTextRuntime or needsMappedBytesRuntime))
+                runtimeSymbols -> llvmRuntime.emitLinux(not (needsSourceTextRuntime or needsMappedBytesRuntime), not (needsProcessRuntime or needsOwnedFileRuntime or needsSourceTextRuntime or needsMappedBytesRuntime))
                 needsAsyncRuntime -> if { runtimeSymbols -> asyncRuntime.emitLinuxRuntime(needsAsyncFileRuntime, needsSocketCompletionRuntime, context -> usesReachableAsyncDiagnostics(state)) }
             } else {
                 needsAsyncRuntime -> if { needsAsyncFileRuntime -> asyncRuntime.emitStandaloneLinuxRuntime(needsSocketCompletionRuntime, context -> usesReachableAsyncDiagnostics(state)) }
@@ -1188,13 +1178,9 @@ emitPreparedLinuxContextWithUnitStream context: ref emitterContext.EmitContext, 
             needsSourceTextRuntime -> if {
                 not needsProcessRuntime and not needsOwnedFileRuntime
                     -> if { "declare i32 @open(ptr, i32, i32)" -> println }
-                not capturesParallelOutput and not needsProcessRuntime and not needsOwnedFileRuntime
-                    -> if { "declare i32 @close(i32)" -> println }
                 llvmRuntime.emitLinuxSourceTextDeclarations()
                 llvmRuntime.emitLinuxSourceText()
                 needsStandardInputSourceTextRuntime -> if {
-                    not hasReadDeclaration and not needsProcessCapture
-                        -> if { "declare i64 @read(i32, ptr, i64)" -> println }
                     llvmRuntime.emitLinuxStandardInputSourceText()
                 }
             }

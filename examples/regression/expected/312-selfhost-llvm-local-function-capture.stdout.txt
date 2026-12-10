@@ -23,10 +23,111 @@ done:
 declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1 immarg)
 @sollang_bool_true_bytes = private constant [4 x i8] c"true"
 @sollang_bool_false_bytes = private constant [5 x i8] c"false"
+@_fltused = global i32 0
+define dso_local ptr @memset(ptr %dest, i32 %value, i64 %count) #0 {
+entry:
+  %byte = trunc i32 %value to i8
+  br label %loop
+
+loop:
+  %i = phi i64 [ 0, %entry ], [ %next, %body ]
+  %active = icmp ult i64 %i, %count
+  br i1 %active, label %body, label %done
+
+body:
+  %slot = getelementptr i8, ptr %dest, i64 %i
+  store i8 %byte, ptr %slot, align 1
+  %next = add i64 %i, 1
+  br label %loop
+
+done:
+  ret ptr %dest
+}
+
+define dso_local ptr @memcpy(ptr %dest, ptr %source, i64 %count) #0 {
+entry:
+  br label %loop
+
+loop:
+  %i = phi i64 [ 0, %entry ], [ %next, %body ]
+  %active = icmp ult i64 %i, %count
+  br i1 %active, label %body, label %done
+
+body:
+  %src_slot = getelementptr i8, ptr %source, i64 %i
+  %dst_slot = getelementptr i8, ptr %dest, i64 %i
+  %byte = load i8, ptr %src_slot, align 1
+  store i8 %byte, ptr %dst_slot, align 1
+  %next = add i64 %i, 1
+  br label %loop
+
+done:
+  ret ptr %dest
+}
+
+define dso_local ptr @memmove(ptr %dest, ptr %source, i64 %count) #0 {
+entry:
+  %same = icmp eq ptr %dest, %source
+  %empty = icmp eq i64 %count, 0
+  %done_early = or i1 %same, %empty
+  br i1 %done_early, label %done, label %choose_direction
+
+choose_direction:
+  %forward = icmp ult ptr %dest, %source
+  br i1 %forward, label %forward_loop, label %backward_loop
+
+forward_loop:
+  %forward_i = phi i64 [ 0, %choose_direction ], [ %forward_next, %forward_body ]
+  %forward_active = icmp ult i64 %forward_i, %count
+  br i1 %forward_active, label %forward_body, label %done
+
+forward_body:
+  %forward_src = getelementptr i8, ptr %source, i64 %forward_i
+  %forward_dst = getelementptr i8, ptr %dest, i64 %forward_i
+  %forward_byte = load i8, ptr %forward_src, align 1
+  store i8 %forward_byte, ptr %forward_dst, align 1
+  %forward_next = add i64 %forward_i, 1
+  br label %forward_loop
+
+backward_loop:
+  %backward_i = phi i64 [ %count, %choose_direction ], [ %backward_next, %backward_body ]
+  %backward_active = icmp ugt i64 %backward_i, 0
+  br i1 %backward_active, label %backward_body, label %done
+
+backward_body:
+  %backward_next = sub i64 %backward_i, 1
+  %backward_src = getelementptr i8, ptr %source, i64 %backward_next
+  %backward_dst = getelementptr i8, ptr %dest, i64 %backward_next
+  %backward_byte = load i8, ptr %backward_src, align 1
+  store i8 %backward_byte, ptr %backward_dst, align 1
+  br label %backward_loop
+
+done:
+  ret ptr %dest
+}
 declare void @llvm.lifetime.start.p0(i64 immarg, ptr nocapture)
 declare void @llvm.lifetime.end.p0(i64 immarg, ptr nocapture)
 %sollang.int_slice = type { ptr, i64 }
-define i32 @main() {
+declare dllimport void @ExitProcess(i32)
+define i32 @sollang_start() {
 entry:
-  ret i32 0
+  %stdin = call ptr @GetStdHandle(i32 -10)
+  %stdout = call ptr @GetStdHandle(i32 -11)
+  %written = alloca i32, align 4
+  %read = alloca i32, align 4
+  %ok_state = alloca i1, align 1
+  store i32 0, ptr %written, align 4
+  store i32 0, ptr %read, align 4
+  store i1 true, ptr %ok_state, align 1
+  %context_ok = load i1, ptr %ok_state, align 1
+  %exit_code = select i1 %context_ok, i32 0, i32 1
+  ret i32 %exit_code
 }
+define void @sollang_process_start() noreturn {
+entry:
+  %code = call i32 @sollang_start()
+  call void @ExitProcess(i32 %code)
+  unreachable
+}
+attributes #0 = { nounwind }
+declare dllimport ptr @GetStdHandle(i32)

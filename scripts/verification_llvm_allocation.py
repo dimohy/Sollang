@@ -176,7 +176,7 @@ def instrument_owned_allocation_audit(text, *, task_start_failure=False):
             raise ValueError('TASK_START_FAILURE_SIGNATURE_CHANGED')
         if not re.search(r'call ptr @sollang_task_start\(', text):
             raise ValueError('TASK_START_FAILURE_CALL_MISSING')
-    for source, target in (
+    replacements = dict((
             ('call ptr @malloc(', 'call ptr @audit_malloc('),
             ('call ptr @sollang_alloc(', 'call ptr @audit_malloc('),
             ('call ptr @realloc(', 'call ptr @audit_realloc('),
@@ -188,13 +188,18 @@ def instrument_owned_allocation_audit(text, *, task_start_failure=False):
             ('ptr @sollang_free)', 'ptr @audit_free)'),
             ('@sollang_start()', '@slg_program_main()'),
             ('define i32 @main()', 'define i32 @slg_program_main()'),
-            ('define dso_local i32 @main()', 'define dso_local i32 @slg_program_main()')):
-        text = text.replace(source, target)
+            ('define dso_local i32 @main()', 'define dso_local i32 @slg_program_main()')))
+    if task_start_failure:
+        replacements['call ptr @sollang_task_start('] = 'call ptr @audit_task_start_fail('
+    # LLVM globals can contain the same spelling as an instruction or symbol.
+    # Preserve quoted text and comments when redirecting the actual calls.
+    owned_references = re.compile(
+        r'"(?:[^"\\]|\\.)*"|;[^\r\n]*|' + '|'.join(map(re.escape, replacements)), re.S)
+    text = owned_references.sub(lambda match: replacements.get(match[0], match[0]), text)
     if len(re.findall(r'^define (?:dso_local )?i32 @slg_program_main\(\)', text, re.M)) != 1:
         raise ValueError('EMISSION_AUDIT_ENTRY_SHAPE')
     text += '\ndeclare ptr @audit_malloc(i64)\ndeclare ptr @audit_realloc(ptr,i64)\ndeclare void @audit_free(ptr)\n'
     if task_start_failure:
-        text = text.replace('call ptr @sollang_task_start(', 'call ptr @audit_task_start_fail(')
         text += 'declare ptr @audit_task_start_fail(ptr,ptr,ptr,ptr)\n'
     return text
 

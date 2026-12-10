@@ -98,7 +98,7 @@ functionDeclarationStart source: Text, tokens: [syntax.SyntaxToken; ~], start: I
     false
 }
 
-struct NumericSyntaxIssue {
+struct CommittedSyntaxIssue {
     code: Int
     tokenIndex: Int
 }
@@ -108,7 +108,7 @@ numericExtentTokenValid source: Text, token: syntax.SyntaxToken, positive: Bool 
     extent >= 0 and (not positive or extent > 0)
 }
 
-dictionaryInitializerCount events: ref [ParseEvent; ~], length: Int, ownerRule: Int, ownerStart: Int -> Int {
+initializerCount events: ref [ParseEvent; ~], length: Int, ownerRule: Int, ownerStart: Int, entryRule: Int -> Int {
     length - 1 => start!
     start! >= 0 -> while {
         events[start!].kind == 0 and events[start!].value == ownerRule
@@ -123,7 +123,7 @@ dictionaryInitializerCount events: ref [ParseEvent; ~], length: Int, ownerRule: 
         events[index!] => event
         event.kind == 0 -> if {
             depth! + 1 => depth!
-            depth! == 1 and event.value == grammar.ruleIdDictionaryEntry()
+            depth! == 1 and event.value == entryRule
                 -> if { count! + 1 => count! }
         }
         event.kind == 1 -> if { depth! - 1 => depth! }
@@ -132,7 +132,7 @@ dictionaryInitializerCount events: ref [ParseEvent; ~], length: Int, ownerRule: 
     count!
 }
 
-numericTypeSyntaxIssue source: Text, tokens: ref [syntax.SyntaxToken; ~], start: Int, numberIndex: Int -> NumericSyntaxIssue {
+numericTypeSyntaxIssue source: Text, tokens: ref [syntax.SyntaxToken; ~], start: Int, numberIndex: Int -> CommittedSyntaxIssue {
     start => first!
     first! < numberIndex and tokens[first!].kind >= grammar.triviaIdWhitespace()
         -> while { first! + 1 => first! }
@@ -140,7 +140,7 @@ numericTypeSyntaxIssue source: Text, tokens: ref [syntax.SyntaxToken; ~], start:
     previous! >= first! and tokens[previous!].kind >= grammar.triviaIdWhitespace()
         -> while { previous! - 1 => previous! }
     previous! < first! -> if {
-        NumericSyntaxIssue { code: 0, tokenIndex: -1 } -> return
+        CommittedSyntaxIssue { code: 0, tokenIndex: -1 } -> return
     }
     0 => code!
     tokens[first!].kind == grammar.tokenIdLeftBracket()
@@ -159,12 +159,12 @@ numericTypeSyntaxIssue source: Text, tokens: ref [syntax.SyntaxToken; ~], start:
             source -> slice(tokens[first!].span.start, tokens[first!].span.length) => name
             name == "BitSet" -> if { 27 => code! }
         }
-    code! == 0 -> if { NumericSyntaxIssue { code: 0, tokenIndex: -1 } -> return }
+    code! == 0 -> if { CommittedSyntaxIssue { code: 0, tokenIndex: -1 } -> return }
     source -> numericExtentTokenValid(tokens[numberIndex], code! != 14)
         -> if {
-            NumericSyntaxIssue { code: 0, tokenIndex: -1 } -> return
+            CommittedSyntaxIssue { code: 0, tokenIndex: -1 } -> return
         }
-    NumericSyntaxIssue { code: code!, tokenIndex: numberIndex }
+    CommittedSyntaxIssue { code: code!, tokenIndex: numberIndex }
 }
 
 previousArrayToken tokens: ref [syntax.SyntaxToken; ~], index: Int -> Int {
@@ -176,19 +176,48 @@ previousArrayToken tokens: ref [syntax.SyntaxToken; ~], index: Int -> Int {
 }
 
 # The managed parser validates a repeat count only after consuming ']'.
-arrayRepeatSyntaxIssue source: Text, tokens: ref [syntax.SyntaxToken; ~], end: Int -> NumericSyntaxIssue {
+arrayRepeatSyntaxIssue source: Text, tokens: ref [syntax.SyntaxToken; ~], end: Int -> CommittedSyntaxIssue {
     tokens -> previousArrayToken(end) => closing
     closing < 0 or tokens[closing].kind != grammar.tokenIdRightBracket()
-        -> if { NumericSyntaxIssue { code: 0, tokenIndex: -1 } -> return }
+        -> if { CommittedSyntaxIssue { code: 0, tokenIndex: -1 } -> return }
     tokens -> previousArrayToken(closing) => count
     count < 0 or tokens[count].kind != grammar.tokenIdNumber()
-        -> if { NumericSyntaxIssue { code: 0, tokenIndex: -1 } -> return }
+        -> if { CommittedSyntaxIssue { code: 0, tokenIndex: -1 } -> return }
     tokens -> previousArrayToken(count) => separator
     separator < 0 or tokens[separator].kind != grammar.tokenIdSemicolon()
-        -> if { NumericSyntaxIssue { code: 0, tokenIndex: -1 } -> return }
+        -> if { CommittedSyntaxIssue { code: 0, tokenIndex: -1 } -> return }
     source -> numericExtentTokenValid(tokens[count], false)
-        -> if { NumericSyntaxIssue { code: 0, tokenIndex: -1 } -> return }
-    NumericSyntaxIssue { code: 25, tokenIndex: count }
+        -> if { CommittedSyntaxIssue { code: 0, tokenIndex: -1 } -> return }
+    CommittedSyntaxIssue { code: 25, tokenIndex: count }
+}
+
+legacySyntaxIssue source: Text, tokens: ref [syntax.SyntaxToken; ~], rule: Int, parentRule: Int, index: Int -> CommittedSyntaxIssue {
+    tokens[index] => token
+    (rule == grammar.ruleIdFunctionBody() or rule == grammar.ruleIdWhenArmBody())
+        and token.kind == grammar.tokenIdArrow()
+        -> if { CommittedSyntaxIssue { code: 11, tokenIndex: index } -> return }
+    rule == grammar.ruleIdAtomExpression() and token.kind == grammar.tokenIdIdentifier()
+        -> if {
+            tokens -> nextSignificantToken(index) => bracket
+            bracket < (tokens -> len) and tokens[bracket].kind == grammar.tokenIdLeftBracket()
+                -> if {
+                    source -> slice(token.span.start, token.span.length) => name
+                    name == "Option" or name == "Result"
+                        -> if { CommittedSyntaxIssue { code: 34, tokenIndex: bracket } -> return }
+                }
+        }
+    rule == grammar.ruleIdCollectionElement() and parentRule == grammar.ruleIdArrayItems()
+        and (token.kind == grammar.tokenIdTilde() or token.kind == grammar.tokenIdRange())
+        -> if {
+            tokens -> previousArrayToken(index) => separator
+            separator >= 0 and tokens[separator].kind == grammar.tokenIdComma()
+                -> if {
+                    token.kind == grammar.tokenIdTilde()
+                        -> if { tokens -> nextSignificantToken(index) } else { index } => diagnosticToken
+                    CommittedSyntaxIssue { code: 35, tokenIndex: diagnosticToken } -> return
+                }
+        }
+    CommittedSyntaxIssue { code: 0, tokenIndex: -1 }
 }
 
 # Executes generated parser bytecode. Literal and numeric annotation admission
@@ -244,8 +273,8 @@ public parsePreparedRuleEvents request: ParseRequest, tokens: ref [syntax.Syntax
         }
     -1 => stringLiteralIssueToken!
     0 => stringLiteralIssue!
-    -1 => numericArrayIssueToken!
-    0 => numericArrayIssueCode!
+    -1 => committedIssueToken!
+    0 => committedIssueCode!
     -1 => functionIssueToken!
     0 => furthestToken!
     -1 => expectedAtToken!
@@ -307,8 +336,8 @@ public parsePreparedRuleEvents request: ParseRequest, tokens: ref [syntax.Syntax
                 -> if {
                     source -> arrayRepeatSyntaxIssue(tokens, tokenIndex!) => repeatIssue
                     repeatIssue.code != 0 -> if {
-                        repeatIssue.tokenIndex => numericArrayIssueToken!
-                        repeatIssue.code => numericArrayIssueCode!
+                        repeatIssue.tokenIndex => committedIssueToken!
+                        repeatIssue.code => committedIssueCode!
                         false => running!
                     }
                 }
@@ -363,11 +392,22 @@ public parsePreparedRuleEvents request: ParseRequest, tokens: ref [syntax.Syntax
                         and not invalidSeen!
                         -> if {
                             source -> numericTypeSyntaxIssue(tokens, activeRuleStarts![callDepth!], tokenIndex!) => extentIssue
-                            extentIssue.code != 0 -> if {
-                                extentIssue.tokenIndex => numericArrayIssueToken!
-                                extentIssue.code => numericArrayIssueCode!
-                                false => running!
+                            false => bitSetConstruction!
+                            extentIssue.code == 27 -> if {
+                                tokens -> nextSignificantToken(tokenIndex!) => closing
+                                closing < (tokens -> len) and tokens[closing].kind == grammar.tokenIdGreater()
+                                    -> if {
+                                        tokens -> nextSignificantToken(closing) => invocation
+                                        invocation < (tokens -> len) and tokens[invocation].kind == grammar.tokenIdLeftParen()
+                                            -> if { true => bitSetConstruction! }
+                                    }
                             }
+                            extentIssue.code != 0 and not bitSetConstruction!
+                                -> if {
+                                    extentIssue.tokenIndex => committedIssueToken!
+                                    extentIssue.code => committedIssueCode!
+                                    false => running!
+                                }
                         }
                     expectedKind == grammar.tokenIdNumber() and not invalidSeen!
                         and (activeRules![callDepth!] == grammar.ruleIdTypedEmptyArray()
@@ -382,9 +422,22 @@ public parsePreparedRuleEvents request: ParseRequest, tokens: ref [syntax.Syntax
                                     and following < (tokens -> len) and tokens[following].kind == grammar.tokenIdTilde() => hint
                                 (bounded or hint) and not (source -> numericExtentTokenValid(tokens[tokenIndex!], bounded))
                                     -> if {
-                                        tokenIndex! => numericArrayIssueToken!
-                                        bounded -> if { 23 } else { 24 } => numericArrayIssueCode!
+                                        tokenIndex! => committedIssueToken!
+                                        bounded -> if { 23 } else { 24 } => committedIssueCode!
                                         false => running!
+                                    } else {
+                                        bounded and activeRules![callDepth!] != grammar.ruleIdTypedEmptyArray()
+                                            -> if {
+                                                activeRules![callDepth!] == grammar.ruleIdTypedRecordArray()
+                                                    -> if { grammar.ruleIdContextualStructLiteral() } else { grammar.ruleIdCollectionElement() } => entryRule
+                                                events! -> initializerCount(eventDepth!, activeRules![callDepth!], activeRuleStarts![callDepth!], entryRule) => elements
+                                                source -> syntax.numericExtentTokenValue(tokens[tokenIndex!]) => capacity
+                                                elements > capacity -> if {
+                                                    tokenIndex! => committedIssueToken!
+                                                    31 => committedIssueCode!
+                                                    false => running!
+                                                }
+                                            }
                                     }
                             }
                         }
@@ -400,13 +453,13 @@ public parsePreparedRuleEvents request: ParseRequest, tokens: ref [syntax.Syntax
                                     and tokens[following].kind == grammar.tokenIdTilde() => hint
                                 bounded or hint -> if {
                                     source -> syntax.numericExtentTokenValue(tokens[tokenIndex!]) => extent
-                                    events! -> dictionaryInitializerCount(eventDepth!, activeRules![callDepth!], activeRuleStarts![callDepth!]) => entries
+                                    events! -> initializerCount(eventDepth!, activeRules![callDepth!], activeRuleStarts![callDepth!], grammar.ruleIdDictionaryEntry()) => entries
                                     extent < 0 or (bounded and (extent == 0 or entries > extent))
                                         -> if {
-                                            tokenIndex! => numericArrayIssueToken!
+                                            tokenIndex! => committedIssueToken!
                                             hint -> if { 28 } else {
                                                 entries > 0 -> if { 29 } else { 26 }
-                                            } => numericArrayIssueCode!
+                                            } => committedIssueCode!
                                             false => running!
                                         }
                                 }
@@ -564,6 +617,19 @@ public parsePreparedRuleEvents request: ParseRequest, tokens: ref [syntax.Syntax
                 } else {
                     opcode == 3 -> if {
                         program[pc! + 1] => rule
+                        not invalidSeen! and (rule == grammar.ruleIdFunctionBody()
+                            or rule == grammar.ruleIdWhenArmBody()
+                            or rule == grammar.ruleIdAtomExpression()
+                            or rule == grammar.ruleIdCollectionElement())
+                            -> if {
+                                source -> legacySyntaxIssue(tokens, rule, activeRules![callDepth!], tokenIndex!) => issue
+                                issue.code != 0 -> if {
+                                    issue.tokenIndex => committedIssueToken!
+                                    issue.code => committedIssueCode!
+                                    false => running!
+                                    continue
+                                }
+                            }
                         rule * failureCacheWidth! + tokenIndex! => failureSlot
                         failedRuleTokens![failureSlot] == tokenIndex!
                             -> if {
@@ -793,8 +859,8 @@ public parsePreparedRuleEvents request: ParseRequest, tokens: ref [syntax.Syntax
         eventDepth! + 1 => eventDepth!
     }
 
-    numericArrayIssueToken! >= 0 -> if {
-        ParseEvent { kind: 8, value: numericArrayIssueCode!, tokenIndex: numericArrayIssueToken! } => numericIssueEvent
+    committedIssueToken! >= 0 -> if {
+        ParseEvent { kind: 8, value: committedIssueCode!, tokenIndex: committedIssueToken! } => numericIssueEvent
         eventDepth! < (events! -> len) -> if { numericIssueEvent => events![eventDepth!] }
         eventDepth! >= (events! -> len) -> if { events! -> push(numericIssueEvent) }
         eventDepth! + 1 => eventDepth!
@@ -807,7 +873,7 @@ public parsePreparedRuleEvents request: ParseRequest, tokens: ref [syntax.Syntax
         eventDepth! + 1 => eventDepth!
     }
 
-    not accepted! and not invalidSeen! and stringLiteralIssueToken! < 0 and numericArrayIssueToken! < 0 and functionIssueToken! < 0
+    not accepted! and not invalidSeen! and stringLiteralIssueToken! < 0 and committedIssueToken! < 0 and functionIssueToken! < 0
         -> if {
             expectedAtToken! >= 0 and expectedAtToken! < (tokens -> len)
                 -> if {
@@ -843,7 +909,7 @@ public parsePreparedRuleEvents request: ParseRequest, tokens: ref [syntax.Syntax
             }
         }
 
-    not accepted! and stringLiteralIssueToken! < 0 and numericArrayIssueToken! < 0 and functionIssueToken! < 0
+    not accepted! and stringLiteralIssueToken! < 0 and committedIssueToken! < 0 and functionIssueToken! < 0
         -> if {
             furthestToken! => recoveryStart!
             firstInvalidToken! >= 0 -> if { firstInvalidToken! => recoveryStart! }

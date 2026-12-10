@@ -2153,6 +2153,7 @@ resolveContextCoreWithCallArgumentBindings prepared: semanticContext.SemanticSna
     }
 
     resolveFileScalarArgumentTypes(prepared, types!, references!, expressions!, expressionIndexByAst!, referenceIndexByTypeAst!, flowTargetTokenByAst, numericContextIndex)
+    resolveArrayPushArgumentTypes(prepared, types!, expressions!, expressionIndexByAst!, numericContextIndex)
 
     # Preserve declared parameter and inferred binding types before Typed IR.
     # Interpolation reads the same lexical symbol identity as ordinary name
@@ -2389,8 +2390,12 @@ resolveContextCoreWithCallArgumentBindings prepared: semanticContext.SemanticSna
                                                         -> if { types! -> typeIds.builtinTypeId(8) => elementTypeId! }
                                                     collection.symbol == 25 -> if { types! -> typeIds.builtinTypeId(2) => elementTypeId! }
                                                 }
-                                            (prepared -> intrinsicCollectionRoleKind(eachRoleSource!, scope.astNode)) == 4
+                                            prepared -> intrinsicCollectionRoleKind(eachRoleSource!, scope.astNode) => collectionRoleKind
+                                            collectionRoleKind == 4
                                                 -> if { types! -> typeIds.builtinTypeId(2) => elementTypeId! }
+                                            collectionRoleKind >= 5 -> if {
+                                                types! -> typeIds.dictionaryIterationElementTypeId(collectionTypeId!, collectionRoleKind == 5) => elementTypeId!
+                                            }
                                             elementTypeId! >= 0 and elementTypeId! < (types! -> len)
                                                 -> if { elementTypeId! => directEachRoleTypeBySymbol![range.symbolStart + roleSymbolIndex!] }
                                         }
@@ -2472,6 +2477,7 @@ resolveContextCoreWithCallArgumentBindings prepared: semanticContext.SemanticSna
     [Int; ~] => interpolationUnsupportedIndexOwnerTypeByNode!
     [Int; ~] => interpolationOwnedIndexElementTypeByNode!
     [Int; ~] => interpolationOwnedIndexContainerByNode!
+    [Bool; ~] => interpolationPlaceByNode!
     prepared.interpolations -> each interpolationNode {
         interpolationIndexedTypeByNode! -> push(-1)
         interpolationContextualStructTypeByNode! -> push(-1)
@@ -2480,6 +2486,15 @@ resolveContextCoreWithCallArgumentBindings prepared: semanticContext.SemanticSna
         interpolationUnsupportedIndexOwnerTypeByNode! -> push(-1)
         interpolationOwnedIndexElementTypeByNode! -> push(-1)
         interpolationOwnedIndexContainerByNode! -> push(-1)
+        interpolationPlaceByNode! -> push(false)
+    }
+    prepared.interpolations -> each interpolationNode {
+        # The receiver of a field access or index stays a place. Only
+        # the selected value can escape the projection.
+        (interpolationNode.kind == 5 or interpolationNode.kind == 7)
+            and interpolationNode.operand0 >= 0
+            and interpolationNode.operand0 < (interpolationPlaceByNode! -> len)
+            -> if { true => interpolationPlaceByNode![interpolationNode.operand0] }
     }
 
     prepared.interpolationRanges -> each interpolationRange {
@@ -2571,9 +2586,10 @@ resolveContextCoreWithCallArgumentBindings prepared: semanticContext.SemanticSna
                                                     prepared -> preIrIntIndexExpression(types!, interpolationLexicalTypeByNode!, interpolationRange.sourceModule, indexed.operand1) => validIndex
                                                     validIndex -> if {
                                                         prepared -> semanticContext.typeContainsOwnedStorage(types!, ownerType.first)
+                                                            -> if { 1 => interpolationOwnedIndexContainerByNode![memberNodeIndex!] }
+                                                        interpolationOwnedIndexContainerByNode![memberNodeIndex!] >= 0 and not interpolationPlaceByNode![memberNodeIndex!]
                                                             -> if {
                                                                 ownerType.first => interpolationOwnedIndexElementTypeByNode![memberNodeIndex!]
-                                                                1 => interpolationOwnedIndexContainerByNode![memberNodeIndex!]
                                                             } else {
                                                                 ownerType.first >= 0 and ownerType.first < (types! -> len)
                                                                     -> if { ownerType.first => interpolationIndexedTypeByNode![memberNodeIndex!] }
@@ -2614,12 +2630,12 @@ resolveContextCoreWithCallArgumentBindings prepared: semanticContext.SemanticSna
                                                                     }
                                                                     validIndex! -> if {
                                                                         prepared -> semanticContext.typeContainsOwnedStorage(types!, ownerType.second)
+                                                                            -> if { 2 => interpolationOwnedIndexContainerByNode![memberNodeIndex!] }
+                                                                        interpolationOwnedIndexContainerByNode![memberNodeIndex!] >= 0 and not interpolationPlaceByNode![memberNodeIndex!]
                                                                             -> if {
                                                                                 ownerType.second => interpolationOwnedIndexElementTypeByNode![memberNodeIndex!]
-                                                                                2 => interpolationOwnedIndexContainerByNode![memberNodeIndex!]
                                                                             } else {
-                                                                                ownerType.second >= 0 and ownerType.second < (types! -> len)
-                                                                                    -> if { ownerType.second => interpolationIndexedTypeByNode![memberNodeIndex!] }
+                                                                                ownerType.second => interpolationIndexedTypeByNode![memberNodeIndex!]
                                                                             }
                                                                     } else {
                                                                         actualIndexTypeId! >= 0 and actualIndexTypeId! < (types! -> len)
@@ -2656,6 +2672,23 @@ resolveContextCoreWithCallArgumentBindings prepared: semanticContext.SemanticSna
                     }
             }
     }
+
+    0 => projectionIndex!
+    projectionIndex! < (prepared.interpolations -> len)
+        -> while {
+            prepared.interpolations[projectionIndex!] => projection
+            interpolationMemberTypeByNode![projectionIndex!] => fieldType
+            projection.kind == 5 and not interpolationPlaceByNode![projectionIndex!] and fieldType >= 0
+                and (prepared -> semanticContext.typeContainsOwnedStorage(types!, fieldType))
+                -> if {
+                    projection.operand0 => root!
+                    root! >= 0 and prepared.interpolations[root!].kind == 5
+                        -> while { prepared.interpolations[root!].operand0 => root! }
+                    root! >= 0 and interpolationOwnedIndexContainerByNode![root!] >= 0
+                        -> if { interpolationIndexedTypeByNode![root!] => interpolationOwnedIndexElementTypeByNode![root!] }
+                }
+            projectionIndex! + 1 => projectionIndex!
+        }
 
     prepared.interpolationRanges -> each interpolationRange {
         interpolationRange.nodeStart => labelNodeIndex!
@@ -3366,7 +3399,7 @@ completeArrayBackingFacts prepared: ref semanticContext.SemanticSnapshot, resolv
     argumentIndex! < (resolved.enumConstructorArguments -> len)
         -> while {
             resolved.enumConstructorArguments[argumentIndex!] => argument!
-            contextualizeEmptyArrayValue(prepared, resolved, expressionByAst!, context, expectedByAst!, argument!.sourceModule, argument!.argumentAst, argument!.expectedTypeId)
+            contextualizeArrayCallArgument(prepared, resolved, expressionByAst!, context, expectedByAst!, argument!.sourceModule, argument!.argumentAst, argument!.expectedTypeId)
                 -> if {
                     prepared.package.ranges[argument!.sourceModule] => range
                     resolved.expressions[expressionByAst![range.astStart + argument!.argumentAst]].typeId => argument!.actualTypeId

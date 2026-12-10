@@ -1,5 +1,7 @@
 using System.Security.Cryptography;
 using System.Text.Json;
+using System.Reflection;
+using System.Runtime.Loader;
 
 // Reuse the canonical product only with its immutable build/source proof.
 // This proves product identity and current inputs, not compiler equivalence.
@@ -21,6 +23,21 @@ internal sealed record SelfHostCompilerProduct(string CompilerPath, Dictionary<s
         var record = document.RootElement;
         var separated = record.TryGetProperty("phaseMode", out var mode)
             && mode.GetString() == "explicit-separated-emission-and-production-link";
+        if (separated)
+        {
+            var recordedProduct = record.GetProperty("compilerProduct").GetString();
+            if (recordedProduct is null || !Path.IsPathFullyQualified(recordedProduct))
+                throw new InvalidOperationException("SELFHOST_PRODUCT_QUALIFICATION_BOUNDARY");
+            recordedProduct = Path.GetFullPath(recordedProduct);
+            var owner = Path.GetDirectoryName(recordedProduct)!;
+            var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+            // A qualification can preserve a failed reader record in the original
+            // output. It must still name that output, not relocate its commands.
+            if (!string.Equals(owner, directory, comparison)
+                && !string.Equals(Path.GetDirectoryName(owner), Path.GetDirectoryName(directory), comparison))
+                throw new InvalidOperationException("SELFHOST_PRODUCT_QUALIFICATION_BOUNDARY");
+            compilerPath = recordedProduct;
+        }
         if (record.GetProperty("status").GetString() != "passed"
             || !record.GetProperty("inputsStable").GetBoolean()
             // This is the compiler product's optimization, not the fixture's.
@@ -53,7 +70,7 @@ internal sealed record SelfHostCompilerProduct(string CompilerPath, Dictionary<s
         if (productHash is null || Hash(compilerPath) != productHash)
             throw new InvalidOperationException("SELFHOST_PRODUCT_BINARY_CHANGED");
         var windowsLinkArguments = separated
-            ? ValidateSeparated(record, directory, productionRoot, compilerPath, productHash, sources, stdlib, start)
+            ? ValidateSeparated(record, Path.GetDirectoryName(compilerPath)!, productionRoot, compilerPath, productHash, sources, stdlib, start)
             : null;
         start.Add(recordPath, Convert.ToHexString(SHA256.HashData(recordBytes)));
         start.Add(compilerPath, productHash);
@@ -81,7 +98,6 @@ internal sealed record SelfHostCompilerProduct(string CompilerPath, Dictionary<s
             || emission.GetProperty("sourceCount").GetInt32() != sources.Length
             || emission.GetProperty("declaredInputCount").GetInt32() != sources.Length + stdlib.Length
             || link.GetProperty("status").GetString() != "passed" || link.GetProperty("mode").GetString() != "link"
-            || link.GetProperty("entryPoint").GetString() != "sollang_start"
             || link.GetProperty("optimization").GetString() is not ("-O1" or "-O2")
             || processes.Length != 3
             || processes.Any(process => process.GetProperty("exit").GetInt32() != 0
@@ -106,6 +122,9 @@ internal sealed record SelfHostCompilerProduct(string CompilerPath, Dictionary<s
             || emit[5] != manifest || emit[6] != llvm || assemble[1] != llvm || nativeLink[6] != llvm
             || nativeLink[7] != compilerPath || nativeLink[9] != link.GetProperty("optimization").GetString())
             throw new InvalidOperationException("SELFHOST_PRODUCT_SEPARATED_COMMAND_MISMATCH");
+
+        if (link.GetProperty("entryPoint").GetString() != ReadExecutableEntryPoint(emit[3]))
+            throw new InvalidOperationException("SELFHOST_PRODUCT_SEPARATED_ENTRY_POLICY_MISMATCH");
 
         var bin = Path.Combine(nativeLink[5], "bin");
         if (!Path.IsPathFullyQualified(nativeLink[5]) || assemble[0] != Path.Combine(bin, "llvm-as.exe")
@@ -133,6 +152,25 @@ internal sealed record SelfHostCompilerProduct(string CompilerPath, Dictionary<s
             throw new InvalidOperationException("SELFHOST_PRODUCT_SEPARATED_LLVM_CHANGED");
         inputs.Add(llvm, llvmHash);
         return nativeLink[1..6];
+    }
+
+    internal static string ReadExecutableEntryPoint(string assemblyPath)
+    {
+        var context = new AssemblyLoadContext("selfhost-link-policy-" + Guid.NewGuid(), isCollectible: true);
+        try
+        {
+            var assembly = context.LoadFromAssemblyPath(Path.GetFullPath(assemblyPath));
+            var policy = assembly.GetType("Sollang.Compiler.Shared.WindowsLinkPolicy", throwOnError: true)!;
+            var method = policy.GetMethod("ExecutableArguments", BindingFlags.Public | BindingFlags.Static)
+                ?? throw new InvalidOperationException("SELFHOST_PRODUCT_EXECUTABLE_POLICY_MISSING");
+            var arguments = method.Invoke(null, null) as string
+                ?? throw new InvalidOperationException("SELFHOST_PRODUCT_EXECUTABLE_POLICY_INVALID");
+            var entries = arguments.Split(';').Where(argument => argument.StartsWith("/entry:", StringComparison.Ordinal)).ToArray();
+            if (entries.Length != 1 || entries[0].Length == "/entry:".Length)
+                throw new InvalidOperationException("SELFHOST_PRODUCT_EXECUTABLE_POLICY_INVALID");
+            return entries[0]["/entry:".Length..];
+        }
+        finally { context.Unload(); }
     }
 
     // Recheck after the runner acquires read-only leases for all these paths.

@@ -18,12 +18,15 @@ static (Assembly Assembly, string Digest) LoadPinnedCompiler(string path, string
 static string CompilerEntryPoint(Assembly assembly)
 {
     var policy = assembly.GetType("Sollang.Compiler.Shared.WindowsLinkPolicy", throwOnError: true)!;
-    var getter = policy.GetMethod("EntryPoint", BindingFlags.Public | BindingFlags.Static)
+    var getter = policy.GetMethod("ExecutableArguments", BindingFlags.Public | BindingFlags.Static)
         ?? throw new MissingMethodException("COMPILER_LINK_BRIDGE_ENTRY_POLICY_MISSING");
-    var value = getter.Invoke(null, null) as string;
-    if (value is null || !Regex.IsMatch(value, @"\A[A-Za-z_][A-Za-z_0-9]*\z"))
+    var arguments = getter.Invoke(null, null) as string;
+    var entries = arguments?.Split(';').Where(argument =>
+        argument.StartsWith("/entry:", StringComparison.Ordinal)).ToArray();
+    if (entries is not { Length: 1 }
+        || !Regex.IsMatch(entries[0][7..], @"\A[A-Za-z_][A-Za-z_0-9]*\z"))
         throw new InvalidOperationException("COMPILER_LINK_BRIDGE_ENTRY_POLICY_INVALID");
-    return value;
+    return entries[0][7..];
 }
 
 static object InvokeCompiler(MethodInfo method, object? owner, object?[] arguments)

@@ -45,35 +45,28 @@ decimalTokenValue sourceModule: Int, tokenIndex: Int, context: ref emitterContex
     context.tokens[decimalRange.tokenStart + tokenIndex] => decimalToken
     context.sources[sourceModule] -> syntax.numericExtentTokenValue(decimalToken)
 }
-emitGuidConstant sourceModule: Int, tokenIndex: Int, interfaceGuid: Bool, ownerIndex: Int, context: ref emitterContext.EmitContext, state: ref CoreEmitterState -> Unit uses Console {
+emitGuidConstant sourceModule: Int, tokenIndex: Int, interfaceGuid: Bool, ownerIndex: Int, context: ref emitterContext.EmitContext -> Unit uses Console {
     context.ranges[sourceModule] => guidRange
-    TextLiteralRequest { sourceModule: sourceModule, token: context.tokens[guidRange.tokenStart + tokenIndex] } => guid
-    guid -> textLiteralStart(context, state) => guidStart
-    context.sources[sourceModule] -> comRuntime.guidPart(guidStart, 0, 8) => part0
-    context.sources[sourceModule] -> comRuntime.guidPart(guidStart, 9, 4) => part1
-    context.sources[sourceModule] -> comRuntime.guidPart(guidStart, 14, 4) => part2
-    interfaceGuid -> if {
-        "@sollang_com_iid_m$(sourceModule)_s$(ownerIndex)" -> print
-    } else {
-        "@sollang_com_clsid_m$(sourceModule)_a$(ownerIndex)" -> print
+    context.tokens[guidRange.tokenStart + tokenIndex] => token
+    context.sources[sourceModule] -> comRuntime.guidTokenParts(token) -> when {
+        Some(parts) {
+            interfaceGuid -> if {
+                "@sollang_com_iid_m$(sourceModule)_s$(ownerIndex)" -> print
+            } else {
+                "@sollang_com_clsid_m$(sourceModule)_a$(ownerIndex)" -> print
+            }
+            " = private constant { i32, i16, i16, [8 x i8] } { i32 $(parts[0]), i16 $(parts[1]), i16 $(parts[2]), [8 x i8] [" -> print
+            3 => part!
+            part! < 11 -> while {
+                part! > 3 -> if { ", " -> print }
+                "i8 " -> print
+                Int(parts[part!]) -> writeDecimal
+                part! + 1 => part!
+            }
+            "] }" -> println
+        }
+        None { "; sollang semantic error: invalid COM GUID" -> println }
     }
-    " = private constant { i32, i16, i16, [8 x i8] } { i32 $part0, i16 $part1, i16 $part2, [8 x i8] [i8 " -> print
-    Int(context.sources[sourceModule] -> comRuntime.guidPart(guidStart, 19, 2)) -> writeDecimal
-    ", i8 " -> print
-    Int(context.sources[sourceModule] -> comRuntime.guidPart(guidStart, 21, 2)) -> writeDecimal
-    ", i8 " -> print
-    Int(context.sources[sourceModule] -> comRuntime.guidPart(guidStart, 24, 2)) -> writeDecimal
-    ", i8 " -> print
-    Int(context.sources[sourceModule] -> comRuntime.guidPart(guidStart, 26, 2)) -> writeDecimal
-    ", i8 " -> print
-    Int(context.sources[sourceModule] -> comRuntime.guidPart(guidStart, 28, 2)) -> writeDecimal
-    ", i8 " -> print
-    Int(context.sources[sourceModule] -> comRuntime.guidPart(guidStart, 30, 2)) -> writeDecimal
-    ", i8 " -> print
-    Int(context.sources[sourceModule] -> comRuntime.guidPart(guidStart, 32, 2)) -> writeDecimal
-    ", i8 " -> print
-    Int(context.sources[sourceModule] -> comRuntime.guidPart(guidStart, 34, 2)) -> writeDecimal
-    "] }" -> println
 }
 emitIntegerPromotion request: IntegerPromotionRequest, context: ref emitterContext.EmitContext, state: ref CoreEmitterState -> Bool uses Console, Process {
     context.ir[request.operandIndex] => operand

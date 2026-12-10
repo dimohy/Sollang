@@ -15,7 +15,7 @@ import shutil
 import time
 
 POLICY = Path(__file__).parent / 'contracts/artifact-lifecycle.json'
-GENERATED = re.compile(r'\.(?:ll|bc\d*|obj|o|exe|dll|pdb|lib|a|wasm)$', re.I)
+GENERATED = re.compile(r'\.(?:ll|bc\d*|obj|o|exe|elf|dll|pdb|lib|a|wasm)$', re.I)
 
 
 def load_policy() -> dict:
@@ -107,9 +107,9 @@ def compiler_capacity_inventory(repo: Path, root: Path, output: Path, reusable: 
 
 
 def ensure_compiler_capacity(repo: Path, output: Path, reusable: list[Path]) -> None:
-    if os.name != 'nt' or not os.environ.get('LOCALAPPDATA'):
+    root = external_artifact_root()
+    if root is None:
         return
-    root = Path(os.path.abspath(os.environ['LOCALAPPDATA'])) / 'Sollang'
     if output.parent != root or output not in reusable or not root.is_dir():
         return
     inventory = compiler_capacity_inventory(repo, root, output, reusable)
@@ -167,19 +167,32 @@ def cleanup_output(repo: Path, output: Path, *, execute: bool = True, **options)
     return plan_path
 
 
+def external_artifact_root() -> Path | None:
+    if os.name != 'nt' or not os.environ.get('LOCALAPPDATA'):
+        return None
+    configured = Path(os.path.abspath(os.environ['LOCALAPPDATA'])) / 'Sollang'
+    if not configured.is_dir():
+        return configured
+    physical = configured.resolve(strict=True)
+    if physical.name.casefold() != configured.name.casefold():
+        return configured
+    return physical
+
+
 def allowed_roots(repo: Path) -> list[Path]:
     load_policy()
     roots = [Path(os.path.abspath(repo)) / 'artifacts']
-    if os.name == 'nt' and os.environ.get('LOCALAPPDATA'):
-        roots.append(Path(os.path.abspath(os.environ['LOCALAPPDATA'])) / 'Sollang')
+    external = external_artifact_root()
+    if external is not None:
+        roots.append(external)
     return roots
 
 
 def default_reusable_directories(repo: Path) -> list[Path]:
     policy = load_policy()
-    if os.name != 'nt' or not os.environ.get('LOCALAPPDATA'):
+    root = external_artifact_root()
+    if root is None:
         return []
-    root = Path(os.path.abspath(os.environ['LOCALAPPDATA'])) / 'Sollang'
     return [root / row['directory'] for row in policy.get('reusableCompilers', [])]
 
 
@@ -231,6 +244,11 @@ def expected_build_exit(record: dict, row: dict, *, default: int | None = 0) -> 
                 for key in ('exit', 'expected_exit', 'expectedBuildExit', 'expectedExit'):
                     if type(case.get(key)) is int:
                         return case[key]
+                steps = case.get('steps')
+                if isinstance(steps, list):
+                    builds = [step for step in steps if isinstance(step, dict) and step.get('kind') == 'build']
+                    if len(builds) == 1 and type(builds[0].get('expectedExit')) is int:
+                        return builds[0]['expectedExit']
     return default
 
 
@@ -523,6 +541,11 @@ def is_msbuild_cache(path: Path, roots: set[Path]) -> bool:
     return path.suffix.casefold() == '.cache' and any(path.resolve().is_relative_to(root) for root in roots)
 
 
+def generated_file(path: Path) -> bool:
+    return bool(GENERATED.search(path.name)) or (
+        path.suffix.casefold() == '.def' and path.parent.name.endswith('.slg-tmp'))
+
+
 def generated_targets(repo: Path, directory: Path, preserve_compiler: bool) -> list[dict]:
     targets = []
     inputs = declared_input_paths(directory)
@@ -550,7 +573,7 @@ def generated_targets(repo: Path, directory: Path, preserve_compiler: bool) -> l
                 in_cache = '.sollang-cache' in path.parts or is_msbuild_cache(path, msbuild_roots)
                 if path.suffix.lower() in load_policy()['preservedExtensions']:
                     continue
-                if not in_cache and not GENERATED.search(entry.name):
+                if not in_cache and not generated_file(path):
                     continue
                 if preserve_compiler and (path == directory / 'compiler.exe' or in_cache):
                     continue
@@ -2084,7 +2107,20 @@ def verified_consumer_closure(repo: Path, output: Path, *, allow_missing_product
     return {'path': str(path), 'sha256': hashlib.sha256(path.read_bytes()).hexdigest()}
 
 
-def current_input_failure(repo: Path, record: dict) -> str | None:
+def sealed_verification_tool(repo: Path, path: Path, expected: str) -> Path | None:
+    """Resolve the pinned version of a prior verification or cleanup tool."""
+    tools = {'scripts/completed_artifact_plan.py', 'scripts/verification_stdlib_source_preflight.py',
+             'scripts/verify-c385-preir-call-numeric.py', 'scripts/verification_source_proof.py'}
+    if path.resolve() not in {repo / name for name in tools}:
+        return None
+    from source_phase_context import authority
+    try:
+        return authority.phase_input_file(repo, path, expected)
+    except authority.PhaseClosureError:
+        return None
+
+
+def current_input_failure(repo: Path, record: dict, *, archived_inputs=None) -> str | None:
     """A historical stable flag does not prove that its inputs still match."""
     snapshots = [record[key] for key in ('inputHashes', 'inputSha256', 'inputHashesStart') if key in record]
     if not snapshots or any(not isinstance(pins, dict) or not pins for pins in snapshots):
@@ -2097,8 +2133,18 @@ def current_input_failure(repo: Path, record: dict) -> str | None:
             if not path.is_absolute():
                 path = repo / path
             try:
-                if not path.is_file() or hashlib.sha256(path.read_bytes()).hexdigest().casefold() != expected.casefold():
+                archived = archived_inputs.get(str(path.resolve())) if archived_inputs else None
+                if archived is not None:
+                    if archived['sha256'].casefold() != expected.casefold():
+                        return 'ARTIFACT_CURRENT_INPUT_CHANGED'
+                    path = Path(archived['path'])
+                if not path.is_file():
                     return 'ARTIFACT_CURRENT_INPUT_CHANGED'
+                if hashlib.sha256(path.read_bytes()).hexdigest().casefold() == expected.casefold():
+                    continue
+                if archived is None and sealed_verification_tool(repo, path, expected) is not None:
+                    continue
+                return 'ARTIFACT_CURRENT_INPUT_CHANGED'
             except OSError:
                 return 'ARTIFACT_CURRENT_INPUT_UNREADABLE'
     return None
@@ -2215,11 +2261,15 @@ def create_plan(repo: Path, root: Path, minimum_age_hours: float = 1, active: se
             'directories': len(directory_targets), 'directoryTargets': directory_targets, 'files': len(targets), 'logicalBytes': sum(row['bytes'] for row in targets), 'targets': targets}
 
 
-def validate_plan(plan: dict) -> None:
+def validate_plan(plan: dict, *, archived_inputs=None, completed_execution=None) -> None:
     if plan.get('schemaVersion') != 1 or plan.get('status') != 'prepared':
         raise ValueError('ARTIFACT_PLAN_INVALID')
     if plan.get('policySha256') != hashlib.sha256(POLICY.read_bytes()).hexdigest():
         raise ValueError('ARTIFACT_POLICY_CHANGED')
+    if archived_inputs is not None:
+        # Archived inputs can only be used to read back a completed cleanup.
+        # They never make a plan with remaining targets eligible for execution.
+        require_closed_cleanup(plan, completed_execution)
     repo = Path(plan['repoRoot'])
     root = assert_artifact_path(repo, Path(plan['root']), allow_root=True)
     protected = {str(assert_artifact_path(repo, Path(p))) for p in plan['protectedCompilerDirectories']}
@@ -2243,7 +2293,7 @@ def validate_plan(plan: dict) -> None:
         elif receipt['disposition'] == 'verified-complete':
             if not completed(record):
                 raise ValueError('ARTIFACT_NOT_COMPLETED')
-            input_failure = current_input_failure(repo, record)
+            input_failure = current_input_failure(repo, record, archived_inputs=archived_inputs)
             if input_failure:
                 raise ValueError(input_failure)
         elif receipt['disposition'] == 'linked-retention':
@@ -2275,7 +2325,7 @@ def validate_plan(plan: dict) -> None:
         if json.loads((output / 'result.json').read_text(encoding='utf-8-sig')).get('pendingConsumerProtection') and not any(part.endswith('.slg-tmp') for part in path.parts) and not any(row['output'] == str(output) and row['disposition'] == 'consumer-retired' for row in plan['completionRecords']):
             raise ValueError('ARTIFACT_PENDING_CONSUMER_PROTECTED')
         in_cache = '.sollang-cache' in path.parts or is_msbuild_cache(path, msbuild_roots[str(output)])
-        if path.suffix.lower() in load_policy()['preservedExtensions'] or (not in_cache and not GENERATED.search(path.name)):
+        if path.suffix.lower() in load_policy()['preservedExtensions'] or (not in_cache and not generated_file(path)):
             raise ValueError('ARTIFACT_TARGET_NOT_GENERATED')
         if str(output) in protected and (path == output / 'compiler.exe' or in_cache):
             raise ValueError('ARTIFACT_TARGET_REUSABLE_PROTECTED')
@@ -2319,6 +2369,16 @@ def validate_plan(plan: dict) -> None:
             assert_artifact_path(repo, child)
             if str(child) not in (owned_directories if child.is_dir() else owned_files):
                 raise ValueError('ARTIFACT_DIRECTORY_UNOWNED_CONTENT')
+
+
+def require_closed_cleanup(plan: dict, execution: dict | None) -> None:
+    counts = {'plannedFiles': len(plan['targets']), 'plannedDirectories': len(plan['directoryTargets']),
+              'logicalBytes': plan['logicalBytes']}
+    if (not isinstance(execution, dict) or execution.get('schemaVersion') != 1
+            or execution.get('status') != 'completed'
+            or any(type(execution.get(key)) is not int or execution[key] != value for key, value in counts.items())
+            or any(Path(row['path']).exists() for row in [*plan['targets'], *plan['directoryTargets']])):
+        raise ValueError('ARTIFACT_ARCHIVE_REQUIRES_COMPLETED_CLEANUP')
 
 
 def main() -> int:

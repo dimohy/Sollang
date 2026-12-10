@@ -25,6 +25,7 @@ struct SourceLowerFacts {
     names: [resolution.ResolvedName; ~]
     symbolsByAst: [Int; ~]
     bindingSymbolByAst: [Int; ~]
+    mutableRecordReadTypeByAst: [Int; ~]
     blockResultBindingByAst: [Bool; ~]
     qualifiedByAst: [Bool; ~]
     functionPathByAst: [Bool; ~]
@@ -35,12 +36,13 @@ struct SourceLowerFacts {
 }
 
 # One immutable source fact set is borrowed by entry and all function workers.
-prepareSourceLowerFacts prepared: ref semanticContext.SemanticSnapshot, sourceIndex: Int, functionOwnerByAst: ref [Int; ~] -> SourceLowerFacts {
+prepareSourceLowerFacts prepared: ref semanticContext.SemanticSnapshot, sourceIndex: Int, functionOwnerByAst: ref [Int; ~], types: ref [typeIds.SemanticType; ~], nearestCanonicalTypeByAst: ref [Int; ~], ownedStorageByType: ref [Bool; ~] -> SourceLowerFacts {
     prepared.package.ranges[sourceIndex] => sourceRange
     prepared.package.sources[sourceIndex] -> slice(UIntSize(0), prepared.package.sources[sourceIndex] -> len) => source
     [resolution.ResolvedName; ~] => resolvedNames!
     [Int; ~] => resolvedSymbolByAst!
     [Int; ~] => bindingSymbolByAst!
+    [Int; ~] => mutableRecordReadTypeByAst!
     [Bool; ~] => blockResultBindingByAst!
     [Bool; ~] => resolvedQualifiedByAst!
     [Bool; ~] => qualifiedFunctionPathByAst!
@@ -52,6 +54,7 @@ prepareSourceLowerFacts prepared: ref semanticContext.SemanticSnapshot, sourceIn
         -> while {
             resolvedSymbolByAst! -> push(-1)
             bindingSymbolByAst! -> push(-1)
+            mutableRecordReadTypeByAst! -> push(-1)
             blockResultBindingByAst! -> push(false)
             resolvedQualifiedByAst! -> push(false)
             qualifiedFunctionPathByAst! -> push(false)
@@ -86,6 +89,17 @@ prepareSourceLowerFacts prepared: ref semanticContext.SemanticSnapshot, sourceIn
     bindingValueAstIndex! < sourceRange.astCount
         -> while {
             prepared.package.nodes[sourceRange.astStart + bindingValueAstIndex!] => bindingValue
+            bindingValue.kind == 15 and bindingValue.parent >= 0 and bindingValue.parent < sourceRange.astCount
+                and bindingSymbolByAst![bindingValue.parent] >= 0
+                -> if {
+                    prepared.package.nodes[sourceRange.astStart + bindingValue.parent] => nameBinding
+                    nameBinding.flags == 1 and nameBinding.start == bindingValue.start
+                        -> if {
+                            nearestCanonicalTypeByAst[sourceRange.astStart + bindingValue.parent]
+                                -> mutableRecordReadTypeId(prepared, types, ownedStorageByType)
+                                => mutableRecordReadTypeByAst![bindingValue.parent]
+                        }
+                }
             bindingValue.kind == 48 and bindingValue.secondaryToken >= 0
                 -> if { true => blockResultBindingByAst![bindingValueAstIndex!] }
             bindingValue.kind == 10 and bindingValue.parent >= 0
@@ -156,6 +170,7 @@ prepareSourceLowerFacts prepared: ref semanticContext.SemanticSnapshot, sourceIn
         names: resolvedNames!
         symbolsByAst: resolvedSymbolByAst!
         bindingSymbolByAst: bindingSymbolByAst!
+        mutableRecordReadTypeByAst: mutableRecordReadTypeByAst!
         blockResultBindingByAst: blockResultBindingByAst!
         qualifiedByAst: resolvedQualifiedByAst!
         functionPathByAst: qualifiedFunctionPathByAst!
@@ -164,6 +179,30 @@ prepareSourceLowerFacts prepared: ref semanticContext.SemanticSnapshot, sourceIn
         transparentEntryByAst: transparentEntryByAst!
         transparentFunctionByAst: transparentFunctionByAst!
     }
+}
+
+# An inferred mutable record slot stores the value read from a borrowed name.
+# Keep the reference type on the initializer so the emitter can load its place.
+mutableRecordReadTypeId inferredTypeId: Int, prepared: ref semanticContext.SemanticSnapshot, types: ref [typeIds.SemanticType; ~], ownedStorageByType: ref [Bool; ~] -> Int {
+    types -> typeIds.materializedReadTypeId(inferredTypeId) => readTypeId
+    readTypeId == inferredTypeId or readTypeId < 0 or readTypeId >= (types -> len)
+        or ownedStorageByType[readTypeId]
+        -> if { -1 -> return }
+    types[readTypeId] => readType
+    readType -> typeIds.isBuiltinStruct -> if { readTypeId -> return }
+    ((readType.kind == 1 and (readType.origin == 0 or readType.origin == 2))
+        or (readType.kind == 7 and readType.origin == 0))
+        and readType.module >= 0 and readType.module < (prepared.package.ranges -> len)
+        -> if {
+            prepared.package.ranges[readType.module] => declarationRange
+            readType.symbol >= 0 and readType.symbol < declarationRange.symbolCount
+                -> if {
+                    prepared.package.symbols[declarationRange.symbolStart + readType.symbol] => declaration
+                    declaration.kind == 3 and declaration.flags / 512 % 2 == 0
+                        -> if { readTypeId -> return }
+                }
+        }
+    -1
 }
 
 # Ordinary source functions borrow the frozen Typed IR indexes explicitly.
@@ -235,15 +274,10 @@ lowerOrdinaryFunction request: FunctionLowerRequest, prepared: ref semanticConte
                             -> if { resultReference.typeId => functionResultTypeId! }
                     }
             }
-        # A declared Unit function may have an empty block and no result expression.
-        # Preserve its definition and formal parameter contract without inventing
-        # an expression child or admitting an empty non-Unit result.
-        resultRootAst! < 0 and functionResultTypeId! >= 0
-            -> if {
-                frozenRecursiveSemanticTypes[functionResultTypeId!] => declaredEmptyResult
-                declaredEmptyResult.kind == 1 and declaredEmptyResult.origin == 1 and declaredEmptyResult.symbol == 0
-                    -> if { function.astNode => resultRootAst! }
-            }
+        # Preserve empty source bodies so return compatibility can compare
+        # Unit fallthrough with the declared result before code generation.
+        resultRootAst! < 0 and functionResultTypeId! >= 0 and function.flags / 128 % 2 == 0
+            -> if { function.astNode => resultRootAst! }
         function.flags / 128 % 2 == 1 and resultRootAst! < 0
             -> if { function.astNode => resultRootAst! }
         resultTypeIndex >= 0 or function.flags / 128 % 2 == 1 or resultRootAst! >= 0
@@ -835,6 +869,8 @@ lowerOrdinaryFunction request: FunctionLowerRequest, prepared: ref semanticConte
                                             and recursiveTypes.references[roleResultReferenceIndex!].typeId >= 0
                                             -> if { recursiveTypes.references[roleResultReferenceIndex!].typeId => bindingCanonicalTypeId! }
                                     }
+                                sourceFacts.mutableRecordReadTypeByAst[bindingAstIndex] => mutableRecordReadType
+                                mutableRecordReadType >= 0 -> if { mutableRecordReadType => bindingCanonicalTypeId! }
                                 sourceFacts.bindingSymbolByAst[bindingAstIndex] => bindingSymbol
                                 # A mutable rebind inside a stream callback refers
                                 # to the existing outer slot. Its callback-local

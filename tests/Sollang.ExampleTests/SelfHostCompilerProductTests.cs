@@ -110,8 +110,10 @@ internal static class SelfHostCompilerProductTests
                 .Select(name => Path.Combine(bin, name)).ToArray();
             var llvm = Path.Combine(product, "program.ll");
             var emissionManifest = Path.Combine(product, "emission-inputs.json");
-            foreach (var file in new[] { driver, bridge, assembly, assembler, llvm }.Concat(linkTools))
+            foreach (var file in new[] { driver, bridge, assembler, llvm }.Concat(linkTools))
                 File.WriteAllText(file, Path.GetFileName(file));
+            File.Copy(Path.Combine(AppContext.BaseDirectory, "Sollang.Compiler.dll"), assembly);
+            var entryPoint = SelfHostCompilerProduct.ReadExecutableEntryPoint(assembly);
             File.WriteAllText(manifest, "compiler.slg\ntests/Sollang.ExampleTests/Fixtures/selfhost-sollangc-driver.slg\n");
             var sourcePins = new[] { source, driver, standard }.ToDictionary(path => path, Hash);
             var emissionInputs = JsonSerializer.SerializeToNode(new
@@ -141,7 +143,7 @@ internal static class SelfHostCompilerProductTests
                 },
                 link = new
                 {
-                    status = "passed", mode = "link", entryPoint = "sollang_start",
+                    status = "passed", mode = "link", entryPoint,
                     optimization = "-O2", compilerAssemblySha256 = assemblyHash
                 },
                 processes = new[]
@@ -171,6 +173,24 @@ internal static class SelfHostCompilerProductTests
                     || !admitted.WindowsLinkArguments.SequenceEqual([bridge, "link", assembly, assemblyHash, toolchain]))
                     throw new InvalidOperationException("Verified linker arguments did not match the build record.");
             });
+            Check("separated-sibling-qualification", () =>
+            {
+                var qualification = Path.Combine(root, "qualification");
+                Directory.CreateDirectory(qualification);
+                File.WriteAllText(Path.Combine(qualification, "result.json"), separated.ToJsonString());
+                var admitted = SelfHostCompilerProduct.Validate(fixtures, qualification, production);
+                admitted.AssertStable();
+                if (admitted.CompilerPath != executable)
+                    throw new InvalidOperationException("Qualification relocated the original product.");
+            });
+            Check("separated-unrelated-qualification-rejected", () =>
+            {
+                var qualification = Path.Combine(root, "unrelated", "qualification");
+                Directory.CreateDirectory(qualification);
+                File.WriteAllText(Path.Combine(qualification, "result.json"), separated.ToJsonString());
+                Reject(() => SelfHostCompilerProduct.Validate(fixtures, qualification, production));
+            });
+            RejectSeparated("separated-entry-policy-mismatch", value => value["link"]!["entryPoint"] = "wrong_entry");
             RejectSeparated("separated-unconfirmed-process", value => value["processes"]![1]!["shutdownConfirmed"] = false);
             RejectSeparated("separated-grammar-failure", value => value["processes"]![1]!["exit"] = 1);
             RejectSeparated("separated-link-input-changed", value => value["processes"]![2]!["command"]![6] = driver);
@@ -203,10 +223,10 @@ internal static class SelfHostCompilerProductTests
         File.WriteAllText(resultPath, JsonSerializer.Serialize(new
         {
             status = failure is null ? "passed" : "failed", completed = cases.Count,
-            total = 20, cases, failure, productionRootExplicit = true,
+            total = 23, cases, failure, productionRootExplicit = true,
             fixtureInputsRewritten = false, productExecuted = false
         }, new JsonSerializerOptions { WriteIndented = true }));
-        Console.WriteLine($"[selfhost product source roots] {cases.Count}/20 {(failure is null ? "PASS" : "FAIL")}");
+        Console.WriteLine($"[selfhost product source roots] {cases.Count}/23 {(failure is null ? "PASS" : "FAIL")}");
         return failure is null ? 0 : 1;
     }
 }

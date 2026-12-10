@@ -1,29 +1,25 @@
 [CmdletBinding()]
 param(
-    [string]$Compiler = "",
+    [Parameter(Mandatory)][string]$Compiler,
     [ValidatePattern('^[a-z0-9-]+$')]
     [string]$Label = "stage2",
-    [string]$LlvmHome = ""
+    [Parameter(Mandatory)][hashtable]$LinkPlan
 )
 
 $ErrorActionPreference = "Stop"
 Set-StrictMode -Version Latest
 . (Join-Path $PSScriptRoot "verification-process.ps1")
+. (Join-Path $PSScriptRoot "selfhost-windows-llvm-link.ps1")
 
 $repoRoot = Split-Path -Parent $PSScriptRoot
-if ([string]::IsNullOrWhiteSpace($Compiler)) {
-    $Compiler = Join-Path $repoRoot "artifacts\example-tests\selfhost-sollangc-driver.exe"
-}
-if ([string]::IsNullOrWhiteSpace($LlvmHome)) {
-    $LlvmHome = Join-Path $repoRoot ".tools\llvm-22.1.8"
-}
 $Compiler = [System.IO.Path]::GetFullPath($Compiler)
-$clang = Join-Path ([System.IO.Path]::GetFullPath($LlvmHome)) "bin\clang.exe"
+$llvmAs = Join-Path $LinkPlan.LlvmRoot "bin\llvm-as.exe"
+$stdlibRoot = Join-Path $repoRoot "stdlib"
 $runtimeManifest = Join-Path $repoRoot "tests\Sollang.ExampleTests\Fixtures\selfhost-compiler-runtime.sources.txt"
 $focusedManifest = Join-Path $repoRoot "scripts\contracts\late-type-sealing.sources.txt"
 $fixture = Join-Path $repoRoot "examples\regression\888-stdlib-aes128.slg"
 $expectedPath = Join-Path $repoRoot "examples\regression\expected\888-stdlib-aes128.stdout.txt"
-foreach ($required in @($Compiler, $clang, $runtimeManifest, $focusedManifest, $fixture, $expectedPath)) {
+foreach ($required in @($Compiler, $llvmAs, $runtimeManifest, $focusedManifest, $fixture, $expectedPath)) {
     if (-not (Test-Path -LiteralPath $required -PathType Leaf)) {
         throw "late type sealing dependency is missing: $required"
     }
@@ -34,58 +30,39 @@ foreach ($required in @($Compiler, $clang, $runtimeManifest, $focusedManifest, $
     -RepositoryRoot $repoRoot
 if (-not $?) { throw "late type sealing source manifest closure failed" }
 
-$focusedSources = [System.IO.File]::ReadAllLines($focusedManifest) |
-    ForEach-Object { $_.Trim() } |
-    Where-Object { -not [string]::IsNullOrWhiteSpace($_) } |
-    ForEach-Object { Join-Path $repoRoot $_ }
-
 $artifacts = Join-Path $repoRoot "artifacts\late-type-sealing"
 New-Item -ItemType Directory -Path $artifacts -Force | Out-Null
 $llvmPath = Join-Path $artifacts "$Label.ll"
+$bitcodePath = Join-Path $artifacts "$Label.bc"
 $executablePath = Join-Path $artifacts "$Label.exe"
 $stderrPath = Join-Path $artifacts "$Label.stderr.log"
-Remove-Item -LiteralPath $llvmPath, $executablePath, $stderrPath -ErrorAction SilentlyContinue
 
-$runtimeSources = [System.IO.File]::ReadAllLines($runtimeManifest) |
-    ForEach-Object { $_.Trim() } |
-    Where-Object { -not [string]::IsNullOrWhiteSpace($_) } |
-    ForEach-Object { Join-Path $repoRoot $_ }
-$arguments = @(
-    "windows",
-    "--jobs",
-    "4"
-) + $focusedSources + $runtimeSources
-$compile = Start-Process `
+# Check the focused manifest's imports above, then compile its library modules
+# through the canonical standard-library root. This includes the full sys.file
+# implementation in place of the bootstrap projection.
+Invoke-VerificationProcessToFile `
     -FilePath $Compiler `
-    -ArgumentList $arguments `
-    -WorkingDirectory $repoRoot `
-    -RedirectStandardOutput $llvmPath `
-    -RedirectStandardError $stderrPath `
-    -WindowStyle Hidden `
-    -PassThru
-Wait-VerificationProcess $compile "$Label late type sealing focused build"
+    -ArgumentList @("windows-stdlib", ('"{0}"' -f $stdlibRoot), ('"{0}"' -f $fixture)) `
+    -Description "$Label late type sealing compiler emission" `
+    -OutputPath $llvmPath `
+    -ErrorPath $stderrPath
 $compileErrors = [System.IO.File]::ReadAllText($stderrPath)
-$compileOutput = if (Test-Path -LiteralPath $llvmPath -PathType Leaf) {
-    [System.IO.File]::ReadAllText($llvmPath)
-} else {
-    ""
-}
-if ($compile.ExitCode -ne 0 -or -not (Test-Path -LiteralPath $llvmPath -PathType Leaf)) {
-    throw "$Label late type sealing emission failed or omitted LLVM.`n$compileOutput$compileErrors"
-}
 if (-not [string]::IsNullOrWhiteSpace($compileErrors)) {
     throw "$Label late type sealing emitted diagnostics for the valid focused closure.`n$compileErrors"
 }
 
 $llvm = [System.IO.File]::ReadAllText($llvmPath)
+if ([string]::IsNullOrWhiteSpace($llvm)) {
+    throw "$Label late type sealing compiler omitted LLVM"
+}
 if ($llvm -match 'sollang compiler error S008' -or $llvm -match 'sollang compiler error S017') {
     throw "$Label late type sealing allowed a width or nominal-owner invariant failure into LLVM"
 }
 
-& $clang -Wno-override-module $llvmPath -O0 -o $executablePath -Xlinker /subsystem:console -lshell32 -lws2_32 -lbcrypt
-if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $executablePath -PathType Leaf)) {
-    throw "$Label late type sealing LLVM failed to link"
-}
+& (Join-Path $PSScriptRoot "verify-llvm-direct-call-closure.ps1") -LlvmPath $llvmPath
+& $llvmAs $llvmPath -o $bitcodePath
+if ($LASTEXITCODE -ne 0) { throw "$Label late type sealing LLVM failed to assemble" }
+Invoke-SelfhostWindowsLlvmLink -LinkPlan $LinkPlan -LlvmPath $llvmPath -ExecutablePath $executablePath
 
 $run = Invoke-VerificationProcessCapture `
     -FilePath $executablePath `

@@ -38,6 +38,10 @@ class ProjectProgressJsonTests(unittest.TestCase):
         self.assertEqual(units["completedIds"], [row["id"] for row in goal["completedUnits"]])
         self.assertNotIn(goal["currentWork"]["id"], units["completedIds"])
         self.assertEqual(report["currentGoal"]["currentFocusedGate"]["name"], goal["currentFocusedGate"])
+        current_work = report["currentGoal"]["currentWork"]
+        self.assertEqual(current_work["steps"], goal["currentWork"]["steps"])
+        self.assertEqual(current_work["stepsComplete"],
+                         sum(row["status"] == "complete" for row in goal["currentWork"]["steps"]))
         self.assertEqual(report["currentGoal"]["compiler"]["total"], len(compiler["defects"]))
         self.assertEqual(report["currentGoal"]["compiler"]["stabilized"],
                          sum(row["state"] == "closed" for row in compiler["defects"]))
@@ -149,14 +153,34 @@ $selection = @($ast.FindAll({ param($a)
         $a.Extent.Text.StartsWith('if ($selectedFocusedGates.Count -ne 1', [StringComparison]::Ordinal)
 }, $true))
 if ($selection.Count -ne 1) { throw 'REPORTER_SELECTION_NOT_UNIQUE' }
-foreach ($gate in $request.gates) { Get-FocusedGateOutcome $gate | Out-Null }
+foreach ($gate in $request.gates) {
+    $outcome = Get-FocusedGateOutcome $gate
+    if ($gate.status -ceq 'focused-qualified' -and
+        ($outcome.aggregateComplete -or $outcome.completionScope -cne 'focused-cases-only')) {
+        throw 'HISTORICAL_FOCUS_MUST_REMAIN_SCOPED'
+    }
+    if ($gate.status -ceq 'focused-paired-passed-production-abi-failure' -and
+        ($outcome.aggregateComplete -or $outcome.productionStatus -cne 'failed-abi')) {
+        throw 'PRODUCTION_ABI_FAILURE_MUST_REMAIN_VISIBLE'
+    }
+}
 $selectedFocusedGates = @($request.gates | Where-Object name -ceq $request.selectedName)
 Invoke-Expression $selection[0].Extent.Text
 """
         active = {"name": "current", "status": "active", "completed": 4, "total": 7}
         complete = {**active, "status": "complete", "completed": 7}
+        historical = {**complete, "name": "source-text-slice-byte-owner3", "status": "focused-qualified"}
         scenarios = [
             ("active", [active], True), ("complete", [complete], True),
+            ("historical-qualified", [active, historical], True),
+            ("historical-abi-failed",
+             [active, {**historical, "status": "focused-paired-passed-production-abi-failure"}], True),
+            ("historical-timeout",
+             [active, {**historical, "status": "failed-native-whole180-timeout", "completed": 1}], True),
+            ("historical-cancelled", [active, {**historical, "status": "cancelled", "completed": 1}], True),
+            ("qualified-cannot-select-current", [{**historical, "name": "current"}], False),
+            ("invalid-qualified-count", [active, {**historical, "completed": 6}], False),
+            ("unknown-historical-status", [active, {**historical, "status": "unknown"}], False),
             ("false-completion", [{**complete, "completed": 6}], False),
             ("pending", [{**active, "status": "pending", "completed": 0}], False),
             ("failed", [{**active, "status": "failed"}], False),
@@ -219,9 +243,10 @@ Assert-ShapingEvidence -Defect $request.defect -Sequence 999
                 base = Path(temporary)
                 repository = base / "repo"
                 repository.mkdir()
-                copied_evaluator = base / "AgenticShaping/evals/unstructured-to-structured.mjs"
-                copied_evaluator.parent.mkdir(parents=True)
-                copied_evaluator.write_bytes(evaluator.read_bytes())
+                evaluator_directory = base / "AgenticShaping/evals"
+                evaluator_directory.mkdir(parents=True)
+                for source in (evaluator, evaluator.with_name("sop-review.mjs")):
+                    shutil.copyfile(source, evaluator_directory / source.name)
                 current = copy.deepcopy(trace)
                 current["decision"]["costSelection"].update(selection_delta)
                 if name == "structured":

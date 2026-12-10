@@ -3,7 +3,9 @@ param(
     [string]$RepositoryRoot = (Split-Path -Parent $PSScriptRoot),
     [string]$Compiler,
     [string]$ContractPath,
-    [string]$Llvm
+    [string]$Llvm,
+    [switch]$ReferenceOnly,
+    [switch]$HistoricalBlockers
 )
 
 $ErrorActionPreference = 'Stop'
@@ -44,6 +46,9 @@ $record = [ordered]@{
     blockerIds = @()
 }
 $failureId = 'DECIMAL_POLICY_CONTRACT_MISMATCH'
+if ($ReferenceOnly -and $HistoricalBlockers) { throw 'Select one decimal verification scope.' }
+$record.capabilityTotal = if ($HistoricalBlockers) { 4 } elseif ($ReferenceOnly) { 0 } else { 1 }
+$record.total = $record.staticTotal + $record.referenceTotal + $record.capabilityTotal + $record.inputStabilityTotal
 
 function Save-Result {
     [IO.File]::WriteAllText($resultPath, (($record | ConvertTo-Json -Depth 8) + "`n"), [Text.UTF8Encoding]::new($false))
@@ -241,30 +246,43 @@ try {
         Complete reference ('arithmetic-' + $tuple.id)
     }
 
-    $failureId = 'DECIMAL_CAPABILITY_DIAGNOSTIC_DRIFT'
-    $control = Run-Probe 'int64-decimal-control' $controlPath
-    if ($control.ExitCode -ne 0 -or $control.Text.Replace("`r`n", "`n") -cne '350') {
-        throw "Int64 decimal control failed: $($control.Text)"
-    }
-    Complete capability 'int64-control'
+    if ($HistoricalBlockers) {
+        $failureId = 'DECIMAL_CAPABILITY_DIAGNOSTIC_DRIFT'
+        $control = Run-Probe 'int64-decimal-control' $controlPath
+        if ($control.ExitCode -ne 0 -or $control.Text.Replace("`r`n", "`n") -cne '350') {
+            throw "Int64 decimal control failed: $($control.Text)"
+        }
+        Complete capability 'int64-control'
 
-    $wide = Run-Probe 'int128-intermediate' $widePath
-    if ($wide.ExitCode -eq 0 -or $wide.Text -notmatch "unknown type 'Int128'") {
-        throw "wide intermediate diagnostic changed: $($wide.Text)"
-    }
-    Complete capability 'int128-intermediate-missing'
+        $wide = Run-Probe 'int128-intermediate' $widePath
+        if ($wide.ExitCode -eq 0 -or $wide.Text -notmatch "unknown type 'Int128'") {
+            throw "wide intermediate diagnostic changed: $($wide.Text)"
+        }
+        Complete capability 'int128-intermediate-missing'
 
-    $reader = Run-Probe 'json-decimal-reader' $readerPath
-    if ($reader.ExitCode -eq 0 -or $reader.Text -notmatch "unknown value-flow target 'fixedDecimal'") {
-        throw "JSON decimal reader diagnostic changed: $($reader.Text)"
-    }
-    Complete capability 'json-decimal-reader-api-missing'
+        $reader = Run-Probe 'json-decimal-reader' $readerPath
+        if ($reader.ExitCode -eq 0 -or $reader.Text -notmatch "unknown value-flow target 'fixedDecimal'") {
+            throw "JSON decimal reader diagnostic changed: $($reader.Text)"
+        }
+        Complete capability 'json-decimal-reader-api-missing'
 
-    $writer = Run-Probe 'json-decimal-writer' $writerPath
-    if ($writer.ExitCode -eq 0 -or $writer.Text -notmatch "unknown value-flow target 'fixedDecimal'") {
-        throw "JSON decimal writer diagnostic changed: $($writer.Text)"
+        $writer = Run-Probe 'json-decimal-writer' $writerPath
+        if ($writer.ExitCode -eq 0 -or $writer.Text -notmatch "unknown value-flow target 'fixedDecimal'") {
+            throw "JSON decimal writer diagnostic changed: $($writer.Text)"
+        }
+        Complete capability 'json-decimal-writer-api-missing'
+        $record.capabilityStatus = 'blocked'
+        $record.blockerIds = @($contract.blockerIds)
+    } elseif ($ReferenceOnly) {
+        $record.capabilityStatus = 'reference-only'
+    } else {
+        $failureId = 'DECIMAL_PRODUCTION_FIXTURE_FAILED'
+        & (Join-Path $PSScriptRoot 'verify-json-typed-model-targets.ps1') `
+            -RepositoryRoot $root -Compiler $compiler -Llvm $Llvm -Fixture production-fixed-decimal
+        Complete capability 'production-fixed-decimal-targets'
+        $record.capabilityStatus = 'implemented'
+        $record.productionImplemented = $true
     }
-    Complete capability 'json-decimal-writer-api-missing'
 
     $failureId = 'DECIMAL_INPUT_DRIFT'
     foreach ($path in $inputHashes.Keys) {
@@ -277,8 +295,6 @@ try {
         $record.inputStabilityCompleted -ne $record.inputStabilityTotal) {
         throw 'decimal verifier denominator drifted'
     }
-    $record.capabilityStatus = 'blocked'
-    $record.blockerIds = @($contract.blockerIds)
     $record.status = 'passed'
 } catch {
     $record.status = 'failed'
@@ -289,4 +305,4 @@ try {
     Save-Result
 }
 
-Write-Host "[JSON fixed decimal candidate] PASS $($record.completed)/$($record.total); capability=blocked; productionImplemented=false; $resultPath"
+Write-Host "[JSON fixed decimal] PASS $($record.completed)/$($record.total); capability=$($record.capabilityStatus); $resultPath"

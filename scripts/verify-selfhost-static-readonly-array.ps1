@@ -1,28 +1,23 @@
 [CmdletBinding()]
 param(
-    [string]$Compiler = "",
+    [Parameter(Mandatory)][string]$Compiler,
     [ValidatePattern('^[a-z0-9-]+$')]
     [string]$Label = "stage2",
-    [string]$LlvmHome = ""
+    [Parameter(Mandatory)][hashtable]$LinkPlan
 )
 
 $ErrorActionPreference = "Stop"
 Set-StrictMode -Version Latest
 . (Join-Path $PSScriptRoot "verification-process.ps1")
+. (Join-Path $PSScriptRoot "selfhost-windows-llvm-link.ps1")
 
 $repoRoot = Split-Path -Parent $PSScriptRoot
-if ([string]::IsNullOrWhiteSpace($Compiler)) {
-    $Compiler = Join-Path $repoRoot "artifacts\example-tests\selfhost-sollangc-driver.exe"
-}
-if ([string]::IsNullOrWhiteSpace($LlvmHome)) {
-    $LlvmHome = Join-Path $repoRoot ".tools\llvm-22.1.8"
-}
 $Compiler = [System.IO.Path]::GetFullPath($Compiler)
-$clang = Join-Path ([System.IO.Path]::GetFullPath($LlvmHome)) "bin\clang.exe"
+$llvmAs = Join-Path $LinkPlan.LlvmRoot "bin\llvm-as.exe"
+$stdlibRoot = Join-Path $repoRoot "stdlib"
 $fixture = Join-Path $repoRoot "examples\regression\1227-static-readonly-array-storage.slg"
 $expectedPath = Join-Path $repoRoot "examples\regression\expected\1227-static-readonly-array-storage.stdout.txt"
-$runtimeManifest = Join-Path $repoRoot "tests\Sollang.ExampleTests\Fixtures\selfhost-compiler-runtime.sources.txt"
-foreach ($required in @($Compiler, $clang, $fixture, $expectedPath, $runtimeManifest)) {
+foreach ($required in @($Compiler, $llvmAs, $fixture, $expectedPath)) {
     if (-not (Test-Path -LiteralPath $required -PathType Leaf)) {
         throw "static readonly-array dependency is missing: $required"
     }
@@ -31,44 +26,36 @@ foreach ($required in @($Compiler, $clang, $fixture, $expectedPath, $runtimeMani
 $artifacts = Join-Path $repoRoot "artifacts\static-readonly-array"
 New-Item -ItemType Directory -Path $artifacts -Force | Out-Null
 $llvmPath = Join-Path $artifacts "$Label.ll"
+$bitcodePath = Join-Path $artifacts "$Label.bc"
 $stderrPath = Join-Path $artifacts "$Label.stderr.log"
 $executablePath = Join-Path $artifacts "$Label.exe"
-$runtimeSources = [System.IO.File]::ReadAllLines($runtimeManifest) |
-    ForEach-Object { $_.Trim() } |
-    Where-Object { -not [string]::IsNullOrWhiteSpace($_) } |
-    ForEach-Object { Join-Path $repoRoot $_ }
 
-$compile = Start-Process `
+Invoke-VerificationProcessToFile `
     -FilePath $Compiler `
-    -ArgumentList (@("windows", "--jobs", "4", $fixture) + $runtimeSources) `
-    -WorkingDirectory $repoRoot `
-    -RedirectStandardOutput $llvmPath `
-    -RedirectStandardError $stderrPath `
-    -WindowStyle Hidden `
-    -PassThru
-Wait-VerificationProcess $compile "$Label static readonly-array build"
+    -ArgumentList @("windows-stdlib", ('"{0}"' -f $stdlibRoot), ('"{0}"' -f $fixture)) `
+    -Description "$Label static readonly-array compiler emission" `
+    -OutputPath $llvmPath `
+    -ErrorPath $stderrPath
 $compileErrors = [System.IO.File]::ReadAllText($stderrPath)
-if ($compile.ExitCode -ne 0 -or -not [string]::IsNullOrWhiteSpace($compileErrors)) {
-    throw "$Label static readonly-array emission failed or produced diagnostics.`n$compileErrors"
+if (-not [string]::IsNullOrWhiteSpace($compileErrors)) {
+    throw "$Label static readonly-array emission produced diagnostics.`n$compileErrors"
 }
 
 $llvm = [System.IO.File]::ReadAllText($llvmPath)
 $global = [regex]::Match(
     $llvm,
-    '(?<symbol>@sollang_static_array_m\d+_s\d+) = private unnamed_addr constant \[8 x i8\] \[i8 3, i8 5, i8 7, i8 11, i8 13, i8 17, i8 19, i8 23\], align 1')
+    '(?m)^(?<symbol>@sollang_static_array_m\d+_s\d+_v\d+) = private unnamed_addr constant \[8 x i8\] \[i8 3, i8 5, i8 7, i8 11, i8 13, i8 17, i8 19, i8 23\], align 1\r?$')
 if (-not $global.Success) {
     throw "$Label omitted the exact immutable static table"
 }
-$staticGlobals = [regex]::Matches($llvm, '@sollang_static_array_m\d+_s\d+ =')
+$staticGlobals = [regex]::Matches($llvm, '(?m)^@sollang_static_array_\S+ =')
 if ($staticGlobals.Count -ne 1) {
     throw "$Label emitted $($staticGlobals.Count) static array globals; computed fixed values, literal fixed values, and growable owners must not be promoted"
 }
 $symbol = [regex]::Escape($global.Groups['symbol'].Value)
-$functionSymbol = [regex]::Escape(
-    $global.Groups['symbol'].Value.Replace('@sollang_static_array_', '@sollang_'))
 $function = [regex]::Match(
     $llvm,
-    "define [^\r\n]+ $functionSymbol\([^\r\n]*\) \{(?<body>.*?)\r?\n\}",
+    '(?m)^define [^\r\n]+ @sollang_fn_table\([^\r\n]*\) \{(?<body>.*?)\r?\n\}',
     [System.Text.RegularExpressions.RegexOptions]::Singleline)
 $body = if ($function.Success) { $function.Groups['body'].Value } else { "" }
 if (-not $function.Success -or
@@ -77,8 +64,10 @@ if (-not $function.Success -or
     throw "$Label static table function omitted the global reference or retained a call-time allocation"
 }
 
-& $clang -Wno-override-module $llvmPath -O1 -o $executablePath -Xlinker /subsystem:console -lshell32 -lws2_32 -lbcrypt
-if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+& (Join-Path $PSScriptRoot "verify-llvm-direct-call-closure.ps1") -LlvmPath $llvmPath
+& $llvmAs $llvmPath -o $bitcodePath
+if ($LASTEXITCODE -ne 0) { throw "$Label static readonly-array LLVM failed to assemble" }
+Invoke-SelfhostWindowsLlvmLink -LinkPlan $LinkPlan -LlvmPath $llvmPath -ExecutablePath $executablePath -Optimization '-O1'
 $run = Invoke-VerificationProcessCapture -FilePath $executablePath -Description "$Label static readonly-array executable"
 $actual = $run.Stdout.Replace("`r`n", "`n").TrimEnd("`n")
 $expected = [System.IO.File]::ReadAllText($expectedPath).Replace("`r`n", "`n").TrimEnd("`n")

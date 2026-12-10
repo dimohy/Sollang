@@ -192,6 +192,15 @@ if (-not (Select-String -LiteralPath $llvmPath -SimpleMatch "@sollang_stage2_ran
     throw "native build did not compile the complete standard-library runtime"
 }
 
+$mouseSocketSource = Convert-ToWslPath (Join-Path $PSScriptRoot 'probes/async-io-selection/mouse-socket.slg')
+$mouseSocketOutput = Convert-ToWslPath (Join-Path $artifacts 'mouse-socket')
+& wsl.exe -d $Distribution -- $compilerWsl build $mouseSocketSource `
+    -o $mouseSocketOutput --target linux-x64 --stdlib $stdlibWsl --llvm $llvmHomeWsl -O1
+Assert-ExitCode 0 'mouse and socket runtime build'
+$mouseSocketRun = (& wsl.exe -d $Distribution -- $mouseSocketOutput | Out-String)
+Assert-ExitCode 0 'mouse and socket runtime executable'
+Assert-Output $mouseSocketRun '' 'mouse and socket runtime executable'
+
 $proofRoot = Join-Path $repoRoot "artifacts\native-cli-build-run"
 New-Item -ItemType Directory -Path $proofRoot -Force | Out-Null
 $compilerHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $Compiler).Hash

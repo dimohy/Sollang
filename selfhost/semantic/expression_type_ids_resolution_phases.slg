@@ -56,6 +56,10 @@ public intrinsicCollectionRoleKind prepared: ref semanticContext.SemanticSnapsho
         -> if { 1 -> return }
     TextMatchRequest { source: source, start: token.span.start, length: token.span.length, expected: "repeat" } -> textMatches
         -> if { 4 -> return }
+    TextMatchRequest { source: source, start: token.span.start, length: token.span.length, expected: "eachKey" } -> textMatches
+        -> if { 5 -> return }
+    TextMatchRequest { source: source, start: token.span.start, length: token.span.length, expected: "eachValue" } -> textMatches
+        -> if { 6 -> return }
     TextMatchRequest { source: source, start: token.span.start, length: token.span.length, expected: "parallel" } -> textMatches
         -> if { 2 -> return }
     TextMatchRequest { source: source, start: token.span.start, length: token.span.length, expected: "tryParallel" } -> textMatches
@@ -602,17 +606,21 @@ public declaredNumericReturnContextByAst package: ref analysis.PackageAnalysis, 
             expected![globalAst] => expected![terminal!]
             pending! -> push(terminal!)
         }
-        node.kind == 56 or node.kind == 57 -> if {
-            firstChild![globalAst] => arm!
-            arm! >= 0 -> while {
-                package.nodes[arm!].kind == 58 or package.nodes[arm!].kind == 43
-                    -> if {
-                        expected![globalAst] => expected![arm!]
-                        pending! -> push(arm!)
-                    }
-                nextChild![arm!] => arm!
+        # Branch block results inherit scalar integer context only. Array
+        # branches infer their element type independently before the join.
+        (node.kind == 42 or node.kind == 56 or node.kind == 57)
+            and types[expected![globalAst]].kind == 1
+            -> if {
+                firstChild![globalAst] => arm!
+                arm! >= 0 -> while {
+                    package.nodes[arm!].kind == 58 or package.nodes[arm!].kind == 43
+                        -> if {
+                            expected![globalAst] => expected![arm!]
+                            pending! -> push(arm!)
+                        }
+                    nextChild![arm!] => arm!
+                }
             }
-        }
         pendingIndex! + 1 => pendingIndex!
     }
     expected!
@@ -1118,6 +1126,7 @@ resolveInitialExpressionTypes prepared: ref semanticContext.SemanticSnapshot, ty
                 sourceIndex! + 1 => sourceIndex!
                 continue
             }
+            prepared.package -> qualified.hasLocalNestedStructs(sourceIndex!) => hasNestedStructs
             prepared.package.sources[sourceIndex!] -> len => sourceLength
             prepared.package.sources[sourceIndex!] -> slice(UIntSize(0), sourceLength) => source
             prepared.package.ranges[sourceIndex!] => sourceRange
@@ -1884,8 +1893,13 @@ resolveInitialExpressionTypes prepared: ref semanticContext.SemanticSnapshot, ty
                         }
                     -1 => literalTargetModule!
                     -1 => literalTargetSymbol!
+                    hasNestedStructs and (prepared.package -> qualified.structLiteralHasQualifiedName(sourceIndex!, node)) => qualifiedNestedName
+                    hasNestedStructs and not qualifiedNestedName -> if {
+                        prepared.package -> qualified.lexicalNestedStruct(sourceIndex!, astIndex!, typeNameToken!) => literalTargetSymbol!
+                        literalTargetSymbol! >= 0 -> if { sourceIndex! => literalTargetModule! }
+                    }
                     0 => localStructSearch!
-                    localStructSearch! < sourceRange.symbolCount and literalTargetSymbol! < 0
+                    localStructSearch! < sourceRange.symbolCount and literalTargetSymbol! < 0 and not qualifiedNestedName
                         -> while {
                             prepared.package.symbols[sourceRange.symbolStart + localStructSearch!] => candidateStruct
                             candidateStruct.kind == 3 and candidateStruct.parent < 0
@@ -1908,45 +1922,46 @@ resolveInitialExpressionTypes prepared: ref semanticContext.SemanticSnapshot, ty
                                 }
                             localStructSearch! + 1 => localStructSearch!
                         }
-                    literalTargetSymbol! < 0 -> if {
-                        prepared.modules[sourceIndex!] => currentModuleIdentity
-                        0 => siblingModuleIndex!
-                        siblingModuleIndex! < (prepared.modules -> len)
-                            -> while {
-                                prepared.modules[siblingModuleIndex!] => siblingIdentity
-                                siblingIdentity.sourceIndex != sourceIndex! and modules.sameLogicalAnalyzedSource(prepared.package.sources, prepared.modules, siblingIdentity.sourceIndex, currentModuleIdentity.sourceIndex, prepared.package.tokens, prepared.package.ranges)
-                                    -> if {
-                                        siblingIdentity.sourceIndex => siblingSourceModule
-                                        prepared.package.ranges[siblingSourceModule] => siblingRange
-                                        0 => siblingStructSearch!
-                                        siblingStructSearch! < siblingRange.symbolCount and literalTargetSymbol! < 0
-                                            -> while {
-                                                prepared.package.symbols[siblingRange.symbolStart + siblingStructSearch!] => siblingStruct
-                                                siblingStruct.kind == 3 and siblingStruct.parent < 0
-                                                    -> if {
-                                                        prepared.package.tokens[sourceRange.tokenStart + typeNameToken!] => literalName
-                                                        prepared.package.tokens[siblingRange.tokenStart + siblingStruct.nameToken] => declarationName
-                                                        literalName.span.length == declarationName.span.length => siblingEqual!
-                                                        UIntSize(0) => siblingNameByte!
-                                                        siblingEqual! and siblingNameByte! < literalName.span.length
-                                                            -> while {
-                                                                (source -> byte(literalName.span.start + siblingNameByte!)) != (prepared.package.sources[siblingSourceModule] -> byte(declarationName.span.start + siblingNameByte!))
-                                                                    -> if {
-                                                                        false => siblingEqual!
-                                                                    }
-                                                                siblingNameByte! + 1 => siblingNameByte!
+                    literalTargetSymbol! < 0 and not qualifiedNestedName
+                        -> if {
+                            prepared.modules[sourceIndex!] => currentModuleIdentity
+                            0 => siblingModuleIndex!
+                            siblingModuleIndex! < (prepared.modules -> len)
+                                -> while {
+                                    prepared.modules[siblingModuleIndex!] => siblingIdentity
+                                    siblingIdentity.sourceIndex != sourceIndex! and modules.sameLogicalAnalyzedSource(prepared.package.sources, prepared.modules, siblingIdentity.sourceIndex, currentModuleIdentity.sourceIndex, prepared.package.tokens, prepared.package.ranges)
+                                        -> if {
+                                            siblingIdentity.sourceIndex => siblingSourceModule
+                                            prepared.package.ranges[siblingSourceModule] => siblingRange
+                                            0 => siblingStructSearch!
+                                            siblingStructSearch! < siblingRange.symbolCount and literalTargetSymbol! < 0
+                                                -> while {
+                                                    prepared.package.symbols[siblingRange.symbolStart + siblingStructSearch!] => siblingStruct
+                                                    siblingStruct.kind == 3 and siblingStruct.parent < 0
+                                                        -> if {
+                                                            prepared.package.tokens[sourceRange.tokenStart + typeNameToken!] => literalName
+                                                            prepared.package.tokens[siblingRange.tokenStart + siblingStruct.nameToken] => declarationName
+                                                            literalName.span.length == declarationName.span.length => siblingEqual!
+                                                            UIntSize(0) => siblingNameByte!
+                                                            siblingEqual! and siblingNameByte! < literalName.span.length
+                                                                -> while {
+                                                                    (source -> byte(literalName.span.start + siblingNameByte!)) != (prepared.package.sources[siblingSourceModule] -> byte(declarationName.span.start + siblingNameByte!))
+                                                                        -> if {
+                                                                            false => siblingEqual!
+                                                                        }
+                                                                    siblingNameByte! + 1 => siblingNameByte!
+                                                                }
+                                                            siblingEqual! -> if {
+                                                                siblingSourceModule => literalTargetModule!
+                                                                siblingStructSearch! => literalTargetSymbol!
                                                             }
-                                                        siblingEqual! -> if {
-                                                            siblingSourceModule => literalTargetModule!
-                                                            siblingStructSearch! => literalTargetSymbol!
                                                         }
-                                                    }
-                                                siblingStructSearch! + 1 => siblingStructSearch!
-                                            }
-                                    }
-                                siblingModuleIndex! + 1 => siblingModuleIndex!
-                            }
-                    }
+                                                    siblingStructSearch! + 1 => siblingStructSearch!
+                                                }
+                                        }
+                                    siblingModuleIndex! + 1 => siblingModuleIndex!
+                                }
+                        }
                     literalTargetSymbol! < 0 and typeNameToken! >= 0
                         -> if {
                             sourceQualified.lastByToken[sourceRange.tokenStart + typeNameToken!] => qualifiedIndex
@@ -1999,7 +2014,7 @@ resolveInitialExpressionTypes prepared: ref semanticContext.SemanticSnapshot, ty
                 # or callback operands as the completed statement value.
                 node.kind == 48 -> if {
                     prepared -> intrinsicCollectionRoleKind(sourceIndex!, astIndex!) => collectionRoleKind
-                    collectionRoleKind == 1 or collectionRoleKind == 4
+                    collectionRoleKind == 1 or collectionRoleKind >= 4
                         -> if { 0 => builtinTypeId! }
                 }
                 builtinTypeId! >= 0 -> if {
@@ -2798,21 +2813,27 @@ resolveContextualRecordTypes prepared: ref semanticContext.SemanticSnapshot, typ
                                         -> if { true => qualified! }
                                     tokenIndex! + 1 => tokenIndex!
                                 }
-                            not qualified! and (spelling == "put" or spelling == "putIfAbsent")
+                            not qualified! and (spelling == "put" or spelling == "putIfAbsent" or spelling == "push")
                                 -> if {
                                     expressionIndexByAst[flowSources[flow]] => receiverIndex
                                     receiverIndex >= 0 -> if {
                                         types -> typeIds.materializedReadTypeId(expressions[receiverIndex].typeId) => receiverType
                                         receiverType >= 0 -> if {
-                                            types[receiverType] => dictionary
-                                            dictionary.kind == 5 or dictionary.kind == 13
-                                                -> if {
-                                                    index.firstChild[parentGlobal] => argument
-                                                    argument == global -> if { dictionary.first => expected! } else {
-                                                        argument >= 0 and index.nextChild[argument] == global
-                                                            -> if { dictionary.second => expected! }
+                                            types[receiverType] => receiver
+                                            index.firstChild[parentGlobal] => argument
+                                            spelling == "push" -> if {
+                                                (receiver.kind == 3 or receiver.kind == 12)
+                                                    and argument == global and index.nextChild[argument] < 0
+                                                    -> if { receiver.first => expected! }
+                                            } else {
+                                                receiver.kind == 5 or receiver.kind == 13
+                                                    -> if {
+                                                        argument == global -> if { receiver.first => expected! } else {
+                                                            argument >= 0 and index.nextChild[argument] == global
+                                                                -> if { receiver.second => expected! }
+                                                        }
                                                     }
-                                                }
+                                            }
                                         }
                                     }
                                 }
@@ -4017,6 +4038,38 @@ resolveFileScalarArgumentTypes prepared: ref semanticContext.SemanticSnapshot, t
     }
 }
 
+# Array push supplies the same contextual element type as a declared parameter.
+resolveArrayPushArgumentTypes prepared: ref semanticContext.SemanticSnapshot, types: ref [typeIds.SemanticType; ~], expressions: mut [ExpressionTypeId; ~], expressionIndexByAst: mut [Int; ~], index: ref ContextualRecordIndex -> Unit {
+    prepared.package -> semanticContext.indexFlowSourcesByAst => flowSources
+    prepared.package.ranges -> each range {
+        prepared.package.sources[range.sourceModule] -> slice(UIntSize(0), prepared.package.sources[range.sourceModule] -> len) => source
+        0..<range.astCount -> each flowAst {
+            range.astStart + flowAst => flow
+            prepared.directFlowTargetPathByAst[flow] => path
+            path < 0 or flowSources[flow] < 0 or (prepared -> semanticContext.hasDeclaredCallTarget(flow))
+                -> if { continue }
+            prepared.package.nodes[range.astStart + path] => target
+            target.tokenCount != 1 or target.payloadToken < 0
+                -> if { continue }
+            prepared.package.tokens[range.tokenStart + target.payloadToken] => name
+            TextMatchRequest { source: source, start: name.span.start, length: name.span.length, expected: "push" } -> textMatches
+                -> unless { continue }
+            expressionIndexByAst[flowSources[flow]] => receiverIndex
+            receiverIndex < 0 -> if { continue }
+            types -> typeIds.materializedReadTypeId(expressions[receiverIndex].typeId) => receiverType
+            receiverType < 0 -> if { continue }
+            types[receiverType] => receiver
+            (receiver.kind != 3 and receiver.kind != 12) or receiver.first < 0
+                -> if { continue }
+            calls.ModuleCallResolution { sourceModule: range.sourceModule, callAst: flowAst, origin: 0, targetModule: -1, targetSourceModule: -1, functionSymbol: -1, status: 0 } => intrinsic
+            prepared.package -> semanticContext.indexedCallArgumentAsts(intrinsic, flowSources, index.firstChild, index.nextChild) => arguments
+            (arguments -> len) == 2 -> if {
+                contextualizeNumericCallArgumentArena(prepared, types, expressions, expressionIndexByAst, index.firstChild, index.nextChild, range.sourceModule, arguments[1] - range.astStart, receiver.first) => contextual
+            }
+        }
+    }
+}
+
 resolveFileMemberTypes prepared: ref semanticContext.SemanticSnapshot, types: mut [typeIds.SemanticType; ~], expressions: mut [ExpressionTypeId; ~], expressionIndexByAst: mut [Int; ~], flowTargetTokenByAst: ref [Int; ~] -> Unit {
     # Scalar positional File members are compiler-provided capabilities rather
     # than declarations in sys.file. Materialize their canonical result types
@@ -4057,15 +4110,21 @@ resolveFileMemberTypes prepared: ref semanticContext.SemanticSnapshot, types: mu
                             false => fileMemberReadAtAsync!
                             false => fileMemberWriteAt!
                             false => fileMemberWriteAtAsync!
+                            false => fileMemberSyncAsync!
                             fileMemberTargetToken >= 0 -> if {
                                 prepared.package.tokens[fileMemberRange.tokenStart + fileMemberTargetToken] => fileMemberTarget
                                 TextMatchRequest { source: fileMemberSource, start: fileMemberTarget.span.start, length: fileMemberTarget.span.length, expected: "readAt" } -> textMatches => fileMemberReadAt!
                                 TextMatchRequest { source: fileMemberSource, start: fileMemberTarget.span.start, length: fileMemberTarget.span.length, expected: "readAtAsync" } -> textMatches => fileMemberReadAtAsync!
                                 TextMatchRequest { source: fileMemberSource, start: fileMemberTarget.span.start, length: fileMemberTarget.span.length, expected: "writeAt" } -> textMatches => fileMemberWriteAt!
                                 TextMatchRequest { source: fileMemberSource, start: fileMemberTarget.span.start, length: fileMemberTarget.span.length, expected: "writeAtAsync" } -> textMatches => fileMemberWriteAtAsync!
+                                prepared.callIndexByAst[fileMemberRange.astStart + fileMemberAstIndex!] => fileCallIndex
+                                fileCallIndex >= 0 -> if {
+                                    prepared.calls[fileCallIndex] => memberCall
+                                    memberCall -> calls.isResolvedFileSyncAsync => fileMemberSyncAsync!
+                                }
                             }
                             -1 => fileMemberResultType!
-                            fileMemberWriteAt! or fileMemberWriteAtAsync!
+                            fileMemberWriteAt! or fileMemberWriteAtAsync! or fileMemberSyncAsync!
                                 -> if {
                                     0 => fileWriteResultSearch!
                                     fileWriteResultSearch! < (types -> len) -> while {

@@ -10,6 +10,8 @@ $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 $root = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
 . (Join-Path $PSScriptRoot 'verification-process.ps1')
+. (Join-Path $PSScriptRoot 'verification-compiler-build.ps1')
+. (Join-Path $PSScriptRoot 'verification-socket-completion-ir.ps1')
 $compilerPath = if ([IO.Path]::IsPathRooted($Compiler)) { [IO.Path]::GetFullPath($Compiler) } else { [IO.Path]::GetFullPath((Join-Path $root $Compiler)) }
 $output = if ([IO.Path]::IsPathRooted($OutputDirectory)) { [IO.Path]::GetFullPath($OutputDirectory) } else { [IO.Path]::GetFullPath((Join-Path $root $OutputDirectory)) }
 $fixture = Join-Path $root 'scripts/probes/socket-completion/l02-pending-receive.slg'
@@ -17,7 +19,10 @@ $expectedPath = Join-Path $root 'scripts/probes/socket-completion/l02-pending-re
 $schemaPath = Join-Path $root 'scripts/contracts/socket-completion-l02-result.schema.json'
 $formatVerifier = Join-Path $root 'scripts/format-authoritative-slg.ps1'
 $closureVerifier = Join-Path $root 'scripts/verify-llvm-direct-call-closure.ps1'
-$inputs = @($PSCommandPath, $schemaPath, $formatVerifier, $closureVerifier, $fixture, $expectedPath,
+$inputs = @((Join-Path $PSScriptRoot 'verification-compiler-build.ps1'),
+    (Join-Path $PSScriptRoot 'contracts/verification-compiler-build.json'),
+    (Join-Path $PSScriptRoot 'verification-socket-completion-ir.ps1'),
+    $PSCommandPath, $schemaPath, $formatVerifier, $closureVerifier, $fixture, $expectedPath,
     (Join-Path $root 'stdlib/std/net/socket.slg'), (Join-Path $root 'stdlib/sys/runtime/socket.slg'),
     (Join-Path $root 'src/Sollang.Compiler/CodeGen/LlvmEmitter.Socket.cs'),
     (Join-Path $root 'src/Sollang.Compiler/CodeGen/LlvmRuntimePlatform.cs'),
@@ -52,9 +57,10 @@ $irAssertions = [ordered]@{
 }
 
 try {
-    $format = Invoke-VerificationProcessCapture -FilePath 'pwsh' -ArgumentList @('-NoProfile', '-File', $formatVerifier, '-Check', '-Source', $fixture) -WorkingDirectory $root -Description 'L02 format' -TimeoutMilliseconds 120000
+    $format = Invoke-VerificationProcessCapture -FilePath 'pwsh' -ArgumentList @('-NoProfile', '-File', $formatVerifier, '-Compiler', $compilerPath, '-Check', '-Source', $fixture) -WorkingDirectory $root -Description 'L02 format' -TimeoutMilliseconds 120000
     $formatExitCode = $format.ExitCode; if ($formatExitCode -ne 0) { Add-Failure 'L02_FORMAT' }
-    $compile = Invoke-VerificationProcessCapture -FilePath 'dotnet' -ArgumentList @($compilerPath, 'build', $fixture, '-o', $exe, '--target', 'linux-x64', '-O0', '--keep-temps') -WorkingDirectory $root -Description 'L02 compile' -TimeoutMilliseconds 120000
+    $compile = Invoke-VerificationCompilerBuild -Compiler $compilerPath -Source $fixture -Output $exe `
+        -Target 'linux-x64' -WorkingDirectory $root -Description 'L02 compile' -Distribution $Distribution
     $compileExitCode = $compile.ExitCode; $compileText = $compile.Stdout + "`n" + $compile.Stderr
     $compileDiagnosticsClean = [string]::IsNullOrWhiteSpace($compile.Stderr) -and -not [regex]::IsMatch($compileText, '(?im)^(warning|note|error)\b')
     if ($compileExitCode -ne 0 -or -not (Test-Path -LiteralPath $llvm -PathType Leaf)) { Add-Failure 'L02_COMPILE' }
@@ -67,24 +73,27 @@ try {
         $ir = [IO.File]::ReadAllText($llvm)
         $waiter = Get-FunctionBody $ir 'sollang_socket_completion_waiter'
         $worker = Get-FunctionBody $ir 'sollang_socket_completion_dequeue_task_worker'
-        $submit = Get-FunctionBody $ir 'sollang_platform_socket_completion_submit'
-        $dequeue = Get-FunctionBody $ir 'sollang_platform_socket_completion_dequeue'
+        $submit = Get-FunctionBody $ir 'sollang_platform_socket_completion_submit_locked'
+        $dequeue = Get-FunctionBody $ir 'sollang_platform_socket_completion_dequeue_locked'
+        $publish = Get-FunctionBody $ir 'sollang_socket_completion_publish_locked'
         $close = Get-FunctionBody $ir 'sollang_platform_socket_completion_close'
         $waitCalls = [regex]::Matches($ir, '(?m)^\s*%[^=]+ = call i32 @epoll_wait\(').Count
         $irAssertions.singleBlockingWaiter = $waitCalls -eq 1 -and $waiter.Contains('call i32 @epoll_wait(i32 %epoll, ptr %completion_table, i32 1, i32 -1)', [StringComparison]::Ordinal)
         $irAssertions.taskWorkerNonblocking = $worker.Length -gt 0 -and $worker -notmatch '@(?:epoll_wait|poll)\('
         $irAssertions.taskUsesSocketStatus = $worker.Contains('store i32 7, ptr %status_slot', [StringComparison]::Ordinal)
-        $irAssertions.terminalPublishOnce = ([regex]::Matches($waiter, 'store atomic i64 2, ptr %pending_entry release')).Count -eq 1
-        $irAssertions.taskWakeHandoff = $waiter.Contains('atomicrmw xchg ptr %task_slot, ptr null acq_rel', [StringComparison]::Ordinal) -and $waiter.Contains('call void @sollang_io_push_completion(ptr %task)', [StringComparison]::Ordinal)
+        $irAssertions.terminalPublishOnce = ([regex]::Matches($publish, 'store atomic i64 2, ptr %pending release')).Count -eq 1 -and
+            ([regex]::Matches($waiter, 'call void @sollang_socket_completion_publish_locked\(ptr %state, ptr %pending_entry,')).Count -eq 1
+        $irAssertions.taskWakeHandoff = $publish.Contains('atomicrmw xchg ptr %task_slot, ptr null acq_rel', [StringComparison]::Ordinal) -and
+            $publish.Contains('call void @sollang_io_push_completion(ptr %task)', [StringComparison]::Ordinal)
         $bufferPublish = $submit.IndexOf('store ptr %buffer, ptr %buffer_slot', [StringComparison]::Ordinal)
         $activePublish = $submit.IndexOf('store atomic i64 1, ptr %pending_entry release', [StringComparison]::Ordinal)
         $waiterStart = $submit.IndexOf('call i32 @pthread_create(', [StringComparison]::Ordinal)
         $irAssertions.pendingOwnerPublishedBeforeWaiter = $bufferPublish -ge 0 -and $activePublish -gt $bufferPublish -and $waiterStart -gt $activePublish
         $irAssertions.dequeueTransfersOwner = $dequeue.Contains('store ptr %entry_buffer, ptr %descriptor_buffer_slot', [StringComparison]::Ordinal) -and $dequeue.Contains('store ptr null, ptr %entry_buffer_slot', [StringComparison]::Ordinal)
-        $irAssertions.payloadCopyFree = ($submit + $waiter + $dequeue) -notmatch '@llvm\.(?:memcpy|memmove)'
+        $irAssertions.payloadCopyFree = ($submit + $waiter + $dequeue + $publish) -notmatch '@llvm\.(?:memcpy|memmove)'
         $joinIndex = $close.IndexOf('call i32 @pthread_join(', [StringComparison]::Ordinal)
-        $freePendingIndex = $close.IndexOf('call void @sollang_free(ptr %pending_table)', [StringComparison]::Ordinal)
-        $freeStateIndex = $close.IndexOf('call void @sollang_free(ptr %state)', [StringComparison]::Ordinal)
+        $freePendingIndex = Get-VerificationSocketReleaseIndex -Body $close -Operand '%pending_table'
+        $freeStateIndex = Get-VerificationSocketReleaseIndex -Body $close -Operand '%state'
         $irAssertions.closeJoinsBeforeFree = $joinIndex -ge 0 -and $freePendingIndex -gt $joinIndex -and $freeStateIndex -gt $joinIndex
         foreach ($entry in $irAssertions.GetEnumerator()) { if (-not $entry.Value) { Add-Failure ("L02_IR_" + $entry.Key.ToUpperInvariant()) } }
 

@@ -285,8 +285,15 @@ asyncFrameBindingRoot bindingIndex: Int, functionIndex: Int, context: ref emitte
     functionIndex < 0 or context.ir[functionIndex].flags / 8 % 2 != 1
         or bindingIndex < 0 or bindingIndex >= (context.ir -> len)
         -> if { -1 -> return }
-    context.ir[bindingIndex] => binding
-    binding.kind != 17 and binding.kind != 29 -> if { -1 -> return }
+    context.ir[bindingIndex] => original
+    original.kind != 17 and original.kind != 29 -> if { -1 -> return }
+    # The mutable assignment and every resumed read name the same storage.
+    bindingIndex => storage!
+    original.kind == 17 and original.flags == 1 -> if {
+        bindingIndex -> mutableBindingRoot(context, state) => root
+        context.ir[root].kind == 17 -> if { root => storage! }
+    }
+    context.ir[storage!] => binding
     false => planned!
     state.coroutine.slots -> each slot {
         slot.functionIr == functionIndex and slot.sourceModule == binding.sourceModule and slot.symbol == binding.symbol
@@ -963,14 +970,18 @@ emitAsyncCancelledTaskSpills point: typedIr.CoroutineSuspendPoint, context: ref 
                     "  br i1 %async_cancel_owned_flag$(point.state)_$(bindingIndex!), label %async_cancel_owned_run$(point.state)_$(bindingIndex!), label %async_cancel_owned_skip$(point.state)_$(bindingIndex!)" -> println
                     "async_cancel_owned_run$(point.state)_$(bindingIndex!):" -> println
                 }
-                (cancelledBinding -> isAsyncTaskValue(context)) and not (cancelledBinding -> typedIr.isBorrowedAsyncExpressionBinding)
+                # A spilled payload may borrow the scrutinee. Only the frame
+                # entry that owns it may drop it during cancellation.
+                cancelledBinding.kind != 29 or (bindingIndex! -> patternBindingOwnsPayload(context, state)) => ownsPatternPayload
+                (cancelledBinding -> isAsyncTaskValue(context)) and ownsPatternPayload
+                    and not (cancelledBinding -> typedIr.isBorrowedAsyncExpressionBinding)
                     -> if {
                         "  %async_cancel_spill_ok$(point.state)_$(bindingIndex!) = call i1 @sollang_task_cancel(ptr %async_cancel_spill_handle$(point.state)_$(bindingIndex!))" -> println
                         "  br i1 %async_cancel_spill_ok$(point.state)_$(bindingIndex!), label %async_cancel_spill_done$(point.state)_$(bindingIndex!), label %async_cancel_invalid" -> println
                         "async_cancel_spill_done$(point.state)_$(bindingIndex!):" -> println
                     } else {
                         cancelledBinding.typeId >= 0 and (cancelledBinding.typeId -> semanticTypeOwns(context, state))
-                            and not (cancelledBinding -> typedIr.isBorrowedAsyncExpressionBinding)
+                            and ownsPatternPayload and not (cancelledBinding -> typedIr.isBorrowedAsyncExpressionBinding)
                             -> if {
                                 context.types[cancelledBinding.typeId].kind == 4
                                     -> if {
@@ -1693,6 +1704,7 @@ emitFunctionNamed requestedFunctionIndex: Int, symbolSuffix: Text, context: ref 
                             expressionIndex -> mutableBindingRoot(context, state) => mutableRoot
                             context.ir[mutableRoot] => mutableBinding
                             expressionIndex -> emitMutableHeaderStart(context)
+                            expressionIndex -> emitMutableRecordReferenceRead(mutableRoot, functionIndex, context, state) => copiedMutableReference
                             context.ir[expression.operand0] => mutableValue
                             expression.operand0 -> callResultPropagationBindingIndex(context, state) => mutablePropagationBinding
                             mutableBinding -> integerNodeWidth(context, state) => mutableTargetWidth
@@ -1726,7 +1738,10 @@ emitFunctionNamed requestedFunctionIndex: Int, symbolSuffix: Text, context: ref 
                                             "%v$(expressionIndex -> valueNameId(state))" -> print
                                         } else {
                                             castMutableValue -> if { "%v$(expressionIndex -> valueNameId(state))_mutable_cast" -> print } else {
-                                                expression.operand0 -> writeValue(functionIndex, context, state)
+                                                copiedMutableReference
+                                                    -> if { "%v$(expressionIndex -> valueNameId(state))_mutable_ref" -> print } else {
+                                                        expression.operand0 -> writeValue(functionIndex, context, state)
+                                                    }
                                             }
                                         }
                                 }

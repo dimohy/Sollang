@@ -3,6 +3,40 @@ namespace sollang.compiler.llvm.emitter.text_output_runtime
 # Source functions carry stdout explicitly; a tagged stdout identifies the
 # item-owned sink selected by a compute callback, as in the C# emitter.
 emitContextTextRuntime windows: Bool, capturesParallelOutput: Bool -> Unit uses Console {
+    windows -> if {
+        """
+        define internal i32 @sollang_context_flush(ptr %stdout, ptr %written) {
+        entry:
+          br label %acquire
+        acquire:
+          %claim = cmpxchg ptr @sollang_runtime_stdout_flush_lock, i32 0, i32 1 acquire monotonic, align 4
+          %acquired = extractvalue { i32, i1 } %claim, 1
+          br i1 %acquired, label %inspect, label %acquire
+        inspect:
+          %count = load i64, ptr @sollang_runtime_stdout_count, align 8
+          %has_data = icmp ugt i64 %count, 0
+          br i1 %has_data, label %write, label %empty
+        write:
+          %mode = alloca i32, align 4
+          %console_status = call i32 @GetConsoleMode(ptr %stdout, ptr %mode)
+          %console = icmp ne i32 %console_status, 0
+          %ok = call i32 @sollang_write_stream(ptr %stdout, ptr @sollang_runtime_stdout_buffer, i64 %count, ptr %written, i1 %console)
+          %succeeded = icmp ne i32 %ok, 0
+          br i1 %succeeded, label %clear, label %failure
+        clear:
+          store i64 0, ptr @sollang_runtime_stdout_count, align 8
+          store atomic i32 0, ptr @sollang_runtime_stdout_flush_lock release, align 4
+          ret i32 %ok
+        failure:
+          call void @llvm.trap()
+          unreachable
+        empty:
+          store i32 0, ptr %written, align 4
+          store atomic i32 0, ptr @sollang_runtime_stdout_flush_lock release, align 4
+          ret i32 1
+        }
+        """ -> println
+    }
     "define internal i32 @sollang_context_write(ptr %stdout, ptr %data, i64 %len, ptr %written) {" -> println
     "entry:" -> println
     capturesParallelOutput -> if {
@@ -28,8 +62,44 @@ emitContextTextRuntime windows: Bool, capturesParallelOutput: Bool -> Unit uses 
           %mode = alloca i32, align 4
           %console_status = call i32 @GetConsoleMode(ptr %stdout, ptr %mode)
           %console = icmp ne i32 %console_status, 0
-          %ok = call i32 @sollang_write_stream(ptr %stdout, ptr %data, i64 %len, ptr %written, i1 %console)
-          ret i32 %ok
+          %oversized = icmp ugt i64 %len, 1048576
+          br i1 %oversized, label %direct, label %buffer
+        direct:
+          %flushed_direct = call i32 @sollang_context_flush(ptr %stdout, ptr %written)
+          %direct_ok = call i32 @sollang_write_stream(ptr %stdout, ptr %data, i64 %len, ptr %written, i1 %console)
+          %direct_succeeded = icmp ne i32 %direct_ok, 0
+          br i1 %direct_succeeded, label %done, label %failure
+        failure:
+          call void @llvm.trap()
+          unreachable
+        buffer:
+          %count = load i64, ptr @sollang_runtime_stdout_count, align 8
+          %combined = add i64 %count, %len
+          %needs_flush = icmp ugt i64 %combined, 1048576
+          br i1 %needs_flush, label %flush, label %append
+        flush:
+          %flushed = call i32 @sollang_context_flush(ptr %stdout, ptr %written)
+          br label %append
+        append:
+          %offset = phi i64 [ %count, %buffer ], [ 0, %flush ]
+          %destination = getelementptr i8, ptr @sollang_runtime_stdout_buffer, i64 %offset
+          call void @llvm.memcpy.p0.p0.i64(ptr %destination, ptr %data, i64 %len, i1 false)
+          %next_count = add i64 %offset, %len
+          store i64 %next_count, ptr @sollang_runtime_stdout_count, align 8
+          %written32 = trunc i64 %len to i32
+          store i32 %written32, ptr %written, align 4
+          %single_byte = icmp eq i64 %len, 1
+          br i1 %single_byte, label %inspect_newline, label %done
+        inspect_newline:
+          %byte = load i8, ptr %data, align 1
+          %newline = icmp eq i8 %byte, 10
+          %flush_newline = and i1 %newline, %console
+          br i1 %flush_newline, label %flush_line, label %done
+        flush_line:
+          %line_ok = call i32 @sollang_context_flush(ptr %stdout, ptr %written)
+          ret i32 %line_ok
+        done:
+          ret i32 1
         """ -> println
     } else {
         """
@@ -291,29 +361,9 @@ public emitWindowsTextRuntime capturesParallelOutput: Bool, usesStandardError: B
         declare void @llvm.memset.p0.i64(ptr, i8, i64, i1 immarg)
         define internal void @sollang_runtime_flush_stdout() {
         entry:
-          br label %acquire
-        acquire:
-          %claim = cmpxchg ptr @sollang_runtime_stdout_flush_lock, i32 0, i32 1 acquire monotonic, align 4
-          %acquired = extractvalue { i32, i1 } %claim, 1
-          br i1 %acquired, label %inspect, label %acquire
-        inspect:
-          %count = load i64, ptr @sollang_runtime_stdout_count, align 8
-          %has_data = icmp ugt i64 %count, 0
-          br i1 %has_data, label %write, label %done
-        write:
           %handle = call ptr @GetStdHandle(i32 -11)
-          %count32 = trunc i64 %count to i32
-          %ok = call i32 @sollang_runtime_write_stdout_bytes(ptr %handle, ptr @sollang_runtime_stdout_buffer, i32 %count32)
-          %succeeded = icmp ne i32 %ok, 0
-          br i1 %succeeded, label %clear, label %failure
-        clear:
-          store i64 0, ptr @sollang_runtime_stdout_count, align 8
-          br label %done
-        failure:
-          call void @llvm.trap()
-          unreachable
-        done:
-          store atomic i32 0, ptr @sollang_runtime_stdout_flush_lock release, align 4
+          %written = alloca i32, align 4
+          %ok = call i32 @sollang_context_flush(ptr %handle, ptr %written)
           ret void
         }
         define internal void @sollang_runtime_append_stdout_direct(ptr %data, i64 %len) {
@@ -372,29 +422,9 @@ public emitWindowsTextRuntime capturesParallelOutput: Bool, usesStandardError: B
         @sollang_runtime_stdout_flush_lock = private global i32 0
         define internal void @sollang_runtime_flush_stdout() {
         entry:
-          br label %acquire
-        acquire:
-          %claim = cmpxchg ptr @sollang_runtime_stdout_flush_lock, i32 0, i32 1 acquire monotonic, align 4
-          %acquired = extractvalue { i32, i1 } %claim, 1
-          br i1 %acquired, label %inspect, label %acquire
-        inspect:
-          %count = load i64, ptr @sollang_runtime_stdout_count, align 8
-          %has_data = icmp ugt i64 %count, 0
-          br i1 %has_data, label %write, label %done
-        write:
           %handle = call ptr @GetStdHandle(i32 -11)
-          %count32 = trunc i64 %count to i32
-          %ok = call i32 @sollang_runtime_write_stdout_bytes(ptr %handle, ptr @sollang_runtime_stdout_buffer, i32 %count32)
-          %succeeded = icmp ne i32 %ok, 0
-          br i1 %succeeded, label %clear, label %failure
-        clear:
-          store i64 0, ptr @sollang_runtime_stdout_count, align 8
-          br label %done
-        failure:
-          call void @llvm.trap()
-          unreachable
-        done:
-          store atomic i32 0, ptr @sollang_runtime_stdout_flush_lock release, align 4
+          %written = alloca i32, align 4
+          %ok = call i32 @sollang_context_flush(ptr %handle, ptr %written)
           ret void
         }
         define internal void @sollang_runtime_append_stdout(ptr %data, i64 %len) {
@@ -458,7 +488,6 @@ public emitLinuxTextRuntime capturesParallelOutput: Bool, usesStandardError: Boo
     """
     @sollang_runtime_newline = private constant [1 x i8] c"\0A"
     @sollang_runtime_io_failed = internal global i8 0
-    declare i64 @write(i32, ptr, i64)
     define internal void @sollang_runtime_flush_stdout() {
     entry:
       ret void

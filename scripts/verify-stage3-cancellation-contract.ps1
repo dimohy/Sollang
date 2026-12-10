@@ -265,7 +265,8 @@ if (-not $preCommitCancelled -or (Test-Path -LiteralPath $preCommitMarkerPath) -
     throw 'Request between marker creation and publication was not acknowledged and aborted'
 }
 $repositoryRoot = Join-Path $OutputDirectory 'publication-stub'
-$exampleArtifacts = Join-Path $repositoryRoot 'artifacts\example-tests'
+$StageArtifactRoot = Join-Path $repositoryRoot 'artifacts\custom-stage-output'
+$exampleArtifacts = $StageArtifactRoot
 $seedArtifacts = Join-Path $repositoryRoot 'artifacts\incremental-selfhost'
 [void][IO.Directory]::CreateDirectory($exampleArtifacts)
 [void][IO.Directory]::CreateDirectory($seedArtifacts)
@@ -357,6 +358,11 @@ if ($lateOutcome.Disposition -cne 'afterCommit' -or $lateOutcome.FailureId -cne 
     (Get-Stage3LateCancellationOutcome -TargetExitCode 0 -OrphanCount 1).FailureId -cne 'ORPHAN_PROCESSES_REMAIN') {
     throw 'Late cancellation did not distinguish complete, failed, and orphaned publication'
 }
+$StageArtifactRoot = ''
+if ((Get-Stage3LateCancellationOutcome -TargetExitCode 0 -OrphanCount 0).FailureId -cne 'STAGE3_PUBLICATION_INCOMPLETE') {
+    throw 'Publication was accepted under the wrong Stage artifact root'
+}
+$StageArtifactRoot = $exampleArtifacts
 $stubCommitHash = (Get-FileHash -LiteralPath $stage3PublicationCommitPath -Algorithm SHA256).Hash
 $stubCompleteHash = (Get-FileHash -LiteralPath $stage3PublicationCompletePath -Algorithm SHA256).Hash
 $stubLaunch = [pscustomobject]@{ runId = $RunId; verification = 'Stage3' }

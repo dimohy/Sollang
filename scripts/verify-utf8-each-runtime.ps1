@@ -9,32 +9,35 @@ $harness = Join-Path $PSScriptRoot 'contracts/fixtures/80-utf8-each-runtime.c'
 $probe = New-RuntimeLlvmProbe -RepositoryRoot $root -Name '80-utf8-each-runtime' -Harness $harness
 $foundationPath = Join-Path $root 'selfhost/llvm/text/foundation.slg'
 $foundation = [IO.File]::ReadAllText($foundationPath).Replace("`r`n", "`n")
-$fragment = [regex]::Match($foundation, '(?ms)^\s*eachText -> if \{\n(?<body>\s*"  %each\$\(eachIndex\)_utf8 = call i64 @sollang_utf8_decode.*?)(?=^\s*\} else \{)')
+$eachName = '$(eachIndex -> valueNameId(state))'
+$eachNamePattern = [regex]::Escape($eachName)
+$fragment = [regex]::Match($foundation, '(?ms)^\s*eachText -> if \{\n(?<body>\s*"  %each' + $eachNamePattern + '_utf8 = call i64 @sollang_utf8_decode.*?)(?=^\s*\} else \{)')
 if (-not $fragment.Success) { throw 'Self-host Text each decode materializer is missing.' }
-$bodyLines = @([regex]::Matches($fragment.Groups['body'].Value, '(?m)^\s*"(?<text>[^"\n]*)" -> println\s*$') | ForEach-Object { $_.Groups['text'].Value.Replace('$(eachIndex)', '0') })
+$bodyLines = @([regex]::Matches($fragment.Groups['body'].Value, '(?m)^\s*"(?<text>[^"\n]*)" -> println\s*$') | ForEach-Object { $_.Groups['text'].Value.Replace($eachName, '0') })
 if ($bodyLines.Count -ne 9) { throw "Text each decode materializer inventory changed: $($bodyLines.Count)" }
-$nextLine = [regex]::Matches($foundation, '(?m)^\s*"(?<text>  %each\$\(eachIndex\)_next = add i64 %each\$\(eachIndex\)_index, %each\$\(eachIndex\)_width)" -> println\s*$')
+$nextLine = [regex]::Matches($foundation, '(?m)^\s*"(?<text>  %each' + $eachNamePattern + '_next = add i64 %each' + $eachNamePattern + '_index, %each' + $eachNamePattern + '_width)" -> println\s*$')
 if ($nextLine.Count -ne 1) { throw 'Text each must advance by the decoded byte width.' }
 $textRoleDelegate = [regex]::Matches(
     $foundation,
-    '(?m)^directEachElementTypeId source: typedIr\.TypedIrNode, context: ref emitterContext\.EmitContext, state: ref CoreEmitterState -> Int \{\n\s*source -> typeQueries\.directEachElementTypeId\(context\)\n\}')
+    '(?m)^\s*context\.ir\[iteration\.operand0\] -> typeQueries\.directIterationElementTypeId\(iteration\.opcode, context\)\s*$')
 $typeQueriesPath = Join-Path $root 'selfhost/llvm/emitter/type_queries.slg'
 $typeQueries = [IO.File]::ReadAllText($typeQueriesPath).Replace("`r`n", "`n")
 $elementTypeDeclaration = [regex]::Matches($typeQueries, '(?ms)^public directEachElementTypeId [^\n]+\{.*?^\}')
+$iterationDelegate = [regex]::Matches($typeQueries, '(?ms)^public directIterationElementTypeId [^\n]+\{.*?source -> directEachElementTypeId\(context\)\s*\n\}')
 $textRoleType = @($elementTypeDeclaration | Where-Object {
     $_.Value -match 'typeId! >= 0 and context\.types\[typeId!\]\.kind == 8\s*-> if \{ context\.types\[typeId!\]\.first => typeId! \}' -and
     $_.Value -match 'typeId! >= 0 and context\.types\[typeId!\]\.kind == 1\s*and context\.types\[typeId!\]\.origin == 1 and context\.types\[typeId!\]\.symbol == 1\s*-> if \{ 14 \} else \{ source -> arrayElementTypeId\(context\) \}'
 })
-if ($textRoleDelegate.Count -ne 1 -or $elementTypeDeclaration.Count -ne 1 -or $textRoleType.Count -ne 1) {
+if ($textRoleDelegate.Count -ne 1 -or $iterationDelegate.Count -ne 1 -or $elementTypeDeclaration.Count -ne 1 -or $textRoleType.Count -ne 1) {
     throw 'Text each role must have the canonical CodePoint type before interpolation lowering.'
 }
 $textRoleConversion = [regex]::Matches(
     $foundation,
-    '(?s)interpolationNodeTypeId nodeIndex:.*?node -> directEachRoleTypeId\(sourceModule, context, state\) => typeId!.*?interpolationNodeIntegerWidth nodeIndex:.*?node\.kind == 1 and bindingIndex < 0 -> if \{\s*nodeIndex -> interpolationNodeTypeId\(nodes, sourceModule, ownerIndex, beforeIndex, context, state\) => roleTypeId.*?roleWidth! > 0 -> if \{ roleWidth! => width! \}.*?interpolationNodeSigned nodeIndex:.*?bindingIndex < 0 -> if \{\s*nodeIndex -> interpolationNodeTypeId\(nodes, sourceModule, ownerIndex, beforeIndex, context, state\) => roleTypeId.*?integerSigned\(context, state\) => signed!')
+    '(?s)interpolationNodeTypeId nodeIndex:.*?node -> directEachRoleTypeId\(sourceModule, beforeIndex, context, state\) => typeId!.*?interpolationNodeIntegerWidth nodeIndex:.*?node\.kind == 1 and bindingIndex < 0 -> if \{\s*nodeIndex -> interpolationNodeTypeId\(nodes, sourceModule, ownerIndex, beforeIndex, context, state\) => roleTypeId.*?roleWidth! > 0 -> if \{ roleWidth! => width! \}.*?interpolationNodeSigned nodeIndex:.*?bindingIndex < 0 -> if \{\s*nodeIndex -> interpolationNodeTypeId\(nodes, sourceModule, ownerIndex, beforeIndex, context, state\) => roleTypeId.*?integerSigned\(context, state\) => signed!')
 if ($textRoleConversion.Count -ne 1) {
     throw 'Text each role conversion must derive integer width and signedness from the canonical role type.'
 }
-$next = $nextLine[0].Groups['text'].Value.Replace('$(eachIndex)', '0')
+$next = $nextLine[0].Groups['text'].Value.Replace($eachName, '0')
 $body = $bodyLines -join "`n"
 # The decoder body and Text-loop decode/advance instructions below are extracted
 # from the actual authorities. The wrapper supplies only loop/output plumbing;

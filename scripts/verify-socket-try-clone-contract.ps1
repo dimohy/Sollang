@@ -26,6 +26,7 @@ $selfhostFinalize = Read-Authority "selfhost/ir/typed/resolved_context_finalize.
 $selfhostEmitter = Read-Authority "selfhost/llvm/text/platform_io.slg"
 $selfhostRuntime = Read-Authority "selfhost/llvm/emitter/socket_runtime.slg"
 $linker = Read-Authority "src/Sollang.Compiler/Tooling/WindowsLinker.cs"
+$linkPolicy = Read-Authority "src/Sollang.Compiler/Shared/Policies/WindowsLinkPolicy.cs"
 $fixture = Read-Authority "examples/regression/1376-socket-try-clone.slg"
 
 $cloneSignature = "public tryClone: self -> Result<"
@@ -51,8 +52,9 @@ Require $selfhostRuntime "declare i32 @dup(i32)" "self-host Linux clone declarat
 if ([regex]::Matches($selfhostRuntime, 'define internal %sollang\.socket_result @sollang_platform_socket_try_clone').Count -ne 2) {
     throw "self-host Windows and Linux runtimes must each define socket try_clone exactly once"
 }
-Require $linker "            WSADuplicateSocketW" "Windows socket duplication linker export"
-Require $linker "            GetCurrentProcessId" "Windows process-id linker export"
+Require $linker 'WindowsLinkPolicy.ImportLibraries().Split' "Windows linker consumes the shared import policy"
+Require $linkPolicy ',WSADuplicateSocketW,' "Windows socket duplication linker export"
+Require $linkPolicy ',GetCurrentProcessId,' "Windows process-id linker export"
 Require $fixture "listener -> close" "independent listener close proof"
 Require $fixture "client -> close" "independent stream close proof"
 Require $fixture "datagram -> close" "independent datagram close proof"

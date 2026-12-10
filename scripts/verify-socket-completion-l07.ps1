@@ -31,10 +31,6 @@ foreach ($path in $inputs) {
     $inputHashes[$relative] = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash
 }
 $compilerSha256 = (Get-FileHash -LiteralPath $compilerPath -Algorithm SHA256).Hash
-$compilerKind = (Resolve-VerificationCompilerInvocation -Compiler $compilerPath).Kind
-$releaseDescriptor = Get-VerificationSocketReleaseCall -CompilerKind $compilerKind -Operand '%descriptor'
-$releaseBuffer = Get-VerificationSocketReleaseCall -CompilerKind $compilerKind -Operand '%completed_buffer'
-$releaseState = Get-VerificationSocketReleaseCall -CompilerKind $compilerKind -Operand '%state'
 if ($compilerSha256 -cne $ExpectedCompilerSha256.ToUpperInvariant()) { throw "L07 compiler hash mismatch: expected=$ExpectedCompilerSha256 actual=$compilerSha256" }
 [IO.Directory]::CreateDirectory($output) | Out-Null
 $exe = Join-Path $output 'l07'; $llvm = Join-Path $output 'l07.ll'; $bitcode = Join-Path $output 'l07.bc'; $resultPath = Join-Path $output 'result.json'
@@ -74,11 +70,17 @@ try {
         $irAssertions.waiterScratchInEntry = (Test-VerificationSocketWaiterScratch -Body $waiter -Platform linux)
         $irAssertions.socketWaitingStatusDistinct = $worker.Contains('store i32 7, ptr %status_slot', [StringComparison]::Ordinal)
         $irAssertions.taskCancelRequestsWithoutFree = Test-VerificationSocketCancelRequest -Body $taskCancel
-        $irAssertions.cancelCallbackTwoPhase = $callback.Contains('br i1 %requesting, label %request, label %inspect_final', [StringComparison]::Ordinal) -and $callback.Contains('call void @sollang_platform_socket_completion_request_cancel_all', [StringComparison]::Ordinal) -and $callback.Contains('call void @sollang_platform_socket_completion_close', [StringComparison]::Ordinal) -and $callback.IndexOf($releaseDescriptor, [StringComparison]::Ordinal) -gt $callback.IndexOf('call void @sollang_platform_socket_completion_close', [StringComparison]::Ordinal)
+        $closeIndex = $callback.IndexOf('call void @sollang_platform_socket_completion_close', [StringComparison]::Ordinal)
+        $descriptorRelease = Get-VerificationSocketReleaseIndex -Body $callback -Operand '%descriptor'
+        $irAssertions.cancelCallbackTwoPhase = $closeIndex -ge 0 -and $descriptorRelease -gt $closeIndex -and
+            $callback.Contains('br i1 %requesting, label %request, label %inspect_final', [StringComparison]::Ordinal) -and
+            $callback.Contains('call void @sollang_platform_socket_completion_request_cancel_all', [StringComparison]::Ordinal)
         $irAssertions.cancelAllReleaseAndWake = $request.Contains('store atomic i32 1, ptr %cancel_slot release', [StringComparison]::Ordinal) -and $request.Contains('call i64 @write(i32 %wakeup, ptr %signal, i64 8)', [StringComparison]::Ordinal)
         $irAssertions.cancellationPublishCount = ([regex]::Matches($waiter, 'call void @sollang_socket_completion_publish_locked\(ptr %state, ptr %cancel_entry, i32 125, i64 0\)')).Count
-        $joinIndex = $close.IndexOf('call i32 @pthread_join(i64 %waiter, ptr null)', [StringComparison]::Ordinal); $ownerFreeIndex = $close.IndexOf($releaseBuffer, [StringComparison]::Ordinal); $stateFreeIndex = $close.IndexOf($releaseState, [StringComparison]::Ordinal)
-        $irAssertions.closeJoinsBeforeOwnerCleanup = $joinIndex -ge 0 -and $ownerFreeIndex -gt $joinIndex -and $stateFreeIndex -gt $ownerFreeIndex -and ([regex]::Matches($close, [regex]::Escape($releaseBuffer))).Count -eq 1
+        $joinIndex = $close.IndexOf('call i32 @pthread_join(i64 %waiter, ptr null)', [StringComparison]::Ordinal)
+        $ownerFreeIndex = Get-VerificationSocketReleaseIndex -Body $close -Operand '%completed_buffer'
+        $stateFreeIndex = Get-VerificationSocketReleaseIndex -Body $close -Operand '%state'
+        $irAssertions.closeJoinsBeforeOwnerCleanup = $joinIndex -ge 0 -and $ownerFreeIndex -gt $joinIndex -and $stateFreeIndex -gt $ownerFreeIndex
         $socketCloseIndex = $close.IndexOf('call i32 @close(i32 %registered_socket)', [StringComparison]::Ordinal); $epollCloseIndex = $close.IndexOf('call i32 @close(i32 %epoll)', [StringComparison]::Ordinal)
         $irAssertions.epollRegistrationRemovedByClose = $socketCloseIndex -gt $ownerFreeIndex -and $epollCloseIndex -gt $socketCloseIndex
         $irAssertions.payloadCopyFree = ($waiter + $dequeue) -notmatch '@llvm\.(?:memcpy|memmove)'

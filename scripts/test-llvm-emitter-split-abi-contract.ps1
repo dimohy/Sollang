@@ -9,15 +9,17 @@ $functions = @($ast.FindAll({ param($node) $node -is [Management.Automation.Lang
 if ($functions.Count -ne 3) { throw 'Expected three production ABI classifiers.' }
 foreach ($function in $functions) { . ([scriptblock]::Create($function.Extent.Text)) }
 $declaration = 'helper context: ref EmitContext, state: ref State -> Unit {}'
+$llvmName = 'sollang_fn_sollang_compiler_llvm_emitter_diagnostics_helper'
 $cases = @(
     @{ Name = 'unused-declaration'; Source = $declaration; Llvm = ''; Expected = $true },
     @{ Name = 'referenced-helper-cannot-disappear'; Source = "$declaration`ncontext -> helper(state)"; Llvm = ''; Expected = $false },
     @{ Name = 'missing-declaration'; Source = ''; Llvm = ''; Expected = $false },
     @{ Name = 'duplicate-declaration'; Source = "$declaration`n$declaration"; Llvm = ''; Expected = $false },
-    @{ Name = 'dangling-generated-call'; Source = $declaration; Llvm = 'call void @sollang_fn_sollang_compiler_llvm_text_helper(ptr %context, ptr %state)'; Expected = $false }
+    @{ Name = 'dangling-generated-call'; Source = $declaration; Llvm = "call void @$llvmName(ptr %context, ptr %state)"; Expected = $false },
+    @{ Name = 'dangling-generated-reference'; Source = $declaration; Llvm = "store ptr @$llvmName, ptr %slot"; Expected = $false }
 )
 foreach ($case in $cases) {
-    if ((Test-UnreferencedSplitHelper -Name helper -SourceText $case.Source -LlvmText $case.Llvm) -ne $case.Expected) { throw "Split ABI classifier failed: $($case.Name)" }
+    if ((Test-UnreferencedSplitHelper -Name helper -LlvmName $llvmName -SourceText $case.Source -LlvmText $case.Llvm) -ne $case.Expected) { throw "Split ABI classifier failed: $($case.Name)" }
 }
 foreach ($case in @(
     @{ Parameters = @('i32 %input', 'ptr %context', 'ptr %state'); Following = 0 },
@@ -34,9 +36,11 @@ define void @unrelated() {
   %ref_arg0 = alloca %sollang.struct.1, align 8
   ret void
 }
-define void @entry() {
+define void @sollang_fn_sollang_compiler_llvm_text_emitCheckedProduct() {
   %ref_arg0 = alloca %sollang.struct.2, align 8
-  call void @sollang_fn_sollang_compiler_llvm_text_emitCore(ptr %ref_arg0, ptr %state)
+  call void @sollang_fn_sollang_compiler_llvm_text_emitPreparedWindowsContextWithUnitStream(ptr %ref_arg0, ptr %state, i1 true, i1 false)
+  call void @sollang_fn_sollang_compiler_llvm_text_emitPreparedLinuxContextWithUnitStream(ptr %ref_arg0, ptr %state, i1 true, i1 false)
+  call void @sollang_fn_sollang_compiler_llvm_text_emitPreparedWasmContextWithUnitStream(ptr %ref_arg0, ptr %state, i1 true, i1 false)
   ret void
 }
 '@
@@ -45,4 +49,9 @@ if ($owners.Count -ne 1 -or $owners[0].Groups['type'].Value -cne '%sollang.struc
 $rejected = $false
 try { Get-SplitContextMaterializations -LlvmText $llvm.Replace('  %ref_arg0 = alloca %sollang.struct.2, align 8', '') | Out-Null } catch { $rejected = $true }
 if (-not $rejected) { throw 'Cross-function owner fallback accepted.' }
-Write-Host '[split ABI controls] PASS 10/10; pointer positions, unused declarations and function-scoped owners checked.'
+$rejected = $false
+try {
+    Get-SplitContextMaterializations -LlvmText $llvm.Replace('WasmContextWithUnitStream(ptr %ref_arg0', 'WasmContextWithUnitStream(ptr %different') | Out-Null
+} catch { $rejected = $true }
+if (-not $rejected) { throw 'A distinct context owner for the WASM target was accepted.' }
+Write-Host '[split ABI controls] PASS 12/12; pointer positions, unused declarations and function-scoped owners checked.'

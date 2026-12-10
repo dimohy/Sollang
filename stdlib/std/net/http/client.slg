@@ -1,5 +1,6 @@
 namespace std.net.http.client
 
+import std.io.async as asyncio
 import std.net as net
 import std.net.http as http
 import std.net.http.body as body
@@ -7,6 +8,7 @@ import std.net.http.error as errors
 import std.net.http.request as request
 import std.net.http.client as model
 import std.net.socket as socket
+import std.time as time
 
 # Synchronous HTTP/1.1 connection owner. One Client can have only one
 # outstanding Exchange, and only a completely consumed response can return a
@@ -20,6 +22,30 @@ public struct ClientOptions {
     public bodyBufferBytes: Int
 }
 
+public struct PoolOptions {
+    public parser: http.Parser
+    public bodyPolicy: body.BodyPolicy
+    public maxHeadBytes: Int
+    public bodyBufferBytes: Int
+    public maxIdle: Int
+}
+
+public struct Pool {
+    options: PoolOptions
+    idle: [Client; ~]
+}
+
+struct Origin {
+    endpoint: net.Endpoint
+    authority: [UInt8; ~]
+}
+
+struct OutgoingHead {
+    bytes: [UInt8; ~]
+    semantics: request.ResponseSemantics
+    connection: request.ConnectionMode
+}
+
 public enum Error {
     Http(http.Error)
     Socket(socket.SocketError)
@@ -29,6 +55,16 @@ public enum Error {
     InformationalResponseUnsupported
     BodyNotComplete
     UnexpectedResponseBytes
+    InvalidPoolLimit
+    PooledAuthorityMismatch
+    Cancelled
+    TimedOut
+    Deadline(time.Error)
+}
+
+public struct IoControl {
+    public deadline: time.Deadline
+    public cancellation: asyncio.Cancellation
 }
 
 public struct Client {
@@ -37,6 +73,7 @@ public struct Client {
     public bodyPolicy: body.BodyPolicy
     public maxHeadBytes: Int
     public bodyBufferBytes: Int
+    origin: Option<Origin>
 }
 
 public struct Exchange {
@@ -47,6 +84,7 @@ public struct Exchange {
     public bodyBufferBytes: Int
     public semantics: request.ResponseSemantics
     public requestConnection: request.ConnectionMode
+    origin: Option<Origin>
 }
 
 public struct Response {
@@ -60,6 +98,7 @@ public struct Response {
     public bytes: [UInt8; ~]
     public head: http.ResponseHead
     public bodyCursor: UIntSize
+    origin: Option<Origin>
 }
 
 public struct ResponseBody {
@@ -76,11 +115,157 @@ public struct ResponseBody {
     public reusable: Bool
     public untilClose: Bool
     public eof: Bool
+    origin: Option<Origin>
 }
 
 public enum ResponseOutcome {
     Closed
     Reusable(Client)
+}
+
+public struct BodyRead {
+    public reader: ResponseBody
+    public progress: body.BodyProgress
+}
+
+samePoolEndpoint left: net.Endpoint, right: net.Endpoint -> Bool {
+    left -> when {
+        V4(a) => right -> when {
+            V4(b) => a.port == b.port and a.address.a == b.address.a and a.address.b == b.address.b
+                and a.address.c == b.address.c and a.address.d == b.address.d
+            else { false }
+        }
+        V6(a) => right -> when {
+            V6(b) => a.port == b.port and a.flowInfo == b.flowInfo and a.scopeId == b.scopeId
+                and a.address.a == b.address.a and a.address.b == b.address.b
+                and a.address.c == b.address.c and a.address.d == b.address.d
+                and a.address.e == b.address.e and a.address.f == b.address.f
+                and a.address.g == b.address.g and a.address.h == b.address.h
+            else { false }
+        }
+    }
+}
+
+impl Origin {
+    sameAuthority: self, head: ref request.RequestHead -> Bool {
+        head -> authoritySize => length
+        length == UIntSize(self.authority -> len) -> unless { false -> return }
+        UIntSize(0) => index!
+        index! < length -> while {
+            (head -> authorityByte(index!)) != self.authority[Int(index!)]
+                -> if { false -> return }
+            index! + 1 => index!
+        }
+        true
+    }
+}
+
+originFor endpoint: net.Endpoint, head: ref request.RequestHead -> Origin {
+    [UInt8; ~] => authority!
+    head -> authoritySize => length
+    authority! -> reserve(Int(length))
+    UIntSize(0) => index!
+    index! < length -> while {
+        authority! -> push(head -> authorityByte(index!))
+        index! + 1 => index!
+    }
+    Origin { endpoint: endpoint, authority: authority! }
+}
+
+impl PoolOptions {
+    public open: self -> Result<Pool, Error> {
+        self.maxIdle < 0 -> if { Result<Pool, Error>.Err(model.Error.InvalidPoolLimit) -> return }
+        self.maxHeadBytes > 0 and self.bodyBufferBytes > 0
+            -> unless { Result<Pool, Error>.Err(model.Error.InvalidBufferSize) -> return }
+        Result<Pool, Error>.Ok(Pool { options: self, idle: [Client; ~] })
+    }
+}
+
+impl Pool {
+    public idleCount: self -> Int => self.idle -> len
+
+    takeIdle: mut self, endpoint: net.Endpoint, head: ref request.RequestHead -> Option<Client> {
+        (self.idle -> len) - 1 => index!
+        index! >= 0 -> while {
+            self.idle[index!] -> matchesPoolOrigin(endpoint, head)
+                -> if {
+                    self.idle -> take(index!) => client!
+                    self.options.parser => client!.parser
+                    self.options.bodyPolicy => client!.bodyPolicy
+                    self.options.maxHeadBytes => client!.maxHeadBytes
+                    self.options.bodyBufferBytes => client!.bodyBufferBytes
+                    Option<Client>.Some(client!) -> return
+                }
+            index! - 1 => index!
+        }
+        Option<Client>.None
+    }
+
+    clientOptions: self, endpoint: net.Endpoint -> ClientOptions => ClientOptions {
+        endpoint: endpoint
+        parser: self.options.parser
+        bodyPolicy: self.options.bodyPolicy
+        maxHeadBytes: self.options.maxHeadBytes
+        bodyBufferBytes: self.options.bodyBufferBytes
+    }
+
+    public send: mut self, endpoint: net.Endpoint, head: move request.RequestHead, content: ref [UInt8; ~] -> Result<Exchange, Error> uses Network {
+        head.bodyLength == UIntSize(content -> len)
+            -> unless { Result<Exchange, Error>.Err(model.Error.RequestBodyLengthMismatch) -> return }
+        self -> takeIdle(endpoint, head) -> when {
+            Some(client) { client -> send(head, content) -> return }
+            None {}
+        }
+        self -> clientOptions(endpoint) -> connect? => client!
+        Option<Origin>.Some(originFor(endpoint, head)) => client!.origin
+        client! -> send(head, content)
+    }
+
+    public sendBefore: mut self, endpoint: net.Endpoint, head: move request.RequestHead, content: ref [UInt8; ~], control: IoControl -> Result<Exchange, Error> uses Network, Clock {
+        head.bodyLength == UIntSize(content -> len)
+            -> unless { Result<Exchange, Error>.Err(model.Error.RequestBodyLengthMismatch) -> return }
+        control -> remaining -> when {
+            Err(error) { Result<Exchange, Error>.Err(error) -> return }
+            Ok(_) {}
+        }
+        self -> takeIdle(endpoint, head) -> when {
+            Some(client) { client -> sendBefore(head, content, control) -> return }
+            None {}
+        }
+        self -> clientOptions(endpoint) -> connectBefore(control)? => client!
+        Option<Origin>.Some(originFor(endpoint, head)) => client!.origin
+        client! -> sendBefore(head, content, control)
+    }
+
+    # The finished response transfers back the exact connection and origin it used.
+    public retain: mut self, outcome: move ResponseOutcome -> Bool uses Network {
+        outcome -> when {
+            Closed { false }
+            Reusable(client) {
+                client.origin -> when {
+                    Some(_) { self.options.maxIdle > 0 }
+                    None { false }
+                } -> unless {
+                    client -> close
+                    false -> return
+                }
+                (self.idle -> len) >= self.options.maxIdle -> if {
+                    self.idle -> take(0) => oldest
+                    oldest -> close
+                }
+                self.idle -> push(client)
+                true
+            }
+        }
+    }
+
+    public close: move self -> Unit uses Network {
+        self.idle => idle!
+        (idle! -> len) > 0 -> while {
+            idle! -> take((idle! -> len) - 1) => client
+            client -> close
+        }
+    }
 }
 
 httpError kind: errors.Kind, offset: UIntSize -> Error {
@@ -128,44 +313,134 @@ clientDecoder plan: body.BodyPlan -> Result<body.BodyDecoder, Error> {
     }
 }
 
+impl IoControl {
+    remaining: self -> Result<time.Duration, Error> uses Clock {
+        self.cancellation.requested -> if {
+            Result<time.Duration, Error>.Err(model.Error.Cancelled) -> return
+        }
+        time.monotonicClock() -> now => now
+        self.deadline -> remaining(now) -> when {
+            Err(error) { Result<time.Duration, Error>.Err(model.Error.Deadline(error)) }
+            Ok(duration) => duration -> isZero -> if {
+                Result<time.Duration, Error>.Err(model.Error.TimedOut)
+            } else { Result<time.Duration, Error>.Ok(duration) }
+        }
+    }
+
+    transportError: self, error: Error -> Error uses Clock {
+        error -> when {
+            Socket(cause) => cause.kind -> when {
+                TimedOut { model.Error.TimedOut }
+                WouldBlock => self -> remaining -> when {
+                    Err(issue) { issue }
+                    Ok(_) { model.Error.Socket(cause) }
+                }
+                else { model.Error.Socket(cause) }
+            }
+            else { error }
+        }
+    }
+
+    sendAll: self, transport: ref socket.TcpStream, bytes: ref [UInt8; ~] -> Result<Unit, Error> uses Network, Clock {
+        UIntSize(bytes -> len) => length
+        UIntSize(0) => offset!
+        offset! < length -> while {
+            self -> remaining? => wait
+            transport -> setWriteTimeout(Option<time.Duration>.Some(wait)) -> socketSuccess?
+            # Check the deadline between bounded writes even when the socket
+            # accepts large ranges into its send queue without waiting.
+            length - offset! => pending
+            pending > 1_048_576 -> if { UIntSize(1_048_576) } else { pending } => count
+            transport -> sendRange(bytes, offset!, count) -> when {
+                Err(error) { Result<Unit, Error>.Err(self -> transportError(model.Error.Socket(error))) -> return }
+                Ok(sent) { sent }
+            } => sent
+            sent == 0 -> if {
+                Result<Unit, Error>.Err(model.Error.Socket(socket.SocketError {
+                    kind: socket.SocketErrorKind.WriteZero
+                    code: 0
+                })) -> return
+            }
+            offset! + sent => offset!
+        }
+        Result<Unit, Error>.Ok
+    }
+}
+
+parseResponseHead parser: http.Parser, bytes: ref [UInt8; ~], maxHeadBytes: Int -> Result<Option<http.ResponseHead>, Error> {
+    parser -> parseResponseBytes(bytes) -> when {
+        Ok(head) {
+            head.status >= 100 and head.status < 200 -> if {
+                Result<Option<http.ResponseHead>, Error>.Err(model.Error.InformationalResponseUnsupported) -> return
+            }
+            Result<Option<http.ResponseHead>, Error>.Ok(Option<http.ResponseHead>.Some(head))
+        }
+        Err(error) => error.kind -> when {
+            UnexpectedEnd {
+                UIntSize(bytes -> len) >= UIntSize(maxHeadBytes)
+                    -> if {
+                        Result<Option<http.ResponseHead>, Error>.Err(httpError(errors.Kind.HeadLimitExceeded, UIntSize(maxHeadBytes))) -> return
+                    }
+                Result<Option<http.ResponseHead>, Error>.Ok(Option<http.ResponseHead>.None)
+            }
+            else { Result<Option<http.ResponseHead>, Error>.Err(model.Error.Http(error)) }
+        }
+    }
+}
+
+responseFromHead state: move Exchange, bytes: move [UInt8; ~], head: move http.ResponseHead -> Response {
+    head.bodyStart => bodyCursor
+    Response {
+        transport: state.transport
+        parser: state.parser
+        bodyPolicy: state.bodyPolicy
+        maxHeadBytes: state.maxHeadBytes
+        bodyBufferBytes: state.bodyBufferBytes
+        semantics: state.semantics
+        requestConnection: state.requestConnection
+        bytes: bytes
+        head: head
+        bodyCursor: bodyCursor
+        origin: state.origin
+    }
+}
+
+receiveHeadBytes transport: ref socket.TcpStream, bytes: mut [UInt8; ~] -> Result<Unit, Error> uses Network {
+    transport -> receiveAppend(bytes) -> when {
+        Err(error) { Result<Unit, Error>.Err(model.Error.Socket(error)) }
+        Ok(received) => received == 0 -> if {
+            Result<Unit, Error>.Err(model.Error.PeerClosed)
+        } else { Result<Unit, Error>.Ok }
+    }
+}
+
+currentReadTimeout transport: ref socket.TcpStream -> Result<Option<time.Duration>, Error> uses Network {
+    transport -> readTimeout -> when {
+        Err(error) { Result<Option<time.Duration>, Error>.Err(model.Error.Socket(error)) }
+        Ok(timeout) { Result<Option<time.Duration>, Error>.Ok(timeout) }
+    }
+}
+
+currentWriteTimeout transport: ref socket.TcpStream -> Result<Option<time.Duration>, Error> uses Network {
+    transport -> writeTimeout -> when {
+        Err(error) { Result<Option<time.Duration>, Error>.Err(model.Error.Socket(error)) }
+        Ok(timeout) { Result<Option<time.Duration>, Error>.Ok(timeout) }
+    }
+}
+
 readResponseFresh exchange: move Exchange -> Result<Response, Error> uses Network {
     exchange => state
     [UInt8; ~] => bytes!
     bytes! -> reserve(state.maxHeadBytes)
     true -> while {
-        state.parser -> parseResponseBytes(bytes!) -> when {
-            Ok(head) {
-                head.status >= 100 and head.status < 200 -> if {
-                    Result<Response, Error>.Err(model.Error.InformationalResponseUnsupported) -> return
-                }
-                head.bodyStart => bodyCursor
-                Result<Response, Error>.Ok(Response {
-                    transport: state.transport
-                    parser: state.parser
-                    bodyPolicy: state.bodyPolicy
-                    maxHeadBytes: state.maxHeadBytes
-                    bodyBufferBytes: state.bodyBufferBytes
-                    semantics: state.semantics
-                    requestConnection: state.requestConnection
-                    bytes: bytes!
-                    head: head
-                    bodyCursor: bodyCursor
-                }) -> return
+        parseResponseHead(state.parser, bytes!, state.maxHeadBytes)? => candidate
+        candidate -> when {
+            Some(head) {
+                responseFromHead(state, bytes!, head) => response
+                Result<Response, Error>.Ok(response) -> return
             }
-            Err(error) => error.kind -> when {
-                UnexpectedEnd {
-                    UIntSize(bytes! -> len) >= UIntSize(state.maxHeadBytes)
-                        -> if {
-                            Result<Response, Error>.Err(httpError(errors.Kind.HeadLimitExceeded, UIntSize(state.maxHeadBytes))) -> return
-                        }
-                    state.transport -> receiveAppend(bytes!) -> when {
-                        Err(socketError) { Result<Response, Error>.Err(model.Error.Socket(socketError)) -> return }
-                        Ok(received) => received == 0 -> if {
-                            Result<Response, Error>.Err(model.Error.PeerClosed) -> return
-                        }
-                    }
-                }
-                else { Result<Response, Error>.Err(model.Error.Http(error)) -> return }
+            None {
+                receiveHeadBytes(state.transport, bytes!)?
             }
         }
     }
@@ -173,25 +448,49 @@ readResponseFresh exchange: move Exchange -> Result<Response, Error> uses Networ
 }
 
 impl ClientOptions {
+    validBuffers: self -> Bool => self.maxHeadBytes > 0 and self.bodyBufferBytes > 0
+
+    withTransport: self, transport: move socket.TcpStream -> Client => Client {
+        transport: transport
+        parser: self.parser
+        bodyPolicy: self.bodyPolicy
+        maxHeadBytes: self.maxHeadBytes
+        bodyBufferBytes: self.bodyBufferBytes
+        origin: Option<Origin>.None
+    }
+
     public connect: self -> Result<Client, Error> uses Network {
-        self.maxHeadBytes > 0 and self.bodyBufferBytes > 0
-            -> unless {
-                Result<Client, Error>.Err(model.Error.InvalidBufferSize) -> return
-            }
+        self -> validBuffers -> unless { Result<Client, Error>.Err(model.Error.InvalidBufferSize) -> return }
         self.endpoint -> connect -> when {
             Err(error) { Result<Client, Error>.Err(model.Error.Socket(error)) }
-            Ok(transport) => Result<Client, Error>.Ok(Client {
-                transport: transport
-                parser: self.parser
-                bodyPolicy: self.bodyPolicy
-                maxHeadBytes: self.maxHeadBytes
-                bodyBufferBytes: self.bodyBufferBytes
-            })
+            Ok(transport) {
+                self -> withTransport(transport) => client
+                Result<Client, Error>.Ok(client)
+            }
+        }
+    }
+
+    public connectBefore: self, control: IoControl -> Result<Client, Error> uses Network, Clock {
+        self -> validBuffers -> unless { Result<Client, Error>.Err(model.Error.InvalidBufferSize) -> return }
+        control -> remaining? => wait
+        self.endpoint -> connectWithin(wait) -> when {
+            Err(error) { Result<Client, Error>.Err(control -> transportError(model.Error.Socket(error))) }
+            Ok(transport) {
+                self -> withTransport(transport) => client
+                Result<Client, Error>.Ok(client)
+            }
         }
     }
 }
 
 impl Client {
+    matchesPoolOrigin: self, endpoint: net.Endpoint, head: ref request.RequestHead -> Bool {
+        self.origin -> when {
+            Some(origin) => samePoolEndpoint(endpoint, origin.endpoint) and (origin -> sameAuthority(head))
+            None { false }
+        }
+    }
+
     public localEndpoint: self -> Result<net.Endpoint, Error> uses Network {
         self.transport -> localEndpoint -> when {
             Err(error) { Result<net.Endpoint, Error>.Err(model.Error.Socket(error)) }
@@ -206,26 +505,55 @@ impl Client {
         }
     }
 
-    public send: move self, head: move request.RequestHead, content: ref [UInt8; ~] -> Result<Exchange, Error> uses Network {
-        head.bodyLength == UIntSize(content -> len) -> unless {
-            Result<Exchange, Error>.Err(model.Error.RequestBodyLengthMismatch) -> return
+    prepareHead: self, head: move request.RequestHead, length: UIntSize -> Result<OutgoingHead, Error> {
+        head.bodyLength == length -> unless {
+            Result<OutgoingHead, Error>.Err(model.Error.RequestBodyLengthMismatch) -> return
         }
+        self.origin -> when {
+            Some(origin) => origin -> sameAuthority(head)
+            None { true }
+        } -> unless { Result<OutgoingHead, Error>.Err(model.Error.PooledAuthorityMismatch) -> return }
         head -> responseSemantics => semantics
-        head.connection => requestConnection
-        head -> intoBytes => headBytes
-        self.transport -> sendAll(headBytes) -> socketSuccess?
-        (content -> len) > 0 -> if {
-            self.transport -> sendAll(content) -> socketSuccess?
-        }
-        Result<Exchange, Error>.Ok(Exchange {
+        head.connection => connection
+        head -> intoBytes => bytes
+        Result<OutgoingHead, Error>.Ok(OutgoingHead {
+            bytes: bytes
+            semantics: semantics
+            connection: connection
+        })
+    }
+
+    intoExchange: move self, semantics: request.ResponseSemantics, connection: request.ConnectionMode -> Exchange {
+        Exchange {
             transport: self.transport
             parser: self.parser
             bodyPolicy: self.bodyPolicy
             maxHeadBytes: self.maxHeadBytes
             bodyBufferBytes: self.bodyBufferBytes
             semantics: semantics
-            requestConnection: requestConnection
-        })
+            requestConnection: connection
+            origin: self.origin
+        }
+    }
+
+    public send: move self, head: move request.RequestHead, content: ref [UInt8; ~] -> Result<Exchange, Error> uses Network {
+        self -> prepareHead(head, UIntSize(content -> len))? => outgoing
+        self.transport -> sendAll(outgoing.bytes) -> socketSuccess?
+        self.transport -> sendAll(content) -> socketSuccess?
+        self -> intoExchange(outgoing.semantics, outgoing.connection) => exchange
+        Result<Exchange, Error>.Ok(exchange)
+    }
+
+    # One deadline covers the already-connected request head and body, even
+    # when the transport accepts less than the requested range.
+    public sendBefore: move self, head: move request.RequestHead, content: ref [UInt8; ~], control: IoControl -> Result<Exchange, Error> uses Network, Clock {
+        self -> prepareHead(head, UIntSize(content -> len))? => outgoing
+        self.transport -> currentWriteTimeout? => previous
+        control -> sendAll(self.transport, outgoing.bytes)?
+        control -> sendAll(self.transport, content)?
+        self.transport -> setWriteTimeout(previous) -> socketSuccess?
+        self -> intoExchange(outgoing.semantics, outgoing.connection) => exchange
+        Result<Exchange, Error>.Ok(exchange)
     }
 
     public close: move self -> Unit uses Network {
@@ -235,6 +563,33 @@ impl Client {
 
 impl Exchange {
     public receive: move self -> Result<Response, Error> uses Network => self -> readResponseFresh
+
+    # The same deadline applies across all fragments of the response head.
+    public receiveBefore: move self, control: IoControl -> Result<Response, Error> uses Network, Clock {
+        self => state
+        state.transport -> currentReadTimeout? => previous
+        [UInt8; ~] => bytes!
+        bytes! -> reserve(state.maxHeadBytes)
+        true -> while {
+            control -> remaining? => wait
+            parseResponseHead(state.parser, bytes!, state.maxHeadBytes)? => candidate
+            candidate -> when {
+                Some(head) {
+                    state.transport -> setReadTimeout(previous) -> socketSuccess?
+                    responseFromHead(state, bytes!, head) => response
+                    Result<Response, Error>.Ok(response) -> return
+                }
+                None {
+                    state.transport -> setReadTimeout(Option<time.Duration>.Some(wait)) -> socketSuccess?
+                    receiveHeadBytes(state.transport, bytes!) -> when {
+                        Err(error) { Result<Response, Error>.Err(control -> transportError(error)) -> return }
+                        Ok(_) {}
+                    }
+                }
+            }
+        }
+        Result<Response, Error>.Err(model.Error.PeerClosed)
+    }
 }
 
 impl Response {
@@ -299,11 +654,26 @@ impl Response {
             reusable: requestPersistent and responsePersistent and not untilClose
             untilClose: untilClose
             eof: false
+            origin: response.origin
         })
     }
 }
 
 impl ResponseBody {
+    # Failure consumes the response reader and closes its transport.
+    public readIntoBefore: move self, output: mut [UInt8; ~], control: IoControl -> Result<BodyRead, Error> uses Network, Clock {
+        control -> remaining? => wait
+        self => reader!
+        reader!.transport -> currentReadTimeout? => previous
+        reader!.transport -> setReadTimeout(Option<time.Duration>.Some(wait)) -> socketSuccess?
+        reader! -> readInto(output) -> when {
+            Err(error) { Result<BodyRead, Error>.Err(control -> transportError(error)) -> return }
+            Ok(progress) { progress }
+        } => progress
+        reader!.transport -> setReadTimeout(previous) -> socketSuccess?
+        Result<BodyRead, Error>.Ok(BodyRead { reader: reader!, progress: progress })
+    }
+
     public readInto: mut self, output: mut [UInt8; ~] -> Result<body.BodyProgress, Error> uses Network {
         self.bodyCursor < UIntSize(self.bytes -> len)
             -> if {
@@ -379,6 +749,7 @@ impl ResponseBody {
                 bodyPolicy: self.bodyPolicy
                 maxHeadBytes: self.maxHeadBytes
                 bodyBufferBytes: self.bodyBufferBytes
+                origin: self.origin
             })) -> return
         }
         self.transport -> close

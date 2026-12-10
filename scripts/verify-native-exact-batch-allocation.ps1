@@ -156,6 +156,15 @@ if ($measuredNineCaseShape.Parallelism -ne 6 -or
 }
 Assert-DynamicScheduleBudget -Allocation $measuredNineCaseShape -Jobs 9
 
+$closureBoundary = Get-NativeExactBatchAllocation `
+    -Fixture @('below-boundary', 'at-boundary') -Jobs 3 `
+    -EstimatedCostByFixture @{ 'below-boundary' = 39; 'at-boundary' = 40 }
+if (($closureBoundary.Items.CostClass -join ',') -cne 'heavy,regular' -or
+    ($closureBoundary.Items.CompilerWorkerJobs -join ',') -cne '2,1') {
+    throw 'The 40-source compiler closure must reserve a second compiler worker.'
+}
+Assert-DynamicScheduleBudget -Allocation $closureBoundary -Jobs 3
+
 $realClosureFixtures = @(
         "1396-selfhost-binary-operand-topology",
         "1264-selfhost-late-numeric-payload-subject",

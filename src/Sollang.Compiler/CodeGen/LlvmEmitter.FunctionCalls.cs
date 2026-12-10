@@ -431,6 +431,7 @@ internal sealed partial class LlvmEmitter
         }
 
         if (function.Kind is not (BoundFunctionKind.User or BoundFunctionKind.Native
+            or BoundFunctionKind.FloatBitCast
             or BoundFunctionKind.RuntimeSocketListen
             or BoundFunctionKind.RuntimeSocketAccept
             or BoundFunctionKind.RuntimeSocketConnect
@@ -1269,6 +1270,28 @@ internal sealed partial class LlvmEmitter
         RuntimeValue? argument,
         IReadOnlyList<RuntimeValue>? additionalArguments = null)
     {
+        if (function.Kind == BoundFunctionKind.FloatBitCast)
+        {
+            if (argument is null || argument.Type != function.InputType
+                || additionalArguments is { Count: > 0 })
+            {
+                throw new SollangException($"'{function.Name}' expects one matching scalar argument");
+            }
+
+            var operand = argument switch
+            {
+                RuntimeFloat floating => floating.ValueName,
+                RuntimeInt integer => integer.ValueName,
+                _ => throw new SollangException($"'{function.Name}' expects an integer or floating-point value")
+            };
+            var result = NextTemp("float_bits");
+            EmitAssign(result,
+                $"bitcast {LlvmType(argument.Type)} {operand} to {LlvmType(function.ReturnType)}");
+            return IsFloatType(function.ReturnType)
+                ? new RuntimeFloat(function.ReturnType, result)
+                : new RuntimeInt(function.ReturnType, result);
+        }
+
         if (function.Kind is BoundFunctionKind.RuntimeDiagnosticSessionStart
             or BoundFunctionKind.RuntimeDiagnosticSessionTrack
             or BoundFunctionKind.RuntimeDiagnosticSessionSnapshot
@@ -3301,6 +3324,8 @@ internal sealed partial class LlvmEmitter
             }
 
             if (RequiresStandaloneStandardLibraryEmission(target)
+                || IsGHashCpuSpecialization(target)
+                || IsSha256CpuSpecialization(target)
                 || _activeStandardLibraryFunctionScans.Contains(target))
             {
                 _standaloneStandardLibraryFunctions.Add(target);

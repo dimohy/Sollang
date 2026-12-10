@@ -926,6 +926,7 @@ internal abstract class LlvmRuntimePlatform
         {
             CompilationTarget.WindowsX64 => new WindowsLlvmRuntimePlatform(),
             CompilationTarget.LinuxX64 => new LinuxLlvmRuntimePlatform(),
+            CompilationTarget.LinuxArm64 => new LinuxLlvmRuntimePlatform(TargetArchitecture.Arm64),
             CompilationTarget.Wasm32Browser => new WasmBrowserLlvmRuntimePlatform(),
             _ => throw new SollangException($"unsupported target '{target}'")
         };

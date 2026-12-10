@@ -254,6 +254,7 @@ emitRegionBindingExpressions regionNodeIndex: Int, ownerIndex: Int, emissionOrde
             regionNodeIndex -> mutableBindingRoot(context, state) => mutableRegionRoot
             context.ir[mutableRegionRoot] => mutableRegionBinding
             regionNodeIndex -> emitMutableHeaderStart(context)
+            regionNodeIndex -> emitMutableRecordReferenceRead(mutableRegionRoot, ownerIndex, context, state) => copiedMutableReference
             context.ir[regionNode.operand0] => mutableRegionValue
             regionNode.operand0 -> callResultPropagationBindingIndex(context, state) => mutableRegionPropagationBinding
             mutableRegionBinding -> integerNodeWidth(context, state) => mutableRegionTargetWidth
@@ -287,7 +288,10 @@ emitRegionBindingExpressions regionNodeIndex: Int, ownerIndex: Int, emissionOrde
                             castMutableRegionValue -> if {
                                 "%v$(regionNodeIndex -> valueNameId(state))_mutable_cast" -> print
                             } else {
-                                regionNode.operand0 -> writeValue(ownerIndex, context, state)
+                                copiedMutableReference
+                                    -> if { "%v$(regionNodeIndex -> valueNameId(state))_mutable_ref" -> print } else {
+                                        regionNode.operand0 -> writeValue(ownerIndex, context, state)
+                                    }
                             }
                         }
                 }
@@ -296,6 +300,10 @@ emitRegionBindingExpressions regionNodeIndex: Int, ownerIndex: Int, emissionOrde
             ", align " -> print
             mutableRegionBinding -> storageAlign(context, state) -> writeDecimalLine
         }
+    regionNode.kind == 17 and regionNode.operand0 >= 0
+        and (context.ir[regionNode.operand0].kind == 5 or context.ir[regionNode.operand0].kind == 36)
+        and (regionNode -> effectiveTypeId(context, state) -> semanticTypeOwns(context, state))
+        -> if { regionNodeIndex -> emitCompletedPatternBindingTransferMarks(context, state) }
     regionNode.kind == 24 -> if {
         WhileValueRequest { whileIndex: regionNodeIndex, ownerIndex: ownerIndex, nodeIndex: regionNodeIndex } -> emitIndexAssignment(context, state)
     }
@@ -845,7 +853,7 @@ emitRegionIntrinsicExpressions regionNodeIndex: Int, ownerIndex: Int, regionPoin
             regionNodeIndex -> emitCapacityIntrinsic(ownerIndex, context, state)
         }
     (regionNode.kind == 9 or regionNode.kind == 6)
-        and regionNode.opcode == -271
+        and (regionNode.opcode == -271 or regionNode.opcode == -419)
         and regionNode.operand0 >= 0
         and regionNode.operand1 >= 0
         -> if {
@@ -2492,9 +2500,9 @@ emitRegionCallExpressions regionNodeIndex: Int, ownerIndex: Int, emissionOrder: 
                             }
                     }
                 } else {
-                    regionNode -> typedIr.isBuiltinNumericConversionCall
+                    regionNode -> typedIr.isDirectNumericConversionCall
                         -> if {
-                            regionNodeIndex -> emitBuiltinNumericConversion(ownerIndex, context, state)
+                            regionNodeIndex -> emitDirectNumericConversion(ownerIndex, context, state)
                         } else {
                             regionNodeIndex -> isNativePathStyleCall(context, state)
                                 -> if {

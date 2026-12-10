@@ -66,6 +66,24 @@ syntaxDiagnosticCount sources: [Text; ~] -> Int {
     count!
 }
 
+emitArrayBoundSyntaxDiagnostic context: ref emitterContext.EmitContext, diagnosticPaths: [Text; ~] -> Bool uses Console {
+    context.ranges -> each range {
+        range.sourceModule < (diagnosticPaths -> len) and range.constantFailureCount > 0
+            -> if {
+                context.constantFailures[range.constantFailureStart].arrayBoundStart -> when {
+                    Some(start) {
+                        context.sources[range.sourceModule] -> syntaxDiagnostics.sourceLocation(start) => location
+                        diagnosticPaths[range.sourceModule] => sourcePath
+                        "sollang: $sourcePath: parse error at $(location.line):$(location.column): compile-time range bounds must be constant integer expressions" -> println
+                        true -> return
+                    }
+                    None { }
+                }
+            }
+    }
+    false
+}
+
 # Checked emission writes frontend failures to its diagnostic-only stdout stage.
 # The native CLI owns relaying that stage to stderr and removing claimed files.
 emitSyntaxDiagnostic source: Text, diagnostic: syntaxDiagnostics.SyntaxDiagnostic, path: Text -> Unit uses Console {
@@ -279,7 +297,53 @@ appendWarningOrder warnings: mut [WarningDisplayOrder; ~], warning: WarningDispl
     }
 }
 
-emitOrdinaryNumericWarnings context: ref emitterContext.EmitContext, userSourceStart: Int -> Unit uses Console {
+struct EmptySuccessBranchWarning {
+    sourceModule: Int
+    offset: UIntSize
+}
+
+collectEmptySuccessBranchWarnings context: ref emitterContext.EmitContext, userSourceStart: Int -> [EmptySuccessBranchWarning; ~] {
+    [EmptySuccessBranchWarning; ~] => warnings!
+    context.ranges -> each range {
+        range.sourceModule >= userSourceStart -> if {
+            [Int; ~] => firstBranch!
+            [Bool; ~] => hasChild!
+            0 => index!
+            index! < range.astCount -> while {
+                firstBranch! -> push(-1)
+                hasChild! -> push(false)
+                index! + 1 => index!
+            }
+            0 => index!
+            index! < range.astCount -> while {
+                context.nodes[range.astStart + index!] => node
+                node.parent >= 0 -> if {
+                    true => hasChild![node.parent]
+                    node.kind == 43 and context.nodes[range.astStart + node.parent].kind == 42
+                        and firstBranch![node.parent] < 0
+                        -> if { index! => firstBranch![node.parent] }
+                }
+                index! + 1 => index!
+            }
+            0 => index!
+            index! < range.astCount -> while {
+                context.nodes[range.astStart + index!] => branch
+                branch.kind == 43 and branch.parent >= 0 -> if {
+                    firstBranch![branch.parent] => success
+                    success >= 0 and success != index! and not hasChild![success]
+                        -> if {
+                            context.nodes[range.astStart + branch.parent] => control
+                            warnings! -> push(EmptySuccessBranchWarning { sourceModule: range.sourceModule, offset: control.start })
+                        }
+                }
+                index! + 1 => index!
+            }
+        }
+    }
+    warnings!
+}
+
+emitOrdinarySemanticWarnings context: ref emitterContext.EmitContext, userSourceStart: Int -> Unit uses Console {
     Arena(0) => nameStorage!
     [WarningDisplayOrder; ~] => order!
     0 => warningIndex!
@@ -317,50 +381,63 @@ emitOrdinaryNumericWarnings context: ref emitterContext.EmitContext, userSourceS
             }
             warningIndex! + 1 => warningIndex!
         }
+    context -> collectEmptySuccessBranchWarnings(userSourceStart) => emptySuccessBranches
+    0 => warningIndex!
+    emptySuccessBranches -> each warning {
+        context.sources[warning.sourceModule] -> syntaxDiagnostics.sourceLocation(warning.offset) => location
+        order! -> appendWarningOrder(WarningDisplayOrder { line: location.line, column: location.column, code: 4, index: warningIndex! })
+        warningIndex! + 1 => warningIndex!
+    }
     order! -> each display {
-        display.code == 2 or display.code == 5 -> if {
-            context.unusedMutableBindingWarnings[display.index] => warning
-            context.ranges[warning.sourceModule] => range
-            context.symbols[range.symbolStart + warning.bindingSymbol] => binding
-            context.tokens[range.tokenStart + binding.nameToken] => nameToken
-            context.sources[warning.sourceModule] => source
-            source -> syntaxDiagnostics.sourceLocation(warning.offset) => location
-            source -> sourceStyle.moduleName(nameStorage!) => moduleName
-            source -> slice(nameToken.span.start, nameToken.span.length) => name
-            display.code == 5 -> if {
-                "warning S005 in module '$moduleName' at $(location.line):$(location.column): binding '$name!' is never mutated, but '$name' is reserved; rename it to a non-reserved immutable binding" -> runtime.eprintln
-            } else {
-                "warning S002 in module '$moduleName' at $(location.line):$(location.column): binding '$name!' is never mutated; remove '!' to make it immutable" -> runtime.eprintln
-            }
-        } else { display.code == 3 -> if {
-                context.fixedLengthArrayWarnings[display.index] => warning
+        display.code == 4 -> if {
+            emptySuccessBranches[display.index] => warning
+            context.sources[warning.sourceModule] -> sourceStyle.moduleName(nameStorage!) => moduleName
+            "warning S004 in module '$moduleName' at $(display.line):$(display.column): the success branch is empty; replace 'condition -> if {} else { ... }' with 'condition -> unless { ... }'" -> runtime.eprintln
+        } else {
+            display.code == 2 or display.code == 5 -> if {
+                context.unusedMutableBindingWarnings[display.index] => warning
                 context.ranges[warning.sourceModule] => range
                 context.symbols[range.symbolStart + warning.bindingSymbol] => binding
-                context.nodes[range.astStart + binding.astNode] => bindingAst
                 context.tokens[range.tokenStart + binding.nameToken] => nameToken
                 context.sources[warning.sourceModule] => source
-                source -> syntaxDiagnostics.sourceLocation(nameToken.span.start) => location
+                source -> syntaxDiagnostics.sourceLocation(warning.offset) => location
                 source -> sourceStyle.moduleName(nameStorage!) => moduleName
                 source -> slice(nameToken.span.start, nameToken.span.length) => name
-                bindingAst.flags % 2 == 1 -> if {
-                    "warning S003 in module '$moduleName' at $(location.line):$(location.column): growable array '$name!' has a fixed length of $(warning.length); use a fixed array value" -> runtime.eprintln
+                display.code == 5 -> if {
+                    "warning S005 in module '$moduleName' at $(location.line):$(location.column): binding '$name!' is never mutated, but '$name' is reserved; rename it to a non-reserved immutable binding" -> runtime.eprintln
                 } else {
-                    "warning S003 in module '$moduleName' at $(location.line):$(location.column): growable array '$name' has a fixed length of $(warning.length); use a fixed array value" -> runtime.eprintln
+                    "warning S002 in module '$moduleName' at $(location.line):$(location.column): binding '$name!' is never mutated; remove '!' to make it immutable" -> runtime.eprintln
                 }
-            } else {
-                context.redundantNumericConversions[display.index] => warning
-                context.ranges[warning.sourceModule] => range
-                context.nodes[range.astStart + warning.conversionAst] => conversion
-                context.nodes[range.astStart + warning.literalAst] => literal
-                context.sources[warning.sourceModule] => source
-                source -> syntaxDiagnostics.sourceLocation(conversion.start) => location
-                source -> sourceStyle.moduleName(nameStorage!) => moduleName
-                context.tokens[range.tokenStart + conversion.firstToken] => nameToken
-                source -> slice(nameToken.span.start, nameToken.span.length) => conversionName
-                source -> slice(literal.start, literal.length) => literalText
-                warning.typeSymbol -> typeIds.builtinTypeName => typeName
-                "warning S001 in module '$moduleName' at $(location.line):$(location.column): type '$typeName' is inferred here; replace '$conversionName($literalText)' with '$literalText'"
-                    -> runtime.eprintln
+            } else { display.code == 3 -> if {
+                    context.fixedLengthArrayWarnings[display.index] => warning
+                    context.ranges[warning.sourceModule] => range
+                    context.symbols[range.symbolStart + warning.bindingSymbol] => binding
+                    context.nodes[range.astStart + binding.astNode] => bindingAst
+                    context.tokens[range.tokenStart + binding.nameToken] => nameToken
+                    context.sources[warning.sourceModule] => source
+                    source -> syntaxDiagnostics.sourceLocation(nameToken.span.start) => location
+                    source -> sourceStyle.moduleName(nameStorage!) => moduleName
+                    source -> slice(nameToken.span.start, nameToken.span.length) => name
+                    bindingAst.flags % 2 == 1 -> if {
+                        "warning S003 in module '$moduleName' at $(location.line):$(location.column): growable array '$name!' has a fixed length of $(warning.length); use a fixed array value" -> runtime.eprintln
+                    } else {
+                        "warning S003 in module '$moduleName' at $(location.line):$(location.column): growable array '$name' has a fixed length of $(warning.length); use a fixed array value" -> runtime.eprintln
+                    }
+                } else {
+                    context.redundantNumericConversions[display.index] => warning
+                    context.ranges[warning.sourceModule] => range
+                    context.nodes[range.astStart + warning.conversionAst] => conversion
+                    context.nodes[range.astStart + warning.literalAst] => literal
+                    context.sources[warning.sourceModule] => source
+                    source -> syntaxDiagnostics.sourceLocation(conversion.start) => location
+                    source -> sourceStyle.moduleName(nameStorage!) => moduleName
+                    context.tokens[range.tokenStart + conversion.firstToken] => nameToken
+                    source -> slice(nameToken.span.start, nameToken.span.length) => conversionName
+                    source -> slice(literal.start, literal.length) => literalText
+                    warning.typeSymbol -> typeIds.builtinTypeName => typeName
+                    "warning S001 in module '$moduleName' at $(location.line):$(location.column): type '$typeName' is inferred here; replace '$conversionName($literalText)' with '$literalText'"
+                        -> runtime.eprintln
+                }
             }
         }
     }
@@ -399,50 +476,117 @@ struct ProductTargetRejections {
     concurrentJoins: Bool
     parallel: Bool
     sockets: Bool
+    socketCompletion: Bool
     dns: Bool
     nativeInterop: Bool
     comInterop: Bool
+    mixedComApartments: Bool
+}
+
+hasMixedComApartments context: ref emitterContext.EmitContext -> Bool {
+    false => sta!
+    false => mta!
+    context.ranges -> each range {
+        0 => index!
+        index! < range.symbolCount -> while {
+            context.symbols[range.symbolStart + index!] => declaration
+            declaration.kind == 3 and declaration.flags / 512 % 2 == 1
+                -> if {
+                    context.nodes[range.astStart + declaration.astNode] => comInterface
+                    context.nodes[range.astStart + comInterface.parent] => comClass
+                    (sta! or comClass.flags / 1024 % 2 == 1) => sta!
+                    (mta! or comClass.flags / 2048 % 2 == 1) => mta!
+                    sta! and mta! -> if { true -> return }
+                }
+            index! + 1 => index!
+        }
+    }
+    false
 }
 
 collectProductTargetRejections product: EmissionProduct, context: ref emitterContext.EmitContext -> ProductTargetRejections {
     ProductTargetRejections {
         count: 0, mouseEvents: false, concurrentJoins: false, parallel: false
-        sockets: false, dns: false, nativeInterop: false, comInterop: false
+        sockets: false, socketCompletion: false, dns: false, nativeInterop: false, comInterop: false, mixedComApartments: false
     } => rejected!
     product.target.objectFormat == 3 -> if {
         context -> diagnostics.usesMouseEventsRuntime => rejected!.mouseEvents
         context.usesConcurrentStreamJoins => rejected!.concurrentJoins
         context -> diagnostics.usesParallelBranches => rejected!.parallel
-        context -> diagnostics.usesDnsRuntime => rejected!.dns
-        (context -> diagnostics.usesSocketRuntime) and not rejected!.dns => rejected!.sockets
+        context -> diagnostics.reachableFunctions => reachable
+        context -> diagnostics.usesSocketCompletionRuntimeWithReachability(reachable) => rejected!.socketCompletion
+        not rejected!.socketCompletion and (context -> diagnostics.usesDnsRuntimeWithReachability(reachable)) => rejected!.dns
+        rejected!.socketCompletion or (not rejected!.dns and (context -> diagnostics.usesSocketRuntimeWithReachability(reachable)))
+            => rejected!.sockets
         (context -> diagnostics.nativeInteropFunctionCount) > 0 => rejected!.nativeInterop
     }
     product.target.objectFormat != 1 -> if {
         (context -> diagnostics.comInteropFunctionCount) > 0 => rejected!.comInterop
+    } else {
+        not product.sharedLibrary and (context -> diagnostics.comInteropFunctionCount) > 0
+            -> if {
+                context -> hasMixedComApartments => rejected!.mixedComApartments
+            }
     }
     [rejected!.mouseEvents, rejected!.concurrentJoins, rejected!.parallel,
-    rejected!.sockets, rejected!.dns, rejected!.nativeInterop, rejected!.comInterop]
+    rejected!.sockets, rejected!.dns, rejected!.nativeInterop, rejected!.comInterop, rejected!.mixedComApartments]
         -> each blocked { blocked -> if { rejected!.count + 1 => rejected!.count } }
     rejected!
 }
 
-emitProductTargetRejections rejected: ProductTargetRejections, product: EmissionProduct -> Unit uses Console {
+emitProductTargetRejections rejected: ProductTargetRejections, product: EmissionProduct, hasDiagnosticPaths: Bool -> Unit uses Console {
     rejected.mouseEvents -> if {
         "; sollang semantic error: mouse event streams are unavailable on wasm32-browser; browser events require host-driven callback lowering" -> println
     }
     rejected.concurrentJoins -> if { diagnostics.emitWasmConcurrentStreamJoinDiagnostic() }
     rejected.parallel -> if { diagnostics.emitWasmParallelDiagnostic() }
     rejected.sockets -> if {
-        "; sollang semantic error: network sockets are unavailable on wasm32-browser; use a host-provided networking adapter" -> println
+        rejected.socketCompletion -> if {
+            "asynchronous socket completion is unavailable on wasm32-browser; use a host-provided network adapter"
+        } else {
+            "network sockets are unavailable on wasm32-browser; use a host-provided networking adapter"
+        } => message
+        hasDiagnosticPaths -> if {
+            "sollang: $message" -> println
+        } else {
+            "; sollang semantic error: $message" -> println
+        }
     }
     rejected.dns -> if {
-        "; sollang semantic error: system name resolution is unavailable on wasm32-browser; use an explicit host-provided resolver" -> println
+        "system name resolution is unavailable on wasm32-browser; use an explicit host-provided resolver" => message
+        hasDiagnosticPaths -> if {
+            "sollang: $message" -> println
+        } else {
+            "; sollang semantic error: $message" -> println
+        }
     }
     rejected.nativeInterop -> if { diagnostics.emitWasmNativeInteropDiagnostic() }
     rejected.comInterop -> if {
-        product.target.objectFormat == 3 -> if { "wasm32-browser" } else { "Linux" }
-            -> diagnostics.emitComTargetDiagnostic
+        hasDiagnosticPaths -> if {
+            "sollang: COM declarations require target windows-x64; Linux and wasm32-browser do not provide COM" -> println
+        } else {
+            product.target.objectFormat == 3 -> if { "wasm32-browser" } else { "Linux" }
+                -> diagnostics.emitComTargetDiagnostic
+        }
     }
+    rejected.mixedComApartments -> if {
+        "sollang: one thread cannot mix COM sta and mta declarations; split the work across explicit threads" -> println
+    }
+}
+
+prepareProductCodegenCache context: mut emitterContext.EmitContext, catalog: ref Option<Result<codegenKeys.CompilationModules, codegenKeys.CompilationModuleError>>, cache: ref semanticCache.Request -> Int uses Console, File {
+    cache.enabled -> unless { 0 -> return }
+    context -> capturePreparedCodegenRequest(catalog) -> when {
+        Err(_) { "; sollang codegen cache request capture failed" -> println
+            1 -> return }
+        Ok(request) { Option<codegenKeys.CompilationCodegenRequest>.Some(request) => context.codegenRequest }
+    }
+    Arena(0) => codegenLocationStorage!
+    cache.destination -> codegenStore.location(codegenLocationStorage!) -> codegenStore.load(cache.identity) => loadedCodegen
+    loadedCodegen.status => context.codegenCacheLoadStatus
+    loadedCodegen.units => cachedCodegen
+    cachedCodegen => context.codegenCache
+    0
 }
 
 emitCheckedProduct sources: move [Text; ~], diagnosticPaths: [Text; ~], paths: [Text; ~], userSourceStart: Int, cache: ref semanticCache.Request, product: EmissionProduct -> Int uses Console, File, Process {
@@ -471,7 +615,7 @@ emitCheckedProduct sources: move [Text; ~], diagnosticPaths: [Text; ~], paths: [
     } => parsedPackage
     sources -> emitSourceStyleNotes
     product.target => target
-    target.objectFormat == 1 -> if { "windows-x64" } else { target.objectFormat == 2 -> if { "linux-x64" } else { "wasm32-browser" } } => targetName
+    target -> llvmTarget.name => targetName
     target.objectFormat == 1 -> if { 1 } else { 0 } => expectedPathStyle
     PrepareRequest { sources: sources, standardLibrarySourceStart: 0, standardLibrarySourceCount: userSourceStart, pointerBitWidth: target.pointerBitWidth, targetArchitecture: target.architecture, cpuDispatchPolicy: target.dispatchPolicy, requiredCpuFeatures: target.requiredFeatures, allowedCpuFeatures: target.allowedFeatures, forbiddenCpuFeatures: target.forbiddenFeatures, supportsComputePool: target.objectFormat != 3, expectedPathStyle: expectedPathStyle } => prepareRequest
     parsedPackage -> semanticContext.prepareAnalyzedWithStandardLibrarySources(userSourceStart) => prepared
@@ -508,24 +652,21 @@ emitCheckedProduct sources: move [Text; ~], diagnosticPaths: [Text; ~], paths: [
         }
         Ready(context) { context }
     } => context!
+    context! -> emitArrayBoundSyntaxDiagnostic(diagnosticPaths)
+        -> if { 1 -> return }
     context! -> checkedContextDiagnosticCount => diagnosticCount!
+    diagnosticCount! == 0 -> if {
+        context! -> emitInterpolationSemanticWarnings
+        context! -> emitOrdinarySemanticWarnings(userSourceStart)
+    }
     product -> collectProductTargetRejections(context!) => targetRejections
     diagnosticCount! + targetRejections.count => diagnosticCount!
-    diagnosticCount! == 0 -> if {
-        cache.enabled -> if {
-            context! -> capturePreparedCodegenRequest(codegenCatalog) -> when {
-                Err(_) { "; sollang codegen cache request capture failed" -> println
-                    1 -> return }
-                Ok(request) { Option<codegenKeys.CompilationCodegenRequest>.Some(request) => context!.codegenRequest }
-            }
-            Arena(0) => codegenLocationStorage!
-            cache.destination -> codegenStore.location(codegenLocationStorage!) -> codegenStore.load(cache.identity) => loadedCodegen
-            loadedCodegen.status => context!.codegenCacheLoadStatus
-            loadedCodegen.units => cachedCodegen
-            cachedCodegen => context!.codegenCache
+    diagnosticCount! == 0 and target.architecture == 2 and (context! -> diagnostics.requiresNativeArm64AggregateAbi)
+        -> if {
+            "sollang: native C aggregate arguments and returns require AAPCS64 lowering on linux-arm64" -> println
+            1 -> return
         }
-        context! -> emitInterpolationSemanticWarnings
-        context! -> emitOrdinaryNumericWarnings(userSourceStart)
+    diagnosticCount! == 0 -> if {
         product.sharedLibrary -> if {
             context! -> collectLibraryDeclarations(0, userSourceStart) => declarations
             context! -> prepareLibraryInterface(declarations, targetName, product.libraryFile) -> when {
@@ -541,6 +682,8 @@ emitCheckedProduct sources: move [Text; ~], diagnosticPaths: [Text; ~], paths: [
                 Err(rejection) { rejection -> emitLibraryWrapperRejection(plan, context!, referenceIdentities)
                     1 -> return }
             }
+            context! -> prepareProductCodegenCache(codegenCatalog, cache) => cacheStatus
+            cacheStatus != 0 -> if { cacheStatus -> return }
             plan.document -> writeLibraryInterfaceStage(product.interfaceStage)
                 -> unless { 1 -> return }
             pendingWords -> stagePreparedSemanticCache(cache)
@@ -567,6 +710,8 @@ emitCheckedProduct sources: move [Text; ~], diagnosticPaths: [Text; ~], paths: [
                 context! -> emitWasmRuntimeTargetDiagnostics(scheduledState) => runtimeDiagnostics
                 runtimeDiagnostics > 0 -> if { runtimeDiagnostics -> return }
             }
+            context! -> prepareProductCodegenCache(codegenCatalog, cache) => cacheStatus
+            cacheStatus != 0 -> if { cacheStatus -> return }
             pendingWords -> stagePreparedSemanticCache(cache)
                 -> unless { 1 -> return }
             cache.enabled -> if { context! -> beginPreparedCodegenBoundary(0) }
@@ -590,7 +735,7 @@ emitCheckedProduct sources: move [Text; ~], diagnosticPaths: [Text; ~], paths: [
         emittedSemanticCount == 0 -> if {
             context! -> emitIrInvariantDiagnostics
         }
-        targetRejections -> emitProductTargetRejections(product)
+        targetRejections -> emitProductTargetRejections(product, (diagnosticPaths -> len) > 0)
     }
     diagnosticCount!
 }
@@ -610,7 +755,11 @@ public emitLinuxCheckedWithPathsCached sources: move [Text; ~], paths: [Text; ~]
 }
 
 public emitLinuxCheckedWithSourcePathsCached sources: move [Text; ~], diagnosticPaths: [Text; ~], paths: [Text; ~], userSourceStart: Int, cache: ref semanticCache.Request -> Int uses Console, File, Process {
-    EmissionProduct { target: llvmTarget.linuxX64(), sharedLibrary: false, libraryFile: "", interfaceStage: "" } => product
+    sources -> emitLinuxTargetCheckedWithSourcePathsCached(diagnosticPaths, paths, userSourceStart, cache, false)
+}
+
+public emitLinuxTargetCheckedWithSourcePathsCached sources: move [Text; ~], diagnosticPaths: [Text; ~], paths: [Text; ~], userSourceStart: Int, cache: ref semanticCache.Request, arm64: Bool -> Int uses Console, File, Process {
+    EmissionProduct { target: llvmTarget.linux(arm64), sharedLibrary: false, libraryFile: "", interfaceStage: "" } => product
     sources -> emitCheckedProduct(diagnosticPaths, paths, userSourceStart, cache, product)
 }
 
@@ -697,6 +846,12 @@ emitFunctionDeclarationRejection rejection: ref FunctionDeclarationRejection, pa
     "sollang: semantic error at $(location.line):$(location.column): [module '$(moduleName!)'] " -> print
     diagnostic.code == 49 -> if { "the sys namespace is reserved for the standard library" -> println
         return }
+    diagnostic.code == 101 -> if {
+        rejection.prepared.package.tokens[range.tokenStart + diagnostic.operandTypeSymbol] => parameter
+        source -> slice(parameter.span.start, parameter.span.length) => name
+        "function parameter '$name' is declared more than once" -> println
+        return
+    }
     rejection.prepared.package.nodes[range.astStart + diagnostic.astNode] => function
     [UInt8; ~] => bytes!
     rejection.prepared.package -> semanticDiagnostics.appendFunctionDeclarationIdentity(identity, diagnostic.sourceModule, diagnostic.astNode, function.payloadToken, bytes!)
@@ -706,6 +861,25 @@ emitFunctionDeclarationRejection rejection: ref FunctionDeclarationRejection, pa
         diagnostic.code == 46 -> if { "function name '$name' is reserved" -> println } else {
             "unsupported function declaration diagnostic $(diagnostic.code)" -> println
         }
+    }
+}
+
+emitQualifiedStructName package: ref analysis.PackageAnalysis, sourceIndex: Int, symbolIndex: Int, namespaceName: Text -> Unit uses Console {
+    package.ranges[sourceIndex] => range
+    [Int; ~] => path!
+    symbolIndex => current!
+    current! >= 0 -> while {
+        package.symbols[range.symbolStart + current!] => declaration
+        path! -> push(declaration.nameToken)
+        declaration.parent => current!
+    }
+    (namespaceName -> len) > 0 -> if { "$namespaceName." -> print }
+    (path! -> len) - 1 => index!
+    index! >= 0 -> while {
+        package.tokens[range.tokenStart + path![index!]] => token
+        package.sources[sourceIndex] -> slice(token.span.start, token.span.length) -> print
+        index! > 0 -> if { "." -> print }
+        index! - 1 => index!
     }
 }
 
@@ -720,6 +894,28 @@ emitSignatureRejection rejection: ref SignatureRejection, paths: [Text; ~] -> Un
     identity.pathLength > 0 -> if {
         source -> slice(identity.pathStart, identity.pathLength) => moduleName!
     }
+    diagnostic.code >= 25 and diagnostic.code <= 28
+        -> if {
+            source -> syntaxDiagnostics.sourceLocation(name.span.start) => location
+            source -> slice(name.span.start, name.span.length) => nameText
+            "sollang: semantic error at $(location.line):$(location.column): [module '$(moduleName!)'] " -> print
+            diagnostic.code == 27 -> if {
+                rejection.prepared.package.symbols[range.symbolStart + diagnostic.functionSymbol] => owner
+                rejection.prepared.package.tokens[range.tokenStart + owner.nameToken] => ownerToken
+                source -> slice(ownerToken.span.start, ownerToken.span.length) => ownerName
+                "abi struct field '$ownerName.$nameText' must use a fixed-width scalar or abi struct" -> println
+                return
+            }
+            rejection.prepared.package.nodes[range.astStart + diagnostic.typeAst] => annotation
+            "native function " -> print
+            diagnostic.code == 25 -> if { "input" -> print } else {
+                diagnostic.code == 26 -> if { "result" -> print } else { "parameter '$nameText'" -> print }
+            }
+            " type '" -> print
+            source -> diagnostics.emitDeclaredTypeSpelling(rejection.prepared.package.tokens, range.tokenStart, annotation)
+            "' is not ABI-safe; use a fixed-width scalar or an explicitly declared abi struct" -> println
+            return
+        }
     diagnostic.code == 21 -> if {
         source -> syntaxDiagnostics.sourceLocation(name.span.start) => location
         "sollang: semantic error at $(location.line):$(location.column): [module '$(moduleName!)'] unknown type '" -> print
@@ -775,6 +971,15 @@ emitSignatureRejection rejection: ref SignatureRejection, paths: [Text; ~] -> Un
                     rejection.prepared.modules[candidate.targetModule] => owner
                     rejection.prepared.package.ranges[owner.sourceIndex] => ownerRange
                     rejection.prepared.package.symbols[ownerRange.symbolStart + candidate.targetSymbol] => declaration
+                    declaration.parent >= 0 -> if {
+                        rejection.prepared.package.sources[owner.sourceIndex] -> slice(owner.pathStart, owner.pathLength) => namespaceName
+                        "sollang: semantic error at $(location.line):$(location.column): [module '$(moduleName!)'] nested type '" -> print
+                        rejection.prepared.package -> emitQualifiedStructName(owner.sourceIndex, candidate.targetSymbol, namespaceName)
+                        "' is private to struct '" -> print
+                        rejection.prepared.package -> emitQualifiedStructName(owner.sourceIndex, declaration.parent, namespaceName)
+                        "'" -> println
+                        return
+                    }
                     rejection.prepared.package.tokens[ownerRange.tokenStart + declaration.nameToken] => typeToken
                     rejection.prepared.package.sources[owner.sourceIndex] -> slice(typeToken.span.start, typeToken.span.length) => typeName
                     rejection.prepared.package.sources[owner.sourceIndex] -> slice(owner.pathStart, owner.pathLength) => ownerName
@@ -1071,7 +1276,7 @@ public emitCheckedFilesWithStandardLibrarySources paths: move [Text; ~], standar
     context -> checkedContextDiagnosticCount => diagnosticCount
     diagnosticCount == 0 -> if {
         context -> emitInterpolationSemanticWarnings
-        context -> emitOrdinaryNumericWarnings(standardLibrarySourceCount)
+        context -> emitOrdinarySemanticWarnings(standardLibrarySourceCount)
         context -> prepareScheduledCoreEmitterState => scheduledState
         context -> preparedEmitterDiagnosticCount(scheduledState) => preparedDiagnosticCount
         preparedDiagnosticCount > 0 -> if { preparedDiagnosticCount -> return }
@@ -1156,7 +1361,7 @@ public validateCheckedFiles paths: move [Text; ~], profilePhase: Int -> Int uses
         context -> prepareCoreEmitterState => emitterState
         emitterState.frozenFunctionEnds -> len => preparedIrCount
         profilePhase == 3 -> if {
-            context -> emitCorePreambleFeatures(true, emitterState) => profilePreamble
+            context -> emitCorePreambleFeatures(true, false, emitterState) => profilePreamble
             profilePreamble.usesArguments -> if { "preamble uses arguments" -> runtime.eprintln }
         }
         profilePhase == 2 or profilePhase == 4 or profilePhase == 5 or profilePhase == 6
@@ -1364,8 +1569,8 @@ public emitWasmCheckedFiles paths: move [Text; ~] -> Int uses Console, File, Pro
     diagnosticCount
 }
 
-public emitLibraryCheckedWithSourcePathsCached sources: move [Text; ~], diagnosticPaths: [Text; ~], paths: [Text; ~], userSourceStart: Int, cache: ref semanticCache.Request, windows: Bool, libraryFile: Text, interfaceStage: Text -> Int uses Console, File, Process {
-    windows -> if { llvmTarget.windowsX64() } else { llvmTarget.linuxX64() } => target
+public emitLibraryCheckedWithSourcePathsCached sources: move [Text; ~], diagnosticPaths: [Text; ~], paths: [Text; ~], userSourceStart: Int, cache: ref semanticCache.Request, cliTarget: Int, libraryFile: Text, interfaceStage: Text -> Int uses Console, File, Process {
+    cliTarget == 0 -> if { llvmTarget.windowsX64() } else { llvmTarget.linux(cliTarget == 3) } => target
     EmissionProduct { target: target, sharedLibrary: true, libraryFile: libraryFile, interfaceStage: interfaceStage } => product
     sources -> emitCheckedProduct(diagnosticPaths, paths, userSourceStart, cache, product)
 }

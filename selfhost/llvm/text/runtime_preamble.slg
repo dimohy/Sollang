@@ -41,7 +41,7 @@ usesDirectTextEqualityRuntime context: ref emitterContext.EmitContext -> Bool {
     required!
 }
 
-emitCoreRuntimePreamble dropTypeActive: [Int; ~], intrinsicRuntimeModule: Int, requiresEarlyTextType: Bool, usesComputePool: Bool, usesAsyncRuntime: Bool, usesDirectoryTraversal: Bool, usesOwnedDropRuntime: Bool, usesSourceText: Bool, usesStandardInputSourceText: Bool, usesText: Bool, context: ref emitterContext.EmitContext, state: ref CoreEmitterState -> CoreRuntimePreambleResult uses Console, Process {
+emitCoreRuntimePreamble dropTypeActive: [Int; ~], intrinsicRuntimeModule: Int, requiresEarlyTextType: Bool, usesComputePool: Bool, usesAsyncRuntime: Bool, usesDirectoryTraversal: Bool, usesOwnedDropRuntime: Bool, usesSourceText: Bool, usesStandardInputSourceText: Bool, usesText: Bool, emitEntry: Bool, context: ref emitterContext.EmitContext, state: ref CoreEmitterState -> CoreRuntimePreambleResult uses Console, Process {
     context.genericNames.status != 0 -> if {
         "internal compiler error: generic specialization identity is incomplete" -> runtimeConsole.eprintln
         process.exit(1)
@@ -67,7 +67,7 @@ emitCoreRuntimePreamble dropTypeActive: [Int; ~], intrinsicRuntimeModule: Int, r
             comGuidInterface.kind == 3 and comGuidInterface.flags / 512 % 2 == 1
                 -> if {
                     context.nodes[comGuidRange.astStart + comGuidInterface.astNode] => comGuidInterfaceAst
-                    comGuidModule! -> emitGuidConstant(comGuidInterfaceAst.secondaryToken, true, comGuidSymbol!, context, state)
+                    comGuidModule! -> emitGuidConstant(comGuidInterfaceAst.secondaryToken, true, comGuidSymbol!, context)
                 }
             comGuidSymbol! + 1 => comGuidSymbol!
         }
@@ -89,7 +89,7 @@ emitCoreRuntimePreamble dropTypeActive: [Int; ~], intrinsicRuntimeModule: Int, r
                 comClassAst.tertiaryToken >= 0 -> if {
                     comActivation.sourceModule -> emitComServerGlobals(comInterfaceAst.parent, context, state)
                 }
-                comActivation.sourceModule -> emitGuidConstant(comClassAst.secondaryToken, false, comInterfaceAst.parent, context, state)
+                comActivation.sourceModule -> emitGuidConstant(comClassAst.secondaryToken, false, comInterfaceAst.parent, context)
                 "define internal " -> print
                 comActivation -> writeIrType(context, state)
                 " $(comActivation.sourceModule -> functionSymbolName(comActivation.symbol, context))(" -> print
@@ -224,11 +224,7 @@ emitCoreRuntimePreamble dropTypeActive: [Int; ~], intrinsicRuntimeModule: Int, r
     0 => comMethodIndex!
     comMethodIndex! < (context.ir -> len) -> while {
         context.ir[comMethodIndex!] => comMethod
-        comMethod.kind == 0
-            and comMethod.flags / 512 % 2 == 1
-            and comMethod.flags / 4096 % 2 == 0
-            and comMethod.flags / 8192 % 2 == 0
-            and comMethod.flags / 131072 % 2 == 0
+        (comMethod -> diagnostics.isComMethod)
             and comMethod.typeId >= 0
             and context.types[comMethod.typeId].kind == 7
             -> if {
@@ -493,12 +489,12 @@ emitCoreRuntimePreamble dropTypeActive: [Int; ~], intrinsicRuntimeModule: Int, r
             -> if {
                 true => usesMutableContainer!
             }
-        allocationNode.opcode == -272 or allocationNode.opcode == -287 or allocationNode.opcode == -290 or allocationNode.opcode == -291 or allocationNode.opcode == -292
+        allocationNode.opcode -> typedIr.isSocketMutableBorrowOpcode
             -> if { true => usesMutableContainer! }
         allocationNode.kind == 14 and (allocationNode -> isFixedArrayType)
             -> if { true => usesArrayAllocation! }
         # Push and reserve both emit realloc even when no append operation exists.
-        allocationNode.opcode == -204 or allocationNode.opcode == -271 or allocationNode.opcode == -322
+        allocationNode.opcode == -204 or (allocationNode.opcode == -271 or allocationNode.opcode == -419) or allocationNode.opcode == -322
             -> if { true => usesArrayReallocation! }
         allocationNode.typeOrigin == 1 and allocationNode.typeSymbol == 15
             -> if { true => usesDynamicArray! }
@@ -657,7 +653,8 @@ emitCoreRuntimePreamble dropTypeActive: [Int; ~], intrinsicRuntimeModule: Int, r
         emitNativeRuntime(context, state)
     }
     context -> diagnostics.usesProcessExitWithReachability(state.frozenReachableFunctions) => needsProcessExit
-    needsProcessExit or (context.pointerBitWidth != 32 and (intrinsicRuntimeModule >= 0 or (context -> usesReachableOwnedFileRuntime(state))))
+    (emitEntry and context.expectedPathStyle == 1 and context.pointerBitWidth != 32)
+        or needsProcessExit or (context.pointerBitWidth != 32 and (intrinsicRuntimeModule >= 0 or (context -> usesReachableOwnedFileRuntime(state))))
         -> if {
             context.expectedPathStyle == 1 -> if { "declare dllimport void @ExitProcess(i32)" -> println } else { "declare void @exit(i32)" -> println }
         }
@@ -670,9 +667,8 @@ emitCoreRuntimePreamble dropTypeActive: [Int; ~], intrinsicRuntimeModule: Int, r
                 llvmRuntime.emitWindowsMappedBytes(declareMappedCloseHandle, declareMappedMapping)
             } else {
                 not (usesSourceText or (context -> usesReachableProcessRuntime(state)) or (context -> usesReachableOwnedFileRuntime(state))) => declareMappedOpen
-                not (usesSourceText or (context -> diagnostics.usesParallelRuntime) or (context -> diagnostics.usesSocketRuntimeWithReachability(state.frozenReachableFunctions)) or (context -> diagnostics.usesMouseEventsRuntime) or (context -> usesReachableProcessRuntime(state)) or (context -> usesReachableOwnedFileRuntime(state))) => declareMappedClose
                 not usesSourceText => declareMappedPosixMapping
-                llvmRuntime.emitLinuxMappedBytes(declareMappedOpen, declareMappedClose, declareMappedPosixMapping)
+                llvmRuntime.emitLinuxMappedBytes(declareMappedOpen, declareMappedPosixMapping)
             }
         }
     context.pointerBitWidth == 32 and usesSourceText

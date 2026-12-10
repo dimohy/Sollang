@@ -3,6 +3,7 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+. (Join-Path $PSScriptRoot 'linux-stage-runtime-inputs.ps1')
 $contractPath = Join-Path $RepositoryRoot "scripts\contracts\quic-stream-api.json"
 $schemaPath = Join-Path $RepositoryRoot "scripts\contracts\quic-stream-api.schema.json"
 $nativeExactBatchPath = Join-Path $RepositoryRoot "scripts\verify-native-exact-fixture-batch.ps1"
@@ -11,6 +12,7 @@ $stage2VerifierPath = Join-Path $RepositoryRoot "scripts\verify-selfhost-stage2.
 $stage3VerifierPath = Join-Path $RepositoryRoot "scripts\verify-selfhost-stage3.ps1"
 $linuxStage2VerifierPath = Join-Path $RepositoryRoot "scripts\verify-selfhost-stage2-linux.ps1"
 $linuxStage3VerifierPath = Join-Path $RepositoryRoot "scripts\verify-selfhost-stage3-linux.ps1"
+$linuxStageExactPath = Join-Path $RepositoryRoot "scripts\linux-stage-exact-fixtures.ps1"
 $browserStage2VerifierPath = Join-Path $RepositoryRoot "scripts\build-stage2-browser.ps1"
 $windowsQuicVerifierPath = Join-Path $RepositoryRoot "scripts\verify-native-quic-endpoint-ownership.ps1"
 $linuxQuicVerifierPath = Join-Path $RepositoryRoot "scripts\verify-native-quic-endpoint-ownership-linux.ps1"
@@ -75,6 +77,7 @@ foreach ($verifierPath in @(
     $stage3VerifierPath,
     $linuxStage2VerifierPath,
     $linuxStage3VerifierPath,
+    $linuxStageExactPath,
     $browserStage2VerifierPath,
     $windowsQuicVerifierPath,
     $linuxQuicVerifierPath,
@@ -635,15 +638,19 @@ $unidirectionalOwnerFixture = '"1297-quic-unidirectional-stream-owners"'
 $reassemblyFixture = '"1300-quic-bounded-stream-reassembly"'
 $finalSizeFixture = '"1301-quic-reassembly-final-size-rejected"'
 $nativeExactBatchText = [System.IO.File]::ReadAllText($nativeExactBatchPath)
+$linuxStageExactText = [System.IO.File]::ReadAllText($linuxStageExactPath)
 foreach ($gate in @(
     [ordered]@{ Name = "native exact batch"; Path = $nativeExactBatchPath },
     [ordered]@{ Name = "Windows Stage2"; Path = $stage2VerifierPath },
     [ordered]@{ Name = "Windows Stage3"; Path = $stage3VerifierPath },
-    [ordered]@{ Name = "Linux Stage2"; Path = $linuxStage2VerifierPath },
-    [ordered]@{ Name = "Linux Stage3"; Path = $linuxStage3VerifierPath }
+    [ordered]@{ Name = "Linux Stage2"; Path = $linuxStage2VerifierPath; Label = "linux-stage2" },
+    [ordered]@{ Name = "Linux Stage3"; Path = $linuxStage3VerifierPath; Label = "linux-stage3" }
 )) {
     $gateText = [System.IO.File]::ReadAllText($gate.Path)
     $invokesNativeBatch = $gateText.Contains("verify-native-exact-fixture-batch.ps1", [System.StringComparison]::Ordinal)
+    if ($gate.Contains('Label')) {
+        $invokesNativeBatch = Test-LinuxStageExactBatchRoute -StageSource $gateText -RunnerSource $linuxStageExactText -Label $gate.Label
+    }
     if (-not $invokesNativeBatch -and $gate.Name -cne "native exact batch") {
         throw "$($gate.Name) does not invoke the bounded native exact batch"
     }

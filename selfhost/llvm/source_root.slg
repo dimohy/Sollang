@@ -282,23 +282,15 @@ emitDiscoveredAndExplicitProduct paths: move [path.Path; ~], explicitPaths: [Tex
             sources! -> llvm.emitWasmCheckedWithSourcePathsCached(diagnosticPaths!, mappedPaths!, userSourceStart, cache) -> return
         }
         sharedLibrary -> if {
-            sources! -> llvm.emitLibraryCheckedWithSourcePathsCached(diagnosticPaths!, mappedPaths!, userSourceStart, cache, windows, libraryFile, interfaceStage)
+            sources! -> llvm.emitLibraryCheckedWithSourcePathsCached(diagnosticPaths!, mappedPaths!, userSourceStart, cache, target, libraryFile, interfaceStage)
         } else {
             windows -> if {
                 sources! -> llvm.emitCheckedWithSourcePathsCached(diagnosticPaths!, mappedPaths!, userSourceStart, cache)
             } else {
-                sources! -> llvm.emitLinuxCheckedWithSourcePathsCached(diagnosticPaths!, mappedPaths!, userSourceStart, cache)
+                sources! -> llvm.emitLinuxTargetCheckedWithSourcePathsCached(diagnosticPaths!, mappedPaths!, userSourceStart, cache, target == 3)
             }
         }
     }
-}
-
-emitDiscoveredAndExplicitLinuxChecked paths: move [path.Path; ~], explicitPaths: [Text; ~], cache: ref semanticCache.Request -> Int uses Console, File, Process {
-    paths -> emitDiscoveredAndExplicitProduct(explicitPaths, cache, 1, false, "", "")
-}
-
-emitDiscoveredAndExplicitWasmChecked paths: move [path.Path; ~], explicitPaths: [Text; ~], cache: ref semanticCache.Request -> Int uses Console, File, Process {
-    paths -> emitDiscoveredAndExplicitProduct(explicitPaths, cache, 2, false, "", "")
 }
 
 sourceRootExitFailure: -> Unit uses Process {
@@ -323,24 +315,31 @@ public emitCheckedRoot root: move path.Path, explicitStart: UIntSize, target: In
     root -> emitCachedCheckedRoot(explicitStart, target, cache)
 }
 
+# Discover the user's modules without treating them as library declarations.
+public emitCheckedWindowsRoots userRoot: move path.Path, libraryRoot: move path.Path -> Int uses Console, File, Process {
+    userRoot -> sourceRoot.discover -> when {
+        Err(error) {
+            "; sollang source root error: " -> print
+            error -> println
+            1 -> return
+        }
+        Ok(paths) { paths }
+    } => userPaths
+    [Text; ~] => explicitPaths!
+    userPaths -> each source { explicitPaths! -> push(source -> pathText) }
+    semanticCache.disabled() => cache
+    libraryRoot -> sourceRoot.discoverDirect -> emitDiscoveredAndExplicitChecked(explicitPaths!, cache)
+}
+
+
 public emitCachedCheckedRoot root: move path.Path, explicitStart: UIntSize, target: Int, cache: ref semanticCache.Request -> Int uses Console, File, Process {
-    target < 0 or target > 2
+    target < 0 or target > 3
         -> if {
             "; sollang semantic cache target is unsupported" -> println
             1 -> return
         }
-    target == 0 -> if {
-        explicitStart -> collectExplicitPaths => explicitPaths
-        root -> sourceRoot.discoverDirect -> emitDiscoveredAndExplicitChecked(explicitPaths, cache)
-    } else {
-        target == 1 -> if {
-            explicitStart -> collectExplicitPaths => explicitPaths
-            root -> sourceRoot.discoverDirect -> emitDiscoveredAndExplicitLinuxChecked(explicitPaths, cache)
-        } else {
-            explicitStart -> collectExplicitPaths => explicitPaths
-            root -> sourceRoot.discoverDirect -> emitDiscoveredAndExplicitWasmChecked(explicitPaths, cache)
-        }
-    }
+    explicitStart -> collectExplicitPaths => explicitPaths
+    root -> sourceRoot.discoverDirect -> emitDiscoveredAndExplicitProduct(explicitPaths, cache, target, false, "", "")
 }
 
 public emitLinuxCheckedRoot root: move path.Path -> Unit uses Console, File, Process {
@@ -368,8 +367,8 @@ public emitWasmCheckedRoot root: move path.Path -> Unit uses Console, File, Proc
 }
 
 public emitCachedLibraryCheckedRoot root: move path.Path, explicitStart: UIntSize, target: Int, cache: ref semanticCache.Request, libraryFile: Text, interfaceStage: Text -> Int uses Console, File, Process {
-    target != 0 and target != 1 -> if {
-        "; sollang source root error: shared libraries require windows-x64 or linux-x64" -> println
+    target != 0 and target != 1 and target != 3 -> if {
+        "; sollang source root error: shared libraries require windows-x64, linux-x64, or linux-arm64" -> println
         1 -> return
     }
     explicitStart -> collectExplicitPaths => explicitPaths

@@ -1022,7 +1022,7 @@ emitSocketEndpointFromDescriptor callIndex: Int, endpointTypeId: Int, context: r
 
 emitSocketCall request: SocketCallRequest, context: ref emitterContext.EmitContext, state: ref CoreEmitterState -> Unit uses Console, Process {
     context.ir[request.callIndex] => call
-    call.opcode == -272 or call.opcode == -287 or call.opcode == -290 or call.opcode == -291 or call.opcode == -292 or call.opcode == -302
+    call.opcode -> typedIr.isSocketMutableBorrowOpcode
         -> if {
             call.operand0 -> emitMutableBorrowArgumentValues(request.callIndex, request.ownerIndex, 0, context, state)
         }
@@ -1852,7 +1852,16 @@ emitSocketResultCall request: SocketCallRequest, context: ref emitterContext.Emi
         "" -> println
         firstValue -> effectiveTypeId(context, state) => socketEndpointType
         request.callIndex -> emitSocketEndpointDescriptor(socketEndpointType, context, state)
-        "  %v$(request.callIndex -> valueNameId(state))_socket_raw = call %sollang.socket_result @sollang_platform_socket_connect(ptr %v$(request.callIndex -> valueNameId(state))_socket_endpoint_descriptor)" -> println
+        secondArgumentIndex! >= 0 -> if {
+            "  %v$(request.callIndex -> valueNameId(state))_connect_millis = extractvalue " -> print
+            context.ir[secondArgumentIndex!] -> writeIrType(context, state)
+            " " -> print
+            secondArgumentIndex! -> writeValue(request.ownerIndex, context, state)
+            ", 0" -> println
+            "  %v$(request.callIndex -> valueNameId(state))_socket_raw = call %sollang.socket_result @sollang_platform_socket_connect_within(ptr %v$(request.callIndex -> valueNameId(state))_socket_endpoint_descriptor, i64 %v$(request.callIndex -> valueNameId(state))_connect_millis)" -> println
+        } else {
+            "  %v$(request.callIndex -> valueNameId(state))_socket_raw = call %sollang.socket_result @sollang_platform_socket_connect(ptr %v$(request.callIndex -> valueNameId(state))_socket_endpoint_descriptor)" -> println
+        }
     }
     # receive/send/sendText all begin with an owned stream handle.
     (call.opcode <= -261 and call.opcode >= -263)
@@ -2505,6 +2514,7 @@ emitAsyncFileScalarCall request: FileCallRequest, context: ref emitterContext.Em
             return
         }
     call.opcode == typedIr.asyncFileWriteOpcode() => writing
+    call.opcode == typedIr.asyncFileSyncOpcode() => syncing
     -1 => scalarTypeId!
     -1 => scalarValueIndex!
     -1 => scalarOffsetIndex!
@@ -2530,7 +2540,8 @@ emitAsyncFileScalarCall request: FileCallRequest, context: ref emitterContext.Em
         valueArgument! -> aggregateValueIndex(context, state) => scalarValueIndex!
         offsetArgument! -> aggregateValueIndex(context, state) => scalarOffsetIndex!
         context.ir[scalarValueIndex!] -> effectiveTypeId(context, state) => scalarTypeId!
-    } else {
+    }
+    not writing and not syncing -> if {
         context.types[call.typeId].first => optionTypeId
         optionTypeId < 0 or optionTypeId >= (context.types -> len)
             -> if {
@@ -2539,12 +2550,12 @@ emitAsyncFileScalarCall request: FileCallRequest, context: ref emitterContext.Em
             }
         context.types[optionTypeId].first => scalarTypeId!
     }
-    scalarTypeId! < 0 or scalarTypeId! >= (context.typeSizes -> len)
+    not syncing and (scalarTypeId! < 0 or scalarTypeId! >= (context.typeSizes -> len))
         -> if {
             "sollang compiler verification failure V008: async file scalar type missing (call $(request.callIndex), result $(call.typeId), scalar $(scalarTypeId!))" -> runtime.eprintln
             return
         }
-    context.typeSizes[scalarTypeId!] => scalarSize
+    syncing -> if { 0 } else { context.typeSizes[scalarTypeId!] } => scalarSize
     context.typeSizes[call.typeId] => resultSize
     resultSize -> runtimeTaskContextSize(context, state) => allocationSize
     "  %v$(request.callIndex -> valueNameId(state))_file_async_context = call ptr @sollang_alloc(i64 $allocationSize)" -> println
@@ -2572,10 +2583,13 @@ emitAsyncFileScalarCall request: FileCallRequest, context: ref emitterContext.Em
         " " -> print
         scalarValueIndex! -> writeValue(request.ownerIndex, context, state)
         ", ptr %v$(request.callIndex -> valueNameId(state))_file_async_data_slot, align $(context.typeAligns[scalarTypeId!])" -> println
-        "  %v$(request.callIndex -> valueNameId(state))_file_async_operation_slot = getelementptr %sollang.task_control, ptr %v$(request.callIndex -> valueNameId(state))_file_async_handle, i32 0, i32 20" -> println
-        "  store i32 1, ptr %v$(request.callIndex -> valueNameId(state))_file_async_operation_slot, align 4" -> println
     }
-    call.opcode == -320 or writing -> if {
+    writing or syncing -> if {
+        syncing -> if { 2 } else { 1 } => operation
+        "  %v$(request.callIndex -> valueNameId(state))_file_async_operation_slot = getelementptr %sollang.task_control, ptr %v$(request.callIndex -> valueNameId(state))_file_async_handle, i32 0, i32 20" -> println
+        "  store i32 $operation, ptr %v$(request.callIndex -> valueNameId(state))_file_async_operation_slot, align 4" -> println
+    }
+    call.opcode == -320 or writing or syncing -> if {
         call.operand0 -> aggregateValueIndex(context, state) => receiverIndex
         receiverIndex < 0 or receiverIndex >= (context.ir -> len)
             -> if {
@@ -2608,18 +2622,20 @@ emitAsyncFileScalarCall request: FileCallRequest, context: ref emitterContext.Em
         "  %v$(request.callIndex -> valueNameId(state))_file_async_owned_handle = call i64 @sollang_platform_duplicate_owned_file(i64 %v$(request.callIndex -> valueNameId(state))_file_async_source_handle)" -> println
         "  %v$(request.callIndex -> valueNameId(state))_file_async_handle_slot = getelementptr %sollang.task_control, ptr %v$(request.callIndex -> valueNameId(state))_file_async_handle, i32 0, i32 17" -> println
         "  store i64 %v$(request.callIndex -> valueNameId(state))_file_async_owned_handle, ptr %v$(request.callIndex -> valueNameId(state))_file_async_handle_slot, align 8" -> println
-        call.operand1 => offsetIndex!
-        writing -> if { scalarOffsetIndex! => offsetIndex! }
-        offsetIndex! < 0 or offsetIndex! >= (context.ir -> len)
-            -> if {
-                "sollang compiler verification failure V008: async file offset missing (call $(request.callIndex), ast $(call.astNode))" -> runtime.eprintln
-                return
-            }
-        offsetIndex! -> aggregateValueIndex(context, state) => offsetValue
-        "  %v$(request.callIndex -> valueNameId(state))_file_async_offset_slot = getelementptr %sollang.task_control, ptr %v$(request.callIndex -> valueNameId(state))_file_async_handle, i32 0, i32 18" -> println
-        "  store i64 " -> print
-        offsetValue -> writeValue(request.ownerIndex, context, state)
-        ", ptr %v$(request.callIndex -> valueNameId(state))_file_async_offset_slot, align 8" -> println
+        not syncing -> if {
+            call.operand1 => offsetIndex!
+            writing -> if { scalarOffsetIndex! => offsetIndex! }
+            offsetIndex! < 0 or offsetIndex! >= (context.ir -> len)
+                -> if {
+                    "sollang compiler verification failure V008: async file offset missing (call $(request.callIndex), ast $(call.astNode))" -> runtime.eprintln
+                    return
+                }
+            offsetIndex! -> aggregateValueIndex(context, state) => offsetValue
+            "  %v$(request.callIndex -> valueNameId(state))_file_async_offset_slot = getelementptr %sollang.task_control, ptr %v$(request.callIndex -> valueNameId(state))_file_async_handle, i32 0, i32 18" -> println
+            "  store i64 " -> print
+            offsetValue -> writeValue(request.ownerIndex, context, state)
+            ", ptr %v$(request.callIndex -> valueNameId(state))_file_async_offset_slot, align 8" -> println
+        }
         "  %v$(request.callIndex -> valueNameId(state))_file_async_explicit_slot = getelementptr %sollang.task_control, ptr %v$(request.callIndex -> valueNameId(state))_file_async_handle, i32 0, i32 19" -> println
         "  store i32 1, ptr %v$(request.callIndex -> valueNameId(state))_file_async_explicit_slot, align 4" -> println
     }

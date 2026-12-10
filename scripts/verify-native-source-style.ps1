@@ -40,35 +40,22 @@ $cases = @(
     }
 )
 
-$temporaryRoot = Join-Path $repoRoot "artifacts\native-source-style"
-[System.IO.Directory]::CreateDirectory($temporaryRoot) | Out-Null
+$stdlibRoot = Join-Path $repoRoot 'stdlib'
 foreach ($case in $cases) {
     $source = Join-Path $repoRoot "examples\regression\$($case.Name).slg"
-    $output = Join-Path $temporaryRoot "$($case.Name).ll"
-    $errorOutput = Join-Path $temporaryRoot "$($case.Name).stderr.txt"
-    try {
-        $process = Start-Process `
-            -FilePath $Compiler `
-            -ArgumentList @("windows", $source) `
-            -RedirectStandardOutput $output `
-            -RedirectStandardError $errorOutput `
-            -PassThru `
-            -WindowStyle Hidden
-        Wait-VerificationProcess $process "$($case.Name) native source-style analysis"
-        if ($process.ExitCode -ne 0) {
-            $details = [System.IO.File]::ReadAllText($errorOutput)
-            throw "$($case.Name) exited $($process.ExitCode): $details"
-        }
-        $stderr = [System.IO.File]::ReadAllText($errorOutput).Replace("`r`n", "`n").Trim()
-        $expected = [string]$case.Expected
-        if (-not $stderr.Equals($expected, [System.StringComparison]::Ordinal)) {
-            throw "$($case.Name) stderr mismatch.`nexpected:`n$expected`nactual:`n$stderr"
-        }
-        Write-Host "[native source style] PASS $($case.Name)"
-    } finally {
-        if (Test-Path -LiteralPath $output) { Remove-Item -LiteralPath $output -Force }
-        if (Test-Path -LiteralPath $errorOutput) { Remove-Item -LiteralPath $errorOutput -Force }
+    $process = Invoke-VerificationProcessCapture `
+        -FilePath $Compiler `
+        -ArgumentList @('windows-stdlib', $stdlibRoot, $source) `
+        -Description "$($case.Name) native source-style analysis"
+    if ($process.ExitCode -ne 0) {
+        throw "$($case.Name) exited $($process.ExitCode): $($process.Stderr)$($process.Stdout)"
     }
+    $stderr = $process.Stderr.Replace("`r`n", "`n").Trim()
+    $expected = [string]$case.Expected
+    if (-not $stderr.Equals($expected, [System.StringComparison]::Ordinal)) {
+        throw "$($case.Name) stderr mismatch.`nexpected:`n$expected`nactual:`n$stderr"
+    }
+    Write-Host "[native source style] PASS $($case.Name)"
 }
 
 Write-Host "[native source style] PASS N001/N002 positive and negative controls."

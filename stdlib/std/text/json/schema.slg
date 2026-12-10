@@ -1,0 +1,204 @@
+namespace std.text.json.schema
+
+import std.text.json as json
+
+public enum UnknownMembers {
+    Reject
+    Skip
+}
+
+public enum Error {
+    InvalidSchema
+    WrongRoot
+    InvalidMember
+    ScratchSize
+    MissingRequired
+    DuplicateField
+    UnknownField
+    NonCanonicalOrder
+    WrongKind
+    UnknownEnumTag
+    OwnedByteLimitExceeded
+    WriteFailure(json.Error)
+}
+
+public struct Field {
+    public name: Text
+    public kind: json.ValueKind
+    public required: Bool
+    public enumTags: [Text; ~]
+}
+
+public struct ObjectSchema {
+    fields: [Field; ~]
+    unknownMembers: UnknownMembers
+}
+
+sameText left: Text, right: Text -> Bool {
+    (left -> len) == (right -> len) -> unless { false -> return }
+    UIntSize(0) => index!
+    index! < (left -> len) -> while {
+        (left -> byte(index!)) == (right -> byte(index!))
+            -> unless { false -> return }
+        index! + 1 => index!
+    }
+    true
+}
+
+matchesName bytes: ref [UInt8; ~], name: Text -> Bool {
+    UIntSize(bytes -> len) == (name -> len) -> unless { false -> return }
+    0 => index!
+    index! < (bytes -> len) -> while {
+        bytes[index!] == (name -> byte(UIntSize(index!)))
+            -> unless { false -> return }
+        index! + 1 => index!
+    }
+    true
+}
+
+kindNumber kind: json.ValueKind -> Int {
+    kind -> when {
+        Null { 0 }
+        Boolean { 1 }
+        Number { 2 }
+        String { 3 }
+        Array { 4 }
+        Object { 5 }
+    }
+}
+
+distinctTags tags: ref [Text; ~] -> Bool {
+    0 => right!
+    right! < (tags -> len) -> while {
+        0 => left!
+        left! < right! -> while {
+            sameText(tags[left!], tags[right!]) -> if { false -> return }
+            left! + 1 => left!
+        }
+        right! + 1 => right!
+    }
+    true
+}
+
+public objectSchema fields: move [Field; ~], unknownMembers: UnknownMembers -> Result<ObjectSchema, Error> {
+    0 => index!
+    index! < (fields -> len) -> while {
+        ((fields[index!].enumTags -> len) == 0 or kindNumber(fields[index!].kind) == 3)
+            and distinctTags(fields[index!].enumTags)
+            -> unless { Result<ObjectSchema, Error>.Err(Error.InvalidSchema) -> return }
+        0 => earlier!
+        earlier! < index! -> while {
+            sameText(fields[earlier!].name, fields[index!].name)
+                -> if { Result<ObjectSchema, Error>.Err(Error.InvalidSchema) -> return }
+            earlier! + 1 => earlier!
+        }
+        index! + 1 => index!
+    }
+    Result<ObjectSchema, Error>.Ok(ObjectSchema {
+        fields: fields
+        unknownMembers: unknownMembers
+    })
+}
+
+findField fields: ref [Field; ~], name: ref [UInt8; ~] -> Int {
+    0 => index!
+    index! < (fields -> len) -> while {
+        name -> matchesName(fields[index!].name) -> if { index! -> return }
+        index! + 1 => index!
+    }
+    -1
+}
+
+fieldBytes field: ref Field, value: ref json.Value -> Result<Int, Error> {
+    kindNumber(field.kind) == kindNumber(value.kind)
+        -> unless { Result<Int, Error>.Err(Error.WrongKind) -> return }
+    (field.enumTags -> len) > 0 -> if {
+        0 => index!
+        index! < (field.enumTags -> len) -> while {
+            value.bytes -> matchesName(field.enumTags[index!])
+                -> if { Result<Int, Error>.Ok(0) -> return }
+            index! + 1 => index!
+        }
+        Result<Int, Error>.Err(Error.UnknownEnumTag) -> return
+    }
+    Result<Int, Error>.Ok(value.bytes -> len)
+}
+
+impl ObjectSchema {
+    public fieldCount: self -> Int => self.fields -> len
+
+    # The caller owns the scratch slots. Only a successful call authorizes using
+    # their indices. A missing optional field is -1; its default belongs to the
+    # caller's nominal type. No JSON payload is allocated or copied here.
+    public bind: self, value: ref json.Document, slots: mut [Int; ~], maxOwnedBytes: Int -> Result<Unit, Error> {
+        self -> bindObject(value, slots, maxOwnedBytes, false)
+    }
+
+    # A nominal encoder stages its fields in schema order before calling write.
+    # The JSON writer remains the authority for model, depth, and output limits.
+    public write: self, value: ref json.Document, slots: mut [Int; ~], output: mut json.Writer, maxStagingBytes: Int -> Result<Unit, Error> {
+        self -> bindObject(value, slots, maxStagingBytes, true)?
+        output -> documentWithin(value, maxStagingBytes) -> when {
+            Ok(_) { Result<Unit, Error>.Ok }
+            Err(error) { Result<Unit, Error>.Err(Error.WriteFailure(error)) }
+        }
+    }
+
+    bindObject: self, value: ref json.Document, slots: mut [Int; ~], maxOwnedBytes: Int, strictOrder: Bool -> Result<Unit, Error> {
+        (slots -> len) == (self.fields -> len)
+            -> unless { Result<Unit, Error>.Err(Error.ScratchSize) -> return }
+        maxOwnedBytes >= 0
+            -> unless { Result<Unit, Error>.Err(Error.OwnedByteLimitExceeded) -> return }
+        value.root >= 0 and value.root < (value.values -> len)
+            -> unless { Result<Unit, Error>.Err(Error.WrongRoot) -> return }
+        value.values[value.root].kind -> when {
+            Object { }
+            else { Result<Unit, Error>.Err(Error.WrongRoot) -> return }
+        }
+        0 => field!
+        field! < (slots -> len) -> while {
+            -1 => slots[field!]
+            field! + 1 => field!
+        }
+        0 => member!
+        -1 => lastField!
+        member! < (value.values[value.root].members -> len)
+            -> while {
+                value.values[value.root].members[member!].value => child
+                child >= 0 and child < (value.values -> len) and child != value.root
+                    -> unless { Result<Unit, Error>.Err(Error.InvalidMember) -> return }
+                self.fields -> findField(value.values[value.root].members[member!].name) => index
+                index >= 0 -> if {
+                    slots[index] < 0
+                        -> unless { Result<Unit, Error>.Err(Error.DuplicateField) -> return }
+                    strictOrder and index <= lastField!
+                        -> if { Result<Unit, Error>.Err(Error.NonCanonicalOrder) -> return }
+                    index => lastField!
+                    child => slots[index]
+                } else {
+                    strictOrder -> if { Result<Unit, Error>.Err(Error.UnknownField) -> return }
+                    self.unknownMembers -> when {
+                        Reject { Result<Unit, Error>.Err(Error.UnknownField) -> return }
+                        Skip { }
+                    }
+                }
+                member! + 1 => member!
+            }
+        0 => used!
+        0 => index!
+        index! < (slots -> len) -> while {
+            slots[index!] => child
+            child >= 0 -> if {
+                self.fields[index!] -> fieldBytes(value.values[child])? => bytes
+                bytes <= maxOwnedBytes - used!
+                    -> unless { Result<Unit, Error>.Err(Error.OwnedByteLimitExceeded) -> return }
+                used! + bytes => used!
+            } else {
+                self.fields[index!].required
+                    -> if { Result<Unit, Error>.Err(Error.MissingRequired) -> return }
+            }
+            index! + 1 => index!
+        }
+        Result<Unit, Error>.Ok
+    }
+}

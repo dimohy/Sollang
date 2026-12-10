@@ -2407,7 +2407,12 @@ internal static class ParserEmitter
         builder.AppendLine("                Expect(TokenKind.RightParen);");
         builder.AppendLine("            }");
         builder.AppendLine("            targets ??= [];");
-        builder.AppendLine("            targets.Add(new FlowTarget(path, arguments, usesCallSyntax, typeArgument, compileTimeValueArgument, target.Line, target.Column, GetOpenImportCandidates(path), target.ByteOffset) { SourceLine = target.SourceLine, SourceColumn = target.SourceColumn });");
+        builder.AppendLine("            targets.Add(new FlowTarget(path, arguments, usesCallSyntax, typeArgument, compileTimeValueArgument, target.Line, target.Column, GetOpenImportCandidates(path), target.ByteOffset)");
+        builder.AppendLine("            {");
+        builder.AppendLine("                SourceLine = target.SourceLine,");
+        builder.AppendLine("                SourceColumn = target.SourceColumn,");
+        builder.AppendLine("                PropagatesResult = Check(TokenKind.Question)");
+        builder.AppendLine("            });");
         builder.AppendLine("        }");
         builder.AppendLine();
         builder.AppendLine("        expression = BuildFlowExpression(expression, targets);");

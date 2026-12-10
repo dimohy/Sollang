@@ -205,7 +205,7 @@ internal sealed record CliOptions(
         target switch
         {
             CompilationTarget.WindowsX64 => Path.ChangeExtension(source, ".exe"),
-            CompilationTarget.LinuxX64 => Path.Combine(
+            CompilationTarget.LinuxX64 or CompilationTarget.LinuxArm64 => Path.Combine(
                 Path.GetDirectoryName(source) ?? Directory.GetCurrentDirectory(),
                 Path.GetFileNameWithoutExtension(source)),
             CompilationTarget.Wasm32Browser => Path.ChangeExtension(source, ".wasm"),
@@ -237,7 +237,7 @@ internal sealed record CliOptions(
             : target switch
     {
         CompilationTarget.WindowsX64 => productName + ".exe",
-        CompilationTarget.LinuxX64 => productName,
+        CompilationTarget.LinuxX64 or CompilationTarget.LinuxArm64 => productName,
         CompilationTarget.Wasm32Browser => productName + ".wasm",
         _ => throw new SollangException($"unsupported target '{target}'")
     };
@@ -248,7 +248,7 @@ internal sealed record CliOptions(
         CompilationTarget target) => target switch
     {
         CompilationTarget.WindowsX64 => Path.Combine(directory, name + ".dll"),
-        CompilationTarget.LinuxX64 => Path.Combine(directory, "lib" + name + ".so"),
+        CompilationTarget.LinuxX64 or CompilationTarget.LinuxArm64 => Path.Combine(directory, "lib" + name + ".so"),
         _ => throw new SollangException($"shared libraries are unsupported for target '{target}'")
     };
 
@@ -260,19 +260,20 @@ internal sealed record CliOptions(
         {
             throw new SollangException("a windows-x64 library output must end with '.dll'");
         }
-        if (target == CompilationTarget.LinuxX64
+        if (target.IsLinux()
             && (!fileName.StartsWith("lib", StringComparison.Ordinal)
                 || !fileName.EndsWith(".so", StringComparison.Ordinal)))
         {
             throw new SollangException(
-                "a linux-x64 library output must use the conventional 'lib<name>.so' form");
+                $"a {TargetName(target)} library output must use the conventional 'lib<name>.so' form");
         }
     }
 
-    private static string TargetName(CompilationTarget target) => target switch
+    internal static string TargetName(CompilationTarget target) => target switch
     {
         CompilationTarget.WindowsX64 => "windows-x64",
         CompilationTarget.LinuxX64 => "linux-x64",
+        CompilationTarget.LinuxArm64 => "linux-arm64",
         CompilationTarget.Wasm32Browser => "wasm32-browser",
         _ => throw new SollangException($"unsupported target '{target}'")
     };
@@ -280,7 +281,7 @@ internal sealed record CliOptions(
     private const string Usage =
         "usage: sollang build [<source.slg> ... | --project <sollang.project|directory> "
         + "| --workspace <sollang.workspace|directory> --package <name>] [--product <name>] "
-        + "[-o <output>] [--target windows-x64|linux-x64|wasm32-browser] "
+        + "[-o <output>] [--target windows-x64|linux-x64|linux-arm64|wasm32-browser] "
         + "[--library] [--llvm <dir>] [--jobs <positive-integer>] [-O0|-O1|-O2|-O3] [--keep-temps] [--locked]";
 
     private static CompilationTarget ParseTarget(string value)
@@ -289,6 +290,7 @@ internal sealed record CliOptions(
         {
             "windows-x64" => CompilationTarget.WindowsX64,
             "linux-x64" => CompilationTarget.LinuxX64,
+            "linux-arm64" => CompilationTarget.LinuxArm64,
             "wasm32-browser" => CompilationTarget.Wasm32Browser,
             _ => throw new SollangException($"unknown target '{value}'")
         };

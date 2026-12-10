@@ -285,18 +285,49 @@ define i32 @main() {{
 '''
 
 
+def selected_modules(platform, windows, linux):
+    supplied = {'windows': windows, 'linux': linux}
+    selected = ('windows', 'linux') if platform == 'all' else (platform,)
+    if any(name not in supplied for name in selected):
+        raise ValueError('UNSUPPORTED_PLATFORM: ' + platform)
+    for name in selected:
+        if supplied[name] is None:
+            raise ValueError('PUBLIC_MODULE_REQUIRED: ' + name)
+    for name, path in supplied.items():
+        if name not in selected and path is not None:
+            raise ValueError('UNSELECTED_PUBLIC_MODULE: ' + name)
+    return {name: supplied[name].resolve() for name in selected}
+
+
+def lifecycle_cases(modules):
+    cases = []
+    for platform, module in modules.items():
+        for closed in [False, True]:
+            for retirement in [False, True]:
+                name = platform + '-' + ('closed' if closed else 'value') + ('-cancel-at-return' if retirement else '-normal')
+                cases.append((name, mouse_module(module, platform, closed, retirement)))
+        for cancel_only in [False, True]:
+            cases.append((platform + '-join-' + ('cancel' if cancel_only else 'destroy'), join_module(module, cancel_only)))
+    return cases
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--proof', type=Path, required=True)
-    parser.add_argument('--windows-module', type=Path, required=True)
-    parser.add_argument('--linux-module', type=Path, required=True)
+    parser.add_argument('--platform', choices=['all', 'windows', 'linux'], default='all',
+                        help='Run both platforms by default, or explicitly select one.')
+    parser.add_argument('--windows-module', type=Path)
+    parser.add_argument('--linux-module', type=Path)
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--reusable-directory', type=Path, action='append',
                         help='Explicit reusable compiler products for the artifact lifecycle contract.')
     parser.add_argument('--expect', choices=['pass', 'reproduce'], required=True)
     args = parser.parse_args()
     repo = Path(__file__).resolve().parent.parent
-    modules = {platform: path.resolve() for platform, path in [('windows', args.windows_module), ('linux', args.linux_module)]}
+    try:
+        modules = selected_modules(args.platform, args.windows_module, args.linux_module)
+    except ValueError as error:
+        parser.error(str(error))
     proof = json.loads(args.proof.read_text(encoding='utf-8-sig'))
     if proof.get('status') != 'passed' or not proof.get('inputsStable') or not proof.get('processesStopped'):
         raise ValueError('SUCCESSFUL_STABLE_PUBLIC_BUILD_REQUIRED')
@@ -308,18 +339,12 @@ def main():
     pins = {str(path): sha(path) for path in inputs}
     # Construct every case before any process starts: unsupported emitted shapes
     # fail before compilation or runtime cost.
-    cases = []
-    for platform, path in modules.items():
-        module = path.read_text(encoding='utf-8-sig')
-        for closed in [False, True]:
-            for retirement in [False, True]:
-                name = platform + '-' + ('closed' if closed else 'value') + ('-cancel-at-return' if retirement else '-normal')
-                cases.append((name, mouse_module(module, platform, closed, retirement)))
-        for cancel_only in [False, True]:
-            cases.append((platform + '-join-' + ('cancel' if cancel_only else 'destroy'), join_module(module, cancel_only)))
+    cases = lifecycle_cases({platform: path.read_text(encoding='utf-8-sig')
+                             for platform, path in modules.items()})
     initialize_output(repo, args.output, reusable_directories=args.reusable_directory)
     args.output.mkdir(exist_ok=False)
-    result = dict(schemaVersion=1, status='running', inputHashes=pins, completed=0, total=len(cases), cases=[], scope=__doc__.strip())
+    result = dict(schemaVersion=1, status='running', inputHashes=pins, completed=0, total=len(cases), cases=[],
+                  platforms=list(modules), scope=__doc__.strip())
     execution = VerificationExecution(repo, args.output, result, lambda: all(sha(path) == expected for path, expected in pins.items()), sha)
     error = None
     try:

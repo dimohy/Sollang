@@ -30,6 +30,7 @@ $x01ReactorExpectedPath = Join-Path $root 'scripts/probes/socket-completion/x01-
 $x01StreamSource = Join-Path $root 'scripts/probes/socket-completion/x01-register-stream-reuse.slg'
 $x01StreamExpectedPath = Join-Path $root 'scripts/probes/socket-completion/x01-register-stream-reuse.stderr.contains.txt'
 $x02Source = Join-Path $root 'scripts/probes/socket-completion/x02-vacant-recycle-rejected.slg'
+$x02ExpectedPath = Join-Path $root 'scripts/probes/socket-completion/x02-vacant-recycle-rejected.stdout.txt'
 $w01Source = Join-Path $root 'scripts/probes/socket-completion/w01-create-capacity.slg'
 $w01Verifier = Join-Path $root 'scripts/verify-socket-completion-w01.ps1'
 $w01ResultSchema = Join-Path $root 'scripts/contracts/socket-completion-w01-result.schema.json'
@@ -96,7 +97,7 @@ $expectedImplemented = @('W01', 'W02', 'W03', 'W04', 'W05', 'W06', 'W07', 'L01',
 $inputPaths = [ordered]@{
     compiler = $compiler; contract = $contractPath; resultSchema = $resultSchema
     b01Source = $b01Source; b01Expected = $b01ExpectedPath
-    x01Source = $x01Source; x01Expected = $x01ExpectedPath; x02Source = $x02Source
+    x01Source = $x01Source; x01Expected = $x01ExpectedPath; x02Source = $x02Source; x02Expected = $x02ExpectedPath
     x01ReactorSource = $x01ReactorSource; x01ReactorExpected = $x01ReactorExpectedPath
     x01StreamSource = $x01StreamSource; x01StreamExpected = $x01StreamExpectedPath
     w01Source = $w01Source; w01Verifier = $w01Verifier; w01ResultSchema = $w01ResultSchema
@@ -150,7 +151,7 @@ function Invoke-PositiveProbe([string]$CaseId, [string]$Source, [string]$Expecte
     $compileExit = $LASTEXITCODE
     $nativeExit = $null; $stdout = @(); $llvmExit = $null; $closureExit = $null; $llvmHash = $null; $outputHash = $null
     if ($compileExit -eq 0) {
-        $llvmPath = [IO.Path]::ChangeExtension($nativePath, '.ll')
+        $llvmPath = $nativePath + '.ll'
         $bitcodePath = [IO.Path]::ChangeExtension($nativePath, '.bc')
         & $llvmAs $llvmPath -o $bitcodePath 2>&1 | Out-Null
         $llvmExit = $LASTEXITCODE
@@ -175,7 +176,7 @@ $browserExit = $LASTEXITCODE
 $browserText = $browserLog -join "`n"
 $browserExpected = [IO.File]::ReadAllText($b01ExpectedPath).Trim()
 $browserDiagnosticOk = $browserExit -ne 0 -and $browserText.Contains($browserExpected, [StringComparison]::Ordinal)
-$browserArtifacts = @($browserOutput, [IO.Path]::ChangeExtension($browserOutput, '.ll'), [IO.Path]::ChangeExtension($browserOutput, '.bc'))
+$browserArtifacts = @($browserOutput, ($browserOutput + '.ll'), [IO.Path]::ChangeExtension($browserOutput, '.bc'))
 $browserFallbackOk = @($browserArtifacts | Where-Object { Test-Path -LiteralPath $_ }).Count -eq 0 -and
     -not $browserText.Contains('fallback', [StringComparison]::OrdinalIgnoreCase) -and -not $browserText.Contains('poll(', [StringComparison]::Ordinal)
 if (-not $browserDiagnosticOk) { Add-Failure 'B01' }
@@ -190,7 +191,7 @@ foreach ($caseId in @('B01', 'B02')) {
 
 function Invoke-NegativeProbe([string]$CaseId, [string]$Label, [string]$Source, [string]$ExpectedPath) {
     $nativePath = Join-Path $output ($Label + '.exe')
-    $llvmPath = [IO.Path]::ChangeExtension($nativePath, '.ll')
+    $llvmPath = $nativePath + '.ll'
     Remove-Item -LiteralPath $nativePath, $llvmPath -ErrorAction SilentlyContinue
     $log = @(& dotnet $compiler build $Source -o $nativePath --target windows-x64 --llvm $llvmRoot --keep-temps -O0 2>&1 | ForEach-Object ToString)
     $exit = $LASTEXITCODE
@@ -208,7 +209,7 @@ Invoke-NegativeProbe 'X01' 'x01-slot' $x01Source $x01ExpectedPath
 Invoke-NegativeProbe 'X01' 'x01-reactor' $x01ReactorSource $x01ReactorExpectedPath
 Invoke-NegativeProbe 'X01' 'x01-stream' $x01StreamSource $x01StreamExpectedPath
 
-Invoke-PositiveProbe 'X02' $x02Source 'invalid=true,code=0,len=2,first=7'
+Invoke-PositiveProbe 'X02' $x02Source (Get-Content -LiteralPath $x02ExpectedPath -Raw).Trim()
 
 $w01Output = Join-Path $output 'w01'
 & $w01Verifier -Compiler $compiler -OutputDirectory $w01Output 6>&1 | Out-Null
@@ -218,7 +219,7 @@ $w01Result = if (Test-Path -LiteralPath $w01ResultPath -PathType Leaf) {
     [IO.File]::ReadAllText($w01ResultPath) | ConvertFrom-Json
 } else { $null }
 if ($w01Exit -ne 0 -or $null -eq $w01Result -or $w01Result.status -cne 'passed') { Add-Failure 'W01' }
-$w01Llvm = Join-Path $w01Output 'w01.ll'
+$w01Llvm = Join-Path $w01Output 'w01.exe.ll'
 $w01Exe = Join-Path $w01Output 'w01.exe'
 $probeResults.Add([ordered]@{
     caseId = 'W01'; source = 'scripts/probes/socket-completion/w01-create-capacity.slg'; sourceSha256 = (Get-FileHash $w01Source -Algorithm SHA256).Hash
@@ -393,7 +394,7 @@ $w07Ok = $w07Exit -eq 0 -and $w07SchemaOk -and $null -ne $w07Result -and
     $w07Result.inputStable -eq $true -and @($w07Result.inputDrift).Count -eq 0 -and
     @($w07Result.orphanProcessIds).Count -eq 0 -and $w07Result.run.peerObservedEof -eq $true
 if (-not $w07Ok) { Add-Failure 'W07' }
-$w07Llvm = Join-Path $w07Output 'w07.ll'
+$w07Llvm = Join-Path $w07Output 'w07.exe.ll'
 $w07Exe = Join-Path $w07Output 'w07.exe'
 $probeResults.Add([ordered]@{
     caseId = 'W07'; source = 'scripts/probes/socket-completion/w07-task-cancel.slg'; sourceSha256 = (Get-FileHash $w07Source -Algorithm SHA256).Hash
@@ -444,7 +445,7 @@ $w04Ok = $w04Exit -eq 0 -and $w04SchemaOk -and $null -ne $w04Result -and
     $w04Result.inputStable -eq $true -and @($w04Result.inputDrift).Count -eq 0 -and
     @($w04Result.orphanProcessIds).Count -eq 0
 if (-not $w04Ok) { Add-Failure 'W04' }
-$w04Llvm = Join-Path $w04Output 'w04.ll'
+$w04Llvm = Join-Path $w04Output 'w04.exe.ll'
 $w04Exe = Join-Path $w04Output 'w04.exe'
 $w04Stdout = if ($null -eq $w04Result) { , [string[]]@() } else { , [string[]]@($w04Result.stdout) }
 $probeResults.Add([ordered]@{
@@ -470,7 +471,7 @@ $w05Ok = $w05Exit -eq 0 -and $w05SchemaOk -and $null -ne $w05Result -and
     $w05Result.inputStable -eq $true -and @($w05Result.inputDrift).Count -eq 0 -and
     @($w05Result.orphanProcessIds).Count -eq 0
 if (-not $w05Ok) { Add-Failure 'W05' }
-$w05Llvm = Join-Path $w05Output 'w05.ll'
+$w05Llvm = Join-Path $w05Output 'w05.exe.ll'
 $w05Exe = Join-Path $w05Output 'w05.exe'
 $probeResults.Add([ordered]@{
     caseId = 'W05'; source = 'scripts/probes/socket-completion/w05-pending-reset.slg'; sourceSha256 = (Get-FileHash $w05Source -Algorithm SHA256).Hash
@@ -495,7 +496,7 @@ $w06Ok = $w06Exit -eq 0 -and $w06SchemaOk -and $null -ne $w06Result -and
     $w06Result.inputStable -eq $true -and @($w06Result.inputDrift).Count -eq 0 -and
     @($w06Result.orphanProcessIds).Count -eq 0 -and @($w06Result.runs).Count -eq 2
 if (-not $w06Ok) { Add-Failure 'W06' }
-$w06Llvm = Join-Path $w06Output 'w06.ll'
+$w06Llvm = Join-Path $w06Output 'w06.exe.ll'
 $w06Exe = Join-Path $w06Output 'w06.exe'
 $w06Stdout = [string[]]@()
 if ($null -ne $w06Result) {
@@ -540,8 +541,8 @@ $w03Ok = $submissionCommonOk -and $submissionResult.pendingCompileExitCode -eq 0
 if (-not $w02Ok) { Add-Failure 'W02' }
 if (-not $w03Ok) { Add-Failure 'W03' }
 foreach ($submissionCase in @(
-    [ordered]@{ id = 'W02'; source = $submissionFixture; stdout = if ($null -eq $submissionResult) { @() } else { @($submissionResult.stdout) }; compile = if ($null -eq $submissionResult) { -1 } else { $submissionResult.compileExitCode }; native = if ($null -eq $submissionResult) { $null } else { $submissionResult.nativeExitCode }; llvmAs = if ($null -eq $submissionResult) { $null } else { $submissionResult.llvmAsExitCode }; closure = if ($null -eq $submissionResult) { $null } else { $submissionResult.directCallClosureExitCode }; llvm = 'socket-completion-submission.ll'; exe = 'socket-completion-submission.exe' },
-    [ordered]@{ id = 'W03'; source = $pendingFixture; stdout = if ($null -eq $submissionResult) { @() } else { @($submissionResult.pendingStdout) }; compile = if ($null -eq $submissionResult) { -1 } else { $submissionResult.pendingCompileExitCode }; native = if ($null -eq $submissionResult) { $null } else { $submissionResult.pendingNativeExitCode }; llvmAs = if ($null -eq $submissionResult) { $null } else { $submissionResult.pendingLlvmAsExitCode }; closure = if ($null -eq $submissionResult) { $null } else { $submissionResult.pendingDirectCallClosureExitCode }; llvm = 'socket-completion-pending-wake.ll'; exe = 'socket-completion-pending-wake.exe' }
+    [ordered]@{ id = 'W02'; source = $submissionFixture; stdout = if ($null -eq $submissionResult) { @() } else { @($submissionResult.stdout) }; compile = if ($null -eq $submissionResult) { -1 } else { $submissionResult.compileExitCode }; native = if ($null -eq $submissionResult) { $null } else { $submissionResult.nativeExitCode }; llvmAs = if ($null -eq $submissionResult) { $null } else { $submissionResult.llvmAsExitCode }; closure = if ($null -eq $submissionResult) { $null } else { $submissionResult.directCallClosureExitCode }; llvm = 'socket-completion-submission.exe.ll'; exe = 'socket-completion-submission.exe' },
+    [ordered]@{ id = 'W03'; source = $pendingFixture; stdout = if ($null -eq $submissionResult) { @() } else { @($submissionResult.pendingStdout) }; compile = if ($null -eq $submissionResult) { -1 } else { $submissionResult.pendingCompileExitCode }; native = if ($null -eq $submissionResult) { $null } else { $submissionResult.pendingNativeExitCode }; llvmAs = if ($null -eq $submissionResult) { $null } else { $submissionResult.pendingLlvmAsExitCode }; closure = if ($null -eq $submissionResult) { $null } else { $submissionResult.pendingDirectCallClosureExitCode }; llvm = 'socket-completion-pending-wake.exe.ll'; exe = 'socket-completion-pending-wake.exe' }
 )) {
     $submissionLlvm = Join-Path $submissionOutput $submissionCase.llvm
     $submissionExe = Join-Path $submissionOutput $submissionCase.exe
@@ -569,21 +570,31 @@ $probeResults.Add([ordered]@{
 
 $x04Functions = @('sollang_platform_socket_completion_submit', 'sollang_platform_socket_completion_cancel', 'sollang_platform_socket_completion_dequeue', 'sollang_platform_socket_completion_request_cancel_all', 'sollang_socket_completion_waiter')
 $x04Bodies = [Collections.Generic.List[string]]::new()
+$x04MissingBody = $false
 foreach ($llvmPath in @($w06Llvm, $l08Llvm)) {
     $platformIr = if (Test-Path -LiteralPath $llvmPath -PathType Leaf) { [IO.File]::ReadAllText($llvmPath) } else { '' }
-    foreach ($functionName in $x04Functions) {
+    $pending = [Collections.Generic.Queue[string]]::new()
+    $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    foreach ($name in $x04Functions) { $pending.Enqueue($name) }
+    while ($pending.Count -gt 0) {
+        $functionName = $pending.Dequeue()
+        if (-not $seen.Add($functionName)) { continue }
         $body = Get-InternalFunctionBody $platformIr $functionName
-        if ($body.Length -ne 0) { $x04Bodies.Add($body) }
+        if ($body.Length -eq 0) { $x04MissingBody = $true; continue }
+        $x04Bodies.Add($body)
+        foreach ($call in [regex]::Matches($body, '\bcall\b[^@\r\n]*@(?<function>sollang_(?:platform_)?socket_completion_[\w.$-]+)\(')) {
+            $pending.Enqueue($call.Groups['function'].Value)
+        }
     }
 }
-$x04AllocCalls = @($x04Bodies | ForEach-Object { [regex]::Matches($_, 'call (?:ptr|i64) @(?:sollang_alloc|malloc|realloc)\(').Count } | Measure-Object -Sum).Sum
+$x04AllocCalls = @($x04Bodies | ForEach-Object { [regex]::Matches($_, '\bcall\b[^@\r\n]*@(?:sollang_alloc|sollang_resize|malloc|calloc|realloc|HeapAlloc|HeapReAlloc)\(').Count } | Measure-Object -Sum).Sum
 $x04CopyCalls = @($x04Bodies | ForEach-Object { [regex]::Matches($_, '@llvm\.(?:memcpy|memmove)').Count } | Measure-Object -Sum).Sum
-$x04Ok = $x04Bodies.Count -eq 10 -and $x04AllocCalls -eq 0 -and $x04CopyCalls -eq 0
+$x04Ok = -not $x04MissingBody -and $x04AllocCalls -eq 0 -and $x04CopyCalls -eq 0
 if (-not $x04Ok) { Add-Failure 'X04' }
 $probeResults.Add([ordered]@{
     caseId = 'X04'; source = 'scripts/contracts/socket-completion-reactor.json'; sourceSha256 = (Get-FileHash $contractPath -Algorithm SHA256).Hash
     compileExitCode = if ($x04Ok) { 0 } else { 1 }; nativeExitCode = if ($x04Ok) { 0 } else { 1 }
-    stdout = @("platform-functions=$($x04Bodies.Count)/10,steady-alloc=$x04AllocCalls,payload-copy=$x04CopyCalls")
+    stdout = @("platform-functions=$($x04Bodies.Count),steady-alloc=$x04AllocCalls,payload-copy=$x04CopyCalls")
     llvmAsExitCode = if ($x04Ok) { 0 } else { 1 }; closureExitCode = if ($x04Ok) { 0 } else { 1 }; llvmSha256 = $null; outputSha256 = $null
 })
 

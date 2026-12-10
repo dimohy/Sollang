@@ -1,6 +1,8 @@
 [CmdletBinding()]
 param(
     [string[]]$Fixture = @("examples/regression/582-billion-sensor-alerts.slg"),
+    [string]$FixtureSourceManifest = "",
+    [switch]$FocusedStage1,
     [ValidateSet("windows", "linux")]
     [string]$Target = "windows",
     [string]$WslDistribution = "Ubuntu",
@@ -16,6 +18,8 @@ param(
     [string]$SlgSeedCompiler = "",
     [string]$ManagedCompiler = "",
     [string]$ExpectedManagedCompilerSha256 = "",
+    [string]$CompilerLinkBridgeProof = "",
+    [string]$ArtifactDirectory = "",
     [string]$CancellationRequestPath = "",
     [string]$CancellationRunId = "",
     [string]$CancellationAcknowledgementPath = "",
@@ -42,7 +46,7 @@ $defaultManagedCompiler = Join-Path $repoRoot "src\Sollang.Compiler\bin\Release\
 $managedFormatterCompiler = if ([string]::IsNullOrWhiteSpace($ManagedCompiler)) {
     $defaultManagedCompiler
 } else {
-    [IO.Path]::GetFullPath((Join-Path $repoRoot $ManagedCompiler))
+    [IO.Path]::GetFullPath($ManagedCompiler, $repoRoot)
 }
 if ([string]::IsNullOrWhiteSpace($ManagedCompiler) -ne [string]::IsNullOrWhiteSpace($ExpectedManagedCompilerSha256)) {
     throw '-ManagedCompiler and -ExpectedManagedCompilerSha256 must be supplied together'
@@ -75,6 +79,33 @@ if ($fixtureEntrypointRoots.Count -gt 1) {
     }
     throw "-Fixture accepts one executable root plus its support sources; independent roots must be verified separately: $($relativeEntrypoints -join ', ')"
 }
+$explicitFixturePaths = @()
+if (-not [string]::IsNullOrWhiteSpace($FixtureSourceManifest)) {
+    if ($fixtureRoots.Count -ne 1) { throw '-FixtureSourceManifest requires one -Fixture root' }
+    $explicitManifest = [IO.Path]::GetFullPath($FixtureSourceManifest, $repoRoot)
+    $explicitFixturePaths = @([IO.File]::ReadAllLines($explicitManifest) |
+        Where-Object { -not [string]::IsNullOrWhiteSpace($_) } |
+        ForEach-Object { (Resolve-Path -LiteralPath (Join-Path $repoRoot $_.Trim())).Path })
+    if ($explicitFixturePaths.Count -eq 0 -or $explicitFixturePaths[0] -cne $fixtureRoots[0]) {
+        throw '-FixtureSourceManifest must start with the -Fixture root'
+    }
+    $explicitStdlibRoot = Join-Path $repoRoot 'stdlib'
+    $explicitStdlibSources = @(& {
+        . (Join-Path $PSScriptRoot 'selfhost-stage-inputs.ps1')
+        Get-SelfhostStandardLibrarySources -RepositoryRoot $repoRoot
+    })
+    & (Join-Path $PSScriptRoot 'verify-source-manifest-closure.ps1') `
+        -Manifest $explicitManifest -SourcePath $explicitStdlibSources -RepositoryRoot $repoRoot `
+        -CanonicalManifest 'tests/Sollang.ExampleTests/Fixtures/selfhost-sollangc-driver.sources.txt'
+}
+if ($FocusedStage1 -and ($explicitFixturePaths.Count -eq 0 -or $BootstrapStage2 -or $CompareStage2 -or
+        $NoExecute -or $ManagedOracleOnly -or -not $ManagedDifferential -or $SeedMode -ne 'Slg')) {
+    throw '-FocusedStage1 requires an explicit fixture manifest and paired execution with an SLG seed; Stage2 is a separate verification'
+}
+if ($FocusedStage1 -and ($Target -ne 'windows' -or $Stage1AddressSanitizer -or $FixtureBuildJobs -gt 64 -or
+        [string]::IsNullOrWhiteSpace($CompilerLinkBridgeProof))) {
+    throw '-FocusedStage1 requires the production Windows linker with an explicit bridge proof and at most 64 jobs'
+}
 if ($ProfileArtifacts -and -not $ProfilePhases) {
     throw "-ProfileArtifacts requires -ProfilePhases."
 }
@@ -104,24 +135,52 @@ if (-not [string]::IsNullOrWhiteSpace($ExpectedManagedCompilerSha256) -and
     $managedCompilerBinaryHash -cne $ExpectedManagedCompilerSha256.ToUpperInvariant()) {
     throw "managed compiler hash mismatch: expected=$($ExpectedManagedCompilerSha256.ToUpperInvariant()) actual=$managedCompilerBinaryHash"
 }
+$llvmRoot = Join-Path $repoRoot '.tools/llvm-22.1.8'
+$focusedWindowsLink = $null
+if ($FocusedStage1) {
+    . (Join-Path $PSScriptRoot 'selfhost-windows-llvm-link.ps1')
+    $bridgeProofPath = [IO.Path]::GetFullPath($CompilerLinkBridgeProof, $repoRoot)
+    $bridgeJson = & python (Join-Path $PSScriptRoot 'verify-cpu-aes-dispatch.py') `
+        --bridge-proof $bridgeProofPath --validate-bridge-only
+    if ($LASTEXITCODE -ne 0) { throw 'Focused Stage1 linker bridge verification failed' }
+    $bridgeProof = $bridgeJson | ConvertFrom-Json
+    $focusedWindowsLink = New-SelfhostWindowsLlvmLinkPlan -RepositoryRoot $repoRoot `
+        -BridgePath $bridgeProof.bridge -LlvmRoot $llvmRoot -ManagedCompilerPath $managedFormatterCompiler
+    $focusedLinkInputs = @($bridgeProof.inputPaths) + $focusedWindowsLink.Inputs
+    $focusedLinkJobs = [Math]::Max(1, $FixtureBuildJobs)
+}
+if ($FocusedStage1) {
+    Write-Host '[preflight] Focused Stage1 generation validates compiler source contracts and the specified executable fixture. Run the full Stage2 and Stage3 verifiers for promotion.'
+}
 & (Join-Path $PSScriptRoot "verify-selfhost-compiler-contracts.ps1") `
-    -RepositoryRoot $repoRoot
+    -RepositoryRoot $repoRoot -StaticAssertionsOnly:$FocusedStage1
 Assert-VerificationCancellationNotRequested
-& (Join-Path $PSScriptRoot "format-authoritative-slg.ps1") -Check
+& (Join-Path $PSScriptRoot "format-authoritative-slg.ps1") -Check -Compiler $managedFormatterCompiler
 Assert-VerificationCancellationNotRequested
-& (Join-Path $PSScriptRoot "verify-each-call-result-source-selection.ps1") `
-    -RepositoryRoot $repoRoot
-Assert-VerificationCancellationNotRequested
+if (-not $FocusedStage1) {
+    & (Join-Path $PSScriptRoot "verify-each-call-result-source-selection.ps1") `
+        -RepositoryRoot $repoRoot
+    Assert-VerificationCancellationNotRequested
+}
 $manifestPath = Join-Path $repoRoot "tests\Sollang.ExampleTests\Fixtures\selfhost-sollangc-driver.sources.txt"
 $runtimeManifestPath = Join-Path $repoRoot "tests\Sollang.ExampleTests\Fixtures\selfhost-compiler-runtime.sources.txt"
-& (Join-Path $PSScriptRoot "verify-source-manifest-closure.ps1") `
-    -Manifest @($manifestPath, $runtimeManifestPath) `
-    -RepositoryRoot $repoRoot
+if ($FocusedStage1) {
+    & (Join-Path $PSScriptRoot 'verify-source-manifest-closure.ps1') `
+        -Manifest $manifestPath -SourcePath $explicitStdlibSources -RepositoryRoot $repoRoot
+} else {
+    & (Join-Path $PSScriptRoot "verify-source-manifest-closure.ps1") `
+        -Manifest @($manifestPath, $runtimeManifestPath) `
+        -RepositoryRoot $repoRoot
+}
 Assert-VerificationCancellationNotRequested
-$llvmRoot = Join-Path $repoRoot ".tools\llvm-22.1.8"
 $llvmAs = Join-Path $llvmRoot "bin\llvm-as.exe"
 $clang = Join-Path $llvmRoot "bin\clang.exe"
 $cacheRoot = Join-Path $repoRoot "artifacts\incremental-selfhost"
+if (-not [string]::IsNullOrWhiteSpace($ArtifactDirectory)) {
+    $cacheRoot = [IO.Path]::GetFullPath($ArtifactDirectory, $repoRoot)
+    . (Join-Path $PSScriptRoot "ArtifactLifecycle.ps1")
+    Initialize-ArtifactOutput -OutputDirectory $cacheRoot
+}
 $stage1OptimizationName = $Stage1Optimization.ToLowerInvariant()
 $stage1VariantName = if ($Stage1AddressSanitizer) {
     "$stage1OptimizationName-asan"
@@ -409,7 +468,12 @@ function Assert-SlgSeedBootstrapCapabilities {
     $mutableSuffixFixture = Join-Path $repoRoot "examples\regression\1267-mutable-name-suffix-resolution.slg"
     $probeLlvm = Join-Path $cacheRoot "seed-capability-1267.ll"
     $probeError = Join-Path $cacheRoot "seed-capability-1267.err"
-    Invoke-ToFile $Compiler @("windows", $mutableSuffixFixture) $probeLlvm $probeError
+    $probeArguments = if ($FocusedStage1) {
+        @('windows-stdlib', $explicitStdlibRoot, $mutableSuffixFixture)
+    } else {
+        @('windows', $mutableSuffixFixture)
+    }
+    Invoke-ToFile $Compiler $probeArguments $probeLlvm $probeError
     $probeText = if (Test-Path -LiteralPath $probeLlvm) {
         [System.IO.File]::ReadAllText($probeLlvm)
     } else { "" }
@@ -446,8 +510,13 @@ function Link-FocusedExecutable {
     )
 
     if ($Target -eq "windows") {
-        & $clang -Wno-override-module $LlvmPath -O1 -o $ExecutablePath @platformLibraries
-        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        if ($focusedWindowsLink) {
+            Invoke-SelfhostWindowsLlvmLink -LinkPlan $focusedWindowsLink -LlvmPath $LlvmPath `
+                -ExecutablePath $ExecutablePath -Optimization '-O1' -Jobs $focusedLinkJobs
+        } else {
+            & $clang -Wno-override-module $LlvmPath -O1 -o $ExecutablePath @platformLibraries
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        }
         return
     }
 
@@ -550,7 +619,12 @@ function Invoke-ManagedOracle {
         -not $relativeManagedPath.StartsWith("stdlib/") -and
             $relativeManagedPath -ne "selfhost/runtime/file.slg"
     })
-    $managedActionText = "$managedCompilerHash|$FixtureHash|$Target|managed-differential-v1"
+    $managedOracleIdentity = if ([string]::IsNullOrWhiteSpace($ManagedCompiler)) {
+        $managedCompilerHash
+    } else {
+        $managedCompilerBinaryHash
+    }
+    $managedActionText = "$managedOracleIdentity|$FixtureHash|$Target|managed-differential-v1"
     $managedActionHash = [Convert]::ToHexString(
         [System.Security.Cryptography.SHA256]::HashData(
             [System.Text.Encoding]::UTF8.GetBytes($managedActionText))).Substring(0, 20)
@@ -563,13 +637,14 @@ function Invoke-ManagedOracle {
     if (-not (Test-Path -LiteralPath $managedExecutable) -or
         (Get-Item -LiteralPath $managedExecutable).Length -eq 0) {
         Write-Host "[managed differential] C# oracle build starts."
-        $managedArguments = @(
-            "run", "--project", $compilerProject, "-c", "Release", "--",
-            "build"
-        # The managed compiler resolves stdlib and its native sys.file itself, while
-        # selfhost-only modules still need the expanded project source closure.
-        ) + $managedFixturePaths + @(
-            "-o", $managedExecutable, "--target", $managedTarget, "-O0"
+        $managedLauncherArguments = @(if ([string]::IsNullOrWhiteSpace($ManagedCompiler)) {
+            @('run', '--project', $compilerProject, '-c', 'Release', '--')
+        } else {
+            $managedFormatterCompiler
+        })
+        # The managed compiler resolves stdlib and its native sys.file itself.
+        $managedArguments = $managedLauncherArguments + @('build') + $managedFixturePaths + @(
+            "-o", $managedExecutable, "--target", $managedTarget, "-O0", "--llvm", $llvmRoot
         )
         & dotnet @managedArguments
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -588,6 +663,15 @@ function Invoke-ManagedOracle {
 $compilerSources = @(Resolve-Manifest $manifestPath)
 $runtimeSources = @(Resolve-Manifest $runtimeManifestPath)
 $compilerInputSources = @($compilerSources + $runtimeSources | Select-Object -Unique)
+$compilerSourceMode = 'explicit-runtime'
+$slgHostArguments = @('windows') + $compilerInputSources
+if ($FocusedStage1) {
+    $compilerSourceMode = 'stdlib-root'
+    $compilerInputSources = @($compilerSources + $explicitStdlibSources | Select-Object -Unique)
+    $slgHostArguments = @('windows-stdlib', $explicitStdlibRoot)
+    if ($FixtureBuildJobs -gt 0) { $slgHostArguments += @('--jobs', [string]$FixtureBuildJobs) }
+    $slgHostArguments += $compilerSources
+}
 $compilerEmissionSourceFingerprint = Get-CompilerEmissionInputFingerprint `
     -RepositoryRoot $repoRoot `
     -Path $compilerInputSources
@@ -615,6 +699,10 @@ $bootstrapInputHash = [Convert]::ToHexString(
         [System.Text.Encoding]::UTF8.GetBytes("$compilerHash|$seedIdentity")))
 $stage1SanitizerProfile = if ($Stage1AddressSanitizer) { "asan" } else { "none" }
 $stage1Profile = "windows-x64|$Stage1Optimization|$stage1SanitizerProfile|slg-first-feedback-v2"
+if ($focusedWindowsLink) {
+    $focusedLinkFingerprint = Get-ContentFingerprint $focusedLinkInputs
+    $stage1Profile += "|production-windows-link|$focusedLinkFingerprint|$focusedLinkJobs"
+}
 $stage1BuildHash = [Convert]::ToHexString(
     [System.Security.Cryptography.SHA256]::HashData(
         [System.Text.Encoding]::UTF8.GetBytes("$bootstrapInputHash|$stage1Profile")))
@@ -673,7 +761,7 @@ if (-not $ManagedOracleOnly -and
             -not (Test-Fingerprint $stage1HostLlvmFingerprint $bootstrapInputHash)) {
             Write-Host "[stage1 llvm] cache MISS; verified SLG seed emits compiler LLVM once."
             $stage1HostLlvmStarted = Get-Date
-            Invoke-ToFile $SlgSeedCompiler (@("windows") + $compilerInputSources) $stage1HostLlvm $stage1HostError
+            Invoke-ToFile $SlgSeedCompiler $slgHostArguments $stage1HostLlvm $stage1HostError
             $stage1HostLlvmMs = [int]((Get-Date) - $stage1HostLlvmStarted).TotalMilliseconds
             Write-Host "[timing] SLG seed compiler LLVM emission ${stage1HostLlvmMs}ms."
             & (Join-Path $PSScriptRoot "verify-llvm-direct-call-closure.ps1") -LlvmPath $stage1HostLlvm
@@ -690,8 +778,13 @@ if (-not $ManagedOracleOnly -and
         } else {
             @()
         }
-        & $clang -Wno-override-module $stage1HostLlvm $hostOptimization @hostSanitizer -o $stage1Compiler @platformLibraries
-        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        if ($focusedWindowsLink) {
+            Invoke-SelfhostWindowsLlvmLink -LinkPlan $focusedWindowsLink -LlvmPath $stage1HostLlvm `
+                -ExecutablePath $stage1Compiler -Optimization $hostOptimization -Jobs $focusedLinkJobs
+        } else {
+            & $clang -Wno-override-module $stage1HostLlvm $hostOptimization @hostSanitizer -o $stage1Compiler @platformLibraries
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        }
         Assert-VerificationCancellationNotRequested
     } else {
         Write-Warning "ManagedRecovery is an explicit bootstrap bridge; complete the SLG implementation and return to -SeedMode Slg."
@@ -712,7 +805,7 @@ if (-not $ManagedOracleOnly -and
     Write-Host "[fast 1/5] SLG-first selfhost compiler cache HIT ($SeedMode)."
 }
 
-if (-not $ManagedOracleOnly) {
+if (-not $ManagedOracleOnly -and -not $FocusedStage1) {
     & (Join-Path $PSScriptRoot "verify-each-call-result-source-selection.ps1") `
         -RepositoryRoot $repoRoot `
         -CandidateCompiler $stage1Compiler
@@ -748,13 +841,25 @@ $standardLibrarySources = @(Get-ChildItem -LiteralPath (Join-Path $repoRoot "std
 $regressionFixtureSources = @(Get-ChildItem -LiteralPath (Join-Path $repoRoot "examples\regression\fixtures") `
     -Filter "*.slg" -File -Recurse | ForEach-Object { $_.FullName })
 $importCandidates = @($compilerInputSources + $standardLibrarySources + $regressionFixtureSources | Select-Object -Unique)
-$fixturePaths = @(Expand-ImportedSources $fixtureRoots $importCandidates)
+$fixturePaths = @(if ($explicitFixturePaths.Count -gt 0) {
+    $explicitFixturePaths + $explicitStdlibSources | Select-Object -Unique
+} else {
+    Expand-ImportedSources $fixtureRoots $importCandidates
+})
 $fixtureHash = Get-ContentFingerprint $fixturePaths
-$fixtureCompilerArguments = @($Target)
+$fixtureCompilerArguments = @(if ($explicitFixturePaths.Count -gt 0) {
+    @("$Target-stdlib", $explicitStdlibRoot)
+} else {
+    $Target
+})
 if ($FixtureBuildJobs -gt 0) {
     $fixtureCompilerArguments += @("--jobs", [string]$FixtureBuildJobs)
 }
-$fixtureCompilerArguments += $fixturePaths
+$fixtureCompilerArguments += if ($explicitFixturePaths.Count -gt 0) {
+    $explicitFixturePaths
+} else {
+    $fixturePaths
+}
 $fixtureName = [System.IO.Path]::GetFileNameWithoutExtension($fixturePaths[0])
 $expectedDir = Join-Path $repoRoot "examples\regression\expected"
 $expectedTargetName = if ($Target -eq "windows") { "windows-x64" } else { "linux-x64" }
@@ -768,6 +873,9 @@ $expectedPath = if (Test-Path -LiteralPath $targetExpectedPath) {
 $expected = if (Test-Path -LiteralPath $expectedPath) {
     [System.IO.File]::ReadAllText($expectedPath).Replace("`r`n", "`n").TrimEnd("`n")
 } else { "" }
+$expectedHash = if (Test-Path -LiteralPath $expectedPath -PathType Leaf) {
+    (Get-FileHash -LiteralPath $expectedPath -Algorithm SHA256).Hash
+}
 
 if ($ManagedOracleOnly) {
     Invoke-ManagedOracle $fixturePaths $fixtureHash $expectedPath $expected
@@ -1155,13 +1263,23 @@ if (-not $ManagedOracleOnly -and
     if ($verifiedSourceFingerprint -cne $compilerEmissionSourceFingerprint) {
         throw "Stage1 compiler sources changed during verification; discard the candidate and rerun"
     }
+    if ((Get-ContentFingerprint $fixturePaths) -cne $fixtureHash -or
+        (Get-FileHash -LiteralPath $expectedPath -Algorithm SHA256).Hash -cne $expectedHash) {
+        throw 'Stage1 focused inputs changed during verification; discard the candidate and rerun'
+    }
+    if ($focusedWindowsLink -and (Get-ContentFingerprint $focusedLinkInputs) -cne $focusedLinkFingerprint) {
+        throw 'Stage1 Windows linker inputs changed during verification; discard the candidate and rerun'
+    }
     $verifiedStage1Hash = (Get-FileHash -LiteralPath $stage1Compiler -Algorithm SHA256).Hash
-    [System.IO.File]::WriteAllText($stage1Receipt, $verifiedStage1Hash)
     $stage1GeneratorHash = if ($SeedMode -eq "Slg") {
         (Get-FileHash -LiteralPath $SlgSeedCompiler -Algorithm SHA256).Hash
     } else {
         $managedCompilerHash
     }
+    if ($SeedMode -eq 'Slg' -and "slg|$stage1GeneratorHash" -cne $seedIdentity) {
+        throw 'Stage1 seed changed during verification; discard the candidate and rerun'
+    }
+    [System.IO.File]::WriteAllText($stage1Receipt, $verifiedStage1Hash)
     $generation = [ordered]@{
         schemaVersion = 1
         mode = "verified-selfhost-stage1-generation"
@@ -1170,6 +1288,7 @@ if (-not $ManagedOracleOnly -and
         optimization = $Stage1Optimization
         seedMode = $SeedMode
         generatedByCompilerFingerprint = $stage1GeneratorHash
+        compilerSourceMode = $compilerSourceMode
         sourceFingerprint = $verifiedSourceFingerprint
         compilerPath = [System.IO.Path]::GetRelativePath($repoRoot, $stage1Compiler).Replace('\', '/')
         compilerFingerprint = $verifiedStage1Hash
@@ -1187,7 +1306,7 @@ if (-not $ManagedOracleOnly -and
         })
         focusedFixtureFingerprint = $fixtureHash
         focusedExpectedPath = [System.IO.Path]::GetRelativePath($repoRoot, $expectedPath).Replace('\', '/')
-        focusedExpectedSha256 = (Get-FileHash -LiteralPath $expectedPath -Algorithm SHA256).Hash
+        focusedExpectedSha256 = $expectedHash
     }
     $generationJson = ($generation | ConvertTo-Json -Depth 4) + "`n"
     $generationSchema = Join-Path $repoRoot "scripts/contracts/selfhost-stage1-generation.schema.json"

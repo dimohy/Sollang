@@ -3,6 +3,7 @@ namespace sollang.compiler.cli_sources
 import sollang.compiler.cli_project as cliProject
 import sollang.compiler.library_paths as libraryPaths
 import sollang.compiler.semantic.library_interfaces as interfaces
+import sollang.compiler.semantic.modules as modules
 import sollang.compiler.project as project
 import sollang.compiler.ast as ast
 import sollang.compiler.lexer as lexer
@@ -42,7 +43,7 @@ struct SourceUnit {
     imports: [path.Path; ~]
     hasEntry: Bool
     status: Int
-    libraryNode: Int
+    diagnosticNode: Int
     libraryIssue: Option<interfaces.LibraryInterface>
 }
 
@@ -169,7 +170,7 @@ readSource location: ref path.Path, owner: Int, expectedModule: Text, dependency
     location -> pathText => locationText
     locationText -> file.openRead -> when {
         Err(_) {
-            SourceUnit { location: path.fromText(locationText, style), owner: owner, module: path.fromText("", style), imports: [path.Path; ~], hasEntry: false, status: 1, libraryNode: -1, libraryIssue: Option<interfaces.LibraryInterface>.None } -> return
+            SourceUnit { location: path.fromText(locationText, style), owner: owner, module: path.fromText("", style), imports: [path.Path; ~], hasEntry: false, status: 1, diagnosticNode: -1, libraryIssue: Option<interfaces.LibraryInterface>.None } -> return
         }
         Ok(_) {}
     }
@@ -180,9 +181,23 @@ readSource location: ref path.Path, owner: Int, expectedModule: Text, dependency
     parser.ParseRequest { source: source, startRule: startRule } -> parser.parsePreparedRuleEvents(tokens) => events
     (events -> len) == 0 or events[(events -> len) - 1].value != 1
         -> if {
-            SourceUnit { location: path.fromText(locationText, style), owner: owner, module: path.fromText("", style), imports: [path.Path; ~], hasEntry: false, status: 5, libraryNode: -1, libraryIssue: Option<interfaces.LibraryInterface>.None } -> return
+            SourceUnit { location: path.fromText(locationText, style), owner: owner, module: path.fromText("", style), imports: [path.Path; ~], hasEntry: false, status: 5, diagnosticNode: -1, libraryIssue: Option<interfaces.LibraryInterface>.None } -> return
         }
     source -> ast.lowerPreparedRule(startRule, tokens, events) => nodes
+    [Text; ~] => aliases!
+    0..<Int(nodes -> len) -> each declarationIndex {
+        nodes[declarationIndex] => declaration
+        declaration.kind == 2 -> if {
+            tokens[tokens -> modules.importAliasToken(0, declaration)] => token
+            source -> slice(token.span.start, token.span.length) => alias
+            aliases! -> each prior {
+                prior == alias -> if {
+                    SourceUnit { location: path.fromText(locationText, style), owner: owner, module: path.fromText("", style), imports: [path.Path; ~], hasEntry: false, status: 55, diagnosticNode: declarationIndex, libraryIssue: Option<interfaces.LibraryInterface>.None } -> return
+                }
+            }
+            aliases! -> push(alias)
+        }
+    }
     [path.Path; ~] => imports!
     false => hasEntry!
     -1 => moduleNode!
@@ -197,7 +212,7 @@ readSource location: ref path.Path, owner: Int, expectedModule: Text, dependency
                     tokens[nodes[previousLibrary!].payloadToken] => previousAlias
                     (source -> slice(alias.span.start, alias.span.length)) == (source -> slice(previousAlias.span.start, previousAlias.span.length))
                         and target != "wasm32-browser" -> if {
-                            SourceUnit { location: path.fromText(locationText, style), owner: owner, module: path.fromText("", style), imports: [path.Path; ~], hasEntry: false, status: 53, libraryNode: index!, libraryIssue: Option<interfaces.LibraryInterface>.None } -> return
+                            SourceUnit { location: path.fromText(locationText, style), owner: owner, module: path.fromText("", style), imports: [path.Path; ~], hasEntry: false, status: 53, diagnosticNode: index!, libraryIssue: Option<interfaces.LibraryInterface>.None } -> return
                         }
                 }
                 previousLibrary! + 1 => previousLibrary!
@@ -212,12 +227,12 @@ readSource location: ref path.Path, owner: Int, expectedModule: Text, dependency
                 }
             } => libraryStatus
             libraryStatus != 0 -> if {
-                SourceUnit { location: path.fromText(locationText, style), owner: owner, module: path.fromText("", style), imports: [path.Path; ~], hasEntry: false, status: libraryStatus, libraryNode: index!, libraryIssue: Option<interfaces.LibraryInterface>.None } -> return
+                SourceUnit { location: path.fromText(locationText, style), owner: owner, module: path.fromText("", style), imports: [path.Path; ~], hasEntry: false, status: libraryStatus, diagnosticNode: index!, libraryIssue: Option<interfaces.LibraryInterface>.None } -> return
             }
             locationText -> libraryPaths.manifestPath(source, tokens[node.secondaryToken], target, style) => manifest
             manifest.value -> pathText -> interfaces.readPath(target) => document
             document.status != 0 -> if {
-                SourceUnit { location: path.fromText(locationText, style), owner: owner, module: path.fromText("", style), imports: [path.Path; ~], hasEntry: false, status: 54, libraryNode: index!, libraryIssue: Option<interfaces.LibraryInterface>.Some(document) } -> return
+                SourceUnit { location: path.fromText(locationText, style), owner: owner, module: path.fromText("", style), imports: [path.Path; ~], hasEntry: false, status: 54, diagnosticNode: index!, libraryIssue: Option<interfaces.LibraryInterface>.Some(document) } -> return
             }
         }
         node -> executableRoot(nodes) -> if { true => hasEntry! }
@@ -251,7 +266,7 @@ readSource location: ref path.Path, owner: Int, expectedModule: Text, dependency
                 3 => status!
             }
         }
-    SourceUnit { location: path.fromText(locationText, style), owner: owner, module: module, imports: imports!, hasEntry: hasEntry!, status: status!, libraryNode: -1, libraryIssue: Option<interfaces.LibraryInterface>.None }
+    SourceUnit { location: path.fromText(locationText, style), owner: owner, module: module, imports: imports!, hasEntry: hasEntry!, status: status!, diagnosticNode: -1, libraryIssue: Option<interfaces.LibraryInterface>.None }
 }
 
 
@@ -268,14 +283,23 @@ sourceDiagnostic unit: ref SourceUnit, expectedModule: Text, names: ref [path.Pa
         names[unit.owner] -> pathText => name
         "dependency product '$name' contains executable top-level statements: $location" -> materialize(diagnosticStorage) -> return
     }
-    unit.status == 51 -> if { "Sollang library imports currently support windows-x64 and linux-x64" -> return }
+    unit.status == 51 -> if { "Sollang library imports currently support windows-x64, linux-x64, and linux-arm64" -> return }
     location -> file.mapText => mapped
     mapped -> slice(0, mapped -> len) => source
     unit.status == 52 -> if { "invalid Sollang library interface path" -> return }
+    unit.status == 55 -> if {
+        mapped -> lexer.lexSource => tokens
+        mapped -> ast.lowerSource => nodes
+        nodes[unit.diagnosticNode] => declaration
+        tokens[tokens -> modules.importAliasToken(0, declaration)] => token
+        source -> slice(token.span.start, token.span.length) => alias
+        source -> syntaxDiagnostics.sourceLocation(declaration.start) => position
+        "$location: parse error at $(position.line):$(position.column): import alias '$alias' already exists" -> materialize(diagnosticStorage) -> return
+    }
     unit.status == 53 -> if {
         mapped -> lexer.lexSource => tokens
         mapped -> ast.lowerSource => nodes
-        nodes[unit.libraryNode] => node
+        nodes[unit.diagnosticNode] => node
         tokens[node.payloadToken] => aliasToken
         source -> slice(aliasToken.span.start, aliasToken.span.length) => alias
         source -> syntaxDiagnostics.sourceLocation(node.start) => position
@@ -284,7 +308,7 @@ sourceDiagnostic unit: ref SourceUnit, expectedModule: Text, names: ref [path.Pa
     unit.status == 54 -> if {
         mapped -> lexer.lexSource => tokens
         mapped -> ast.lowerSource => nodes
-        nodes[unit.libraryNode] => node
+        nodes[unit.diagnosticNode] => node
         location -> libraryPaths.manifestPath(source, tokens[node.secondaryToken], target, unit.location -> path.styleKind) => manifest
         manifest.value -> pathText => interfacePath
         source -> syntaxDiagnostics.sourceLocation(node.start) => position
@@ -306,7 +330,7 @@ sourceDiagnostic unit: ref SourceUnit, expectedModule: Text, names: ref [path.Pa
     unit.status == 50 -> if {
         mapped -> lexer.lexSource => tokens
         mapped -> ast.lowerSource => nodes
-        nodes[unit.libraryNode] => node
+        nodes[unit.diagnosticNode] => node
         location -> libraryPaths.manifestPath(source, tokens[node.secondaryToken], target, unit.location -> path.styleKind) => manifest
         manifest.value -> pathText => interfacePath
         source -> syntaxDiagnostics.sourceLocation(node.start) => position

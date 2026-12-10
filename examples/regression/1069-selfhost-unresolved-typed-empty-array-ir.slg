@@ -12,10 +12,14 @@ main {
     [source,; ~] -> semanticContext.prepare => prepared
     prepared -> typedIr.lowerContext => ir
 
-    0 => index!
-    index! < (ir -> len) -> while {
-        ir[index!] => node
-        "$(index!):$(node.kind):$(node.typeId):$(node.operand0):$(node.opcode):$(node.astNode)" -> println
-        index! + 1 => index!
+    0 => unresolvedArrays!
+    ir -> each array {
+        array.kind == 14 and array.typeId < 0 and array.parent >= 0
+            -> if {
+                ir[array.parent] => binding
+                binding.kind == 17 and binding.typeId < 0
+                    -> if { unresolvedArrays! + 1 => unresolvedArrays! }
+            }
     }
+    "unresolved typed empty array bindings=$(unresolvedArrays!)" -> println
 }
