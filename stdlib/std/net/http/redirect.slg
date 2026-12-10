@@ -1,0 +1,283 @@
+namespace std.net.http.redirect
+
+import std.net.http.redirect as model
+
+# RFC 9110 section 15.4 redirect decisions. This layer never opens sockets,
+# resolves names, rewrites requests, or follows a redirect by itself. A
+# returned step borrows the base request and Location text; the next request
+# target is `pathPrefix` followed by `pathSuffix`. Userinfo and dot segments
+# in Location are refused rather than normalized.
+public enum Scheme {
+    Http
+    Https
+}
+
+public struct RedirectPolicy {
+    public maxHops: Int
+    public allowCrossOrigin: Bool
+    public allowSchemeDowngrade: Bool
+}
+
+public struct Base {
+    public scheme: Scheme
+    public authority: Text
+    public target: Text
+}
+
+public enum Refusal {
+    InvalidPolicy
+    MissingLocation
+    InvalidLocation
+    UnsupportedScheme
+    TooManyHops
+    CrossOrigin
+    SchemeDowngrade
+}
+
+public struct RedirectStep {
+    public scheme: Scheme
+    public authority: Text
+    public pathPrefix: Text
+    public pathSuffix: Text
+    public method: Text
+    public sameOrigin: Bool
+    public dropsBody: Bool
+    public dropsCredentials: Bool
+    public hop: Int
+}
+
+public enum Decision {
+    Final
+    Follow(RedirectStep)
+    Refuse(Refusal)
+}
+
+isRedirectStatus status: Int -> Bool {
+    status == 301 or status == 302 or status == 303 or status == 307 or status == 308
+}
+
+isHttps scheme: Scheme -> Bool => scheme -> when {
+    Https { true }
+    else { false }
+}
+
+isLocationByte byte: UInt8 -> Bool => byte >= '!' and byte <= '~'
+
+isDelimiter byte: UInt8 -> Bool => byte == '/' or byte == '?' or byte == '#'
+
+isSchemeByte byte: UInt8, first: Bool -> Bool {
+    (byte >= 'a' and byte <= 'z') or (byte >= 'A' and byte <= 'Z')
+        -> if { true -> return }
+    first -> if { false -> return }
+    (byte >= '0' and byte <= '9') or byte == '+' or byte == '-' or byte == '.'
+}
+
+lowerAscii byte: UInt8 -> UInt8 {
+    byte >= 'A' and byte <= 'Z' -> if { (byte + UInt8('a' - 'A')) -> return }
+    byte
+}
+
+equalIgnoreCase left: Text, leftLength: UIntSize, right: Text, rightLength: UIntSize -> Bool {
+    leftLength == rightLength -> unless { false -> return }
+    UIntSize(0) => index!
+    index! < leftLength -> while {
+        ((left -> byte(index!)) -> lowerAscii) == ((right -> byte(index!)) -> lowerAscii)
+            -> unless { false -> return }
+        index! + 1 => index!
+    }
+    true
+}
+
+equalExact left: Text, right: Text -> Bool {
+    left -> len => length
+    length == (right -> len) -> unless { false -> return }
+    UIntSize(0) => index!
+    index! < length -> while {
+        (left -> byte(index!)) == (right -> byte(index!))
+            -> unless { false -> return }
+        index! + 1 => index!
+    }
+    true
+}
+
+endsWith text: Text, suffix: Text -> Bool {
+    text -> len => length
+    suffix -> len => suffixLength
+    suffixLength <= length -> unless { false -> return }
+    UIntSize(0) => index!
+    index! < suffixLength -> while {
+        (text -> byte(length - suffixLength + index!)) == (suffix -> byte(index!))
+            -> unless { false -> return }
+        index! + 1 => index!
+    }
+    true
+}
+
+# Authority length with an explicit default port removed, so `host:80` and
+# `host` name the same HTTP origin.
+effectiveAuthorityLength authority: Text, scheme: Scheme -> UIntSize {
+    authority -> len => length
+    scheme -> isHttps -> if {
+        authority -> endsWith(":443") -> if { (length - 4) -> return }
+    } else {
+        authority -> endsWith(":80") -> if { (length - 3) -> return }
+    }
+    authority -> endsWith(":") -> if { (length - 1) -> return }
+    length
+}
+
+schemeLength location: Text, end: UIntSize -> UIntSize {
+    UIntSize(0) => index!
+    index! < end -> while {
+        location -> byte(index!) => byte
+        byte == ':' -> if { index! -> return }
+        byte -> isSchemeByte(index! == 0) -> unless { 0 -> return }
+        index! + 1 => index!
+    }
+    0
+}
+
+hasDotSegment path: Text -> Bool {
+    path -> len => length
+    UIntSize(0) => segmentStart!
+    UIntSize(0) => index!
+    index! <= length -> while {
+        index! == length => atEnd
+        false => boundary!
+        atEnd -> if { true => boundary! } else {
+            path -> byte(index!) => byte
+            byte == '/' or byte == '?' -> if { true => boundary! }
+        }
+        boundary! -> if {
+            index! - segmentStart! => segmentLength
+            segmentLength == 1 and (path -> byte(segmentStart!)) == '.'
+                -> if { true -> return }
+            segmentLength == 2
+                and (path -> byte(segmentStart!)) == '.'
+                and (path -> byte(segmentStart! + 1)) == '.'
+                -> if { true -> return }
+            atEnd -> if { false -> return }
+            (path -> byte(index!)) == '?' -> if { false -> return }
+            index! + 1 => segmentStart!
+        }
+        index! + 1 => index!
+    }
+    false
+}
+
+# The base request path up to its query, optionally only through its last '/'.
+basePathLength target: Text, directory: Bool -> UIntSize {
+    target -> len => length
+    UIntSize(0) => index!
+    UIntSize(0) => directoryEnd!
+    index! < length and (target -> byte(index!)) != '?'
+        -> while {
+            (target -> byte(index!)) == '/' -> if { index! + 1 => directoryEnd! }
+            index! + 1 => index!
+        }
+    directory -> if { directoryEnd! } else { index! }
+}
+
+refuse refusal: Refusal -> Decision => model.Decision.Refuse(refusal)
+
+impl RedirectPolicy {
+    public decide: self, base: Base, method: Text, status: Int, location: Text, hop: Int -> Decision {
+        self.maxHops >= 0 and hop >= 0 -> unless { refuse(model.Refusal.InvalidPolicy) -> return }
+        status -> isRedirectStatus -> unless { model.Decision.Final -> return }
+        location -> len => length
+        length > 0 -> unless { refuse(model.Refusal.MissingLocation) -> return }
+        hop >= self.maxHops -> if { refuse(model.Refusal.TooManyHops) -> return }
+        base.target -> len => baseLength
+        baseLength > 0 and (base.target -> byte(0)) == '/'
+            -> unless { refuse(model.Refusal.InvalidLocation) -> return }
+
+        UIntSize(0) => index!
+        length => end!
+        index! < length -> while {
+            location -> byte(index!) => byte
+            byte -> isLocationByte -> unless { refuse(model.Refusal.InvalidLocation) -> return }
+            byte == '#' and end! == length -> if { index! => end! }
+            index! + 1 => index!
+        }
+        end! > 0 -> unless { refuse(model.Refusal.MissingLocation) -> return }
+
+        base.scheme => scheme!
+        base.authority => authority!
+        UIntSize(0) => pathStart!
+        false => network!
+        false => relative!
+        location -> schemeLength(end!) => colon
+        colon > 0 -> if {
+            location -> slice(UIntSize(0), colon) => name
+            name -> equalIgnoreCase(colon, "https", 5)
+                -> if { model.Scheme.Https => scheme! } else {
+                    name -> equalIgnoreCase(colon, "http", 4)
+                        -> unless { refuse(model.Refusal.UnsupportedScheme) -> return }
+                    model.Scheme.Http => scheme!
+                }
+            colon + 2 < end! and (location -> byte(colon + 1)) == '/' and (location -> byte(colon + 2)) == '/'
+                -> unless { refuse(model.Refusal.InvalidLocation) -> return }
+            colon + 3 => pathStart!
+            true => network!
+        } else {
+            end! > 1 and (location -> byte(0)) == '/' and (location -> byte(1)) == '/'
+                -> if {
+                    2 => pathStart!
+                    true => network!
+                } else {
+                    (location -> byte(0)) == '/' -> unless { true => relative! }
+                }
+        }
+
+        network! -> if {
+            pathStart! => authorityStart
+            pathStart! < end! and not ((location -> byte(pathStart!)) -> isDelimiter)
+                -> while {
+                    (location -> byte(pathStart!)) == '@' -> if { refuse(model.Refusal.InvalidLocation) -> return }
+                    pathStart! + 1 => pathStart!
+                }
+            pathStart! > authorityStart -> unless { refuse(model.Refusal.InvalidLocation) -> return }
+            location -> slice(authorityStart, pathStart! - authorityStart) => authority!
+        }
+
+        location -> slice(pathStart!, end! - pathStart!) => pathSuffix
+        pathSuffix -> len => suffixLength
+        pathSuffix -> hasDotSegment -> if { refuse(model.Refusal.InvalidLocation) -> return }
+        "" => pathPrefix!
+        network! -> if {
+            suffixLength == 0 or (pathSuffix -> byte(0)) == '?'
+                -> if { "/" => pathPrefix! }
+        }
+        relative! -> if {
+            (pathSuffix -> byte(0)) == '?' => queryOnly
+            base.target -> slice(UIntSize(0), base.target -> basePathLength(not queryOnly)) => pathPrefix!
+        }
+
+        base.scheme -> isHttps => baseSecure
+        scheme! -> isHttps => nextSecure
+        baseSecure and not nextSecure and not self.allowSchemeDowngrade
+            -> if { refuse(model.Refusal.SchemeDowngrade) -> return }
+        ((baseSecure and nextSecure) or not (baseSecure or nextSecure))
+            and base.authority -> equalIgnoreCase(
+        base.authority -> effectiveAuthorityLength(base.scheme),
+        authority!,
+        authority! -> effectiveAuthorityLength(scheme!)
+        ) => sameOrigin
+        sameOrigin or self.allowCrossOrigin -> unless { refuse(model.Refusal.CrossOrigin) -> return }
+
+        (status == 303 and not (method -> equalExact("HEAD")))
+            or ((status == 301 or status == 302) and method -> equalExact("POST")) => changeToGet
+        changeToGet -> if { "GET" } else { method } => nextMethod
+        model.Decision.Follow(RedirectStep {
+            scheme: scheme!
+            authority: authority!
+            pathPrefix: pathPrefix!
+            pathSuffix: pathSuffix
+            method: nextMethod
+            sameOrigin: sameOrigin
+            dropsBody: changeToGet
+            dropsCredentials: not sameOrigin
+            hop: hop + 1
+        })
+    }
+}

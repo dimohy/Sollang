@@ -32,13 +32,15 @@ $asyncHeadFixturePath = Join-Path $root $contract.asyncHeadFixture
 $asyncHeadExpectedPath = [System.IO.Path]::ChangeExtension($asyncHeadFixturePath, '.stdout.txt')
 $asyncTransferFixturePath = Join-Path $root $contract.asyncTransferFixture
 $asyncTransferExpectedPath = [System.IO.Path]::ChangeExtension($asyncTransferFixturePath, '.stdout.txt')
+$redirectFixturePath = Join-Path $root $contract.redirectFixture
+$redirectExpectedPath = [System.IO.Path]::ChangeExtension($redirectFixturePath, '.stdout.txt')
 $socketConnectFixturePath = Join-Path $root $contract.socketConnectFixture
 $socketConnectExpectedPath = [System.IO.Path]::ChangeExtension($socketConnectFixturePath, '.stdout.txt')
 foreach ($path in @(
     $fixturePath, $expectedPath, $poolFixturePath, $poolExpectedPath,
     $responseControlFixturePath, $responseControlExpectedPath, $sendControlFixturePath, $sendControlExpectedPath,
     $connectControlFixturePath, $connectControlExpectedPath, $asyncHeadFixturePath, $asyncHeadExpectedPath,
-    $asyncTransferFixturePath, $asyncTransferExpectedPath,
+    $asyncTransferFixturePath, $asyncTransferExpectedPath, $redirectFixturePath, $redirectExpectedPath,
     $socketConnectFixturePath, $socketConnectExpectedPath
 )) {
     if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
@@ -144,6 +146,37 @@ $asyncTransferFixture = [System.IO.File]::ReadAllText($asyncTransferFixturePath)
 foreach ($expected in [System.IO.File]::ReadLines($asyncTransferExpectedPath)) {
     if (-not $asyncTransferFixture.Contains('"' + $expected + '"', [System.StringComparison]::Ordinal)) {
         throw "HTTP client async transfer fixture no longer reports: $expected"
+    }
+}
+
+$redirectSource = [System.IO.File]::ReadAllText((Join-Path $root "stdlib\std\net\http\redirect.slg"))
+foreach ($required in @(
+    "namespace std.net.http.redirect",
+    "public struct RedirectPolicy",
+    "public enum Decision",
+    "Follow(RedirectStep)",
+    "Refuse(Refusal)",
+    "public decide: self, base: Base, method: Text, status: Int, location: Text, hop: Int -> Decision",
+    "hop >= self.maxHops",
+    "not self.allowSchemeDowngrade",
+    "self.allowCrossOrigin",
+    "dropsCredentials: not sameOrigin",
+    "hasDotSegment"
+)) {
+    if (-not $redirectSource.Contains($required, [System.StringComparison]::Ordinal)) {
+        throw "HTTP redirect policy is missing: $required"
+    }
+}
+foreach ($forbidden in @("import std.net.socket", "import std.io.socket", "import std.net.http.client", "uses Network")) {
+    if ($redirectSource.Contains($forbidden, [System.StringComparison]::Ordinal)) {
+        throw "HTTP redirect policy must stay pure: $forbidden"
+    }
+}
+$redirectFixture = [System.IO.File]::ReadAllText($redirectFixturePath)
+$redirectLabels = @([System.IO.File]::ReadLines($redirectExpectedPath) | ForEach-Object { ($_ -split ':', 2)[0] })
+foreach ($label in @('post-302', 'post-307-relative', 'head-303-query', 'downgrade', 'cross-origin', 'cross-origin-allowed', 'missing', 'dot-segment', 'userinfo', 'hops')) {
+    if ($label -notin $redirectLabels -or -not $redirectFixture.Contains('"' + $label + '"', [System.StringComparison]::Ordinal)) {
+        throw "HTTP redirect fixture no longer proves: $label"
     }
 }
 

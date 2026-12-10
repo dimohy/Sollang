@@ -1912,6 +1912,13 @@ For HTTP/1.1, move the request into `Client.beginSend` and drive each
 The completed read returns the output and reader. Cancel the pending task
 to release its transport, or close the idle writer or body reader directly.
 
+Follow redirects explicitly. Pass the response status and Location text to
+`RedirectPolicy.decide` and match `Final`, `Follow(step)`, and `Refuse(reason)`.
+Connect to `step.authority` yourself and send
+`step.pathPrefix` followed by `step.pathSuffix` with `step.method`. Drop the
+body when `step.dropsBody` is set and credentials when `step.dropsCredentials`
+is set. Pass `step.hop` to the next decision.
+
 Keep monotonic readings bound to their clock source. Build deadlines through
 the source instance, compare them only with a reading from that source, and
 propagate the typed different-clock error. Fixed and offset wall clocks do not

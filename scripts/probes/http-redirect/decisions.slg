@@ -1,0 +1,50 @@
+import std.net.http.redirect as redirect
+
+refusalName refusal: redirect.Refusal -> Text => refusal -> when {
+    InvalidPolicy { "invalid-policy" }
+    MissingLocation { "missing-location" }
+    InvalidLocation { "invalid-location" }
+    UnsupportedScheme { "unsupported-scheme" }
+    TooManyHops { "too-many-hops" }
+    CrossOrigin { "cross-origin" }
+    SchemeDowngrade { "scheme-downgrade" }
+}
+
+schemeName scheme: redirect.Scheme -> Text => scheme -> when {
+    Http { "http" }
+    Https { "https" }
+}
+
+report label: Text, decision: redirect.Decision -> Unit uses Console {
+    decision -> when {
+        Final { "$(label): final" -> println }
+        Refuse(refusal) { "$(label): refuse $(refusal -> refusalName)" -> println }
+        Follow(step) {
+            "$(label): follow $(step.method) $(step.scheme -> schemeName)://$(step.authority)$(step.pathPrefix)$(step.pathSuffix) same=$(step.sameOrigin) body=$(step.dropsBody) credentials=$(step.dropsCredentials) hop=$(step.hop)"
+                -> println
+        }
+    }
+}
+
+main {
+    redirect.RedirectPolicy { maxHops: 5, allowCrossOrigin: false, allowSchemeDowngrade: false } => strict
+    redirect.RedirectPolicy { maxHops: 5, allowCrossOrigin: true, allowSchemeDowngrade: false } => open
+    redirect.Base { scheme: redirect.Scheme.Http, authority: "example.com", target: "/a/x?q=1" } => plain
+    redirect.Base { scheme: redirect.Scheme.Https, authority: "example.com", target: "/list?page=1" } => secure
+
+    "not-redirect" -> report(strict -> decide(plain, "GET", 200, "/elsewhere", 0))
+    "post-302" -> report(strict -> decide(plain, "POST", 302, "/next?x=1", 0))
+    "post-307-relative" -> report(strict -> decide(plain, "POST", 307, "b/c", 1))
+    "head-303-query" -> report(strict -> decide(secure, "HEAD", 303, "?page=2", 0))
+    "default-port" -> report(strict -> decide(secure, "GET", 301, "HTTPS://Example.com:443/s#frag", 0))
+    "network-path" -> report(strict -> decide(plain, "PUT", 308, "//example.com:80/x", 2))
+    "downgrade" -> report(open -> decide(secure, "GET", 308, "http://example.com/", 0))
+    "cross-origin" -> report(strict -> decide(plain, "GET", 302, "http://other.test", 0))
+    "cross-origin-allowed" -> report(open -> decide(plain, "GET", 302, "http://other.test", 0))
+    "missing" -> report(strict -> decide(plain, "GET", 302, "", 0))
+    "dot-segment" -> report(strict -> decide(plain, "GET", 302, "/a/../b", 0))
+    "ftp" -> report(strict -> decide(plain, "GET", 302, "ftp://example.com/", 0))
+    "userinfo" -> report(strict -> decide(plain, "GET", 302, "//user@example.com/", 0))
+    "hops" -> report(strict -> decide(plain, "GET", 302, "/next", 5))
+    "space" -> report(strict -> decide(plain, "GET", 302, "/sp ace", 0))
+}
