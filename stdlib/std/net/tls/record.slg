@@ -3,8 +3,8 @@ namespace std.net.tls.record
 import std.crypto.aes128_gcm as gcm
 import std.crypto.bits as bits
 import std.crypto.chacha20_poly1305 as chacha
-import std.crypto.hmac_sha256 as hmac256
-import std.crypto.hmac_sha384 as hmac384
+import std.crypto.tls13_hkdf as hkdf
+
 # These suites correspond to TLS wire values 0x1301, 0x1302, and 0x1303.
 public enum Suite {
     Aes128GcmSha256
@@ -30,51 +30,6 @@ pushAll output: mut [UInt8; ~], source: [UInt8] -> Unit {
         output -> push(source[index!])
         index! + 1 => index!
     }
-}
-
-hmac suite: Suite, key: [UInt8], data: [UInt8] -> [UInt8; ~] {
-    [UInt8; ~] => output!
-    (suite -> hashLength) == 48 -> if {
-        key -> hmac384.create => hasher!
-        hasher! -> update(data)
-        hasher! -> finish => value
-        output! -> pushAll(value)
-    } else {
-        key -> hmac256.create => hasher!
-        hasher! -> update(data)
-        hasher! -> finish => value
-        output! -> pushAll(value)
-    }
-    output!
-}
-
-expandLabel suite: Suite, secret: [UInt8], label: Text, length: Int -> [UInt8; ~] {
-    [UInt8; ~] => info!
-    info! -> push(UInt8(length / 256))
-    info! -> push(UInt8(length % 256))
-    info! -> push(UInt8(6 + (label -> len)))
-    info! -> push('t')
-    info! -> push('l')
-    info! -> push('s')
-    info! -> push('1')
-    info! -> push('3')
-    info! -> push(' ')
-    UIntSize(0) => labelIndex!
-    labelIndex! < (label -> len) -> while {
-        info! -> push(label -> byte(labelIndex!))
-        labelIndex! + 1 => labelIndex!
-    }
-    # Record keys, IVs, and traffic updates use empty context and one HKDF block.
-    info! -> push(0)
-    info! -> push(1)
-    hmac(suite, secret, info!) => expanded
-    [UInt8; ~] => output!
-    0 => index!
-    index! < length -> while {
-        output! -> push(expanded[index!])
-        index! + 1 => index!
-    }
-    output!
 }
 
 enum Cipher {
@@ -103,55 +58,35 @@ public protection suite: Suite, secret: [UInt8] -> Result<Protection, Int> {
 }
 
 prepare suite: Suite, secret: [UInt8] -> Protection {
-    expandLabel(suite, secret, "iv", 12) => ivBytes
-    [UInt8(0); 12] => iv!
-    0 => ivIndex!
-    ivIndex! < 12 -> while {
-        ivBytes[ivIndex!] => iv![ivIndex!]
-        ivIndex! + 1 => ivIndex!
-    }
+    (suite -> hashLength) == 48 -> if {
+        secret -> hkdf.expandLabelSha38412("iv", [])
+    } else {
+        secret -> hkdf.expandLabel12("iv", [])
+    } => iv
     suite -> when {
-        Aes128GcmSha256 { Cipher.Gcm(gcm.prepare(key16(suite, secret))) }
-        Aes256GcmSha384 { Cipher.Gcm(gcm.prepare256(key32(suite, secret))) }
-        ChaCha20Poly1305Sha256 { Cipher.ChaCha(chacha.prepare(key32(suite, secret))) }
+        Aes128GcmSha256 { Cipher.Gcm(gcm.prepare(secret -> hkdf.expandLabel16("key", []))) }
+        Aes256GcmSha384 { Cipher.Gcm(gcm.prepare256(secret -> hkdf.expandLabelSha38432("key", []))) }
+        ChaCha20Poly1305Sha256 { Cipher.ChaCha(chacha.prepare(secret -> hkdf.expandLabel32("key", []))) }
     } => cipher
     [UInt8; ~] => stored!
     stored! -> pushAll(secret)
     Protection {
         suite: suite
         cipher: cipher
-        iv: iv!
+        iv: iv
         secret: stored!
         sequence: 0
     }
 }
 
-key16 suite: Suite, secret: [UInt8] -> [UInt8; 16] {
-    expandLabel(suite, secret, "key", 16) => keyBytes
-    [UInt8(0); 16] => key!
-    0 => index!
-    index! < 16 -> while {
-        keyBytes[index!] => key![index!]
-        index! + 1 => index!
-    }
-    key!
-}
-
-key32 suite: Suite, secret: [UInt8] -> [UInt8; 32] {
-    expandLabel(suite, secret, "key", 32) => keyBytes
-    [UInt8(0); 32] => key!
-    0 => index!
-    index! < 32 -> while {
-        keyBytes[index!] => key![index!]
-        index! + 1 => index!
-    }
-    key!
-}
-
 impl Protection {
     # The next traffic secret after a KeyUpdate, with a reset sequence.
     public update: move self -> Protection {
-        expandLabel(self.suite, self.secret, "traffic upd", self.suite -> hashLength) => secret
+        (self.suite -> hashLength) == 48 -> if {
+            self.secret -> hkdf.expandLabelSha38448("traffic upd", []) => secret
+            prepare(self.suite, secret) -> return
+        }
+        self.secret -> hkdf.expandLabel32("traffic upd", []) => secret
         prepare(self.suite, secret)
     }
 

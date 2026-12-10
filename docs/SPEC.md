@@ -2808,6 +2808,14 @@ descriptions on error. Use independent instances for read and write, treat
 record errors as fatal to the connection, and consume the old instance via
 `update()` to derive the next traffic secret and reset the record sequence.
 Each instance limits its key to 2^24 records.
+`std.net.tls.keys` derives TLS 1.3 traffic secrets for non-PSK handshakes
+using SHA-256 or SHA-384 as selected by the cipher suite. A 32-byte
+X25519 or P-256 shared secret and the transcript hash through ServerHello
+produce the two handshake traffic secrets. `finished` derives the verify
+data from the current transcript hash and the sender's handshake traffic
+secret. `HandshakeSecrets.application` consumes the handshake state and
+derives the two application traffic secrets from the transcript hash through
+server Finished. Hash and traffic-secret lengths must match the suite.
 Ed25519 and X25519 key operations borrow byte views as receivers. QUIC
 header classification, packet opening, and TLS handshake message encoding
 use their byte inputs as receivers. Batch frame encoding mutates the supplied

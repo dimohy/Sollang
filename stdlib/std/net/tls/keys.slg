@@ -1,0 +1,114 @@
+namespace std.net.tls.keys
+
+import std.crypto.hkdf_sha384 as hkdf384
+import std.crypto.hmac_sha384 as hmac384
+import std.crypto.sha256 as sha256
+import std.crypto.sha512 as sha512
+import std.crypto.tls13_hkdf as hkdf
+import std.crypto.tls13_keys as keys256
+import std.net.tls.record as record
+
+public enum Error {
+    SharedSecretLength
+    TranscriptHashLength
+    TrafficSecretLength
+}
+
+public struct TrafficSecrets {
+    public client: [UInt8; ~]
+    public server: [UInt8; ~]
+}
+
+public struct HandshakeSecrets {
+    suite: record.Suite
+    mainSecret: [UInt8; ~]
+    public traffic: TrafficSecrets
+}
+
+copyBytes source: [UInt8] -> [UInt8; ~] {
+    [UInt8; ~] => output!
+    0 => index!
+    index! < (source -> len) -> while {
+        output! -> push(source[index!])
+        index! + 1 => index!
+    }
+    output!
+}
+
+derive384 secret: [UInt8], helloHash: [UInt8] -> HandshakeSecrets {
+    [UInt8(0); 48] => zeros
+    [UInt8; ~] => empty
+    empty -> sha512.digest384 => emptyHash
+    zeros -> hkdf384.extract(zeros) => early
+    early -> hkdf.expandLabelSha38448("derived", emptyHash) => derivedEarly
+    derivedEarly -> hkdf384.extract(secret) => handshake
+    handshake -> hkdf.expandLabelSha38448("derived", emptyHash) => derivedHandshake
+    derivedHandshake -> hkdf384.extract(zeros) => mainSecret
+    handshake -> hkdf.expandLabelSha38448("c hs traffic", helloHash) => client
+    handshake -> hkdf.expandLabelSha38448("s hs traffic", helloHash) => server
+    HandshakeSecrets {
+        suite: record.Suite.Aes256GcmSha384
+        mainSecret: mainSecret -> copyBytes
+        traffic: TrafficSecrets { client: client -> copyBytes, server: server -> copyBytes }
+    }
+}
+
+impl [UInt8] {
+    public transcriptHash: self, suite: record.Suite -> [UInt8; ~] {
+        (suite -> hashLength) == 48 -> if {
+            self -> sha512.digest384 -> copyBytes -> return
+        }
+        sha256.create() => hasher!
+        hasher! -> update(self)
+        hasher! -> finish -> copyBytes
+    }
+
+    public handshake: self, suite: record.Suite, helloHash: [UInt8] -> Result<HandshakeSecrets, Error> {
+        (self -> len) == 32 -> unless { Result<HandshakeSecrets, Error>.Err(Error.SharedSecretLength) -> return }
+        suite -> hashLength => size
+        (helloHash -> len) == size -> unless { Result<HandshakeSecrets, Error>.Err(Error.TranscriptHashLength) -> return }
+        size == 48 -> if { Result<HandshakeSecrets, Error>.Ok(derive384(self, helloHash)) -> return }
+        self -> keys256.deriveHandshakeFromHash(helloHash) => keys
+        Result<HandshakeSecrets, Error>.Ok(HandshakeSecrets {
+            suite: suite
+            mainSecret: keys.mainSecret -> copyBytes
+            traffic: TrafficSecrets {
+                client: keys.clientTrafficSecret -> copyBytes
+                server: keys.serverTrafficSecret -> copyBytes
+            }
+        })
+    }
+
+    public finished: self, suite: record.Suite, hash: [UInt8] -> Result<[UInt8; ~], Error> {
+        suite -> hashLength => size
+        (self -> len) == size -> unless { Result<[UInt8; ~], Error>.Err(Error.TrafficSecretLength) -> return }
+        (hash -> len) == size -> unless { Result<[UInt8; ~], Error>.Err(Error.TranscriptHashLength) -> return }
+        size == 48 -> if {
+            self -> hkdf.expandLabelSha38448("finished", []) -> hmac384.create => hasher!
+            hasher! -> update(hash)
+            hasher! -> finish -> copyBytes => verifyData
+            Result<[UInt8; ~], Error>.Ok(verifyData) -> return
+        }
+        self -> keys256.finishedVerifyDataFromHash(hash) -> copyBytes => verifyData
+        Result<[UInt8; ~], Error>.Ok(verifyData)
+    }
+}
+
+impl HandshakeSecrets {
+    public application: move self, serverFinishedHash: [UInt8] -> Result<TrafficSecrets, Error> {
+        self.suite -> hashLength => size
+        (serverFinishedHash -> len) == size -> unless {
+            Result<TrafficSecrets, Error>.Err(Error.TranscriptHashLength) -> return
+        }
+        size == 48 -> if {
+            self.mainSecret -> hkdf.expandLabelSha38448("c ap traffic", serverFinishedHash) => client
+            self.mainSecret -> hkdf.expandLabelSha38448("s ap traffic", serverFinishedHash) => server
+            Result<TrafficSecrets, Error>.Ok(TrafficSecrets { client: client -> copyBytes, server: server -> copyBytes }) -> return
+        }
+        self.mainSecret -> keys256.deriveApplicationFromHash(serverFinishedHash) => keys
+        Result<TrafficSecrets, Error>.Ok(TrafficSecrets {
+            client: keys.clientTrafficSecret -> copyBytes
+            server: keys.serverTrafficSecret -> copyBytes
+        })
+    }
+}
