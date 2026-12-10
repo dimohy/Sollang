@@ -3788,6 +3788,14 @@ tag covers the zero-padded AAD, ciphertext and both little-endian lengths.
 complete tag without an early exit and returns `InvalidTag` before producing
 any plaintext.
 
+`std.crypto.aes128.prepare256(key: [UInt8; 32])` expands a FIPS-197 AES-256
+schedule of 240 bytes into the same `aes128.Key`; `encryptBlock` derives its
+round count from the schedule length, so `prepare` keys run 10 rounds and
+`prepare256` keys run 14. `std.crypto.aes128_gcm.prepare256` builds the
+matching GCM `Key` for `TLS_AES_256_GCM_SHA384`; `seal` and `open` are shared
+with AES-128-GCM. CPU-specialized `encryptBlock` kernels accelerate only the
+176-byte AES-128 schedule and run the portable rounds for every other length.
+
 The current purpose-oriented file and random libraries follow the same wrapper
 pattern:
 

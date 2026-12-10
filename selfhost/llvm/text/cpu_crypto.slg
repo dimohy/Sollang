@@ -281,6 +281,25 @@ emitAes128CpuRuntime functionIndex: Int, context: ref emitterContext.EmitContext
     "  %expanded = extractvalue " -> print
     expandedTypeId -> writeSemanticTypeId(context, state)
     " %expanded_slice, 0" -> println
+    # The kernel implements the 10-round AES-128 schedule only; other
+    # schedule lengths, such as AES-256, use the portable rounds.
+    "  %expanded_length = extractvalue " -> print
+    expandedTypeId -> writeSemanticTypeId(context, state)
+    " %expanded_slice, 1" -> println
+    "  %aes128_schedule = icmp eq i64 %expanded_length, 176" -> println
+    "  br i1 %aes128_schedule, label %accelerated, label %portable" -> println
+    "portable:" -> println
+    "  %portable_result = tail call " -> print
+    function -> writeIrType(context, state)
+    " " -> print
+    functionIndex -> writeCpuBinaryFunctionSymbol("_portable", context)
+    "(" -> print
+    functionIndex -> writeCpuBinaryCallArguments(context, state)
+    ")" -> println
+    "  ret " -> print
+    function -> writeIrType(context, state)
+    " %portable_result" -> println
+    "accelerated:" -> println
     "  %input = extractvalue " -> print
     input -> writeIrType(context, state)
     " %arg1, 0" -> println
