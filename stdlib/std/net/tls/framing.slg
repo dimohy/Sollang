@@ -1,0 +1,145 @@
+namespace std.net.tls.framing
+
+public struct Frame {
+    public kind: UInt8
+    public header: [UInt8; ~]
+    public body: [UInt8; ~]
+}
+
+public enum Read {
+    Pending
+    Ready(Frame)
+}
+
+public struct Inbox {
+    bytes: [UInt8; ~]
+    headerWidth: Int
+    maxBody: Int
+    capacity: Int
+    head: Int
+    count: Int
+    failure: Int
+}
+
+create headerWidth: Int, maxBody: Int, capacity: Int -> Inbox {
+    Inbox {
+        bytes: [UInt8; ~]
+        headerWidth: headerWidth
+        maxBody: maxBody
+        capacity: capacity
+        head: 0
+        count: 0
+        failure: 0
+    }
+}
+
+public records: -> Inbox => create(5, 16_640, 33_290)
+
+public handshakes maxBody: Int -> Result<Inbox, Int> {
+    maxBody >= 0 and maxBody <= 16_777_215 -> unless { Result<Inbox, Int>.Err(80) -> return }
+    Result<Inbox, Int>.Ok(create(4, maxBody, maxBody + 4 + 16_384))
+}
+
+writeRing output: mut [UInt8; ~], source: [UInt8], start: Int, capacity: Int -> Unit {
+    0 => index!
+    start => tail!
+    index! < (source -> len) -> while {
+        tail! == (output -> len) -> if {
+            output -> push(source[index!])
+        } else {
+            source[index!] => output[tail!]
+        }
+        (tail! + 1) % capacity => tail!
+        index! + 1 => index!
+    }
+}
+
+impl Inbox {
+    public buffered: self -> Int => self.count
+
+    byteAt: self, offset: Int -> UInt8 {
+        self.bytes[(self.head + offset) % self.capacity]
+    }
+
+    copy: self, offset: Int, length: Int -> [UInt8; ~] {
+        [UInt8; ~] => output!
+        0 => index!
+        index! < length -> while {
+            output! -> push(self -> byteAt(offset + index!))
+            index! + 1 => index!
+        }
+        output!
+    }
+
+    public push: mut self, bytes: [UInt8] -> Result<Unit, Int> {
+        self.failure == 0 -> unless { Result<Unit, Int>.Err(self.failure) -> return }
+        (bytes -> len) <= self.capacity - (self -> buffered)
+            -> unless {
+                22 => self.failure
+                Result<Unit, Int>.Err(22) -> return
+            }
+        (self.head + self.count) % self.capacity => tail
+        self.bytes -> writeRing(bytes, tail, self.capacity)
+        self.count + (bytes -> len) => self.count
+        Result<Unit, Int>.Ok
+    }
+
+    public take: mut self -> Result<Read, Int> {
+        self.failure == 0 -> unless { Result<Read, Int>.Err(self.failure) -> return }
+        self.count < self.headerWidth -> if { Result<Read, Int>.Ok(Read.Pending) -> return }
+        self.headerWidth == 4 -> if {
+            Int(self -> byteAt(1)) * 65_536 + Int(self -> byteAt(2)) * 256 + Int(self -> byteAt(3))
+        } else {
+            Int(self -> byteAt(3)) * 256 + Int(self -> byteAt(4))
+        } => length
+        length <= self.maxBody -> unless {
+            22 => self.failure
+            Result<Read, Int>.Err(22) -> return
+        }
+        self.headerWidth + length => consumed
+        self.count < consumed -> if { Result<Read, Int>.Ok(Read.Pending) -> return }
+        self -> byteAt(0) => kind
+        self -> copy(0, self.headerWidth) => header
+        self -> copy(self.headerWidth, length) => body
+        (self.head + consumed) % self.capacity => self.head
+        self.count - consumed => self.count
+        Result<Read, Int>.Ok(Read.Ready(Frame { kind: kind, header: header, body: body }))
+    }
+}
+
+append output: mut [UInt8; ~], body: [UInt8] -> Unit {
+    0 => index!
+    index! < (body -> len) -> while {
+        output -> push(body[index!])
+        index! + 1 => index!
+    }
+}
+
+impl UInt8 {
+    public encodeHandshake: self, body: [UInt8] -> Result<[UInt8; ~], Int> {
+        body -> len => size
+        size <= 16_777_215 -> unless { Result<[UInt8; ~], Int>.Err(22) -> return }
+        [UInt8; ~] => wire!
+        wire! -> push(self)
+        wire! -> push(UInt8(size / 65_536))
+        wire! -> push(UInt8(size / 256 % 256))
+        wire! -> push(UInt8(size % 256))
+        wire! -> append(body)
+        Result<[UInt8; ~], Int>.Ok(wire!)
+    }
+
+    public encodePlaintext: self, body: [UInt8] -> Result<[UInt8; ~], Int> {
+        self >= 20 and self <= 22 -> unless { Result<[UInt8; ~], Int>.Err(10) -> return }
+        body -> len => size
+        size <= 16_384 -> unless { Result<[UInt8; ~], Int>.Err(22) -> return }
+        size > 0 -> unless { Result<[UInt8; ~], Int>.Err(10) -> return }
+        [UInt8; ~] => wire!
+        wire! -> push(self)
+        wire! -> push(3)
+        wire! -> push(3)
+        wire! -> push(UInt8(size / 256))
+        wire! -> push(UInt8(size % 256))
+        wire! -> append(body)
+        Result<[UInt8; ~], Int>.Ok(wire!)
+    }
+}

@@ -2822,6 +2822,14 @@ compression fields, session ID length, cipher-suite vector framing, and exact
 extension lengths, rejecting repeated extensions. It preserves suite values
 and extension order, including unknown extensions, for the handshake state
 to apply its negotiation rules.
+`std.net.tls.framing` incrementally separates TLS records (five-byte header)
+and handshake messages (four-byte header) across fragmented or coalesced input.
+An `Inbox` returns `Pending` until a frame is available, then returns its
+original header and owned body. The record inbox accepts two maximum-size
+TLSCiphertext records. The handshake inbox is bounded to the configured
+message body limit plus one header and one maximum plaintext fragment.
+Overflow produces a terminal error. Framing does not authenticate records
+or enforce the handshake sequence.
 Ed25519 and X25519 key operations borrow byte views as receivers. QUIC
 header classification, packet opening, and TLS handshake message encoding
 use their byte inputs as receivers. Batch frame encoding mutates the supplied
