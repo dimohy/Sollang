@@ -2830,6 +2830,11 @@ TLSCiphertext records. The handshake inbox is bounded to the configured
 message body limit plus one header and one maximum plaintext fragment.
 Overflow produces a terminal error. Framing does not authenticate records
 or enforce the handshake sequence.
+`std.net.tls.key_share` supports the X25519 (29) and secp256r1 (23) TLS
+groups. `Group.generate` uses secure randomness; `Local.publicKey` returns
+the wire-format public share, and `Local.agree` consumes the private share
+to produce a 32-byte shared secret. It rejects incorrectly sized X25519
+shares, all-zero X25519 results, and invalid or compressed P-256 points.
 Ed25519 and X25519 key operations borrow byte views as receivers. QUIC
 header classification, packet opening, and TLS handshake message encoding
 use their byte inputs as receivers. Batch frame encoding mutates the supplied

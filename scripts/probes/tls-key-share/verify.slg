@@ -1,0 +1,63 @@
+import std.net.tls.key_share as share
+
+show passed: Bool, label: Text -> Unit uses Console {
+    passed -> if { "$label: PASS" -> println } else { "$label: FAIL" -> println }
+}
+
+equal left: [UInt8; 32], right: [UInt8; 32] -> Bool {
+    0 => index!
+    0 => nonzero!
+    index! < 32 -> while {
+        left[index!] == right[index!] -> unless { false -> return }
+        nonzero! + Int(left[index!]) => nonzero!
+        index! + 1 => index!
+    }
+    nonzero! != 0
+}
+
+check group: share.Group, expectedLength: Int, label: Text -> Result<Unit, share.Error> uses Random, Console {
+    group -> generate? => first
+    group -> generate? => second
+    first -> publicKey => firstPublic
+    second -> publicKey => secondPublic
+    first -> agree(secondPublic)? => firstSecret
+    second -> agree(firstPublic)? => secondSecret
+    (firstPublic -> len) == expectedLength and (secondPublic -> len) == expectedLength and equal(firstSecret, secondSecret) => valid
+    valid -> show(label)
+    Result<Unit, share.Error>.Ok
+}
+
+reject group: share.Group, key: [UInt8], label: Text -> Result<Unit, share.Error> uses Random, Console {
+    group -> generate? => local
+    local -> agree(key) -> when {
+        Ok(secret) { false -> show(label) }
+        Err(error) {
+            error -> when {
+                InvalidPeer { true -> show(label) }
+                else { false -> show(label) }
+            }
+        }
+    }
+    Result<Unit, share.Error>.Ok
+}
+
+report outcome: move Result<Unit, share.Error> -> Unit uses Console {
+    outcome -> when {
+        Ok {}
+        Err(error) { false -> show("key agreement") }
+    }
+}
+
+run: -> Unit uses Random, Console {
+    check(share.Group.X25519, 32, "X25519 agreement") -> report
+    check(share.Group.P256, 65, "P-256 agreement") -> report
+    [UInt8(0); 32] => zero
+    reject(share.Group.X25519, zero, "reject all-zero X25519 agreement") -> report
+    [UInt8(0); 65] => invalidPoint!
+    4 => invalidPoint![0]
+    reject(share.Group.P256, invalidPoint!, "reject invalid P-256 point") -> report
+}
+
+main {
+    run()
+}

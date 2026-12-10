@@ -1,0 +1,103 @@
+namespace std.net.tls.key_share
+
+import std.crypto.p256 as p256
+import std.crypto.random as random
+import std.crypto.x25519 as x25519
+
+public enum Group {
+    X25519
+    P256
+}
+
+public enum Error {
+    UnsupportedGroup
+    InvalidPeer
+    Random(random.Error)
+}
+
+enum PrivateKey {
+    X25519([UInt8; ~])
+    P256(p256.PrivateKey)
+}
+
+public struct Local {
+    key: PrivateKey
+}
+
+impl UInt16 {
+    public decodeGroup: self -> Result<Group, Error> {
+        self == 29 -> if { Result<Group, Error>.Ok(Group.X25519) -> return }
+        self == 23 -> if { Result<Group, Error>.Ok(Group.P256) -> return }
+        Result<Group, Error>.Err(Error.UnsupportedGroup)
+    }
+}
+
+impl Group {
+    public code: self -> UInt16 {
+        self -> when {
+            X25519 { 29 }
+            P256 { 23 }
+        }
+    }
+
+    public generate: self -> Result<Local, Error> uses Random {
+        self -> when {
+            X25519 {
+                random.secure() -> bytes(32) -> when {
+                    Ok(key) { Result<Local, Error>.Ok(Local { key: PrivateKey.X25519(key) }) }
+                    Err(error) { Result<Local, Error>.Err(Error.Random(error)) }
+                }
+            }
+            P256 {
+                p256.generatePrivateKey() -> when {
+                    Ok(key) { Result<Local, Error>.Ok(Local { key: PrivateKey.P256(key) }) }
+                    Err(error) { Result<Local, Error>.Err(Error.Random(error)) }
+                }
+            }
+        }
+    }
+}
+
+copyBytes source: [UInt8] -> [UInt8; ~] {
+    [UInt8; ~] => output!
+    0 => index!
+    index! < (source -> len) -> while {
+        output! -> push(source[index!])
+        index! + 1 => index!
+    }
+    output!
+}
+
+agreeX25519 key: [UInt8], peer: [UInt8] -> Result<[UInt8; 32], Error> {
+    (peer -> len) == 32 -> unless { Result<[UInt8; 32], Error>.Err(Error.InvalidPeer) -> return }
+    key -> x25519.scalarMultiply(peer) => secret
+    0 => index!
+    0 => sum!
+    index! < 32 -> while {
+        sum! + Int(secret[index!]) => sum!
+        index! + 1 => index!
+    }
+    sum! != 0 -> unless { Result<[UInt8; 32], Error>.Err(Error.InvalidPeer) -> return }
+    Result<[UInt8; 32], Error>.Ok(secret)
+}
+
+impl Local {
+    public publicKey: self -> [UInt8; ~] {
+        self.key -> when {
+            X25519(key) { key -> x25519.publicKey -> copyBytes }
+            P256(key) { key -> publicKey -> encode -> copyBytes }
+        }
+    }
+
+    public agree: move self, peer: [UInt8] -> Result<[UInt8; 32], Error> {
+        self.key -> when {
+            X25519(key) { agreeX25519(key, peer) }
+            P256(key) {
+                peer -> p256.decodePublicKey -> when {
+                    Ok(publicKey) { Result<[UInt8; 32], Error>.Ok(key -> sharedSecret(publicKey)) }
+                    Err(error) { Result<[UInt8; 32], Error>.Err(Error.InvalidPeer) }
+                }
+            }
+        }
+    }
+}
