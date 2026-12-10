@@ -954,6 +954,9 @@ and call `seal` or `open` on that `Key`; match `Open.InvalidTag` before any
 plaintext is used.
 For AES-256-GCM, prepare once with `aes128_gcm.prepare256` and reuse the same
 `seal` and `open` methods; do not fork a separate AES-256 cipher module.
+For P-256, decode the peer with `p256.decodePublicKey` and match its
+`Result` before use; derive the ECDH secret with `private.sharedSecret(peer)`
+and check ECDSA with `public.verify(digest, signature)` on a precomputed hash.
 
 For bounded text matching, compile the borrowed pattern once into an immutable
 `std.text.glob.Pattern` or `std.text.regex.Pattern`, then call its instance

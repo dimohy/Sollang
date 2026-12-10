@@ -1,0 +1,439 @@
+namespace std.crypto.p256
+
+import std.crypto.random as random
+
+# NIST P-256 (secp256r1) key agreement and ECDSA verification for TLS 1.3 and
+# X.509. Field and scalar elements use sixteen little-endian base-2^16 limbs in
+# Montgomery form with R = 2^256. Scalar multiplication runs one fixed
+# double-and-add ladder step per bit with arithmetic point selection; the
+# Jacobian addition still branches on exceptional points.
+public enum Error {
+    InvalidLength
+    InvalidPoint
+    InvalidScalar
+}
+
+public struct PublicKey {
+    x: [UInt64; 16]
+    y: [UInt64; 16]
+}
+
+public struct PrivateKey {
+    scalar: [UInt64; 16]
+}
+
+struct Point {
+    x: [UInt64; 16]
+    y: [UInt64; 16]
+    z: [UInt64; 16]
+}
+
+zeros: -> [UInt64; 16] => [0; 16]
+
+wideZeros: -> [UInt64; 17] => [0; 17]
+
+unit: -> [UInt64; 16] => [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+
+prime: -> [UInt64; 16] => [
+65_535, 65_535, 65_535, 65_535, 65_535, 65_535, 0, 0, 0, 0, 0, 0, 1, 0, 65_535, 65_535]
+
+order: -> [UInt64; 16] => [
+9_553, 64_611, 51_906, 62_393, 40_580, 42_775, 64_173, 48_358, 65_535, 65_535, 65_535, 65_535, 0, 0, 65_535, 65_535]
+
+primeSquaredRadix: -> [UInt64; 16] => [
+3, 0, 0, 0, 65_535, 65_535, 65_531, 65_535, 65_534, 65_535, 65_535, 65_535, 65_533, 65_535, 4, 0]
+
+orderSquaredRadix: -> [UInt64; 16] => [
+61_090, 48_761, 19_605, 33_572, 28_582, 18_877, 31_132, 18_073, 60_505, 11_115, 45_625, 10_309, 22_048, 62_425, 11_668, 26_337]
+
+primeOne: -> [UInt64; 16] => [
+1, 0, 0, 0, 0, 0, 65_535, 65_535, 65_535, 65_535, 65_535, 65_535, 65_534, 65_535, 0, 0]
+
+curveB: -> [UInt64; 16] => [
+48_607, 10_692, 57_186, 55_452, 12_432, 30_852, 1_485, 44_272, 11_990, 63_265, 8_363, 58_786, 18_484, 1_159, 1_565, 56_368]
+
+baseX: -> [UInt64; 16] => [
+5_180, 6_313, 12_500, 31_207, 46_593, 24_557, 38_396, 30_138, 9_488, 30_562, 29_483, 31_227, 21_958, 42_295, 24_438, 6_288]
+
+baseY: -> [UInt64; 16] => [
+22_026, 52_885, 21_335, 56_818, 58_460, 47_641, 47_332, 35_658, 62_245, 56_609, 34_440, 53_992, 23_941, 9_608, 65_304, 34_161]
+
+primeMinusTwo: -> [UInt64; 16] => [
+65_533, 65_535, 65_535, 65_535, 65_535, 65_535, 0, 0, 0, 0, 0, 0, 1, 0, 65_535, 65_535]
+
+orderMinusTwo: -> [UInt64; 16] => [
+9_551, 64_611, 51_906, 62_393, 40_580, 42_775, 64_173, 48_358, 65_535, 65_535, 65_535, 65_535, 0, 0, 65_535, 65_535]
+
+primeInverse: -> UInt64 => 1
+
+orderInverse: -> UInt64 => 48_207
+
+lessThan left: [UInt64], right: [UInt64] -> Bool {
+    false => less!
+    false => decided!
+    15 => index!
+    index! >= 0 -> while {
+        not decided! and left[index!] != right[index!]
+            -> if {
+                left[index!] < right[index!] => less!
+                true => decided!
+            }
+        index! - 1 => index!
+    }
+    less!
+}
+
+isZero value: [UInt64] -> Bool {
+    UInt64(0) => combined!
+    0 => index!
+    index! < 16 -> while {
+        combined! + value[index!] => combined!
+        index! + 1 => index!
+    }
+    combined! == 0
+}
+
+addWrapping left: [UInt64], right: [UInt64] -> [UInt64; 16] {
+    zeros() => output!
+    UInt64(0) => carry!
+    0 => index!
+    index! < 16 -> while {
+        left[index!] + right[index!] + carry! => sum
+        sum % 65_536 => output![index!]
+        sum / 65_536 => carry!
+        index! + 1 => index!
+    }
+    output!
+}
+
+subtractWrapping left: [UInt64], right: [UInt64] -> [UInt64; 16] {
+    zeros() => output!
+    UInt64(0) => borrow!
+    0 => index!
+    index! < 16 -> while {
+        right[index!] + borrow! => removed
+        left[index!] >= removed -> if {
+            left[index!] - removed => output![index!]
+            0 => borrow!
+        } else {
+            left[index!] + 65_536 - removed => output![index!]
+            1 => borrow!
+        }
+        index! + 1 => index!
+    }
+    output!
+}
+
+addModulo left: [UInt64], right: [UInt64], modulus: [UInt64] -> [UInt64; 16] {
+    addWrapping(left, right) => sum
+    lessThan(sum, left) or not lessThan(sum, modulus)
+        -> if { subtractWrapping(sum, modulus) } else { sum }
+}
+
+subtractModulo left: [UInt64], right: [UInt64], modulus: [UInt64] -> [UInt64; 16] {
+    subtractWrapping(left, right) => difference
+    lessThan(left, right) -> if { addWrapping(difference, modulus) } else { difference }
+}
+
+# Montgomery product left * right / 2^256 mod modulus for reduced inputs.
+montgomery left: [UInt64], right: [UInt64], modulus: [UInt64], inverse: UInt64 -> [UInt64; 16] {
+    wideZeros() => accumulator!
+    0 => outer!
+    outer! < 16 -> while {
+        left[outer!] => factor
+        UInt64(0) => carry!
+        0 => index!
+        index! < 16 -> while {
+            accumulator![index!] + factor * right[index!] + carry! => sum
+            sum % 65_536 => accumulator![index!]
+            sum / 65_536 => carry!
+            index! + 1 => index!
+        }
+        accumulator![16] + carry! => top
+        accumulator![0] * inverse % 65_536 => quotient
+        (accumulator![0] + quotient * modulus[0]) / 65_536 => carry!
+        1 => shift!
+        shift! < 16 -> while {
+            accumulator![shift!] + quotient * modulus[shift!] + carry! => sum
+            sum % 65_536 => accumulator![shift! - 1]
+            sum / 65_536 => carry!
+            shift! + 1 => shift!
+        }
+        top + carry! => highest
+        highest % 65_536 => accumulator![15]
+        highest / 65_536 => accumulator![16]
+        outer! + 1 => outer!
+    }
+    zeros() => output!
+    0 => copyIndex!
+    copyIndex! < 16 -> while {
+        accumulator![copyIndex!] => output![copyIndex!]
+        copyIndex! + 1 => copyIndex!
+    }
+    accumulator![16] > 0 or not lessThan(output!, modulus)
+        -> if { subtractWrapping(output!, modulus) } else { output! }
+}
+
+power base: [UInt64], exponent: [UInt64], modulus: [UInt64], inverse: UInt64, one: [UInt64] -> [UInt64; 16] {
+    zeros() => result!
+    0 => copyIndex!
+    copyIndex! < 16 -> while {
+        one[copyIndex!] => result![copyIndex!]
+        copyIndex! + 1 => copyIndex!
+    }
+    255 => bitIndex!
+    bitIndex! >= 0 -> while {
+        montgomery(result!, result!, modulus, inverse) => squared
+        exponent[bitIndex! / 16] / bitPlace(bitIndex! % 16) % 2 == 1
+            -> if { montgomery(squared, base, modulus, inverse) } else { squared } => next
+        result! -> assign(next)
+        bitIndex! - 1 => bitIndex!
+    }
+    result!
+}
+
+assign target: mut [UInt64; 16], source: [UInt64] -> Unit {
+    0 => index!
+    index! < 16 -> while {
+        source[index!] => target[index!]
+        index! + 1 => index!
+    }
+}
+
+bitPlace offset: Int -> UInt64 {
+    UInt64(1) => place!
+    0 => index!
+    index! < offset -> while {
+        place! * 2 => place!
+        index! + 1 => index!
+    }
+    place!
+}
+
+fieldMultiply left: [UInt64], right: [UInt64] -> [UInt64; 16] => montgomery(left, right, prime(), primeInverse())
+
+fieldAdd left: [UInt64], right: [UInt64] -> [UInt64; 16] => addModulo(left, right, prime())
+
+fieldSubtract left: [UInt64], right: [UInt64] -> [UInt64; 16] => subtractModulo(left, right, prime())
+
+fieldInvert value: [UInt64] -> [UInt64; 16] => power(value, primeMinusTwo(), prime(), primeInverse(), primeOne())
+
+decodeLimbs bytes: [UInt8], offset: Int -> [UInt64; 16] {
+    zeros() => output!
+    0 => index!
+    index! < 16 -> while {
+        offset + 30 - index! * 2 => high
+        UInt64(bytes[high]) * 256 + UInt64(bytes[high + 1]) => output![index!]
+        index! + 1 => index!
+    }
+    output!
+}
+
+encodeLimbs value: [UInt64] -> [UInt8; 32] {
+    [UInt8(0); 32] => output!
+    0 => index!
+    index! < 16 -> while {
+        30 - index! * 2 => high
+        UInt8(value[index!] / 256) => output![high]
+        UInt8(value[index!] % 256) => output![high + 1]
+        index! + 1 => index!
+    }
+    output!
+}
+
+infinity: -> Point => Point { x: primeOne(), y: primeOne(), z: zeros() }
+
+basePoint: -> Point => Point { x: baseX(), y: baseY(), z: primeOne() }
+
+doublePoint point: Point -> Point {
+    fieldMultiply(point.z, point.z) => delta
+    fieldMultiply(point.y, point.y) => gamma
+    fieldMultiply(point.x, gamma) => beta
+    fieldMultiply(fieldSubtract(point.x, delta), fieldAdd(point.x, delta)) => product
+    fieldAdd(fieldAdd(product, product), product) => alpha
+    fieldAdd(beta, beta) => doubleBeta
+    fieldAdd(doubleBeta, doubleBeta) => quadrupleBeta
+    fieldSubtract(fieldMultiply(alpha, alpha), fieldAdd(quadrupleBeta, quadrupleBeta)) => x
+    fieldAdd(point.y, point.z) => ySum
+    fieldSubtract(fieldSubtract(fieldMultiply(ySum, ySum), gamma), delta) => z
+    fieldMultiply(gamma, gamma) => gammaSquared
+    fieldAdd(gammaSquared, gammaSquared) => twoGamma
+    fieldAdd(twoGamma, twoGamma) => fourGamma
+    fieldSubtract(fieldMultiply(alpha, fieldSubtract(quadrupleBeta, x)), fieldAdd(fourGamma, fourGamma)) => y
+    Point { x: x, y: y, z: z }
+}
+
+addPoints left: Point, right: Point -> Point {
+    isZero(left.z) -> if { right -> return }
+    isZero(right.z) -> if { left -> return }
+    fieldMultiply(left.z, left.z) => leftZz
+    fieldMultiply(right.z, right.z) => rightZz
+    fieldMultiply(left.x, rightZz) => leftU
+    fieldMultiply(right.x, leftZz) => rightU
+    fieldMultiply(fieldMultiply(left.y, right.z), rightZz) => leftS
+    fieldMultiply(fieldMultiply(right.y, left.z), leftZz) => rightS
+    fieldSubtract(rightU, leftU) => h
+    fieldSubtract(rightS, leftS) => slopeHalf
+    isZero(h) -> if {
+        isZero(slopeHalf) -> if { doublePoint(left) } else { infinity() } => special
+        special -> return
+    }
+    fieldAdd(h, h) => doubleH
+    fieldMultiply(doubleH, doubleH) => i
+    fieldMultiply(h, i) => j
+    fieldAdd(slopeHalf, slopeHalf) => slope
+    fieldMultiply(leftU, i) => v
+    fieldSubtract(fieldSubtract(fieldMultiply(slope, slope), j), fieldAdd(v, v)) => x
+    fieldMultiply(leftS, j) => leftSj
+    fieldSubtract(fieldMultiply(slope, fieldSubtract(v, x)), fieldAdd(leftSj, leftSj)) => y
+    fieldAdd(left.z, right.z) => zSum
+    fieldSubtract(fieldSubtract(fieldMultiply(zSum, zSum), leftZz), rightZz) => zProduct
+    Point { x: x, y: y, z: fieldMultiply(zProduct, h) }
+}
+
+selectLimbs first: [UInt64], second: [UInt64], choice: UInt64 -> [UInt64; 16] {
+    zeros() => output!
+    0 => index!
+    index! < 16 -> while {
+        first[index!] * (1 - choice) + second[index!] * choice => output![index!]
+        index! + 1 => index!
+    }
+    output!
+}
+
+selectPoint first: Point, second: Point, choice: UInt64 -> Point {
+    Point {
+        x: selectLimbs(first.x, second.x, choice)
+        y: selectLimbs(first.y, second.y, choice)
+        z: selectLimbs(first.z, second.z, choice)
+    }
+}
+
+assignPoint target: mut Point, source: Point -> Unit {
+    target.x -> assign(source.x)
+    target.y -> assign(source.y)
+    target.z -> assign(source.z)
+}
+
+multiplyPoint scalar: [UInt64], point: Point -> Point {
+    infinity() => low!
+    point => high!
+    255 => bitIndex!
+    bitIndex! >= 0 -> while {
+        scalar[bitIndex! / 16] / bitPlace(bitIndex! % 16) % 2 => choice
+        selectPoint(low!, high!, choice) => doubled
+        addPoints(low!, high!) => sum
+        doublePoint(doubled) => twice
+        low! -> assignPoint(selectPoint(twice, sum, choice))
+        high! -> assignPoint(selectPoint(sum, twice, choice))
+        bitIndex! - 1 => bitIndex!
+    }
+    low!
+}
+
+affine point: Point -> PublicKey {
+    fieldInvert(point.z) => zInverse
+    fieldMultiply(zInverse, zInverse) => zInverseSquared
+    PublicKey {
+        x: fieldMultiply(point.x, zInverseSquared)
+        y: fieldMultiply(point.y, fieldMultiply(zInverseSquared, zInverse))
+    }
+}
+
+fromMontgomery value: [UInt64] -> [UInt64; 16] => montgomery(value, unit(), prime(), primeInverse())
+
+validScalar scalar: [UInt64] -> Bool => not isZero(scalar) and lessThan(scalar, order())
+
+# SEC 1 uncompressed point decoding: 0x04 || X || Y with both coordinates
+# reduced and the point satisfying y^2 = x^3 - 3x + b.
+public decodePublicKey bytes: [UInt8] -> Result<PublicKey, Error> {
+    (bytes -> len) == 65 and bytes[0] == 4
+        -> unless { Result<PublicKey, Error>.Err(Error.InvalidLength) -> return }
+    bytes -> decodeLimbs(1) => plainX
+    bytes -> decodeLimbs(33) => plainY
+    lessThan(plainX, prime()) and lessThan(plainY, prime())
+        -> unless { Result<PublicKey, Error>.Err(Error.InvalidPoint) -> return }
+    fieldMultiply(plainX, primeSquaredRadix()) => x
+    fieldMultiply(plainY, primeSquaredRadix()) => y
+    fieldMultiply(fieldMultiply(x, x), x) => cube
+    fieldAdd(fieldAdd(x, x), x) => tripleX
+    fieldAdd(fieldSubtract(cube, tripleX), curveB()) => right
+    lessThan(fieldMultiply(y, y), right) or lessThan(right, fieldMultiply(y, y))
+        -> if { Result<PublicKey, Error>.Err(Error.InvalidPoint) -> return }
+    Result<PublicKey, Error>.Ok(PublicKey { x: x, y: y })
+}
+
+# Big-endian 32-byte private scalar in [1, n - 1].
+public preparePrivateKey bytes: [UInt8] -> Result<PrivateKey, Error> {
+    (bytes -> len) == 32 -> unless { Result<PrivateKey, Error>.Err(Error.InvalidLength) -> return }
+    bytes -> decodeLimbs(0) => scalar
+    validScalar(scalar) -> unless { Result<PrivateKey, Error>.Err(Error.InvalidScalar) -> return }
+    Result<PrivateKey, Error>.Ok(PrivateKey { scalar: scalar })
+}
+
+public generatePrivateKey: -> Result<PrivateKey, random.Error> uses Random {
+    zeros() => scalar!
+    false => found!
+    not found! -> while {
+        random.secure() -> bytes(32)? => candidate
+        scalar! -> assign(decodeLimbs(candidate, 0))
+        validScalar(scalar!) => found!
+    }
+    Result<PrivateKey, random.Error>.Ok(PrivateKey { scalar: scalar! })
+}
+
+impl PrivateKey {
+    public publicKey: self -> PublicKey => multiplyPoint(self.scalar, basePoint()) -> affine
+
+    # Raw ECDH shared secret: the big-endian affine X coordinate of d * Q.
+    public sharedSecret: self, peer: PublicKey -> [UInt8; 32] {
+        multiplyPoint(self.scalar, Point { x: peer.x, y: peer.y, z: primeOne() }) -> affine => shared
+        fromMontgomery(shared.x) -> encodeLimbs
+    }
+}
+
+impl PublicKey {
+    public encode: self -> [UInt8; 65] {
+        fromMontgomery(self.x) -> encodeLimbs => x
+        fromMontgomery(self.y) -> encodeLimbs => y
+        [UInt8(0); 65] => output!
+        4 => output![0]
+        0 => index!
+        index! < 32 -> while {
+            x[index!] => output![1 + index!]
+            y[index!] => output![33 + index!]
+            index! + 1 => index!
+        }
+        output!
+    }
+
+    # ECDSA verification of a 64-byte r || s signature over a message digest.
+    # Digests longer than 32 bytes use their leftmost 256 bits.
+    public verify: self, digest: [UInt8], signature: [UInt8] -> Bool {
+        (signature -> len) == 64 -> unless { false -> return }
+        signature -> decodeLimbs(0) => r
+        signature -> decodeLimbs(32) => s
+        validScalar(r) and validScalar(s) -> unless { false -> return }
+        [UInt8(0); 32] => truncated!
+        digest -> len => digestLength
+        digestLength < 32 -> if { 32 - digestLength } else { 0 } => padding
+        0 => index!
+        index! < 32 - padding -> while {
+            digest[index!] => truncated![padding + index!]
+            index! + 1 => index!
+        }
+        truncated! -> decodeLimbs(0) => wideE
+        lessThan(wideE, order()) -> if { wideE } else { subtractWrapping(wideE, order()) } => e
+        montgomery(s, orderSquaredRadix(), order(), orderInverse()) => sMont
+        power(sMont, orderMinusTwo(), order(), orderInverse(), montgomery(unit(), orderSquaredRadix(), order(), orderInverse())) => wMont
+        montgomery(e, wMont, order(), orderInverse()) => u1
+        montgomery(r, wMont, order(), orderInverse()) => u2
+        multiplyPoint(u1, basePoint()) => first
+        multiplyPoint(u2, Point { x: self.x, y: self.y, z: primeOne() }) => second
+        addPoints(first, second) => sum
+        isZero(sum.z) -> if { false -> return }
+        fromMontgomery(affine(sum).x) => x
+        lessThan(x, order()) -> if { x } else { subtractWrapping(x, order()) } => reduced
+        not lessThan(reduced, r) and not lessThan(r, reduced)
+    }
+}
