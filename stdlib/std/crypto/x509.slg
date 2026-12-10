@@ -645,7 +645,21 @@ impl Certificate {
     public signs: self, child: Certificate -> Bool {
         copyRange(child.der, child.tbsStart, child.tbsEnd) => message
         copyRange(child.der, child.signatureStart, child.signatureEnd) => signature
-        child.algorithm => algorithm
+        self -> verifyWith(child.algorithm, message, signature)
+    }
+
+    # Verifies a TLS 1.3 CertificateVerify signature with this certificate's
+    # key. `scheme` is the RFC 8446 SignatureScheme: rsa_pss_rsae_sha256/384/512
+    # (0x0804-0x0806), ecdsa_secp256r1_sha256 (0x0403, DER signature), or
+    # ed25519 (0x0807). Other schemes, including PKCS#1 v1.5, return false.
+    public verifyTls: self, scheme: Int, message: [UInt8], signature: [UInt8] -> Bool {
+        scheme >= 2_052 and scheme <= 2_054 -> if { self -> verifyWith(scheme - 2_048, message, signature) -> return }
+        scheme == 1_027 -> if { self -> verifyWith(7, message, signature) -> return }
+        scheme == 2_055 -> if { self -> verifyWith(9, message, signature) -> return }
+        false
+    }
+
+    verifyWith: self, algorithm: Int, message: [UInt8], signature: [UInt8] -> Bool {
         algorithm <= 6 -> if {
             self.keyKind == rsaKind() -> unless { false -> return }
             copyRange(self.der, self.keyStart, self.keyEnd) => modulus
@@ -662,7 +676,7 @@ impl Certificate {
         }
         algorithm <= 8 -> if {
             self.keyKind == p256Kind() -> unless { false -> return }
-            ecdsaSignature(child.der, child.signatureStart, child.signatureEnd) -> when {
+            ecdsaSignature(signature, 0, signature -> len) -> when {
                 Ok(pair) {
                     copyRange(self.der, self.keyStart, self.keyEnd) -> p256.decodePublicKey -> when {
                         Ok(key) { key -> verify(digestFor(algorithm - 6, message), pair) }
