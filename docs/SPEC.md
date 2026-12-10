@@ -3813,6 +3813,20 @@ fixed 256-step ladder with arithmetic point selection, but point addition
 still branches on exceptional inputs, so callers must not treat the module as
 a constant-time side-channel boundary.
 
+`std.crypto.rsa` implements RFC 8017 RSA signature verification for TLS 1.3
+and X.509. `preparePublicKey(modulus: [UInt8], exponent: [UInt8]) ->
+Result<PublicKey, Error>` takes the big-endian `RSAPublicKey` integers,
+ignores leading zero bytes, and requires an odd modulus of 256 to 512 bytes
+(`InvalidModulus`) and an odd exponent from 3 to 2^64 - 1 (`InvalidExponent`).
+`PublicKey.verifyPkcs1(hash: Hash, digest: [UInt8], signature: [UInt8]) ->
+Bool` checks RSASSA-PKCS1-v1_5 with the DER `DigestInfo` for `Hash.Sha256`,
+`Hash.Sha384`, or `Hash.Sha512`; `PublicKey.verifyPss` checks RSASSA-PSS with
+MGF1 over the same hash and a salt as long as the digest, as TLS 1.3 requires.
+Both take a precomputed digest of the hash length and return `false` for a
+wrong digest length, a signature not exactly the modulus length or not below
+the modulus, and any encoding mismatch. Exponentiation uses 16-bit Montgomery
+limbs over public data only; the module provides no signing or decryption.
+
 The current purpose-oriented file and random libraries follow the same wrapper
 pattern:
 

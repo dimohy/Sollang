@@ -1,0 +1,412 @@
+namespace std.crypto.rsa
+
+import std.crypto.bits as bits
+import std.crypto.sha256 as sha256
+import std.crypto.sha512 as sha512
+
+# RFC 8017 RSA signature verification for TLS 1.3 and X.509. The modulus is
+# held as little-endian base-2^16 limbs and every exponentiation uses
+# Montgomery multiplication with R = 2^(16 * limbs). Only public-key
+# verification is provided; the operations use public data only.
+public enum Error {
+    InvalidModulus
+    InvalidExponent
+}
+
+public enum Hash {
+    Sha256
+    Sha384
+    Sha512
+}
+
+public struct PublicKey {
+    modulus: [UInt64; ~]
+    squaredRadix: [UInt64; ~]
+    inverse: UInt64
+    exponent: UInt64
+    byteLength: Int
+    bitLength: Int
+}
+
+hashLength hash: Hash -> Int => hash -> when {
+    Sha256 { 32 }
+    Sha384 { 48 }
+    Sha512 { 64 }
+}
+
+pushAll output: mut [UInt8; ~], source: [UInt8] -> Unit {
+    0 => index!
+    index! < (source -> len) -> while {
+        output -> push(source[index!])
+        index! + 1 => index!
+    }
+}
+
+hashBytes hash: Hash, input: [UInt8] -> [UInt8; ~] {
+    [UInt8; ~] => output!
+    hash -> when {
+        Sha256 {
+            sha256.create() => hasher!
+            hasher! -> update(input)
+            output! -> pushAll(hasher! -> finish)
+        }
+        Sha384 { output! -> pushAll(input -> sha512.digest384) }
+        Sha512 { output! -> pushAll(input -> sha512.digest) }
+    }
+    output!
+}
+
+limbZeros count: Int -> [UInt64; ~] {
+    [UInt64; ~] => limbs!
+    limbs! -> reserve(count)
+    0 => index!
+    index! < count -> while {
+        limbs! -> push(0)
+        index! + 1 => index!
+    }
+    limbs!
+}
+
+# Big-endian bytes into `count` little-endian 16-bit limbs.
+decodeLimbs bytes: [UInt8], count: Int -> [UInt64; ~] {
+    limbZeros(count) => limbs!
+    bytes -> len => length
+    0 => offset!
+    offset! < length -> while {
+        UInt64(bytes[length - 1 - offset!]) => value
+        offset! % 2 == 0 -> if {
+            limbs![offset! / 2] + value => limbs![offset! / 2]
+        } else { limbs![offset! / 2] + value * 256 => limbs![offset! / 2] }
+        offset! + 1 => offset!
+    }
+    limbs!
+}
+
+# `count` big-endian bytes of the low limbs.
+encodeLimbs limbs: [UInt64], count: Int -> [UInt8; ~] {
+    [UInt8; ~] => bytes!
+    bytes! -> reserve(count)
+    count - 1 => offset!
+    offset! >= 0 -> while {
+        limbs[offset! / 2] => limb
+        offset! % 2 == 0 -> if { bytes! -> push(UInt8(limb % 256)) } else { bytes! -> push(UInt8(limb / 256)) }
+        offset! - 1 => offset!
+    }
+    bytes!
+}
+
+lessThan left: [UInt64], right: [UInt64] -> Bool {
+    false => less!
+    false => decided!
+    (right -> len) - 1 => index!
+    index! >= 0 -> while {
+        not decided! and left[index!] != right[index!]
+            -> if {
+                left[index!] < right[index!] => less!
+                true => decided!
+            }
+        index! - 1 => index!
+    }
+    less!
+}
+
+subtractInPlace value: mut [UInt64; ~], modulus: [UInt64] -> Unit {
+    UInt64(0) => borrow!
+    0 => index!
+    index! < (modulus -> len) -> while {
+        modulus[index!] + borrow! => removed
+        value[index!] >= removed -> if {
+            value[index!] - removed => value[index!]
+            0 => borrow!
+        } else {
+            value[index!] + 65_536 - removed => value[index!]
+            1 => borrow!
+        }
+        index! + 1 => index!
+    }
+}
+
+# value = 2 * value mod modulus for value < modulus.
+doubleModulo value: mut [UInt64; ~], modulus: [UInt64] -> Unit {
+    UInt64(0) => carry!
+    0 => index!
+    index! < (modulus -> len) -> while {
+        value[index!] * 2 + carry! => sum
+        sum % 65_536 => value[index!]
+        sum / 65_536 => carry!
+        index! + 1 => index!
+    }
+    carry! != 0 or not lessThan(value, modulus)
+        -> if { value -> subtractInPlace(modulus) }
+}
+
+copyInto target: mut [UInt64; ~], source: [UInt64] -> Unit {
+    0 => index!
+    index! < (target -> len) -> while {
+        source[index!] => target[index!]
+        index! + 1 => index!
+    }
+}
+
+# Coarsely integrated Montgomery product a * b / R mod modulus.
+montgomery left: [UInt64], right: [UInt64], modulus: [UInt64], inverse: UInt64 -> [UInt64; ~] {
+    modulus -> len => count
+    limbZeros(count + 2) => wide!
+    0 => outer!
+    outer! < count -> while {
+        UInt64(0) => carry!
+        0 => inner!
+        inner! < count -> while {
+            wide![inner!] + left[outer!] * right[inner!] + carry! => sum
+            sum % 65_536 => wide![inner!]
+            sum / 65_536 => carry!
+            inner! + 1 => inner!
+        }
+        wide![count] + carry! => top
+        top % 65_536 => wide![count]
+        wide![count + 1] + top / 65_536 => wide![count + 1]
+        wide![0] * inverse % 65_536 => factor
+        (wide![0] + factor * modulus[0]) / 65_536 => reduced!
+        1 => shift!
+        shift! < count -> while {
+            wide![shift!] + factor * modulus[shift!] + reduced! => shifted
+            shifted % 65_536 => wide![shift! - 1]
+            shifted / 65_536 => reduced!
+            shift! + 1 => shift!
+        }
+        wide![count] + reduced! => last
+        last % 65_536 => wide![count - 1]
+        wide![count + 1] + last / 65_536 => wide![count]
+        0 => wide![count + 1]
+        outer! + 1 => outer!
+    }
+    limbZeros(count) => result!
+    result! -> copyInto(wide!)
+    wide![count] != 0 or not lessThan(result!, modulus)
+        -> if { result! -> subtractInPlace(modulus) }
+    result!
+}
+
+stripLeadingZeros bytes: [UInt8] -> Int {
+    0 => start!
+    start! < (bytes -> len) and bytes[start!] == 0
+        -> while { start! + 1 => start! }
+    start!
+}
+
+copyRange bytes: [UInt8], start: Int -> [UInt8; ~] {
+    [UInt8; ~] => output!
+    start => index!
+    index! < (bytes -> len) -> while {
+        output! -> push(bytes[index!])
+        index! + 1 => index!
+    }
+    output!
+}
+
+# Big-endian modulus and public exponent, as carried by an X.509
+# RSAPublicKey. Leading zero bytes are ignored. The modulus must be odd and
+# 2048 to 4096 bits; the exponent must be odd, at least 3 and at most 2^64-1.
+public preparePublicKey modulus: [UInt8], exponent: [UInt8] -> Result<PublicKey, Error> {
+    modulus -> stripLeadingZeros => modulusStart
+    (modulus -> len) - modulusStart => byteLength
+    byteLength >= 256 and byteLength <= 512 and modulus[(modulus -> len) - 1] % 2 == 1
+        -> unless { Result<PublicKey, Error>.Err(Error.InvalidModulus) -> return }
+    modulus -> copyRange(modulusStart) => trimmed
+    exponent -> stripLeadingZeros => exponentStart
+    (exponent -> len) - exponentStart => exponentLength
+    exponentLength >= 1 and exponentLength <= 8
+        -> unless { Result<PublicKey, Error>.Err(Error.InvalidExponent) -> return }
+    UInt64(0) => exponentValue!
+    exponentStart => exponentIndex!
+    exponentIndex! < (exponent -> len) -> while {
+        exponentValue! * 256 + UInt64(exponent[exponentIndex!]) => exponentValue!
+        exponentIndex! + 1 => exponentIndex!
+    }
+    exponentValue! >= 3 and exponentValue! % 2 == 1
+        -> unless { Result<PublicKey, Error>.Err(Error.InvalidExponent) -> return }
+    (byteLength + 1) / 2 => count
+    trimmed -> decodeLimbs(count) => limbs
+    # -modulus^-1 mod 2^16 by Newton iteration from the odd low limb.
+    limbs[0] => low
+    low => inverse!
+    0 => round!
+    round! < 4 -> while {
+        inverse! * ((65_538 - low * inverse! % 65_536) % 65_536) % 65_536 => inverse!
+        round! + 1 => round!
+    }
+    limbZeros(count) => squared!
+    1 => squared![0]
+    0 => doubling!
+    doubling! < 32 * count -> while {
+        squared! -> doubleModulo(limbs)
+        doubling! + 1 => doubling!
+    }
+    Result<PublicKey, Error>.Ok(
+    PublicKey {
+        modulus: limbs
+        squaredRadix: squared!
+        inverse: (65_536 - inverse!) % 65_536
+        exponent: exponentValue!
+        byteLength: byteLength
+        bitLength: (byteLength - 1) * 8 + (trimmed[0] -> topBitsCount)
+    })
+}
+
+topBitsCount value: UInt8 -> Int {
+    0 => count!
+    Int(value) => remaining!
+    remaining! > 0 -> while {
+        count! + 1 => count!
+        remaining! / 2 => remaining!
+    }
+    count!
+}
+
+equalBytes left: [UInt8], right: [UInt8] -> Bool {
+    (left -> len) == (right -> len) -> unless { false -> return }
+    0 => difference!
+    0 => index!
+    index! < (left -> len) -> while {
+        Int(left[index!]) != Int(right[index!]) -> if { difference! + 1 => difference! }
+        index! + 1 => index!
+    }
+    difference! == 0
+}
+
+digestInfoPrefix hash: Hash -> [UInt8; ~] {
+    [UInt8; ~] => prefix!
+    prefix! -> pushAll([48, 0, 48, 13, 6, 9, 96, 134, 72, 1, 101, 3, 4, 2, 0, 5, 0, 4, 0])
+    hash -> when {
+        Sha256 {
+            49 => prefix![1]
+            1 => prefix![14]
+            32 => prefix![18]
+        }
+        Sha384 {
+            65 => prefix![1]
+            2 => prefix![14]
+            48 => prefix![18]
+        }
+        Sha512 {
+            81 => prefix![1]
+            3 => prefix![14]
+            64 => prefix![18]
+        }
+    }
+    prefix!
+}
+
+impl PublicKey {
+    # RSAVP1 followed by I2OSP to the modulus length, or an empty array when
+    # the signature has the wrong length or is not below the modulus.
+    recover: self, signature: [UInt8] -> [UInt8; ~] {
+        (signature -> len) == self.byteLength -> unless { [UInt8; ~] -> return }
+        self.modulus -> len => count
+        signature -> decodeLimbs(count) => value
+        lessThan(value, self.modulus) -> unless { [UInt8; ~] -> return }
+        montgomery(value, self.squaredRadix, self.modulus, self.inverse) => base
+        limbZeros(count) => accumulator!
+        accumulator! -> copyInto(base)
+        63 => bit!
+        self.exponent / (UInt64(bit!) -> bits.powerOfTwo64) == 0
+            -> while { bit! - 1 => bit! }
+        bit! - 1 => bit!
+        bit! >= 0 -> while {
+            accumulator! -> copyInto(montgomery(accumulator!, accumulator!, self.modulus, self.inverse))
+            self.exponent / (UInt64(bit!) -> bits.powerOfTwo64) % 2 == 1
+                -> if { accumulator! -> copyInto(montgomery(accumulator!, base, self.modulus, self.inverse)) }
+            bit! - 1 => bit!
+        }
+        limbZeros(count) => one!
+        1 => one![0]
+        montgomery(accumulator!, one!, self.modulus, self.inverse) => plain
+        plain -> encodeLimbs(self.byteLength)
+    }
+
+    # RSASSA-PKCS1-v1_5 verification of a precomputed message digest.
+    public verifyPkcs1: self, hash: Hash, digest: [UInt8], signature: [UInt8] -> Bool {
+        hash -> hashLength => digestLength
+        (digest -> len) == digestLength -> unless { false -> return }
+        self -> recover(signature) => encoded
+        (encoded -> len) == self.byteLength -> unless { false -> return }
+        hash -> digestInfoPrefix => prefix
+        self.byteLength - (prefix -> len) - digestLength - 3 => padding
+        padding >= 8 -> unless { false -> return }
+        [UInt8; ~] => expected!
+        expected! -> reserve(self.byteLength)
+        expected! -> push(0)
+        expected! -> push(1)
+        0 => index!
+        index! < padding -> while {
+            expected! -> push(255)
+            index! + 1 => index!
+        }
+        expected! -> push(0)
+        expected! -> pushAll(prefix)
+        expected! -> pushAll(digest)
+        equalBytes(expected!, encoded)
+    }
+
+    # RSASSA-PSS verification with MGF1 over the same hash and a salt as long
+    # as the digest, as TLS 1.3 requires.
+    public verifyPss: self, hash: Hash, digest: [UInt8], signature: [UInt8] -> Bool {
+        hash -> hashLength => digestLength
+        (digest -> len) == digestLength -> unless { false -> return }
+        self -> recover(signature) => recovered
+        (recovered -> len) == self.byteLength -> unless { false -> return }
+        self.bitLength - 1 => encodedBits
+        (encodedBits + 7) / 8 => encodedLength
+        self.byteLength - encodedLength => skipped
+        skipped == 0 or recovered[0] == 0 -> unless { false -> return }
+        encodedLength >= 2 * digestLength + 2 -> unless { false -> return }
+        recovered[self.byteLength - 1] == 188 -> unless { false -> return }
+        encodedLength - digestLength - 1 => maskedLength
+        8 * encodedLength - encodedBits => clearedBits
+        256 / Int(UInt32(clearedBits) -> bits.powerOfTwo) => keptLimit
+        Int(recovered[skipped]) < keptLimit -> unless { false -> return }
+        [UInt8; ~] => mark!
+        0 => markIndex!
+        markIndex! < digestLength -> while {
+            mark! -> push(recovered[skipped + maskedLength + markIndex!])
+            markIndex! + 1 => markIndex!
+        }
+        [UInt8; ~] => mask!
+        mask! -> reserve(maskedLength + digestLength)
+        UInt32(0) => counter!
+        (mask! -> len) < maskedLength -> while {
+            [UInt8; ~] => seed!
+            seed! -> pushAll(mark!)
+            seed! -> push(UInt8(counter! / 16_777_216))
+            seed! -> push(UInt8(counter! / 65_536 % 256))
+            seed! -> push(UInt8(counter! / 256 % 256))
+            seed! -> push(UInt8(counter! % 256))
+            mask! -> pushAll(hash -> hashBytes(seed!))
+            counter! + 1 => counter!
+        }
+        [UInt8; ~] => database!
+        database! -> reserve(maskedLength)
+        0 => maskIndex!
+        maskIndex! < maskedLength -> while {
+            database! -> push(UInt8(UInt32(recovered[skipped + maskIndex!]) -> bits.xor(UInt32(mask![maskIndex!]))))
+            maskIndex! + 1 => maskIndex!
+        }
+        UInt8(Int(database![0]) % keptLimit) => database![0]
+        maskedLength - digestLength - 1 => separator
+        0 => zeroIndex!
+        zeroIndex! < separator -> while {
+            database![zeroIndex!] == 0 -> unless { false -> return }
+            zeroIndex! + 1 => zeroIndex!
+        }
+        database![separator] == 1 -> unless { false -> return }
+        [UInt8; ~] => message!
+        message! -> pushAll([0, 0, 0, 0, 0, 0, 0, 0])
+        message! -> pushAll(digest)
+        separator + 1 => saltIndex!
+        saltIndex! < maskedLength -> while {
+            message! -> push(database![saltIndex!])
+            saltIndex! + 1 => saltIndex!
+        }
+        equalBytes(hash -> hashBytes(message!), mark!)
+    }
+}
