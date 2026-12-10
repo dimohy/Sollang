@@ -1,0 +1,97 @@
+import std.encoding.hex as hex
+import std.net.tls.keys as keys
+import std.net.tls.record as record
+
+matches bytes: [UInt8], expected: Text -> Bool {
+    hex.lower() -> encode(bytes, 96) -> when {
+        Ok(encoded) {
+            (encoded -> len) == Int(expected -> len) -> unless { false -> return }
+            0 => index!
+            index! < (encoded -> len) -> while {
+                encoded[index!] == (expected -> byte(UIntSize(index!)))
+                    -> unless { false -> return }
+                index! + 1 => index!
+            }
+            true
+        }
+        Err(error) { false }
+    }
+}
+
+show bytes: [UInt8], expected: Text, label: Text -> Unit uses Console {
+    bytes -> matches(expected) -> if { "$label: PASS" -> println } else { "$label: FAIL" -> println }
+}
+
+check suite: record.Suite, hello: Text, clientHandshake: Text, serverHandshake: Text, finished: Text, clientApplication: Text, serverApplication: Text -> Result<Unit, keys.Error> uses Console {
+    [UInt8(0); 32] => shared!
+    0 => index!
+    index! < 32 -> while {
+        UInt8(index!) => shared![index!]
+        index! + 1 => index!
+    }
+    [UInt8('h'), 'e', 'l', 'l', 'o'] => helloTranscript
+    helloTranscript -> keys.transcriptHash(suite) => helloHash
+    helloHash -> show(hello, "transcript")
+    shared! -> keys.handshake(suite, helloHash)? => secrets
+    secrets.traffic.client -> show(clientHandshake, "client handshake")
+    secrets.traffic.server -> show(serverHandshake, "server handshake")
+    [UInt8('a'), 'u', 't', 'h', 'e', 'n', 't', 'i', 'c', 'a', 't', 'e'] => authenticationTranscript
+    authenticationTranscript -> keys.transcriptHash(suite) => beforeFinished
+    secrets.traffic.server -> keys.finished(suite, beforeFinished)? => verifyData
+    verifyData -> show(finished, "finished")
+    [UInt8('f'), 'i', 'n', 'i', 's', 'h', 'e', 'd'] => finishedTranscript
+    finishedTranscript -> keys.transcriptHash(suite) => afterFinished
+    secrets -> application(afterFinished)? => traffic
+    traffic.client -> show(clientApplication, "client application")
+    traffic.server -> show(serverApplication, "server application")
+    Result<Unit, keys.Error>.Ok
+}
+
+report outcome: move Result<Unit, keys.Error> -> Unit uses Console {
+    outcome -> when {
+        Ok {}
+        Err(error) { "key schedule: FAIL" -> println }
+    }
+}
+
+rejectLengths: -> Unit uses Console {
+    [UInt8(0); 32] => short
+    [UInt8(0); 48] => full
+    record.Suite.Aes256GcmSha384 => suite
+    short -> keys.handshake(suite, short) -> when {
+        Err(error) {
+            error -> when {
+                TranscriptHashLength { "wrong transcript hash length: PASS" -> println }
+                else { "wrong transcript hash length: FAIL" -> println }
+            }
+        }
+        Ok(secrets) { "wrong transcript hash length: FAIL" -> println }
+    }
+    short -> keys.finished(suite, full) -> when {
+        Err(error) {
+            error -> when {
+                TrafficSecretLength { "wrong traffic secret length: PASS" -> println }
+                else { "wrong traffic secret length: FAIL" -> println }
+            }
+        }
+        Ok(verifyData) { "wrong traffic secret length: FAIL" -> println }
+    }
+}
+
+main {
+    check(record.Suite.Aes128GcmSha256,
+    "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824",
+    "3880495558367311dfeed5ade48f246091afb29edb63126d6768a6293574b11c",
+    "0bd6c4e679bec65e4b871f76fa2206835ccaec2929d0ccf8155b9d06ff77e48a",
+    "22edcd44584cee26a8c449b76252c0001a1174d1ad8d1503e1ffe282749369bf",
+    "a8dd97b08f723163f7d7a00b9ec2959e2357d166a0efbf1bb480a82a6044bb9b",
+    "d17f91a165254a8957c3f9bf890896e178aeeea799956f224ba9cb0d881e3fce") -> report
+    check(record.Suite.Aes256GcmSha384,
+    "59e1748777448c69de6b800d7a33bbfb9ff1b463e44354c3553bcdb9c666fa90125a3c79f90397bdf5f6a13de828684f",
+    "f25365c21b4126ef85513aa32e3b18efd06b14918c66b776135f72763a43b8bbc97ac114e456e3c050dc880fc985858f",
+    "36ed277e957eb469869bb14ad27154604c93b61fa89e0cb7b7ab84693028495a512774ad3135f4c811d1e69588fda723",
+    "1e2169cd7c94e731c51da82d10c4b2c2f6c0553b709e9277ab21d58c5c3967a14ea149d5f334841aee08ae70dcc4646e",
+    "0bd9510a086d6b24a8d994ce8a64258837193f38b53b2d635a696a51635a62e49ddeba0b109e313d290c141f258e3880",
+    "c7a56d1af59a738dc690684da9e29f7182c239024c91c6ed907b2a6bbdb41fc0551e056d6d435b3ec26eeb17264b7c6a") -> report
+    rejectLengths()
+}
