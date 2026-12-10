@@ -3779,6 +3779,15 @@ consumes the instance and returns all 48 MAC bytes. There is no one-shot
 `expand12`, `expand32`, and `expand48` on borrowed `[UInt8]` views with the
 RFC 5869 semantics used by `TLS_AES_256_GCM_SHA384`.
 
+`std.crypto.chacha20_poly1305.prepare(key: [UInt8; 32])` returns an immutable
+`Key` holding the eight ChaCha20 key words. `seal(self, nonce: [UInt8; 12],
+aad: [UInt8], plaintext: [UInt8]) -> Sealed` follows RFC 8439: block counter
+0 derives the Poly1305 one-time key, encryption starts at counter 1, and the
+tag covers the zero-padded AAD, ciphertext and both little-endian lengths.
+`open(self, nonce, aad, ciphertext, tag: [UInt8; 16]) -> Open` compares the
+complete tag without an early exit and returns `InvalidTag` before producing
+any plaintext.
+
 The current purpose-oriented file and random libraries follow the same wrapper
 pattern:
 
