@@ -7,6 +7,31 @@ import sollang.compiler.lexer as lexer
 import sollang.compiler.parser as parser
 import syntax.generated.slg as grammar
 
+public nearestLexicalScope nodes: ref [ast.AstNode; ~], table: ref [Symbol; ~], startAst: Int -> Int {
+    startAst => ownerAst!
+    ownerAst! >= 0 -> while {
+        0 => symbolIndex!
+        symbolIndex! < (table -> len) -> while {
+            table[symbolIndex!] => candidate
+            candidate.kind != 35 and candidate.astNode == ownerAst!
+                -> if { symbolIndex! -> return }
+            symbolIndex! + 1 => symbolIndex!
+        }
+        nodes[ownerAst!].parent => ownerAst!
+    }
+    -1
+}
+
+public enclosingValueBindingAst nodes: ref [ast.AstNode; ~], startAst: Int -> Int {
+    startAst => ownerAst!
+    ownerAst! >= 0 -> while {
+        nodes[ownerAst!] => owner
+        owner.kind == 9 or owner.kind == 61 -> if { ownerAst! -> return }
+        owner.parent => ownerAst!
+    }
+    -1
+}
+
 # Symbol and AST indexes are stable offsets into owned arrays. This keeps the
 # semantic graph relocatable and avoids one heap allocation per declaration.
 public struct Symbol {

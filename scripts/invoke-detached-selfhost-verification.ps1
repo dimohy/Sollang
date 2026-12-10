@@ -8,7 +8,15 @@
     [int]$Jobs = 8,
     [string]$Distribution = "Ubuntu",
     [string]$CompilerLinkBridgeProof = "",
+    [string]$SlgSeedCompiler = "",
+    [string]$ManagedLinkCompiler = "",
+    [string]$ManagedRecoveryBuildDirectory = "",
+    [string]$ExactArtifactRoot = "",
+    [string]$StageArtifactRoot = "",
     [switch]$ResumeCandidate,
+    [string]$LinuxStage2ExactRecoveryRecord = "",
+    [string]$LinuxStage2ExactRecoveryInputMap = "",
+    [string]$LinuxStage3SharedInputAdmission = "",
     [string]$RunId = "",
     [string]$LogPath = "",
     [string]$CompletionRecordPath = "",
@@ -108,6 +116,28 @@ $repositoryRoot = Split-Path -Parent $PSScriptRoot
 $scratchRoot = Join-Path $repositoryRoot "artifacts\scratch"
 if ($Verification -notin @('Stage2','Stage3') -and -not [string]::IsNullOrWhiteSpace($CompilerLinkBridgeProof)) {
     throw 'CompilerLinkBridgeProof is valid only for Windows Stage2 or Stage3'
+}
+if ($ManagedLinkCompiler -and $Verification -notin @('Stage2','Stage3')) {
+    throw 'ManagedLinkCompiler is valid only for Windows Stage2 or Stage3'
+}
+if ($SlgSeedCompiler -and ($Verification -ne 'Stage2' -or $SeedMode -ne 'Slg')) {
+    throw 'SlgSeedCompiler requires Windows Stage2 with SeedMode Slg'
+}
+if ($ManagedRecoveryBuildDirectory -and ($Verification -ne 'Stage2' -or $SeedMode -ne 'ManagedRecovery')) {
+    throw 'ManagedRecoveryBuildDirectory requires Windows Stage2 with SeedMode ManagedRecovery'
+}
+if ([bool]$LinuxStage2ExactRecoveryRecord -ne [bool]$LinuxStage2ExactRecoveryInputMap -or
+    ($LinuxStage2ExactRecoveryRecord -and ($Verification -cne 'Stage2Linux' -or -not $ResumeCandidate))) {
+    throw 'Linux Stage2 exact recovery requires both records, Stage2Linux, and ResumeCandidate.'
+}
+if ($LinuxStage3SharedInputAdmission -and ($Verification -cne 'Stage3Linux' -or -not $ResumeCandidate)) {
+    throw 'Linux Stage3 shared input admission requires Stage3Linux and ResumeCandidate.'
+}
+if ($ExactArtifactRoot -and $Verification -notin @('Stage2','Stage3')) {
+    throw 'ExactArtifactRoot is valid only for Windows Stage2 or Stage3'
+}
+if ($StageArtifactRoot -and $Verification -notin @('Stage2','Stage3')) {
+    throw 'StageArtifactRoot is valid only for Windows Stage2 or Stage3'
 }
 if ($Verification -eq "Stage3" -and $SeedMode -eq "Stage2Bridge") {
     throw "Stage3 does not accept SeedMode Stage2Bridge"
@@ -866,21 +896,27 @@ if ($Verification -eq "LinuxOwnershipStorage") {
 }
 
 function Get-WindowsStageLinkArguments([string]$Proof) {
-    @('-CompilerLinkBridgeProof', (ConvertTo-ProcessArgument $Proof))
-}
-if ($Verification -in @('Stage2','Stage3')) {
-    if ([string]::IsNullOrWhiteSpace($CompilerLinkBridgeProof)) { throw 'CPU_AES_LINK_BRIDGE_PROOF_REQUIRED' }
-    $CompilerLinkBridgeProof = [IO.Path]::GetFullPath($(if ([IO.Path]::IsPathRooted($CompilerLinkBridgeProof)) {
-        $CompilerLinkBridgeProof
-    } else { Join-Path $repositoryRoot $CompilerLinkBridgeProof }))
-    $bridgePython = (Get-Command python -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
-    $bridgePreflightJson = & $bridgePython (Join-Path $PSScriptRoot 'verify-cpu-aes-dispatch.py') --bridge-proof $CompilerLinkBridgeProof --validate-bridge-only
-    if ($LASTEXITCODE -ne 0) { throw 'SUPERVISOR_AES_LINK_BRIDGE_PREFLIGHT_FAILED' }
-    if ($ValidateInputsOnly) {
-        [ordered]@{verification=$Verification; validated=$true; codegenInvoked=$false; supervisorStarted=$false;
-            compilerLinkBridgeProof=$CompilerLinkBridgeProof;
-            linkArguments=@(Get-WindowsStageLinkArguments $CompilerLinkBridgeProof)} | ConvertTo-Json -Compress
-        return
+    '-CompilerLinkBridgeProof'
+    ConvertTo-ProcessArgument $Proof
+    if ($SlgSeedCompiler) {
+        '-SlgSeedCompiler'
+        ConvertTo-ProcessArgument $SlgSeedCompiler
+    }
+    if ($ManagedLinkCompiler) {
+        '-ManagedLinkCompiler'
+        ConvertTo-ProcessArgument $ManagedLinkCompiler
+    }
+    if ($ManagedRecoveryBuildDirectory) {
+        '-ManagedRecoveryBuildDirectory'
+        ConvertTo-ProcessArgument $ManagedRecoveryBuildDirectory
+    }
+    if ($ExactArtifactRoot) {
+        '-ExactArtifactRoot'
+        ConvertTo-ProcessArgument $ExactArtifactRoot
+    }
+    if ($StageArtifactRoot) {
+        '-StageArtifactRoot'
+        ConvertTo-ProcessArgument $StageArtifactRoot
     }
 }
 
@@ -915,10 +951,7 @@ if (@($distinctPaths).Count -ne 6) {
     throw "Verification log, result, cancellation, and publication control paths must be distinct"
 }
 
-New-Item -ItemType Directory -Path ([IO.Path]::GetDirectoryName($LogPath)) -Force | Out-Null
-New-Item -ItemType Directory -Path ([IO.Path]::GetDirectoryName($CompletionRecordPath)) -Force | Out-Null
-
-if (-not $Supervisor) {
+if (-not $Supervisor -and -not $ValidateInputsOnly) {
     if ((Test-Path -LiteralPath $LogPath) -or
         (Test-Path -LiteralPath $CompletionRecordPath) -or
         (Test-Path -LiteralPath $CancellationRequestPath) -or
@@ -927,7 +960,64 @@ if (-not $Supervisor) {
             (Test-Path -LiteralPath $stage3PublicationCompletePath)))) {
         throw "The selected run paths already exist; choose a new RunId"
     }
+}
 
+if ($Verification -in @('Stage2','Stage3')) {
+    if ([string]::IsNullOrWhiteSpace($CompilerLinkBridgeProof)) { throw 'CPU_AES_LINK_BRIDGE_PROOF_REQUIRED' }
+    $CompilerLinkBridgeProof = [IO.Path]::GetFullPath($(if ([IO.Path]::IsPathRooted($CompilerLinkBridgeProof)) {
+        $CompilerLinkBridgeProof
+    } else { Join-Path $repositoryRoot $CompilerLinkBridgeProof }))
+    if ($SlgSeedCompiler) {
+        $SlgSeedCompiler = [IO.Path]::GetFullPath($SlgSeedCompiler, $repositoryRoot)
+        if (-not [IO.File]::Exists($SlgSeedCompiler)) { throw 'Explicit Stage2 SLG seed is missing' }
+    }
+    if ($ManagedLinkCompiler) {
+        $ManagedLinkCompiler = [IO.Path]::GetFullPath($ManagedLinkCompiler, $repositoryRoot)
+        if (-not [IO.File]::Exists($ManagedLinkCompiler)) { throw 'Explicit Windows managed link compiler is missing' }
+    }
+    if ($ManagedRecoveryBuildDirectory) {
+        $ManagedRecoveryBuildDirectory = [IO.Path]::GetFullPath($ManagedRecoveryBuildDirectory, $repositoryRoot)
+        $recoveryProofPath = Join-Path $ManagedRecoveryBuildDirectory 'result.json'
+        if (-not [IO.File]::Exists($recoveryProofPath)) {
+            throw 'Explicit Stage2 managed recovery build lacks its result record'
+        }
+        $recoveryProof = Get-Content -LiteralPath $recoveryProofPath -Raw | ConvertFrom-Json -AsHashtable
+        $recoveryProduct = if ($recoveryProof.phaseMode -ceq 'explicit-separated-emission-and-production-link') {
+            $recoveryProof.compilerProduct
+        } else {
+            Join-Path $ManagedRecoveryBuildDirectory 'compiler.exe'
+        }
+        if (-not [IO.File]::Exists($recoveryProduct)) {
+            throw 'Explicit Stage2 managed recovery build lacks its compiler'
+        }
+    }
+    if ($ExactArtifactRoot -or $StageArtifactRoot) {
+        . (Join-Path $PSScriptRoot 'windows-stage-shared-runtime.ps1')
+        $defaultArtifactRoot = Join-Path $repositoryRoot 'artifacts/example-tests'
+        if ($StageArtifactRoot) {
+            $StageArtifactRoot = Resolve-WindowsStageExactArtifactRoot -RepositoryRoot $repositoryRoot `
+                -DefaultRoot $defaultArtifactRoot -ExplicitRoot $StageArtifactRoot
+        }
+        if ($ExactArtifactRoot) {
+            $ExactArtifactRoot = Resolve-WindowsStageExactArtifactRoot -RepositoryRoot $repositoryRoot `
+                -DefaultRoot $defaultArtifactRoot -ExplicitRoot $ExactArtifactRoot
+        }
+    }
+    $bridgePython = (Get-Command python -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
+    $bridgePreflightJson = & $bridgePython (Join-Path $PSScriptRoot 'verify-cpu-aes-dispatch.py') --bridge-proof $CompilerLinkBridgeProof --validate-bridge-only
+    if ($LASTEXITCODE -ne 0) { throw 'SUPERVISOR_AES_LINK_BRIDGE_PREFLIGHT_FAILED' }
+    if ($ValidateInputsOnly) {
+        [ordered]@{verification=$Verification; validated=$true; codegenInvoked=$false; supervisorStarted=$false;
+            compilerLinkBridgeProof=$CompilerLinkBridgeProof; stageArtifactRoot=$StageArtifactRoot;
+            linkArguments=@(Get-WindowsStageLinkArguments $CompilerLinkBridgeProof)} | ConvertTo-Json -Compress
+        return
+    }
+}
+
+New-Item -ItemType Directory -Path ([IO.Path]::GetDirectoryName($LogPath)) -Force | Out-Null
+New-Item -ItemType Directory -Path ([IO.Path]::GetDirectoryName($CompletionRecordPath)) -Force | Out-Null
+
+if (-not $Supervisor) {
     New-Item -ItemType File -Path $LogPath -Force | Out-Null
     $powerShellPath = (Get-Process -Id $PID).Path
     $argumentList = @(
@@ -1108,6 +1198,13 @@ if (-not $Supervisor) {
     if ($ResumeCandidate) {
         $argumentList += "-ResumeCandidate"
     }
+    if ($LinuxStage2ExactRecoveryRecord) {
+        $argumentList += @('-LinuxStage2ExactRecoveryRecord', (ConvertTo-ProcessArgument $LinuxStage2ExactRecoveryRecord),
+            '-LinuxStage2ExactRecoveryInputMap', (ConvertTo-ProcessArgument $LinuxStage2ExactRecoveryInputMap))
+    }
+    if ($LinuxStage3SharedInputAdmission) {
+        $argumentList += @('-LinuxStage3SharedInputAdmission', (ConvertTo-ProcessArgument $LinuxStage3SharedInputAdmission))
+    }
 
     $supervisorProcess = Start-Process `
         -FilePath $powerShellPath `
@@ -1131,6 +1228,14 @@ if (-not $Supervisor) {
         incrementalStage1Optimization = $IncrementalStage1Optimization
         managedCompiler = $ManagedCompiler
         expectedManagedCompilerSha256 = $ExpectedManagedCompilerSha256
+        slgSeedCompiler = $SlgSeedCompiler
+        managedLinkCompiler = $ManagedLinkCompiler
+        managedRecoveryBuildDirectory = $ManagedRecoveryBuildDirectory
+        exactArtifactRoot = $ExactArtifactRoot
+        stageArtifactRoot = $StageArtifactRoot
+        linuxStage2ExactRecoveryRecord = $LinuxStage2ExactRecoveryRecord
+        linuxStage2ExactRecoveryInputMap = $LinuxStage2ExactRecoveryInputMap
+        linuxStage3SharedInputAdmission = $LinuxStage3SharedInputAdmission
         typedBlockMutableBorrowCompiler = $TypedBlockMutableBorrowCompiler
         typedBlockMutableBorrowExpectedCompilerSha256 = $TypedBlockMutableBorrowExpectedCompilerSha256
         typedBlockMutableBorrowOutputDirectory = $TypedBlockMutableBorrowOutputDirectory
@@ -1291,7 +1396,7 @@ function Assert-Stage3PublicationComplete {
         [string]::IsNullOrWhiteSpace([string]$published.completedAtUtc)) {
         throw 'Stage3 publication record identity or input fingerprint differs'
     }
-    $exampleArtifacts = Join-Path $repositoryRoot 'artifacts\example-tests'
+    $exampleArtifacts = if ($StageArtifactRoot) { $StageArtifactRoot } else { Join-Path $repositoryRoot 'artifacts\example-tests' }
     $seedArtifacts = Join-Path $repositoryRoot 'artifacts\incremental-selfhost'
     $expectedFiles = [ordered]@{
         stage3Llvm = Join-Path $exampleArtifacts 'selfhost-stage3.ll'
@@ -1431,9 +1536,20 @@ try {
         "Stage2Linux" {
             $targetArguments += @("-Distribution", (ConvertTo-ProcessArgument $Distribution), "-Jobs", $Jobs.ToString())
             if ($ResumeCandidate) { $targetArguments += "-ResumeCandidate" } else { $targetArguments += "-Rebuild" }
+            if ($LinuxStage2ExactRecoveryRecord) {
+                $targetArguments += @('-ExactRecoveryRecord', (ConvertTo-ProcessArgument $LinuxStage2ExactRecoveryRecord),
+                    '-ExactRecoveryInputMap', (ConvertTo-ProcessArgument $LinuxStage2ExactRecoveryInputMap))
+            }
         }
         "Stage3Linux" {
-            $targetArguments += @("-Distribution", (ConvertTo-ProcessArgument $Distribution), "-Jobs", $Jobs.ToString())
+            $targetArguments += @("-Distribution", (ConvertTo-ProcessArgument $Distribution), "-Jobs", $Jobs.ToString(),
+                "-CancellationRequestPath", (ConvertTo-ProcessArgument $CancellationRequestPath),
+                "-CancellationRunId", (ConvertTo-ProcessArgument $RunId),
+                "-CancellationAcknowledgementPath", (ConvertTo-ProcessArgument $CancellationAcknowledgementPath))
+            if ($ResumeCandidate) { $targetArguments += '-ResumeCandidate' }
+            if ($LinuxStage3SharedInputAdmission) {
+                $targetArguments += @('-SharedInputAdmission', (ConvertTo-ProcessArgument $LinuxStage3SharedInputAdmission))
+            }
         }
         "BrowserStage2" {
             if ($BrowserCandidateCompiler -ne "") {

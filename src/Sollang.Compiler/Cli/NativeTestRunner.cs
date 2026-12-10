@@ -201,7 +201,7 @@ internal static class NativeTestRunner
             ?? options.Project?.RootPackage.Manifest.Directory
             ?? Path.GetDirectoryName(options.SourcePaths[0])
             ?? Directory.GetCurrentDirectory();
-        var target = options.Target == CompilationTarget.WindowsX64 ? "windows-x64" : "linux-x64";
+        var target = CliOptions.TargetName(options.Target);
         var name = options.Project?.Product.Name
             ?? Path.GetFileNameWithoutExtension(options.SourcePaths[0]);
         var extension = options.Target == CompilationTarget.WindowsX64 ? ".tests.exe" : ".tests";
@@ -210,7 +210,7 @@ internal static class NativeTestRunner
 
     private static int Execute(CliOptions options)
     {
-        var start = options.Target == CompilationTarget.LinuxX64 && OperatingSystem.IsWindows()
+        var start = options.Target.IsLinux() && OperatingSystem.IsWindows()
             ? CreateWslStart(options.OutputPath)
             : new ProcessStartInfo(options.OutputPath);
         start.UseShellExecute = false;

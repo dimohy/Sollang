@@ -572,12 +572,22 @@ emitFunctionReturn functionIndex: Int, expressionStart: Int, functionEnd: Int, e
                         regionIndex: function.operand0
                     } -> emitEnumDrop(context, state)
                 }
-            dropCandidate.kind == 17 and dropCandidateInitialized! and dropCandidateIsRoot! and (dropCandidate.typeId < 0 or dropCandidateHasPartialMoves! or ((dropCandidate.typeId -> directCopyableFixedStructType(context)) and not (dropCandidate.typeId -> semanticTypeOwns(context, state)))) and (dropCandidate.typeOrigin == 0 or dropCandidate.typeOrigin == 2) and dropCandidate.parent == function.operand0 and not dropCandidateMoved! and not dropCandidateReturned!
+            (dropCandidate.typeId -> directCopyableFixedStructType(context))
+                and not (dropCandidate.typeId -> semanticTypeOwns(context, state)) => dropCandidateCopiedFixedStorage
+            dropCandidate.kind == 17 and dropCandidateInitialized! and dropCandidateIsRoot!
+                and dropCandidate.parent == function.operand0 and not dropCandidateMoved! and not dropCandidateReturned!
+                and (dropCandidateCopiedFixedStorage or ((dropCandidate.typeOrigin == 0 or dropCandidate.typeOrigin == 2)
+                and (dropCandidate.typeId < 0 or dropCandidateHasPartialMoves!)))
                 -> if {
                     dropIndex! -> emitAsyncBindingDropValue(functionIndex, dropIndex!, context, state) => dropFromAsyncFrame
                     not dropFromAsyncFrame and dropCandidate.flags == 1
                         -> if {
-                            "  %dropg$(dropIndex!)_p0 = load %sollang.struct.$(context -> emitterContext.declarationName(dropCandidate.typeModule, dropCandidate.typeSymbol)), ptr %slot$(dropCandidateRoot! -> valueNameId(state)), align " -> print
+                            "  %dropg$(dropIndex!)_p0 = load " -> print
+                            dropCandidate.typeId >= 0 and context.types[dropCandidate.typeId].kind == 10
+                                -> if { dropCandidate.typeId -> writeSemanticTypeId(context, state) } else {
+                                    "%sollang.struct.$(context -> emitterContext.declarationName(dropCandidate.typeModule, dropCandidate.typeSymbol))" -> print
+                                }
+                            ", ptr %slot$(dropCandidateRoot! -> valueNameId(state)), align " -> print
                             dropCandidate -> storageAlign(context, state) -> writeDecimalLine
                         }
                     0 => dropCandidateValueKind!
@@ -709,17 +719,9 @@ emitFunctionReturn functionIndex: Int, expressionStart: Int, functionEnd: Int, e
             expressionStart => ownedParameterMatchIndex!
             ownedParameterMatchIndex! < functionEnd and not ownedParameterMoved!
                 -> while {
-                    context.ir[ownedParameterMatchIndex!] => ownedParameterMatch
-                    ownedParameterMatch.kind == 27 and ownedParameterMatch.operand0 >= 0
-                        -> if {
-                            context.ir[ownedParameterMatch.operand0] => ownedParameterMatchSubject
-                            (ownedParameterMatchSubject.kind == 5 or ownedParameterMatchSubject.kind == 17)
-                                and ownedParameterMatchSubject.sourceModule == ownedParameter.sourceModule
-                                and ownedParameterMatchSubject.symbol == ownedParameter.symbol
-                                -> if {
-                                    true => ownedParameterMoved!
-                                }
-                        }
+                    (ownedParameterMatchIndex! -> enumMatchMoveParameter(context)) == ownedParameterIndex!
+                        and (ownedParameterMatchIndex! -> enumMatchTransfersPayload(context, state))
+                        -> if { true => ownedParameterMoved! }
                     ownedParameterMatchIndex! + 1 => ownedParameterMatchIndex!
                 }
             0 => ownedParameterMoveIndex!
@@ -740,6 +742,8 @@ emitFunctionReturn functionIndex: Int, expressionStart: Int, functionEnd: Int, e
                         true => ownedParameterMoved!
                     }
             }
+            ((ownedParameterIndex! -> projectedEnumMatchFields(context, state)) -> len) > 0
+                -> if { true => ownedParameterHasPartialMoves! }
             ownedParameter.typeId >= 0 and (ownedParameter.typeId -> semanticTypeOwns(context, state)) and ownedParameter.flags % 2 == 1 and not ownedParameterMoved! and not ownedParameterHasPartialMoves!
                 -> if {
                     not (returnOperand.kind == 5 and returnOperand.symbol == ownedParameter.symbol)

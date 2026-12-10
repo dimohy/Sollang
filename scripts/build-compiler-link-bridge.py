@@ -56,6 +56,7 @@ def main():
         error = None
         try:
             build = execution.run([dotnet, 'build', str(projection / project.name), '-c', 'Release', '-o', str(product.parent),
+                '--disable-build-servers', '-nodeReuse:false', '-p:UseSharedCompilation=false',
                 '-p:BaseIntermediateOutputPath=' + str(output / 'obj') + '/',
                 '-p:MSBuildProjectExtensionsPath=' + str(output / 'obj') + '/'], output / 'build', timeout=180)
             if build.returncode != 0 or not product.is_file():

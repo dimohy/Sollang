@@ -43,7 +43,7 @@ function Get-RetainedExactCase {
         }
         if ($source -cnotin $inputs) { throw 'NATIVE_RESUME_MANIFEST_ROOT_MISSING' }
     } else { $inputs.Add($source) }
-    Assert-NativeExactCompilerSourceClosure -RepositoryRoot $repositoryPath -Fixture $FixtureName -SourcePath @($inputs | Where-Object { $_.EndsWith('.slg') })
+    Assert-NativeExactCompilerSourceClosure -RepositoryRoot $repositoryPath -Fixture $FixtureName -SourcePath $stdlibSourcePaths
     $expected = Join-Path $expectedRoot "$FixtureName.stdout.txt"
     foreach ($suffix in @('compiler.stderr.exact.txt','args.txt')) {
         $candidate = Join-Path $expectedRoot "$FixtureName.$suffix"
@@ -107,6 +107,25 @@ function Assert-RetainedExactCaseReferences {
     }
 }
 
+# Report rows describe attempts. Only a successful row can claim a retained case.
+function Get-NativeResumeSuccessfulRows {
+    param($Report, [string[]]$Plan, [string]$InvalidReport)
+    $rows = @($Report.results | Where-Object { $null -ne $_ })
+    $successful = @($rows | Where-Object { $_.Success -eq $true -and $_.Error -ceq '' })
+    $scope = [Collections.Generic.HashSet[string]]::new($Plan, [StringComparer]::Ordinal)
+    $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    if ($Report.state -cnotin @('running','cancelled','failed') -or
+        $Report.total -ne $Plan.Count -or $Report.completed -ne $rows.Count -or
+        $Report.passed -ne $successful.Count -or $Report.failed -ne $rows.Count - $successful.Count -or
+        $Report.missing -ne $Plan.Count - $rows.Count -or
+        (@($Report.phaseFixturePlan) -join "`0") -cne ($Plan -join "`0") -or
+        @($rows | Where-Object { -not $scope.Contains($_.Fixture) -or -not $seen.Add($_.Fixture) -or
+                $_.Success -isnot [bool] -or $_.Error -isnot [string] -or $_.Success -ne ($_.Error -ceq '') }).Count -gt 0) {
+        throw $InvalidReport
+    }
+    $successful
+}
+
 $repositoryPath = (Resolve-Path -LiteralPath $RepositoryRoot).Path
 if ($Label -cne 'selfhost') { throw 'NATIVE_RESUME_SELFHOST_LABEL_REQUIRED' }
 if (-not [string]::IsNullOrWhiteSpace($CancellationRequestPath)) {
@@ -116,6 +135,7 @@ if (-not [string]::IsNullOrWhiteSpace($CancellationRequestPath)) {
 $compilerPath = (Resolve-Path -LiteralPath $Compiler).Path
 $llvmPath = (Resolve-Path -LiteralPath $LlvmRoot).Path
 $stdlibPath = (Resolve-Path -LiteralPath $StdlibRoot).Path
+$stdlibSourcePaths = @(Get-NativeExactOrderedSourceClosure -Root $stdlibPath)
 $originalOutput = (Resolve-Path -LiteralPath $OriginalOutputDirectory).Path
 $outputPath = [IO.Path]::GetFullPath($OutputDirectory)
 [void](Assert-NativeExactPhaseOutputPath $repositoryPath $outputPath)
@@ -130,14 +150,10 @@ $live = @(Get-CimInstance Win32_Process | Where-Object { $_.ProcessId -eq $audit
 if ($live.Count -gt 0) { throw 'NATIVE_RESUME_PREVIOUS_PROCESS_STILL_ACTIVE' }
 $context = Get-NativeExactPhaseContext $repositoryPath $PhaseExecutionContract selfhost $compilerPath $PSCommandPath
 $plan = @($context.Contract.wholeFixturePlan)
-if ($previous.schemaVersion -ne 1 -or $previous.state -cnotin @('running','cancelled') -or
+if ($previous.schemaVersion -ne 1 -or
     $previous.label -cne $Label -or $previous.platform -cne 'windows' -or
-    $previous.compilerSha256 -ine $context.CompilerBinary.sha256 -or $previous.total -ne $plan.Count -or
-    (@($previous.phaseFixturePlan) -join "`0") -cne ($plan -join "`0") -or $previous.failed -ne 0 -or
-    $previous.completed -ne $previous.passed -or $previous.completed -ne @($previous.results).Count -or
-    $previous.missing -ne $previous.total-$previous.completed -or
-    @($previous.results | Where-Object { $_.Success -ne $true -or $_.Error -cne '' -or $_.Fixture -cnotin $plan }).Count -gt 0 -or
-    @($previous.results.Fixture | Sort-Object -Unique).Count -ne $previous.completed) { throw 'NATIVE_RESUME_PREVIOUS_SCOPE_INVALID' }
+    $previous.compilerSha256 -ine $context.CompilerBinary.sha256) { throw 'NATIVE_RESUME_PREVIOUS_SCOPE_INVALID' }
+$originalSuccessful = @(Get-NativeResumeSuccessfulRows $previous $plan 'NATIVE_RESUME_PREVIOUS_SCOPE_INVALID')
 $batchPath = [IO.Path]::GetFullPath($context.Contract.batchReports.selfhost,$repositoryPath)
 if ([IO.Path]::GetDirectoryName($batchPath) -cne $originalOutput -or
     (Get-FileHash -LiteralPath $batchPath -Algorithm SHA256).Hash -ine $PreviousBatchSha256) { throw 'NATIVE_RESUME_ORIGINAL_REPORT_CHANGED' }
@@ -147,8 +163,8 @@ if ($previous.commonInputFingerprint -cne $commonInputFingerprint) { throw 'NATI
 $allocation = Get-NativeExactBatchAllocation -Fixture $plan -Jobs $Jobs -MinimumCompilerJobs 1
 $phaseFixtures = @($context.Contract.cases | Where-Object { 'run' -cin @($_.expectedStages.PSObject.Properties.Name) } |
     ForEach-Object { [IO.Path]::GetFileNameWithoutExtension($_.fixture.path) })
-$acceptedRows = @($previous.results)
-$caseDirectories = @{}
+$acceptedRows = $originalSuccessful
+$caseDirectories = [Collections.Generic.Dictionary[string,string]]::new([StringComparer]::Ordinal)
 foreach ($row in $acceptedRows) { $caseDirectories[$row.Fixture]=$originalOutput }
 $priorPendingCount = 0
 if (-not [string]::IsNullOrWhiteSpace($CompletedPendingBatch)) {
@@ -157,21 +173,24 @@ if (-not [string]::IsNullOrWhiteSpace($CompletedPendingBatch)) {
     }
     $prior = Get-Content -LiteralPath $CompletedPendingBatch -Raw | ConvertFrom-Json
     $priorOutput = [IO.Path]::GetDirectoryName((Resolve-Path -LiteralPath $CompletedPendingBatch).Path)
-    if ($prior.state -cnotin @('running','cancelled') -or $prior.compilerSha256 -ine $context.CompilerBinary.sha256 -or
+    $priorLive = @(Get-CimInstance Win32_Process | Where-Object {
+        $_.CommandLine -and $_.CommandLine.Contains($priorOutput, [StringComparison]::OrdinalIgnoreCase) -and
+            ($_.Name -in @([IO.Path]::GetFileName($compilerPath),'clang.exe','llvm-as.exe') -or
+                ($_.Name -eq 'pwsh.exe' -and $_.CommandLine.Contains('verify-native-exact-fixture.ps1', [StringComparison]::OrdinalIgnoreCase)))
+    })
+    if ($priorLive.Count -gt 0) { throw 'NATIVE_RESUME_PENDING_PROCESS_STILL_ACTIVE' }
+    if ($prior.schemaVersion -ne 1 -or $prior.compilerSha256 -ine $context.CompilerBinary.sha256 -or
         $prior.commonInputFingerprint -cne $commonInputFingerprint -or $prior.label -cne $Label -or
-        $prior.platform -cne 'windows' -or $prior.total -ne $plan.Count -or $prior.failed -ne 0 -or
-        $prior.completed -ne $prior.passed -or $prior.completed -ne @($prior.results).Count -or
-        $prior.missing -ne $prior.total-$prior.completed -or
-        (@($prior.phaseFixturePlan) -join "`0") -cne ($plan -join "`0") -or
-        @($prior.results.Fixture | Sort-Object -Unique).Count -ne $prior.completed -or
-        @($prior.results | Where-Object { $_.Success -ne $true -or $_.Error -cne '' -or $_.Fixture -cnotin $plan }).Count -gt 0 -or
+        $prior.platform -cne 'windows' -or
         $prior.resumeOf.sha256 -ine $PreviousBatchSha256) { throw 'NATIVE_RESUME_PENDING_SCOPE_INVALID' }
-    foreach ($row in $previous.results) {
-        if (@($prior.results | Where-Object { $_.Fixture -ceq $row.Fixture -and $_.Success -eq $true -and $_.Error -ceq '' }).Count -ne 1) {
+    $priorSuccessful = @(Get-NativeResumeSuccessfulRows $prior $plan 'NATIVE_RESUME_PENDING_SCOPE_INVALID')
+    $priorFixtures = [Collections.Generic.HashSet[string]]::new([string[]]@($priorSuccessful | ForEach-Object Fixture), [StringComparer]::Ordinal)
+    foreach ($row in $originalSuccessful) {
+        if (-not $priorFixtures.Contains($row.Fixture)) {
             throw 'NATIVE_RESUME_PRIOR_COMPLETION_MISSING'
         }
     }
-    $additional = @($prior.results | Where-Object { $_.Fixture -cnotin @($previous.results.Fixture) })
+    $additional = @($priorSuccessful | Where-Object { -not $caseDirectories.ContainsKey($_.Fixture) })
     foreach ($row in $additional) {
         if ([IO.Path]::GetFullPath($row.outputDirectory) -cne $priorOutput) { throw 'NATIVE_RESUME_PRIOR_OUTPUT_BOUNDARY' }
         $caseDirectories[$row.Fixture]=$priorOutput
@@ -179,18 +198,18 @@ if (-not [string]::IsNullOrWhiteSpace($CompletedPendingBatch)) {
     $acceptedRows += $additional
     $priorPendingCount=$additional.Count
 }
-$retained = @($allocation.Items | Where-Object { $_.Fixture -cin @($acceptedRows.Fixture) } | ForEach-Object {
+$retained = @($allocation.Items | Where-Object { $caseDirectories.ContainsKey($_.Fixture) } | ForEach-Object {
     Assert-VerificationCancellationNotRequested
     Get-RetainedExactCase $_.Fixture $_.CompilerWorkerJobs ($_.Fixture -cin $phaseFixtures) $caseDirectories[$_.Fixture]
 })
-$pending = @($allocation.Items | Where-Object { $_.Fixture -cnotin @($acceptedRows.Fixture) })
+$pending = @($allocation.Items | Where-Object { -not $caseDirectories.ContainsKey($_.Fixture) })
 [void][IO.Directory]::CreateDirectory($outputPath)
 $validationPath = Join-Path $outputPath 'reuse-validation.json'
 $validation = [ordered]@{schemaVersion=1; status='retained-completions-validated'; observedAtUtc=[DateTime]::UtcNow.ToString('o');
     previousBatch=(Get-NativeExactPhaseReference $repositoryPath $PreviousBatch);
     shutdownAudit=(Get-NativeExactPhaseReference $repositoryPath $ShutdownAudit);
     compiler=$context.CompilerBinary; commonInputFingerprint=$commonInputFingerprint; retained=$retained;
-    originalReused=@($previous.results).Count; priorPendingReused=$priorPendingCount;
+    originalReused=$originalSuccessful.Count; priorPendingReused=$priorPendingCount;
     reused=$retained.Count; pending=$pending.Count; total=$plan.Count; claimsGoalComplete=$false}
 if ($CompletedPendingBatch) { $validation.completedPendingBatch=Get-NativeExactPhaseReference $repositoryPath $CompletedPendingBatch }
 [IO.File]::WriteAllText($validationPath,($validation|ConvertTo-Json -Depth 12),[Text.UTF8Encoding]::new($false))
@@ -224,7 +243,7 @@ function Write-ResumeBatchReport {
 # be reviewed explicitly rather than overwritten by a retry.
 foreach ($case in $context.Contract.cases | Where-Object {
         [IO.Path]::GetFileNameWithoutExtension($_.fixture.path) -cin $phaseFixtures -and
-        [IO.Path]::GetFileNameWithoutExtension($_.fixture.path) -cnotin @($acceptedRows.Fixture) }) {
+        -not $caseDirectories.ContainsKey([IO.Path]::GetFileNameWithoutExtension($_.fixture.path)) }) {
     $prefix = Get-NativeExactPhaseOutcomePrefix $context $case
     foreach ($stage in @('compile','run')) {
         if (Test-Path -LiteralPath "$prefix.$stage.json") { throw 'NATIVE_RESUME_UNACCEPTED_PHASE_OUTCOME_PROTECTED' }
@@ -307,7 +326,7 @@ foreach ($fixtureName in $phaseFixtures | Where-Object { $_ -cnotin $plan }) {
 if (-not (Complete-NativeExactPhaseExecution $context)) { throw 'NATIVE_RESUME_PHASE_OUTCOMES_INCOMPLETE' }
 $completion = [ordered]@{schemaVersion=1;status='passed';completed=$plan.Count;total=$plan.Count;
     reused=$retained.Count;newlyExecuted=$pending.Count;phaseWitnesses=@($context.Contract.cases).Count;
-    originalReused=@($previous.results).Count;priorPendingReused=$priorPendingCount;
+    originalReused=$originalSuccessful.Count;priorPendingReused=$priorPendingCount;
     inputStable=$true;processesStopped=$true;claimsGoalComplete=$false;
     batch=(Get-NativeExactPhaseReference $repositoryPath $batchPath);
     reuseValidation=(Get-NativeExactPhaseReference $repositoryPath $validationPath);

@@ -7,7 +7,7 @@ import re
 import time
 from pathlib import Path
 
-from completed_artifact_plan import initialize_output
+from completed_artifact_plan import assert_artifact_path, initialize_output
 from verification_contract_lease import VerificationContractLease
 from verification_execution import VerificationExecution
 
@@ -25,6 +25,37 @@ def sha(path):
 def validate_source_closure(sources, canonical):
     if not sources or len(sources) != len(canonical) or sources[1:] != canonical[1:]:
         raise ValueError("ASYNC_START_CANONICAL_SOURCE_CLOSURE")
+
+
+def check_source_projection(projection_path, sources, producer_pins):
+    projection = read(assert_artifact_path(ROOT, projection_path))
+    receipts = {}
+    for name in ("originalEmission", "originalQualifiedBuild"):
+        reference = projection[name]
+        path = assert_artifact_path(ROOT, ROOT / reference["path"])
+        if sha(path) != reference["sha256"]:
+            raise ValueError("ASYNC_START_PROJECTED_BUILD_EVIDENCE_CHANGED")
+        receipts[path] = read(path)
+    emission, qualified = receipts.values()
+    if (qualified.get("status") != "passed" or not qualified.get("inputsStable")
+            or not qualified.get("processesStopped")):
+        raise ValueError("ASYNC_START_PROJECTED_BUILD_NOT_QUALIFIED")
+    rows = projection["sources"]
+    original = [ROOT / row["identity"] for row in rows]
+    if ([str(path) for path in original] != emission["sourcePaths"]
+            or len(set(original)) != len(original)):
+        raise ValueError("ASYNC_START_PROJECTED_SOURCE_ORDER_CHANGED")
+    projected = [assert_artifact_path(ROOT, ROOT / row["path"]) for row in rows]
+    validate_source_closure(sources, projected)
+    if len(set(projected)) != len(projected):
+        raise ValueError("ASYNC_START_PROJECTED_SOURCE_REUSED")
+    for source, actual, row in zip(original, projected, rows):
+        expected = row["sha256"]
+        if (emission["inputHashes"][str(source)] != expected
+                or qualified["inputHashes"][str(source)] != expected
+                or producer_pins.get(str(actual)) != expected or sha(actual) != expected):
+            raise ValueError("ASYNC_START_PROJECTED_SOURCE_CHANGED")
+    return [projection_path, *receipts, *projected]
 
 
 def remaining_case_seconds(start, now=None):
@@ -46,6 +77,8 @@ def main():
     parser.add_argument("--contract", type=Path,
                         default=ROOT / "scripts/contracts/async-diagnostic-session-start.json")
     parser.add_argument("--producer-proof", type=Path, required=True)
+    parser.add_argument("--source-projection", type=Path,
+                        help="Verify the archived build receipts for a frozen source projection.")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--reusable-directory", type=Path, action="append", required=True)
     args = parser.parse_args()
@@ -76,10 +109,14 @@ def main():
     if target != 'target triple = "x86_64-pc-windows-msvc"':
         raise ValueError("ASYNC_START_WINDOWS_X64_PRODUCER_REQUIRED")
     manifest = ROOT / "tests/Sollang.ExampleTests/Fixtures/selfhost-sollangc-driver.sources.txt"
-    canonical = [(ROOT / line.strip()).resolve() for line in
-                 manifest.read_text(encoding="utf-8-sig").splitlines() if line.strip()]
     sources = [Path(p).resolve() for p in build[2:build.index("-o")]]
-    validate_source_closure(sources, canonical)
+    if args.source_projection:
+        source_evidence = check_source_projection(args.source_projection.resolve(), sources, proof["inputHashes"])
+    else:
+        canonical = [(ROOT / line.strip()).resolve() for line in
+                     manifest.read_text(encoding="utf-8-sig").splitlines() if line.strip()]
+        validate_source_closure(sources, canonical)
+        source_evidence = [manifest]
     generated = proof["generatedOutputHashes"]
     for path in (producer, module):
         if generated.get(str(path)) != sha(path):
@@ -87,8 +124,8 @@ def main():
     llvm_as = ROOT / ".tools/llvm-22.1.8/bin/llvm-as.exe"
     clang = ROOT / ".tools/llvm-22.1.8/bin/clang.exe"
     pins = dict(proof["inputHashes"])
-    for path in (contract_path, proof_path, fixture, producer, module, manifest,
-                 Path(__file__).resolve(), llvm_as, clang):
+    for path in (contract_path, proof_path, fixture, producer, module,
+                 Path(__file__).resolve(), llvm_as, clang, *source_evidence):
         pins[str(path)] = sha(path)
     stable = lambda: all(Path(p).is_file() and sha(p) == value for p, value in pins.items())
     with VerificationContractLease(list(map(Path, pins))):

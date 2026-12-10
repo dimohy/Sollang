@@ -24,6 +24,20 @@ public struct TypeCheckDiagnostic {
     public span: syntax.SourceSpan
 }
 
+# A contextual container type does not establish the type of its elements.
+incompatibleContextualArrayArgument prepared: ref semanticContext.SemanticSnapshot, inferredTypes: ref [expressionTypes.ExpressionType; ~], expectedIndex: Int, inferredIndex: Int, argumentAst: Int -> Bool {
+    expectedIndex < 0 or inferredIndex < 0 or prepared.package.nodes[argumentAst].kind != 37
+        -> if { false -> return }
+    prepared.composite[expectedIndex] => expected
+    inferredTypes[inferredIndex] => inferred
+    expected.elementOrigin == 1
+        and not (expected.elementSymbol -> typeIds.isNumericBuiltinSymbol)
+        and inferred.origin == 10 + expected.kind
+        and inferred.targetModule < 0
+        and inferred.targetSymbol >= 0
+        and inferred.targetSymbol != expected.elementSymbol
+}
+
 # Code 5 identifies a mismatching function return expression. Code 6 identifies
 # a call argument that does not match the local function input type. Code 7
 # identifies an unresolved local call target. Code 8 identifies a binary
@@ -717,9 +731,8 @@ public analyze sources: [Text; ~] -> [TypeCheckDiagnostic; ~] {
                                         -> if {
                                             true => recursiveArgumentChecked!
                                             expectedReference.typeId != actualReference.typeId
-                                                -> if {
-                                                    true => recursiveArgumentMismatch!
-                                                }
+                                                or (prepared -> incompatibleContextualArrayArgument(expressionTypeTable, expectedInputCompositeIndex!, actualArgumentIndex!, sourceRange.astStart + actualReference.astNode))
+                                                => recursiveArgumentMismatch!
                                         }
                                 }
                             not recursiveArgumentChecked! and expectedInputReference! >= 0

@@ -15,6 +15,8 @@ param(
     [AllowEmptyString()][string]$CommonInputFingerprint = "",
     [ValidateSet("", "windows", "linux")][string]$CompilerHost = "",
     [ValidateSet("native-build", "raw-llvm")][string]$CompilationMode = "native-build",
+    [string]$CompilerLinkBridgeProof = "",
+    [switch]$VerifySemanticCacheReuse,
     [string[]]$AdditionalSource = @(),
     [string]$CancellationRequestPath = "",
     [string]$CancellationRunId = "",
@@ -70,9 +72,19 @@ $effectiveCompilerHost = if ([string]::IsNullOrWhiteSpace($CompilerHost)) { $Pla
 if ($CompilationMode -eq "native-build" -and $effectiveCompilerHost -ne $Platform) {
     throw "native-build requires CompilerHost to match Platform"
 }
-if ($CompilationMode -eq "raw-llvm" -and
-    ($effectiveCompilerHost -ne "windows" -or $Platform -ne "linux")) {
-    throw "raw-llvm currently requires CompilerHost windows and Platform linux"
+if ($CompilationMode -eq "raw-llvm" -and $effectiveCompilerHost -ne "windows") {
+    throw "raw-llvm requires CompilerHost windows"
+}
+$windowsRawLlvm = $CompilationMode -eq "raw-llvm" -and $Platform -eq "windows"
+if ($windowsRawLlvm -and ($compilerIsManagedDll -or [string]::IsNullOrWhiteSpace($CompilerLinkBridgeProof))) {
+    throw "Windows raw-llvm requires a native compiler and a compiler link bridge proof"
+}
+if (-not $windowsRawLlvm -and -not [string]::IsNullOrWhiteSpace($CompilerLinkBridgeProof)) {
+    throw "The compiler link bridge proof is used only for Windows raw-llvm"
+}
+if ($VerifySemanticCacheReuse -and ($Platform -ne "windows" -or $CompilationMode -ne "native-build" -or
+        $compilerIsManagedDll -or -not [string]::IsNullOrWhiteSpace($PhaseExecutionContract))) {
+    throw "Semantic cache reuse verification requires a native Windows build without a phase execution contract"
 }
 
 $requiredPaths = @($compilerPath, $stdlibPath, $sourcePath, $llvmAsPath, $clangPath)
@@ -98,7 +110,10 @@ $additionalSourcePaths = @($AdditionalSource | ForEach-Object {
     (Resolve-Path -LiteralPath $_).Path
 })
 $sourcePaths += $additionalSourcePaths
-Assert-NativeExactCompilerSourceClosure -RepositoryRoot $repoRoot -Fixture $Fixture -SourcePath $sourcePaths
+# The closure verifier reads the fixture manifest itself. Pass only inputs
+# supplied outside it, since a declared library file can also be discovered.
+$closureSources = $additionalSourcePaths + @(Get-NativeExactOrderedSourceClosure -Root $stdlibPath)
+Assert-NativeExactCompilerSourceClosure -RepositoryRoot $repoRoot -Fixture $Fixture -SourcePath $closureSources
 
 $fixtureContractPaths = [System.Collections.Generic.List[string]]::new()
 $compilerStderrExactPath = Join-Path $expectedRoot "$Fixture.compiler.stderr.exact.txt"
@@ -129,6 +144,22 @@ foreach ($contractPath in $llvmContracts.InputPaths) {
     $fixtureContractPaths.Add((Resolve-Path -LiteralPath $contractPath).Path)
 }
 $fixtureInputPaths = @($sourcePaths) + @($fixtureContractPaths)
+$windowsLlvmLink = $null
+if ($windowsRawLlvm) {
+    . (Join-Path $PSScriptRoot "selfhost-windows-llvm-link.ps1")
+    $bridgeProofPath = (Resolve-Path -LiteralPath $CompilerLinkBridgeProof).Path
+    $python = (Get-Command python -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
+    $preflight = Invoke-VerificationProcessCapture `
+        -FilePath $python `
+        -ArgumentList @((Join-Path $PSScriptRoot "verify-cpu-aes-dispatch.py"), "--bridge-proof", $bridgeProofPath, "--validate-bridge-only") `
+        -Description "$Label exact $Fixture Windows link bridge preflight" `
+        -TimeoutMilliseconds (Get-NativeExactRemainingCaseMilliseconds)
+    if ($preflight.ExitCode -ne 0) { throw "Windows raw-llvm compiler link bridge preflight failed: $($preflight.Stdout)$($preflight.Stderr)" }
+    $bridgePreflight = $preflight.Stdout | ConvertFrom-Json
+    $windowsLlvmLink = New-SelfhostWindowsLlvmLinkPlan -RepositoryRoot $repoRoot -BridgePath $bridgePreflight.bridge -LlvmRoot $llvmHome
+    $fixtureInputPaths += @($bridgeProofPath, $windowsLlvmLink.Bridge) +
+        @($bridgePreflight.inputPaths) + @($windowsLlvmLink.Inputs)
+}
 $phaseContext = $null; $phaseCase = $null; $phasePrefix = ''
 if (-not [string]::IsNullOrWhiteSpace($PhaseExecutionContract)) {
     if ($Platform -cne 'windows' -or $CompilationMode -cne 'native-build' -or [string]::IsNullOrWhiteSpace($CompilerSide) -or $AdditionalSource.Count -gt 0) {
@@ -158,6 +189,19 @@ function Convert-ToExactFixtureWslPath {
     "/mnt/$drive/$tail"
 }
 
+function Invoke-ExactLinuxWorkspace {
+    param([string[]]$Arguments, [string]$Description)
+
+    $result = Invoke-VerificationProcessCapture -FilePath 'wsl.exe' `
+        -ArgumentList (@('-d', $Distribution, '--exec') + $Arguments) `
+        -Description "$Label exact $Fixture $Description" `
+        -TimeoutMilliseconds (Get-NativeExactRemainingCaseMilliseconds)
+    if ($result.ExitCode -ne 0) {
+        throw "$Label exact $Fixture ${Description} failed (exit $($result.ExitCode)): $($result.Stderr)"
+    }
+    $result.Stdout.Trim()
+}
+
 $artifactBase = Join-Path $outputRoot "$Label-exact-$Fixture"
 $executablePath = if ($Platform -eq "windows") { "$artifactBase.exe" } else { $artifactBase }
 $llvmPath = $executablePath + ".ll"
@@ -166,6 +210,7 @@ $objectPath = $executablePath + ".o"
 $emissionErrorPath = $executablePath + ".emit.err"
 $inputReceiptPath = $executablePath + ".inputs.sha256"
 $outputReceiptPath = $executablePath + ".outputs.sha256"
+$runtimeReceiptPath = $executablePath + ".runtime-pass.json"
 if ($null -ne $phaseCase) {
     foreach ($existing in @($executablePath, $llvmPath, $bitcodePath, $objectPath, $inputReceiptPath, $outputReceiptPath)) {
         if (Test-Path -LiteralPath $existing) { throw 'PHASE_EXECUTION_EXISTING_PRODUCTS_PROTECTED' }
@@ -208,6 +253,27 @@ function Get-CurrentWindowsExactInputFingerprint {
         -InputPath $fixtureInputPaths
 }
 
+function Get-WindowsExactRuntimeFingerprint {
+    $settings = [ordered]@{
+        inputFingerprint = $inputFingerprint
+        workingDirectory = (Get-Location).Path
+        compilerHost = $effectiveCompilerHost
+        compilationMode = $CompilationMode
+        budgetMilliseconds = $TimeoutMilliseconds
+        operatingSystem = [Runtime.InteropServices.RuntimeInformation]::OSDescription
+        architecture = [Runtime.InteropServices.RuntimeInformation]::OSArchitecture
+        machine = [Environment]::MachineName
+        user = [Environment]::UserName
+    }
+    foreach ($entry in [Environment]::GetEnvironmentVariables().GetEnumerator()) {
+        $settings["env.$($entry.Key)"] = $entry.Value
+    }
+    # Persist the digest only. Environment values can contain secrets.
+    $paths = @($executablePath)
+    if ($compilerIsManagedDll) { $paths += $windowsCompilerPath }
+    Get-NativeExactFixtureInputFingerprint -RepositoryRoot $repoRoot -InputPath $paths -Settings $settings
+}
+
 $inputFingerprint = ""
 $reuseVerifiedArtifacts = $false
 if ($Platform -eq "windows") {
@@ -242,12 +308,44 @@ if ($Platform -eq "windows") {
         -OutputReceiptPath $outputReceiptPath
 }
 
-if (-not $reuseVerifiedArtifacts) {
+if ($VerifySemanticCacheReuse) {
+    if (-not $reuseVerifiedArtifacts) { throw "$Label exact $Fixture requires a verified baseline before rebuilding with its cache" }
+    $reuseVerifiedArtifacts = $false
+}
+$canReuseRuntime = $Platform -eq "windows" -and -not $VerifySemanticCacheReuse -and $null -eq $phaseContext
+if ($canReuseRuntime -and $reuseVerifiedArtifacts -and [IO.File]::Exists($runtimeReceiptPath)) {
+    $runtimeProof = try { [IO.File]::ReadAllText($runtimeReceiptPath) | ConvertFrom-Json -AsHashtable }
+        catch [ArgumentException] { $null }
+    if ($runtimeProof -is [Collections.IDictionary] -and $runtimeProof['schemaVersion'] -eq 1 -and
+        $runtimeProof['status'] -ceq 'passed' -and $runtimeProof['exit'] -is [long] -and
+        $runtimeProof['exit'] -eq 0 -and $runtimeProof['processesStopped'] -is [bool] -and
+        $runtimeProof['processesStopped'] -and
+        $runtimeProof['fingerprint'] -ceq (Get-WindowsExactRuntimeFingerprint) -and
+        $inputFingerprint -ceq (Get-CurrentWindowsExactInputFingerprint)) {
+        Assert-VerificationCancellationNotRequested
+        [void](Get-NativeExactRemainingCaseMilliseconds)
+        Write-Host "[native exact] PASS $Label $Platform $Fixture cached artifacts authenticated and prior exact execution reused."
+        return
+    }
+}
+if (-not $reuseVerifiedArtifacts -and -not $VerifySemanticCacheReuse) {
     Remove-Item -LiteralPath $executablePath, $llvmPath, $bitcodePath, $objectPath, $emissionErrorPath, $inputReceiptPath, $outputReceiptPath -ErrorAction SilentlyContinue
 }
 
 $jobText = $Jobs.ToString([System.Globalization.CultureInfo]::InvariantCulture)
-if (-not $reuseVerifiedArtifacts -and $Platform -eq "windows") {
+$linuxWorkspace = ''
+if (-not $reuseVerifiedArtifacts -and $windowsRawLlvm) {
+    $arguments = @("windows-stdlib", ('"{0}"' -f $stdlibPath), "--jobs", $jobText)
+    $arguments += $sourcePaths | ForEach-Object { '"{0}"' -f $_ }
+    Invoke-VerificationProcessToFile `
+        -FilePath $compilerPath `
+        -ArgumentList $arguments `
+        -Description "$Label exact $Fixture Windows LLVM emission" `
+        -OutputPath $llvmPath `
+        -ErrorPath $emissionErrorPath `
+        -TimeoutMilliseconds (Get-NativeExactRemainingCaseMilliseconds)
+    $build = [pscustomobject]@{ ExitCode = 0; Stdout = ""; Stderr = [IO.File]::ReadAllText($emissionErrorPath) }
+} elseif (-not $reuseVerifiedArtifacts -and $Platform -eq "windows") {
     $arguments = @("build") + $sourcePaths + @(
         "-o", $executablePath,
         "--target", "windows-x64",
@@ -264,7 +362,7 @@ if (-not $reuseVerifiedArtifacts -and $Platform -eq "windows") {
         -ExecutionRecordPath $phaseBuildRecord `
         -TimeoutMilliseconds (Get-NativeExactRemainingCaseMilliseconds)
 } elseif (-not $reuseVerifiedArtifacts -and $CompilationMode -eq "raw-llvm") {
-    $arguments = @("linux", "--jobs", $jobText) + $sourcePaths
+    $arguments = @("linux-stdlib", $stdlibPath, "--jobs", $jobText) + $sourcePaths
     Invoke-VerificationProcessToFile `
         -FilePath $windowsCompilerPath `
         -ArgumentList ($windowsCompilerArgumentPrefix + $arguments) `
@@ -275,6 +373,20 @@ if (-not $reuseVerifiedArtifacts -and $Platform -eq "windows") {
     $emissionDiagnostics = [System.IO.File]::ReadAllText($emissionErrorPath)
     $build = [pscustomobject]@{ ExitCode = 0; Stdout = ""; Stderr = $emissionDiagnostics }
 } elseif (-not $reuseVerifiedArtifacts) {
+    $linuxExecutablePath = Convert-ToExactFixtureWslPath $executablePath
+    if (-not $compilerIsManagedDll -and $sourcePaths.Count -gt 1) {
+        $workspaceInputs = @($fixtureInputPaths + $closureSources + $compilerPath)
+        $workspaceInputSettings = [ordered]@{ distribution = $Distribution; jobs = $Jobs }
+        $workspaceInputHash = Get-NativeExactFixtureInputFingerprint -RepositoryRoot $repoRoot `
+            -InputPath $workspaceInputs -Settings $workspaceInputSettings
+        $linuxWorkspace = Invoke-ExactLinuxWorkspace -Description 'create local Linux build workspace' -Arguments @(
+            '/bin/sh', '-c', 'set -eu; umask 077; root="$HOME/.local/share/Sollang/verification"; mkdir -p -- "$root"; mktemp -d -- "$root/exact.XXXXXXXX"')
+        if ($linuxWorkspace -cnotmatch '^/.+/.local/share/Sollang/verification/exact\.[a-zA-Z0-9]{8}$') {
+            throw "$Label exact $Fixture received an invalid Linux build workspace path"
+        }
+        Write-Host "[native exact] Linux build workspace $linuxWorkspace"
+        $linuxExecutablePath = "$linuxWorkspace/$([IO.Path]::GetFileName($executablePath))"
+    }
     $wslCompilerArguments = if ($compilerIsManagedDll) {
         @('dotnet', (Convert-ToExactFixtureWslPath $compilerPath))
     } else {
@@ -283,7 +395,7 @@ if (-not $reuseVerifiedArtifacts -and $Platform -eq "windows") {
     $arguments = @("-d", $Distribution, "--") + $wslCompilerArguments + @("build")
     $arguments += $sourcePaths | ForEach-Object { Convert-ToExactFixtureWslPath $_ }
     $arguments += @(
-        "-o", (Convert-ToExactFixtureWslPath $executablePath),
+        "-o", $linuxExecutablePath,
         "--target", "linux-x64")
     if (-not $compilerIsManagedDll) {
         $arguments += @("--stdlib", (Convert-ToExactFixtureWslPath $stdlibPath))
@@ -302,6 +414,10 @@ if (-not $reuseVerifiedArtifacts) {
     if ($build.ExitCode -ne 0) {
         throw "$Label exact $Fixture build failed with exit code $($build.ExitCode).`n$buildDiagnostics"
     }
+    if ($linuxWorkspace) {
+        [void](Invoke-ExactLinuxWorkspace -Description 'retain Linux build outputs' -Arguments @(
+            'cp', '--', $linuxExecutablePath, "$linuxExecutablePath.ll", (Convert-ToExactFixtureWslPath $outputRoot)))
+    }
     $diagnosticContract = if ($hasExactCompilerStderr) { $compilerStderrExactPath } else { '' }
     Assert-NativeExactCompilerDiagnostics -Stdout $build.Stdout -Stderr $build.Stderr -ExpectedExactPath $diagnosticContract
     if (-not (Test-Path -LiteralPath $llvmPath -PathType Leaf) -or
@@ -311,6 +427,11 @@ if (-not $reuseVerifiedArtifacts) {
     if ($CompilationMode -eq "native-build" -and
         -not (Test-Path -LiteralPath $executablePath -PathType Leaf)) {
         throw "$Label exact $Fixture native build did not retain its executable"
+    }
+    if ($VerifySemanticCacheReuse) {
+        if ($build.Stdout -notmatch '\[semantic-cache\] load-status 0; reused [1-9][0-9]*/[1-9][0-9]* sources') {
+            throw "$Label exact $Fixture did not restore semantic facts for the verified baseline"
+        }
     }
 
     & (Join-Path $PSScriptRoot "verify-llvm-direct-call-closure.ps1") -LlvmPath $llvmPath
@@ -324,7 +445,15 @@ if (-not $reuseVerifiedArtifacts) {
         throw "$Label exact $Fixture llvm-as failed with exit code $($assembly.ExitCode).`n$($assembly.Stdout)$($assembly.Stderr)"
     }
 
-    if ($CompilationMode -eq "raw-llvm") {
+    if ($windowsRawLlvm) {
+        Invoke-SelfhostWindowsLlvmLink `
+            -LinkPlan $windowsLlvmLink `
+            -LlvmPath $llvmPath `
+            -ExecutablePath $executablePath `
+            -Optimization '-O1' `
+            -Jobs $Jobs `
+            -TimeoutMilliseconds (Get-NativeExactRemainingCaseMilliseconds)
+    } elseif ($CompilationMode -eq "raw-llvm") {
         $objectBuild = Invoke-VerificationProcessCapture `
             -FilePath $clangPath `
             -ArgumentList @("--target=x86_64-unknown-linux-gnu", "-c", $llvmPath, "-O1", "-o", $objectPath) `
@@ -352,6 +481,11 @@ if (-not $reuseVerifiedArtifacts) {
 if ($null -ne $phaseCase) {
     [void](Write-NativeExactPhaseOutcome -Context $phaseContext -Case $phaseCase -Stage compile -ProcessRecordPath $phaseBuildRecord -OutputPath $phasePrefix -BinaryPath $executablePath -InputHashesStart $phaseBuildInputs)
     $phaseRunInputs = Get-NativeExactPhaseCommandInputs $phaseContext (@($phaseBuildInputs.Keys) + @($executablePath))
+}
+if ($canReuseRuntime) {
+    # A failed execution must not leave a pass usable for the same conditions.
+    [IO.File]::Delete($runtimeReceiptPath)
+    $runtimeFingerprintBefore = Get-WindowsExactRuntimeFingerprint
 }
 $run = if ($Platform -eq "windows") {
     Invoke-VerificationProcessCapture `
@@ -387,6 +521,11 @@ if ($Platform -eq "windows") {
     if ($freshInputFingerprint -cne $inputFingerprint) {
         throw "$Label exact $Fixture inputs changed during verification; refusing to publish or reuse stale artifacts"
     }
+    if ($canReuseRuntime -and $runtimeFingerprintBefore -cne (Get-WindowsExactRuntimeFingerprint)) {
+        throw "$Label exact $Fixture executable or runtime environment changed during execution"
+    }
+    Assert-VerificationCancellationNotRequested
+    [void](Get-NativeExactRemainingCaseMilliseconds)
     if ($reuseVerifiedArtifacts) {
         if (-not (Test-NativeExactFixtureReceipt `
                 -InputFingerprint $inputFingerprint `
@@ -397,18 +536,41 @@ if ($Platform -eq "windows") {
                 -OutputReceiptPath $outputReceiptPath)) {
             throw "$Label exact $Fixture cached artifacts changed during execution"
         }
+    } else {
+        Publish-NativeExactFixtureReceipt `
+            -InputFingerprint $inputFingerprint `
+            -InputReceiptPath $inputReceiptPath `
+            -LlvmPath $llvmPath `
+            -BitcodePath $bitcodePath `
+            -ExecutablePath $executablePath `
+            -OutputReceiptPath $outputReceiptPath
+    }
+    if ($canReuseRuntime) {
+        Assert-VerificationCancellationNotRequested
         [void](Get-NativeExactRemainingCaseMilliseconds)
+        Write-VerificationExecutionRecord -Path $runtimeReceiptPath -Record ([ordered]@{
+            schemaVersion = 1; status = 'passed'; exit = $run.ExitCode; processesStopped = $true
+            fingerprint = $runtimeFingerprintBefore
+        })
+    }
+    if ($reuseVerifiedArtifacts) {
         Write-Host "[native exact] PASS $Label $Platform $Fixture cached artifacts authenticated and exact execution revalidated."
         return
     }
-    Publish-NativeExactFixtureReceipt `
-        -InputFingerprint $inputFingerprint `
-        -InputReceiptPath $inputReceiptPath `
-        -LlvmPath $llvmPath `
-        -BitcodePath $bitcodePath `
-        -ExecutablePath $executablePath `
-        -OutputReceiptPath $outputReceiptPath
 }
 
 [void](Get-NativeExactRemainingCaseMilliseconds)
+if ($linuxWorkspace) {
+    $workspaceFinalHash = Get-NativeExactFixtureInputFingerprint -RepositoryRoot $repoRoot `
+        -InputPath $workspaceInputs -Settings $workspaceInputSettings
+    if ($workspaceFinalHash -cne $workspaceInputHash) {
+        throw "$Label exact $Fixture inputs changed during Linux verification"
+    }
+    $cleanup = 'set -eu; root=$(realpath -e -- "$HOME/.local/share/Sollang/verification"); [ ! -L "$1" ]; directory=$(realpath -e -- "$1"); [ "$(dirname -- "$directory")" = "$root" ]; case "${directory##*/}" in exact.????????) rm -rf -- "$directory";; *) exit 1;; esac'
+    [void](Invoke-ExactLinuxWorkspace -Description 'clean verified Linux build workspace' -Arguments @(
+        '/bin/sh', '-c', $cleanup, 'sollang-exact-cleanup', $linuxWorkspace))
+}
+if ($VerifySemanticCacheReuse) {
+    Write-Host "[native exact] PASS $Label $Platform $Fixture verified semantic cache reuse."
+}
 Write-Host "[native exact] PASS $Label $Platform $Fixture direct closure, LLVM contracts, assembly, and execution."

@@ -52,7 +52,8 @@ internal sealed partial class LlvmEmitter
                 RequireSocketOwner(argument, function.Name)),
             BoundFunctionKind.RuntimeSocketConnect => EmitSocketConnect(
                 function,
-                RequireSocketEnum(argument, function.Name, "std.net.Endpoint")),
+                RequireSocketEnum(argument, function.Name, "std.net.Endpoint"),
+                additionalArguments),
             BoundFunctionKind.RuntimeSocketReceive => EmitSocketReceive(
                 function,
                 RequireSocketStruct(argument, function.Name, "std.net.socket.TcpStream"),
@@ -551,13 +552,29 @@ internal sealed partial class LlvmEmitter
         return EmitSocketOwnerResult(function, raw, "std.net.socket.TcpListener");
     }
 
-    private RuntimeEnum EmitSocketConnect(BoundFunction function, RuntimeEnum endpoint)
+    private RuntimeEnum EmitSocketConnect(
+        BoundFunction function,
+        RuntimeEnum endpoint,
+        IReadOnlyList<RuntimeValue> additionalArguments)
     {
         var endpointPointer = EmitSocketEndpointDescriptor(endpoint);
-        var raw = EmitSocketPlatformResult(
-            "sollang_platform_socket_connect",
-            $"ptr {endpointPointer}");
-        return EmitSocketOwnerResult(function, raw, "std.net.socket.TcpStream");
+        if (additionalArguments.Count == 0)
+        {
+            var blocking = EmitSocketPlatformResult(
+                "sollang_platform_socket_connect", $"ptr {endpointPointer}");
+            return EmitSocketOwnerResult(function, blocking, "std.net.socket.TcpStream");
+        }
+
+        var duration = RequireSocketStruct(
+            RequireSocketAdditional<RuntimeValue>(additionalArguments, function.Name),
+            function.Name,
+            "std.time.Duration");
+        var millis = SocketStructField(duration, "millis") as RuntimeInt
+            ?? throw new SollangException("std.time.Duration.millis must be Long");
+        var bounded = EmitSocketPlatformResult(
+            "sollang_platform_socket_connect_within",
+            $"ptr {endpointPointer}, i64 {millis.ValueName}");
+        return EmitSocketOwnerResult(function, bounded, "std.net.socket.TcpStream");
     }
 
     private RuntimeEnum EmitSocketAccept(BoundFunction function, RuntimeStruct listener)

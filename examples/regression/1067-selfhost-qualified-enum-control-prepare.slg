@@ -8,18 +8,60 @@ struct SnapshotSummary {
 }
 
 snapshotSummary source: Text -> SnapshotSummary {
-    [source,; ~] -> semanticContext.prepare => prepared
+    """"
+        namespace sys.io
+
+        import sys.runtime as rt
+
+        # Console and standard-stream access are system I/O effects. Portable memory
+        # readers, writers, and buffers live in std.io.
+        public print value: Text -> Unit uses Console {
+            value -> rt.print
+        }
+
+        public println value: Text -> Unit uses Console {
+            value -> rt.println
+        }
+
+        public readInt prompt: Text -> Int uses Console {
+            prompt -> rt.readInt
+        }
+    """" => ioProvider
+    """"
+        namespace sys.runtime
+
+        public print value: Text -> Unit = intrinsic
+
+        public println value: Text -> Unit = intrinsic
+
+        public readInt prompt: Text -> Int = intrinsic
+
+        public eprint value: Text -> Unit = intrinsic
+
+        public eprintln value: Text -> Unit = intrinsic
+
+        # Makes every preceding stdout byte observable before a program performs a
+        # blocking read. Native targets report a failed operating-system flush.
+        public flushStandardOutput: -> Unit uses Console = intrinsic
+    """" => consoleProvider
+    [source, ioProvider, consoleProvider; ~] => inputs
+    inputs -> semanticContext.prepare => prepared
+    0 => calls!
     0 => resolved!
-    0 => callIndex!
-    callIndex! < (prepared.calls -> len) -> while {
-        prepared.calls[callIndex!].status == 0
-            -> if { resolved! + 1 => resolved! }
-        callIndex! + 1 => callIndex!
+    prepared.calls -> each call {
+        call.sourceModule == 0 -> if {
+            calls! + 1 => calls!
+            call.status == 0 -> if { resolved! + 1 => resolved! }
+        }
+    }
+    0 => ranges!
+    prepared.package.ranges -> each range {
+        range.sourceModule == 0 -> if { ranges! + 1 => ranges! }
     }
     SnapshotSummary {
-        sources: prepared.package.sources -> len
-        ranges: prepared.package.ranges -> len
-        calls: prepared.calls -> len
+        sources: (prepared.package.sources -> len) - 2
+        ranges: ranges!
+        calls: calls!
         resolved: resolved!
     }
 }

@@ -58,6 +58,11 @@ Before changing `.slg` code:
    uncertain.
 5. Compile the probe before expanding the change.
 
+Report blocking prepared-source diagnostics before capturing codegen cache
+identities or staging a product. Cache state must not change a source error
+into an internal cache failure; validate the default cached path as well as
+any cache-disabled diagnostic control.
+
 A result-producing user block follows the same explicit storage boundary as
 ordinary expressions. A callback that yields interpolation must materialize it
 in an owned arena before its result is bound, including a binding inside the
@@ -85,7 +90,12 @@ signature. Read declaration products through their validated type-term field cha
 expression products through their canonical field registry. Preserve ordered
 field types and labels under inference and substitution. Intern a new product
 for changed registry fields before copying concrete bodies; never attach later
-field-chain nodes to an existing type identity. Full cache type metadata also
+field-chain nodes to an existing type identity. Reuse an already concrete
+declaration-chain identity with the same ordered
+field types and exact labels. Project its existing edges into field metadata
+without changing its chain or existing fields. Construction order must not
+create a second registered product or an unused specialization product.
+Full cache type metadata also
 needs fields for intermediate instances; restore those fields from normalized
 module type details in the private metadata view without changing the type arena.
 Bounded-array inference preserves the declared capacity and inline storage;
@@ -1323,6 +1333,9 @@ context, keep the left one as the type anchor and report the right one. A
 contextual bare literal is not an independent type anchor. An established array
 element contract makes matching literal conversions redundant in both arithmetic
 operands. The first element of an inferred array has no earlier array context.
+An array-valued control arm infers its element type before the branch join.
+Keep a conversion that establishes that arm's element type even when the
+enclosing function declares the same array result type.
 For a numeric call parameter, write a bare literal when the parameter already
 supplies its type, including in both value branches of an `if`; the matching
 explicit literal conversion receives `S001`. A conversion to a different
@@ -1585,6 +1598,8 @@ For exact standard-error text, use `sys.runtime.eprint(Text)` under
 `uses Console`; it adds no newline. Use `eprintln` only when the platform line
 ending is part of the intended output. Do not append or remove a line ending
 implicitly while relaying compiler diagnostics.
+The WebAssembly browser target delivers this output through its separate host
+error writer and uses a line feed for `eprintln`.
 
 For an exclusive filesystem claim, use `sys.file.createExclusive` and release
 it with `sys.file.removePath`, both under `uses File`. Their `Int` status
@@ -1945,11 +1960,28 @@ the concrete sink ABI.
 
 ## 17. Design stdlib surfaces as contracts
 
+For JSON user models, declare an ordered `std.text.json.schema.ObjectSchema`.
+Borrow the existing `Document` and supply reusable index slots. Convert the
+selected values to the caller's nominal type only after `bind` succeeds. Keep
+optional defaults and enum conversion in the caller's adapter. On write,
+stage members in schema order and call `schema -> write` with the existing
+JSON writer and an explicit staging byte limit.
+
+Use `Reader.fixedDecimal(token, policy)` or `json.valueFixedDecimal(value, policy)`
+when a field needs a fixed base-ten scale. Set precision, scale, and rounding
+through `json.decimalPolicy`, then use `Writer.fixedDecimal` to preserve the
+declared fractional digits. Use the schema binding's value index after all
+required and duplicate field checks have passed.
+
 For URI normalization, parse once and call `Reference.normalizeBytes` with an
 explicit `NormalizationPolicy` and byte ceiling. Resolve a child through the
 base reference's `resolveBytes` method. Keep the returned byte array owned;
 borrow a text view only while that owner remains live. Parser validation does
 not authorize DNS, IDNA, default-port rewriting, or filesystem canonicalization.
+For a numeric authority, use `authority -> numericEndpoint(fallbackPort)` to
+obtain the same endpoint value that sockets, QUIC, and HTTP accept. Choose the
+fallback port at the call site. Resolve registered names through the explicit
+DNS resolver.
 
 For every new module, write down before implementation:
 
@@ -1996,6 +2028,21 @@ rules as ordinary files.
 ## 19. Focused verification ladder
 
 Stop at the first failing layer, fix its authority, then continue:
+
+For Windows executables, distinguish the PE process entry from the callable
+program entry. Verify process termination with a native worker still alive,
+and preserve the callable entry's return behavior for embedding and audits.
+Returning from the initial thread alone does not prove process shutdown.
+
+
+Run `scripts/verify-selfhost-arguments-runtime.ps1` with an explicit
+`-CompilerSide managed` for the C# CLI or `-CompilerSide selfhost` for Native.
+The C# loader discovers the repository stdlib; Native receives its explicit
+root. Audit the callable entry through
+`verification_llvm_allocation.instrument_owned_allocation_audit`, preserving
+the separate process wrapper. Use `scripts/test-arguments-runtime-consumer.ps1`
+with a verified prepared LLVM manifest to check exact diagnostics and rejection
+of changed compiler, input closure, and source before compiler execution.
 
 Build test infrastructure before capturing a pinned compiler's verification
 inputs. Execute the already-built test DLL, or use `dotnet run --no-build`;
@@ -2319,6 +2366,19 @@ incomplete result.
    focused evidence exposes a compiler defect;
 10. affected Windows, Linux, and browser target closure.
 
+Use `pwsh -File scripts/verification.ps1` to list named verification suites.
+`scripts/contracts/verification-suites.json` owns their stable identifiers,
+display names, definitions, entry points, grouping and reuse criteria. Select
+one with `-Suite <id>`; `-Run` consumes the prepared workflow binding in
+`artifacts/verification/current/index.json` and uses the existing workflow runner.
+Bind the exact plan hash only after its input checks and workflow validation.
+Existing active, completed or blocked runs are displayed rather than restarted.
+Keep dated execution records as evidence; do not expose their temporary names
+as new suite identities or add another execution path for the same suite.
+Shared case names do not authorize reuse: compare compiler/runtime identity,
+source closure, tools, arguments, static expectations and closed process results.
+Keep phase-specific source review separate from shared runtime observations.
+
 For an LLVM emission or call ABI repair, verify the C# behavior and compare the
 sources first. Runtime helper admission shares the frozen function reachability
 and transitive owned-type drop roots used by emission. Keep ABI type admission
@@ -2442,6 +2502,14 @@ When the example runner is hosted in a frozen fixture tree, specify
 source tree that actually produced the reused compiler. The original build's
 absolute source paths, hashes and binary identity still require verification;
 the fixture tree retains its own separately pinned original inputs.
+For separated products, read the PE entry from the pinned producer assembly's
+WindowsLinkPolicy.ExecutableArguments; the callable logical main is a separate
+boundary. A qualification record may live beside the original output directory
+to preserve a failed reader record. Its product, emission manifest, LLVM and
+recorded commands must still name the original owner; reject unrelated owners.
+The driver options apply only to reusable selfhost compiler cases. Ordinary
+program cases use --compiler. When both need validation, run a reusable case's
+--validate-inputs-only check separately before the ordinary program checks.
 For `verify-example-test-catalog.py`, identify that tree with `--fixture-root`;
 the runner must belong to that exact repository root. Generated output and
 compiler retention remain owned by the controller's repository.
@@ -2530,7 +2598,10 @@ Keep Windows native linking in `selfhost/windows_linker.slg` and its
 facts, then submits one request; it must not maintain another clang linker
 command or import list. `WindowsLinkPolicy` generates the shared import table,
 object/bitcode/link arguments, executable/library modes, and partition size.
-Change that policy before regenerating its SLG projection. Keep process owners
+Change that policy before regenerating its SLG projection. For partitioned
+Windows builds, use the preparation-only bitcode arguments at `-O1` and keep
+the requested optimization level in the object command. At `-O2` and `-O3`,
+keep whole-module optimization before splitting. Keep process owners
 explicit while scheduling partitions, join every started child after a failure,
 and read captured logs through the file reader, which also admits empty logs.
 Use a claimed stage's `.slg-tmp` directory for linker intermediates so completed

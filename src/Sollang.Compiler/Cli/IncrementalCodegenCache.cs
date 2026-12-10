@@ -1016,6 +1016,7 @@ internal sealed class IncrementalCodegenCache
         {
             CompilationTarget.WindowsX64 => "windows-x64",
             CompilationTarget.LinuxX64 => "linux-x64",
+            CompilationTarget.LinuxArm64 => "linux-arm64",
             CompilationTarget.Wasm32Browser => "wasm32-browser",
             _ => throw new ArgumentOutOfRangeException(nameof(target))
         };

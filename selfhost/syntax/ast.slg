@@ -561,7 +561,18 @@ classifyRule rule: Int -> Int {
     selected
 }
 
-previousSignificant tokens: [syntax.SyntaxToken; ~], before: Int, minimum: Int -> Int {
+isSubjectComparisonOperator kind: Int -> Bool {
+    kind == grammar.tokenIdEqualEqual() or kind == grammar.tokenIdBangEqual()
+        or kind == grammar.tokenIdLess() or kind == grammar.tokenIdLessEqual()
+        or kind == grammar.tokenIdGreater() or kind == grammar.tokenIdGreaterEqual()
+}
+
+# A standalone when can take its subject from the default input.
+public isImplicitSubjectWhenCondition node: AstNode -> Bool {
+    node.kind == 63 or (node.kind == 70 and node.cstRuleId == grammar.ruleIdWhenCondition())
+}
+
+public previousSignificant tokens: [syntax.SyntaxToken; ~], before: Int, minimum: Int -> Int {
     before - 1 => index!
     index! >= minimum
         and (tokens[index!].kind == grammar.triviaIdWhitespace()
@@ -592,7 +603,7 @@ public lowerPreparedRule source: Text, startRule: Int, tokens: ref [syntax.Synta
     [Int; ~] => postfixOuterParents!
     [Int; ~] => postfixOuterNodes!
     # Comparison grammar envelopes also surround generic type syntax. Mark
-    # angle and array bracket delimiters owned by exact TypeAnnotation spans, plus the outer balanced clause
+    # angles, array brackets, and qualified-name dots owned by TypeAnnotation spans, plus the outer balanced clause
     # of a TypeApplicationExpression or FlowGenericArgument. Call arguments can
     # share the enclosing expression span but retain their own comparisons.
     [Int; ~] => typeSyntaxDelimiterToken!
@@ -614,6 +625,7 @@ public lowerPreparedRule source: Text, startRule: Int, tokens: ref [syntax.Synta
                         or tokens[typeTokenIndex!].kind == grammar.tokenIdGreater()
                         or tokens[typeTokenIndex!].kind == grammar.tokenIdLeftBracket()
                         or tokens[typeTokenIndex!].kind == grammar.tokenIdRightBracket()
+                        or tokens[typeTokenIndex!].kind == grammar.tokenIdDot()
                         -> if { 1 => typeSyntaxDelimiterToken![typeTokenIndex!] }
                     typeTokenIndex! + 1 => typeTokenIndex!
                 }
@@ -658,6 +670,9 @@ public lowerPreparedRule source: Text, startRule: Int, tokens: ref [syntax.Synta
     cstIndex! < greenCount -> while {
         green[cstIndex!] => node
         node.ruleId -> classifyRule => astKind!
+        node.ruleId == grammar.ruleIdWhenCondition() and node.tokenCount > 0
+            and (tokens[node.firstToken].kind -> isSubjectComparisonOperator)
+            -> if { 70 => astKind! }
         # Expression arms have the same body ownership as block arms. Keep
         # the arrow's location and wrap only this alternative, since a block
         # arm already owns its BlockBody region.
@@ -758,7 +773,7 @@ public lowerPreparedRule source: Text, startRule: Int, tokens: ref [syntax.Synta
                     candidateOperator => operatorKind!
                     operatorTokenIndex! => operatorPayloadToken!
                 }
-            operatorPayloadToken! < 0 and operatorGroupDepth! == 0 and astKind! == 70 and (candidateOperator == grammar.tokenIdEqualEqual() or candidateOperator == grammar.tokenIdBangEqual() or candidateOperator == grammar.tokenIdLess() or candidateOperator == grammar.tokenIdLessEqual() or candidateOperator == grammar.tokenIdGreater() or candidateOperator == grammar.tokenIdGreaterEqual())
+            operatorPayloadToken! < 0 and operatorGroupDepth! == 0 and astKind! == 70 and (candidateOperator -> isSubjectComparisonOperator)
                 -> if {
                     candidateOperator => operatorKind!
                     operatorTokenIndex! => operatorPayloadToken!
@@ -794,7 +809,9 @@ public lowerPreparedRule source: Text, startRule: Int, tokens: ref [syntax.Synta
                     candidateOperator => operatorKind!
                     operatorTokenIndex! => operatorPayloadToken!
                 }
-            operatorGroupDepth! == 0 and node.ruleId == grammar.ruleIdPostfixExpression() and candidateOperator == grammar.tokenIdDot()
+            operatorGroupDepth! == 0 and node.ruleId == grammar.ruleIdPostfixExpression()
+                and candidateOperator == grammar.tokenIdDot()
+                and typeSyntaxDelimiterToken![operatorTokenIndex!] == 0
                 -> if {
                     postfixKinds! -> push(36)
                     postfixOperatorTokens! -> push(operatorTokenIndex!)

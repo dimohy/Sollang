@@ -1,10 +1,467 @@
 target datalayout = "e-m:w-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"
 target triple = "x86_64-pc-windows-msvc"
-%sollang.array.i32 = type { ptr, i64, i64 }
-declare ptr @malloc(i64)
-declare ptr @realloc(ptr, i64)
-declare void @free(ptr)
-define i32 @main() {
+declare ptr @GetProcessHeap()
+declare ptr @HeapAlloc(ptr, i32, i64)
+declare i32 @HeapFree(ptr, i32, ptr)
+define internal ptr @sollang_alloc(i64 %bytes) {
 entry:
+  %heap = call ptr @GetProcessHeap()
+  %value = call ptr @HeapAlloc(ptr %heap, i32 0, i64 %bytes)
+  ret ptr %value
+}
+define internal void @sollang_free(ptr %value) {
+entry:
+  %is_null = icmp eq ptr %value, null
+  br i1 %is_null, label %done, label %release
+release:
+  %heap = call ptr @GetProcessHeap()
+  %ignored = call i32 @HeapFree(ptr %heap, i32 0, ptr %value)
+  br label %done
+done:
+  ret void
+}
+declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1 immarg)
+declare i32 @GetConsoleMode(ptr, ptr)
+declare i32 @WriteConsoleW(ptr, ptr, i32, ptr, ptr)
+declare i32 @WriteFile(ptr, ptr, i32, ptr, ptr)
+declare i32 @MultiByteToWideChar(i32, i32, ptr, i32, ptr, i32)
+define internal i32 @sollang_write_stream_chunk(ptr %handle, ptr %data, i32 %len, ptr %written, i1 %is_console) {
+entry:
+  %empty = icmp eq i32 %len, 0
+  br i1 %empty, label %success_empty, label %classify
+
+success_empty:
+  store i32 0, ptr %written, align 4
+  ret i32 1
+
+classify:
+  br i1 %is_console, label %console_prepare, label %redirected
+
+redirected:
+  br label %redirected_write
+
+redirected_write:
+  %redirected_offset = phi i32 [ 0, %redirected ], [ %redirected_next, %redirected_advance ]
+  %redirected_remaining = sub i32 %len, %redirected_offset
+  %redirected_offset64 = zext i32 %redirected_offset to i64
+  %redirected_data = getelementptr i8, ptr %data, i64 %redirected_offset64
+  store i32 0, ptr %written, align 4
+  %redirected_ok = call i32 @WriteFile(ptr %handle, ptr %redirected_data, i32 %redirected_remaining, ptr %written, ptr null)
+  %redirected_count = load i32, ptr %written, align 4
+  %redirected_succeeded = icmp ne i32 %redirected_ok, 0
+  %redirected_progress = icmp ugt i32 %redirected_count, 0
+  %redirected_bounded = icmp ule i32 %redirected_count, %redirected_remaining
+  %redirected_valid0 = and i1 %redirected_succeeded, %redirected_progress
+  %redirected_valid = and i1 %redirected_valid0, %redirected_bounded
+  br i1 %redirected_valid, label %redirected_advance, label %write_failed
+
+redirected_advance:
+  %redirected_next = add i32 %redirected_offset, %redirected_count
+  %redirected_complete = icmp eq i32 %redirected_next, %len
+  br i1 %redirected_complete, label %write_succeeded, label %redirected_write
+
+console_prepare:
+  %wide_chars = call i32 @MultiByteToWideChar(i32 65001, i32 8, ptr %data, i32 %len, ptr null, i32 0)
+  %valid_utf8 = icmp sgt i32 %wide_chars, 0
+  br i1 %valid_utf8, label %allocate, label %conversion_failed
+
+allocate:
+  %wide_bytes32 = shl i32 %wide_chars, 1
+  %wide_bytes = zext i32 %wide_bytes32 to i64
+  %heap = call ptr @GetProcessHeap()
+  %wide = call ptr @HeapAlloc(ptr %heap, i32 0, i64 %wide_bytes)
+  %wide_written = alloca i32, align 4
+  %allocated = icmp ne ptr %wide, null
+  br i1 %allocated, label %convert, label %conversion_failed
+
+convert:
+  %converted = call i32 @MultiByteToWideChar(i32 65001, i32 8, ptr %data, i32 %len, ptr %wide, i32 %wide_chars)
+  %converted_all = icmp eq i32 %converted, %wide_chars
+  br i1 %converted_all, label %console_write, label %conversion_free
+
+console_write:
+  %console_offset = phi i32 [ 0, %convert ], [ %console_next, %console_advance ]
+  %console_remaining = sub i32 %wide_chars, %console_offset
+  %console_offset64 = zext i32 %console_offset to i64
+  %console_data = getelementptr i16, ptr %wide, i64 %console_offset64
+  store i32 0, ptr %wide_written, align 4
+  %console_ok = call i32 @WriteConsoleW(ptr %handle, ptr %console_data, i32 %console_remaining, ptr %wide_written, ptr null)
+  %console_count = load i32, ptr %wide_written, align 4
+  %console_succeeded = icmp ne i32 %console_ok, 0
+  %console_progress = icmp ugt i32 %console_count, 0
+  %console_bounded = icmp ule i32 %console_count, %console_remaining
+  %console_valid0 = and i1 %console_succeeded, %console_progress
+  %console_valid = and i1 %console_valid0, %console_bounded
+  br i1 %console_valid, label %console_advance, label %console_write_failed
+
+console_advance:
+  %console_next = add i32 %console_offset, %console_count
+  %console_complete = icmp eq i32 %console_next, %wide_chars
+  br i1 %console_complete, label %console_write_succeeded, label %console_write
+
+console_write_succeeded:
+  %freed = call i32 @HeapFree(ptr %heap, i32 0, ptr %wide)
+  br label %write_succeeded
+
+console_write_failed:
+  %freed_after_write_failure = call i32 @HeapFree(ptr %heap, i32 0, ptr %wide)
+  br label %write_failed
+
+write_succeeded:
+  store i32 %len, ptr %written, align 4
+  ret i32 1
+
+write_failed:
+  store i32 0, ptr %written, align 4
+  ret i32 0
+
+conversion_free:
+  %freed_after_failure = call i32 @HeapFree(ptr %heap, i32 0, ptr %wide)
+  br label %conversion_failed
+
+conversion_failed:
+  store i32 0, ptr %written, align 4
   ret i32 0
 }
+
+define internal i32 @sollang_write_stream(ptr %handle, ptr %data, i64 %len64, ptr %written, i1 %is_console) {
+entry:
+  %empty = icmp eq i64 %len64, 0
+  br i1 %empty, label %success_empty, label %prepare
+
+success_empty:
+  store i32 0, ptr %written, align 4
+  ret i32 1
+
+prepare:
+  %offset = phi i64 [ 0, %entry ], [ %next, %advance ]
+  %remaining = sub i64 %len64, %offset
+  %current = getelementptr i8, ptr %data, i64 %offset
+  %more = icmp ugt i64 %remaining, 1048576
+  %proposed = select i1 %more, i64 1048576, i64 %remaining
+  %split_console = and i1 %more, %is_console
+  br i1 %split_console, label %trim_boundary, label %write
+
+trim_boundary:
+  %boundary = phi i64 [ 1048576, %prepare ], [ %previous, %trim_next ]
+  %boundary_ptr = getelementptr i8, ptr %current, i64 %boundary
+  %boundary_byte = load i8, ptr %boundary_ptr, align 1
+  %prefix = and i8 %boundary_byte, -64
+  %continuation = icmp eq i8 %prefix, -128
+  br i1 %continuation, label %trim_next, label %write
+
+trim_next:
+  %can_trim = icmp ugt i64 %boundary, 1048573
+  %previous = sub i64 %boundary, 1
+  br i1 %can_trim, label %trim_boundary, label %failure
+
+write:
+  %chunk64 = phi i64 [ %proposed, %prepare ], [ %boundary, %trim_boundary ]
+  %chunk32 = trunc i64 %chunk64 to i32
+  %ok = call i32 @sollang_write_stream_chunk(ptr %handle, ptr %current, i32 %chunk32, ptr %written, i1 %is_console)
+  %succeeded = icmp ne i32 %ok, 0
+  br i1 %succeeded, label %advance, label %failure
+
+advance:
+  %next = add i64 %offset, %chunk64
+  %complete = icmp eq i64 %next, %len64
+  br i1 %complete, label %success, label %prepare
+
+success:
+  ret i32 1
+
+failure:
+  store i32 0, ptr %written, align 4
+  ret i32 0
+}
+
+define internal i32 @sollang_runtime_write_stdout_all(ptr %handle, ptr %data, i64 %len) {
+entry:
+  %written = alloca i32, align 4
+  %mode = alloca i32, align 4
+  %empty = icmp eq i64 %len, 0
+  br i1 %empty, label %success, label %classify
+classify:
+  %console_status = call i32 @GetConsoleMode(ptr %handle, ptr %mode)
+  %is_console = icmp ne i32 %console_status, 0
+  %ok = call i32 @sollang_write_stream(ptr %handle, ptr %data, i64 %len, ptr %written, i1 %is_console)
+  ret i32 %ok
+success:
+  ret i32 1
+}
+define internal i32 @sollang_runtime_write_stdout_bytes(ptr %handle, ptr %data, i32 %len) {
+entry:
+  %length = zext i32 %len to i64
+  %ok = call i32 @sollang_runtime_write_stdout_all(ptr %handle, ptr %data, i64 %length)
+  ret i32 %ok
+}
+@sollang_runtime_newline = private constant [1 x i8] c"\0A"
+@sollang_runtime_stdout_buffer = private global [1048576 x i8] zeroinitializer
+@sollang_runtime_stdout_count = private global i64 0
+@sollang_runtime_stdout_flush_lock = private global i32 0
+define internal void @sollang_runtime_flush_stdout() {
+entry:
+  %handle = call ptr @GetStdHandle(i32 -11)
+  %written = alloca i32, align 4
+  %ok = call i32 @sollang_context_flush(ptr %handle, ptr %written)
+  ret void
+}
+define internal void @sollang_runtime_append_stdout(ptr %data, i64 %len) {
+entry:
+  %count = load i64, ptr @sollang_runtime_stdout_count, align 8
+  %total = add i64 %count, %len
+  %available = sub i64 1048576, %count
+  %fits = icmp ule i64 %len, %available
+  br i1 %fits, label %append, label %flush
+flush:
+  call void @sollang_runtime_flush_stdout()
+  %large = icmp ugt i64 %len, 1048576
+  br i1 %large, label %direct, label %append_empty
+direct:
+  %handle = call ptr @GetStdHandle(i32 -11)
+  %ok = call i32 @sollang_runtime_write_stdout_all(ptr %handle, ptr %data, i64 %len)
+  %succeeded = icmp ne i32 %ok, 0
+  br i1 %succeeded, label %direct_done, label %direct_failure
+direct_done:
+  ret void
+direct_failure:
+  call void @llvm.trap()
+  unreachable
+append_empty:
+  call void @llvm.memcpy.p0.p0.i64(ptr @sollang_runtime_stdout_buffer, ptr %data, i64 %len, i1 false)
+  store i64 %len, ptr @sollang_runtime_stdout_count, align 8
+  ret void
+append:
+  %slot = getelementptr i8, ptr @sollang_runtime_stdout_buffer, i64 %count
+  call void @llvm.memcpy.p0.p0.i64(ptr %slot, ptr %data, i64 %len, i1 false)
+  store i64 %total, ptr @sollang_runtime_stdout_count, align 8
+  ret void
+}
+@sollang_runtime_error_newline = private constant [2 x i8] c"\0D\0A"
+define internal void @sollang_runtime_eprint(ptr %data, i64 %len, i1 %newline) {
+entry:
+  %handle = call ptr @GetStdHandle(i32 -12)
+  %ok = call i32 @sollang_runtime_write_stdout_all(ptr %handle, ptr %data, i64 %len)
+  br i1 %newline, label %write_newline, label %done
+write_newline:
+  %newline_ok = call i32 @sollang_runtime_write_stdout_bytes(ptr %handle, ptr @sollang_runtime_error_newline, i32 2)
+  br label %done
+done:
+  ret void
+}
+define internal void @sollang_runtime_eprintln(ptr %data, i64 %len) {
+entry:
+  call void @sollang_runtime_eprint(ptr %data, i64 %len, i1 true)
+  ret void
+}
+define internal i32 @sollang_context_flush(ptr %stdout, ptr %written) {
+entry:
+  br label %acquire
+acquire:
+  %claim = cmpxchg ptr @sollang_runtime_stdout_flush_lock, i32 0, i32 1 acquire monotonic, align 4
+  %acquired = extractvalue { i32, i1 } %claim, 1
+  br i1 %acquired, label %inspect, label %acquire
+inspect:
+  %count = load i64, ptr @sollang_runtime_stdout_count, align 8
+  %has_data = icmp ugt i64 %count, 0
+  br i1 %has_data, label %write, label %empty
+write:
+  %mode = alloca i32, align 4
+  %console_status = call i32 @GetConsoleMode(ptr %stdout, ptr %mode)
+  %console = icmp ne i32 %console_status, 0
+  %ok = call i32 @sollang_write_stream(ptr %stdout, ptr @sollang_runtime_stdout_buffer, i64 %count, ptr %written, i1 %console)
+  %succeeded = icmp ne i32 %ok, 0
+  br i1 %succeeded, label %clear, label %failure
+clear:
+  store i64 0, ptr @sollang_runtime_stdout_count, align 8
+  store atomic i32 0, ptr @sollang_runtime_stdout_flush_lock release, align 4
+  ret i32 %ok
+failure:
+  call void @llvm.trap()
+  unreachable
+empty:
+  store i32 0, ptr %written, align 4
+  store atomic i32 0, ptr @sollang_runtime_stdout_flush_lock release, align 4
+  ret i32 1
+}
+define internal i32 @sollang_context_write(ptr %stdout, ptr %data, i64 %len, ptr %written) {
+entry:
+  br label %write
+write:
+  %mode = alloca i32, align 4
+  %console_status = call i32 @GetConsoleMode(ptr %stdout, ptr %mode)
+  %console = icmp ne i32 %console_status, 0
+  %oversized = icmp ugt i64 %len, 1048576
+  br i1 %oversized, label %direct, label %buffer
+direct:
+  %flushed_direct = call i32 @sollang_context_flush(ptr %stdout, ptr %written)
+  %direct_ok = call i32 @sollang_write_stream(ptr %stdout, ptr %data, i64 %len, ptr %written, i1 %console)
+  %direct_succeeded = icmp ne i32 %direct_ok, 0
+  br i1 %direct_succeeded, label %done, label %failure
+failure:
+  call void @llvm.trap()
+  unreachable
+buffer:
+  %count = load i64, ptr @sollang_runtime_stdout_count, align 8
+  %combined = add i64 %count, %len
+  %needs_flush = icmp ugt i64 %combined, 1048576
+  br i1 %needs_flush, label %flush, label %append
+flush:
+  %flushed = call i32 @sollang_context_flush(ptr %stdout, ptr %written)
+  br label %append
+append:
+  %offset = phi i64 [ %count, %buffer ], [ 0, %flush ]
+  %destination = getelementptr i8, ptr @sollang_runtime_stdout_buffer, i64 %offset
+  call void @llvm.memcpy.p0.p0.i64(ptr %destination, ptr %data, i64 %len, i1 false)
+  %next_count = add i64 %offset, %len
+  store i64 %next_count, ptr @sollang_runtime_stdout_count, align 8
+  %written32 = trunc i64 %len to i32
+  store i32 %written32, ptr %written, align 4
+  %single_byte = icmp eq i64 %len, 1
+  br i1 %single_byte, label %inspect_newline, label %done
+inspect_newline:
+  %byte = load i8, ptr %data, align 1
+  %newline = icmp eq i8 %byte, 10
+  %flush_newline = and i1 %newline, %console
+  br i1 %flush_newline, label %flush_line, label %done
+flush_line:
+  %line_ok = call i32 @sollang_context_flush(ptr %stdout, ptr %written)
+  ret i32 %line_ok
+done:
+  ret i32 1
+}
+define internal i1 @sollang_runtime_print_checked(ptr %stdout, ptr %written, ptr %ok_state, ptr %data, i64 %len, i1 %newline) {
+entry:
+  %data_status = call i32 @sollang_context_write(ptr %stdout, ptr %data, i64 %len, ptr %written)
+  %data_ok = icmp ne i32 %data_status, 0
+  br i1 %newline, label %write_newline, label %done
+write_newline:
+  %newline_status = call i32 @sollang_context_write(ptr %stdout, ptr @sollang_runtime_newline, i64 1, ptr %written)
+  %newline_ok = icmp ne i32 %newline_status, 0
+  %combined = and i1 %data_ok, %newline_ok
+  br label %done
+done:
+  %ok = phi i1 [ %data_ok, %entry ], [ %combined, %write_newline ]
+  %previous = load i1, ptr %ok_state, align 1
+  %next_ok = and i1 %previous, %ok
+  store i1 %next_ok, ptr %ok_state, align 1
+  ret i1 %ok
+}
+define internal void @sollang_runtime_print(ptr %stdout, ptr %written, ptr %ok_state, ptr %data, i64 %len, i1 %newline) {
+entry:
+  %ok = call i1 @sollang_runtime_print_checked(ptr %stdout, ptr %written, ptr %ok_state, ptr %data, i64 %len, i1 %newline)
+  ret void
+}
+@sollang_bool_true_bytes = private constant [4 x i8] c"true"
+@sollang_bool_false_bytes = private constant [5 x i8] c"false"
+@_fltused = global i32 0
+define dso_local ptr @memset(ptr %dest, i32 %value, i64 %count) #0 {
+entry:
+  %byte = trunc i32 %value to i8
+  br label %loop
+
+loop:
+  %i = phi i64 [ 0, %entry ], [ %next, %body ]
+  %active = icmp ult i64 %i, %count
+  br i1 %active, label %body, label %done
+
+body:
+  %slot = getelementptr i8, ptr %dest, i64 %i
+  store i8 %byte, ptr %slot, align 1
+  %next = add i64 %i, 1
+  br label %loop
+
+done:
+  ret ptr %dest
+}
+
+define dso_local ptr @memcpy(ptr %dest, ptr %source, i64 %count) #0 {
+entry:
+  br label %loop
+
+loop:
+  %i = phi i64 [ 0, %entry ], [ %next, %body ]
+  %active = icmp ult i64 %i, %count
+  br i1 %active, label %body, label %done
+
+body:
+  %src_slot = getelementptr i8, ptr %source, i64 %i
+  %dst_slot = getelementptr i8, ptr %dest, i64 %i
+  %byte = load i8, ptr %src_slot, align 1
+  store i8 %byte, ptr %dst_slot, align 1
+  %next = add i64 %i, 1
+  br label %loop
+
+done:
+  ret ptr %dest
+}
+
+define dso_local ptr @memmove(ptr %dest, ptr %source, i64 %count) #0 {
+entry:
+  %same = icmp eq ptr %dest, %source
+  %empty = icmp eq i64 %count, 0
+  %done_early = or i1 %same, %empty
+  br i1 %done_early, label %done, label %choose_direction
+
+choose_direction:
+  %forward = icmp ult ptr %dest, %source
+  br i1 %forward, label %forward_loop, label %backward_loop
+
+forward_loop:
+  %forward_i = phi i64 [ 0, %choose_direction ], [ %forward_next, %forward_body ]
+  %forward_active = icmp ult i64 %forward_i, %count
+  br i1 %forward_active, label %forward_body, label %done
+
+forward_body:
+  %forward_src = getelementptr i8, ptr %source, i64 %forward_i
+  %forward_dst = getelementptr i8, ptr %dest, i64 %forward_i
+  %forward_byte = load i8, ptr %forward_src, align 1
+  store i8 %forward_byte, ptr %forward_dst, align 1
+  %forward_next = add i64 %forward_i, 1
+  br label %forward_loop
+
+backward_loop:
+  %backward_i = phi i64 [ %count, %choose_direction ], [ %backward_next, %backward_body ]
+  %backward_active = icmp ugt i64 %backward_i, 0
+  br i1 %backward_active, label %backward_body, label %done
+
+backward_body:
+  %backward_next = sub i64 %backward_i, 1
+  %backward_src = getelementptr i8, ptr %source, i64 %backward_next
+  %backward_dst = getelementptr i8, ptr %dest, i64 %backward_next
+  %backward_byte = load i8, ptr %backward_src, align 1
+  store i8 %backward_byte, ptr %backward_dst, align 1
+  br label %backward_loop
+
+done:
+  ret ptr %dest
+}
+declare void @llvm.lifetime.start.p0(i64 immarg, ptr nocapture)
+declare void @llvm.lifetime.end.p0(i64 immarg, ptr nocapture)
+%sollang.int_slice = type { ptr, i64 }
+%sollang.array.i32 = type { ptr, i64, i64 }
+declare void @llvm.trap()
+declare dllimport void @ExitProcess(i32)
+define i32 @sollang_start() {
+entry:
+  %stdin = call ptr @GetStdHandle(i32 -10)
+  %stdout = call ptr @GetStdHandle(i32 -11)
+  %written = alloca i32, align 4
+  %read = alloca i32, align 4
+  %ok_state = alloca i1, align 1
+  store i32 0, ptr %written, align 4
+  store i32 0, ptr %read, align 4
+  store i1 true, ptr %ok_state, align 1
+  call void @sollang_runtime_flush_stdout()
+  %context_ok = load i1, ptr %ok_state, align 1
+  %exit_code = select i1 %context_ok, i32 0, i32 1
+  ret i32 %exit_code
+}
+define void @sollang_process_start() noreturn {
+entry:
+  %code = call i32 @sollang_start()
+  call void @ExitProcess(i32 %code)
+  unreachable
+}
+attributes #0 = { nounwind }
+declare dllimport ptr @GetStdHandle(i32)

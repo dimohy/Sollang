@@ -44,11 +44,13 @@ internal sealed record StoragePlacementAnalysis(
     StackFramePlan MainFrame,
     IReadOnlyDictionary<BoundFunction, StackFramePlan> FunctionFrames);
 
-internal static class StoragePlacementAnalyzer
+internal sealed class StoragePlacementAnalyzer(
+    TypeDefinitionTable types,
+    IReadOnlyDictionary<object, BoundFunction> resolvedCalls)
 {
     internal const int StackPromotionBudgetBytes = 4096;
 
-    public static StoragePlacementAnalysis Analyze(
+    public StoragePlacementAnalysis Analyze(
         SollangProgram program,
         IReadOnlyDictionary<string, BoundFunction> functions)
     {
@@ -70,7 +72,7 @@ internal static class StoragePlacementAnalyzer
         return new StoragePlacementAnalysis(mainFrame, functionFrames);
     }
 
-    private static void AnalyzeFunction(
+    private void AnalyzeFunction(
         BoundFunction function,
         IReadOnlyDictionary<string, BoundFunction> parentFunctions,
         IReadOnlyList<BoundFunction> standardInlineFunctions,
@@ -120,7 +122,7 @@ internal static class StoragePlacementAnalyzer
         return functions.Where(seen.Add).ToArray();
     }
 
-    private static IReadOnlyList<StackFramePlan> AnalyzeInlineFunctions(
+    private IReadOnlyList<StackFramePlan> AnalyzeInlineFunctions(
         IEnumerable<BoundFunction> functions,
         IReadOnlyDictionary<string, BoundFunction> parentFunctions)
     {
@@ -199,7 +201,7 @@ internal static class StoragePlacementAnalyzer
         return functions;
     }
 
-    private static StackFramePlan AnalyzeFrame(
+    private StackFramePlan AnalyzeFrame(
         IReadOnlyList<Statement> statements,
         Expression? result,
         IReadOnlyDictionary<string, BoundFunction> functions)
@@ -210,7 +212,7 @@ internal static class StoragePlacementAnalyzer
         return AllocateFrame(candidates);
     }
 
-    private static void CollectScopeCandidates(
+    private void CollectScopeCandidates(
         IReadOnlyList<Statement> statements,
         Expression? result,
         IReadOnlyDictionary<string, BoundFunction> functions,
@@ -242,6 +244,18 @@ internal static class StoragePlacementAnalyzer
                         endUnit));
                 }
 
+                if (scopeEndUnit is not null
+                    && TryGetLocalRecordStorage(binding, statements, i + 1, result, functions,
+                        out var fixedField, out var fixedFieldBytes))
+                {
+                    candidates.Add(new StackCandidate(
+                        fixedField,
+                        fixedFieldBytes,
+                        positions[binding],
+                        positions[scopeEndUnit],
+                        scopeEndUnit));
+                }
+
                 if (binding.IsMutable
                     && scopeEndUnit is not null
                     && ProducesOwnedHeapContainer(binding.Value, functions))
@@ -263,6 +277,100 @@ internal static class StoragePlacementAnalyzer
         {
             CollectNestedScopeCandidates(result, functions, positions, candidates);
         }
+    }
+
+    private bool TryGetLocalRecordStorage(
+        BindingStatement binding,
+        IReadOnlyList<Statement> statements,
+        int start,
+        Expression? result,
+        IReadOnlyDictionary<string, BoundFunction> functions,
+        out ArrayRepeatExpression initializer,
+        out int payloadBytes)
+    {
+        initializer = null!;
+        payloadBytes = 0;
+        if (binding.IsMutable || binding.Value is not StructLiteralExpression literal
+            || !types.TryResolve(literal.TypeName, out var type) || !types.IsStruct(type))
+        {
+            return false;
+        }
+
+        var definition = types.GetStruct(type);
+        if (definition.IsAbi || definition.NativeHandle is not null || definition.ComInterface is not null)
+        {
+            return false;
+        }
+
+        var ownedFields = definition.Fields.Where(field => types.ContainsOwnedStorage(field.Type)).ToArray();
+        if (ownedFields.Length != 1 || !types.IsCopyableFixedArray(ownedFields[0].Type))
+        {
+            return false;
+        }
+
+        var fieldName = ownedFields[0].Name;
+        var array = types.GetStaticArray(ownedFields[0].Type);
+        if (literal.Fields.FirstOrDefault(field => field.Name == fieldName)?.Value
+                is not ArrayRepeatExpression { Value: NumberExpression, Count: { } count } repeat
+            || array.FixedLength != count || count <= 0 || array.ElementSize <= 0
+            || count > StackPromotionBudgetBytes / array.ElementSize
+            || functions.Values.Any(static function => function.IsLocal))
+        {
+            return false;
+        }
+
+        // A record whose backing storage stays in this scope can be read through
+        // a borrowed slice argument. Any other use of the record can transfer it.
+        for (var i = start; i < statements.Count; i++)
+        {
+            if (statements[i] is ExpressionStatement { Expression: FlowExpression flow }
+                && UsesOwnerReadOnly(flow.Source, binding.Name, PromotedOwnerKind.LocalRecord, functions)
+                && flow.Targets.All(target => UsesLocalRecordArguments(target, binding.Name, fieldName, array.ElementType, functions)))
+            {
+                continue;
+            }
+
+            if (!UsesOwnerReadOnly(statements[i], binding.Name, PromotedOwnerKind.LocalRecord, functions))
+            {
+                return false;
+            }
+        }
+
+        if (result is not null && !UsesOwnerReadOnly(result, binding.Name, PromotedOwnerKind.LocalRecord, functions))
+        {
+            return false;
+        }
+
+        initializer = repeat;
+        payloadBytes = count * array.ElementSize;
+        return true;
+    }
+
+    private bool UsesLocalRecordArguments(
+        FlowTarget target,
+        string ownerName,
+        string fieldName,
+        TypeId elementType,
+        IReadOnlyDictionary<string, BoundFunction> functions)
+    {
+        for (var i = 0; i < target.Arguments.Count; i++)
+        {
+            var argument = target.Arguments[i];
+            if (UsesOwnerReadOnly(argument, ownerName, PromotedOwnerKind.LocalRecord, functions)) continue;
+
+            if (argument is not FieldAccessExpression field || field.FieldName != fieldName
+                || !IsOwnerName(field.Source, ownerName)
+                || !resolvedCalls.TryGetValue(target, out var function)
+                || function.Kind != BoundFunctionKind.User || function.IsAsync || function.ReturnType != BoundType.Unit
+                || function.AdditionalParameters is not { } parameters || i >= parameters.Count
+                || parameters[i].Ownership != BoundFunctionInputOwnership.Default
+                || !types.IsSlice(parameters[i].Type) || types.GetSliceElement(parameters[i].Type) != elementType)
+            {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     private static IReadOnlyDictionary<object, int> BuildUnitPositions(
@@ -535,7 +643,7 @@ internal static class StoragePlacementAnalyzer
         }
     }
 
-    private static void CollectNestedScopeCandidates(
+    private void CollectNestedScopeCandidates(
         Statement statement,
         IReadOnlyDictionary<string, BoundFunction> functions,
         IReadOnlyDictionary<object, int> positions,
@@ -584,7 +692,7 @@ internal static class StoragePlacementAnalyzer
         }
     }
 
-    private static void CollectNestedScopeCandidates(
+    private void CollectNestedScopeCandidates(
         Expression expression,
         IReadOnlyDictionary<string, BoundFunction> functions,
         IReadOnlyDictionary<object, int> positions,
@@ -1025,6 +1133,12 @@ internal static class StoragePlacementAnalyzer
         PromotedOwnerKind kind,
         IReadOnlyDictionary<string, BoundFunction> functions)
     {
+        if (kind == PromotedOwnerKind.LocalRecord
+            && (call.Arguments?.Any(argument => !UsesOwnerReadOnly(argument, ownerName, kind, functions)) ?? false))
+        {
+            return false;
+        }
+
         if (IsOwnerName(call.Source, ownerName))
         {
             var path = string.Join('.', call.Target);
@@ -1123,7 +1237,7 @@ internal static class StoragePlacementAnalyzer
             DictionaryLiteralExpression dictionary => dictionary.Entries.All(entry =>
                 UsesOwnerReadOnly(entry.Key, ownerName, kind, functions)
                 && UsesOwnerReadOnly(entry.Value, ownerName, kind, functions)),
-            IndexExpression index => (IsOwnerName(index.Source, ownerName)
+            IndexExpression index => ((kind != PromotedOwnerKind.LocalRecord && IsOwnerName(index.Source, ownerName))
                     || UsesOwnerReadOnly(index.Source, ownerName, kind, functions))
                 && UsesOwnerReadOnly(index.Index, ownerName, kind, functions),
             StructLiteralExpression structure => structure.Fields.All(field =>
@@ -1201,6 +1315,8 @@ internal static class StoragePlacementAnalyzer
         PromotedOwnerKind kind,
         IReadOnlyDictionary<string, BoundFunction> functions)
     {
+        if (kind == PromotedOwnerKind.LocalRecord) return false;
+
         var path = string.Join('.', target.Path);
         return path is "len" or "capacity"
             || (functions.TryGetValue(path, out var function)
@@ -1209,7 +1325,8 @@ internal static class StoragePlacementAnalyzer
 
     private static bool IsReadonlyInputForKind(BoundFunction function, PromotedOwnerKind kind)
     {
-        return function.InputOwnership == BoundFunctionInputOwnership.Default
+        return kind != PromotedOwnerKind.LocalRecord
+            && function.InputOwnership == BoundFunctionInputOwnership.Default
             && function.InputType == (kind == PromotedOwnerKind.DynamicArray
                 ? BoundType.IntSlice
                 : BoundType.IntDictionaryView);
@@ -1325,7 +1442,8 @@ internal static class StoragePlacementAnalyzer
     {
         StaticArray,
         DynamicArray,
-        Dictionary
+        Dictionary,
+        LocalRecord
     }
 
     private sealed record StackCandidate(

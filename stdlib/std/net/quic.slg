@@ -457,7 +457,7 @@ packetRoute datagram: ref socket.Datagram -> Result<PacketRoute, QuicError> {
                 code: UInt64(datagram.bytes -> len)
             }) -> return
         }
-        packets.longHeaderKind(datagram.bytes) -> when {
+        datagram.bytes -> packets.longHeaderKind -> when {
             Ok(kind) {
                 Result<PacketRoute, QuicError>.Ok(PacketRoute {
                     destinationKey: connectionKey(datagram.bytes, 6)
@@ -789,33 +789,28 @@ serverTransportParameters version: UInt32, sourceConnectionId: [UInt8], original
 }
 
 encodeClientHello randomValue: [UInt8; 32], publicKey: [UInt8; 32], transportParameters: [UInt8] -> Result<[UInt8; ~], QuicError> {
-    hello.encodeClientHello(
-    randomValue,
-    ['s', 'o', 'l', 'l', 'a', 'n', 'g', '-', 'p', 'e', 'e', 'r'],
-    [104, 51],
-    publicKey,
-    transportParameters) -> when {
+    randomValue -> hello.encodeClientHello(['s', 'o', 'l', 'l', 'a', 'n', 'g', '-', 'p', 'e', 'e', 'r'], [104, 51], publicKey, transportParameters) -> when {
         Ok(message) { message -> Result<[UInt8; ~], QuicError>.Ok }
         Err(value) { Result<[UInt8; ~], QuicError>.Err(protocolFailure(value)) }
     }
 }
 
 encodeClientInitial version: UInt32, destinationConnectionId: [UInt8], sourceConnectionId: [UInt8], clientHello: [UInt8] -> Result<[UInt8; ~], QuicError> {
-    initial.encodeClientInitial(version, destinationConnectionId, sourceConnectionId, 0, clientHello) -> when {
+    version -> initial.encodeClientInitial(destinationConnectionId, sourceConnectionId, 0, clientHello) -> when {
         Ok(packet) { packet -> Result<[UInt8; ~], QuicError>.Ok }
         Err(value) { Result<[UInt8; ~], QuicError>.Err(protocolFailure(value)) }
     }
 }
 
 acceptClientInitial bytes: [UInt8] -> Result<initial.AcceptedClientInitial, QuicError> {
-    initial.acceptClientInitial(bytes, 0) -> when {
+    bytes -> initial.acceptClientInitial(0) -> when {
         Ok(accepted) { accepted -> Result<initial.AcceptedClientInitial, QuicError>.Ok }
         Err(value) { Result<initial.AcceptedClientInitial, QuicError>.Err(protocolFailure(value)) }
     }
 }
 
 encodeServerHello randomValue: [UInt8; 32], publicKey: [UInt8; 32], legacySessionId: [UInt8] -> Result<[UInt8; ~], QuicError> {
-    hello.encodeServerHelloWithSession(randomValue, publicKey, legacySessionId) -> when {
+    randomValue -> hello.encodeServerHelloWithSession(publicKey, legacySessionId) -> when {
         Ok(message) { message -> Result<[UInt8; ~], QuicError>.Ok }
         Err(value) { Result<[UInt8; ~], QuicError>.Err(protocolFailure(value)) }
     }
@@ -843,12 +838,7 @@ encodeServerInitial accepted: ref initial.AcceptedClientInitial, sourceConnectio
 }
 
 openServerInitial connection: ref Connection, bytes: [UInt8] -> Result<initial.OpenedServerInitial, QuicError> {
-    initial.openServerInitial(
-    bytes,
-    connection.version,
-    connection.originalDestinationConnectionId,
-    connection.localConnectionId,
-    0) -> when {
+    bytes -> initial.openServerInitial(connection.version, connection.originalDestinationConnectionId, connection.localConnectionId, 0) -> when {
         Ok(opened) { opened -> Result<initial.OpenedServerInitial, QuicError>.Ok }
         Err(value) { Result<initial.OpenedServerInitial, QuicError>.Err(protocolFailure(value)) }
     }
@@ -876,14 +866,16 @@ signServerMessage state: mut serverState.State, seed: [UInt8; 32] -> Result<[UIn
 }
 
 encodeCertificateMessage der: [UInt8] -> Result<[UInt8; ~], QuicError> {
-    auth.encodeCertificate(der) -> when {
+    der -> auth.encodeCertificate -> when {
         Ok(message) { message -> Result<[UInt8; ~], QuicError>.Ok }
         Err(value) { Result<[UInt8; ~], QuicError>.Err(protocolFailure(value)) }
     }
 }
 
+encryptedExtensionsAlpn: -> [UInt8] => [104, 51]
+
 encodeEncryptedExtensions transportParameters: [UInt8] -> Result<[UInt8; ~], QuicError> {
-    hello.encodeEncryptedExtensions([104, 51], transportParameters) -> when {
+    encryptedExtensionsAlpn() -> hello.encodeEncryptedExtensions(transportParameters) -> when {
         Ok(message) { message -> Result<[UInt8; ~], QuicError>.Ok }
         Err(value) { Result<[UInt8; ~], QuicError>.Err(protocolFailure(value)) }
     }
@@ -897,18 +889,14 @@ decodeEncryptedExtensionsMessage message: [UInt8] -> Result<hello.EncryptedExten
 }
 
 encodeFinishedMessage verifyData: [UInt8; 32] -> Result<[UInt8; ~], QuicError> {
-    auth.encodeFinished(verifyData) -> when {
+    verifyData -> auth.encodeFinished -> when {
         Ok(message) { message -> Result<[UInt8; ~], QuicError>.Ok }
         Err(value) { Result<[UInt8; ~], QuicError>.Err(protocolFailure(value)) }
     }
 }
 
 openHandshakePacket connection: ref Connection, bytes: [UInt8], secret: [UInt8; 32] -> Result<handshakeEngine.Opened, QuicError> {
-    handshakeEngine.open(
-    bytes,
-    connection.localConnectionId,
-    0,
-    secret) -> when {
+    bytes -> handshakeEngine.open(connection.localConnectionId, 0, secret) -> when {
         Ok(opened) { opened -> Result<handshakeEngine.Opened, QuicError>.Ok }
         Err(value) { Result<handshakeEngine.Opened, QuicError>.Err(protocolFailure(value)) }
     }
@@ -1237,11 +1225,11 @@ acceptImpl listener: mut Listener, endpoint: mut Endpoint -> Result<Connection, 
     encodeServerInitial(accepted, serverConnectionId, serverHello)? => initialPacket
     sendPacket(endpoint.socket, peer, initialPacket)?
 
-    x25519.scalarMultiply(serverPrivateKey, decodedClient.keyShare) => sharedSecret
+    serverPrivateKey -> x25519.scalarMultiply(decodedClient.keyShare) => sharedSecret
     createServerState(accepted.clientHello)? => handshakeState!
     markServerMessage(handshakeState!, serverHello)?
     handshakeState! -> transcriptHash => helloTranscriptHash
-    tls13.deriveHandshakeFromHash(sharedSecret, helloTranscriptHash) => handshakeSecrets
+    sharedSecret -> tls13.deriveHandshakeFromHash(helloTranscriptHash) => handshakeSecrets
 
     serverTransportParameters(
     accepted.version,
@@ -1255,15 +1243,11 @@ acceptImpl listener: mut Listener, endpoint: mut Endpoint -> Result<Connection, 
     markServerMessage(handshakeState!, certificateMessage)?
     signServerMessage(handshakeState!, listener.identity.seed)? => certificateVerify
     handshakeState! -> transcriptHash => finishedTranscriptHash
-    tls13.finishedVerifyDataFromHash(
-    handshakeSecrets.serverTrafficSecret,
-    finishedTranscriptHash) => serverVerifyData
+    handshakeSecrets.serverTrafficSecret -> tls13.finishedVerifyDataFromHash(finishedTranscriptHash) => serverVerifyData
     encodeFinishedMessage(serverVerifyData)? => serverFinished
     markServerMessage(handshakeState!, serverFinished)?
     handshakeState! -> transcriptHash => applicationTranscriptHash
-    tls13.deriveApplicationFromHash(
-    handshakeSecrets.mainSecret,
-    applicationTranscriptHash) => applicationSecrets
+    handshakeSecrets.mainSecret -> tls13.deriveApplicationFromHash(applicationTranscriptHash) => applicationSecrets
 
     [UInt8; ~] => serverFlight!
     serverFlight! -> appendBytes(encryptedExtensions)
@@ -1348,7 +1332,7 @@ copyRangeBytes bytes: [UInt8], start: UIntSize -> [UInt8; ~] {
 }
 
 handshakeCandidate bytes: [UInt8] -> Result<Bool, QuicError> {
-    packets.longHeaderKind(bytes) -> when {
+    bytes -> packets.longHeaderKind -> when {
         Err(error) { Result<Bool, QuicError>.Err(protocolFailure(error)) }
         Ok(kind) {
             Result<Bool, QuicError>.Ok(kind == 0 or kind == 2)
@@ -1361,7 +1345,7 @@ handshakePacket endpoint: mut Endpoint, connectionId: [UInt8] -> Result<[UInt8; 
     false => found!
     not found! -> while {
         receiveForConnection(endpoint, connectionId)? => received
-        packets.longHeaderKind(received.bytes) -> when {
+        received.bytes -> packets.longHeaderKind -> when {
             Ok(kind) {
                 kind -> when {
                     == 2 {
@@ -1405,11 +1389,11 @@ completeClient endpoint: mut Endpoint, connection: mut Connection -> Result<Unit
             code: 47
         }) -> return
     }
-    x25519.scalarMultiply(connection.clientPrivateKey, decodedServer.keyShare) => sharedSecret
+    connection.clientPrivateKey -> x25519.scalarMultiply(decodedServer.keyShare) => sharedSecret
     createClientState(connection.clientHello)? => handshakeState!
     acceptClientServerMessage(handshakeState!, openedInitial.serverHello)?
     handshakeState! -> transcriptHash => helloTranscriptHash
-    tls13.deriveHandshakeFromHash(sharedSecret, helloTranscriptHash) => handshakeSecrets
+    sharedSecret -> tls13.deriveHandshakeFromHash(helloTranscriptHash) => handshakeSecrets
 
     receiveForConnection(endpoint, connection.localConnectionId)? => receivedHandshake
     openHandshakePacket(
@@ -1450,21 +1434,15 @@ completeClient endpoint: mut Endpoint, connection: mut Connection -> Result<Unit
             }) -> return
         }
     handshakeState! -> transcriptHash => serverFinishedTranscriptHash
-    tls13.finishedVerifyDataFromHash(
-    handshakeSecrets.serverTrafficSecret,
-    serverFinishedTranscriptHash) => expectedServerVerifyData
+    handshakeSecrets.serverTrafficSecret -> tls13.finishedVerifyDataFromHash(serverFinishedTranscriptHash) => expectedServerVerifyData
     acceptClientFinished(
     handshakeState!,
     serverFinished.bytes,
     expectedServerVerifyData)?
     handshakeState! -> transcriptHash => applicationTranscriptHash
-    tls13.deriveApplicationFromHash(
-    handshakeSecrets.mainSecret,
-    applicationTranscriptHash) => applicationSecrets
+    handshakeSecrets.mainSecret -> tls13.deriveApplicationFromHash(applicationTranscriptHash) => applicationSecrets
 
-    tls13.finishedVerifyDataFromHash(
-    handshakeSecrets.clientTrafficSecret,
-    applicationTranscriptHash) => clientVerifyData
+    handshakeSecrets.clientTrafficSecret -> tls13.finishedVerifyDataFromHash(applicationTranscriptHash) => clientVerifyData
     encodeFinishedMessage(clientVerifyData)? => clientFinished
     markClientFinished(handshakeState!, clientFinished)?
     encodeHandshakePacket(
@@ -1505,10 +1483,8 @@ completeServer endpoint: mut Endpoint, connection: mut Connection -> Result<Unit
     sha256.create() => transcriptHashHasher!
     transcriptHashHasher! -> update(connection.handshakeTranscript)
     transcriptHashHasher! -> finish => transcriptHash
-    tls13.finishedVerifyDataFromHash(
-    connection.handshakeReceiveSecret,
-    transcriptHash) => expectedVerifyData
-    auth.verifyFinished(expectedVerifyData, actualVerifyData)
+    connection.handshakeReceiveSecret -> tls13.finishedVerifyDataFromHash(transcriptHash) => expectedVerifyData
+    expectedVerifyData -> auth.verifyFinished(actualVerifyData)
         -> unless {
             Result<Unit, QuicError>.Err(QuicError {
                 kind: errors.Kind.Tls

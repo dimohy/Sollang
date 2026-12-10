@@ -1,0 +1,176 @@
+import std.io.async as asyncio
+import std.net as net
+import std.net.socket as socket
+import std.time as time
+import sys.io as console
+import sys.process as process
+import sys.runtime as runtime
+
+struct Totals {
+    bytes: Long
+    checksum: Long
+    reads: Long
+    pending: Long
+    finished: Bool
+}
+
+struct Receiver {
+    reactor: socket.CompletionReactor
+    slot: socket.OperationSlot
+}
+
+benchmarkBuffer: -> [UInt8; ~] {
+    [UInt8; 4096~] => buffer!
+    0..<4096 -> each index { buffer! -> push(0) }
+    buffer!
+}
+
+invalidResult: -> socket.SocketError => socket.SocketError {
+    kind: socket.SocketErrorKind.InvalidArgument
+    code: 0
+}
+
+measureReadiness connection: move socket.TcpStream -> Result<Totals, socket.SocketError> uses Console, Network {
+    [socket.ReadyEvent; 1~] => events!
+    socket.Reactor { maximumEvents: 1, interests: [socket.Interest; ~] } => reactor!
+    reactor! -> registerStream(connection, 1, socket.InterestMode.Read)?
+    benchmarkBuffer() => buffer!
+    Totals { bytes: 0, checksum: 0, reads: 0, pending: 0, finished: false } => totals!
+    "ready" -> console.println
+    runtime.flushStandardOutput()
+    not totals!.finished -> while {
+        reactor! -> waitInto(events!, Option<time.Duration>.None)? => ready
+        ready != 1 -> if { Result<Totals, socket.SocketError>.Err(invalidResult()) -> return }
+        connection -> receiveInto(buffer!)? => count
+        count == 0 -> if { true => totals!.finished } else {
+            0..<Int(count) -> each index { totals!.checksum + Long(buffer![index]) => totals!.checksum }
+            totals!.bytes + Long(count) => totals!.bytes
+            totals!.reads + 1 => totals!.reads
+        }
+    }
+    reactor! -> clear
+    connection -> close
+    Result<Totals, socket.SocketError>.Ok(totals!)
+}
+
+socketFailure error: socket.SocketError -> Int uses Console {
+    "socket-error=$(error.code)" -> console.println
+    1
+}
+
+acceptPeer: -> Result<socket.TcpStream, socket.SocketError> uses Console, Network {
+    socket.ListenOptions { endpoint: net.loopback(0) -> unified, backlog: 1, reuseAddress: true } -> listen? => listener
+    listener -> localPort? => port
+    "port=$port" -> console.println
+    runtime.flushStandardOutput()
+    listener -> accept? => connection
+    listener -> close
+    Result<socket.TcpStream, socket.SocketError>.Ok(connection)
+}
+
+prepareCompletion connection: move socket.TcpStream -> Result<socket.CompletionReactor, socket.SocketError> uses Network {
+    socket.CompletionReactorOptions { registrations: 1, pendingOperations: 1, completionBatch: 1 }
+        -> socket.completionReactor? => reactor
+    reactor -> registerStream(connection, 1) -> when {
+        Err(failure) { Result<socket.CompletionReactor, socket.SocketError>.Err(failure.error) }
+        Ok(registered) { Result<socket.CompletionReactor, socket.SocketError>.Ok(registered) }
+    }
+}
+
+failedReceive error: socket.SocketError, totals: mut Totals -> Result<Receiver, socket.SocketError> {
+    true => totals.finished
+    Result<Receiver, socket.SocketError>.Err(error)
+}
+
+recordCompletion completion: move socket.SocketCompletion, pending: Bool, totals: mut Totals -> Result<Receiver, socket.SocketError> {
+    completion.reactor => reactor
+    completion.slot => terminal
+    terminal -> completionError -> when {
+        Some(error) { error -> failedReceive(totals) -> return }
+        None { }
+    }
+    terminal -> transferredCount -> when {
+        None { invalidResult() -> failedReceive(totals) -> return }
+        Some(count) {
+            count == 0 -> if { true => totals.finished } else {
+                0..<Int(count) -> each index { totals.checksum + Long(terminal -> byteAt(index)) => totals.checksum }
+                totals.bytes + Long(count) => totals.bytes
+                totals.reads + 1 => totals.reads
+                pending -> if { totals.pending + 1 => totals.pending }
+            }
+        }
+    }
+    terminal -> recycle -> when {
+        Err(failure) { failure.error -> failedReceive(totals) }
+        Ok(slot) { Result<Receiver, socket.SocketError>.Ok(Receiver { reactor: reactor, slot: slot }) }
+    }
+}
+
+report totals: Totals -> Unit uses Console {
+    "bytes=$(totals.bytes),checksum=$(totals.checksum),reads=$(totals.reads),pending=$(totals.pending)" -> console.println
+    runtime.flushStandardOutput()
+}
+
+main {
+    process.arguments() => arguments
+    (arguments -> len) != 2 -> if { 2 -> process.exit }
+    arguments[1] => mode
+    mode != "readiness" and mode != "completion" -> if { 2 -> process.exit }
+    acceptPeer() -> when {
+        Err(error) { error -> socketFailure -> process.exit }
+        Ok(connection) {
+            mode == "completion" -> if {
+                connection -> prepareCompletion -> when {
+                    Err(error) { error -> socketFailure -> process.exit }
+                    Ok(registered) {
+                        benchmarkBuffer() -> socket.operationSlot(1, socket.OperationDirection.Receive) => slot
+                        Result<Receiver, socket.SocketError>.Ok(Receiver { reactor: registered, slot: slot }) => initial
+                        [initial,; ~] => states!
+                        Totals { bytes: 0, checksum: 0, reads: 0, pending: 0, finished: false } => totals!
+                        "ready" -> console.println
+                        runtime.flushStandardOutput()
+                        not totals!.finished -> while {
+                            states! -> take(0) -> when {
+                                Err(error) { error -> failedReceive(totals!) }
+                                Ok(receiver) {
+                                    receiver.reactor => reactor
+                                    receiver.slot => slot
+                                    reactor -> submit(1, slot) -> when {
+                                        Err(failure) { failure.error -> failedReceive(totals!) }
+                                        Ok(submission) {
+                                            submission -> when {
+                                                socket.CompletionSubmission.Completed(completion) { completion -> recordCompletion(false, totals!) }
+                                                socket.CompletionSubmission.Pending(registered) {
+                                                    registered -> dequeue(asyncio.Cancellation { requested: false }) => task
+                                                    task -> await -> when {
+                                                        Err(failure) { failure.error -> failedReceive(totals!) }
+                                                        Ok(completion) { completion -> recordCompletion(true, totals!) }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            } => next
+                            states! -> push(next)
+                        }
+                        states! -> take(0) -> when {
+                            Err(error) { error -> socketFailure -> process.exit }
+                            Ok(receiver) {
+                                receiver.reactor -> close
+                                totals! -> report
+                            }
+                        }
+                    }
+                }
+            } else {
+                connection -> measureReadiness -> when {
+                    Err(error) { error -> socketFailure -> process.exit }
+                    Ok(totals) { totals -> report }
+                }
+            }
+        }
+    }
+    # The harness snapshots peak memory before releasing the benchmark process.
+    console.readInt("") != 1 -> if { 3 -> process.exit }
+}

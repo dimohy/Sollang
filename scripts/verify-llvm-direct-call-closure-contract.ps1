@@ -47,6 +47,8 @@ entry:
 define i32 @main() {
 entry:
   call void @sollang_runtime_eprint(ptr null, i64 0, i1 false)
+  call void @sollang_fn_sys_runtime_eprintln(ptr null, ptr null, ptr null, ptr null, ptr null, %sollang.text zeroinitializer)
+  %len = call i64 @sollang_format_i64(ptr null, i64 0)
   ret i32 0
 }
 '@
@@ -57,7 +59,9 @@ entry:
     } catch {
         $runtimeRejected = $true
         if (-not $_.Exception.Message.Contains("V004") -or
-            -not $_.Exception.Message.Contains("sollang_runtime_eprint")) {
+            -not $_.Exception.Message.Contains("sollang_runtime_eprint") -or
+            -not $_.Exception.Message.Contains("sollang_fn_sys_runtime_eprintln") -or
+            -not $_.Exception.Message.Contains("sollang_format_i64")) {
             throw "V004 runtime negative control reported the wrong symbol set: $($_.Exception.Message)"
         }
     }

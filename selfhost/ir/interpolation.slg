@@ -657,9 +657,13 @@ lowerPreparedProduct request: move PreparedInterpolationRequest, retainOrdinaryF
                                             request.nodes -> sourceReferenceAst(stringToken) => referenceAst
                                             request -> lexicalOwner(referenceAst) => ownerSymbol!
                                             ownerSymbol! => resolvedOwner!
+                                            # A result binding can own declarations in its initializer's
+                                            # branches. Begin lookup there and keep the executable owner on the IR.
+                                            request.nodes -> symbols.nearestLexicalScope(request.symbols, referenceAst) => nameScope
+                                            request.nodes -> symbols.enclosingValueBindingAst(referenceAst) => bindingOwnerAst
                                             UIntSize(0) => longestPrefixLength!
                                             UIntSize(0) => prefixVisibleStart!
-                                            ownerSymbol! => searchScope!
+                                            nameScope => searchScope!
                                             false => scopesDone!
                                             false => visibleMutablePrefix!
                                             resolvedSymbol! < 0 and not scopesDone! -> while {
@@ -733,7 +737,8 @@ lowerPreparedProduct request: move PreparedInterpolationRequest, retainOrdinaryF
                                                                             referenceBlockSearch! == candidateBlockAst! -> if { true => candidateVisible! }
                                                                             request.nodes[referenceBlockSearch!].parent => referenceBlockSearch!
                                                                         }
-                                                                        searchScope! == ownerSymbol! and candidateStart >= stringToken.span.start
+                                                                        ((searchScope! == ownerSymbol! or searchScope! == nameScope) and candidateStart >= stringToken.span.start)
+                                                                            or candidate.astNode == bindingOwnerAst
                                                                             -> if { false => candidateVisible! }
                                                                     }
                                                                 candidateVisible! -> if {
@@ -1052,7 +1057,8 @@ lowerPreparedProduct request: move PreparedInterpolationRequest, retainOrdinaryF
                                             fragmentTokens[fragmentNode.payloadToken] => fieldNameToken
                                             fragmentStart! + fieldNameToken.span.start => loweredDiagnosticStart!
                                         }
-                                    (loweredKind! == 3 or loweredKind! == 11) and fragmentNode.payloadToken >= 0
+                                    (loweredKind! == 3 or loweredKind! == 7 or loweredKind! == 11)
+                                        and fragmentNode.payloadToken >= 0
                                         and fragmentNode.payloadToken < (fragmentTokens -> len)
                                         -> if {
                                             fragmentStart! + fragmentTokens[fragmentNode.payloadToken].span.start => loweredDiagnosticStart!

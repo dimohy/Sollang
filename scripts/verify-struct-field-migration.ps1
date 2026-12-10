@@ -94,6 +94,11 @@ $expectedPrivateFields = [ordered]@{
     'selfhost/cli_language_server.slg' = 4
     # Exact floating encodings are constructed, written and negated by this module.
     'selfhost/llvm/floating_literals.slg' = 2
+    # Method and call indexes are built and queried through their owning modules.
+    'selfhost/semantic/call_resolution_sources.slg' = 11
+    'selfhost/semantic/calls.slg' = 3
+    # The contextual record index exposes traversal while keeping records private.
+    'selfhost/semantic/expression_type_ids_resolution_phases.slg' = 1
     # Token fixtures expose representation through make/value instance methods;
     # making raw public would change the intended method-dispatch boundary.
     'examples/regression/2000-selfhost-pre-ir-interpolation-call-receiver.slg' = 1

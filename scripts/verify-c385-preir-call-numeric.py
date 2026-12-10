@@ -33,6 +33,11 @@ def read(path):
     return path.read_text(encoding="utf-8-sig").replace("\r\n", "\n")
 
 
+def program_stdout_matches(case, text):
+    return (text.strip() == case["stdout"]
+            and ("expectedRawStdout" not in case or text == case["expectedRawStdout"]))
+
+
 class CaseBudget:
     """One deadline covers compilation, execution, linking and allocation audit."""
     seconds = 180
@@ -63,13 +68,13 @@ def case_budget_for_mode(mode, native_timeout):
 def native_build_timeout(contract, mode="paired"):
     """Reuse the original context budget only for its unchanged suite contract."""
     if mode == "paired":
-        private_fixture = ROOT / "artifacts/scratch/resume-20261006-owner-continuation22/array-layout-live-types-focused212.slg"
-        private_hash = sha(private_fixture) if private_fixture.is_file() else None
+        private_fixture = ROOT / "scripts/contracts/fixtures/private-array-layout-live-types.slg"
+        private_hash = sha(private_fixture)
         for case in contract.get("cases", []):
             if case.get("id") == "array-layout-live-type-roots":
                 raise ValueError("PRIVATE_COMPILER_WORKLOAD_REQUIRES_SEPARATE_BUDGET")
             for source in case_sources(case):
-                if source == private_fixture or (private_hash is not None and sha(source) == private_hash):
+                if source == private_fixture or sha(source) == private_hash:
                     raise ValueError("PRIVATE_COMPILER_WORKLOAD_REQUIRES_SEPARATE_BUDGET")
     authority = contract.get("nativeBuildTimeoutAuthority")
     if authority is None:
@@ -117,6 +122,15 @@ def contract_observed_sources(contract):
     """Lease every declared runtime program while preserving each case's order."""
     group = contract.get("reusableCheckedProducer")
     runtime_fields = {"programSource", "runArguments", "observedSourceOrder"}
+    for case in contract["cases"]:
+        if "expectedRawStdout" in case and (not isinstance(case["expectedRawStdout"], str)
+                or case.get("emittedLlvm")):
+            raise ValueError("PROGRAM_RAW_STDOUT_CONTRACT_INVALID")
+        if group is not None and "arguments" in case:
+            raise ValueError("CHECKED_PRODUCER_ARGUMENT_FIELDS_CONFLICT")
+        arguments = case.get("arguments", [])
+        if not isinstance(arguments, list) or any(not isinstance(arg, str) for arg in arguments):
+            raise ValueError("PROGRAM_CASE_ARGUMENTS_INVALID")
     if group is None:
         if any(runtime_fields.intersection(case) for case in contract["cases"]):
             raise ValueError("CHECKED_PRODUCER_RUNTIME_FIELDS_REQUIRE_GROUP")
@@ -291,15 +305,20 @@ def emission_semantic_proof(contract, cases):
     pins = proof.get("inputHashes")
     if not isinstance(pins, dict) or not pins:
         raise ValueError("EMISSION_SEMANTIC_PREFLIGHT_INPUTS_MISSING")
+    archived_tools = []
     for source, expected in pins.items():
         if not Path(source).is_file() or sha(Path(source)) != expected:
-            raise ValueError(f"EMISSION_SEMANTIC_PREFLIGHT_INPUT_DRIFT: {source}")
+            from completed_artifact_plan import sealed_verification_tool
+            archived = sealed_verification_tool(ROOT, Path(source), expected)
+            if archived is None:
+                raise ValueError(f"EMISSION_SEMANTIC_PREFLIGHT_INPUT_DRIFT: {source}")
+            archived_tools.append(archived)
     for case in cases:
         if case.get("emittedLlvm") or contract.get("reusableCheckedProducer") is not None:
             for source in case_sources(case)[1:]:
                 if pins.get(str(source)) != sha(source):
                     raise ValueError(f"EMISSION_SEMANTIC_PREFLIGHT_UNCOVERED_SOURCE: {source}")
-    return [path, *[Path(source) for source in pins], *kind_inputs]
+    return [path, *[Path(source) for source in pins], *archived_tools, *kind_inputs]
 
 
 def emission_stdlib_source_proof_inputs(contract, cases, observed):
@@ -543,8 +562,13 @@ def execute(args, parser, lease_mode, observed, stdlib_proof_inputs=(), runtime_
         compiler = build / "compiler.exe"
         if build_record["status"] != "passed" or not build_record["inputsStable"] or sha(compiler) != build_record["compilerSha256"]:
             raise ValueError("invalid self-host build")
+        comparison_path = args.source_comparison.resolve()
+        comparison = json.loads(read(comparison_path))
+        if comparison["status"] != "compared-before-slg-edit":
+            raise ValueError("source comparison is missing")
         from verification_source_proof import current_build_inputs
-        paths += current_build_inputs(ROOT, build_record)
+        paths += current_build_inputs(ROOT, build_record,
+            historical_controller=comparison.get('historicalBuildController'))
         proof = json.loads(read(args.managed_proof))
         if proof["status"] != "passed" or proof["completed"] != len(cases) or not proof["inputsStable"]:
             raise ValueError("managed-first proof is incomplete")
@@ -553,12 +577,8 @@ def execute(args, parser, lease_mode, observed, stdlib_proof_inputs=(), runtime_
                 raise ValueError(f"managed-first proof drift: {path}")
         if proof["inputHashes"].get(str(contract_path)) != sha(contract_path):
             raise ValueError("managed proof does not cover this contract")
-        comparison_path = args.source_comparison.resolve()
         paths += [compiler, build / "result.json", args.managed_proof.resolve(), comparison_path,
                   *sorted((ROOT / "selfhost").rglob("*.slg"))]
-        comparison = json.loads(read(comparison_path))
-        if comparison["status"] != "compared-before-slg-edit":
-            raise ValueError("source comparison is missing")
     lifecycle_inputs = [ROOT / "scripts/completed_artifact_plan.py", ROOT / "scripts/ArtifactLifecycle.ps1",
                         ROOT / "scripts/Invoke-CompletedArtifactCleanup.ps1", ROOT / "scripts/contracts/artifact-lifecycle.json"]
     paths += [ROOT / ".tools/llvm-22.1.8/bin/clang.exe", *lifecycle_inputs]
@@ -581,6 +601,8 @@ def execute(args, parser, lease_mode, observed, stdlib_proof_inputs=(), runtime_
               "managedCompiler": str(managed), "managedCompilerDllSha256": sha(managed.with_suffix(".dll")),
               "artifactCleanupMode": args.artifact_cleanup,
               "contractLease": lease_mode}
+    if args.mode == 'paired' and comparison.get('historicalBuildController') is not None:
+        result['nativeBuildHistoricalController'] = comparison['historicalBuildController']
     if observed:
         result['observedSourceOrder'] = [str(path) for path in observed]
         result['observedSourceLease'] = lease_mode
@@ -695,7 +717,7 @@ def execute(args, parser, lease_mode, observed, stdlib_proof_inputs=(), runtime_
                 row["buildExit"] = run(command, folder / "build")
                 row["buildStderr"] = read(folder / "build.stderr").strip()
             passed = row["buildExit"] == case["exit"] and row["buildStderr"] == case["stderr"]
-            if passed and args.mode == "paired" and "nativeCoroutineWorkers" in case:
+            if passed and "nativeCoroutineWorkers" in case:
                 worker_llvm = [path for path in (Path(str(exe) + ".ll"), exe.with_suffix(".ll")) if path.is_file()]
                 if len(worker_llvm) != 1:
                     raise ValueError("ASYNC_WORKER_LLVM_AUTHORITY_MISSING")
@@ -715,7 +737,8 @@ def execute(args, parser, lease_mode, observed, stdlib_proof_inputs=(), runtime_
                 passed = passed and row["rejectedBeforeLlvm"]
             if passed and row["buildExit"] == 0 and (group is None or (
                     producer["status"] == "built" and row["producerSha256"])):
-                row["runExit"] = run([str(exe), *case["runArguments"]] if group is not None else [str(exe)], folder / "run")
+                arguments = case["runArguments"] if group is not None else case.get("arguments", [])
+                row["runExit"] = run([str(exe), *arguments], folder / "run")
                 row["runStdout"] = read(folder / "run.stdout").strip()
                 row["runStderr"] = read(folder / "run.stderr").strip()
                 row["expectedRuntimeExit"] = case.get("expectedRuntimeExit", 0)
@@ -759,7 +782,9 @@ def execute(args, parser, lease_mode, observed, stdlib_proof_inputs=(), runtime_
                                   and not read(folder / "native-run.stderr").strip())
 
                 else:
-                    passed = passed and row["runStdout"] == case["stdout"]
+                    passed = passed and program_stdout_matches(case, read(folder / "run.stdout"))
+                    if "expectedRawStdout" in case:
+                        row["rawStdoutMatched"] = read(folder / "run.stdout") == case["expectedRawStdout"]
             if passed and "expectedAllocations" in case:
                 if case.get("emittedLlvm"):
                     audit_source = folder / "emitted.ll"

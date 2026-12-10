@@ -36,6 +36,7 @@ public struct InitializerDiagnostic {
     public sourceModule: Int
     public astNode: Int
     public fieldOrdinal: Int
+    public actualTypeId: Int
 }
 
 public declarationName context: ref EmitContext, sourceModule: Int, symbol: Int -> Text {
@@ -58,6 +59,7 @@ public struct EmitContext {
     public unusedMutableBindingWarnings: [mutableBindingWarnings.Warning; ~]
     public initializerDiagnostics: [InitializerDiagnostic; ~]
     public missingEnumVariants: [semanticDiagnostics.MissingEnumVariant; ~]
+    public unknownEnumPattern: semanticDiagnostics.UnknownEnumPattern
     public nominalFieldMismatch: semanticDiagnostics.NominalFieldMismatchDiagnostic
     public signatureTypeDiagnostic: semanticDiagnostics.SignatureTypeDiagnostic
     public inferredInputConflict: semanticDiagnostics.InferredInputConflictDiagnostic
@@ -408,18 +410,8 @@ public isDirectEachRoleSymbol sourceModule: Int, symbolIndex: Int, context: ref 
                                     context.nodes[roleRange.astStart + roleOwner.astNode] => roleAst
                                     roleAst.payloadToken >= 0 -> if {
                                         context.tokens[roleRange.tokenStart + roleAst.payloadToken] => roleName
-                                        (roleName.span.length == 4
-                                            and (context.sources[sourceModule] -> byte(roleName.span.start)) == 101
-                                            and (context.sources[sourceModule] -> byte(roleName.span.start + 1)) == 97
-                                            and (context.sources[sourceModule] -> byte(roleName.span.start + 2)) == 99
-                                            and (context.sources[sourceModule] -> byte(roleName.span.start + 3)) == 104)
-                                            or (roleName.span.length == 6
-                                            and (context.sources[sourceModule] -> byte(roleName.span.start)) == 114
-                                            and (context.sources[sourceModule] -> byte(roleName.span.start + 1)) == 101
-                                            and (context.sources[sourceModule] -> byte(roleName.span.start + 2)) == 112
-                                            and (context.sources[sourceModule] -> byte(roleName.span.start + 3)) == 101
-                                            and (context.sources[sourceModule] -> byte(roleName.span.start + 4)) == 97
-                                            and (context.sources[sourceModule] -> byte(roleName.span.start + 5)) == 116)
+                                        context.sources[sourceModule] -> slice(roleName.span.start, roleName.span.length) => name
+                                        name == "each" or name == "repeat" or name == "eachKey" or name == "eachValue"
                                             -> if {
                                                 true => matched!
                                             }
@@ -453,7 +445,7 @@ public directEachRoleOwner sourceModule: Int, symbolIndex: Int, useIndex: Int, c
     -1
 }
 
-public directEachRoleSourceIr sourceModule: Int, symbolIndex: Int, useIndex: Int, context: ref EmitContext -> Int {
+public directEachRoleIterationIr sourceModule: Int, symbolIndex: Int, useIndex: Int, context: ref EmitContext -> Int {
     sourceModule -> isDirectEachRoleSymbol(symbolIndex, context)
         -> unless { -1 -> return }
     sourceModule -> directEachRoleOwner(symbolIndex, useIndex, context) => owner
@@ -465,5 +457,5 @@ public directEachRoleSourceIr sourceModule: Int, symbolIndex: Int, useIndex: Int
                 -> if { -1 -> return }
             pipelineIndex! + 1 => pipelineIndex!
         }
-    context.ir[owner].operand0
+    owner
 }

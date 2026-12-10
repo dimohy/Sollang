@@ -1,6 +1,7 @@
 namespace sollang.compiler.llvm.emitter.compute_runtime
 
 import sollang.compiler.llvm.runtime as llvmRuntime
+import sys.text as text
 
 public emitWindowsComputeRuntime: -> Unit uses Console {
     """
@@ -29,7 +30,7 @@ public emitWindowsComputeRuntime: -> Unit uses Console {
     llvmRuntime.computeQueryFunctions() -> println
 }
 
-public emitLinuxComputeRuntime: -> Unit uses Console {
+public emitLinuxComputeRuntime arm64: Bool -> Unit uses Console {
     """
     @sollang_compute_work_event_fd = internal global i32 -1
     @sollang_compute_completion_event_fd = internal global i32 -1
@@ -44,15 +45,37 @@ public emitLinuxComputeRuntime: -> Unit uses Console {
     @sollang_compute_parent_gate = internal global i32 0
     @sollang_compute_stopping = internal global i32 0
     @sollang_compute_generation = internal global i32 0
-    declare i32 @eventfd(i32, i32)
-    declare i32 @close(i32)
-    declare i64 @read(i32, ptr, i64)
     declare i64 @sysconf(i32)
     declare i64 @syscall(i64, ...)
     """ -> println
     llvmRuntime.computeLinuxOutputFunctions() -> println
-    llvmRuntime.computeLinuxFunctions() -> println
+    arm64 -> if {
+        emitLinuxArm64ComputeFunctions()
+    } else { llvmRuntime.computeLinuxFunctions() -> println }
     llvmRuntime.computeQueryFunctions() -> println
+}
+
+emitLinuxArm64ComputeFunctions: -> Unit uses Console {
+    llvmRuntime.computeLinuxFunctions() => body
+    "@syscall(i64 202," => x86FutexCall
+    "@syscall(i64 98," => arm64FutexCall
+    body -> len => length
+    UIntSize(0) => offset!
+    offset! < length -> while {
+        body -> slice(offset!, length - offset!) => tail
+        tail -> text.indexOf(x86FutexCall) -> when {
+            Some(index) {
+                tail -> slice(0, index) -> print
+                arm64FutexCall -> print
+                offset! + index + (x86FutexCall -> len) => offset!
+            }
+            None {
+                tail -> print
+                length => offset!
+            }
+        }
+    }
+    "" -> println
 }
 
 public emitMemoryOutputSinkRuntime: -> Unit uses Console {

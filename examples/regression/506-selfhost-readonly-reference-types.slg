@@ -5,20 +5,20 @@ import sollang.compiler.semantic.type_ids as typeIds
 # Verifies that the self-host arena interns ref T as a non-owning pointer type.
 main {
     [
-        """
-        namespace sample.references
+    """
+    namespace sample.references
 
-        public struct Pair {
-            public first: Int
-            public second: Int
-        }
+    public struct Pair {
+        public first: Int
+        public second: Int
+    }
 
-        public first pair: ref Pair -> ref Int {
-            pair.first
-        }
+    public first pair: ref Pair -> ref Int {
+        pair.first
+    }
 
-        main { }
-        """; ~
+    main { }
+    """; ~
     ] => sources
 
     sources -> typeIds.resolve => semantic
@@ -33,14 +33,14 @@ main {
             referenceTypes! + 1 => referenceTypes!
             semantic.types[current.first] => target
             target.kind == 1 and target.origin == 0 -> if { typeIndex! => pairReference! }
-            (target.kind == 1 and target.origin == 1 and target.symbol == 2)
+            target.kind == 1 and target.origin == 1 and target.symbol == 2
                 -> if { typeIndex! => intReference! }
         }
         typeIndex! + 1 => typeIndex!
     }
     0 => projectedMembers!
     ir -> each node {
-        (node.kind == 13 and node.symbol == 0 and node.typeId == intReference! and node.typeFlags == 0)
+        node.kind == 13 and node.symbol == 0 and node.typeId == intReference! and node.typeFlags == 0
             -> if { projectedMembers! + 1 => projectedMembers! }
     }
 
@@ -61,10 +61,10 @@ main {
     x64Request -> llvm.layoutsFor => x64
     wasmRequest -> llvm.layoutsFor => wasm
 
-    (referenceTypes! == 2 and pairReference! >= 0 and intReference! >= 0 and projectedMembers! == 1 and x64.sizes[pairReference!] == 8 and x64.aligns[intReference!] == 8 and wasm.sizes[pairReference!] == 4 and wasm.aligns[intReference!] == 4)
+    referenceTypes! == 2 and pairReference! >= 0 and intReference! >= 0 and projectedMembers! == 1 and x64.sizes[pairReference!] == 8 and x64.aligns[intReference!] == 8 and wasm.sizes[pairReference!] == 4 and wasm.aligns[intReference!] == 4
         -> if {
-        "selfhost readonly reference types = valid"
-    } else {
-        "selfhost readonly reference types = invalid"
-    } -> println
+            "selfhost readonly reference types = valid"
+        } else {
+            "selfhost readonly reference types = invalid"
+        } -> println
 }

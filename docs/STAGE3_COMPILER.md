@@ -56,6 +56,25 @@ unavailable or when rebuilding the complete trust proof, is:
 5. the immutable native executable must pass the complete public CLI matrix;
 6. the packaged executable hash must equal that verified Stage 3 executable.
 
+Stage 2 and Stage 3 share common execution checks when their executable images
+and test conditions match. Windows compares unsigned x64 PE images with only
+the COFF `TimeDateStamp` zeroed in memory. Windows Stage 3 compares the images
+before running the common checks. It reuses the verified Stage 2 native results
+and runs only the managed cases that lack a matching Stage 2 result. Reuse
+requires matching test inputs, toolchain, and compiled managed test runner.
+Linux requires identical executable SHA-256 values. The Linux Stage 3 exact
+suite can reuse a verified Stage 2 run when its fixture and expected output
+contents, toolchain, execution settings, and result record still match. Each
+stage retains its own build, LLVM, and artifact checks and its original
+executable SHA-256.
+
+On Linux, both stages link their independently verified LLVM with the same
+input basename so generation-dependent filenames cannot change the ELF hash.
+Multi-source Linux checks create compiler intermediates on the Linux filesystem
+and copy the LLVM and executable to the verifier output directory for checks.
+A successful check removes its temporary Linux directory after confirming input
+stability.
+
 After the fixed-point and artifact gates pass, the Stage 3 verifier publishes a
 schema-bound `.stage3-seed.json` beside the copied feedback seed. Formal SLG
 Stage 2 accepts that seed only after rehashing the retained Stage 2 and Stage 3

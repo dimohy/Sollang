@@ -71,7 +71,8 @@ public sealed partial class DropProbe
         RuntimeValue value = kind switch
         {
             "source" => new RuntimeSourceText("%data", "8", owner, length),
-            "struct" => new RuntimeOther(BoundType.OwnedStruct),
+            "struct" => new RuntimeStruct(BoundType.OwnedStruct, "%record"),
+            "stack-struct" => new RuntimeStruct(BoundType.OwnedStruct, "%record", HasStackField: true),
             "enum" => new RuntimeOther(BoundType.OwnedEnum),
             "box" => new RuntimeOther(BoundType.Box),
             "static-int" => new RuntimeStaticIntArray(),
@@ -164,7 +165,15 @@ public static class Program
             Console.WriteLine($"dispatch/control/{kind}=materialize:{route.Materializations},owned:{route.OwnedDrops},other:{route.OtherSwitchBranches}");
             dispatchChecks++;
         }
-        Console.WriteLine($"DISPATCH PASS {dispatchChecks}/13");
-        Console.WriteLine($"PASS {checks + 1 + dispatchChecks}/20");
+        Route stackStruct = new DropProbe().ObserveRoute("stack-struct");
+        int expectedDrops = candidate ? 0 : 1;
+        if (stackStruct.Materializations != expectedDrops || stackStruct.OwnedDrops != expectedDrops ||
+            stackStruct.OtherSwitchBranches != 0 || stackStruct.Trace.Length != 0 ||
+            stackStruct.DroppedValue != (candidate ? null : "%materialized"))
+            throw new Exception("The stack-backed record must bypass materialization and owned drop only in the candidate.");
+        Console.WriteLine($"dispatch/stack-struct=materialize:{stackStruct.Materializations},owned:{stackStruct.OwnedDrops}");
+        dispatchChecks++;
+        Console.WriteLine($"DISPATCH PASS {dispatchChecks}/14");
+        Console.WriteLine($"PASS {checks + 1 + dispatchChecks}/21");
     }
 }

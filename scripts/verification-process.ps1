@@ -525,8 +525,10 @@ function Invoke-VerificationProcess {
         -StandardInputPath $StandardInputPath `
         -TimeoutMilliseconds $TimeoutMilliseconds
     if ($result.ExitCode -ne 0) {
-        $details = @($result.Stdout.TrimEnd(), $result.Stderr.TrimEnd()) |
-            Where-Object { -not [string]::IsNullOrWhiteSpace($_) }
+        $details = @(
+            @($result.Stdout.TrimEnd(), $result.Stderr.TrimEnd()) |
+                Where-Object { -not [string]::IsNullOrWhiteSpace($_) }
+        )
         $suffix = if ($details.Count -gt 0) { "`n" + ($details -join "`n") } else { "" }
         throw "$Description failed with exit code $($result.ExitCode)$suffix"
     }

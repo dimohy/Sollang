@@ -202,6 +202,7 @@ foreach ($required in @(
     }
 }
 $managedSemantic = [IO.File]::ReadAllText((Join-Path $root 'src/Sollang.Compiler/Semantics/SemanticCompiler.cs'))
+$managedRuntimePolicy = [IO.File]::ReadAllText((Join-Path $root 'src/Sollang.Compiler/Shared/Policies/NativeRuntimePolicy.cs'))
 $managedEmitter = [IO.File]::ReadAllText((Join-Path $root 'src/Sollang.Compiler/CodeGen/LlvmEmitter.RuntimeIntrinsics.cs'))
 $managedFlow = [IO.File]::ReadAllText((Join-Path $root 'src/Sollang.Compiler/CodeGen/LlvmEmitter.Flow.cs'))
 $managedStructsPath = Join-Path $root 'src/Sollang.Compiler/CodeGen/LlvmEmitter.Structs.cs'
@@ -218,8 +219,12 @@ foreach ($check in @(
     @{ Text = $managedEmitter; Needle = 'EmitRuntimeReadBytesAt(function, file, arguments)' },
     @{ Text = $managedEmitter; Needle = 'EmitRuntimeWriteBytesAt(function, file, arguments)' },
     @{ Text = $managedEmitter; Needle = 'EmitUIntSizeFromI64(count)' },
-    @{ Text = $managedSemantic; Needle = '"sys.file.File.readIntoAtAsync" => RequireFileReadIntoAtSignature' },
-    @{ Text = $managedSemantic; Needle = '"sys.file.FileWriter.writeRangeAtAsync" => RequireFileWriteRangeAtSignature' },
+    @{ Text = $managedRuntimePolicy; Needle = 'AsyncFileReadBufferMethod = "readIntoAtAsync";' },
+    @{ Text = $managedRuntimePolicy; Needle = 'AsyncFileReadBufferQualified = "sys.file.File." + AsyncFileReadBufferMethod;' },
+    @{ Text = $managedRuntimePolicy; Needle = 'AsyncFileWriteBufferMethod = "writeRangeAtAsync";' },
+    @{ Text = $managedRuntimePolicy; Needle = 'AsyncFileWriteBufferQualified = "sys.file.FileWriter." + AsyncFileWriteBufferMethod;' },
+    @{ Text = $managedSemantic; Needle = 'NativeRuntimePolicy.AsyncFileReadBufferQualified => RequireFileReadIntoAtSignature(function, inputType, returnType, isAsync: true)' },
+    @{ Text = $managedSemantic; Needle = 'NativeRuntimePolicy.AsyncFileWriteBufferQualified => RequireFileWriteRangeAtSignature(function, inputType, returnType, isAsync: true)' },
     @{ Text = $managedEmitter; Needle = 'EmitRuntimeReadBytesAtAsync' },
     @{ Text = $managedEmitter; Needle = 'EmitRuntimeWriteBytesAtAsync' },
     @{ Text = $managedEmitter; Needle = 'EmitAsyncFileBufferCancelFunctions' },
@@ -237,12 +242,23 @@ foreach ($check in @(
     @{ Text = $selfhostEmitter; Needle = '@sollang_platform_write_owned_file_at' },
     @{ Text = $selfhostEmitter; Needle = '@sollang_file_error_range' },
     @{ Text = $selfhostEmitter; Needle = '_file_buffer_count32 = trunc i64' },
-    @{ Text = $selfhostRuntime; Needle = 'public emitWasmOwnedFile:' },
-    @{ Text = $selfhostContext; Needle = 'needsOwnedFileRuntime -> if { llvmRuntime.emitWasmOwnedFile() }' }
+    @{ Text = $selfhostRuntime; Needle = 'public emitWasmOwnedFile:' }
 )) {
     if (-not $check.Text.Contains($check.Needle, [StringComparison]::Ordinal)) {
         throw "Portable file I/O managed/self-host lowering is missing: $($check.Needle)"
     }
+}
+$wasmOwnedFileEmission = @'
+(?mx)
+^\x20{4} not\s+\(context\s*->\s*preparedCodegenBoundaryReused\(2\)\)\s*->\s*if\s*\{\s*
+    runtimeModule\s*>=\s*0\s*->\s*if\s*\{\s*
+        runtimeModule\s*->\s*runtimeFunctionSymbols\(context\)\s*->\s*llvmRuntime\.emitWasmRuntimeFunctions\(usesStandardError\)\s*
+    \}\s*
+    context\s*->\s*usesReachableOwnedFileRuntime\(state\)\s*->\s*if\s*\{\s*llvmRuntime\.emitWasmOwnedFile\(\)\s*\}\s*
+\}
+'@
+if ($selfhostContext -cnotmatch $wasmOwnedFileEmission) {
+    throw 'Portable file I/O Wasm runtime must be emitted for reachable owned files at a fresh codegen boundary'
 }
 if ($managedStructs.Contains('DropOwnedStructFieldsExceptMovedAndTransferred(ownerName, owner, transferredPaths)', [StringComparison]::Ordinal)) {
     throw 'Portable file I/O projected transfers must retain independent owner fields until scope cleanup'

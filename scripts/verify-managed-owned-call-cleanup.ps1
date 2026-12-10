@@ -18,7 +18,8 @@ $fixtures = (Resolve-Path -LiteralPath $FixtureRoot).Path
 $clang = (Resolve-Path -LiteralPath (Join-Path $LlvmRoot 'bin/clang.exe')).Path
 $shim = (Resolve-Path -LiteralPath (Join-Path $repoRoot 'tests/native-interop/owned_array_audit.c')).Path
 $cases = @(
-    @{name='882-stdlib-hmac-hkdf';allocations=140},
+    # SHA-256 shares the round constants across block compression calls.
+    @{name='882-stdlib-hmac-hkdf';allocations=125},
     @{name='1631-boxed-enum-member-consume';allocations=1},
     @{name='1632-boxed-enum-member-borrow-reuse';allocations=1},
     @{name='1633-boxed-temporary-readonly-call';allocations=1},
@@ -110,7 +111,7 @@ $results = foreach ($case in $cases) {
     $item = [ordered]@{fixture=$case.name;sourceSha256=(Get-FileHash $case.source).Hash;expectedSha256=(Get-FileHash $case.expected).Hash;allocations=$case.allocations;structuralChecks=@();passed=$false;output='';error=$null}
     try {
         $null = Invoke-CheckedCleanupProcess 'dotnet' @($compiler,'build',$case.source,'-o',"$prefix.exe",'--target','windows-x64','--llvm',$LlvmRoot,'-O1','--keep-temps') "$($case.name) managed build"
-        $llvm = Get-Content -LiteralPath "$prefix.ll" -Raw
+        $llvm = Get-Content -LiteralPath "$prefix.exe.ll" -Raw
         if ($llvm -notmatch 'define dso_local i32 @sollang_start\(\)') { throw 'Missing managed Windows program entry' }
         if ($case.ContainsKey('forbidDynamicIndexedItemDrop') -and $case.forbidDynamicIndexedItemDrop) {
             $program = [regex]::Match($llvm, '(?s)define dso_local i32 @sollang_start\(\).*?^}', 'Multiline').Value

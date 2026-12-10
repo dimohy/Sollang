@@ -1,0 +1,41 @@
+namespace sollang.compiler.runtime.windows_processors
+
+import sys.process as process
+import sys.runtime as runtime
+
+# Host processor count for the Windows-target linker when it runs on Linux.
+parseCount bytes: ref [UInt8; ~] -> Int {
+    bytes -> len => length
+    length < 2 or bytes[length - 1] != '\n' -> if { 0 -> return }
+    0 => count!
+    0 => index!
+    index! < length - 1 -> while {
+        bytes[index!] => byte
+        byte < '0' or byte > '9' -> if { 0 -> return }
+        Int(byte - '0') => digit
+        count! > (2147483647 - digit) / 10 -> if { 0 -> return }
+        count! * 10 + digit => count!
+        index! + 1 => index!
+    }
+    count!
+}
+
+public available: -> Int uses Console, Process {
+    process.command("nproc") => command!
+    command! -> removeEnvironment("OMP_NUM_THREADS")
+    command! -> removeEnvironment("OMP_THREAD_LIMIT")
+    command! -> setEnvironment("LC_ALL", "C")
+    command! -> collect(process.CaptureLimits { standardOutputBytes: 16, standardErrorBytes: 256 }) -> when {
+        Ok(result) {
+            result.status.code == 0 and not result.standardOutputTruncated
+                -> if {
+                    result.standardOutput -> parseCount => count
+                    count > 0 -> if { count -> return }
+                }
+            "sollang: nproc did not return a positive processor count" -> runtime.eprintln
+        }
+        Err(error) { "sollang: cannot determine the linker host processor count: $error" -> runtime.eprintln }
+    }
+    process.exit(1)
+    0
+}

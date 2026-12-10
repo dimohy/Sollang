@@ -223,11 +223,11 @@ prepareResolvedSnapshot request: ref PrepareRequest, resolvedCallContext: move e
     prepared -> semanticDiagnostics.firstBindingDeclarationDiagnostic(recursiveTypes!, semanticPropagationTraits, libraryCalls) => bindingDeclarationDiagnostic
     prepared -> semanticDiagnostics.firstCallOwnershipDiagnostic(recursiveTypes!, semanticPropagationTraits) => callOwnershipDiagnostic
     prepared -> semanticDiagnostics.firstDictionaryKeyDiagnostic(recursiveTypes!) => dictionaryKeyDiagnostic
-    prepared -> semanticDiagnostics.firstOwnedIndexReadDiagnostic(recursiveTypes!, ownedStorageByType) => ownedIndexReadDiagnostic
-    prepared.package -> semanticDiagnostics.firstDeclarationRootDiagnostic(bindingDeclarationDiagnostic, numericCallLiteralDiagnostic!, numericCallArgumentDiagnostic, nominalFieldMismatch, callOwnershipDiagnostic, dictionaryKeyDiagnostic, ownedIndexReadDiagnostic, callArityDiagnostic) => firstDeclarationRootDiagnostic
+    prepared -> semanticDiagnostics.firstOwnedIndexReadDiagnostic(recursiveTypes!, ownedStorageByType) => sourceOwnedIndexReadDiagnostic
+    prepared.package -> semanticDiagnostics.firstDeclarationRootDiagnostic(bindingDeclarationDiagnostic, numericCallLiteralDiagnostic!, numericCallArgumentDiagnostic, nominalFieldMismatch, callOwnershipDiagnostic, dictionaryKeyDiagnostic, sourceOwnedIndexReadDiagnostic, callArityDiagnostic) => firstDeclarationRootDiagnostic
     prepared -> interpolationInference.preIrResultPropagationDecisionByNode(recursiveTypes!, semanticPropagationTraits, semanticInterpolationCallTargets, pointerBitWidth) => preIrResultPropagationDecisions
     prepared -> interpolationInference.preIrDisplayTypeByNode(recursiveTypes!, semanticInterpolationCallTargets, preIrResultPropagationDecisions, pointerBitWidth) => preIrDisplayTypeByNode
-    prepared -> semanticDiagnostics.missingEnumVariants(recursiveTypes!) => missingEnumVariants
+    prepared -> semanticDiagnostics.enumSelectionDiagnostics(recursiveTypes!) => enumSelections
     prepared -> lowerPreparedIr(recursiveTypes!, supportsComputePool) => ir!
     ir! -> typedIr.materializeContextualArrayOwners(prepared, recursiveTypes!)
     ir! -> typedLibraryImports.projectLibraries(prepared, libraries, libraryCalls) => libraryCallDiagnostics
@@ -348,9 +348,10 @@ prepareResolvedSnapshot request: ref PrepareRequest, resolvedCallContext: move e
                 }
             concurrentStreamJoinSearch! + 1 => concurrentStreamJoinSearch!
         }
-    prepared -> interpolationInference.classifyIntrinsicFlowReceivers(streamPlan, recursiveTypes!, ir!, recursiveTypes!.types, recursiveTypes!.fields) => analysisInterpolations
+    prepared -> interpolationInference.classifyIntrinsicFlowReceivers(streamPlan, recursiveTypes!, ir!, recursiveTypes!.types, recursiveTypes!.fields) => analysisInterpolations!
+    prepared -> semanticDiagnostics.classifySameNamespaceInterpolationNames(analysisInterpolations!)
     prepared -> interpolationInference.resultTypeByNode(streamPlan, recursiveTypes!, ir!, recursiveTypes!.types, recursiveTypes!.fields) => ownershipInterpolationResultTypes
-    prepared -> interpolationInference.importedFlowCallTargets(streamPlan, recursiveTypes!, semanticInterpolationCallTargets, analysisInterpolations, ir!, recursiveTypes!.types, recursiveTypes!.fields) => importedInterpolationCallTargetByNode!
+    prepared -> interpolationInference.importedFlowCallTargets(streamPlan, recursiveTypes!, semanticInterpolationCallTargets, analysisInterpolations!, ir!, recursiveTypes!.types, recursiveTypes!.fields) => importedInterpolationCallTargetByNode!
     0 => concreteInterpolationIndex!
     concreteInterpolationIndex! < (genericBodies.functionsByInterpolation -> len)
         -> while {
@@ -481,7 +482,7 @@ prepareResolvedSnapshot request: ref PrepareRequest, resolvedCallContext: move e
     prepared.interpolationRanges -> each range { analysisInterpolationRanges! -> push(range) }
     [Int; ~] => localEnumMemberStatusByNode!
     localEnumMemberDecisionByNode! -> each decision { localEnumMemberStatusByNode! -> push(decision.status) }
-    analysisInterpolations -> semanticDiagnostics.unresolvedInterpolationBindingByNode(uninvokedAssociatedMemberByNode, missingLocalAssociatedMemberByNode, localEnumMemberStatusByNode!) => unresolvedNames
+    analysisInterpolations! -> semanticDiagnostics.unresolvedInterpolationBindingByNode(uninvokedAssociatedMemberByNode, missingLocalAssociatedMemberByNode, localEnumMemberStatusByNode!) => unresolvedNames
     [Bool; ~] => unresolvedInterpolationBindingByNode!
     0 => nameIndex!
     unresolvedNames -> each unresolved {
@@ -489,7 +490,7 @@ prepareResolvedSnapshot request: ref PrepareRequest, resolvedCallContext: move e
         unresolvedInterpolationBindingByNode! -> push(unresolvedName)
         nameIndex! + 1 => nameIndex!
     }
-    analysisInterpolations -> semanticDiagnostics.uninvokedInterpolationFunctionByNode => uninvokedInterpolationFunctionByNode
+    analysisInterpolations! -> semanticDiagnostics.uninvokedInterpolationFunctionByNode => uninvokedInterpolationFunctionByNode
     prepared -> interpolationInference.directCallExpectedArityByNode(streamPlan, recursiveTypes!, ir!, semanticTypes!, semanticFields!) => directCallExpectedArityByNode
     prepared -> interpolationInference.indexedResultTypeByNode(streamPlan, recursiveTypes!, ir!, semanticTypes!, semanticFields!) => indexedResultTypeByNode
     prepared -> interpolationInference.memberResultTypeByNode(streamPlan, recursiveTypes!, localEnumMemberDecisionByNode!, ir!, semanticTypes!, semanticFields!) => memberResultTypeByNode
@@ -507,7 +508,7 @@ prepareResolvedSnapshot request: ref PrepareRequest, resolvedCallContext: move e
     recursiveTypes!.enumConstructorIndexByInterpolationNode -> each constructorIndex {
         interpolationEnumConstructorByNode! -> push(constructorIndex)
     }
-    analysisInterpolations -> semanticDiagnostics.unresolvedInterpolationCallByNode(importedInterpolationCallTargetByNode!, invalidCollectionIndexExpectedTypeByNode) => unresolvedInterpolationCallByNode!
+    analysisInterpolations! -> semanticDiagnostics.unresolvedInterpolationCallByNode(importedInterpolationCallTargetByNode!, invalidCollectionIndexExpectedTypeByNode) => unresolvedInterpolationCallByNode!
     0 => constructorDecisionIndex!
     constructorDecisionIndex! < (interpolationEnumConstructorByNode! -> len)
         -> while {
@@ -521,12 +522,12 @@ prepareResolvedSnapshot request: ref PrepareRequest, resolvedCallContext: move e
             }
             constructorDecisionIndex! + 1 => constructorDecisionIndex!
         }
-    analysisInterpolations -> semanticDiagnostics.invalidArgumentsInterpolationIndexByNode(analysisInterpolationRanges!, ir!, semanticTypes!) => invalidArgumentsInterpolationIndexByNode
-    prepared -> interpolationInference.intrinsicFlowResultBuiltinByNode(streamPlan, recursiveTypes!, analysisInterpolations, ir!, semanticTypes!, semanticFields!) => intrinsicFlowResultBuiltinByNode
+    analysisInterpolations! -> semanticDiagnostics.invalidArgumentsInterpolationIndexByNode(analysisInterpolationRanges!, ir!, semanticTypes!) => invalidArgumentsInterpolationIndexByNode
+    prepared -> interpolationInference.intrinsicFlowResultBuiltinByNode(streamPlan, recursiveTypes!, analysisInterpolations!, ir!, semanticTypes!, semanticFields!) => intrinsicFlowResultBuiltinByNode
     prepared -> interpolationInference.flowResultTypeByNode(streamPlan, recursiveTypes!, ir!, semanticTypes!, semanticFields!) => flowResultTypeByNode
-    analysisInterpolations -> interpolationInference.invalidIntrinsicFlowArityByNode => invalidIntrinsicFlowArityByNode
-    prepared -> interpolationInference.invalidTextIntrinsicArgumentByNode(streamPlan, recursiveTypes!, analysisInterpolations, ir!, semanticTypes!, semanticFields!) => invalidTextIntrinsicArgumentByNode
-    prepared -> interpolationInference.collectionMembershipDiagnosticByNode(streamPlan, recursiveTypes!, analysisInterpolations, ir!, semanticTypes!, semanticFields!) => collectionMembershipDiagnosticByNode
+    analysisInterpolations! -> interpolationInference.invalidIntrinsicFlowArityByNode => invalidIntrinsicFlowArityByNode
+    prepared -> interpolationInference.invalidTextIntrinsicArgumentByNode(streamPlan, recursiveTypes!, analysisInterpolations!, ir!, semanticTypes!, semanticFields!) => invalidTextIntrinsicArgumentByNode
+    prepared -> interpolationInference.collectionMembershipDiagnosticByNode(streamPlan, recursiveTypes!, analysisInterpolations!, ir!, semanticTypes!, semanticFields!) => collectionMembershipDiagnosticByNode
     prepared -> interpolationInference.invalidMappedIndexByNode(streamPlan, recursiveTypes!, ir!, semanticTypes!, semanticFields!) => invalidMappedIndexByNode
     prepared -> interpolationInference.invalidSignedUnaryByNode(streamPlan, recursiveTypes!, ir!, semanticTypes!, semanticFields!) => invalidSignedUnaryByNode
     prepared -> interpolationInference.invalidNotUnaryByNode(streamPlan, recursiveTypes!, ir!, semanticTypes!, semanticFields!) => invalidNotUnaryByNode
@@ -613,7 +614,7 @@ prepareResolvedSnapshot request: ref PrepareRequest, resolvedCallContext: move e
         }
         not alreadyReported! -> if { consumedBindingReads! -> push(lateRead) }
     }
-    prepared.package -> semanticDiagnostics.resolveStatementConsumedRead(preliminaryExpressionOperandDiagnostic, consumedBindingReads!) => expressionOperandDiagnostic
+    prepared.package -> semanticDiagnostics.resolveExpressionConsumedRead(preliminaryExpressionOperandDiagnostic, consumedBindingReads!) => expressionOperandDiagnostic
     ir! -> typedIr.movesFrom(prepared, recursiveTypes!.types) => moves
     [Text; ~] => contextSources!
     0 => contextSourceIndex!
@@ -631,6 +632,9 @@ prepareResolvedSnapshot request: ref PrepareRequest, resolvedCallContext: move e
     resolvedSignatureDiagnostic!.code == 0 -> if {
         prepared -> ownershipCheck.firstInvalidMoveInputSignatureDiagnostic(ownershipDiagnostics!) => resolvedSignatureDiagnostic!
     }
+    # A generic index may acquire its owning element type only after cloning.
+    # Feed that concrete result into the same source diagnostic selection.
+    prepared -> ownershipCheck.firstMaterializedOwnedIndexReadDiagnostic(ir!, semanticTypes!, ownershipDiagnostics!, sourceOwnedIndexReadDiagnostic) => ownedIndexReadDiagnostic
     prepared -> ownershipCheck.firstOwnedBindingDiagnostic(ir!, ownershipDiagnostics!) => firstOwnedBindingDiagnostic
     -1 => ownedBindingSource!
     -1 => ownedBindingAst!
@@ -644,7 +648,7 @@ prepareResolvedSnapshot request: ref PrepareRequest, resolvedCallContext: move e
     prepared.package -> semanticDiagnostics.contextualRecordDiagnosticOwner(recursiveTypes!, expressionOperandDiagnostic) => contextualOwnerAst
     prepared.package -> semanticDiagnostics.firstDeclarationRootDiagnosticWithOwnedBinding(bindingDeclarationDiagnostic, numericCallLiteralDiagnostic!, numericCallArgumentDiagnostic, nominalFieldMismatch, callOwnershipDiagnostic, dictionaryKeyDiagnostic, ownedIndexReadDiagnostic, callArityDiagnostic, ownedBindingSource!, ownedBindingAst!, ownedBindingCode!, expressionOperandDiagnostic.sourceModule, expressionOperandDiagnostic.astNode, expressionOperandDiagnostic.code, contextualOwnerAst) => checkedDeclarationRoot!
     firstOwnedBindingDiagnostic == -2 -> if { 10 => checkedDeclarationRoot! }
-    prepared -> storagePackage.buildWithInlineFrames(recursiveTypes!, ir!) => storagePlacement
+    prepared -> storagePackage.buildWithInlineFrames(recursiveTypes!, ownedStorageByType, typeSizes!, ir!) => storagePlacement
     typeRegistry -> when {
         Err(error) { Result<typeRegistration.RegisteredTypeSeeds, typeRegistration.TypeRegistryError>.Err(error) }
         Ok(seeds) {
@@ -683,7 +687,8 @@ prepareResolvedSnapshot request: ref PrepareRequest, resolvedCallContext: move e
         codegenCacheLoadStatus: 1
         globalFunctionAliasDiagnostic: calls.noGlobalFunctionAliasDiagnostic()
         initializerDiagnostics: [emitterContext.InitializerDiagnostic; ~]
-        missingEnumVariants: missingEnumVariants
+        missingEnumVariants: enumSelections.missing
+        unknownEnumPattern: enumSelections.unknown
         nominalFieldMismatch: nominalFieldMismatch
         signatureTypeDiagnostic: resolvedSignatureDiagnostic!
         inferredInputConflict: inferredInputConflict
@@ -722,7 +727,7 @@ prepareResolvedSnapshot request: ref PrepareRequest, resolvedCallContext: move e
         libraryCallDiagnostics: libraryCallDiagnostics
         interpolationRanges: analysisInterpolationRanges!
         activeInterpolationBodyByNode: activeInterpolationBodyByNode
-        interpolations: analysisInterpolations
+        interpolations: analysisInterpolations!
         intrinsicFlowResultBuiltinByNode: intrinsicFlowResultBuiltinByNode
         invalidIntrinsicFlowArityByNode: invalidIntrinsicFlowArityByNode
         invalidTextIntrinsicArgumentByNode: invalidTextIntrinsicArgumentByNode
@@ -832,8 +837,24 @@ prepareResolvedSnapshot request: ref PrepareRequest, resolvedCallContext: move e
     interpolationMoves => context!.moves
     context! -> interpolationConsumedNameByNode => consumedNames
     consumedNames => context!.unresolvedInterpolationBindingByNode
-    context! -> interpolationConsumedBindingReads => consumedReads
-    consumedReads => context!.consumedBindingReads
+    context! -> interpolationConsumedBindingReads => consumedReads!
+    context!.firstDeclarationRootDiagnostic == 10 and context!.firstOwnedBindingDiagnostic >= 0
+        -> if {
+            context!.ownershipDiagnostics[context!.firstOwnedBindingDiagnostic] => ownedBinding
+            prepared -> ownershipCheck.ownedBindingDiagnosticAst(context!.ir, ownedBinding) => ownedBindingAst
+            ownedBindingAst >= 0 -> if {
+                prepared.package -> semanticDiagnostics.firstConsumedBindingReadBefore(consumedReads!, ownedBinding.sourceModule, ownedBindingAst) => earlierRead
+                earlierRead >= 0 -> if {
+                    # Put the selected read first for both diagnostic ordering and emission.
+                    consumedReads![earlierRead] => selectedRead
+                    consumedReads![0] => previousFirst
+                    previousFirst => consumedReads![earlierRead]
+                    selectedRead => consumedReads![0]
+                    12 => context!.firstDeclarationRootDiagnostic
+                }
+            }
+        }
+    consumedReads! => context!.consumedBindingReads
     context! -> interpolationOwnedParameterCallsByNode => ownedParameterCalls
     ownedParameterCalls => context!.interpolationOwnedParameterCallByNode
     context! -> diagnostics.analyzeNominalInitializers(prepared.qualified) => initializerDiagnostics
@@ -1109,6 +1130,16 @@ emitPreparedLinuxContextWithUnitStream context: ref emitterContext.EmitContext, 
                     "declare i32 @pthread_create(ptr, ptr, ptr, ptr)" -> println
                     "declare i32 @pthread_join(i64, ptr)" -> println
                 }
+            llvmRuntime.emitLinuxSharedDeclarations(
+            capturesParallelOutput or needsSocketRuntime or needsMouseEventsRuntime
+                or needsProcessRuntime or needsOwnedFileRuntime or needsSourceTextRuntime
+                or needsMappedBytesRuntime or runtimeModule! >= 0,
+            needsSocketRuntime or needsMouseEventsRuntime or needsIoCompletionRuntime,
+            capturesParallelOutput or needsMouseEventsRuntime or needsIoCompletionRuntime
+                or needsProcessCapture or needsStandardInputSourceTextRuntime or runtimeModule! >= 0,
+            usesTextOutput or capturesParallelOutput or needsMouseEventsRuntime
+                or needsIoCompletionRuntime or runtimeModule! >= 0,
+            capturesParallelOutput or needsMouseEventsRuntime or needsIoCompletionRuntime)
             needsConcurrentStreamJoins or needsSocketCompletionRuntime
                 -> if {
                     "declare i32 @pthread_mutex_init(ptr, ptr)" -> println
@@ -1118,7 +1149,7 @@ emitPreparedLinuxContextWithUnitStream context: ref emitterContext.EmitContext, 
                 }
             capturesParallelOutput -> if { computeRuntime.emitMemoryOutputSinkRuntime() }
             usesTextOutput or capturesParallelOutput -> if { capturesParallelOutput -> textOutputRuntime.emitLinuxTextRuntime(usesStandardError) }
-            capturesParallelOutput -> if { computeRuntime.emitLinuxComputeRuntime() }
+            capturesParallelOutput -> if { computeRuntime.emitLinuxComputeRuntime(context.targetArchitecture == 2) }
             context -> diagnostics.usesIntMaterialization
                 -> if { numberFormat.emitIntFormatRuntime() }
         }
@@ -1145,35 +1176,15 @@ emitPreparedLinuxContextWithUnitStream context: ref emitterContext.EmitContext, 
                 -> if { "declare i64 @strlen(ptr)" -> println }
             needsSocketRuntime -> if { socketRuntime.emitLinuxRuntime() }
             needsSocketCompletionRuntime -> if { socketRuntime.emitLinuxCompletionRuntime() }
-            needsIoCompletionRuntime -> if {
-                not capturesParallelOutput and not needsMouseEventsRuntime
-                    -> if { "declare i32 @eventfd(i32, i32)" -> println }
-                not needsSocketRuntime and not needsMouseEventsRuntime
-                    -> if { "declare i32 @poll(ptr, i64, i32)" -> println }
-                not needsProcessCapture and not needsMouseEventsRuntime and not needsStandardInputSourceTextRuntime
-                    -> if { "declare i64 @read(i32, ptr, i64)" -> println }
-                not usesTextOutput and not capturesParallelOutput and not needsMouseEventsRuntime
-                    -> if { "declare i64 @write(i32, ptr, i64)" -> println }
-            }
             needsDnsRuntime -> if { dnsRuntime.emitLinuxRuntime() }
             needsEnvironmentRuntime -> if { environmentRuntime.emitLinuxRuntime() }
-            needsMouseEventsRuntime -> if { usesTextOutput -> mouseEventRuntime.emitLinuxMouseEventRuntime }
-            capturesParallelOutput
-                or needsSocketRuntime
-                or (needsMouseEventsRuntime and usesTextOutput)
-                => hasCloseDeclaration
-            capturesParallelOutput or (needsMouseEventsRuntime and usesTextOutput)
-                => hasReadDeclaration
-            needsProcessRuntime -> if {
-                hasCloseDeclaration -> processRuntime.emitLinuxProcessRuntime
-            }
+            needsMouseEventsRuntime -> if { mouseEventRuntime.emitLinuxMouseEventRuntime() }
+            needsProcessRuntime -> if { processRuntime.emitLinuxProcessRuntime() }
             needsProcessCapture -> if {
                 "declare i32 @pipe2(ptr, i32)" -> println
-                not hasReadDeclaration
-                    -> if { "declare i64 @read(i32, ptr, i64)" -> println }
                 processRuntime.emitLinuxProcessCaptureRuntime()
             }
-            needsDirectoryRuntime -> if { llvmRuntime.emitLinuxDirectory() }
+            needsDirectoryRuntime -> if { llvmRuntime.emitLinuxDirectory(context.targetArchitecture == 2) }
             needsOwnedFileRuntime -> if {
                 not needsProcessRuntime -> llvmRuntime.emitLinuxOwnedFile
                 needsAsyncFileRuntime -> if { llvmRuntime.emitLinuxOwnedFileDuplicate() }
@@ -1181,7 +1192,7 @@ emitPreparedLinuxContextWithUnitStream context: ref emitterContext.EmitContext, 
             }
             runtimeModule! >= 0 -> if {
                 runtimeModule! -> runtimeFunctionSymbolsForEmission(context, state) => runtimeSymbols
-                runtimeSymbols -> llvmRuntime.emitLinux(not (hasReadDeclaration or needsMouseEventsRuntime or needsProcessCapture or needsStandardInputSourceTextRuntime or needsIoCompletionRuntime), not (usesTextOutput or capturesParallelOutput or needsMouseEventsRuntime or needsIoCompletionRuntime), not (needsSourceTextRuntime or needsMappedBytesRuntime), not (needsProcessRuntime or needsOwnedFileRuntime or needsSourceTextRuntime or needsMappedBytesRuntime), not (hasCloseDeclaration or needsMouseEventsRuntime or needsProcessRuntime or needsOwnedFileRuntime or needsSourceTextRuntime or needsMappedBytesRuntime))
+                runtimeSymbols -> llvmRuntime.emitLinux(not (needsSourceTextRuntime or needsMappedBytesRuntime), not (needsProcessRuntime or needsOwnedFileRuntime or needsSourceTextRuntime or needsMappedBytesRuntime))
                 needsAsyncRuntime -> if { runtimeSymbols -> asyncRuntime.emitLinuxRuntime(needsAsyncFileRuntime, needsSocketCompletionRuntime, context -> usesReachableAsyncDiagnostics(state)) }
             } else {
                 needsAsyncRuntime -> if { needsAsyncFileRuntime -> asyncRuntime.emitStandaloneLinuxRuntime(needsSocketCompletionRuntime, context -> usesReachableAsyncDiagnostics(state)) }
@@ -1189,13 +1200,9 @@ emitPreparedLinuxContextWithUnitStream context: ref emitterContext.EmitContext, 
             needsSourceTextRuntime -> if {
                 not needsProcessRuntime and not needsOwnedFileRuntime
                     -> if { "declare i32 @open(ptr, i32, i32)" -> println }
-                not capturesParallelOutput and not needsProcessRuntime and not needsOwnedFileRuntime
-                    -> if { "declare i32 @close(i32)" -> println }
                 llvmRuntime.emitLinuxSourceTextDeclarations()
                 llvmRuntime.emitLinuxSourceText()
                 needsStandardInputSourceTextRuntime -> if {
-                    not hasReadDeclaration and not needsProcessCapture
-                        -> if { "declare i64 @read(i32, ptr, i64)" -> println }
                     llvmRuntime.emitLinuxStandardInputSourceText()
                 }
             }
@@ -1207,17 +1214,18 @@ emitPreparedWasmContext context: emitterContext.EmitContext, state: ref CoreEmit
 }
 
 emitPreparedWasmContextWithUnitStream context: ref emitterContext.EmitContext, state: ref CoreEmitterState, emitEntry: Bool, streamed: Bool -> Unit uses Console, Process {
+    context -> diagnostics.usesStandardError => usesStandardError
+    context -> runtimeModuleSource => runtimeModule
     not (context -> preparedCodegenBoundaryReused(0))
         -> if {
             context.expectedPathStyle -> textOutputRuntime.emitMemoryPrimitives(context.pointerBitWidth)
             context -> usesReachableResizeRuntime(state) -> if { textOutputRuntime.emitResizePrimitive() }
-            context -> diagnostics.usesStandardError => usesStandardError
-            context -> diagnostics.usesTextRuntime
+            (context -> diagnostics.usesTextRuntime) or usesStandardError or runtimeModule >= 0
                 -> if { usesStandardError -> textOutputRuntime.emitWasmTextRuntime }
-            context -> diagnostics.usesIntMaterialization
-                -> if { numberFormat.emitIntFormatRuntime() }
             (context -> diagnostics.usesIntInterpolation) or (context -> usesDeferredScalarCapture(state, 0)) => usesIntOutput
             (context -> diagnostics.usesBoolInterpolation) or (context -> usesDeferredScalarCapture(state, 23)) => usesBoolOutput
+            usesIntOutput or (context -> diagnostics.usesIntMaterialization)
+                -> if { numberFormat.emitIntFormatRuntime() }
             usesIntOutput -> if { numberFormat.emitIntTextRuntime() }
             usesBoolOutput -> if { numberFormat.emitBoolTextRuntime() }
             usesStandardError and usesIntOutput
@@ -1227,8 +1235,14 @@ emitPreparedWasmContextWithUnitStream context: ref emitterContext.EmitContext, s
             "declare void @llvm.memset.p0.i64(ptr, i8, i64, i1 immarg)" -> println
         }
     context -> emitCoreWithUnitStream(state, emitEntry, streamed)
-    not (context -> preparedCodegenBoundaryReused(2)) and (context -> usesReachableOwnedFileRuntime(state))
-        -> if { llvmRuntime.emitWasmOwnedFile() }
+    not (context -> preparedCodegenBoundaryReused(2))
+        -> if {
+            runtimeModule >= 0 -> if {
+                runtimeModule -> runtimeFunctionSymbols(context) -> llvmRuntime.emitWasmRuntimeFunctions(usesStandardError)
+            }
+            context -> usesReachableOwnedFileRuntime(state)
+                -> if { llvmRuntime.emitWasmOwnedFile() }
+        }
 }
 
 emitWindowsContext context: emitterContext.EmitContext -> Unit uses Console, Process {

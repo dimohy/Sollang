@@ -177,7 +177,9 @@ internal sealed partial class LlvmEmitter
             _accountedOwnedStructLiterals.Add(expression);
         }
 
-        return new RuntimeStruct(type, aggregate);
+        var usesStackField = expression.Fields.Any(field =>
+            _currentStackFramePlan.TryGetAllocation(field.Value, out _));
+        return new RuntimeStruct(type, aggregate, usesStackField);
     }
 
     private void AccountOwnedStructLiteralSources(Expression expression, BoundType expectedType)

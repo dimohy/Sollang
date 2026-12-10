@@ -6,6 +6,7 @@ Set-StrictMode -Version Latest
 $root = [IO.Path]::GetFullPath($RepositoryRoot)
 $productionPath = Join-Path $root 'src/Sollang.Compiler/Semantics/SemanticCompiler.BorrowOrigins.cs'
 $typeAlgorithmPath = Join-Path $root 'src/Sollang.Compiler/Semantics/SemanticCompiler.cs'
+$returnPolicyPath = Join-Path $root 'src/Sollang.Compiler/Shared/Policies/BorrowedTextReturnPolicy.cs'
 $fixturePath = Join-Path $root 'scripts/contracts/fixtures/borrowed-source-text-return-carriers.cs'
 $output = Join-Path $root ('artifacts/scratch/borrowed-source-text-return-carriers-' + [guid]::NewGuid().ToString('N'))
 [IO.Directory]::CreateDirectory($output) | Out-Null
@@ -21,12 +22,13 @@ $record = [ordered]@{
 try {
     $productionHash = (Get-FileHash -LiteralPath $productionPath -Algorithm SHA256).Hash
     $typeAlgorithmHash = (Get-FileHash -LiteralPath $typeAlgorithmPath -Algorithm SHA256).Hash
+    $returnPolicyHash = (Get-FileHash -LiteralPath $returnPolicyPath -Algorithm SHA256).Hash
     $fixtureHash = (Get-FileHash -LiteralPath $fixturePath -Algorithm SHA256).Hash
     $scriptHash = (Get-FileHash -LiteralPath $PSCommandPath -Algorithm SHA256).Hash
     $production = [IO.File]::ReadAllText($productionPath)
-    $matches = [regex]::Matches($production,
+    $carrierPredicateMatches = [regex]::Matches($production,
         '(?ms)^    private bool TypeCanCarryBorrowedTextOrigin\(BoundType type\) =>\r?\n        TypeContains\(type, BoundType\.Text\)\r?\n        \|\| TypeContains\(type, BoundType\.SourceText\);')
-    if ($matches.Count -ne 1) { throw "expected one production carrier predicate, found $($matches.Count)" }
+    if ($carrierPredicateMatches.Count -ne 1) { throw "expected one production carrier predicate, found $($carrierPredicateMatches.Count)" }
     $record.completed++
     $record.checks += 'one-production-helper'
     if ([regex]::Matches($production,
@@ -119,9 +121,11 @@ try {
     }
     $record.completed++
     $record.checks += 'production-borrow-source-helper-inventory'
-    if ([regex]::Matches($production,
-            'return TryGetBorrowedSourceCallSiteOrigins\(').Count -ne 2) {
-        throw 'direct and flowed runtime borrow paths must share the borrowed-source call-site helper'
+    $directView = 'if \(IsBorrowedStorageViewIntrinsic\(called\.Kind\)\)\s*\{\s*if \(call\.Arguments\.Count > 0\)\s*\{\s*return TryGetBorrowedSourceCallSiteOrigins\(\s*call\.Arguments\[0\], functions, bindings, out origins\);'
+    $flowedView = 'if \(IsBorrowedStorageViewIntrinsic\(targetFunction\.Kind\)\)\s*return TryGetBorrowedSourceCallSiteOrigins\(current, functions, bindings, out origins\);'
+    $sourceSlice = 'if \(TryGetBorrowedViewReceiverType\(current, bindings, out var receiverType\)\s*&& receiverType == BoundType\.SourceText\)\s*return TryGetBorrowedSourceCallSiteOrigins\(current, functions, bindings, out origins\);'
+    if ($production -cnotmatch $directView -or $production -cnotmatch $flowedView -or $production -cnotmatch $sourceSlice) {
+        throw 'direct views, flowed views, and SourceText slices must use the borrowed-source call-site helper'
     }
     $record.completed++
     $record.checks += 'runtime-borrow-paths-share-source-helper'
@@ -167,9 +171,14 @@ try {
     $returnEscapeHelper = $production.Substring(
         $returnEscapeStart,
         $returnEscapeEnd - $returnEscapeStart)
+    $returnPolicy = [IO.File]::ReadAllText($returnPolicyPath)
     if (-not $returnEscapeHelper.Contains('!TypeCanCarryBorrowedTextOrigin(returnType)', [StringComparison]::Ordinal) -or
         -not $returnEscapeHelper.Contains('returnOuterBindings.TryGetValue(root, out var outerType)', [StringComparison]::Ordinal) -or
-        -not $returnEscapeHelper.Contains('!(_currentMoveInputNames.Contains(root) && _types.ContainsOwnedStorage(outerType))', [StringComparison]::Ordinal) -or
+        -not $returnEscapeHelper.Contains('var movesOwner = outerParameter && _currentMoveInputNames.Contains(root);', [StringComparison]::Ordinal) -or
+        -not $returnEscapeHelper.Contains('var ownsStorage = movesOwner && _types.ContainsOwnedStorage(outerType);', [StringComparison]::Ordinal) -or
+        -not $returnEscapeHelper.Contains('var externalTextPayload = ownsStorage && TextPayloadSurvivesMovedOwner(origin, outerType);', [StringComparison]::Ordinal) -or
+        $returnEscapeHelper -cnotmatch '!Shared\.BorrowedTextReturnPolicy\.RequiresOriginCheck\(\s*outerParameter, movesOwner, ownsStorage\) \|\| externalTextPayload' -or
+        $returnPolicy -cnotmatch 'RequiresOriginCheck\(bool outerParameter, bool movesOwner, bool ownsStorage\) =>\s*!outerParameter \|\| \(movesOwner && ownsStorage\);' -or
         -not $returnEscapeHelper.Contains('cannot escape function', [StringComparison]::Ordinal)) {
         throw 'local borrowed-return escape helper does not guard scalar returns, preserve outer origins, and reject local origins'
     }
@@ -242,7 +251,7 @@ try {
         throw 'probe fixture marker drifted'
     }
     $source = $fixture.Replace('/*PRODUCTION_TYPE_CONTAINS*/', $typeAlgorithm.Trim()).
-        Replace('/*PRODUCTION_HELPER*/', $matches[0].Value.Trim()).
+        Replace('/*PRODUCTION_HELPER*/', $carrierPredicateMatches[0].Value.Trim()).
         Replace('/*PRODUCTION_PARAMETER_HELPER*/', $parameterHelper.Trim()).
         Replace('/*PRODUCTION_ENUM_HELPERS*/', $enumHelpers.Trim()).
         Replace('/*PRODUCTION_BORROW_SOURCE_HELPER*/', $borrowSourceHelper.Trim())
@@ -278,6 +287,7 @@ try {
     }
     if ((Get-FileHash -LiteralPath $productionPath -Algorithm SHA256).Hash -cne $productionHash -or
         (Get-FileHash -LiteralPath $typeAlgorithmPath -Algorithm SHA256).Hash -cne $typeAlgorithmHash -or
+        (Get-FileHash -LiteralPath $returnPolicyPath -Algorithm SHA256).Hash -cne $returnPolicyHash -or
         (Get-FileHash -LiteralPath $fixturePath -Algorithm SHA256).Hash -cne $fixtureHash -or
         (Get-FileHash -LiteralPath $PSCommandPath -Algorithm SHA256).Hash -cne $scriptHash) {
         throw 'borrowed-return probe inputs changed during execution'
@@ -286,6 +296,7 @@ try {
     $record.status = 'passed'
     $record.productionSha256 = $productionHash
     $record.typeAlgorithmSha256 = $typeAlgorithmHash
+    $record.returnPolicySha256 = $returnPolicyHash
     $record.fixtureSha256 = $fixtureHash
     $record.verifierSha256 = $scriptHash
 } catch {

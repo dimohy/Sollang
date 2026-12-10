@@ -28,128 +28,130 @@ zeros: -> [UInt8; 32] => [0; 32]
 
 empty: -> [UInt8] => []
 
-public deriveSecretFromHash secret: [UInt8], label: Text, transcriptHash: [UInt8] -> [UInt8; 32] {
-    secret -> tls13.expandLabel32(label, transcriptHash)
-}
-
-public deriveSecret secret: [UInt8], label: Text, transcript: [UInt8] -> [UInt8; 32] {
-    sha256.create() => transcriptHashHasher!
-    transcriptHashHasher! -> update(transcript)
-    transcriptHashHasher! -> finish => transcriptHash
-    secret -> deriveSecretFromHash(label, transcriptHash)
-}
-
-public extractEarlySecret psk: [UInt8] -> [UInt8; 32] {
-    zeros() -> hkdf.extract(psk)
-}
-
-public deriveExternalBinderKey psk: [UInt8] -> [UInt8; 32] {
-    psk -> extractEarlySecret -> deriveSecret("ext binder", empty())
-}
-
-public deriveResumptionBinderKey psk: [UInt8] -> [UInt8; 32] {
-    psk -> extractEarlySecret -> deriveSecret("res binder", empty())
-}
-
-public binderVerifyDataFromHash binderKey: [UInt8], truncatedClientHelloHash: [UInt8] -> [UInt8; 32] {
-    finishedVerifyDataFromHash(binderKey, truncatedClientHelloHash)
-}
-
-public binderVerifyData binderKey: [UInt8], truncatedClientHello: [UInt8] -> [UInt8; 32] {
-    sha256.create() => transcriptHashHasher!
-    transcriptHashHasher! -> update(truncatedClientHello)
-    transcriptHashHasher! -> finish => transcriptHash
-    binderVerifyDataFromHash(binderKey, transcriptHash)
-}
-
-public deriveEarlyFromHash psk: [UInt8], clientHelloTranscriptHash: [UInt8] -> EarlySecrets {
-    psk -> extractEarlySecret => earlySecret
-    earlySecret -> deriveSecretFromHash("c e traffic", clientHelloTranscriptHash) => clientTrafficSecret
-    earlySecret -> deriveSecretFromHash("e exp master", clientHelloTranscriptHash) => exporterSecret
-    EarlySecrets {
-        earlySecret: earlySecret
-        clientTrafficSecret: clientTrafficSecret
-        exporterSecret: exporterSecret
+impl [UInt8] {
+    public deriveSecretFromHash: self, label: Text, transcriptHash: [UInt8] -> [UInt8; 32] {
+        self -> tls13.expandLabel32(label, transcriptHash)
     }
-}
 
-public deriveEarly psk: [UInt8], clientHelloTranscript: [UInt8] -> EarlySecrets {
-    sha256.create() => transcriptHashHasher!
-    transcriptHashHasher! -> update(clientHelloTranscript)
-    transcriptHashHasher! -> finish => transcriptHash
-    deriveEarlyFromHash(psk, transcriptHash)
-}
-
-public deriveHandshakeWithPskFromHash psk: [UInt8], sharedSecret: [UInt8], helloTranscriptHash: [UInt8] -> HandshakeSecrets {
-    psk -> extractEarlySecret => earlySecret
-    earlySecret -> deriveSecret("derived", empty()) => derivedEarlySecret
-    derivedEarlySecret -> hkdf.extract(sharedSecret) => handshakeSecret
-    handshakeSecret -> deriveSecretFromHash("c hs traffic", helloTranscriptHash) => clientTrafficSecret
-    handshakeSecret -> deriveSecretFromHash("s hs traffic", helloTranscriptHash) => serverTrafficSecret
-    handshakeSecret -> deriveSecret("derived", empty()) => derivedHandshakeSecret
-    derivedHandshakeSecret -> hkdf.extract(zeros()) => mainSecret
-    HandshakeSecrets {
-        handshakeSecret: handshakeSecret
-        clientTrafficSecret: clientTrafficSecret
-        serverTrafficSecret: serverTrafficSecret
-        mainSecret: mainSecret
+    public deriveSecret: self, label: Text, transcript: [UInt8] -> [UInt8; 32] {
+        sha256.create() => transcriptHashHasher!
+        transcriptHashHasher! -> update(transcript)
+        transcriptHashHasher! -> finish => transcriptHash
+        self -> deriveSecretFromHash(label, transcriptHash)
     }
-}
 
-public deriveHandshakeFromHash sharedSecret: [UInt8], helloTranscriptHash: [UInt8] -> HandshakeSecrets {
-    deriveHandshakeWithPskFromHash(zeros(), sharedSecret, helloTranscriptHash)
-}
-
-public deriveHandshakeWithPsk psk: [UInt8], sharedSecret: [UInt8], helloTranscript: [UInt8] -> HandshakeSecrets {
-    sha256.create() => transcriptHashHasher!
-    transcriptHashHasher! -> update(helloTranscript)
-    transcriptHashHasher! -> finish => transcriptHash
-    deriveHandshakeWithPskFromHash(psk, sharedSecret, transcriptHash)
-}
-
-public deriveHandshake sharedSecret: [UInt8], helloTranscript: [UInt8] -> HandshakeSecrets {
-    sha256.create() => transcriptHashHasher!
-    transcriptHashHasher! -> update(helloTranscript)
-    transcriptHashHasher! -> finish => transcriptHash
-    deriveHandshakeFromHash(sharedSecret, transcriptHash)
-}
-
-public deriveApplicationFromHash mainSecret: [UInt8], serverFinishedTranscriptHash: [UInt8] -> ApplicationSecrets {
-    mainSecret -> deriveSecretFromHash("c ap traffic", serverFinishedTranscriptHash) => clientTrafficSecret
-    mainSecret -> deriveSecretFromHash("s ap traffic", serverFinishedTranscriptHash) => serverTrafficSecret
-    mainSecret -> deriveSecretFromHash("exp master", serverFinishedTranscriptHash) => exporterSecret
-    ApplicationSecrets {
-        clientTrafficSecret: clientTrafficSecret
-        serverTrafficSecret: serverTrafficSecret
-        exporterSecret: exporterSecret
+    public extractEarlySecret: self -> [UInt8; 32] {
+        zeros() -> hkdf.extract(self)
     }
-}
 
-public deriveApplication mainSecret: [UInt8], serverFinishedTranscript: [UInt8] -> ApplicationSecrets {
-    sha256.create() => transcriptHashHasher!
-    transcriptHashHasher! -> update(serverFinishedTranscript)
-    transcriptHashHasher! -> finish => transcriptHash
-    deriveApplicationFromHash(mainSecret, transcriptHash)
-}
+    public deriveExternalBinderKey: self -> [UInt8; 32] {
+        self -> extractEarlySecret -> deriveSecret("ext binder", empty())
+    }
 
-public deriveResumptionFromHash mainSecret: [UInt8], clientFinishedTranscriptHash: [UInt8] -> [UInt8; 32] {
-    mainSecret -> deriveSecretFromHash("res master", clientFinishedTranscriptHash)
-}
+    public deriveResumptionBinderKey: self -> [UInt8; 32] {
+        self -> extractEarlySecret -> deriveSecret("res binder", empty())
+    }
 
-public finishedVerifyDataFromHash baseKey: [UInt8], transcriptHash: [UInt8] -> [UInt8; 32] {
-    baseKey -> tls13.expandLabel32("finished", empty()) => finishedKey
-    finishedKey -> hmac.create => hasher!
-    hasher! -> update(transcriptHash)
-    hasher! -> finish
-}
+    public binderVerifyDataFromHash: self, truncatedClientHelloHash: [UInt8] -> [UInt8; 32] {
+        self -> finishedVerifyDataFromHash(truncatedClientHelloHash)
+    }
 
-public finishedVerifyData baseKey: [UInt8], transcript: [UInt8] -> [UInt8; 32] {
-    sha256.create() => transcriptHashHasher!
-    transcriptHashHasher! -> update(transcript)
-    transcriptHashHasher! -> finish => transcriptHash
-    finishedVerifyDataFromHash(baseKey, transcriptHash)
-}
+    public binderVerifyData: self, truncatedClientHello: [UInt8] -> [UInt8; 32] {
+        sha256.create() => transcriptHashHasher!
+        transcriptHashHasher! -> update(truncatedClientHello)
+        transcriptHashHasher! -> finish => transcriptHash
+        self -> binderVerifyDataFromHash(transcriptHash)
+    }
 
-public updateTrafficSecret secret: [UInt8] -> [UInt8; 32] {
-    secret -> tls13.expandLabel32("traffic upd", empty())
+    public deriveEarlyFromHash: self, clientHelloTranscriptHash: [UInt8] -> EarlySecrets {
+        self -> extractEarlySecret => earlySecret
+        earlySecret -> deriveSecretFromHash("c e traffic", clientHelloTranscriptHash) => clientTrafficSecret
+        earlySecret -> deriveSecretFromHash("e exp master", clientHelloTranscriptHash) => exporterSecret
+        EarlySecrets {
+            earlySecret: earlySecret
+            clientTrafficSecret: clientTrafficSecret
+            exporterSecret: exporterSecret
+        }
+    }
+
+    public deriveEarly: self, clientHelloTranscript: [UInt8] -> EarlySecrets {
+        sha256.create() => transcriptHashHasher!
+        transcriptHashHasher! -> update(clientHelloTranscript)
+        transcriptHashHasher! -> finish => transcriptHash
+        self -> deriveEarlyFromHash(transcriptHash)
+    }
+
+    public deriveHandshakeWithPskFromHash: self, sharedSecret: [UInt8], helloTranscriptHash: [UInt8] -> HandshakeSecrets {
+        self -> extractEarlySecret => earlySecret
+        earlySecret -> deriveSecret("derived", empty()) => derivedEarlySecret
+        derivedEarlySecret -> hkdf.extract(sharedSecret) => handshakeSecret
+        handshakeSecret -> deriveSecretFromHash("c hs traffic", helloTranscriptHash) => clientTrafficSecret
+        handshakeSecret -> deriveSecretFromHash("s hs traffic", helloTranscriptHash) => serverTrafficSecret
+        handshakeSecret -> deriveSecret("derived", empty()) => derivedHandshakeSecret
+        derivedHandshakeSecret -> hkdf.extract(zeros()) => mainSecret
+        HandshakeSecrets {
+            handshakeSecret: handshakeSecret
+            clientTrafficSecret: clientTrafficSecret
+            serverTrafficSecret: serverTrafficSecret
+            mainSecret: mainSecret
+        }
+    }
+
+    public deriveHandshakeFromHash: self, helloTranscriptHash: [UInt8] -> HandshakeSecrets {
+        zeros() -> deriveHandshakeWithPskFromHash(self, helloTranscriptHash)
+    }
+
+    public deriveHandshakeWithPsk: self, sharedSecret: [UInt8], helloTranscript: [UInt8] -> HandshakeSecrets {
+        sha256.create() => transcriptHashHasher!
+        transcriptHashHasher! -> update(helloTranscript)
+        transcriptHashHasher! -> finish => transcriptHash
+        self -> deriveHandshakeWithPskFromHash(sharedSecret, transcriptHash)
+    }
+
+    public deriveHandshake: self, helloTranscript: [UInt8] -> HandshakeSecrets {
+        sha256.create() => transcriptHashHasher!
+        transcriptHashHasher! -> update(helloTranscript)
+        transcriptHashHasher! -> finish => transcriptHash
+        self -> deriveHandshakeFromHash(transcriptHash)
+    }
+
+    public deriveApplicationFromHash: self, serverFinishedTranscriptHash: [UInt8] -> ApplicationSecrets {
+        self -> deriveSecretFromHash("c ap traffic", serverFinishedTranscriptHash) => clientTrafficSecret
+        self -> deriveSecretFromHash("s ap traffic", serverFinishedTranscriptHash) => serverTrafficSecret
+        self -> deriveSecretFromHash("exp master", serverFinishedTranscriptHash) => exporterSecret
+        ApplicationSecrets {
+            clientTrafficSecret: clientTrafficSecret
+            serverTrafficSecret: serverTrafficSecret
+            exporterSecret: exporterSecret
+        }
+    }
+
+    public deriveApplication: self, serverFinishedTranscript: [UInt8] -> ApplicationSecrets {
+        sha256.create() => transcriptHashHasher!
+        transcriptHashHasher! -> update(serverFinishedTranscript)
+        transcriptHashHasher! -> finish => transcriptHash
+        self -> deriveApplicationFromHash(transcriptHash)
+    }
+
+    public deriveResumptionFromHash: self, clientFinishedTranscriptHash: [UInt8] -> [UInt8; 32] {
+        self -> deriveSecretFromHash("res master", clientFinishedTranscriptHash)
+    }
+
+    public finishedVerifyDataFromHash: self, transcriptHash: [UInt8] -> [UInt8; 32] {
+        self -> tls13.expandLabel32("finished", empty()) => finishedKey
+        finishedKey -> hmac.create => hasher!
+        hasher! -> update(transcriptHash)
+        hasher! -> finish
+    }
+
+    public finishedVerifyData: self, transcript: [UInt8] -> [UInt8; 32] {
+        sha256.create() => transcriptHashHasher!
+        transcriptHashHasher! -> update(transcript)
+        transcriptHashHasher! -> finish => transcriptHash
+        self -> finishedVerifyDataFromHash(transcriptHash)
+    }
+
+    public updateTrafficSecret: self -> [UInt8; 32] {
+        self -> tls13.expandLabel32("traffic upd", empty())
+    }
 }

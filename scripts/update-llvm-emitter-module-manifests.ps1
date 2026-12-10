@@ -19,6 +19,12 @@ $insertions = @($contract.insertions)
 if ([string]::IsNullOrWhiteSpace($facade) -or $insertions.Count -eq 0) {
     throw "LLVM emitter module contract requires a facade and at least one insertion."
 }
+$fragmentContract = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'contracts/selfhost-fragments.json') -Raw | ConvertFrom-Json
+$facadeEntries = @($fragmentContract.fragments | Where-Object { $_.owner -ceq $facade })
+if ($facadeEntries.Count -ne 1 -or $facadeEntries[0].expectedManifests -lt 1) {
+    throw "Selfhost fragment contract requires one positive manifest count for facade '$facade'."
+}
+$expectedManifests = [int]$facadeEntries[0].expectedManifests
 
 function Get-ExactCount {
     param(
@@ -117,8 +123,8 @@ foreach ($manifestPath in $manifestPaths) {
     })
 }
 
-if ($plans.Count -ne [int]$contract.expectedManifests) {
-    throw "LLVM emitter module manifest inventory changed: expected $($contract.expectedManifests), actual $($plans.Count)."
+if ($plans.Count -ne $expectedManifests) {
+    throw "LLVM emitter module manifest inventory changed: expected $expectedManifests, actual $($plans.Count)."
 }
 
 if ($Mode -eq "Write") {

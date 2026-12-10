@@ -1,0 +1,154 @@
+import std.text.json as json
+import std.text.json.error as errors
+import sys.file as file
+import sys.float as ieee
+
+policy: -> json.FloatPolicy => json.FloatPolicy.FiniteTiesToEven
+
+errorKind error: json.Error -> Text {
+    error.kind -> when {
+        NumberOutOfRange { "number-out-of-range" }
+        OutputLimitExceeded { "output-limit" }
+        WrongTokenKind { "wrong-token-kind" }
+        InvalidNumber { "invalid-number" }
+        else { "unexpected-error" }
+    }
+}
+
+errorLine label: Text, error: json.Error -> Unit uses Console {
+    "$label|$(errorKind(error))|$(error.offset)" -> println
+}
+
+settings: -> Result<json.Limits, json.Error> => json.limits(16384, 8, 32, 128)
+
+probe32 input: Text, limits: json.Limits -> Result<Unit, json.Error> uses Console {
+    json.reader(input, limits)? => reader!
+    reader! -> next? => token
+    reader!.index => index
+    (reader! -> float32(token, policy())) -> when {
+        Ok(value) {
+            ieee.bits32(value) => bits
+            json.writer(64, 4)? => writer!
+            writer! -> float32(value, policy())?
+            writer! -> intoBytes? => bytes
+            bytes -> file.borrowBytes => source
+            source -> slice(0, source -> len) => printed
+            json.reader(printed, limits)? => check!
+            check! -> next? => printedToken
+            check! -> float32(printedToken, policy())? => reread
+            check! -> finish?
+            ieee.bits32(reread) == bits and reader!.index == index => exact
+            "32|$bits|$printed|$exact" -> println
+        }
+        Err(error) { "32" -> errorLine(error) }
+    }
+    reader! -> finish
+}
+
+probe64 input: Text, limits: json.Limits -> Result<Unit, json.Error> uses Console {
+    json.reader(input, limits)? => reader!
+    reader! -> next? => token
+    reader!.index => index
+    (reader! -> float64(token, policy())) -> when {
+        Ok(value) {
+            ieee.bits64(value) => bits
+            json.writer(64, 4)? => writer!
+            writer! -> float64(value, policy())?
+            writer! -> intoBytes? => bytes
+            bytes -> file.borrowBytes => source
+            source -> slice(0, source -> len) => printed
+            json.reader(printed, limits)? => check!
+            check! -> next? => printedToken
+            check! -> float64(printedToken, policy())? => reread
+            check! -> finish?
+            ieee.bits64(reread) == bits and reader!.index == index => exact
+            "64|$bits|$printed|$exact" -> println
+        }
+        Err(error) { "64" -> errorLine(error) }
+    }
+    reader! -> finish
+}
+
+writerControls: -> Result<Unit, json.Error> uses Console {
+    json.writer(7, 2)? => writer!
+    writer! -> beginArray?
+    writer! -> float32(ieee.fromBits32(0), policy())?
+    (writer! -> float32(ieee.fromBits32(2_143_289_347), policy())) -> when {
+        Ok(unit) { "unexpected-nan" -> println }
+        Err(error) { "nan" -> errorLine(error) }
+    }
+    (writer! -> float64(ieee.fromBits64(18_442_240_474_082_181_120), policy())) -> when {
+        Ok(unit) { "unexpected-infinity" -> println }
+        Err(error) { "infinity" -> errorLine(error) }
+    }
+    (writer! -> float64(ieee.fromBits64(9_218_868_437_227_405_311), policy())) -> when {
+        Ok(unit) { "unexpected-length" -> println }
+        Err(error) { "length" -> errorLine(error) }
+    }
+    writer! -> float64(ieee.fromBits64(9_223_372_036_854_775_808), policy())?
+    writer! -> endArray?
+    writer! -> intoBytes? => bytes
+    bytes -> file.borrowBytes => source
+    "recovered=$(source -> slice(0, source -> len))" -> println
+    Result<Unit, json.Error>.Ok
+}
+
+readerControls limits: json.Limits -> Result<Unit, json.Error> uses Console {
+    json.reader("[12.5, true]", limits)? => reader!
+    reader! -> next? => begin
+    reader! -> next? => number
+    json.Token {
+        kind: json.TokenKind.Number
+        start: number.start
+        length: 2
+        contentStart: number.start
+        contentLength: 2
+        decodedLength: 0
+        depth: number.depth
+    } => prefix
+    (reader! -> float32(prefix, policy())) -> when {
+        Ok(value) { "unexpected-prefix" -> println }
+        Err(error) { "prefix" -> errorLine(error) }
+    }
+    reader! -> next? => boolean
+    (reader! -> float64(boolean, policy())) -> when {
+        Ok(value) { "unexpected-kind" -> println }
+        Err(error) { "kind" -> errorLine(error) }
+    }
+    reader! -> next? => end
+    reader! -> finish
+}
+
+suite: -> Result<Unit, json.Error> uses Console {
+    settings()? => limits
+    "0" -> probe64(limits)?
+    "-0" -> probe64(limits)?
+    "1" -> probe64(limits)?
+    "9007199254740991" -> probe64(limits)?
+    "9007199254740992" -> probe64(limits)?
+    "9007199254740993" -> probe64(limits)?
+    "1.7976931348623157e308" -> probe64(limits)?
+    "1.7976931348623159e308" -> probe64(limits)?
+    "5e-324" -> probe64(limits)?
+    "2e-324" -> probe64(limits)?
+    "2.2250738585072014e-308" -> probe64(limits)?
+    "0" -> probe32(limits)?
+    "-0" -> probe32(limits)?
+    "1" -> probe32(limits)?
+    "16777215" -> probe32(limits)?
+    "16777216" -> probe32(limits)?
+    "16777217" -> probe32(limits)?
+    "3.4028235e38" -> probe32(limits)?
+    "3.4028236e38" -> probe32(limits)?
+    "1e-45" -> probe32(limits)?
+    "1e-46" -> probe32(limits)?
+    limits -> readerControls?
+    writerControls()
+}
+
+main {
+    suite() -> when {
+        Ok(unit) { }
+        Err(error) { "unexpected" -> errorLine(error) }
+    }
+}

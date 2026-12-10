@@ -34,7 +34,13 @@ def validate_runtime_selection(llvm, spec):
 
 def validate_worker_contract(spec):
     if (not isinstance(spec, dict)
-            or type(spec.get("sourceSymbol")) is not int or spec["sourceSymbol"] < 0
+            or set(spec) not in ({"sourceSymbol", "copies", "resumeStates"},
+                                 {"sourceQualifiedName", "copies", "resumeStates"})
+            or ("sourceSymbol" in spec and (type(spec["sourceSymbol"]) is not int
+                                            or spec["sourceSymbol"] < 0))
+            or ("sourceQualifiedName" in spec and (not isinstance(spec["sourceQualifiedName"], str)
+                or not spec["sourceQualifiedName"]
+                or not all(part.isidentifier() for part in spec["sourceQualifiedName"].split('.'))))
             or type(spec.get("copies")) is not int or spec["copies"] < 1
             or not isinstance(spec.get("resumeStates"), list) or not spec["resumeStates"]
             or any(type(value) is not int or value < 1 for value in spec["resumeStates"])
@@ -44,22 +50,38 @@ def validate_worker_contract(spec):
 
 def validate_workers(llvm, spec):
     validate_worker_contract(spec)
-    pattern = (r"^define i1 @(?P<name>sollang_m\d+_s" + str(spec["sourceSymbol"])
-               + r"_g\d+_async_worker)\(ptr %control\) \{\n(?P<body>.*?)^\}")
+    canonical = "sourceQualifiedName" in spec
+    name = (r"sollang_fn_\$(?:[0-9A-F]{2})+_async_worker" if canonical else
+            r"sollang_m\d+_s" + str(spec["sourceSymbol"]) + r"_g\d+_async_worker")
+    pattern = (r"^define(?: internal)? i1 @(?P<name>" + name
+               + r")\(ptr %control\)(?: #\d+)? \{\n(?P<body>.*?)^\}")
     workers = list(re.finditer(pattern, llvm.replace("\r\n", "\n"), re.M | re.S))
-    if len(workers) != spec["copies"]:
+    if canonical:
+        def selected(worker):
+            encoded = worker["name"][len('sollang_fn_$'):-len('_async_worker')]
+            try:
+                decoded = bytes.fromhex(encoded).decode('utf-8')
+            except UnicodeDecodeError:
+                raise ValueError("ASYNC_WORKER_SYMBOL_INVALID") from None
+            return re.fullmatch(re.escape(spec["sourceQualifiedName"]) + r'\$\d+', decoded) is not None
+        workers = [worker for worker in workers if selected(worker)]
+    if len(workers) != spec["copies"] or len({worker['name'] for worker in workers}) != len(workers):
         raise ValueError("ASYNC_WORKER_COPY_COUNT_MISMATCH")
     observed = []
     for worker in workers:
         body = worker["body"]
-        switches = re.findall(r"switch i32 %async_resume_state, label %async_state_invalid \[(.*?)\]", body, re.S)
+        switches = re.findall(r"switch i32 %async_resume_state\d*, label %(?:async_state_invalid|bb_async_state_invalid\d+) \[(.*?)\]", body, re.S)
         if len(switches) != 1:
             raise ValueError("ASYNC_WORKER_DISPATCH_MISSING")
-        states = [int(value) for value in re.findall(r"i32 (\d+), label %async_resume\d+", switches[0])]
-        if states != spec["resumeStates"]:
+        entries = re.findall(r"i32 (\d+), label %([\w.]+)", switches[0])
+        states = [int(value) for value, label in entries if int(value) != 0]
+        if (states != spec["resumeStates"] or len(entries) != len(states) + 1
+                or entries[0] not in [('0', 'async_state_start'), ('0', 'bb_async_state_start0')]
+                or any(label not in (f'async_resume{value}', f'bb_async_cfg_resume{value}')
+                       for value, label in entries[1:])):
             raise ValueError("ASYNC_WORKER_RESUME_STATES_MISMATCH:" + worker["name"])
-        for state in states:
-            if len(re.findall(r"^async_resume" + str(state) + r":$", body, re.M)) != 1:
+        for value, label in entries[1:]:
+            if len(re.findall(r"^" + re.escape(label) + r":$", body, re.M)) != 1:
                 raise ValueError("ASYNC_WORKER_RESUME_LABEL_MISSING")
         parks = len(re.findall(r"call void @sollang_task_park_on\(", body))
         if parks != len(states):

@@ -49,6 +49,10 @@ public isSocketRuntimeOpcode opcode: Int -> Bool {
         or (opcode <= -297 and opcode >= -302)
         or (opcode -> isSocketCompletionOpcode)
 }
+public isSocketMutableBorrowOpcode opcode: Int -> Bool {
+    opcode == -272 or opcode == -287 or opcode == -290 or opcode == -291
+        or opcode == -292 or opcode == -301 or opcode == -302
+}
 public isSocketResultOpcode opcode: Int -> Bool {
     (opcode <= -258 and opcode >= -269)
         or (opcode <= -272 and opcode >= -274)
@@ -97,6 +101,8 @@ public isAsyncFileReadOpcode opcode: Int -> Bool => opcode == -319 or opcode == 
 
 public asyncFileWriteOpcode: -> Int => -346
 
+public asyncFileSyncOpcode: -> Int => calls.fileSyncAsyncSymbol()
+
 public asyncFileOpenReadOpcode: -> Int => -347
 public asyncFileOpenWriteOpcode: -> Int => -348
 public asyncFileReadBufferOpcode: -> Int => -349
@@ -107,7 +113,7 @@ public isAsyncFileOpenOpcode opcode: Int -> Bool => opcode == asyncFileOpenReadO
 public isAsyncFileBufferOpcode opcode: Int -> Bool => opcode == asyncFileReadBufferOpcode() or opcode == asyncFileWriteBufferOpcode()
 
 public isAsyncFileOpcode opcode: Int -> Bool {
-    (opcode -> isAsyncFileReadOpcode) or opcode == asyncFileWriteOpcode()
+    (opcode -> isAsyncFileReadOpcode) or opcode == asyncFileWriteOpcode() or opcode == asyncFileSyncOpcode()
         or (opcode -> isAsyncFileOpenOpcode) or (opcode -> isAsyncFileBufferOpcode)
 }
 
@@ -474,6 +480,16 @@ public isBuiltinNumericConversionCall node: TypedIrNode -> Bool {
         or (node -> isBuiltinFloatConversionCall)
 }
 
+public floatBitCastOpcode: -> Int => -420
+
+public isFloatBitCastCall node: TypedIrNode -> Bool {
+    (node.kind == 6 or node.kind == 9) and node.opcode == floatBitCastOpcode()
+}
+
+public isDirectNumericConversionCall node: TypedIrNode -> Bool {
+    (node -> isBuiltinNumericConversionCall) or (node -> isFloatBitCastCall)
+}
+
 public isArenaConstructorCall node: TypedIrNode -> Bool {
     node.kind == 6
         and node.symbol < 0
@@ -484,7 +500,7 @@ public isArenaConstructorCall node: TypedIrNode -> Bool {
 }
 
 public isBuiltinTargetlessCall node: TypedIrNode -> Bool {
-    (node -> isBuiltinNumericConversionCall)
+    (node -> isDirectNumericConversionCall)
         or (node -> isArenaConstructorCall)
 }
 
@@ -663,7 +679,13 @@ public replaceNode nodes: mut [TypedIrNode; ~], index: Int, node: ref TypedIrNod
 # counted operation keeps repeat out of collection and stream-only contracts.
 public repeatOpcode: -> Int => -330
 
-public isDirectIterationOpcode opcode: Int -> Bool => opcode == -208 or opcode == repeatOpcode()
+public dictionaryEachKeyOpcode: -> Int => -356
+
+public dictionaryEachValueOpcode: -> Int => -357
+
+public isDictionaryIterationOpcode opcode: Int -> Bool => opcode == dictionaryEachKeyOpcode() or opcode == dictionaryEachValueOpcode()
+
+public isDirectIterationOpcode opcode: Int -> Bool => opcode == -208 or opcode == repeatOpcode() or (opcode -> isDictionaryIterationOpcode)
 
 # A materialized runtime source supplies one item to a continuation callback.
 # Its explicit IR edge is independent of the caller's optional lexical role.
@@ -728,6 +750,10 @@ intrinsicOpcode request: IntrinsicNameRequest -> Int {
         -> if { asyncFileWriteBufferOpcode() => opcode! }
     request.source -> sourceMatches(request.token.span.start, request.token.span.length, "repeat")
         -> if { repeatOpcode() => opcode! }
+    request.source -> sourceMatches(request.token.span.start, request.token.span.length, "eachKey")
+        -> if { dictionaryEachKeyOpcode() => opcode! }
+    request.source -> sourceMatches(request.token.span.start, request.token.span.length, "eachValue")
+        -> if { dictionaryEachValueOpcode() => opcode! }
     request.source -> sourceMatches(request.token.span.start, request.token.span.length, "append")
         -> if { -322 => opcode! }
     request.source -> sourceMatches(request.token.span.start, request.token.span.length, "updated")
@@ -738,6 +764,8 @@ intrinsicOpcode request: IntrinsicNameRequest -> Int {
         -> if { -320 => opcode! }
     request.source -> sourceMatches(request.token.span.start, request.token.span.length, "writeAtAsync")
         -> if { asyncFileWriteOpcode() => opcode! }
+    request.source -> sourceMatches(request.token.span.start, request.token.span.length, "syncAsync")
+        -> if { asyncFileSyncOpcode() => opcode! }
     request.source -> sourceMatches(request.token.span.start, request.token.span.length, "readIntoAt")
         -> if { -304 => opcode! }
     request.source -> sourceMatches(request.token.span.start, request.token.span.length, "writeRangeAt")
@@ -805,6 +833,8 @@ intrinsicOpcode request: IntrinsicNameRequest -> Int {
             -> if { -251 => opcode! }
         request.source -> sourceMatches(request.token.span.start, request.token.span.length, "reserve")
             -> if { -271 => opcode! }
+        request.source -> sourceMatches(request.token.span.start, request.token.span.length, "pushAll")
+            -> if { -419 => opcode! }
     }
     request.token.span.length == 8 -> if {
         (request.source -> byte(request.token.span.start)) == 112 and (request.source -> byte(request.token.span.start + 1)) == 97 and (request.source -> byte(request.token.span.start + 2)) == 114 and (request.source -> byte(request.token.span.start + 3)) == 97 and (request.source -> byte(request.token.span.start + 4)) == 108 and (request.source -> byte(request.token.span.start + 5)) == 108 and (request.source -> byte(request.token.span.start + 6)) == 101 and (request.source -> byte(request.token.span.start + 7)) == 108
@@ -915,6 +945,8 @@ resolvedFlowIntrinsicOpcode source: Text, prepared: ref semanticContext.Semantic
     prepared.callIndexByAst[globalAst] => callIndex
     callIndex >= 0 -> if {
         prepared.calls[callIndex] => call
+        call -> calls.isResolvedFileSyncAsync
+            -> if { asyncFileSyncOpcode() -> return }
         call.status == 0
             and (prepared.package -> calls.displayFunctionSymbol(prepared.modules, call.targetSourceModule, call.functionSymbol, prepared.standardLibrarySourceStart, prepared.standardLibrarySourceCount)) < -1
             -> if { true => selectedConsole! }
@@ -954,12 +986,14 @@ resolvedFlowIntrinsicOpcode source: Text, prepared: ref semanticContext.Semantic
                         targetToken.kind == grammar.tokenIdIdentifier()
                             -> if {
                                 IntrinsicNameRequest { source: source, token: targetToken } -> flowTargetIntrinsicOpcode => targetOpcode
+                                targetOpcode == asyncFileSyncOpcode() -> if { -1 -> return }
                                 targetOpcode -> return
                             }
                     }
             }
         }
     source -> flowIntrinsicOpcode(prepared.package.tokens, range.tokenStart, prepared.package.nodes[globalAst]) => flowOpcode
+    flowOpcode == asyncFileSyncOpcode() -> if { -1 -> return }
     flowOpcode
 }
 
@@ -1433,10 +1467,11 @@ lowerResolvedContextWithMode prepared: semanticContext.SemanticSnapshot, recursi
     [TypedIrNode; ~] => results!
     profileStopAfter == -1 -> if { results! -> return }
     prepared.package.sources -> len => sourceCount
+    typeIds.ownedStorageByType(recursiveTypes.types, recursiveTypes.fields, recursivePayloadEdges, recursiveResourceSeeds) => ownedStorageByType
     0 => sourceLowerIndex!
     sourceLowerIndex! < sourceCount and (profileSourceLimit < 0 or sourceLowerIndex! < profileSourceLimit)
         -> while {
-            sourceLowerIndex! -> lowerSource(parallelFunctions, profileFunctionLimit, prepared, recursiveTypes, inferred, frozenRecursiveSemanticTypes, recursiveTypeFlags, frozenFunctionResultLegacyIndexByAst, frozenFunctionResultRootAstByAst, frozenFunctionNodeStartsByAst, frozenFunctionNodeCountsByAst, frozenFunctionNodeIndices, frozenInferredIndexByAst, frozenNearestLegacyIndexByAst, frozenNearestCanonicalTypeByAst, frozenRecursiveTypeByAst, functionOwnerByAst!) => sourceResult
+            sourceLowerIndex! -> lowerSource(parallelFunctions, profileFunctionLimit, prepared, recursiveTypes, inferred, frozenRecursiveSemanticTypes, recursiveTypeFlags, frozenFunctionResultLegacyIndexByAst, frozenFunctionResultRootAstByAst, frozenFunctionNodeStartsByAst, frozenFunctionNodeCountsByAst, frozenFunctionNodeIndices, frozenInferredIndexByAst, frozenNearestLegacyIndexByAst, frozenNearestCanonicalTypeByAst, frozenRecursiveTypeByAst, functionOwnerByAst!, ownedStorageByType) => sourceResult
             results! -> len => sourceIrOffset
             0 => sourceNodeIndex!
             sourceNodeIndex! < (sourceResult.nodes -> len)
@@ -2412,10 +2447,17 @@ public coroutineTablesFromSources sources: ref [Text; ~], ranges: ref [analysis.
                     # C# snapshots every active lexical binding, including names
                     # used only by interpolation and owners needed by cleanup.
                     false => activeAtSuspension!
+                    definition.parent => definitionScope!
+                    # A qualified enum pattern may bind inside the arm's test.
+                    # The payload is visible throughout the corresponding arm.
+                    definition.kind == 29 and definitionScope! >= 0
+                        and ir[definitionScope!].kind == 8 and ir[definitionScope!].parent >= 0
+                        and ir[ir[definitionScope!].parent].kind == 19
+                        -> if { ir[definitionScope!].parent => definitionScope! }
                     definitionOwner! == point.functionIr -> if { point.awaitIr } else { -1 } => scopeAncestor!
                     scopeAncestor! >= 0 and scopeAncestor! < (ir -> len) and not activeAtSuspension!
                         -> while {
-                            scopeAncestor! == definition.parent -> if {
+                            scopeAncestor! == definitionScope! -> if {
                                 true => activeAtSuspension!
                             } else { ir[scopeAncestor!].parent => scopeAncestor! }
                         }

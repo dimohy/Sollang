@@ -1,13 +1,15 @@
 [CmdletBinding()]
 param(
     [string]$Stage2Compiler = "artifacts\example-tests\selfhost-stage2.exe",
-    [string]$RepositoryRoot = (Split-Path -Parent $PSScriptRoot)
+    [string]$RepositoryRoot = (Split-Path -Parent $PSScriptRoot),
+    [ValidateSet("windows", "linux")][string]$Platform = "windows"
 )
 
 $ErrorActionPreference = "Stop"
 Set-StrictMode -Version Latest
 . (Join-Path $PSScriptRoot "stage2-artifact-receipt.ps1")
 . (Join-Path $PSScriptRoot "browser-stage2-input-fingerprint.ps1")
+. (Join-Path $PSScriptRoot "selfhost-stage-inputs.ps1")
 
 $root = [System.IO.Path]::GetFullPath($RepositoryRoot)
 $stage2InputPath = if ([System.IO.Path]::IsPathRooted($Stage2Compiler)) {
@@ -39,7 +41,7 @@ $stage3Path = Join-Path `
     ([System.IO.Path]::GetDirectoryName($stage2Path)) `
     ($stage3FileName + [System.IO.Path]::GetExtension($stage2Path))
 & (Join-Path $PSScriptRoot "verify-selfhost-stage3-artifacts.ps1") `
-    -Platform windows `
+    -Platform $Platform `
     -Stage3Path $stage3Path `
     -RepositoryRoot $root
 
@@ -61,7 +63,8 @@ $currentInputFingerprint = Get-BrowserStage2InputFingerprint `
     -BuildScriptPath $buildScriptPath `
     -LlvmAsPath $llvmAsPath `
     -ClangPath $clangPath `
-    -WasmLdPath $wasmLdPath
+    -WasmLdPath $wasmLdPath `
+    -StandardLibrarySources @(Get-SelfhostStandardLibrarySources -RepositoryRoot $root)
 $recordedInputFingerprint = [System.IO.File]::ReadAllText($inputFingerprintPath).Trim()
 if ($recordedInputFingerprint -cne $currentInputFingerprint) {
     throw "browser Stage2 input fingerprint is stale: expected $currentInputFingerprint, recorded $recordedInputFingerprint"

@@ -30,10 +30,6 @@ foreach ($path in $inputs) {
     $inputHashes[$relative] = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash
 }
 $compilerSha256 = (Get-FileHash -LiteralPath $compilerPath -Algorithm SHA256).Hash
-$compilerKind = (Resolve-VerificationCompilerInvocation -Compiler $compilerPath).Kind
-$releaseDescriptor = Get-VerificationSocketReleaseCall -CompilerKind $compilerKind -Operand '%descriptor'
-$releaseBuffer = Get-VerificationSocketReleaseCall -CompilerKind $compilerKind -Operand '%completed_buffer'
-$releaseState = Get-VerificationSocketReleaseCall -CompilerKind $compilerKind -Operand '%state'
 if ($compilerSha256 -cne $ExpectedCompilerSha256.ToUpperInvariant()) { throw "W07 compiler hash mismatch: expected=$ExpectedCompilerSha256 actual=$compilerSha256" }
 [IO.Directory]::CreateDirectory($output) | Out-Null
 $exe = Join-Path $output 'w07.exe'; $llvm = $exe + '.ll'; $bitcode = Join-Path $output 'w07.bc'; $resultPath = Join-Path $output 'result.json'
@@ -80,7 +76,11 @@ try {
         }
         if ($callback.Success) {
             $body = $callback.Groups['body'].Value
-            $irAssertions.cancelCallbackTwoPhase = $body.Contains('br i1 %requesting, label %request, label %inspect_final', [StringComparison]::Ordinal) -and $body.Contains('call void @sollang_platform_socket_completion_request_cancel_all', [StringComparison]::Ordinal) -and $body.Contains('call void @sollang_platform_socket_completion_close', [StringComparison]::Ordinal) -and $body.IndexOf($releaseDescriptor, [StringComparison]::Ordinal) -gt $body.IndexOf('call void @sollang_platform_socket_completion_close', [StringComparison]::Ordinal)
+            $closeIndex = $body.IndexOf('call void @sollang_platform_socket_completion_close', [StringComparison]::Ordinal)
+            $descriptorRelease = Get-VerificationSocketReleaseIndex -Body $body -Operand '%descriptor'
+            $irAssertions.cancelCallbackTwoPhase = $closeIndex -ge 0 -and $descriptorRelease -gt $closeIndex -and
+                $body.Contains('br i1 %requesting, label %request, label %inspect_final', [StringComparison]::Ordinal) -and
+                $body.Contains('call void @sollang_platform_socket_completion_request_cancel_all', [StringComparison]::Ordinal)
         }
         if ($request.Success) {
             $body = $request.Groups['body'].Value
@@ -91,9 +91,9 @@ try {
         if ($close.Success) {
             $body = $close.Groups['body'].Value
             $joinIndex = $body.IndexOf('call i32 @WaitForSingleObject(ptr %waiter, i32 -1)', [StringComparison]::Ordinal)
-            $ownerFreeIndex = $body.IndexOf($releaseBuffer, [StringComparison]::Ordinal)
-            $stateFreeIndex = $body.IndexOf($releaseState, [StringComparison]::Ordinal)
-            $irAssertions.closeJoinsBeforeOwnerCleanup = $joinIndex -ge 0 -and $ownerFreeIndex -gt $joinIndex -and $stateFreeIndex -gt $ownerFreeIndex -and ([regex]::Matches($body, [regex]::Escape($releaseBuffer))).Count -eq 1
+            $ownerFreeIndex = Get-VerificationSocketReleaseIndex -Body $body -Operand '%completed_buffer'
+            $stateFreeIndex = Get-VerificationSocketReleaseIndex -Body $body -Operand '%state'
+            $irAssertions.closeJoinsBeforeOwnerCleanup = $joinIndex -ge 0 -and $ownerFreeIndex -gt $joinIndex -and $stateFreeIndex -gt $ownerFreeIndex
         }
         $irAssertions.payloadCopyFree = $dequeue.Success -and $dequeue.Groups['body'].Value -notmatch '@llvm\.(memcpy|memmove)'
         foreach ($entry in $irAssertions.GetEnumerator()) { if (($entry.Value -is [bool]) -and -not $entry.Value) { Add-Failure ("W07_IR_" + $entry.Key.ToUpperInvariant()) } }

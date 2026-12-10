@@ -5,10 +5,9 @@ param(
 
 $ErrorActionPreference = "Stop"
 function Test-UnreferencedSplitHelper {
-    param([string]$Name, [string]$SourceText, [string]$LlvmText)
-    $escaped = [regex]::Escape($Name)
-    return [regex]::Matches($SourceText, '\b' + $escaped + '\b').Count -eq 1 -and
-        [regex]::Matches($LlvmText, '@sollang_fn_sollang_compiler_llvm_text_' + $escaped + '\(').Count -eq 0
+    param([string]$Name, [string]$LlvmName, [string]$SourceText, [string]$LlvmText)
+    return [regex]::Matches($SourceText, '\b' + [regex]::Escape($Name) + '\b').Count -eq 1 -and
+        -not [regex]::IsMatch($LlvmText, '@' + [regex]::Escape($LlvmName) + '\b')
 }
 function Get-SplitContextStateParameters {
     param([string[]]$Parameters, [ValidateRange(0, 64)][int]$FollowingParameters)
@@ -17,19 +16,26 @@ function Get-SplitContextStateParameters {
 }
 function Get-SplitContextMaterializations {
     param([string]$LlvmText)
-    foreach ($function in [regex]::Matches($LlvmText, '(?ms)^define [^\r\n]+\([^\r\n]*\)[^{]*\{(?<body>.*?)^\}')) {
-        $body = $function.Groups['body'].Value
-        $calls = [regex]::Matches($body, '(?m)^\s*(?:%[A-Za-z0-9_]+ = )?call [^\r\n]*@sollang_fn_sollang_compiler_llvm_text_emitCore\((?<arguments>[^\r\n]*)\)')
-        if ($calls.Count -eq 0) { continue }
-        if ($calls.Count -ne 1) { throw 'Entry function must invoke emitCore exactly once.' }
-        $arguments = @($calls[0].Groups['arguments'].Value.Split(',') | ForEach-Object { $_.Trim() })
-        $pointers = @(Get-SplitContextStateParameters -Parameters $arguments -FollowingParameters 0)
+    $entry = [regex]::Match($LlvmText, '(?ms)^define [^\r\n]*@sollang_fn_sollang_compiler_llvm_text_emitCheckedProduct\([^\r\n]*\)[^{]*\{(?<body>.*?)^\}')
+    if (-not $entry.Success) { throw 'Generated LLVM omits the checked product entry.' }
+    $body = $entry.Groups['body'].Value
+    $calls = [regex]::Matches($body, '(?m)^\s*call [^\r\n]*@sollang_fn_sollang_compiler_llvm_text_emitPrepared(?<target>Windows|Linux|Wasm)ContextWithUnitStream\((?<arguments>[^\r\n]*)\)')
+    $targets = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    $owners = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    foreach ($call in $calls) {
+        [void]$targets.Add($call.Groups['target'].Value)
+        $arguments = @($call.Groups['arguments'].Value.Split(',') | ForEach-Object { $_.Trim() })
+        $pointers = @(Get-SplitContextStateParameters -Parameters $arguments -FollowingParameters 2)
         if ($pointers[0] -notmatch '^ptr (?<owner>%[A-Za-z0-9_]+)$') { throw 'Entry context argument is not a pointer.' }
-        $owner = [regex]::Escape($Matches.owner)
-        $allocations = [regex]::Matches($body, '(?m)^\s*(?<pointer>' + $owner + ') = alloca (?<type>%sollang\.struct\.[0-9]+), align [0-9]+\r?$')
-        if ($allocations.Count -ne 1) { throw 'Entry context must have exactly one owner in its own function.' }
-        $allocations[0]
+        [void]$owners.Add($Matches.owner)
     }
+    if ($targets.Count -ne 3 -or $owners.Count -ne 1) {
+        throw 'Windows, Linux, and Wasm must borrow the same checked-product context owner.'
+    }
+    $owner = [regex]::Escape(@($owners)[0])
+    $allocations = [regex]::Matches($body, '(?m)^\s*(?<pointer>' + $owner + ') = alloca (?<type>%sollang\.struct\.[0-9]+), align [0-9]+\r?$')
+    if ($allocations.Count -ne 1) { throw 'Entry context must have exactly one owner in its own function.' }
+    $allocations[0]
 }
 $repoRoot = Split-Path -Parent $PSScriptRoot
 $compiler = Join-Path $repoRoot "src/Sollang.Compiler/bin/Release/net11.0/Sollang.Compiler.dll"
@@ -91,8 +97,8 @@ $helperNames = foreach ($relativePath in $fragmentPaths) {
     }
 }
 $helperNames = @($helperNames | Sort-Object -Unique)
-if ($helperNames.Count -ne 549) {
-    throw "Expected 549 reachable stateful split helpers, found $($helperNames.Count). Update the ABI gate with the intentional split."
+if ($helperNames.Count -ne 605) {
+    throw "Expected 605 stateful split declarations, found $($helperNames.Count). Update the ABI gate with the intentional split."
 }
 $requiredStatefulHelpers = @(
     "boundedIntrinsicDictionaryTypeId"
@@ -143,8 +149,8 @@ $readonlyHelpers = foreach ($relativePath in $readonlyFragmentPaths) {
     }
 }
 $readonlyHelpers = @($readonlyHelpers | Sort-Object LlvmName -Unique)
-if ($readonlyHelpers.Count -ne 191) {
-    throw "Expected 191 readonly-context helpers, found $($readonlyHelpers.Count). Update the ABI gate with the intentional split."
+if ($readonlyHelpers.Count -ne 231) {
+    throw "Expected 231 readonly-context helpers, found $($readonlyHelpers.Count). Update the ABI gate with the intentional split."
 }
 $requiredDiagnosticReadonlyHelpers = @(
     "boundedDictionaryInitializerDiagnostics"
@@ -182,16 +188,24 @@ if (-not (Test-Path -LiteralPath $llvm -PathType Leaf)) {
     throw "Emitter split ABI LLVM was not produced: $llvm"
 }
 $llvmText = [IO.File]::ReadAllText($llvm)
+$llvmDefinitions = [Collections.Generic.Dictionary[string, object]]::new([StringComparer]::Ordinal)
+foreach ($definition in [regex]::Matches($llvmText, '(?m)^define [^\r\n]*@(?<name>sollang_fn_sollang_compiler_\w+)\((?<parameters>[^)]*)\)')) {
+    $llvmDefinitions.Add($definition.Groups['name'].Value, $definition)
+}
+$selfhostSourceText = [string]::Join("`n", @(Get-ChildItem -LiteralPath (Join-Path $repoRoot 'selfhost') -Recurse -File -Filter '*.slg' | ForEach-Object { [IO.File]::ReadAllText($_.FullName) }))
+$unreferencedReadonlyHelpers = [Collections.Generic.List[string]]::new()
 foreach ($helper in $readonlyHelpers) {
     $helperName = $helper.Name
     $llvmName = $helper.LlvmName
-    $escapedName = [regex]::Escape($llvmName)
-    $definition = [regex]::Match(
-        $llvmText,
-        "(?m)^define [^`r`n]*@$escapedName\((?<parameters>[^)]*)\)")
-    if (-not $definition.Success) {
+    if (-not $llvmDefinitions.ContainsKey($llvmName)) {
+        if ($helperName -notin $requiredDiagnosticReadonlyHelpers -and
+            (Test-UnreferencedSplitHelper -Name $helperName -LlvmName $llvmName -SourceText $selfhostSourceText -LlvmText $llvmText)) {
+            $unreferencedReadonlyHelpers.Add($helperName)
+            continue
+        }
         throw "Generated LLVM omits readonly-context helper '$helperName'."
     }
+    $definition = $llvmDefinitions[$llvmName]
     $parameters = @($definition.Groups["parameters"].Value.Split(",") | ForEach-Object { $_.Trim() })
     if ($parameters.Count -lt 1 -or $parameters[0] -notmatch '^ptr %') {
         throw "Readonly-context helper '$helperName' copies EmitContext by value: $($definition.Value)"
@@ -200,25 +214,21 @@ foreach ($helper in $readonlyHelpers) {
 
 $helperLlvmNames = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
 $unreferencedHelpers = [Collections.Generic.List[string]]::new()
-$selfhostSourceText = [string]::Join("`n", @(Get-ChildItem -LiteralPath (Join-Path $repoRoot 'selfhost') -Recurse -File -Filter '*.slg' | ForEach-Object { [IO.File]::ReadAllText($_.FullName) }))
 foreach ($helperName in $helperNames) {
     $llvmName = "sollang_fn_sollang_compiler_llvm_text_$helperName"
     $null = $helperLlvmNames.Add($llvmName)
-    $escapedName = [regex]::Escape($llvmName)
-    $definition = [regex]::Match(
-        $llvmText,
-        "(?m)^define [^`r`n]*@$escapedName\((?<parameters>[^)]*)\)")
-    if (-not $definition.Success) {
+    if (-not $llvmDefinitions.ContainsKey($llvmName)) {
         # The source inventory also includes unused declarations. Accept their
         # omission only when the name appears exactly once in all selfhost
         # source (its declaration); every referenced helper remains mandatory.
-        if (Test-UnreferencedSplitHelper -Name $helperName -SourceText $selfhostSourceText -LlvmText $llvmText) {
+        if (Test-UnreferencedSplitHelper -Name $helperName -LlvmName $llvmName -SourceText $selfhostSourceText -LlvmText $llvmText) {
             $unreferencedHelpers.Add($helperName)
             continue
         }
         throw "Generated LLVM omits split helper '$helperName'."
     }
 
+    $definition = $llvmDefinitions[$llvmName]
     $parameters = @($definition.Groups["parameters"].Value.Split(",") | ForEach-Object { $_.Trim() })
     $pointerParameters = @(Get-SplitContextStateParameters -Parameters $parameters -FollowingParameters $helperTrailingParameters[$helperName])
     if ($pointerParameters[0] -notmatch '^ptr %' -or $pointerParameters[1] -notmatch '^ptr %') {
@@ -228,22 +238,15 @@ foreach ($helperName in $helperNames) {
 
 $emitCore = [regex]::Match(
     $llvmText,
-    '(?ms)^define [^\r\n]*@sollang_fn_sollang_compiler_llvm_text_emitCore\((?<parameters>[^)]*)\)[^{]*\{(?<body>.*?)^\}')
+    '(?ms)^define [^\r\n]*@sollang_fn_sollang_compiler_llvm_text_emitCoreWithUnitStream\((?<parameters>[^)]*)\)[^{]*\{(?<body>.*?)^\}')
 if (-not $emitCore.Success) {
-    throw "Generated LLVM omits emitCore."
+    throw 'Generated LLVM omits emitCoreWithUnitStream.'
 }
 $emitCoreParameters = @($emitCore.Groups["parameters"].Value.Split(",") | ForEach-Object { $_.Trim() })
-if ($emitCoreParameters.Count -lt 2 `
-    -or $emitCoreParameters[-2] -notmatch '^ptr %' `
-    -or $emitCoreParameters[-1] -notmatch '^ptr %') {
-    throw "emitCore must borrow EmitContext and CoreEmitterState as its two trailing pointer parameters: $($emitCore.Value.Split("`n")[0])"
-}
-
-$coreAggregateAllocations = @([regex]::Matches(
-    $emitCore.Groups["body"].Value,
-    '(?m)^\s*(?<pointer>%ref_arg[0-9]+) = alloca (?<type>%sollang\.struct\.[0-9]+), align [0-9]+\r?$'))
-if ($coreAggregateAllocations.Count -ne 0) {
-    throw "emitCore must reuse its borrowed EmitContext/CoreEmitterState pointers without aggregate rematerialization; found $($coreAggregateAllocations.Count) aggregate reference slots."
+$corePointers = @(Get-SplitContextStateParameters -Parameters $emitCoreParameters -FollowingParameters 2)
+if ($corePointers[0] -notmatch '^ptr %' -or $corePointers[1] -notmatch '^ptr %' -or
+    $emitCoreParameters[-2] -notmatch '^i1 %' -or $emitCoreParameters[-1] -notmatch '^i1 %') {
+    throw 'emitCoreWithUnitStream must borrow context and state and receive both stream flags as scalar values.'
 }
 
 $stateFactory = [regex]::Match(
@@ -254,15 +257,34 @@ if (-not $stateFactory.Success) {
 }
 $stateType = $stateFactory.Groups["type"].Value
 
-$contextMaterializations = @(Get-SplitContextMaterializations -LlvmText $llvmText)
-if ($contextMaterializations.Count -ne 3) {
-    throw "Expected the Windows, Linux, and Wasm entry points to each materialize one EmitContext owner; found $($contextMaterializations.Count)."
+$contextOwner = Get-SplitContextMaterializations -LlvmText $llvmText
+$contextType = $contextOwner.Groups['type'].Value
+$borrowedTypePattern = [regex]::Escape($contextType) + '|' + [regex]::Escape($stateType)
+if ([regex]::IsMatch($emitCore.Groups['body'].Value, '(?m)^\s*%[A-Za-z0-9_]+ = alloca (?:' + $borrowedTypePattern + '),')) {
+    throw 'emitCoreWithUnitStream rematerializes its borrowed context or emitter state.'
 }
-$contextTypes = @($contextMaterializations | ForEach-Object { $_.Groups["type"].Value } | Sort-Object -Unique)
-if ($contextTypes.Count -ne 1) {
-    throw "Entry points disagree on the EmitContext LLVM type: $($contextTypes -join ', ')"
+$groupCalls = [regex]::Matches($emitCore.Groups['body'].Value, '(?m)^\s*call [^\r\n]*@sollang_fn_sollang_compiler_llvm_text_emitCoreFunctionGroupsWithEntry\((?<arguments>[^\r\n]*)\)')
+if ($groupCalls.Count -ne 1) { throw 'The common core must emit the prepared function groups once.' }
+$groupArguments = @($groupCalls[0].Groups['arguments'].Value.Split(',') | ForEach-Object { $_.Trim() })
+$groupPointers = @(Get-SplitContextStateParameters -Parameters $groupArguments -FollowingParameters 3)
+if ($groupPointers[0] -cne $corePointers[0] -or $groupPointers[1] -cne $corePointers[1]) {
+    throw 'Function group emission must receive the original context and state pointers.'
 }
-$contextType = $contextTypes[0]
+foreach ($platform in @('Windows', 'Linux', 'Wasm')) {
+    $wrapperName = 'sollang_fn_sollang_compiler_llvm_text_emitPrepared' + $platform + 'ContextWithUnitStream'
+    $wrapper = [regex]::Match($llvmText, '(?ms)^define [^\r\n]*@' + $wrapperName + '\((?<parameters>[^)]*)\)[^{]*\{(?<body>.*?)^\}')
+    if (-not $wrapper.Success) { throw "Generated LLVM omits $wrapperName." }
+    $parameters = @($wrapper.Groups['parameters'].Value.Split(',') | ForEach-Object { $_.Trim() })
+    $wrapperPointers = @(Get-SplitContextStateParameters -Parameters $parameters -FollowingParameters 2)
+    $coreCalls = [regex]::Matches($wrapper.Groups['body'].Value, '(?m)^\s*call [^\r\n]*@sollang_fn_sollang_compiler_llvm_text_emitCoreWithUnitStream\((?<arguments>[^\r\n]*)\)')
+    if ($coreCalls.Count -ne 1) { throw "$wrapperName must call the common core once." }
+    $arguments = @($coreCalls[0].Groups['arguments'].Value.Split(',') | ForEach-Object { $_.Trim() })
+    $forwardedPointers = @(Get-SplitContextStateParameters -Parameters $arguments -FollowingParameters 2)
+    if ($wrapperPointers[0] -notmatch '^ptr %' -or $wrapperPointers[1] -notmatch '^ptr %' -or
+        $forwardedPointers[0] -cne $wrapperPointers[0] -or $forwardedPointers[1] -cne $wrapperPointers[1]) {
+        throw "$wrapperName must forward the original context and state pointers to the core."
+    }
+}
 
 $helperNamePattern = [string]::Join(
     "|",
@@ -403,4 +425,4 @@ foreach ($typedResultQueryCall in $typedResultQueryCalls) {
     }
 }
 
-Write-Host "PASS LLVM emitter split ABI: source stateful helpers=$($helperNames.Count), emitted stateful helpers=$($helperNames.Count - $unreferencedHelpers.Count), unreferenced declarations=$($unreferencedHelpers.Count), readonly helpers=$($readonlyHelpers.Count), entry-context owners=3, core-state materializations=0, helper forwards=$forwardedCalls, typed-borrowed-tables=5, typed-com-calls=$($typedComCalls.Count), typed-shape-calls=$($typedShapeCalls.Count), typed-result-query-calls=$($typedResultQueryCalls.Count), per-call aggregate copies=0"
+Write-Host "PASS LLVM emitter split ABI: source stateful helpers=$($helperNames.Count), emitted stateful helpers=$($helperNames.Count - $unreferencedHelpers.Count), unreferenced stateful declarations=$($unreferencedHelpers.Count), source readonly helpers=$($readonlyHelpers.Count), emitted readonly helpers=$($readonlyHelpers.Count - $unreferencedReadonlyHelpers.Count), unreferenced readonly declarations=$($unreferencedReadonlyHelpers.Count), shared entry-context owners=1, target forwards=3, core-state materializations=0, helper forwards=$forwardedCalls, typed-borrowed-tables=5, typed-com-calls=$($typedComCalls.Count), typed-shape-calls=$($typedShapeCalls.Count), typed-result-query-calls=$($typedResultQueryCalls.Count), per-call aggregate copies=0"

@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Text;
 using Sollang.Compiler.Diagnostics;
 using Sollang.Compiler.Semantics;
+using Sollang.Compiler.Shared;
 using Sollang.Compiler.Syntax;
 
 namespace Sollang.Compiler.CodeGen;
@@ -60,6 +61,11 @@ internal sealed partial class LlvmEmitter
         EmitRet("i32", exit);
         EmitFunctionLine("}");
         EmitFunctionLine();
+        if (_platform is WindowsLlvmRuntimePlatform)
+        {
+            EmitFunctionLine(NativeRuntimePolicy.WindowsProcessEntryFunctions());
+            EmitFunctionLine();
+        }
     }
 
     private sealed record StatementContinuation(

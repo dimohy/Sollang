@@ -1,0 +1,61 @@
+import sollang.compiler.semantic.type_ids as typeIds
+import sollang.compiler.semantic.analysis as analysis
+import sys.process as process
+
+leaf symbol: Int, parameter: Bool -> typeIds.SemanticType {
+    parameter -> if { 3 } else { 1 } => origin
+    typeIds.SemanticType { kind: 1, origin: origin, module: 0, symbol: symbol, first: -1, second: -1, length: -1, lengthHash: 0, containsParameter: parameter, status: 0 }
+}
+
+field element: Int, next: Int, parameter: Bool -> typeIds.SemanticType {
+    typeIds.SemanticType { kind: 11, origin: -1, module: -1, symbol: -1, first: element, second: next, length: -1, lengthHash: 0, containsParameter: parameter, status: 0 }
+}
+
+product first: Int -> typeIds.SemanticType {
+    typeIds.SemanticType { kind: 10, origin: -1, module: -1, symbol: -1, first: first, second: -1, length: 2, lengthHash: 0, containsParameter: true, status: 0 }
+}
+
+observe chainFirst: Bool -> Unit uses Console, Process {
+    # Parameter0, UInt8, Int, tail, head, declared product, registry product.
+    [leaf(0, true), leaf(8, false), leaf(2, false), field(2, -1, false), field(0, 3, true), product(4), product(-1); ~] => types!
+    [typeIds.NominalField; ~] => fields!
+    [5, 6] -> each owner {
+        fields! -> push(typeIds.NominalField { ownerType: owner, sourceModule: -1, ownerSymbol: -1, fieldSymbol: -1, labelToken: -1, ordinal: 0, fieldType: 0, status: 0 })
+        fields! -> push(typeIds.NominalField { ownerType: owner, sourceModule: -1, ownerSymbol: -1, fieldSymbol: -1, labelToken: -1, ordinal: 1, fieldType: 2, status: 0 })
+    }
+    [Text; ~] => sources
+    sources -> analysis.analyze => package
+    [0,; ~] => templates
+    [1,; ~] => actuals
+    -1 => first!
+    -1 => second!
+    chainFirst -> if {
+        types! -> typeIds.specializeManyInto(templates, actuals, 5) => declared
+        declared.status != 0 -> if { process.exit(1) }
+        declared.root => first!
+        types! -> typeIds.specializeFieldsInto(fields!, package, templates, actuals, 6, 0, -1) => registered
+        registered.status != 0 -> if { process.exit(2) }
+        registered.root => second!
+    } else {
+        types! -> typeIds.specializeFieldsInto(fields!, package, templates, actuals, 6, 0, -1) => registered
+        registered.status != 0 -> if { process.exit(3) }
+        registered.root => first!
+        types! -> typeIds.specializeFieldsInto(fields!, package, templates, actuals, 5, 0, -1) => declared
+        declared.status != 0 -> if { process.exit(4) }
+        declared.root => second!
+    }
+    types![5].first != 4 or types![6].first != -1 or not types![5].containsParameter or not types![6].containsParameter
+        -> if { process.exit(5) }
+    0 => count!
+    types! -> each type {
+        type.kind == 10 and type.status == 0 and not type.containsParameter
+            -> if { count! + 1 => count! }
+    }
+    chainFirst -> if { "chain-first" } else { "registry-first" } => order
+    "$order:shared=$(first! == second!):products=$(count!)" -> println
+}
+
+main {
+    false -> observe
+    true -> observe
+}

@@ -3,6 +3,8 @@ param(
     [Parameter(Mandatory)][string]$LlvmPath,
     [ValidateRange(1, 1024)][int]$MinimumCallbackCount = 1,
     [switch]$RequireNominalTransfer,
+    [ValidatePattern('^sollang_[A-Za-z0-9_]+$')]
+    [string]$RequiredCapturedNominalCallee,
     [switch]$PassThru
 )
 
@@ -18,6 +20,11 @@ if ($callbacks.Count -lt $MinimumCallbackCount) {
 }
 
 $nominalTransferCount = 0
+$hasRequiredCapturedWorker = $false
+$requiredCallPattern = if ($RequiredCapturedNominalCallee) {
+    '(?m)^\s*%mapped = call %sollang\.struct\.[^ @\r\n]+ @' +
+        [regex]::Escape($RequiredCapturedNominalCallee) + '\('
+}
 foreach ($callback in $callbacks) {
     $body = $callback.Value
     $hasNominalInputAddress = $body -match '%input_address = getelementptr %sollang\.struct\.[^,\r\n]+, ptr %input, i64 %index' -or
@@ -29,11 +36,18 @@ foreach ($callback in $callbacks) {
     if ($hasNominalInputAddress -and $hasNominalInputLoad -and
         $hasNominalResultCall -and $hasNominalResultStore) {
         $nominalTransferCount += 1
+        if ($requiredCallPattern -and $body -cmatch $requiredCallPattern -and
+            $body -match '(?m)^\s*%capture_environment = load ptr,') {
+            $hasRequiredCapturedWorker = $true
+        }
     }
 }
 
 if ($RequireNominalTransfer -and $nominalTransferCount -lt 1) {
     throw "self-host LLVM contains no nominal-record input/result worker callback: $resolvedPath. Do not benchmark or promote this compiler; it silently serialized a recursively transferable parallel region."
+}
+if ($RequiredCapturedNominalCallee -and -not $hasRequiredCapturedWorker) {
+    throw "self-host LLVM contains no captured nominal worker callback to @${RequiredCapturedNominalCallee}: $resolvedPath"
 }
 
 $result = [pscustomobject]@{

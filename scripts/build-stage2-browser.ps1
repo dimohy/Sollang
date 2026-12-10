@@ -4,7 +4,8 @@ param(
     [switch]$ReuseCompilerArtifact,
     [string]$FocusedFixture = "",
     [switch]$AllowUnpromotedCandidate,
-    [string]$CandidateOutputDirectory = "artifacts\scratch\browser-focused"
+    [string]$CandidateOutputDirectory = "artifacts\scratch\browser-focused",
+    [string]$LinuxDistribution = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -13,8 +14,14 @@ $repoRoot = Split-Path -Parent $PSScriptRoot
 . (Join-Path $PSScriptRoot "stage2-artifact-receipt.ps1")
 . (Join-Path $PSScriptRoot "browser-stage2-input-fingerprint.ps1")
 . (Join-Path $PSScriptRoot "browser-output-scope.ps1")
-$stage2Path = (Resolve-Path (Join-Path $repoRoot $Stage2Compiler)).Path
+. (Join-Path $PSScriptRoot "selfhost-stage-inputs.ps1")
+$stage2Input = if ([System.IO.Path]::IsPathRooted($Stage2Compiler)) { $Stage2Compiler } else { Join-Path $repoRoot $Stage2Compiler }
+$stage2Path = (Resolve-Path -LiteralPath $stage2Input).Path
+$seedPlatform = if ($LinuxDistribution) { "linux" } else { "windows" }
 $manifestPath = Join-Path $repoRoot "selfhost\browser_driver.sources.txt"
+$canonicalSourceManifest = Join-Path $repoRoot "tests\Sollang.ExampleTests\Fixtures\selfhost-sollangc-driver.sources.txt"
+$stdlibRoot = Join-Path $repoRoot "stdlib"
+$standardLibrarySources = @(Get-SelfhostStandardLibrarySources -RepositoryRoot $repoRoot)
 $llvmRoot = Join-Path $repoRoot ".tools\llvm-22.1.8"
 $llvmAs = Join-Path $llvmRoot "bin\llvm-as.exe"
 $clang = Join-Path $llvmRoot "bin\clang.exe"
@@ -65,6 +72,16 @@ function Invoke-BrowserTool {
     }
 }
 
+function Convert-BrowserCompilerPathToWsl {
+    param([string]$Path)
+
+    $wslPath = & wsl.exe --distribution $LinuxDistribution --exec wslpath -a -u $Path
+    if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($wslPath)) {
+        throw "Cannot resolve browser compiler input in WSL: $Path"
+    }
+    return $wslPath.Trim()
+}
+
 $browserSources = Get-Content -LiteralPath $manifestPath |
     Where-Object { -not [string]::IsNullOrWhiteSpace($_) } |
     ForEach-Object { (Resolve-Path (Join-Path $repoRoot $_.Trim())).Path }
@@ -76,12 +93,14 @@ $candidateInputFingerprint = Get-BrowserStage2InputFingerprint `
     -BuildScriptPath $PSCommandPath `
     -LlvmAsPath $llvmAs `
     -ClangPath $clang `
-    -WasmLdPath $wasmLd
+    -WasmLdPath $wasmLd `
+    -StandardLibrarySources $standardLibrarySources
 
 & (Join-Path $PSScriptRoot "verify-source-manifest-closure.ps1") `
     -Manifest $manifestPath `
+    -SourcePath $standardLibrarySources `
+    -CanonicalManifest $canonicalSourceManifest `
     -RepositoryRoot $repoRoot
-Invoke-BrowserTool $stage2Path (@("format", "--check") + $browserSources) "browser compiler source format"
 if ($AllowUnpromotedCandidate) {
     Write-Host "[browser candidate] Focused fixture $FocusedFixture uses an explicit unpromoted compiler and scratch-only outputs."
 } else {
@@ -94,10 +113,26 @@ if ($AllowUnpromotedCandidate) {
         ([System.IO.Path]::GetDirectoryName($stage2Path)) `
         ($stage3FileName + [System.IO.Path]::GetExtension($stage2Path))
     & (Join-Path $PSScriptRoot "verify-selfhost-stage3-artifacts.ps1") `
-        -Platform windows `
+        -Platform $seedPlatform `
         -Stage3Path $stage3Path `
         -RepositoryRoot $repoRoot
 }
+
+$compilerCommand = $stage2Path
+$compilerLauncherArguments = @()
+$compilerSources = $browserSources
+$stdlibArgument = $stdlibRoot
+if ($LinuxDistribution) {
+    $compilerCommand = "wsl.exe"
+    $compilerLauncherArguments = @("--distribution", $LinuxDistribution, "--exec", (Convert-BrowserCompilerPathToWsl $stage2Path))
+    $wslRoot = Convert-BrowserCompilerPathToWsl $repoRoot
+    $stdlibArgument = "$wslRoot/stdlib"
+    $compilerSources = @($browserSources | ForEach-Object {
+        $relative = [System.IO.Path]::GetRelativePath($repoRoot, $_).Replace("\", "/")
+        "$wslRoot/$relative"
+    })
+}
+Invoke-BrowserTool $compilerCommand ($compilerLauncherArguments + @("format", "--check") + $compilerSources) "browser compiler source format"
 
 if ($ReuseCompilerArtifact) {
     $receiptCurrent = Test-Stage2ArtifactReceipt `
@@ -116,8 +151,8 @@ if ($ReuseCompilerArtifact) {
 } else {
     Write-Host "[browser 1/4] Emit the browser compiler with the verified Stage2 compiler."
     $process = Start-Process `
-        -FilePath $stage2Path `
-        -ArgumentList (@("wasm") + $browserSources) `
+        -FilePath $compilerCommand `
+        -ArgumentList ($compilerLauncherArguments + @("wasm-stdlib", $stdlibArgument, "--jobs", "8") + $compilerSources) `
         -RedirectStandardOutput $compilerLlvm `
         -RedirectStandardError $compilerError `
         -PassThru `
@@ -147,6 +182,7 @@ if ($ReuseCompilerArtifact) {
         "-c", $compilerLlvm,
         "-o", $compilerObject
     ) "browser compiler clang"
+    # The compiler's nested semantic passes require more stack than a standalone program.
     Invoke-BrowserTool $wasmLd @(
         "--no-entry",
         "--export=sollang_start",
@@ -154,6 +190,7 @@ if ($ReuseCompilerArtifact) {
         "--export-memory",
         "--allow-undefined",
         "--gc-sections",
+        "-z", "stack-size=1048576",
         $compilerObject,
         "-o", $compilerArtifact
     ) "browser compiler wasm-ld"
@@ -197,6 +234,14 @@ $regressionCases = @(
     @("examples\regression\1689-io-bounded-transactional-read-all.slg", "browser-stage2-bounded-transactional-read-all.ll", "examples\regression\expected\1689-io-bounded-transactional-read-all.stdout.txt"),
     @("examples\regression\575-multiplication-table.slg", "browser-stage2-println-call-order.ll", "examples\regression\expected\575-multiplication-table.stdout.txt"),
     @(
+        "tests\Sollang.ExampleTests\Fixtures\browser-stage2-standard-error.slg",
+        "browser-stage2-standard-error.ll",
+        "tests\Sollang.ExampleTests\Fixtures\browser-stage2-standard-error.stdout.txt",
+        "",
+        "",
+        "tests\Sollang.ExampleTests\Fixtures\browser-stage2-standard-error.stderr.txt"
+    ),
+    @(
         "tests\Sollang.ExampleTests\Fixtures\browser-stage2-read-int.slg",
         "browser-stage2-read-int.ll",
         "tests\Sollang.ExampleTests\Fixtures\browser-stage2-read-int.stdout.txt",
@@ -223,7 +268,7 @@ foreach ($case in $regressionCases) {
         (Join-Path $repoRoot $case[0]),
         $programLlvm
     )
-    if ($case.Count -gt 4) {
+    if ($case.Count -gt 4 -and -not [string]::IsNullOrWhiteSpace($case[4])) {
         $compilerArguments += "--source-manifest"
         $compilerArguments += (Join-Path $repoRoot $case[4])
     }
@@ -254,6 +299,9 @@ foreach ($case in $regressionCases) {
     if ($case.Count -gt 3 -and -not [string]::IsNullOrWhiteSpace($case[3])) {
         $verifyArguments += (Join-Path $repoRoot $case[3])
     }
+    if ($case.Count -gt 5) {
+        $verifyArguments += @("--expected-stderr", (Join-Path $repoRoot $case[5]))
+    }
     Invoke-BrowserTool $nodePath $verifyArguments "browser program execution $($case[0])"
 }
 
@@ -262,12 +310,12 @@ foreach ($diagnosticCase in @(
     @(
         "examples\regression\diagnostics\browser-interpolation-boundary.slg",
         "artifacts\browser-stage2-interpolation-diagnostic.txt",
-        "unknown interpolation binding 'dimohy는'"
+        'unknown binding ''dimohy는''; use ''$(dimohy)는'' to mark the interpolation boundary'
     ),
     @(
         "tests\Sollang.ExampleTests\Fixtures\browser-stage2-unknown-flow-target.slg",
         "artifacts\browser-stage2-unknown-flow-target-diagnostic.txt",
-        "unresolved call target 'println2'"
+        "unknown value-flow target 'println2'"
     ),
     @(
         "examples\regression\diagnostics\848-bare-println-expression.slg",
@@ -355,7 +403,8 @@ if (-not $ReuseCompilerArtifact) {
         -BuildScriptPath $PSCommandPath `
         -LlvmAsPath $llvmAs `
         -ClangPath $clang `
-        -WasmLdPath $wasmLd
+        -WasmLdPath $wasmLd `
+        -StandardLibrarySources @(Get-SelfhostStandardLibrarySources -RepositoryRoot $repoRoot)
     if ($currentInputFingerprint -cne $candidateInputFingerprint) {
         throw "browser compiler inputs changed during generation or regression verification; rerun the build"
     }

@@ -18,7 +18,8 @@ param(
     [Parameter(Mandatory)][string[]]$SourceEvidence,
     [Parameter(Mandatory)][string[]]$ValidatorEvidence,
     [Parameter(Mandatory)][string[]]$ConsumerEvidence,
-    [string]$RepositoryRoot = (Split-Path -Parent $PSScriptRoot)
+    [string]$RepositoryRoot = (Split-Path -Parent $PSScriptRoot),
+    [ValidatePattern('^[A-Za-z0-9][A-Za-z0-9_-]*$')][string]$EvidenceSubdirectory
 )
 
 $ErrorActionPreference = 'Stop'
@@ -27,6 +28,12 @@ Set-StrictMode -Version Latest
 $RepositoryRoot = [IO.Path]::GetFullPath($RepositoryRoot)
 $fingerprint = $InputFingerprint.ToUpperInvariant()
 $evidenceDirectory = Join-Path $RepositoryRoot "scripts\contracts\evidence\$DefectId"
+if ($EvidenceSubdirectory) {
+    $evidenceDirectory = Join-Path $evidenceDirectory $EvidenceSubdirectory
+    if (Test-Path -LiteralPath $evidenceDirectory) {
+        throw "Evidence subdirectory already exists: $evidenceDirectory"
+    }
+}
 [IO.Directory]::CreateDirectory($evidenceDirectory) | Out-Null
 
 function Write-Utf8Text {

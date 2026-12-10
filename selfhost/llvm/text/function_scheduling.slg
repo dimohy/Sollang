@@ -273,7 +273,7 @@ isSchedulingMutationIntrinsic node: typedIr.TypedIrNode, context: ref emitterCon
         or node.opcode == -229 or node.opcode == -241 or node.opcode == -242
         or node.opcode == -246 or node.opcode == -247 or node.opcode == -250
         or node.opcode == -251 or node.opcode == -252 or node.opcode == -254
-        or node.opcode == -255 or node.opcode == -257 or node.opcode == -271
+        or node.opcode == -255 or node.opcode == -257 or (node.opcode == -271 or node.opcode == -419)
         or node.opcode == -306 or node.opcode == -307
         or node.opcode == -321))
         or (node -> typedIr.isArrayExchangeIntrinsicCall)
@@ -405,6 +405,8 @@ prepareScopedExpressionOrder functionIndex: Int, functionEnd: Int, expressionSta
     [Bool; ~] => schedulingSuspensions!
     [Int; ~] => schedulingSuspensionIndices!
     [Int; ~] => schedulingSuspensionStatements!
+    [Int; ~] => schedulingSuspensionCaptureOwners!
+    [Int; ~] => schedulingSuspensionCaptureBindings!
     expressionStart => scheduledInit!
     scheduledInit! < functionEnd -> while {
         expressionScheduled! -> push(false)
@@ -420,6 +422,17 @@ prepareScopedExpressionOrder functionIndex: Int, functionEnd: Int, expressionSta
                 true => schedulingSuspensions![suspensionPoint.awaitIr - expressionStart]
                 schedulingSuspensionIndices! -> push(suspensionPoint.awaitIr)
                 schedulingSuspensionStatements! -> push(suspensionPoint.awaitIr -> schedulingStatementOwner(functionIndex, context))
+                expressionStart => captureBindingIndex!
+                captureBindingIndex! < functionEnd -> while {
+                    context.ir[captureBindingIndex!] => captureBinding
+                    (captureBinding -> typedIr.isAsyncExpressionBinding)
+                        and (suspensionPoint -> asyncPointHasBinding(captureBindingIndex!, context, state))
+                        -> if {
+                            schedulingSuspensionCaptureOwners! -> push(suspensionPoint.awaitIr)
+                            schedulingSuspensionCaptureBindings! -> push(captureBindingIndex!)
+                        }
+                    captureBindingIndex! + 1 => captureBindingIndex!
+                }
             }
     }
     # Control and logical containment are structural properties of the frozen
@@ -716,7 +729,7 @@ prepareScopedExpressionOrder functionIndex: Int, functionEnd: Int, expressionSta
                         }
                     scheduleReady! and (scheduleNode.kind == 9 or scheduleNode.kind == 6) and scheduleNode.opcode == -203 and scheduleNode.operand1 >= 0 and context.ir[scheduleNode.operand1].nextOperand >= expressionStart and context.ir[scheduleNode.operand1].nextOperand < functionEnd and not expressionScheduled![context.ir[scheduleNode.operand1].nextOperand - expressionStart]
                         -> if { false => scheduleReady! }
-                    scheduleReady! and ((scheduleNode.kind == 9 and (scheduleNode.opcode == -204 or scheduleNode.opcode == -213 or scheduleNode.opcode == -241 or scheduleNode.opcode == -242 or scheduleNode.opcode == -246 or scheduleNode.opcode == -247 or scheduleNode.opcode == -252 or scheduleNode.opcode == -255 or scheduleNode.opcode == -256 or scheduleNode.opcode == -257 or scheduleNode.opcode == -271)) or (scheduleNode -> typedIr.isSetIntrinsicCall) or (scheduleNode -> typedIr.isArrayExchangeIntrinsicCall) or (scheduleNode -> typedIr.isOwnedContainerTransform)) and scheduleNode.operand1 >= 0
+                    scheduleReady! and ((scheduleNode.kind == 9 and (scheduleNode.opcode == -204 or scheduleNode.opcode == -213 or scheduleNode.opcode == -241 or scheduleNode.opcode == -242 or scheduleNode.opcode == -246 or scheduleNode.opcode == -247 or scheduleNode.opcode == -252 or scheduleNode.opcode == -255 or scheduleNode.opcode == -256 or scheduleNode.opcode == -257 or (scheduleNode.opcode == -271 or scheduleNode.opcode == -419))) or (scheduleNode -> typedIr.isSetIntrinsicCall) or (scheduleNode -> typedIr.isArrayExchangeIntrinsicCall) or (scheduleNode -> typedIr.isOwnedContainerTransform)) and scheduleNode.operand1 >= 0
                         -> if {
                             scheduleNode.operand1 -> aggregateValueIndex(context, state) => schedulePushValue
                             schedulePushValue >= expressionStart and schedulePushValue < functionEnd and not expressionScheduled![schedulePushValue - expressionStart]
@@ -1103,6 +1116,21 @@ prepareScopedExpressionOrder functionIndex: Int, functionEnd: Int, expressionSta
                         and expressionScheduled![scheduleNode.operand0 - expressionStart]
                         -> if {
                             true => scheduleReady!
+                        }
+                    # A suspension stores its planned operand carriers. Finish
+                    # their producers before that store, including projections
+                    # whose children become ready on a later scheduling pass.
+                    # Keep this after immutable alias readiness relaxation.
+                    scheduleReady! and schedulingSuspensions![scheduleCandidate! - expressionStart]
+                        -> if {
+                            0 => captureDependencyCursor!
+                            captureDependencyCursor! < (schedulingSuspensionCaptureOwners! -> len) and scheduleReady!
+                                -> while {
+                                    schedulingSuspensionCaptureOwners![captureDependencyCursor!] == scheduleCandidate!
+                                        and not expressionScheduled![schedulingSuspensionCaptureBindings![captureDependencyCursor!] - expressionStart]
+                                        -> if { false => scheduleReady! }
+                                    captureDependencyCursor! + 1 => captureDependencyCursor!
+                                }
                         }
                     # Pure SSA values cannot be hoisted across an earlier
                     # suspension statement unless their storage is captured.

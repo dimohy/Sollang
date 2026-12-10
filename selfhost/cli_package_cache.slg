@@ -1,0 +1,271 @@
+namespace sollang.compiler.cli_package_cache
+
+import std.crypto.sha256 as sha
+import sys.directory as directory
+import sys.file as file
+import sys.path as path
+
+collectTreeFiles root: Text, relative: Text, style: path.Style, files: mut [path.Path; ~] -> Bool uses File {
+    Arena(0) => directoryStorage!
+    (relative -> len) == 0 -> if { root } else { "$root/$relative" }
+        -> materialize(directoryStorage!) => location
+    location -> path.fromText(style) -> directory.read -> when {
+        Err(_) { false }
+        Ok(entries) {
+            entries -> each entry {
+                entry.name -> pathText => name
+                Arena(0) => pathStorage!
+                (relative -> len) == 0 -> if { name } else { "$relative/$name" }
+                    -> materialize(pathStorage!) => child
+                entry.kind -> when {
+                    File { files -> push(child -> path.fromText(style)) }
+                    Directory {
+                        collectTreeFiles(root, child, style, files) -> unless { false -> return }
+                    }
+                    Symlink { false -> return }
+                    Other { false -> return }
+                }
+            }
+            true
+        }
+    }
+}
+
+# Compare UTF-16 ordinal order for valid UTF-8 filenames. Supplementary
+# scalars sort before BMP values starting at U+E000 in the C# cache format.
+ordinalNameByteRank value: UInt8 -> Int {
+    value == 238 -> if { 245 -> return }
+    value == 239 -> if { 246 -> return }
+    Int(value)
+}
+
+compareTreeNames left: Text, right: Text -> Int {
+    left -> len => leftLength
+    right -> len => rightLength
+    leftLength < rightLength -> if { leftLength } else { rightLength } => shared
+    UIntSize(0) => index!
+    index! < shared -> while {
+        (left -> byte(index!)) -> ordinalNameByteRank => leftRank
+        (right -> byte(index!)) -> ordinalNameByteRank => rightRank
+        leftRank != rightRank -> if { leftRank - rightRank -> return }
+        index! + 1 => index!
+    }
+    Int(leftLength) - Int(rightLength)
+}
+
+sortedTreeFiles files: ref [path.Path; ~] -> [Int; ~] {
+    [Int; ~] => order!
+    0..<(files -> len) -> each index {
+        order! -> push(index)
+        (order! -> len) - 1 => position!
+        files[index] -> pathText => name
+        position! > 0 -> while {
+            order![position! - 1] => previous
+            compareTreeNames(files[previous] -> pathText, name) <= 0
+                -> if { break }
+            previous => order![position!]
+            position! - 1 => position!
+        }
+        index => order![position!]
+    }
+    order!
+}
+
+hashLength hasher: mut sha.Hasher, length: UInt64 -> Unit {
+    [UInt8(0); 8] => bytes!
+    length => value!
+    0..<8 -> each index {
+        UInt8(value! % 256) => bytes![index]
+        value! / 256 => value!
+    }
+    hasher -> update(bytes!)
+}
+
+hashFile hasher: mut sha.Hasher, reader: file.File, chunk: mut [UInt8; ~] -> Bool uses File {
+    UInt64(0) => length!
+    true => reading!
+    reading! -> while {
+        reader -> readIntoAt(chunk, length!) -> when {
+            Err(_) { false -> return }
+            Ok(count) {
+                count == 0 -> if { false => reading! } else { length! + UInt64(count) => length! }
+            }
+        }
+    }
+    hasher -> hashLength(length!)
+    UInt64(0) => offset!
+    offset! < length! -> while {
+        reader -> readIntoAt(chunk, offset!) -> when {
+            Err(_) { false -> return }
+            Ok(count) {
+                count == 0 or UInt64(count) > length! - offset!
+                    -> if { false -> return }
+                count == UIntSize(chunk -> len) -> if { hasher -> update(chunk) } else {
+                    [UInt8; ~] => prefix!
+                    UIntSize(0) => index!
+                    index! < count -> while {
+                        prefix! -> push(chunk[Int(index!)])
+                        index! + 1 => index!
+                    }
+                    hasher -> update(prefix!)
+                }
+                offset! + UInt64(count) => offset!
+            }
+        }
+    }
+    true
+}
+
+public treeDigest root: Text, style: path.Style -> Result<[UInt8; 32], Text> uses File {
+    [path.Path; ~] => files!
+    collectTreeFiles(root, "", style, files!) -> unless {
+        Result<[UInt8; 32], Text>.Err("cannot read package source tree or it contains a link") -> return
+    }
+    files! -> sortedTreeFiles => order
+    sha.create() => hash!
+    [UInt8; ~] => buffer!
+    0..<65536 -> each { buffer! -> push(0) }
+    order -> each index {
+        files![index] -> pathText => name
+        Arena(0) => fileStorage!
+        "$root/$name" -> materialize(fileStorage!) => fullPath
+        [UInt8; ~] => nameBytes!
+        UIntSize(0) => nameOffset!
+        nameOffset! < (name -> len) -> while {
+            nameBytes! -> push(name -> byte(nameOffset!))
+            nameOffset! + 1 => nameOffset!
+        }
+        hash! -> hashLength(UInt64(nameBytes! -> len))
+        hash! -> update(nameBytes!)
+        fullPath -> file.openRead -> when {
+            Err(_) { Result<[UInt8; 32], Text>.Err("cannot open a package source file") -> return }
+            Ok(reader) {
+                hash! -> hashFile(reader, buffer!) -> unless {
+                    Result<[UInt8; 32], Text>.Err("cannot read a package source file") -> return
+                }
+            }
+        }
+    }
+    Result<[UInt8; 32], Text>.Ok(hash! -> finish)
+}
+
+hexDigit value: UInt8 -> UInt8 {
+    value < 10 -> if { 48 + value } else { 87 + value }
+}
+
+public hexDigest digest: [UInt8; 32], digits: Int, storage: mut Arena -> Text {
+    [UInt8; ~] => bytes!
+    0..<(digits / 2) -> each index {
+        bytes! -> push(hexDigit(digest[index] / 16))
+        bytes! -> push(hexDigit(digest[index] % 16))
+    }
+    bytes! -> file.borrowBytes => owner
+    owner -> slice(UIntSize(0), owner -> len) -> materialize(storage)
+}
+
+public locationDigest value: Text -> [UInt8; 32] {
+    [UInt8; ~] => bytes!
+    UIntSize(0) => index!
+    index! < (value -> len) -> while {
+        bytes! -> push(value -> byte(index!))
+        index! + 1 => index!
+    }
+    sha.create() => hash!
+    hash! -> update(bytes!)
+    hash! -> finish
+}
+
+public existingDirectory name: Text, style: path.Style -> Bool uses File {
+    name -> path.fromText(style) -> directory.readRawSnapshot => raw
+    not (raw.count == 0 and (raw.bytes -> len) == 1)
+}
+
+public createDirectory name: Text, style: path.Style -> Bool uses File {
+    name -> path.fromText(style) -> directory.create
+}
+
+public prepareCacheRoot stateDirectory: Text, cacheDirectory: Text, style: path.Style -> Bool uses File {
+    createDirectory(stateDirectory, style) and createDirectory(cacheDirectory, style)
+}
+
+public struct CheckBytes {
+    public data: [UInt8; ~]
+    public count: UIntSize
+}
+
+public readCheckBytes name: Text -> Result<CheckBytes, Text> uses File {
+    [UInt8; ~] => bytes!
+    0..<96 -> each { bytes! -> push(0) }
+    name -> file.openRead -> when {
+        Err(error) { Result<CheckBytes, Text>.Err(error) -> return }
+        Ok(reader) {
+            reader -> readIntoAt(bytes!, 0) -> when {
+                Err(error) { Result<CheckBytes, Text>.Err(error) -> return }
+                Ok(count) { count }
+            }
+        }
+    } => count
+    Result<CheckBytes, Text>.Ok(CheckBytes { data: bytes!, count: count })
+}
+
+public writeChecksum checksum: [UInt8; 32], name: Text -> Bool uses File {
+    Arena(0) => textStorage!
+    checksum -> hexDigest(64, textStorage!) => hex
+    [UInt8; ~] => bytes!
+    Arena(0) => valuePathStorage!
+    "sha256:$hex" -> materialize(valuePathStorage!) => value
+    UIntSize(0) => index!
+    index! < (value -> len) -> while {
+        bytes! -> push(value -> byte(index!))
+        index! + 1 => index!
+    }
+    bytes! -> push(10)
+    name -> file.openWrite -> when {
+        Err(_) { false }
+        Ok(writer) {
+            writer -> writeRangeAt(bytes!, 0, UIntSize(bytes! -> len), 0) -> when {
+                Err(_) { false }
+                Ok(count) { count == UIntSize(bytes! -> len) and (writer -> file.sync) }
+            }
+        }
+    }
+}
+
+public readCachedDigest directoryName: Text, checksumFile: Text, style: path.Style -> Result<[UInt8; 32], Text> uses File {
+    treeDigest(directoryName, style) -> when {
+        Err(error) { Result<[UInt8; 32], Text>.Err(error) }
+        Ok(digest) {
+            readCheckBytes(checksumFile) -> when {
+                Err(_) { Result<[UInt8; 32], Text>.Err("package cache has no recorded source checksum") -> return }
+                Ok(marker) {
+                    Arena(0) => checksumStorage!
+                    digest -> hexDigest(64, checksumStorage!) => hex
+                    Arena(0) => expectedPathStorage!
+                    "sha256:$hex" -> materialize(expectedPathStorage!) => expected
+                    expected -> len => length
+                    marker.count < length or marker.count == 96
+                        -> if { Result<[UInt8; 32], Text>.Err("cached package content changed") -> return }
+                    UIntSize(0) => offset!
+                    offset! < length -> while {
+                        marker.data[Int(offset!)] != (expected -> byte(offset!))
+                            -> if { Result<[UInt8; 32], Text>.Err("cached package content changed") -> return }
+                        offset! + 1 => offset!
+                    }
+                    offset! < marker.count -> while {
+                        marker.data[Int(offset!)] => current
+                        current != 10 and current != 13
+                            -> if { Result<[UInt8; 32], Text>.Err("cached package content changed") -> return }
+                        offset! + 1 => offset!
+                    }
+                }
+            }
+            Result<[UInt8; 32], Text>.Ok(digest)
+        }
+    }
+}
+
+public checksumText digest: [UInt8; 32], storage: mut Arena -> Text {
+    Arena(0) => hexStorage!
+    digest -> hexDigest(64, hexStorage!) => hex
+    "sha256:$hex" -> materialize(storage)
+}

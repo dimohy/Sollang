@@ -11,6 +11,7 @@ param(
 $ErrorActionPreference = "Stop"
 Set-StrictMode -Version Latest
 . (Join-Path $PSScriptRoot "stage2-artifact-receipt.ps1")
+. (Join-Path $PSScriptRoot "selfhost-stage-inputs.ps1")
 
 $RepositoryRoot = [System.IO.Path]::GetFullPath($RepositoryRoot)
 $Stage3Path = [System.IO.Path]::GetFullPath($Stage3Path)
@@ -56,15 +57,8 @@ if (-not (Test-Path -LiteralPath $inputReceiptPath -PathType Leaf)) {
     throw "$Platform Stage3 published input receipt is missing: $inputReceiptPath"
 }
 
-$manifestPaths = @(
-    (Join-Path $RepositoryRoot "tests\Sollang.ExampleTests\Fixtures\selfhost-sollangc-driver.sources.txt"),
-    (Join-Path $RepositoryRoot "tests\Sollang.ExampleTests\Fixtures\selfhost-compiler-runtime.sources.txt")
-)
-$sourcePaths = foreach ($manifestPath in $manifestPaths) {
-    Get-Content -LiteralPath $manifestPath |
-        Where-Object { -not [string]::IsNullOrWhiteSpace($_) } |
-        ForEach-Object { (Resolve-Path (Join-Path $RepositoryRoot $_.Trim())).Path }
-}
+$stageInputs = Get-SelfhostStageCompilationInputs -RepositoryRoot $RepositoryRoot -HostPlatform $Platform
+$sourcePaths = @($stageInputs.CompilerSources + $stageInputs.StandardLibrarySources)
 $hash = [System.Security.Cryptography.IncrementalHash]::CreateHash(
     [System.Security.Cryptography.HashAlgorithmName]::SHA256)
 foreach ($path in $sourcePaths) {

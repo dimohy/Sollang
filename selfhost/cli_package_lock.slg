@@ -208,6 +208,21 @@ public render packageManifests: [path.Path; ~], packageNames: [path.Path; ~], pa
 }
 
 public renderAt rootDirectory: Text, packageManifests: [path.Path; ~], packageNames: [path.Path; ~], packageVersions: [path.Path; ~], style: path.Style -> [UInt8; ~] uses File {
+    [project.PackageOrigin; ~] => origins
+    rootDirectory -> renderGraphAt(packageManifests, packageNames, packageVersions, origins, style)
+}
+
+appendEscaped bytes: mut [UInt8; ~], value: ref path.Path -> Unit {
+    UIntSize(0) => index!
+    index! < (value -> byteCount) -> while {
+        value -> byteAt(index!) => current
+        current == 34 or current == 92 -> if { bytes -> push(92) }
+        bytes -> push(current)
+        index! + 1 => index!
+    }
+}
+
+renderGraphAt rootDirectory: Text, packageManifests: [path.Path; ~], packageNames: [path.Path; ~], packageVersions: [path.Path; ~], origins: ref [project.PackageOrigin; ~], style: path.Style -> [UInt8; ~] uses File {
     [UInt8; ~] => bytes!
     bytes! -> appendLine("lock {")
     bytes! -> appendLine("    format: 2")
@@ -231,8 +246,18 @@ public renderAt rootDirectory: Text, packageManifests: [path.Path; ~], packageNa
         bytes! -> push(10)
         bytes! -> appendText("            source: ")
         bytes! -> push(34)
-        bytes! -> appendText("path:")
-        bytes! -> appendBytes(relative)
+        packageIndex < (origins -> len) and (origins[packageIndex].source -> byteCount) > 0 => hasSourceOrigin
+        hasSourceOrigin -> if {
+            bytes! -> appendEscaped(origins[packageIndex].source)
+            bytes! -> push(34)
+            bytes! -> push(10)
+            bytes! -> appendText("            checksum: ")
+            bytes! -> push(34)
+            bytes! -> appendEscaped(origins[packageIndex].checksum)
+        } else {
+            bytes! -> appendText("path:")
+            bytes! -> appendBytes(relative)
+        }
         bytes! -> push(34)
         bytes! -> push(10)
 
@@ -400,15 +425,22 @@ public requireSnapshot destination: ref path.Path, locked: Bool, diagnosticStora
 }
 
 public ensureAt rootDirectory: Text, packageManifests: [path.Path; ~], packageNames: [path.Path; ~], packageVersions: [path.Path; ~], locked: Bool, style: path.Style, diagnosticStorage: mut Arena -> LockResult uses File {
+    [project.PackageOrigin; ~] => origins
+    rootDirectory -> ensureGraphAt(packageManifests, packageNames, packageVersions, origins, locked, true, style, diagnosticStorage)
+}
+
+public ensureGraphAt rootDirectory: Text, packageManifests: [path.Path; ~], packageNames: [path.Path; ~], packageVersions: [path.Path; ~], origins: ref [project.PackageOrigin; ~], locked: Bool, writeMissing: Bool, style: path.Style, diagnosticStorage: mut Arena -> LockResult uses File {
     (packageManifests -> len) == 0 -> if {
         LockResult { status: 1, diagnostic: "" } -> return
     }
-    rootDirectory -> renderAt(packageManifests, packageNames, packageVersions, style) => expected
+    rootDirectory -> renderGraphAt(packageManifests, packageNames, packageVersions, origins, style) => expected
     rootDirectory -> destinationAt(style) => destination
     destination -> pathText => destinationText
     destinationText -> sameFile(expected) -> if {
         LockResult { status: 0, diagnostic: "" } -> return
     }
+    not locked and not writeMissing and not (destinationText -> fileExists)
+        -> if { LockResult { status: 0, diagnostic: "" } -> return }
     locked -> if {
         "package lock is missing or out of date: $destinationText; run 'sollang resolve' without --locked"
             -> materialize(diagnosticStorage) => diagnostic

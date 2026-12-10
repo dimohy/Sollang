@@ -220,7 +220,8 @@ function Get-NativeExactFixtureInputFingerprint {
     param(
         [Parameter(Mandatory)][string]$RepositoryRoot,
         [Parameter(Mandatory)][System.Collections.IDictionary]$Settings,
-        [Parameter(Mandatory)][string[]]$InputPath
+        [Parameter(Mandatory)][string[]]$InputPath,
+        [hashtable]$ArchivedInputPaths = @{}
     )
 
     $root = [System.IO.Path]::GetFullPath($RepositoryRoot)
@@ -264,7 +265,8 @@ function Get-NativeExactFixtureInputFingerprint {
             Add-FingerprintText "input"
             Add-FingerprintText $index.ToString([System.Globalization.CultureInfo]::InvariantCulture)
             Add-FingerprintText $relativePath
-            $hash.AppendData([System.IO.File]::ReadAllBytes($path))
+            $readPath = if ($ArchivedInputPaths.ContainsKey($path)) { $ArchivedInputPaths[$path] } else { $path }
+            $hash.AppendData([System.IO.File]::ReadAllBytes($readPath))
             $hash.AppendData([byte[]]@(0))
         }
 
@@ -362,6 +364,16 @@ function Get-NativeExactPhasePathRoot {
     if ($IsWindows -and -not [string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) {
         $external = [IO.Path]::TrimEndingDirectorySeparator([IO.Path]::GetFullPath((Join-Path $env:LOCALAPPDATA 'Sollang')))
         if ($FullPath.StartsWith($external + [IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase)) { return $external }
+        $externalItem = Get-Item -LiteralPath $external -Force -ErrorAction SilentlyContinue
+        if ($null -ne $externalItem -and ($externalItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -and
+            (Test-NativeExactPhaseArtifactRootLink $externalItem)) {
+            $target = $externalItem.ResolveLinkTarget($true)
+            $physicalRoot = [IO.Path]::TrimEndingDirectorySeparator($target.FullName)
+            if ($target.Name.Equals($externalItem.Name, [StringComparison]::OrdinalIgnoreCase) -and
+                $FullPath.StartsWith($physicalRoot + [IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase)) {
+                return $physicalRoot
+            }
+        }
     }
     return ''
 }

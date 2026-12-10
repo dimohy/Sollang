@@ -1,0 +1,179 @@
+import std.net as net
+import std.net.http as http
+import std.net.http.body as body
+import std.net.http.client as client
+import std.net.http.request as request
+import std.net.socket as socket
+
+listener: -> Result<socket.TcpListener, client.Error> uses Network {
+    socket.ListenOptions {
+        endpoint: net.loopback(0) -> unified
+        backlog: 4
+        reuseAddress: true
+    } -> listen -> when {
+        Err(error) { Result<socket.TcpListener, client.Error>.Err(client.Error.Socket(error)) }
+        Ok(value) { Result<socket.TcpListener, client.Error>.Ok(value) }
+    }
+}
+
+listenerEndpoint listener: ref socket.TcpListener -> Result<net.Endpoint, client.Error> uses Network {
+    listener -> localEndpoint -> when {
+        Err(error) { Result<net.Endpoint, client.Error>.Err(client.Error.Socket(error)) }
+        Ok(value) { Result<net.Endpoint, client.Error>.Ok(value) }
+    }
+}
+
+accept listener: ref socket.TcpListener -> Result<socket.TcpStream, client.Error> uses Network {
+    listener -> accept -> when {
+        Err(error) { Result<socket.TcpStream, client.Error>.Err(client.Error.Socket(error)) }
+        Ok(value) { Result<socket.TcpStream, client.Error>.Ok(value) }
+    }
+}
+
+readEnd peer: ref socket.TcpStream -> Result<Bool, client.Error> uses Network {
+    peer -> receive(1) -> when {
+        Err(error) { Result<Bool, client.Error>.Err(client.Error.Socket(error)) }
+        Ok(bytes) { Result<Bool, client.Error>.Ok((bytes -> len) == 0) }
+    }
+}
+
+responseParser: -> Result<http.Parser, client.Error> {
+    http.limits(512, 128, 16, 64, 256) -> when {
+        Err(error) { Result<http.Parser, client.Error>.Err(client.Error.Http(error)) }
+        Ok(limits) => limits -> http.parser -> when {
+            Err(error) { Result<http.Parser, client.Error>.Err(client.Error.Http(error)) }
+            Ok(parser) { Result<http.Parser, client.Error>.Ok(parser) }
+        }
+    }
+}
+
+bodyPolicy: -> Result<body.BodyPolicy, client.Error> {
+    body.BodyLimits {
+        maxEncodedBytes: 512
+        maxDecodedBytes: 512
+        maxChunkLineBytes: 64
+        maxTrailerBytes: 128
+        maxTrailerFields: 4
+    } -> policy -> when {
+        Err(error) { Result<body.BodyPolicy, client.Error>.Err(client.Error.Http(error)) }
+        Ok(policy) { Result<body.BodyPolicy, client.Error>.Ok(policy) }
+    }
+}
+
+send pool: mut client.Pool, endpoint: net.Endpoint, authority: Text -> Result<client.Exchange, client.Error> uses Network {
+    request.RequestLimits {
+        maxHeadBytes: 512
+        maxFieldCount: 8
+        maxFieldNameBytes: 64
+        maxFieldValueBytes: 256
+    } -> policy -> when {
+        Err(error) { Result<client.Exchange, client.Error>.Err(client.Error.Http(error)) -> return }
+        Ok(policy) { policy }
+    } => settings
+    settings -> request("GET", request.RequestTarget.Origin("/"), http.Version.Http11, authority, 0, request.ConnectionMode.Persistent)
+        -> when {
+            Err(error) { Result<client.Exchange, client.Error>.Err(client.Error.Http(error)) -> return }
+            Ok(value) { value }
+        } => writer
+    writer -> finish -> when {
+        Err(error) { Result<client.Exchange, client.Error>.Err(client.Error.Http(error)) -> return }
+        Ok(value) { value }
+    } => head
+    [UInt8; ~] => empty
+    pool -> send(endpoint, head, empty)
+}
+
+reply peer: ref socket.TcpStream, pending: move client.Exchange, responseText: Text -> Result<client.ResponseBody, client.Error> uses Network {
+    [UInt8; ~] => bytes!
+    bytes! -> reserve(512)
+    false => headComplete!
+    not headComplete! and (bytes! -> len) < 512 -> while {
+        peer -> receiveAppend(bytes!) -> when {
+            Err(error) { Result<client.ResponseBody, client.Error>.Err(client.Error.Socket(error)) -> return }
+            Ok(value) { value }
+        } => received
+        received > 0
+            -> unless { Result<client.ResponseBody, client.Error>.Err(client.Error.PeerClosed) -> return }
+        bytes! -> len => length
+        length >= 4 and bytes![length - 4] == 13 and bytes![length - 3] == 10
+            and bytes![length - 2] == 13 and bytes![length - 1] == 10 => headComplete!
+    }
+    headComplete! -> unless { Result<client.ResponseBody, client.Error>.Err(client.Error.InvalidBufferSize) -> return }
+    peer -> sendText(responseText) -> when {
+        Err(error) { Result<client.ResponseBody, client.Error>.Err(client.Error.Socket(error)) -> return }
+        Ok(value) { value }
+    } => sent
+    sent == (responseText -> len)
+        -> unless { Result<client.ResponseBody, client.Error>.Err(client.Error.PeerClosed) -> return }
+    pending -> receive? => response
+    response -> openBody
+}
+
+retainEmpty pool: mut client.Pool, peer: ref socket.TcpStream, pending: move client.Exchange -> Result<Bool, client.Error> uses Network {
+    reply(peer, pending, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")? => reader
+    reader -> finish? => outcome
+    Result<Bool, client.Error>.Ok(pool -> retain(outcome))
+}
+
+verify: -> Result<Bool, client.Error> uses Network {
+    responseParser()? => parser
+    bodyPolicy()? => framing
+    client.PoolOptions {
+        parser: parser
+        bodyPolicy: framing
+        maxHeadBytes: 512
+        bodyBufferBytes: 64
+        maxIdle: 2
+    } -> open? => pool!
+    listener()? => first
+    listener()? => second
+    first -> listenerEndpoint? => firstEndpoint
+    second -> listenerEndpoint? => secondEndpoint
+
+    send(pool!, firstEndpoint, "alpha.test")? => alpha
+    accept(first)? => alphaPeer
+    retainEmpty(pool!, alphaPeer, alpha)? => alphaRetained
+
+    send(pool!, secondEndpoint, "alpha.test")? => anotherEndpoint
+    accept(second)? => secondPeer
+    retainEmpty(pool!, secondPeer, anotherEndpoint)? => secondRetained
+
+    send(pool!, firstEndpoint, "beta.test")? => anotherAuthority
+    accept(first)? => betaPeer
+    retainEmpty(pool!, betaPeer, anotherAuthority)? => betaRetained
+    readEnd(alphaPeer)? => evicted
+    alphaRetained and secondRetained and betaRetained and evicted and (pool! -> idleCount) == 2
+        -> unless { Result<Bool, client.Error>.Ok(false) -> return }
+
+    send(pool!, secondEndpoint, "alpha.test")? => reused
+    reply(secondPeer, reused, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")? => closing
+    closing -> finish? => closed
+    not (pool! -> retain(closed)) and (pool! -> idleCount) == 1
+        -> unless { Result<Bool, client.Error>.Ok(false) -> return }
+
+    send(pool!, firstEndpoint, "beta.test")? => incomplete
+    reply(betaPeer, incomplete, "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\n")? => unfinished
+    unfinished -> finish -> when {
+        Err(error) => error -> when {
+            BodyNotComplete { true }
+            else { Result<Bool, client.Error>.Err(error) -> return }
+        }
+        Ok(_) { false }
+    } => incompleteRejected
+    incompleteRejected and (pool! -> idleCount) == 0
+        -> unless { Result<Bool, client.Error>.Ok(false) -> return }
+
+    send(pool!, firstEndpoint, "beta.test")? => fresh
+    accept(first)? => finalPeer
+    retainEmpty(pool!, finalPeer, fresh)? => finalRetained
+    pool! -> close
+    readEnd(finalPeer)? => ended
+    Result<Bool, client.Error>.Ok(finalRetained and ended)
+}
+
+main {
+    verify() -> when {
+        Ok(passed) => passed -> if { "http-client-pool=ok" -> println } else { "http-client-pool=failed" -> println }
+        Err(_) { "http-client-pool=error" -> println }
+    }
+}

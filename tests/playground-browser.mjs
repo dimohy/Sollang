@@ -75,7 +75,8 @@ try {
   const expectedSampleIds = [
     "hello", "main-block", "arithmetic", "input", "flow", "local-functions",
     "loop", "when", "each-repeat", "custom-block", "fold", "containers",
-    "immutable-containers", "compile-time-collections", "key-only-set", "struct",
+    "immutable-containers", "compile-time-collections", "deque-stack-queue",
+    "dictionary-map", "binary-heap", "key-only-set", "struct",
     "mutable-method", "enum", "traits-generics", "numeric-widths",
     "associated-types", "value-generics", "result-propagation", "async-await",
     "dynamic-trait", "effects", "readonly-references", "ownership",
@@ -99,6 +100,9 @@ try {
     containers: "count = 3, sum = 6",
     "immutable-containers": "immutable values count = 3, sum = 14",
     "compile-time-collections": "collection count = 5, sum = 15",
+    "deque-stack-queue": "stack top=30, popped=30,20, remaining=1\nqueue dequeued=100, remaining=1",
+    "dictionary-map": "alice=100, bob=200, charlie=300, count=3\naliceDuplicate=false\ncharlieAdded=true",
+    "binary-heap": "peek=50, order=50,30,20,10, remaining=0",
     "key-only-set": "first=true duplicate=false\nbefore=true removed=true total=10",
     struct: "Distance squared = 25",
     "mutable-method": "counter = 42",
@@ -370,6 +374,16 @@ try {
   await page.waitForFunction(() =>
     document.querySelector(".terminal pre")?.textContent?.includes("unterminated string literal")
   , undefined, { timeout: 120_000 });
+
+  await page.locator(".monaco-editor .view-lines").click();
+  await page.keyboard.press(process.platform === "darwin" ? "Meta+A" : "Control+A");
+  await page.keyboard.insertText('main {\n    "한" -> slice(1, 1) -> println\n}');
+  await page.getByRole("button", { name: /^Run/ }).click();
+  await page.waitForFunction(() =>
+    document.querySelector(".terminal pre")?.textContent?.trim()
+      === "browser program panic: main:text_slice_start_utf8_boundary"
+  , undefined, { timeout: 120_000 });
+  await page.locator(".result-error").waitFor();
 
   await page.locator(".monaco-editor .view-lines").click();
   await page.keyboard.press(process.platform === "darwin" ? "Meta+A" : "Control+A");

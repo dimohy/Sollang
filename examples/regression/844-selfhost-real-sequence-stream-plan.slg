@@ -49,30 +49,64 @@ main {
     "examples/regression/582-billion-sensor-alerts.slg" -> file.mapText => sensorOwner
     sensorOwner -> len => sensorLength
     sensorOwner -> slice(UIntSize(0), sensorLength) => sensor
-    [sensor, sequence; ~] => sensorSources
+    "stdlib/sys/io.slg" -> file.mapText => ioOwner
+    ioOwner -> len => ioLength
+    ioOwner -> slice(UIntSize(0), ioLength) => ioSource
+    "stdlib/sys/runtime/console.slg" -> file.mapText => consoleOwner
+    consoleOwner -> len => consoleLength
+    consoleOwner -> slice(UIntSize(0), consoleLength) => consoleSource
+    [sensor, sequence, ioSource, consoleSource; ~] => sensorSources
     [
     "examples/regression/582-billion-sensor-alerts.slg",
-    "stdlib/std/sequence.slg"; ~
+    "stdlib/std/sequence.slg",
+    "stdlib/sys/io.slg",
+    "stdlib/sys/runtime/console.slg"; ~
     ] => sensorPaths
     sensorSources -> semanticContext.prepare => sensorPrepared
     sensorPrepared.package -> libraryImports.load(sensorPaths, "windows-x64", path.nativeStyle()) => sensorLibraries
     sensorPrepared.package -> libraryImports.resolveQualified(sensorLibraries) => sensorLibraryCalls
     sensorPrepared -> typedIr.lowerContext => sensorIr!
     sensorIr! -> typedLibraryImports.projectLibraries(sensorPrepared, sensorLibraries, sensorLibraryCalls) => sensorLibraryDiagnostics
-    0 => compilerSlices!
     0 => unresolvedCalls!
     sensorIr! -> each sensorNode {
-        sensorNode.kind == 6 and (sensorNode.opcode == -275 or sensorNode.opcode == -276)
-            -> if { compilerSlices! + 1 => compilerSlices! }
         sensorNode.kind == 6
             and sensorNode.symbol == -1
             and sensorNode.targetModule == -1
             and sensorNode.opcode == -1
             -> if { unresolvedCalls! + 1 => unresolvedCalls! }
     }
-    "sensor compiler slices=$(compilerSlices!),unresolved calls=$(unresolvedCalls!)" -> println
     sensorPrepared -> expressionTypeIds.resolveContext => sensorResolved
     sensorPrepared -> streamIr.build(sensorIr!, sensorResolved) => sensorPlan
+    sensorPrepared.package.ranges[1] => sequenceRange
+    0 => compilerSlices!
+    sensorPlan.stages -> each stage {
+        stage.flags == 1 and stage.targetModule == 1
+            and stage.targetSymbol >= 0 and stage.targetSymbol < sequenceRange.symbolCount
+            and stage.argument0 >= 0 and stage.argument0 < (sensorIr! -> len)
+            -> if {
+                sensorPrepared.package.symbols[sequenceRange.symbolStart + stage.targetSymbol] => target
+                target.nameToken >= 0 -> if {
+                    sensorPrepared.package.tokens[sequenceRange.tokenStart + target.nameToken] => name
+                    name.span.start => start
+                    name.span.length == 4
+                        and (sequence -> byte(start)) == 116
+                        and (sequence -> byte(start + 1)) == 97
+                        and (sequence -> byte(start + 2)) == 107
+                        and (sequence -> byte(start + 3)) == 101
+                        -> if {
+                            sensorIr![stage.argument0] => argument
+                            argument.kind == 3 and argument.sourceModule == 0 and argument.astNode >= 0
+                                -> if {
+                                    sensorPrepared.package.ranges[0] => programRange
+                                    sensorPrepared.package.nodes[programRange.astStart + argument.astNode] => argumentSource
+                                    argumentSource.length == 1 and (sensor -> byte(argumentSource.start)) == 53
+                                        -> if { compilerSlices! + 1 => compilerSlices! }
+                                }
+                        }
+                }
+            }
+    }
+    "sensor compiler slices=$(compilerSlices!),unresolved calls=$(unresolvedCalls!)" -> println
     (sensorPlan.pipelines -> len) == 1 and (sensorPlan.stages -> len) == 4
         -> if {
             "sensor-plan=one-pipeline-four-stages" -> println

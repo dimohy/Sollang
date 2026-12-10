@@ -93,21 +93,23 @@ impl Information {
 }
 
 # Local order is preference order. Reserved versions and zero are ignored.
-public choose local: [UInt32], peer: [UInt32] -> Result<UInt32, errors.Error> {
-    0 => localIndex!
-    localIndex! < (local -> len) -> while {
-        local[localIndex!] => candidate
-        candidate != 0 and not (candidate -> isReserved)
-            -> if {
-                0 => peerIndex!
-                peerIndex! < (peer -> len) -> while {
-                    peer[peerIndex!] == candidate -> if {
-                        Result<UInt32, errors.Error>.Ok(candidate) -> return
+impl [UInt32] {
+    public choose: self, peer: [UInt32] -> Result<UInt32, errors.Error> {
+        0 => localIndex!
+        localIndex! < (self -> len) -> while {
+            self[localIndex!] => candidate
+            candidate != 0 and not (candidate -> isReserved)
+                -> if {
+                    0 => peerIndex!
+                    peerIndex! < (peer -> len) -> while {
+                        peer[peerIndex!] == candidate -> if {
+                            Result<UInt32, errors.Error>.Ok(candidate) -> return
+                        }
+                        peerIndex! + 1 => peerIndex!
                     }
-                    peerIndex! + 1 => peerIndex!
                 }
-            }
-        localIndex! + 1 => localIndex!
+            localIndex! + 1 => localIndex!
+        }
+        Result<UInt32, errors.Error>.Err(error(errors.versionNegotiationError()))
     }
-    Result<UInt32, errors.Error>.Err(error(errors.versionNegotiationError()))
 }

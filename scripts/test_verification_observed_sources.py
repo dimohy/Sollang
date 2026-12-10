@@ -26,6 +26,10 @@ class ObservedSourceTests(unittest.TestCase):
         cls.loaded = cls.folder / 'loaded.slg'
         cls.loaded.write_text('main { }\n', encoding='utf-8')
         cls.relative = cls.loaded.relative_to(ROOT).as_posix()
+        # Exercise input leases without consuming this machine's retained
+        # compiler inventory or private caches. Production path checks remain active.
+        cls.environment = dict(os.environ)
+        cls.environment['LOCALAPPDATA'] = str(cls.folder / 'local-app-data')
 
     def contract(self, name, order):
         source = self.folder / (name + '.slg')
@@ -53,7 +57,7 @@ class ObservedSourceTests(unittest.TestCase):
                 output = self.folder / ('invalid-output-' + str(index))
                 run = subprocess.run([sys.executable, str(RUNNER), '--mode', 'managed',
                                       '--contract', str(contract), '--output', str(output)],
-                                     cwd=ROOT, capture_output=True, text=True)
+                                     cwd=ROOT, capture_output=True, text=True, env=self.environment)
                 self.assertNotEqual(run.returncode, 0)
                 self.assertIn('OBSERVED_SOURCE_', run.stderr)
                 self.assertFalse(output.exists())
@@ -80,7 +84,7 @@ class ObservedSourceTests(unittest.TestCase):
         output = self.folder / 'actual-file-read-output'
         run = subprocess.run([sys.executable, str(RUNNER), '--mode', 'managed',
                               '--contract', str(contract), '--output', str(output)],
-                             cwd=ROOT, capture_output=True, text=True)
+                             cwd=ROOT, capture_output=True, text=True, env=self.environment)
         self.assertEqual(run.returncode, 0, run.stderr)
         record = json.loads((output / 'result.json').read_text(encoding='utf-8'))
         self.assertEqual(record['inputHashes'][str(self.loaded.resolve())], MODULE.sha(self.loaded))

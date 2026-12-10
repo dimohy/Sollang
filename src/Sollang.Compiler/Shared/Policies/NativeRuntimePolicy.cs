@@ -130,29 +130,336 @@ internal static class NativeRuntimePolicy
 
     public static string CpuFeatureDetectionFunction() =>
         """
+        define internal { i32, i32, i32, i32 } @sollang_x86_cpuid(i32 %leaf) alwaysinline {
+        entry:
+          %registers = call { i32, i32, i32, i32 } asm "xchgq %rbx, ${1:q}\0Acpuid\0Axchgq %rbx, ${1:q}", "={ax},=r,={cx},={dx},0,2"(i32 %leaf, i32 0)
+          ret { i32, i32, i32, i32 } %registers
+        }
+
+        define internal i64 @sollang_x86_feature_bit(i32 %register, i32 %cpuid_mask, i64 %feature) alwaysinline {
+        entry:
+          %masked = and i32 %register, %cpuid_mask
+          %present = icmp ne i32 %masked, 0
+          %result = select i1 %present, i64 %feature, i64 0
+          ret i64 %result
+        }
+
+        define internal i64 @sollang_x86_feature_mask(i32 %leaf1_ecx, i32 %leaf1_edx, i32 %leaf7_ebx, i32 %leaf7_ecx, i32 %xcr0) {
+        entry:
+          %sse2 = call i64 @sollang_x86_feature_bit(i32 %leaf1_edx, i32 67108864, i64 1)
+          %sse42 = call i64 @sollang_x86_feature_bit(i32 %leaf1_ecx, i32 1048576, i64 2)
+          %pclmulqdq = call i64 @sollang_x86_feature_bit(i32 %leaf1_ecx, i32 2, i64 4)
+          %aes = call i64 @sollang_x86_feature_bit(i32 %leaf1_ecx, i32 33554432, i64 8)
+          %sha = call i64 @sollang_x86_feature_bit(i32 %leaf7_ebx, i32 536870912, i64 16)
+          %bmi2 = call i64 @sollang_x86_feature_bit(i32 %leaf7_ebx, i32 256, i64 128)
+          %sse = or i64 %sse2, %sse42
+          %crypto1 = or i64 %pclmulqdq, %aes
+          %crypto = or i64 %crypto1, %sha
+          %base1 = or i64 %sse, %crypto
+          %base = or i64 %base1, %bmi2
+
+          ; AVX-family instructions require both CPU support and OS preservation of XMM/YMM.
+          %avx_cpu_flags = and i32 %leaf1_ecx, 402653184
+          %avx_cpu = icmp eq i32 %avx_cpu_flags, 402653184
+          %avx_os_state = and i32 %xcr0, 6
+          %avx_os = icmp eq i32 %avx_os_state, 6
+          %avx_usable = and i1 %avx_cpu, %avx_os
+          %avx2 = call i64 @sollang_x86_feature_bit(i32 %leaf7_ebx, i32 32, i64 64)
+          %vaes = call i64 @sollang_x86_feature_bit(i32 %leaf7_ecx, i32 512, i64 256)
+          %vpclmulqdq = call i64 @sollang_x86_feature_bit(i32 %leaf7_ecx, i32 1024, i64 512)
+          %avx_family1 = or i64 %avx2, 32
+          %avx_family2 = or i64 %vaes, %vpclmulqdq
+          %avx_family = or i64 %avx_family1, %avx_family2
+          %avx_mask = select i1 %avx_usable, i64 %avx_family, i64 0
+          %features = or i64 %base, %avx_mask
+          ret i64 %features
+        }
+
         define internal i64 @sollang_cpu_features_once() {
         entry:
           %cached = load atomic i64, ptr @sollang_cpu_features monotonic, align 8
           %initialized = icmp ne i64 %cached, -1
           br i1 %initialized, label %ready, label %detect
+
         detect:
-          %leaf1 = call { i32, i32, i32, i32 } asm "xchgq %rbx, ${1:q}\0Acpuid\0Axchgq %rbx, ${1:q}", "={ax},=r,={cx},={dx},0,2"(i32 1, i32 0)
+          %leaf0 = call { i32, i32, i32, i32 } @sollang_x86_cpuid(i32 0)
+          %max_leaf = extractvalue { i32, i32, i32, i32 } %leaf0, 0
+          %has_leaf1 = icmp uge i32 %max_leaf, 1
+          br i1 %has_leaf1, label %basic_features, label %publish
+
+        basic_features:
+          %leaf1 = call { i32, i32, i32, i32 } @sollang_x86_cpuid(i32 1)
           %leaf1_ecx = extractvalue { i32, i32, i32, i32 } %leaf1, 2
           %leaf1_edx = extractvalue { i32, i32, i32, i32 } %leaf1, 3
-          %sse2_bits = and i32 %leaf1_edx, 67108864
-          %has_sse2 = icmp ne i32 %sse2_bits, 0
-          %sse2_mask = select i1 %has_sse2, i64 1, i64 0
-          %aes_bits = and i32 %leaf1_ecx, 33554432
-          %has_aes = icmp ne i32 %aes_bits, 0
-          %aes_mask = select i1 %has_aes, i64 8, i64 0
-          %detected = or i64 %sse2_mask, %aes_mask
-          %installed = cmpxchg ptr @sollang_cpu_features, i64 -1, i64 %detected monotonic monotonic
+          %xgetbv_flag = and i32 %leaf1_ecx, 134217728
+          %has_xgetbv = icmp ne i32 %xgetbv_flag, 0
+          br i1 %has_xgetbv, label %extended_state, label %check_leaf7
+
+        extended_state:
+          %xcr0_result = call { i32, i32 } asm sideeffect "xgetbv", "={ax},={dx},{cx}"(i32 0)
+          %xcr0_low = extractvalue { i32, i32 } %xcr0_result, 0
+          br label %check_leaf7
+
+        check_leaf7:
+          %xcr0 = phi i32 [ 0, %basic_features ], [ %xcr0_low, %extended_state ]
+          %has_leaf7 = icmp uge i32 %max_leaf, 7
+          br i1 %has_leaf7, label %extended_features, label %classify
+
+        extended_features:
+          %leaf7 = call { i32, i32, i32, i32 } @sollang_x86_cpuid(i32 7)
+          %leaf7_ebx = extractvalue { i32, i32, i32, i32 } %leaf7, 1
+          %leaf7_ecx = extractvalue { i32, i32, i32, i32 } %leaf7, 2
+          br label %classify
+
+        classify:
+          %ebx = phi i32 [ 0, %check_leaf7 ], [ %leaf7_ebx, %extended_features ]
+          %ecx = phi i32 [ 0, %check_leaf7 ], [ %leaf7_ecx, %extended_features ]
+          %detected = call i64 @sollang_x86_feature_mask(i32 %leaf1_ecx, i32 %leaf1_edx, i32 %ebx, i32 %ecx, i32 %xcr0)
+          br label %publish
+
+        publish:
+          %mask = phi i64 [ 0, %detect ], [ %detected, %classify ]
+          %installed = cmpxchg ptr @sollang_cpu_features, i64 -1, i64 %mask monotonic monotonic
           %observed = extractvalue { i64, i1 } %installed, 0
           %won = extractvalue { i64, i1 } %installed, 1
-          %features = select i1 %won, i64 %detected, i64 %observed
+          %features = select i1 %won, i64 %mask, i64 %observed
           ret i64 %features
+
         ready:
           ret i64 %cached
+        }
+        """;
+
+    public static string LinuxArm64CpuFeatureDetectionFunction() =>
+        """
+        declare i64 @getauxval(i64)
+
+        define internal i64 @sollang_arm64_linux_feature_mask(i64 %hwcap) {
+        entry:
+          ; Linux AT_HWCAP bit numbers are independent of Sollang's feature registry.
+          %asimd = and i64 %hwcap, 2
+          %neon = shl i64 %asimd, 15
+          %aes = and i64 %hwcap, 8
+          %pmull = and i64 %hwcap, 16
+          %pmull_feature = shl i64 %pmull, 13
+          %sha2 = and i64 %hwcap, 64
+          %sha2_feature = shl i64 %sha2, 12
+          %crc32 = and i64 %hwcap, 128
+          %crc_feature = shl i64 %crc32, 12
+          %simd_aes = or i64 %neon, %aes
+          %pmull_sha = or i64 %pmull_feature, %sha2_feature
+          %crypto = or i64 %simd_aes, %pmull_sha
+          %features = or i64 %crypto, %crc_feature
+          ret i64 %features
+        }
+
+        define internal i64 @sollang_cpu_features_once() {
+        entry:
+          %cached = load atomic i64, ptr @sollang_cpu_features acquire, align 8
+          %initialized = icmp sge i64 %cached, 0
+          br i1 %initialized, label %ready, label %claim
+
+        claim:
+          ; -1 means uninitialized; -2 means the winning thread owns detection.
+          %claimed = cmpxchg ptr @sollang_cpu_features, i64 -1, i64 -2 acq_rel acquire
+          %owner = extractvalue { i64, i1 } %claimed, 1
+          br i1 %owner, label %detect, label %wait
+
+        detect:
+          %hwcap = call i64 @getauxval(i64 16)
+          %features = call i64 @sollang_arm64_linux_feature_mask(i64 %hwcap)
+          store atomic i64 %features, ptr @sollang_cpu_features release, align 8
+          ret i64 %features
+
+        wait:
+          %observed = load atomic i64, ptr @sollang_cpu_features acquire, align 8
+          %published = icmp sge i64 %observed, 0
+          br i1 %published, label %observed_ready, label %wait
+
+        observed_ready:
+          ret i64 %observed
+
+        ready:
+          ret i64 %cached
+        }
+        """;
+
+    public static string AesArm64BlockFunction() =>
+        """
+        declare <16 x i8> @llvm.aarch64.crypto.aese(<16 x i8>, <16 x i8>)
+        declare <16 x i8> @llvm.aarch64.crypto.aesmc(<16 x i8>)
+
+        define internal <16 x i8> @sollang_aes128_arm64_round(<16 x i8> %state, ptr %schedule, i64 %offset) alwaysinline #1 {
+        entry:
+          %key_address = getelementptr i8, ptr %schedule, i64 %offset
+          %key = load <16 x i8>, ptr %key_address, align 1
+          %substituted = call <16 x i8> @llvm.aarch64.crypto.aese(<16 x i8> %state, <16 x i8> %key)
+          %mixed = call <16 x i8> @llvm.aarch64.crypto.aesmc(<16 x i8> %substituted)
+          ret <16 x i8> %mixed
+        }
+
+        define internal void @sollang_aes128_arm64_encrypt_block(ptr %schedule, ptr %input, ptr %output) #1 {
+        entry:
+          ; AESE adds the round key before substitution and row shifting.
+          %block = load <16 x i8>, ptr %input, align 1
+          %r0 = call <16 x i8> @sollang_aes128_arm64_round(<16 x i8> %block, ptr %schedule, i64 0)
+          %r1 = call <16 x i8> @sollang_aes128_arm64_round(<16 x i8> %r0, ptr %schedule, i64 16)
+          %r2 = call <16 x i8> @sollang_aes128_arm64_round(<16 x i8> %r1, ptr %schedule, i64 32)
+          %r3 = call <16 x i8> @sollang_aes128_arm64_round(<16 x i8> %r2, ptr %schedule, i64 48)
+          %r4 = call <16 x i8> @sollang_aes128_arm64_round(<16 x i8> %r3, ptr %schedule, i64 64)
+          %r5 = call <16 x i8> @sollang_aes128_arm64_round(<16 x i8> %r4, ptr %schedule, i64 80)
+          %r6 = call <16 x i8> @sollang_aes128_arm64_round(<16 x i8> %r5, ptr %schedule, i64 96)
+          %r7 = call <16 x i8> @sollang_aes128_arm64_round(<16 x i8> %r6, ptr %schedule, i64 112)
+          %r8 = call <16 x i8> @sollang_aes128_arm64_round(<16 x i8> %r7, ptr %schedule, i64 128)
+          %key9_address = getelementptr i8, ptr %schedule, i64 144
+          %key9 = load <16 x i8>, ptr %key9_address, align 1
+          %r9 = call <16 x i8> @llvm.aarch64.crypto.aese(<16 x i8> %r8, <16 x i8> %key9)
+          %key10_address = getelementptr i8, ptr %schedule, i64 160
+          %key10 = load <16 x i8>, ptr %key10_address, align 1
+          %ciphertext = xor <16 x i8> %r9, %key10
+          store <16 x i8> %ciphertext, ptr %output, align 1
+          ret void
+        }
+        """;
+
+    public static string GHashX64Function() =>
+        """
+        declare <16 x i8> @llvm.bitreverse.v16i8(<16 x i8>)
+        declare <2 x i64> @llvm.x86.pclmulqdq(<2 x i64>, <2 x i64>, i8 immarg)
+
+        define internal void @sollang_ghash_clmul_block(ptr %left, ptr %right, ptr %result) #2 {
+        entry:
+          ; GHASH numbers the bits in each byte from the most significant bit.
+          %left_bytes = load <16 x i8>, ptr %left, align 1
+          %right_bytes = load <16 x i8>, ptr %right, align 1
+          %left_polynomial = call <16 x i8> @llvm.bitreverse.v16i8(<16 x i8> %left_bytes)
+          %right_polynomial = call <16 x i8> @llvm.bitreverse.v16i8(<16 x i8> %right_bytes)
+          %left_words = bitcast <16 x i8> %left_polynomial to <2 x i64>
+          %right_words = bitcast <16 x i8> %right_polynomial to <2 x i64>
+
+          ; Karatsuba: (L0+L1)(R0+R1) + L0*R0 + L1*R1 gives the middle term.
+          %low_words = call <2 x i64> @llvm.x86.pclmulqdq(<2 x i64> %left_words, <2 x i64> %right_words, i8 0)
+          %high_words = call <2 x i64> @llvm.x86.pclmulqdq(<2 x i64> %left_words, <2 x i64> %right_words, i8 17)
+          %left_swap = shufflevector <2 x i64> %left_words, <2 x i64> poison, <2 x i32> <i32 1, i32 0>
+          %right_swap = shufflevector <2 x i64> %right_words, <2 x i64> poison, <2 x i32> <i32 1, i32 0>
+          %left_mix = xor <2 x i64> %left_words, %left_swap
+          %right_mix = xor <2 x i64> %right_words, %right_swap
+          %cross_words = call <2 x i64> @llvm.x86.pclmulqdq(<2 x i64> %left_mix, <2 x i64> %right_mix, i8 0)
+          %low = bitcast <2 x i64> %low_words to i128
+          %high = bitcast <2 x i64> %high_words to i128
+          %cross = bitcast <2 x i64> %cross_words to i128
+          %diagonal = xor i128 %low, %high
+          %middle = xor i128 %cross, %diagonal
+          %middle_low = shl i128 %middle, 64
+          %middle_high = lshr i128 %middle, 64
+          %product_low = xor i128 %low, %middle_low
+          %product_high = xor i128 %high, %middle_high
+
+          ; Fold with x^128 = x^7 + x^2 + x + 1. A second fold consumes the
+          ; at most seven overflow bits from the first fold.
+          %high_1 = shl i128 %product_high, 1
+          %high_2 = shl i128 %product_high, 2
+          %high_7 = shl i128 %product_high, 7
+          %fold_a = xor i128 %product_high, %high_1
+          %fold_b = xor i128 %high_2, %high_7
+          %fold = xor i128 %fold_a, %fold_b
+          %overflow_1 = lshr i128 %product_high, 127
+          %overflow_2 = lshr i128 %product_high, 126
+          %overflow_7 = lshr i128 %product_high, 121
+          %overflow_a = xor i128 %overflow_1, %overflow_2
+          %overflow = xor i128 %overflow_a, %overflow_7
+          %tail_1 = shl i128 %overflow, 1
+          %tail_2 = shl i128 %overflow, 2
+          %tail_7 = shl i128 %overflow, 7
+          %tail_a = xor i128 %overflow, %tail_1
+          %tail_b = xor i128 %tail_2, %tail_7
+          %tail = xor i128 %tail_a, %tail_b
+          %reduced_low = xor i128 %product_low, %fold
+          %reduced = xor i128 %reduced_low, %tail
+          %result_polynomial = bitcast i128 %reduced to <16 x i8>
+          %result_bytes = call <16 x i8> @llvm.bitreverse.v16i8(<16 x i8> %result_polynomial)
+          store <16 x i8> %result_bytes, ptr %result, align 1
+          ret void
+        }
+        """;
+
+    public static string Sha256X64Function() =>
+        """
+        declare <4 x i32> @llvm.bswap.v4i32(<4 x i32>)
+        declare <4 x i32> @llvm.x86.sha256rnds2(<4 x i32>, <4 x i32>, <4 x i32>)
+        declare <4 x i32> @llvm.x86.sha256msg1(<4 x i32>, <4 x i32>)
+        declare <4 x i32> @llvm.x86.sha256msg2(<4 x i32>, <4 x i32>)
+
+        define internal void @sollang_sha256_x64_compress(ptr %state, ptr %block, ptr %constants) #3 {
+        entry:
+          %state_efgh = getelementptr i64, ptr %state, i64 4
+          %abcd_wide = load <4 x i64>, ptr %state, align 1
+          %efgh_wide = load <4 x i64>, ptr %state_efgh, align 1
+          %abcd = trunc <4 x i64> %abcd_wide to <4 x i32>
+          %efgh = trunc <4 x i64> %efgh_wide to <4 x i32>
+
+          ; The SHA instructions pack the state as F,E,B,A and H,G,D,C.
+          %abef_initial = shufflevector <4 x i32> %abcd, <4 x i32> %efgh, <4 x i32> <i32 5, i32 4, i32 1, i32 0>
+          %cdgh_initial = shufflevector <4 x i32> %abcd, <4 x i32> %efgh, <4 x i32> <i32 7, i32 6, i32 3, i32 2>
+          %block1 = getelementptr i8, ptr %block, i64 16
+          %block2 = getelementptr i8, ptr %block, i64 32
+          %block3 = getelementptr i8, ptr %block, i64 48
+          %bytes0 = load <4 x i32>, ptr %block, align 1
+          %bytes1 = load <4 x i32>, ptr %block1, align 1
+          %bytes2 = load <4 x i32>, ptr %block2, align 1
+          %bytes3 = load <4 x i32>, ptr %block3, align 1
+          %input0 = call <4 x i32> @llvm.bswap.v4i32(<4 x i32> %bytes0)
+          %input1 = call <4 x i32> @llvm.bswap.v4i32(<4 x i32> %bytes1)
+          %input2 = call <4 x i32> @llvm.bswap.v4i32(<4 x i32> %bytes2)
+          %input3 = call <4 x i32> @llvm.bswap.v4i32(<4 x i32> %bytes3)
+          br label %rounds
+
+        rounds:
+          %group = phi i64 [ 0, %entry ], [ %next_group, %advance ]
+          %abef = phi <4 x i32> [ %abef_initial, %entry ], [ %abef_next, %advance ]
+          %cdgh = phi <4 x i32> [ %cdgh_initial, %entry ], [ %cdgh_next, %advance ]
+          %words0 = phi <4 x i32> [ %input0, %entry ], [ %words1, %advance ]
+          %words1 = phi <4 x i32> [ %input1, %entry ], [ %words2, %advance ]
+          %words2 = phi <4 x i32> [ %input2, %entry ], [ %words3, %advance ]
+          %words3 = phi <4 x i32> [ %input3, %entry ], [ %next_words, %advance ]
+          %constant_index = shl i64 %group, 2
+          %constant_ptr = getelementptr i64, ptr %constants, i64 %constant_index
+          %constant_values = load <4 x i64>, ptr %constant_ptr, align 1
+          %constant_words = trunc <4 x i64> %constant_values to <4 x i32>
+          %wk = add <4 x i32> %words0, %constant_words
+          %cdgh_next = call <4 x i32> @llvm.x86.sha256rnds2(<4 x i32> %cdgh, <4 x i32> %abef, <4 x i32> %wk)
+          %wk_upper = shufflevector <4 x i32> %wk, <4 x i32> poison, <4 x i32> <i32 2, i32 3, i32 2, i32 3>
+          %abef_next = call <4 x i32> @llvm.x86.sha256rnds2(<4 x i32> %abef, <4 x i32> %cdgh_next, <4 x i32> %wk_upper)
+          %next_group = add i64 %group, 1
+          %complete = icmp eq i64 %next_group, 16
+          br i1 %complete, label %finish, label %schedule
+
+        schedule:
+          %expand = icmp ult i64 %group, 12
+          br i1 %expand, label %expand_schedule, label %advance
+
+        expand_schedule:
+          ; MSG1 handles W[t-16] and sigma0(W[t-15]). MSG2 adds sigma1(W[t-2]).
+          %first_term = call <4 x i32> @llvm.x86.sha256msg1(<4 x i32> %words0, <4 x i32> %words1)
+          %second_term = shufflevector <4 x i32> %words2, <4 x i32> %words3, <4 x i32> <i32 1, i32 2, i32 3, i32 4>
+          %partial = add <4 x i32> %first_term, %second_term
+          %expanded_words = call <4 x i32> @llvm.x86.sha256msg2(<4 x i32> %partial, <4 x i32> %words3)
+          br label %advance
+
+        advance:
+          %next_words = phi <4 x i32> [ %expanded_words, %expand_schedule ], [ zeroinitializer, %schedule ]
+          br label %rounds
+
+        finish:
+          %abef_sum = add <4 x i32> %abef_next, %abef_initial
+          %cdgh_sum = add <4 x i32> %cdgh_next, %cdgh_initial
+          %abcd_result = shufflevector <4 x i32> %abef_sum, <4 x i32> %cdgh_sum, <4 x i32> <i32 3, i32 2, i32 7, i32 6>
+          %efgh_result = shufflevector <4 x i32> %abef_sum, <4 x i32> %cdgh_sum, <4 x i32> <i32 1, i32 0, i32 5, i32 4>
+          %abcd_store = zext <4 x i32> %abcd_result to <4 x i64>
+          %efgh_store = zext <4 x i32> %efgh_result to <4 x i64>
+          store <4 x i64> %abcd_store, ptr %state, align 1
+          store <4 x i64> %efgh_store, ptr %state_efgh, align 1
+          ret void
         }
         """;
 
@@ -271,6 +578,15 @@ internal static class NativeRuntimePolicy
         """;
 
     public static string WindowsEntryPoint() => WindowsLinkPolicy.EntryPointName;
+    public static string WindowsProcessEntryFunctions() =>
+        $$"""
+        define void @{{WindowsLinkPolicy.ProcessEntryPointName}}() noreturn {
+        entry:
+          %code = call i32 @{{WindowsLinkPolicy.EntryPointName}}()
+          call void @ExitProcess(i32 %code)
+          unreachable
+        }
+        """;
     public static string WindowsFloatingPointGlobal() => "@_fltused = global i32 0";
 
     public static string LegacyReadFunction() =>

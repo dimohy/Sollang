@@ -61,6 +61,12 @@ internal readonly record struct TargetContract(
             TargetFeature.Sse2,
             X86Optional,
             TargetFeature.None),
+        CompilationTarget.LinuxArm64 => new(
+            TargetArchitecture.Arm64,
+            CpuDispatchPolicy.RuntimeDetect,
+            TargetFeature.Neon,
+            TargetFeature.Aes | TargetFeature.Pmull | TargetFeature.Sha2 | TargetFeature.Crc,
+            TargetFeature.None),
         CompilationTarget.Wasm32Browser => new(
             TargetArchitecture.Wasm32,
             CpuDispatchPolicy.BaselineOnly,

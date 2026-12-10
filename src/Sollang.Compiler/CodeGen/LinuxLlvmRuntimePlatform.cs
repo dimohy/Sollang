@@ -3,9 +3,13 @@ using Sollang.Compiler.Shared;
 
 namespace Sollang.Compiler.CodeGen;
 
-internal sealed partial class LinuxLlvmRuntimePlatform : LlvmRuntimePlatform
+internal sealed partial class LinuxLlvmRuntimePlatform(TargetArchitecture architecture = TargetArchitecture.X86_64) : LlvmRuntimePlatform
 {
-    public override string TargetTriple => "x86_64-unknown-linux-gnu";
+    private bool IsArm64 => architecture == TargetArchitecture.Arm64;
+    private string StatSize => IsArm64 ? "128" : "144";
+    private string StatModeOffset => IsArm64 ? "16" : "24";
+
+    public override string TargetTriple => IsArm64 ? "aarch64-unknown-linux-gnu" : "x86_64-unknown-linux-gnu";
 
     public override string EntryPointName => "main";
 
@@ -175,7 +179,10 @@ internal sealed partial class LinuxLlvmRuntimePlatform : LlvmRuntimePlatform
         }
 
         functions.AppendLine(NativeRuntimePolicy.ComputeDirectOutputFunctions());
-        functions.AppendLine(NativeRuntimePolicy.ComputeLinuxFunctions());
+        var compute = NativeRuntimePolicy.ComputeLinuxFunctions();
+        functions.AppendLine(IsArm64
+            ? compute.Replace("@syscall(i64 202,", "@syscall(i64 98,", StringComparison.Ordinal)
+            : compute);
         functions.AppendLine(NativeRuntimePolicy.ComputeQueryFunctions());
     }
 
@@ -2369,7 +2376,7 @@ internal sealed partial class LinuxLlvmRuntimePlatform : LlvmRuntimePlatform
             }
             """);
 
-        functions.AppendLine("""
+        functions.AppendLine($$"""
             define internal i32 @sollang_platform_create_directory(ptr %path, i64 %len, i32 %style) #0 {
             entry:
               %style_ok = icmp eq i32 %style, 0
@@ -2390,10 +2397,10 @@ internal sealed partial class LinuxLlvmRuntimePlatform : LlvmRuntimePlatform
               br i1 %created_ok, label %success_free, label %inspect_existing
 
             inspect_existing:
-              %stat_buffer = alloca [144 x i8], align 8
+              %stat_buffer = alloca [{{StatSize}} x i8], align 8
               %stat_result = call i32 @stat(ptr %buffer, ptr %stat_buffer)
               %stat_ok = icmp eq i32 %stat_result, 0
-              %mode_ptr = getelementptr i8, ptr %stat_buffer, i64 24
+              %mode_ptr = getelementptr i8, ptr %stat_buffer, i64 {{StatModeOffset}}
               %mode = load i32, ptr %mode_ptr, align 4
               %type = and i32 %mode, 61440
               %is_directory = icmp eq i32 %type, 16384
@@ -2548,7 +2555,7 @@ internal sealed partial class LinuxLlvmRuntimePlatform : LlvmRuntimePlatform
             }
 
             """);
-        functions.AppendLine("""
+        functions.AppendLine($$"""
             define internal %sollang.path_query_result @sollang_platform_query_path(ptr %path, i64 %len, i32 %style) #0 {
             entry:
               %style_ok = icmp eq i32 %style, 0
@@ -2570,14 +2577,14 @@ internal sealed partial class LinuxLlvmRuntimePlatform : LlvmRuntimePlatform
               br i1 %canonical_ok, label %metadata, label %fail
 
             metadata:
-              %stat_buffer = alloca [144 x i8], align 8
+              %stat_buffer = alloca [{{StatSize}} x i8], align 8
               %stat_status = call i32 @stat(ptr %canonical, ptr %stat_buffer)
               %stat_ok = icmp eq i32 %stat_status, 0
               br i1 %stat_ok, label %success, label %canonical_fail
 
             success:
               %canonical_len = call i64 @strlen(ptr %canonical)
-              %mode_ptr = getelementptr i8, ptr %stat_buffer, i64 24
+              %mode_ptr = getelementptr i8, ptr %stat_buffer, i64 {{StatModeOffset}}
               %mode = load i32, ptr %mode_ptr, align 4
               %type = and i32 %mode, 61440
               %is_file = icmp eq i32 %type, 32768

@@ -1,12 +1,13 @@
 namespace sollang.compiler.semantic.storage_placement_uses
 
 import sollang.compiler.semantic.context as semanticContext
+import sollang.compiler.semantic.expression_type_ids as expressionTypes
 import sollang.compiler.semantic.storage_placement_source_index as sourceIndex
 import sollang.compiler.semantic.storage_placement_units as sourceUnits
 import sollang.compiler.semantic.storage_placement_literals as literals
 import sollang.compiler.semantic.type_ids as typeIds
 
-struct ReadonlyOwner { name: Text, frame: Int, kind: literals.Kind }
+struct ReadonlyOwner { name: Text, frame: Int, kind: literals.Kind, localRecord: Bool }
 
 isOwnerName nodeIndex: Int, owner: ReadonlyOwner, source: Text, prepared: ref semanticContext.SemanticSnapshot, sourceModule: Int -> Bool {
     nodeIndex < 0 -> if { false -> return }
@@ -97,6 +98,7 @@ firstTarget nodeIndex: Int, prepared: ref semanticContext.SemanticSnapshot, sour
 }
 
 readonlyTarget flowAst: Int, targetAst: Int, owner: ReadonlyOwner, source: Text, prepared: ref semanticContext.SemanticSnapshot, sourceModule: Int -> Bool {
+    owner.localRecord -> if { false -> return }
     targetAst < 0 -> if { false -> return }
     prepared.package.ranges[sourceModule] => range
     prepared.package.nodes[range.astStart + targetAst] => target
@@ -130,6 +132,7 @@ readOnly nodeIndex: Int, owner: ReadonlyOwner, source: Text, prepared: ref seman
             nodeIndex -> firstValueChild(prepared, sourceModule, indexed) => input
             input -> isOwnerName(owner, source, prepared, sourceModule)
                 -> if {
+                    owner.localRecord -> if { false -> return }
                     node.kind == 10 -> if {
                         nodeIndex -> firstTarget(prepared, sourceModule, indexed) => target
                         nodeIndex -> readonlyTarget(target, owner, source, prepared, sourceModule)
@@ -150,7 +153,7 @@ readOnly nodeIndex: Int, owner: ReadonlyOwner, source: Text, prepared: ref seman
         nodeIndex -> firstValueChild(prepared, sourceModule, indexed) => argument
         argument >= 0 and (argument -> isOwnerName(owner, source, prepared, sourceModule))
             and indexed.nextSibling[argument] < 0 -> if {
-                nodeIndex -> readonlyFunction(owner, prepared, sourceModule) -> return
+                not owner.localRecord and (nodeIndex -> readonlyFunction(owner, prepared, sourceModule)) -> return
             }
     }
     node.kind == 13 -> if {
@@ -216,6 +219,7 @@ readonlyInterpolation index: Int, owner: ReadonlyOwner, source: Text, prepared: 
     -1 => skipped!
     node.operand0 -> interpolationOwner(owner, source, prepared)
         -> if {
+            owner.localRecord -> if { false -> return }
             node.kind == 7 -> if { node.operand0 => skipped! }
             node.kind == 6 -> if {
                 source -> slice(node.callNameStart, node.callNameLength) => target
@@ -260,7 +264,7 @@ public readonlyPayload bindingAst: Int, kind: literals.Kind, source: Text, prepa
         or units.positionByAst[bindingAst] < 0 -> if { Error.InvalidSourceDomain -> Result<Bool, Error>.Err -> return }
     binding.flags % 2 == 1 -> if { false -> Result<Bool, Error>.Ok -> return }
     prepared.package.tokens[range.tokenStart + binding.payloadToken] => token
-    ReadonlyOwner { name: source -> slice(token.span.start, token.span.length), frame: units.frameByAst[bindingAst], kind: kind } => owner
+    ReadonlyOwner { name: source -> slice(token.span.start, token.span.length), frame: units.frameByAst[bindingAst], kind: kind, localRecord: false } => owner
     units.units -> each unit {
         unit.frameAst == owner.frame and unit.scopeAst == units.scopeByAst[bindingAst]
             and unit.position > units.positionByAst[bindingAst]
@@ -270,4 +274,89 @@ public readonlyPayload bindingAst: Int, kind: literals.Kind, source: Text, prepa
             }
     }
     true -> Result<Bool, Error>.Ok
+}
+
+readonlyRecordArgument argumentAst: Int, callAst: Int, elementType: Int, prepared: ref semanticContext.SemanticSnapshot, facts: ref expressionTypes.ExpressionTypeIdSet, sourceModule: Int -> Bool {
+    facts.callArguments -> each argument {
+        argument.status == 0 and argument.sourceModule == sourceModule
+            and argument.callAst == callAst and argument.argumentAst == argumentAst
+            and argument.parameterOrdinal > 0 and argument.expectedTypeId >= 0
+            -> if {
+                facts.types[argument.expectedTypeId] => slice
+                slice.kind != 2 or slice.first != elementType
+                    -> if { false -> return }
+                prepared.package.ranges[argument.targetSourceModule] => range
+                prepared.package.symbols[range.symbolStart + argument.parameterSymbol] => parameter
+                prepared.package.symbols[range.symbolStart + argument.functionSymbol] => function
+                parameter.flags % 4 != 0 or function.flags / 8 % 2 != 0
+                    or (function.kind != 7 and function.kind != 31)
+                    -> if { false -> return }
+                facts.expressions -> each result {
+                    result.sourceModule == sourceModule and result.astNode == callAst
+                        and result.status == 0 and result.typeId >= 0
+                        -> if {
+                            facts.types[result.typeId] => type
+                            type.kind == 1 and type.origin == 1 and type.symbol == 0 -> return
+                        }
+                }
+                false -> return
+            }
+    }
+    false
+}
+
+readonlyRecordFlow callAst: Int, owner: ReadonlyOwner, fieldName: Text, elementType: Int, source: Text, prepared: ref semanticContext.SemanticSnapshot, facts: ref expressionTypes.ExpressionTypeIdSet, sourceModule: Int, indexed: ref sourceIndex.SourceIndex -> Bool {
+    prepared.package.ranges[sourceModule] => range
+    indexed.firstChild[callAst] => child!
+    child! >= 0 -> while {
+        prepared.package.nodes[range.astStart + child!] => node
+        node.kind == 11 -> if {
+            indexed.firstChild[child!] => argument!
+            argument! >= 0 -> while {
+                argument! -> readOnly(owner, source, prepared, sourceModule, indexed)
+                    -> unless {
+                        prepared.package.nodes[range.astStart + argument!] => value
+                        value.kind != 36 or value.payloadToken < 0
+                            or not (indexed.firstChild[argument!] -> isOwnerName(owner, source, prepared, sourceModule))
+                            -> if { false -> return }
+                        prepared.package.tokens -> typeIds.memberNameToken(range.tokenStart, value.payloadToken, value.firstToken + value.tokenCount) => memberToken
+                        memberToken < 0 -> if { false -> return }
+                        prepared.package.tokens[range.tokenStart + memberToken] => name
+                        (source -> slice(name.span.start, name.span.length)) != fieldName
+                            or not (argument! -> readonlyRecordArgument(callAst, elementType, prepared, facts, sourceModule))
+                            -> if { false -> return }
+                    }
+                indexed.nextSibling[argument!] => argument!
+            }
+        } else {
+            child! -> readOnly(owner, source, prepared, sourceModule, indexed)
+                -> unless { false -> return }
+        }
+        indexed.nextSibling[child!] => child!
+    }
+    true
+}
+
+public readonlyRecordField bindingAst: Int, fieldName: Text, elementType: Int, source: Text, prepared: ref semanticContext.SemanticSnapshot, facts: ref expressionTypes.ExpressionTypeIdSet, sourceModule: Int, indexed: ref sourceIndex.SourceIndex, units: ref sourceUnits.UnitPlan -> Bool {
+    prepared.package.ranges[sourceModule] => range
+    prepared.package.nodes[range.astStart + bindingAst] => binding
+    prepared.package.tokens[range.tokenStart + binding.payloadToken] => name
+    units.frameByAst[bindingAst] => frame
+    ReadonlyOwner { name: source -> slice(name.span.start, name.span.length), frame: frame, kind: literals.Kind.StaticArray, localRecord: true } => owner
+    units.units -> each unit {
+        unit.frameAst == frame and unit.scopeAst == units.scopeByAst[bindingAst]
+            and unit.position > units.positionByAst[bindingAst]
+            -> if {
+                prepared.package.nodes[range.astStart + unit.astNode] => node
+                node.kind == 10 and node.flags / 524288 % 2 == 1 and not unit.isResult
+                    -> if {
+                        unit.astNode -> readonlyRecordFlow(owner, fieldName, elementType, source, prepared, facts, sourceModule, indexed)
+                            -> unless { false -> return }
+                    } else {
+                        unit.astNode -> readOnly(owner, source, prepared, sourceModule, indexed)
+                            -> unless { false -> return }
+                    }
+            }
+    }
+    true
 }

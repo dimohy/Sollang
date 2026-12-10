@@ -7,6 +7,8 @@ import sollang.compiler.llvm.codegen_cache_key_policy as plans
 import sollang.compiler.semantic.type_ids as typeIds
 import sollang.compiler.semantic.analysis as analysis
 import sollang.compiler.semantic.modules as modules
+import sollang.compiler.semantic.context as semanticContext
+import sollang.compiler.ir.module_artifact_types as artifactTypes
 import sys.file as file
 import sys.process as process
 
@@ -20,6 +22,36 @@ preparedRegistrySemantic context: ref emitterContext.EmitContext -> typeIds.Sema
     typeIds.SemanticTypeSet { types: types!, references: references!, fields: fields! }
 }
 
+# Observe the same private product-field view as capturePreparedCodegenTypeHash.
+# The emitted runtime arena stays unchanged; its intermediate products may not
+# carry the field rows needed by full metadata capture.
+preparedRegistryMetadataSemantic context: ref emitterContext.EmitContext, prepared: ref semanticContext.SemanticSnapshot -> Result<typeIds.SemanticTypeSet, Int> {
+    context -> preparedRegistrySemantic => semantic!
+    prepared.package -> artifactTypes.captureTypeDetails(semantic!) => details
+    [typeIds.SemanticType; ~] => types!
+    [Int; ~] => identities!
+    0..<(semantic!.types -> len) -> each index {
+        types! -> push(semantic!.types[index])
+        identities! -> push(index)
+    }
+    artifactTypes.ReboundTypeTable { types: types!, typeIds: identities!, status: details.status, details: details } => table
+    [typeIds.NominalField; ~] => retained!
+    semantic!.fields -> each field {
+        field.ownerType >= 0 and field.ownerType < (semantic!.types -> len)
+            and semantic!.types[field.ownerType].kind == 10
+            and (field.ownerType >= (prepared.semantic.types -> len)
+            or (prepared.semantic.types[field.ownerType] -> typeIds.vacantSemanticTypeSlot)) => newProduct
+        not newProduct -> if { retained! -> push(field) }
+    }
+    table -> artifactTypes.materializeProductFields(prepared.package, retained!, prepared.semantic.types) => materialized
+    materialized.status != 0 -> if {
+        Result<typeIds.SemanticTypeSet, Int>.Err(materialized.status) -> return
+    }
+    materialized.fields => fields
+    fields => semantic!.fields
+    Result<typeIds.SemanticTypeSet, Int>.Ok(semantic!)
+}
+
 preparedRegistryNames context: ref emitterContext.EmitContext, sourceModule: Int -> keys.TypeFieldContext {
     [modules.ModuleIdentity; ~] => identities!
     context.modules -> each module { identities! -> push(module) }
@@ -28,8 +60,7 @@ preparedRegistryNames context: ref emitterContext.EmitContext, sourceModule: Int
     keys.TypeFieldContext { identities: identities!, imports: imports!, sourceModule: sourceModule, ownerSymbol: -1 }
 }
 
-inspectCanonicalDeclaration context: ref emitterContext.EmitContext, package: ref analysis.PackageAnalysis, identity: typeIds.SemanticType, typeId: Int -> Int uses Console {
-    context -> preparedRegistrySemantic => semantic
+inspectCanonicalDeclaration context: ref emitterContext.EmitContext, package: ref analysis.PackageAnalysis, identity: typeIds.SemanticType, typeId: Int, semantic: ref typeIds.SemanticTypeSet -> Int uses Console {
     context -> preparedRegistryNames(identity.module) => names
     keys.TypeUniverseRecords { categories: [plans.KeyPart; ~], typeIds: [Int; ~], memberOrdinals: [Int; ~], fields: [keys.Field; ~] } => records!
     records! -> keys.appendDeclaredTypeUniverseRecordWithIdentity(names, package, semantic, typeId, identity, -1) -> when {
@@ -63,7 +94,7 @@ inspectCanonicalDeclaration context: ref emitterContext.EmitContext, package: re
     0
 }
 
-inspectPreparedRegistryContext context: ref emitterContext.EmitContext, package: ref analysis.PackageAnalysis, standardCount: Int -> Int uses Console {
+inspectPreparedRegistryContext context: ref emitterContext.EmitContext, package: ref analysis.PackageAnalysis, standardCount: Int, semantic: ref typeIds.SemanticTypeSet -> Int uses Console {
     context -> preparationIntegrityDiagnosticCount => failures
     failures > 0 -> if {
         context.typeRegistration -> when {
@@ -122,7 +153,7 @@ inspectPreparedRegistryContext context: ref emitterContext.EmitContext, package:
                 context.types[declaration.typeId] => runtime
                 runtime.origin == 1 and declaration.identity.origin != 1
                     -> if {
-                        context -> inspectCanonicalDeclaration(package, declaration.identity, declaration.typeId) => failure
+                        context -> inspectCanonicalDeclaration(package, declaration.identity, declaration.typeId, semantic) => failure
                         failure > 0 -> if { failure -> return }
                         canonical! + 1 => canonical!
                     }
@@ -130,7 +161,7 @@ inspectPreparedRegistryContext context: ref emitterContext.EmitContext, package:
             standardCount > 0 and canonical! != 1 -> if { 9 -> return }
             "used:$(seeds.used -> len)" -> println
             standardCount > 0 -> if {
-                context -> inspectRegisteredTypeUses(package, seeds) => useFailure
+                context -> inspectRegisteredTypeUses(package, seeds, semantic) => useFailure
                 useFailure > 0 -> if { useFailure -> return }
             }
         }
@@ -165,7 +196,12 @@ public inspectPreparedRegistry sources: move [Text; ~], standardCount: Int, univ
             }
         }
     }
-    universe -> if { context -> inspectPreparedUniverseContext(package) } else {
-        context -> inspectPreparedRegistryContext(package, standardCount)
+    request.sources -> semanticContext.prepareWithStandardLibrarySources(standardCount) => prepared
+    context -> preparedRegistryMetadataSemantic(prepared) -> when {
+        Err(_) { 24 -> return }
+        Ok(value) { value }
+    } => semantic
+    universe -> if { context -> inspectPreparedUniverseContext(package, semantic) } else {
+        context -> inspectPreparedRegistryContext(package, standardCount, semantic)
     }
 }

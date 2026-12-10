@@ -1,3 +1,4 @@
+import std.crypto.tls13_keys as tls13
 import std.net.quic.keys as initial
 import std.net.quic.traffic_keys as traffic
 
@@ -8,7 +9,7 @@ main {
     traffic.derive(initial.version1(), v1.clientSecret) => v1Client
     initial.deriveInitial(initial.version2(), connectionId()) => v2
     traffic.derive(initial.version2(), v2.serverSecret) => v2Server
-    traffic.nextSecret(v1.clientSecret) => updatedSecret
+    v1.clientSecret -> tls13.updateTrafficSecret => updatedSecret
     v1Client.protector.header -> mask([0; 16]) => v1Mask
     v2Server.protector.header -> mask([0; 16]) => v2Mask
     v1Mask[0] != v2Mask[0] or v1Mask[4] != v2Mask[4]

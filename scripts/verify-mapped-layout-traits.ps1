@@ -14,7 +14,9 @@ foreach ($tool in @('clang.exe', 'lld-link.exe', 'llvm-lib.exe')) {
 $output = Join-Path $root ('artifacts/scratch/1708-map-layout-' + [guid]::NewGuid().ToString('N'))
 [void][IO.Directory]::CreateDirectory($output)
 $typePath = Join-Path $root 'selfhost/semantic/type_ids.slg'
-$layoutPath = Join-Path $root 'selfhost/llvm/text/foundation.slg'
+$layoutPath = Join-Path $root 'selfhost/llvm/type_layouts.slg'
+$arithmeticPath = Join-Path $root 'selfhost/llvm/emitter/layout_arithmetic.slg'
+$signaturePolicyPath = Join-Path $root 'selfhost/semantic/generated/function_type_binding_policy.slg'
 $testPath = Join-Path $PSScriptRoot 'contracts/fixtures/1708-map-layout-traits.slg'
 $typeSource = [IO.File]::ReadAllText($typePath)
 $layoutSource = [IO.File]::ReadAllText($layoutPath)
@@ -22,11 +24,14 @@ $layoutSource = [IO.File]::ReadAllText($layoutPath)
 function Select-Declaration([string]$Source, [string]$Name) {
     # Canonical SLG puts each declaration's closing brace in column zero.
     # Select the real body; no algorithm is duplicated in the probe.
-    $matches = [regex]::Matches($Source, '(?ms)^(?:public )?(?:struct )?' + [regex]::Escape($Name) + '\b.*?^}')
+    $declarationStart = '(?m)^(?:public )?(?:struct )?' + [regex]::Escape($Name) + '\b'
+    $matches = [regex]::Matches($Source, $declarationStart + '(?:[^\r\n{]+=>[^\r\n]+|[^\r\n{]*\{[\s\S]*?^})')
     if ($matches.Count -ne 1) { throw "Expected one production declaration: $Name" }
     return $matches[0].Value.Replace('typeIds.SemanticType', 'SemanticType').Replace('typeIds.NominalField', 'NominalField')
 }
 $declarations = @(
+    'import sollang.compiler.llvm.emitter.layout_arithmetic as layoutArithmetic'
+    'import sollang.compiler.semantic.function_type_binding_policy as signaturePolicy'
     Select-Declaration $typeSource 'SemanticType'
     Select-Declaration $typeSource 'NominalField'
     Select-Declaration $typeSource 'PayloadEdge'
@@ -38,14 +43,17 @@ $declarations = @(
     Select-Declaration $layoutSource 'DictionaryEntryLayout'
     Select-Declaration $layoutSource 'dictionaryEntryLayout'
     Select-Declaration $layoutSource 'boundedDictionaryLayout'
+    Select-Declaration $layoutSource 'boundedArrayStorageLayout'
     Select-Declaration $typeSource 'classifyWithResources'
     Select-Declaration $layoutSource 'layoutsFor'
+    Select-Declaration $layoutSource 'layoutsForScope'
 )
 $source = Join-Path $output 'probe.slg'
 $executable = Join-Path $output 'probe.exe'
 [IO.File]::WriteAllText($source, ($declarations -join "`n`n") + "`n`n" + [IO.File]::ReadAllText($testPath))
 $compiler = Join-Path $root 'src/Sollang.Compiler/bin/Release/net11.0/Sollang.Compiler.dll'
-$build = Invoke-VerificationProcessCapture -FilePath 'dotnet' -ArgumentList @($compiler, 'build', $source, '-o', $executable, '--keep-temps', '--llvm', $llvmHome) -Description 'isolated mapped layout and traits' -TimeoutMilliseconds 30000
+$buildArguments = @($compiler, 'build', $source, $arithmeticPath, $signaturePolicyPath, '-o', $executable, '--keep-temps', '--llvm', $llvmHome)
+$build = Invoke-VerificationProcessCapture -FilePath 'dotnet' -ArgumentList $buildArguments -Description 'isolated mapped layout and traits' -TimeoutMilliseconds 30000
 [IO.File]::WriteAllText((Join-Path $output 'build.log'), $build.Stdout + $build.Stderr)
 if ($build.ExitCode -ne 0 -or $build.Stderr -match '\S') { throw "Map layout probe compilation failed: $($build.Stdout)$($build.Stderr)" }
 $run = Invoke-VerificationProcessCapture -FilePath $executable -ArgumentList @() -Description 'mapped layout and trait assertions' -TimeoutMilliseconds 10000
@@ -57,7 +65,7 @@ $record = [ordered]@{
     status = $(if ($passed) { 'passed' } else { 'failed' })
     exitCode = $run.ExitCode
     checks = 5
-    authority = @($typePath, $layoutPath)
+    authority = @($typePath, $layoutPath, $arithmeticPath, $signaturePolicyPath)
     extractedSourceSha256 = (Get-FileHash $source -Algorithm SHA256).Hash
     fixtureSha256 = (Get-FileHash $testPath -Algorithm SHA256).Hash
     outputSha256 = (Get-FileHash (Join-Path $output 'actual.txt') -Algorithm SHA256).Hash

@@ -761,7 +761,7 @@ activeSemanticDropTypes context: ref emitterContext.EmitContext, state: ref Core
     dropTypeActive!
 }
 
-emitCorePreambleFeatures context: ref emitterContext.EmitContext, profile: Bool, state: ref CoreEmitterState -> CorePreambleFeatures uses Console, Process {
+emitCorePreambleFeatures context: ref emitterContext.EmitContext, profile: Bool, emitEntry: Bool, state: ref CoreEmitterState -> CorePreambleFeatures uses Console, Process {
     profile -> if { "preamble start" -> runtime.eprintln }
     """
     @sollang_bool_true_bytes = private constant [4 x i8] c"true"
@@ -1287,7 +1287,7 @@ emitCorePreambleFeatures context: ref emitterContext.EmitContext, profile: Bool,
     }
     profile -> if { "preamble after product declarations" -> runtime.eprintln }
     profile -> if { "preamble before runtime" -> runtime.eprintln }
-    dropTypeActive -> emitCoreRuntimePreamble(state.intrinsicRuntimeModule, requiresEarlyTextType!, usesComputePool, usesAsyncRuntime, usesDirectoryTraversal, usesOwnedDropRuntime!, usesSourceText, usesStandardInputSourceText, usesText!, context, state) => runtimePreamble
+    dropTypeActive -> emitCoreRuntimePreamble(state.intrinsicRuntimeModule, requiresEarlyTextType!, usesComputePool, usesAsyncRuntime, usesDirectoryTraversal, usesOwnedDropRuntime!, usesSourceText, usesStandardInputSourceText, usesText!, emitEntry, context, state) => runtimePreamble
     profile -> if { "preamble after runtime" -> runtime.eprintln }
     runtimePreamble.usesArguments => usesArguments
     runtimePreamble.usesNativeInterop => usesNativeInterop
@@ -1757,6 +1757,8 @@ emitBodyScheduleDiagnostics state: ref CoreEmitterState -> Unit uses Console {
 
 # Keep prepared-emitter failures ahead of target headers and LLVM output.
 preparedEmitterDiagnosticCount context: ref emitterContext.EmitContext, state: ref CoreEmitterState -> Int uses Console {
+    context -> genericFileScalarDiagnosticCount => fileScalarCount
+    fileScalarCount > 0 -> if { fileScalarCount -> return }
     context -> unboundArrayRepeatDiagnosticCount(state) => repeatCount
     repeatCount > 0 -> if { repeatCount -> return }
     context -> preparationIntegrityDiagnosticCount => placementCount
@@ -1771,6 +1773,44 @@ preparedEmitterDiagnosticCount context: ref emitterContext.EmitContext, state: r
         scheduleCount -> return
     }
     context -> consumedEnumSubjectReadDiagnostics(state)
+}
+
+# The concrete binary read type is the payload of Result<Option<T>, Text>.
+# Async changes the scheduling of the call, not the payload type.
+genericFileScalarDiagnosticCount context: ref emitterContext.EmitContext -> Int uses Console {
+    0..<Int(context.ir -> len) -> each index {
+        context.ir[index] => call
+        call.kind != 6 and call.kind != 9 -> if { continue }
+        call.opcode == -317 or call.opcode == -319 => reading
+        not reading and call.opcode != -314 -> if { continue }
+        context -> isUnspecializedTemplateBody(index)
+            -> if { continue }
+        -1 => scalarType!
+        reading -> if {
+            call.typeId >= 0 -> if {
+                context.types[call.typeId] => result
+                result.kind == 7 and result.origin == 4 and result.symbol == 1 and result.first >= 0
+                    -> if {
+                        context.types[result.first] => option
+                        option.kind == 7 and option.origin == 4 and option.symbol == 0
+                            -> if { option.first => scalarType! }
+                    }
+            }
+        } else {
+            call.operand0 >= 0 -> if {
+                context.types -> typeIds.materializedReadTypeId(context.ir[call.operand0].typeId) => scalarType!
+            }
+        }
+        scalarType! < 0 -> if { continue }
+        context.types[scalarType!] => scalar
+        scalar.containsParameter -> if { continue }
+        scalar.kind == 1 and scalar.origin == 1
+            and (scalar.symbol == 23 or (scalar.symbol -> typeIds.isNumericBuiltinSymbol))
+            -> if { continue }
+        context -> diagnostics.emitGenericFileScalarTypeDiagnostic(reading, scalarType!)
+        1 -> return
+    }
+    0
 }
 
 # A source error must be reported before LLVM text and parallel callbacks.

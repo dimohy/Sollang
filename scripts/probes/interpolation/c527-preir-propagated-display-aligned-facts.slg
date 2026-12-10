@@ -1,3 +1,4 @@
+import sollang.compiler.ir.interpolation as interpolation
 import sollang.compiler.semantic.context as semanticContext
 import sollang.compiler.semantic.expression_type_ids as expressionTypeIds
 import sollang.compiler.semantic.interpolation_inference as interpolationInference
@@ -7,8 +8,19 @@ import sollang.compiler.semantic.type_ids as typeIds
 inspect source: Text, label: Text -> Unit uses Console {
     [Text; ~] => sources!
     sources! -> push(source)
-    sources! -> semanticContext.prepare => initialPrepared
-    initialPrepared -> expressionTypeIds.resolveCallContext => resolved
+    sources! -> semanticContext.prepare => initialPrepared!
+    # This observer inspects the flat interpolation projection before Typed IR.
+    source -> interpolation.lower => flatNodes
+    flatNodes -> len => flatCount
+    [interpolation.InterpolationSourceRange; ~] => flatRanges!
+    initialPrepared!.interpolationRanges -> each currentRange {
+        currentRange => flatRange!
+        flatCount => flatRange!.nodeCount
+        flatRanges! -> push(flatRange!)
+    }
+    flatRanges! => initialPrepared!.interpolationRanges
+    flatNodes => initialPrepared!.interpolations
+    initialPrepared! -> semanticContext.freeze -> expressionTypeIds.resolveCallContext => resolved
     resolved.prepared => prepared
     resolved.types => facts
     typeIds.enumPayloadEdges(facts.types, facts.references, prepared.package.ranges, prepared.package.symbols, facts.referenceIndexByTypeAst) => edges

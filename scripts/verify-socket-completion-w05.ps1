@@ -9,6 +9,7 @@ $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 $root = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
 . (Join-Path $PSScriptRoot 'verification-process.ps1')
+. (Join-Path $PSScriptRoot 'verification-compiler-build.ps1')
 $compilerPath = if ([IO.Path]::IsPathRooted($Compiler)) { [IO.Path]::GetFullPath($Compiler) } else { [IO.Path]::GetFullPath((Join-Path $root $Compiler)) }
 $output = if ([IO.Path]::IsPathRooted($OutputDirectory)) { [IO.Path]::GetFullPath($OutputDirectory) } else { [IO.Path]::GetFullPath((Join-Path $root $OutputDirectory)) }
 $fixture = Join-Path $root 'scripts/probes/socket-completion/w05-pending-reset.slg'
@@ -17,6 +18,8 @@ $schemaPath = Join-Path $root 'scripts/contracts/socket-completion-w05-result.sc
 $formatVerifier = Join-Path $root 'scripts/format-authoritative-slg.ps1'
 $closureVerifier = Join-Path $root 'scripts/verify-llvm-direct-call-closure.ps1'
 $inputs = @(
+    (Join-Path $PSScriptRoot 'verification-compiler-build.ps1'),
+    (Join-Path $PSScriptRoot 'contracts/verification-compiler-build.json'),
     $PSCommandPath, $schemaPath, $formatVerifier, $closureVerifier, $fixture, $expectedPath,
     (Join-Path $root 'stdlib/std/net/socket.slg'),
     (Join-Path $root 'stdlib/sys/runtime/socket.slg'),
@@ -37,7 +40,7 @@ if ($compilerSha256 -cne $ExpectedCompilerSha256.ToUpperInvariant()) { throw "W0
 
 [IO.Directory]::CreateDirectory($output) | Out-Null
 $exe = Join-Path $output 'w05.exe'
-$llvm = Join-Path $output 'w05.ll'
+$llvm = $exe + '.ll'
 $bitcode = Join-Path $output 'w05.bc'
 $resultPath = Join-Path $output 'result.json'
 foreach ($artifact in @($exe, $llvm, $bitcode, $resultPath)) {
@@ -63,11 +66,12 @@ $irAssertions = [ordered]@{
 }
 
 try {
-    $format = Invoke-VerificationProcessCapture -FilePath 'pwsh' -ArgumentList @('-NoProfile', '-File', $formatVerifier, '-Check', '-Source', $fixture) -WorkingDirectory $root -Description 'W05 authoritative format' -TimeoutMilliseconds 120000
+    $format = Invoke-VerificationProcessCapture -FilePath 'pwsh' -ArgumentList @('-NoProfile', '-File', $formatVerifier, '-Compiler', $compilerPath, '-Check', '-Source', $fixture) -WorkingDirectory $root -Description 'W05 authoritative format' -TimeoutMilliseconds 120000
     $formatExitCode = $format.ExitCode
     if ($formatExitCode -ne 0) { Add-Failure 'W05_FORMAT' }
 
-    $compile = Invoke-VerificationProcessCapture -FilePath 'dotnet' -ArgumentList @($compilerPath, 'build', $fixture, '-o', $exe, '--target', 'windows-x64', '--llvm', (Join-Path $root '.tools/llvm-22.1.8'), '-O0', '--keep-temps') -WorkingDirectory $root -Description 'W05 compile' -TimeoutMilliseconds 120000
+    $compile = Invoke-VerificationCompilerBuild -Compiler $compilerPath -Source $fixture -Output $exe `
+        -Target 'windows-x64' -WorkingDirectory $root -Description 'W05 compile'
     $compileExitCode = $compile.ExitCode
     $compileText = $compile.Stdout + "`n" + $compile.Stderr
     $compileDiagnosticsClean = [string]::IsNullOrWhiteSpace($compile.Stderr) -and -not [regex]::IsMatch($compileText, '(?im)^(warning|note|error)\b')

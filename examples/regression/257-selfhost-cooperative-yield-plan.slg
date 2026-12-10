@@ -1,4 +1,5 @@
 import sollang.compiler.ir.typed as typedIr
+import sollang.compiler.semantic.context as semanticContext
 
 main {
     [
@@ -24,8 +25,22 @@ main {
         """; ~
     ] => sources
 
-    sources -> typedIr.suspensions => points
-    sources -> typedIr.frameSlots => slots
+    sources -> semanticContext.prepare => prepared
+    prepared -> typedIr.coroutinePlanContext => plan
+    plan.points => points
+    prepared.package -> semanticContext.indexMutableBindingOwners => bindingOwners
+    [Int; ~] => owners!
+    plan.slots -> each slot {
+        slot.symbol >= 0 -> if {
+            prepared.package.ranges[slot.sourceModule].symbolStart + slot.symbol => symbol
+            bindingOwners[symbol]
+        } else { slot.symbol } => owner
+        false => known!
+        owners! -> each prior {
+            prior == owner -> if { true => known! }
+        }
+        not known! -> if { owners! -> push(owner) }
+    }
     0 => stateTotal!
     0 => yields!
     0 => awaits!
@@ -35,5 +50,5 @@ main {
             awaits! + 1 => awaits!
         }
     }
-    "suspensions=$(points -> len),states=$(stateTotal!),yields=$(yields!),awaits=$(awaits!),slots=$(slots -> len)" -> println
+    "suspensions=$(points -> len),states=$(stateTotal!),yields=$(yields!),awaits=$(awaits!),slots=$(owners! -> len)" -> println
 }

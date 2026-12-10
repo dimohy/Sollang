@@ -380,6 +380,7 @@ internal sealed record FlowTarget(
 {
     public int SourceLine { get; init; }
     public int SourceColumn { get; init; }
+    public bool PropagatesResult { get; init; }
 }
 
 internal enum BranchInputMode

@@ -1,6 +1,5 @@
 import sollang.compiler.semantic.context as semanticContext
 import sollang.compiler.semantic.expression_type_ids as expressionTypeIds
-import sollang.compiler.semantic.interpolation_inference as interpolationInference
 
 main {
     [
@@ -26,27 +25,42 @@ main {
     }
     """; ~
     ] => sources
-    sources -> semanticContext.prepare => prepared
-    prepared -> expressionTypeIds.resolveContext => resolved
-    0 => unresolvedFlowCallCount!
-    0 => indexedReceiverCount!
-    0 => nodeIndex!
-    nodeIndex! < (prepared.interpolations -> len)
-        -> while {
-            prepared.interpolations[nodeIndex!] => call
-            call.kind == 10 and call.operand0 >= 0 -> if {
-                unresolvedFlowCallCount! + 1 => unresolvedFlowCallCount!
-                prepared.interpolations[call.operand0] => receiver
-                receiver.kind == 7 -> if { indexedReceiverCount! + 1 => indexedReceiverCount! }
+    sources -> semanticContext.prepare -> expressionTypeIds.resolveCallContext => callContext
+    callContext.prepared => prepared
+    callContext.types => resolved
+    prepared.package -> semanticContext.indexFlowSourcesByAst => flowSources
+    0 => retainedFlowCallCount!
+    0 => receiverCount!
+    0 => preIrReceiverTypeCount!
+    prepared.calls -> each call {
+        call.status == 0 and call.sourceModule == 0 and call.targetSourceModule == 1 and call.functionSymbol >= 0
+            -> if {
+                prepared.package.ranges[call.targetSourceModule] => declarationRange
+                prepared.package.symbols[declarationRange.symbolStart + call.functionSymbol] => declaration
+                prepared.package.tokens[declarationRange.tokenStart + declaration.nameToken] => nameToken
+                prepared.package.sources[call.targetSourceModule] -> slice(nameToken.span.start, nameToken.span.length) => name
+                declaration.kind == 31 and name == "value" -> if {
+                    prepared.package.ranges[call.sourceModule] => sourceRange
+                    flowSources[sourceRange.astStart + call.callAst] => receiverAst
+                    receiverAst >= 0 -> if {
+                        retainedFlowCallCount! + 1 => retainedFlowCallCount!
+                        prepared.package.nodes[receiverAst] => receiver
+                        prepared.package.sources[call.sourceModule] -> slice(receiver.start, receiver.length) => spelling
+                        receiver.kind == 41 and spelling == "tokens[index]"
+                            -> if {
+                            receiverCount! + 1 => receiverCount!
+                            resolved.expressions -> each expression {
+                                expression.sourceModule == call.sourceModule
+                                    and expression.astNode == receiverAst - sourceRange.astStart
+                                    and expression.typeId >= 0 and expression.status == 0
+                                    -> if { preIrReceiverTypeCount! + 1 => preIrReceiverTypeCount! }
+                            }
+                        }
+                    }
+                }
             }
-            nodeIndex! + 1 => nodeIndex!
-        }
-    prepared -> interpolationInference.preIrFlowCallTargets(resolved) => semanticTargets
-    0 => semanticTargetCount!
-    semanticTargets -> each target {
-        target.status == 0 -> if { semanticTargetCount! + 1 => semanticTargetCount! }
     }
-    semanticTargetCount! -> println
-    unresolvedFlowCallCount! -> println
-    indexedReceiverCount! -> println
+    retainedFlowCallCount! -> println
+    receiverCount! -> println
+    preIrReceiverTypeCount! -> println
 }

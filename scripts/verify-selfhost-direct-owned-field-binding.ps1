@@ -3,6 +3,7 @@ param(
     [string]$CandidateCompiler = 'artifacts/incremental-selfhost/selfhost-stage1-host-o1.exe',
     [string]$GenerationRecord = '',
     [string]$SeedCompiler = 'artifacts/incremental-selfhost/selfhost-slg-seed.exe',
+    [string]$CompilerLinkBridgeProof = '',
     [string]$OutputDirectory = ''
 )
 
@@ -11,6 +12,7 @@ Set-StrictMode -Version Latest
 $root = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
 . (Join-Path $root 'scripts/verification-process.ps1')
 . (Join-Path $root 'scripts/compiler-emission-fingerprint.ps1')
+. (Join-Path $root 'scripts/selfhost-stage-inputs.ps1')
 
 function Resolve-RepositoryPath([string]$Path) {
     if ([IO.Path]::IsPathRooted($Path)) { return [IO.Path]::GetFullPath($Path) }
@@ -135,7 +137,37 @@ if (-not (Test-Path -LiteralPath $recordedLlvmPath -PathType Leaf) -or
 }
 
 $compilerSources = Resolve-SourceManifest $compilerManifestPath
-$runtimeSources = Resolve-SourceManifest $runtimeManifestPath
+$usesStdlibRoot = $generation.PSObject.Properties.Name -contains 'compilerSourceMode' -and
+    $generation.compilerSourceMode -ceq 'stdlib-root'
+$windowsLink = $null
+if ($usesStdlibRoot) {
+    if ([string]::IsNullOrWhiteSpace($CompilerLinkBridgeProof)) { throw 'C341 requires a verified Windows linker bridge' }
+    $managedLinkCompiler = Resolve-RepositoryPath ([string]$generation.managedCompilerPath)
+    if ((Hash $managedLinkCompiler) -cne $generation.managedCompilerSha256) {
+        throw 'C341 managed linker differs from the checked Stage1 compiler input'
+    }
+    . (Join-Path $PSScriptRoot 'selfhost-windows-llvm-link.ps1')
+    $bridgeProof = Resolve-RepositoryPath $CompilerLinkBridgeProof
+    $bridgeJson = & python (Join-Path $PSScriptRoot 'verify-cpu-aes-dispatch.py') `
+        --bridge-proof $bridgeProof --validate-bridge-only
+    if ($LASTEXITCODE -ne 0) { throw 'C341 linker bridge verification failed' }
+    $bridge = $bridgeJson | ConvertFrom-Json
+    $windowsLink = New-SelfhostWindowsLlvmLinkPlan -RepositoryRoot $root `
+        -BridgePath $bridge.bridge -LlvmRoot $llvmRoot -ManagedCompilerPath $managedLinkCompiler
+}
+$instrumentScript = @'
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from verification_llvm_allocation import instrument_owned_allocation_audit
+source = Path(sys.argv[2]).read_text(encoding="utf-8-sig")
+Path(sys.argv[3]).write_bytes(instrument_owned_allocation_audit(source).encode("utf-8"))
+'@
+$runtimeSources = if ($usesStdlibRoot) {
+    Get-SelfhostStandardLibrarySources -RepositoryRoot $root
+} else {
+    Resolve-SourceManifest $runtimeManifestPath
+}
 $compilerInputSources = @($compilerSources + $runtimeSources | Select-Object -Unique)
 $sourceFingerprint = Get-CompilerEmissionInputFingerprint -RepositoryRoot $root -Path $compilerInputSources
 if ($generation.sourceFingerprint -cne $sourceFingerprint) {
@@ -152,7 +184,8 @@ foreach ($property in @(
 }
 $generationFixtureRoots = @($generation.focusedFixtureRoots)
 $generationFixtureRootHashes = @($generation.focusedFixtureRootSha256)
-$analysisSources = Resolve-SourceManifest $analysisSourcesPath
+$analysisSources = @((Resolve-SourceManifest $analysisSourcesPath) +
+    @(Get-SelfhostStandardLibrarySources -RepositoryRoot $root) | Select-Object -Unique)
 $analysisFingerprint = Get-FocusedFixtureFingerprint $analysisSources
 if ($generationFixtureRoots.Count -ne 1 -or $generationFixtureRoots[0] -cne $analysisRelativePath -or
     $generationFixtureRootHashes.Count -ne 1 -or $generationFixtureRootHashes[0] -cne (Hash $analysisFixturePath) -or
@@ -182,7 +215,14 @@ $inputPaths = [ordered]@{
     verifier = $PSCommandPath
     closureVerifier = $closurePath
     auditShim = $auditShimPath
+    allocationInstrumenter = Join-Path $PSScriptRoot 'verification_llvm_allocation.py'
     fingerprintHelper = Join-Path $root 'scripts/compiler-emission-fingerprint.ps1'
+}
+if ($usesStdlibRoot) {
+    $linkInputs = @($bridge.inputPaths) + $windowsLink.Inputs
+    for ($i = 0; $i -lt $linkInputs.Count; $i++) {
+        $inputPaths["windowsLink:$i"] = $linkInputs[$i]
+    }
 }
 foreach ($case in $contract.cases) {
     $inputPaths["source:$($case.id)"] = Resolve-RepositoryPath ([string]$case.source)
@@ -224,6 +264,11 @@ function Save-Result {
     [IO.File]::WriteAllText($resultPath, $json, [Text.UTF8Encoding]::new($false))
 }
 
+# LLVM block labels and constants may contain words used in diagnostic messages.
+$compilerDiagnosticPattern = '(?im)^(?:;[ \t]*)?sollang(?::[ \t]*|[ \t]+)' +
+    '(?:(?:semantic|compiler|ir)[ \t]+)?(?:warning|note|error|verification failure)(?:\[|[: \t]|$)' +
+    '|^(?:warning|note|error)(?:\[[A-Z]\d+\])?:[ \t]+[^\s;]'
+
 foreach ($case in $contract.cases) {
     $source = $inputPaths["source:$($case.id)"]
     $prefix = Join-Path $OutputDirectory ([string]$case.id)
@@ -249,7 +294,12 @@ foreach ($case in $contract.cases) {
         failure = $null
     }
     try {
-        $compile = Run $CandidateCompiler @('windows', $source) "$($case.id) selfhost compile"
+        $compileArguments = if ($usesStdlibRoot) {
+            @('windows-stdlib', (Join-Path $root 'stdlib'), $source)
+        } else {
+            @('windows', $source)
+        }
+        $compile = Run $CandidateCompiler $compileArguments "$($case.id) selfhost compile"
         $item.compileExit = $compile.ExitCode
         $item.stderrEmpty = [string]::IsNullOrWhiteSpace($compile.Stderr)
         Write-Log "$prefix.stdout.log" ($compile.Stdout + "`n")
@@ -257,7 +307,8 @@ foreach ($case in $contract.cases) {
         $stdout = Normalize $compile.Stdout
         $hasDataLayout = $stdout -match '(?m)^target datalayout = '
         $hasTriple = $stdout -match '(?m)^target triple = "x86_64-pc-windows-msvc"$'
-        $hasMain = $stdout -match '(?m)^define(?: [^{\r\n]+)? i32 @main\('
+        $entry = if ($usesStdlibRoot) { 'sollang_start' } else { 'main' }
+        $hasMain = $stdout -match "(?m)^define(?: [^{\r\n]+)? i32 @$entry\("
         $hasAnyLlvm = $stdout -match '(?m)^(?:target (?:datalayout|triple) = |source_filename = |%[^;\r\n]*= type|@[^;\r\n]*= |declare |define )'
         $item.targetLlvmProduced = $hasDataLayout -and $hasTriple -and $hasMain
         $nonemptyLines = @($stdout -split '\n' | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
@@ -269,18 +320,26 @@ foreach ($case in $contract.cases) {
 
         if ($case.kind -eq 'negative') {
             $code = [string]$item.expectedDiagnosticCode
-            $codeMatched = switch ($code) {
-                'E17' { $stdout -match 'error\[E17\]: use of a partially moved value' }
-                'E34' { $stdout -match '(?:error\[E34\]:[^\r\n]*)?owned container values must be created directly at their binding site' }
-                'E36' { $stdout -match 'error\[E36\]:[^\r\n]*must be reinitialized by the immediately following infallible statement' }
-                default { $false }
+            if ($usesStdlibRoot) {
+                $sourceDiagnostics = [regex]::Matches($stdout, '(?m)^sollang: semantic error at \d+:\d+: \[module ''[^'']+''\] .+$')
+                $item.diagnosticCount = $sourceDiagnostics.Count
+                $item.diagnosticOnlyOutput = -not $hasAnyLlvm -and $item.diagnosticCount -eq $nonemptyLines.Count
+                $item.diagnosticMatched = $item.diagnosticCount -eq 1 -and
+                    $sourceDiagnostics[0].Value.Contains([string]$case.diagnostic, [StringComparison]::Ordinal)
+            } else {
+                $codeMatched = switch ($code) {
+                    'E17' { $stdout -match 'error\[E17\]: use of a partially moved value' }
+                    'E34' { $stdout -match '(?:error\[E34\]:[^\r\n]*)?owned container values must be created directly at their binding site' }
+                    'E36' { $stdout -match 'error\[E36\]:[^\r\n]*must be reinitialized by the immediately following infallible statement' }
+                    default { $false }
+                }
+                $item.diagnosticMatched = [bool]$codeMatched
+                if (-not $item.commentOnlyDiagnostic) { throw 'negative output contains a non-diagnostic data line' }
             }
-            $item.diagnosticMatched = [bool]$codeMatched
             if ($compile.ExitCode -ne 1) { throw "negative exited $($compile.ExitCode), expected source-error exit 1" }
             if (-not $item.stderrEmpty) { throw "negative wrote stderr: $($compile.Stderr)" }
             if ($hasAnyLlvm -or $item.targetLlvmProduced) { throw 'negative emitted target LLVM instead of stopping in semantics' }
             if (-not $item.diagnosticOnlyOutput) { throw 'negative produced neither an isolated diagnostic nor a valid fail-closed result' }
-            if (-not $item.commentOnlyDiagnostic) { throw 'negative output contains a non-diagnostic data line' }
             if ($item.diagnosticCount -ne 1) { throw "negative produced $($item.diagnosticCount) diagnostics instead of exactly one" }
             if (-not $item.warningNoteFree) { throw 'negative produced a warning or note beside the expected error' }
             if (-not $item.diagnosticMatched) { throw "negative $code diagnostic mismatch: $stdout" }
@@ -289,7 +348,7 @@ foreach ($case in $contract.cases) {
             if ($compile.ExitCode -ne 0) { throw "positive compile failed: $stdout $($compile.Stderr)" }
             if (-not $item.stderrEmpty) { throw "positive wrote stderr: $($compile.Stderr)" }
             if (-not $item.targetLlvmProduced) { throw 'positive output is not a complete Windows target LLVM module' }
-            if ($stdout -match '(?im)\b(?:warning|note)\b|(?:semantic )?error(?:\[E\d+\])?:') {
+            if ($stdout -match $compilerDiagnosticPattern) {
                 throw 'positive LLVM contains a warning, note, or compiler diagnostic'
             }
             $item.warningNoteFree = $true
@@ -306,8 +365,13 @@ foreach ($case in $contract.cases) {
                 Normalize ([string]$case.expectedText)
             }
             $exePath = "$prefix.exe"
-            $linked = Run $clangPath @('-Wno-override-module', $llPath, '-O1', '-o', $exePath) "$($case.id) native link"
-            if ($linked.ExitCode -ne 0) { throw "native link failed: $($linked.Stdout) $($linked.Stderr)" }
+            if ($windowsLink) {
+                Invoke-SelfhostWindowsLlvmLink -LinkPlan $windowsLink -LlvmPath $llPath `
+                    -ExecutablePath $exePath -Optimization '-O1'
+            } else {
+                $linked = Run $clangPath @('-Wno-override-module', $llPath, '-O1', '-o', $exePath) "$($case.id) native link"
+                if ($linked.ExitCode -ne 0) { throw "native link failed: $($linked.Stdout) $($linked.Stderr)" }
+            }
             $native = Run $exePath @() "$($case.id) native execute"
             $item.nativeExit = $native.ExitCode
             if ($native.ExitCode -ne 0 -or -not [string]::IsNullOrWhiteSpace($native.Stderr)) {
@@ -316,11 +380,10 @@ foreach ($case in $contract.cases) {
             if ((Normalize $native.Stdout) -cne $expected) { throw "native exact mismatch: $($native.Stdout)" }
             if ($case.PSObject.Properties.Name -contains 'auditAllocations') {
                 $auditLlPath = "$prefix.audit.ll"
-                $auditText = [IO.File]::ReadAllText($llPath)
-                $auditText = $auditText.Replace('@malloc', '@audit_malloc').Replace('@realloc', '@audit_realloc').Replace('@free', '@audit_free').Replace('@main(', '@slg_program_main(')
-                Write-Log $auditLlPath $auditText
+                $auditInstrument = Run 'python' @('-c', $instrumentScript, $PSScriptRoot, $llPath, $auditLlPath) "$($case.id) allocation instrumentation"
+                if ($auditInstrument.ExitCode -ne 0) { throw "allocation instrumentation failed: $($auditInstrument.Stderr)" }
                 $auditExePath = "$prefix.audit.exe"
-                $auditLink = Run $clangPath @('-Wno-override-module', "-DEXPECTED_ALLOCATIONS=$($case.auditAllocations)", $auditLlPath, $auditShimPath, '-O1', '-o', $auditExePath) "$($case.id) allocation link"
+                $auditLink = Run $clangPath @('-Wno-override-module', "-DEXPECTED_ALLOCATIONS=$($case.auditAllocations)", $auditLlPath, $auditShimPath, '-O1', '-o', $auditExePath, '-lws2_32', '-lshell32', '-lbcrypt', '-lole32') "$($case.id) allocation link"
                 if ($auditLink.ExitCode -ne 0) { throw "allocation link failed: $($auditLink.Stdout) $($auditLink.Stderr)" }
                 $audit = Run $auditExePath @() "$($case.id) allocation execute"
                 $item.auditExit = $audit.ExitCode
@@ -347,11 +410,18 @@ foreach ($entry in $inputPaths.GetEnumerator()) {
     if ((Hash $entry.Value) -cne $inputHashes[$entry.Key]) { $drift += $entry.Key }
 }
 $endingSources = Resolve-SourceManifest $compilerManifestPath
-$endingRuntimeSources = Resolve-SourceManifest $runtimeManifestPath
+$endingRuntimeSources = if ($usesStdlibRoot) {
+    Get-SelfhostStandardLibrarySources -RepositoryRoot $root
+} else {
+    Resolve-SourceManifest $runtimeManifestPath
+}
 $endingFingerprint = Get-CompilerEmissionInputFingerprint `
     -RepositoryRoot $root `
     -Path @($endingSources + $endingRuntimeSources | Select-Object -Unique)
 if ($endingFingerprint -cne $sourceFingerprint) { $drift += 'compilerSourceFingerprint' }
+$endingAnalysisSources = @((Resolve-SourceManifest $analysisSourcesPath) +
+    @(Get-SelfhostStandardLibrarySources -RepositoryRoot $root) | Select-Object -Unique)
+if ((Get-FocusedFixtureFingerprint $endingAnalysisSources) -cne $analysisFingerprint) { $drift += 'analysisSourceFingerprint' }
 if ($drift.Count -gt 0) { $record.failureIds += 'C341_INPUT_DRIFT' }
 $record.failureIds = @($record.failureIds | Select-Object -Unique)
 $record.runStatus = if ($record.failureIds.Count -eq 0) { 'passed' } else { 'failed' }

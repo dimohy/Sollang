@@ -37,9 +37,31 @@ if (Test-Path -LiteralPath $monolithPath) {
 
 $publicIntrinsics = @(Get-ChildItem -LiteralPath $publicRoot -Recurse -File -Filter "*.slg" |
     Select-String -SimpleMatch "= intrinsic")
-if ($publicIntrinsics.Count -gt 0) {
-    $locations = $publicIntrinsics | ForEach-Object { "$($_.Path):$($_.LineNumber)" }
+# These typed operations are lowered directly by both compilers. The affine
+# Task and DiagnosticSession contract must remain in the public module.
+$diagnosticModule = (Resolve-Path -LiteralPath (Join-Path $publicRoot 'async/diagnostics.slg')).Path
+$compilerIntrinsics = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+foreach ($declaration in @(
+    'public startDiagnosticSession limits: DiagnosticLimits -> Result<DiagnosticSession, DiagnosticError> = intrinsic',
+    'public track<T>: mut self, task: move T -> Result<T, (T, TrackFailureKind)> = intrinsic',
+    'public snapshot<N>: self, output: mut [TaskSnapshot; N] -> SnapshotResult where N: Int = intrinsic',
+    'public close: move self -> Result<DiagnosticSummary, DiagnosticCloseFailure> = intrinsic'
+)) {
+    [void]$compilerIntrinsics.Add($declaration)
+}
+$publicAbiDeclarations = @(foreach ($match in $publicIntrinsics) {
+    if ($match.Path -ceq $diagnosticModule -and $compilerIntrinsics.Remove($match.Line.Trim())) {
+        continue
+    }
+    $match
+})
+if ($publicAbiDeclarations.Count -gt 0) {
+    $locations = $publicAbiDeclarations | ForEach-Object { "$($_.Path):$($_.LineNumber)" }
     throw "public std sources contain runtime ABI declarations:`n$($locations -join "`n")"
+}
+
+if ($compilerIntrinsics.Count -gt 0) {
+    throw "missing reviewed compiler intrinsic declarations from ${diagnosticModule}: $($compilerIntrinsics -join ', ')"
 }
 
 $runtimeFiles = @(Get-ChildItem -LiteralPath $runtimeRoot -File -Filter "*.slg" |
@@ -69,4 +91,4 @@ foreach ($file in $runtimeFiles) {
     }
 }
 
-Write-Host "[runtime intrinsic layout] PASS $($runtimeFiles.Count) ABI fragments; public std sources contain 0 intrinsic declarations."
+Write-Host "[runtime intrinsic layout] PASS $($runtimeFiles.Count) ABI fragments; public std sources contain only the 4 reviewed compiler intrinsic declarations."

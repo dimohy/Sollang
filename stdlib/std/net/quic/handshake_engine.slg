@@ -63,62 +63,64 @@ impl UInt32 {
     }
 }
 
-public open datagram: [UInt8], expectedDestinationConnectionId: [UInt8], expectedPacketNumber: UInt64, trafficSecret: [UInt8; 32] -> Result<Opened, errors.Error> {
-    packet.parseHandshakeHeader(datagram)? => header
-    sameBytes(header.destinationConnectionId, expectedDestinationConnectionId)
-        -> unless {
-            Result<Opened, errors.Error>.Err(error(errors.Kind.ProtocolViolation, UInt64(header.destinationConnectionId -> len))) -> return
-        }
-    traffic_keys.derive(header.version, trafficSecret) => keys
-    keys.protector -> openHandshake(datagram, expectedPacketNumber)? => opened
-    frames.decodeAll(opened.plaintext)? => decoded!
-    [UInt8; ~] => handshakeBytes!
-    false => hasCrypto!
-    UInt64(0) => cryptoOffset!
-    UInt64(0) => nextCryptoOffset!
-    (decoded! -> len) > 0 -> while {
-        decoded! -> take(0) -> when {
-            Crypto(crypto) {
-                hasCrypto! -> unless {
-                    crypto.offset => cryptoOffset!
-                    crypto.offset => nextCryptoOffset!
-                    true => hasCrypto!
-                }
-                crypto.offset == nextCryptoOffset! -> unless {
-                    Result<Opened, errors.Error>.Err(error(errors.Kind.ProtocolViolation, crypto.offset)) -> return
-                }
-                handshakeBytes! -> appendHandshakeBytes(crypto.data)
-                nextCryptoOffset! + UInt64(crypto.data -> len) => nextCryptoOffset!
+impl [UInt8] {
+    public open: self, expectedDestinationConnectionId: [UInt8], expectedPacketNumber: UInt64, trafficSecret: [UInt8; 32] -> Result<Opened, errors.Error> {
+        packet.parseHandshakeHeader(self)? => header
+        sameBytes(header.destinationConnectionId, expectedDestinationConnectionId)
+            -> unless {
+                Result<Opened, errors.Error>.Err(error(errors.Kind.ProtocolViolation, UInt64(header.destinationConnectionId -> len))) -> return
             }
-            Padding(count) {}
-            Ack(ack) {}
-            ConnectionClose(close) {
-                Result<Opened, errors.Error>.Err(error(errors.Kind.Transport, close.errorCode)) -> return
+        traffic_keys.derive(header.version, trafficSecret) => keys
+        keys.protector -> openHandshake(self, expectedPacketNumber)? => opened
+        frames.decodeAll(opened.plaintext)? => decoded!
+        [UInt8; ~] => handshakeBytes!
+        false => hasCrypto!
+        UInt64(0) => cryptoOffset!
+        UInt64(0) => nextCryptoOffset!
+        (decoded! -> len) > 0 -> while {
+            decoded! -> take(0) -> when {
+                Crypto(crypto) {
+                    hasCrypto! -> unless {
+                        crypto.offset => cryptoOffset!
+                        crypto.offset => nextCryptoOffset!
+                        true => hasCrypto!
+                    }
+                    crypto.offset == nextCryptoOffset! -> unless {
+                        Result<Opened, errors.Error>.Err(error(errors.Kind.ProtocolViolation, crypto.offset)) -> return
+                    }
+                    handshakeBytes! -> appendHandshakeBytes(crypto.data)
+                    nextCryptoOffset! + UInt64(crypto.data -> len) => nextCryptoOffset!
+                }
+                Padding(count) {}
+                Ack(ack) {}
+                ConnectionClose(close) {
+                    Result<Opened, errors.Error>.Err(error(errors.Kind.Transport, close.errorCode)) -> return
+                }
+                Ping { Result<Opened, errors.Error>.Err(error(errors.Kind.ProtocolViolation, 1)) -> return }
+                ResetStream(value) { Result<Opened, errors.Error>.Err(error(errors.Kind.ProtocolViolation, 4)) -> return }
+                StopSending(value) { Result<Opened, errors.Error>.Err(error(errors.Kind.ProtocolViolation, 5)) -> return }
+                Stream(streamFrame) { Result<Opened, errors.Error>.Err(error(errors.Kind.ProtocolViolation, 8)) -> return }
+                Datagram(datagramFrame) { Result<Opened, errors.Error>.Err(error(errors.Kind.ProtocolViolation, 48)) -> return }
+                MaxData(maximum) { Result<Opened, errors.Error>.Err(error(errors.Kind.ProtocolViolation, 16)) -> return }
+                MaxStreamData(limit) { Result<Opened, errors.Error>.Err(error(errors.Kind.ProtocolViolation, 17)) -> return }
+                MaxStreams(limit) { Result<Opened, errors.Error>.Err(error(errors.Kind.ProtocolViolation, 18)) -> return }
+                DataBlocked(limit) { Result<Opened, errors.Error>.Err(error(errors.Kind.ProtocolViolation, 20)) -> return }
+                StreamDataBlocked(blocked) { Result<Opened, errors.Error>.Err(error(errors.Kind.ProtocolViolation, 21)) -> return }
+                StreamsBlocked(blocked) { Result<Opened, errors.Error>.Err(error(errors.Kind.ProtocolViolation, 22)) -> return }
+                NewConnectionId(value) { Result<Opened, errors.Error>.Err(error(errors.Kind.ProtocolViolation, 24)) -> return }
+                RetireConnectionId(sequence) { Result<Opened, errors.Error>.Err(error(errors.Kind.ProtocolViolation, 25)) -> return }
+                HandshakeDone { Result<Opened, errors.Error>.Err(error(errors.Kind.ProtocolViolation, 30)) -> return }
             }
-            Ping { Result<Opened, errors.Error>.Err(error(errors.Kind.ProtocolViolation, 1)) -> return }
-            ResetStream(value) { Result<Opened, errors.Error>.Err(error(errors.Kind.ProtocolViolation, 4)) -> return }
-            StopSending(value) { Result<Opened, errors.Error>.Err(error(errors.Kind.ProtocolViolation, 5)) -> return }
-            Stream(streamFrame) { Result<Opened, errors.Error>.Err(error(errors.Kind.ProtocolViolation, 8)) -> return }
-            Datagram(datagramFrame) { Result<Opened, errors.Error>.Err(error(errors.Kind.ProtocolViolation, 48)) -> return }
-            MaxData(maximum) { Result<Opened, errors.Error>.Err(error(errors.Kind.ProtocolViolation, 16)) -> return }
-            MaxStreamData(limit) { Result<Opened, errors.Error>.Err(error(errors.Kind.ProtocolViolation, 17)) -> return }
-            MaxStreams(limit) { Result<Opened, errors.Error>.Err(error(errors.Kind.ProtocolViolation, 18)) -> return }
-            DataBlocked(limit) { Result<Opened, errors.Error>.Err(error(errors.Kind.ProtocolViolation, 20)) -> return }
-            StreamDataBlocked(blocked) { Result<Opened, errors.Error>.Err(error(errors.Kind.ProtocolViolation, 21)) -> return }
-            StreamsBlocked(blocked) { Result<Opened, errors.Error>.Err(error(errors.Kind.ProtocolViolation, 22)) -> return }
-            NewConnectionId(value) { Result<Opened, errors.Error>.Err(error(errors.Kind.ProtocolViolation, 24)) -> return }
-            RetireConnectionId(sequence) { Result<Opened, errors.Error>.Err(error(errors.Kind.ProtocolViolation, 25)) -> return }
-            HandshakeDone { Result<Opened, errors.Error>.Err(error(errors.Kind.ProtocolViolation, 30)) -> return }
         }
+        hasCrypto! -> unless {
+            Result<Opened, errors.Error>.Err(error(errors.Kind.ProtocolViolation, 2)) -> return
+        }
+        Result<Opened, errors.Error>.Ok(Opened {
+            version: header.version
+            packetNumber: opened.packetNumber
+            cryptoOffset: cryptoOffset!
+            handshakeBytes: handshakeBytes!
+            nextOffset: opened.nextOffset
+        })
     }
-    hasCrypto! -> unless {
-        Result<Opened, errors.Error>.Err(error(errors.Kind.ProtocolViolation, 2)) -> return
-    }
-    Result<Opened, errors.Error>.Ok(Opened {
-        version: header.version
-        packetNumber: opened.packetNumber
-        cryptoOffset: cryptoOffset!
-        handshakeBytes: handshakeBytes!
-        nextOffset: opened.nextOffset
-    })
 }

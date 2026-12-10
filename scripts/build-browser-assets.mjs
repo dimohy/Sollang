@@ -16,14 +16,14 @@ async function slgFiles(directory) {
   return nested.flat();
 }
 
-const paths = (await slgFiles(stdlibRoot)).sort((left, right) =>
-  left.localeCompare(right, "en")
-);
-const sources = await Promise.all(paths.map(async sourcePath => ({
-  namespace: (await readFile(sourcePath, "utf8"))
-    .match(/^\s*namespace\s+([A-Za-z_][A-Za-z0-9_.]*)/m)?.[1] ?? "",
-  source: await readFile(sourcePath, "utf8")
-})));
+const paths = (await slgFiles(stdlibRoot)).sort();
+const sources = await Promise.all(paths.map(async sourcePath => {
+  const source = await readFile(sourcePath, "utf8");
+  return {
+    namespace: source.match(/^\s*namespace\s+([A-Za-z_][A-Za-z0-9_.]*)/m)?.[1] ?? "",
+    source
+  };
+}));
 
 await mkdir(publicRoot, { recursive: true });
 await writeFile(
@@ -33,4 +33,4 @@ await writeFile(
 );
 await access(compilerDestination);
 
-console.log(`Verified Stage2 WASM and prepared ${sources.length} standard-library sources.`);
+console.log(`Found the browser compiler and packaged ${sources.length} standard-library sources.`);

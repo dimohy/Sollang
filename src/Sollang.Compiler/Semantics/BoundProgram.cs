@@ -209,7 +209,8 @@ internal enum BoundFunctionInputOwnership
 
 internal enum ContainerIntrinsicKind
 {
-    ArrayExchange
+    ArrayExchange,
+    OwnedArrayPush
 }
 
 internal enum BoundFunctionKind
@@ -330,7 +331,8 @@ internal enum BoundFunctionKind
     RuntimeRangeStream,
     RuntimeMouseEvents,
     Native,
-    RuntimePathAbsolute
+    RuntimePathAbsolute,
+    FloatBitCast
 }
 
 [Shared.SelfHostPolicy("sollang.compiler.semantic.reference_type_ids",

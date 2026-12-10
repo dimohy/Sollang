@@ -49,9 +49,25 @@ main {
             File => 0
             Other => 1
         }
-        """; ~
+        """
     ] => sources
-    sources -> semanticContext.prepare => prepared
+    """
+        namespace sys.io
+
+        import sys.runtime as rt
+
+        public println value: Text -> Unit uses Console {
+            value -> rt.println
+        }
+    """ => ioProvider
+    """
+        namespace sys.runtime
+
+        public println value: Text -> Unit = intrinsic
+    """ => runtimeProvider
+    sources -> len => fixtureSourceCount
+    [sources[0], sources[1], sources[2], ioProvider, runtimeProvider; ~]
+        -> semanticContext.prepare => prepared
     prepared -> typedIr.lowerContext => ir
     prepared -> expressionTypeIds.resolveContext => resolved
     prepared -> streamIr.build(ir, resolved) => plan
@@ -62,7 +78,7 @@ main {
         stageIndex! + 1 => stageIndex!
     }
     0 => sourceIndex!
-    sourceIndex! < (prepared.package.ranges -> len)
+    sourceIndex! < fixtureSourceCount
         -> while {
         prepared.package.ranges[sourceIndex!] => range
         0 => symbolIndex!
@@ -77,11 +93,15 @@ main {
         }
         sourceIndex! + 1 => sourceIndex!
     }
+    0 => callCount!
     0 => failedCalls!
     prepared.calls -> each call {
-        call.status != 0 -> if { failedCalls! + 1 => failedCalls! }
+        call.sourceModule < fixtureSourceCount -> if {
+            callCount! + 1 => callCount!
+            call.status != 0 -> if { failedCalls! + 1 => failedCalls! }
+        }
     }
-    Int(prepared.calls -> len) => callCount
+    callCount! => callCount
     failedCalls! => failed
     "$callCount,$failed" -> println
 }

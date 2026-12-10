@@ -9,6 +9,7 @@ param(
     [string]$RepositoryRoot = (Split-Path -Parent $PSScriptRoot),
     [string]$ContractPath = 'scripts/contracts/trait-ownership-diagnostics.json',
     [string[]]$Fixture = @(),
+    [switch]$UseRegressionExpectations,
     [string]$ResultPath = ''
 )
 $ErrorActionPreference = 'Stop'
@@ -50,6 +51,9 @@ $contract = Get-Content -LiteralPath $contractFile -Raw | ConvertFrom-Json
 if ($contract.PSObject.Properties['sourceMode']) {
     $actualSourceMode = if ($stdlibPath) { 'standard-library' } else { 'raw' }
     if ($contract.sourceMode -cne $actualSourceMode) { throw 'DIAGNOSTIC_SOURCE_MODE_MISMATCH' }
+}
+if ($UseRegressionExpectations -and $CompilerInterface -ceq 'selfhost' -and -not $stdlibPath) {
+    throw 'Regression diagnostic expectations require the standard-library source root'
 }
 if ($contract.schemaVersion -ne 1 -or $contract.cases.Count -eq 0) { throw 'Invalid trait/ownership diagnostic contract' }
 $ids = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
@@ -93,6 +97,18 @@ foreach ($path in @($compilerPath, $PSCommandPath,
     })) {
     $inputs[$path] = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash
 }
+$regressionExpectations = @{}
+if ($UseRegressionExpectations) {
+    foreach ($case in $contract.cases) {
+        if (-not $case.source.StartsWith('examples/regression/diagnostics/', [StringComparison]::Ordinal)) { continue }
+        $expectedPath = [IO.Path]::ChangeExtension((Join-Path $repoRoot $case.source), '.stderr.contains.txt')
+        $hash = (Get-FileHash -LiteralPath $expectedPath).Hash
+        $expected = [IO.File]::ReadAllText($expectedPath).Trim()
+        if ([string]::IsNullOrWhiteSpace($expected)) { throw "Empty diagnostic expectation: $expectedPath" }
+        $inputs[$expectedPath] = $hash
+        $regressionExpectations[$case.id] = $expected
+    }
+}
 $compilerHash = (Get-FileHash -LiteralPath $compilerPath).Hash
 $failures = [Collections.Generic.List[string]]::new()
 $caseRows = [Collections.Generic.List[object]]::new()
@@ -117,10 +133,17 @@ foreach ($case in $contract.cases) {
         $arguments = @('-d', $Distribution, '--', (Convert-ToTraitDiagnosticWslPath $compilerPath)) + $modeArguments +
             @($sourcePaths | ForEach-Object { Convert-ToTraitDiagnosticWslPath $_ })
     }
-    $timeout = if ($case.PSObject.Properties['timeoutMilliseconds']) { $case.timeoutMilliseconds } else { 3600000 }
+    $timeout = if ($UseRegressionExpectations -and $stdlibPath) {
+        60000
+    } elseif ($case.PSObject.Properties['timeoutMilliseconds']) {
+        $case.timeoutMilliseconds
+    } else { 3600000 }
     $result = Invoke-VerificationProcessCapture -FilePath $filePath -ArgumentList $arguments -Description "$Label trait/ownership $($case.id)" -TimeoutMilliseconds $timeout
     $output = $result.Stdout + $result.Stderr
-    $missing = @($case.outputContains | Where-Object { -not $output.Contains($_) })
+    $expected = if ($regressionExpectations.ContainsKey($case.id)) {
+        $regressionExpectations[$case.id]
+    } else { $case.outputContains }
+    $missing = @($expected | Where-Object { -not $output.Contains($_) })
     $llvmStarted = $output -match '(?m)^target (datalayout|triple)'
     $casePassed = $result.ExitCode -eq $case.expectedExit -and $missing.Count -eq 0 -and -not $llvmStarted
     $caseRows.Add([ordered]@{ id=$case.id; passed=$casePassed; exitCode=$result.ExitCode;

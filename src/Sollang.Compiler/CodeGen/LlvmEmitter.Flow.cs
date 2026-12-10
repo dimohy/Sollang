@@ -161,6 +161,7 @@ internal sealed partial class LlvmEmitter
                         or BoundFunctionKind.RuntimeDiagnosticSessionTrack
                         or BoundFunctionKind.RuntimeDiagnosticSessionSnapshot
                         or BoundFunctionKind.RuntimeDiagnosticSessionClose
+                        or BoundFunctionKind.RuntimeSocketConnect
                         or BoundFunctionKind.RuntimeSocketReceive
                         or BoundFunctionKind.RuntimeSocketReceiveAppend
                         or BoundFunctionKind.RuntimeSocketReceiveVectored
@@ -432,6 +433,7 @@ internal sealed partial class LlvmEmitter
                         continue;
                     case BoundFunctionKind.User:
                     case BoundFunctionKind.Native:
+                    case BoundFunctionKind.FloatBitCast:
                         current = EmitFlowFunctionCall(function, current, expression.Source, target.Arguments, i == 0, ownsFlowTemporary);
                         ownsFlowTemporary = IsOwnedContainerRuntimeValue(current);
                         continue;
@@ -467,13 +469,10 @@ internal sealed partial class LlvmEmitter
             current = LoadReference(reference);
         }
 
-        if (_program.ContainerIntrinsics.TryGetValue(target, out var intrinsic))
+        if (_program.ContainerIntrinsics.TryGetValue(target, out var intrinsic)
+            && intrinsic == ContainerIntrinsicKind.ArrayExchange)
         {
-            result = intrinsic switch
-            {
-                ContainerIntrinsicKind.ArrayExchange => EmitArrayExchange(source, target, current),
-                _ => throw new SollangException($"unsupported container intrinsic '{intrinsic}'")
-            };
+            result = EmitArrayExchange(source, target, current);
             return true;
         }
 

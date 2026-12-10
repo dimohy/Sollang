@@ -121,8 +121,8 @@ $arrayCandidate = Get-PayloadBranch $candidate array-delegated
 $arrayInstructions = Convert-PayloadInstructions $arrayCandidate.Groups['body'].Value
 # Follow the production scalar growable-array cleanup helper. This probe fixes
 # kind=3, element=Int (no element cleanup), and alignment=8 explicitly.
-$arrayDropData = [regex]::Matches($candidate.Replace("`r`n", "`n"), '(?m)^ {28}"(?<line>  %data = extractvalue %sollang\.array\.i32 %value, 0)" -> println$')
-$arrayDropFree = [regex]::Matches($candidate.Replace("`r`n", "`n"), '(?m)^\s*dropType\.kind == 3 or \(dropType\.kind == 7 and dropType\.origin == 4 and dropType\.symbol == 7\)\n\s*-> if \{ "(?<line>  call void @free\(ptr %data\))" -> println \}\n\s*"  ret void" -> println')
+$arrayDropData = [regex]::Matches($candidate.Replace("`r`n", "`n"), '(?m)^\s*} else \{\n\s*"(?<line>  %data = extractvalue %sollang\.array\.i32 %value, 0)" -> println\n\s*"  %length = extractvalue %sollang\.array\.i32 %value, 1" -> println\n\s*}\n\s*dropType\.first >= 0')
+$arrayDropFree = [regex]::Matches($candidate.Replace("`r`n", "`n"), '(?m)^\s*dropType\.kind == 3 or \(dropType\.kind == 7 and dropType\.origin == 4 and dropType\.symbol == 7\)\n\s*-> if \{ "(?<line>  call void @sollang_free\(ptr %data\))" -> println \}\n\s*"  ret void" -> println')
 if ($arrayDropData.Count -ne 1 -or $arrayDropFree.Count -ne 1) { throw 'Expected one scalar growable-array cleanup data load and terminal.' }
 $arrayDropHelper = "define internal void @sollang_drop_t0(%sollang.array.i32 %value) {`nentry:`n$($arrayDropData[0].Groups['line'].Value)`n$($arrayDropFree[0].Groups['line'].Value)`n  ret void`n}"
 $runtimeFunctions = [regex]::Matches($runtime, '(?ms)^\s*define void @sollang_runtime_unmap_text\([^\n]+\) \{.*?^\s*\}')
@@ -158,7 +158,7 @@ $record = [ordered]@{
         rows = 15
         stdout = $transferRunLogPath
     }
-    observedTerminalSymbols = @('free', 'UnmapViewOfFile', 'munmap')
+    observedTerminalSymbols = @('free', 'sollang_free', 'UnmapViewOfFile', 'munmap')
     fixedExtractionInputs = @('tryParallel Result admits direct SourceText builtin symbol=24', 'general recursive workerTransferType excludes SourceText', 'SourceText builtin kind=1/origin=1/symbol=24', 'array kind=3', 'payload alignment=8', 'nameRoot=pointerRoot=1')
     excluded = @('whole SLG LLVM emitter execution', 'tryParallel scheduling and initialized-slot selection', 'real allocator and OS unmap execution', 'Linux target execution', 'whole selfhost compiler integration', 'Stage2/Stage3')
     compilerIntegration = 'pending'
@@ -259,7 +259,7 @@ try {
             $body = "$declarations`n$arrayDropHelper`n$($platformRuntimes[$platform])`n" + $wrappers.Replace('__SOURCE_PAYLOAD__', $sourceInstructions).Replace('__ARRAY_PAYLOAD__', $arrayInstructions)
             # Only terminal symbols are redirected. All production LLVM owner,
             # sentinel, payload load and control-flow instructions stay intact.
-            $body = $body.Replace('@free(', '@sollang_probe_free(').Replace('@UnmapViewOfFile(', '@sollang_probe_windows_unmap(').Replace('@munmap(', '@sollang_probe_linux_unmap(')
+            $body = $body.Replace('@free(', '@sollang_probe_free(').Replace('@sollang_free(', '@sollang_probe_free(').Replace('@UnmapViewOfFile(', '@sollang_probe_windows_unmap(').Replace('@munmap(', '@sollang_probe_linux_unmap(')
             $expectedLines = if ($mode -eq 'baseline') {
                 @('borrowed:free=1,windows=0,linux=0', 'heap:free=1,windows=0,linux=0', 'mapped:free=1,windows=0,linux=0', 'array:free=1,windows=0,linux=0')
             } elseif ($platform -eq 'windows') {

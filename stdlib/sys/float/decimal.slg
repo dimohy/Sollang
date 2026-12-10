@@ -1,0 +1,427 @@
+namespace sys.float.decimal
+
+public struct Encoding {
+    public valid: Bool
+    public negative: Bool
+    public nonzero: Bool
+    public magnitude: Long
+}
+
+# Exact nonnegative integers, little-endian base 100000000. Multiplication by
+# ten and a decimal carry fit Int; no host floating arithmetic is involved.
+multiply digits: mut [Int; ~], factor: Int, carry: Int -> Unit {
+    carry => pending!
+    0 => index!
+    index! < (digits -> len) -> while {
+        digits[index!] * factor + pending! => product
+        product % 100000000 => digits[index!]
+        product / 100000000 => pending!
+        index! + 1 => index!
+    }
+    pending! > 0 -> if { digits -> push(pending!) }
+}
+
+significantLength digits: ref [Int; ~] -> Int {
+    Int(digits -> len) => length!
+    length! > 1 and digits[length! - 1] == 0
+        -> while { length! - 1 => length! }
+    length!
+}
+
+compare left: ref [Int; ~], right: ref [Int; ~] -> Int {
+    left -> significantLength => leftLength
+    right -> significantLength => rightLength
+    leftLength < rightLength -> if { -1 -> return }
+    leftLength > rightLength -> if { 1 -> return }
+    leftLength => index!
+    index! > 0 -> while {
+        index! - 1 => index!
+        left[index!] < right[index!] -> if { -1 -> return }
+        left[index!] > right[index!] -> if { 1 -> return }
+    }
+    0
+}
+
+# The caller proves left >= right before subtracting.
+subtract left: mut [Int; ~], right: ref [Int; ~] -> Unit {
+    0 => borrow!
+    0 => index!
+    index! < (left -> len) -> while {
+        0 => rightDigit!
+        index! < (right -> len) -> if { right[index!] => rightDigit! }
+        left[index!] - rightDigit! - borrow! => difference!
+        0 => borrow!
+        difference! < 0 -> if {
+            difference! + 100000000 => difference!
+            1 => borrow!
+        }
+        difference! => left[index!]
+        index! + 1 => index!
+    }
+}
+
+powerOfTwo exponent: Int -> Long {
+    Long(1) => value!
+    0 => index!
+    index! < exponent -> while {
+        value! * 2 => value!
+        index! + 1 => index!
+    }
+    value!
+}
+
+public infinityMagnitude width: Int -> Long {
+    width == 32 -> if { Long(2139095040) } else { Long(9218868437227405312) }
+}
+
+roundMagnitude decimalDigits: ref [Int; ~], order: Long, sticky: Bool, width: Int -> Long {
+    order < -400 or (width == 32 and order < -60)
+        -> if { 0 -> return }
+    order > 310 or (width == 32 and order > 40) -> if { width -> infinityMagnitude -> return }
+
+    # Trimming the stored prefix does not shift its decimal point. A discarded
+    # nonzero digit still distinguishes an exact midpoint from its upper side.
+    Int(decimalDigits -> len) => end!
+    decimalDigits[end! - 1] == 0 -> while { end! - 1 => end! }
+    Int(order) - end! => scale!
+    [Int; ~] => numerator!
+    numerator! -> push(0)
+    0..<end! -> each digit { numerator! -> multiply(10, decimalDigits[digit]) }
+    [Int; ~] => denominator!
+    denominator! -> push(1)
+    scale! > 0 -> while {
+        numerator! -> multiply(10, 0)
+        scale! - 1 => scale!
+    }
+    scale! < 0 -> while {
+        denominator! -> multiply(10, 0)
+        scale! + 1 => scale!
+    }
+    0 => exponent!
+    numerator! -> compare(denominator!) >= 0 -> if {
+        denominator! -> multiply(2, 0)
+        numerator! -> compare(denominator!) >= 0 -> while {
+            denominator! -> multiply(2, 0)
+            exponent! + 1 => exponent!
+        }
+        numerator! -> multiply(2, 0)
+    } else {
+        numerator! -> compare(denominator!) < 0 -> while {
+            numerator! -> multiply(2, 0)
+            exponent! - 1 => exponent!
+        }
+    }
+    width == 32 -> if { 24 } else { 53 } => precision
+    width == 32 -> if { -126 } else { -1022 } => minimumExponent
+    width == 32 -> if { 127 } else { 1023 } => maximumExponent
+    precision => significantBits!
+    exponent! < minimumExponent -> if {
+        precision + exponent! - minimumExponent => significantBits!
+    }
+    significantBits! < 0 -> if {
+        0 -> return
+    }
+    Long(1) => significand!
+    numerator! -> subtract(denominator!)
+    significantBits! == 0 -> if {
+        numerator! -> significantLength => length
+        length == 1 and numerator![0] == 0 and not sticky
+            -> if { 0 => significand! }
+    } else {
+        1 => bit!
+        bit! < significantBits! -> while {
+            numerator! -> multiply(2, 0)
+            significand! * 2 => significand!
+            numerator! -> compare(denominator!) >= 0 -> if {
+                numerator! -> subtract(denominator!)
+                significand! + 1 => significand!
+            }
+            bit! + 1 => bit!
+        }
+        numerator! -> multiply(2, 0)
+        numerator! -> compare(denominator!) => rounding
+        rounding > 0 or (rounding == 0 and (sticky or significand! % 2 == 1))
+            -> if { significand! + 1 => significand! }
+    }
+    exponent! < minimumExponent -> if { significand! -> return }
+    significand! == powerOfTwo(precision) -> if {
+        significand! / 2 => significand!
+        exponent! + 1 => exponent!
+    }
+    exponent! > maximumExponent -> if { width -> infinityMagnitude -> return }
+    Long(exponent! + 1 - minimumExponent) * powerOfTwo(precision - 1) + significand! - powerOfTwo(precision - 1)
+}
+
+invalidEncoding negative: Bool -> Encoding {
+    Encoding { valid: false, negative: negative, nonzero: false, magnitude: 0 }
+}
+
+# The caller authenticates its own literal grammar before using this decoder.
+# Compiler literals may contain separators; JSON tokens have stricter syntax.
+public encode source: ref Text, width: Int -> Encoding {
+    width != 32 and width != 64 -> if { false -> invalidEncoding -> return }
+    UIntSize(0) => cursor!
+    source -> len => length
+    false => negative!
+    cursor! < length -> if {
+        source -> byte(cursor!) => sign
+        sign == 43 or sign == 45 -> if {
+            sign == 45 => negative!
+            cursor! + 1 => cursor!
+        }
+    }
+
+    # Each binary64 midpoint is p * 2^e with p < 2^54 and e >= -1075.
+    # Its terminating decimal has at most 768 significant digits:
+    # ((2^54 - 1) * 5^1075) has 768 decimal digits.
+    # Keeping this many digits plus a nonzero-tail flag locates either side
+    # of every midpoint even when the original input is much longer.
+    [Int; ~] => decimalDigits!
+    false => point!
+    false => sawDigit!
+    false => sticky!
+    Long(0) => fractionDigits!
+    Long(0) => significantDigits!
+    cursor! < length and (source -> byte(cursor!)) != 101 and (source -> byte(cursor!)) != 69
+        -> while {
+            source -> byte(cursor!) => character
+            character >= 48 and character <= 57 -> if {
+                true => sawDigit!
+                point! -> if { fractionDigits! + 1 => fractionDigits! }
+                character != 48 or significantDigits! > 0 -> if {
+                    significantDigits! + 1 => significantDigits!
+                    significantDigits! <= 768
+                        -> if { decimalDigits! -> push(Int(character) - 48) } else {
+                            character != 48 -> if { true => sticky! }
+                        }
+                }
+            } else {
+                character == 46 and not point! -> if { true => point! } else {
+                    character != 95 -> if { negative! -> invalidEncoding -> return }
+                }
+            }
+            cursor! + 1 => cursor!
+        }
+    not sawDigit! -> if { negative! -> invalidEncoding -> return }
+
+    Long(0) => decimalExponent!
+    false => negativeExponent!
+    cursor! < length -> if {
+        cursor! + 1 => cursor!
+        cursor! < length -> if {
+            source -> byte(cursor!) => sign
+            sign == 43 or sign == 45 -> if {
+                sign == 45 => negativeExponent!
+                cursor! + 1 => cursor!
+            }
+        }
+        false => exponentDigit!
+        # Leading zeros and the decimal point can offset an exponent by at
+        # most the input length. Beyond that only zero or infinity can result.
+        Long(length) + 1000 => exponentLimit
+        cursor! < length -> while {
+            source -> byte(cursor!) => character
+            character >= 48 and character <= 57 -> if {
+                true => exponentDigit!
+                Long(character) - 48 => digit
+                decimalExponent! <= (exponentLimit - digit) / 10
+                    -> if { decimalExponent! * 10 + digit => decimalExponent! } else {
+                        exponentLimit => decimalExponent!
+                    }
+            } else {
+                character != 95 -> if { negative! -> invalidEncoding -> return }
+            }
+            cursor! + 1 => cursor!
+        }
+        not exponentDigit! -> if { negative! -> invalidEncoding -> return }
+    }
+    significantDigits! == 0 -> if {
+        Encoding { valid: true, negative: negative!, nonzero: false, magnitude: 0 } -> return
+    }
+    negativeExponent! -> if { -decimalExponent! => decimalExponent! }
+    significantDigits! - fractionDigits! + decimalExponent! => order
+    decimalDigits! -> roundMagnitude(order, sticky!, width) => magnitude
+    Encoding { valid: true, negative: negative!, nonzero: true, magnitude: magnitude }
+}
+
+public enum FormatError {
+    InvalidWidth
+    NonFinite
+    NoRepresentation
+}
+
+struct ExactDecimal {
+    digits: [UInt8; ~]
+    point: Int
+    significant: Int
+}
+
+powerOfTen exponent: Int -> Long {
+    Long(1) => value!
+    0..<exponent -> each { value! * 10 => value! }
+    value!
+}
+
+dyadicDecimal significand: Long, exponent: Int -> ExactDecimal {
+    [Int; ~] => limbs!
+    significand => remaining!
+    remaining! > 0 -> while {
+        limbs! -> push(Int(remaining! % 100000000))
+        remaining! / 100000000 => remaining!
+    }
+    exponent < 0 -> if {
+        0..<(-exponent) -> each { limbs! -> multiply(5, 0) }
+    } else {
+        0..<exponent -> each { limbs! -> multiply(2, 0) }
+    }
+    [UInt8; ~] => digits!
+    Int(limbs! -> len) => limbIndex!
+    limbIndex! > 0 -> while {
+        limbIndex! - 1 => limbIndex!
+        10000000 => divisor!
+        divisor! > 0 -> while {
+            limbs![limbIndex!] / divisor! % 10 => digit
+            digit != 0 or (digits! -> len) > 0 -> if { digits! -> push(UInt8(digit)) }
+            divisor! / 10 => divisor!
+        }
+    }
+    Int(digits! -> len) => length
+    length => significant!
+    digits![significant! - 1] == 0 -> while { significant! - 1 => significant! }
+    exponent < 0 -> if { length + exponent } else { length } => point
+    ExactDecimal { digits: digits!, point: point, significant: significant! }
+}
+
+# Compare the integer coefficient times a power of ten with an exact dyadic
+# boundary. A count-digit coefficient can have one extra digit after rounding.
+compareDecimal coefficient: Long, count: Int, point: Int, boundary: ref ExactDecimal -> Int {
+    powerOfTen(count - 1) => divisor!
+    point => candidatePoint!
+    coefficient / divisor! >= 10 -> if {
+        divisor! * 10 => divisor!
+        candidatePoint! + 1 => candidatePoint!
+    }
+    candidatePoint! < boundary.point -> if { -1 -> return }
+    candidatePoint! > boundary.point -> if { 1 -> return }
+    0 => index!
+    divisor! > 0 -> while {
+        coefficient / divisor! % 10 => candidate
+        index! < boundary.significant -> if { Long(boundary.digits[index!]) } else { Long(0) } => bound
+        candidate < bound -> if { -1 -> return }
+        candidate > bound -> if { 1 -> return }
+        index! + 1 => index!
+        divisor! / 10 => divisor!
+    }
+    index! < boundary.significant -> if { -1 } else { 0 }
+}
+
+withinInterval coefficient: Long, count: Int, point: Int, lower: ref ExactDecimal, upper: ref ExactDecimal, inclusive: Bool -> Bool {
+    coefficient -> compareDecimal(count, point, lower) => low
+    coefficient -> compareDecimal(count, point, upper) => high
+    (low > 0 or (low == 0 and inclusive)) and (high < 0 or (high == 0 and inclusive))
+}
+
+appendDecimalInteger output: mut [UInt8; ~], value: Long, divisor: Long -> Unit {
+    divisor => digit!
+    digit! > 0 -> while {
+        output -> push(UInt8(48 + value / digit! % 10))
+        digit! / 10 => digit!
+    }
+}
+
+formatCoefficient coefficient: Long, scale: Int, negative: Bool, precision: Int -> [UInt8; ~] {
+    [UInt8; ~] => output!
+    negative -> if { output! -> push(45) }
+    coefficient => digits!
+    scale => exponent!
+    digits! % 10 == 0 -> while {
+        digits! / 10 => digits!
+        exponent! + 1 => exponent!
+    }
+    1 => count!
+    Long(1) => divisor!
+    digits! / divisor! >= 10 -> while {
+        count! + 1 => count!
+        divisor! * 10 => divisor!
+    }
+    count! + exponent! => point
+    point - 1 => scientificExponent
+    scientificExponent < -4 or scientificExponent >= precision
+        -> if {
+            output! -> push(UInt8(48 + digits! / divisor!))
+            count! > 1 -> if {
+                output! -> push(46)
+                output! -> appendDecimalInteger(digits!, divisor! / 10)
+            }
+            output! -> push(101)
+            scientificExponent < 0 -> if { output! -> push(45) }
+            scientificExponent < 0 -> if { -scientificExponent } else { scientificExponent } => magnitude
+            magnitude >= 100 -> if { Long(100) } else {
+                magnitude >= 10 -> if { Long(10) } else { Long(1) }
+            } => exponentDivisor
+            output! -> appendDecimalInteger(Long(magnitude), exponentDivisor)
+            output! -> return
+        }
+    point <= 0 -> if {
+        output! -> push(48)
+        output! -> push(46)
+        0..<(-point) -> each { output! -> push(48) }
+    }
+    0..<count! -> each index {
+        index > 0 and index == point -> if { output! -> push(46) }
+        output! -> push(UInt8(48 + digits! / divisor! % 10))
+        divisor! / 10 => divisor!
+    }
+    point > count! -> if { count!..<point -> each { output! -> push(48) } }
+    output!
+}
+
+# A decimal rounds back to the original value exactly when it lies between
+# the adjacent IEEE midpoints. The interval is closed only for even values.
+# At each digit count the two neighboring decimal coefficients are sufficient.
+# Prefer the closer admissible coefficient, resolving a decimal tie to even.
+public shortest magnitude: Long, negative: Bool, width: Int -> Result<[UInt8; ~], FormatError> {
+    width != 32 and width != 64 -> if { Result<[UInt8; ~], FormatError>.Err(FormatError.InvalidWidth) -> return }
+    magnitude < 0 or magnitude >= (width -> infinityMagnitude)
+        -> if { Result<[UInt8; ~], FormatError>.Err(FormatError.NonFinite) -> return }
+    magnitude == 0 -> if {
+        [UInt8; ~] => zero!
+        negative -> if { zero! -> push(45) }
+        zero! -> push(48)
+        Result<[UInt8; ~], FormatError>.Ok(zero!) -> return
+    }
+
+    width == 32 -> if { 23 } else { 52 } => fractionBits
+    width == 32 -> if { 127 } else { 1023 } => bias
+    width == 32 -> if { 9 } else { 17 } => precision
+    powerOfTwo(fractionBits) => fractionBase
+    Int(magnitude / fractionBase) => exponentField
+    magnitude % fractionBase => fraction
+    exponentField == 0 -> if { fraction } else { fraction + fractionBase } => significand
+    exponentField == 0 -> if { 1 } else { exponentField } => normalExponent
+    normalExponent - bias - fractionBits - 2 => exponent
+    significand * 4 => center
+    fraction == 0 and exponentField > 1 -> if { center - 1 } else { center - 2 } => lowerBound
+    dyadicDecimal(center, exponent) => exact
+    dyadicDecimal(lowerBound, exponent) => lower
+    dyadicDecimal(center + 2, exponent) => upper
+    significand % 2 == 0 => inclusive
+
+    Long(0) => floor!
+    0..<precision -> each index {
+        index < exact.significant -> if { Long(exact.digits[index]) } else { Long(0) } => digit
+        floor! * 10 + digit => floor!
+        index + 1 => count
+        count < exact.significant -> if { exact.digits[count] } else { UInt8(0) } => next
+        next > 5 or (next == 5 and (exact.significant > count + 1 or floor! % 2 != 0)) => roundUp
+        roundUp -> if { floor! + 1 } else { floor! } => preferred
+        roundUp -> if { floor! } else { floor! + 1 } => other
+        exact.point - count => scale
+        preferred -> withinInterval(count, exact.point, lower, upper, inclusive)
+            -> if { Result<[UInt8; ~], FormatError>.Ok(formatCoefficient(preferred, scale, negative, precision)) -> return }
+        other -> withinInterval(count, exact.point, lower, upper, inclusive)
+            -> if { Result<[UInt8; ~], FormatError>.Ok(formatCoefficient(other, scale, negative, precision)) -> return }
+    }
+    # The full IEEE decimal precision always identifies one finite value.
+    Result<[UInt8; ~], FormatError>.Err(FormatError.NoRepresentation)
+}

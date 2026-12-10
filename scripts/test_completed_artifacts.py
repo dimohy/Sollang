@@ -64,9 +64,35 @@ class ArtifactLifecycleTests(unittest.TestCase):
         self.assertEqual(policy.expected_build_exit(record, {'id': 'sample'}), 7)
         self.assertEqual(policy.expected_build_exit(record, {'id': 'different'}), 0)
 
+    def test_build_step_supplies_expected_exit_from_a_pinned_contract(self):
+        contract = self.repo / 'case-steps.json'
+        build = {'kind': 'build', 'expectedExit': 1}
+        run = {'kind': 'run', 'expectedExit': 2}
+        for steps, expected in (([build, run], 1), ([run], 0), ([build, build], 0)):
+            with self.subTest(steps=steps):
+                contract.write_text(json.dumps({'cases': [{'id': 'sample', 'steps': steps}]}), encoding='utf-8')
+                record = {'inputHashes': {str(contract): hashlib.sha256(contract.read_bytes()).hexdigest()}}
+                self.assertEqual(policy.expected_build_exit(record, {'id': 'sample'}), expected)
+
     def test_completed_stable_output(self):
         self.output()
         self.assertEqual(self.plan()['files'], 3)  # Reuse requires explicit ownership.
+
+    def test_elf_outputs_are_cleaned_only_after_verification(self):
+        passed = self.output('passed') / 'program.elf'
+        failed = self.output('failed', {'status': 'failed'}) / 'program.elf'
+        for executable in (passed, failed):
+            executable.write_bytes(b'\x7fELF')
+            stamp = executable.stat().st_mtime_ns + 1000
+            os.utime(executable.parent / 'result.json', ns=(stamp, stamp))
+
+        plan = self.plan()
+        self.assertEqual([Path(row['path']) for row in plan['targets'] if row['path'].endswith('.elf')], [passed])
+        for _ in range(2):
+            result = self.execute(plan)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertFalse(passed.exists())
+            self.assertTrue(failed.exists())
 
     def test_historical_success_with_changed_current_input_is_protected(self):
         output = self.output()
@@ -230,6 +256,40 @@ class ArtifactLifecycleTests(unittest.TestCase):
     def test_outside_artifacts(self):
         with self.assertRaisesRegex(ValueError, 'OUTSIDE_ROOT'):
             policy.assert_artifact_path(self.repo, self.repo / 'sources')
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows external artifact root')
+    def test_configured_external_root_resolves_without_allowing_nested_junctions(self):
+        configured = self.repo / 'configured'
+        configured.mkdir()
+        self.root = self.repo / 'physical' / 'Sollang'
+        self.root.mkdir(parents=True)
+        alias = configured / 'Sollang'
+        nested = self.root / 'nested'
+        outside = self.repo / 'physical' / 'outside'
+        outside.mkdir()
+
+        def junction(source, target):
+            subprocess.run(
+                ['pwsh', '-NoProfile', '-Command',
+                 f"New-Item -ItemType Junction -Path '{source}' -Target '{target}' | Out-Null"],
+                check=True, capture_output=True)
+            self.addCleanup(lambda: source.is_dir() and os.rmdir(source))
+
+        junction(alias, self.root)
+        junction(nested, outside)
+        output = self.output()
+        with patch.dict(os.environ, {'LOCALAPPDATA': str(configured)}):
+            self.assertEqual(policy.external_artifact_root(), self.root)
+            self.assertEqual(policy.assert_artifact_path(self.repo, output), output)
+            with self.assertRaisesRegex(ValueError, 'OUTSIDE_ROOT'):
+                policy.assert_artifact_path(self.repo, outside / 'foreign')
+            with self.assertRaisesRegex(ValueError, 'REPARSE_POINT'):
+                policy.assert_artifact_path(self.repo, nested / 'foreign')
+            plan = self.plan(selected_outputs={str(output)})
+            result = self.execute(plan)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertFalse((output / 'compiler.ll').exists())
+            self.assertTrue((output / 'source.slg').exists())
 
     def test_preserve_source_and_record(self):
         output = self.output()
@@ -720,6 +780,30 @@ class ArtifactLifecycleTests(unittest.TestCase):
         self.assertFalse((output / 'compile.slg-tmp').exists())
         self.assertTrue(output.exists())
         self.assertTrue((output / 'result.json').exists())
+
+    def test_linker_definition_is_removed_only_in_owned_partition_output(self):
+        output = self.output()
+        partition = output / 'compile.slg-tmp'
+        partition.mkdir()
+        generated = partition / 'kernel32.def'
+        fixture = partition / 'declared.def'
+        ordinary = output / 'public.def'
+        for path in (generated, fixture, ordinary):
+            path.write_text('EXPORTS\n', encoding='utf-8')
+        record_path = output / 'result.json'
+        record = json.loads(record_path.read_text())
+        record['inputHashes'] = {str(fixture): hashlib.sha256(fixture.read_bytes()).hexdigest()}
+        record_path.write_text(json.dumps(record), encoding='utf-8')
+        stamp = max(path.stat().st_mtime_ns for path in output.rglob('*') if path.is_file()) + 1000
+        os.utime(record_path, ns=(stamp, stamp))
+        plan = self.plan()
+        definitions = {row['path'] for row in plan['targets'] if row['path'].endswith('.def')}
+        self.assertEqual(definitions, {str(generated)})
+        result = self.execute(plan)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(generated.exists())
+        self.assertTrue(fixture.exists())
+        self.assertTrue(ordinary.exists())
 
     def test_private_cache_with_source_is_retained(self):
         output = self.output()

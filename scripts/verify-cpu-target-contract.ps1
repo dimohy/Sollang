@@ -108,8 +108,21 @@ if ($x64Required -ne 2 -or $x64Allowed -ne 2 -or -not $browserBaseline) {
     throw "managed/self-host default target feature contracts are no longer aligned"
 }
 
+$arm = $registry.architectures.arm64
+$armDescriptor = [regex]::Match($selfhost, '(?ms)^public linuxArm64:.*?^\}').Value
+$armRequired = $arm.baselineMask.ToString('N0', [Globalization.CultureInfo]::InvariantCulture).Replace(',', '_')
+$armAllowed = $arm.allowedMask.ToString('N0', [Globalization.CultureInfo]::InvariantCulture).Replace(',', '_')
+if ($armDescriptor -cnotmatch "(?m)^\s*architecture: $($arm.id)\s*$" -or
+    $armDescriptor -cnotmatch "(?m)^\s*dispatchPolicy: $($registry.dispatchPolicies.'runtime-detect')\s*$" -or
+    $armDescriptor -cnotmatch "(?m)^\s*requiredFeatures: $armRequired\s*$" -or
+    $armDescriptor -cnotmatch "(?m)^\s*allowedFeatures: $armAllowed\s*$" -or
+    $armDescriptor -cnotmatch '(?m)^\s*forbiddenFeatures: 0\s*$' -or
+    $managed -cnotmatch '(?s)CompilationTarget\.LinuxArm64 => new\(\s*TargetArchitecture\.Arm64,\s*CpuDispatchPolicy\.RuntimeDetect,\s*TargetFeature\.Neon,\s*TargetFeature\.Aes \| TargetFeature\.Pmull \| TargetFeature\.Sha2 \| TargetFeature\.Crc,\s*TargetFeature\.None\)') {
+    throw 'Managed and self-host Linux ARM64 feature masks differ from the registry.'
+}
+
 Write-Output (
-    "CPU target contract PASS: {0} architectures, {1} typed features, {2} specializations, x64 runtime-detect defaults, browser baseline, and cache identity." -f
+    "CPU target contract PASS: {0} architectures, {1} typed features, {2} specializations, x64 and Linux ARM64 runtime-detect defaults, browser baseline, and cache identity." -f
     $architectures.Count,
     $features.Count,
     @($registry.specializations.PSObject.Properties).Count)

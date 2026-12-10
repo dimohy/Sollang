@@ -499,6 +499,15 @@ public materializedReadTypeId types: ref [SemanticType; ~], typeId: Int -> Int {
         -> if { types[typeId].first } else { typeId }
 }
 
+public dictionaryIterationElementTypeId types: ref [SemanticType; ~], typeId: Int, bindKey: Bool -> Int {
+    types -> materializedReadTypeId(typeId) => ownerTypeId
+    ownerTypeId < 0 or ownerTypeId >= (types -> len)
+        -> if { -1 -> return }
+    types[ownerTypeId] => owner
+    owner.kind != 5 and owner.kind != 13 -> if { -1 -> return }
+    bindKey -> if { owner.first } else { owner.second }
+}
+
 # A stream stage consumes one item from its primary producer. Additional
 # arguments and ordinary functions retain their declared value contracts.
 public primaryStreamInputTypeId types: ref [SemanticType; ~], typeId: Int, streamFunction: Bool, ordinal: Int -> Int {
@@ -1045,6 +1054,13 @@ public canonicalBuiltinSymbol symbol: Int -> Int {
     symbol
 }
 
+public nativeAbiFixedScalarSymbol symbol: Int, allowUnit: Bool -> Bool {
+    symbol -> canonicalBuiltinSymbol => canonical
+    (allowUnit and canonical == 0) or canonical == 2 or canonical == 3
+        or canonical == 4 or canonical == 6 or canonical == 8 or canonical == 9
+        or canonical == 10 or canonical == 11 or canonical == 20 or canonical == 21
+}
+
 public builtinSymbolByName name: Text -> Int {
     ["Unit", "Text", "Int", "Int8", "Int16", "Int32", "Int64", "Long", "UInt8", "UInt16", "UInt32", "UInt64", "Size", "UIntSize", "CodePoint", "Arena", "Arguments", "MappedBytes", "MutableMappedBytes", "Float", "Float32", "Float64", "Double", "Bool", "SourceText", "Range"] => names
     0 => index!
@@ -1059,6 +1075,14 @@ public isSignedNumericBuiltinSymbol symbol: Int -> Bool {
     symbol -> canonicalBuiltinSymbol => canonical
     canonical == 2 or canonical == 3 or canonical == 4 or canonical == 6
         or canonical == 12 or canonical == 20 or canonical == 21
+}
+
+public isNumericBuiltinSymbol symbol: Int -> Bool {
+    symbol -> canonicalBuiltinSymbol => canonical
+    canonical == 2 or canonical == 3 or canonical == 4 or canonical == 6
+        or canonical == 8 or canonical == 9 or canonical == 10 or canonical == 11
+        or canonical == 12 or canonical == 13 or canonical == 14
+        or canonical == 20 or canonical == 21
 }
 
 public isBoxableBuiltinSymbol symbol: Int -> Bool {
@@ -1883,6 +1907,7 @@ public resolveAnalyzedSeeded package: analysis.PackageAnalysis, seed: ref Semant
 
     0 => sourceIndex!
     sourceIndex! < (package.sources -> len) -> while {
+        package -> qualified.hasLocalNestedStructs(sourceIndex!) => hasNestedStructs
         package.sources[sourceIndex!] -> len => sourceLength
         package.sources[sourceIndex!] -> slice(UIntSize(0), sourceLength) => source
         package.ranges[sourceIndex!] => sourceRange
@@ -2025,7 +2050,11 @@ public resolveAnalyzedSeeded package: analysis.PackageAnalysis, seed: ref Semant
                                                 }
                                                 ownerFunction! < 0 -> if { package.nodes[sourceRange.astStart + ownerAst!].parent => ownerAst! }
                                             }
-                                            package -> lexicalTypeParameter(sourceIndex!, ownerFunction!, name) => localSymbol!
+                                            -1 => localSymbol!
+                                            hasNestedStructs -> if {
+                                                package -> qualified.lexicalNestedStruct(sourceIndex!, term.astNode, term.nameToken) => localSymbol!
+                                            }
+                                            localSymbol! < 0 -> if { package -> lexicalTypeParameter(sourceIndex!, ownerFunction!, name) => localSymbol! }
                                             0 => symbolIndex!
                                             symbolIndex! < sourceRange.symbolCount and localSymbol! < 0
                                                 -> while {
@@ -2588,6 +2617,29 @@ productFieldAt fields: ref [NominalField; ~], owner: Int, ordinal: Int -> Int {
     result!
 }
 
+productFieldTermAt types: ref [SemanticType; ~], owner: Int, ordinal: Int -> Int {
+    owner < 0 or owner >= (types -> len) -> if { -1 -> return }
+    types[owner] => product
+    product.kind != 10 or ordinal < 0 or ordinal >= product.length
+        -> if { -1 -> return }
+    product.first < 0 -> if { -1 -> return }
+    product.first => current!
+    0 => index!
+    index! <= ordinal -> while {
+        current! < 0 or current! >= (types -> len) -> if { -1 -> return }
+        types[current!] => field
+        field.kind != 11 or field.status != 0 -> if { -1 -> return }
+        index! == ordinal -> if {
+            ordinal + 1 == product.length and field.second >= 0
+                -> if { -1 -> return }
+            current! -> return
+        }
+        field.second => current!
+        index! + 1 => index!
+    }
+    -1
+}
+
 # Declared products use a type-term chain; resolved expression products use
 # the field registry. Select by representation, never by a failed lookup.
 productFieldTypeAt types: ref [SemanticType; ~], fields: ref [NominalField; ~], owner: Int, ordinal: Int -> Int {
@@ -2600,21 +2652,9 @@ productFieldTypeAt types: ref [SemanticType; ~], fields: ref [NominalField; ~], 
         field < 0 -> if { -1 -> return }
         fields[field].fieldType -> return
     }
-    product.first => current!
-    0 => index!
-    index! <= ordinal -> while {
-        current! < 0 or current! >= (types -> len) -> if { -1 -> return }
-        types[current!] => field
-        field.kind != 11 or field.status != 0 -> if { -1 -> return }
-        index! == ordinal -> if {
-            ordinal + 1 == product.length and field.second >= 0
-                -> if { -1 -> return }
-            field.first -> return
-        }
-        field.second => current!
-        index! + 1 => index!
-    }
-    -1
+    types -> productFieldTermAt(owner, ordinal) => term
+    term < 0 -> if { -1 -> return }
+    types[term].first
 }
 
 productLabelsEqual first: NominalField, second: NominalField, package: ref analysis.PackageAnalysis -> Bool {
@@ -2638,6 +2678,35 @@ productLabelsEqual first: NominalField, second: NominalField, package: ref analy
         offset! + 1 => offset!
     }
     true
+}
+
+# Substituted declaration fields retain the original label identity. Resolve
+# that identity only when all source field records agree on its exact bytes.
+productFieldLabelAt types: ref [SemanticType; ~], fields: ref [NominalField; ~], package: ref analysis.PackageAnalysis, owner: Int, ordinal: Int -> Int {
+    types[owner].first < 0 -> if { fields -> productFieldAt(owner, ordinal) -> return }
+    types -> productFieldTermAt(owner, ordinal) => term
+    term < 0 -> if { -1 -> return }
+    types[term] => label
+    -1 => selected!
+    0 => index!
+    fields -> each field {
+        field.ownerType >= 0 and field.ownerType < (types -> len)
+            and types[field.ownerType].kind == 10 and types[field.ownerType].first >= 0
+            -> if {
+                types -> productFieldTermAt(field.ownerType, field.ordinal) => sourceTerm
+                sourceTerm >= 0 and types[sourceTerm].length == label.length and types[sourceTerm].lengthHash == label.lengthHash
+                    -> if {
+                        field.status != 0 or field.fieldType != types[sourceTerm].first
+                            -> if { -1 -> return }
+                        selected! < 0 -> if { index! => selected! } else {
+                            not (fields[selected!] -> productLabelsEqual(field, package))
+                                -> if { -1 -> return }
+                        }
+                    }
+            }
+        index! + 1 => index!
+    }
+    selected!
 }
 
 public specializeFieldsInto types: mut [SemanticType; ~], fields: mut [NominalField; ~], package: ref analysis.PackageAnalysis, inputTemplates: ref [Int; ~], actualInputs: ref [Int; ~], resultTemplate: Int, valueParameterHash: UInt64, valueArgument: Int -> SpecializationRoot {
@@ -2696,9 +2765,10 @@ specializeFieldsAt types: mut [SemanticType; ~], fields: mut [NominalField; ~], 
                         true => equal!
                         0 => fieldOrdinal!
                         fieldOrdinal! < original.length and equal! -> while {
-                            fields -> productFieldAt(candidate!, fieldOrdinal!) => knownField
-                            knownField < 0 -> if { false => equal! } else {
-                                fields[knownField].fieldType != concreteFields![fieldOrdinal!].fieldType
+                            types -> productFieldTypeAt(fields, candidate!, fieldOrdinal!) => knownType
+                            types -> productFieldLabelAt(fields, package, candidate!, fieldOrdinal!) => knownField
+                            knownField < 0 or knownType < 0 -> if { false => equal! } else {
+                                knownType != concreteFields![fieldOrdinal!].fieldType
                                     -> if { false => equal! }
                                 not (fields[knownField] -> productLabelsEqual(concreteFields![fieldOrdinal!], package))
                                     -> if { false => equal! }
@@ -2709,6 +2779,7 @@ specializeFieldsAt types: mut [SemanticType; ~], fields: mut [NominalField; ~], 
                     }
                 candidate! + 1 => candidate!
             }
+        false => publishFields!
         existing! < 0 -> if {
             types -> allocateSemanticTypeSlot => existing!
             original => concrete!
@@ -2716,6 +2787,17 @@ specializeFieldsAt types: mut [SemanticType; ~], fields: mut [NominalField; ~], 
             -1 => concrete!.second
             parameter! => concrete!.containsParameter
             concrete! => types[existing!]
+            true => publishFields!
+        } else {
+            # Project existing declaration edges into field metadata without
+            # changing the interned type, its chain, or any existing field.
+            types[existing!].first >= 0 -> if {
+                0 => ownedFields!
+                fields -> each field { field.ownerType == existing! -> if { ownedFields! + 1 => ownedFields! } }
+                ownedFields! == 0 -> if { true => publishFields! }
+            }
+        }
+        publishFields! -> if {
             concreteFields! -> each field {
                 field => copied!
                 existing! => copied!.ownerType
@@ -2993,111 +3075,116 @@ specializeManyWithFieldsInto types: mut [SemanticType; ~], fields: ref [NominalF
                         }
                 }
 
-                parameterReplacement! >= 0 -> if {
-                    resolvedNodes! -> push(nodeId)
-                    resolvedTypes! -> push(parameterReplacement!)
-                    nodeStack! -> take(topIndex) => discardedNode
-                    stateStack! -> take(topIndex) => discardedState
-                } else {
-                    nodeState == 0 -> if {
-                        1 => stateStack![topIndex]
-                        current.first >= 0 -> if {
-                            nodeStack! -> push(current.first)
-                            stateStack! -> push(0)
-                        }
+                # The field-aware caller interns products after resolving their
+                # fields. Do not leave an unused declaration-chain copy.
+                fieldAware and current.kind == 10 => deferredProduct
+                parameterReplacement! >= 0 or deferredProduct
+                    -> if {
+                        resolvedNodes! -> push(nodeId)
+                        deferredProduct -> if { nodeId } else { parameterReplacement! } => replacement
+                        resolvedTypes! -> push(replacement)
+                        nodeStack! -> take(topIndex) => discardedNode
+                        stateStack! -> take(topIndex) => discardedState
                     } else {
-                        nodeState == 1 -> if {
-                            2 => stateStack![topIndex]
-                            current.second >= 0 -> if {
-                                nodeStack! -> push(current.second)
+                        nodeState == 0 -> if {
+                            1 => stateStack![topIndex]
+                            current.first >= 0 -> if {
+                                nodeStack! -> push(current.first)
                                 stateStack! -> push(0)
                             }
                         } else {
-                            current.first => first!
-                            current.first >= 0 -> if {
-                                -1 => first!
-                                0 => firstSearch!
-                                firstSearch! < (resolvedNodes! -> len) and first! < 0
-                                    -> while {
-                                        resolvedNodes![firstSearch!] == current.first
-                                            -> if { resolvedTypes![firstSearch!] => first! }
-                                        firstSearch! + 1 => firstSearch!
-                                    }
-                            }
-                            current.second => second!
-                            current.second >= 0 -> if {
-                                -1 => second!
-                                0 => secondSearch!
-                                secondSearch! < (resolvedNodes! -> len) and second! < 0
-                                    -> while {
-                                        resolvedNodes![secondSearch!] == current.second
-                                            -> if { resolvedTypes![secondSearch!] => second! }
-                                        secondSearch! + 1 => secondSearch!
-                                    }
-                            }
-
-                            current.length => specializedLength!
-                            current.lengthHash => specializedLengthHash!
-                            current.kind == 4 and current.length < 0 and current.lengthHash != 0
-                                -> if {
-                                    0 => specializedLengthSearch!
-                                    specializedLengthSearch! < (lengthParameterHashes! -> len)
-                                        and specializedLength! < 0 -> while {
-                                            lengthParameterHashes![specializedLengthSearch!] == current.lengthHash
-                                                -> if {
-                                                    lengthReplacements![specializedLengthSearch!] => specializedLength!
-                                                    lengthReplacementHashes![specializedLengthSearch!] => specializedLengthHash!
-                                                }
-                                            specializedLengthSearch! + 1 => specializedLengthSearch!
-                                        }
+                            nodeState == 1 -> if {
+                                2 => stateStack![topIndex]
+                                current.second >= 0 -> if {
+                                    nodeStack! -> push(current.second)
+                                    stateStack! -> push(0)
                                 }
-                            nodeId => replacementType!
-                            first! != current.first or second! != current.second
-                                or specializedLength! != current.length
-                                or specializedLengthHash! != current.lengthHash
-                                -> if {
-                                    current.origin == 3 => containsParameter!
-                                    current.kind == 4 and specializedLength! < 0 and specializedLengthHash! != 0
-                                        -> if { true => containsParameter! }
-                                    first! >= 0 -> if { types[first!].containsParameter
-                                            -> if { true => containsParameter! } }
-                                    second! >= 0 -> if { types[second!].containsParameter
-                                            -> if { true => containsParameter! } }
-                                    -1 => existing!
-                                    0 => existingSearch!
-                                    existingSearch! < (types -> len) and existing! < 0
+                            } else {
+                                current.first => first!
+                                current.first >= 0 -> if {
+                                    -1 => first!
+                                    0 => firstSearch!
+                                    firstSearch! < (resolvedNodes! -> len) and first! < 0
                                         -> while {
-                                            types[existingSearch!] => known
-                                            known.kind == current.kind and known.origin == current.origin and known.module == current.module and known.symbol == current.symbol and known.first == first! and known.second == second! and known.length == specializedLength! and known.lengthHash == specializedLengthHash! and known.status == current.status
-                                                -> if {
-                                                    existingSearch! => existing!
-                                                }
-                                            existingSearch! + 1 => existingSearch!
+                                            resolvedNodes![firstSearch!] == current.first
+                                                -> if { resolvedTypes![firstSearch!] => first! }
+                                            firstSearch! + 1 => firstSearch!
                                         }
-                                    existing! < 0 -> if {
-                                        types -> allocateSemanticTypeSlot => existing!
-                                        SemanticType {
-                                            kind: current.kind
-                                            origin: current.origin
-                                            module: current.module
-                                            symbol: current.symbol
-                                            first: first!
-                                            second: second!
-                                            length: specializedLength!
-                                            lengthHash: specializedLengthHash!
-                                            containsParameter: containsParameter!
-                                            status: current.status
-                                        } => types[existing!]
-                                    }
-                                    existing! => replacementType!
                                 }
-                            resolvedNodes! -> push(nodeId)
-                            resolvedTypes! -> push(replacementType!)
-                            nodeStack! -> take(topIndex) => discardedNode
-                            stateStack! -> take(topIndex) => discardedState
+                                current.second => second!
+                                current.second >= 0 -> if {
+                                    -1 => second!
+                                    0 => secondSearch!
+                                    secondSearch! < (resolvedNodes! -> len) and second! < 0
+                                        -> while {
+                                            resolvedNodes![secondSearch!] == current.second
+                                                -> if { resolvedTypes![secondSearch!] => second! }
+                                            secondSearch! + 1 => secondSearch!
+                                        }
+                                }
+
+                                current.length => specializedLength!
+                                current.lengthHash => specializedLengthHash!
+                                current.kind == 4 and current.length < 0 and current.lengthHash != 0
+                                    -> if {
+                                        0 => specializedLengthSearch!
+                                        specializedLengthSearch! < (lengthParameterHashes! -> len)
+                                            and specializedLength! < 0 -> while {
+                                                lengthParameterHashes![specializedLengthSearch!] == current.lengthHash
+                                                    -> if {
+                                                        lengthReplacements![specializedLengthSearch!] => specializedLength!
+                                                        lengthReplacementHashes![specializedLengthSearch!] => specializedLengthHash!
+                                                    }
+                                                specializedLengthSearch! + 1 => specializedLengthSearch!
+                                            }
+                                    }
+                                nodeId => replacementType!
+                                first! != current.first or second! != current.second
+                                    or specializedLength! != current.length
+                                    or specializedLengthHash! != current.lengthHash
+                                    -> if {
+                                        current.origin == 3 => containsParameter!
+                                        current.kind == 4 and specializedLength! < 0 and specializedLengthHash! != 0
+                                            -> if { true => containsParameter! }
+                                        first! >= 0 -> if { types[first!].containsParameter
+                                                -> if { true => containsParameter! } }
+                                        second! >= 0 -> if { types[second!].containsParameter
+                                                -> if { true => containsParameter! } }
+                                        -1 => existing!
+                                        0 => existingSearch!
+                                        existingSearch! < (types -> len) and existing! < 0
+                                            -> while {
+                                                types[existingSearch!] => known
+                                                known.kind == current.kind and known.origin == current.origin and known.module == current.module and known.symbol == current.symbol and known.first == first! and known.second == second! and known.length == specializedLength! and known.lengthHash == specializedLengthHash! and known.status == current.status
+                                                    -> if {
+                                                        existingSearch! => existing!
+                                                    }
+                                                existingSearch! + 1 => existingSearch!
+                                            }
+                                        existing! < 0 -> if {
+                                            types -> allocateSemanticTypeSlot => existing!
+                                            SemanticType {
+                                                kind: current.kind
+                                                origin: current.origin
+                                                module: current.module
+                                                symbol: current.symbol
+                                                first: first!
+                                                second: second!
+                                                length: specializedLength!
+                                                lengthHash: specializedLengthHash!
+                                                containsParameter: containsParameter!
+                                                status: current.status
+                                            } => types[existing!]
+                                        }
+                                        existing! => replacementType!
+                                    }
+                                resolvedNodes! -> push(nodeId)
+                                resolvedTypes! -> push(replacementType!)
+                                nodeStack! -> take(topIndex) => discardedNode
+                                stateStack! -> take(topIndex) => discardedState
+                            }
                         }
                     }
-                }
             }
         }
         0 => resultSearch!

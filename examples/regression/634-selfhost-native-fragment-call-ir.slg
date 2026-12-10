@@ -2,28 +2,67 @@ import sollang.compiler.ir.typed as typedIr
 
 main {
     [
-        """
-        native fixture from "native_fixture" {
-            add left: Int32, right: Int32 -> Int32 as "native_add"
-            scale value: Float64, factor: Float64 -> Float64 as "native_scale"
+    """
+    native fixture from "native_fixture" {
+        add left: Int32, right: Int32 -> Int32 as "native_add"
+        scale value: Float64, factor: Float64 -> Float64 as "native_scale"
+    }
+    """,
+    """
+    main {
+        fixture.add(20, 22) => answer
+        fixture.scale(1.5, 4) => scaled
+        "$answer,$scaled" -> println
+    }
+    """
+    ] => nativeSources
+
+    """"
+        namespace sys.io
+
+        import sys.runtime as rt
+
+        # Console and standard-stream access are system I/O effects. Portable memory
+        # readers, writers, and buffers live in std.io.
+        public print value: Text -> Unit uses Console {
+            value -> rt.print
         }
-        """,
-        """
-        main {
-            fixture.add(20, 22) => answer
-            fixture.scale(1.5, 4) => scaled
-            "$answer,$scaled" -> println
+
+        public println value: Text -> Unit uses Console {
+            value -> rt.println
         }
-        """; ~
-    ] => sources
+
+        public readInt prompt: Text -> Int uses Console {
+            prompt -> rt.readInt
+        }
+    """" => ioProvider
+    """"
+        namespace sys.runtime
+
+        public print value: Text -> Unit = intrinsic
+
+        public println value: Text -> Unit = intrinsic
+
+        public readInt prompt: Text -> Int = intrinsic
+
+        public eprint value: Text -> Unit = intrinsic
+
+        public eprintln value: Text -> Unit = intrinsic
+
+        # Makes every preceding stdout byte observable before a program performs a
+        # blocking read. Native targets report a failed operating-system flush.
+        public flushStandardOutput: -> Unit uses Console = intrinsic
+    """" => consoleProvider
+    [nativeSources[0], nativeSources[1], ioProvider, consoleProvider; ~] => sources
     sources -> typedIr.lower => ir
     0 => nodeIndex!
     nodeIndex! < (ir -> len) -> while {
         ir[nodeIndex!] => node
-        (node.kind == 0 or node.kind == 3 or node.kind == 6 or node.kind == 7 or node.kind == 17)
+        node.sourceModule < 2
+            and (node.kind == 0 or node.kind == 3 or node.kind == 6 or node.kind == 7 or node.kind == 17)
             -> if {
-            "native fragment IR = $(nodeIndex!),$(node.kind),$(node.sourceModule),$(node.symbol),$(node.targetModule),$(node.typeKind),$(node.typeId),$(node.typeOrigin),$(node.typeSymbol),$(node.operand0),$(node.operand1),$(node.nextOperand)" -> println
-        }
+                "native fragment IR = $(nodeIndex!),$(node.kind),$(node.sourceModule),$(node.symbol),$(node.targetModule),$(node.typeKind),$(node.typeId),$(node.typeOrigin),$(node.typeSymbol),$(node.operand0),$(node.operand1),$(node.nextOperand)" -> println
+            }
         nodeIndex! + 1 => nodeIndex!
     }
 }

@@ -33,6 +33,7 @@ public struct SyntaxDiagnostic {
 # Code 24 rejects an invalid empty-array capacity hint; code 25 rejects a repeat
 # count after the array's closing bracket has been consumed.
 public numericExtentSyntaxMessage code: Int -> Text {
+    code == 31 -> if { "bounded array initializer exceeds its declared capacity" -> return }
     code == 29 -> if { "bounded dictionary capacity must be positive and at least the initializer count" -> return }
     code == 28 -> if { "dictionary capacity hint must be a non-negative integer literal" -> return }
     code == 26 -> if { "bounded dictionary capacity must be a positive integer literal" -> return }
@@ -116,6 +117,79 @@ prepareRule source: Text, startRule: Int -> PreparedSyntax {
         } else { [ast.AstNode; ~] } => nodes
     source -> analyzePreparedRule(startRule, tokens, events, nodes) => diagnostics
     PreparedSyntax { tokens: tokens, nodes: nodes, diagnostics: diagnostics }
+}
+
+firstBranchShapeDiagnostic source: Text, tokens: ref [syntax.SyntaxToken; ~], nodes: ref [ast.AstNode; ~] -> SyntaxDiagnostic {
+    0 => branchIndex!
+    branchIndex! < (nodes -> len) -> while {
+        nodes[branchIndex!] => branch
+        branch.kind == 73 or branch.kind == 74 -> if {
+            [Int; ~] => armLabelTokens!
+            branchIndex! + 1 => childIndex!
+            childIndex! < (nodes -> len) and nodes[childIndex!].start < branch.start + branch.length
+                -> while {
+                    nodes[childIndex!] => child
+                    child.parent == branchIndex! and child.kind == 75
+                        -> if {
+                            tokens[child.payloadToken] => label
+                            source -> slice(label.span.start, label.span.length) => name
+                            armLabelTokens! -> each previousIndex {
+                                tokens[previousIndex] => previous
+                                (source -> slice(previous.span.start, previous.span.length)) == name
+                                    -> if {
+                                        SyntaxDiagnostic { code: 32, span: label.span, foundKind: label.kind, tokenIndex: child.payloadToken } -> return
+                                    }
+                            }
+                            armLabelTokens! -> push(child.payloadToken)
+                        }
+                    childIndex! + 1 => childIndex!
+                }
+            (armLabelTokens! -> len) < 2 -> if {
+                tokens[branch.firstToken] => keyword
+                SyntaxDiagnostic { code: 33, span: keyword.span, foundKind: keyword.kind, tokenIndex: branch.firstToken } -> return
+            }
+        }
+        branchIndex! + 1 => branchIndex!
+    }
+    SyntaxDiagnostic { code: 0, span: syntax.SourceSpan { fileId: 0, start: 0, length: 0 }, foundKind: 0, tokenIndex: 0 }
+}
+
+firstPartitionShapeDiagnostic source: Text, tokens: ref [syntax.SyntaxToken; ~], nodes: ref [ast.AstNode; ~] -> SyntaxDiagnostic {
+    0..<Int(nodes -> len) -> each partitionIndex {
+        nodes[partitionIndex] => partition
+        partition.kind == 78 -> if {
+            [Int; ~] => labels!
+            false => sawElse!
+            partitionIndex + 1 => index!
+            index! < (nodes -> len) and nodes[index!].start < partition.start + partition.length
+                -> while {
+                    nodes[index!] => route
+                    route.parent == partitionIndex and (route.kind == 79 or route.kind == 80)
+                        -> if {
+                            tokens[route.firstToken] => label
+                            source -> slice(label.span.start, label.span.length) => name
+                            labels! -> each previousIndex {
+                                tokens[previousIndex] => previous
+                                name == (source -> slice(previous.span.start, previous.span.length))
+                                    -> if { SyntaxDiagnostic { code: 36, span: label.span, foundKind: label.kind, tokenIndex: route.firstToken } -> return }
+                            }
+                            sawElse! -> if {
+                                route.kind == 80 -> if { 37 } else { 38 } => code
+                                SyntaxDiagnostic { code: code, span: label.span, foundKind: label.kind, tokenIndex: route.firstToken } -> return
+                            }
+                            route.kind == 80 -> if { true => sawElse! }
+                            labels! -> push(route.firstToken)
+                        }
+                    index! + 1 => index!
+                }
+            not sawElse! or (labels! -> len) < 2 -> if {
+                tokens[partition.firstToken] => keyword
+                not sawElse! -> if { 39 } else { 40 } => code
+                SyntaxDiagnostic { code: code, span: keyword.span, foundKind: keyword.kind, tokenIndex: partition.firstToken } -> return
+            }
+        }
+    }
+    SyntaxDiagnostic { code: 0, span: syntax.SourceSpan { fileId: 0, start: 0, length: 0 }, foundKind: 0, tokenIndex: 0 }
 }
 
 analyzePreparedRule source: Text, startRule: Int, tokens: ref [syntax.SyntaxToken; ~], events: ref [parser.ParseEvent; ~], nodes: ref [ast.AstNode; ~] -> [SyntaxDiagnostic; ~] {
@@ -249,6 +323,16 @@ analyzePreparedRule source: Text, startRule: Int, tokens: ref [syntax.SyntaxToke
     # grammar alternatives.  Preserve the lossless accepted CST, then reject a
     # duplicate at the second label token before semantic or LLVM lowering.
     outcome.value == 1 -> if {
+        source -> firstBranchShapeDiagnostic(tokens, nodes) => branchIssue
+        branchIssue.code != 0 -> if {
+            diagnostics! -> push(branchIssue)
+            diagnostics! -> return
+        }
+        source -> firstPartitionShapeDiagnostic(tokens, nodes) => partitionIssue
+        partitionIssue.code != 0 -> if {
+            diagnostics! -> push(partitionIssue)
+            diagnostics! -> return
+        }
         false => invalidReadSizeFound!
         0 => mapIndex!
         mapIndex! < (nodes -> len) and not invalidReadSizeFound!
@@ -626,9 +710,50 @@ formatForRule source: Text, diagnostic: SyntaxDiagnostic, path: Text, startRule:
                         } else {
                             "" -> materialize(prefixStorage!)
                         } => pathPrefix
-                        diagnostic.code == 6 or diagnostic.code == 13 or diagnostic.code == 14 or (diagnostic.code >= 23 and diagnostic.code <= 30)
+                        diagnostic.code == 32 -> if {
+                            source -> slice(diagnostic.span.start, diagnostic.span.length) => label
+                            "$(pathPrefix)parse error at $(position.line):$(position.column): duplicate branch label '$label'"
+                                -> materialize(storage) => message
+                            message -> return
+                        }
+                        diagnostic.code == 33 -> if {
+                            "$(pathPrefix)parse error at $(position.line):$(position.column): branch requires at least two arms"
+                                -> materialize(storage) => message
+                            message -> return
+                        }
+                        diagnostic.code >= 36 and diagnostic.code <= 40
                             -> if {
-                                diagnostic.code == 14 or (diagnostic.code >= 23 and diagnostic.code <= 30)
+                                diagnostic.code == 36 -> if {
+                                    source -> slice(diagnostic.span.start, diagnostic.span.length) => name
+                                    "$(pathPrefix)parse error at $(position.line):$(position.column): duplicate partition label '$name'"
+                                        -> materialize(storage) => rendered
+                                    rendered -> return
+                                }
+                                diagnostic.code == 37 -> if { "partition requires exactly one else route" } else {
+                                    diagnostic.code == 38 -> if { "partition else route must be last" } else {
+                                        diagnostic.code == 39 -> if { "partition requires one final else route" } else {
+                                            "partition requires at least two routes"
+                                        }
+                                    }
+                                } => message
+                                "$(pathPrefix)parse error at $(position.line):$(position.column): $message"
+                                    -> materialize(storage) => rendered
+                                rendered -> return
+                            }
+                        diagnostic.code == 34 or diagnostic.code == 35
+                            -> if {
+                                diagnostic.code == 34 -> if {
+                                    "generic type arguments use '<...>'; square brackets are reserved for arrays and indexing"
+                                } else {
+                                    "seeded growable arrays use '; ~', for example '[1, 2; ~]'"
+                                } => message
+                                "$(pathPrefix)parse error at $(position.line):$(position.column): $message"
+                                    -> materialize(storage) => rendered
+                                rendered -> return
+                            }
+                        diagnostic.code == 6 or diagnostic.code == 13 or diagnostic.code == 14 or (diagnostic.code >= 23 and diagnostic.code <= 31)
+                            -> if {
+                                diagnostic.code == 14 or (diagnostic.code >= 23 and diagnostic.code <= 31)
                                     -> if {
                                         diagnostic.code == 30 -> if {
                                             "local functions cannot be public"

@@ -174,12 +174,18 @@ def main():
         emitted = run([producer], "emission")
         require(emitted.returncode == 0 and not emitted.stderr, "DICTIONARY_GEOMETRY_EMISSION")
         raw = emitted.stdout.replace("\r\n", "\n")
-        require(raw.count("call ptr @malloc(") == 12 and raw.count("call void @llvm.memset.p0.i64(") == 12, "DICTIONARY_GEOMETRY_ALLOCATION_SHAPE")
+        require(raw.count("call ptr @sollang_alloc(") == 12
+                and "call ptr @malloc(" not in raw
+                and raw.count("_allocation_ok = icmp ne ptr ") == 12
+                and raw.count("call void @sollang_runtime_eprint(") == 12
+                and raw.count("call void @llvm.trap()") == 12
+                and raw.count("call void @llvm.memset.p0.i64(") == 12,
+                "DICTIONARY_GEOMETRY_ALLOCATION_SHAPE")
         original_ll = output / "original.ll"
         original_ll.write_text(raw, encoding="utf-8")
         assembled = run([llvm / "bin/llvm-as.exe", original_ll, "-o", output / "original.bc"], "original-assemble")
         require(assembled.returncode == 0 and not assembled.stderr, "DICTIONARY_GEOMETRY_ORIGINAL_LLVM")
-        instrumented = raw.replace("@malloc(", "@dict_test_allocate(").replace("@llvm.memset.p0.i64(", "@dict_test_zero(")
+        instrumented = raw.replace("@sollang_alloc(", "@dict_test_allocate(").replace("@llvm.memset.p0.i64(", "@dict_test_zero(")
         audit_ll = output / "observed.ll"
         audit_ll.write_text(instrumented, encoding="utf-8")
         executable = output / "observed.exe"
@@ -201,6 +207,19 @@ def main():
         rejected = run([negative_exe], "negative-run")
         require(rejected.returncode == 17 and rejected.stderr.strip() == "dictionary-geometry:mismatch:0:values" and not rejected.stdout, "DICTIONARY_GEOMETRY_MUTATION_NOT_REJECTED")
         record["cases"].append(dict(id="reject-wrong-value-offset", status="passed", passed=True, buildExit=0, runExit=17, expectedRuntimeExit=17, mutationScope="audit LLVM only; production source and golden data unchanged"))
+        null_source = output / "allocation-null.ll"
+        null_source.write_text(instrumented.replace("@dict_test_allocate(", "@dict_test_allocate_null("), encoding="utf-8")
+        null_exe = output / "allocation-null.exe"
+        link(null_source, null_exe, "allocation-null-link")
+        null_result = run([null_exe], "allocation-null-run")
+        null_control = read(PROBE / "observer-contract.json")["allocationNullControl"]
+        expected_null_exit = null_control["expectedRuntimeExit"]
+        require(null_result.returncode == expected_null_exit
+                and null_result.stderr == null_control["expectedStderr"] and not null_result.stdout,
+                "DICTIONARY_GEOMETRY_NULL_ALLOCATION_NOT_REJECTED")
+        record["additionalControls"] = [dict(id="null-allocation-traps-before-initialization", passed=True,
+            expectedRuntimeExit=expected_null_exit, runExit=null_result.returncode,
+            stderr=null_result.stderr, stdout=null_result.stdout)]
         record.update(status="passed", completed=14, originalLlvmSha256=sha(original_ll), observedLlvmSha256=sha(audit_ll), negativeLlvmSha256=sha(negative))
     except BaseException as caught:
         error = caught

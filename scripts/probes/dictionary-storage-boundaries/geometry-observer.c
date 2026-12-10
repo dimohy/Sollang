@@ -32,6 +32,18 @@ void *dict_test_allocate(uint64_t bytes) {
     return &cell;
 }
 
+void *dict_test_allocate_null(uint64_t bytes) {
+    (void)dict_test_allocate(bytes);
+    return NULL;
+}
+
+void sollang_runtime_eprint(const char *text, uint64_t length, bool newline) {
+    if (fwrite(text, 1, (size_t)length, stderr) != (size_t)length)
+        fail("diagnostic-write");
+    if (newline && fputc('\n', stderr) == EOF)
+        fail("diagnostic-newline");
+}
+
 void dict_test_zero(void *pointer, uint8_t value, uint64_t bytes, bool is_volatile) {
     if (current >= expected_count || zeroed || pointer != &cell || value != 0
         || is_volatile || bytes != expected_rows[current].capacity + 16)

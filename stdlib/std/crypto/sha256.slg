@@ -204,8 +204,7 @@ setByte bytes: mut [UInt8; 64], index: Int, value: UInt8 -> Unit {
     value => bytes[index]
 }
 
-compress hash: mut [UInt64; 8], chunk: [UInt8; 64] -> Unit {
-    roundConstants() => constants
+compress hash: mut [UInt64; 8], chunk: [UInt8; 64], constants: [UInt64] -> Unit {
     [UInt64(0); 64] => words!
     0 => wordIndex!
     wordIndex! < 16 -> while {
@@ -288,13 +287,14 @@ public create: -> Hasher => Hasher {
 
 impl Hasher {
     public update: mut self, source: [UInt8] -> Unit {
+        roundConstants() => constants
         0 => sourceIndex!
         sourceIndex! < (source -> len) -> while {
             setByte(self.buffer, self.buffered, source[sourceIndex!])
             self.buffered + 1 => self.buffered
             sourceIndex! + 1 => sourceIndex!
             self.buffered == 64 -> if {
-                compress(self.state, self.buffer)
+                compress(self.state, self.buffer, constants)
                 0 => self.buffered
             }
         }
@@ -302,6 +302,7 @@ impl Hasher {
     }
 
     public finish: move self -> [UInt8; 32] {
+        roundConstants() => constants
         copyState(self.state) => hash!
         copyBlock(self.buffer) => finalBlock!
         self.buffered => position!
@@ -312,7 +313,7 @@ impl Hasher {
                 0 => finalBlock![position!]
                 position! + 1 => position!
             }
-            compress(hash!, finalBlock!)
+            compress(hash!, finalBlock!, constants)
             0 => resetIndex!
             resetIndex! < 64 -> while {
                 0 => finalBlock![resetIndex!]
@@ -331,7 +332,7 @@ impl Hasher {
             UInt8(bitLength / ((byteIndex * 8) -> powerOfTwo) % 256) => finalBlock![56 + lengthIndex!]
             lengthIndex! + 1 => lengthIndex!
         }
-        compress(hash!, finalBlock!)
+        compress(hash!, finalBlock!, constants)
         output(hash!)
     }
 }

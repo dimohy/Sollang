@@ -1,12 +1,14 @@
 [CmdletBinding()]
 param(
     [string]$Compiler = '',
+    [ValidateSet('managed', 'native')][string]$CompilerKind = 'managed',
     [string]$OutputDirectory = ''
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 $root = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
 . (Join-Path $root 'scripts/verification-process.ps1')
+if ($CompilerKind -eq 'native' -and [string]::IsNullOrWhiteSpace($Compiler)) { throw 'W01_NATIVE_COMPILER_REQUIRED' }
 if ([string]::IsNullOrWhiteSpace($Compiler)) { $Compiler = Join-Path $root 'src/Sollang.Compiler/bin/Release/net11.0/Sollang.Compiler.dll' }
 $Compiler = (Resolve-Path -LiteralPath $Compiler).Path
 if ([string]::IsNullOrWhiteSpace($OutputDirectory)) { $OutputDirectory = Join-Path $root ('artifacts/scratch/socket-completion/w01-' + [guid]::NewGuid().ToString('N')) }
@@ -32,7 +34,11 @@ function Hash-StatusNormalizedContract([string]$Path) {
     return [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes))
 }
 function Run([string]$File, [string[]]$Arguments, [string]$Description) {
-    return Invoke-VerificationProcessCapture -FilePath $File -ArgumentList $Arguments -WorkingDirectory $root -Description $Description -TimeoutMilliseconds 120000
+    $captured = Invoke-VerificationProcessCapture -FilePath $File -ArgumentList $Arguments -WorkingDirectory $root -Description $Description -TimeoutMilliseconds 120000
+    $logName = $Description -replace '[^A-Za-z0-9_-]', '_'
+    [IO.File]::WriteAllText((Join-Path $OutputDirectory "$logName.stdout"), $captured.Stdout)
+    [IO.File]::WriteAllText((Join-Path $OutputDirectory "$logName.stderr"), $captured.Stderr)
+    return $captured
 }
 foreach ($path in $paths.Values) { if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw "W01 input missing: $path" } }
 $hashes = [ordered]@{}
@@ -40,7 +46,7 @@ foreach ($entry in $paths.GetEnumerator()) {
     $hashes[$entry.Key] = if ($entry.Key -ceq 'contract') { Hash-StatusNormalizedContract $entry.Value } else { Hash $entry.Value }
 }
 $exe = Join-Path $OutputDirectory 'w01.exe'
-$ll = Join-Path $OutputDirectory 'w01.ll'
+$ll = "$exe.ll"
 $expected = "duplicate=true,code=0,portsDistinct=true,returnedB=true,removedA=true,removedB=true`ncapacity=true,code=0,portsDistinct=true,returnedC=true,removedA=true,removedB=true`nw01=complete"
 $failureIds = [Collections.Generic.List[string]]::new()
 $compileExit = -1
@@ -51,7 +57,12 @@ $closureExit = $null
 $authorityExit = $null
 $stdout = ''
 try {
-    $compile = Run 'dotnet' @($Compiler, 'build', $paths.probe, '-o', $exe, '--target', 'windows-x64', '--llvm', (Join-Path $root '.tools/llvm-22.1.8'), '-O1', '--keep-temps') 'W01 compile'
+    $buildArguments = @('build', $paths.probe, '-o', $exe, '--target', 'windows-x64', '--llvm', (Join-Path $root '.tools/llvm-22.1.8'), '-O1', '--keep-temps')
+    $compile = if ($CompilerKind -eq 'managed') {
+        Run 'dotnet' (@($Compiler) + $buildArguments) 'W01 compile'
+    } else {
+        Run $Compiler ($buildArguments + @('--stdlib', (Join-Path $root 'stdlib'))) 'W01 compile'
+    }
     $compileExit = $compile.ExitCode
     $compileDiagnostics = $compile.Stdout + "`n" + $compile.Stderr
     $compileDiagnosticsClean = [string]::IsNullOrWhiteSpace($compile.Stderr) -and
@@ -74,6 +85,7 @@ try {
         if ($authorityExit -ne 0) { $failureIds.Add('W01_REGISTER_PRE_EFFECT') }
     }
 } catch {
+    [IO.File]::WriteAllText((Join-Path $OutputDirectory 'runner-exception.txt'), $_.ToString())
     $failureIds.Add('W01_RUNNER_EXCEPTION')
 }
 foreach ($entry in $paths.GetEnumerator()) {

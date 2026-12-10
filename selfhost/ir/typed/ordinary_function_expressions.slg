@@ -770,6 +770,7 @@ lowerOrdinaryFunctionExpressions nodes: mut [TypedIrNode; ~], astToIr: mut [Int;
         -223 => putOpcode!
         false => knownCapacityExpression!
         false => knownReserveExpression!
+        -271 => collectionStorageOpcode!
         false => knownBitSetExpression!
         -1 => bitSetOpcode!
         false => knownDequeExpression!
@@ -849,7 +850,7 @@ lowerOrdinaryFunctionExpressions nodes: mut [TypedIrNode; ~], astToIr: mut [Int;
                     }
                 }
                 flowOpcode == -236 -> if { true => knownCapacityExpression! }
-                flowOpcode == -271 -> if {
+                flowOpcode == -271 or flowOpcode == -419 -> if {
                     -1 => reserveReceiverTypeId!
                     UIntSize(0) => reserveReceiverStart!
                     false => reserveReceiverFound!
@@ -876,7 +877,11 @@ lowerOrdinaryFunctionExpressions nodes: mut [TypedIrNode; ~], astToIr: mut [Int;
                         }
                     reserveReceiverTypeId! >= 0
                         and (frozenRecursiveSemanticTypes[reserveReceiverTypeId!] -> typeIds.isHeapCollection)
-                        -> if { true => knownReserveExpression! }
+                        and (flowOpcode == -271 or frozenRecursiveSemanticTypes[reserveReceiverTypeId!].kind == 3)
+                        -> if {
+                            true => knownReserveExpression!
+                            flowOpcode => collectionStorageOpcode!
+                        }
                 }
                 flowOpcode == -201 or (flowOpcode <= -241 and flowOpcode >= -244)
                     -> if {
@@ -1542,6 +1547,10 @@ lowerOrdinaryFunctionExpressions nodes: mut [TypedIrNode; ~], astToIr: mut [Int;
                                                     or (flowEmissionOpcode! -> isOwnedContainerTransformOpcode)
                                                     -> if { flowEmissionOpcode! => expressionOpcode! }
                                             }
+                                        flowEmissionOpcode! == asyncFileSyncOpcode() -> if {
+                                            flowEmissionOpcode! => expressionOpcode!
+                                            (expressionFlags! / 8) % 2 == 0 -> if { expressionFlags! + 8 => expressionFlags! }
+                                        }
                                         functionNodeStart => intrinsicChildPosition!
                                         intrinsicChildPosition! < functionNodeEnd
                                             -> while {
@@ -1673,7 +1682,7 @@ lowerOrdinaryFunctionExpressions nodes: mut [TypedIrNode; ~], astToIr: mut [Int;
                                         knownPutExpression! -> if { putOpcode! => expressionOpcode! }
                                         knownCapacityExpression! and expressionKind! == 9
                                             -> if { -236 => expressionOpcode! }
-                                        knownReserveExpression! -> if { -271 => expressionOpcode! }
+                                        knownReserveExpression! -> if { collectionStorageOpcode! => expressionOpcode! }
                                         knownBitSetExpression! -> if { bitSetOpcode! => expressionOpcode! }
                                         knownDequeExpression! -> if { dequeOpcode! => expressionOpcode! }
                                         knownHeapExpression! -> if { heapOpcode! => expressionOpcode! }

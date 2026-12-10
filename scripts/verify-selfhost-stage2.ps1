@@ -1,20 +1,32 @@
-﻿param(
+param(
     [switch]$Rebuild,
     [ValidateSet("Slg", "Stage2Bridge", "ManagedRecovery")]
     [string]$SeedMode = "Slg",
     [string]$SlgSeedCompiler = "",
+    [string]$ManagedRecoveryBuildDirectory = "",
+    [string]$ManagedRecoverySourceRoot = "",
     [ValidateRange(1, 64)]
     [int]$Stage2BuildJobs = 8,
     [switch]$ResumeCandidate,
     [string]$CancellationRequestPath = "",
     [string]$CancellationRunId = "",
     [string]$CancellationAcknowledgementPath = "",
-    [string]$CompilerLinkBridgeProof = ""
+    [string]$CompilerLinkBridgeProof = "",
+    [string]$ManagedLinkCompiler = "",
+    [string]$ExactArtifactRoot = "",
+    [string]$StageArtifactRoot = "",
+    [switch]$ValidateCheckpointInputsOnly
 )
 
 $ErrorActionPreference = "Stop"
 if ($Rebuild -and $ResumeCandidate) {
     throw "-Rebuild and -ResumeCandidate are mutually exclusive"
+}
+if (($ManagedRecoveryBuildDirectory -or $ManagedRecoverySourceRoot) -and $SeedMode -ne 'ManagedRecovery') {
+    throw 'A prebuilt managed recovery product requires -SeedMode ManagedRecovery'
+}
+if ($ManagedRecoverySourceRoot -and -not $ManagedRecoveryBuildDirectory) {
+    throw '-ManagedRecoverySourceRoot requires -ManagedRecoveryBuildDirectory'
 }
 
 . (Join-Path $PSScriptRoot "selfhost-verification-lock.ps1")
@@ -23,6 +35,9 @@ if ($Rebuild -and $ResumeCandidate) {
 . (Join-Path $PSScriptRoot "input-fingerprint-stability.ps1")
 . (Join-Path $PSScriptRoot "verification-process.ps1")
 . (Join-Path $PSScriptRoot "selfhost-stage-inputs.ps1")
+. (Join-Path $PSScriptRoot "selfhost-windows-llvm-link.ps1")
+. (Join-Path $PSScriptRoot "windows-stage-shared-runtime.ps1")
+. (Join-Path $PSScriptRoot "windows-stage2-checkpoint.ps1")
 $cancellationValues = @($CancellationRequestPath, $CancellationRunId, $CancellationAcknowledgementPath)
 if (@($cancellationValues | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }).Count -notin @(0, 3)) {
     throw 'CancellationRequestPath, CancellationRunId, and CancellationAcknowledgementPath must be supplied together'
@@ -41,15 +56,21 @@ $bridgePreflight = $bridgePreflightJson | ConvertFrom-Json
 $aesVerificationInputs = @($bridgePreflight.inputPaths) + @(
     (Join-Path $PSScriptRoot 'verify-selfhost-stage2.ps1'),
     (Join-Path $PSScriptRoot 'verify-selfhost-stage3.ps1'),
+    (Join-Path $PSScriptRoot 'verify-selfhost-static-readonly-array.ps1'),
+    (Join-Path $PSScriptRoot 'verify-selfhost-late-type-sealing.ps1'),
+    (Join-Path $PSScriptRoot 'verify-selfhost-parallel-callback-llvm.ps1'),
+    (Join-Path $PSScriptRoot 'contracts/late-type-sealing.sources.txt'),
     (Join-Path $PSScriptRoot 'invoke-detached-selfhost-verification.ps1'))
 $selfHostVerificationLock = Enter-SelfHostVerificationLock
 try {
 
 $repoRoot = Split-Path -Parent $PSScriptRoot
-$artifactsDir = Join-Path $repoRoot "artifacts\example-tests"
+$defaultArtifactRoot = Join-Path $repoRoot "artifacts\example-tests"
+$artifactsDir = Resolve-WindowsStageExactArtifactRoot -RepositoryRoot $repoRoot -DefaultRoot $defaultArtifactRoot -ExplicitRoot $StageArtifactRoot
+$exactRoot = Resolve-WindowsStageExactArtifactRoot -RepositoryRoot $repoRoot -DefaultRoot $artifactsDir -ExplicitRoot $ExactArtifactRoot
 $runnerProject = Join-Path $repoRoot "tests\Sollang.ExampleTests\Sollang.ExampleTests.csproj"
 $manifestPath = Join-Path $repoRoot "tests\Sollang.ExampleTests\Fixtures\selfhost-sollangc-driver.sources.txt"
-$managedOraclePath = Join-Path $artifactsDir "selfhost-sollangc-driver.exe"
+$managedOraclePath = Join-Path $defaultArtifactRoot "selfhost-sollangc-driver.exe"
 $stage1Path = Join-Path $artifactsDir "selfhost-stage1-verification.exe"
 $defaultSlgSeedCompiler = Join-Path $repoRoot "artifacts\incremental-selfhost\selfhost-slg-seed.exe"
 $stage2LlvmPath = Join-Path $artifactsDir "selfhost-stage2.ll"
@@ -65,7 +86,6 @@ $stdlibRoot = Join-Path $repoRoot "stdlib"
 $llvmDir = Join-Path $repoRoot ".tools\llvm-22.1.8"
 $llvmAsPath = Join-Path $llvmDir "bin\llvm-as.exe"
 $clangPath = Join-Path $llvmDir "bin\clang.exe"
-$windowsRuntimeLibraries = @("-lshell32", "-lbcrypt", "-lws2_32")
 $singleSource = Join-Path $repoRoot "tests\Sollang.ExampleTests\Fixtures\selfhost-stage2-single-smoke.slg"
 $mouseEventSource = Join-Path $repoRoot "tests\Sollang.ExampleTests\Fixtures\selfhost-stage2-mouse-source.slg"
 $multiLibrarySource = Join-Path $repoRoot "tests\Sollang.ExampleTests\Fixtures\selfhost-stage2-library-smoke.slg"
@@ -90,8 +110,6 @@ $socketEndpointObservationSource = Join-Path $repoRoot "examples\regression\1117
 $socketNoDelaySource = Join-Path $repoRoot "examples\regression\1141-socket-no-delay-instance.slg"
 $socketNoDelayExpected = Join-Path $repoRoot "examples\regression\expected\1141-socket-no-delay-instance.stdout.txt"
 $subjectWhenDirectResultSource = Join-Path $repoRoot "examples\user\670-inclusive-and-half-open-ranges.slg"
-$sequenceSource = Join-Path $repoRoot "stdlib\std\sequence.slg"
-$sequenceRuntimeSource = Join-Path $repoRoot "stdlib\sys\runtime\sequence.slg"
 $streamTableSource = Join-Path $repoRoot "examples\regression\576-linq-multiplication-table.slg"
 $streamDeferredTextSource = Join-Path $repoRoot "examples\regression\580-deferred-text-evaluation.slg"
 $streamSensorSource = Join-Path $repoRoot "examples\regression\582-billion-sensor-alerts.slg"
@@ -117,17 +135,12 @@ $referenceStoredEnumSource = Join-Path $repoRoot "tests\Sollang.ExampleTests\Fix
 $referenceStoredArraySource = Join-Path $repoRoot "tests\Sollang.ExampleTests\Fixtures\selfhost-stage2-reference-stored-array.slg"
 $referenceEnumEscapeSource = Join-Path $repoRoot "tests\Sollang.ExampleTests\Fixtures\selfhost-stage2-reference-enum-escape.slg"
 $referenceArrayEscapeSource = Join-Path $repoRoot "tests\Sollang.ExampleTests\Fixtures\selfhost-stage2-reference-array-escape.slg"
-$borrowSourceRuntime = Join-Path $repoRoot "tests\Sollang.ExampleTests\Fixtures\selfhost-stage2-borrow-source.slg"
-$runtimeManifestPath = Join-Path $repoRoot "tests\Sollang.ExampleTests\Fixtures\selfhost-compiler-runtime.sources.txt"
 $fingerprintSources = @(
     (Join-Path $repoRoot "examples\regression\fixtures\429-selfhost-root\Alpha.slg")
     (Join-Path $repoRoot "examples\regression\fixtures\429-selfhost-root\Zeta.slg")
     (Join-Path $repoRoot "examples\regression\fixtures\429-selfhost-root\nested\Beta.slg")
 )
 $semanticContextSource = Join-Path $repoRoot "selfhost\semantic\context.slg"
-$compilerRuntimeSources = Get-Content $runtimeManifestPath |
-    Where-Object { -not [string]::IsNullOrWhiteSpace($_) } |
-    ForEach-Object { Join-Path $repoRoot $_.Trim() }
 $compilerSources = Get-Content $manifestPath |
     Where-Object { -not [string]::IsNullOrWhiteSpace($_) } |
     ForEach-Object { (Resolve-Path (Join-Path $repoRoot $_.Trim())).Path }
@@ -145,33 +158,6 @@ $expectedStage2Definitions = if (Test-Path -LiteralPath $stage2LlvmPath) {
     @((Select-String -LiteralPath $stage2LlvmPath -Pattern '^define\s')).Count
 } else {
     0
-}
-
-& (Join-Path $PSScriptRoot "verify-source-manifest-closure.ps1") `
-    -Manifest @($manifestPath) `
-    -SourcePath $stageCompilationInputs.StandardLibrarySources `
-    -RepositoryRoot $repoRoot
-& (Join-Path $PSScriptRoot "verify-selfhost-compiler-contracts.ps1") -RepositoryRoot $repoRoot
-& (Join-Path $PSScriptRoot "verify-quic-frame-consumers.ps1") -RepositoryRoot $repoRoot -Jobs 3
-& (Join-Path $PSScriptRoot "verify-gzip-stream-api-contract.ps1") -RepositoryRoot $repoRoot
-& (Join-Path $PSScriptRoot "verify-zstd-foundation-contract.ps1") -RepositoryRoot $repoRoot
-& (Join-Path $PSScriptRoot "verify-brotli-foundation-contract.ps1") -RepositoryRoot $repoRoot
-& (Join-Path $PSScriptRoot "verify-http-body-framing-contract.ps1") -RepositoryRoot $repoRoot
-& (Join-Path $PSScriptRoot "verify-portable-memory-io-contract.ps1") -RepositoryRoot $repoRoot
-& (Join-Path $PSScriptRoot "verify-http-response-writing-contract.ps1") -RepositoryRoot $repoRoot
-& (Join-Path $PSScriptRoot "verify-http-request-writing-contract.ps1") -RepositoryRoot $repoRoot
-& (Join-Path $PSScriptRoot "verify-http-client-contract.ps1") -RepositoryRoot $repoRoot
-& (Join-Path $PSScriptRoot "verify-http-server-contract.ps1") -RepositoryRoot $repoRoot
-& (Join-Path $PSScriptRoot "show-project-progress.ps1") -RepositoryRoot $repoRoot
-& (Join-Path $PSScriptRoot "format-authoritative-slg.ps1") -Check
-
-New-Item -ItemType Directory -Force -Path $artifactsDir | Out-Null
-& (Join-Path $PSScriptRoot "verify-stage2-artifact-receipt.ps1")
-
-$semanticContextText = [System.IO.File]::ReadAllText($semanticContextSource)
-if (-not $semanticContextText.Contains("public struct SemanticSnapshot") -or
-    $semanticContextText.Contains("public struct CompilationContext")) {
-    throw "semantic workers are not separated from construction by SemanticSnapshot"
 }
 
 function Invoke-ProcessToFile {
@@ -254,6 +240,142 @@ function Test-Stage2IsCurrent {
         [System.IO.File]::ReadAllText($stage2FingerprintPath).Trim() -ceq $current
 }
 
+$stage2CandidateLlvmPath = Get-CandidateArtifactPath $stage2LlvmPath
+$stage2CandidateBitcodePath = Get-CandidateArtifactPath $stage2BitcodePath
+$stage2CandidatePath = Get-CandidateArtifactPath $stage2Path
+$stage2CandidateFingerprintPath = Get-CandidateArtifactPath $stage2FingerprintPath
+$stage2CandidateArtifactReceiptPath = Get-CandidateArtifactPath $stage2ArtifactReceiptPath
+$stage2ExactDirectory = Join-Path $exactRoot 'stage2-exact'
+$singleStage2Llvm = Join-Path $artifactsDir "stage2-check-single-stage2.ll"
+$multiStage2Llvm = Join-Path $artifactsDir "stage2-check-multi-stage2.ll"
+$groupedStage2Llvm = Join-Path $artifactsDir "stage2-check-grouped-not-stage2.ll"
+$interpolationLengthStage2Llvm = Join-Path $artifactsDir "stage2-check-interpolation-len-stage2.ll"
+$nestedUInt8IfStage2Llvm = Join-Path $artifactsDir "stage2-check-if-uint8-stage2.ll"
+$unusedIfStage2Llvm = Join-Path $artifactsDir "stage2-check-unused-if-stage2.ll"
+$unusedMatchStage2Llvm = Join-Path $artifactsDir "stage2-check-unused-match-stage2.ll"
+$mutableResetAfterWhileStage2Llvm = Join-Path $artifactsDir "stage2-check-mutable-reset-after-while-stage2.ll"
+$directPatternStage2Llvm = Join-Path $artifactsDir "stage2-check-direct-pattern-second-argument-stage2.ll"
+$subjectWhenStage2Llvm = Join-Path $artifactsDir "stage2-check-subject-when-direct-result-stage2.ll"
+$preNativeControlFiles = @($stage1Path, $singleStage2Llvm, $multiStage2Llvm, $groupedStage2Llvm,
+    $interpolationLengthStage2Llvm, $nestedUInt8IfStage2Llvm, $unusedIfStage2Llvm, $unusedMatchStage2Llvm,
+    $mutableResetAfterWhileStage2Llvm, $directPatternStage2Llvm, $subjectWhenStage2Llvm)
+$preNativeCandidateFiles = @($stage2CandidateLlvmPath, $stage2CandidateBitcodePath, $stage2CandidatePath,
+    $stage2CandidateFingerprintPath, $stage2CandidateArtifactReceiptPath)
+$preNativeCheckpoint = Join-Path $artifactsDir 'stage2-pre-native-checkpoint.json'
+$preOwnedArrayCheckpoint = Join-Path $artifactsDir 'stage2-pre-owned-array-checkpoint.json'
+$checkpointSettings = [ordered]@{
+    seedMode = $SeedMode
+    slgSeed = $SlgSeedCompiler
+    managedRecovery = $ManagedRecoveryBuildDirectory
+    managedRecoverySource = $ManagedRecoverySourceRoot
+    managedLinkCompiler = $ManagedLinkCompiler
+    jobs = $Stage2BuildJobs
+    nativeJobs = [string]$env:SOLLANG_NATIVE_JOBS
+    processorCount = [Environment]::ProcessorCount
+    os = [Environment]::OSVersion.VersionString
+    path = [string]$env:PATH
+    workingDirectory = (Get-Location).Path
+    artifactRoot = $artifactsDir
+    exactRoot = $exactRoot
+}
+$checkpointInputs = @($CompilerLinkBridgeProof) + $aesVerificationInputs + @($llvmAsPath, $clangPath)
+$checkpointInputs += @('dotnet', 'python', 'pwsh') | ForEach-Object {
+    (Get-Command $_ -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
+}
+if ($SeedMode -eq 'Slg') {
+    $checkpointSeed = if ($SlgSeedCompiler) { $SlgSeedCompiler } else { $defaultSlgSeedCompiler }
+    $checkpointInputs += $checkpointSeed, ([IO.Path]::ChangeExtension($checkpointSeed, '.sha256')),
+        ([IO.Path]::ChangeExtension($checkpointSeed, '.stage3-seed.json'))
+} elseif ($SeedMode -eq 'Stage2Bridge') {
+    $checkpointInputs += $stage2Path, $stage2ArtifactReceiptPath, $stage2FingerprintPath
+} elseif ($ManagedRecoveryBuildDirectory) {
+    $recoveryInput = Join-Path $ManagedRecoveryBuildDirectory 'result.json'
+    $recoveryProof = Get-Content -LiteralPath $recoveryInput -Raw | ConvertFrom-Json
+    $checkpointInputs += $recoveryInput
+    $checkpointInputs += if ($recoveryProof.phaseMode -ceq 'explicit-separated-emission-and-production-link') {
+        $recoveryProof.compilerProduct
+    } else { Join-Path $ManagedRecoveryBuildDirectory 'compiler.exe' }
+}
+$preNativeOutputs = $preNativeControlFiles + $preNativeCandidateFiles
+$preNativeFingerprint = Get-WindowsStage2CheckpointFingerprint -RepositoryRoot $repoRoot -Settings $checkpointSettings -InputPath $checkpointInputs
+$reusePreNative = $ResumeCandidate -and (Test-WindowsStage2Checkpoint -Path $preNativeCheckpoint `
+    -InputFingerprint $preNativeFingerprint -OutputPath $preNativeOutputs)
+if ($ResumeCandidate -and -not $reusePreNative -and [IO.File]::Exists($preNativeCheckpoint)) {
+    Write-Host "[stage2 checkpoint] Earlier controls could not be reused with the current input fingerprint $preNativeFingerprint."
+}
+if ($ValidateCheckpointInputsOnly) {
+    $exactCheckpointPath = Join-Path $stage2ExactDirectory 'stage2-native-checkpoint.json'
+    $exactCheckpointOutputs = @($stage2CandidatePath, (Join-Path $stage2ExactDirectory 'stage2-batch-results.json'))
+    $settingFingerprints = [ordered]@{}
+    foreach ($field in $checkpointSettings.Keys) {
+        $bytes = [Text.Encoding]::UTF8.GetBytes([string]$checkpointSettings[$field])
+        $settingFingerprints[$field] = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes))
+    }
+    [ordered]@{
+        inputFingerprint = $preNativeFingerprint
+        settingFingerprints = $settingFingerprints
+        preNativeCheckpoint = $preNativeCheckpoint
+        preNativeOutputs = $preNativeOutputs
+        reusesPreNative = $reusePreNative
+        exactCheckpoint = $exactCheckpointPath
+        exactOutputs = $exactCheckpointOutputs
+        reusesExact = $ResumeCandidate -and (Test-WindowsStage2Checkpoint -Path $exactCheckpointPath `
+            -InputFingerprint $preNativeFingerprint -OutputPath $exactCheckpointOutputs)
+        preOwnedArrayCheckpoint = $preOwnedArrayCheckpoint
+        preOwnedArrayOutputs = @($stage1Path, $stage2CandidatePath)
+        reusesPreOwnedArray = $ResumeCandidate -and (Test-WindowsStage2Checkpoint -Path $preOwnedArrayCheckpoint `
+            -InputFingerprint $preNativeFingerprint -OutputPath @($stage1Path, $stage2CandidatePath))
+    } | ConvertTo-Json -Compress
+    return
+}
+if ($env:SOLLANG_WINDOWS_STAGE2_EXPECT_REUSE -eq '1' -and -not $reusePreNative) {
+    throw 'Expected Windows Stage2 checkpoint reuse. Stopped before repeating the controls.'
+}
+if ($reusePreNative) {
+    if ($SeedMode -eq 'Slg') {
+        Assert-VerifiedStage3SeedProvenance -RepositoryRoot $repoRoot -SeedPath $checkpointSeed -Target windows | Out-Null
+    }
+    $windowsLlvmLink = New-SelfhostWindowsLlvmLinkPlan -RepositoryRoot $repoRoot -BridgePath $bridgePreflight.bridge -LlvmRoot $llvmDir -ManagedCompilerPath $ManagedLinkCompiler
+    $aesVerificationInputs += $windowsLlvmLink.Inputs
+    if ([IO.File]::ReadAllText($stage2CandidateFingerprintPath).Trim() -cne (Get-Stage2InputFingerprint)) {
+        throw 'The Windows Stage2 candidate inputs used by the checkpoint changed.'
+    }
+    $stage2LlvmPath = $stage2CandidateLlvmPath
+    $stage2BitcodePath = $stage2CandidateBitcodePath
+    $stage2Path = $stage2CandidatePath
+    $stage2WasRebuilt = $true
+    $sharedRuntimeInputs = @($bridgePreflight.inputPaths) + @($windowsLlvmLink.Inputs)
+    $sharedRuntimeStart = Get-WindowsStageSharedRuntimeInputs -RepositoryRoot $repoRoot -Compiler $stage2Path `
+        -StdlibRoot $stdlibRoot -LlvmRoot $llvmDir -Jobs $Stage2BuildJobs -LinkInputs $sharedRuntimeInputs
+    Write-Host '[stage2 checkpoint] Reused completed seed and candidate controls before native exact verification.'
+} else {
+& (Join-Path $PSScriptRoot "verify-source-manifest-closure.ps1") `
+    -Manifest @($manifestPath) `
+    -SourcePath $stageCompilationInputs.StandardLibrarySources `
+    -RepositoryRoot $repoRoot
+& (Join-Path $PSScriptRoot "verify-selfhost-compiler-contracts.ps1") -RepositoryRoot $repoRoot -CompilerStagePreflight
+& (Join-Path $PSScriptRoot "verify-quic-frame-consumers.ps1") -RepositoryRoot $repoRoot -Jobs 3
+& (Join-Path $PSScriptRoot "verify-gzip-stream-api-contract.ps1") -RepositoryRoot $repoRoot
+& (Join-Path $PSScriptRoot "verify-zstd-foundation-contract.ps1") -RepositoryRoot $repoRoot
+& (Join-Path $PSScriptRoot "verify-brotli-foundation-contract.ps1") -RepositoryRoot $repoRoot
+& (Join-Path $PSScriptRoot "verify-http-body-framing-contract.ps1") -RepositoryRoot $repoRoot
+& (Join-Path $PSScriptRoot "verify-portable-memory-io-contract.ps1") -RepositoryRoot $repoRoot
+& (Join-Path $PSScriptRoot "verify-http-response-writing-contract.ps1") -RepositoryRoot $repoRoot
+& (Join-Path $PSScriptRoot "verify-http-request-writing-contract.ps1") -RepositoryRoot $repoRoot
+& (Join-Path $PSScriptRoot "verify-http-client-contract.ps1") -RepositoryRoot $repoRoot
+& (Join-Path $PSScriptRoot "verify-http-server-contract.ps1") -RepositoryRoot $repoRoot
+& (Join-Path $PSScriptRoot "show-project-progress.ps1") -RepositoryRoot $repoRoot
+& (Join-Path $PSScriptRoot "format-authoritative-slg.ps1") -Check
+
+New-Item -ItemType Directory -Force -Path $artifactsDir | Out-Null
+& (Join-Path $PSScriptRoot "verify-stage2-artifact-receipt.ps1")
+
+$semanticContextText = [System.IO.File]::ReadAllText($semanticContextSource)
+if (-not $semanticContextText.Contains("public struct SemanticSnapshot") -or
+    $semanticContextText.Contains("public struct CompilationContext")) {
+    throw "semantic workers are not separated from construction by SemanticSnapshot"
+}
+
 if ($SeedMode -eq "Slg") {
     if ([string]::IsNullOrWhiteSpace($SlgSeedCompiler)) {
         $SlgSeedCompiler = $defaultSlgSeedCompiler
@@ -293,19 +415,77 @@ if ($SeedMode -eq "Slg") {
     Copy-Item -LiteralPath $stage2Path -Destination $stage1Path -Force
 } else {
     Write-Warning "ManagedRecovery is an explicit C# bootstrap bridge; publish a fixed-point Stage 3 and return to -SeedMode Slg."
-    & dotnet run --project $runnerProject -c Release -- `
-        --exact 365-selfhost-llvm-stage2-single-smoke `
-        --exact 366-selfhost-llvm-stage2-multi-file-smoke `
-        --jobs 2
+    $seedChecks = @('--exact', '365-selfhost-llvm-stage2-single-smoke',
+        '--exact', '366-selfhost-llvm-stage2-multi-file-smoke', '--jobs', '2')
+    $recoveryCompiler = $managedOraclePath
+    if ($ManagedRecoveryBuildDirectory) {
+        $buildDirectory = (Resolve-Path -LiteralPath $ManagedRecoveryBuildDirectory).Path
+        $productionRoot = if ($ManagedRecoverySourceRoot) {
+            (Resolve-Path -LiteralPath $ManagedRecoverySourceRoot).Path
+        } else { $repoRoot }
+        $production = Get-SelfhostStageCompilationInputs -RepositoryRoot $productionRoot -Jobs $Stage2BuildJobs
+        $sourceRoots = @($stageCompilationInputs, $production)
+        $roots = @($repoRoot, $productionRoot)
+        $sourceMaps = for ($i = 0; $i -lt $roots.Count; $i++) {
+            $inputs = $sourceRoots[$i]
+            $hashes = @{}
+            foreach ($path in @($inputs.CompilerSources) + @($inputs.StandardLibrarySources)) {
+                $relative = [IO.Path]::GetRelativePath($roots[$i], $path)
+                $hashes[$relative] = (Get-FileHash -LiteralPath $path).Hash
+            }
+            $manifest = 'tests/Sollang.ExampleTests/Fixtures/selfhost-sollangc-driver.sources.txt'
+            $hashes[$manifest] = (Get-FileHash -LiteralPath (Join-Path $roots[$i] $manifest)).Hash
+            $hashes
+        }
+        if ($sourceMaps[0].Count -ne $sourceMaps[1].Count) { throw 'Managed recovery compiler source closure differs from Stage2' }
+        foreach ($relative in $sourceMaps[0].Keys) {
+            if ($sourceMaps[0][$relative] -cne $sourceMaps[1][$relative]) { throw "Managed recovery compiler source differs from Stage2: $relative" }
+        }
+        $recoveryProofPath = Join-Path $buildDirectory 'result.json'
+        $recoveryOutput = Join-Path $artifactsDir "managed-recovery-$([Guid]::NewGuid().ToString('N'))"
+        $seedChecks += @('--skip-bootstrap', '--selfhost-driver-build', $buildDirectory,
+            '--selfhost-production-root', $productionRoot, '--output-directory', $recoveryOutput)
+    }
+    & dotnet run --project $runnerProject -c Release -- @seedChecks
     if ($LASTEXITCODE -ne 0) {
         exit $LASTEXITCODE
     }
-    Copy-Item -LiteralPath $managedOraclePath -Destination $stage1Path -Force
+    if ($ManagedRecoveryBuildDirectory) {
+        $admissionFile = Join-Path $recoveryOutput 'result.json'
+        $admission = Get-Content -LiteralPath $admissionFile -Raw | ConvertFrom-Json -AsHashtable
+        $recoveryProofBytes = [IO.File]::ReadAllBytes($recoveryProofPath)
+        $verifiedProofHash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($recoveryProofBytes))
+        if ($admission.inputHashes[$recoveryProofPath] -cne $verifiedProofHash) {
+            throw 'Managed recovery build proof changed during Stage1 admission'
+        }
+        $recoveryProof = [Text.Encoding]::UTF8.GetString($recoveryProofBytes) | ConvertFrom-Json -AsHashtable
+        $recoveryCompiler = if ($recoveryProof.phaseMode -ceq 'explicit-separated-emission-and-production-link') {
+            (Resolve-Path -LiteralPath $recoveryProof.compilerProduct).Path
+        } else {
+            (Resolve-Path -LiteralPath (Join-Path $buildDirectory 'compiler.exe')).Path
+        }
+        $verifiedSeedHash = $admission.inputHashes[$recoveryCompiler]
+        if ($admission.status -ne 'passed' -or $admission.completed -ne 2 -or $admission.total -ne 2 -or
+            -not $admission.inputsStable -or -not $admission.processesStopped -or
+            $verifiedSeedHash -cnotmatch '^[0-9A-F]{64}$' -or
+            (Get-FileHash -LiteralPath $recoveryCompiler).Hash -cne $verifiedSeedHash) {
+            throw 'Managed recovery product did not pass the current source and two execution checks'
+        }
+        Write-Host "[stage2 1/7] Reuse verified managed recovery product $verifiedSeedHash. Result: $admissionFile"
+    }
+    Copy-Item -LiteralPath $recoveryCompiler -Destination $stage1Path -Force
+    if ($ManagedRecoveryBuildDirectory -and (Get-FileHash -LiteralPath $stage1Path).Hash -cne $verifiedSeedHash) {
+        throw 'Managed recovery product changed during Stage1 copy'
+    }
 }
 
 if (-not (Test-Path $stage1Path)) {
     throw "stage-1 compiler was not produced: $stage1Path"
 }
+
+# Managed preflight can regenerate the default linker assembly before Stage1 is ready.
+$windowsLlvmLink = New-SelfhostWindowsLlvmLinkPlan -RepositoryRoot $repoRoot -BridgePath $bridgePreflight.bridge -LlvmRoot $llvmDir -ManagedCompilerPath $ManagedLinkCompiler
+$aesVerificationInputs += $windowsLlvmLink.Inputs
 
 & (Join-Path $PSScriptRoot "verify-selfhost-private-field-diagnostics.ps1") `
     -Compiler $stage1Path `
@@ -397,7 +577,7 @@ if (@($stage1SeedHeavyFixtures | Select-Object -Unique).Count -ne $stage1SeedHea
     -LlvmRoot $llvmDir `
     -StdlibRoot $stdlibRoot `
     -RepositoryRoot $repoRoot `
-    -OutputDirectory (Join-Path $artifactsDir "stage1-seed-canary-exact") `
+    -OutputDirectory (Join-Path $exactRoot "stage1-seed-canary-exact") `
     -Jobs $Stage2BuildJobs `
     -CancellationRequestPath $CancellationRequestPath `
     -CancellationRunId $CancellationRunId `
@@ -410,9 +590,23 @@ if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     -LlvmRoot $llvmDir `
     -StdlibRoot $stdlibRoot `
     -RepositoryRoot $repoRoot `
-    -OutputDirectory (Join-Path $artifactsDir "stage1-seed-heavy-exact") `
+    -OutputDirectory (Join-Path $exactRoot "stage1-seed-heavy-exact") `
     -Jobs $Stage2BuildJobs `
     -MinimumCompilerJobs $Stage2BuildJobs `
+    -CancellationRequestPath $CancellationRequestPath `
+    -CancellationRunId $CancellationRunId `
+    -CancellationAcknowledgementPath $CancellationAcknowledgementPath
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+& (Join-Path $PSScriptRoot "verify-native-exact-fixture.ps1") `
+    -Compiler $stage1Path `
+    -Label "stage1-seed-heavy" `
+    -Fixture "787-selfhost-file-write-match-subject-ir" `
+    -LlvmRoot $llvmDir `
+    -StdlibRoot $stdlibRoot `
+    -RepositoryRoot $repoRoot `
+    -OutputDirectory (Join-Path $exactRoot "stage1-seed-heavy-exact") `
+    -Jobs $Stage2BuildJobs `
+    -VerifySemanticCacheReuse `
     -CancellationRequestPath $CancellationRequestPath `
     -CancellationRunId $CancellationRunId `
     -CancellationAcknowledgementPath $CancellationAcknowledgementPath
@@ -424,7 +618,7 @@ if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     -LlvmRoot $llvmDir `
     -StdlibRoot $stdlibRoot `
     -RepositoryRoot $repoRoot `
-    -OutputDirectory (Join-Path $artifactsDir "stage1-seed-exact") `
+    -OutputDirectory (Join-Path $exactRoot "stage1-seed-exact") `
     -Jobs $Stage2BuildJobs `
     -CancellationRequestPath $CancellationRequestPath `
     -CancellationRunId $CancellationRunId `
@@ -434,13 +628,16 @@ if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 $fileIntrinsicsControlLlvm = Join-Path $artifactsDir "stage2-check-file-intrinsics-control.ll"
 $fileIntrinsicsControlBitcode = Join-Path $artifactsDir "stage2-check-file-intrinsics-control.bc"
 $fileIntrinsicsControlError = Join-Path $artifactsDir "stage2-check-file-intrinsics-control.err"
-$fileIntrinsicsControlArguments = @("windows", $fileIntrinsicsControlSource) + $compilerRuntimeSources
+$fileIntrinsicsControlArguments = @("windows-stdlib", $stdlibRoot, $fileIntrinsicsControlSource)
 $fileIntrinsicsControlProcess = Invoke-ProcessToFile `
     $stage1Path `
     $fileIntrinsicsControlArguments `
     $fileIntrinsicsControlLlvm `
     $fileIntrinsicsControlError
 Assert-ProcessSucceeded $fileIntrinsicsControlProcess $fileIntrinsicsControlError "stage-1 control-region file intrinsic emission"
+if (-not [string]::IsNullOrWhiteSpace([IO.File]::ReadAllText($fileIntrinsicsControlError))) {
+    throw "stage-1 control-region file intrinsic emission produced diagnostics: $fileIntrinsicsControlError"
+}
 $fileIntrinsicsControlText = [System.IO.File]::ReadAllText($fileIntrinsicsControlLlvm)
 if ($fileIntrinsicsControlText -match '@sollang_m-?\d+_s-1') {
     throw "compiler integrity S049: emitted LLVM contains an unresolved Sollang module symbol. Resolve the required function across every same-namespace sys.runtime fragment as a concrete (module, symbol), keep its source in the compiler runtime manifest, and rebuild before invoking llvm-as."
@@ -461,7 +658,7 @@ $runtimeEprintlnStderr = Join-Path $artifactsDir "stage2-check-runtime-eprintln.
 $runtimeEprintlnError = Join-Path $artifactsDir "stage2-check-runtime-eprintln.err"
 $runtimeEprintlnProcess = Invoke-ProcessToFile `
     $stage1Path `
-    (@("windows", $runtimeEprintlnSource) + $compilerRuntimeSources) `
+    @("windows-stdlib", $stdlibRoot, $runtimeEprintlnSource) `
     $runtimeEprintlnLlvm `
     $runtimeEprintlnError
 Assert-ProcessSucceeded $runtimeEprintlnProcess $runtimeEprintlnError "stage-1 stderr runtime dependency emission"
@@ -471,8 +668,7 @@ if (-not $runtimeEprintlnText.Contains("define internal void @sollang_runtime_ep
 }
 & $llvmAsPath $runtimeEprintlnLlvm -o $runtimeEprintlnBitcode
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-& $clangPath -Wno-override-module $runtimeEprintlnLlvm -o $runtimeEprintlnExecutable @windowsRuntimeLibraries
-if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+Invoke-SelfhostWindowsLlvmLink -LinkPlan $windowsLlvmLink -LlvmPath $runtimeEprintlnLlvm -ExecutablePath $runtimeEprintlnExecutable
 $runtimeEprintlnRun = Invoke-ProcessToFile `
     $runtimeEprintlnExecutable `
     @() `
@@ -493,14 +689,13 @@ $runtimeEprintlnInterpolationStderr = Join-Path $artifactsDir "stage2-check-runt
 $runtimeEprintlnInterpolationError = Join-Path $artifactsDir "stage2-check-runtime-eprintln-interpolation.err"
 $runtimeEprintlnInterpolationProcess = Invoke-ProcessToFile `
     $stage1Path `
-    (@("windows", $runtimeEprintlnInterpolationSource) + $compilerRuntimeSources) `
+    @("windows-stdlib", $stdlibRoot, $runtimeEprintlnInterpolationSource) `
     $runtimeEprintlnInterpolationLlvm `
     $runtimeEprintlnInterpolationError
 Assert-ProcessSucceeded $runtimeEprintlnInterpolationProcess $runtimeEprintlnInterpolationError "stage-1 stderr interpolation emission"
 & $llvmAsPath $runtimeEprintlnInterpolationLlvm -o $runtimeEprintlnInterpolationBitcode
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-& $clangPath -Wno-override-module $runtimeEprintlnInterpolationLlvm -o $runtimeEprintlnInterpolationExecutable @windowsRuntimeLibraries
-if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+Invoke-SelfhostWindowsLlvmLink -LinkPlan $windowsLlvmLink -LlvmPath $runtimeEprintlnInterpolationLlvm -ExecutablePath $runtimeEprintlnInterpolationExecutable
 $runtimeEprintlnInterpolationRun = Invoke-ProcessToFile `
     $runtimeEprintlnInterpolationExecutable `
     @() `
@@ -524,7 +719,7 @@ $runtimeEprintlnSourceTextExecutable = Join-Path $artifactsDir "stage2-check-run
 $runtimeEprintlnSourceTextStdout = Join-Path $artifactsDir "stage2-check-runtime-eprintln-source-text.stdout.txt"
 $runtimeEprintlnSourceTextStderr = Join-Path $artifactsDir "stage2-check-runtime-eprintln-source-text.stderr.txt"
 $runtimeEprintlnSourceTextError = Join-Path $artifactsDir "stage2-check-runtime-eprintln-source-text.err"
-$runtimeEprintlnSourceTextArguments = @("windows", $runtimeEprintlnSourceTextSource) + $compilerRuntimeSources
+$runtimeEprintlnSourceTextArguments = @("windows-stdlib", $stdlibRoot, $runtimeEprintlnSourceTextSource)
 $runtimeEprintlnSourceTextProcess = Invoke-ProcessToFile `
     $stage1Path `
     $runtimeEprintlnSourceTextArguments `
@@ -533,8 +728,7 @@ $runtimeEprintlnSourceTextProcess = Invoke-ProcessToFile `
 Assert-ProcessSucceeded $runtimeEprintlnSourceTextProcess $runtimeEprintlnSourceTextError "stage-1 current mutable container readonly reference emission"
 & $llvmAsPath $runtimeEprintlnSourceTextLlvm -o $runtimeEprintlnSourceTextBitcode
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-& $clangPath -Wno-override-module $runtimeEprintlnSourceTextLlvm -o $runtimeEprintlnSourceTextExecutable @windowsRuntimeLibraries
-if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+Invoke-SelfhostWindowsLlvmLink -LinkPlan $windowsLlvmLink -LlvmPath $runtimeEprintlnSourceTextLlvm -ExecutablePath $runtimeEprintlnSourceTextExecutable
 $runtimeEprintlnSourceTextRun = Invoke-ProcessToFile `
     $runtimeEprintlnSourceTextExecutable `
     @() `
@@ -553,30 +747,26 @@ $directoryCreateExecutable = Join-Path $artifactsDir "stage2-check-directory-cre
 $directoryCreateStdout = Join-Path $artifactsDir "stage2-check-directory-create.stdout.txt"
 $directoryCreateStderr = Join-Path $artifactsDir "stage2-check-directory-create.stderr.txt"
 $directoryCreateError = Join-Path $artifactsDir "stage2-check-directory-create.err"
-$directoryCreateTarget = Join-Path $artifactsDir "stage2-directory-create"
-if (Test-Path -LiteralPath $directoryCreateTarget) {
-    Remove-Item -LiteralPath $directoryCreateTarget -Recurse -Force
-}
+$directoryCreateTarget = Join-Path $artifactsDir "stage2-directory-create-$([Guid]::NewGuid().ToString('N'))"
 $directoryCreateProcess = Invoke-ProcessToFile `
     $stage1Path `
-    (@("windows", $directoryCreateSource) + $compilerRuntimeSources) `
+    @("windows-stdlib", $stdlibRoot, $directoryCreateSource) `
     $directoryCreateLlvm `
     $directoryCreateError
 Assert-ProcessSucceeded $directoryCreateProcess $directoryCreateError "stage-1 directory creation emission"
 & $llvmAsPath $directoryCreateLlvm -o $directoryCreateBitcode
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-& $clangPath -Wno-override-module $directoryCreateLlvm -o $directoryCreateExecutable @windowsRuntimeLibraries
-if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-$directoryCreateRun = Invoke-ProcessToFile `
-    $directoryCreateExecutable `
-    @() `
-    $directoryCreateStdout `
-    $directoryCreateStderr
-Assert-ProcessSucceeded $directoryCreateRun $directoryCreateStderr "stage-1 directory creation execution"
-$directoryCreateActual = [System.IO.File]::ReadAllText($directoryCreateStdout).Replace("`r`n", "`n").TrimEnd("`n")
-if ($directoryCreateActual -ne "created`nexists" -or -not (Test-Path -LiteralPath $directoryCreateTarget -PathType Container)) {
-    throw "directory creation contract mismatch: '$directoryCreateActual'"
+Invoke-SelfhostWindowsLlvmLink -LinkPlan $windowsLlvmLink -LlvmPath $directoryCreateLlvm -ExecutablePath $directoryCreateExecutable
+$directoryCreateRun = Invoke-VerificationProcessCapture -FilePath $directoryCreateExecutable `
+    -ArgumentList @($directoryCreateTarget) -Description "stage-1 directory creation execution"
+[IO.File]::WriteAllText($directoryCreateStdout, $directoryCreateRun.Stdout)
+[IO.File]::WriteAllText($directoryCreateStderr, $directoryCreateRun.Stderr)
+$directoryCreateActual = $directoryCreateRun.Stdout.Replace("`r`n", "`n").TrimEnd("`n")
+if ($directoryCreateRun.ExitCode -ne 0 -or $directoryCreateActual -cne "created`nexists" -or
+    -not (Test-Path -LiteralPath $directoryCreateTarget -PathType Container)) {
+    throw "directory creation contract mismatch at '$directoryCreateTarget': exit $($directoryCreateRun.ExitCode), stdout '$directoryCreateActual', stderr '$($directoryCreateRun.Stderr)'"
 }
+[IO.Directory]::Delete($directoryCreateTarget)
 Write-Host "[stage2 1/7] PASS directory creation and existing-directory idempotence."
 
 $pathNormalizeResultLlvm = Join-Path $artifactsDir "stage2-check-path-normalize-result.ll"
@@ -587,14 +777,13 @@ $pathNormalizeResultStderr = Join-Path $artifactsDir "stage2-check-path-normaliz
 $pathNormalizeResultError = Join-Path $artifactsDir "stage2-check-path-normalize-result.err"
 $pathNormalizeResultProcess = Invoke-ProcessToFile `
     $stage1Path `
-    (@("windows", $pathNormalizeResultSource) + $compilerRuntimeSources) `
+    @("windows-stdlib", $stdlibRoot, $pathNormalizeResultSource) `
     $pathNormalizeResultLlvm `
     $pathNormalizeResultError
 Assert-ProcessSucceeded $pathNormalizeResultProcess $pathNormalizeResultError "stage-1 owned Result path normalization emission"
 & $llvmAsPath $pathNormalizeResultLlvm -o $pathNormalizeResultBitcode
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-& $clangPath -Wno-override-module $pathNormalizeResultLlvm -o $pathNormalizeResultExecutable @windowsRuntimeLibraries -Xlinker /subsystem:console
-if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+Invoke-SelfhostWindowsLlvmLink -LinkPlan $windowsLlvmLink -LlvmPath $pathNormalizeResultLlvm -ExecutablePath $pathNormalizeResultExecutable
 $pathNormalizeResultRun = Invoke-ProcessToFile `
     $pathNormalizeResultExecutable `
     @() `
@@ -614,11 +803,6 @@ if (Test-Stage2IsCurrent) {
     # A canceled or failed rebuild must not truncate or authenticate a partial
     # Stage2. Run every gate against candidates, then promote and publish fresh
     # output/input receipts only after the complete verification succeeds.
-    $stage2CandidateLlvmPath = Get-CandidateArtifactPath $stage2LlvmPath
-    $stage2CandidateBitcodePath = Get-CandidateArtifactPath $stage2BitcodePath
-    $stage2CandidatePath = Get-CandidateArtifactPath $stage2Path
-    $stage2CandidateFingerprintPath = Get-CandidateArtifactPath $stage2FingerprintPath
-    $stage2CandidateArtifactReceiptPath = Get-CandidateArtifactPath $stage2ArtifactReceiptPath
     if ($ResumeCandidate) {
         if (-not (Test-Stage2ArtifactReceipt `
                 -LlvmPath $stage2CandidateLlvmPath `
@@ -721,8 +905,7 @@ if (Test-Stage2IsCurrent) {
 & (Join-Path $PSScriptRoot "verify-llvm-direct-call-closure.ps1") -LlvmPath $stage2CandidateLlvmPath
 & $llvmAsPath $stage2CandidateLlvmPath -o $stage2CandidateBitcodePath
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-        & $clangPath -Wno-override-module $stage2CandidateLlvmPath -O1 -o $stage2CandidatePath @windowsRuntimeLibraries
-        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        Invoke-SelfhostWindowsLlvmLink -LinkPlan $windowsLlvmLink -LlvmPath $stage2CandidateLlvmPath -ExecutablePath $stage2CandidatePath -Optimization '-O1' -Jobs $Stage2BuildJobs
         Write-Stage2ArtifactReceipt `
             -LlvmPath $stage2CandidateLlvmPath `
             -BitcodePath $stage2CandidateBitcodePath `
@@ -735,10 +918,13 @@ if (Test-Stage2IsCurrent) {
     $stage2Path = $stage2CandidatePath
     $stage2WasRebuilt = $true
 }
+$sharedRuntimeInputs = @($bridgePreflight.inputPaths) + @($windowsLlvmLink.Inputs)
+$sharedRuntimeStart = Get-WindowsStageSharedRuntimeInputs -RepositoryRoot $repoRoot -Compiler $stage2Path `
+    -StdlibRoot $stdlibRoot -LlvmRoot $llvmDir -Jobs $Stage2BuildJobs -LinkInputs $sharedRuntimeInputs
 & (Join-Path $PSScriptRoot "verify-native-set-intrinsics.ps1") `
     -Compiler $stage2Path `
     -Label "stage2-candidate" `
-    -LlvmHome $llvmDir
+    -LinkPlan $windowsLlvmLink
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 & (Join-Path $PSScriptRoot "verify-managed-cpu-aes-dispatch.ps1") `
     -Label "stage2-managed" `
@@ -758,12 +944,12 @@ if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 & (Join-Path $PSScriptRoot "verify-selfhost-static-readonly-array.ps1") `
     -Compiler $stage2Path `
     -Label "stage2-candidate" `
-    -LlvmHome $llvmDir
+    -LinkPlan $windowsLlvmLink
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 & (Join-Path $PSScriptRoot "verify-selfhost-late-type-sealing.ps1") `
     -Compiler $stage2Path `
     -Label "stage2-candidate" `
-    -LlvmHome $llvmDir
+    -LinkPlan $windowsLlvmLink
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 & (Join-Path $PSScriptRoot "verify-native-process-child-lifecycle.ps1") `
     -Compiler $stage2Path `
@@ -787,7 +973,7 @@ $runtimeIntrinsicAbiLlvm = Join-Path $artifactsDir "stage2-check-runtime-intrins
 $runtimeIntrinsicAbiError = Join-Path $artifactsDir "stage2-check-runtime-intrinsic-abi-separation.err"
 $runtimeIntrinsicAbiProcess = Invoke-ProcessToFile `
     $stage2Path `
-    (@("windows", $runtimeIntrinsicAbiSource) + $compilerRuntimeSources) `
+    @("windows-stdlib", $stdlibRoot, $runtimeIntrinsicAbiSource) `
     $runtimeIntrinsicAbiLlvm `
     $runtimeIntrinsicAbiError
 Assert-ProcessSucceeded $runtimeIntrinsicAbiProcess $runtimeIntrinsicAbiError "stage-2 runtime intrinsic and foreign ABI separation"
@@ -804,11 +990,8 @@ Write-Host "[stage2 2/7] PASS runtime intrinsic and foreign native-library ABI s
 & (Join-Path $PSScriptRoot "verify-selfhost-parallel-callback-llvm.ps1") `
     -LlvmPath $stage2LlvmPath `
     -MinimumCallbackCount 4 `
-    -RequireNominalTransfer
-$stage2Llvm = [System.IO.File]::ReadAllText($stage2LlvmPath)
-if ($stage2Llvm -notmatch '(?s)define internal void @sollang_parallel_callback_\d+\(ptr %group, i64 %index\) \{.*?%capture_environment = load ptr,.*?%mapped = call [^\r\n]*@sollang_m\d+_s\d+\([^\r\n]*\).*?store [^\r\n]* %mapped,.*?\r?\n\}') {
-    throw "stage-2 LLVM does not contain the function-local typed IR worker callback"
-}
+    -RequireNominalTransfer `
+    -RequiredCapturedNominalCallee 'sollang_fn_sollang_compiler_ir_typed_lowerFunctionRequest'
 $currentLlvmBlock = ""
 $lateReferenceAllocas = foreach ($line in [System.IO.File]::ReadLines($stage2LlvmPath)) {
     if ($line -match '^[A-Za-z0-9_.$-]+:$') {
@@ -825,10 +1008,9 @@ Write-Host "[stage2 2/7] PASS reference-argument allocas are hoisted to function
 
 Write-Host "[stage2 3/7] Compare stage-1 and stage-2 LLVM with an explicit worker limit."
 $singleStage1Llvm = Join-Path $artifactsDir "stage2-check-single-stage1.ll"
-$singleStage2Llvm = Join-Path $artifactsDir "stage2-check-single-stage2.ll"
 $singleStage1Error = Join-Path $artifactsDir "stage2-check-single-stage1.err"
 $singleStage2Error = Join-Path $artifactsDir "stage2-check-single-stage2.err"
-$singleArguments = @("windows", "--jobs", "2", $singleSource)
+$singleArguments = @("windows-stdlib", $stdlibRoot, "--jobs", "2", $singleSource)
 $singleStage1Process = Invoke-ProcessToFile $stage1Path $singleArguments $singleStage1Llvm $singleStage1Error
 $singleStage2Process = Invoke-ProcessToFile $stage2Path $singleArguments $singleStage2Llvm $singleStage2Error
 Assert-ProcessSucceeded $singleStage1Process $singleStage1Error "stage-1 single-file emission"
@@ -868,11 +1050,11 @@ if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 Write-Host "[stage2 3/7] PASS mouse Source direct EventStream lowering."
 
 $groupedStage1Llvm = Join-Path $artifactsDir "stage2-check-grouped-not-stage1.ll"
-$groupedStage2Llvm = Join-Path $artifactsDir "stage2-check-grouped-not-stage2.ll"
 $groupedStage1Error = Join-Path $artifactsDir "stage2-check-grouped-not-stage1.err"
 $groupedStage2Error = Join-Path $artifactsDir "stage2-check-grouped-not-stage2.err"
-$groupedStage1Process = Invoke-ProcessToFile $stage1Path @("windows", $groupedNotSource) $groupedStage1Llvm $groupedStage1Error
-$groupedStage2Process = Invoke-ProcessToFile $stage2Path @("windows", $groupedNotSource) $groupedStage2Llvm $groupedStage2Error
+$groupedArguments = @("windows-stdlib", $stdlibRoot, $groupedNotSource)
+$groupedStage1Process = Invoke-ProcessToFile $stage1Path $groupedArguments $groupedStage1Llvm $groupedStage1Error
+$groupedStage2Process = Invoke-ProcessToFile $stage2Path $groupedArguments $groupedStage2Llvm $groupedStage2Error
 Assert-ProcessSucceeded $groupedStage1Process $groupedStage1Error "stage-1 grouped-not emission"
 Assert-ProcessSucceeded $groupedStage2Process $groupedStage2Error "stage-2 grouped-not emission"
 $groupedStage1Hash = Get-NormalizedHash $groupedStage1Llvm
@@ -886,10 +1068,9 @@ if (-not ([System.IO.File]::ReadAllText($groupedStage2Llvm).Contains("xor i1")))
 Write-Host "[stage2 3/7] PASS grouped-not $groupedStage2Hash"
 
 $interpolationLengthStage1Llvm = Join-Path $artifactsDir "stage2-check-interpolation-len-stage1.ll"
-$interpolationLengthStage2Llvm = Join-Path $artifactsDir "stage2-check-interpolation-len-stage2.ll"
 $interpolationLengthStage1Error = Join-Path $artifactsDir "stage2-check-interpolation-len-stage1.err"
 $interpolationLengthStage2Error = Join-Path $artifactsDir "stage2-check-interpolation-len-stage2.err"
-$interpolationLengthArguments = @("windows", $interpolationLengthSource)
+$interpolationLengthArguments = @("windows-stdlib", $stdlibRoot, $interpolationLengthSource)
 $interpolationLengthStage1Process = Invoke-ProcessToFile $stage1Path $interpolationLengthArguments $interpolationLengthStage1Llvm $interpolationLengthStage1Error
 $interpolationLengthStage2Process = Invoke-ProcessToFile $stage2Path $interpolationLengthArguments $interpolationLengthStage2Llvm $interpolationLengthStage2Error
 Assert-ProcessSucceeded $interpolationLengthStage1Process $interpolationLengthStage1Error "stage-1 interpolation length emission"
@@ -902,10 +1083,9 @@ if ($interpolationLengthStage1Hash -ne $interpolationLengthStage2Hash) {
 Write-Host "[stage2 3/7] PASS interpolation-len $interpolationLengthStage2Hash"
 
 $nestedUInt8IfStage1Llvm = Join-Path $artifactsDir "stage2-check-if-uint8-stage1.ll"
-$nestedUInt8IfStage2Llvm = Join-Path $artifactsDir "stage2-check-if-uint8-stage2.ll"
 $nestedUInt8IfStage1Error = Join-Path $artifactsDir "stage2-check-if-uint8-stage1.err"
 $nestedUInt8IfStage2Error = Join-Path $artifactsDir "stage2-check-if-uint8-stage2.err"
-$nestedUInt8IfArguments = @("windows", $nestedUInt8IfSource)
+$nestedUInt8IfArguments = @("windows-stdlib", $stdlibRoot, $nestedUInt8IfSource)
 $nestedUInt8IfStage1Process = Invoke-ProcessToFile $stage1Path $nestedUInt8IfArguments $nestedUInt8IfStage1Llvm $nestedUInt8IfStage1Error
 $nestedUInt8IfStage2Process = Invoke-ProcessToFile $stage2Path $nestedUInt8IfArguments $nestedUInt8IfStage2Llvm $nestedUInt8IfStage2Error
 Assert-ProcessSucceeded $nestedUInt8IfStage1Process $nestedUInt8IfStage1Error "stage-1 nested UInt8 if emission"
@@ -921,10 +1101,9 @@ if ([System.IO.File]::ReadAllText($nestedUInt8IfStage2Llvm).Contains("freeze voi
 Write-Host "[stage2 3/7] PASS if-uint8 $nestedUInt8IfStage2Hash"
 
 $unusedIfStage1Llvm = Join-Path $artifactsDir "stage2-check-unused-if-stage1.ll"
-$unusedIfStage2Llvm = Join-Path $artifactsDir "stage2-check-unused-if-stage2.ll"
 $unusedIfStage1Error = Join-Path $artifactsDir "stage2-check-unused-if-stage1.err"
 $unusedIfStage2Error = Join-Path $artifactsDir "stage2-check-unused-if-stage2.err"
-$unusedIfArguments = @("windows", $unusedIfAssignmentSource)
+$unusedIfArguments = @("windows-stdlib", $stdlibRoot, $unusedIfAssignmentSource)
 $unusedIfStage1Process = Invoke-ProcessToFile $stage1Path $unusedIfArguments $unusedIfStage1Llvm $unusedIfStage1Error
 $unusedIfStage2Process = Invoke-ProcessToFile $stage2Path $unusedIfArguments $unusedIfStage2Llvm $unusedIfStage2Error
 Assert-ProcessSucceeded $unusedIfStage1Process $unusedIfStage1Error "stage-1 unused if emission"
@@ -940,10 +1119,9 @@ if ([System.IO.File]::ReadAllText($unusedIfStage2Llvm) -match '%if\d+_result = a
 Write-Host "[stage2 3/7] PASS unused-if $unusedIfStage2Hash"
 
 $unusedMatchStage1Llvm = Join-Path $artifactsDir "stage2-check-unused-match-stage1.ll"
-$unusedMatchStage2Llvm = Join-Path $artifactsDir "stage2-check-unused-match-stage2.ll"
 $unusedMatchStage1Error = Join-Path $artifactsDir "stage2-check-unused-match-stage1.err"
 $unusedMatchStage2Error = Join-Path $artifactsDir "stage2-check-unused-match-stage2.err"
-$unusedMatchArguments = @("windows", $unusedMatchAssignmentSource)
+$unusedMatchArguments = @("windows-stdlib", $stdlibRoot, $unusedMatchAssignmentSource)
 $unusedMatchStage1Process = Invoke-ProcessToFile $stage1Path $unusedMatchArguments $unusedMatchStage1Llvm $unusedMatchStage1Error
 $unusedMatchStage2Process = Invoke-ProcessToFile $stage2Path $unusedMatchArguments $unusedMatchStage2Llvm $unusedMatchStage2Error
 Assert-ProcessSucceeded $unusedMatchStage1Process $unusedMatchStage1Error "stage-1 unused match emission"
@@ -959,10 +1137,9 @@ if ([System.IO.File]::ReadAllText($unusedMatchStage2Llvm) -match '%v\d+_result =
 Write-Host "[stage2 3/7] PASS unused-match $unusedMatchStage2Hash"
 
 $mutableResetStage1Llvm = Join-Path $artifactsDir "stage2-check-mutable-reset-after-while-stage1.ll"
-$mutableResetAfterWhileStage2Llvm = Join-Path $artifactsDir "stage2-check-mutable-reset-after-while-stage2.ll"
 $mutableResetStage1Error = Join-Path $artifactsDir "stage2-check-mutable-reset-after-while-stage1.err"
 $mutableResetStage2Error = Join-Path $artifactsDir "stage2-check-mutable-reset-after-while-stage2.err"
-$mutableResetArguments = @("windows", $mutableResetAfterWhileSource)
+$mutableResetArguments = @("windows-stdlib", $stdlibRoot, $mutableResetAfterWhileSource)
 $mutableResetStage1Process = Invoke-ProcessToFile $stage1Path $mutableResetArguments $mutableResetStage1Llvm $mutableResetStage1Error
 $mutableResetStage2Process = Invoke-ProcessToFile $stage2Path $mutableResetArguments $mutableResetAfterWhileStage2Llvm $mutableResetStage2Error
 Assert-ProcessSucceeded $mutableResetStage1Process $mutableResetStage1Error "stage-1 mutable reset after while emission"
@@ -973,22 +1150,25 @@ if ($mutableResetStage1Hash -ne $mutableResetStage2Hash) {
     throw "mutable reset after while normalized LLVM differs: stage1=$mutableResetStage1Hash stage2=$mutableResetStage2Hash"
 }
 $mutableResetStage2Text = [System.IO.File]::ReadAllText($mutableResetAfterWhileStage2Llvm)
-$mutableResetMatch = [regex]::Match(
+$scanPair = [regex]::Match(
     $mutableResetStage2Text,
-    '(?s)while\d+_exit:\s+store i64 (?<zero>%v\d+), ptr %slot\d+, align 8\s+br label %while\d+_header')
+    '(?ms)^define [^\r\n]+ @sollang_fn_scanPair\([^\r\n]+\) \{\r?\n(?<body>.*?)^\}\r?$')
+$scanPairBody = $scanPair.Groups['body'].Value
+$mutableResetMatch = [regex]::Match(
+    $scanPairBody,
+    '(?m)^while\d+_exit:\s+(?:%v\d+ = add i64 0, 0\s+)?store i64 (?<zero>%v\d+), ptr (?<slot>%slot\d+), align 8\s+br label %(?<header>while\d+_header)\r?\n\k<header>:\r?\n[ \t]+%\w+ = load i64, ptr \k<slot>, align 8\r?$')
 if (-not $mutableResetMatch.Success -or
     -not [regex]::IsMatch(
-        $mutableResetStage2Text,
-        '(?m)^\s*' + [regex]::Escape($mutableResetMatch.Groups['zero'].Value) + ' = add i64 0, 0$')) {
+        $scanPairBody,
+        '(?m)^[ \t]*' + [regex]::Escape($mutableResetMatch.Groups['zero'].Value) + ' = add i64 0, 0\r?$')) {
     throw "mutable reset after while was not emitted after the first control-flow region"
 }
 Write-Host "[stage2 3/7] PASS mutable-reset-after-while $mutableResetStage2Hash"
 
 $directPatternStage1Llvm = Join-Path $artifactsDir "stage2-check-direct-pattern-second-argument-stage1.ll"
-$directPatternStage2Llvm = Join-Path $artifactsDir "stage2-check-direct-pattern-second-argument-stage2.ll"
 $directPatternStage1Error = Join-Path $artifactsDir "stage2-check-direct-pattern-second-argument-stage1.err"
 $directPatternStage2Error = Join-Path $artifactsDir "stage2-check-direct-pattern-second-argument-stage2.err"
-$directPatternArguments = @("windows", $directPatternSecondArgumentSource, $directPatternSecondArgumentFixture)
+$directPatternArguments = @("windows-stdlib", $stdlibRoot, $directPatternSecondArgumentSource, $directPatternSecondArgumentFixture)
 $directPatternStage1Process = Invoke-ProcessToFile $stage1Path $directPatternArguments $directPatternStage1Llvm $directPatternStage1Error
 $directPatternStage2Process = Invoke-ProcessToFile $stage2Path $directPatternArguments $directPatternStage2Llvm $directPatternStage2Error
 Assert-ProcessSucceeded $directPatternStage1Process $directPatternStage1Error "stage-1 direct pattern second-argument emission"
@@ -1001,10 +1181,9 @@ if ($directPatternStage1Hash -ne $directPatternStage2Hash) {
 Write-Host "[stage2 3/7] PASS direct-pattern-second-argument $directPatternStage2Hash"
 
 $subjectWhenStage1Llvm = Join-Path $artifactsDir "stage2-check-subject-when-direct-result-stage1.ll"
-$subjectWhenStage2Llvm = Join-Path $artifactsDir "stage2-check-subject-when-direct-result-stage2.ll"
 $subjectWhenStage1Error = Join-Path $artifactsDir "stage2-check-subject-when-direct-result-stage1.err"
 $subjectWhenStage2Error = Join-Path $artifactsDir "stage2-check-subject-when-direct-result-stage2.err"
-$subjectWhenArguments = @("windows", $subjectWhenDirectResultSource)
+$subjectWhenArguments = @("windows-stdlib", $stdlibRoot, $subjectWhenDirectResultSource)
 $subjectWhenStage1Process = Invoke-ProcessToFile $stage1Path $subjectWhenArguments $subjectWhenStage1Llvm $subjectWhenStage1Error
 $subjectWhenStage2Process = Invoke-ProcessToFile $stage2Path $subjectWhenArguments $subjectWhenStage2Llvm $subjectWhenStage2Error
 Assert-ProcessSucceeded $subjectWhenStage1Process $subjectWhenStage1Error "stage-1 subject-when direct-result emission"
@@ -1018,10 +1197,9 @@ Write-Host "[stage2 3/7] PASS subject-when-direct-result $subjectWhenStage2Hash"
 
 Write-Host "[stage2 4/7] Compare stage-1 and stage-2 LLVM for imported source files."
 $multiStage1Llvm = Join-Path $artifactsDir "stage2-check-multi-stage1.ll"
-$multiStage2Llvm = Join-Path $artifactsDir "stage2-check-multi-stage2.ll"
 $multiStage1Error = Join-Path $artifactsDir "stage2-check-multi-stage1.err"
 $multiStage2Error = Join-Path $artifactsDir "stage2-check-multi-stage2.err"
-$multiArguments = @("windows", $multiLibrarySource, $multiMainSource)
+$multiArguments = @("windows-stdlib", $stdlibRoot, $multiLibrarySource, $multiMainSource)
 $multiStage1Process = Invoke-ProcessToFile $stage1Path $multiArguments $multiStage1Llvm $multiStage1Error
 $multiStage2Process = Invoke-ProcessToFile $stage2Path $multiArguments $multiStage2Llvm $multiStage2Error
 Assert-ProcessSucceeded $multiStage1Process $multiStage1Error "stage-1 multi-file emission"
@@ -1050,7 +1228,7 @@ foreach ($streamCase in $streamParityCases) {
     $streamStage2Llvm = Join-Path $artifactsDir "stage2-check-stream-$streamName-stage2.ll"
     $streamStage1Error = Join-Path $artifactsDir "stage2-check-stream-$streamName-stage1.err"
     $streamStage2Error = Join-Path $artifactsDir "stage2-check-stream-$streamName-stage2.err"
-    $streamArguments = @("windows", $streamSource, $sequenceSource, $sequenceRuntimeSource)
+    $streamArguments = @("windows-stdlib", $stdlibRoot, $streamSource)
     $streamStage1Process = Invoke-ProcessToFile $stage1Path $streamArguments $streamStage1Llvm $streamStage1Error
     $streamStage2Process = Invoke-ProcessToFile $stage2Path $streamArguments $streamStage2Llvm $streamStage2Error
     Assert-ProcessSucceeded $streamStage1Process $streamStage1Error "stage-1 $streamName stream emission"
@@ -1086,8 +1264,7 @@ for ($streamExecutionIndex = 0; $streamExecutionIndex -lt $streamStage2LlvmPaths
     $streamBitcodePath = [System.IO.Path]::ChangeExtension($streamExecutablePath, ".bc")
     & $llvmAsPath $streamStage2LlvmPaths[$streamExecutionIndex] -o $streamBitcodePath
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-    & $clangPath -Wno-override-module $streamStage2LlvmPaths[$streamExecutionIndex] -o $streamExecutablePath
-    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    Invoke-SelfhostWindowsLlvmLink -LinkPlan $windowsLlvmLink -LlvmPath $streamStage2LlvmPaths[$streamExecutionIndex] -ExecutablePath $streamExecutablePath
     $streamStdoutPath = Join-Path $artifactsDir "stage2-check-stream-$streamName.stdout.txt"
     $streamStderrPath = Join-Path $artifactsDir "stage2-check-stream-$streamName.stderr.txt"
     $streamProcess = Invoke-ProcessToFile `
@@ -1105,18 +1282,59 @@ for ($streamExecutionIndex = 0; $streamExecutionIndex -lt $streamStage2LlvmPaths
         throw "stage-2 $streamName stream execution differs from the checked expectation (exit=$streamExitCode, actualLength=$($streamActual.Length), expectedLength=$($streamExpected.Length))"
     }
 }
-& (Join-Path $PSScriptRoot "verify-native-exact-fixture-batch.ps1") `
-    -Compiler $stage2Path `
-    -Label "stage2" `
-    -LlvmRoot $llvmDir `
-    -StdlibRoot $stdlibRoot `
-    -RepositoryRoot $repoRoot `
-    -OutputDirectory (Join-Path $artifactsDir "stage2-exact") `
-    -Jobs $Stage2BuildJobs `
-    -CancellationRequestPath $CancellationRequestPath `
-    -CancellationRunId $CancellationRunId `
-    -CancellationAcknowledgementPath $CancellationAcknowledgementPath
-if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+if ($stage2WasRebuilt) {
+    $currentPreNativeFingerprint = Get-WindowsStage2CheckpointFingerprint -RepositoryRoot $repoRoot -Settings $checkpointSettings -InputPath $checkpointInputs
+    Complete-WindowsStage2Checkpoint -Path $preNativeCheckpoint -StartFingerprint $preNativeFingerprint `
+        -EndFingerprint $currentPreNativeFingerprint -OutputPath $preNativeOutputs
+}
+}
+$nativeCheckpoint = Join-Path $stage2ExactDirectory 'stage2-native-checkpoint.json'
+$nativeCheckpointOutputs = @($stage2Path, (Join-Path $stage2ExactDirectory 'stage2-batch-results.json'))
+$reuseNative = $ResumeCandidate -and (Test-WindowsStage2Checkpoint -Path $nativeCheckpoint `
+    -InputFingerprint $preNativeFingerprint -OutputPath $nativeCheckpointOutputs)
+if ($env:SOLLANG_WINDOWS_STAGE2_EXPECT_REUSE -eq '1' -and -not $reuseNative) {
+    throw 'Expected Windows Stage2 native batch checkpoint reuse. Stopped before repeating the fixtures.'
+}
+if ($reuseNative) {
+    Write-Host '[stage2 checkpoint] Reused the completed Windows Stage2 native fixture batch.'
+} else {
+    & (Join-Path $PSScriptRoot "verify-native-exact-fixture-batch.ps1") `
+        -Compiler $stage2Path `
+        -Label "stage2" `
+        -CompilerLinkBridgeProof $CompilerLinkBridgeProof `
+        -LlvmRoot $llvmDir `
+        -StdlibRoot $stdlibRoot `
+        -RepositoryRoot $repoRoot `
+        -OutputDirectory $stage2ExactDirectory `
+        -Jobs $Stage2BuildJobs `
+        -CancellationRequestPath $CancellationRequestPath `
+        -CancellationRunId $CancellationRunId `
+        -CancellationAcknowledgementPath $CancellationAcknowledgementPath
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    $currentNativeFingerprint = Get-WindowsStage2CheckpointFingerprint -RepositoryRoot $repoRoot -Settings $checkpointSettings -InputPath $checkpointInputs
+    Complete-WindowsStage2Checkpoint -Path $nativeCheckpoint -StartFingerprint $preNativeFingerprint `
+        -EndFingerprint $currentNativeFingerprint -OutputPath $nativeCheckpointOutputs
+}
+$diagnosticCheckpoint = Join-Path $artifactsDir 'stage2-diagnostic-checkpoint.json'
+$diagnosticCheckpointOutputs = @(
+    $stage1Path, $stage2Path,
+    (Join-Path $repoRoot "artifacts/arguments-runtime/$($sharedRuntimeStart.CompilerSha256)/results.json"),
+    (Join-Path $repoRoot "artifacts/owned-array-cleanup/$($sharedRuntimeStart.CompilerSha256)/results.json")
+)
+if ($ResumeCandidate -and (Test-WindowsStage2Checkpoint -Path $diagnosticCheckpoint `
+        -InputFingerprint $preNativeFingerprint -OutputPath $diagnosticCheckpointOutputs)) {
+    Write-Host '[stage2 checkpoint] Reused completed native controls and ownership diagnostics.'
+} else {
+$preOwnedArrayOutputs = @($stage1Path, $stage2Path)
+$reusePreOwnedArray = $ResumeCandidate -and (Test-WindowsStage2Checkpoint -Path $preOwnedArrayCheckpoint `
+    -InputFingerprint $preNativeFingerprint -OutputPath $preOwnedArrayOutputs)
+if ($env:SOLLANG_WINDOWS_STAGE2_EXPECT_REUSE -eq '1' -and -not $reusePreOwnedArray -and
+    [IO.File]::Exists($preOwnedArrayCheckpoint)) {
+    throw 'Expected Windows Stage2 checkpoint before the owned-array audit. Stopped before repeating the controls.'
+}
+if ($reusePreOwnedArray) {
+    Write-Host '[stage2 checkpoint] Reused completed controls and trait diagnostics before the owned-array audit.'
+} else {
 & (Join-Path $PSScriptRoot "verify-native-exact-fixture.ps1") `
     -Compiler $stage2Path `
     -Label "stage2-large-stdout" `
@@ -1146,8 +1364,7 @@ foreach ($case in @(
     $executablePath = Join-Path $artifactsDir $case[1]
     & $llvmAsPath $case[0] -o ([System.IO.Path]::ChangeExtension($executablePath, ".bc"))
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-    & $clangPath -Wno-override-module $case[0] -o $executablePath
-    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    Invoke-SelfhostWindowsLlvmLink -LinkPlan $windowsLlvmLink -LlvmPath $case[0] -ExecutablePath $executablePath
     $run = Invoke-VerificationProcessCapture `
         -FilePath $executablePath `
         -Description "stage-2 smoke executable"
@@ -1157,14 +1374,18 @@ foreach ($case in @(
     }
 }
 
+$nativeBuildSource = Join-Path $artifactsDir "stage2-check-native-build.slg"
 $nativeBuildLlvm = Join-Path $artifactsDir "stage2-check-native-build.ll"
 $nativeBuildExecutable = Join-Path $artifactsDir "stage2-check-native-build.exe"
 $nativeBuildOutput = Join-Path $artifactsDir "stage2-check-native-build.stdout.txt"
 $nativeBuildError = Join-Path $artifactsDir "stage2-check-native-build.stderr.txt"
 Remove-Item -LiteralPath $nativeBuildLlvm, $nativeBuildExecutable -ErrorAction SilentlyContinue
+# The legacy command builds raw sources without the standard library. The
+# loop above already exercises the console fixture and its expected output.
+[System.IO.File]::WriteAllText($nativeBuildSource, "main { }" + [Environment]::NewLine)
 $nativeBuildProcess = Invoke-ProcessToFile `
     -FilePath $stage2Path `
-    -ArgumentList @("build-windows", $nativeBuildLlvm, $nativeBuildExecutable, $clangPath, $singleSource) `
+    -ArgumentList @("build-windows", $nativeBuildLlvm, $nativeBuildExecutable, $clangPath, $nativeBuildSource) `
     -OutputPath $nativeBuildOutput `
     -ErrorPath $nativeBuildError
 Assert-ProcessSucceeded $nativeBuildProcess $nativeBuildError "stage-2 native build"
@@ -1180,9 +1401,8 @@ if (-not (Test-Path $nativeBuildLlvm) -or -not (Test-Path $nativeBuildExecutable
 $nativeBuildRun = Invoke-VerificationProcessCapture `
     -FilePath $nativeBuildExecutable `
     -Description "stage-2 native build executable"
-$nativeBuildActual = $nativeBuildRun.Stdout.TrimEnd("`r", "`n")
-if ($nativeBuildRun.ExitCode -ne 0 -or $nativeBuildActual -ne "stage2-single-ok") {
-    throw "stage-2 native build execution failed: expected 'stage2-single-ok', actual '$nativeBuildActual'"
+if ($nativeBuildRun.ExitCode -ne 0 -or $nativeBuildRun.Stdout -cne '' -or $nativeBuildRun.Stderr -cne '') {
+    throw "stage-2 raw native build execution failed with exit $($nativeBuildRun.ExitCode): $($nativeBuildRun.Stdout)$($nativeBuildRun.Stderr)"
 }
 
 $resultPropagationExecutable = Join-Path $artifactsDir "stage2-check-result-propagation-control.exe"
@@ -1419,8 +1639,7 @@ if (-not [string]::IsNullOrWhiteSpace([System.IO.File]::ReadAllText($publicStage
 $publicExecutable = Join-Path $artifactsDir "stage2-check-public-stdlib.exe"
 & $llvmAsPath $publicStage2Llvm -o ([System.IO.Path]::ChangeExtension($publicExecutable, ".bc"))
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-& $clangPath -Wno-override-module $publicStage2Llvm -O1 -o $publicExecutable @windowsRuntimeLibraries
-if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+Invoke-SelfhostWindowsLlvmLink -LinkPlan $windowsLlvmLink -LlvmPath $publicStage2Llvm -ExecutablePath $publicExecutable -Optimization '-O1' -Jobs $Stage2BuildJobs
 $publicRun = Invoke-VerificationProcessCapture `
     -FilePath $publicExecutable `
     -Description "stage-2 public stdlib executable"
@@ -1452,19 +1671,19 @@ foreach ($conflict in @(
         $diagnosticError = Join-Path $artifactsDir "stage2-check-borrow-$($conflict[1])-$($compiler[1]).err"
         $diagnosticProcess = Invoke-ProcessToFile `
             -FilePath $compiler[0] `
-            -ArgumentList @("windows", $conflict[0], $borrowSourceRuntime) `
+            -ArgumentList @("windows-stdlib", $stdlibRoot, $conflict[0]) `
             -OutputPath $diagnosticOutput `
             -ErrorPath $diagnosticError
         Wait-VerificationProcess $diagnosticProcess "$($compiler[1]) borrow-conflict diagnostic"
         $diagnosticProcess.Refresh()
-        if ($diagnosticProcess.ExitCode -eq 0) {
-            throw "$($compiler[1]) accepted a $($conflict[1])-origin move with a live borrowed Text view"
+        if ($diagnosticProcess.ExitCode -ne 1) {
+            throw "$($compiler[1]) failed to report a source error for a $($conflict[1])-origin move with a live borrowed Text view"
         }
         $diagnosticText = [System.IO.File]::ReadAllText($diagnosticOutput)
-        if ($diagnosticText -notmatch 'error\[E21\].*origin moved while a borrowed Text view is still live') {
+        if ($diagnosticText -notmatch '(?m)^sollang: semantic error at \d+:\d+: \[module ''<main>''\] cannot move or mutate origin ''[^'']+'' while borrowed Text view ''[^'']+'' is live in this scope\r?$') {
             throw "$($compiler[1]) did not emit ownership diagnostic E21 for $($conflict[1]) origin: '$diagnosticText'"
         }
-        if ($diagnosticText -match '^target (datalayout|triple)') {
+        if ($diagnosticText -match '(?m)^target (datalayout|triple)') {
             throw "$($compiler[1]) began LLVM emission before rejecting $($conflict[1])-origin diagnostic E21"
         }
     }
@@ -1477,19 +1696,19 @@ foreach ($compiler in @(
     $diagnosticError = Join-Path $artifactsDir "stage2-check-partial-move-$($compiler[1]).err"
     $diagnosticProcess = Invoke-ProcessToFile `
         -FilePath $compiler[0] `
-        -ArgumentList @("windows", $partialMoveConflictSource) `
+        -ArgumentList @("windows-stdlib", $stdlibRoot, $partialMoveConflictSource) `
         -OutputPath $diagnosticOutput `
         -ErrorPath $diagnosticError
     Wait-VerificationProcess $diagnosticProcess "$($compiler[1]) partial-move diagnostic"
     $diagnosticProcess.Refresh()
-    if ($diagnosticProcess.ExitCode -eq 0) {
-        throw "$($compiler[1]) accepted a reachable whole-owner use after a partial move"
+    if ($diagnosticProcess.ExitCode -ne 1) {
+        throw "$($compiler[1]) failed to report a source error for a reachable whole-owner use after a partial move"
     }
     $diagnosticText = [System.IO.File]::ReadAllText($diagnosticOutput)
-    if ($diagnosticText -notmatch 'error\[E17\].*use of a partially moved value') {
+    if ($diagnosticText -notmatch '(?m)^sollang: semantic error at \d+:\d+: \[module ''<main>''\] owned binding ''pair'' is partially moved; use only live sibling fields\r?$') {
         throw "$($compiler[1]) did not emit ownership diagnostic E17: '$diagnosticText'"
     }
-    if ($diagnosticText -match '^target (datalayout|triple)') {
+    if ($diagnosticText -match '(?m)^target (datalayout|triple)') {
         throw "$($compiler[1]) began LLVM emission before rejecting partial-move diagnostic E17"
     }
 }
@@ -1501,19 +1720,19 @@ foreach ($compiler in @(
     $diagnosticError = Join-Path $artifactsDir "stage2-check-branch-partial-move-$($compiler[1]).err"
     $diagnosticProcess = Invoke-ProcessToFile `
         -FilePath $compiler[0] `
-        -ArgumentList @("windows", $branchPartialMoveConflictSource) `
+        -ArgumentList @("windows-stdlib", $stdlibRoot, $branchPartialMoveConflictSource) `
         -OutputPath $diagnosticOutput `
         -ErrorPath $diagnosticError
     Wait-VerificationProcess $diagnosticProcess "$($compiler[1]) branch-partial-move diagnostic"
     $diagnosticProcess.Refresh()
-    if ($diagnosticProcess.ExitCode -eq 0) {
-        throw "$($compiler[1]) accepted a branch that exits with a partial move"
+    if ($diagnosticProcess.ExitCode -ne 1) {
+        throw "$($compiler[1]) failed to report a source error for a branch that exits with a partial move"
     }
     $diagnosticText = [System.IO.File]::ReadAllText($diagnosticOutput)
-    if ($diagnosticText -notmatch 'error\[E20\].*partial move exits a branch or loop without reinitialization') {
+    if ($diagnosticText -notmatch '(?m)^; sollang error\[E20\]: partial move of owned field\(s\) ''left'' from binding ''pair'' exits a branch; reinitialize each moved field before the branch exits or return from the moving branch\r?$') {
         throw "$($compiler[1]) did not emit ownership diagnostic E20: '$diagnosticText'"
     }
-    if ($diagnosticText -match '^target (datalayout|triple)') {
+    if ($diagnosticText -match '(?m)^target (datalayout|triple)') {
         throw "$($compiler[1]) began LLVM emission before rejecting branch-partial-move diagnostic E20"
     }
 }
@@ -1525,19 +1744,19 @@ foreach ($compiler in @(
     $diagnosticError = Join-Path $artifactsDir "stage2-check-parallel-mutable-capture-$($compiler[1]).err"
     $diagnosticProcess = Invoke-ProcessToFile `
         -FilePath $compiler[0] `
-        -ArgumentList @("windows", $parallelMutableCaptureSource) `
+        -ArgumentList @("windows-stdlib", $stdlibRoot, $parallelMutableCaptureSource) `
         -OutputPath $diagnosticOutput `
         -ErrorPath $diagnosticError
     Wait-VerificationProcess $diagnosticProcess "$($compiler[1]) mutable parallel-capture diagnostic"
     $diagnosticProcess.Refresh()
-    if ($diagnosticProcess.ExitCode -eq 0) {
-        throw "$($compiler[1]) accepted a transitive mutable parallel capture"
+    if ($diagnosticProcess.ExitCode -ne 1) {
+        throw "$($compiler[1]) failed to report a source error for a transitive mutable parallel capture"
     }
     $diagnosticText = [System.IO.File]::ReadAllText($diagnosticOutput)
-    if ($diagnosticText -notmatch 'error\[E18\].*mutable binding captured by a parallel callback') {
+    if ($diagnosticText -notmatch '(?m)^sollang: semantic error at \d+:\d+: \[module ''<main>''\] parallel callback cannot capture mutable binding ''offset!''\r?$') {
         throw "$($compiler[1]) did not emit ownership diagnostic E18: '$diagnosticText'"
     }
-    if ($diagnosticText -match '^target (datalayout|triple)') {
+    if ($diagnosticText -match '(?m)^target (datalayout|triple)') {
         throw "$($compiler[1]) began LLVM emission before rejecting parallel-capture diagnostic E18"
     }
 }
@@ -1549,19 +1768,19 @@ foreach ($compiler in @(
     $diagnosticError = Join-Path $artifactsDir "stage2-check-parallel-nonsendable-capture-$($compiler[1]).err"
     $diagnosticProcess = Invoke-ProcessToFile `
         -FilePath $compiler[0] `
-        -ArgumentList @("windows", $parallelNonSendableCaptureSource) `
+        -ArgumentList @("windows-stdlib", $stdlibRoot, $parallelNonSendableCaptureSource) `
         -OutputPath $diagnosticOutput `
         -ErrorPath $diagnosticError
     Wait-VerificationProcess $diagnosticProcess "$($compiler[1]) non-sendable parallel-capture diagnostic"
     $diagnosticProcess.Refresh()
-    if ($diagnosticProcess.ExitCode -eq 0) {
-        throw "$($compiler[1]) accepted a transitive non-sendable parallel capture"
+    if ($diagnosticProcess.ExitCode -ne 1) {
+        throw "$($compiler[1]) failed to report a source error for a transitive non-sendable parallel capture"
     }
     $diagnosticText = [System.IO.File]::ReadAllText($diagnosticOutput)
-    if ($diagnosticText -notmatch 'error\[E19\].*non-sendable binding captured by a parallel callback') {
+    if ($diagnosticText -notmatch '(?m)^sollang: semantic error at \d+:\d+: \[module ''<main>''\] parallel callback cannot capture non-sendable binding ''memory'' of type Arena\r?$') {
         throw "$($compiler[1]) did not emit ownership diagnostic E19: '$diagnosticText'"
     }
-    if ($diagnosticText -match '^target (datalayout|triple)') {
+    if ($diagnosticText -match '(?m)^target (datalayout|triple)') {
         throw "$($compiler[1]) began LLVM emission before rejecting parallel-capture diagnostic E19"
     }
 }
@@ -1571,15 +1790,15 @@ foreach ($compiler in @(
 )) {
     $diagnosticOutput = Join-Path $artifactsDir "stage2-check-reference-temporary-$($compiler[1]).txt"
     $diagnosticError = Join-Path $artifactsDir "stage2-check-reference-temporary-$($compiler[1]).err"
-    $diagnosticProcess = Invoke-ProcessToFile $compiler[0] @("windows", $referenceTemporarySource) $diagnosticOutput $diagnosticError
+    $diagnosticProcess = Invoke-ProcessToFile $compiler[0] @("windows-stdlib", $stdlibRoot, $referenceTemporarySource) $diagnosticOutput $diagnosticError
     Wait-VerificationProcess $diagnosticProcess "$($compiler[1]) temporary-reference diagnostic"
     $diagnosticProcess.Refresh()
-    if ($diagnosticProcess.ExitCode -eq 0) { throw "$($compiler[1]) accepted a temporary readonly-reference argument" }
+    if ($diagnosticProcess.ExitCode -ne 1) { throw "$($compiler[1]) failed to report a source error for a temporary readonly-reference argument" }
     $diagnosticText = [System.IO.File]::ReadAllText($diagnosticOutput)
-    if ($diagnosticText -notmatch 'error\[E22\].*requires an addressable owner or reference; literals and temporary values cannot be borrowed') {
+    if ($diagnosticText -notmatch '(?m)^sollang: semantic error at \d+:\d+: \[module ''<main>''\] function ''second'' requires an addressable owner or reference; literals and temporary values cannot be borrowed\r?$') {
         throw "$($compiler[1]) did not emit ownership diagnostic E22: '$diagnosticText'"
     }
-    if ($diagnosticText -match '^target (datalayout|triple)') {
+    if ($diagnosticText -match '(?m)^target (datalayout|triple)') {
         throw "$($compiler[1]) began LLVM emission before rejecting readonly-reference diagnostic E22"
     }
 }
@@ -1597,15 +1816,15 @@ foreach ($compiler in @(
     )) {
         $diagnosticOutput = Join-Path $artifactsDir "stage2-check-reference-$($referenceConflict[1])-$($compiler[1]).txt"
         $diagnosticError = Join-Path $artifactsDir "stage2-check-reference-$($referenceConflict[1])-$($compiler[1]).err"
-        $diagnosticProcess = Invoke-ProcessToFile $compiler[0] @("windows", $referenceConflict[0]) $diagnosticOutput $diagnosticError
+        $diagnosticProcess = Invoke-ProcessToFile $compiler[0] @("windows-stdlib", $stdlibRoot, $referenceConflict[0]) $diagnosticOutput $diagnosticError
         Wait-VerificationProcess $diagnosticProcess "$($compiler[1]) $($referenceConflict[1])-reference diagnostic"
         $diagnosticProcess.Refresh()
-        if ($diagnosticProcess.ExitCode -eq 0) { throw "$($compiler[1]) accepted owner $($referenceConflict[1]) with a live readonly reference" }
+        if ($diagnosticProcess.ExitCode -ne 1) { throw "$($compiler[1]) failed to report a source error for owner $($referenceConflict[1]) with a live readonly reference" }
         $diagnosticText = [System.IO.File]::ReadAllText($diagnosticOutput)
-        if ($diagnosticText -notmatch 'error\[E23\].*owner mutation conflicts with a live readonly reference') {
+        if ($diagnosticText -notmatch '(?m)^sollang: semantic error at \d+:\d+: \[module ''<main>''\] cannot move or mutate owner ''[^'']+'' while readonly reference ''[^'']+'' is live in this scope\r?$') {
             throw "$($compiler[1]) did not emit ownership diagnostic E23 for owner $($referenceConflict[1]): '$diagnosticText'"
         }
-        if ($diagnosticText -match '^target (datalayout|triple)') {
+        if ($diagnosticText -match '(?m)^target (datalayout|triple)') {
             throw "$($compiler[1]) began LLVM emission before rejecting readonly-reference owner $($referenceConflict[1]) diagnostic E23"
         }
     }
@@ -1617,15 +1836,15 @@ foreach ($compiler in @(
     )) {
         $aggregateEscapeOutput = Join-Path $artifactsDir "stage2-check-reference-$($referenceEscape[1])-$($compiler[1]).txt"
         $aggregateEscapeError = Join-Path $artifactsDir "stage2-check-reference-$($referenceEscape[1])-$($compiler[1]).err"
-        $aggregateEscapeProcess = Invoke-ProcessToFile $compiler[0] @("windows", $referenceEscape[0]) $aggregateEscapeOutput $aggregateEscapeError
+        $aggregateEscapeProcess = Invoke-ProcessToFile $compiler[0] @("windows-stdlib", $stdlibRoot, $referenceEscape[0]) $aggregateEscapeOutput $aggregateEscapeError
         Wait-VerificationProcess $aggregateEscapeProcess "$($compiler[1]) $($referenceEscape[1])-escape diagnostic"
         $aggregateEscapeProcess.Refresh()
         $aggregateEscapeText = (Get-Content $aggregateEscapeOutput -Raw) + (Get-Content $aggregateEscapeError -Raw)
-        if ($aggregateEscapeProcess.ExitCode -eq 0) { throw "$($compiler[1]) accepted returned $($referenceEscape[1]) containing a callee-owned readonly reference" }
-        if ($aggregateEscapeText -notmatch 'error\[E22\]') {
+        if ($aggregateEscapeProcess.ExitCode -ne 1) { throw "$($compiler[1]) failed to report a source error for returned $($referenceEscape[1]) containing a callee-owned readonly reference" }
+        if ($aggregateEscapeText -notmatch '(?m)^sollang: semantic error at \d+:\d+: \[module ''<main>''\] function ''escape'' cannot return a value containing a readonly reference whose origin is not inferred from a reference-bearing input\r?$') {
             throw "$($compiler[1]) did not emit ownership diagnostic E22 for $($referenceEscape[1]): '$aggregateEscapeText'"
         }
-        if ($aggregateEscapeText -match 'target triple') {
+        if ($aggregateEscapeText -match '(?m)^target (datalayout|triple)') {
             throw "$($compiler[1]) began LLVM emission before rejecting $($referenceEscape[1]) diagnostic E22"
         }
     }
@@ -1634,25 +1853,38 @@ Write-Host "[stage2 6/7] PASS E17-E23 ownership violations block LLVM emission i
 & (Join-Path $PSScriptRoot "verify-selfhost-owned-block-result-diagnostics.ps1") `
     -Compiler $stage2Path `
     -RepositoryRoot $repoRoot
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 Write-Host "[stage2 6/7] PASS E27 owned block results require an explicit owner binding in stage-2."
 & (Join-Path $PSScriptRoot "verify-selfhost-owned-container-rebind-diagnostic.ps1") `
     -Compiler $stage2Path `
     -RepositoryRoot $repoRoot
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 Write-Host "[stage2 6/7] PASS E28 owned container replacement requires one selected owner in stage-2."
 & (Join-Path $PSScriptRoot "verify-selfhost-semantic-parity-diagnostics.ps1") `
     -Compiler $stage2Path `
     -RepositoryRoot $repoRoot
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 Write-Host "[stage2 6/7] PASS logical operands and enum exhaustiveness match the source-language diagnostics."
 & (Join-Path $PSScriptRoot "verify-selfhost-trait-ownership-diagnostics.ps1") `
     -Compiler $stage2Path `
+    -StandardLibrary $stdlibRoot `
+    -UseRegressionExpectations `
     -RepositoryRoot $repoRoot
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+$currentPreOwnedArrayFingerprint = Get-WindowsStage2CheckpointFingerprint -RepositoryRoot $repoRoot -Settings $checkpointSettings -InputPath $checkpointInputs
+Complete-WindowsStage2Checkpoint -Path $preOwnedArrayCheckpoint -StartFingerprint $preNativeFingerprint `
+    -EndFingerprint $currentPreOwnedArrayFingerprint -OutputPath $preOwnedArrayOutputs
+}
 & (Join-Path $PSScriptRoot "verify-selfhost-owned-array-cleanup.ps1") `
     -Compiler $stage2Path `
+    -ReuseVerifiedResult `
     -RepositoryRoot $repoRoot
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 & (Join-Path $PSScriptRoot "verify-selfhost-arguments-runtime.ps1") `
     -Compiler $stage2Path `
     -RepositoryRoot $repoRoot `
     -LlvmRoot $llvmDir
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 $argumentsCompilerHash = (Get-FileHash -LiteralPath $stage2Path -Algorithm SHA256).Hash
 Copy-Item -LiteralPath (Join-Path $repoRoot "artifacts/arguments-runtime/$argumentsCompilerHash/results.json") `
     -Destination (Join-Path $artifactsDir "stage2-arguments-runtime.json") -Force
@@ -1664,17 +1896,38 @@ foreach ($diagnosticCompiler in @(
         -Compiler $diagnosticCompiler.Path `
         -Label $diagnosticCompiler.Name `
         -RepositoryRoot $repoRoot
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     & (Join-Path $PSScriptRoot "verify-selfhost-interpolation-capacity-diagnostics.ps1") `
         -Compiler $diagnosticCompiler.Path `
         -Label $diagnosticCompiler.Name `
         -RepositoryRoot $repoRoot
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     & (Join-Path $PSScriptRoot "verify-selfhost-result-propagation-diagnostics.ps1") `
         -Compiler $diagnosticCompiler.Path `
         -Label $diagnosticCompiler.Name `
         -RepositoryRoot $repoRoot
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 }
 Write-Host "[stage2 6/7] PASS unresolved calls, invalid Result propagation, and invalid capacity receivers remain blocked before LLVM in stage-1 and stage-2."
+$currentDiagnosticFingerprint = Get-WindowsStage2CheckpointFingerprint -RepositoryRoot $repoRoot -Settings $checkpointSettings -InputPath $checkpointInputs
+Complete-WindowsStage2Checkpoint -Path $diagnosticCheckpoint -StartFingerprint $preNativeFingerprint `
+    -EndFingerprint $currentDiagnosticFingerprint -OutputPath $diagnosticCheckpointOutputs
+}
 
+$stage2ManagedInputHashes = Get-WindowsStageManagedRunnerInputs -RepositoryRoot $repoRoot
+$stage2ManagedFixtures = @(Get-WindowsStageManagedExactFixtures -Stage2Script $PSCommandPath)
+$stage2ManagedExactReport = Join-Path $artifactsDir 'stage2-managed-exact-result.json'
+$stage2ManagedExactCheckpoint = Join-Path $artifactsDir 'stage2-managed-exact-checkpoint.json'
+$managedCheckpointOutputs = @($stage2Path, $stage2ManagedExactReport) + @($stage2ManagedInputHashes.Keys)
+$reuseManagedExact = $ResumeCandidate -and (Test-WindowsStage2Checkpoint -Path $stage2ManagedExactCheckpoint `
+    -InputFingerprint $preNativeFingerprint -OutputPath $managedCheckpointOutputs)
+if ($env:SOLLANG_WINDOWS_STAGE2_EXPECT_REUSE -eq '1' -and -not $reuseManagedExact -and
+    [IO.File]::Exists($stage2ManagedExactCheckpoint)) {
+    throw 'Expected Windows Stage2 managed exact checkpoint reuse. Stopped before repeating the fixtures.'
+}
+if ($reuseManagedExact) {
+    Write-Host "[stage2 checkpoint] Reused the completed Windows Stage2 C# differential suite ($($stage2ManagedFixtures.Count) fixtures)."
+} else {
 Write-Host "[stage2 7/7] Compare C# reference and native Sollang compiler runtime behavior."
 & dotnet run --project $runnerProject -c Release --no-build -- `
     --skip-bootstrap `
@@ -2088,7 +2341,27 @@ Write-Host "[stage2 7/7] Compare C# reference and native Sollang compiler runtim
 if ($LASTEXITCODE -ne 0) {
     exit $LASTEXITCODE
 }
+$managedExactEnd = Get-WindowsStageManagedRunnerInputs -RepositoryRoot $repoRoot
+if (-not (Test-WindowsStageManagedRunnerInputs -Expected $stage2ManagedInputHashes -Current $managedExactEnd)) {
+    throw 'Windows Stage2 managed fixture inputs changed during the exact suite.'
+}
+$managedExactFingerprint = Get-WindowsStage2CheckpointFingerprint -RepositoryRoot $repoRoot -Settings $checkpointSettings -InputPath $checkpointInputs
+Write-VerificationExecutionRecord -Path $stage2ManagedExactReport -Record ([ordered]@{
+    schemaVersion = 1
+    status = 'passed'
+    passed = $stage2ManagedFixtures.Count
+    total = $stage2ManagedFixtures.Count
+    fixtures = $stage2ManagedFixtures
+    runnerInputs = $managedExactEnd
+})
+Complete-WindowsStage2Checkpoint -Path $stage2ManagedExactCheckpoint -StartFingerprint $preNativeFingerprint `
+    -EndFingerprint $managedExactFingerprint -OutputPath $managedCheckpointOutputs
+}
 & (Join-Path $PSScriptRoot "verify-managed-owned-call-cleanup.ps1") -RepositoryRoot $repoRoot
+$stage2ManagedEnd = Get-WindowsStageManagedRunnerInputs -RepositoryRoot $repoRoot
+if (-not (Test-WindowsStageManagedRunnerInputs -Expected $stage2ManagedInputHashes -Current $stage2ManagedEnd)) {
+    throw "Windows Stage2 managed verification inputs changed during execution."
+}
 Write-Host "[stage2 7/7] PASS complete stage-2 differential verification."
 $verifiedStage2FingerprintPath = if ($stage2WasRebuilt) {
     $stage2CandidateFingerprintPath
@@ -2100,6 +2373,17 @@ Assert-InputFingerprintStable `
     -ExpectedFingerprint $verifiedStage2InputFingerprint `
     -CurrentFingerprint (Get-Stage2InputFingerprint) `
     -Phase "Stage2"
+$sharedRuntimeEnd = Get-WindowsStageSharedRuntimeInputs -RepositoryRoot $repoRoot -Compiler $stage2Path `
+    -StdlibRoot $stdlibRoot -LlvmRoot $llvmDir -Jobs $Stage2BuildJobs -LinkInputs $sharedRuntimeInputs
+if ($sharedRuntimeStart.CompilerSha256 -cne $sharedRuntimeEnd.CompilerSha256 -or
+    $sharedRuntimeStart.InputSha256 -cne $sharedRuntimeEnd.InputSha256) {
+    throw 'Windows Stage2 shared runtime inputs changed during verification.'
+}
+$sharedRuntimeReports = Get-WindowsStageSharedRuntimeReports -RepositoryRoot $repoRoot -ExactDirectory $stage2ExactDirectory `
+    -CompilerSha256 $sharedRuntimeEnd.CompilerSha256 -Fixtures $sharedRuntimeEnd.Fixtures
+if ($null -eq $sharedRuntimeReports) { throw 'Windows Stage2 shared runtime reports are incomplete.' }
+$sharedRuntimeReportHashes = [ordered]@{}
+foreach ($name in $sharedRuntimeReports.Keys) { $sharedRuntimeReportHashes[$name] = $sharedRuntimeReports[$name].Sha256 }
 if ($stage2WasRebuilt) {
     Move-Item -LiteralPath $stage2LlvmPath -Destination $publishedStage2LlvmPath -Force
     Move-Item -LiteralPath $stage2BitcodePath -Destination $publishedStage2BitcodePath -Force
@@ -2119,6 +2403,11 @@ $stage2FingerprintCandidatePath = Get-CandidateArtifactPath $stage2FingerprintPa
     $stage2FingerprintCandidatePath,
     $verifiedStage2InputFingerprint)
 Move-Item -LiteralPath $stage2FingerprintCandidatePath -Destination $stage2FingerprintPath -Force
+Write-VerificationExecutionRecord -Path (Join-Path $stage2ExactDirectory 'shared-runtime.json') -Record ([ordered]@{
+    schemaVersion = 1; status = 'passed'; compilerSha256 = $sharedRuntimeEnd.CompilerSha256
+    inputSha256 = $sharedRuntimeEnd.InputSha256; reportSha256 = $sharedRuntimeReportHashes
+    managedExact = [ordered]@{ Fixtures = $stage2ManagedFixtures; InputHashes = $stage2ManagedInputHashes }
+})
 }
 finally {
     Release-SelfHostVerificationLock $selfHostVerificationLock

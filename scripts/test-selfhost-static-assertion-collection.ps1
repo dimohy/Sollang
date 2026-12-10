@@ -74,7 +74,8 @@ function Test-StaticExecutionOrder([Management.Automation.Language.ScriptBlockAs
     $probeNames = @('verify-focused-slg-format.ps1', 'verify-llvm-no-allocation-audit.ps1',
         'verify-portable-memory-io-contract.ps1')
     $literals = @($Ast.FindAll({ param($node)
-        $node -is [Management.Automation.Language.StringConstantExpressionAst]
+        $node -is [Management.Automation.Language.StringConstantExpressionAst] -and
+            $node.Parent -isnot [Management.Automation.Language.BinaryExpressionAst]
     }, $true))
     $sourceSlots = @($literals | Where-Object Value -cin $sourceNames | ForEach-Object { $_.Extent.StartOffset })
     $probeSlots = @($literals | Where-Object Value -cin $probeNames | ForEach-Object { $_.Extent.StartOffset })
@@ -264,9 +265,12 @@ $cleanupMutations = @(
     @{Enum=$enumSource;Utility=$utilitySource.Replace('_borrowedMutableLocals.Contains(name) || _borrowedOwnedLocals.Contains(name)','false');Counts=$countSource;Expected=$cleanupDescriptions[2]},
     @{Enum=$enumSource;Utility=$utilitySource.Replace('DropOwnedStructFieldsExceptMoved(name, structure)','DropOwnedRuntimeValue(structure)');Counts=$countSource;Expected=$cleanupDescriptions[2]},
     @{Enum=$enumSource;Utility=$utilitySource;Counts=$countSource.Replace("1`t","2`t");Expected=$cleanupDescriptions[0]},
-    @{Enum=$enumSource;Utility=$utilitySource;Counts=$countSource.Replace('@sollang_x','@sollang_m');Expected=$cleanupDescriptions[0]}
+    @{Enum=$enumSource;Utility=$utilitySource;Counts=$countSource.Replace('@sollang_fn_Inner_read','@sollang_fn_Outer_read');Expected=$cleanupDescriptions[0]}
 )
 foreach ($probe in $cleanupMutations) {
+    if ($probe.Enum -ceq $enumSource -and $probe.Utility -ceq $utilitySource -and $probe.Counts -ceq $countSource) {
+        throw 'Cleanup guard mutation did not change its input'
+    }
     $rejected = $false
     try { Invoke-CleanupAssertions $probe.Enum $probe.Utility $probe.Counts } catch {
         if (-not $_.Exception.Message.StartsWith($probe.Expected + ' is missing:')) { throw }

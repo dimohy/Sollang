@@ -11,6 +11,9 @@ param(
     [ValidateRange(1, 64)][int]$Jobs = 4,
     [ValidateRange(1, 64)][int]$MinimumCompilerJobs = 1,
     [ValidateRange(1000, 180000)][int]$TimeoutMilliseconds = 180000,
+    [string]$CompilerLinkBridgeProof = "",
+    [ValidatePattern('^[A-F0-9]{64}$')][string]$RetainedLinuxExactReportSha256,
+    [string]$BatchExecutionId,
     [switch]$ValidateInputsOnly,
     [string[]]$Fixture = @(
         "1094-io-memory-reader-writer",
@@ -523,10 +526,11 @@ foreach ($fixtureName in $Fixture) {
     }
 }
 . (Join-Path $PSScriptRoot "native-exact-source-closure.ps1")
+$stdlibSourcePaths = @(Get-NativeExactOrderedSourceClosure -Root $StdlibRoot)
 $closureFailures = [System.Collections.Generic.List[string]]::new()
 foreach ($fixtureName in $Fixture) {
     try {
-        Assert-NativeExactCompilerSourceClosure -RepositoryRoot $RepositoryRoot -Fixture $fixtureName
+        Assert-NativeExactCompilerSourceClosure -RepositoryRoot $RepositoryRoot -Fixture $fixtureName -SourcePath $stdlibSourcePaths
     } catch {
         $closureFailures.Add("${fixtureName}: $($_.Exception.Message)")
     }
@@ -547,9 +551,15 @@ if (-not [string]::IsNullOrWhiteSpace($PhaseExecutionContract)) {
     $phaseFixtureNames = @($phaseContext.Contract.cases | Where-Object { 'compile' -cin @($_.expectedStages.PSObject.Properties.Name) -and (Get-NativeExactPhaseExpectedStage $_ compile $CompilerSide).exitCode -eq 0 } |
         ForEach-Object { [IO.Path]::GetFileNameWithoutExtension($_.fixture.path) })
     foreach ($fixtureName in $phaseFixtureNames | Where-Object { $_ -cnotin $Fixture }) {
-        Assert-NativeExactCompilerSourceClosure -RepositoryRoot $RepositoryRoot -Fixture $fixtureName
+        Assert-NativeExactCompilerSourceClosure -RepositoryRoot $RepositoryRoot -Fixture $fixtureName -SourcePath $stdlibSourcePaths
     }
 } elseif (-not [string]::IsNullOrWhiteSpace($CompilerSide)) { throw 'PHASE_EXECUTION_CONTRACT_REQUIRED' }
+if (-not [string]::IsNullOrWhiteSpace($CompilerLinkBridgeProof)) {
+    if ($Platform -ne "windows" -or $null -ne $phaseContext -or [IO.Path]::GetExtension($Compiler) -ieq ".dll") {
+        throw "Direct Windows LLVM for heavy fixtures requires a native Windows batch without a phase execution contract"
+    }
+    $CompilerLinkBridgeProof = (Resolve-Path -LiteralPath $CompilerLinkBridgeProof).Path
+}
 if ($ValidateInputsOnly) {
     Write-Host "[native exact input preflight] PASS $($Fixture.Count) fixture inputs; compilation and execution remain unverified."
     return
@@ -577,8 +587,46 @@ $allocation = Get-NativeExactBatchAllocation `
     -Fixture $Fixture `
     -Jobs $Jobs `
     -MinimumCompilerJobs $MinimumCompilerJobs
-$parallelism = $allocation.Parallelism
-Write-Host "[native exact batch] $Label $Platform runs $($Fixture.Count) fixtures with $parallelism outer workers and a $Jobs-job shared budget."
+$waves = @([pscustomobject]@{ Allocation = $allocation; DirectWindowsLlvm = $false })
+if (-not [string]::IsNullOrWhiteSpace($CompilerLinkBridgeProof)) {
+    $heavy = @($allocation.Items | Where-Object CostClass -eq "heavy" | ForEach-Object Fixture)
+    if ($heavy.Count -gt 0) {
+        $waves = @([pscustomobject]@{
+            Allocation = Get-NativeExactBatchAllocation -Fixture $heavy -Jobs $Jobs -MinimumCompilerJobs $Jobs
+            DirectWindowsLlvm = $true
+        })
+        $regular = @($allocation.Items | Where-Object CostClass -eq "regular" | ForEach-Object Fixture)
+        if ($regular.Count -gt 0) {
+            $waves += [pscustomobject]@{
+                Allocation = Get-NativeExactBatchAllocation -Fixture $regular -Jobs $Jobs -MinimumCompilerJobs $MinimumCompilerJobs
+                DirectWindowsLlvm = $false
+            }
+        }
+    }
+}
+# These two programs both listen on loopback port 43184. Their builds can
+# run with the existing job budgets, but their complete executions need
+# separate turns when both are selected.
+$sharedLoopbackFixtures = @('1339-http-empty-request-body', '1341-http-persistent-pipeline')
+$waves = @(foreach ($wave in $waves) {
+    $sharedPort = @($wave.Allocation.Items | Where-Object Fixture -cin $sharedLoopbackFixtures)
+    if ($sharedPort.Count -lt 2 -or $wave.Allocation.Parallelism -eq 1) {
+        $wave
+        continue
+    }
+    [pscustomobject]@{
+        Allocation = [pscustomobject]@{ Items = $sharedPort; Parallelism = 1 }
+        DirectWindowsLlvm = $wave.DirectWindowsLlvm
+    }
+    $remaining = @($wave.Allocation.Items | Where-Object Fixture -cnotin $sharedLoopbackFixtures)
+    if ($remaining.Count) {
+        [pscustomobject]@{
+            Allocation = [pscustomobject]@{ Items = $remaining; Parallelism = $wave.Allocation.Parallelism }
+            DirectWindowsLlvm = $wave.DirectWindowsLlvm
+        }
+    }
+})
+Write-Host "[native exact batch] $Label $Platform runs $($Fixture.Count) fixtures with a $Jobs-job shared budget."
 
 $results = [System.Collections.Generic.List[object]]::new()
 $completedCount = 0
@@ -586,6 +634,283 @@ $totalFixtures = $Fixture.Count
 [IO.Directory]::CreateDirectory($outputPath) | Out-Null
 $batchReportPath = Join-Path $outputPath "$Label-batch-results.json"
 $batchCompilerHash = (Get-FileHash -LiteralPath $compilerPath -Algorithm SHA256).Hash
+
+function Get-WindowsStage2RetainedExactResults {
+    param(
+        [Parameter(Mandatory)][string]$CompletionRecordPath,
+        [string]$CompletedCaseRecordPath,
+        [int]$CompletedCaseCompilerJobs
+    )
+
+    if ($Platform -cne 'windows' -or $PhaseExecutionContract -or -not $CompilerLinkBridgeProof) {
+        throw 'Stage2 exact recovery requires the standard Windows batch and its link bridge.'
+    }
+    $completionPath = (Resolve-Path -LiteralPath $CompletionRecordPath).Path
+    $completionBytes = [IO.File]::ReadAllBytes($completionPath)
+    $completionHash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($completionBytes))
+    $completion = [Text.Encoding]::UTF8.GetString($completionBytes) | ConvertFrom-Json
+    $started = [DateTimeOffset]$completion.startedAtUtc
+    $finished = [DateTimeOffset]$completion.completedAtUtc
+    if ($completion.schemaVersion -ne 3 -or $completion.verification -cne 'Stage2' -or
+        $completion.status -cne 'failed' -or $completion.exitCode -eq 0 -or $completion.targetExitCode -eq 0 -or
+        $completion.publicationMayBePartial -or $completion.cancellationDisposition -cne 'none' -or
+        $completion.processAudit.completed -ne $true -or @($completion.orphanProcessIds).Count -ne 0 -or
+        $completion.targetProcessId -le 0 -or $started -ge $finished) {
+        throw 'Stage2 exact recovery requires a fully stopped failed original execution.'
+    }
+    foreach ($pidValue in @($completion.supervisorPid, $completion.targetProcessId)) {
+        $liveProcess = Get-Process -Id $pidValue -ErrorAction SilentlyContinue
+        if ($liveProcess -and [DateTimeOffset]$liveProcess.StartTime -le $finished) {
+            throw 'The original Stage2 process is still active.'
+        }
+    }
+    $priorBytes = [IO.File]::ReadAllBytes($batchReportPath)
+    $prior = [Text.Encoding]::UTF8.GetString($priorBytes) | ConvertFrom-Json
+    $liveHash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($priorBytes))
+    $previousRecoveryBatch = ''
+    if ($prior.PSObject.Properties['reuse']) {
+        $history = $prior.reuse
+        if ($prior.state -cne 'failed' -or $prior.passed -ne @($history.reusedFixtures).Count -or
+            $history.completionRecord -cne $completionPath -or $history.completionRecordSha256 -cne $completionHash -or
+            $history.originalBatchSha256 -cnotmatch '^[A-F0-9]{64}$') {
+            throw 'Stage2 recovery history cannot be reused as the original failed batch.'
+        }
+        $originalArchive = Join-Path $outputPath "$Label-batch-before-recovery-$($history.originalBatchSha256).json"
+        if ($history.originalBatch -cne $originalArchive -or
+            (Get-FileHash -LiteralPath $originalArchive -Algorithm SHA256).Hash -cne $history.originalBatchSha256) {
+            throw 'Stage2 original batch archive changed since recovery.'
+        }
+        $previousRecoveryBatch = Join-Path $outputPath "$Label-batch-before-recovery-$liveHash.json"
+        if (-not (Test-Path -LiteralPath $previousRecoveryBatch)) { [IO.File]::WriteAllBytes($previousRecoveryBatch, $priorBytes) }
+        if ((Get-FileHash -LiteralPath $previousRecoveryBatch -Algorithm SHA256).Hash -cne $liveHash) {
+            throw 'Stage2 prior recovery batch archive changed.'
+        }
+        $priorBytes = [IO.File]::ReadAllBytes($originalArchive)
+        $prior = [Text.Encoding]::UTF8.GetString($priorBytes) | ConvertFrom-Json
+    }
+    $passed = @($prior.results | Where-Object Success)
+    $failed = @($prior.results | Where-Object { -not $_.Success })
+    if ($prior.schemaVersion -ne 1 -or $prior.state -cne 'failed' -or $prior.label -cne $Label -or
+        $prior.platform -cne $Platform -or $prior.compilerSha256 -cne $batchCompilerHash -or
+        $prior.commonInputFingerprint -cne $commonInputFingerprint -or $prior.total -ne $totalFixtures -or
+        $prior.completed -ne $totalFixtures -or $prior.missing -ne 0 -or
+        $prior.passed -ne $passed.Count -or $prior.failed -ne $failed.Count -or $failed.Count -eq 0 -or
+        ($prior.phaseFixturePlan -join [char]0) -cne ($Fixture -join [char]0) -or
+        (@($prior.results.Fixture | Sort-Object) -join [char]0) -cne (@($Fixture | Sort-Object) -join [char]0)) {
+        throw 'The completed Stage2 fixture batch or its compiler, inputs, or plan changed.'
+    }
+    $logText = Get-Content -LiteralPath $completion.logPath -Raw
+    if (-not $logText.Contains("[native exact batch $totalFixtures/$totalFixtures]") -or
+        -not $logText.Contains('native exact batch failed:')) {
+        throw 'The original Stage2 log does not show a completed failing fixture batch.'
+    }
+    foreach ($failure in $failed) {
+        if (-not $logText.Contains("[native exact failure] $($failure.Fixture):")) {
+            throw "The original Stage2 log is missing the failure for $($failure.Fixture)."
+        }
+    }
+
+    . (Join-Path $PSScriptRoot 'selfhost-windows-llvm-link.ps1')
+    $bridgeProof = (Resolve-Path -LiteralPath $CompilerLinkBridgeProof).Path
+    $python = (Get-Command python -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
+    $bridgeJson = & $python (Join-Path $PSScriptRoot 'verify-cpu-aes-dispatch.py') --bridge-proof $bridgeProof --validate-bridge-only
+    if ($LASTEXITCODE -ne 0) { throw 'The Stage2 recovery link bridge did not pass validation.' }
+    $bridge = $bridgeJson | ConvertFrom-Json
+    $link = New-SelfhostWindowsLlvmLinkPlan -RepositoryRoot $repositoryPath -BridgePath $bridge.bridge -LlvmRoot $llvmPath
+    $linkInputs = @($bridgeProof, $link.Bridge) + @($bridge.inputPaths) + @($link.Inputs)
+    $allocations = @{}
+    foreach ($wave in $waves) {
+        foreach ($item in $wave.Allocation.Items) {
+            $allocations[$item.Fixture] = [pscustomobject]@{ Jobs = $item.CompilerWorkerJobs; RawLlvm = $wave.DirectWindowsLlvm }
+        }
+    }
+    $shell = (Get-Command pwsh -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
+    function Assert-RetainedCase {
+        param($Name, $CaseLabel, $CaseDirectory, $CaseJobs, $RawLlvm, $Record)
+
+        $elapsed = ([DateTimeOffset]$record.finishedAtUtc - [DateTimeOffset]$record.startedAtUtc).TotalMilliseconds
+        if ($record.status -cne 'passed' -or $record.exit -ne 0 -or $record.processesStopped -ne $true -or $record.failure -ne $null -or
+            $record.pid -le 0 -or $elapsed -lt 0 -or $elapsed -gt $TimeoutMilliseconds) {
+            throw "Stage2 fixture did not complete within its original process contract: $name."
+        }
+
+        # Preserve the fixture verifier's input order when requalifying its prior hash.
+        $source = Join-Path $repositoryPath "examples/regression/$name.slg"
+        $expected = Join-Path $repositoryPath 'examples/regression/expected'
+        $manifest = Join-Path $expected "$name.sources.txt"
+        $inputs = @(if (Test-Path -LiteralPath $manifest -PathType Leaf) {
+            foreach ($entry in [IO.File]::ReadAllLines($manifest)) {
+                if (-not [string]::IsNullOrWhiteSpace($entry)) {
+                    (Resolve-Path -LiteralPath (Join-Path $repositoryPath $entry.Trim())).Path
+                }
+            }
+        } else { $source })
+        if ($source -cnotin $inputs) { throw "Stage2 fixture manifest lacks its root: $name." }
+        foreach ($suffix in @('compiler.stderr.exact.txt', 'args.txt', 'sources.txt', 'stdout.txt')) {
+            $path = Join-Path $expected "$name.$suffix"
+            if ($suffix -eq 'stdout.txt' -or (Test-Path -LiteralPath $path -PathType Leaf)) {
+                $inputs += (Resolve-Path -LiteralPath $path).Path
+            }
+        }
+        $contracts = Get-NativeExactLlvmContracts -ExpectedRoot $expected -Fixture $name -CompilerIsManagedDll $false -CompilerSide '' -PhaseContractProvided $false
+        $inputs += @($contracts.InputPaths | ForEach-Object { (Resolve-Path -LiteralPath $_).Path })
+        if ($RawLlvm) { $inputs += $linkInputs }
+        $fingerprintArgs = @{
+            RepositoryRoot=$repositoryPath; CommonFingerprint=$commonInputFingerprint; Fixture=$name; Label=$CaseLabel
+            Platform=$Platform; Distribution=$Distribution; Jobs=$CaseJobs; ExpectedStdoutLength=0; InputPath=$inputs
+        }
+        $fingerprint = Get-NativeExactPerFixtureInputFingerprint @fingerprintArgs
+        $binary = Join-Path $CaseDirectory "$CaseLabel-exact-$name.exe"
+        $receiptArgs = @{
+            InputFingerprint=$fingerprint; InputReceiptPath="$binary.inputs.sha256"; OutputReceiptPath="$binary.outputs.sha256"
+            LlvmPath="$binary.ll"; BitcodePath="$binary.bc"; ExecutablePath=$binary
+        }
+        if (-not (Test-NativeExactFixtureReceipt @receiptArgs)) { throw "Stage2 fixture inputs or verified products changed: $name." }
+        $stdout = [IO.File]::ReadAllText($record.stdoutPath)
+        $passPrefix = "[native exact] PASS $CaseLabel $Platform $name "
+        if (-not ($stdout.Contains($passPrefix + 'direct closure, LLVM contracts, assembly, and execution.') -or
+            $stdout.Contains($passPrefix + 'cached artifacts authenticated and exact execution revalidated.') -or
+            $stdout.Contains($passPrefix + 'cached artifacts authenticated and prior exact execution reused.'))) {
+            throw "Stage2 fixture success output is missing: $name."
+        }
+    }
+
+    $retained = [Collections.Generic.List[object]]::new()
+    foreach ($result in $passed) {
+        Assert-VerificationCancellationNotRequested
+        $name = $result.Fixture
+        $allocation = $allocations[$name]
+        $matching = @(Get-ChildItem -LiteralPath $outputPath -File -Filter "$Label-$name.case-*.execution.json" | ForEach-Object {
+            $record = Get-Content -LiteralPath $_.FullName -Raw | ConvertFrom-Json
+            if ([DateTimeOffset]$record.startedAtUtc -ge $started -and [DateTimeOffset]$record.finishedAtUtc -le $finished -and
+                $record.status -ceq 'passed') { [pscustomobject]@{ Path=$_.FullName; Record=$record } }
+        })
+        if ($result.Error -cne '' -or $matching.Count -ne 1) { throw "Stage2 pass does not have a unique process record: $name." }
+        $record = $matching[0].Record
+        $command = @(
+            $shell, '-NoProfile', '-File', $verifierPath,
+            '-Compiler', $compilerPath, '-Label', $Label, '-Fixture', $name, '-Platform', $Platform, '-Distribution', $Distribution,
+            '-LlvmRoot', $llvmPath, '-StdlibRoot', $stdlibPath, '-RepositoryRoot', $repositoryPath, '-OutputDirectory', $outputPath,
+            '-Jobs', [string]$allocation.Jobs, '-TimeoutMilliseconds', [string]$TimeoutMilliseconds, '-CommonInputFingerprint', $commonInputFingerprint,
+            '-CancellationRequestPath', $completion.cancellationRequestPath, '-CancellationRunId', $completion.runId,
+            '-CancellationAcknowledgementPath', $completion.cancellationAcknowledgementPath,
+            '-PhaseExecutionContract', '', '-CompilerSide', ''
+        )
+        if ($allocation.RawLlvm) { $command += @('-CompilationMode', 'raw-llvm', '-CompilerLinkBridgeProof', $bridgeProof) }
+        if (($record.command -join [char]0) -cne ($command -join [char]0)) { throw "Stage2 fixture execution options changed: $name." }
+        Assert-RetainedCase $name $Label $outputPath $allocation.Jobs $allocation.RawLlvm $record
+        $retained.Add([pscustomobject]@{ Fixture=$name; Success=$true; Error=''; Transcript='' })
+    }
+    $completedCase = $null
+    if ($CompletedCaseRecordPath) {
+        if ($failed.Count -ne 1 -or $CompletedCaseCompilerJobs -lt 1) {
+            throw 'A completed isolated Stage2 case can be used only for the single unresolved case and its declared worker count.'
+        }
+        $name = $failed[0].Fixture
+        $allocation = $allocations[$name]
+        if (-not $allocation.RawLlvm -or $CompletedCaseCompilerJobs -gt $allocation.Jobs) {
+            throw 'The completed Stage2 case does not fit the original raw LLVM allocation.'
+        }
+        . (Join-Path $PSScriptRoot 'windows-stage-shared-runtime.ps1')
+        $casePath = (Resolve-Path -LiteralPath $CompletedCaseRecordPath).Path
+        $caseDirectory = Resolve-WindowsStageExactArtifactRoot -RepositoryRoot $repositoryPath -DefaultRoot $outputPath -ExplicitRoot ([IO.Path]::GetDirectoryName($casePath))
+        $caseBytes = [IO.File]::ReadAllBytes($casePath)
+        $caseRecord = [Text.Encoding]::UTF8.GetString($caseBytes) | ConvertFrom-Json
+        $caseHash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($caseBytes))
+        $caseLabel = $caseRecord.command[7]
+        $command = @(
+            $shell, '-NoProfile', '-File', $verifierPath,
+            '-Compiler', $compilerPath, '-Label', $caseLabel, '-Fixture', $name, '-Platform', $Platform, '-Distribution', $Distribution,
+            '-LlvmRoot', $llvmPath, '-StdlibRoot', $stdlibPath, '-RepositoryRoot', $repositoryPath, '-OutputDirectory', $caseDirectory,
+            '-Jobs', [string]$CompletedCaseCompilerJobs, '-TimeoutMilliseconds', [string]$TimeoutMilliseconds,
+            '-CompilationMode', 'raw-llvm', '-CompilerLinkBridgeProof', $bridgeProof
+        )
+        if ($caseLabel -cnotmatch '^stage2-[A-Za-z0-9-]+$' -or
+            ([IO.Path]::GetFileName($casePath) -cnotmatch ('^' + [regex]::Escape("$caseLabel-$name.case-") + '[0-9a-f]{32}\.execution\.json$')) -or
+            $caseRecord.stdoutPath -cne "$casePath.stdout.log" -or $caseRecord.stderrPath -cne "$casePath.stderr.log" -or
+            ($caseRecord.command -join [char]0) -cne ($command -join [char]0)) {
+            throw 'The completed isolated Stage2 case execution options changed.'
+        }
+        Assert-RetainedCase $name $caseLabel $caseDirectory $CompletedCaseCompilerJobs $true $caseRecord
+        if ((Get-FileHash -LiteralPath $casePath -Algorithm SHA256).Hash -cne $caseHash) {
+            throw 'The completed isolated Stage2 case record changed during validation.'
+        }
+        $completedCase = [ordered]@{ fixture=$name; record=$casePath; sha256=$caseHash; compilerJobs=$CompletedCaseCompilerJobs }
+        $retained.Add([pscustomobject]@{ Fixture=$name; Success=$true; Error=''; Transcript='' })
+    }
+    $hash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($priorBytes))
+    $archive = Join-Path $outputPath "$Label-batch-before-recovery-$hash.json"
+    if (-not (Test-Path -LiteralPath $archive)) { [IO.File]::WriteAllBytes($archive, $priorBytes) }
+    if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -cne $hash -or
+        (Get-FileHash -LiteralPath $batchReportPath -Algorithm SHA256).Hash -cne $liveHash -or
+        (Get-FileHash -LiteralPath $completionPath -Algorithm SHA256).Hash -cne $completionHash) {
+        throw 'Stage2 original batch or completion record changed during recovery validation.'
+    }
+    [pscustomobject]@{
+        Results=$retained.ToArray(); PriorBatch=$archive; PriorBatchSha256=$hash
+        OriginalCompletionRecord=$completionPath
+        OriginalCompletionSha256=$completionHash
+        PreviousRecoveryBatch=$previousRecoveryBatch
+        CompletedCase=$completedCase
+    }
+}
+
+
+$resumeResultPath = $env:SOLLANG_WINDOWS_STAGE2_EXACT_RESUME_RESULT
+$reuse = $null
+$caseOutputPath = $outputPath
+$reusedFixtures = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+$retryCompilerJobs = 0
+if ($Label -ceq 'stage2' -and -not [string]::IsNullOrWhiteSpace($resumeResultPath)) {
+    $configuredRetryJobs = $env:SOLLANG_WINDOWS_STAGE2_EXACT_RETRY_JOBS
+    if ($configuredRetryJobs -and (-not [int]::TryParse($configuredRetryJobs, [ref]$retryCompilerJobs) -or
+        $retryCompilerJobs -lt 1 -or $retryCompilerJobs -gt $Jobs)) {
+        throw 'Stage2 retry compiler jobs must fit within the original shared worker budget.'
+    }
+    $reuse = Get-WindowsStage2RetainedExactResults -CompletionRecordPath $resumeResultPath -CompletedCaseRecordPath $env:SOLLANG_WINDOWS_STAGE2_EXACT_COMPLETED_CASE -CompletedCaseCompilerJobs $retryCompilerJobs
+    foreach ($result in $reuse.Results) {
+        [void]$reusedFixtures.Add($result.Fixture)
+        $results.Add($result)
+    }
+    $completedCount = $results.Count
+    # Keep the failed invocation's diagnostics and intermediates in the original directory.
+    $caseOutputPath = Join-Path $outputPath ('retry-' + [Guid]::NewGuid().ToString('N'))
+    Write-Host "[native exact batch] Windows Stage2 reused $completedCount verified fixtures; $($totalFixtures - $completedCount) remain."
+}
+
+$retainedLinuxBatch = $null
+if ($RetainedLinuxExactReportSha256) {
+    if ($Platform -cne 'linux' -or $Label -cnotin @('linux-stage2', 'linux-stage3') -or $phaseContext) {
+        throw 'Retained Linux exact results require the same Linux stage verification route.'
+    }
+    $bytes = [IO.File]::ReadAllBytes($batchReportPath)
+    $batchDigest = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes))
+    if ($batchDigest -cne $RetainedLinuxExactReportSha256) {
+        throw 'The authenticated Linux exact batch changed before retry.'
+    }
+    $prior = [Text.Encoding]::UTF8.GetString($bytes) | ConvertFrom-Json -AsHashtable
+    if ($prior.state -cne 'failed' -or $prior.compilerSha256 -cne $batchCompilerHash -or
+        $prior.label -cne $Label -or $prior.platform -cne $Platform -or
+        ($prior.phaseFixturePlan -join "`n") -cne ($Fixture -join "`n")) {
+        throw 'The retained Linux exact batch differs from the retry plan.'
+    }
+    $caseOutputPath = Join-Path $outputPath ('retry-' + [Guid]::NewGuid().ToString('N'))
+    [void][IO.Directory]::CreateDirectory($caseOutputPath)
+    $archive = Join-Path $caseOutputPath 'prior-batch.json'
+    [IO.File]::WriteAllBytes($archive, $bytes)
+    foreach ($result in $prior.results) {
+        if ($result.Success -is [bool] -and $result.Success -and $result.Error -ceq '' -and
+            $result.Fixture -cin $Fixture -and $reusedFixtures.Add($result.Fixture)) {
+            $results.Add([pscustomobject]@{ Fixture = $result.Fixture; Success = $true; Error = ''; Transcript = '' })
+        }
+    }
+    $completedCount = $results.Count
+    $retainedLinuxBatch = [ordered]@{
+        priorBatch = $archive; priorBatchSha256 = $batchDigest; reusedFixtures = @($results.Fixture)
+    }
+    Write-Host "[native exact batch] Reused $completedCount verified Linux fixtures; $($totalFixtures - $completedCount) remain."
+}
+
 function Write-NativeExactBatchReport {
     param([ValidateSet('running', 'passed', 'failed', 'cancelled')][string]$State)
     $passedCount = @($results | Where-Object Success).Count
@@ -604,58 +929,91 @@ function Write-NativeExactBatchReport {
         results = @($results | Select-Object Fixture, Success, Error)
     }
     $report.phaseFixturePlan = @($Fixture)
-    [IO.File]::WriteAllText($batchReportPath, ($report | ConvertTo-Json -Depth 5), [Text.UTF8Encoding]::new($false))
+    if ($BatchExecutionId) { $report.executionId = $BatchExecutionId }
+    if ($retainedLinuxBatch) { $report.sameStageRetry = $retainedLinuxBatch }
+    if ($null -ne $reuse) {
+        $report.reuse = [ordered]@{
+            originalBatch = $reuse.PriorBatch
+            originalBatchSha256 = $reuse.PriorBatchSha256
+            completionRecord = $reuse.OriginalCompletionRecord
+            completionRecordSha256 = $reuse.OriginalCompletionSha256
+            reusedFixtures = @($reuse.Results.Fixture)
+            newExecutionDirectory = $caseOutputPath
+            previousRecoveryBatch = $reuse.PreviousRecoveryBatch
+            retryCompilerJobs = $retryCompilerJobs
+            completedCase = $reuse.CompletedCase
+        }
+    }
+
+
+    Write-VerificationExecutionRecord -Path $batchReportPath -Record $report
 }
 Write-NativeExactBatchReport -State running
 $fixtureContractHelper = Join-Path $PSScriptRoot "native-exact-fixture-receipt.ps1"
 $processHelper = Join-Path $PSScriptRoot "verification-process.ps1"
-$allocation.Items | ForEach-Object -ThrottleLimit $parallelism -Parallel {
-    $fixtureName = $_.Fixture
-    $jobsPerFixture = $_.CompilerWorkerJobs
-    try {
-        $workerPhaseContract = ''; $workerCompilerSide = ''
-        if ($using:phaseFixtureNames -ccontains $fixtureName) {
-            $workerPhaseContract = $using:PhaseExecutionContract; $workerCompilerSide = $using:CompilerSide
+foreach ($wave in $waves) {
+    $remainingItems = @($wave.Allocation.Items | Where-Object { -not $reusedFixtures.Contains($_.Fixture) })
+    if ($remainingItems.Count -eq 0) { continue }
+
+    $parallelism = $wave.Allocation.Parallelism
+    $directWindowsLlvm = $wave.DirectWindowsLlvm
+    $mode = if ($directWindowsLlvm) { "direct Windows LLVM" } else { "native build" }
+    Write-Host "[native exact batch] $($remainingItems.Count) fixtures using $mode with $parallelism outer workers."
+    $remainingItems | ForEach-Object -ThrottleLimit $parallelism -Parallel {
+        $fixtureName = $_.Fixture
+        $jobsPerFixture = $_.CompilerWorkerJobs
+        if ($using:directWindowsLlvm -and $using:retryCompilerJobs) {
+            $jobsPerFixture = [Math]::Min($jobsPerFixture, $using:retryCompilerJobs)
         }
-        . $using:fixtureContractHelper
-        . $using:processHelper
-        if (-not [string]::IsNullOrWhiteSpace($using:CancellationRequestPath)) {
-            Initialize-VerificationCancellation -RequestPath $using:CancellationRequestPath -RunId $using:CancellationRunId -AcknowledgementPath $using:CancellationAcknowledgementPath
+        try {
+            $workerPhaseContract = ''; $workerCompilerSide = ''
+            if ($using:phaseFixtureNames -ccontains $fixtureName) {
+                $workerPhaseContract = $using:PhaseExecutionContract; $workerCompilerSide = $using:CompilerSide
+            }
+            . $using:fixtureContractHelper
+            . $using:processHelper
+            if (-not [string]::IsNullOrWhiteSpace($using:CancellationRequestPath)) {
+                Initialize-VerificationCancellation -RequestPath $using:CancellationRequestPath -RunId $using:CancellationRunId -AcknowledgementPath $using:CancellationAcknowledgementPath
+            }
+            $caseParameters = [ordered]@{
+                Compiler=$using:compilerPath; Label=$using:Label; Fixture=$fixtureName
+                Platform=$using:Platform; Distribution=$using:Distribution
+                LlvmRoot=$using:llvmPath; StdlibRoot=$using:stdlibPath; RepositoryRoot=$using:repositoryPath
+                OutputDirectory=$using:caseOutputPath; Jobs=$jobsPerFixture; TimeoutMilliseconds=$using:TimeoutMilliseconds
+                CommonInputFingerprint=$using:commonInputFingerprint
+                CancellationRequestPath=$using:CancellationRequestPath; CancellationRunId=$using:CancellationRunId
+                CancellationAcknowledgementPath=$using:CancellationAcknowledgementPath
+                PhaseExecutionContract=$workerPhaseContract; CompilerSide=$workerCompilerSide
+            }
+            if ($using:directWindowsLlvm) {
+                $caseParameters.CompilationMode = "raw-llvm"
+                $caseParameters.CompilerLinkBridgeProof = $using:CompilerLinkBridgeProof
+            }
+            $transcript = Invoke-NativeExactBudgetedFixture -VerifierPath $using:verifierPath -Parameters $caseParameters
+            [pscustomobject]@{
+                Fixture = $fixtureName
+                Success = $true
+                Transcript = $transcript
+                Error = ""
+            }
+        } catch {
+            [pscustomobject]@{
+                Fixture = $fixtureName
+                Success = $false
+                Transcript = ""
+                Error = "$($_.Exception.Message)`n$($_.ScriptStackTrace)".Trim()
+            }
         }
-        $caseParameters = [ordered]@{
-            Compiler=$using:compilerPath; Label=$using:Label; Fixture=$fixtureName
-            Platform=$using:Platform; Distribution=$using:Distribution
-            LlvmRoot=$using:llvmPath; StdlibRoot=$using:stdlibPath; RepositoryRoot=$using:repositoryPath
-            OutputDirectory=$using:outputPath; Jobs=$jobsPerFixture; TimeoutMilliseconds=$using:TimeoutMilliseconds
-            CommonInputFingerprint=$using:commonInputFingerprint
-            CancellationRequestPath=$using:CancellationRequestPath; CancellationRunId=$using:CancellationRunId
-            CancellationAcknowledgementPath=$using:CancellationAcknowledgementPath
-            PhaseExecutionContract=$workerPhaseContract; CompilerSide=$workerCompilerSide
+    } | ForEach-Object {
+        $result = $_
+        $results.Add($result)
+        $completedCount += 1
+        Write-NativeExactBatchReport -State running
+        $status = if ($result.Success) { "PASS" } else { "FAIL" }
+        Write-Host "[native exact batch $completedCount/$totalFixtures] $status $($result.Fixture)."
+        if (-not $result.Success) {
+            Write-Host "[native exact failure] $($result.Fixture): $($result.Error)"
         }
-        $transcript = Invoke-NativeExactBudgetedFixture -VerifierPath $using:verifierPath -Parameters $caseParameters
-        [pscustomobject]@{
-            Fixture = $fixtureName
-            Success = $true
-            Transcript = $transcript
-            Error = ""
-        }
-    } catch {
-        [pscustomobject]@{
-            Fixture = $fixtureName
-            Success = $false
-            Transcript = ""
-            Error = "$($_.Exception.Message)`n$($_.ScriptStackTrace)".Trim()
-        }
-    }
-} | ForEach-Object {
-    $result = $_
-    $results.Add($result)
-    $completedCount += 1
-    Write-NativeExactBatchReport -State running
-    $status = if ($result.Success) { "PASS" } else { "FAIL" }
-    Write-Host "[native exact batch $completedCount/$totalFixtures] $status $($result.Fixture)."
-    if (-not $result.Success) {
-        Write-Host "[native exact failure] $($result.Fixture): $($result.Error)"
     }
 }
 

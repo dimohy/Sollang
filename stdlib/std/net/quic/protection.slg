@@ -60,39 +60,36 @@ impl HeaderKey {
     }
 }
 
+impl [UInt8; 12] {
+    public packetNonce: self, packetNumber: UInt64 -> [UInt8; 12] {
+        NonceValue { bytes: [0; 12] }.bytes => value!
+        0 => copyIndex!
+        copyIndex! < 12 -> while {
+            self[copyIndex!] => value![copyIndex!]
+            copyIndex! + 1 => copyIndex!
+        }
+        packetNumber => remaining!
+        11 => nonceIndex!
+        nonceIndex! >= 4 -> while {
+            UInt8(remaining! % 256) => packetByte
+            UInt8(UInt32(value![nonceIndex!]) -> bits.xor(UInt32(packetByte))) => value![nonceIndex!]
+            remaining! / 256 => remaining!
+            nonceIndex! - 1 => nonceIndex!
+        }
+        value!
+    }
+}
+
 impl PreparedPacketKey {
     public seal: self, packetNumber: UInt64, header: [UInt8], plaintext: [UInt8] -> gcm.Sealed {
-        nonce(self.iv, packetNumber) => packetNonce
-        self.protector -> seal(packetNonce, header, plaintext)
+        self.iv -> packetNonce(packetNumber) => nonce
+        self.protector -> seal(nonce, header, plaintext)
     }
 
     public open: self, packetNumber: UInt64, header: [UInt8], ciphertext: [UInt8], tag: [UInt8; 16] -> results.Open {
-        nonce(self.iv, packetNumber) => packetNonce
-        self.protector -> open(packetNonce, header, ciphertext, tag)
+        self.iv -> packetNonce(packetNumber) => nonce
+        self.protector -> open(nonce, header, ciphertext, tag)
     }
-}
-
-public headerMask headerProtectionKey: [UInt8; 16], sample: [UInt8; 16] -> [UInt8; 5] {
-    headerProtectionKey -> prepareHeader => prepared
-    prepared -> mask(sample)
-}
-
-public nonce iv: [UInt8; 12], packetNumber: UInt64 -> [UInt8; 12] {
-    NonceValue { bytes: [0; 12] }.bytes => value!
-    0 => copyIndex!
-    copyIndex! < 12 -> while {
-        iv[copyIndex!] => value![copyIndex!]
-        copyIndex! + 1 => copyIndex!
-    }
-    packetNumber => remaining!
-    11 => nonceIndex!
-    nonceIndex! >= 4 -> while {
-        UInt8(remaining! % 256) => packetByte
-        UInt8(UInt32(value![nonceIndex!]) -> bits.xor(UInt32(packetByte))) => value![nonceIndex!]
-        remaining! / 256 => remaining!
-        nonceIndex! - 1 => nonceIndex!
-    }
-    value!
 }
 
 impl PacketKey {

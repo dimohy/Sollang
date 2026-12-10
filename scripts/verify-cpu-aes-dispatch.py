@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import random
 import re
 import shutil
 import sys
@@ -102,6 +103,58 @@ def force_backend(text, resolver, mode):
     return text.replace(old, '@sollang_aes128_selected = internal global ptr ' + selected + ', align 8')
 
 
+def ghash_matrix(text):
+    kernel = re.search(
+        r'(?ms)^declare <16 x i8> @llvm\.bitreverse\.v16i8.*?'
+        r'^define internal void @sollang_ghash_clmul_block.*?^}', text)
+    attributes = re.search(r'(?m)^attributes #2 = \{ nounwind "target-features"="\+pclmul,\+sse2" \}$', text)
+    resolver = re.search(r'(?m)^@sollang_ghash_selected = internal global ptr (@\S+)_resolve, align 8$', text)
+    if (not kernel or not attributes or not resolver
+            or kernel[0].count('call <2 x i64> @llvm.x86.pclmulqdq(') != 3
+            or re.search(r'(?m)^\s+br |@sollang_alloc\(', kernel[0])
+            or text.count('@sollang_cpu_features = internal global') != 1):
+        raise ValueError('CPU_GHASH_KERNEL_CONTRACT_MISSING')
+    choice = re.search(r'(?ms)^define[^\n]*' + re.escape(resolver[1]) + r'_resolve\(.*?^}', text)
+    if (not choice or '@sollang_cpu_features_once()' not in choice[0]
+            or 'and i64 %features, 13' not in choice[0]
+            or resolver[1] + '_portable' not in choice[0] or resolver[1] + '_x86' not in choice[0]):
+        raise ValueError('CPU_GHASH_RESOLVER_CONTRACT_MISSING')
+
+    # SP 800-38D Algorithm 1 uses a right shift in the input bit order.
+    # Keep this independent of the emitted Karatsuba and reduction operations.
+    def reference(left, right):
+        product = 0
+        for bit in range(127, -1, -1):
+            if left & (1 << bit):
+                product ^= right
+            right = (right >> 1) ^ ((0xe1 << 120) if right & 1 else 0)
+        return product
+
+    def memory_constant(value):
+        return int.from_bytes(value.to_bytes(16, 'big'), 'little')
+
+    full = (1 << 128) - 1
+    rng = random.Random(889)
+    pairs = [(0, full), (1 << 127, full), (1, 1), (full, full)]
+    pairs += [(1 << bit, full) for bit in range(128)]
+    pairs += [(rng.getrandbits(128), rng.getrandbits(128)) for _ in range(128)]
+    lines = ['target triple = "x86_64-pc-windows-msvc"', kernel[0], attributes[0],
+             'define i32 @main() {', 'entry:', '  %left = alloca i128, align 1',
+             '  %right = alloca i128, align 1', '  %output = alloca i128, align 1']
+    for index, (left, right) in enumerate(pairs):
+        lines += [
+            f'  store i128 {memory_constant(left)}, ptr %left, align 1',
+            f'  store i128 {memory_constant(right)}, ptr %right, align 1',
+            '  call void @sollang_ghash_clmul_block(ptr %left, ptr %right, ptr %output)',
+            f'  %value{index} = load i128, ptr %output, align 1',
+            f'  %valid{index} = icmp eq i128 %value{index}, {memory_constant(reference(left, right))}',
+            f'  br i1 %valid{index}, label %next{index}, label %fail',
+            f'next{index}:',
+        ]
+    lines += ['  ret i32 0', 'fail:', '  ret i32 1', '}']
+    return '\n'.join(lines) + '\n', len(pairs)
+
+
 def run(args):
     bridge = None
     bridge_inputs = []
@@ -132,6 +185,8 @@ def run(args):
                 (fixture.stem + '.stdout.txt')).resolve()
     tools = [args.llvm.resolve() / 'bin' / name for name in
              ('clang.exe', 'lld-link.exe', 'llvm-lib.exe', 'llvm-readobj.exe')]
+    verify_ghash = fixture.stem == '889-stdlib-aes128-gcm'
+    lli = args.llvm.resolve() / 'bin/lli.exe'
     dotnet, pwsh = shutil.which('dotnet'), shutil.which('pwsh')
     if not dotnet or not pwsh:
         raise ValueError('CPU_AES_RUNTIME_TOOL_MISSING')
@@ -144,7 +199,7 @@ def run(args):
         ROOT / 'scripts/verify-managed-cpu-aes-dispatch.ps1',
         ROOT / 'scripts/verify-selfhost-cpu-aes-dispatch.ps1',
         ROOT / 'scripts/verify-cpu-aes-dispatch-differential.ps1', fixture, expected, *tools,
-        Path(dotnet), Path(pwsh), *bridge_inputs,
+        Path(dotnet), Path(pwsh), *bridge_inputs, *([lli] if verify_ghash else []),
         *managed_compilation_inputs(managed.with_suffix('.exe'), ROOT / 'stdlib'),
         *([ROOT / 'scripts/run-cpu-aes-dispatch-benchmark.ps1'] if args.keep_products else []),
         *([native] if native else [])])
@@ -220,6 +275,17 @@ def run(args):
                 text = llvm.read_text(encoding='utf-8-sig')
                 resolver = check_kernel(text, side,
                                         require_readonly_receiver=args.mode == 'selfhost')
+                if verify_ghash:
+                    matrix, vector_count = ghash_matrix(text)
+                    clmul = invoke([pwsh, '-NoProfile', '-Command',
+                                    '[System.Runtime.Intrinsics.X86.Pclmulqdq]::IsSupported'], side + '.clmul-host', 30)
+                    if clmul.stdout.strip() == 'True':
+                        probe = output / (side + '.ghash-matrix.ll')
+                        probe.write_bytes(matrix.encode('utf-8'))
+                        invoke([lli, probe], side + '.ghash-matrix', 30)
+                        result.setdefault('ghashVectorCounts', {})[side] = vector_count
+                    else:
+                        result.setdefault('ghashVectorCounts', {})[side] = 0
                 if args.mode != 'differential':
                     verify_executable(executable, side)
                     continue

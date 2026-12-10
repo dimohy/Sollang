@@ -45,7 +45,7 @@ lowerFunctionRequests functionRequests: [FunctionLowerRequest; ~], useParallel: 
         }
     sequentialFunctionResults!
 }
-lowerSource requestedSourceIndex: Int, parallelFunctions: Bool, profileFunctionLimit: Int, prepared: ref semanticContext.SemanticSnapshot, recursiveTypes: ref expressionTypeIds.ExpressionTypeIdSet, inferred: ref [expressionTypes.ExpressionType; ~], frozenRecursiveSemanticTypes: ref [typeIds.SemanticType; ~], recursiveTypeFlags: ref [Int; ~], frozenFunctionResultLegacyIndexByAst: ref [Int; ~], frozenFunctionResultRootAstByAst: ref [Int; ~], frozenFunctionNodeStartsByAst: ref [Int; ~], frozenFunctionNodeCountsByAst: ref [Int; ~], frozenFunctionNodeIndices: ref [Int; ~], frozenInferredIndexByAst: ref [Int; ~], frozenNearestLegacyIndexByAst: ref [Int; ~], frozenNearestCanonicalTypeByAst: ref [Int; ~], frozenRecursiveTypeByAst: ref [Int; ~], functionOwnerByAst: ref [Int; ~] -> SourceTypedIr {
+lowerSource requestedSourceIndex: Int, parallelFunctions: Bool, profileFunctionLimit: Int, prepared: ref semanticContext.SemanticSnapshot, recursiveTypes: ref expressionTypeIds.ExpressionTypeIdSet, inferred: ref [expressionTypes.ExpressionType; ~], frozenRecursiveSemanticTypes: ref [typeIds.SemanticType; ~], recursiveTypeFlags: ref [Int; ~], frozenFunctionResultLegacyIndexByAst: ref [Int; ~], frozenFunctionResultRootAstByAst: ref [Int; ~], frozenFunctionNodeStartsByAst: ref [Int; ~], frozenFunctionNodeCountsByAst: ref [Int; ~], frozenFunctionNodeIndices: ref [Int; ~], frozenInferredIndexByAst: ref [Int; ~], frozenNearestLegacyIndexByAst: ref [Int; ~], frozenNearestCanonicalTypeByAst: ref [Int; ~], frozenRecursiveTypeByAst: ref [Int; ~], functionOwnerByAst: ref [Int; ~], ownedStorageByType: ref [Bool; ~] -> SourceTypedIr {
     [TypedIrNode; ~] => results!
     requestedSourceIndex => sourceIndex
     prepared.package.sources[sourceIndex] -> len => sourceLength
@@ -53,7 +53,7 @@ lowerSource requestedSourceIndex: Int, parallelFunctions: Bool, profileFunctionL
     prepared.package.ranges[sourceIndex] => sourceRange
     prepared -> interpolationTokenMembership(sourceIndex) => interpolatedTokenBySource
     prepared -> canonicalInterpolationAstMembership(sourceIndex) => canonicalRootByAst
-    prepared -> prepareSourceLowerFacts(sourceIndex, functionOwnerByAst) => sourceFacts
+    prepared -> prepareSourceLowerFacts(sourceIndex, functionOwnerByAst, frozenRecursiveSemanticTypes, frozenNearestCanonicalTypeByAst, ownedStorageByType) => sourceFacts
     [FunctionLowerRequest; ~] => sourceFunctionRequests!
     0 => sourceFunctionSymbolIndex!
     sourceFunctionSymbolIndex! < sourceRange.symbolCount
@@ -229,6 +229,8 @@ lowerSource requestedSourceIndex: Int, parallelFunctions: Bool, profileFunctionL
                                                         entryBindingValueTypeSearch! + 1 => entryBindingValueTypeSearch!
                                                     }
                                             }
+                                            sourceFacts.mutableRecordReadTypeByAst[entryBindingAstIndex!] => mutableRecordReadType
+                                            mutableRecordReadType >= 0 -> if { mutableRecordReadType => entryBindingCanonicalTypeId! }
                                             sourceFacts.bindingSymbolByAst[entryBindingAstIndex!] => entryBindingSymbol
                                             entryBindingAst.flags == 1 and entryBindingAst.payloadToken >= 0
                                                 -> if {
@@ -722,6 +724,7 @@ lowerSource requestedSourceIndex: Int, parallelFunctions: Bool, profileFunctionL
                             -223 => entryPutOpcode!
                             false => knownEntryCapacityExpression!
                             false => knownEntryReserveExpression!
+                            -271 => entryCollectionStorageOpcode!
                             false => knownEntryBitSetExpression!
                             -1 => entryBitSetOpcode!
                             false => knownEntryDequeExpression!
@@ -803,35 +806,40 @@ lowerSource requestedSourceIndex: Int, parallelFunctions: Bool, profileFunctionL
                                             }
                                         }
                                     entryFlowOpcode == -236 -> if { true => knownEntryCapacityExpression! }
-                                    entryFlowOpcode == -271 -> if {
-                                        -1 => entryReserveReceiverTypeId!
-                                        UIntSize(0) => entryReserveReceiverStart!
-                                        false => entryReserveReceiverFound!
-                                        0 => entryReserveReceiverSearch!
-                                        entryReserveReceiverSearch! < sourceRange.astCount
-                                            -> while {
-                                                prepared.package.nodes[sourceRange.astStart + entryReserveReceiverSearch!] => entryReserveReceiverCandidate
-                                                frozenRecursiveTypeByAst[sourceRange.astStart + entryReserveReceiverSearch!] => entryReserveReceiverCandidateType
-                                                entryReserveReceiverCandidate.parent == entryExpressionAst!
-                                                    and entryReserveReceiverCandidateType >= 0
-                                                    and (not entryReserveReceiverFound!
-                                                    or entryReserveReceiverCandidate.start < entryReserveReceiverStart!)
-                                                    -> if {
-                                                        entryReserveReceiverCandidateType => entryReserveReceiverTypeId!
-                                                        entryReserveReceiverCandidate.start => entryReserveReceiverStart!
-                                                        true => entryReserveReceiverFound!
-                                                    }
-                                                entryReserveReceiverSearch! + 1 => entryReserveReceiverSearch!
-                                            }
-                                        entryReserveReceiverTypeId! >= 0
-                                            and frozenRecursiveSemanticTypes[entryReserveReceiverTypeId!].kind == 8
-                                            -> if {
-                                                frozenRecursiveSemanticTypes[entryReserveReceiverTypeId!].first => entryReserveReceiverTypeId!
-                                            }
-                                        entryReserveReceiverTypeId! >= 0
-                                            and (frozenRecursiveSemanticTypes[entryReserveReceiverTypeId!] -> typeIds.isHeapCollection)
-                                            -> if { true => knownEntryReserveExpression! }
-                                    }
+                                    entryFlowOpcode == -271 or entryFlowOpcode == -419
+                                        -> if {
+                                            -1 => entryReserveReceiverTypeId!
+                                            UIntSize(0) => entryReserveReceiverStart!
+                                            false => entryReserveReceiverFound!
+                                            0 => entryReserveReceiverSearch!
+                                            entryReserveReceiverSearch! < sourceRange.astCount
+                                                -> while {
+                                                    prepared.package.nodes[sourceRange.astStart + entryReserveReceiverSearch!] => entryReserveReceiverCandidate
+                                                    frozenRecursiveTypeByAst[sourceRange.astStart + entryReserveReceiverSearch!] => entryReserveReceiverCandidateType
+                                                    entryReserveReceiverCandidate.parent == entryExpressionAst!
+                                                        and entryReserveReceiverCandidateType >= 0
+                                                        and (not entryReserveReceiverFound!
+                                                        or entryReserveReceiverCandidate.start < entryReserveReceiverStart!)
+                                                        -> if {
+                                                            entryReserveReceiverCandidateType => entryReserveReceiverTypeId!
+                                                            entryReserveReceiverCandidate.start => entryReserveReceiverStart!
+                                                            true => entryReserveReceiverFound!
+                                                        }
+                                                    entryReserveReceiverSearch! + 1 => entryReserveReceiverSearch!
+                                                }
+                                            entryReserveReceiverTypeId! >= 0
+                                                and frozenRecursiveSemanticTypes[entryReserveReceiverTypeId!].kind == 8
+                                                -> if {
+                                                    frozenRecursiveSemanticTypes[entryReserveReceiverTypeId!].first => entryReserveReceiverTypeId!
+                                                }
+                                            entryReserveReceiverTypeId! >= 0
+                                                and (frozenRecursiveSemanticTypes[entryReserveReceiverTypeId!] -> typeIds.isHeapCollection)
+                                                and (entryFlowOpcode == -271 or frozenRecursiveSemanticTypes[entryReserveReceiverTypeId!].kind == 3)
+                                                -> if {
+                                                    true => knownEntryReserveExpression!
+                                                    entryFlowOpcode => entryCollectionStorageOpcode!
+                                                }
+                                        }
                                     entryFlowOpcode == -201 or (entryFlowOpcode <= -241 and entryFlowOpcode >= -244)
                                         -> if {
                                             -1 => entryBitSetReceiverTypeId!
@@ -1500,6 +1508,11 @@ lowerSource requestedSourceIndex: Int, parallelFunctions: Bool, profileFunctionL
                                                                         or (entryFlowEmissionOpcode! -> isOwnedContainerTransformOpcode)
                                                                         -> if { entryFlowEmissionOpcode! => entryExpressionOpcode! }
                                                                 }
+                                                            entryFlowEmissionOpcode! == asyncFileSyncOpcode()
+                                                                -> if {
+                                                                    entryFlowEmissionOpcode! => entryExpressionOpcode!
+                                                                    (entryExpressionFlags! / 8) % 2 == 0 -> if { entryExpressionFlags! + 8 => entryExpressionFlags! }
+                                                                }
                                                             0 => entryIntrinsicChildSearch!
                                                             entryIntrinsicChildSearch! < sourceRange.astCount
                                                                 -> while {
@@ -1626,7 +1639,7 @@ lowerSource requestedSourceIndex: Int, parallelFunctions: Bool, profileFunctionL
                                                             knownEntryPutExpression! -> if { entryPutOpcode! => entryExpressionOpcode! }
                                                             knownEntryCapacityExpression! and entryExpressionKind! == 9
                                                                 -> if { -236 => entryExpressionOpcode! }
-                                                            knownEntryReserveExpression! -> if { -271 => entryExpressionOpcode! }
+                                                            knownEntryReserveExpression! -> if { entryCollectionStorageOpcode! => entryExpressionOpcode! }
                                                             knownEntryBitSetExpression! -> if { entryBitSetOpcode! => entryExpressionOpcode! }
                                                             knownEntryDequeExpression! -> if { entryDequeOpcode! => entryExpressionOpcode! }
                                                             knownEntryHeapExpression! -> if { entryHeapOpcode! => entryExpressionOpcode! }

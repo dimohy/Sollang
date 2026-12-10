@@ -66,13 +66,17 @@ prepareCodegenFunctionGroups context: ref emitterContext.EmitContext, state: ref
     functions! -> uniqueCodegenFunctions(context) -> codegenUnits.planFunctions(names)
 }
 
-emitCodegenFunction functionIndex: Int, context: ref emitterContext.EmitContext, state: ref CoreEmitterState, usesAes: Bool -> Int uses Console, Process {
-    usesAes and (functionIndex -> isAes128EncryptBlockFunction(context, state))
+emitCodegenFunction functionIndex: Int, context: ref emitterContext.EmitContext, state: ref CoreEmitterState, crypto: CpuCryptoFeatures -> Int uses Console, Process {
+    crypto.aes and (functionIndex -> isAes128EncryptBlockFunction(context, state))
         -> if { functionIndex -> emitAes128FunctionSet(context, state) -> return }
+    crypto.ghash and (functionIndex -> isGHashMultiplyFunction(context, state))
+        -> if { functionIndex -> emitGHashFunctionSet(context, state) -> return }
+    crypto.sha256 and (functionIndex -> isSha256CompressFunction(context, state))
+        -> if { functionIndex -> emitSha256FunctionSet(context, state) -> return }
     functionIndex -> emitFunction(context, state)
 }
 
-emitCodegenModule groupIndex: Int, groups: ref codegenUnits.FunctionGroups, context: ref emitterContext.EmitContext, state: ref CoreEmitterState, usesAes: Bool, streamed: Bool -> Int uses Console, Process {
+emitCodegenModule groupIndex: Int, groups: ref codegenUnits.FunctionGroups, context: ref emitterContext.EmitContext, state: ref CoreEmitterState, crypto: CpuCryptoFeatures, streamed: Bool -> Int uses Console, Process {
     streamed -> if {
         groups.sources[groupIndex] => source
         [UInt64; ~] => words!
@@ -88,7 +92,7 @@ emitCodegenModule groupIndex: Int, groups: ref codegenUnits.FunctionGroups, cont
     first + groups.lengths[groupIndex] => end
     first => index!
     index! < end -> while {
-        groups.functions[index!] -> emitCodegenFunction(context, state, usesAes) => functionEnd
+        groups.functions[index!] -> emitCodegenFunction(context, state, crypto) => functionEnd
         index! + 1 => index!
     }
     end
@@ -123,19 +127,19 @@ emitCoreWithUnitStream context: ref emitterContext.EmitContext, state: ref CoreE
 emitCoreFunctionGroupsWithEntry context: ref emitterContext.EmitContext, state: ref CoreEmitterState, emitEntry: Bool, groups: ref codegenUnits.FunctionGroups, streamed: Bool -> Unit uses Console, Process {
     not (context -> preparedCodegenBoundaryReused(0))
         -> if {
-            context -> emitCorePreambleFeatures(false, state) => emittedPreamble
+            context -> emitCorePreambleFeatures(false, emitEntry, state) => emittedPreamble
             context -> emitRuntimeTaskResultCompletionFunctions(state)
         }
     context -> coreEntryFeatures(state) => coreFeatures
     coreFeatures.usesArguments => usesArguments
     coreFeatures.usesNativeInterop => usesNativeInterop
     coreFeatures.usesComInterop => usesComInterop
-    context -> usesAes128CpuSpecialization(state) => usesAes128Specialization
+    groups.functions -> cpuCryptoFeatures(context, state) => crypto
     context.pointerBitWidth / 8 => entryPointerAlignment
     [Int; ~] => moduleIndices!
     0..<(groups.sources -> len) -> each index { moduleIndices! -> push(index) }
     moduleIndices! -> parallel groupIndex {
-        groupIndex -> emitCodegenModule(groups, context, state, usesAes128Specialization, streamed)
+        groupIndex -> emitCodegenModule(groups, context, state, crypto, streamed)
     } => moduleEmissionEnds
     streamed -> if { context -> beginPreparedCodegenBoundary(2) }
     not (context -> preparedCodegenBoundaryReused(2))
@@ -214,6 +218,8 @@ emitCoreFunctionGroupsWithEntry context: ref emitterContext.EmitContext, state: 
                                 }
                         }
                     "}" -> println
+                    context.expectedPathStyle == 1 and context.pointerBitWidth != 32
+                        -> if { llvmRuntime.windowsProcessEntryFunctions() -> println }
                     entryEnd! => functionIndex!
                 } else {
                     functionIndex! + 1 => functionIndex!
@@ -222,5 +228,6 @@ emitCoreFunctionGroupsWithEntry context: ref emitterContext.EmitContext, state: 
             # Shared runtime templates reference the same explicit group as C#.
             # An intrinsic must never supply an accidental meaning for group zero.
             llvmRuntime.runtimeFunctionAttributes() -> println
+            crypto -> emitCpuCryptoSupport(context.targetArchitecture == 2)
         }
 }

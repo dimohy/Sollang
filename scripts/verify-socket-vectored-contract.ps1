@@ -31,6 +31,7 @@ $selfhostFunctionReturns = Read-Authority "selfhost/llvm/text/function_returns.s
 $selfhostContainerControl = Read-Authority "selfhost/llvm/text/container_control.slg"
 $selfhostRuntime = Read-Authority "selfhost/llvm/emitter/socket_runtime.slg"
 $linker = Read-Authority "src/Sollang.Compiler/Tooling/WindowsLinker.cs"
+$linkPolicy = Read-Authority "src/Sollang.Compiler/Shared/Policies/WindowsLinkPolicy.cs"
 $sendFixture = Read-Authority "examples/regression/1375-socket-vectored-send.slg"
 $receiveFixture = Read-Authority "examples/regression/1377-socket-vectored-receive.slg"
 
@@ -75,7 +76,8 @@ if ([regex]::Matches($selfhostRuntime, 'define internal %sollang\.socket_result 
 if ([regex]::Matches($selfhostRuntime, 'define internal %sollang\.socket_result @sollang_platform_socket_receive_vectored').Count -ne 2) {
     throw "self-host Windows and Linux runtimes must each define receive_vectored exactly once"
 }
-Require $linker "            WSASend" "Windows WSASend linker export"
-Require $linker "            WSARecv" "Windows WSARecv linker export"
+Require $linker 'WindowsLinkPolicy.ImportLibraries().Split' "Windows linker consumes the shared import policy"
+Require $linkPolicy ',WSASend,' "Windows WSASend linker export"
+Require $linkPolicy ',WSARecv,' "Windows WSARecv linker export"
 
 Write-Host "[socket vectored] PASS borrowed gather views, owned reusable scatter buffers, bounded Windows/Linux one-call lowering, and self-host parity."

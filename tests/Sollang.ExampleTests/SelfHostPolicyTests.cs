@@ -438,20 +438,27 @@ internal static class SelfHostPolicyTests
         var source = new System.Text.StringBuilder();
         var expected = new System.Text.StringBuilder();
         var dependencies = new List<string>();
+        var projections = new List<object>();
         var types = compiler.GetTypes().Where(type => type.GetCustomAttributesData().Any(attribute =>
                 attribute.AttributeType.FullName == "Sollang.Compiler.Shared.SelfHostPolicyAttribute"))
             .OrderBy(type => type.FullName, StringComparer.Ordinal).ToArray();
+        var attributes = types.Select(type => type.GetCustomAttributesData().Single(attribute =>
+            attribute.AttributeType.FullName == "Sollang.Compiler.Shared.SelfHostPolicyAttribute")).ToArray();
+        var productionSources = attributes.Select(attribute =>
+            Path.GetFullPath(Path.Combine(root, (string)attribute.ConstructorArguments[1].Value!))).ToArray();
+        compiler.GetType("Sollang.Compiler.Cli.SelfHostPolicyCompiler", true)!
+            .GetMethod("CheckGeneratedInputs", BindingFlags.NonPublic | BindingFlags.Static)!
+            .Invoke(null, [productionSources]);
         var names = types.Select(type => type.Name).ToArray();
         var typeNamePolicy = compiler.GetType("Sollang.Compiler.Shared.TypeNamePolicy", true)!;
         string Alias(int index) => types[index] == typeNamePolicy ? "typeNames"
             : names[index] == "TypeId" ? "referenceIds" : "policy" + index;
         for (var index = 0; index < types.Length; index++)
         {
-            var attribute = types[index].GetCustomAttributesData().Single(item =>
-                item.AttributeType.FullName == "Sollang.Compiler.Shared.SelfHostPolicyAttribute");
+            var attribute = attributes[index];
             source.Append("import ").Append(attribute.ConstructorArguments[0].Value)
                 .Append(" as ").Append(Alias(index)).Append('\n');
-            dependencies.Add(Path.Combine(root, (string)attribute.ConstructorArguments[1].Value!));
+            dependencies.Add(RuntimePolicySource(types[index], attribute, root, directory, projections));
         }
         dependencies.Add(Path.Combine(root, "selfhost/semantic/type_name_policy.slg"));
         dependencies.Add(Path.Combine(root, "selfhost/semantic/reference_synthetic_type_ids.slg"));
@@ -834,6 +841,10 @@ storageBindingSpan schema: Text, fixedLength: Bool, index: Int, part: Int -> Int
             formatCheckSources = new[] { sourcePath, literalPath, Path.Combine(root, "selfhost/semantic/reference_type_ids.slg"),
                 Path.Combine(root, "selfhost/semantic/type_name_policy.slg") },
             policyModules = names,
+            policySourceProjections = projections,
+            runtimeInputFiles = productionSources.Select(path => Path.GetRelativePath(root, path)).ToArray(),
+            expectedManagedDllSha256 = Convert.ToHexString(
+                System.Security.Cryptography.SHA256.HashData(File.ReadAllBytes(compiler.Location))),
             scope = "Generated policies against compiled CSharp method results; exhaustive boolean inputs, UInt64 boundary products and every declared cache-key rule",
             cases = new object[] { new { id = "shared-policy-runtime", source = sourcePath,
                 additionalSources = dependencies, exit = 0, stderr = "", stdout = expected.ToString().TrimEnd('\r', '\n') },
@@ -841,6 +852,41 @@ storageBindingSpan schema: Text, fixedLength: Bool, index: Int, part: Int -> Int
                     exit = 0, stderr = "", stdout = literalExpected.ToString() } }
         }, new JsonSerializerOptions { WriteIndented = true }));
         return contractPath;
+    }
+
+    private static string RuntimePolicySource(Type type, CustomAttributeData attribute,
+        string root, string directory, List<object> projections)
+    {
+        var original = Path.GetFullPath(Path.Combine(root, (string)attribute.ConstructorArguments[1].Value!));
+        var region = attribute.NamedArguments.SingleOrDefault(argument => argument.MemberName == "Region")
+            .TypedValue.Value as string;
+        // TypeId.nameOf is an authored helper exercised by the runtime model.
+        if (region is null || type.Name == "TypeId") return original;
+
+        // Compile the actual, already checked generated region. Authored code
+        // in the same module may depend on the entire compiler, but is outside
+        // this policy-value test. Keep its source as a leased input instead.
+        var bytes = File.ReadAllBytes(original);
+        var text = System.Text.Encoding.UTF8.GetString(bytes).Replace("\r\n", "\n", StringComparison.Ordinal);
+        var begin = "# BEGIN generated " + region;
+        var end = "# END generated " + region;
+        var start = text.IndexOf(begin, StringComparison.Ordinal);
+        var stop = text.IndexOf(end, StringComparison.Ordinal);
+        if (start < 0 || stop <= start
+            || text.IndexOf(begin, start + begin.Length, StringComparison.Ordinal) >= 0
+            || text.IndexOf(end, stop + end.Length, StringComparison.Ordinal) >= 0)
+            throw new InvalidDataException("Runtime policy region is missing or ambiguous: " + original);
+        var after = text.IndexOf('\n', stop);
+        var body = text[start..(after < 0 ? text.Length : after + 1)];
+        var projected = "namespace " + attribute.ConstructorArguments[0].Value + "\n\n" + body;
+        var path = Path.Combine(directory, "runtime-policy-regions", type.Name + ".slg");
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        File.WriteAllText(path, projected);
+        string Hash(byte[] value) => Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(value));
+        projections.Add(new { source = original, sourceSha256 = Hash(bytes), region,
+            normalizedRegionSha256 = Hash(System.Text.Encoding.UTF8.GetBytes(body)),
+            projection = path, projectionSha256 = Hash(File.ReadAllBytes(path)) });
+        return path;
     }
 
     private static string FindRoot()

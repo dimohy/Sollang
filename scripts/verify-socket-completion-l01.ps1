@@ -10,6 +10,8 @@ $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 $root = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
 . (Join-Path $PSScriptRoot 'verification-process.ps1')
+. (Join-Path $PSScriptRoot 'verification-compiler-build.ps1')
+. (Join-Path $PSScriptRoot 'verification-socket-completion-ir.ps1')
 $compilerPath = if ([IO.Path]::IsPathRooted($Compiler)) { [IO.Path]::GetFullPath($Compiler) } else { [IO.Path]::GetFullPath((Join-Path $root $Compiler)) }
 $output = if ([IO.Path]::IsPathRooted($OutputDirectory)) { [IO.Path]::GetFullPath($OutputDirectory) } else { [IO.Path]::GetFullPath((Join-Path $root $OutputDirectory)) }
 $fixture = Join-Path $root 'scripts/probes/socket-completion/l01-direct-receive.slg'
@@ -17,7 +19,10 @@ $expectedPath = Join-Path $root 'scripts/probes/socket-completion/l01-direct-rec
 $schemaPath = Join-Path $root 'scripts/contracts/socket-completion-l01-result.schema.json'
 $formatVerifier = Join-Path $root 'scripts/format-authoritative-slg.ps1'
 $closureVerifier = Join-Path $root 'scripts/verify-llvm-direct-call-closure.ps1'
-$inputs = @($PSCommandPath, $schemaPath, $formatVerifier, $closureVerifier, $fixture, $expectedPath,
+$inputs = @((Join-Path $PSScriptRoot 'verification-compiler-build.ps1'),
+    (Join-Path $PSScriptRoot 'contracts/verification-compiler-build.json'),
+    (Join-Path $PSScriptRoot 'verification-socket-completion-ir.ps1'),
+    $PSCommandPath, $schemaPath, $formatVerifier, $closureVerifier, $fixture, $expectedPath,
     (Join-Path $root 'stdlib/std/net/socket.slg'), (Join-Path $root 'stdlib/sys/runtime/socket.slg'),
     (Join-Path $root 'src/Sollang.Compiler/CodeGen/LlvmEmitter.Socket.cs'),
     (Join-Path $root 'src/Sollang.Compiler/CodeGen/LinuxLlvmRuntimePlatform.cs'),
@@ -41,9 +46,10 @@ $stdout = @(); $stderr = ''; $orphanProcessIds = @()
 $irAssertions = [ordered]@{ pollDeclarationCount = 0; nonblockingPrecedesEpoll = $false; directReceivePresent = $false; directSendPresent = $false; wouldBlockPreservesPendingOwner = $false; payloadCopyFree = $false; registrationOwnerRetainedUntilClose = $false }
 
 try {
-    $format = Invoke-VerificationProcessCapture -FilePath 'pwsh' -ArgumentList @('-NoProfile', '-File', $formatVerifier, '-Check', '-Source', $fixture) -WorkingDirectory $root -Description 'L01 format' -TimeoutMilliseconds 120000
+    $format = Invoke-VerificationProcessCapture -FilePath 'pwsh' -ArgumentList @('-NoProfile', '-File', $formatVerifier, '-Compiler', $compilerPath, '-Check', '-Source', $fixture) -WorkingDirectory $root -Description 'L01 format' -TimeoutMilliseconds 120000
     $formatExitCode = $format.ExitCode; if ($formatExitCode -ne 0) { Add-Failure 'L01_FORMAT' }
-    $compile = Invoke-VerificationProcessCapture -FilePath 'dotnet' -ArgumentList @($compilerPath, 'build', $fixture, '-o', $exe, '--target', 'linux-x64', '-O0', '--keep-temps') -WorkingDirectory $root -Description 'L01 compile' -TimeoutMilliseconds 120000
+    $compile = Invoke-VerificationCompilerBuild -Compiler $compilerPath -Source $fixture -Output $exe `
+        -Target 'linux-x64' -WorkingDirectory $root -Description 'L01 compile' -Distribution $Distribution
     $compileExitCode = $compile.ExitCode; $compileText = $compile.Stdout + "`n" + $compile.Stderr
     $compileDiagnosticsClean = [string]::IsNullOrWhiteSpace($compile.Stderr) -and -not [regex]::IsMatch($compileText, '(?im)^(warning|note|error)\b')
     if ($compileExitCode -ne 0 -or -not (Test-Path -LiteralPath $llvm -PathType Leaf)) { Add-Failure 'L01_COMPILE' }
@@ -54,7 +60,7 @@ try {
         $closure = Invoke-VerificationProcessCapture -FilePath 'pwsh' -ArgumentList @('-NoProfile', '-File', $closureVerifier, '-LlvmPath', $llvm) -WorkingDirectory $root -Description 'L01 V004' -TimeoutMilliseconds 120000
         $closureExitCode = $closure.ExitCode; if ($closureExitCode -ne 0) { Add-Failure 'L01_V004' }
         $ir = [IO.File]::ReadAllText($llvm)
-        $submit = [regex]::Match($ir, 'define internal %sollang\.socket_result @sollang_platform_socket_completion_submit\(.*?\) #0 \{(?<body>.*?)\r?\n\}', [Text.RegularExpressions.RegexOptions]::Singleline)
+        $submit = [regex]::Match($ir, 'define internal %sollang\.socket_result @sollang_platform_socket_completion_submit_locked\(.*?\) #0 \{(?<body>.*?)\r?\n\}', [Text.RegularExpressions.RegexOptions]::Singleline)
         $close = [regex]::Match($ir, 'define internal void @sollang_platform_socket_completion_close\(.*?\) #0 \{(?<body>.*?)\r?\n\}', [Text.RegularExpressions.RegexOptions]::Singleline)
         $irAssertions.pollDeclarationCount = ([regex]::Matches($ir, '(?m)^declare i32 @poll\(')).Count
         if ($submit.Success) {
@@ -67,7 +73,12 @@ try {
             $irAssertions.wouldBlockPreservesPendingOwner = $body.Contains('%would_block = icmp eq i32 %issue_error, 11', [StringComparison]::Ordinal) -and $body.Contains('store ptr %buffer, ptr %buffer_slot', [StringComparison]::Ordinal) -and $body.Contains('store atomic i64 1, ptr %pending_entry release', [StringComparison]::Ordinal)
             $irAssertions.payloadCopyFree = $body -notmatch '@llvm\.(memcpy|memmove)'
         }
-        $irAssertions.registrationOwnerRetainedUntilClose = $close.Success -and $close.Groups['body'].Value.Contains('call i32 @close(i32 %registered_socket)', [StringComparison]::Ordinal) -and $close.Groups['body'].Value.IndexOf('call i32 @close(i32 %registered_socket)', [StringComparison]::Ordinal) -lt $close.Groups['body'].Value.IndexOf('call void @sollang_free(ptr %registration_table)', [StringComparison]::Ordinal)
+        if ($close.Success) {
+            $body = $close.Groups['body'].Value
+            $socketClose = $body.IndexOf('call i32 @close(i32 %registered_socket)', [StringComparison]::Ordinal)
+            $tableRelease = Get-VerificationSocketReleaseIndex -Body $body -Operand '%registration_table'
+            $irAssertions.registrationOwnerRetainedUntilClose = $socketClose -ge 0 -and $tableRelease -gt $socketClose
+        }
         foreach ($entry in $irAssertions.GetEnumerator()) { if (($entry.Value -is [bool]) -and -not $entry.Value) { Add-Failure ("L01_IR_" + $entry.Key.ToUpperInvariant()) } }
         if ($irAssertions.pollDeclarationCount -ne 1) { Add-Failure 'L01_IR_POLL_DECLARATION' }
 

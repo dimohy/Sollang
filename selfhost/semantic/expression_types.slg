@@ -121,6 +121,7 @@ public inferContext prepared: semanticContext.SemanticSnapshot -> [ExpressionTyp
         prepared.package.sources[sourceIndex] -> len => sourceLength
         prepared.package.sources[sourceIndex] -> slice(UIntSize(0), sourceLength) => source
         prepared.package.ranges[sourceIndex] => sourceRange
+        prepared.package -> qualified.hasLocalNestedStructs(sourceIndex) => hasNestedStructs
         [resolution.ResolvedName; ~] => resolvedNames!
         0 => sourceNameOffset!
         sourceNameOffset! < sourceRange.nameCount -> while {
@@ -663,8 +664,11 @@ public inferContext prepared: semanticContext.SemanticSnapshot -> [ExpressionTyp
                         structTokenIndex! + 1 => structTokenIndex!
                     }
                 -1 => structSymbol!
+                hasNestedStructs and (prepared.package -> qualified.structLiteralHasQualifiedName(sourceIndex, node)) => qualifiedNestedName
+                hasNestedStructs and not qualifiedNestedName
+                    -> if { prepared.package -> qualified.lexicalNestedStruct(sourceIndex, astIndex!, typeNameToken!) => structSymbol! }
                 0 => structSearch!
-                structSearch! < sourceRange.symbolCount and structSymbol! < 0
+                structSearch! < sourceRange.symbolCount and structSymbol! < 0 and not qualifiedNestedName
                     -> while {
                         prepared.package.symbols[sourceRange.symbolStart + structSearch!] => candidateStruct
                         candidateStruct.kind == 3 and candidateStruct.parent < 0
@@ -685,45 +689,46 @@ public inferContext prepared: semanticContext.SemanticSnapshot -> [ExpressionTyp
                         structSearch! + 1 => structSearch!
                     }
                 sourceIndex => structSourceModule!
-                structSymbol! < 0 -> if {
-                    prepared.modules[sourceIndex] => currentModuleIdentity
-                    0 => siblingModuleIndex!
-                    siblingModuleIndex! < (prepared.modules -> len)
-                        -> while {
-                            prepared.modules[siblingModuleIndex!] => siblingIdentity
-                            siblingIdentity.sourceIndex != sourceIndex and modules.sameLogicalAnalyzedSource(prepared.package.sources, prepared.modules, siblingIdentity.sourceIndex, currentModuleIdentity.sourceIndex, prepared.package.tokens, prepared.package.ranges)
-                                -> if {
-                                    siblingIdentity.sourceIndex => siblingSourceModule
-                                    prepared.package.ranges[siblingSourceModule] => siblingRange
-                                    0 => siblingStructSearch!
-                                    siblingStructSearch! < siblingRange.symbolCount and structSymbol! < 0
-                                        -> while {
-                                            prepared.package.symbols[siblingRange.symbolStart + siblingStructSearch!] => siblingStruct
-                                            siblingStruct.kind == 3 and siblingStruct.parent < 0
-                                                -> if {
-                                                    prepared.package.tokens[sourceRange.tokenStart + typeNameToken!] => literalName
-                                                    prepared.package.tokens[siblingRange.tokenStart + siblingStruct.nameToken] => declarationName
-                                                    literalName.span.length == declarationName.span.length => siblingEqual!
-                                                    UIntSize(0) => siblingNameByte!
-                                                    siblingEqual! and siblingNameByte! < literalName.span.length
-                                                        -> while {
-                                                            (source -> byte(literalName.span.start + siblingNameByte!)) != (prepared.package.sources[siblingSourceModule] -> byte(declarationName.span.start + siblingNameByte!))
-                                                                -> if {
-                                                                    false => siblingEqual!
-                                                                }
-                                                            siblingNameByte! + 1 => siblingNameByte!
+                structSymbol! < 0 and not qualifiedNestedName
+                    -> if {
+                        prepared.modules[sourceIndex] => currentModuleIdentity
+                        0 => siblingModuleIndex!
+                        siblingModuleIndex! < (prepared.modules -> len)
+                            -> while {
+                                prepared.modules[siblingModuleIndex!] => siblingIdentity
+                                siblingIdentity.sourceIndex != sourceIndex and modules.sameLogicalAnalyzedSource(prepared.package.sources, prepared.modules, siblingIdentity.sourceIndex, currentModuleIdentity.sourceIndex, prepared.package.tokens, prepared.package.ranges)
+                                    -> if {
+                                        siblingIdentity.sourceIndex => siblingSourceModule
+                                        prepared.package.ranges[siblingSourceModule] => siblingRange
+                                        0 => siblingStructSearch!
+                                        siblingStructSearch! < siblingRange.symbolCount and structSymbol! < 0
+                                            -> while {
+                                                prepared.package.symbols[siblingRange.symbolStart + siblingStructSearch!] => siblingStruct
+                                                siblingStruct.kind == 3 and siblingStruct.parent < 0
+                                                    -> if {
+                                                        prepared.package.tokens[sourceRange.tokenStart + typeNameToken!] => literalName
+                                                        prepared.package.tokens[siblingRange.tokenStart + siblingStruct.nameToken] => declarationName
+                                                        literalName.span.length == declarationName.span.length => siblingEqual!
+                                                        UIntSize(0) => siblingNameByte!
+                                                        siblingEqual! and siblingNameByte! < literalName.span.length
+                                                            -> while {
+                                                                (source -> byte(literalName.span.start + siblingNameByte!)) != (prepared.package.sources[siblingSourceModule] -> byte(declarationName.span.start + siblingNameByte!))
+                                                                    -> if {
+                                                                        false => siblingEqual!
+                                                                    }
+                                                                siblingNameByte! + 1 => siblingNameByte!
+                                                            }
+                                                        siblingEqual! -> if {
+                                                            siblingStructSearch! => structSymbol!
+                                                            siblingSourceModule => structSourceModule!
                                                         }
-                                                    siblingEqual! -> if {
-                                                        siblingStructSearch! => structSymbol!
-                                                        siblingSourceModule => structSourceModule!
                                                     }
-                                                }
-                                            siblingStructSearch! + 1 => siblingStructSearch!
-                                        }
-                                }
-                            siblingModuleIndex! + 1 => siblingModuleIndex!
-                        }
-                }
+                                                siblingStructSearch! + 1 => siblingStructSearch!
+                                            }
+                                    }
+                                siblingModuleIndex! + 1 => siblingModuleIndex!
+                            }
+                    }
                 structSymbol! >= 0 -> if {
                     inferred! -> push(ExpressionType {
                         sourceModule: sourceIndex

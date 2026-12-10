@@ -11,7 +11,7 @@ serverHandshake: -> [UInt8] => [8, 0, 0, 2, 0, 0]
 clientHandshake: -> [UInt8] => [20, 0, 0, 3, 1, 2, 3]
 
 roundtrip version: UInt32 -> Result<Bool, errors.Error> {
-    tls13.deriveHandshake(sharedSecret(), helloTranscript()) => secrets
+    sharedSecret() -> tls13.deriveHandshake(helloTranscript()) => secrets
     version -> handshake.encode(
     clientConnectionId(),
     serverConnectionId(),
@@ -19,11 +19,7 @@ roundtrip version: UInt32 -> Result<Bool, errors.Error> {
     0,
     serverHandshake(),
     secrets.serverTrafficSecret)? => serverPacket
-    handshake.open(
-    serverPacket,
-    clientConnectionId(),
-    5,
-    secrets.serverTrafficSecret)? => openedServer
+    serverPacket -> handshake.open(clientConnectionId(), 5, secrets.serverTrafficSecret)? => openedServer
     version -> handshake.encode(
     serverConnectionId(),
     clientConnectionId(),
@@ -31,11 +27,7 @@ roundtrip version: UInt32 -> Result<Bool, errors.Error> {
     6,
     clientHandshake(),
     secrets.clientTrafficSecret)? => clientPacket
-    handshake.open(
-    clientPacket,
-    serverConnectionId(),
-    9,
-    secrets.clientTrafficSecret)? => openedClient
+    clientPacket -> handshake.open(serverConnectionId(), 9, secrets.clientTrafficSecret)? => openedClient
     Result<Bool, errors.Error>.Ok(
     openedServer.version == version
         and openedServer.packetNumber == 5

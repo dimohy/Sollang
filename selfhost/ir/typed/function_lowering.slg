@@ -5,6 +5,7 @@ import sollang.compiler.semantic.context as semanticContext
 import sollang.compiler.semantic.analysis as analysis
 import sollang.compiler.semantic.symbols as symbols
 import sollang.compiler.semantic.calls as calls
+import sollang.compiler.semantic.modules as modules
 import sollang.compiler.semantic.expression_type_ids as expressionTypeIds
 import sollang.compiler.semantic.resolve as resolution
 import sollang.compiler.semantic.type_ids as typeIds
@@ -293,6 +294,13 @@ mutableAssignmentBindingVisible candidateIndex: Int, assignmentIndex: Int, nodes
     visible!
 }
 
+public struct GenericConstraintMismatch {
+    public symbol: Int
+    public memberToken: Int
+    public ownerType: Int
+    public traitIdentity: Int
+}
+
 public struct GenericCallPlan {
     public callNode: Int
     public interpolationNode: Int
@@ -302,6 +310,7 @@ public struct GenericCallPlan {
     public actualInputs: [Int; ~]
     public resultType: Int
     public status: Int
+    public constraintMismatch: GenericConstraintMismatch
 }
 
 public struct GenericFunctionInstance {
@@ -1083,6 +1092,249 @@ public planResolvedGenericCalls nodes: ref [TypedIrNode; ~], prepared: ref seman
     plans!
 }
 
+# Associated equalities contribute another pair to the same specialization.
+# Resolve the qualified trait and the exact impl owner before reading its binding.
+constraintTypeId references: ref [typeIds.TypeReference; ~], sourceModule: Int, astIndex: Int -> Int {
+    astIndex < 0 -> if { -1 -> return }
+    -1 => result!
+    references -> each reference {
+        reference.sourceModule == sourceModule and reference.typeAst == astIndex and reference.status == 0
+            -> if { reference.typeId => result! }
+    }
+    result!
+}
+
+constraintTraitIdentity prepared: ref semanticContext.SemanticSnapshot, range: analysis.SourceAnalysisRange, pathAst: Int -> Int {
+    pathAst < 0 -> if { -1 -> return }
+    prepared.package.nodes[range.astStart + pathAst] => path
+    path.firstToken + path.tokenCount - 1 => token!
+    token! >= path.firstToken -> while {
+        prepared.package.tokens[range.tokenStart + token!].kind == grammar.tokenIdIdentifier()
+            -> if { range.sourceModule -> traitIdentityAtPath(pathAst, token!, prepared) -> return }
+        token! - 1 => token!
+    }
+    -1
+}
+
+constraintImplOwnerMatches types: ref [typeIds.SemanticType; ~], ownerType: Int, declaredType: Int -> Bool {
+    declaredType < 0 or declaredType >= (types -> len)
+        -> if { false -> return }
+    types[ownerType] => owner
+    types[declaredType] => declared
+    owner.kind == 1 and declared.kind == 1
+        and (owner.origin == 0 or owner.origin == 2) and (declared.origin == 0 or declared.origin == 2)
+        -> if { owner.module == declared.module and owner.symbol == declared.symbol -> return }
+    (types -> typeIds.functionArgumentCompatible(ownerType, declaredType))
+        and (types -> typeIds.functionArgumentCompatible(declaredType, ownerType))
+}
+
+constraintImplementationMatches prepared: ref semanticContext.SemanticSnapshot, references: ref [typeIds.TypeReference; ~], types: ref [typeIds.SemanticType; ~], range: analysis.SourceAnalysisRange, implementationAst: Int, traitIdentity: Int, ownerType: Int -> Bool {
+    typeIds.implTypePaths(prepared.package.nodes, range.astStart, range.astCount, implementationAst) => paths
+    paths.traitAst < 0 -> if { false -> return }
+    constraintTypeId(references, range.sourceModule, paths.ownerAst) => declaredType
+    (types -> constraintImplOwnerMatches(ownerType, declaredType))
+        and (prepared -> constraintTraitIdentity(range, paths.traitAst)) == traitIdentity
+}
+
+hasConstraintImplementation prepared: ref semanticContext.SemanticSnapshot, references: ref [typeIds.TypeReference; ~], types: ref [typeIds.SemanticType; ~], traitIdentity: Int, ownerType: Int -> Bool {
+    prepared.package.ranges -> each range {
+        0..<range.symbolCount -> each index {
+            prepared.package.symbols[range.symbolStart + index] => implementation
+            implementation.kind == 6
+                and (prepared -> constraintImplementationMatches(references, types, range, implementation.astNode, traitIdentity, ownerType))
+                -> if { true -> return }
+        }
+    }
+    false
+}
+
+firstUninferredTypeParameter function: TypedIrNode, prepared: ref semanticContext.SemanticSnapshot, types: mut [typeIds.SemanticType; ~], fields: mut [typeIds.NominalField; ~], templates: ref [Int; ~], actuals: ref [Int; ~] -> Int {
+    # Integer extents are checked by the separate value specialization plan.
+    (function -> genericIntegerParameterHash(prepared)) != 0
+        -> if { -1 -> return }
+    actuals -> each actual { actual < 0 -> if { -1 -> return } }
+    prepared.package.ranges[function.sourceModule] => range
+    0..<range.symbolCount -> each parameter {
+        prepared.package.symbols[range.symbolStart + parameter] => declaration
+        declaration.kind != 32 or declaration.parent != function.symbol
+            -> if { continue }
+        -1 => template!
+        0..<Int(types -> len) -> each index {
+            types[index] => type
+            type.kind == 1 and type.origin == 3 and type.module == function.sourceModule and type.symbol == parameter
+                -> if { index => template! }
+        }
+        template! < 0 -> if { parameter -> return }
+        types -> typeIds.specializeFieldsInto(fields, prepared.package, templates, actuals, template!, 0, -1) => actual
+        actual.status != 0 -> if { -1 -> return }
+        actual.root == template! -> if { parameter -> return }
+    }
+    -1
+}
+
+firstGenericTraitMismatch function: TypedIrNode, prepared: ref semanticContext.SemanticSnapshot, types: mut [typeIds.SemanticType; ~], references: ref [typeIds.TypeReference; ~], templates: ref [Int; ~], actuals: ref [Int; ~] -> GenericConstraintMismatch {
+    prepared.package.ranges[function.sourceModule] => range
+    prepared.package.sources[function.sourceModule] -> slice(UIntSize(0), prepared.package.sources[function.sourceModule] -> len) => source
+    0..<range.symbolCount -> each index {
+        prepared.package.symbols[range.symbolStart + index] => constraint
+        constraint.kind != 34 or constraint.typeNode >= 0 or constraint.parent < 0 or constraint.nameToken < 0
+            -> if { continue }
+        prepared.package.symbols[range.symbolStart + constraint.parent] => clause
+        clause.kind != 33 or clause.parent != function.symbol
+            -> if { continue }
+        -1 => traitIdentity!
+        0..<range.astCount -> each pathIndex {
+            prepared.package.nodes[range.astStart + pathIndex] => path
+            path.kind == 16 and path.parent == constraint.astNode
+                -> if { prepared -> constraintTraitIdentity(range, pathIndex) => traitIdentity! }
+        }
+        traitIdentity! < 0 -> if { continue }
+        prepared.package.tokens[range.tokenStart + constraint.nameToken] => name
+        source -> slice(name.span.start, name.span.length) => genericName
+        -1 => parameter!
+        0..<range.symbolCount -> each parameterIndex {
+            prepared.package.symbols[range.symbolStart + parameterIndex] => candidate
+            candidate.kind == 32 and candidate.parent == function.symbol and candidate.nameToken >= 0
+                -> if {
+                    prepared.package.tokens[range.tokenStart + candidate.nameToken] => token
+                    (source -> slice(token.span.start, token.span.length)) == genericName
+                        -> if { parameterIndex => parameter! }
+                }
+        }
+        parameter! < 0 -> if { continue }
+        0..<Int(types -> len) -> each typeIndex {
+            types[typeIndex] => candidate
+            candidate.kind == 1 and candidate.origin == 3 and candidate.module == function.sourceModule
+                and candidate.symbol == parameter!
+                -> if {
+                    types -> typeIds.specializeManyInto(templates, actuals, typeIndex) => owner
+                    owner.status == 0 and owner.root >= 0 and not types[owner.root].containsParameter
+                        -> if {
+                            types -> typeIds.materializedReadTypeId(owner.root) => concrete
+                            not (prepared -> hasConstraintImplementation(references, types, traitIdentity!, concrete))
+                                -> if {
+                                    GenericConstraintMismatch { symbol: index, memberToken: -1, ownerType: concrete, traitIdentity: traitIdentity! } -> return
+                                }
+                        }
+                }
+        }
+    }
+    GenericConstraintMismatch { symbol: -1, memberToken: -1, ownerType: -1, traitIdentity: -1 }
+}
+
+implementationAssociatedType prepared: ref semanticContext.SemanticSnapshot, references: ref [typeIds.TypeReference; ~], types: ref [typeIds.SemanticType; ~], traitIdentity: Int, ownerType: Int, associatedName: Text -> Int {
+    prepared.package.ranges -> each range {
+        0..<range.symbolCount -> each index {
+            prepared.package.symbols[range.symbolStart + index] => implementation
+            implementation.kind == 6
+                and (prepared -> constraintImplementationMatches(references, types, range, implementation.astNode, traitIdentity, ownerType))
+                -> if {
+                    0..<range.symbolCount -> each memberIndex {
+                        prepared.package.symbols[range.symbolStart + memberIndex] => member
+                        member.kind == 30 and member.parent == index and member.typeNode >= 0
+                            -> if {
+                                prepared.package.tokens[range.tokenStart + member.nameToken] => name
+                                (prepared.package.sources[range.sourceModule] -> slice(name.span.start, name.span.length)) == associatedName
+                                    -> if { constraintTypeId(references, range.sourceModule, member.typeNode) -> return }
+                            }
+                    }
+                }
+        }
+    }
+    -1
+}
+
+appendAssociatedTypeArguments function: TypedIrNode, prepared: ref semanticContext.SemanticSnapshot, types: mut [typeIds.SemanticType; ~], references: ref [typeIds.TypeReference; ~], templates: mut [Int; ~], actuals: mut [Int; ~] -> GenericConstraintMismatch {
+    function -> firstGenericTraitMismatch(prepared, types, references, templates, actuals) => traitMismatch
+    traitMismatch.symbol >= 0 -> if { traitMismatch -> return }
+    prepared.package.ranges[function.sourceModule] => range
+    prepared.package.sources[function.sourceModule] -> len => sourceLength
+    prepared.package.sources[function.sourceModule] -> slice(UIntSize(0), sourceLength) => source
+    0..<range.symbolCount -> each index {
+        prepared.package.symbols[range.symbolStart + index] => equality
+        equality.kind == 34 and equality.typeNode >= 0 and equality.parent >= 0
+            -> if {
+                prepared.package.symbols[range.symbolStart + equality.parent] => clause
+                clause.kind == 33 and clause.parent == function.symbol
+                    -> if {
+                        prepared.package.tokens[range.tokenStart + equality.nameToken] => ownerName
+                        source -> slice(ownerName.span.start, ownerName.span.length) => genericName
+                        constraintTypeId(references, function.sourceModule, equality.typeNode) => expectedType
+                        -1 => parameter!
+                        -1 => traitIdentity!
+                        0..<range.symbolCount -> each relatedIndex {
+                            prepared.package.symbols[range.symbolStart + relatedIndex] => related
+                            related.nameToken >= 0
+                                and ((related.kind == 32 and related.parent == function.symbol)
+                                or (related.kind == 34 and related.parent == equality.parent and related.typeNode < 0))
+                                -> if {
+                                    prepared.package.tokens[range.tokenStart + related.nameToken] => name
+                                    (source -> slice(name.span.start, name.span.length)) == genericName
+                                        -> if {
+                                            related.kind == 32 -> if { relatedIndex => parameter! } else {
+                                                0..<range.astCount -> each pathIndex {
+                                                    prepared.package.nodes[range.astStart + pathIndex] => path
+                                                    path.kind == 16 and path.parent == related.astNode
+                                                        -> if { prepared -> constraintTraitIdentity(range, pathIndex) => traitIdentity! }
+                                                }
+                                            }
+                                        }
+                                }
+                        }
+                        expectedType >= 0 and parameter! >= 0 and traitIdentity! >= 0
+                            -> if {
+                                -1 => parameterType!
+                                0 => typeIndex!
+                                typeIndex! < (types -> len) and parameterType! < 0
+                                    -> while {
+                                        types[typeIndex!] => candidate
+                                        candidate.kind == 1 and candidate.origin == 3
+                                            and candidate.module == function.sourceModule and candidate.symbol == parameter!
+                                            -> if { typeIndex! => parameterType! }
+                                        typeIndex! + 1 => typeIndex!
+                                    }
+                                parameterType! >= 0 -> if {
+                                    types -> typeIds.specializeManyInto(templates, actuals, parameterType!) => owner
+                                    owner.status == 0 and owner.root >= 0 and not types[owner.root].containsParameter
+                                        -> if {
+                                            equality.nameToken + 1 => token!
+                                            false => afterDot!
+                                            -1 => memberToken!
+                                            prepared.package.nodes[range.astStart + equality.astNode] => constraint
+                                            token! < constraint.firstToken + constraint.tokenCount and memberToken! < 0
+                                                -> while {
+                                                    prepared.package.tokens[range.tokenStart + token!].kind => kind
+                                                    kind == grammar.tokenIdDot() -> if { true => afterDot! }
+                                                    afterDot! and kind == grammar.tokenIdIdentifier()
+                                                        -> if { token! => memberToken! }
+                                                    token! + 1 => token!
+                                                }
+                                            memberToken! >= 0 -> if {
+                                                prepared.package.tokens[range.tokenStart + memberToken!] => member
+                                                source -> slice(member.span.start, member.span.length) => name
+                                                types -> typeIds.materializedReadTypeId(owner.root) => concreteOwner
+                                                prepared -> implementationAssociatedType(references, types, traitIdentity!, concreteOwner, name) => associatedType
+                                                associatedType >= 0 -> if {
+                                                    types -> typeIds.specializeManyInto(templates, actuals, expectedType) => required
+                                                    templates -> push(expectedType)
+                                                    actuals -> push(associatedType)
+                                                    required.status == 0 and required.root >= 0 and required.root != associatedType
+                                                        and not types[required.root].containsParameter
+                                                        and not types[associatedType].containsParameter
+                                                        -> if {
+                                                            GenericConstraintMismatch { symbol: index, memberToken: memberToken!, ownerType: concreteOwner, traitIdentity: -1 } -> return
+                                                        }
+                                                }
+                                            }
+                                        }
+                                }
+                            }
+                    }
+            }
+    }
+    GenericConstraintMismatch { symbol: -1, memberToken: -1, ownerType: -1, traitIdentity: -1 }
+}
+
 planGenericCallsWithTemplates nodes: ref [TypedIrNode; ~], prepared: ref semanticContext.SemanticSnapshot, types: mut [typeIds.SemanticType; ~], fields: mut [typeIds.NominalField; ~], references: ref [typeIds.TypeReference; ~], functions: ref [Int; ~] -> [GenericCallPlan; ~] {
     [GenericCallPlan; ~] => plans!
     0 => callIndex!
@@ -1204,7 +1456,15 @@ planGenericCallsWithTemplates nodes: ref [TypedIrNode; ~], prepared: ref semanti
                             templates! -> push(function.typeId)
                             actuals! -> push(call.typeId)
                         }
+                    function -> appendAssociatedTypeArguments(prepared, types, references, templates!, actuals!) => mismatch!
                     types -> typeIds.specializeFieldsInto(fields, prepared.package, templates!, actuals!, function.typeId, 0, -1) => specialized
+                    mismatch!.symbol < 0 and specialized.status == 0
+                        -> if {
+                            function -> firstUninferredTypeParameter(prepared, types, fields, templates!, actuals!) => missing
+                            missing >= 0 -> if {
+                                GenericConstraintMismatch { symbol: missing, memberToken: -1, ownerType: -1, traitIdentity: -1 } => mismatch!
+                            }
+                        }
                     plans! -> push(GenericCallPlan {
                         callNode: callIndex!
                         interpolationNode: -1
@@ -1213,7 +1473,8 @@ planGenericCallsWithTemplates nodes: ref [TypedIrNode; ~], prepared: ref semanti
                         inputTemplates: templates!
                         actualInputs: actuals!
                         resultType: specialized.root
-                        status: specialized.status
+                        status: mismatch!.symbol >= 0 -> if { 2 } else { specialized.status }
+                        constraintMismatch: mismatch!
                     })
                 }
         }
@@ -1297,6 +1558,7 @@ appendContextualInterpolationGenericPlans nodes: ref [TypedIrNode; ~], prepared:
                         actualInputs: specializedActuals!
                         resultType: result.root
                         status: result.status
+                        constraintMismatch: GenericConstraintMismatch { symbol: -1, memberToken: -1, ownerType: -1, traitIdentity: -1 }
                     })
                 }
             }
@@ -1378,6 +1640,7 @@ appendInterpolationGenericCalls nodes: ref [TypedIrNode; ~], prepared: ref seman
                                         argumentIndex! + 1 => argumentIndex!
                                     }
                                 nodes -> appendContextualInterpolationGenericPlans(prepared, resolved, plans, sourceRange.sourceModule, callIndex, target!, templates!, actuals!)
+                                function -> appendAssociatedTypeArguments(prepared, resolved.types, resolved.references, templates!, actuals!) => mismatch
                                 resolved.types -> typeIds.specializeFieldsInto(resolved.fields, prepared.package, templates!, actuals!, function.typeId, 0, -1) => specialized
                                 plans -> push(GenericCallPlan {
                                     callNode: -1
@@ -1387,7 +1650,8 @@ appendInterpolationGenericCalls nodes: ref [TypedIrNode; ~], prepared: ref seman
                                     inputTemplates: templates!
                                     actualInputs: actuals!
                                     resultType: specialized.root
-                                    status: specialized.status
+                                    status: mismatch.symbol >= 0 -> if { 2 } else { specialized.status }
+                                    constraintMismatch: mismatch
                                 })
                             }
                     }
@@ -1559,6 +1823,9 @@ sealEachRoleTypes nodes: mut [TypedIrNode; ~], prepared: ref semanticContext.Sem
                             -> if { 2 => element! }
                     }
                     role.opcode == repeatOpcode() -> if { 2 => element! }
+                    role.opcode -> isDictionaryIterationOpcode -> if {
+                        types -> typeIds.dictionaryIterationElementTypeId(collectionType!, role.opcode == dictionaryEachKeyOpcode()) => element!
+                    }
                     element! => elementByRoleNode![roleIndex!]
                 }
             }
@@ -2588,6 +2855,48 @@ sealPathRuntimeOpcodes results: mut [TypedIrNode; ~], prepared: ref semanticCont
                     }
             }
         pathCallIndex! + 1 => pathCallIndex!
+    }
+}
+
+# Only a resolved declaration from the standard library owns these bit casts.
+sealFloatBitCastCalls results: mut [TypedIrNode; ~], prepared: ref semanticContext.SemanticSnapshot -> Unit {
+    -1 => floatSource!
+    prepared.modules -> each identity {
+        prepared -> semanticContext.isStandardLibrarySource(identity.sourceIndex)
+            -> if {
+                prepared.package.sources[identity.sourceIndex] -> len => length
+                prepared.package.sources[identity.sourceIndex] -> slice(UIntSize(0), length) => text
+                modules.logicalNameIs(text, identity, prepared.package.ranges[identity.sourceIndex], prepared.package.tokens, "sys.float")
+                    -> if { identity.sourceIndex => floatSource! }
+            }
+    }
+    floatSource! < 0 -> if { return }
+    prepared.package.ranges[floatSource!] => range
+    0 => index!
+    index! < (results -> len) -> while {
+        results[index!] => node!
+        node!.kind == 0 and node!.sourceModule == floatSource! => isDeclaration
+        (node!.kind == 6 or node!.kind == 9) and node!.targetModule == floatSource! => isCall
+        (isDeclaration or isCall) and node!.symbol >= 0 and node!.symbol < range.symbolCount
+            -> if {
+                prepared.package.symbols[range.symbolStart + node!.symbol] => declaration
+                declaration.kind == 7 and declaration.parent < 0 and declaration.flags / 128 % 2 == 1
+                    and declaration.nameToken >= 0 and declaration.nameToken < range.tokenCount
+                    -> if {
+                        prepared.package.tokens[range.tokenStart + declaration.nameToken] => nameToken
+                        prepared.package.sources[floatSource!] -> slice(nameToken.span.start, nameToken.span.length) => name
+                        name == "bits32" or name == "bits64" or name == "fromBits32" or name == "fromBits64"
+                            -> if {
+                                floatBitCastOpcode() => node!.opcode
+                                isCall -> if {
+                                    -1 => node!.targetModule
+                                    -1 => node!.symbol
+                                }
+                                node! => results[index!]
+                            }
+                    }
+            }
+        index! + 1 => index!
     }
 }
 
@@ -5927,7 +6236,7 @@ public materializeUserCallbacks nodes: mut [TypedIrNode; ~], prepared: ref seman
                                             [Int; ~] => emptyTemplates
                                             [Int; ~] => emptyActuals
                                             [GenericCallPlan; ~] => plans!
-                                            plans! -> push(GenericCallPlan { callNode: callIndex!, interpolationNode: -1, ownerFunction: -1, templateNode: templateIndex!, inputTemplates: emptyTemplates, actualInputs: emptyActuals, resultType: nodes[templateIndex!].typeId, status: 0 })
+                                            plans! -> push(GenericCallPlan { callNode: callIndex!, interpolationNode: -1, ownerFunction: -1, templateNode: templateIndex!, inputTemplates: emptyTemplates, actualInputs: emptyActuals, resultType: nodes[templateIndex!].typeId, status: 0, constraintMismatch: GenericConstraintMismatch { symbol: -1, memberToken: -1, ownerType: -1, traitIdentity: -1 } })
                                             nodes -> materializeGenericBodies(prepared, resolved.types, resolved.fields, plans!) => copied
                                             copied[0] => instance!
                                             instance!.status == 0 -> if {
@@ -6040,6 +6349,18 @@ resolveUserStreamValue index: Int, nodes: ref [TypedIrNode; ~] -> Int {
             depth! + 1 => depth!
         }
     current!
+}
+
+public hasSourceStreamProducer index: Int, nodes: ref [TypedIrNode; ~], prepared: ref semanticContext.SemanticSnapshot -> Bool {
+    index -> resolveUserStreamValue(nodes) => producer
+    producer < 0 or producer >= (nodes -> len) -> if { false -> return }
+    nodes[producer] => call
+    call -> isUserStreamInvocation(prepared) -> if { true -> return }
+    call.kind != 6 or call.targetModule < 0 or call.targetModule >= (prepared.package.ranges -> len) or call.symbol < 0
+        -> if { false -> return }
+    prepared.package.ranges[call.targetModule] => range
+    call.symbol >= range.symbolCount -> if { false -> return }
+    prepared.package.symbols[range.symbolStart + call.symbol] -> symbols.isUserStreamFunction
 }
 
 userStreamPrimaryBinding invocation: Int, nodes: ref [TypedIrNode; ~], prepared: ref semanticContext.SemanticSnapshot -> Int {

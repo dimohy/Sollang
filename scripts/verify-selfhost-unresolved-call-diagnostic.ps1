@@ -14,11 +14,12 @@ Set-StrictMode -Version Latest
 . (Join-Path $PSScriptRoot "verification-process.ps1")
 
 $compilerPath = (Resolve-Path -LiteralPath $Compiler).Path
+$stdlib = (Resolve-Path -LiteralPath (Join-Path $RepositoryRoot "stdlib")).Path
 $sourcePath = (Resolve-Path -LiteralPath (Join-Path `
     $RepositoryRoot `
     "examples/regression/diagnostics/unknown-value-flow-target.slg")).Path
 $filePath = $compilerPath
-$arguments = @($Target, $sourcePath)
+$arguments = @("$Target-stdlib", $stdlib, $sourcePath)
 if (-not [string]::IsNullOrWhiteSpace($Distribution)) {
     if ($Target -ne "linux") {
         throw "WSL diagnostic execution requires target linux"
@@ -34,7 +35,7 @@ if (-not [string]::IsNullOrWhiteSpace($Distribution)) {
     $filePath = "wsl.exe"
     $arguments = @(
         "-d", $Distribution, "--", (Convert-ToWslPath $compilerPath),
-        $Target, (Convert-ToWslPath $sourcePath)
+        "$Target-stdlib", (Convert-ToWslPath $stdlib), (Convert-ToWslPath $sourcePath)
     )
 }
 $result = Invoke-VerificationProcessCapture `
@@ -42,23 +43,23 @@ $result = Invoke-VerificationProcessCapture `
     -ArgumentList $arguments `
     -Description "$Label unknown value-flow target diagnostic"
 $text = $result.Stdout + $result.Stderr
-$expected = "unresolved call target 'println2'"
-if ($result.ExitCode -eq 0 -or
+$expected = "unknown value-flow target 'println2'"
+if ($result.ExitCode -ne 1 -or
     -not $text.Contains($expected) -or
     [regex]::Matches($text, [regex]::Escape($expected)).Count -ne 1 -or
     $text -match '(?m)^target (datalayout|triple)') {
-    throw "unknown value-flow target did not fail once before LLVM under $Label ($compilerPath)"
+    throw "unknown value-flow target did not fail once before LLVM under $Label ($compilerPath).`n$text"
 }
 Write-Host "[selfhost unresolved call] PASS $Label rejects println2 once before LLVM emission."
 
 $propagatingSourcePath = (Resolve-Path -LiteralPath (Join-Path `
     $RepositoryRoot `
     "examples/regression/diagnostics/unknown-propagating-instance-target.slg")).Path
-$propagatingArguments = @($Target, $propagatingSourcePath)
+$propagatingArguments = @("$Target-stdlib", $stdlib, $propagatingSourcePath)
 if (-not [string]::IsNullOrWhiteSpace($Distribution)) {
     $propagatingArguments = @(
         "-d", $Distribution, "--", (Convert-ToWslPath $compilerPath),
-        $Target, (Convert-ToWslPath $propagatingSourcePath)
+        "$Target-stdlib", (Convert-ToWslPath $stdlib), (Convert-ToWslPath $propagatingSourcePath)
     )
 }
 $propagatingResult = Invoke-VerificationProcessCapture `
@@ -66,13 +67,15 @@ $propagatingResult = Invoke-VerificationProcessCapture `
     -ArgumentList $propagatingArguments `
     -Description "$Label unknown propagating instance target diagnostic"
 $propagatingText = $propagatingResult.Stdout + $propagatingResult.Stderr
-$propagatingExpected = "unresolved instance call target 'chunkWindow'; the identifier after '->' is the method name, while the identifier after '=>' is the result binding"
-if ($propagatingResult.ExitCode -eq 0 -or
+$propagatingExpectationPath = [IO.Path]::ChangeExtension($propagatingSourcePath, ".stderr.contains.txt")
+$propagatingExpected = [IO.File]::ReadAllText($propagatingExpectationPath).Trim()
+if ($propagatingResult.ExitCode -ne 1 -or
+    [string]::IsNullOrWhiteSpace($propagatingExpected) -or
     -not $propagatingText.Contains($propagatingExpected) -or
-    [regex]::Matches($propagatingText, "unresolved instance call target 'chunkWindow'").Count -ne 1 -or
+    [regex]::Matches($propagatingText, [regex]::Escape($propagatingExpected)).Count -ne 1 -or
     $propagatingText.Contains("compiler verification failure V006") -or
     $propagatingText -match '(?m)^target (datalayout|triple)') {
-    throw "unknown propagating instance target did not fail once with binding guidance before LLVM under $Label ($compilerPath)"
+    throw "unknown propagating instance target did not fail once with binding guidance before LLVM under $Label ($compilerPath). Exit=$($propagatingResult.ExitCode)`n$propagatingText"
 }
 Write-Host "[selfhost unresolved call] PASS $Label distinguishes the instance method name from the result binding before LLVM emission."
 
@@ -85,7 +88,7 @@ $ambiguityAlpha = (Resolve-Path -LiteralPath (Join-Path `
 $ambiguityBeta = (Resolve-Path -LiteralPath (Join-Path `
     $RepositoryRoot `
     "examples/regression/diagnostics/collision/beta.slg")).Path
-$ambiguityArguments = @($Target, $ambiguityRoot, $ambiguityAlpha, $ambiguityBeta)
+$ambiguityArguments = @("$Target-stdlib", $stdlib, $ambiguityRoot, $ambiguityAlpha, $ambiguityBeta)
 if (-not [string]::IsNullOrWhiteSpace($Distribution)) {
     $ambiguityArguments = @(
         "-d", $Distribution, "--", (Convert-ToWslPath $compilerPath), $Target,

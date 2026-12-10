@@ -175,7 +175,7 @@ public generateIdentity: -> Result<Identity, quic.QuicError> uses Random {
 createSignedRecord identity: ref Identity, endpoint: net.Ipv4Endpoint, expiresAtMillis: UInt64 -> Result<PeerRecord, quic.QuicError> {
     identity.transport -> certificate? => certificate
     recordBytes(identity.id, identity.publicKey, endpoint, expiresAtMillis, certificate) => bytes
-    ed25519.sign(identity.transport.seed, bytes) -> when {
+    identity.transport.seed -> ed25519.sign(bytes) -> when {
         Ok(signature) {
             Result<PeerRecord, quic.QuicError>.Ok(PeerRecord {
                 id: PeerId { bytes: copy32(identity.id.bytes) }
@@ -200,7 +200,7 @@ impl PeerRecord {
             -> unless { invalidRecord(81_005) -> return }
         self.expiresAtMillis >= currentMillis -> unless { invalidRecord(81_006) -> return }
         recordBytes(self.id, self.publicKey, self.endpoint, self.expiresAtMillis, self.certificate) => bytes
-        ed25519.verify(self.publicKey, bytes, self.signature) -> when {
+        self.publicKey -> ed25519.verify(bytes, self.signature) -> when {
             Ok(valid) {
                 valid -> unless { invalidRecord(81_007) -> return }
             }
@@ -220,7 +220,7 @@ random32: -> Result<[UInt8; 32], quic.QuicError> uses Random {
 }
 
 publicKeyFor seed: [UInt8] -> Result<[UInt8; 32], quic.QuicError> {
-    ed25519.publicKey(seed) -> when {
+    seed -> ed25519.publicKey -> when {
         Ok(value) { Result<[UInt8; 32], quic.QuicError>.Ok(value) }
         Err(error) {
             Result<[UInt8; 32], quic.QuicError>.Err(failure(errors.Kind.Crypto, 81_011))
@@ -229,7 +229,7 @@ publicKeyFor seed: [UInt8] -> Result<[UInt8; 32], quic.QuicError> {
 }
 
 signBytes seed: [UInt8], message: [UInt8] -> Result<[UInt8; 64], quic.QuicError> {
-    ed25519.sign(seed, message) -> when {
+    seed -> ed25519.sign(message) -> when {
         Ok(value) { Result<[UInt8; 64], quic.QuicError>.Ok(value) }
         Err(error) {
             Result<[UInt8; 64], quic.QuicError>.Err(failure(errors.Kind.Crypto, 81_016))
@@ -238,7 +238,7 @@ signBytes seed: [UInt8], message: [UInt8] -> Result<[UInt8; 64], quic.QuicError>
 }
 
 verifyBytes publicKey: [UInt8], message: [UInt8], signature: [UInt8] -> Result<Bool, quic.QuicError> {
-    ed25519.verify(publicKey, message, signature) -> when {
+    publicKey -> ed25519.verify(message, signature) -> when {
         Ok(valid) { Result<Bool, quic.QuicError>.Ok(valid) }
         Err(error) { Result<Bool, quic.QuicError>.Err(failure(errors.Kind.Crypto, 81_015)) }
     }

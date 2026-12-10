@@ -60,6 +60,13 @@ function Test-ReceiptFields([object]$Receipt, [string]$Id, [string]$Phase,
     return $null
 }
 
+function Test-CostSelectedTrace([object]$Decision) {
+    $structured = Get-Field $Decision 'structured'
+    $strategy = Get-Field (Get-Field $Decision 'costSelection') 'strategy'
+    return $structured -is [bool] -and -not $structured -and
+        $strategy -cin @('model-direct', 'reuse-existing')
+}
+
 function Test-TraceIdentity([object]$Trace, [string]$Id, [string]$Fingerprint) {
     if ((Get-Field $Trace 'ruleId') -cne 'AS-US-001' -or
         (Get-Field (Get-Field $Trace 'signal') 'id') -cne $Id -or
@@ -67,6 +74,7 @@ function Test-TraceIdentity([object]$Trace, [string]$Id, [string]$Fingerprint) {
         return 'TRACE_IDENTITY_INVALID'
     }
     $decision = Get-Field $Trace 'decision'
+    if (Test-CostSelectedTrace $decision) { return $null }
     if ((Get-Field $decision 'claimLevel') -cnotin @('structured-and-applied', 'measured-improvement') -or
         (Get-Field (Get-Field $decision 'asset') 'inputFingerprint') -cne $Fingerprint) {
         return 'TRACE_CANDIDATE_SHAPE_INVALID'
@@ -130,6 +138,18 @@ if ($SelfTest) {
         throw 'AUDIT_SELFTEST_TRACE_ASSET_MISMATCH_ACCEPTED'
     }
     $trace.decision.asset.inputFingerprint = $fingerprint
+    $trace.decision = [pscustomobject]@{
+        structured = $false
+        costSelection = [pscustomobject]@{ strategy = 'reuse-existing' }
+    }
+    if ($null -ne (Test-TraceIdentity $trace 'C-test-208' $fingerprint) -or
+        (Test-TraceIdentity $trace 'C-test-208' ('C' * 64)) -cne 'TRACE_IDENTITY_INVALID') {
+        throw 'AUDIT_SELFTEST_COST_SELECTED_IDENTITY_INVALID'
+    }
+    $trace.decision.costSelection.strategy = 'unrecognized'
+    if ((Test-TraceIdentity $trace 'C-test-208' $fingerprint) -cne 'TRACE_CANDIDATE_SHAPE_INVALID') {
+        throw 'AUDIT_SELFTEST_INVALID_COST_STRATEGY_ACCEPTED'
+    }
     $trace.ruleId = 'AS-US-002'
     if ((Test-TraceIdentity $trace 'C-test-208' $fingerprint) -cne 'TRACE_IDENTITY_INVALID') {
         throw 'AUDIT_SELFTEST_LEGACY_TRACE_ACCEPTED'
@@ -282,8 +302,16 @@ foreach ($defect in $selected) {
         continue
     }
     $evaluation = & $nodeCommand.Source $evaluatorPath --trace $tracePath 2>&1
-    if ($LASTEXITCODE -ne 0 -or
-        ($evaluation -join "`n") -notmatch 'AS-US-001-STRUCTURED-(AND-APPLIED|IMPROVEMENT)') {
+    $evaluationExit = $LASTEXITCODE
+    $expectedCodes = if (Test-CostSelectedTrace (Get-Field $trace 'decision')) {
+        @('AS-US-001-COST-SELECTED')
+    } else {
+        @('AS-US-001-STRUCTURED-AND-APPLIED', 'AS-US-001-STRUCTURED-IMPROVEMENT')
+    }
+    try { $verdict = ($evaluation -join "`n") | ConvertFrom-Json -ErrorAction Stop }
+    catch { $verdict = $null }
+    if ($evaluationExit -ne 0 -or (Get-Field $verdict 'allowed') -ne $true -or
+        (Get-Field $verdict 'code') -cnotin $expectedCodes) {
         Add-Issue $issues $id 'traceShapeInvalid' 'TRACE_EVALUATOR_REJECTED' ([string]$traceRelative)
     }
 }

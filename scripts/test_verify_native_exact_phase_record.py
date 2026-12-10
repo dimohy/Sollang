@@ -1,5 +1,6 @@
 """Static exit and stream authority for the read-only phase consumer."""
 import importlib.util
+import json
 from pathlib import Path
 import tempfile
 import unittest
@@ -91,6 +92,86 @@ class CompilerRuntimeTests(unittest.TestCase):
                     reader.compiler_runtime_pins({}, binary)
                 with self.assertRaisesRegex(ValueError, "MANAGED_RUNTIME_MAIN_MISSING"):
                     reader.compiler_runtime_pins({str(config): values[str(config)]}, binary)
+
+
+class ArchivedContextTests(unittest.TestCase):
+    def test_unchanged_context_keeps_frozen_identity(self):
+        context = {'InputHashes': {'source.slg': 'a' * 64}}
+        proof = {'wholeFixtureInputHashesStart': dict(context['InputHashes']),
+                 'wholeFixtureInputHashesEnd': dict(context['InputHashes'])}
+        self.assertEqual(reader.admit_original_context(context, proof), context)
+
+    def test_input_membership_cannot_be_narrowed(self):
+        proof = {'wholeFixtureInputHashesStart': {'source.slg': 'a' * 64},
+                 'wholeFixtureInputHashesEnd': {'source.slg': 'a' * 64}}
+        with self.assertRaisesRegex(ValueError, 'READONLY_INPUT_MEMBERSHIP'):
+            reader.admit_original_context({'InputHashes': {}}, proof)
+
+    def test_negative_parsing_finalizer_is_not_required_in_positive_outcomes(self):
+        context = {'InputHashes': {'source.slg': 'a' * 64}, 'Contract': {'phase': 'parsing'}}
+        recorded = dict(context['InputHashes'], **{reader.NEGATIVE_PARSING_RUNNER: 'b' * 64})
+        proof = {'wholeFixtureInputHashesStart': recorded, 'wholeFixtureInputHashesEnd': recorded.copy()}
+        accepted = reader.admit_original_context(context, proof)
+        self.assertEqual(accepted['InputHashes'], context['InputHashes'])
+        self.assertEqual(accepted['NegativeParsingRunnerHash'], 'b' * 64)
+        with self.assertRaisesRegex(ValueError, 'READONLY_INPUT_MEMBERSHIP'):
+            reader.admit_original_context(dict(context, Contract={'phase': 'ownership'}), proof)
+
+    def test_source_and_oracle_changes_cannot_use_producer_origins(self):
+        for name in ['source.slg', 'expected.stdout.txt', 'new-tool.py']:
+            with self.subTest(name=name):
+                proof = {'wholeFixtureInputHashesStart': {name: 'a' * 64},
+                         'wholeFixtureInputHashesEnd': {name: 'a' * 64}}
+                with self.assertRaisesRegex(ValueError, 'READONLY_NONPRODUCER_INPUT_CHANGED'):
+                    reader.admit_original_context({'InputHashes': {name: 'b' * 64}}, proof)
+
+    def test_sealed_producer_uses_original_bytes_without_rewriting_context(self):
+        from verification_observations import PRODUCER_TOOLS
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            name = 'scripts/source_phase_context.py'
+            current = root / name
+            current.parent.mkdir()
+            current.write_bytes(b'new consumer')
+            original = root / 'artifacts/verification/snapshots/test/source_phase_context.py'
+            original.parent.mkdir(parents=True)
+            original.write_bytes(b'original producer')
+            old_hash, new_hash = reader.authority.file_hash(original), reader.authority.file_hash(current)
+            registry = {'schemaVersion': 1, 'tools': {key: [] for key in PRODUCER_TOOLS}}
+            registry['tools'][name] = [{'sha256': old_hash, 'path': original.relative_to(root).as_posix()}]
+            (root / 'artifacts/verification/snapshots/producer-origins.json').write_text(json.dumps(registry))
+            context = {'InputHashes': {name: new_hash}}
+            proof = {'wholeFixtureInputHashesStart': {name: old_hash},
+                     'wholeFixtureInputHashesEnd': {name: old_hash}}
+            before = json.dumps(proof, sort_keys=True)
+            with patch.object(reader, 'ROOT', root):
+                accepted = reader.admit_original_context(context, proof)
+                self.assertEqual(accepted['InputHashes'], {name: old_hash})
+                self.assertEqual(context['InputHashes'], {name: new_hash})
+                self.assertEqual(json.dumps(proof, sort_keys=True), before)
+                original.write_bytes(b'tampered')
+                with self.assertRaises(reader.authority.PhaseClosureError):
+                    reader.admit_original_context(context, proof)
+
+    def test_archive_map_preserves_logical_names_and_rejects_changed_bytes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = 'artifacts/scratch/retired/invalid.slg'
+            target = root / 'artifacts/verification/archives/fixtures/invalid.slg'
+            target.parent.mkdir(parents=True)
+            target.write_bytes(b'\xff')
+            manifest = {'schemaVersion': 1, 'retiredRoots': ['artifacts/scratch/retired'],
+                        'files': [{'original': source, 'current': target.relative_to(root).as_posix(),
+                                   'kind': 'source-fixture', 'sha256': reader.authority.file_hash(target)}]}
+            (root / 'artifacts/verification/archives/fixture-locations.json').write_text(json.dumps(manifest))
+            with patch.object(reader, 'ROOT', root):
+                result = reader.archive_locations()[str(root / source)]
+                self.assertEqual(result['physical'], str(target))
+                self.assertEqual(result['reference']['path'], source)
+                self.assertFalse((root / source).exists())
+                target.write_bytes(b'changed')
+                with self.assertRaises(reader.authority.PhaseClosureError):
+                    reader.archive_locations()
 
 
 if __name__ == "__main__":

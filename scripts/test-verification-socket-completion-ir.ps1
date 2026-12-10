@@ -23,8 +23,17 @@ foreach ($invalid in @($request.Replace($phase, ''),
 }
 try { Get-VerificationSocketCancelBlock -Body $other | Out-Null; throw 'CANCEL_MISSING_BLOCK_ACCEPTED' }
 catch { if ($_.Exception.Message -cne 'SOCKET_CANCEL_BLOCK_MISSING') { throw } }
-if ((Get-VerificationSocketReleaseCall -CompilerKind managed -Operand '%descriptor') -cne 'call void @sollang_free(ptr %descriptor)' -or
-    (Get-VerificationSocketReleaseCall -CompilerKind native -Operand '%descriptor') -cne 'call void @free(ptr %descriptor)') { throw 'CANCEL_ALLOCATOR_IDENTITY_CHANGED' }
+foreach ($symbol in @('free', 'sollang_free')) {
+    $release = "  call void @$symbol(ptr %descriptor)"
+    if ((Get-VerificationSocketReleaseIndex -Body "entry:`n$release`n  ret void" -Operand '%descriptor') -ne 7) {
+        throw 'CANCEL_VALID_RELEASE_REJECTED'
+    }
+    foreach ($invalid in @("$release`n$release", $release.Replace('%descriptor', '%other'), "  ; $release")) {
+        if ((Get-VerificationSocketReleaseIndex -Body $invalid -Operand '%descriptor') -ne -1) {
+            throw 'CANCEL_DUPLICATE_OR_WRONG_RELEASE_ACCEPTED'
+        }
+    }
+}
 foreach ($platform in @('windows', 'linux')) {
     $slots = if ($platform -ceq 'windows') {
         "  %removed = alloca i32, align 4`n  %completion_flags = alloca i32, align 4`n"

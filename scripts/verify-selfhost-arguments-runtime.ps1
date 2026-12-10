@@ -1,6 +1,7 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$Compiler,
+    [ValidateSet('managed','selfhost')][string]$CompilerSide = 'selfhost',
     [string]$RepositoryRoot = (Split-Path -Parent $PSScriptRoot),
     [string]$LlvmRoot = '',
     [string]$OutputDirectory = '',
@@ -11,17 +12,43 @@ Set-StrictMode -Version Latest
 . (Join-Path $PSScriptRoot 'verification-process.ps1')
 $repoRoot = (Resolve-Path -LiteralPath $RepositoryRoot).Path
 $compilerPath = (Resolve-Path -LiteralPath $Compiler).Path
+$managedInputs = @()
+if ($CompilerSide -ceq 'managed') {
+    foreach ($suffix in @('.dll','.deps.json','.runtimeconfig.json')) {
+        $managedInputs += (Resolve-Path -LiteralPath ([IO.Path]::ChangeExtension($compilerPath,$suffix))).Path
+    }
+}
 if ([string]::IsNullOrWhiteSpace($LlvmRoot)) { $LlvmRoot = Join-Path $repoRoot '.tools/llvm-22.1.8' }
 $clang = (Resolve-Path -LiteralPath (Join-Path $LlvmRoot 'bin/clang.exe')).Path
 $assembler = (Resolve-Path -LiteralPath (Join-Path $LlvmRoot 'bin/llvm-as.exe')).Path
+$pythonLauncher = (Get-Command python -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
+$pythonIdentity = @(& $pythonLauncher -c 'import sys; assert sys.version_info >= (3, 10); print(sys.executable)')
+if ($LASTEXITCODE -ne 0 -or $pythonIdentity.Count -ne 1 -or
+    -not (Test-Path -LiteralPath $pythonIdentity[0] -PathType Leaf)) {
+    throw 'ARGUMENTS_AUDIT_PYTHON_PROBE_FAILED'
+}
+$python = (Resolve-Path -LiteralPath $pythonIdentity[0]).Path
+$instrumenter = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot 'verification_llvm_allocation.py')).Path
+$instrumentScript = @'
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from verification_llvm_allocation import instrument_owned_allocation_audit
+text = Path(sys.argv[2]).read_text(encoding='utf-8-sig')
+audit = instrument_owned_allocation_audit(text)
+audit = audit.replace('@WideCharToMultiByte(', '@audit_WideCharToMultiByte(')
+audit = audit.replace('declare dllimport i32 @audit_WideCharToMultiByte', 'declare i32 @audit_WideCharToMultiByte')
+Path(sys.argv[3]).write_text(audit, encoding='utf-8')
+'@
 $shim = Join-Path $repoRoot 'tests/native-interop/arguments_runtime_audit.c'
 $contractPath = Join-Path $repoRoot 'scripts/contracts/arguments-runtime.json'
 $contract = Get-Content -LiteralPath $contractPath -Raw | ConvertFrom-Json
 if ($contract.schemaVersion -ne 1 -or $contract.target -cne 'windows-x64' -or $contract.cases.Count -eq 0) { throw 'Invalid Windows arguments runtime contract' }
 $compilerHash = (Get-FileHash -LiteralPath $compilerPath).Hash
+$argumentsRoot = Join-Path $repoRoot 'artifacts/arguments-runtime'
 $outputRoot = if ($OutputDirectory) { [IO.Path]::GetFullPath($OutputDirectory, $repoRoot) }
-    else { Join-Path $repoRoot "artifacts/arguments-runtime/$compilerHash" }
-if ($OutputDirectory -and (Test-Path -LiteralPath $outputRoot)) { throw 'ARGUMENTS_RUNTIME_FRESH_OUTPUT_REQUIRED' }
+    else { Join-Path $argumentsRoot "run-$([guid]::NewGuid().ToString('N'))" }
+if (Test-Path -LiteralPath $outputRoot) { throw 'ARGUMENTS_RUNTIME_FRESH_OUTPUT_REQUIRED' }
 [IO.Directory]::CreateDirectory($outputRoot) | Out-Null
 function Invoke-ArgumentsProcess {
     param([string]$FilePath, [string[]]$Arguments, [string]$Description, [int]$Timeout = 120000,
@@ -40,6 +67,7 @@ function Invoke-ArgumentsProcess {
     $result.Stdout
 }
 $llvmByFixture = @{}
+$llvmPathsByFixture = @{}
 $sourceHashes = @{}
 $sourcePaths = @{}
 $expectedBuildDiagnostics = @{}
@@ -98,7 +126,7 @@ if ($PreparedLlvmManifest) {
         $prepared[$entry.fixture] = $entry
     }
 }
-$executionInputs = @($compilerPath,$clang,$assembler,$shim,$contractPath,$PSCommandPath,
+$executionInputs = @($managedInputs) + @($compilerPath,$clang,$assembler,$shim,$contractPath,$PSCommandPath,$python,$instrumenter,
     (Join-Path $PSScriptRoot 'verification-process.ps1'),
     (Join-Path $repoRoot 'tests/native-interop/owned_array_audit.c')) + @($sourcePaths.Values) +
     @((Get-ChildItem -LiteralPath (Join-Path $repoRoot 'stdlib') -Recurse -File -Filter '*.slg').FullName)
@@ -127,11 +155,15 @@ foreach ($fixture in @($contract.cases.fixture | Select-Object -Unique)) {
         }
     } else {
         $expectedDiagnostics = if ($expectedBuildDiagnostics.ContainsKey($fixture)) { $expectedBuildDiagnostics[$fixture] } else { '' }
-        $buildOutput = Invoke-ArgumentsProcess $compilerPath @('build',$source,'--stdlib',(Join-Path $repoRoot 'stdlib'),'--target','windows-x64','--llvm',$LlvmRoot,'--keep-temps','-o',$compiled) "$fixture full stdlib build" 180000 $expectedDiagnostics "$compiled.build"
+        # C# LoadProgram loads the repository stdlib implicitly; the Native CLI requires its explicit root.
+        $buildArguments = @('build',$source,'--target','windows-x64','--llvm',$LlvmRoot,'--keep-temps','-o',$compiled)
+        if ($CompilerSide -ceq 'selfhost') { $buildArguments += @('--stdlib',(Join-Path $repoRoot 'stdlib')) }
+        $buildOutput = Invoke-ArgumentsProcess $compilerPath $buildArguments "$fixture full stdlib build" 180000 $expectedDiagnostics "$compiled.build"
         $llvmPath = "$compiled.ll"
         $null = Invoke-ArgumentsProcess $assembler @($llvmPath,'-o',"$compiled.bc") "$fixture assemble" 120000 '' "$compiled.assemble"
     }
     $llvmByFixture[$fixture] = [IO.File]::ReadAllText($llvmPath)
+    $llvmPathsByFixture[$fixture] = $llvmPath
 }
 $results = foreach ($case in $contract.cases) {
     $prefix = Join-Path $outputRoot $case.name
@@ -141,11 +173,8 @@ $results = foreach ($case in $contract.cases) {
         $llvm = $llvmByFixture[$case.fixture]
         $hasArguments = $llvm.Contains('call i32 @sollang_init_arguments()')
         if ($hasArguments -ne $case.requiresArguments) { throw 'Arguments capability reachability mismatch' }
-        $audit = $llvm.Replace('@malloc(', '@audit_malloc(').Replace('@realloc(', '@audit_realloc(').Replace('@free(', '@audit_free(').Replace('@main()', '@slg_program_main()').Replace('@WideCharToMultiByte(', '@audit_WideCharToMultiByte(').Replace('declare dllimport i32 @audit_WideCharToMultiByte', 'declare i32 @audit_WideCharToMultiByte')
-        $audit = $audit.Replace('call ptr @sollang_alloc(', 'call ptr @audit_malloc(').Replace('call void @sollang_free(', 'call void @audit_free(')
-        if ($audit -notmatch '(?m)^declare ptr @audit_malloc\(') { $audit += "`ndeclare ptr @audit_malloc(i64)`n" }
-        if ($audit -notmatch '(?m)^declare void @audit_free\(') { $audit += "`ndeclare void @audit_free(ptr)`n" }
-        [IO.File]::WriteAllText("$prefix.audit.ll",$audit,[Text.UTF8Encoding]::new($false))
+        $null = Invoke-ArgumentsProcess $python @('-X','utf8','-c',$instrumentScript,$PSScriptRoot,
+            $llvmPathsByFixture[$case.fixture],"$prefix.audit.ll") "$($case.name) audit instrument" 30000 '' "$prefix.instrument"
         $options = @('-Wno-override-module',"-DEXPECTED_ALLOCATIONS=$($case.allocations)")
         if ($case.PSObject.Properties.Name -contains 'failureKind') {
             $options += "-DFAIL_$($case.failureKind)=$($case.failureOrdinal)"
@@ -167,7 +196,27 @@ foreach ($path in $inputHashesStart.Keys) {
     $inputHashesEnd[$path] = (Get-FileHash -LiteralPath $path).Hash
     if ($inputHashesEnd[$path] -cne $inputHashesStart[$path]) { throw 'ARGUMENTS_RUNTIME_INPUT_DRIFT' }
 }
-$report = [ordered]@{compilerSha256=$compilerHash;contractSha256=(Get-FileHash -LiteralPath $contractPath).Hash;shimSha256=(Get-FileHash -LiteralPath $shim).Hash;passed=@($results | Where-Object passed).Count;total=$contract.cases.Count;cases=@($results);inputHashesStart=$inputHashesStart;inputHashesEnd=$inputHashesEnd;inputsStable=$true;reusedCompiledFixtures=@($prepared.Keys)}
-$report | ConvertTo-Json -Depth 8 | Set-Content (Join-Path $outputRoot 'results.json') -Encoding utf8
+$report = [ordered]@{
+    compilerSide = $CompilerSide
+    compilerSha256 = $compilerHash
+    contractSha256 = (Get-FileHash -LiteralPath $contractPath).Hash
+    shimSha256 = (Get-FileHash -LiteralPath $shim).Hash
+    passed = @($results | Where-Object passed).Count
+    total = $contract.cases.Count
+    cases = @($results)
+    inputHashesStart = $inputHashesStart
+    inputHashesEnd = $inputHashesEnd
+    inputsStable = $true
+    reusedCompiledFixtures = @($prepared.Keys)
+    executionDirectory = $outputRoot
+}
+Write-VerificationExecutionRecord -Path (Join-Path $outputRoot 'results.json') -Record $report
 if ($report.passed -ne $report.total) { throw "Arguments runtime $($report.passed)/$($report.total): $($results | ConvertTo-Json -Depth 4 -Compress)" }
+if (-not $OutputDirectory) {
+    # Stage2 and Stage3 read the latest passing report at the compiler's stable path.
+    # Each attempt keeps its own output and process records.
+    $publishedDirectory = Join-Path $argumentsRoot $compilerHash
+    [IO.Directory]::CreateDirectory($publishedDirectory) | Out-Null
+    Write-VerificationExecutionRecord -Path (Join-Path $publishedDirectory 'results.json') -Record $report
+}
 Write-Host "[arguments runtime] PASS $($report.passed)/$($report.total) reachability, exact argv, allocation/release and failure cleanup."

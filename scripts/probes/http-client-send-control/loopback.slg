@@ -1,0 +1,229 @@
+import std.io.async as asyncio
+import std.net as net
+import std.net.http as http
+import std.net.http.body as body
+import std.net.http.client as client
+import std.net.http.request as request
+import std.net.socket as socket
+import std.time as time
+
+listener: -> Result<socket.TcpListener, client.Error> uses Network {
+    socket.ListenOptions {
+        endpoint: net.loopback(0) -> unified
+        backlog: 4
+        reuseAddress: true
+    } -> listen -> when {
+        Err(error) { Result<socket.TcpListener, client.Error>.Err(client.Error.Socket(error)) }
+        Ok(value) { Result<socket.TcpListener, client.Error>.Ok(value) }
+    }
+}
+
+listenerEndpoint listener: ref socket.TcpListener -> Result<net.Endpoint, client.Error> uses Network {
+    listener -> localEndpoint -> when {
+        Err(error) { Result<net.Endpoint, client.Error>.Err(client.Error.Socket(error)) }
+        Ok(value) { Result<net.Endpoint, client.Error>.Ok(value) }
+    }
+}
+
+accept listener: ref socket.TcpListener -> Result<socket.TcpStream, client.Error> uses Network {
+    listener -> accept -> when {
+        Err(error) { Result<socket.TcpStream, client.Error>.Err(client.Error.Socket(error)) }
+        Ok(value) { Result<socket.TcpStream, client.Error>.Ok(value) }
+    }
+}
+
+readEnd peer: ref socket.TcpStream -> Result<Bool, client.Error> uses Network {
+    peer -> receive(1) -> when {
+        Err(error) { Result<Bool, client.Error>.Err(client.Error.Socket(error)) }
+        Ok(bytes) { Result<Bool, client.Error>.Ok((bytes -> len) == 0) }
+    }
+}
+
+responseParser: -> Result<http.Parser, client.Error> {
+    http.limits(512, 128, 16, 64, 256) -> when {
+        Err(error) { Result<http.Parser, client.Error>.Err(client.Error.Http(error)) }
+        Ok(limits) => limits -> http.parser -> when {
+            Err(error) { Result<http.Parser, client.Error>.Err(client.Error.Http(error)) }
+            Ok(parser) { Result<http.Parser, client.Error>.Ok(parser) }
+        }
+    }
+}
+
+bodyPolicy: -> Result<body.BodyPolicy, client.Error> {
+    body.BodyLimits {
+        maxEncodedBytes: 512
+        maxDecodedBytes: 512
+        maxChunkLineBytes: 64
+        maxTrailerBytes: 128
+        maxTrailerFields: 4
+    } -> policy -> when {
+        Err(error) { Result<body.BodyPolicy, client.Error>.Err(client.Error.Http(error)) }
+        Ok(policy) { Result<body.BodyPolicy, client.Error>.Ok(policy) }
+    }
+}
+
+control milliseconds: Long, cancelled: Bool -> Result<client.IoControl, client.Error> uses Clock {
+    time.milliseconds(milliseconds) -> when {
+        Err(error) { Result<client.IoControl, client.Error>.Err(client.Error.Deadline(error)) -> return }
+        Ok(value) { value }
+    } => duration
+    time.monotonicClock() -> deadlineAfter(duration) -> when {
+        Err(error) { Result<client.IoControl, client.Error>.Err(client.Error.Deadline(error)) }
+        Ok(deadline) => Result<client.IoControl, client.Error>.Ok(client.IoControl {
+            deadline: deadline
+            cancellation: asyncio.Cancellation { requested: cancelled }
+        })
+    }
+}
+
+struct Pair {
+    client: client.Client
+    peer: socket.TcpStream
+}
+
+connected: -> Result<Pair, client.Error> uses Network {
+    responseParser()? => parser
+    bodyPolicy()? => framing
+    listener()? => server
+    server -> listenerEndpoint? => endpoint
+    client.ClientOptions {
+        endpoint: endpoint
+        parser: parser
+        bodyPolicy: framing
+        maxHeadBytes: 512
+        bodyBufferBytes: 64
+    } -> connect? => connection
+    accept(server)? => peer
+    Result<Pair, client.Error>.Ok(Pair { client: connection, peer: peer })
+}
+
+requestHead length: UIntSize -> Result<request.RequestHead, client.Error> {
+    request.RequestLimits {
+        maxHeadBytes: 512
+        maxFieldCount: 8
+        maxFieldNameBytes: 64
+        maxFieldValueBytes: 256
+    } -> policy -> when {
+        Err(error) { Result<request.RequestHead, client.Error>.Err(client.Error.Http(error)) -> return }
+        Ok(policy) { policy }
+    } => settings
+    settings -> request("POST", request.RequestTarget.Origin("/upload"), http.Version.Http11, "send.test", length, request.ConnectionMode.Persistent)
+        -> when {
+            Err(error) { Result<request.RequestHead, client.Error>.Err(client.Error.Http(error)) -> return }
+            Ok(writer) { writer }
+        } => writer
+    writer -> finish -> when {
+        Err(error) { Result<request.RequestHead, client.Error>.Err(client.Error.Http(error)) }
+        Ok(head) { Result<request.RequestHead, client.Error>.Ok(head) }
+    }
+}
+
+restoreWriteTimeout: -> Result<Bool, client.Error> uses Network, Clock {
+    connected()? => pair
+    time.milliseconds(4000) -> when {
+        Err(error) { Result<Bool, client.Error>.Err(client.Error.Deadline(error)) -> return }
+        Ok(duration) { duration }
+    } => previous
+    pair.client.transport -> setWriteTimeout(Option<time.Duration>.Some(previous)) -> when {
+        Err(error) { Result<Bool, client.Error>.Err(client.Error.Socket(error)) -> return }
+        Ok(_) {}
+    }
+    requestHead(3)? => head
+    [UInt8; ~] => bytes!
+    bytes! -> push('a')
+    bytes! -> push('b')
+    bytes! -> push('c')
+    control(2000, false)? => policy
+    pair.client => connection
+    connection -> sendBefore(head, bytes!, policy)? => exchange
+    exchange.transport -> writeTimeout -> when {
+        Err(error) { Result<Bool, client.Error>.Err(client.Error.Socket(error)) -> return }
+        Ok(timeout) => timeout -> when {
+            None { Result<Bool, client.Error>.Ok(false) -> return }
+            Some(value) => (value -> asMilliseconds) == 4000
+                -> unless { Result<Bool, client.Error>.Ok(false) -> return }
+        }
+    }
+    "POST /upload HTTP/1.1\r\nHost: send.test\r\nContent-Length: 3\r\n\r\nabc" => expected
+    Int(expected -> len) => expectedLength
+    [UInt8; ~] => received!
+    received! -> reserve(512)
+    (received! -> len) < expectedLength -> while {
+        pair.peer -> receiveAppend(received!) -> when {
+            Err(error) { Result<Bool, client.Error>.Err(client.Error.Socket(error)) -> return }
+            Ok(count) => count == 0 -> if { Result<Bool, client.Error>.Ok(false) -> return }
+        }
+    }
+    (received! -> len) == expectedLength -> unless { Result<Bool, client.Error>.Ok(false) -> return }
+    0 => index!
+    index! < expectedLength -> while {
+        received![index!] != (expected -> byte(UIntSize(index!)))
+            -> if { Result<Bool, client.Error>.Ok(false) -> return }
+        index! + 1 => index!
+    }
+    Result<Bool, client.Error>.Ok(true)
+}
+
+rejectBeforeWrite milliseconds: Long, cancelled: Bool -> Result<Bool, client.Error> uses Network, Clock {
+    connected()? => pair
+    requestHead(0)? => head
+    [UInt8; ~] => bytes
+    control(milliseconds, cancelled)? => policy
+    pair.client => connection
+    connection -> sendBefore(head, bytes, policy) -> when {
+        Err(error) => error -> when {
+            Cancelled => cancelled -> if { readEnd(pair.peer) } else { Result<Bool, client.Error>.Ok(false) }
+            TimedOut => not cancelled -> if { readEnd(pair.peer) } else { Result<Bool, client.Error>.Ok(false) }
+            else { Result<Bool, client.Error>.Err(error) }
+        }
+        Ok(_) { Result<Bool, client.Error>.Ok(false) }
+    }
+}
+
+timeoutAfterPartialWrite: -> Result<Bool, client.Error> uses Network, Clock {
+    connected()? => pair
+    4_194_304 => length
+    requestHead(UIntSize(length))? => head
+    [UInt8; ~] => bytes!
+    bytes! -> reserve(length)
+    (bytes! -> len) < length -> while { bytes! -> push('a') }
+    control(150, false)? => policy
+    pair.client => connection
+    connection -> sendBefore(head, bytes!, policy) -> when {
+        Err(error) => error -> when {
+            TimedOut => pair.peer -> receive(1) -> when {
+                Err(cause) { Result<Bool, client.Error>.Err(client.Error.Socket(cause)) }
+                Ok(prefix) { Result<Bool, client.Error>.Ok((prefix -> len) == 1 and prefix[0] == 'P') }
+            }
+            else { Result<Bool, client.Error>.Err(error) }
+        }
+        Ok(_) { Result<Bool, client.Error>.Ok(false) }
+    }
+}
+
+report label: Text, result: Result<Bool, client.Error> -> Unit uses Console {
+    result -> when {
+        Ok(passed) {
+            passed -> if { label -> println } else { "check failed" -> println }
+        }
+        Err(error) => error -> when {
+            Socket(cause) {
+                "socket error" -> println
+                cause.code -> println
+            }
+            Http(cause) {
+                "http error" -> println
+                cause.offset -> println
+            }
+            TimedOut { "unexpected timeout" -> println }
+            else { "unexpected client error" -> println }
+        }
+    }
+}
+
+main {
+    report("send-cancel=no-bytes", rejectBeforeWrite(2000, true))
+    report("send-expired=no-bytes", rejectBeforeWrite(0, false))
+    report("send-partial=timeout", timeoutAfterPartialWrite())
+    report("send-success=exact-restored", restoreWriteTimeout())
+}

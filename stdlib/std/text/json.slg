@@ -3,6 +3,8 @@ namespace std.text.json
 import std.text.json.error as errors
 import std.text.json as model
 import sys.file as file
+import sys.float as ieee
+import sys.float.decimal as binaryDecimal
 
 # Strict RFC 8259 token reader. It owns one SourceText view and preserves
 # strings and numbers as raw spans so callers choose decoding and numeric
@@ -97,6 +99,190 @@ public struct Writer {
     public stack: [UInt8; ~]
 }
 
+
+public enum RoundingMode {
+    Exact
+    NearestTiesToEven
+    TowardZero
+    TowardPositive
+    TowardNegative
+}
+
+public enum DecimalError {
+    InvalidPolicy
+    IncompatibleOperands
+    RoundingRequired
+    Overflow
+}
+
+public struct DecimalPolicy {
+    precision: UInt8
+    scale: UInt8
+    rounding: RoundingMode
+}
+
+public struct FixedDecimal {
+    units: Int64
+    precision: UInt8
+    scale: UInt8
+}
+
+public enum FloatPolicy {
+    FiniteTiesToEven
+}
+
+# Four base-10^9 limbs hold the exact product of two 18-digit magnitudes.
+# The sign is kept separately so division can retain the exact guard digit.
+struct WideDecimal {
+    limb0: UInt64
+    limb1: UInt64
+    limb2: UInt64
+    limb3: UInt64
+}
+
+validDecimalShape precision: UInt8, scale: UInt8 -> Bool {
+    precision >= 1 and precision <= 18 and scale <= precision
+}
+
+decimalPower exponent: Int -> UInt64 {
+    UInt64(1) => power!
+    0 => index!
+    index! < exponent -> while {
+        power! * 10 => power!
+        index! + 1 => index!
+    }
+    power!
+}
+
+decimalMagnitude coefficient: Int64 -> UInt64 {
+    coefficient < 0 -> if { UInt64(-(coefficient + 1)) + 1 } else { UInt64(coefficient) }
+}
+
+public decimalPolicy precision: UInt8, scale: UInt8, rounding: RoundingMode -> Result<DecimalPolicy, DecimalError> {
+    validDecimalShape(precision, scale)
+        -> unless { Result<DecimalPolicy, DecimalError>.Err(DecimalError.InvalidPolicy) -> return }
+    Result<DecimalPolicy, DecimalError>.Ok(DecimalPolicy {
+        precision: precision
+        scale: scale
+        rounding: rounding
+    })
+}
+
+public fixedDecimal coefficient: Int64, precision: UInt8, scale: UInt8 -> Result<FixedDecimal, DecimalError> {
+    validDecimalShape(precision, scale)
+        -> unless { Result<FixedDecimal, DecimalError>.Err(DecimalError.InvalidPolicy) -> return }
+    decimalMagnitude(coefficient) < decimalPower(Int(precision))
+        -> unless { Result<FixedDecimal, DecimalError>.Err(DecimalError.Overflow) -> return }
+    Result<FixedDecimal, DecimalError>.Ok(FixedDecimal {
+        units: coefficient
+        precision: precision
+        scale: scale
+    })
+}
+
+roundDecimal units: UInt64, guard: UInt64, sticky: Bool, negative: Bool, policy: DecimalPolicy -> Result<FixedDecimal, DecimalError> {
+    guard != 0 or sticky => discarded
+    policy.rounding -> when {
+        Exact {
+            discarded -> if { Result<FixedDecimal, DecimalError>.Err(DecimalError.RoundingRequired) -> return }
+            false
+        }
+        NearestTiesToEven { guard > 5 or (guard == 5 and (sticky or units % 2 != 0)) }
+        TowardZero { false }
+        TowardPositive { discarded and not negative }
+        TowardNegative { discarded and negative }
+    } => increase
+    decimalPower(Int(policy.precision)) => limit
+    units < limit
+        -> unless { Result<FixedDecimal, DecimalError>.Err(DecimalError.Overflow) -> return }
+    increase -> if { units + 1 } else { units } => rounded
+    negative -> if { -Int64(rounded) } else { Int64(rounded) } => coefficient
+    fixedDecimal(coefficient, policy.precision, policy.scale)
+}
+
+wideDecimalProduct left: UInt64, right: UInt64 -> WideDecimal {
+    UInt64(1_000_000_000) => base
+    left % base => leftLow
+    left / base => leftHigh
+    right % base => rightLow
+    right / base => rightHigh
+    leftLow * rightLow => low
+    leftLow * rightHigh + leftHigh * rightLow + low / base => middle
+    leftHigh * rightHigh + middle / base => high
+    WideDecimal {
+        limb0: low % base
+        limb1: middle % base
+        limb2: high % base
+        limb3: high / base
+    }
+}
+
+discardDecimalDigit digits: mut WideDecimal -> UInt64 {
+    UInt64(1_000_000_000) => base
+    digits.limb0 % 10 => digit
+    (digits.limb1 % 10) * (base / 10) + digits.limb0 / 10 => digits.limb0
+    (digits.limb2 % 10) * (base / 10) + digits.limb1 / 10 => digits.limb1
+    (digits.limb3 % 10) * (base / 10) + digits.limb2 / 10 => digits.limb2
+    digits.limb3 / 10 => digits.limb3
+    digit
+}
+
+scaleDecimal digits: WideDecimal, difference: Int, negative: Bool, policy: DecimalPolicy -> Result<FixedDecimal, DecimalError> {
+    0 - difference => removed!
+    digits => remaining!
+    UInt64(0) => guard!
+    false => sticky!
+    removed! > 0 -> while {
+        sticky! or guard! != 0 => sticky!
+        remaining! -> discardDecimalDigit => guard!
+        removed! - 1 => removed!
+    }
+    decimalPower(Int(policy.precision)) => limit
+    remaining!.limb2 != 0 or remaining!.limb3 != 0
+        -> if { limit } else { remaining!.limb1 * 1_000_000_000 + remaining!.limb0 } => magnitude!
+    difference => appended!
+    appended! > 0 -> while {
+        magnitude! <= (limit - 1) / 10
+            -> unless { Result<FixedDecimal, DecimalError>.Err(DecimalError.Overflow) -> return }
+        magnitude! * 10 => magnitude!
+        appended! - 1 => appended!
+    }
+    roundDecimal(magnitude!, guard!, sticky!, negative, policy)
+}
+
+impl FixedDecimal {
+    public coefficient: self -> Int64 => self.units
+    public declaredPrecision: self -> UInt8 => self.precision
+    public declaredScale: self -> UInt8 => self.scale
+
+    public add: self, other: FixedDecimal -> Result<FixedDecimal, DecimalError> {
+        self.precision == other.precision and self.scale == other.scale
+            -> unless { Result<FixedDecimal, DecimalError>.Err(DecimalError.IncompatibleOperands) -> return }
+        fixedDecimal(self.units + other.units, self.precision, self.scale)
+    }
+
+    public subtract: self, other: FixedDecimal -> Result<FixedDecimal, DecimalError> {
+        self.precision == other.precision and self.scale == other.scale
+            -> unless { Result<FixedDecimal, DecimalError>.Err(DecimalError.IncompatibleOperands) -> return }
+        fixedDecimal(self.units - other.units, self.precision, self.scale)
+    }
+
+    public multiply: self, other: FixedDecimal, policy: DecimalPolicy -> Result<FixedDecimal, DecimalError> {
+        validDecimalShape(policy.precision, policy.scale)
+            -> unless { Result<FixedDecimal, DecimalError>.Err(DecimalError.InvalidPolicy) -> return }
+        wideDecimalProduct(decimalMagnitude(self.units), decimalMagnitude(other.units)) => digits
+        self.units < 0 -> if { other.units >= 0 } else { other.units < 0 } => negative
+        scaleDecimal(digits, Int(policy.scale) - Int(self.scale) - Int(other.scale), negative, policy)
+    }
+
+    public rescale: self, policy: DecimalPolicy -> Result<FixedDecimal, DecimalError> {
+        validDecimalShape(policy.precision, policy.scale)
+            -> unless { Result<FixedDecimal, DecimalError>.Err(DecimalError.InvalidPolicy) -> return }
+        wideDecimalProduct(decimalMagnitude(self.units), 1) => digits
+        scaleDecimal(digits, Int(policy.scale) - Int(self.scale), self.units < 0, policy)
+    }
+}
+
 # Public token spans are validated against the receiving reader before access.
 checkedTokenEnd source: ref file.SourceText, token: Token, invalidKind: errors.Kind -> Result<UIntSize, Error> {
     source -> len => sourceLength
@@ -171,9 +357,8 @@ integerMagnitude source: ref file.SourceText, token: Token, maximum: UInt64 -> R
 
 # JSON decimal and exponent spellings are preserved exactly. The model does
 # not silently round them to Float32/Float64, and RFC 8259 already rejects
-# NaN/Infinity. Callers may opt into the exact int64/uint64 conversions above;
-# binary floating and fixed-decimal conversion require a separate explicit
-# rounding, overflow, and negative-zero policy.
+# NaN/Infinity. Callers can opt into integer, fixed-decimal, or binary floating
+# conversion with the corresponding typed API.
 ownedNumberBytes source: ref file.SourceText, token: Token -> Result<[UInt8; ~], Error> {
     token.kind -> when {
         Number { }
@@ -190,6 +375,158 @@ ownedNumberBytes source: ref file.SourceText, token: Token -> Result<[UInt8; ~],
         index! + 1 => index!
     }
     Result<[UInt8; ~], Error>.Ok(bytes!)
+}
+
+
+decimalExponent source: ref file.SourceText, start: UIntSize, end: UIntSize -> Int64 {
+    start == end -> if { 0 -> return }
+    start + 1 => index!
+    (source -> byte(index!)) == '-' => negative
+    negative or (source -> byte(index!)) == '+' -> if {
+        index! + 1 => index!
+    }
+    # JSON input length is bounded by Int. Past this ceiling an exponent
+    # cannot be brought back into the coefficient range by a mantissa.
+    Int64(2_147_483_700) => limit
+    Int64(0) => magnitude!
+    index! < end and magnitude! < limit -> while {
+        Int64((source -> byte(index!)) - '0') => digit
+        magnitude! * 10 + digit => magnitude!
+        index! + 1 => index!
+    }
+    magnitude! > limit -> if { limit => magnitude! }
+    negative -> if { 0 - magnitude! } else { magnitude! }
+}
+
+decimalFromNumber source: ref file.SourceText, start: UIntSize, end: UIntSize, policy: DecimalPolicy -> Result<FixedDecimal, Error> {
+    validDecimalShape(policy.precision, policy.scale)
+        -> unless { Result<FixedDecimal, Error>.Err(Error { kind: errors.Kind.InvalidLimit, offset: start }) -> return }
+    end - start <= 2_147_483_647
+        -> unless { Result<FixedDecimal, Error>.Err(Error { kind: errors.Kind.InputLimitExceeded, offset: start }) -> return }
+    source -> scanNumber(start, end)? => scannedEnd
+    scannedEnd == end
+        -> unless { Result<FixedDecimal, Error>.Err(Error { kind: errors.Kind.InvalidNumber, offset: scannedEnd }) -> return }
+    (source -> byte(start)) == '-' => negative
+    negative -> if { start + 1 } else { start } => index!
+    false => fraction!
+    Int64(0) => fractionDigits!
+    Int64(0) => significantDigits!
+    Int64(0) => lastNonzero!
+    0 => stored!
+    UInt64(0) => leading!
+    index! < end -> while {
+        source -> byte(index!) => byte
+        byte == 'e' or byte == 'E' -> if { break }
+        byte == '.' -> if {
+            true => fraction!
+        } else {
+            fraction! -> if { fractionDigits! + 1 => fractionDigits! }
+            UInt64(byte - '0') => digit
+            significantDigits! > 0 or digit != 0 -> if {
+                significantDigits! + 1 => significantDigits!
+                digit != 0 -> if { significantDigits! => lastNonzero! }
+                stored! < 19 -> if {
+                    leading! * 10 + digit => leading!
+                    stored! + 1 => stored!
+                }
+            }
+        }
+        index! + 1 => index!
+    }
+    # A zero significand stays zero even with a huge exponent.
+    significantDigits! == 0 -> if {
+        Result<FixedDecimal, Error>.Ok(FixedDecimal { units: 0, precision: policy.precision, scale: policy.scale }) -> return
+    }
+    source -> decimalExponent(index!, end) => exponent
+    significantDigits! + exponent + Int64(policy.scale) - fractionDigits! => kept
+    lastNonzero! > kept => discarded
+    UInt64(0) => units!
+    UInt64(0) => guard!
+    false => sticky!
+    kept > Int64(policy.precision) -> if {
+        decimalPower(Int(policy.precision)) => units!
+        discarded => sticky!
+    } else {
+        kept < 0 -> if {
+            true => sticky!
+        } else {
+            Int(kept) => retained
+            retained >= stored! -> if {
+                leading! * decimalPower(retained - stored!) => units!
+            } else {
+                decimalPower(stored! - retained - 1) => guardPlace
+                guardPlace * 10 => divisor
+                leading! / divisor => units!
+                leading! / guardPlace % 10 => guard!
+                leading! % guardPlace != 0 or lastNonzero! > Int64(stored!) => sticky!
+            }
+        }
+    }
+    roundDecimal(units!, guard!, sticky!, negative, policy) -> when {
+        Ok(decimal) { Result<FixedDecimal, Error>.Ok(decimal) }
+        Err(error) {
+            error -> when {
+                RoundingRequired { errors.Kind.RoundingRequired }
+                else { errors.Kind.NumberOutOfRange }
+            } => kind
+            Result<FixedDecimal, Error>.Err(Error { kind: kind, offset: start })
+        }
+    }
+}
+
+public valueFixedDecimal value: ref Value, policy: DecimalPolicy -> Result<FixedDecimal, Error> {
+    value.kind -> when {
+        Number { }
+        else {
+            Result<FixedDecimal, Error>.Err(Error { kind: errors.Kind.WrongTokenKind, offset: value.sourceStart }) -> return
+        }
+    }
+    (value.bytes -> len) > 0
+        -> unless { Result<FixedDecimal, Error>.Err(Error { kind: errors.Kind.InvalidNumber, offset: value.sourceStart }) -> return }
+    value.bytes -> file.borrowBytes => source
+    source -> decimalFromNumber(0, source -> len, policy) -> when {
+        Ok(decimal) { Result<FixedDecimal, Error>.Ok(decimal) }
+        Err(error) { Result<FixedDecimal, Error>.Err(Error { kind: error.kind, offset: value.sourceStart }) }
+    }
+}
+
+floatSignBit width: Int -> UInt64 {
+    width == 32 -> if { 2_147_483_648 } else { 9_223_372_036_854_775_808 }
+}
+
+floatTokenBits source: ref file.SourceText, token: Token, policy: FloatPolicy, width: Int -> Result<UInt64, Error> {
+    token.kind -> when {
+        Number { }
+        else {
+            Result<UInt64, Error>.Err(Error { kind: errors.Kind.WrongTokenKind, offset: token.start }) -> return
+        }
+    }
+    source -> checkedTokenEnd(token, errors.Kind.InvalidNumber)? => end
+    # A caller-supplied span must not cut a number or start inside its digits.
+    token.start > 0 -> if {
+        source -> byte(token.start - 1) => previous
+        (previous -> isWhitespace) or previous == '[' or previous == ',' or previous == ':'
+            -> unless {
+                Result<UInt64, Error>.Err(Error { kind: errors.Kind.InvalidNumber, offset: token.start }) -> return
+            }
+    }
+    source -> scanNumber(token.start, source -> len)? => scannedEnd
+    scannedEnd == end -> unless {
+        Result<UInt64, Error>.Err(Error { kind: errors.Kind.InvalidNumber, offset: scannedEnd }) -> return
+    }
+    source -> slice(token.start, token.length) => lexeme
+    policy -> when {
+        FiniteTiesToEven { lexeme -> binaryDecimal.encode(width) }
+    } => encoding
+    encoding.valid -> unless {
+        Result<UInt64, Error>.Err(Error { kind: errors.Kind.InvalidNumber, offset: token.start }) -> return
+    }
+    encoding.magnitude >= (width -> binaryDecimal.infinityMagnitude) or (encoding.nonzero and encoding.magnitude == 0)
+        -> if {
+            Result<UInt64, Error>.Err(Error { kind: errors.Kind.NumberOutOfRange, offset: token.start }) -> return
+        }
+    encoding.negative -> if { width -> floatSignBit } else { UInt64(0) } => sign
+    Result<UInt64, Error>.Ok(UInt64(encoding.magnitude) + sign)
 }
 
 impl Reader {
@@ -246,6 +583,27 @@ impl Reader {
             }) -> return
         }
         Result<UInt64, Error>.Ok(magnitude)
+    }
+
+    public fixedDecimal: self, token: Token, policy: DecimalPolicy -> Result<FixedDecimal, Error> {
+        token.kind -> when {
+            Number { }
+            else {
+                Result<FixedDecimal, Error>.Err(Error { kind: errors.Kind.WrongTokenKind, offset: token.start }) -> return
+            }
+        }
+        self.source -> checkedTokenEnd(token, errors.Kind.InvalidNumber)? => end
+        self.source -> decimalFromNumber(token.start, end, policy)
+    }
+
+    public float32: self, token: Token, policy: FloatPolicy -> Result<Float32, Error> {
+        self.source -> floatTokenBits(token, policy, 32)? => bits
+        Result<Float32, Error>.Ok(ieee.fromBits32(UInt32(bits)))
+    }
+
+    public float64: self, token: Token, policy: FloatPolicy -> Result<Float64, Error> {
+        self.source -> floatTokenBits(token, policy, 64)? => bits
+        Result<Float64, Error>.Ok(ieee.fromBits64(bits))
     }
 }
 
@@ -1403,17 +1761,44 @@ appendEncodedModelValue output: mut [UInt8; ~], document: ref Document, index: I
     document.values[index] -> appendEncodedModelValueContent(output, document)
 }
 
+writeFloatBits writer: mut Writer, bits: UInt64, policy: FloatPolicy, width: Int -> Result<Unit, Error> {
+    width -> floatSignBit => sign
+    policy -> when {
+        FiniteTiesToEven { binaryDecimal.shortest(Long(bits % sign), bits >= sign, width) }
+    } -> when {
+        Ok(bytes) {
+            bytes -> file.borrowBytes => source
+            writer -> number(source -> slice(0, source -> len))
+        }
+        Err(error) {
+            error -> when {
+                NonFinite { errors.Kind.NumberOutOfRange }
+                else { errors.Kind.InvalidNumber }
+            } => kind
+            errorUnit(kind, writer -> writerOffset)
+        }
+    }
+}
+
 impl Writer {
     # Validate the whole flat arena before committing its first byte. Each arena
     # entry must be reachable exactly once, which rejects cycles, aliases, and
     # disconnected forged values while preserving object order and duplicates.
     public document: mut self, value: ref Document -> Result<Unit, Error> {
+        self -> documentWithin(value, self.maxOutputBytes)
+    }
+
+    public documentWithin: mut self, value: ref Document, maxStagingBytes: Int -> Result<Unit, Error> {
+        maxStagingBytes >= 0 -> unless {
+            errorUnit(errors.Kind.InvalidLimit, self -> writerOffset) -> return
+        }
         self -> valuePrefix? => prefix
         prefix <= self.maxOutputBytes and self.produced <= self.maxOutputBytes - prefix
             -> unless {
                 errorUnit(errors.Kind.OutputLimitExceeded, self -> writerOffset) -> return
             }
-        self.maxOutputBytes - self.produced - prefix => available
+        self.maxOutputBytes - self.produced - prefix => remaining
+        maxStagingBytes < remaining -> if { maxStagingBytes } else { remaining } => available
         (value.values -> len) > 0 -> unless {
             errorUnit(errors.Kind.InvalidModel, self -> writerOffset) -> return
         }
@@ -1452,6 +1837,40 @@ impl Writer {
 
     public uint64: mut self, value: UInt64 -> Result<Unit, Error> {
         self -> number("$value")
+    }
+
+    public float32: mut self, value: Float32, policy: FloatPolicy -> Result<Unit, Error> {
+        self -> writeFloatBits(UInt64(ieee.bits32(value)), policy, 32)
+    }
+
+    public float64: mut self, value: Float64, policy: FloatPolicy -> Result<Unit, Error> {
+        self -> writeFloatBits(ieee.bits64(value), policy, 64)
+    }
+
+    public fixedDecimal: mut self, value: ref FixedDecimal -> Result<Unit, Error> {
+        decimalMagnitude(value.units) => magnitude
+        Int(value.scale) => scale
+        scale + 1 => digits!
+        decimalPower(digits! - 1) => place!
+        magnitude / place! >= 10 -> while {
+            place! * 10 => place!
+            digits! + 1 => digits!
+        }
+        value.units < 0 -> if { 1 } else { 0 } => signLength
+        scale == 0 -> if { 0 } else { 1 } => pointLength
+        digits! + signLength + pointLength => length
+        self -> valuePrefix? => prefix
+        self -> requireOutput(prefix + length)?
+        commitValue(self, prefix)
+        signLength != 0 -> if { appendByte(self.output, '-') }
+        digits! > 0 -> while {
+            scale > 0 and digits! == scale -> if { appendByte(self.output, '.') }
+            appendByte(self.output, '0' + UInt8(magnitude / place! % 10))
+            place! / 10 => place!
+            digits! - 1 => digits!
+        }
+        self.produced + prefix + length => self.produced
+        Result<Unit, Error>.Ok
     }
 
     public byteCount: self -> Int => self.produced

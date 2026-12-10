@@ -181,11 +181,12 @@ public diagnosticTrackTaskArgumentCode: -> Int { 48 }
 public taskOperationContractCode: -> Int { 51 }
 public parallelSourceTextResultCode: -> Int { 52 }
 public moveInputReturnCoverageCode: -> Int { 53 }
+public asyncLoopContinueOwnershipCode: -> Int { 54 }
 public borrowedTextBlockEscapeCode: -> Int { 50 }
 
 public struct ReadonlyReferencePathStep {
     # 0 named field, 1 canonical unlabeled product field,
-    # 2 intrinsic enum payload (ordinal 0 Some, 1 Ok, 2 Err).
+    # 2 intrinsic enum payload (ordinal 0 Some, 1 Ok, 2 Err), 3 nominal enum payload.
     public kind: Int
     public sourceModule: Int
     public nameToken: Int
@@ -473,6 +474,7 @@ public isBlockingDiagnostic diagnosticIndex: Int, diagnostics: ref [OwnershipDia
                     or diagnostic.code == localArraySliceReturnCode()
                     or diagnostic.code == borrowedTextBlockEscapeCode()
                     or diagnostic.code == moveInputReturnCoverageCode()
+                    or diagnostic.code == asyncLoopContinueOwnershipCode()
             }
         }
 }
@@ -1187,6 +1189,14 @@ appendFunctionReturnDiagnostics prepared: ref semanticContext.SemanticSnapshot, 
                                     } else { -1 => value! }
                             }
                             reaches! -> if {
+                                node.kind == 0 and declaration.blockTypeNode >= 0 and declaration.blockResultTypeNode < 0
+                                    and value! >= 0 and value! < (typed -> len)
+                                    -> if {
+                                        typed[value!] => body
+                                        body.kind == 19 and body.typeId < 0 and body.operand1 >= 0
+                                            and typed[body.operand1].opcode == -227
+                                            -> if { -1 => value! }
+                                    }
                                 false => allPathsReturn!
                                 value! >= 0 and value! < (typed -> len) -> if { not continuing[value!] => allPathsReturn! }
                                 types -> functionBodyReturnType(function.typeId, declaration.flags) => expectedBodyType
@@ -2660,6 +2670,22 @@ struct MutableBorrowSite {
     argumentIr: Int
 }
 
+mutableCallUsesBorrowedBinding typed: ref [typedIr.TypedIrNode; ~], site: MutableBorrowSite, bindingIr: Int -> Bool {
+    typed[site.siteIr] => call
+    call.kind != 6 or call.targetModule < 0 or call.symbol < 0
+        -> if { false -> return }
+    call.operand0 => argument!
+    0 => count!
+    argument! >= 0 and argument! < (typed -> len) and count! < (typed -> len)
+        -> while {
+            argument! != site.argumentIr and (typed -> resolvedPlaceRootBinding(argument!)) == bindingIr
+                -> if { true -> return }
+            typed[argument!].nextOperand => argument!
+            count! + 1 => count!
+        }
+    false
+}
+
 struct ReadonlyReferenceReturn {
     sourceModule: Int
     functionSymbol: Int
@@ -2708,6 +2734,31 @@ appendReadonlyReferenceLeafLoans prepared: ref semanticContext.SemanticSnapshot,
         }
     valueType.kind == 1 or valueType.kind == 10 -> if {
         loans -> len => initialCount
+        prepared -> semanticNominalSourceModule(valueType) => enumSource
+        enumSource >= 0 and valueType.symbol >= 0 -> if {
+            prepared.package.ranges[enumSource] => range
+            prepared.package.symbols[range.symbolStart + valueType.symbol].kind == 4
+                -> if {
+                    0 => variantIndex!
+                    variantIndex! < range.symbolCount -> while {
+                        prepared.package.symbols[range.symbolStart + variantIndex!] => variant
+                        variant.kind == 27 and variant.parent == valueType.symbol and variant.typeNode >= 0
+                            -> if {
+                                prepared.semantic.references -> each payload {
+                                    payload.status == 0 and payload.sourceModule == enumSource and payload.typeAst == variant.typeNode
+                                        -> if {
+                                            cloneReadonlyReferencePath(path) => variantPath!
+                                            variantPath! -> push(ReadonlyReferencePathStep {
+                                                kind: 3, sourceModule: enumSource, nameToken: variant.nameToken, ordinal: variantIndex!
+                                            })
+                                            prepared -> appendReadonlyReferenceLeafLoans(types, fields, payload.typeId, variantPath!, loans, depth + 1)
+                                        }
+                                }
+                            }
+                        variantIndex! + 1 => variantIndex!
+                    }
+                }
+        }
         fields -> each field {
             field.status == 0 and field.ownerType == typeId
                 -> if {
@@ -2749,6 +2800,19 @@ readonlyReferenceCallLoans prepared: ref semanticContext.SemanticSnapshot, typed
             parent.kind == 6 and parent.typeId >= 0
                 and not (prepared -> semanticTypeContainsReadonlyReference(types, parent.typeId))
                 -> if { loans! -> return }
+            parent.kind == 26 and parent.typeKind == 1 and parent.targetModule >= 0
+                and parent.targetModule < (prepared.package.ranges -> len) and parent.symbol >= 0
+                -> if {
+                    prepared.package.ranges[parent.targetModule] => range
+                    parent.symbol < range.symbolCount -> if {
+                        prepared.package.symbols[range.symbolStart + parent.symbol] => variant
+                        variant.kind == 27 -> if {
+                            reversePath! -> push(ReadonlyReferencePathStep {
+                                kind: 3, sourceModule: parent.targetModule, nameToken: variant.nameToken, ordinal: parent.symbol
+                            })
+                        }
+                    }
+                }
             (parent.kind == 12 or parent.kind == 35) and parent.astNode >= 0
                 -> if {
                     prepared.package.ranges[parent.sourceModule] => range
@@ -2805,7 +2869,7 @@ readonlyReferencePathTouchesUse prepared: ref semanticContext.SemanticSnapshot, 
     0 => stepIndex!
     stepIndex! < (path -> len) -> while {
         # A when consumes the enum carrier, rather than selecting a struct field.
-        path[stepIndex!].kind == 2 -> if { true -> return }
+        path[stepIndex!].kind >= 2 -> if { true -> return }
         typed[current!].parent => parentIr
         parentIr < 0 or parentIr >= (typed -> len) -> if { true -> return }
         typed[parentIr] => projection
@@ -2852,7 +2916,7 @@ readonlyReferencePathTouchesInterpolation prepared: ref semanticContext.Semantic
     0 => stepIndex!
     stepIndex! < (path -> len) and cursor! < memberEnd!
         -> while {
-            path[stepIndex!].kind == 2 -> if { true -> return }
+            path[stepIndex!].kind >= 2 -> if { true -> return }
             (prepared.package.sources[sourceModule] -> byte(cursor!)) != 46
                 -> if { true -> return }
             cursor! + 1 => start
@@ -2895,6 +2959,25 @@ readonlyReferenceCarrierValueIr typed: ref [typedIr.TypedIrNode; ~], valueIr: In
             depth! + 1 => depth!
         }
     current!
+}
+
+readonlyDictionaryProjectionUsesBinding prepared: ref semanticContext.SemanticSnapshot, typed: ref [typedIr.TypedIrNode; ~], projectionIr: Int, bindingIr: Int -> Bool {
+    typed[projectionIr] => projection
+    projection.kind != 15 or projection.operand0 < 0 or projection.operand1 < 0
+        -> if { false -> return }
+    typed -> readonlyReferenceCarrierValueIr(projection.operand0) => container
+    container < 0 or typed[container].kind != 16 -> if { false -> return }
+    typed[container].operand0 => key!
+    key! >= 0 -> while {
+        typed[key!].nextOperand => value
+        value < 0 or typed[value].parent != container
+            -> if { false -> return }
+        (typed -> resolvedPlaceRootBinding(value)) == bindingIr
+            and (prepared -> constantIndexPlacesOverlap(typed, key!, projection.operand1))
+            -> if { true -> return }
+        typed[value].nextOperand => key!
+    }
+    false
 }
 
 # Length only narrows candidates. Callers still compare complete root/name identity.
@@ -3526,6 +3609,8 @@ public ownedBindingDiagnosticAst prepared: ref semanticContext.SemanticSnapshot,
     diagnostic.actualSymbol => originIr!
     diagnostic.code == 36 or diagnostic.code == aggregateTransferOverlapCode()
         -> if { diagnostic.expectedSymbol => originIr! }
+    diagnostic.code == 26 and (diagnostic.expectedOrigin == 3 or diagnostic.expectedOrigin == 5)
+        -> if { diagnostic.expectedModule => originIr! }
     originIr! >= 0 and originIr! < (typed -> len)
         -> unless { -2 -> return }
     typed[originIr!] => origin
@@ -3534,6 +3619,8 @@ public ownedBindingDiagnosticAst prepared: ref semanticContext.SemanticSnapshot,
     prepared.package.ranges[diagnostic.sourceModule] => range
     origin.astNode >= 0 and origin.astNode < range.astCount
         -> unless { -2 -> return }
+    diagnostic.code == 26 and diagnostic.expectedOrigin == 5
+        -> if { origin.astNode -> return }
     # C# checks a direct field BindingStatement before CodeGen. A field
     # consumed by a call keeps its separate CodeGen diagnostic contract.
     diagnostic.code == 38 -> if {
@@ -3552,14 +3639,18 @@ public ownedBindingDiagnosticAst prepared: ref semanticContext.SemanticSnapshot,
         directBinding.astNode -> return
     }
     diagnostic.code == 34 or diagnostic.code == 36
+        or (diagnostic.code == 26 and diagnostic.expectedOrigin == 3)
         -> if {
             origin.kind == 17 -> unless { -2 -> return }
             prepared.package.nodes[range.astStart + origin.astNode] => binding
             binding.kind == 9 or binding.kind == 61 -> unless { -2 -> return }
             origin.astNode -> return
         }
+    diagnostic.code == 25 and diagnostic.expectedOrigin == 1
+        -> if { origin.astNode -> return }
     # Overlapping call/field-use E17 facts are not BindingStatement failures.
     diagnostic.code != aggregateTransferOverlapCode()
+        and not (diagnostic.code == 31 and diagnostic.expectedOrigin == 8)
         and (diagnostic.code != 17 or origin.kind != 5)
         -> if { -1 -> return }
     origin.astNode => ancestor!
@@ -3576,6 +3667,36 @@ public ownedBindingDiagnosticAst prepared: ref semanticContext.SemanticSnapshot,
     ancestor! < 0 -> if { -1 } else { -2 }
 }
 
+public firstMaterializedOwnedIndexReadDiagnostic prepared: ref semanticContext.SemanticSnapshot, typed: ref [typedIr.TypedIrNode; ~], types: ref [typeIds.SemanticType; ~], diagnostics: ref [OwnershipDiagnostic; ~], sourceDiagnostic: semanticDiagnostics.OwnedIndexReadDiagnostic -> semanticDiagnostics.OwnedIndexReadDiagnostic {
+    sourceDiagnostic => selected!
+    diagnostics -> each diagnostic {
+        diagnostic.code == 31 and diagnostic.expectedOrigin != 8
+            and diagnostic.actualSymbol >= 0 and diagnostic.actualSymbol < (typed -> len)
+            -> if {
+                typed[diagnostic.actualSymbol] => index
+                index.kind == 15 and index.operand0 >= 0 and index.operand0 < (typed -> len)
+                    and index.astNode >= 0 and index.sourceModule >= 0
+                    and (prepared.package -> semanticDiagnostics.diagnosticOriginBefore(index.sourceModule, index.astNode, selected!.sourceModule, selected!.indexAst))
+                    -> if {
+                        types -> typeIds.materializedReadTypeId(typed[index.operand0].typeId) => containerTypeId
+                        types -> typeIds.materializedReadTypeId(index.typeId) => elementTypeId
+                        containerTypeId >= 0 and containerTypeId < (types -> len)
+                            and elementTypeId >= 0 and elementTypeId < (types -> len)
+                            -> if {
+                                types[containerTypeId].kind => containerKind
+                                semanticDiagnostics.OwnedIndexReadDiagnostic {
+                                    sourceModule: index.sourceModule,
+                                    indexAst: index.astNode,
+                                    elementTypeId: elementTypeId,
+                                    dictionary: containerKind == 5 or containerKind == 13
+                                } => selected!
+                            }
+                    }
+            }
+    }
+    selected!
+}
+
 public firstOwnedBindingDiagnostic prepared: ref semanticContext.SemanticSnapshot, typed: ref [typedIr.TypedIrNode; ~], diagnostics: ref [OwnershipDiagnostic; ~] -> Int {
     -1 => selected!
     -1 => selectedSource!
@@ -3584,7 +3705,13 @@ public firstOwnedBindingDiagnostic prepared: ref semanticContext.SemanticSnapsho
     0 => index!
     index! < (diagnostics -> len) -> while {
         diagnostics[index!] => diagnostic
+        diagnostic.code == 25 and diagnostic.expectedOrigin == 1
+            and diagnostic.expectedSymbol >= 0 and diagnostic.expectedSymbol < (typed -> len)
+            and typed[diagnostic.expectedSymbol].kind == 10 => borrowedFormalBlockResult
+        diagnostic.code == 31 and diagnostic.expectedOrigin == 8 => borrowedArrayElement
         diagnostic.code == 17 or diagnostic.code == 34 or diagnostic.code == 36
+            or borrowedFormalBlockResult or borrowedArrayElement
+            or (diagnostic.code == 26 and (diagnostic.expectedOrigin == 3 or diagnostic.expectedOrigin == 5))
             or (diagnostic.code == 38 and not (diagnostic -> isSupersededByBranchJoin(diagnostics)))
             or diagnostic.code == aggregateTransferOverlapCode()
             -> if {
@@ -3594,12 +3721,21 @@ public firstOwnedBindingDiagnostic prepared: ref semanticContext.SemanticSnapsho
                     3 => phase!
                     diagnostic.code == 17 or diagnostic.code == 38 or diagnostic.code == aggregateTransferOverlapCode()
                         -> if { 1 => phase! }
-                    diagnostic.code == 36 -> if { 2 => phase! }
+                    diagnostic.code == 36 or borrowedArrayElement
+                        -> if { 2 => phase! }
                     prepared.package -> semanticDiagnostics.diagnosticOriginBefore(diagnostic.sourceModule, bindingAst, selectedSource!, selectedAst!) => earlier
                     false => sameOrigin!
                     selected! >= 0 and diagnostic.sourceModule == selectedSource! and bindingAst == selectedAst!
                         -> if { true => sameOrigin! }
-                    earlier or (sameOrigin! and phase! < selectedPhase!)
+                    false => earlierElement!
+                    sameOrigin! and borrowedArrayElement and selected! >= 0
+                        -> if {
+                            diagnostics[selected!] => selectedDiagnostic
+                            selectedDiagnostic.code == 31 and selectedDiagnostic.expectedOrigin == 8
+                                and diagnostic.span.start < selectedDiagnostic.span.start
+                                -> if { true => earlierElement! }
+                        }
+                    earlier or (sameOrigin! and phase! < selectedPhase!) or earlierElement!
                         -> if {
                             index! => selected!
                             diagnostic.sourceModule => selectedSource!
@@ -4019,13 +4155,20 @@ public analyzeResolvedLoweredContextWithInterpolationFactsAndPaths prepared: ref
 
 analyzeResolvedLoweredContextWithReturnSites prepared: ref semanticContext.SemanticSnapshot, typed: ref [typedIr.TypedIrNode; ~], types: ref [typeIds.SemanticType; ~], fields: ref [typeIds.NominalField; ~], payloadEdges: ref [typeIds.PayloadEdge; ~], callFunctionIndex: ref BorrowedTextCallFunctionIndex, borrowedReturnSites: ref [Int; ~], activeBodies: ref [Bool; ~] -> OwnershipAnalysis {
     appendBodyDiagnostic output: mut [OwnershipDiagnostic; ~], siteIr: Int, diagnostic: OwnershipDiagnostic -> Unit {
-        siteIr < 0 or siteIr >= (activeBodies -> len)
-            -> if {
-                # Missing execution metadata cannot justify suppressing a failure.
-                output -> push(diagnostic)
-            } else {
-                activeBodies[siteIr] -> if { output -> push(diagnostic) }
+        siteIr >= 0 and siteIr < (activeBodies -> len) and not activeBodies[siteIr]
+            -> if { return }
+        # Alternate origin paths may reach the same owner and live view.
+        diagnostic.code == 21 -> if {
+            output -> each previous {
+                previous.code == diagnostic.code and previous.sourceModule == diagnostic.sourceModule
+                    and previous.functionSymbol == diagnostic.functionSymbol
+                    and previous.expectedSymbol == diagnostic.expectedSymbol
+                    and previous.actualSymbol == diagnostic.actualSymbol
+                    and previous.span.start == diagnostic.span.start and previous.span.length == diagnostic.span.length
+                    -> if { return }
             }
+        }
+        output -> push(diagnostic)
     }
     parallelDeclaration sourceModule: Int, symbol: Int, declarations: ref [Int; ~] -> Int {
         sourceModule < 0 or sourceModule >= (prepared.package.ranges -> len) or symbol < 0
@@ -5072,15 +5215,48 @@ analyzeResolvedLoweredContextWithReturnSites prepared: ref semanticContext.Seman
             }
         found!
     }
-    nodeHasTakeOperation nodeIndex: Int -> Bool {
-        nodeIndex -> nodeHasIdentifier("take")
+    takeOperationAtBinding bindingIr: Int -> Int {
+        typed[bindingIr] => binding
+        binding.kind != 17 or binding.operand0 < 0 or binding.operand0 >= (typed -> len)
+            -> if { -1 -> return }
+        typed[binding.operand0] => operation
+        operation.kind == 9 and operation.opcode == -213
+            and (bindingIr -> nodeHasIdentifier("take"))
+            -> if { binding.operand0 } else { -1 }
+    }
+    borrowedPlaceOverlapsTake placeIr: Int, ownerBinding: Int, takeIr: Int -> Bool {
+        takeIr < 0 or ownerBinding < 0 or placeIr < 0
+            -> if { false -> return }
+        typed[takeIr] => operation
+        operation.operand0 => sourceIr
+        sourceIr < 0 or sourceIr >= (typed -> len)
+            or (sourceIr -> placeRootBinding) != ownerBinding
+            or not (placeIr -> placesOverlap(sourceIr))
+            -> if { false -> return }
+        sourceIr -> placeProjectionDepth => sourceDepth
+        (placeIr -> placeProjectionDepth) <= sourceDepth
+            -> if { true -> return }
+        typed[sourceIr].typeId => sourceType
+        sourceType >= 0 and sourceType < (types -> len)
+            -> if {
+                types[sourceType].kind == 5 or types[sourceType].kind == 13
+                    -> if { true -> return }
+            }
+        placeIr -> placeProjectionAt(sourceDepth) => projectionIr
+        projectionIr < 0 -> if { true -> return }
+        typed[projectionIr] => projection
+        projection.kind != 15 or projection.operand1 < 0 or projection.operand1 >= (typed -> len)
+            or operation.operand1 < 0 or operation.operand1 >= (typed -> len)
+            -> if { true -> return }
+        prepared -> constantIndexPlacesOverlap(typed, projection.operand1, operation.operand1)
     }
     borrowedBindingUsedAfterSite borrowedPrepared: ref semanticContext.SemanticSnapshot, borrowedTyped: ref [typedIr.TypedIrNode; ~], bindingIr: Int, siteIr: Int, carrierTypeId: Int, returnControls: ref [Bool; ~], referenceTypes: ref [Bool; ~], irIndex: ref OwnershipIrIndex -> Bool {
         [ReadonlyReferencePathStep; ~] => emptyPath
-        borrowedPrepared -> borrowedBindingPathUsedAfterSite(borrowedTyped, bindingIr, siteIr, carrierTypeId, returnControls, emptyPath, referenceTypes, irIndex)
+        (borrowedPrepared -> liveBorrowedBindingAfterSite(borrowedTyped, bindingIr, siteIr, carrierTypeId, returnControls, emptyPath, referenceTypes, irIndex)) >= 0
     }
-    borrowedBindingPathUsedAfterSite borrowedPrepared: ref semanticContext.SemanticSnapshot, borrowedTyped: ref [typedIr.TypedIrNode; ~], bindingIr: Int, siteIr: Int, carrierTypeId: Int, returnControls: ref [Bool; ~], referencePath: ref [ReadonlyReferencePathStep; ~], referenceTypes: ref [Bool; ~], irIndex: ref OwnershipIrIndex -> Bool {
+    liveBorrowedBindingAfterSite borrowedPrepared: ref semanticContext.SemanticSnapshot, borrowedTyped: ref [typedIr.TypedIrNode; ~], bindingIr: Int, siteIr: Int, carrierTypeId: Int, returnControls: ref [Bool; ~], referencePath: ref [ReadonlyReferencePathStep; ~], referenceTypes: ref [Bool; ~], irIndex: ref OwnershipIrIndex -> Int {
         false => used!
+        bindingIr => liveBinding!
         borrowedPrepared.package.ranges[borrowedTyped[siteIr].sourceModule] => useRange
         borrowedPrepared.package.nodes[useRange.astStart + borrowedTyped[siteIr].astNode].start => siteStart
         true => searchReachableUses
@@ -5106,6 +5282,7 @@ analyzeResolvedLoweredContextWithReturnSites prepared: ref semanticContext.Seman
             -> while {
                 borrowedTyped[useIndex!] => use
                 false => matchesCarrierUse!
+                bindingIr => useBinding!
                 siteStart >= 0 and use.kind == 5 and use.sourceModule == borrowedTyped[siteIr].sourceModule and use.astNode >= 0
                     -> if {
                         use.operand0 == bindingIr or (borrowedTyped -> borrowedTextSameScalarSlot(types, callFunctionIndex.irIndex, bindingIr, use.operand0))
@@ -5140,7 +5317,12 @@ analyzeResolvedLoweredContextWithReturnSites prepared: ref semanticContext.Seman
                                                 patternSubjectIr >= 0 and patternSubjectIr < (borrowedTyped -> len)
                                                     -> if {
                                                         patternSubjectIr -> placeRootBinding => patternSubjectBindingIr
-                                                        patternSubjectBindingIr == bindingIr -> if { true => matchesCarrierUse! }
+                                                        patternSubjectBindingIr == bindingIr
+                                                            or (carrierTypeId >= 0 and (borrowedPrepared -> readonlyDictionaryProjectionUsesBinding(borrowedTyped, patternSubjectIr, bindingIr)))
+                                                            -> if {
+                                                                true => matchesCarrierUse!
+                                                                patternBindingIr! => useBinding!
+                                                            }
                                                     }
                                             }
                                     }
@@ -5160,6 +5342,7 @@ analyzeResolvedLoweredContextWithReturnSites prepared: ref semanticContext.Seman
                             borrowedTyped -> borrowedTextReachableBackedge(returnControls, siteIr, useIndex!, bindingIr) => reachesBackEdge
                             reachesBackEdge -> if { true => used! }
                         }
+                        used! -> if { useBinding! => liveBinding! }
                     }
                 indexedBorrowedReads! -> if {
                     directUseIndex! == useIndex! -> if { nextBorrowedReadByBinding![useIndex!] => directUseIndex! }
@@ -5201,7 +5384,7 @@ analyzeResolvedLoweredContextWithReturnSites prepared: ref semanticContext.Seman
                     }
                 borrowedInterpolationIndex! + 1 => borrowedInterpolationIndex!
             }
-        used!
+        used! -> if { liveBinding! } else { -1 }
     }
     enclosingLoopFor nodeIndex: Int -> Int {
         nodeIndex => ancestor!
@@ -6429,7 +6612,7 @@ analyzeResolvedLoweredContextWithReturnSites prepared: ref semanticContext.Seman
                         typed -> resolvedPlaceRootBinding(ownedRegionResultIr) => ownedRegionBindingIr
                         ownedRegionBindingIr >= 0 and ownedRegionBindingIr < (typed -> len)
                             and (typed[ownedRegionBindingIr].kind == 17
-                            or (typed[ownedRegionBindingIr].kind == 29
+                            or ((typed[ownedRegionBindingIr].kind == 10 or typed[ownedRegionBindingIr].kind == 29)
                             and (ownedRegionResultIr -> borrowedMoveSourceBinding(parameterIrBySymbol!)) >= 0))
                             and not (ownedRegionBindingIr -> nodeBelongsTo(ownedRegionIndex!))
                             and (ownedRegionBindingIr -> moveSourceFunction) == (ownedRegionResultIr -> moveSourceFunction)
@@ -6478,6 +6661,7 @@ analyzeResolvedLoweredContextWithReturnSites prepared: ref semanticContext.Seman
                 -1 => ownedEscapeFunctionIr!
                 false => reachesOwnedReturn!
                 false => reachesOwnedStorage!
+                false => reachesOwnedFlowAggregate!
                 -1 => ownedEscapeStorageValueIr!
                 -1 => ownedEscapeStorageDestinationIr!
                 -1 => ownedEscapeReturnValueIr!
@@ -6528,6 +6712,15 @@ analyzeResolvedLoweredContextWithReturnSites prepared: ref semanticContext.Seman
                                                 # argument must not be treated as embedded in every
                                                 # fresh owned result produced by that call.
                                                 ownedEscapeParent.kind == 6 -> if {
+                                                    ownedEscapeParent.flags / 524288 % 2 == 1
+                                                        and ownedEscapeParent.operand0 == ownedEscapeChild!
+                                                        and typed[ownedEscapeChild!].kind == 12
+                                                        -> if {
+                                                            true => reachesOwnedStorage!
+                                                            true => reachesOwnedFlowAggregate!
+                                                            ownedEscapeChild! => ownedEscapeStorageValueIr!
+                                                            ownedEscapeAncestor! => ownedEscapeStorageDestinationIr!
+                                                        }
                                                     false => ownershipPreserved!
                                                 } else {
                                                     ownedEscapeParent.kind == 9
@@ -6583,15 +6776,18 @@ analyzeResolvedLoweredContextWithReturnSites prepared: ref semanticContext.Seman
                                     roleIrIndex! < (typed -> len) and not diagnosedRole!
                                         -> while {
                                             typed[roleIrIndex!] => roleCall
-                                            roleCall.kind == 6 and roleCall.opcode == -208
+                                            roleCall.kind == 6 and (roleCall.opcode == -208 or (roleCall.opcode -> typedIr.isDictionaryIterationOpcode))
                                                 and roleCall.sourceModule == ownedEscapeUse.sourceModule
                                                 and roleCall.astNode == roleDeclaration.astNode
                                                 and roleCall.operand0 >= 0 -> if {
                                                     typed[roleCall.operand0].typeId => collectionType!
                                                     collectionType! >= 0 and types[collectionType!].kind == 8
                                                         -> if { types[collectionType!].first => collectionType! }
-                                                    collectionType! >= 0 and types[collectionType!].kind >= 2
-                                                        and types[collectionType!].kind <= 4 -> if {
+                                                    collectionType! >= 0 and ((roleCall.opcode == -208
+                                                        and types[collectionType!].kind >= 2 and types[collectionType!].kind <= 4)
+                                                        or ((roleCall.opcode -> typedIr.isDictionaryIterationOpcode)
+                                                        and (types[collectionType!].kind == 5 or types[collectionType!].kind == 13)))
+                                                        -> if {
                                                             prepared.package.nodes[roleRange.astStart + ownedEscapeUse.astNode] => roleUseAst
                                                             diagnostics! -> appendBodyDiagnostic(ownedEscapeUseIndex!, OwnershipDiagnostic {
                                                                 code: 41
@@ -6639,18 +6835,20 @@ analyzeResolvedLoweredContextWithReturnSites prepared: ref semanticContext.Seman
                                     sourceModule: ownedEscapeUse.sourceModule
                                     functionSymbol: typed[ownedEscapeFunctionIr!].symbol
                                     expectedOrigin: reachesOwnedStorage! -> if {
-                                        typed[ownedEscapeStorageDestinationIr!].kind == 25
-                                            -> if { 1 } else {
-                                                typed[ownedEscapeStorageDestinationIr!].kind == 24
-                                                    -> if { 2 } else {
-                                                        typed[ownedEscapeStorageDestinationIr!].kind == 17
-                                                            -> if { 3 } else {
-                                                                typed[ownedEscapeStorageDestinationIr!].kind == 9
-                                                                    and typed[ownedEscapeStorageDestinationIr!].opcode == -27
-                                                                    -> if { 4 } else { 0 }
-                                                            }
-                                                    }
-                                            }
+                                        reachesOwnedFlowAggregate! -> if { 5 } else {
+                                            typed[ownedEscapeStorageDestinationIr!].kind == 25
+                                                -> if { 1 } else {
+                                                    typed[ownedEscapeStorageDestinationIr!].kind == 24
+                                                        -> if { 2 } else {
+                                                            typed[ownedEscapeStorageDestinationIr!].kind == 17
+                                                                -> if { 3 } else {
+                                                                    typed[ownedEscapeStorageDestinationIr!].kind == 9
+                                                                        and typed[ownedEscapeStorageDestinationIr!].opcode == -27
+                                                                        -> if { 4 } else { 0 }
+                                                                }
+                                                        }
+                                                }
+                                        }
                                     } else { ownedEscapeReturnKind }
                                     expectedModule: reachesOwnedStorage! -> if { ownedEscapeStorageDestinationIr! } else { typed[ownedEscapeFunctionIr!].sourceModule }
                                     expectedSymbol: ownedEscapeBorrowedBinding
@@ -7229,6 +7427,9 @@ analyzeResolvedLoweredContextWithReturnSites prepared: ref semanticContext.Seman
                                                             -> if {
                                                                 true => mutatesReferenceOwner!
                                                             }
+                                                        referenceMutationIndex -> takeOperationAtBinding => referenceTakeIr
+                                                        referenceArgumentIr! -> borrowedPlaceOverlapsTake(referenceOwnerBinding, referenceTakeIr)
+                                                            -> if { true => mutatesReferenceOwner! }
                                                         # Rebinding the owner replaces its storage identity.
                                                         referenceOwnerBinding >= 0 and referenceMutation.kind == 17 and referenceMutationIndex != referenceOwnerBinding
                                                             -> if {
@@ -7275,21 +7476,12 @@ analyzeResolvedLoweredContextWithReturnSites prepared: ref semanticContext.Seman
                                                         mutatesReferenceOwner! and referenceBindingIndex! < referenceMutationIndex
                                                             and (prepared -> borrowedTextBindingStartedBeforeSite(typed, types, callFunctionIndex, terminatingControls, referenceBindingIndex!, referenceMutationIndex))
                                                             -> if {
-                                                                false => referenceBorrowUsedAfterMutation!
-                                                                (referenceMutation.kind == 6 or referenceMutation.kind == 24) and (referenceLoan.path -> len) == 0
-                                                                    -> if {
-                                                                        prepared -> referenceBindingUsedAfterIndexSite(typed, referenceBindingIndex!, referenceMutationIndex) => referenceBorrowUsedAfterMutation!
-                                                                        # A reference-bearing carrier can be consumed before the
-                                                                        # mutation while a `when` payload alias remains live after
-                                                                        # it. The direct-use fast path cannot see that alias edge;
-                                                                        # reuse the field-sensitive carrier walk only on a miss.
-                                                                        not referenceBorrowUsedAfterMutation! -> if {
-                                                                            prepared -> borrowedBindingPathUsedAfterSite(typed, referenceBindingIndex!, referenceMutationIndex, referenceBindingCarrierType!, terminatingControls, referenceLoan.path, referenceViewTypes!, callFunctionIndex.irIndex) => referenceBorrowUsedAfterMutation!
-                                                                        }
-                                                                    } else {
-                                                                        prepared -> borrowedBindingPathUsedAfterSite(typed, referenceBindingIndex!, referenceMutationIndex, referenceBindingCarrierType!, terminatingControls, referenceLoan.path, referenceViewTypes!, callFunctionIndex.irIndex) => referenceBorrowUsedAfterMutation!
-                                                                    }
-                                                                referenceBorrowUsedAfterMutation! -> if {
+                                                                prepared -> liveBorrowedBindingAfterSite(typed, referenceBindingIndex!, referenceMutationIndex, referenceBindingCarrierType!, terminatingControls, referenceLoan.path, referenceViewTypes!, callFunctionIndex.irIndex) => liveReference!
+                                                                liveReference! < 0 and (referenceMutation.kind == 6 or referenceMutation.kind == 24 or referenceTakeIr >= 0)
+                                                                    and (referenceLoan.path -> len) == 0
+                                                                    and (prepared -> referenceBindingUsedAfterIndexSite(typed, referenceBindingIndex!, referenceMutationIndex))
+                                                                    -> if { referenceBindingIndex! => liveReference! }
+                                                                liveReference! >= 0 -> if {
                                                                     prepared.package.ranges[referenceMutation.sourceModule] => referenceMutationRange
                                                                     typed[referenceMutationDiagnosticIr!] => referenceMutationDiagnostic
                                                                     prepared.package.nodes[referenceMutationRange.astStart + referenceMutationDiagnostic.astNode] => referenceMutationAst
@@ -7299,8 +7491,11 @@ analyzeResolvedLoweredContextWithReturnSites prepared: ref semanticContext.Seman
                                                                         -> if {
                                                                             prepared.package.tokens[referenceMutationRange.tokenStart + referenceMutationAst.payloadToken].span.start => referenceMutationStart!
                                                                         }
-                                                                    diagnosticReferencePaths! -> len => referenceDiagnosticPath
-                                                                    diagnosticReferencePaths! -> push(ReadonlyReferenceLoan { path: cloneReadonlyReferencePath(referenceLoan.path) })
+                                                                    -1 => referenceDiagnosticPath!
+                                                                    liveReference! == referenceBindingIndex! -> if {
+                                                                        diagnosticReferencePaths! -> len => referenceDiagnosticPath!
+                                                                        diagnosticReferencePaths! -> push(ReadonlyReferenceLoan { path: cloneReadonlyReferencePath(referenceLoan.path) })
+                                                                    }
                                                                     diagnostics! -> appendBodyDiagnostic(referenceMutationIndex, OwnershipDiagnostic {
                                                                         code: 23
                                                                         sourceModule: referenceMutation.sourceModule
@@ -7310,9 +7505,9 @@ analyzeResolvedLoweredContextWithReturnSites prepared: ref semanticContext.Seman
                                                                         expectedSymbol: referenceOwnerBinding
                                                                         actualOrigin: -1
                                                                         actualModule: -1
-                                                                        actualSymbol: referenceBindingIndex!
+                                                                        actualSymbol: liveReference!
                                                                         actualBuiltin: -1
-                                                                        readonlyReferencePath: referenceDiagnosticPath
+                                                                        readonlyReferencePath: referenceDiagnosticPath!
                                                                         span: syntax.SourceSpan { fileId: referenceMutation.sourceModule, start: referenceMutationStart!, length: referenceMutationAst.start + referenceMutationAst.length - referenceMutationStart! }
                                                                     })
                                                                     true => referenceMutationReported!
@@ -8060,11 +8255,24 @@ analyzeResolvedLoweredContextWithReturnSites prepared: ref semanticContext.Seman
                             or (prepared -> borrowedTextBindingStartedBeforeSite(typed, types, callFunctionIndex, terminatingControls, activeMutableBorrow.bindingIr, borrowedMutableSite.siteIr)))
                             and not (borrowedMutableSite.siteIr -> nodeBelongsTo(activeMutableBorrow.bindingIr))
                             and (typed -> borrowedTextValueUsesConcreteOrigin(prepared, types, borrowedMutableSite.siteIr, borrowedStoreSites, terminatingControls, borrowedReturns!, callFunctionIndex, borrowedTextViewTypes!, activeMutableBorrow.bindingIr, activeMutableBorrow.ownerBindingIr))
-                            and (prepared -> borrowedBindingUsedAfterSite(typed, activeMutableBorrow.bindingIr, borrowedMutableSite.siteIr, -1, terminatingControls, referenceViewTypes!, callFunctionIndex.irIndex))
+                            and ((typed -> mutableCallUsesBorrowedBinding(borrowedMutableSite, activeMutableBorrow.bindingIr))
+                            or (prepared -> borrowedBindingUsedAfterSite(typed, activeMutableBorrow.bindingIr, borrowedMutableSite.siteIr, -1, terminatingControls, referenceViewTypes!, callFunctionIndex.irIndex)))
                             -> if {
                                 typed[borrowedMutableSite.argumentIr] => borrowedMutableArgument
                                 prepared.package.ranges[borrowedMutableArgument.sourceModule] => borrowedMutableRange
                                 prepared.package.nodes[borrowedMutableRange.astStart + borrowedMutableArgument.astNode] => borrowedMutableAst
+                                syntax.SourceSpan { fileId: borrowedMutableArgument.sourceModule, start: borrowedMutableAst.start, length: borrowedMutableAst.length } => location!
+                                typed[borrowedMutableSite.siteIr] => mutation
+                                (mutation.opcode -> typedIr.rawArenaOperation) == 5
+                                    and mutation.sourceModule == borrowedMutableArgument.sourceModule
+                                    and mutation.astNode >= 0 and mutation.astNode < borrowedMutableRange.astCount
+                                    -> if {
+                                        prepared.directFlowTargetPathByAst[borrowedMutableRange.astStart + mutation.astNode] => path
+                                        path >= 0 -> if {
+                                            prepared.package.nodes[borrowedMutableRange.astStart + path] => target
+                                            prepared.package.tokens[borrowedMutableRange.tokenStart + target.firstToken].span => location!
+                                        }
+                                    }
                                 diagnostics! -> appendBodyDiagnostic(borrowedMutableSite.siteIr, OwnershipDiagnostic {
                                     code: 21
                                     sourceModule: borrowedMutableArgument.sourceModule
@@ -8077,7 +8285,7 @@ analyzeResolvedLoweredContextWithReturnSites prepared: ref semanticContext.Seman
                                     actualSymbol: activeMutableBorrow.bindingIr
                                     actualBuiltin: -1
                                     readonlyReferencePath: -1
-                                    span: syntax.SourceSpan { fileId: borrowedMutableArgument.sourceModule, start: borrowedMutableAst.start, length: borrowedMutableAst.length }
+                                    span: location!
                                 })
                             }
                         activeMutableBorrowIndex! + 1 => activeMutableBorrowIndex!
@@ -8353,68 +8561,52 @@ analyzeResolvedLoweredContextWithReturnSites prepared: ref semanticContext.Seman
     borrowedTakeIndex! < (typed -> len)
         -> while {
             typed[borrowedTakeIndex!] => borrowedTake
-            borrowedTake.kind == 17
-                and borrowedTake.operand0 >= 0
-                and borrowedTake.operand0 < (typed -> len)
+            borrowedTakeIndex! -> takeOperationAtBinding => borrowedTakeOperationIr
+            borrowedTakeOperationIr >= 0
                 -> if {
-                    borrowedTake.operand0 => borrowedTakeOperationIr
                     typed[borrowedTakeOperationIr] => borrowedTakeOperation
                     borrowedTakeIndex! => borrowedTakeBindingIr
-                    false => canonicalTakeOperation!
-                    borrowedTakeOperation.kind == 9 and borrowedTakeOperation.opcode == -213
-                        -> if { borrowedTakeIndex! -> nodeHasTakeOperation => canonicalTakeOperation! }
-                    canonicalTakeOperation! -> if {
-                        borrowedTakeOperation.operand0 => borrowedTakeSourceIr
-                        borrowedTakeOperation.operand1 => borrowedTakeElementIndex
-                        -1 => borrowedTakeOwnerBinding!
-                        borrowedTakeSourceIr >= 0 and borrowedTakeSourceIr < (typed -> len)
-                            -> if { borrowedTakeSourceIr -> placeRootBinding => borrowedTakeOwnerBinding! }
-                        borrowedTakeSourceIr >= 0
-                            and borrowedTakeSourceIr < (typed -> len)
-                            and typed[borrowedTakeSourceIr].kind == 5
-                            and borrowedTakeOwnerBinding! >= 0
-                            and borrowedTakeElementIndex >= 0
-                            and borrowedTakeElementIndex < (typed -> len)
-                            -> if {
-                                0 => borrowedTakeOriginSearch!
-                                borrowedTakeOriginSearch! < (borrowedBindings! -> len)
-                                    -> while {
-                                        borrowedBindings![borrowedTakeOriginSearch!] => borrowedTakeOrigin
-                                        false => borrowedTakeConflicts!
-                                        borrowedTakeOrigin.ownerBindingIr == borrowedTakeOwnerBinding!
-                                            and borrowedTakeOrigin.bindingIr < borrowedTakeBindingIr
-                                            -> if {
-                                                borrowedTakeOrigin.ownerPlaceIr -> placeOverlapsIndexedProjection(borrowedTakeElementIndex) => borrowedTakeOverlaps
-                                                borrowedTakeOverlaps -> if {
-                                                    prepared -> referenceBindingUsedAfterIndexSite(typed, borrowedTakeOrigin.bindingIr, borrowedTakeBindingIr) => borrowedTakeConflicts!
-                                                }
-                                            }
-                                        borrowedTakeConflicts!
-                                            and borrowedTake.sourceModule >= 0
-                                            and borrowedTake.sourceModule < (prepared.package.ranges -> len)
-                                            -> if {
-                                                prepared.package.ranges[borrowedTake.sourceModule] => borrowedTakeRange
-                                                borrowedTake.astNode >= 0 and borrowedTake.astNode < borrowedTakeRange.astCount
-                                                    -> if {
-                                                        prepared.package.nodes[borrowedTakeRange.astStart + borrowedTake.astNode] => borrowedTakeAst
-                                                        diagnostics! -> appendBodyDiagnostic(borrowedTakeIndex!, OwnershipDiagnostic {
-                                                            code: 21
-                                                            sourceModule: borrowedTake.sourceModule
-                                                            functionSymbol: -1
-                                                            expectedOrigin: -1
-                                                            expectedModule: borrowedTakeOrigin.ownerPlaceIr
-                                                            expectedSymbol: borrowedTakeOwnerBinding!
-                                                            actualOrigin: -1
-                                                            actualModule: -1
-                                                            actualSymbol: borrowedTakeOrigin.bindingIr
-                                                            actualBuiltin: -1
-                                                            readonlyReferencePath: -1
-                                                            span: syntax.SourceSpan { fileId: borrowedTake.sourceModule, start: borrowedTakeAst.start, length: borrowedTakeAst.length }
-                                                        })
-                                                    }
-                                            }
-                                        borrowedTakeOriginSearch! + 1 => borrowedTakeOriginSearch!
+                    borrowedTakeOperation.operand0 => borrowedTakeSourceIr
+                    borrowedTakeSourceIr -> placeRootBinding => borrowedTakeOwnerBinding
+                    borrowedTakeOwnerBinding >= 0 -> if {
+                        0 => borrowedTakeOriginSearch!
+                        borrowedTakeOriginSearch! < (borrowedBindings! -> len)
+                            -> while {
+                                borrowedBindings![borrowedTakeOriginSearch!] => borrowedTakeOrigin
+                                false => borrowedTakeConflicts!
+                                borrowedTakeOrigin.ownerBindingIr == borrowedTakeOwnerBinding
+                                    and borrowedTakeOrigin.bindingIr < borrowedTakeBindingIr
+                                    -> if {
+                                        borrowedTakeOrigin.ownerPlaceIr -> borrowedPlaceOverlapsTake(borrowedTakeOwnerBinding, borrowedTakeOperationIr) => borrowedTakeOverlaps
+                                        borrowedTakeOverlaps -> if {
+                                            prepared -> referenceBindingUsedAfterIndexSite(typed, borrowedTakeOrigin.bindingIr, borrowedTakeBindingIr) => borrowedTakeConflicts!
+                                        }
                                     }
+                                borrowedTakeConflicts!
+                                    and borrowedTake.sourceModule >= 0
+                                    and borrowedTake.sourceModule < (prepared.package.ranges -> len)
+                                    -> if {
+                                        prepared.package.ranges[borrowedTake.sourceModule] => borrowedTakeRange
+                                        borrowedTake.astNode >= 0 and borrowedTake.astNode < borrowedTakeRange.astCount
+                                            -> if {
+                                                prepared.package.nodes[borrowedTakeRange.astStart + borrowedTake.astNode] => borrowedTakeAst
+                                                diagnostics! -> appendBodyDiagnostic(borrowedTakeIndex!, OwnershipDiagnostic {
+                                                    code: 21
+                                                    sourceModule: borrowedTake.sourceModule
+                                                    functionSymbol: -1
+                                                    expectedOrigin: -1
+                                                    expectedModule: borrowedTakeOrigin.ownerPlaceIr
+                                                    expectedSymbol: borrowedTakeOwnerBinding
+                                                    actualOrigin: -1
+                                                    actualModule: -1
+                                                    actualSymbol: borrowedTakeOrigin.bindingIr
+                                                    actualBuiltin: -1
+                                                    readonlyReferencePath: -1
+                                                    span: syntax.SourceSpan { fileId: borrowedTake.sourceModule, start: borrowedTakeAst.start, length: borrowedTakeAst.length }
+                                                })
+                                            }
+                                    }
+                                borrowedTakeOriginSearch! + 1 => borrowedTakeOriginSearch!
                             }
                     }
                 }
@@ -8456,13 +8648,17 @@ analyzeResolvedLoweredContextWithReturnSites prepared: ref semanticContext.Seman
                         functionSymbol: -1
                         expectedOrigin: -1
                         expectedModule: -1
-                        expectedSymbol: partialMove.siteIr
+                        expectedSymbol: directFieldNeedsRepair -> if { partialMove.siteIr } else { -1 }
                         actualOrigin: directFieldOwner
                         actualModule: -1
                         actualSymbol: directFieldNeedsRepair -> if { partialMove.memberIr } else { partialMove.siteIr }
                         actualBuiltin: directFieldRepairShape!
                         readonlyReferencePath: -1
-                        span: syntax.SourceSpan { fileId: partialMove.sourceModule, start: directFieldAst.start, length: directFieldAst.length }
+                        span: directFieldNeedsRepair -> if {
+                            syntax.SourceSpan { fileId: partialMove.sourceModule, start: directFieldAst.start, length: directFieldAst.length }
+                        } else {
+                            prepared.package.tokens[directFieldRange.tokenStart + typed[partialMove.siteIr].payloadToken].span
+                        }
                     })
                 }
             }
@@ -8472,6 +8668,62 @@ analyzeResolvedLoweredContextWithReturnSites prepared: ref semanticContext.Seman
             and (partialMove -> moveConsumesWholeBinding)
             -> if {
                 typed[partialMove.siteIr] => affineMoveSite
+                # A continued coroutine loop reaches its header with the outer
+                # immutable owner consumed. The entry edge still owns it.
+                not partialMove.awaited and partialMove.bindingIr >= 0
+                    and partialMove.bindingIr < (typed -> len)
+                    -> if {
+                        typed[partialMove.bindingIr] => carried
+                        carried.kind == 17 and carried.flags % 2 == 0
+                            and (prepared -> semanticTypeContainsOwnedStorageCached(types, fields, ownedStorageByType!, carried.typeId))
+                            -> if {
+                                partialMove.siteIr -> enclosingLoopFor => loop
+                                partialMove.siteIr -> moveSourceFunction => function
+                                loop >= 0 and function >= 0 and typed[function].kind == 0 and typed[function].flags / 8 % 2 == 1
+                                    and not (partialMove.bindingIr -> nodeBelongsTo(loop))
+                                    -> if {
+                                        false => suspends!
+                                        moves! -> each suspension {
+                                            suspension.awaited and suspension.siteIr >= 0
+                                                and (suspension.siteIr -> moveSourceFunction) == function
+                                                and (suspension.siteIr -> nodeBelongsTo(loop))
+                                                -> if { true => suspends! }
+                                        }
+                                        suspends! -> if {
+                                            prepared.package.ranges[partialMove.sourceModule] => range
+                                            prepared.package.nodes[range.astStart + affineMoveSite.astNode] => moveAst
+                                            false => found!
+                                            callFunctionIndex.irIndex.directExits.allExits -> each exitIndex {
+                                                typed[exitIndex] => transfer
+                                                not found! and transfer.kind == 21 and transfer.opcode == 1
+                                                    and transfer.operand0 == loop
+                                                    and (exitIndex -> moveRegionFor) == partialMove.regionIr
+                                                    and transfer.astNode >= 0
+                                                    -> if {
+                                                        prepared.package.nodes[range.astStart + transfer.astNode] => transferAst
+                                                        transferAst.start > moveAst.start -> if {
+                                                            diagnostics! -> appendBodyDiagnostic(exitIndex, OwnershipDiagnostic {
+                                                                code: asyncLoopContinueOwnershipCode()
+                                                                sourceModule: partialMove.sourceModule
+                                                                functionSymbol: typed[function].symbol
+                                                                expectedOrigin: -1
+                                                                expectedModule: -1
+                                                                expectedSymbol: partialMove.bindingIr
+                                                                actualOrigin: -1
+                                                                actualModule: -1
+                                                                actualSymbol: exitIndex
+                                                                actualBuiltin: -1
+                                                                readonlyReferencePath: -1
+                                                                span: syntax.SourceSpan { fileId: partialMove.sourceModule, start: transferAst.start, length: transferAst.length }
+                                                            })
+                                                            true => found!
+                                                        }
+                                                    }
+                                            }
+                                        }
+                                    }
+                            }
+                    }
                 # The move event records the exact argument, which need not be
                 # operand0 (for example, an owned value passed to a collection).
                 # Every whole-name transfer invalidates later reachable reads.
@@ -9143,8 +9395,8 @@ analyzeResolvedLoweredContextWithReturnSites prepared: ref semanticContext.Seman
                                                                         code: 18
                                                                         sourceModule: captureUse.sourceModule
                                                                         functionSymbol: -1
-                                                                        expectedOrigin: -1
-                                                                        expectedModule: -1
+                                                                        expectedOrigin: parallelIrIndex!
+                                                                        expectedModule: captureBindingIndex!
                                                                         expectedSymbol: -1
                                                                         actualOrigin: captureBinding.typeOrigin
                                                                         actualModule: captureBinding.typeModule
@@ -9171,8 +9423,8 @@ analyzeResolvedLoweredContextWithReturnSites prepared: ref semanticContext.Seman
                                                                                 code: 19
                                                                                 sourceModule: captureUse.sourceModule
                                                                                 functionSymbol: -1
-                                                                                expectedOrigin: -1
-                                                                                expectedModule: -1
+                                                                                expectedOrigin: parallelIrIndex!
+                                                                                expectedModule: captureBindingIndex!
                                                                                 expectedSymbol: -1
                                                                                 actualOrigin: captureBinding.typeOrigin
                                                                                 actualModule: captureBinding.typeModule
@@ -9283,8 +9535,8 @@ analyzeResolvedLoweredContextWithReturnSites prepared: ref semanticContext.Seman
                                                                             code: 18
                                                                             sourceModule: functionCaptureNode.sourceModule
                                                                             functionSymbol: typed[captureFunctionIr].symbol
-                                                                            expectedOrigin: parallelCall.kind == 38 -> if { parallelIrIndex! } else { -1 }
-                                                                            expectedModule: parallelCall.kind == 38 -> if { functionCaptureBindingIndex! } else { -1 }
+                                                                            expectedOrigin: parallelIrIndex!
+                                                                            expectedModule: functionCaptureBindingIndex!
                                                                             expectedSymbol: -1
                                                                             actualOrigin: functionCaptureBinding.typeOrigin
                                                                             actualModule: functionCaptureBinding.typeModule
@@ -9313,8 +9565,8 @@ analyzeResolvedLoweredContextWithReturnSites prepared: ref semanticContext.Seman
                                                                                     code: 19
                                                                                     sourceModule: functionCaptureNode.sourceModule
                                                                                     functionSymbol: typed[captureFunctionIr].symbol
-                                                                                    expectedOrigin: parallelCall.kind == 38 -> if { parallelIrIndex! } else { -1 }
-                                                                                    expectedModule: parallelCall.kind == 38 -> if { functionCaptureBindingIndex! } else { -1 }
+                                                                                    expectedOrigin: parallelIrIndex!
+                                                                                    expectedModule: functionCaptureBindingIndex!
                                                                                     expectedSymbol: -1
                                                                                     actualOrigin: functionCaptureBinding.typeOrigin
                                                                                     actualModule: functionCaptureBinding.typeModule

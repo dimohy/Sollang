@@ -1,3 +1,4 @@
+import std.net as net
 import std.net.socket as socket
 import sys.io
 
@@ -10,6 +11,18 @@ impl SocketOwner {
     public localPort: self -> UInt16 => self.port
 }
 
+run: -> Result<UInt16, socket.SocketError> uses Network {
+    socket.DatagramBindOptions {
+        endpoint: net.loopback(0) -> unified
+        reuseAddress: false
+    } -> bind? => datagram
+    SocketOwner { socket: datagram, port: 0 } => owner
+    Result<UInt16, socket.SocketError>.Ok(owner -> localPort)
+}
+
 main {
-    "socket-drop-runtime" -> println
+    run() -> when {
+        Ok(port) { "socket-drop-runtime" -> println }
+        Err(error) { "socket-error=$(error.code)" -> println }
+    }
 }

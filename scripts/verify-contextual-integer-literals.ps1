@@ -69,6 +69,7 @@ $nativeHelper = Read-Declaration 'selfhost/ir/typed/type_queries.slg' 'sealNativ
 $binaryPass = Read-Declaration 'selfhost/ir/typed/resolved_context_finalize.slg' 'sealFinalContextualNumericLiterals'
 $materializedPeer = Read-Declaration 'selfhost/ir/typed/type_queries.slg' 'materializedReadPeer'
 $controlType = Read-Declaration 'selfhost/ir/typed/resolved_context_finalize.slg' 'sealControlTypeFromValue'
+$valueTypeHelper = Read-Declaration 'selfhost/ir/typed/value_aliases.slg' 'withValueType'
 $integerValue = Read-Declaration 'selfhost/ir/typed/resolved_context_finalize.slg' 'contextualIntegerValue'
 $numericValue = Read-Declaration 'selfhost/ir/typed/resolved_context_finalize.slg' 'contextualNumericIrValue'
 $materializedType = Read-Declaration 'selfhost/semantic/type_ids.slg' 'public materializedReadTypeId'
@@ -108,6 +109,7 @@ $helper
 $peerHelper
 $nativeHelper
 $materializedPeer
+$valueTypeHelper
 $controlType
 $integerValue
 $numericValue
@@ -457,6 +459,7 @@ $evidence = [ordered]@{
     peerHelperSha256 = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($peerHelper)))
     nativeHelperSha256 = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($nativeHelper)))
     binaryPassSha256 = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($binaryPass)))
+    valueTypeHelperSha256 = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($valueTypeHelper)))
     rangeHelperSha256 = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($rangeHelper)))
     stdout = $actual
     selfhostCandidateExecution = if ($RequireCandidateSealed) { 'actual-candidate-native-context-sealed' } else { 'pending-accumulated-compiler-verification' }

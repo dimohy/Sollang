@@ -200,6 +200,16 @@ $externalOutcome = Write-NativeExactPhaseOutcome $externalContext $case run $ext
 $externalReadback = Read-NativeExactPhaseReference $repository ([pscustomobject]$externalOutcome)
 if ($externalReadback.actualStdout -cne "actual`r`n" -or $externalReadback.executableBinary.sha256 -ine (Get-FileHash $externalBinary).Hash) { throw 'TEST_EXTERNAL_PROCESS_LINKAGE' }
 $passed.Add('external-real-process-receipts')
+$artifactRoot = Get-Item -LiteralPath (Join-Path $env:LOCALAPPDATA 'Sollang')
+if ($artifactRoot.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+    $targetRoot = $artifactRoot.ResolveLinkTarget($true)
+    if ($targetRoot.Name.Equals($artifactRoot.Name, [StringComparison]::OrdinalIgnoreCase)) {
+        $relativeReceipt = [IO.Path]::GetRelativePath($artifactRoot.FullName, "$externalPrefix.run.json")
+        $physicalReceipt = Get-NativeExactPhaseReference $repository (Join-Path $targetRoot.FullName $relativeReceipt)
+        if ($physicalReceipt.sha256 -cne $externalOutcome.sha256) { throw 'TEST_EXTERNAL_PHYSICAL_RECEIPT_LINKAGE' }
+        $passed.Add('external-physical-process-receipt')
+    }
+}
 [IO.File]::AppendAllText("$externalPrefix.run.json", ' ')
 Assert-Rejected 'external-evidence-drift-rejected' { Read-NativeExactPhaseReference $repository ([pscustomobject]$externalOutcome) } 'PHASE_EXECUTION_REFERENCE_DRIFT'
 Remove-Item -LiteralPath $externalBinary

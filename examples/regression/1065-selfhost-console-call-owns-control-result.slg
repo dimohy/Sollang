@@ -3,6 +3,18 @@ import sollang.compiler.semantic.context as semanticContext
 
 # A trailing flow consumer owns the completed control expression, not an
 # internal producer that supplied the control subject.
+# A transparent wrapper carries the result of the complete control expression.
+controlOperand ir: ref [typedIr.TypedIrNode; ~], index: Int -> Int {
+    index < 0 -> if { index -> return }
+    ir[index] => candidate
+    candidate -> typedIr.isTransparentControlProducerWrapper
+        -> if {
+            ir[candidate.operand0].kind == 27 -> if { candidate.operand0 -> return }
+            ir[candidate.operand1].kind == 27 -> if { candidate.operand1 -> return }
+        }
+    index
+}
+
 main {
     """"
         namespace sample
@@ -22,18 +34,53 @@ main {
         }
     """" => sampleSource
 
-    [sampleSource,; ~] -> semanticContext.prepare => context
-    context.calls -> len => semanticCallCount
-    0 => resolvedSemanticCalls!
-    0 => semanticCallIndex!
-    semanticCallIndex! < (context.calls -> len) -> while {
-        context.calls[semanticCallIndex!].status == 0
-            -> if { resolvedSemanticCalls! + 1 => resolvedSemanticCalls! }
-        semanticCallIndex! + 1 => semanticCallIndex!
+    """"
+        namespace sys.io
+
+        import sys.runtime as rt
+
+        # Console and standard-stream access are system I/O effects. Portable memory
+        # readers, writers, and buffers live in std.io.
+        public print value: Text -> Unit uses Console {
+            value -> rt.print
+        }
+
+        public println value: Text -> Unit uses Console {
+            value -> rt.println
+        }
+
+        public readInt prompt: Text -> Int uses Console {
+            prompt -> rt.readInt
+        }
+    """" => ioProvider
+    """"
+        namespace sys.runtime
+
+        public print value: Text -> Unit = intrinsic
+
+        public println value: Text -> Unit = intrinsic
+
+        public readInt prompt: Text -> Int = intrinsic
+
+        public eprint value: Text -> Unit = intrinsic
+
+        public eprintln value: Text -> Unit = intrinsic
+
+        # Makes every preceding stdout byte observable before a program performs a
+        # blocking read. Native targets report a failed operating-system flush.
+        public flushStandardOutput: -> Unit uses Console = intrinsic
+    """" => consoleProvider
+    [sampleSource, ioProvider, consoleProvider; ~] -> semanticContext.prepare => context
+    0 => semanticCallCount!
+    0 => resolvedSemanticCallCount!
+    context.calls -> each call {
+        call.sourceModule == 0 -> if {
+            semanticCallCount! + 1 => semanticCallCount!
+            call.status == 0 -> if { resolvedSemanticCallCount! + 1 => resolvedSemanticCallCount! }
+        }
     }
-    resolvedSemanticCalls! => resolvedSemanticCallCount
     context -> typedIr.lowerContext => ir
-    ir -> len => irLength
+    0 => irLength!
     0 => consoleCalls!
     0 => controlOperands!
     0 => subjectOperands!
@@ -51,38 +98,43 @@ main {
     0 => index!
     index! < (ir -> len) -> while {
         ir[index!] => node
-        node.kind == 9 -> if { materializeNodes! + 1 => materializeNodes! }
-        node.kind == 27 -> if { controlNodes! + 1 => controlNodes! }
-        node.kind == 6 -> if {
-            callNodes! + 1 => callNodes!
-            node.symbol < 0 and node.symbol != -101 and node.symbol != -102
-                -> if { unresolvedCalls! + 1 => unresolvedCalls! }
-            node.opcode == -229 -> if {
-                materializeOpcodeCalls! + 1 => materializeOpcodeCalls!
+        node.sourceModule == 0 -> if {
+            irLength! + 1 => irLength!
+            node.kind == 9 -> if { materializeNodes! + 1 => materializeNodes! }
+            node.kind == 27 -> if { controlNodes! + 1 => controlNodes! }
+            node.kind == 6 -> if {
+                callNodes! + 1 => callNodes!
+                node.symbol < 0 and node.symbol != -101 and node.symbol != -102
+                    -> if { unresolvedCalls! + 1 => unresolvedCalls! }
+                node.opcode == -229 -> if {
+                    materializeOpcodeCalls! + 1 => materializeOpcodeCalls!
+                }
             }
+            node.kind == 9 and node.opcode == -229
+                -> if {
+                    materializeCandidates! + 1 => materializeCandidates!
+                    node.symbol => materializeSymbol!
+                    node.operand0 >= 0 -> if { ir[node.operand0].kind => materializeOperand0Kind! }
+                    node.operand1 >= 0 -> if { ir[node.operand1].kind => materializeOperand1Kind! }
+                }
+            (node.kind == 6 or node.kind == 9)
+                and ((node -> typedIr.isConsoleRuntimeCall) or node.targetModule == 1)
+                -> if {
+                    ir -> controlOperand(node.operand0) => primary
+                    ir -> controlOperand(node.operand1) => secondary
+                    consoleCalls! + 1 => consoleCalls!
+                    primary >= 0 -> if { ir[primary].kind => consoleOperand0Kind! }
+                    secondary >= 0 -> if { ir[secondary].kind => consoleOperand1Kind! }
+                    primary >= 0 and ir[primary].kind == 27
+                        -> if { controlOperands! + 1 => controlOperands! }
+                    secondary >= 0 and ir[secondary].kind == 27
+                        -> if { controlOperands! + 1 => controlOperands! }
+                    primary >= 0 and ir[primary].kind == 6
+                        -> if { subjectOperands! + 1 => subjectOperands! }
+                    secondary >= 0 and ir[secondary].kind == 6
+                        -> if { subjectOperands! + 1 => subjectOperands! }
+                }
         }
-        node.kind == 9 and node.opcode == -229
-            -> if {
-                materializeCandidates! + 1 => materializeCandidates!
-                node.symbol => materializeSymbol!
-                node.operand0 >= 0 -> if { ir[node.operand0].kind => materializeOperand0Kind! }
-                node.operand1 >= 0 -> if { ir[node.operand1].kind => materializeOperand1Kind! }
-            }
-        (node.kind == 6 or node.kind == 9)
-            and (node.symbol == -101 or node.symbol == -102)
-            -> if {
-                consoleCalls! + 1 => consoleCalls!
-                node.operand0 >= 0 -> if { ir[node.operand0].kind => consoleOperand0Kind! }
-                node.operand1 >= 0 -> if { ir[node.operand1].kind => consoleOperand1Kind! }
-                node.operand0 >= 0 and ir[node.operand0].kind == 27
-                    -> if { controlOperands! + 1 => controlOperands! }
-                node.operand1 >= 0 and ir[node.operand1].kind == 27
-                    -> if { controlOperands! + 1 => controlOperands! }
-                node.operand0 >= 0 and ir[node.operand0].kind == 6
-                    -> if { subjectOperands! + 1 => subjectOperands! }
-                node.operand1 >= 0 and ir[node.operand1].kind == 6
-                    -> if { subjectOperands! + 1 => subjectOperands! }
-            }
         index! + 1 => index!
     }
     consoleCalls! => consoleCallCount
@@ -99,5 +151,5 @@ main {
     materializeOpcodeCalls! => materializeOpcodeCallCount
     materializeNodes! => materializeNodeCount
     controlNodes! => controlNodeCount
-    "semantic-calls=$semanticCallCount:$resolvedSemanticCallCount,ir=$irLength:$callCount:$materializeNodeCount:$controlNodeCount,console=$consoleCallCount:$controlOperandCount:$subjectOperandCount:$operand0Kind/$operand1Kind,materialize=$materializeCount:$finalMaterializeSymbol:$finalMaterializeOperand0Kind/$finalMaterializeOperand1Kind,calls=$callCount:$unresolvedCallCount:$materializeOpcodeCallCount" -> println
+    "semantic-calls=$(semanticCallCount!):$(resolvedSemanticCallCount!),ir=$(irLength!):$callCount:$materializeNodeCount:$controlNodeCount,console=$consoleCallCount:$controlOperandCount:$subjectOperandCount:$operand0Kind/$operand1Kind,materialize=$materializeCount:$finalMaterializeSymbol:$finalMaterializeOperand0Kind/$finalMaterializeOperand1Kind,calls=$callCount:$unresolvedCallCount:$materializeOpcodeCallCount" -> println
 }

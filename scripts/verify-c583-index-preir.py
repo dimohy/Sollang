@@ -45,7 +45,28 @@ assert source["managedFirstNegative"] == proof["managedFirstNegative"]
 validate_sources([source["managedSource"].split(":")[0]], contract_path=args.contract)
 assert prior["status"] == "passed" and prior["semanticOwnedKindsUnchanged"] == "4/12"
 assert managed["status"] == "passed" and managed["inputsStable"]
-assert managed["sourceSha256"] == sha("examples/regression/2022-interpolation-indexed-signed-unary.slg")
+indexed_fixture = "2022-interpolation-indexed-signed-unary"
+indexed_source = f"examples/regression/{indexed_fixture}.slg"
+if managed["sourceSha256"] != sha(indexed_source):
+    contract = read(str(args.contract))
+    reference = contract["indexedArrayFixtureRequalification"]
+    assert sha(reference["historicalSource"]) == managed["sourceSha256"]
+    assert sha(reference["pairedResult"]) == reference["pairedResultSha256"]
+    current = read(reference["pairedResult"])
+    assert current["status"] == "passed" and current["inputsStable"] and current["processesStopped"]
+    assert current["inputHashesStart"] == current["inputHashesEnd"]
+    assert current["inputHashesStart"][str(path(indexed_source).resolve())] == sha(indexed_source)
+    runs = [row for row in current["runs"] if row["fixture"] == indexed_fixture]
+    assert len(runs) == 2 and {row["compiler"] for row in runs} == {"managed", "selfhost"}
+    current_sources = read(contract["currentSourceProofEvidence"])
+    assert next(row for row in runs if row["compiler"] == "selfhost")["compilerSha256"] == current_sources["selfhostCompilerSha256"]
+    expected = path(f"examples/regression/expected/{indexed_fixture}.stdout.txt").read_text(encoding="utf-8-sig")
+    for row in runs:
+        assert row["sourceSha256"] == sha(indexed_source)
+        assert all(row[key] == 0 for key in ("buildExit", "llvmAsExit", "directCallExit", "nativeExit"))
+        prefix = path(reference["pairedResult"]).parent / f"{indexed_fixture}.{row['compiler']}.native"
+        assert prefix.with_name(prefix.name + ".stdout.txt").read_text(encoding="utf-8-sig") == expected
+        assert not prefix.with_name(prefix.name + ".stderr.txt").read_bytes()
 assert managed_negative["status"] == "passed"
 assert managed_negative["inputHashesStart"] == managed_negative["inputHashesEnd"]
 assert managed_negative["inputHashesStart"]["source"] == sha(
@@ -92,13 +113,18 @@ assert producer.index("interpolationLexicalTypeByNode!") < producer.index("inter
 assert producer.index("interpolationIndexedTypeByNode!") < producer.index("interpolationUnaryTypeByNode!")
 assert "bindingFacts.interpolationIndexedTypeByNode[nodeIndex] -> return" in consumer
 assert "bindingFacts.interpolationIndexExpectedTypeByNode[nodeIndex!] => invalidExpected!" in consumer
-assert prepare.index("initialPrepared -> expressionTypeIds.resolveCallContextWithExternalResults(externalResults) => resolvedCallContext") < prepare.index("prepared -> lowerPreparedIr(")
+assert prepare.index(
+    "initialPrepared -> expressionTypeIds.resolveCallContextWithExternalResultsWithExecutionMode"
+    "(externalResults, request.supportsComputePool) => resolvedCallContext"
+) < prepare.index("prepared -> lowerPreparedIr(")
 assert "resolvedCallContext.types => recursiveTypes!" in prepare
 assert "initialPrepared.package -> libraryImports.callResultTypes(initialPrepared.semantic.types, libraries, libraryCalls) => externalResults" in prepare
 assert "request -> prepareResolvedSnapshot(resolvedCallContext, libraries, libraryCalls, unresolvedMutableNames, signatureTypeDiagnostic)" in prepare
-external_context = producer.split('public resolveCallContextWithExternalResults ', 1)[1].split('\n}', 1)[0]
+external_serial = producer.split('public resolveCallContextWithExternalResults ', 1)[1].split('\n}', 1)[0]
+assert 'initialPrepared -> resolveCallContextWithExternalResultsWithExecutionMode(externalResults, false)' in external_serial
+external_context = producer.split('public resolveCallContextWithExternalResultsWithExecutionMode ', 1)[1].split('\n}', 1)[0]
 assert 'initialPrepared -> resolveContextCoreSeeded(seeds, externalResults) => initialTypes' in external_context
-assert 'initialPrepared -> completeResolvedCallContextSeeded(initialTypes, seeds, externalResults)' in external_context
+assert 'initialPrepared -> completeResolvedCallContextSeeded(initialTypes, seeds, externalResults, supportsComputePool)' in external_context
 resolve_call_context = producer.split('public resolveCallContext ', 1)[1].split('\n}', 1)[0]
 assert 'initialPrepared -> resolveContextCore => initialTypes' in resolve_call_context
 assert 'initialPrepared -> completeResolvedCallContext(initialTypes)' in resolve_call_context

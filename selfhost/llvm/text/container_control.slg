@@ -56,6 +56,34 @@ writeWhileIntegerIndexValue request: WhileValueRequest, indexValue: Int, readTyp
     }
 }
 
+emitWhileFloatBitCast request: WhileValueRequest, context: ref emitterContext.EmitContext, state: ref CoreEmitterState -> Unit uses Console, Process {
+    context.ir[request.nodeIndex] => conversion
+    conversion.operand0 -> aggregateValueIndex(context, state) => argumentIndex
+    context.ir[argumentIndex] => argument
+    argument -> referenceValueTypeId(context, state) => readTypeId
+    WhileValueRequest { whileIndex: request.whileIndex, ownerIndex: request.ownerIndex, nodeIndex: argumentIndex } => argumentRequest
+    readTypeId >= 0 -> if {
+        "  %while$(request.whileIndex -> valueNameId(state))_v$(request.nodeIndex -> valueNameId(state))_input = load " -> print
+        readTypeId -> writeAggregateFieldTypeId(context, state)
+        ", ptr " -> print
+        argumentRequest -> writeWhileValue(context, state)
+        ", align " -> print
+        context.typeAligns[readTypeId] -> writeDecimalLine
+    }
+    "  %while$(request.whileIndex -> valueNameId(state))_v$(request.nodeIndex -> valueNameId(state)) = bitcast " -> print
+    readTypeId >= 0 -> if {
+        readTypeId -> writeAggregateFieldTypeId(context, state)
+        " %while$(request.whileIndex -> valueNameId(state))_v$(request.nodeIndex -> valueNameId(state))_input" -> print
+    } else {
+        argument -> writeIrType(context, state)
+        " " -> print
+        argumentRequest -> writeWhileValue(context, state)
+    }
+    " to " -> print
+    conversion -> writeIrType(context, state)
+    "" -> println
+}
+
 writeWhileValue request: WhileValueRequest, context: ref emitterContext.EmitContext, state: ref CoreEmitterState -> Unit uses Console, Process {
     request.nodeIndex < 0 or request.nodeIndex >= (context.ir -> len)
         or request.ownerIndex >= (context.ir -> len)
@@ -550,61 +578,78 @@ emitMemberAssignment request: WhileValueRequest, context: ref emitterContext.Emi
             context.ir[assignmentRoot] => assignmentBinding
             assignment.operand0 -> aggregateValueIndex(context, state) => assignmentValueIndex
             context.ir[assignmentValueIndex] => assignmentValue
-            assignmentBinding.typeModule => assignmentOwnerSource!
-            assignmentBinding.typeOrigin == 2 -> if {
-                context.modules[assignmentBinding.typeModule].sourceIndex => assignmentOwnerSource!
-            }
-            context.ranges[assignmentOwnerSource!] => assignmentOwnerRange
             assignment -> sourceNode(context, state) => assignmentAst
-            context.tokens[context.ranges[assignment.sourceModule].tokenStart + assignmentAst.secondaryToken] => assignmentMemberName
+            context.types -> typeIds.materializedReadTypeId(assignmentBinding.typeId) => assignmentProductTypeId
+            assignmentProductTypeId >= 0 and assignmentProductTypeId < (context.types -> len)
+                and context.types[assignmentProductTypeId].kind == 10 => assignmentIsProduct
+            -1 => assignmentOwnerSource!
             -1 => assignmentFieldOrdinal!
-            0 => assignmentCandidateOrdinal!
-            0 => assignmentFieldSearch!
-            assignmentFieldSearch! < assignmentOwnerRange.symbolCount
-                -> while {
-                    context.symbols[assignmentOwnerRange.symbolStart + assignmentFieldSearch!] => assignmentField
-                    assignmentField.kind == 26 and assignmentField.parent == assignmentBinding.typeSymbol
-                        -> if {
-                            context.tokens[assignmentOwnerRange.tokenStart + assignmentField.nameToken] => assignmentFieldName
-                            assignmentMemberName.span.length == assignmentFieldName.span.length => assignmentFieldEqual!
-                            UIntSize(0) => assignmentFieldByte!
-                            assignmentFieldEqual! and assignmentFieldByte! < assignmentMemberName.span.length
-                                -> while {
-                                    context.sources[assignment.sourceModule] -> byte(assignmentMemberName.span.start + assignmentFieldByte!) => assignmentMemberByte
-                                    context.sources[assignmentOwnerSource!] -> byte(assignmentFieldName.span.start + assignmentFieldByte!) => assignmentFieldNameByte
-                                    assignmentMemberByte != assignmentFieldNameByte
-                                        -> if { false => assignmentFieldEqual! }
-                                    assignmentFieldByte! + 1 => assignmentFieldByte!
-                                }
-                            assignmentFieldEqual! -> if { assignmentCandidateOrdinal! => assignmentFieldOrdinal! }
-                            assignmentCandidateOrdinal! + 1 => assignmentCandidateOrdinal!
-                        }
-                    assignmentFieldSearch! + 1 => assignmentFieldSearch!
+            -1 => assignmentTargetFieldTypeId!
+            assignmentIsProduct -> if {
+                assignmentProductTypeId -> canonicalMemberFieldIndex(assignment.sourceModule, assignmentAst.secondaryToken, context) => assignmentFieldIndex
+                assignmentFieldIndex < 0 -> if {
+                    "; sollang compiler error S035: member assignment cannot resolve a canonical product field at ir $(request.nodeIndex)" -> println
+                    return
                 }
-            assignmentFieldOrdinal! >= 0 -> if {
-                assignmentBinding.typeId => assignmentOwnerTypeId!
-                0 => assignmentOwnerTypeSearch!
-                assignmentOwnerTypeSearch! < (context.types -> len)
+                context.fields[assignmentFieldIndex] => assignmentField
+                assignmentField.ordinal => assignmentFieldOrdinal!
+                assignmentField.fieldType => assignmentTargetFieldTypeId!
+            } else {
+                assignmentBinding.typeModule => assignmentOwnerSource!
+                assignmentBinding.typeOrigin == 2 -> if {
+                    context.modules[assignmentBinding.typeModule].sourceIndex => assignmentOwnerSource!
+                }
+                context.ranges[assignmentOwnerSource!] => assignmentOwnerRange
+                context.tokens[context.ranges[assignment.sourceModule].tokenStart + assignmentAst.secondaryToken] => assignmentMemberName
+                0 => assignmentCandidateOrdinal!
+                0 => assignmentFieldSearch!
+                assignmentFieldSearch! < assignmentOwnerRange.symbolCount
                     -> while {
-                        context.types[assignmentOwnerTypeSearch!] => assignmentOwnerTypeCandidate
-                        assignmentOwnerTypeCandidate.status == 0 and assignmentOwnerTypeCandidate.kind == 1 and assignmentOwnerTypeCandidate.origin == assignmentBinding.typeOrigin and assignmentOwnerTypeCandidate.module == assignmentBinding.typeModule and assignmentOwnerTypeCandidate.symbol == assignmentBinding.typeSymbol
-                            -> if { assignmentOwnerTypeSearch! => assignmentOwnerTypeId! }
-                        assignmentOwnerTypeSearch! + 1 => assignmentOwnerTypeSearch!
-                    }
-                -1 => assignmentTargetFieldTypeId!
-                0 => assignmentTargetFieldOrdinal!
-                0 => assignmentTargetFieldSearch!
-                assignmentTargetFieldSearch! < (context.fields -> len)
-                    -> while {
-                        context.fields[assignmentTargetFieldSearch!] => assignmentTargetField
-                        assignmentTargetField.status == 0 and assignmentTargetField.ownerType == assignmentOwnerTypeId!
+                        context.symbols[assignmentOwnerRange.symbolStart + assignmentFieldSearch!] => assignmentField
+                        assignmentField.kind == 26 and assignmentField.parent == assignmentBinding.typeSymbol
                             -> if {
-                                assignmentTargetFieldOrdinal! == assignmentFieldOrdinal!
-                                    -> if { assignmentTargetField.fieldType => assignmentTargetFieldTypeId! }
-                                assignmentTargetFieldOrdinal! + 1 => assignmentTargetFieldOrdinal!
+                                context.tokens[assignmentOwnerRange.tokenStart + assignmentField.nameToken] => assignmentFieldName
+                                assignmentMemberName.span.length == assignmentFieldName.span.length => assignmentFieldEqual!
+                                UIntSize(0) => assignmentFieldByte!
+                                assignmentFieldEqual! and assignmentFieldByte! < assignmentMemberName.span.length
+                                    -> while {
+                                        context.sources[assignment.sourceModule] -> byte(assignmentMemberName.span.start + assignmentFieldByte!) => assignmentMemberByte
+                                        context.sources[assignmentOwnerSource!] -> byte(assignmentFieldName.span.start + assignmentFieldByte!) => assignmentFieldNameByte
+                                        assignmentMemberByte != assignmentFieldNameByte
+                                            -> if { false => assignmentFieldEqual! }
+                                        assignmentFieldByte! + 1 => assignmentFieldByte!
+                                    }
+                                assignmentFieldEqual! -> if { assignmentCandidateOrdinal! => assignmentFieldOrdinal! }
+                                assignmentCandidateOrdinal! + 1 => assignmentCandidateOrdinal!
                             }
-                        assignmentTargetFieldSearch! + 1 => assignmentTargetFieldSearch!
+                        assignmentFieldSearch! + 1 => assignmentFieldSearch!
                     }
+                assignmentFieldOrdinal! >= 0 -> if {
+                    assignmentBinding.typeId => assignmentOwnerTypeId!
+                    0 => assignmentOwnerTypeSearch!
+                    assignmentOwnerTypeSearch! < (context.types -> len)
+                        -> while {
+                            context.types[assignmentOwnerTypeSearch!] => assignmentOwnerTypeCandidate
+                            assignmentOwnerTypeCandidate.status == 0 and assignmentOwnerTypeCandidate.kind == 1 and assignmentOwnerTypeCandidate.origin == assignmentBinding.typeOrigin and assignmentOwnerTypeCandidate.module == assignmentBinding.typeModule and assignmentOwnerTypeCandidate.symbol == assignmentBinding.typeSymbol
+                                -> if { assignmentOwnerTypeSearch! => assignmentOwnerTypeId! }
+                            assignmentOwnerTypeSearch! + 1 => assignmentOwnerTypeSearch!
+                        }
+                    0 => assignmentTargetFieldOrdinal!
+                    0 => assignmentTargetFieldSearch!
+                    assignmentTargetFieldSearch! < (context.fields -> len)
+                        -> while {
+                            context.fields[assignmentTargetFieldSearch!] => assignmentTargetField
+                            assignmentTargetField.status == 0 and assignmentTargetField.ownerType == assignmentOwnerTypeId!
+                                -> if {
+                                    assignmentTargetFieldOrdinal! == assignmentFieldOrdinal!
+                                        -> if { assignmentTargetField.fieldType => assignmentTargetFieldTypeId! }
+                                    assignmentTargetFieldOrdinal! + 1 => assignmentTargetFieldOrdinal!
+                                }
+                            assignmentTargetFieldSearch! + 1 => assignmentTargetFieldSearch!
+                        }
+                }
+            }
+            assignmentFieldOrdinal! >= 0 -> if {
                 0 => assignmentSourceWidth!
                 0 => assignmentTargetWidth!
                 assignmentValue.typeOrigin == 1 -> if { assignmentValue -> integerNodeWidth(context, state) => assignmentSourceWidth! }
@@ -651,7 +696,13 @@ emitMemberAssignment request: WhileValueRequest, context: ref emitterContext.Emi
                             }
                         assignmentMoveSearch! + 1 => assignmentMoveSearch!
                     }
-                "  %member_assign$(request.nodeIndex)_field_address = getelementptr inbounds %sollang.struct.$(context -> emitterContext.declarationName(assignmentOwnerSource!, assignmentBinding.typeSymbol)), ptr " -> print
+                "  %member_assign$(request.nodeIndex)_field_address = getelementptr inbounds " -> print
+                assignmentIsProduct -> if {
+                    assignmentProductTypeId -> writeSemanticTypeId(context, state)
+                } else {
+                    "%sollang.struct.$(context -> emitterContext.declarationName(assignmentOwnerSource!, assignmentBinding.typeSymbol))" -> print
+                }
+                ", ptr " -> print
                 assignmentRoot -> writeMutableStoragePointer(request.ownerIndex, context, state)
                 ", i32 0, i32 $(assignmentFieldOrdinal!)" -> println
                 not assignmentFieldWasMoved! and assignmentTargetFieldTypeId! >= 0
@@ -1320,8 +1371,13 @@ emitWhileBranch request: WhileBranchRequest, emissionOrder: [Int], context: ref 
                                     valueNode -> isFileScalarCall -> if {
                                         WhileValueRequest { whileIndex: whileIndex, ownerIndex: ownerIndex, nodeIndex: valueNodeIndex } -> emitFileScalarCall(context, state)
                                     }
+                                    valueNode -> typedIr.isFloatBitCastCall => floatBitCast
+                                    floatBitCast -> if {
+                                        WhileValueRequest { whileIndex: whileIndex, ownerIndex: ownerIndex, nodeIndex: valueNodeIndex }
+                                            -> emitWhileFloatBitCast(context, state)
+                                    }
                                     valueNode.kind == 6 and valueNode.opcode != -212 and valueNode.opcode != -214 and valueNode.opcode != -230
-                                        and not (valueNode -> isFileScalarCall)
+                                        and not floatBitCast and not (valueNode -> isFileScalarCall)
                                         -> if {
                                             valueNode.targetModule < 0 and valueNode.typeOrigin == 1 and (valueNode.typeSymbol -> integerWidth(context, state)) > 0 and valueNode.operand0 >= 0
                                                 -> if {
@@ -1977,6 +2033,11 @@ emitOwnedDrops request: OwnedDropRequest, emissionOrder: [Int], context: ref emi
                 and context.types[context.ir[ownedDropEdgeNode].typeId].kind == 4
                 -> if {
                     ownedTransferredValue! -> fixedBranchTransferredBacking(request.regionIndex, context, state) => ownedTransferredBacking!
+                    # Copying a fixed value with no element drop leaves the branch's
+                    # original backing with its local owner.
+                    ownedTransferredBacking! < 0
+                        and not (context.ir[ownedDropEdgeNode].typeId -> semanticTypeOwns(context, state))
+                        -> if { -1 => ownedTransferredValue! }
                 }
         }
     (ownedTransferredValue! >= 0
@@ -2368,13 +2429,23 @@ emitOwnedDrops request: OwnedDropRequest, emissionOrder: [Int], context: ref emi
                     regionIndex: request.regionIndex
                 } -> emitEnumDrop(context, state)
             }
-        ownedDropBeforeEdge! and ownedDropIsRoot! and not ownedDropMoved! and ownedDropCandidateIsBinding and ownedDropCandidate.parent == request.regionIndex and (ownedDropCandidate.typeId < 0 or ownedDropHasPartialMoves! or ((ownedDropCandidate.typeId -> directCopyableFixedStructType(context)) and not (ownedDropCandidate.typeId -> semanticTypeOwns(context, state)))) and (ownedDropCandidate -> isNominalStructType) and ownedDropCandidate.symbol != ownedTransferredSymbol!
+        (ownedDropCandidate.typeId -> directCopyableFixedStructType(context))
+            and not (ownedDropCandidate.typeId -> semanticTypeOwns(context, state)) => ownedDropCopiedFixedStorage
+        ownedDropBeforeEdge! and ownedDropIsRoot! and not ownedDropMoved! and ownedDropCandidateIsBinding
+            and ownedDropCandidate.parent == request.regionIndex and ownedDropCandidate.symbol != ownedTransferredSymbol!
+            and (ownedDropCopiedFixedStorage or ((ownedDropCandidate -> isNominalStructType)
+            and (ownedDropCandidate.typeId < 0 or ownedDropHasPartialMoves!)))
             -> if {
                 request.edgeIndex * 1000 + ownedDropIndex! => ownedDropNameRoot
                 ownedDropIndex! -> emitAsyncBindingDropValue(ownedDropOwner!, ownedDropNameRoot, context, state) => ownedDropFromAsyncFrame
                 not ownedDropFromAsyncFrame and ownedDropCandidate.flags == 1
                     -> if {
-                        "  %dropg$(ownedDropNameRoot)_p0 = load %sollang.struct.$(context -> emitterContext.declarationName(ownedDropCandidate.typeModule, ownedDropCandidate.typeSymbol)), ptr %slot$(ownedDropRoot! -> valueNameId(state)), align " -> print
+                        "  %dropg$(ownedDropNameRoot)_p0 = load " -> print
+                        ownedDropCandidate.typeId >= 0 and context.types[ownedDropCandidate.typeId].kind == 10
+                            -> if { ownedDropCandidate.typeId -> writeSemanticTypeId(context, state) } else {
+                                "%sollang.struct.$(context -> emitterContext.declarationName(ownedDropCandidate.typeModule, ownedDropCandidate.typeSymbol))" -> print
+                            }
+                        ", ptr %slot$(ownedDropRoot! -> valueNameId(state)), align " -> print
                         ownedDropCandidate -> storageAlign(context, state) -> writeDecimalLine
                     }
                 0 => ownedDropValueKind!

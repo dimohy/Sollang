@@ -36,12 +36,16 @@ def main():
     parser.add_argument('--side', choices=('managed', 'selfhost', 'both'), default='both')
     parser.add_argument('--prepare-cleanup', action='store_true',
                         help='Prepare and validate the cleanup plan without deleting products.')
+    parser.add_argument('--reusable-compiler-directory', type=pathlib.Path, action='append',
+                        help='Explicit retained compiler roots for initialization and cleanup.')
     parser.add_argument('--contract', type=pathlib.Path,
                         default=ROOT / 'scripts/contracts/fixed-storage-ownership.json')
     args = parser.parse_args()
     contract_path = args.contract.resolve()
     contract = json.loads(contract_path.read_text(encoding='utf-8'))
     cases = contract['cases']
+    if not isinstance(cases, list) or not cases:
+        raise ValueError('FIXED_STORAGE_CASES_REQUIRED')
     assert contract['schemaVersion'] == 1
     assert len({c['id'] for c in cases}) == len(cases)
     assert all(type(c['allocations']) is int and c['allocations'] >= 0
@@ -71,7 +75,7 @@ def main():
                ROOT / 'scripts/Invoke-CompletedArtifactCleanup.ps1', ROOT / 'scripts/ArtifactLifecycle.ps1']
     hashes = {str(p): digest(p) for p in inputs}  # Fail before creating outputs.
     args.output = args.output.resolve()
-    initialize_output(ROOT, args.output)
+    initialize_output(ROOT, args.output, reusable_directories=args.reusable_compiler_directory)
     args.output.mkdir(parents=True, exist_ok=False)
     record = {'schemaVersion': 1, 'status': 'running', 'completed': 0,
               'total': len(cases), 'inputHashes': hashes, 'cases': [],
@@ -184,7 +188,8 @@ def main():
         save()
     if record['status'] == 'passed':
         assert_output_shutdown(ROOT, args.output)
-        cleanup_output(ROOT, args.output, execute=not args.prepare_cleanup)
+        cleanup_output(ROOT, args.output, execute=not args.prepare_cleanup,
+                       reusable_directories=args.reusable_compiler_directory)
     return 0 if record['status'] == 'passed' else 1
 
 

@@ -34,19 +34,36 @@ function Get-ProbeInputFingerprint {
 try {
     $fixtureDirectory = Join-Path $temporaryRoot "tests\Sollang.ExampleTests\Fixtures"
     $sourceDirectory = Join-Path $temporaryRoot "compiler"
+    $adapterDirectory = Join-Path $temporaryRoot "selfhost/runtime"
+    $stdlibDirectory = Join-Path $temporaryRoot "stdlib"
     $artifactDirectory = Join-Path $temporaryRoot "artifacts"
-    New-Item -ItemType Directory -Force -Path $fixtureDirectory, $sourceDirectory, $artifactDirectory | Out-Null
+    New-Item -ItemType Directory -Force -Path $fixtureDirectory, $sourceDirectory, $adapterDirectory, $stdlibDirectory, $artifactDirectory | Out-Null
     $compilerSource = Join-Path $sourceDirectory "main.slg"
     $runtimeSource = Join-Path $sourceDirectory "runtime.slg"
+    $stdlibFirst = Join-Path $stdlibDirectory "a.slg"
+    $stdlibLast = Join-Path $stdlibDirectory "b.slg"
     [System.IO.File]::WriteAllText($compilerSource, "compiler")
     [System.IO.File]::WriteAllText($runtimeSource, "runtime")
+    [System.IO.File]::WriteAllText($stdlibLast, "stdlib-last")
+    [System.IO.File]::WriteAllText($stdlibFirst, "stdlib-first")
+    $windowsAdapters = @(foreach ($adapter in 'poll', 'processors') {
+        $path = Join-Path $adapterDirectory "windows_$adapter.slg"
+        [System.IO.File]::WriteAllText($path, "windows-$adapter")
+        $path
+    })
+    $linuxAdapters = @(foreach ($adapter in 'poll', 'processors') {
+        $path = Join-Path $adapterDirectory "linux_$adapter.slg"
+        [System.IO.File]::WriteAllText($path, "linux-$adapter")
+        $path
+    })
     [System.IO.File]::WriteAllText(
         (Join-Path $fixtureDirectory "selfhost-sollangc-driver.sources.txt"),
-        "compiler/main.slg`n")
+        "compiler/main.slg`nselfhost/runtime/windows_poll.slg`nselfhost/runtime/windows_processors.slg`n")
     [System.IO.File]::WriteAllText(
         (Join-Path $fixtureDirectory "selfhost-compiler-runtime.sources.txt"),
         "compiler/runtime.slg`n")
-    $sourcePaths = @($compilerSource, $runtimeSource)
+    $linuxSources = @($compilerSource) + $linuxAdapters + @($stdlibFirst, $stdlibLast)
+    $windowsSources = @($compilerSource) + $windowsAdapters + @($stdlibFirst, $stdlibLast)
 
     $stage2Path = Join-Path $artifactDirectory "selfhost-stage2-linux"
     $stage2LlvmPath = Join-Path $artifactDirectory "selfhost-stage2-linux.ll"
@@ -81,7 +98,7 @@ try {
         -ReceiptPath $stage3OutputReceiptPath
     [System.IO.File]::WriteAllText(
         $stage3InputReceiptPath,
-        (Get-ProbeInputFingerprint linux $stage2Path $sourcePaths))
+        (Get-ProbeInputFingerprint linux $stage2Path $linuxSources))
 
     & (Join-Path $PSScriptRoot "verify-selfhost-stage3-artifacts.ps1") `
         -Platform linux `
@@ -136,7 +153,7 @@ try {
         -ExecutablePath $stage2Path `
         -AdditionalArtifacts @{ object = $stage2ObjectPath } `
         -ReceiptPath $stage2OutputReceiptPath
-    [System.IO.File]::AppendAllText($runtimeSource, "-changed")
+    [System.IO.File]::AppendAllText($stdlibLast, "-changed")
     $sourceMutationRejected = $false
     try {
         & (Join-Path $PSScriptRoot "verify-selfhost-stage3-artifacts.ps1") `
@@ -150,7 +167,7 @@ try {
         throw "published Stage3 verifier accepted a stale ordered-source fingerprint"
     }
 
-    [System.IO.File]::WriteAllText($runtimeSource, "runtime")
+    [System.IO.File]::WriteAllText($stdlibLast, "stdlib-last")
     $windowsStage2Path = Join-Path $artifactDirectory "selfhost-stage2.exe"
     $windowsStage2LlvmPath = Join-Path $artifactDirectory "selfhost-stage2.ll"
     $windowsStage2BitcodePath = Join-Path $artifactDirectory "selfhost-stage2.bc"
@@ -178,7 +195,7 @@ try {
         -ReceiptPath $windowsOutputReceiptPath
     [System.IO.File]::WriteAllText(
         $windowsInputReceiptPath,
-        (Get-ProbeInputFingerprint windows $windowsStage2Path $sourcePaths))
+        (Get-ProbeInputFingerprint windows $windowsStage2Path $windowsSources))
     & (Join-Path $PSScriptRoot "verify-selfhost-stage3-artifacts.ps1") `
         -Platform windows `
         -Stage3Path $windowsStage3Path `

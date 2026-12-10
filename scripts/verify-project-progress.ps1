@@ -1,16 +1,48 @@
 [CmdletBinding()]
 param(
-    [string]$RepositoryRoot = (Split-Path -Parent $PSScriptRoot)
+    [string]$RepositoryRoot = (Split-Path -Parent $PSScriptRoot),
+    [switch]$ProjectionOnly
 )
 
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 
+function Assert-ProjectStageProgress {
+    param([object]$Rendered, [object[]]$DeclaredGates)
+
+    $renderedGates = @($Rendered.gates)
+    if ($DeclaredGates.Count -ne 2 -or $renderedGates.Count -ne 2 -or
+        $Rendered.scope -cne 'current-goal' -or
+        $Rendered.evidenceReference -cne 'scripts/contracts/active-goal-progress.json#/stageGates') {
+        throw 'PROJECT_STAGE_PROGRESS_SCOPE_INVALID'
+    }
+    for ($index = 0; $index -lt $DeclaredGates.Count; $index++) {
+        $expectedName = @('stage2', 'stage3')[$index]
+        $declared = $DeclaredGates[$index]
+        $projectedGate = $renderedGates[$index]
+        if ($declared.name -cne $expectedName -or
+            $declared.status -cnotin @('pending', 'running', 'complete') -or
+            $projectedGate.name -cne $declared.name -or $projectedGate.status -cne $declared.status) {
+            throw 'PROJECT_STAGE_PROGRESS_GATES_INVALID'
+        }
+    }
+    if ($DeclaredGates[1].status -cne 'pending' -and $DeclaredGates[0].status -cne 'complete') {
+        throw 'PROJECT_STAGE_PROGRESS_OUT_OF_ORDER'
+    }
+    $complete = @($DeclaredGates | Where-Object status -ceq 'complete').Count
+    if ($Rendered.total -ne $DeclaredGates.Count -or $Rendered.complete -ne $complete -or
+        $Rendered.completePercent -ne [Math]::Round(100.0 * $complete / $DeclaredGates.Count, 2)) {
+        throw 'PROJECT_STAGE_PROGRESS_COUNTS_INVALID'
+    }
+}
+
 $RepositoryRoot = [IO.Path]::GetFullPath($RepositoryRoot)
 $progress = & (Join-Path $RepositoryRoot 'scripts\show-project-progress.ps1') `
     -RepositoryRoot $RepositoryRoot -AsJson | ConvertFrom-Json
-& (Join-Path $PSScriptRoot 'verify-interpolation-semantic-parity.ps1') -RepositoryRoot $RepositoryRoot
-if (-not $?) { throw 'interpolation semantic parity mapping is invalid' }
+if (-not $ProjectionOnly) {
+    & (Join-Path $PSScriptRoot 'verify-interpolation-semantic-parity.ps1') -RepositoryRoot $RepositoryRoot
+    if (-not $?) { throw 'interpolation semantic parity mapping is invalid' }
+}
 $ledgerPath = Join-Path $RepositoryRoot 'scripts\contracts\stabilization-progress.json'
 $ledger = Get-Content -LiteralPath $ledgerPath -Raw | ConvertFrom-Json
 $compilerLedger = Get-Content -LiteralPath (Join-Path $RepositoryRoot 'scripts\contracts\compiler-defects.json') -Raw | ConvertFrom-Json
@@ -113,9 +145,8 @@ if ($progress.currentGoal.implementationParity.total -ne 7 -or
     $progress.currentGoal.implementationParity.complete -ne @($progress.currentGoal.implementationParity.phases | Where-Object aligned -ceq 'complete').Count) {
     throw 'structural parity progress must be derived from the seven implementation phases'
 }
-if ($progress.currentGoal.stages.total -ne 2 -or $progress.currentGoal.stages.complete -ne 0) {
-    throw 'current goal Stage2/Stage3 state must remain independently pending'
-}
+$activeGoalLedger = Get-Content -LiteralPath (Join-Path $RepositoryRoot 'scripts/contracts/active-goal-progress.json') -Raw | ConvertFrom-Json
+Assert-ProjectStageProgress $progress.currentGoal.stages @($activeGoalLedger.stageGates)
 $authoritativeCompilerTotal = @($compilerLedger.defects).Count
 $authoritativeCompilerClosed = @($compilerLedger.defects | Where-Object state -ceq 'closed').Count
 $authoritativeCompilerCandidate = @($compilerLedger.defects | Where-Object state -ceq 'candidate-fixed').Count
@@ -185,8 +216,27 @@ function Assert-ProjectFocusedGateProjection {
             throw 'PROJECT_C385_HISTORICAL_FOCUS_CHANGED'
         }
     }
+
+    $reportedFocused = @($CurrentGoal.focusedGates)
+    $declaredFocused = @($Ledger.focusedGates)
+    if ($reportedFocused.Count -ne $declaredFocused.Count) {
+        throw 'PROJECT_FOCUSED_GATE_LIST_INVALID'
+    }
+    for ($index = 0; $index -lt $declaredFocused.Count; $index++) {
+        # The producer validates statuses and per-case evidence. Check that the
+        # projection preserves every ledger row, including historical outcomes.
+        foreach ($field in @('name', 'status', 'completed', 'total', 'evidence')) {
+            $declared = $declaredFocused[$index].PSObject.Properties[$field]
+            $reported = $reportedFocused[$index].PSObject.Properties[$field]
+            if (($null -eq $declared) -xor ($null -eq $reported)) {
+                throw "PROJECT_FOCUSED_GATE_ROW_CHANGED: $($declaredFocused[$index].name) ($field)"
+            }
+            if ($null -ne $declared -and $declared.Value -cne $reported.Value) {
+                throw "PROJECT_FOCUSED_GATE_ROW_CHANGED: $($declaredFocused[$index].name) ($field)"
+            }
+        }
+    }
 }
-$activeGoalLedger = Get-Content -LiteralPath (Join-Path $RepositoryRoot 'scripts/contracts/active-goal-progress.json') -Raw | ConvertFrom-Json
 $focusedHistoryPath = [IO.Path]::GetFullPath($activeGoalLedger.focusedGateHistory, $RepositoryRoot)
 $focusedHistoryPrefix = [IO.Path]::TrimEndingDirectorySeparator($RepositoryRoot) + [IO.Path]::DirectorySeparatorChar
 if (-not $focusedHistoryPath.StartsWith($focusedHistoryPrefix, [StringComparison]::OrdinalIgnoreCase) -or
@@ -195,18 +245,6 @@ if (-not $focusedHistoryPath.StartsWith($focusedHistoryPrefix, [StringComparison
 }
 $focusedHistory = Get-Content -LiteralPath $focusedHistoryPath -Raw | ConvertFrom-Json
 Assert-ProjectFocusedGateProjection -CurrentGoal $progress.currentGoal -Ledger $activeGoalLedger -History $focusedHistory
-foreach ($gate in @($progress.currentGoal.focusedGates)) {
-    if ($gate.total -le 0 -or $gate.completed -lt 0 -or $gate.completed -gt $gate.total) {
-        throw "invalid current focused gate progress: $($gate.name)"
-    }
-    if ($gate.status -cnotin @('complete', 'stale-passed', 'active', 'pending', 'failed', 'stale-failed', 'blocked')) {
-        throw "unsupported current focused gate status: $($gate.name)"
-    }
-    if (($gate.status -cin @('complete', 'stale-passed')) -ne ($gate.completed -eq $gate.total)) {
-        throw "current focused gate completion status disagrees with its count: $($gate.name)"
-    }
-}
-
 Write-Host ("[project progress contract] PASS historical-focused {0}/33, timeout {1}/33, historical-stages {2}/2, current-stages {3}/2, collaboration {4}/3." -f `
     $progress.focused.passed,
     $progress.focused.timeout,

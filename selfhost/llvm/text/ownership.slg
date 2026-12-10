@@ -87,17 +87,6 @@ enumMatchOwnsSubject subjectIndex: Int, context: ref emitterContext.EmitContext,
     # Ordinary reads keep their existing named or borrowed cleanup authority.
     producer.kind == 5 and (producerIndex -> isAwaitSourceNode(context))
         -> if { true -> return }
-    producer.kind == 5 and producer.operand0 < 0 -> if {
-        producerIndex => functionIndex!
-        functionIndex! >= 0 and context.ir[functionIndex!].kind != 0
-            and context.ir[functionIndex!].kind != 11
-            -> while { context.ir[functionIndex!].parent => functionIndex! }
-        functionIndex! >= 0 -> if {
-            context -> parameterIndexForFunction(functionIndex!, producer.symbol) => parameterIndex
-            parameterIndex >= 0 and context.ir[parameterIndex].flags % 2 == 1
-                -> if { true -> return }
-        }
-    }
     producer.kind == 6
         or producer.kind == 18
         or producer.kind == 26
@@ -108,12 +97,82 @@ enumMatchOwnsSubject subjectIndex: Int, context: ref emitterContext.EmitContext,
         or (producer.kind == 9 and producer.opcode != -1)
 }
 
+enumMatchMoveParameter matchIndex: Int, context: ref emitterContext.EmitContext -> Int {
+    context.ir[matchIndex] => match
+    match.kind == 27 and match.operand0 >= 0 -> unless { -1 -> return }
+    context.ir[match.operand0] => subject
+    subject.kind == 5 and (subject.operand0 < 0 or context.ir[subject.operand0].kind == 10)
+        -> unless { -1 -> return }
+    match.parent => functionIndex!
+    functionIndex! >= 0 and context.ir[functionIndex!].kind != 0
+        and context.ir[functionIndex!].kind != 11
+        -> while { context.ir[functionIndex!].parent => functionIndex! }
+    functionIndex! >= 0 -> unless { -1 -> return }
+    context -> parameterIndexForFunction(functionIndex!, subject.symbol) => parameter
+    parameter >= 0 and context.ir[parameter].sourceModule == subject.sourceModule
+        and context.ir[parameter].flags % 2 == 1
+        -> if { parameter -> return }
+    -1
+}
+
+# A projected subject transfers its field, not the storage of its move parameter.
+projectedEnumMatchParameter matchIndex: Int, context: ref emitterContext.EmitContext, state: ref CoreEmitterState -> Int {
+    matchIndex >= 0 and matchIndex < (context.ir -> len)
+        -> unless { -1 -> return }
+    context.ir[matchIndex] => match
+    match.kind == 27 and match.operand0 >= 0 -> unless { -1 -> return }
+    context.ir[match.operand0] => field
+    field.kind == 13 and field.operand0 >= 0 and field.symbol >= 0
+        -> unless { -1 -> return }
+    context.ir[field.operand0] => root
+    root.kind == 5 and root.operand0 < 0 -> unless { -1 -> return }
+    match.parent => owner!
+    owner! >= 0 and context.ir[owner!].kind != 0 and context.ir[owner!].kind != 11
+        -> while { context.ir[owner!].parent => owner! }
+    owner! >= 0 and context.ir[owner!].kind == 0 and context.ir[owner!].flags / 8 % 2 == 0
+        -> unless { -1 -> return }
+    context -> parameterIndexForFunction(owner!, root.symbol) => parameterIndex
+    parameterIndex >= 0 -> unless { -1 -> return }
+    context.ir[parameterIndex] => parameter
+    parameter.sourceModule == root.sourceModule and parameter.flags % 2 == 1
+        and parameter.typeId == root.typeId and (parameter -> isNominalStructType)
+        and field.typeId >= 0 and (field.typeId -> semanticTypeOwns(context, state))
+        and (matchIndex -> enumMatchTransfersPayload(context, state))
+        -> if { parameterIndex -> return }
+    -1
+}
+
+projectedEnumMatchFields parameterIndex: Int, context: ref emitterContext.EmitContext, state: ref CoreEmitterState -> [Int; ~] {
+    [Int; ~] => fields!
+    parameterIndex >= 0 and context.ir[parameterIndex].kind == 10
+        -> unless { fields! -> return }
+    context.ir[parameterIndex] => parameter
+    parameter.flags % 2 == 1 and (parameter -> isNominalStructType)
+        and parameter.parent >= 0 -> unless { fields! -> return }
+    parameter.parent -> functionEnd(context, state) => end
+    parameter.parent + 1 => index!
+    index! < end -> while {
+        (index! -> projectedEnumMatchParameter(context, state)) == parameterIndex
+            -> if {
+                context.ir[context.ir[index!].operand0].symbol => field
+                false => seen!
+                fields! -> each previous { previous == field -> if { true => seen! } }
+                not seen! -> if { fields! -> push(field) }
+            }
+        index! + 1 => index!
+    }
+    fields!
+}
+
 # A named enum transfers its owner when an arm transfers the owned payload.
 # Pure inspection leaves the named owner responsible for scope cleanup.
 enumMatchOwnsPayload matchIndex: Int, context: ref emitterContext.EmitContext, state: ref CoreEmitterState -> Bool {
     context.ir[matchIndex] => match
     match.operand0 -> materializedEnumSubject(context, state) => subject
     (match.operand0 -> enumMatchOwnsSubject(context, state))
+        or (matchIndex -> projectedEnumMatchParameter(context, state) >= 0)
+        or ((matchIndex -> enumMatchMoveParameter(context)) >= 0
+        and (matchIndex -> enumMatchTransfersPayload(context, state)))
         or (subject.kind == 5 and subject.operand0 >= 0
         and (context.ir[subject.operand0].kind == 17
         or context.ir[subject.operand0].kind == 29)
@@ -685,8 +744,145 @@ writeCleanupValueName valueIndex: Int, parameterIndex: Int, functionIndex: Int, 
     parameterIndex >= 0 -> if {
         context -> writeParameterReference(functionIndex, context.ir[parameterIndex].symbol) => parameterWritten
     } else {
-        valueIndex -> bindingFixedStorageCopyTypeId(context) => bindingCopyType
-        bindingCopyType >= 0 -> if { "%v$(valueIndex -> valueNameId(state))_binding_copy" -> print } else { "%v$(valueIndex -> valueNameId(state))" -> print }
+        valueIndex -> aggregateValueIndex(context, state) => producer
+        producer -> bindingFixedStorageCopyTypeId(context) => bindingCopyType
+        bindingCopyType >= 0 -> if { "%v$(producer -> valueNameId(state))_binding_copy" -> print } else { "%v$(producer -> valueNameId(state))" -> print }
+    }
+}
+
+# Both explicit returns and Result propagation destroy still-owned move parameters.
+emitReturnParameterDrops ownerIndex: Int, edgeIndex: Int, operandIndex: Int, transferredSymbol: Int, context: ref emitterContext.EmitContext, state: ref CoreEmitterState -> Unit uses Console, Process {
+    context.ir[ownerIndex] => returnOwner
+    context.ir[edgeIndex] => edge
+    0 => returnParameterOrdinal!
+    context -> parameterIndexAtOrdinal(ownerIndex, returnParameterOrdinal!) => returnParameterIndex!
+    returnParameterIndex! >= 0 -> while {
+        context.ir[returnParameterIndex!] => returnParameter
+        returnParameter.flags % 2 == 1 and returnParameter.symbol != transferredSymbol
+            -> if {
+                operandIndex -> returnedValueConsumesMoveParameter(
+                returnParameterIndex!,
+                context,
+                state
+                ) => returnParameterTransferred!
+                ownerIndex + 1 => returnBindingTransferIndex!
+                returnBindingTransferIndex! < edgeIndex and not returnParameterTransferred!
+                    -> while {
+                        returnBindingTransferIndex! -> owningBindingTransfersParameterBeforeEdge(
+                        ownerIndex,
+                        returnParameter.symbol,
+                        edgeIndex,
+                        context,
+                        state
+                        ) -> if { true => returnParameterTransferred! }
+                        not returnParameterTransferred! -> if {
+                            returnBindingTransferIndex! -> resolvedCallTransfersParameterBeforeEdge(
+                            returnParameterIndex!, edgeIndex, context, state
+                            ) => returnParameterTransferred!
+                        }
+                        not returnParameterTransferred!
+                            and (returnBindingTransferIndex! -> enumMatchMoveParameter(context)) == returnParameterIndex!
+                            and (context.ir[returnBindingTransferIndex!].parent -> ownershipRegionContainsEdge(edgeIndex, context, state))
+                            and (context.ir[returnBindingTransferIndex!] -> sourceStart(context, state)) < (edge -> sourceStart(context, state))
+                            and (returnBindingTransferIndex! -> enumMatchTransfersPayload(context, state))
+                            -> if { true => returnParameterTransferred! }
+                        returnBindingTransferIndex! + 1 => returnBindingTransferIndex!
+                    }
+                ((returnParameterIndex! -> projectedEnumMatchFields(context, state)) -> len) > 0
+                    => returnParameterHasPartialMoves!
+                0 => returnParameterMoveIndex!
+                returnParameterMoveIndex! < (context.moves -> len)
+                    -> while {
+                        context.moves[returnParameterMoveIndex!] => returnParameterMove
+                        returnParameterMove.memberIr >= 0
+                            and returnParameterMove.sourceModule == returnParameter.sourceModule
+                            and returnParameterMove.symbol == returnParameter.symbol
+                            and ((returnParameterMove.regionIr -> ownershipRegionContainsEdge(edgeIndex, context, state))
+                            or (context.ir[ownerIndex].operand0 -> regionFullyMovesPlace(returnParameter.sourceModule, returnParameter.symbol, returnParameterMove.memberIr, returnParameter -> sourceStart(context, state), edge.astNode, edgeIndex, context, state)))
+                            -> if { true => returnParameterHasPartialMoves! }
+                        not returnParameterTransferred!
+                            and returnParameterMove.memberIr < 0
+                            and returnParameterMove.sourceModule == returnParameter.sourceModule
+                            and returnParameterMove.symbol == returnParameter.symbol
+                            and returnParameterMove.siteIr >= 0
+                            and returnParameterMove.siteIr < (context.ir -> len)
+                            and (returnParameterMove.regionIr -> ownershipRegionContainsEdge(edgeIndex, context, state))
+                            -> if {
+                                returnParameterMove.siteIr -> nearestAggregateTransferOwner(context, state) => aggregateOwner
+                                aggregateOwner >= 0 -> if {
+                                    context.ir[aggregateOwner] -> sourceNode(context, state) => aggregateSource
+                                    aggregateSource.start + aggregateSource.length <= (edge -> sourceStart(context, state))
+                                        -> if { true => returnParameterTransferred! }
+                                }
+                            }
+                        returnParameterMoveIndex! + 1 => returnParameterMoveIndex!
+                    }
+                returnParameter.typeId >= 0
+                    and (returnParameter.typeId -> semanticTypeOwns(context, state))
+                    and not returnParameterTransferred!
+                    and not returnParameterHasPartialMoves!
+                    -> if {
+                        returnParameterIndex! -> moveParameterNeedsPathOwnershipFlag(ownerIndex, context, state)
+                            => returnParameterHasPathOwnershipFlag
+                        returnParameterHasPathOwnershipFlag -> if {
+                            "  %return$(edgeIndex)_parameter$(returnParameterIndex!)_whole_arg_owned = load i1, ptr %arg$(returnParameterIndex!)_owned, align 1" -> println
+                            "  br i1 %return$(edgeIndex)_parameter$(returnParameterIndex!)_whole_arg_owned, label %return$(edgeIndex)_parameter$(returnParameterIndex!)_whole_arg_path, label %return$(edgeIndex)_parameter$(returnParameterIndex!)_whole_arg_done" -> println
+                            "return$(edgeIndex)_parameter$(returnParameterIndex!)_whole_arg_path:" -> println
+                        }
+                        returnParameterIndex! -> emitWholeParameterDrop(ownerIndex, edgeIndex, context, state)
+                        returnParameterHasPathOwnershipFlag -> if {
+                            "  br label %return$(edgeIndex)_parameter$(returnParameterIndex!)_whole_arg_done" -> println
+                            "return$(edgeIndex)_parameter$(returnParameterIndex!)_whole_arg_done:" -> println
+                        }
+                    }
+                returnParameterHasPartialMoves! and not returnParameterTransferred!
+                    and (returnParameter -> isNominalStructType)
+                    -> if {
+                        returnParameterIndex! -> moveParameterNeedsPathOwnershipFlag(ownerIndex, context, state)
+                            => returnParameterHasPathOwnershipFlag
+                        returnParameterHasPathOwnershipFlag -> if {
+                            "  %return$(edgeIndex)_parameter$(returnParameterIndex!)_partial_arg_owned = load i1, ptr %arg$(returnParameterIndex!)_owned, align 1" -> println
+                            "  br i1 %return$(edgeIndex)_parameter$(returnParameterIndex!)_partial_arg_owned, label %return$(edgeIndex)_parameter$(returnParameterIndex!)_partial_arg_path, label %return$(edgeIndex)_parameter$(returnParameterIndex!)_partial_arg_done" -> println
+                            "return$(edgeIndex)_parameter$(returnParameterIndex!)_partial_arg_path:" -> println
+                        }
+                        DropGlueRequest {
+                            typeId: returnParameter.typeId
+                            typeOrigin: returnParameter.typeOrigin
+                            typeModule: returnParameter.typeModule
+                            typeSymbol: returnParameter.typeSymbol
+                            valueKind: 1
+                            valueIndex: -1
+                            nameRoot: edgeIndex * 1000 + returnParameterIndex!
+                            pathCode: 0
+                            bindingIndex: returnParameterIndex!
+                            regionIndex: returnOwner.operand0
+                            beforeAst: edge.astNode
+                            parentTask: -1
+                            fieldOrdinal: -1
+                            hasPartialMoves: true
+                        } -> emitDropGlue(edgeIndex, context, state)
+                        returnParameterHasPathOwnershipFlag -> if {
+                            "  br label %return$(edgeIndex)_parameter$(returnParameterIndex!)_partial_arg_done" -> println
+                            "return$(edgeIndex)_parameter$(returnParameterIndex!)_partial_arg_done:" -> println
+                        }
+                    }
+                returnParameter.typeId < 0 and (returnParameter.typeOrigin == 13 or returnParameter.typeOrigin == 14) and not returnParameterTransferred!
+                    -> if {
+                        "  %return$(edgeIndex)_parameter$(returnParameterIndex!)_drop_arg = extractvalue %sollang.array.i32 " -> print
+                        context -> writeParameterReference(ownerIndex, returnParameter.symbol) => returnArrayParameterWritten
+                        ", 0" -> println
+                        "  call void @sollang_free(ptr %return$(edgeIndex)_parameter$(returnParameterIndex!)_drop_arg)" -> println
+                    }
+                returnParameter.typeId < 0 and returnParameter.typeOrigin == 15 and not returnParameterTransferred!
+                    -> if {
+                        "  %return$(edgeIndex)_parameter$(returnParameterIndex!)_drop_arg_keys = extractvalue %sollang.int_dictionary " -> print
+                        context -> writeParameterReference(ownerIndex, returnParameter.symbol) => returnDictionaryParameterWritten
+                        ", 0" -> println
+                        "  call void @sollang_free(ptr %return$(edgeIndex)_parameter$(returnParameterIndex!)_drop_arg_keys)" -> println
+                    }
+            }
+        returnParameterOrdinal! + 1 => returnParameterOrdinal!
+        context -> parameterIndexAtOrdinal(ownerIndex, returnParameterOrdinal!) => returnParameterIndex!
     }
 }
 
@@ -723,10 +919,17 @@ resolvedCallTransfersParameterBeforeEdge callIndex: Int, parameterIndex: Int, ed
     false => transferred!
     context.ir[callIndex] => call
     call.parent => callRegion!
-    callRegion! >= 0 and context.ir[callRegion!].kind == 17
-        -> while {
-            context.ir[callRegion!].parent => callRegion!
-        }
+    callIndex => value!
+    true => findingRegion!
+    callRegion! >= 0 and findingRegion! -> while {
+        context.ir[callRegion!] => wrapper
+        wrapper.kind == 17
+            or (wrapper.kind == 30 and wrapper.operand0 == value! and (wrapper -> sourceNode(context, state)).kind == 82)
+            -> if {
+                callRegion! => value!
+                wrapper.parent => callRegion!
+            } else { false => findingRegion! }
+    }
     call.kind == 6 and call.targetModule >= 0 and call.symbol >= 0
         and callRegion! >= 0
         and (context.ir[callRegion!].kind == 1 or context.ir[callRegion!].kind == 19)
@@ -1360,10 +1563,7 @@ sourceInterpolations node: typedIr.TypedIrNode, context: ref emitterContext.Emit
 }
 emitDropValueName request: DropGlueRequest, context: ref emitterContext.EmitContext, state: ref CoreEmitterState -> Unit uses Console {
     request.valueKind == 0 -> if {
-        request.valueIndex -> bindingFixedStorageCopyTypeId(context) => bindingCopyType
-        bindingCopyType >= 0 -> if {
-            "%v$(request.valueIndex -> valueNameId(state))_binding_copy" -> print
-        } else { "%v$(request.valueIndex -> valueNameId(state))" -> print }
+        request.valueIndex -> writeCleanupValueName(-1, -1, context, state)
     } else {
         request.valueKind == 1 -> if {
             context.ir[request.regionIndex].parent => dropParameterOwner!
@@ -1802,7 +2002,11 @@ interpolationTransferMatchesDropPath transfer: typedIr.InterpolationPayloadTrans
 }
 
 emitDropGlue request: DropGlueRequest, edgeNodeIndex: Int, context: ref emitterContext.EmitContext, state: ref CoreEmitterState -> Unit uses Console, Process {
+    request.valueIndex -> isFrameBackedLocalRecord(context, state)
+        -> if { return }
     request => rootRequest!
+    request.bindingIndex -> projectedEnumMatchFields(context, state) => projectedFields
+    (projectedFields -> len) > 0 -> if { true => rootRequest!.hasPartialMoves }
     context.interpolationPayloadTransfers -> each transfer {
         transfer.bindingIr == request.bindingIndex and transfer.fieldDepth > 0
             -> if { true => rootRequest!.hasPartialMoves }
@@ -1968,8 +2172,20 @@ emitDropGlue request: DropGlueRequest, edgeNodeIndex: Int, context: ref emitterC
             dropTask -> emitDropPathName(context, state)
             "_fixed_data)" -> println
         }
+        false => projectedFieldGuard!
+        dropTask.parentTask == 0 and not dropTaskMoved!
+            -> if {
+                projectedFields -> each field {
+                    field == dropTask.fieldOrdinal -> if { true => projectedFieldGuard! }
+                }
+            }
+        projectedFieldGuard! -> if {
+            "  %dropg$(dropTask.nameRoot)_field$(dropTask.fieldOrdinal)_live = load i1, ptr %arg$(dropTask.bindingIndex)_field$(dropTask.fieldOrdinal)_owned, align 1" -> println
+            "  br i1 %dropg$(dropTask.nameRoot)_field$(dropTask.fieldOrdinal)_live, label %dropg$(dropTask.nameRoot)_field$(dropTask.fieldOrdinal)_drop, label %dropg$(dropTask.nameRoot)_field$(dropTask.fieldOrdinal)_done" -> println
+            "dropg$(dropTask.nameRoot)_field$(dropTask.fieldOrdinal)_drop:" -> println
+        }
         not (dropTask.valueIndex -> isPlannedContainerPayload(context, state))
-            and not dropTaskMoved! and not dropTaskIsFixedField and dropTask.typeId >= 0 and (not dropTask.hasPartialMoves or (dropTask.fieldOrdinal >= 0 and context.types[dropTask.typeId].kind != 1)) and (dropTask.typeId -> semanticTypeOwns(context, state)) and not (dropTask -> knownBorrowedSourceTextDrop(context))
+            and not dropTaskMoved! and not dropTaskIsFixedField and dropTask.typeId >= 0 and (projectedFieldGuard! or not dropTask.hasPartialMoves or (dropTask.fieldOrdinal >= 0 and context.types[dropTask.typeId].kind != 1)) and (dropTask.typeId -> semanticTypeOwns(context, state)) and not (dropTask -> knownBorrowedSourceTextDrop(context))
             -> if {
                 false => dropTaskNeedsFixedReload!
                 false => dropTaskHasInlineArrayAbi!
@@ -2042,7 +2258,43 @@ emitDropGlue request: DropGlueRequest, edgeNodeIndex: Int, context: ref emitterC
                                 dropTask -> emitDropPathName(context, state)
                                 "_keys)" -> println
                             } else {
-                                not dropTaskMoved! and (dropTask.typeOrigin == 0 or dropTask.typeOrigin == 2)
+                                dropTask.typeId >= 0 and dropTask.typeId < (context.types -> len)
+                                    and context.types[dropTask.typeId].kind == 10 => dropTaskIsProduct
+                                not dropTaskMoved! and dropTaskIsProduct
+                                    and (dropTask.typeId -> directCopyableFixedStructType(context))
+                                    -> if {
+                                        context.fields -> each field {
+                                            field.status == 0 and field.ownerType == dropTask.typeId
+                                                and (field.fieldType -> fixedStructCopyState(0, context)) == 1
+                                                -> if {
+                                                    context.types[field.fieldType] => fieldType
+                                                    dropTasks! -> len => dropFieldPath
+                                                    "  %dropg$(dropTask.nameRoot)_p$dropFieldPath = extractvalue " -> print
+                                                    dropTask.typeId -> writeSemanticTypeId(context, state)
+                                                    " " -> print
+                                                    dropTask -> emitDropValueName(context, state)
+                                                    ", $(field.ordinal)" -> println
+                                                    dropTasks! -> push(DropGlueRequest {
+                                                        typeId: field.fieldType
+                                                        typeOrigin: fieldType.kind == 1 -> if { fieldType.origin } else { -1 }
+                                                        typeModule: fieldType.module
+                                                        typeSymbol: fieldType.symbol
+                                                        valueKind: 2
+                                                        valueIndex: -1
+                                                        nameRoot: dropTask.nameRoot
+                                                        pathCode: dropFieldPath
+                                                        bindingIndex: dropTask.bindingIndex
+                                                        regionIndex: dropTask.regionIndex
+                                                        beforeAst: dropTask.beforeAst
+                                                        parentTask: dropTaskIndex!
+                                                        fieldOrdinal: field.ordinal
+                                                        hasPartialMoves: dropTask.hasPartialMoves
+                                                    })
+                                                }
+                                        }
+                                    }
+                                not dropTaskMoved! and not dropTaskIsProduct
+                                    and (dropTask.typeOrigin == 0 or dropTask.typeOrigin == 2)
                                     -> if {
                                         context.ranges[dropTask.typeModule] => dropStructRange
                                         0 => dropFieldOrdinal!
@@ -2138,15 +2390,21 @@ emitDropGlue request: DropGlueRequest, edgeNodeIndex: Int, context: ref emitterC
                             }
                     }
             }
+        projectedFieldGuard! -> if {
+            "  br label %dropg$(dropTask.nameRoot)_field$(dropTask.fieldOrdinal)_done" -> println
+            "dropg$(dropTask.nameRoot)_field$(dropTask.fieldOrdinal)_done:" -> println
+        }
         dropTaskIndex! + 1 => dropTaskIndex!
     }
 }
 
-# Each move has one completion boundary. Value wrappers do not own transfers;
-# calls and constructors do, with a direct enum member assignment completing
-# at its destination store. Outer aggregates must not repeat an inner transfer.
+# Each move has one completion boundary. A direct binding move completes at
+# that binding. Value wrappers leave the boundary to their inner consumer, and
+# a direct enum member assignment completes at its destination store.
 nearestCompletedTransferOwner siteIndex: Int, context: ref emitterContext.EmitContext, state: ref CoreEmitterState -> Int {
     siteIndex -> isAwaitSourceNode(context)
+        -> if { siteIndex -> return }
+    siteIndex >= 0 and context.ir[siteIndex].kind == 17
         -> if { siteIndex -> return }
     siteIndex => ancestor!
     -1 => owner!

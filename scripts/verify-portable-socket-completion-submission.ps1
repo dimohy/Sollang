@@ -7,8 +7,9 @@ param(
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot -Parent
 . (Join-Path $PSScriptRoot 'verification-process.ps1')
-$compilerPath = [IO.Path]::GetFullPath((Join-Path $root $Compiler))
-$output = [IO.Path]::GetFullPath((Join-Path $root $OutputDirectory))
+. (Join-Path $PSScriptRoot 'verification-compiler-build.ps1')
+$compilerPath = [IO.Path]::GetFullPath($Compiler, $root)
+$output = [IO.Path]::GetFullPath($OutputDirectory, $root)
 $contractPath = Join-Path $root 'scripts/contracts/portable-socket-completion-submission.json'
 $contractSchemaPath = Join-Path $root 'scripts/contracts/portable-socket-completion-submission.schema.json'
 $resultSchemaPath = Join-Path $root 'scripts/contracts/portable-socket-completion-submission-result.schema.json'
@@ -21,6 +22,9 @@ $pendingFixture = Join-Path $root $contract.pendingFixture
 $pendingExpectedPath = Join-Path $root $contract.pendingExpected
 $inputs = @(
     $PSCommandPath,
+    (Join-Path $root 'scripts/verification-process.ps1'),
+    (Join-Path $root 'scripts/verification-compiler-build.ps1'),
+    (Join-Path $root 'scripts/contracts/verification-compiler-build.json'),
     (Join-Path $root 'scripts/format-authoritative-slg.ps1'),
     (Join-Path $root 'scripts/verify-llvm-direct-call-closure.ps1'),
     $contractPath,
@@ -53,10 +57,10 @@ foreach ($path in $inputs) {
 $compilerSha = (Get-FileHash $compilerPath -Algorithm SHA256).Hash
 if ($compilerSha -cne $ExpectedCompilerSha256.ToUpperInvariant()) { throw "compiler hash mismatch: expected=$ExpectedCompilerSha256 actual=$compilerSha" }
 $exe = Join-Path $output 'socket-completion-submission.exe'
-$llvm = [IO.Path]::ChangeExtension($exe, '.ll')
+$llvm = $exe + '.ll'
 $bitcode = [IO.Path]::ChangeExtension($exe, '.bc')
 $pendingExe = Join-Path $output 'socket-completion-pending-wake.exe'
-$pendingLlvm = [IO.Path]::ChangeExtension($pendingExe, '.ll')
+$pendingLlvm = $pendingExe + '.ll'
 $pendingBitcode = [IO.Path]::ChangeExtension($pendingExe, '.bc')
 $resultPath = Join-Path $output 'result.json'
 foreach ($artifact in @($exe, $llvm, $bitcode, $pendingExe, $pendingLlvm, $pendingBitcode, $resultPath)) {
@@ -66,23 +70,20 @@ New-Item -ItemType Directory -Force -Path $output | Out-Null
 $formatExitCode = 0
 foreach ($formatSource in @($fixture, $pendingFixture, (Join-Path $root 'stdlib/std/net/socket.slg'), (Join-Path $root 'stdlib/sys/runtime/socket.slg'))) {
     $format = Invoke-VerificationProcessCapture -FilePath 'pwsh' -ArgumentList @(
-        '-NoProfile', '-File', (Join-Path $root 'scripts/format-authoritative-slg.ps1'), '-Check', '-Source', $formatSource
+        '-NoProfile', '-File', (Join-Path $root 'scripts/format-authoritative-slg.ps1'),
+        '-Compiler', $compilerPath, '-Check', '-Source', $formatSource
     ) -WorkingDirectory $root -Description "portable socket completion format $formatSource" -TimeoutMilliseconds 120000
     if ($format.ExitCode -ne 0) { throw "authoritative format failed for $formatSource`:`n$($format.Stderr)$($format.Stdout)" }
 }
-$compile = Invoke-VerificationProcessCapture -FilePath 'dotnet' -ArgumentList @(
-    $compilerPath, 'build', $fixture, '-o', $exe, '--target', 'windows-x64',
-    '--llvm', (Join-Path $root '.tools/llvm-22.1.8'), '-O0', '--keep-temps'
-) -WorkingDirectory $root -Description 'portable socket completion compile' -TimeoutMilliseconds 120000
+$compile = Invoke-VerificationCompilerBuild -Compiler $compilerPath -Source $fixture -Output $exe `
+    -Target 'windows-x64' -WorkingDirectory $root -Description 'portable socket completion compile'
 if ($compile.ExitCode -ne 0) { throw "focused compile failed:`n$($compile.Stderr)$($compile.Stdout)" }
 $compileDiagnostics = $compile.Stderr + $compile.Stdout
 $warningCount = ([regex]::Matches($compileDiagnostics, '(?im)^.*\bwarning\b.*$')).Count
 $noteCount = ([regex]::Matches($compileDiagnostics, '(?im)^.*\bnote\b.*$')).Count
 if ($warningCount -ne 0 -or $noteCount -ne 0) { throw "focused compile emitted warning/note diagnostics: warnings=$warningCount notes=$noteCount" }
-$pendingCompile = Invoke-VerificationProcessCapture -FilePath 'dotnet' -ArgumentList @(
-    $compilerPath, 'build', $pendingFixture, '-o', $pendingExe, '--target', 'windows-x64',
-    '--llvm', (Join-Path $root '.tools/llvm-22.1.8'), '-O0', '--keep-temps'
-) -WorkingDirectory $root -Description 'portable socket pending wake compile' -TimeoutMilliseconds 120000
+$pendingCompile = Invoke-VerificationCompilerBuild -Compiler $compilerPath -Source $pendingFixture -Output $pendingExe `
+    -Target 'windows-x64' -WorkingDirectory $root -Description 'portable socket pending wake compile'
 if ($pendingCompile.ExitCode -ne 0) { throw "pending wake compile failed:`n$($pendingCompile.Stderr)$($pendingCompile.Stdout)" }
 $pendingDiagnostics = $pendingCompile.Stderr + $pendingCompile.Stdout
 if ($pendingDiagnostics -match '(?im)^.*\b(warning|note)\b.*$') { throw 'pending wake compile emitted warning/note diagnostics' }

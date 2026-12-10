@@ -39,15 +39,19 @@ class SourcePhaseContextTests(unittest.TestCase):
     def sources(self):
         return module.source_sets(self.root, self.phase, self.inventory)
 
-    def build(self, side="selfhost"):
-        binary = self.root / ("compiler.exe" if side == "selfhost" else "compiler.dll")
+    def build(self, side="selfhost", artifact_root=None):
+        artifact_root = self.root if artifact_root is None else artifact_root
+        binary = artifact_root / ("compiler.exe" if side == "selfhost" else "compiler.dll")
         binary.write_bytes(b"compiler")
         expected = self.sources()[1][side]
-        birth_path = self.root / "birth.json"
+        birth_path = artifact_root / "birth.json"
         birth_path.write_text(json.dumps({"status": "passed", "inputsStable": True, "processesStopped": True,
             "inputHashes": {str(self.root / name): digest for name, digest in expected.items()},
             "generatedOutputHashes": {str(binary): module.authority.file_hash(binary)}}))
-        birth = {"path": "birth.json", "sha256": module.authority.file_hash(birth_path)}
+        def evidence_path(path):
+            return path.name if artifact_root == self.root else str(path)
+
+        birth = {"path": evidence_path(birth_path), "sha256": module.authority.file_hash(birth_path)}
         return {"status": "passed", "phase": self.phase, "compilerSide": side,
                 "inputStable": True, "exitCode": 0, "canceled": False,
                 "failureIds": [], "orphanProcessIds": [], "completed": 1, "total": 1,
@@ -55,7 +59,7 @@ class SourcePhaseContextTests(unittest.TestCase):
                 "actualBuildRecord": birth,
                 "sourceProvenance": {name: {"method": "direct-build-input", "record": birth,
                     "inputKey": str(self.root / name)} for name in expected},
-                "binary": {"path": binary.name, "sha256": module.authority.file_hash(binary)}}
+                "binary": {"path": evidence_path(binary), "sha256": module.authority.file_hash(binary)}}
 
     def test_primary_and_supporting_sources_are_both_pinned(self):
         primary, expanded = self.sources()
@@ -115,6 +119,21 @@ class SourcePhaseContextTests(unittest.TestCase):
         with self.assertRaises(module.authority.PhaseClosureError):
             module.validate_build(self.root, self.phase, "selfhost", build, self.sources()[1]["selfhost"])
 
+    def test_compiler_in_configured_external_artifact_root(self):
+        with tempfile.TemporaryDirectory() as other:
+            local_app_data = Path(other).resolve()
+            artifacts = local_app_data / "Sollang" / "build"
+            artifacts.mkdir(parents=True)
+            outside = local_app_data / "unowned"
+            outside.mkdir()
+            expected = self.sources()[1]["managed"]
+            owned = self.build("managed", artifacts)
+            unowned = self.build("managed", outside)
+            with patch.dict("os.environ", {"LOCALAPPDATA": str(local_app_data)}):
+                module.validate_build(self.root, self.phase, "managed", owned, expected)
+                with self.assertRaisesRegex(module.authority.PhaseClosureError, "outside|leaves"):
+                    module.validate_build(self.root, self.phase, "managed", unowned, expected)
+
     def test_wrong_build_phase_or_side_rejected(self):
         for field, value in (("phase", "ownership"), ("compilerSide", "managed")):
             build = self.build()
@@ -167,6 +186,58 @@ class SourcePhaseContextTests(unittest.TestCase):
         del build["sourceProvenance"][self.files[3]]
         with self.assertRaises(module.authority.PhaseClosureError):
             module.validate_build(self.root, self.phase, "selfhost", build, self.sources()[1]["selfhost"])
+
+    def write_evidence(self, name, value):
+        path = self.root / name
+        path.write_text(json.dumps(value), encoding="utf-8")
+        return {"path": name, "sha256": module.authority.file_hash(path)}
+
+    def test_managed_msbuild_receipt_requires_closed_original_execution(self):
+        build = self.build("managed")
+        expected = self.sources()[1]["managed"]
+        execution = {"status": "passed", "exit": 0, "command": ["dotnet", "build"], "processesStopped": True}
+        build["birthEvidence"] = {"kind": "managed-msbuild", "execution": self.write_evidence("capture.json", execution)}
+        birth = {"status": "passed", "inputsStable": True, "processesStopped": True, "exitCode": 0,
+                 "inputHashes": expected, "execution": str(self.root / "capture.json"),
+                 "managedDll": str(self.root / "compiler.dll"), "managedCompilerDllSha256": build["binary"]["sha256"]}
+        birth_ref = self.write_evidence("birth.json", birth)
+        build["actualBuildRecord"] = birth_ref
+        build["sourceProvenance"] = {name: {"method": "direct-build-input", "record": birth_ref, "inputKey": name}
+                                     for name in expected}
+        module.validate_build(self.root, self.phase, "managed", build, expected)
+
+        execution["processesStopped"] = False
+        build["birthEvidence"]["execution"] = self.write_evidence("capture.json", execution)
+        with self.assertRaisesRegex(module.authority.PhaseClosureError, "execution not closed"):
+            module.validate_build(self.root, self.phase, "managed", build, expected)
+
+    def test_focused_selfhost_receipt_requires_matching_shutdown_evidence(self):
+        build = self.build()
+        expected = self.sources()[1]["selfhost"]
+        binary = self.root / "compiler.exe"
+        hashes = {str(self.root / name): digest for name, digest in expected.items()}
+        birth = {"status": "passed", "inputsStable": True, "inputHashesStart": hashes, "inputHashesEnd": hashes,
+                 "inputFingerprint": "same", "finalInputFingerprint": "same", "failure": None, "failureId": None,
+                 "steps": dict.fromkeys(("semanticPreflight", "build", "llvmAs", "v004", "parallelCallbacks"), 0),
+                 "compilerSha256": build["binary"]["sha256"],
+                 "generatedArtifactHashes": [{"path": str(binary), "sha256": build["binary"]["sha256"],
+                                              "bytes": binary.stat().st_size}]}
+        birth_ref = self.write_evidence("birth.json", birth)
+        build["actualBuildRecord"] = birth_ref
+        for item in build["sourceProvenance"].values():
+            item["record"] = birth_ref
+        disposition = {"output": str(self.root), "disposition": "verified-complete", "recordStatus": "passed"}
+        plan = {"completionRecords": [{**disposition, "path": str(self.root / "birth.json"), "sha256": birth_ref["sha256"]}]}
+        receipt = {"status": "completed", "completionDispositions": [disposition]}
+        build["birthEvidence"] = {"kind": "focused-selfhost",
+                                  "cleanupPlan": self.write_evidence("artifact-cleanup-plan.json", plan),
+                                  "cleanupExecution": self.write_evidence("artifact-cleanup-plan.json.execution.json", receipt)}
+        module.validate_build(self.root, self.phase, "selfhost", build, expected)
+
+        plan["completionRecords"][0]["sha256"] = "0" * 64
+        build["birthEvidence"]["cleanupPlan"] = self.write_evidence("artifact-cleanup-plan.json", plan)
+        with self.assertRaisesRegex(module.authority.PhaseClosureError, "shutdown not verified"):
+            module.validate_build(self.root, self.phase, "selfhost", build, expected)
 
     def test_runtime_fixture_is_pinned_and_changed_content_rejected(self):
         path = self.root / "catalog.json"

@@ -1,21 +1,130 @@
 namespace sollang.compiler.llvm.emitter.com_runtime
 
-guidHexNibble value: UInt8 -> UInt64 {
+import sollang.compiler.syntax as syntax
+import sollang.compiler.syntax.unicode_identifier as unicode
+
+guidHexDigit value: UInt8 -> Int {
     value -> when {
-        '0'..'9' { UInt64(value - '0') }
-        'A'..'F' { UInt64(value - 'A') + 10 }
-        else { UInt64(value - 'a') + 10 }
+        '0'..'9' { Int(value - '0') }
+        'A'..'F' { Int(value - 'A') + 10 }
+        'a'..'f' { Int(value - 'a') + 10 }
+        else { -1 }
     }
 }
 
-public guidPart source: Text, start: UIntSize, offset: UIntSize, digits: UIntSize -> UInt64 {
+guidHexNumber bytes: ref [UInt8; ~], start: Int, end: Int, maximum: UInt64 -> Option<UInt64> {
+    start >= end -> if { Option<UInt64>.None -> return }
     UInt64(0) => value!
-    UIntSize(0) => digit!
-    digit! < digits -> while {
-        value! * 16 + (source -> byte(start + offset + digit!) -> guidHexNibble) => value!
-        digit! + 1 => digit!
+    start => index!
+    index! < end -> while {
+        bytes[index!] -> guidHexDigit => digit
+        digit < 0 or value! > maximum / 16
+            -> if { Option<UInt64>.None -> return }
+        value! * 16 + UInt64(digit) => value!
+        value! > maximum -> if { Option<UInt64>.None -> return }
+        index! + 1 => index!
     }
-    value!
+    Option<UInt64>.Some(value!)
+}
+
+guidDashBefore field: Int -> Bool => field == 1 or field == 2 or field == 3 or field == 5
+
+guidPartMaximum field: Int -> UInt64 {
+    field == 0 -> if { 4294967295 -> return }
+    field < 3 -> if { 65535 -> return }
+    255
+}
+
+parseFlatGuid bytes: ref [UInt8; ~], start: Int, end: Int, dashed: Bool -> Option<[UInt64; 11]> {
+    [UInt64(0); 11] => fields!
+    start => cursor!
+    0 => index!
+    index! < 11 -> while {
+        dashed and (index! -> guidDashBefore) -> if {
+            bytes[cursor!] != '-' -> if { Option<[UInt64; 11]>.None -> return }
+            cursor! + 1 => cursor!
+        }
+        index! == 0 -> if { 8 } else { index! < 3 -> if { 4 } else { 2 } } => width
+        cursor! + width > end -> if { Option<[UInt64; 11]>.None -> return }
+        bytes -> guidHexNumber(cursor!, cursor! + width, index! -> guidPartMaximum) -> when {
+            Some(value) { value => fields![index!] }
+            None { Option<[UInt64; 11]>.None -> return }
+        }
+        cursor! + width => cursor!
+        index! + 1 => index!
+    }
+    Option<[UInt64; 11]>.Some(fields!)
+}
+
+parseInitializerGuid bytes: ref [UInt8; ~], start: Int, end: Int -> Option<[UInt64; 11]> {
+    [UInt8; ~] => compact!
+    start => sourceIndex!
+    sourceIndex! < end -> while {
+        bytes[sourceIndex!] != ' ' -> if { compact! -> push(bytes[sourceIndex!]) }
+        sourceIndex! + 1 => sourceIndex!
+    }
+    compact! -> len => size
+    size < 2 or compact![0] != '{' -> if { Option<[UInt64; 11]>.None -> return }
+        [UInt64(0); 11] => fields!
+        1 => cursor!
+        0 => index!
+        index! < 11 -> while {
+            index! == 3 -> if {
+                cursor! >= size or compact![cursor!] != '{' -> if { Option<[UInt64; 11]>.None -> return }
+                    cursor! + 1 => cursor!
+                }
+                cursor! + 2 >= size or compact![cursor!] != '0' or (compact![cursor! + 1] != 'x' and compact![cursor! + 1] != 'X')
+                    -> if { Option<[UInt64; 11]>.None -> return }
+                cursor! + 2 => digitStart
+                digitStart => cursor!
+                cursor! < size and (compact![cursor!] -> guidHexDigit) >= 0
+                    -> while { cursor! + 1 => cursor! }
+                compact! -> guidHexNumber(digitStart, cursor!, index! -> guidPartMaximum) -> when {
+                    Some(value) { value => fields![index!] }
+                    None { Option<[UInt64; 11]>.None -> return }
+                }
+                cursor! >= size or (index! == 10 and compact![cursor!] != '}') or (index! < 10 and compact![cursor!] != ',')
+                -> if { Option<[UInt64; 11]>.None -> return }
+            cursor! + 1 => cursor!
+            index! + 1 => index!
+        }
+        cursor! != size - 1 or compact![cursor!] != '}'
+        -> if { Option<[UInt64; 11]>.None -> return }
+    Option<[UInt64; 11]>.Some(fields!)
+}
+
+public guidTokenParts source: Text, token: syntax.SyntaxToken -> Option<[UInt64; 11]> {
+    source -> syntax.rawStringTokenLayout(token) => layout
+    [UInt8; ~] => bytes!
+    layout.contentStart => offset!
+    offset! < layout.contentEnd -> while {
+        source -> unicode.whitespaceWidth(offset!, layout.contentEnd) => width
+        width > 0 -> if {
+            bytes! -> push(' ')
+            offset! + width => offset!
+        } else {
+            source -> byte(offset!) => current
+            not layout.raw and current == 92 and offset! + 1 < layout.contentEnd
+                and ((source -> byte(offset! + 1)) == 'n' or (source -> byte(offset! + 1)) == 'r' or (source -> byte(offset! + 1)) == 't')
+                -> if {
+                    bytes! -> push(' ')
+                    offset! + 2 => offset!
+                } else {
+                    bytes! -> push(current)
+                    offset! + 1 => offset!
+                }
+        }
+    }
+    0 => start!
+    bytes! -> len => end!
+    start! < end! and bytes![start!] == ' ' -> while { start! + 1 => start! }
+    start! < end! and bytes![end! - 1] == ' ' -> while { end! - 1 => end! }
+    end! - start! == 32 -> if { bytes! -> parseFlatGuid(start!, end!, false) -> return }
+    end! - start! == 36 -> if { bytes! -> parseFlatGuid(start!, end!, true) -> return }
+    end! - start! == 38
+        and ((bytes![start!] == '{' and bytes![end! - 1] == '}') or (bytes![start!] == '(' and bytes![end! - 1] == ')'))
+        -> if { bytes! -> parseFlatGuid(start! + 1, end! - 1, true) -> return }
+    bytes! -> parseInitializerGuid(start!, end!)
 }
 
 public emitWindowsComRuntime includeLoaderDeclarations: Bool -> Unit uses Console {

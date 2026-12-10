@@ -3,24 +3,24 @@ import sollang.compiler.semantic.type_ids as typeIds
 
 main {
     [
-        """
-        namespace sample.model
+    """
+    namespace sample.model
 
-        public struct Point {
-            public data: [Int; ~]
-            public flag: Bool
-            public count: Int64
-        }
+    public struct Point {
+        public data: [Int; ~]
+        public flag: Bool
+        public count: Int64
+    }
 
-        """,
-        """
-        namespace app.main
-        import sample.model as model
+    """,
+    """
+    namespace app.main
+    import sample.model as model
 
-        keep value: Result<[model.Point; ~], {Text: box model.Point}> -> Result<[model.Point; ~], {Text: box model.Point}> => value
+    keep value: Result<[model.Point; ~], {Text: box model.Point}> -> Result<[model.Point; ~], {Text: box model.Point}> => value
 
-        main { }
-        """; ~
+    main { }
+    """; ~
     ] => sources
 
     sources -> typeIds.resolve => semantic
@@ -56,18 +56,18 @@ main {
     x64Request -> llvm.layoutsFor => x64
     wasmRequest -> llvm.layoutsFor => wasm
     0 => packetLayouts!
-    (x64.statuses[fixedTypeId] == 0 and x64.sizes[fixedTypeId] == 6 and x64.aligns[fixedTypeId] == 2 and wasm.sizes[fixedTypeId] == 6 and wasm.aligns[fixedTypeId] == 2)
+    x64.statuses[fixedTypeId] == 0 and x64.sizes[fixedTypeId] == 6 and x64.aligns[fixedTypeId] == 2 and wasm.sizes[fixedTypeId] == 6 and wasm.aligns[fixedTypeId] == 2
         -> if { 1 } else { 0 } => fixedLayouts
     0 => typeIndex!
     typeIndex! < (semantic.types -> len) -> while {
         semantic.types[typeIndex!] => current
-        (current.kind == 1 and (current.origin == 0 or current.origin == 2))
+        current.kind == 1 and (current.origin == 0 or current.origin == 2)
             -> if {
-            (x64.sizes[typeIndex!] == 40 and x64.aligns[typeIndex!] == 8 and wasm.sizes[typeIndex!] == 40 and wasm.aligns[typeIndex!] == 8)
-                -> if {
-                packetLayouts! + 1 => packetLayouts!
+                x64.sizes[typeIndex!] == 40 and x64.aligns[typeIndex!] == 8 and wasm.sizes[typeIndex!] == 40 and wasm.aligns[typeIndex!] == 8
+                    -> if {
+                        packetLayouts! + 1 => packetLayouts!
+                    }
             }
-        }
         typeIndex! + 1 => typeIndex!
     }
     "fixed=$fixedLayouts, packet=$(packetLayouts!)" -> println

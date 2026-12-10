@@ -23,10 +23,28 @@ public struct Failure {
     public error: collection.Error
     public start: UIntSize
     public length: UIntSize
+    public arrayBoundStart: Option<UIntSize>
 }
 
 atNode error: collection.Error, node: ast.AstNode -> Failure {
-    Failure { error: error, start: node.start, length: node.length }
+    Failure { error: error, start: node.start, length: node.length, arrayBoundStart: Option<UIntSize>.None }
+}
+
+arrayBoundStart nodes: ref [ast.AstNode; ~], root: Int, errorStart: UIntSize -> Option<UIntSize> {
+    nodes[root] => element
+    element.parent < 0 or element.parent >= (nodes -> len)
+        -> if { Option<UIntSize>.None -> return }
+    nodes[element.parent] => owner
+    owner.kind != 37 -> if { Option<UIntSize>.None -> return }
+    element.kind == 63 -> if { Option<UIntSize>.Some(owner.start) -> return }
+    0 => index!
+    index! < (nodes -> len) -> while {
+        nodes[index!] => child
+        child.parent == root and child.kind == 63 and errorStart >= child.start and errorStart < child.start + child.length
+            -> if { Option<UIntSize>.Some(owner.start) -> return }
+        index! + 1 => index!
+    }
+    Option<UIntSize>.None
 }
 
 expand source: Text, nodes: ref [ast.AstNode; ~], root: Int -> Result<collection.Expansion, Failure> {
@@ -39,7 +57,7 @@ expand source: Text, nodes: ref [ast.AstNode; ~], root: Int -> Result<collection
                 ExpansionLimit(index) { error -> atNode(nodes[index]) }
                 InvalidSelector(index) { error -> atNode(nodes[index]) }
                 Expression(failure) {
-                    Failure { error: error, start: failure.start, length: failure.length }
+                    Failure { error: error, start: failure.start, length: failure.length, arrayBoundStart: nodes -> arrayBoundStart(root, failure.start) }
                 }
             } -> Result<collection.Expansion, Failure>.Err
         }

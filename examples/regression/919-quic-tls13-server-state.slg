@@ -15,13 +15,13 @@ serverSeed: -> [UInt8; 32] => [
 ]
 
 run: -> Result<Unit, errors.Error> uses Console {
-    hello.encodeClientHello(randomBytes(), [97], [104, 51], keyShare(), [1])? => clientHello
+    randomBytes() -> hello.encodeClientHello([97], [104, 51], keyShare(), [1])? => clientHello
     clientHello -> serverState.create? => state!
-    hello.encodeServerHello(randomBytes(), keyShare())? => serverHello
-    hello.encodeEncryptedExtensions([104, 51], [2])? => encryptedExtensions
-    auth.encodeCertificate([48, 3, 2, 1, 1])? => certificate
-    auth.encodeFinished(finishedData())? => serverFinished
-    auth.encodeFinished(finishedData())? => clientFinished
+    randomBytes() -> hello.encodeServerHello(keyShare())? => serverHello
+    [UInt8(104), 51] -> hello.encodeEncryptedExtensions([2])? => encryptedExtensions
+    [UInt8(48), 3, 2, 1, 1] -> auth.encodeCertificate? => certificate
+    finishedData() -> auth.encodeFinished? => serverFinished
+    finishedData() -> auth.encodeFinished? => clientFinished
     state! -> markServerMessage(serverHello)?
     state! -> markServerMessage(encryptedExtensions)?
     state! -> markServerMessage(certificate)?

@@ -32,21 +32,25 @@ $common = @{
     Jobs = 1; TimeoutMilliseconds = $TimeoutMilliseconds
 }
 $records = [Collections.Generic.List[object]]::new()
+$totalCases = 12
 function Save-Results {
     $receipt = [ordered]@{
         schemaVersion = 1; compiler = $compilerPath; compilerSha256 = $compilerHash
         verifier = $verifier; verifierSha256 = $verifierHash
-        completed = $records.Count; total = 10; cases = @($records.ToArray())
+        completed = $records.Count; total = $totalCases; cases = @($records.ToArray())
     }
     [IO.File]::WriteAllText((Join-Path $output 'results.json'), ($receipt | ConvertTo-Json -Depth 8), $utf8)
 }
-function Invoke-ContractCase([string]$Name, [string]$Root, [string]$FixtureName, [string]$Artifacts, [bool]$ExpectCached) {
+function Invoke-ContractCase([string]$Name, [string]$Root, [string]$FixtureName, [string]$Artifacts, [bool]$ExpectCached,
+    [bool]$ExpectRuntimeReuse = $ExpectCached) {
     $timer = [Diagnostics.Stopwatch]::StartNew()
     $log = @(& $verifier @common -RepositoryRoot $Root -Fixture $FixtureName -OutputDirectory $Artifacts *>&1)
     $text = $log | Out-String
     [IO.File]::WriteAllText((Join-Path $output "$Name.log"), $text, $utf8)
     $cached = $text.Contains('cached artifacts authenticated')
     if ($cached -ne $ExpectCached) { throw "Unexpected cached=$cached for $Name" }
+    $runtimeReused = $text.Contains('prior exact execution reused')
+    if ($runtimeReused -ne $ExpectRuntimeReuse) { throw "Unexpected runtimeReused=$runtimeReused for $Name" }
     $inputs = @(Get-ChildItem -LiteralPath $Artifacts -Filter '*.inputs.sha256')
     $executables = @(Get-ChildItem -LiteralPath $Artifacts -Filter '*.exe')
     if ($inputs.Count -ne 1 -or $executables.Count -ne 1) { throw "Ambiguous artifacts for $Name" }
@@ -55,7 +59,7 @@ function Invoke-ContractCase([string]$Name, [string]$Root, [string]$FixtureName,
     $caseArgs = Join-Path $Root "examples/regression/expected/$FixtureName.args.txt"
     $argsPresent = Test-Path -LiteralPath $caseArgs -PathType Leaf
     $record = [pscustomobject]@{
-        name = $Name; passed = $true; cached = $cached; seconds = $timer.Elapsed.TotalSeconds
+        name = $Name; passed = $true; cached = $cached; runtimeReused = $runtimeReused; seconds = $timer.Elapsed.TotalSeconds
         inputFingerprint = [IO.File]::ReadAllText($inputs[0].FullName)
         sourceSha256 = (Get-FileHash -LiteralPath $caseSource).Hash
         expectedSha256 = (Get-FileHash -LiteralPath $caseExpected).Hash
@@ -80,10 +84,16 @@ foreach ($suffix in @('args.txt', 'stdout.txt')) {
 $unicodeOutput = Join-Path $output 'unicode-output'
 Invoke-ContractCase 'unicode-spaces-first' $mirror $fixture $unicodeOutput $false
 Invoke-ContractCase 'unicode-spaces-cached' $mirror $fixture $unicodeOutput $true
+$cp949Output = Join-Path $output 'cp949-output'
+[void][IO.Directory]::CreateDirectory($cp949Output)
+$prefix = "arguments-contract-exact-$fixture.exe"
+foreach ($suffix in @('', '.ll', '.bc', '.inputs.sha256', '.outputs.sha256')) {
+    Copy-Item -LiteralPath (Join-Path $unicodeOutput "$prefix$suffix") -Destination $cp949Output
+}
 $originalConsoleOutputEncoding = [Console]::OutputEncoding
 try {
     [Console]::OutputEncoding = [Text.Encoding]::GetEncoding(949)
-    Invoke-ContractCase 'unicode-under-cp949-host' $mirror $fixture $unicodeOutput $true
+    Invoke-ContractCase 'unicode-under-cp949-host' $mirror $fixture $cp949Output $true $false
 } finally {
     [Console]::OutputEncoding = $originalConsoleOutputEncoding
 }
@@ -94,6 +104,18 @@ $stdoutPath = Join-Path $expected "$fixture.stdout.txt"
 $emptyOutput = Join-Path $output 'empty-output'
 Invoke-ContractCase 'empty-argument-first' $mirror $fixture $emptyOutput $false
 Invoke-ContractCase 'empty-argument-cached' $mirror $fixture $emptyOutput $true
+$passPath = Join-Path $emptyOutput "arguments-contract-exact-$fixture.exe.runtime-pass.json"
+$incompleteProof = [IO.File]::ReadAllText($passPath) | ConvertFrom-Json -AsHashtable
+$incompleteProof.processesStopped = $false
+[IO.File]::WriteAllText($passPath, ($incompleteProof | ConvertTo-Json), $utf8)
+Invoke-ContractCase 'unconfirmed-shutdown-runs-again' $mirror $fixture $emptyOutput $true $false
+$oldRuntimeCondition = $env:SOLLANG_EXACT_ARGUMENTS_CONTRACT_RUNTIME
+try {
+    $env:SOLLANG_EXACT_ARGUMENTS_CONTRACT_RUNTIME = 'changed-environment'
+    Invoke-ContractCase 'runtime-environment-change-runs-again' $mirror $fixture $emptyOutput $true $false
+} finally {
+    $env:SOLLANG_EXACT_ARGUMENTS_CONTRACT_RUNTIME = $oldRuntimeCondition
+}
 $before = $records[$records.Count - 1].inputFingerprint
 # Same decoded argv, different argument bytes, unchanged expected stdout.
 [IO.File]::WriteAllText($argsPath, "`r`ntail`r`n", $utf8)
@@ -140,4 +162,4 @@ if ((Get-FileHash -LiteralPath $compilerPath).Hash -ne $compilerHash -or (Get-Fi
     throw 'Compiler or authoritative verifier changed during the contract run'
 }
 Save-Results
-Write-Host '[native exact arguments contract] PASS 10/10 real-compiler argument, UTF-8 capture, cache, invalidation, and stderr cases.'
+Write-Host "[native exact arguments contract] PASS $totalCases/$totalCases real-compiler argument, UTF-8 capture, runtime reuse, invalidation, and stderr cases."

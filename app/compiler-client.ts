@@ -64,7 +64,12 @@ function selectStandardLibrary(
   source: string,
   library: StandardLibrarySource[]
 ): StandardLibrarySource[] {
-  const byNamespace = new Map(library.map(entry => [entry.namespace, entry]));
+  const byNamespace = new Map<string, StandardLibrarySource[]>();
+  for (const entry of library) {
+    const fragments = byNamespace.get(entry.namespace) ?? [];
+    fragments.push(entry);
+    byNamespace.set(entry.namespace, fragments);
+  }
   const selected: StandardLibrarySource[] = [];
   const visited = new Set<string>();
   const pending = importedNamespaces(source);
@@ -72,10 +77,11 @@ function selectStandardLibrary(
     const namespace = pending.shift()!;
     if (visited.has(namespace)) continue;
     visited.add(namespace);
-    const entry = byNamespace.get(namespace);
-    if (!entry) continue;
-    selected.push(entry);
-    pending.push(...importedNamespaces(entry.source));
+    const fragments = byNamespace.get(namespace) ?? [];
+    for (const entry of fragments) {
+      selected.push(entry);
+      pending.push(...importedNamespaces(entry.source));
+    }
   }
   return selected;
 }
@@ -382,6 +388,10 @@ async function executeWasm(wasm: Uint8Array, input: string): Promise<string> {
       },
       sollang_browser_utc_now_millis() {
         return BigInt(Date.now());
+      },
+      sollang_browser_panic(pointer: number, length: number) {
+        const message = decoder.decode(new Uint8Array(memory.buffer, pointer, length));
+        throw new Error(`browser program panic: ${message}`);
       }
     }
   });

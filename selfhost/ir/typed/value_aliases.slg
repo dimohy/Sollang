@@ -204,11 +204,21 @@ sealNestedStandardEnumConstructors nodes: mut [TypedIrNode; ~], prepared: ref se
     }
 }
 
+# A mutable slot commits the value type in source lowering. A name can
+# retain its reference type to describe the address that supplies that value.
+public bindingKeepsMaterializedReadType binding: TypedIrNode, initializer: TypedIrNode, types: ref [typeIds.SemanticType; ~] -> Bool {
+    binding.flags == 1 and initializer.kind == 5
+        and initializer.typeId >= 0 and initializer.typeId < (types -> len)
+        and binding.typeId >= 0 and types[initializer.typeId].kind == 8
+        and types[initializer.typeId].first == binding.typeId
+}
+
 # A later assignment can temporarily point a mutable binding at an unresolved
 # Result payload. Refreshing that edge must never erase an earlier canonical
 # owner type with unknown or provisional Unit metadata.
-mayRefreshValueAlias binding: ref TypedIrNode, value: ref TypedIrNode -> Bool {
-    (value -> hasCanonicalValueType) or not (binding -> hasCanonicalValueType)
+mayRefreshValueAlias binding: ref TypedIrNode, value: ref TypedIrNode, types: ref [typeIds.SemanticType; ~] -> Bool {
+    not (binding -> bindingKeepsMaterializedReadType(value, types))
+        and ((value -> hasCanonicalValueType) or not (binding -> hasCanonicalValueType))
 }
 
 # Resolve a declaration result from the canonical recursive type arena. This is

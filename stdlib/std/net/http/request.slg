@@ -55,6 +55,8 @@ public struct RequestHead {
     public bodyLength: UIntSize
     public connection: ConnectionMode
     public semantics: ResponseSemantics
+    authorityStart: UIntSize
+    authorityLength: UIntSize
 }
 
 requestError kind: errors.Kind, offset: UIntSize -> http.Error => http.Error {
@@ -575,6 +577,7 @@ impl RequestWriter {
             -> unless {
                 headError(errors.Kind.RequestHeadLimitExceeded, UIntSize(bytes! -> len)) -> return
             }
+        UIntSize(bytes! -> len) + 6 => authorityStart
         appendField(bytes!, "Host", authority)
         includeContentLength -> if { appendContentLength(bytes!, bodyLength) }
         includeConnectionClose -> if { appendField(bytes!, "Connection", "close") }
@@ -588,12 +591,22 @@ impl RequestWriter {
             bodyLength: bodyLength
             connection: finalConnection
             semantics: semantics
+            authorityStart: authorityStart
+            authorityLength: authority -> len
         })
     }
 }
 
 impl RequestHead {
     public responseSemantics: self -> ResponseSemantics => self.semantics
+
+    public authoritySize: self -> UIntSize => self.authorityLength
+
+    public authorityByte: self, index: UIntSize -> UInt8 {
+        index < self.authorityLength and self.authorityStart + index < UIntSize(self.bytes -> len)
+            -> unless { 0 -> return }
+        self.bytes[Int(self.authorityStart + index)]
+    }
 
     public intoBytes: move self -> [UInt8; ~] {
         self.bytes => bytes

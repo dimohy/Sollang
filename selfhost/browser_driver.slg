@@ -1,15 +1,54 @@
 import sollang.compiler.llvm.text as llvm
 import sys.process as process
+import sys.runtime as runtime
 
-main {
-    [Text; ~] => sources!
-    UIntSize(1) => index!
-    index! < (process.arguments() -> len) -> while {
-        sources! -> push((process.arguments())[index!])
-        index! + UIntSize(1) => index!
+readLibraryCount value: Text, limit: UIntSize -> Option<UIntSize> {
+    value -> len => length
+    length == 0 -> if { Option<UIntSize>.None -> return }
+    UIntSize(0) => count!
+    UIntSize(0) => index!
+    index! < length -> while {
+        value -> byte(index!) => byte
+        byte < '0' or byte > '9' -> if { Option<UIntSize>.None -> return }
+        UIntSize(byte - '0') => digit
+        count! > limit / 10 or (count! == limit / 10 and digit > limit % 10)
+            -> if { Option<UIntSize>.None -> return }
+        count! * 10 + digit => count!
+        index! + 1 => index!
     }
-    sources! -> llvm.emitWasmChecked => diagnosticCount
+    Option<UIntSize>.Some(count!)
+}
+
+compileBrowser: -> Unit uses Console, File, Process {
+    process.arguments() => arguments
+    arguments -> len => length
+    length < 3 -> if {
+        "missing browser source envelope" -> runtime.eprintln
+        process.exit(1)
+        return
+    }
+    UIntSize(0) => libraryCount!
+    arguments[1] -> readLibraryCount(length - 3) -> when {
+        Some(count) { count => libraryCount! }
+        None {
+            "invalid browser standard-library source count" -> runtime.eprintln
+            process.exit(1)
+            return
+        }
+    }
+    [Text; ~] => sources!
+    UIntSize(2) => index!
+    index! < length -> while {
+        sources! -> push(arguments[index!])
+        index! + 1 => index!
+    }
+    [Text; ~] => paths
+    sources! -> llvm.emitWasmCheckedWithPaths(paths, Int(libraryCount!)) => diagnosticCount
     diagnosticCount > 0 -> if {
         "; sollang browser compilation failed with $diagnosticCount diagnostic(s)" -> println
     }
+}
+
+main {
+    compileBrowser()
 }

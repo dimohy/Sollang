@@ -15,7 +15,8 @@ function Get-SelfhostStageCompilationInputs {
     [CmdletBinding()]
     param(
         [Parameter(Mandatory)][string]$RepositoryRoot,
-        [ValidateRange(1, 64)][int]$Jobs = 8
+        [ValidateRange(1, 64)][int]$Jobs = 8,
+        [ValidateSet('windows', 'linux')][string]$HostPlatform = 'windows'
     )
 
     $root = [IO.Path]::GetFullPath($RepositoryRoot)
@@ -35,6 +36,24 @@ function Get-SelfhostStageCompilationInputs {
         return $paths.ToArray()
     }
     $compilerSources = @(Read-StageSourceManifest $compilerManifest)
+    if ($HostPlatform -eq 'linux') {
+        $linuxAdapters = @{
+            (Join-Path $root 'selfhost/runtime/windows_poll.slg') = 'selfhost/runtime/linux_poll.slg'
+            (Join-Path $root 'selfhost/runtime/windows_processors.slg') = 'selfhost/runtime/linux_processors.slg'
+        }
+        foreach ($windowsSource in $linuxAdapters.Keys) {
+            if ($compilerSources -notcontains $windowsSource) {
+                throw "The compiler manifest is missing a host adapter: $windowsSource"
+            }
+        }
+        $compilerSources = @(foreach ($source in $compilerSources) {
+            if ($linuxAdapters.ContainsKey($source)) {
+                (Resolve-Path -LiteralPath (Join-Path $root $linuxAdapters[$source]) -ErrorAction Stop).Path
+            } else {
+                $source
+            }
+        })
+    }
     $runtimeSources = @(Read-StageSourceManifest $runtimeManifest)
     [string[]]$stdlibSources = @(Get-SelfhostStandardLibrarySources -RepositoryRoot $root)
     $fingerprintPaths = [Collections.Generic.List[string]]::new()
@@ -50,7 +69,7 @@ function Get-SelfhostStageCompilationInputs {
         RuntimeSources = $runtimeSources
         StandardLibraryRoot = $stdlibRoot
         StandardLibrarySources = $stdlibSources
-        EmissionArguments = @('windows-stdlib', $stdlibRoot, '--jobs',
+        EmissionArguments = @("$HostPlatform-stdlib", $stdlibRoot, '--jobs',
             $Jobs.ToString([Globalization.CultureInfo]::InvariantCulture)) + $compilerSources
         FingerprintPaths = $fingerprintPaths.ToArray()
     }

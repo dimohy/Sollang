@@ -221,7 +221,7 @@ try {
 
     $completedFixtures = if ($progress.Count -eq 0) { 0 } else { $progress[$progress.Count - 1].completed }
     $totalFixtures = if ($progress.Count -eq 0) { 0 } else { $progress[$progress.Count - 1].total }
-    $cacheHitCount = ([regex]::Matches($stdout, 'cached artifacts authenticated and exact execution revalidated\.')).Count
+    $cacheHitCount = ([regex]::Matches($stdout, 'cached artifacts authenticated and (?:exact execution revalidated|prior exact execution reused)\.')).Count
     $exitCode = if ($timedOut) { -1 } else { $process.ExitCode }
     $profile = [ordered]@{
         schemaVersion = 1

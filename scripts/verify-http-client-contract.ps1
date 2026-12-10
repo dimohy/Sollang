@@ -20,7 +20,21 @@ foreach ($relativePath in $contract.sources) {
 }
 $fixturePath = Join-Path $root "examples\regression\$($contract.fixture).slg"
 $expectedPath = Join-Path $root "examples\regression\expected\$($contract.fixture).stdout.txt"
-foreach ($path in @($fixturePath, $expectedPath)) {
+$poolFixturePath = Join-Path $root $contract.poolFixture
+$poolExpectedPath = [System.IO.Path]::ChangeExtension($poolFixturePath, '.stdout.txt')
+$responseControlFixturePath = Join-Path $root $contract.responseControlFixture
+$responseControlExpectedPath = [System.IO.Path]::ChangeExtension($responseControlFixturePath, '.stdout.txt')
+$sendControlFixturePath = Join-Path $root $contract.sendControlFixture
+$sendControlExpectedPath = [System.IO.Path]::ChangeExtension($sendControlFixturePath, '.stdout.txt')
+$connectControlFixturePath = Join-Path $root $contract.connectControlFixture
+$connectControlExpectedPath = [System.IO.Path]::ChangeExtension($connectControlFixturePath, '.stdout.txt')
+$socketConnectFixturePath = Join-Path $root $contract.socketConnectFixture
+$socketConnectExpectedPath = [System.IO.Path]::ChangeExtension($socketConnectFixturePath, '.stdout.txt')
+foreach ($path in @(
+    $fixturePath, $expectedPath, $poolFixturePath, $poolExpectedPath,
+    $responseControlFixturePath, $responseControlExpectedPath, $sendControlFixturePath, $sendControlExpectedPath,
+    $connectControlFixturePath, $connectControlExpectedPath, $socketConnectFixturePath, $socketConnectExpectedPath
+)) {
     if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
         throw "HTTP client evidence is missing: $path"
     }
@@ -30,6 +44,8 @@ $source = [System.IO.File]::ReadAllText((Join-Path $root "stdlib\std\net\http\cl
 foreach ($required in @(
     "namespace std.net.http.client",
     "public struct ClientOptions",
+    "public struct PoolOptions",
+    "public struct Pool",
     "public struct Client",
     "public struct Exchange",
     "public struct Response",
@@ -37,12 +53,20 @@ foreach ($required in @(
     "public enum ResponseOutcome",
     "Reusable(Client)",
     "public connect: self",
+    "public connectBefore: self",
     "public send: move self",
+    "public sendBefore: move self",
+    "public sendBefore: mut self",
     "public close: move self",
     "public receive: move self",
+    "public receiveBefore: move self",
     "public openBody: move self",
     "public readInto: mut self",
+    "public readIntoBefore: move self",
+    "public struct IoControl",
     "public finish: move self",
+    "public retain: mut self, outcome: move ResponseOutcome",
+    "samePoolEndpoint(endpoint, origin.endpoint)",
     "RequestBodyLengthMismatch",
     "BodyNotComplete",
     "UnexpectedResponseBytes",
@@ -104,4 +128,4 @@ foreach ($gateName in @(
     }
 }
 
-Write-Host "[HTTP client contract] PASS $($contract.surfaces.Count) surfaces, $($contract.invariants.Count) invariants, fixture $($contract.fixture)."
+Write-Host "[HTTP client contract] PASS $($contract.surfaces.Count) surfaces, $($contract.invariants.Count) invariants, direct, pooled and I/O control fixtures."

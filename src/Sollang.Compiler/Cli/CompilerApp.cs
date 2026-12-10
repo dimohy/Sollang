@@ -117,7 +117,9 @@ internal static class CompilerApp
         var hostTarget = OperatingSystem.IsWindows()
             ? CompilationTarget.WindowsX64
             : OperatingSystem.IsLinux()
-                ? CompilationTarget.LinuxX64
+                ? System.Runtime.InteropServices.RuntimeInformation.OSArchitecture == System.Runtime.InteropServices.Architecture.Arm64
+                    ? CompilationTarget.LinuxArm64
+                    : CompilationTarget.LinuxX64
                 : throw new SollangException("run is supported only on Windows and Linux hosts");
         if (!buildArgs.Contains("--target", StringComparer.Ordinal))
         {
@@ -169,13 +171,7 @@ internal static class CompilerApp
         return startInfo;
     }
 
-    private static string TargetName(CompilationTarget target) => target switch
-    {
-        CompilationTarget.WindowsX64 => "windows-x64",
-        CompilationTarget.LinuxX64 => "linux-x64",
-        CompilationTarget.Wasm32Browser => "wasm32-browser",
-        _ => throw new SollangException($"unsupported target '{target}'")
-    };
+    private static string TargetName(CompilationTarget target) => CliOptions.TargetName(target);
 
     private static void Build(CliOptions options)
     {
@@ -428,7 +424,8 @@ internal static class CompilerApp
                     options.OutputKind == CompilationOutputKind.SharedLibrary);
                 break;
             case CompilationTarget.LinuxX64:
-                new WslLinuxLinker(toolchain).LinkLlvmIr(
+            case CompilationTarget.LinuxArm64:
+                new WslLinuxLinker(toolchain, options.Target).LinkLlvmIr(
                     llPath,
                     executableStagePath,
                     workDir,

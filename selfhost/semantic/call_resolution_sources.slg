@@ -1778,6 +1778,7 @@ resolveSourceTypedWithDeclarations sourceIndex: Int, package: ref analysis.Packa
             sourceIndex => resolvedTargetSource!
             local.functionSymbol => resolvedFunctionSymbol!
             local.status => resolvedStatus!
+            -1 => openReceiverTypeId!
             local.functionSymbol == -1 => localFreeFallbackAllowed!
             # A dotted direct call may begin with a runtime value
             # (`counter.weighted(...)`). Only that unresolved shape falls
@@ -4017,6 +4018,7 @@ resolveSourceTypedWithDeclarations sourceIndex: Int, package: ref analysis.Packa
                             }
                         receiverTypeModule! => openReceiverTypeModule!
                         receiverTypeSymbol! => openReceiverTypeSymbol!
+                        receiverTypeId! => openReceiverTypeId!
                         receiverTypeId! >= 0 and (not readonlyProperty or not propertyHasStoredField(package, semantic, sourceIndex, exactCallNameToken!, receiverTypeId!))
                             -> if {
                                 TypedMethodRequest {
@@ -4224,6 +4226,13 @@ resolveSourceTypedWithDeclarations sourceIndex: Int, package: ref analysis.Packa
                         -> if {
                             compilerProvidedFileScalarReceiver(package, identities, resolvedTypes, receiverTypeByCallAst[scalarFileCall], scalarFileName == "writeAt" or scalarFileName == "writeAtAsync")
                                 -> if { 6 => resolvedStatus! }
+                        }
+                    scalarFileName == "syncAsync"
+                        and (compilerProvidedFileScalarReceiver(package, identities, resolvedTypes, receiverTypeByCallAst[scalarFileCall], true)
+                        or compilerProvidedFileScalarReceiver(package, identities, semantic.types, openReceiverTypeId!, true))
+                        -> if {
+                            6 => resolvedStatus!
+                            fileSyncAsyncSymbol() => resolvedFunctionSymbol!
                         }
                 }
             local.callAst => resolvedCallAst!

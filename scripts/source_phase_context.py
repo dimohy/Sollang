@@ -66,6 +66,57 @@ def source_sets(root, phase, inventory):
     return primary, expanded
 
 
+def build_evidence(root, reference):
+    path = authority.phase_path(root, reference["path"])
+    require(authority.file_hash(path).upper() == reference["sha256"], "build evidence drift")
+    return path, read(path)
+
+
+def build_input_hashes(root, side, binary, digest, birth_path, birth, evidence):
+    require(birth.get("status") == "passed" and birth.get("inputsStable") is True,
+            "actual build not successfully closed")
+    if evidence is None:
+        require(birth.get("processesStopped") is True, "actual build processes not closed")
+        require(birth.get("generatedOutputHashes", {}).get(str(binary), "").upper() == digest,
+                "binary absent from actual build products")
+        return birth["inputHashes"], False
+
+    require(isinstance(evidence, dict), "invalid build evidence")
+    if evidence.get("kind") == "managed-msbuild" and side == "managed":
+        require(set(evidence) == {"kind", "execution"}, "invalid managed build evidence")
+        execution_path, execution = build_evidence(root, evidence["execution"])
+        require(birth.get("processesStopped") is True and birth.get("exitCode") == 0
+                and Path(birth["execution"]).resolve() == execution_path
+                and execution.get("status") == "passed" and execution.get("exit") == 0
+                and execution.get("processesStopped") is True
+                and execution.get("command", [])[1:2] == ["build"], "managed build execution not closed")
+        require(Path(birth["managedDll"]).resolve() == binary
+                and birth["managedCompilerDllSha256"] == digest, "binary absent from managed build products")
+        return birth["inputHashes"], True
+
+    require(evidence.get("kind") == "focused-selfhost" and side == "selfhost"
+            and set(evidence) == {"kind", "cleanupPlan", "cleanupExecution"}, "invalid focused build evidence")
+    start = birth["inputHashesStart"]
+    require(start == birth["inputHashesEnd"] and birth["inputFingerprint"] == birth["finalInputFingerprint"]
+            and birth["failure"] is None and birth["failureId"] is None
+            and birth["steps"] == dict.fromkeys(("semanticPreflight", "build", "llvmAs", "v004", "parallelCallbacks"), 0),
+            "focused build inputs or steps differ")
+    products = [row for row in birth["generatedArtifactHashes"] if Path(row["path"]).resolve() == binary]
+    require(len(products) == 1 and products[0]["sha256"] == birth["compilerSha256"] == digest
+            and products[0]["bytes"] == binary.stat().st_size, "binary absent from focused build products")
+    plan_path, plan = build_evidence(root, evidence["cleanupPlan"])
+    receipt_path, receipt = build_evidence(root, evidence["cleanupExecution"])
+    require(plan_path == birth_path.parent / "artifact-cleanup-plan.json"
+            and receipt_path == plan_path.with_suffix(".json.execution.json"), "focused build cleanup paths differ")
+    records = [row for row in plan["completionRecords"] if Path(row["path"]).resolve() == birth_path]
+    dispositions = [row for row in receipt["completionDispositions"] if Path(row["output"]).resolve() == binary.parent]
+    require(len(records) == len(dispositions) == 1 and records[0]["sha256"].upper() == authority.file_hash(birth_path).upper()
+            and Path(records[0]["output"]).resolve() == binary.parent and receipt["status"] == "completed"
+            and records[0]["disposition"] == dispositions[0]["disposition"] == "verified-complete"
+            and records[0]["recordStatus"] == dispositions[0]["recordStatus"] == "passed", "focused build shutdown not verified")
+    return start, False
+
+
 def validate_build(root, phase, side, build, expected, binary=None):
     build = authority.normalize_phase_digest_fields(build)
     require(build.get("status") == "passed" and build.get("phase") == phase
@@ -76,27 +127,23 @@ def validate_build(root, phase, side, build, expected, binary=None):
     require(build.get("sourceHashesStart") == expected
             and build.get("sourceHashesEnd") == expected, "phase build source membership or hash differs")
     actual = build["binary"]
-    path = (root / actual["path"]).resolve()
-    require(path.is_relative_to(root.resolve()) and path.is_file(), "invalid compiler path")
+    path = authority.phase_path(root, actual["path"])
+    require(path.is_file(), "invalid compiler path")
     require(authority.file_hash(path).upper() == actual["sha256"], "compiler binary drift")
     if binary is not None:
         require(actual == authority.normalize_phase_digest_fields(binary), "phase build binary differs")
     birth_ref = build["actualBuildRecord"]
-    birth_path = authority.phase_path(root, birth_ref["path"])
-    require(authority.file_hash(birth_path).upper() == birth_ref["sha256"], "actual build record drift")
-    birth = read(birth_path)
-    require(birth.get("status") == "passed" and birth.get("inputsStable") is True
-            and birth.get("processesStopped") is True, "actual build not successfully closed")
-    require(birth.get("generatedOutputHashes", {}).get(str(path), "").upper() == actual["sha256"],
-            "binary absent from actual build products")
+    birth_path, birth = build_evidence(root, birth_ref)
+    input_hashes, relative_keys = build_input_hashes(root, side, path, actual["sha256"], birth_path, birth,
+                                                    build.get("birthEvidence"))
     provenance = build.get("sourceProvenance", {})
     require(set(provenance) == set(expected), "build provenance source membership differs")
     for name, digest in expected.items():
         item = provenance[name]
         require(item.get("method") == "direct-build-input" and item.get("record") == birth_ref,
                 "source has no direct build provenance")
-        require(item.get("inputKey") == str((root / name).resolve())
-                and birth.get("inputHashes", {}).get(item["inputKey"], "").upper() == digest,
+        input_key = name if relative_keys else str((root / name).resolve())
+        require(item.get("inputKey") == input_key and input_hashes.get(input_key, "").upper() == digest,
                 "source was not an actual build input")
 
 
@@ -137,7 +184,8 @@ def enrich(root, context, runner):
     build_path = root / binary["buildRecord"]
     require(authority.file_hash(build_path).upper() == binary["buildRecordSha256"].upper(),
             "phase build view drift")
-    validate_build(root, phase, side, read(build_path), expanded[side], context["CompilerBinary"])
+    build = read(build_path)
+    validate_build(root, phase, side, build, expanded[side], context["CompilerBinary"])
     combined = expanded["managed"] | expanded["selfhost"]
     if side == "selfhost":
         comparison_ref = context["SourceComparisonReference"]
@@ -161,8 +209,10 @@ def enrich(root, context, runner):
         inputs[name] = digest
     for path in pins:
         inputs[path.resolve().relative_to(root).as_posix()] = authority.file_hash(path).upper()
-    birth = read(build_path)["actualBuildRecord"]
-    inputs[birth["path"]] = birth["sha256"]
+    references = [build["actualBuildRecord"]]
+    references.extend(reference for field, reference in build.get("birthEvidence", {}).items() if field != "kind")
+    for reference in references:
+        inputs[reference["path"]] = reference["sha256"]
     context.update(SourceHashes=combined, SideSourceHashes=expanded[side], InputHashes=inputs,
                    RunnerReference={"path": runner.relative_to(root).as_posix(),
                                     "sha256": authority.file_hash(runner).upper()})

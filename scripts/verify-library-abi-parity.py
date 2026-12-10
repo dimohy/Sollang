@@ -13,6 +13,7 @@ from verification_contract_lease import VerificationContractLease
 from verification_execution import VerificationExecution
 from verification_fingerprints import managed_runtime_inputs
 from verification_source_proof import current_build_inputs
+from verification_library_reuse import admit as admit_rejections
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -55,6 +56,7 @@ def main():
     parser.add_argument('--native-compiler', type=Path)
     parser.add_argument('--managed-result', type=Path)
     parser.add_argument('--source-comparison', type=Path)
+    parser.add_argument('--reuse-rejections', type=Path)
     parser.add_argument('--reusable-directory', type=Path, action='append', required=True)
     args = parser.parse_args()
     contract = read(args.contract)
@@ -104,6 +106,11 @@ def main():
     for name in ['clang.exe', 'llvm-as.exe', 'opt.exe', 'lld-link.exe']:
         paths.append(llvm / 'bin' / name)
     inputs = {str(p.resolve()): sha(p) for p in paths}
+    inputs[str(ROOT / 'scripts/verification_library_reuse.py')] = sha(ROOT / 'scripts/verification_library_reuse.py')
+    reused = {}
+    if args.reuse_rejections:
+        reused, reuse_paths = admit_rejections(args.reuse_rejections, contract, compiler, ROOT, bool(args.native_compiler))
+        inputs.update({str(p.resolve()): sha(p) for p in reuse_paths})
     output = args.output.resolve()
     initialize_output(ROOT, output, reusable_directories=args.reusable_directory)
     output.mkdir(parents=True)
@@ -116,6 +123,12 @@ def main():
         try:
             rows = contract['cases'] + [dict(id='positive', **contract['positive'])]
             for row in rows:
+                if row['id'] in reused:
+                    result['cases'].append(reused[row['id']])
+                    result['completed'] += 1
+                    execution.save()
+                    print(row['id'] + ': REUSED', flush=True)
+                    continue
                 started = time.monotonic()
                 remaining = lambda: max(0.001, 180 - (time.monotonic() - started))
                 directory = output / row['id']

@@ -75,6 +75,7 @@ if (additionalSourceManifest) {
 const selectedStdlib = [];
 const visitedNamespaces = new Set();
 const pendingNamespaces = [
+  "sys.io", "sys.random", "sys.file", "sys.runtime", "sys.directory", "std.crypto.random",
   ...importedNamespaces(sourceBytes),
   ...explicitSources.flatMap(entry => importedNamespaces(entry.source))
 ];
@@ -88,13 +89,20 @@ while (pendingNamespaces.length > 0) {
     pendingNamespaces.push(...importedNamespaces(entry.source));
   }
 }
-const explicitPaths = new Set(explicitSources.map(entry => entry.path));
+const libraryByPath = new Map(stdlib.map(entry => [entry.path, entry]));
+const selectedLibraryByPath = new Map(selectedStdlib.map(entry => [entry.path, entry]));
+for (const entry of explicitSources) {
+  const libraryEntry = libraryByPath.get(entry.path);
+  if (libraryEntry) selectedLibraryByPath.set(entry.path, libraryEntry);
+}
+const librarySources = [...selectedLibraryByPath.values()];
 const sourceBuffers = [
+  Buffer.from(String(librarySources.length)),
+  ...librarySources.map(entry => entry.source),
   sourceBytes,
-  ...explicitSources.map(entry => entry.source),
-  ...selectedStdlib.filter(entry => !explicitPaths.has(entry.path)).map(entry => entry.source)
+  ...explicitSources.filter(entry => !libraryByPath.has(entry.path)).map(entry => entry.source)
 ];
-const selectedStdlibSummary = selectedStdlib.map(entry => entry.path).join(", ");
+const selectedStdlibSummary = librarySources.map(entry => entry.path).join(", ");
 const decoder = new TextDecoder();
 const outputChunks = [];
 const diagnosticChunks = [];
@@ -141,8 +149,17 @@ function reallocate(oldPointer, byteLength) {
   return newPointer;
 }
 
+class BrowserExit {
+  constructor(code) {
+    this.code = code;
+  }
+}
+
 const imports = {
   env: {
+    exit(code) {
+      throw new BrowserExit(code);
+    },
     sollang_browser_alloc(bytes) {
       return allocate(bytes);
     },
@@ -196,10 +213,14 @@ let exitCode;
 try {
   exitCode = instance.exports.sollang_start();
 } catch (error) {
-  const partial = outputChunks.map(chunk => decoder.decode(chunk, { stream: true })).join("");
-  console.error(`PARTIAL OUTPUT:\n${partial.slice(-2000)}`);
-  console.error(`ALLOCATOR: ${allocationSizes.size} live allocations, ${heapCursor} heap bytes`);
-  throw error;
+  if (error instanceof BrowserExit) {
+    exitCode = error.code;
+  } else {
+    const partial = outputChunks.map(chunk => decoder.decode(chunk, { stream: true })).join("");
+    console.error(`PARTIAL OUTPUT:\n${partial.slice(-2000)}`);
+    console.error(`ALLOCATOR: ${allocationSizes.size} live allocations, ${heapCursor} heap bytes`);
+    throw error;
+  }
 }
 const diagnosticDecoder = new TextDecoder();
 const diagnostics = diagnosticChunks
@@ -232,10 +253,11 @@ if (exitCode !== 0 || !output.includes('target triple = "wasm32-unknown-unknown-
 }
 
 const sourceName = path.basename(sourcePath);
-if (sourceName === "1135-wasm-uintsize-interpolation-width.slg"
-    && (output.includes("zext i32 %v6_expression0 to i64")
-      || !output.includes("call void @sollang_runtime_print_i64(i64 %v6_expression0"))) {
-  throw new Error("Stage2 browser compiler did not preserve the emitted i64 array-length width through interpolation");
+if (sourceName === "1135-wasm-uintsize-interpolation-width.slg") {
+  const signedArrayLength = /^\s*(%\w+) = extractvalue %sollang\.array\.i32 %\w+, 1\r?\n\s*(%\w+) = trunc i64 \1 to i32\r?\n\s*call void @sollang_runtime_print_i32\([^\r\n]*, i32 \2, i1 false\)/m;
+  if (!signedArrayLength.test(output)) {
+    throw new Error("Stage2 browser interpolation did not print the array length as its declared Int type");
+  }
 }
 if (sourceName === "1136-wasm-trailing-value-if-effect.slg"
     && (!/\bif\d+_then:/m.test(output)

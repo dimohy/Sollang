@@ -1,0 +1,241 @@
+namespace sollang.compiler.registry_archive
+
+import std.compress.gzip as gzip
+import std.hash.crc32 as crc32
+import sys.directory as directory
+import sys.file as file
+import sys.path as path
+import sollang.compiler.path_identity as pathIdentity
+
+read16 bytes: file.SourceText, offset: Int -> Int => Int(bytes -> byte(UIntSize(offset))) + 256 * Int(bytes -> byte(UIntSize(offset + 1)))
+
+read32 bytes: file.SourceText, offset: Int -> UInt32 => UInt32(bytes -> read16(offset)) + 65_536 * UInt32(bytes -> read16(offset + 2))
+
+readLength bytes: file.SourceText, offset: Int -> Int {
+    bytes -> read32(offset) => value
+    value <= 2_147_483_647 -> if { Int(value) } else { -1 }
+}
+
+findEnd bytes: file.SourceText -> Int {
+    Int(bytes -> len) => size
+    size - 22 => offset!
+    offset! >= 0 and offset! >= size - 65_557 -> while {
+        (bytes -> read32(offset!)) == 101_010_256
+            and offset! + 22 + (bytes -> read16(offset! + 20)) == size
+            -> if { offset! -> return }
+        offset! - 1 => offset!
+    }
+    -1
+}
+
+safeName name: Text, storage: mut Arena -> Bool {
+    UIntSize(0) => start!
+    UIntSize(0) => position!
+    name -> len => size
+    size == 0 -> if { false -> return }
+    position! < size -> while {
+        name -> byte(position!) => item
+        item == 0 or item == 58 or item == 92 -> if { false -> return }
+        item == 47 or position! + 1 == size -> if {
+            item == 47 -> if { position! } else { position! + 1 } => end
+            name -> slice(start!, end - start!) -> materialize(storage) => segment
+            start! == end or segment == "." or segment == ".."
+                -> if { false -> return }
+            position! + 1 => start!
+        }
+        position! + 1 => position!
+    }
+    true
+}
+
+createParents root: Text, name: Text, style: path.Style -> Bool uses File {
+    UIntSize(0) => index!
+    index! < (name -> len) -> while {
+        (name -> byte(index!)) == 47 -> if {
+            name -> slice(0, index!) => prefix
+            Arena(0) => storage!
+            "$root/$prefix" -> materialize(storage!) => parentName
+            parentName -> path.fromText(style) => parent
+            parent -> directory.create -> unless { false -> return }
+        }
+        index! + 1 => index!
+    }
+    true
+}
+
+writeEntry archive: file.SourceText, payloadOffset: Int, packedSize: Int, expandedSize: Int, method: Int, checksum: UInt32, destination: Text -> Bool uses File {
+    [UInt8; ~] => packed!
+    packed! -> reserve(packedSize)
+    0 => index!
+    index! < packedSize -> while {
+        packed! -> push(archive -> byte(UIntSize(payloadOffset + index!)))
+        index! + 1 => index!
+    }
+    method == 8 -> if {
+        gzip.Limits { maxOutputBytes: expandedSize + 1, maxExpansionRatio: 268_435_456 } -> codec -> when {
+            Err(_) { false -> return }
+            Ok(codec) {
+                codec -> rawDeflateDecoder(packedSize) -> when {
+                    Err(_) { false -> return }
+                    Ok(raw) {
+                        raw => reader!
+                        reader! -> write(packed!) -> when {
+                            Err(_) { false -> return }
+                            Ok(_) {}
+                        }
+                        [UInt8; ~] => expanded!
+                        reader! -> finish(expandedSize, expanded!) -> when {
+                            Err(_) { false -> return }
+                            Ok(_) {}
+                        }
+                        destination -> writeVerified(expanded!, checksum) -> return
+                    }
+                }
+            }
+        }
+    }
+    packedSize == expandedSize and (destination -> writeVerified(packed!, checksum))
+}
+
+writeVerified destination: Text, contents: [UInt8; ~], checksum: UInt32 -> Bool uses File {
+    (crc32.Polynomial.Ieee -> checksum(contents)) == checksum
+        and (destination -> file.createExclusive) == 1
+        -> unless { false -> return }
+    (contents -> len) == 0 -> if { true -> return }
+    destination -> file.openWrite -> when {
+        Err(_) { false }
+        Ok(writer) {
+            writer -> writeRangeAt(contents, 0, UIntSize(contents -> len), 0) -> when {
+                Err(_) { false }
+                Ok(written) { written == UIntSize(contents -> len) and (writer -> file.sync) }
+            }
+        }
+    }
+}
+
+public extract archive: ref [UInt8; ~], root: Text, style: path.Style -> Result<Int, Int> uses File {
+    archive -> file.borrowBytes => bytes
+    bytes -> findEnd => ending
+    ending < 0 -> if { Result<Int, Int>.Err(1) -> return }
+    bytes -> read16(ending + 8) => jobs
+    bytes -> read16(ending + 10) => count
+    bytes -> readLength(ending + 12) => centralSize
+    bytes -> readLength(ending + 16) => central
+    central < 0 or central > ending or centralSize != ending - central
+        or jobs != count or (bytes -> read32(ending + 4)) != 0
+        -> if { Result<Int, Int>.Err(1) -> return }
+    central => offset!
+    0 => index!
+    0 => expandedTotal!
+    [path.Path; ~] => written!
+    index! < count -> while {
+        offset! > ending - 46 or (bytes -> read32(offset!)) != 33_639_248
+            -> if { Result<Int, Int>.Err(2) -> return }
+        bytes -> read16(offset! + 8) => flags
+        bytes -> read16(offset! + 10) => method
+        bytes -> read32(offset! + 16) => crc
+        bytes -> readLength(offset! + 20) => packed
+        bytes -> readLength(offset! + 24) => decoded
+        bytes -> read16(offset! + 28) => nameLength
+        bytes -> read16(offset! + 30) => extra
+        bytes -> read16(offset! + 32) => note
+        bytes -> read32(offset! + 38) => attributes
+        bytes -> readLength(offset! + 42) => local
+        offset! + 46 => nameOffset
+        nameOffset + nameLength + extra + note => next
+        next > ending or nameLength == 0 or (bytes -> read16(offset! + 34)) != 0
+            -> if { Result<Int, Int>.Err(3) -> return }
+        flags % 2 == 1 or (method != 0 and method != 8) or attributes / 268_435_456 == 10
+            -> if { Result<Int, Int>.Err(4) -> return }
+        packed < 0 or decoded < 0 or decoded > 268_435_456 or expandedTotal! + decoded > 536_870_912
+            -> if { Result<Int, Int>.Err(5) -> return }
+        bytes -> slice(UIntSize(nameOffset), UIntSize(nameLength)) => name
+        Arena(0) => nameStorage!
+        name -> safeName(nameStorage!)
+            -> unless { Result<Int, Int>.Err(6) -> return }
+        (name -> byte(UIntSize(nameLength - 1))) == 47 => isDirectory
+        isDirectory -> if { nameLength - 1 } else { nameLength } => collisionLength
+        name -> slice(0, UIntSize(collisionLength)) => collisionName
+        written! -> each previous {
+            previous -> pathText -> pathIdentity.equalsOrdinalIgnoreCase(collisionName)
+                -> if { Result<Int, Int>.Err(7) -> return }
+        }
+        written! -> push(collisionName -> path.fromText(style))
+        local < 0 or local > central - 30 or (bytes -> read32(local)) != 67_324_752
+            -> if { Result<Int, Int>.Err(8) -> return }
+        bytes -> read16(local + 26) => localNameLength
+        bytes -> read16(local + 28) => localExtra
+        local + 30 + localNameLength + localExtra => payload
+        payload > central or packed > central - payload or localNameLength != nameLength
+            or (bytes -> read16(local + 6)) != flags or (bytes -> read16(local + 8)) != method
+            -> if { Result<Int, Int>.Err(9) -> return }
+        Int(0) => nameIndex!
+        nameIndex! < nameLength -> while {
+            (bytes -> byte(UIntSize(local + 30 + nameIndex!))) != (name -> byte(UIntSize(nameIndex!)))
+                -> if { Result<Int, Int>.Err(10) -> return }
+            nameIndex! + 1 => nameIndex!
+        }
+        createParents(root, name, style)
+            -> unless { Result<Int, Int>.Err(11) -> return }
+        not isDirectory -> if {
+            Arena(0) => destinationStorage!
+            "$root/$name" -> materialize(destinationStorage!) => destination
+            writeEntry(bytes, payload, packed, decoded, method, crc, destination)
+                -> unless { Result<Int, Int>.Err(12) -> return }
+        }
+        expandedTotal! + decoded => expandedTotal!
+        next => offset!
+        index! + 1 => index!
+    }
+    offset! == ending
+        -> if { Result<Int, Int>.Ok(count) } else { Result<Int, Int>.Err(13) }
+}
+
+
+public errorText status: Int -> Text {
+    status -> when {
+        == 1 { "invalid registry ZIP directory" }
+        == 2 { "invalid registry ZIP entry" }
+        == 3 { "invalid registry ZIP directory entry" }
+        == 4 { "registry archive contains an unsupported or unsafe entry" }
+        == 5 { "registry archive expands beyond its size limit" }
+        == 6 { "registry archive contains an unsafe entry path" }
+        == 7 { "registry archive contains a case-colliding path" }
+        == 8 { "invalid registry ZIP local entry" }
+        == 9 { "registry ZIP entry disagrees with its local header" }
+        == 10 { "registry ZIP name disagrees with its local header" }
+        == 11 { "cannot create registry archive directory" }
+        == 12 { "cannot verify or write registry archive entry" }
+        == 13 { "registry ZIP directory length differs" }
+        else { "invalid registry ZIP archive" }
+    }
+}
+public readBounded name: Text, limit: Int -> Result<[UInt8; ~], Text> uses File {
+    [UInt8; ~] => result!
+    name -> file.openRead -> when {
+        Err(error) { Result<[UInt8; ~], Text>.Err(error) -> return }
+        Ok(reader) {
+            [UInt8; ~] => chunk!
+            0..<65_536 -> each { chunk! -> push(0) }
+            UInt64(0) => offset!
+            true => reading!
+            reading! -> while {
+                reader -> readIntoAt(chunk!, offset!) -> when {
+                    Err(error) { Result<[UInt8; ~], Text>.Err(error) -> return }
+                    Ok(count) {
+                        count == 0 -> if { false => reading! }
+                        Int(count) > limit - (result! -> len)
+                            -> if { Result<[UInt8; ~], Text>.Err("registry resource exceeds its byte limit") -> return }
+                        UIntSize(0) => index!
+                        index! < count -> while {
+                            result! -> push(chunk![Int(index!)])
+                            index! + 1 => index!
+                        }
+                        offset! + UInt64(count) => offset!
+                    }
+                }
+            }
+        }
+    }
+    Result<[UInt8; ~], Text>.Ok(result!)
+}

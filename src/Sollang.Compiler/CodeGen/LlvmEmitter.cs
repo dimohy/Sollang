@@ -272,7 +272,8 @@ internal sealed partial class LlvmEmitter
         _platform.UsesAsyncFile = _usesAsyncFile;
         _platform.UsesProcessRuntime = UsesProcessRuntime;
         _platform.UsesProcessCapture = _usesProcessCapture;
-        _platform.UsesProcessExit = _usesProcessExit;
+        _platform.UsesProcessExit = _usesProcessExit
+            || (!_sharedLibrary && _platform is WindowsLlvmRuntimePlatform);
         _platform.UsesComputePool = _usesParallel;
         _platform.UsesDirectoryTraversal = _usesDirectoryTraversal;
         _platform.UsesNetwork = _usesNetwork;
@@ -810,6 +811,12 @@ internal sealed partial class LlvmEmitter
         _usesAes128CpuSpecialization = moduleGroups
             .SelectMany(static group => group.Functions)
             .Any(IsAes128CpuSpecialization);
+        _usesGHashCpuSpecialization = moduleGroups
+            .SelectMany(static group => group.Functions)
+            .Any(IsGHashCpuSpecialization);
+        _usesSha256CpuSpecialization = moduleGroups
+            .SelectMany(static group => group.Functions)
+            .Any(IsSha256CpuSpecialization);
         if (reuse is not null && TryCreateFullyReusedOutput(reuse, moduleGroups, out var fullyReused))
         {
             return fullyReused;
@@ -1008,9 +1015,32 @@ internal sealed partial class LlvmEmitter
             EmitMain();
         }
         EmitFunctionLine(NativeRuntimePolicy.RuntimeFunctionAttributes());
+        if (_usesAes128CpuSpecialization || _usesGHashCpuSpecialization || _usesSha256CpuSpecialization)
+        {
+            EmitFunctionLine("@sollang_cpu_features = internal global i64 -1, align 8");
+            EmitFunctionLine(CpuIsArm64
+                ? NativeRuntimePolicy.LinuxArm64CpuFeatureDetectionFunction()
+                : NativeRuntimePolicy.CpuFeatureDetectionFunction());
+        }
         if (_usesAes128CpuSpecialization)
         {
-            EmitFunctionLine("attributes #1 = { nounwind \"target-features\"=\"+aes,+sse2\" }");
+            if (CpuIsArm64)
+            {
+                EmitFunctionLine(NativeRuntimePolicy.AesArm64BlockFunction());
+            }
+            EmitFunctionLine(CpuIsArm64
+                ? "attributes #1 = { nounwind \"target-features\"=\"+aes,+neon\" }"
+                : "attributes #1 = { nounwind \"target-features\"=\"+aes,+sse2\" }");
+        }
+        if (_usesGHashCpuSpecialization)
+        {
+            EmitFunctionLine(NativeRuntimePolicy.GHashX64Function());
+            EmitFunctionLine("attributes #2 = { nounwind \"target-features\"=\"+pclmul,+sse2\" }");
+        }
+        if (_usesSha256CpuSpecialization)
+        {
+            EmitFunctionLine(NativeRuntimePolicy.Sha256X64Function());
+            EmitFunctionLine("attributes #3 = { nounwind \"target-features\"=\"+sha,+sse2\" }");
         }
         var suffixKey = reuse?.SuffixKey ?? default;
         units.Add(reuse is not null

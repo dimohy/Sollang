@@ -3,7 +3,9 @@ param(
     [string]$RepositoryRoot = (Split-Path -Parent $PSScriptRoot),
     [string]$Compiler,
     [string]$ContractPath,
-    [string]$Llvm
+    [string]$Llvm,
+    [switch]$ReferenceOnly,
+    [switch]$HistoricalBlockers
 )
 
 $ErrorActionPreference = 'Stop'
@@ -20,6 +22,11 @@ $controlPath = Join-Path $root 'scripts/probes/json-float-conversion/float-contr
 $parsePath = Join-Path $root 'scripts/probes/json-float-conversion/dynamic-text-to-float.slg'
 $formatPath = Join-Path $root 'scripts/probes/json-float-conversion/float-shortest-format.slg'
 $classifyPath = Join-Path $root 'scripts/probes/json-float-conversion/float-classification.slg'
+$productionFixture = Join-Path $root 'scripts/probes/json-float-conversion/production.slg'
+$productionExpected = Join-Path $root 'scripts/probes/json-float-conversion/production.stdout.txt'
+$targetVerifier = Join-Path $PSScriptRoot 'verify-json-typed-model-targets.ps1'
+if ($ReferenceOnly -and $HistoricalBlockers) { throw 'Specify only one JSON floating verification mode.' }
+$capabilityTotal = if ($HistoricalBlockers) { 4 } elseif ($ReferenceOnly) { 0 } else { 1 }
 $output = Join-Path $root ('artifacts/scratch/json-float-conversion-' + [Guid]::NewGuid().ToString('N'))
 $resultPath = Join-Path $output 'result.json'
 [IO.Directory]::CreateDirectory($output) | Out-Null
@@ -30,13 +37,13 @@ $record = [ordered]@{
     capabilityStatus = 'unknown'
     productionImplemented = $false
     completed = 0
-    total = 32
+    total = 28 + $capabilityTotal
     staticCompleted = 0
     staticTotal = 6
     referenceCompleted = 0
     referenceTotal = 21
     capabilityCompleted = 0
-    capabilityTotal = 4
+    capabilityTotal = $capabilityTotal
     inputStabilityCompleted = 0
     inputStabilityTotal = 1
     checks = @()
@@ -99,6 +106,10 @@ function Run-Probe([string]$Name, [string]$Path) {
 try {
     $inputs = @($contractPath, $schemaPath, $referencePath, $controlPath, $parsePath, $formatPath,
         $classifyPath, (Join-Path $root 'stdlib/std/text/json.slg'), $compiler, $PSCommandPath)
+    if (-not $HistoricalBlockers) {
+        $inputs += @($productionFixture, $productionExpected, $targetVerifier,
+            (Join-Path $root 'stdlib/sys/float.slg'), (Join-Path $root 'stdlib/sys/float/decimal.slg'))
+    }
     $inputHashes = [ordered]@{}
     foreach ($path in $inputs) {
         if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw "float input missing: $path" }
@@ -169,10 +180,17 @@ try {
     )) {
         if (-not (Test-JsonFloatApiSurface $forgedSurface)) { throw 'JSON float surface forgery was not detected' }
     }
-    if ($contract.productionImplemented -eq $false -and (Test-JsonFloatApiSurface $jsonSource)) {
-        throw 'production JSON Reader/Writer float API exists while productionImplemented=false'
+    if ($HistoricalBlockers) {
+        if (Test-JsonFloatApiSurface $jsonSource) { throw 'historical JSON source unexpectedly has production float APIs' }
+    } else {
+        foreach ($signature in @('float32: self, token:', 'float64: self, token:',
+            'float32: mut self, value:', 'float64: mut self, value:')) {
+            if (-not $jsonSource.Contains("public $signature", [StringComparison]::Ordinal)) {
+                throw "missing production JSON float method: $signature"
+            }
+        }
     }
-    Complete static 'production-float-api-absence-and-controls'
+    Complete static 'production-float-api-surface-and-controls'
 
     $failureId = 'FLOAT_REFERENCE_MISMATCH'
     foreach ($tuple in $reference.tuples) {
@@ -201,30 +219,46 @@ try {
         Complete reference ("reference-$($tuple.type)-$($tuple.lexeme)")
     }
 
-    $failureId = 'FLOAT_CAPABILITY_DIAGNOSTIC_DRIFT'
-    $control = Run-Probe 'float-control' $controlPath
-    if ($control.ExitCode -ne 0 -or $control.Text.Replace("`r`n", "`n") -cne '4') {
-        throw "basic Float arithmetic control failed: $($control.Text)"
-    }
-    Complete capability 'float-arithmetic-control'
+    if ($HistoricalBlockers) {
+        $failureId = 'FLOAT_CAPABILITY_DIAGNOSTIC_DRIFT'
+        $control = Run-Probe 'float-control' $controlPath
+        if ($control.ExitCode -ne 0 -or $control.Text.Replace("`r`n", "`n") -cne '4') {
+            throw "basic Float arithmetic control failed: $($control.Text)"
+        }
+        Complete capability 'float-arithmetic-control'
 
-    $dynamic = Run-Probe 'dynamic-text-to-float' $parsePath
-    if ($dynamic.ExitCode -eq 0 -or $dynamic.Text -notmatch "numeric conversion 'Float64' expects a numeric value, got Text") {
-        throw "dynamic Text-to-Float capability diagnostic changed: $($dynamic.Text)"
-    }
-    Complete capability 'dynamic-text-to-float-missing'
+        $dynamic = Run-Probe 'dynamic-text-to-float' $parsePath
+        if ($dynamic.ExitCode -eq 0 -or $dynamic.Text -notmatch "numeric conversion 'Float64' expects a numeric value, got Text") {
+            throw "dynamic Text-to-Float capability diagnostic changed: $($dynamic.Text)"
+        }
+        Complete capability 'dynamic-text-to-float-missing'
 
-    $classification = Run-Probe 'float-classification' $classifyPath
-    if ($classification.ExitCode -eq 0 -or $classification.Text -notmatch "unknown value-flow target 'isFinite'") {
-        throw "Float classification capability diagnostic changed: $($classification.Text)"
-    }
-    Complete capability 'float-classification-missing'
+        $classification = Run-Probe 'float-classification' $classifyPath
+        if ($classification.ExitCode -eq 0 -or $classification.Text -notmatch "unknown value-flow target 'isFinite'") {
+            throw "Float classification capability diagnostic changed: $($classification.Text)"
+        }
+        Complete capability 'float-classification-missing'
 
-    $format = Run-Probe 'float-shortest-format' $formatPath
-    if ($format.ExitCode -eq 0 -or $format.Text -notmatch 'string interpolation expects Text, Int, or Bool but received Double') {
-        throw "Float shortest-format capability diagnostic changed: $($format.Text)"
+        $format = Run-Probe 'float-shortest-format' $formatPath
+        if ($format.ExitCode -eq 0 -or $format.Text -notmatch 'string interpolation expects Text, Int, or Bool but received Double') {
+            throw "Float shortest-format capability diagnostic changed: $($format.Text)"
+        }
+        Complete capability 'float-shortest-format-missing'
+        $record.capabilityStatus = 'blocked'
+        $record.blockerIds = @(
+            'JSON_FLOAT_DYNAMIC_PARSE_PRIMITIVE_MISSING',
+            'JSON_FLOAT_CLASSIFICATION_PRIMITIVE_MISSING',
+            'JSON_FLOAT_SHORTEST_FORMAT_PRIMITIVE_MISSING'
+        )
+    } elseif ($ReferenceOnly) {
+        $record.capabilityStatus = 'reference-only'
+    } else {
+        $failureId = 'FLOAT_PRODUCTION_FIXTURE_FAILED'
+        & $targetVerifier -RepositoryRoot $root -Compiler $compiler -Llvm $Llvm -Fixture production-float
+        Complete capability 'production-float-targets'
+        $record.capabilityStatus = 'implemented'
+        $record.productionImplemented = $true
     }
-    Complete capability 'float-shortest-format-missing'
 
     $failureId = 'FLOAT_INPUT_DRIFT'
     foreach ($path in $inputHashes.Keys) {
@@ -237,12 +271,6 @@ try {
         $record.inputStabilityCompleted -ne $record.inputStabilityTotal) {
         throw 'float verifier denominator drifted'
     }
-    $record.capabilityStatus = 'blocked'
-    $record.blockerIds = @(
-        'JSON_FLOAT_DYNAMIC_PARSE_PRIMITIVE_MISSING',
-        'JSON_FLOAT_CLASSIFICATION_PRIMITIVE_MISSING',
-        'JSON_FLOAT_SHORTEST_FORMAT_PRIMITIVE_MISSING'
-    )
     $record.status = 'passed'
 } catch {
     $record.status = 'failed'
@@ -253,4 +281,4 @@ try {
     Save-Result
 }
 
-Write-Host "[JSON float conversion candidate] PASS $($record.completed)/$($record.total); capability=blocked; productionImplemented=false; $resultPath"
+Write-Host "[JSON float conversion] PASS $($record.completed)/$($record.total); capability=$($record.capabilityStatus); $resultPath"

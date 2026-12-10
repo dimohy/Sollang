@@ -822,14 +822,16 @@ public indexDeclaredMoveReadsByAst package: ref analysis.PackageAnalysis, moveAr
                     (owner.kind == 9 and owner.flags % 2 == 0) or owner.kind == 35
                         -> if {
                             package.nodes[range.astStart + movedName.astNode].parent => movedAncestor!
+                            package -> declarationScope(sourceIndex!, movedName.astNode) => movedScope
                             -1 => movedStatement!
-                            movedAncestor! >= 0 and movedStatement! < 0 -> while {
-                                package.nodes[range.astStart + movedAncestor!].kind == 9
-                                    -> if { movedAncestor! => movedStatement! }
-                                movedStatement! < 0 -> if {
-                                    package.nodes[range.astStart + movedAncestor!].parent => movedAncestor!
+                            movedAncestor! >= 0 and movedAncestor! != movedScope and movedStatement! < 0
+                                -> while {
+                                    package.nodes[range.astStart + movedAncestor!].kind == 9
+                                        -> if { movedAncestor! => movedStatement! }
+                                    movedStatement! < 0 -> if {
+                                        package.nodes[range.astStart + movedAncestor!].parent => movedAncestor!
+                                    }
                                 }
-                            }
                             movedStatement! >= 0 -> if {
                                 package.nodes[range.astStart + movedStatement!] => movedBinding
                                 movedBinding.start + movedBinding.length => consumedAfter
@@ -841,14 +843,16 @@ public indexDeclaredMoveReadsByAst package: ref analysis.PackageAnalysis, moveAr
                                         and package.nodes[range.astStart + readName.astNode].start >= consumedAfter
                                         -> if {
                                             package.nodes[range.astStart + readName.astNode].parent => readAncestor!
+                                            package -> declarationScope(sourceIndex!, readName.astNode) => readScope
                                             -1 => readStatement!
-                                            readAncestor! >= 0 and readStatement! < 0 -> while {
-                                                package.nodes[range.astStart + readAncestor!].kind == 9
-                                                    -> if { readAncestor! => readStatement! }
-                                                readStatement! < 0 -> if {
-                                                    package.nodes[range.astStart + readAncestor!].parent => readAncestor!
+                                            readAncestor! >= 0 and readAncestor! != readScope and readStatement! < 0
+                                                -> while {
+                                                    package.nodes[range.astStart + readAncestor!].kind == 9
+                                                        -> if { readAncestor! => readStatement! }
+                                                    readStatement! < 0 -> if {
+                                                        package.nodes[range.astStart + readAncestor!].parent => readAncestor!
+                                                    }
                                                 }
-                                            }
                                             readStatement! >= 0 and package.nodes[range.astStart + readStatement!].parent == movedBinding.parent
                                                 -> if { true => reads![range.astStart + readName.astNode] }
                                         }
@@ -1180,6 +1184,14 @@ public typeIsSourceText snapshot: ref SemanticSnapshot, types: ref [typeIds.Sema
 }
 
 public typeIsParallelShareable snapshot: ref SemanticSnapshot, types: ref [typeIds.SemanticType; ~], fields: ref [typeIds.NominalField; ~], payloadEdges: ref [typeIds.PayloadEdge; ~], typeId: Int -> Bool {
+    snapshot -> typeIsShareableValue(types, fields, payloadEdges, typeId, true)
+}
+
+public typeIsAsyncTransferable snapshot: ref SemanticSnapshot, types: ref [typeIds.SemanticType; ~], fields: ref [typeIds.NominalField; ~], payloadEdges: ref [typeIds.PayloadEdge; ~], typeId: Int -> Bool {
+    snapshot -> typeIsShareableValue(types, fields, payloadEdges, typeId, false)
+}
+
+typeIsShareableValue snapshot: ref SemanticSnapshot, types: ref [typeIds.SemanticType; ~], fields: ref [typeIds.NominalField; ~], payloadEdges: ref [typeIds.PayloadEdge; ~], typeId: Int, allowSharedBorrows: Bool -> Bool {
     typeId < 0 or typeId >= (types -> len) -> if { false -> return }
     [Int; ~] => pendingTypes!
     [Int; ~] => visitedTypes!
@@ -1208,9 +1220,11 @@ public typeIsParallelShareable snapshot: ref SemanticSnapshot, types: ref [typeI
                         # moved or destroyed. Identity is verified before generic
                         # status rejection because an imported SourceText can
                         # retain unresolved storage status with this safe ABI.
-                        snapshot -> typeIsSourceText(types, pendingTypeId)
-                            -> unless {
-                                pendingType.status != 0 -> if { false => shareable! } else {
+                        snapshot -> typeIsSourceText(types, pendingTypeId) => sourceText
+                        sourceText -> if { allowSharedBorrows => shareable! } else {
+                            pendingType.status != 0
+                                or (not allowSharedBorrows and (pendingType.kind == 2 or pendingType.kind == 8))
+                                -> if { false => shareable! } else {
                                     pendingType.kind == 10 -> if {
                                         fields -> each field {
                                             field.status == 0 and field.ownerType == pendingTypeId
@@ -1256,7 +1270,7 @@ public typeIsParallelShareable snapshot: ref SemanticSnapshot, types: ref [typeI
                                                 }
                                     } }
                                 }
-                            }
+                        }
                     }
             }
             pendingTypeIndex! + 1 => pendingTypeIndex!

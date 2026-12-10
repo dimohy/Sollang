@@ -1,0 +1,83 @@
+import std.net as net
+import std.net.socket as socket
+import std.time as time
+
+duration millis: Long -> Result<time.Duration, socket.SocketError> {
+    time.milliseconds(millis) -> when {
+        Ok(value) { Result<time.Duration, socket.SocketError>.Ok(value) }
+        Err(_) {
+            Result<time.Duration, socket.SocketError>.Err(socket.SocketError {
+                kind: socket.SocketErrorKind.InvalidArgument
+                code: 0
+            })
+        }
+    }
+}
+
+listener: -> Result<socket.TcpListener, socket.SocketError> uses Network {
+    socket.ListenOptions {
+        endpoint: net.loopback(0) -> unified
+        backlog: 4
+        reuseAddress: false
+    } -> listen
+}
+
+liveConnection: -> Result<Bool, socket.SocketError> uses Network {
+    listener()? => server
+    server -> localEndpoint? => endpoint
+    duration(1000)? => limit
+    endpoint -> connectWithin(limit)? => connected
+    server -> accept? => peer
+    connected -> sendText("x")? => sent
+    peer -> receive(1)? => received
+    Result<Bool, socket.SocketError>.Ok(sent == 1 and (received -> len) == 1 and received[0] == 'x')
+}
+
+refusedConnection: -> Result<Bool, socket.SocketError> uses Network {
+    listener()? => server
+    server -> localEndpoint? => endpoint
+    server -> close
+    # Give the platform time to report a refusal after any local SYN retry.
+    duration(4000)? => limit
+    endpoint -> connectWithin(limit) -> when {
+        Ok(_) { Result<Bool, socket.SocketError>.Ok(false) }
+        Err(error) => error.kind -> when {
+            ConnectionRefused { Result<Bool, socket.SocketError>.Ok(true) }
+            else { Result<Bool, socket.SocketError>.Err(error) }
+        }
+    }
+}
+
+expiredConnection: -> Result<Bool, socket.SocketError> uses Network {
+    listener()? => server
+    server -> localEndpoint? => endpoint
+    duration(0)? => zero
+    endpoint -> connectWithin(zero) -> when {
+        Ok(_) { Result<Bool, socket.SocketError>.Ok(false) }
+        Err(error) => error.kind -> when {
+            TimedOut {
+                server -> poll(socket.PollMode.Read, Option<time.Duration>.Some(zero))? => pending
+                Result<Bool, socket.SocketError>.Ok(not pending)
+            }
+            else { Result<Bool, socket.SocketError>.Err(error) }
+        }
+    }
+}
+
+report label: Text, result: Result<Bool, socket.SocketError> -> Unit uses Console {
+    result -> when {
+        Ok(passed) {
+            passed -> if { label -> println } else { "check failed" -> println }
+        }
+        Err(error) {
+            "socket error" -> println
+            error.code -> println
+        }
+    }
+}
+
+main {
+    report("connect-live=stream", liveConnection())
+    report("connect-refused=reported", refusedConnection())
+    report("connect-expired=no-dial", expiredConnection())
+}

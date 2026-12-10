@@ -12,8 +12,8 @@ textEquals left: Text, right: Text -> Bool {
     equal!
 }
 
-# A qualified sys.runtime.eprintln call uses the stable stderr intrinsic symbol
-# even when generic declarations occur before it in the source symbol table.
+# A qualified stderr call must resolve to the runtime module declaration
+# even when generic declarations come first.
 main {
     """"
         import sys.runtime as runtime
@@ -52,22 +52,24 @@ main {
     0 => runtimeSymbolIndex!
     runtimeSymbolIndex! < runtimeRange.symbolCount
         -> while {
-        prepared.package.symbols[runtimeRange.symbolStart + runtimeSymbolIndex!] => symbol
-        (symbol.parent < 0 and symbol.nameToken >= 0)
-            -> if {
-            prepared.package.tokens[runtimeRange.tokenStart + symbol.nameToken] => nameToken
-            runtimeSource -> slice(nameToken.span.start, nameToken.span.length) => name
-            name -> textEquals("eprintln") -> if { runtimeSymbolIndex! => declarationSymbol! }
+            prepared.package.symbols[runtimeRange.symbolStart + runtimeSymbolIndex!] => symbol
+            symbol.parent < 0 and symbol.nameToken >= 0
+                -> if {
+                    prepared.package.tokens[runtimeRange.tokenStart + symbol.nameToken] => nameToken
+                    runtimeSource -> slice(nameToken.span.start, nameToken.span.length) => name
+                    name -> textEquals("eprintln") -> if { runtimeSymbolIndex! => declarationSymbol! }
+                }
+            runtimeSymbolIndex! + 1 => runtimeSymbolIndex!
         }
-        runtimeSymbolIndex! + 1 => runtimeSymbolIndex!
-    }
     ir -> each node {
-        (node.kind == 6 and node.sourceModule == 0 and node.symbol == -116)
+        node.kind == 6 and node.sourceModule == 0 and node.targetModule == 1
+            and node.symbol == declarationSymbol!
             -> if {
-            node.symbol => callSymbol!
-        }
+                node.symbol => callSymbol!
+            }
     }
     "declaration=$(declarationSymbol!)" -> println
     "call=$(callSymbol!)" -> println
-    callSymbol! == -116 -> if { "identity=ok" -> println } else { "identity=bad" -> println }
+    declarationSymbol! >= 0 and callSymbol! == declarationSymbol!
+        -> if { "identity=ok" -> println } else { "identity=bad" -> println }
 }

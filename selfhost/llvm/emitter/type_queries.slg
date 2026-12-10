@@ -2,6 +2,7 @@ namespace sollang.compiler.llvm.emitter.type_queries
 
 import sollang.compiler.ir.typed as typedIr
 import sollang.compiler.llvm.emitter.context as emitterContext
+import sollang.compiler.semantic.type_ids as typeIds
 
 public isSourceText node: typedIr.TypedIrNode -> Bool {
     node.typeId >= 0 -> if {
@@ -292,4 +293,12 @@ public directEachElementTypeId source: typedIr.TypedIrNode, context: ref emitter
                 -> if { 14 } else { source -> arrayElementTypeId(context) }
         }
     }
+}
+
+public directIterationElementTypeId source: typedIr.TypedIrNode, opcode: Int, context: ref emitterContext.EmitContext -> Int {
+    opcode -> typedIr.isDictionaryIterationOpcode
+        -> if {
+            context.types -> typeIds.dictionaryIterationElementTypeId(source.typeId, opcode == typedIr.dictionaryEachKeyOpcode()) -> return
+        }
+    source -> directEachElementTypeId(context)
 }

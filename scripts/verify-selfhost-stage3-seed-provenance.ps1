@@ -1,5 +1,8 @@
 [CmdletBinding()]
-param([string]$RepositoryRoot = (Split-Path -Parent $PSScriptRoot))
+param(
+    [string]$RepositoryRoot = (Split-Path -Parent $PSScriptRoot),
+    [string]$ArtifactRoot = ""
+)
 
 $ErrorActionPreference = "Stop"
 Set-StrictMode -Version Latest
@@ -7,7 +10,9 @@ Set-StrictMode -Version Latest
 . (Join-Path $PSScriptRoot "stage3-seed-provenance.ps1")
 
 $RepositoryRoot = [System.IO.Path]::GetFullPath($RepositoryRoot)
-$temporaryRoot = Join-Path $RepositoryRoot "artifacts\stage3-seed-provenance-$([Guid]::NewGuid().ToString('N'))"
+$outputRoot = Resolve-WindowsStageExactArtifactRoot -RepositoryRoot $RepositoryRoot `
+    -DefaultRoot (Join-Path $RepositoryRoot 'artifacts') -ExplicitRoot $ArtifactRoot
+$temporaryRoot = Join-Path $outputRoot "stage3-seed-provenance-$([Guid]::NewGuid().ToString('N'))"
 New-Item -ItemType Directory -Force -Path $temporaryRoot | Out-Null
 
 function Write-TestText {
@@ -120,12 +125,20 @@ try {
     Assert-Rejected {
         Assert-VerifiedStage3SeedProvenance -RepositoryRoot $RepositoryRoot -SeedPath $seed -Target windows
     } "path escapes the repository"
+    $escaped.stage2.executablePath = Join-Path $RepositoryRoot 'AGENTS.md'
+    Write-TestText $provenancePath (($escaped | ConvertTo-Json -Depth 6) + "`n")
+    Assert-Rejected {
+        Assert-VerifiedStage3SeedProvenance -RepositoryRoot $RepositoryRoot -SeedPath $seed -Target windows
+    } "path escapes the repository"
     Write-TestText $provenancePath $originalProvenance
 
     Write-Host "[stage3 seed provenance] PASS verified fixed point and rejected Stage1-only, artifact drift, input drift, seed drift, and path escape."
 }
 finally {
     if (Test-Path -LiteralPath $temporaryRoot) {
-        Remove-Item -LiteralPath $temporaryRoot -Recurse -Force
+        $resolved = (Resolve-Path -LiteralPath $temporaryRoot).Path
+        if (-not $resolved.StartsWith([IO.Path]::TrimEndingDirectorySeparator($outputRoot) + [IO.Path]::DirectorySeparatorChar,
+                [StringComparison]::OrdinalIgnoreCase)) { throw "Test output escaped its artifact root: $resolved" }
+        Remove-Item -LiteralPath $resolved -Recurse -Force
     }
 }

@@ -657,6 +657,10 @@ internal sealed partial class LlvmEmitter
         BoundType type,
         NativeAbiRegisterState? registers = null)
     {
+        if (_targetContract.Architecture == TargetArchitecture.Arm64)
+        {
+            throw new SollangException("native C aggregate arguments and returns require AAPCS64 lowering on linux-arm64");
+        }
         var size = _program.Types.InlineSizeOf(type);
         if (_platform is WindowsLlvmRuntimePlatform)
         {

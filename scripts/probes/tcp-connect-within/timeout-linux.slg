@@ -1,0 +1,67 @@
+import std.net as net
+import std.net.socket as socket
+import std.time as time
+
+duration millis: Long -> Result<time.Duration, socket.SocketError> {
+    time.milliseconds(millis) -> when {
+        Ok(value) { Result<time.Duration, socket.SocketError>.Ok(value) }
+        Err(_) {
+            Result<time.Duration, socket.SocketError>.Err(socket.SocketError {
+                kind: socket.SocketErrorKind.InvalidArgument
+                code: 0
+            })
+        }
+    }
+}
+
+verify: -> Result<Bool, socket.SocketError> uses Network, Clock {
+    socket.ListenOptions {
+        endpoint: net.loopback(0) -> unified
+        backlog: 1
+        reuseAddress: false
+    } -> listen? => server
+    server -> localEndpoint? => endpoint
+    duration(1000)? => connectionBudget
+    endpoint -> connectWithin(connectionBudget)? => first
+    endpoint -> connectWithin(connectionBudget)? => second
+    # Linux allows two completed but unaccepted connections for backlog 1.
+    # Leaving both queued stalls the third connect until its own budget expires.
+    duration(100)? => shortBudget
+    time.monotonicClock() => clock
+    clock -> now => start
+    endpoint -> connectWithin(shortBudget) -> when {
+        Ok(_) { Result<Bool, socket.SocketError>.Ok(false) -> return }
+        Err(error) => error.kind -> when {
+            TimedOut {}
+            else { Result<Bool, socket.SocketError>.Err(error) -> return }
+        }
+    }
+    clock -> now -> durationSince(start) -> when {
+        Err(_) { Result<Bool, socket.SocketError>.Ok(false) -> return }
+        Ok(elapsed) {
+            elapsed -> asMilliseconds => millis
+            millis >= 90 and millis < 1000 -> unless { Result<Bool, socket.SocketError>.Ok(false) -> return }
+        }
+    }
+    server -> accept? => firstPeer
+    server -> accept? => secondPeer
+    first -> sendText("a")? => firstSent
+    second -> sendText("b")? => secondSent
+    firstPeer -> receive(1)? => firstBytes
+    secondPeer -> receive(1)? => secondBytes
+    Result<Bool, socket.SocketError>.Ok(firstSent == 1 and secondSent == 1
+        and (firstBytes -> len) == 1 and firstBytes[0] == 'a'
+        and (secondBytes -> len) == 1 and secondBytes[0] == 'b')
+}
+
+main {
+    verify() -> when {
+        Err(error) {
+            "connect-timeout=error" -> println
+            error.code -> println
+        }
+        Ok(passed) {
+            passed -> if { "connect-timeout=backlog-bounded" -> println } else { "connect-timeout=failed" -> println }
+        }
+    }
+}

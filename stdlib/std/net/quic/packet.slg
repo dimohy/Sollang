@@ -343,26 +343,28 @@ public parseHandshakeHeader packet: [UInt8] -> Result<HandshakeHeader, errors.Er
 
 # Returns the canonical long-header kind: Initial=0, 0-RTT=1,
 # Handshake=2, Retry=3. Header protection does not mask the type bits.
-public longHeaderKind packet: [UInt8] -> Result<UInt8, errors.Error> {
-    UIntSize(packet -> len) >= 5 -> unless {
-        Result<UInt8, errors.Error>.Err(error(errors.Kind.Truncated, UInt64(packet -> len))) -> return
-    }
-    packet[0] / 64 == 3 -> unless {
-        Result<UInt8, errors.Error>.Err(error(errors.Kind.ProtocolViolation, UInt64(packet[0]))) -> return
-    }
-    readUInt32(packet, 1)? => version
-    packet[0] / 16 % 4 => encoded
-    version -> when {
-        == keys.version1() { Result<UInt8, errors.Error>.Ok(encoded) }
-        == keys.version2() {
-            encoded -> when {
-                == 0 { Result<UInt8, errors.Error>.Ok(3) }
-                == 1 { Result<UInt8, errors.Error>.Ok(0) }
-                == 2 { Result<UInt8, errors.Error>.Ok(1) }
-                else { Result<UInt8, errors.Error>.Ok(2) }
-            }
+impl [UInt8] {
+    public longHeaderKind: self -> Result<UInt8, errors.Error> {
+        UIntSize(self -> len) >= 5 -> unless {
+            Result<UInt8, errors.Error>.Err(error(errors.Kind.Truncated, UInt64(self -> len))) -> return
         }
-        else { Result<UInt8, errors.Error>.Err(error(errors.Kind.ProtocolViolation, UInt64(version))) }
+        self[0] / 64 == 3 -> unless {
+            Result<UInt8, errors.Error>.Err(error(errors.Kind.ProtocolViolation, UInt64(self[0]))) -> return
+        }
+        readUInt32(self, 1)? => version
+        self[0] / 16 % 4 => encoded
+        version -> when {
+            == keys.version1() { Result<UInt8, errors.Error>.Ok(encoded) }
+            == keys.version2() {
+                encoded -> when {
+                    == 0 { Result<UInt8, errors.Error>.Ok(3) }
+                    == 1 { Result<UInt8, errors.Error>.Ok(0) }
+                    == 2 { Result<UInt8, errors.Error>.Ok(1) }
+                    else { Result<UInt8, errors.Error>.Ok(2) }
+                }
+            }
+            else { Result<UInt8, errors.Error>.Err(error(errors.Kind.ProtocolViolation, UInt64(version))) }
+        }
     }
 }
 

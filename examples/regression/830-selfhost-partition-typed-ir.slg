@@ -17,39 +17,39 @@ main {
             } => routed
     }
     """ => source
-    [source; ~] => sources
+    [source,; ~] => sources
     sources -> semanticContext.prepare => snapshot
     snapshot -> expressionTypeIds.resolveContext => typed
 
     0 => expressionIndex!
     expressionIndex! < (typed.expressions -> len)
         -> while {
-        typed.expressions[expressionIndex!] => expression
-        snapshot.package.nodes[snapshot.package.ranges[expression.sourceModule].astStart + expression.astNode] => node
-        node.kind == 78 -> if {
-            typed.types[expression.typeId] => partitionType
-            "partition type = kind $(partitionType.kind), routes $(partitionType.length)" -> println
-            0 => fieldIndex!
-            fieldIndex! < (typed.fields -> len) -> while {
-                typed.fields[fieldIndex!] => field
-                field.ownerType == expression.typeId -> if {
-                    typed.types[field.fieldType] => routeType
-                    "partition route = ordinal $(field.ordinal), wrapper $(routeType.symbol), element $(routeType.first)" -> println
+            typed.expressions[expressionIndex!] => expression
+            snapshot.package.nodes[snapshot.package.ranges[expression.sourceModule].astStart + expression.astNode] => node
+            node.kind == 78 -> if {
+                typed.types[expression.typeId] => partitionType
+                "partition type = kind $(partitionType.kind), routes $(partitionType.length)" -> println
+                0 => fieldIndex!
+                fieldIndex! < (typed.fields -> len) -> while {
+                    typed.fields[fieldIndex!] => field
+                    field.ownerType == expression.typeId -> if {
+                        typed.types[field.fieldType] => routeType
+                        "partition route = ordinal $(field.ordinal), wrapper $(routeType.symbol), element $(routeType.first)" -> println
+                    }
+                    fieldIndex! + 1 => fieldIndex!
                 }
-                fieldIndex! + 1 => fieldIndex!
             }
+            expressionIndex! + 1 => expressionIndex!
         }
-        expressionIndex! + 1 => expressionIndex!
-    }
 
     snapshot -> typedIr.lowerContext => ir
     0 => irIndex!
     irIndex! < (ir -> len) -> while {
         ir[irIndex!] => node
-        (node.kind == 40 or node.kind == 41 or node.kind == 42)
+        node.kind == 40 or node.kind == 41 or node.kind == 42
             -> if {
-            "partition IR = kind $(node.kind), ordinal $(node.opcode), source $(node.operand0), first $(node.operand1), next $(node.nextOperand)" -> println
-        }
+                "partition IR = kind $(node.kind), ordinal $(node.opcode), source $(node.operand0), first $(node.operand1), next $(node.nextOperand)" -> println
+            }
         irIndex! + 1 => irIndex!
     }
     snapshot -> streamIr.build(ir, typed) => plan
@@ -58,8 +58,8 @@ main {
     junction.routeStart => routeIndex!
     routeIndex! < junction.routeStart + junction.routeCount
         -> while {
-        plan.partitionRoutes[routeIndex!] => route
-        "partition plan route = ordinal $(route.ordinal), predicate $(route.predicateIr)" -> println
-        routeIndex! + 1 => routeIndex!
-    }
+            plan.partitionRoutes[routeIndex!] => route
+            "partition plan route = ordinal $(route.ordinal), predicate $(route.predicateIr)" -> println
+            routeIndex! + 1 => routeIndex!
+        }
 }
