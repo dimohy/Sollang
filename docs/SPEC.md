@@ -2877,7 +2877,14 @@ At least one request must change the next ClientHello. The returned
 extension bytes. `ServerHello.validateTcpAfterRetry` checks the cookie echo,
 requires exactly the new share when a group was requested, and verifies
 that the final suite and group agree with the retry. The handshake caller
-constructs the replacement ClientHello and admits only one retry.
+tracks the sequence and admits only one retry.
+`RetrySelection.rebuildClientHello` consumes the original ClientHello. It
+replaces the existing key-share extension with exactly one supplied share
+for the requested group and appends the exact cookie when present. A
+cookie-only retry preserves the key-share extension and requires an absent
+replacement. The original random, session ID, suite order and unrelated
+extension bytes are preserved. The caller generates fresh key material for
+a requested group.
 `decodeExtensions` reads one length-prefixed extension vector at the
 specified byte offsets (exclusive end). `encodeExtensions` returns the
 vector contents without its two-byte length prefix. Both reject duplicate

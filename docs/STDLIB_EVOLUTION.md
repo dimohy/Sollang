@@ -298,8 +298,8 @@ gates are empty; partial implementation never rounds up.
 P2 HTTP transport progress: `std.net.tls.hello` now parses and encodes the TLS
 1.3 EncryptedExtensions body and validates the server's ALPN selection against
 the ClientHello. It checks the ServerHello suite, echoed session ID and key
-share against the offer, and verifies HelloRetryRequest group selection and
-cookie replay through the final ServerHello. Both compilers match the Hello,
+share against the offer, builds the second ClientHello from validated retry
+parameters, and verifies the retry through the final ServerHello. Both compilers match the Hello,
 server selection and retry probes on Windows and Linux, including Linux
 AddressSanitizer. Connecting the handshake to TCP is pending.
 

@@ -1,13 +1,17 @@
 import std.net.tls.hello as hello
 
-extension kind: UInt16, input: [UInt8] -> hello.Extension {
+ownedBytes input: [UInt8] -> [UInt8; ~] {
     [UInt8; ~] => data!
     0 => index!
     index! < (input -> len) -> while {
         data! -> push(input[index!])
         index! + 1 => index!
     }
-    hello.Extension { kind: kind, data: data! }
+    data!
+}
+
+extension kind: UInt16, input: [UInt8] -> hello.Extension {
+    hello.Extension { kind: kind, data: ownedBytes(input) }
 }
 
 client keyShares: [UInt8], cookie: [UInt8] -> hello.ClientHello {
@@ -20,8 +24,8 @@ client keyShares: [UInt8], cookie: [UInt8] -> hello.ClientHello {
     suites! -> push(4_865)
     suites! -> push(4_866)
     hello.ClientHello {
-        random: [0; 32]
-        sessionId: [UInt8; ~]
+        random: [7; 32]
+        sessionId: ownedBytes([170, 187])
         suites: suites!
         extensions: extensions!
     }
@@ -34,7 +38,7 @@ server random: [UInt8; 32], suite: UInt16, keyShare: [UInt8], cookie: [UInt8] ->
     (cookie -> len) > 0 -> if { extensions! -> push(extension(44, cookie)) }
     hello.ServerHello {
         random: random
-        sessionId: [UInt8; ~]
+        sessionId: ownedBytes([170, 187])
         suite: suite
         extensions: extensions!
     }
@@ -56,6 +60,41 @@ rejectFinal reply: hello.ServerHello, offer: hello.ClientHello, retry: hello.Ret
         Ok(selection) { false -> show(label) }
         Err(alert) { (alert == 47) -> show(label) }
     }
+}
+
+equal left: [UInt8], right: [UInt8] -> Bool {
+    (left -> len) == (right -> len) -> unless { false -> return }
+    0 => index!
+    index! < (left -> len) -> while {
+        left[index!] == right[index!] -> unless { false -> return }
+        index! + 1 => index!
+    }
+    true
+}
+
+key group: UInt16 -> Option<hello.KeyShare> {
+    Option<hello.KeyShare>.Some(hello.KeyShare { group: group, key: ownedBytes([2]) })
+}
+
+rejectRebuild retry: hello.RetrySelection, first: move hello.ClientHello, replacement: Option<hello.KeyShare>, label: Text -> Unit uses Console {
+    retry -> rebuildClientHello(first, replacement) -> when {
+        Ok(updated) { false -> show(label) }
+        Err(alert) { (alert == 47) -> show(label) }
+    }
+}
+
+checkRebuild firstShare: [UInt8], secondShare: [UInt8], cookie: [UInt8], selection: hello.RetrySelection, cookieOnly: hello.RetrySelection -> Result<Unit, Int> uses Console {
+    selection -> rebuildClientHello(client(firstShare, []), key(23))? -> encode? => rebuilt
+    client(secondShare, cookie) -> encode? => expected
+    equal(rebuilt, expected) -> show("rebuild exact client hello with fresh share and cookie")
+    cookieOnly -> rebuildClientHello(client(firstShare, []), Option<hello.KeyShare>.None)? -> encode? => cookieReply
+    client(firstShare, cookie) -> encode? => cookieExpected
+    equal(cookieReply, cookieExpected) -> show("preserve original share in cookie-only client hello")
+    selection -> rejectRebuild(client(firstShare, []), key(29), "reject replacement with wrong group")
+    selection -> rejectRebuild(client(firstShare, []), Option<hello.KeyShare>.None, "reject missing replacement share")
+    cookieOnly -> rejectRebuild(client(firstShare, []), key(23), "reject replacement in cookie-only retry")
+    cookieOnly -> rejectRebuild(client(firstShare, cookie), Option<hello.KeyShare>.None, "reject a second update of client hello")
+    Result<Unit, Int>.Ok
 }
 
 run: -> Result<Unit, Int> uses Console {
@@ -105,6 +144,7 @@ run: -> Result<Unit, Int> uses Console {
     server(marker, 4_865, [], [0, 2, 1]) -> rejectRetry(initial, 50, "reject malformed retry cookie")
     server(marker, 4_865, [], [0, 0]) -> rejectRetry(initial, 50, "reject empty retry cookie")
     final -> rejectRetry(initial, 10, "reject ordinary server hello on retry path")
+    checkRebuild(firstShare, secondShare, cookie, selection, cookieOnly)?
     Result<Unit, Int>.Ok
 }
 
