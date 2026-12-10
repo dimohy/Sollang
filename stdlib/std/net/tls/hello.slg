@@ -36,6 +36,12 @@ public struct ServerSelection {
     public share: KeyShare
 }
 
+public struct RetrySelection {
+    selectedSuite: record.Suite
+    requestedGroup: Option<UInt16>
+    cookieData: [UInt8; ~]
+}
+
 append output: mut [UInt8; ~], source: [UInt8] -> Unit {
     0 => index!
     index! < (source -> len) -> while {
@@ -190,6 +196,15 @@ writeShare output: mut [UInt8; ~], share: KeyShare -> Unit {
 }
 
 impl [KeyShare] {
+    containsGroup: self, group: UInt16 -> Bool {
+        0 => index!
+        index! < (self -> len) -> while {
+            self[index!].group == group -> if { true -> return }
+            index! + 1 => index!
+        }
+        false
+    }
+
     public encodeClientShares: self -> Result<Extension, Int> {
         [UInt32(0); 2_048] => seen!
         [UInt8; ~] => data!
@@ -416,39 +431,90 @@ impl ClientHello {
 }
 
 impl ServerHello {
-    public validateTcp: self, client: ClientHello -> Result<ServerSelection, Int> {
-        self -> isRetry -> if { Result<ServerSelection, Int>.Err(10) -> return }
+    validateTcpParameters: self, client: ClientHello, retry: Bool -> Result<record.Suite, Int> {
         client -> offersTls13? => tls13
-        tls13 -> unless { Result<ServerSelection, Int>.Err(70) -> return }
+        tls13 -> unless { Result<record.Suite, Int>.Err(70) -> return }
         self -> requireTls13?
         self.sessionId -> len => sessionSize
         sessionSize <= 32 and sessionSize == (client.sessionId -> len)
             and equalRange(self.sessionId, 0, client.sessionId, 0, sessionSize)
-            -> unless { Result<ServerSelection, Int>.Err(47) -> return }
+            -> unless { Result<record.Suite, Int>.Err(47) -> return }
         client -> offersSuite(self.suite)
-            -> unless { Result<ServerSelection, Int>.Err(47) -> return }
-        self.suite -> record.decodeSuite? => suite
+            -> unless { Result<record.Suite, Int>.Err(47) -> return }
         self.extensions -> len => count
-        count <= 2 -> unless { Result<ServerSelection, Int>.Err(47) -> return }
-        count == 2 and self.extensions[0].kind == self.extensions[1].kind
-            -> if { Result<ServerSelection, Int>.Err(47) -> return }
+        count <= 3 -> unless { Result<record.Suite, Int>.Err(47) -> return }
         0 => extension!
         extension! < count -> while {
             self.extensions[extension!].kind => kind
-            kind == 43 or kind == 51 -> unless { Result<ServerSelection, Int>.Err(47) -> return }
+            kind == 43 or kind == 51 or (retry and kind == 44)
+                -> unless { Result<record.Suite, Int>.Err(47) -> return }
+            findExtension(self.extensions, kind) == extension!
+                -> unless { Result<record.Suite, Int>.Err(47) -> return }
             extension! + 1 => extension!
         }
+        self.suite -> record.decodeSuite
+    }
+
+    public validateTcp: self, client: ClientHello -> Result<ServerSelection, Int> {
+        self -> isRetry -> if { Result<ServerSelection, Int>.Err(10) -> return }
+        self -> validateTcpParameters(client, false)? => suite
         self -> keyShare? => share
         client -> supportsGroup(share.group)? => supported
         supported -> unless { Result<ServerSelection, Int>.Err(47) -> return }
         client -> keyShares? => offered
-        0 => index!
-        index! < (offered -> len) -> while {
-            offered[index!].group == share.group
-                -> if { Result<ServerSelection, Int>.Ok(ServerSelection { suite: suite, share: share }) -> return }
-            index! + 1 => index!
+        offered -> containsGroup(share.group) -> unless { Result<ServerSelection, Int>.Err(47) -> return }
+        Result<ServerSelection, Int>.Ok(ServerSelection { suite: suite, share: share })
+    }
+
+    validateRequestedGroup: self, client: ClientHello -> Result<Option<UInt16>, Int> {
+        findExtension(self.extensions, 51) < 0
+            -> if { Result<Option<UInt16>, Int>.Ok(Option<UInt16>.None) -> return }
+        self -> retryGroup? => group
+        client -> supportsGroup(group)? => supported
+        supported -> unless { Result<Option<UInt16>, Int>.Err(47) -> return }
+        client -> keyShares? => originallyOffered
+        originallyOffered -> containsGroup(group)
+            -> if { Result<Option<UInt16>, Int>.Err(47) -> return }
+        Result<Option<UInt16>, Int>.Ok(Option<UInt16>.Some(group))
+    }
+
+    copyRetryCookie: self -> Result<[UInt8; ~], Int> {
+        findExtension(self.extensions, 44) => position
+        position < 0 -> if { Result<[UInt8; ~], Int>.Ok([UInt8; ~]) -> return }
+        self.extensions[position].data -> len => size
+        size >= 3 and size <= 65_535 -> unless { Result<[UInt8; ~], Int>.Err(50) -> return }
+        Int(read16(self.extensions[position].data, 0)) == size - 2
+            -> unless { Result<[UInt8; ~], Int>.Err(50) -> return }
+        Result<[UInt8; ~], Int>.Ok(copyRange(self.extensions[position].data, 0, size))
+    }
+
+    public validateTcpRetry: self, client: ClientHello -> Result<RetrySelection, Int> {
+        self -> isRetry -> unless { Result<RetrySelection, Int>.Err(10) -> return }
+        self -> validateTcpParameters(client, true)? => suite
+        (self.extensions -> len) > 1 -> unless { Result<RetrySelection, Int>.Err(47) -> return }
+        findExtension(client.extensions, 44) < 0 -> unless { Result<RetrySelection, Int>.Err(47) -> return }
+        self -> validateRequestedGroup(client)? => group
+        self -> copyRetryCookie? => cookie
+        Result<RetrySelection, Int>.Ok(RetrySelection {
+            selectedSuite: suite
+            requestedGroup: group
+            cookieData: cookie
+        })
+    }
+
+    public validateTcpAfterRetry: self, client: ClientHello, retry: RetrySelection -> Result<ServerSelection, Int> {
+        self.suite == (retry -> suiteCode) -> unless { Result<ServerSelection, Int>.Err(47) -> return }
+        retry -> validateCookieEcho(client)?
+        self -> validateTcp(client)? => selection
+        retry.requestedGroup -> when {
+            Some(group) {
+                client -> keyShares? => offered
+                selection.share.group == group and (offered -> len) == 1
+                    -> unless { Result<ServerSelection, Int>.Err(47) -> return }
+            }
+            None {}
         }
-        Result<ServerSelection, Int>.Err(47)
+        Result<ServerSelection, Int>.Ok(selection)
     }
 
     public isRetry: self -> Bool {
@@ -500,5 +566,29 @@ impl ServerHello {
         output! -> write16(UInt16(encoded -> len))
         output! -> append(encoded)
         Result<[UInt8; ~], Int>.Ok(output!)
+    }
+}
+
+impl RetrySelection {
+    public suiteCode: self -> UInt16 => self.selectedSuite -> code
+
+    public group: self -> Option<UInt16> => self.requestedGroup
+
+    public cookieExtension: self -> Option<Extension> {
+        self.cookieData -> len => size
+        size == 0 -> if { Option<Extension>.None -> return }
+        copyRange(self.cookieData, 0, size) => data
+        Option<Extension>.Some(Extension { kind: 44, data: data })
+    }
+
+    validateCookieEcho: self, client: ClientHello -> Result<Unit, Int> {
+        self.cookieData -> len => size
+        findExtension(client.extensions, 44) => position
+        size == 0 and position < 0 -> if { Result<Unit, Int>.Ok -> return }
+        position >= 0 and size > 0
+            and (client.extensions[position].data -> len) == size
+            and equalRange(self.cookieData, 0, client.extensions[position].data, 0, size)
+            -> unless { Result<Unit, Int>.Err(47) -> return }
+        Result<Unit, Int>.Ok
     }
 }
