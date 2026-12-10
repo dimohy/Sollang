@@ -21,6 +21,11 @@ public struct ServerHello {
     public extensions: [Extension; ~]
 }
 
+public struct KeyShare {
+    public group: UInt16
+    public key: [UInt8; ~]
+}
+
 append output: mut [UInt8; ~], source: [UInt8] -> Unit {
     0 => index!
     index! < (source -> len) -> while {
@@ -110,6 +115,53 @@ public encodeExtensions extensions: [Extension] -> Result<[UInt8; ~], Int> {
     Result<[UInt8; ~], Int>.Ok(output!)
 }
 
+decodeShare bytes: [UInt8], offset: Int -> Result<KeyShare, Int> {
+    (bytes -> len) - offset >= 5 -> unless { Result<KeyShare, Int>.Err(50) -> return }
+    read16(bytes, offset) => group
+    Int(read16(bytes, offset + 2)) => size
+    size >= 1 and size <= (bytes -> len) - offset - 4
+        -> unless { Result<KeyShare, Int>.Err(50) -> return }
+    copyRange(bytes, offset + 4, size) => key
+    Result<KeyShare, Int>.Ok(KeyShare { group: group, key: key })
+}
+
+writeShare output: mut [UInt8; ~], share: KeyShare -> Unit {
+    output -> write16(share.group)
+    output -> write16(UInt16(share.key -> len))
+    output -> append(share.key)
+}
+
+impl [KeyShare] {
+    public encodeClientShares: self -> Result<Extension, Int> {
+        [UInt32(0); 2_048] => seen!
+        [UInt8; ~] => data!
+        data! -> write16(0)
+        0 => index!
+        index! < (self -> len) -> while {
+            self[index!].key -> len => size
+            size >= 1 and size <= 65_535 - (data! -> len) - 4
+                -> unless { Result<Extension, Int>.Err(80) -> return }
+            seen! -> unique(self[index!].group) -> unless { Result<Extension, Int>.Err(47) -> return }
+            data! -> writeShare(self[index!])
+            index! + 1 => index!
+        }
+        (data! -> len) - 2 => size
+        UInt8(size / 256) => data![0]
+        UInt8(size % 256) => data![1]
+        Result<Extension, Int>.Ok(Extension { kind: 51, data: data! })
+    }
+}
+
+impl KeyShare {
+    public encodeServerShare: self -> Result<Extension, Int> {
+        self.key -> len => size
+        size >= 1 and size <= 65_531 -> unless { Result<Extension, Int>.Err(80) -> return }
+        [UInt8; ~] => data!
+        data! -> writeShare(self)
+        Result<Extension, Int>.Ok(Extension { kind: 51, data: data! })
+    }
+}
+
 writePrefix output: mut [UInt8; ~], random: [UInt8; 32], sessionId: [UInt8] -> Unit {
     output -> write16(771)
     output -> append(random)
@@ -196,6 +248,25 @@ impl ClientHello {
         Result<Bool, Int>.Ok(false)
     }
 
+    public keyShares: self -> Result<[KeyShare; ~], Int> {
+        findExtension(self.extensions, 51) => found
+        found >= 0 -> unless { Result<[KeyShare; ~], Int>.Err(109) -> return }
+        self.extensions[found].data -> len => length
+        length >= 2 and length <= 65_535 -> unless { Result<[KeyShare; ~], Int>.Err(50) -> return }
+        Int(read16(self.extensions[found].data, 0)) == length - 2
+            -> unless { Result<[KeyShare; ~], Int>.Err(50) -> return }
+        [UInt32(0); 2_048] => seen!
+        [KeyShare; ~] => shares!
+        2 => offset!
+        offset! < length -> while {
+            decodeShare(self.extensions[found].data, offset!)? => share
+            seen! -> unique(share.group) -> unless { Result<[KeyShare; ~], Int>.Err(47) -> return }
+            offset! + 4 + (share.key -> len) => offset!
+            shares! -> push(share)
+        }
+        Result<[KeyShare; ~], Int>.Ok(shares!)
+    }
+
     public encode: self -> Result<[UInt8; ~], Int> {
         (self.sessionId -> len) <= 32 -> unless { Result<[UInt8; ~], Int>.Err(47) -> return }
         self.suites -> len => count
@@ -243,6 +314,18 @@ impl ServerHello {
         share >= 0 -> unless { Result<UInt16, Int>.Err(109) -> return }
         (self.extensions[share].data -> len) == 2 -> unless { Result<UInt16, Int>.Err(50) -> return }
         Result<UInt16, Int>.Ok(read16(self.extensions[share].data, 0))
+    }
+
+    public keyShare: self -> Result<KeyShare, Int> {
+        self -> isRetry -> if { Result<KeyShare, Int>.Err(10) -> return }
+        findExtension(self.extensions, 51) => found
+        found >= 0 -> unless { Result<KeyShare, Int>.Err(109) -> return }
+        self.extensions[found].data -> len => length
+        length <= 65_535 -> unless { Result<KeyShare, Int>.Err(50) -> return }
+        decodeShare(self.extensions[found].data, 0)? => share
+        (share.key -> len) == length - 4
+            -> unless { Result<KeyShare, Int>.Err(50) -> return }
+        Result<KeyShare, Int>.Ok(share)
     }
 
     public encode: self -> Result<[UInt8; ~], Int> {

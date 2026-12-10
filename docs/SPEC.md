@@ -2854,6 +2854,13 @@ version is listed first; a missing extension does not offer TLS 1.3.
 `retryGroup` reads a retry's two-byte selected group if its key-share
 extension is present. The caller still enforces the retry sequence and
 checks the selected group against the first ClientHello.
+`ClientHello.keyShares` and `ServerHello.keyShare` decode the client
+`key_share` vector and the non-retry server entry, respectively.
+`encodeClientShares` and `KeyShare.encodeServerShare` produce the matching
+extensions. The codecs preserve group codes, order and bytes, reject
+repeated client groups and empty individual shares, and allow an empty
+client vector. The negotiator checks the groups and their relative order
+against `supported_groups` and validates the selected share.
 `decodeExtensions` reads one length-prefixed extension vector at the
 specified byte offsets (exclusive end). `encodeExtensions` returns the
 vector contents without its two-byte length prefix. Both reject duplicate
