@@ -1,0 +1,26 @@
+# Returning a borrowed struct parameter with fixed-array fields must copy the
+# storage so the caller's value and the result are released independently.
+struct Pt {
+    x: [UInt64; 4]
+    z: [UInt64; 4]
+}
+
+zeros: -> [UInt64; 4] => [0; 4]
+
+make seed: UInt64 -> Pt => Pt { x: [seed, 2, 3, 4], z: zeros() }
+
+pickTail left: Pt, right: Pt -> Pt => left
+
+pickEarly left: Pt, right: Pt, flag: Bool -> Pt {
+    flag -> if { right -> return }
+    make(9)
+}
+
+main {
+    make(1) => a
+    make(7) => b
+    pickTail(a, b) => tail
+    pickEarly(a, b, true) => early
+    pickEarly(a, b, false) => fallback
+    "tail=$(tail.x[0]) early=$(early.x[0]) fallback=$(fallback.x[0]) a=$(a.x[0]) b=$(b.x[0])" -> println
+}

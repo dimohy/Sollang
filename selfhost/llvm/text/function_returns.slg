@@ -44,6 +44,45 @@ emitFixedArrayReturnPromotion valueIndex: Int, ownerIndex: Int, typeId: Int, nam
     true
 }
 
+# A borrowed parameter, or a field projection of one, still belongs to the
+# caller. Returning it as a fixed-storage struct needs a deep copy so the
+# caller and the result never release the same backing.
+borrowedFixedStructReturnNeedsCopy valueIndex: Int, functionIndex: Int, typeId: Int, context: ref emitterContext.EmitContext -> Bool {
+    valueIndex >= 0 and valueIndex < (context.ir -> len)
+        and functionIndex >= 0 and functionIndex < (context.ir -> len)
+        and typeId >= 0 and typeId < (context.types -> len)
+        -> unless { false -> return }
+    context.ir[functionIndex].kind == 0 -> unless { false -> return }
+    context.types[typeId].kind == 4 -> if { false -> return }
+    (typeId -> fixedStructCopyState(0, context)) == 1
+        -> unless { false -> return }
+    context.ir[valueIndex].kind == 5 or (valueIndex -> namedStructFieldProjection(context))
+        -> unless { false -> return }
+    valueIndex => rootIndex!
+    context.ir[rootIndex!].kind == 13 -> while { context.ir[rootIndex!].operand0 => rootIndex! }
+    context.ir[rootIndex!] => root
+    context -> parameterIndexForFunction(functionIndex, root.symbol) => parameterIndex
+    parameterIndex >= 0 -> unless { false -> return }
+    context.ir[parameterIndex] => parameter
+    parameter.sourceModule == root.sourceModule
+        and parameter.flags % 2 == 0
+        and parameter.flags / 2 % 2 == 0
+        and parameter.typeId >= 0
+        and context.types[parameter.typeId].kind != 8
+}
+
+emitBorrowedFixedStructReturnCopy valueIndex: Int, functionIndex: Int, typeId: Int, nameRoot: Int, context: ref emitterContext.EmitContext, state: ref CoreEmitterState -> Bool uses Console, Process {
+    valueIndex -> borrowedFixedStructReturnNeedsCopy(functionIndex, typeId, context)
+        -> unless { false -> return }
+    "  %return_struct$(nameRoot)_source = freeze " -> print
+    typeId -> writeSemanticTypeId(context, state)
+    " " -> print
+    valueIndex -> writeValue(functionIndex, context, state)
+    "" -> println
+    "%return_struct$(nameRoot)" -> emitCopyableFixedStructValue("%return_struct$(nameRoot)_source", typeId, functionIndex, context, state)
+    true
+}
+
 # Responsibility fragment extracted from emitCore. State is passed by readonly
 # reference, preserving the original direct-call and allocation behavior.
 
@@ -910,6 +949,9 @@ emitFunctionReturn functionIndex: Int, expressionStart: Int, functionEnd: Int, e
                         returnValueIndex -> emitFixedArrayReturnPromotion(functionIndex, function.typeId, functionIndex, context, state)
                             => promotedFixedArrayReturn!
                     }
+                false => copiedStructReturn!
+                returnValueIndex -> emitBorrowedFixedStructReturnCopy(functionIndex, function.typeId, functionIndex, context, state)
+                    => copiedStructReturn!
                 function -> boundedArrayValueTypeId(context, state) => boundedReturnTypeId
                 boundedReturnTypeId >= 0 and function.flags / 8 % 2 == 0
                     -> if {
@@ -923,34 +965,36 @@ emitFunctionReturn functionIndex: Int, expressionStart: Int, functionEnd: Int, e
                 function -> writeIrType(context, state)
                 " " -> print
                 promotedFixedArrayReturn! -> if { "%return_fixed$(functionIndex)" -> println } else {
-                    convertedIntegerReturn! -> if { "%return_integer" -> println } else {
-                        convertsStreamToEvent -> if { "%return_event" -> println } else {
-                            transparentReferenceReturn! -> if {
-                                materializedReferenceReturn!
-                                    -> if { "%v$(returnValueIndex -> valueNameId(state))" -> println } else { "%return_ref_value" -> println }
-                            } else {
-                                function.typeId >= 0 and context.types[function.typeId].kind == 8
-                                    -> if {
-                                        functionIndex -> writeReferencePlaceValue(returnValueIndex, context, state)
-                                        "" -> println
-                                    } else {
-                                        returnOperand.kind == 3 or returnOperand.kind == 4
-                                            -> if {
-                                                returnOperand -> sourceToken(context, state) => returnToken
-                                                returnOperand.kind == 3 -> if {
-                                                    returnOperand -> writeIntegerLiteral(context, state)
-                                                    "" -> println
-                                                } else {
-                                                    (context.sources[returnOperand.sourceModule] -> byte(returnToken.span.start)) == 116
-                                                        -> if { "1" -> println } else { "0" -> println }
-                                                }
-                                            } else {
-                                                returnOperand.kind == 5 and function.operand1 >= 0 and returnOperand.symbol == context.ir[function.operand1].symbol
-                                                    -> if { "%arg" -> println } else {
-                                                        "%v$(returnValueIndex -> valueNameId(state))" -> println
+                    copiedStructReturn! -> if { "%return_struct$(functionIndex)" -> println } else {
+                        convertedIntegerReturn! -> if { "%return_integer" -> println } else {
+                            convertsStreamToEvent -> if { "%return_event" -> println } else {
+                                transparentReferenceReturn! -> if {
+                                    materializedReferenceReturn!
+                                        -> if { "%v$(returnValueIndex -> valueNameId(state))" -> println } else { "%return_ref_value" -> println }
+                                } else {
+                                    function.typeId >= 0 and context.types[function.typeId].kind == 8
+                                        -> if {
+                                            functionIndex -> writeReferencePlaceValue(returnValueIndex, context, state)
+                                            "" -> println
+                                        } else {
+                                            returnOperand.kind == 3 or returnOperand.kind == 4
+                                                -> if {
+                                                    returnOperand -> sourceToken(context, state) => returnToken
+                                                    returnOperand.kind == 3 -> if {
+                                                        returnOperand -> writeIntegerLiteral(context, state)
+                                                        "" -> println
+                                                    } else {
+                                                        (context.sources[returnOperand.sourceModule] -> byte(returnToken.span.start)) == 116
+                                                            -> if { "1" -> println } else { "0" -> println }
                                                     }
-                                            }
-                                    }
+                                                } else {
+                                                    returnOperand.kind == 5 and function.operand1 >= 0 and returnOperand.symbol == context.ir[function.operand1].symbol
+                                                        -> if { "%arg" -> println } else {
+                                                            "%v$(returnValueIndex -> valueNameId(state))" -> println
+                                                        }
+                                                }
+                                        }
+                                }
                             }
                         }
                     }
