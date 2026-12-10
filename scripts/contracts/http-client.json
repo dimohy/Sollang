@@ -7,6 +7,7 @@
     "stdlib/std/net/http/request.slg",
     "stdlib/std/net/http/body.slg",
     "stdlib/std/net/http.slg",
+    "stdlib/std/net/http/redirect.slg",
     "stdlib/std/io/socket.slg",
     "stdlib/std/net/socket.slg",
     "stdlib/sys/runtime/socket.slg"
@@ -18,6 +19,7 @@
   "connectControlFixture": "scripts/probes/http-client-connect-control/loopback.slg",
   "asyncHeadFixture": "scripts/probes/http-client-async-head/loopback.slg",
   "asyncTransferFixture": "scripts/probes/http-client-async-transfer/loopback.slg",
+  "redirectFixture": "scripts/probes/http-redirect/decisions.slg",
   "socketConnectFixture": "scripts/probes/tcp-connect-within/loopback.slg",
   "officialReferences": [
     "https://www.rfc-editor.org/rfc/rfc9110.html",
@@ -59,7 +61,10 @@
     "Pool.sendBefore",
     "Pool.retain",
     "Pool.idleCount",
-    "Pool.close"
+    "Pool.close",
+    "RedirectPolicy.decide",
+    "Decision.Follow",
+    "Decision.Refuse"
   ],
   "invariants": [
     "all public stateful operations are inherent instance methods",
@@ -96,12 +101,20 @@
     "an asynchronous request write advances by the transferred count and never replays bytes",
     "the asynchronous body reader reuses the consumed head buffer and decodes over-read bytes before submitting I/O",
     "an asynchronous body step moves the output into its Task and returns its owner with the decoder progress",
-    "cancelling a parked request write or body read releases the stream and buffers after the native completion drains"
+    "cancelling a parked request write or body read releases the stream and buffers after the native completion drains",
+    "redirect decisions are a separate pure policy that never opens sockets or follows a redirect",
+    "only 301 302 303 307 and 308 with a Location field produce a redirect step",
+    "303 changes the method to GET except HEAD and 301 or 302 change only POST to GET",
+    "a redirect step borrows the base request and Location text without copying",
+    "cross-origin redirects and HTTPS to HTTP downgrades are refused unless the policy allows them",
+    "a cross-origin step requires dropping credentials and a method change requires dropping the body",
+    "Location userinfo dot segments non-visible bytes and non-HTTP schemes are refused",
+    "the hop limit is checked before any Location is followed"
   ],
   "unsupported": [
     "DNS name resolution",
     "TLS negotiation and certificate policy",
-    "redirect policy",
+    "automatic redirect following inside Client or Pool",
     "automatic decompression",
     "async transport recycling into the synchronous connection pool",
     "informational response chaining",

@@ -3948,6 +3948,28 @@ and buffers. Cancelling the Task consumes those owners and closes the
 connection after the native completion drains. The async transport path
 never retransmits request bytes and does not return a connection to the pool.
 
+`std.net.http.redirect` decides redirects as a separate pure policy; the
+client never follows one implicitly. `policy -> decide(base, method, status,
+location, hop)` returns `Final` for statuses other than 301, 302, 303, 307,
+and 308, `Refuse(Refusal)` for a rejected Location, or `Follow(RedirectStep)`.
+`Base` names the current scheme, authority, and origin-form target. The step
+borrows that base and the Location text; its next target is `pathPrefix`
+followed by `pathSuffix`, without the fragment. Relative references merge with
+the base directory, and a query-only reference keeps the base path.
+
+- `hop` must not be negative and must be below `maxHops`; the returned step
+  carries `hop + 1`.
+- 303 changes the method to `GET` unless it is `HEAD`; 301 and 302 change only
+  `POST` to `GET`; 307 and 308 preserve it. `dropsBody` reports the change.
+- Location must be visible ASCII. Userinfo, `.` or `..` path segments, an empty
+  authority, and schemes other than `http` and `https` are refused, not
+  normalized.
+- An HTTPS to HTTP step is refused unless `allowSchemeDowngrade` is set. A
+  different scheme or authority, ignoring ASCII case and an explicit default
+  port, is refused unless `allowCrossOrigin` is set. A cross-origin step sets
+  `dropsCredentials`; the caller removes Authorization, Cookie, and similar
+  fields before sending it.
+
 ## Numeric Expressions
 
 Numeric expressions use stable, fixed-width primitives:
