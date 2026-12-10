@@ -38,6 +38,21 @@ read16 bytes: [UInt8], offset: Int -> UInt16 {
     UInt16(bytes[offset]) * 256 + UInt16(bytes[offset + 1])
 }
 
+findExtension extensions: [Extension], kind: UInt16 -> Int {
+    0 => index!
+    index! < (extensions -> len) -> while {
+        extensions[index!].kind == kind -> if { index! -> return }
+        index! + 1 => index!
+    }
+    -1
+}
+
+public retryRandom: -> [UInt8; 32] => [
+207, 33, 173, 116, 229, 154, 97, 17,
+190, 29, 140, 2, 30, 101, 184, 145,
+194, 162, 17, 22, 122, 187, 140, 94,
+7, 158, 9, 226, 200, 168, 51, 156]
+
 copyRange bytes: [UInt8], offset: Int, length: Int -> [UInt8; ~] {
     [UInt8; ~] => output!
     0 => index!
@@ -162,6 +177,23 @@ impl [UInt8] {
 }
 
 impl ClientHello {
+    public offersTls13: self -> Result<Bool, Int> {
+        findExtension(self.extensions, 43) => version
+        version < 0 -> if { Result<Bool, Int>.Ok(false) -> return }
+        self.extensions[version].data -> len => size
+        size >= 3 and size <= 255 and size % 2 == 1
+            -> unless { Result<Bool, Int>.Err(50) -> return }
+        Int(self.extensions[version].data[0]) == size - 1
+            -> unless { Result<Bool, Int>.Err(50) -> return }
+        1 => offset!
+        offset! < size -> while {
+            read16(self.extensions[version].data, offset!) == 772
+                -> if { Result<Bool, Int>.Ok(true) -> return }
+            offset! + 2 => offset!
+        }
+        Result<Bool, Int>.Ok(false)
+    }
+
     public encode: self -> Result<[UInt8; ~], Int> {
         (self.sessionId -> len) <= 32 -> unless { Result<[UInt8; ~], Int>.Err(47) -> return }
         self.suites -> len => count
@@ -184,6 +216,33 @@ impl ClientHello {
 }
 
 impl ServerHello {
+    public isRetry: self -> Bool {
+        retryRandom() => marker
+        0 => index!
+        index! < 32 -> while {
+            self.random[index!] == marker[index!] -> unless { false -> return }
+            index! + 1 => index!
+        }
+        true
+    }
+
+    public requireTls13: self -> Result<Unit, Int> {
+        findExtension(self.extensions, 43) => version
+        version >= 0 -> unless { Result<Unit, Int>.Err(109) -> return }
+        (self.extensions[version].data -> len) == 2 -> unless { Result<Unit, Int>.Err(50) -> return }
+        read16(self.extensions[version].data, 0) == 772
+            -> unless { Result<Unit, Int>.Err(70) -> return }
+        Result<Unit, Int>.Ok
+    }
+
+    public retryGroup: self -> Result<UInt16, Int> {
+        self -> isRetry -> unless { Result<UInt16, Int>.Err(10) -> return }
+        findExtension(self.extensions, 51) => share
+        share >= 0 -> unless { Result<UInt16, Int>.Err(109) -> return }
+        (self.extensions[share].data -> len) == 2 -> unless { Result<UInt16, Int>.Err(50) -> return }
+        Result<UInt16, Int>.Ok(read16(self.extensions[share].data, 0))
+    }
+
     public encode: self -> Result<[UInt8; ~], Int> {
         (self.sessionId -> len) <= 32 -> unless { Result<[UInt8; ~], Int>.Err(47) -> return }
         encodeExtensions(self.extensions)? => encoded

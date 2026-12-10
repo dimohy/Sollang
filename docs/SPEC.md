@@ -2834,6 +2834,13 @@ compression fields, session ID length, cipher-suite vector framing, and exact
 extension lengths, rejecting repeated extensions. It preserves suite values
 and extension order, including unknown extensions, for the handshake state
 to apply its negotiation rules.
+`ClientHello.offersTls13` checks the version vector without assuming which
+version is listed first; a missing extension does not offer TLS 1.3.
+`ServerHello.requireTls13` requires an exact TLS 1.3 selection.
+`ServerHello.isRetry` recognizes the HelloRetryRequest random, and
+`retryGroup` reads a retry's two-byte selected group if its key-share
+extension is present. The caller still enforces the retry sequence and
+checks the selected group against the first ClientHello.
 `std.net.tls.framing` incrementally separates TLS records (five-byte header)
 and handshake messages (four-byte header) across fragmented or coalesced input.
 An `Inbox` returns `Pending` until a frame is available, then returns its
