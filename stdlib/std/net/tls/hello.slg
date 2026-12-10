@@ -21,6 +21,10 @@ public struct ServerHello {
     public extensions: [Extension; ~]
 }
 
+public struct EncryptedExtensions {
+    public extensions: [Extension; ~]
+}
+
 public struct KeyShare {
     public group: UInt16
     public key: [UInt8; ~]
@@ -115,6 +119,54 @@ public encodeExtensions extensions: [Extension] -> Result<[UInt8; ~], Int> {
     Result<[UInt8; ~], Int>.Ok(output!)
 }
 
+matchesProtocol offer: [UInt8], offset: Int, selection: [UInt8], size: Int -> Bool {
+    0 => index!
+    index! < size -> while {
+        offer[offset + index!] == selection[3 + index!]
+            -> unless { false -> return }
+        index! + 1 => index!
+    }
+    true
+}
+
+validateAlpnSelection offer: [UInt8], selection: [UInt8] -> Result<Unit, Int> {
+    selection -> len => selectionSize
+    selectionSize >= 4 and selectionSize <= 258
+        -> unless { Result<Unit, Int>.Err(50) -> return }
+    selectionSize - 3 => protocolSize
+    Int(read16(selection, 0)) == selectionSize - 2 and Int(selection[2]) == protocolSize
+        -> unless { Result<Unit, Int>.Err(50) -> return }
+    offer -> len => offerSize
+    offerSize >= 4 and offerSize <= 65_535 -> unless { Result<Unit, Int>.Err(50) -> return }
+    Int(read16(offer, 0)) == offerSize - 2 -> unless { Result<Unit, Int>.Err(50) -> return }
+    false => matched!
+    2 => offset!
+    offset! < offerSize -> while {
+        Int(offer[offset!]) => size
+        size >= 1 and size < offerSize - offset!
+            -> unless { Result<Unit, Int>.Err(50) -> return }
+        size == protocolSize and matchesProtocol(offer, offset! + 1, selection, size)
+            -> if { true => matched! }
+        offset! + 1 + size => offset!
+    }
+    matched! -> unless { Result<Unit, Int>.Err(47) -> return }
+    Result<Unit, Int>.Ok
+}
+
+validateServerGroups data: [UInt8] -> Result<Unit, Int> {
+    data -> len => size
+    size >= 4 and size <= 65_535 and size % 2 == 0
+        -> unless { Result<Unit, Int>.Err(50) -> return }
+    Int(read16(data, 0)) == size - 2 -> unless { Result<Unit, Int>.Err(50) -> return }
+    [UInt32(0); 2_048] => seen!
+    2 => offset!
+    offset! < size -> while {
+        seen! -> unique(read16(data, offset!)) -> unless { Result<Unit, Int>.Err(47) -> return }
+        offset! + 2 => offset!
+    }
+    Result<Unit, Int>.Ok
+}
+
 decodeShare bytes: [UInt8], offset: Int -> Result<KeyShare, Int> {
     (bytes -> len) - offset >= 5 -> unless { Result<KeyShare, Int>.Err(50) -> return }
     read16(bytes, offset) => group
@@ -180,6 +232,11 @@ readRandom body: [UInt8] -> [UInt8; 32] {
 }
 
 impl [UInt8] {
+    public decodeEncryptedExtensions: self -> Result<EncryptedExtensions, Int> {
+        decodeExtensions(self, 0, self -> len)? => extensions
+        Result<EncryptedExtensions, Int>.Ok(EncryptedExtensions { extensions: extensions })
+    }
+
     public decodeClientHello: self -> Result<ClientHello, Int> {
         (self -> len) >= 35 -> unless { Result<ClientHello, Int>.Err(50) -> return }
         read16(self, 0) == 771 -> unless { Result<ClientHello, Int>.Err(47) -> return }
@@ -227,6 +284,47 @@ impl [UInt8] {
             suite: read16(self, suiteOffset)
             extensions: extensions
         })
+    }
+}
+
+impl EncryptedExtensions {
+    public encode: self -> Result<[UInt8; ~], Int> {
+        encodeExtensions(self.extensions)? => encoded
+        [UInt8; ~] => output!
+        output! -> write16(UInt16(encoded -> len))
+        output! -> append(encoded)
+        Result<[UInt8; ~], Int>.Ok(output!)
+    }
+
+    public validateTcp: self, client: ClientHello -> Result<Option<[UInt8; ~]>, Int> {
+        [UInt32(0); 2_048] => seen!
+        -1 => selected!
+        0 => index!
+        index! < (self.extensions -> len) -> while {
+            self.extensions[index!].kind => kind
+            seen! -> unique(kind) -> unless { Result<Option<[UInt8; ~]>, Int>.Err(47) -> return }
+            kind == 41 or kind == 43 or kind == 44 or kind == 51
+                -> if { Result<Option<[UInt8; ~]>, Int>.Err(47) -> return }
+            findExtension(client.extensions, kind) => offered
+            offered >= 0 -> unless { Result<Option<[UInt8; ~]>, Int>.Err(110) -> return }
+            kind -> when {
+                == 0 {
+                    (self.extensions[index!].data -> len) == 0
+                        -> unless { Result<Option<[UInt8; ~]>, Int>.Err(50) -> return }
+                }
+                == 10 { validateServerGroups(self.extensions[index!].data)? }
+                == 16 {
+                    validateAlpnSelection(client.extensions[offered].data, self.extensions[index!].data)?
+                    index! => selected!
+                }
+                else { Result<Option<[UInt8; ~]>, Int>.Err(47) -> return }
+            }
+            index! + 1 => index!
+        }
+        selected! < 0 -> if { Result<Option<[UInt8; ~]>, Int>.Ok(Option<[UInt8; ~]>.None) -> return }
+        self.extensions[selected!].data -> len => size
+        copyRange(self.extensions[selected!].data, 3, size - 3) => protocol
+        Result<Option<[UInt8; ~]>, Int>.Ok(Option<[UInt8; ~]>.Some(protocol))
     }
 }
 

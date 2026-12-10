@@ -160,6 +160,64 @@ badShares duplicate: move [UInt8; ~], trailing: move [UInt8; ~] -> Unit uses Con
     }
 }
 
+extensionClient: -> hello.ClientHello {
+    [UInt8(0), 2, 0, 29] => groupBytes
+    [UInt8(0), 12, 2, 104, 50, 8, 104, 116, 116, 112, 47, 49, 46, 49] => alpnBytes
+    [hello.Extension; ~] => extensions!
+    extensions! -> push(hello.Extension { kind: 10, data: copyBytes(groupBytes) })
+    extensions! -> push(hello.Extension { kind: 16, data: copyBytes(alpnBytes) })
+    hello.ClientHello {
+        random: [0; 32]
+        sessionId: [UInt8; ~]
+        suites: [UInt16; ~]
+        extensions: extensions!
+    }
+}
+
+copyBytes input: [UInt8] -> [UInt8; ~] {
+    [UInt8; ~] => output!
+    0 => index!
+    index! < (input -> len) -> while {
+        output! -> push(input[index!])
+        index! + 1 => index!
+    }
+    output!
+}
+
+acceptedExtensions wire: [UInt8] -> Result<Unit, Int> uses Console {
+    extensionClient() => client
+    wire -> hello.decodeEncryptedExtensions? => message
+    message -> encode? => encoded
+    equal(wire, encoded) -> show("round-trip encrypted extensions")
+    message -> validateTcp(client)? -> when {
+        Some(protocol) {
+            [UInt8(104), 50] => expected
+            equal(protocol, expected) -> show("accept offered ALPN")
+        }
+        None { false -> show("accept offered ALPN") }
+    }
+    [UInt8(0), 0] => emptyWire
+    emptyWire -> hello.decodeEncryptedExtensions? => empty
+    empty -> validateTcp(client)? -> when {
+        Some(protocol) { false -> show("accept absent ALPN") }
+        None { true -> show("accept absent ALPN") }
+    }
+    Result<Unit, Int>.Ok
+}
+
+rejectedExtensions wire: [UInt8], expected: Int, label: Text -> Unit uses Console {
+    wire -> hello.decodeEncryptedExtensions -> when {
+        Ok(message) {
+            extensionClient() => client
+            message -> validateTcp(client) -> when {
+                Ok(protocol) { false -> show(label) }
+                Err(alert) { (alert == expected) -> show(label) }
+            }
+        }
+        Err(alert) { (alert == expected) -> show(label) }
+    }
+}
+
 run: -> Result<Unit, hex.Error> uses Console {
     "0303000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f02aabb0004130113020100000d002b00050403030304fafa0000" -> decode? => clientBytes!
     "0303000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f02aabb1302000006002b00020304" -> decode? => serverBytes!
@@ -186,6 +244,22 @@ run: -> Result<Unit, hex.Error> uses Console {
     "000a001d000107001d000108" -> decode? => duplicate
     "001700010407" -> decode? => trailing
     badShares(duplicate, trailing)
+    "0011000a00040002001d001000050003026832" -> decode? => selected
+    selected -> acceptedExtensions -> report
+    "0009001000050003026833" -> decode? => unofferedAlpn
+    unofferedAlpn -> rejectedExtensions(47, "reject unoffered ALPN name")
+    "000b0010000700050268320161" -> decode? => multipleAlpn
+    multipleAlpn -> rejectedExtensions(50, "reject multiple selected ALPN names")
+    "000400000000" -> decode? => unsolicited
+    unsolicited -> rejectedExtensions(110, "reject unsolicited SNI acknowledgement")
+    "0006002b00020304" -> decode? => forbidden
+    forbidden -> rejectedExtensions(47, "reject forbidden version extension")
+    "00080000000000000000" -> decode? => repeated
+    repeated -> rejectedExtensions(47, "reject repeated encrypted extension")
+    "000500000000" -> decode? => truncated
+    truncated -> rejectedExtensions(50, "reject truncated encrypted extension vector")
+    "000a000a00060004001d001d" -> decode? => repeatedGroup
+    repeatedGroup -> rejectedExtensions(47, "reject repeated server group")
     Result<Unit, hex.Error>.Ok
 }
 
