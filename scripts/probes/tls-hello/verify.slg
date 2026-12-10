@@ -99,6 +99,67 @@ report outcome: move Result<Unit, Int> -> Unit uses Console {
     }
 }
 
+withClientShares extension: move hello.Extension -> hello.ClientHello {
+    [UInt16; ~] => suites!
+    suites! -> push(4_865)
+    [hello.Extension; ~] => extensions!
+    extensions! -> push(extension)
+    hello.ClientHello { random: [0; 32], sessionId: [UInt8; ~], suites: suites!, extensions: extensions! }
+}
+
+withServerShare extension: move hello.Extension -> hello.ServerHello {
+    [hello.Extension; ~] => extensions!
+    extensions! -> push(extension)
+    hello.ServerHello { random: [0; 32], sessionId: [UInt8; ~], suite: 4_865, extensions: extensions! }
+}
+
+share group: UInt16, byte: UInt8 -> hello.KeyShare {
+    [UInt8; ~] => key!
+    key! -> push(byte)
+    hello.KeyShare { group: group, key: key! }
+}
+
+goodShares: -> Result<Unit, Int> uses Console {
+    [share(29, 7), share(64_250, 8)] => offered
+    offered -> hello.encodeClientShares? => extension
+    [UInt8(0), 10, 0, 29, 0, 1, 7, 250, 250, 0, 1, 8] => clientWire
+    (extension.kind == 51 and equal(extension.data, clientWire)) => correct
+    correct -> show("encode client key share vector")
+    extension -> withClientShares => client
+    client -> keyShares? => decoded
+    (decoded -> len) == 2 and decoded[0].group == 29 and decoded[0].key[0] == 7
+        and decoded[1].group == 64_250 and decoded[1].key[0] == 8 => preserved
+    preserved -> show("preserve client key share order and unknown group")
+    share(23, 4) => selected
+    selected -> encodeServerShare? => serverExtension
+    [UInt8(0), 23, 0, 1, 4] => serverWire
+    (serverExtension.kind == 51 and equal(serverExtension.data, serverWire)) => exact
+    exact -> show("encode server key share entry")
+    serverExtension -> withServerShare => server
+    server -> keyShare? => accepted
+    accepted.group == 23 and (accepted.key -> len) == 1 and accepted.key[0] == 4 => correctServer
+    correctServer -> show("decode server key share entry")
+    [hello.KeyShare; ~] => empty
+    empty -> hello.encodeClientShares? => emptyExtension
+    emptyExtension -> withClientShares => emptyClient
+    emptyClient -> keyShares? => emptyShares
+    ((emptyShares -> len) == 0) -> show("allow empty client key share vector for retry")
+    Result<Unit, Int>.Ok
+}
+
+badShares duplicate: move [UInt8; ~], trailing: move [UInt8; ~] -> Unit uses Console {
+    hello.Extension { kind: 51, data: duplicate } -> withClientShares => client
+    client -> keyShares -> when {
+        Ok(decoded) { false -> show("reject repeated client key share group") }
+        Err(alert) { (alert == 47) -> show("reject repeated client key share group") }
+    }
+    hello.Extension { kind: 51, data: trailing } -> withServerShare => server
+    server -> keyShare -> when {
+        Ok(decoded) { false -> show("reject trailing bytes in server share") }
+        Err(alert) { (alert == 50) -> show("reject trailing bytes in server share") }
+    }
+}
+
 run: -> Result<Unit, hex.Error> uses Console {
     "0303000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f02aabb0004130113020100000d002b00050403030304fafa0000" -> decode? => clientBytes!
     "0303000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f02aabb1302000006002b00020304" -> decode? => serverBytes!
@@ -121,6 +182,10 @@ run: -> Result<Unit, hex.Error> uses Console {
     clientBytes! -> push(0)
     17 => clientBytes![originalSize - 14]
     clientBytes! -> invalidClient(47, "duplicate extension")
+    goodShares() -> report
+    "000a001d000107001d000108" -> decode? => duplicate
+    "001700010407" -> decode? => trailing
+    badShares(duplicate, trailing)
     Result<Unit, hex.Error>.Ok
 }
 
