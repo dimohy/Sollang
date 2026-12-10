@@ -2861,6 +2861,14 @@ extensions. The codecs preserve group codes, order and bytes, reject
 repeated client groups and empty individual shares, and allow an empty
 client vector. The negotiator checks the groups and their relative order
 against `supported_groups` and validates the selected share.
+`ServerHello.validateTcp` compares a final ServerHello in the certificate
+profile with the ClientHello sent on that connection. It checks the negotiated
+TLS version, legacy session ID echo, supported and offered cipher suite, and
+whether the selected group was both advertised and sent as a client key share.
+It rejects repeated or unpermitted server extensions. The result carries the
+decoded record suite and peer share. The key exchange validates the peer key
+material, and a handshake that received a retry also checks consistency with
+that retry.
 `decodeExtensions` reads one length-prefixed extension vector at the
 specified byte offsets (exclusive end). `encodeExtensions` returns the
 vector contents without its two-byte length prefix. Both reject duplicate

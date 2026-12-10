@@ -1,6 +1,7 @@
 namespace std.net.tls.hello
 
 import std.crypto.bits as bits
+import std.net.tls.record as record
 
 public struct Extension {
     public kind: UInt16
@@ -28,6 +29,11 @@ public struct EncryptedExtensions {
 public struct KeyShare {
     public group: UInt16
     public key: [UInt8; ~]
+}
+
+public struct ServerSelection {
+    public suite: record.Suite
+    public share: KeyShare
 }
 
 append output: mut [UInt8; ~], source: [UInt8] -> Unit {
@@ -119,10 +125,10 @@ public encodeExtensions extensions: [Extension] -> Result<[UInt8; ~], Int> {
     Result<[UInt8; ~], Int>.Ok(output!)
 }
 
-matchesProtocol offer: [UInt8], offset: Int, selection: [UInt8], size: Int -> Bool {
+equalRange left: [UInt8], leftOffset: Int, right: [UInt8], rightOffset: Int, size: Int -> Bool {
     0 => index!
     index! < size -> while {
-        offer[offset + index!] == selection[3 + index!]
+        left[leftOffset + index!] == right[rightOffset + index!]
             -> unless { false -> return }
         index! + 1 => index!
     }
@@ -145,7 +151,7 @@ validateAlpnSelection offer: [UInt8], selection: [UInt8] -> Result<Unit, Int> {
         Int(offer[offset!]) => size
         size >= 1 and size < offerSize - offset!
             -> unless { Result<Unit, Int>.Err(50) -> return }
-        size == protocolSize and matchesProtocol(offer, offset! + 1, selection, size)
+        size == protocolSize and equalRange(offer, offset! + 1, selection, 3, size)
             -> if { true => matched! }
         offset! + 1 + size => offset!
     }
@@ -153,7 +159,7 @@ validateAlpnSelection offer: [UInt8], selection: [UInt8] -> Result<Unit, Int> {
     Result<Unit, Int>.Ok
 }
 
-validateServerGroups data: [UInt8] -> Result<Unit, Int> {
+validateGroups data: [UInt8] -> Result<Unit, Int> {
     data -> len => size
     size >= 4 and size <= 65_535 and size % 2 == 0
         -> unless { Result<Unit, Int>.Err(50) -> return }
@@ -312,7 +318,7 @@ impl EncryptedExtensions {
                     (self.extensions[index!].data -> len) == 0
                         -> unless { Result<Option<[UInt8; ~]>, Int>.Err(50) -> return }
                 }
-                == 10 { validateServerGroups(self.extensions[index!].data)? }
+                == 10 { validateGroups(self.extensions[index!].data)? }
                 == 16 {
                     validateAlpnSelection(client.extensions[offered].data, self.extensions[index!].data)?
                     index! => selected!
@@ -329,6 +335,29 @@ impl EncryptedExtensions {
 }
 
 impl ClientHello {
+    offersSuite: self, suite: UInt16 -> Bool {
+        0 => index!
+        index! < (self.suites -> len) -> while {
+            self.suites[index!] == suite -> if { true -> return }
+            index! + 1 => index!
+        }
+        false
+    }
+
+    supportsGroup: self, group: UInt16 -> Result<Bool, Int> {
+        findExtension(self.extensions, 10) => found
+        found >= 0 -> unless { Result<Bool, Int>.Err(109) -> return }
+        validateGroups(self.extensions[found].data)?
+        self.extensions[found].data -> len => size
+        2 => offset!
+        offset! < size -> while {
+            read16(self.extensions[found].data, offset!) == group
+                -> if { Result<Bool, Int>.Ok(true) -> return }
+            offset! + 2 => offset!
+        }
+        Result<Bool, Int>.Ok(false)
+    }
+
     public offersTls13: self -> Result<Bool, Int> {
         findExtension(self.extensions, 43) => version
         version < 0 -> if { Result<Bool, Int>.Ok(false) -> return }
@@ -387,6 +416,41 @@ impl ClientHello {
 }
 
 impl ServerHello {
+    public validateTcp: self, client: ClientHello -> Result<ServerSelection, Int> {
+        self -> isRetry -> if { Result<ServerSelection, Int>.Err(10) -> return }
+        client -> offersTls13? => tls13
+        tls13 -> unless { Result<ServerSelection, Int>.Err(70) -> return }
+        self -> requireTls13?
+        self.sessionId -> len => sessionSize
+        sessionSize <= 32 and sessionSize == (client.sessionId -> len)
+            and equalRange(self.sessionId, 0, client.sessionId, 0, sessionSize)
+            -> unless { Result<ServerSelection, Int>.Err(47) -> return }
+        client -> offersSuite(self.suite)
+            -> unless { Result<ServerSelection, Int>.Err(47) -> return }
+        self.suite -> record.decodeSuite? => suite
+        self.extensions -> len => count
+        count <= 2 -> unless { Result<ServerSelection, Int>.Err(47) -> return }
+        count == 2 and self.extensions[0].kind == self.extensions[1].kind
+            -> if { Result<ServerSelection, Int>.Err(47) -> return }
+        0 => extension!
+        extension! < count -> while {
+            self.extensions[extension!].kind => kind
+            kind == 43 or kind == 51 -> unless { Result<ServerSelection, Int>.Err(47) -> return }
+            extension! + 1 => extension!
+        }
+        self -> keyShare? => share
+        client -> supportsGroup(share.group)? => supported
+        supported -> unless { Result<ServerSelection, Int>.Err(47) -> return }
+        client -> keyShares? => offered
+        0 => index!
+        index! < (offered -> len) -> while {
+            offered[index!].group == share.group
+                -> if { Result<ServerSelection, Int>.Ok(ServerSelection { suite: suite, share: share }) -> return }
+            index! + 1 => index!
+        }
+        Result<ServerSelection, Int>.Err(47)
+    }
+
     public isRetry: self -> Bool {
         retryRandom() => marker
         0 => index!
