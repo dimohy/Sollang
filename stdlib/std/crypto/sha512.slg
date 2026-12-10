@@ -7,6 +7,14 @@ zeroSize: -> UIntSize => 0
 scheduleZeros: -> [UInt64; 80] => [0; 80]
 digestZeros: -> [UInt8; 64] => [0; 64]
 
+# FIPS 180-4 section 5.3.4: SHA-384 shares the SHA-512 compression function
+# with a different initial state and truncates the output to 48 bytes.
+initialState384: -> [UInt64; 8] => [
+14_680_500_436_340_154_072, 7_105_036_623_409_894_663,
+10_473_403_895_298_186_519, 1_526_699_215_303_891_257,
+7_436_329_637_833_083_697, 10_282_925_794_625_328_401,
+15_784_041_429_090_275_239, 5_167_115_440_072_839_076]
+
 initialState: -> [UInt64; 8] => [
 7_640_891_576_956_012_808, 13_503_953_896_175_478_587,
 4_354_685_564_936_845_355, 11_912_009_170_470_909_681,
@@ -85,9 +93,46 @@ smallSigma1 value: UInt64 -> UInt64 {
 }
 
 impl [UInt8] {
+    # SHA-384 of these bytes.
+    public digest384: self -> [UInt8; 48] {
+        self -> hashState(initialState384()) => hash
+        [UInt8(0); 48] => output!
+        0 => outputIndex!
+        0 => hashIndex!
+        hashIndex! < 6 -> while {
+            7 => byteIndex!
+            byteIndex! >= 0 -> while {
+                UInt64(byteIndex! * 8) => shift
+                UInt8(hash[hashIndex!] / (shift -> bits.powerOfTwo64) % 256) => output![outputIndex!]
+                outputIndex! + 1 => outputIndex!
+                byteIndex! - 1 => byteIndex!
+            }
+            hashIndex! + 1 => hashIndex!
+        }
+        output!
+    }
+
     public digest: self -> [UInt8; 64] {
+        self -> hashState(initialState()) => hash
+        digestZeros() => output!
+        0 => outputIndex!
+        0 => hashIndex!
+        hashIndex! < 8 -> while {
+            7 => byteIndex!
+            byteIndex! >= 0 -> while {
+                UInt64(byteIndex! * 8) => shift
+                UInt8(hash[hashIndex!] / (shift -> bits.powerOfTwo64) % 256) => output![outputIndex!]
+                outputIndex! + 1 => outputIndex!
+                byteIndex! - 1 => byteIndex!
+            }
+            hashIndex! + 1 => hashIndex!
+        }
+        output!
+    }
+
+    hashState: self, initial: [UInt64; 8] -> [UInt64; 8] {
         roundConstants() => constants
-        initialState() => hash!
+        initial => hash!
         UInt64(self -> len) * 8 => bitLength
         UIntSize(self -> len) + 1 => paddedWithoutLength
         ((paddedWithoutLength + 16 + 127) / 128) * 128 => paddedLength
@@ -158,19 +203,6 @@ impl [UInt8] {
             hash![7] + h! => hash![7]
             blockStart! + 128 => blockStart!
         }
-        digestZeros() => output!
-        0 => outputIndex!
-        0 => hashIndex!
-        hashIndex! < 8 -> while {
-            7 => byteIndex!
-            byteIndex! >= 0 -> while {
-                UInt64(byteIndex! * 8) => shift
-                UInt8(hash![hashIndex!] / (shift -> bits.powerOfTwo64) % 256) => output![outputIndex!]
-                outputIndex! + 1 => outputIndex!
-                byteIndex! - 1 => byteIndex!
-            }
-            hashIndex! + 1 => hashIndex!
-        }
-        output!
+        hash!
     }
 }

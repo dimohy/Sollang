@@ -1,0 +1,82 @@
+import std.crypto.hkdf_sha384 as hkdf
+import std.crypto.hmac_sha384 as hmac
+import std.crypto.sha512 as sha512
+
+hexDigits: -> Text => "0123456789abcdef"
+
+show label: Text, bytes: [UInt8] -> Unit uses Console {
+    "$(label)=" -> print
+    0 => index!
+    index! < (bytes -> len) -> while {
+        Int(bytes[index!]) => value
+        hexDigits() -> slice(UIntSize(value / 16), 1) -> print
+        hexDigits() -> slice(UIntSize(value % 16), 1) -> print
+        index! + 1 => index!
+    }
+    "" -> println
+}
+
+pattern count: Int, start: Int, step: Int -> [UInt8; ~] {
+    [UInt8; ~] => bytes!
+    0 => index!
+    index! < count -> while {
+        bytes! -> push(UInt8((start + index! * step) % 256))
+        index! + 1 => index!
+    }
+    bytes!
+}
+
+ascii text: Text -> [UInt8; ~] {
+    [UInt8; ~] => bytes!
+    UIntSize(0) => index!
+    index! < (text -> len) -> while {
+        bytes! -> push(text -> byte(index!))
+        index! + 1 => index!
+    }
+    bytes!
+}
+
+macOf key: [UInt8], message: [UInt8] -> [UInt8; 48] {
+    key -> hmac.create => hasher!
+    hasher! -> update(message)
+    hasher! -> finish
+}
+
+main {
+    [UInt8; ~] => empty
+    empty -> sha512.digest384 => emptyDigest
+    "sha384-empty" -> show(emptyDigest)
+    ascii("abc") -> sha512.digest384 => abcDigest
+    "sha384-abc" -> show(abcDigest)
+    ascii("abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu")
+        -> sha512.digest384 => twoBlock
+    "sha384-two-block" -> show(twoBlock)
+    pattern(111, 0, 1) -> sha512.digest384 => padEdge111
+    "sha384-111" -> show(padEdge111)
+    pattern(112, 0, 1) -> sha512.digest384 => padEdge112
+    "sha384-112" -> show(padEdge112)
+    pattern(1_000, 7, 13) -> sha512.digest384 => long
+    "sha384-1000" -> show(long)
+
+    macOf(pattern(20, 11, 0), ascii("Hi There")) => case1
+    "hmac-rfc4231-1" -> show(case1)
+    macOf(ascii("Jefe"), ascii("what do ya want for nothing?")) => case2
+    "hmac-rfc4231-2" -> show(case2)
+    macOf(pattern(131, 170, 0), ascii("Test Using Larger Than Block-Size Key - Hash Key First")) => case6
+    "hmac-rfc4231-6" -> show(case6)
+    pattern(128, 3, 5) => blockKey
+    blockKey -> hmac.create => hasher!
+    hasher! -> update(ascii("split "))
+    hasher! -> update(ascii("message"))
+    hasher! -> finish => streamed
+    "hmac-128-key-streamed" -> show(streamed)
+
+    pattern(13, 0, 1) -> hkdf.extract(pattern(22, 11, 0)) => prk
+    "hkdf-prk" -> show(prk)
+    prk -> hkdf.expand48(pattern(10, 240, 1)) => okm48
+    "hkdf-okm48" -> show(okm48)
+    prk -> hkdf.expand32(ascii("tls13 key")) => okm32
+    "hkdf-okm32" -> show(okm32)
+    prk -> hkdf.expand12(ascii("tls13 iv")) => okm12
+    "hkdf-okm12" -> show(okm12)
+}

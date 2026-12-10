@@ -3769,6 +3769,16 @@ complete `[UInt8; 32]` MAC. Empty updates do not change the result, and
 segment boundaries do not change the MAC. One-shot input uses the same
 instance contract; there is no public `hmac_sha256.digest` wrapper.
 
+`std.crypto.sha512` exposes `digest384(self: [UInt8]) -> [UInt8; 48]` beside
+`digest`; both share one compression loop and differ only in the FIPS 180-4
+initial state and the truncated output. `std.crypto.hmac_sha384.create(key)`
+constructs the owned SHA-384 `Hasher` with a 128-byte block; keys longer than
+128 bytes are first hashed. `update` borrows each message segment and `finish`
+consumes the instance and returns all 48 MAC bytes. There is no one-shot
+`hmac_sha384` wrapper. `std.crypto.hkdf_sha384` defines `extract`,
+`expand12`, `expand32`, and `expand48` on borrowed `[UInt8]` views with the
+RFC 5869 semantics used by `TLS_AES_256_GCM_SHA384`.
+
 The current purpose-oriented file and random libraries follow the same wrapper
 pattern:
 

@@ -1,0 +1,69 @@
+namespace std.crypto.hmac_sha384
+
+import std.crypto.bits as bits
+import std.crypto.sha512 as sha512
+
+# RFC 2104 HMAC over SHA-384 with its 128-byte block. The message is buffered
+# because the SHA-384 digest is one-shot.
+public struct Hasher {
+    key: [UInt8; 128]
+    message: [UInt8; ~]
+}
+
+normalizedKey key: [UInt8] -> [UInt8; 128] {
+    [UInt8(0); 128] => normalized!
+    (key -> len) > 128 -> if {
+        key -> sha512.digest384 => hashed
+        0 => hashedIndex!
+        hashedIndex! < 48 -> while {
+            hashed[hashedIndex!] => normalized![hashedIndex!]
+            hashedIndex! + 1 => hashedIndex!
+        }
+    } else {
+        0 => keyIndex!
+        keyIndex! < (key -> len) -> while {
+            key[keyIndex!] => normalized![keyIndex!]
+            keyIndex! + 1 => keyIndex!
+        }
+    }
+    normalized!
+}
+
+appendAll output: mut [UInt8; ~], source: [UInt8] -> Unit {
+    output -> reserve((output -> len) + (source -> len))
+    0 => index!
+    index! < (source -> len) -> while {
+        output -> push(source[index!])
+        index! + 1 => index!
+    }
+}
+
+padded key: [UInt8; 128], mask: UInt32, capacity: Int -> [UInt8; ~] {
+    [UInt8; ~] => output!
+    output! -> reserve(capacity)
+    0 => index!
+    index! < 128 -> while {
+        output! -> push(UInt8(UInt32(key[index!]) -> bits.xor(mask)))
+        index! + 1 => index!
+    }
+    output!
+}
+
+public create key: [UInt8] -> Hasher {
+    Hasher { key: key -> normalizedKey, message: [UInt8; ~] }
+}
+
+impl Hasher {
+    public update: mut self, source: [UInt8] -> Unit {
+        self.message -> appendAll(source)
+    }
+
+    public finish: move self -> [UInt8; 48] {
+        self.key -> padded(54, 128 + (self.message -> len)) => inner!
+        inner! -> appendAll(self.message)
+        inner! -> sha512.digest384 => innerHash
+        self.key -> padded(92, 176) => outer!
+        outer! -> appendAll(innerHash)
+        outer! -> sha512.digest384
+    }
+}
