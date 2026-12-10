@@ -3970,6 +3970,27 @@ the base directory, and a query-only reference keeps the base path.
   `dropsCredentials`; the caller removes Authorization, Cookie, and similar
   fields before sending it.
 
+`std.net.http.content` decodes an RFC 9110 content coding as a separate
+explicit policy; the client never decodes a body implicitly. A
+`DecodingPolicy` names `maxEncodedBytes`, `maxDecodedBytes`,
+`maxExpansionRatio`, `maxWindowBytes`, and which of gzip, br, and zstd it
+accepts. `acceptEncoding` returns the matching Accept-Encoding field value.
+`policy -> coding(value)` selects one Content-Encoding value: an empty value is
+`Identity`, tokens compare ASCII case-insensitively, and `x-gzip` is `Gzip`.
+A comma-separated list, a parameter, an unknown token, or a coding the policy
+does not accept is refused; stacked codings are never unwrapped.
+
+- `policy -> decoder(coding)` returns an affine `ContentDecoder` that owns only
+  the selected codec state.
+- `write(input)` refuses input past `maxEncodedBytes` before buffering or
+  decoding it.
+- Consuming `finish(output)` appends the decoded body and returns its length
+  only after the codec succeeds, the length is within `maxDecodedBytes`, and,
+  for a compressed coding, the length is at most `maxExpansionRatio` times the
+  encoded length. A failure leaves `output` unchanged and reports
+  `EncodedLimitExceeded`, `DecodedLimitExceeded`, `ExpansionRatioExceeded`, or
+  the wrapped codec error.
+
 ## Numeric Expressions
 
 Numeric expressions use stable, fixed-width primitives:

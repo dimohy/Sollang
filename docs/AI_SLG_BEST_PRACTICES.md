@@ -1919,6 +1919,12 @@ Connect to `step.authority` yourself and send
 body when `step.dropsBody` is set and credentials when `step.dropsCredentials`
 is set. Pass `step.hop` to the next decision.
 
+Decode content explicitly. Send `policy -> acceptEncoding` as Accept-Encoding,
+then pass the Content-Encoding value to `DecodingPolicy.coding`. Feed body
+bytes to the returned `ContentDecoder` with `write`, and call `finish` once with
+the output buffer. Set encoded, decoded, and expansion-ratio limits for every
+body, and treat a refused coding as an error instead of passing it through.
+
 Keep monotonic readings bound to their clock source. Build deadlines through
 the source instance, compare them only with a reading from that source, and
 propagate the typed different-clock error. Fixed and offset wall clocks do not
