@@ -136,6 +136,15 @@ internal sealed partial class LlvmEmitter
         EmitFunctionLine("entry:");
         EmitFunctionLine($"  %expanded_slice = extractvalue {receiverLlvmType} %it, 0");
         EmitFunctionLine("  %expanded = extractvalue %sollang.dynamic_int_array %expanded_slice, 0");
+        // The kernel implements the 10-round AES-128 schedule only; other
+        // schedule lengths, such as AES-256, use the portable rounds.
+        EmitFunctionLine("  %expanded_length = extractvalue %sollang.dynamic_int_array %expanded_slice, 1");
+        EmitFunctionLine("  %aes128_schedule = icmp eq i64 %expanded_length, 176");
+        EmitFunctionLine("  br i1 %aes128_schedule, label %accelerated, label %portable");
+        EmitFunctionLine("portable:");
+        EmitFunctionLine($"  %portable_result = tail call {returnType} {portableSymbol}({arguments})");
+        EmitFunctionLine($"  ret {returnType} %portable_result");
+        EmitFunctionLine("accelerated:");
         EmitFunctionLine($"  %input = extractvalue {inputLlvmType} %arg_0, 0");
         EmitFunctionLine("  %output = call ptr @sollang_alloc(i64 16)");
         EmitFunctionLine("  %allocated = icmp ne ptr %output, null");
