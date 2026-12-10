@@ -1,5 +1,6 @@
 namespace std.net.tls.auth
 
+import std.crypto.x509 as x509
 import std.net.tls.hello as hello
 import std.net.tls.record as record
 
@@ -21,6 +22,27 @@ public struct CertificateEntry {
 public struct CertificateMessage {
     public requestContext: [UInt8; ~]
     public entries: [CertificateEntry; ~]
+}
+
+public struct ServerIdentity {
+    leaf: x509.Certificate
+}
+
+certificateAlert error: x509.Error -> Int {
+    error -> when {
+        UnsupportedAlgorithm { 43 }
+        UnsupportedExtension { 43 }
+        Expired { 45 }
+        UnknownIssuer { 48 }
+        else { 42 }
+    }
+}
+
+decodeDer der: [UInt8] -> Result<x509.Certificate, Int> {
+    der -> x509.decode -> when {
+        Ok(certificate) { Result<x509.Certificate, Int>.Ok(certificate) }
+        Err(error) { Result<x509.Certificate, Int>.Err(certificateAlert(error)) }
+    }
 }
 
 maxHandshakeBody: -> Int => 16_777_215
@@ -132,6 +154,23 @@ impl [UInt8] {
 }
 
 impl CertificateMessage {
+    public verifyServerIdentity: self, trust: x509.TrustStore, host: Text, unixSeconds: Int -> Result<ServerIdentity, Int> {
+        (self.requestContext -> len) == 0 -> unless { Result<ServerIdentity, Int>.Err(47) -> return }
+        (self.entries -> len) >= 1 -> unless { Result<ServerIdentity, Int>.Err(42) -> return }
+        self.entries[0].der -> decodeDer? => leaf
+        [x509.Certificate; ~] => intermediates!
+        1 => index!
+        index! < (self.entries -> len) -> while {
+            self.entries[index!].der -> decodeDer? => certificate
+            intermediates! -> push(certificate)
+            index! + 1 => index!
+        }
+        trust -> verify(leaf, intermediates!, host, unixSeconds) -> when {
+            Ok { Result<ServerIdentity, Int>.Ok(ServerIdentity { leaf: leaf }) }
+            Err(error) { Result<ServerIdentity, Int>.Err(certificateAlert(error)) }
+        }
+    }
+
     public encode: self -> Result<[UInt8; ~], Int> {
         self.requestContext -> len => contextSize
         contextSize <= 255 -> unless { Result<[UInt8; ~], Int>.Err(80) -> return }
@@ -162,5 +201,18 @@ impl CertificateMessage {
         }
         body! -> write24(1 + contextSize, (body! -> len) - contextSize - 4)
         Result<[UInt8; ~], Int>.Ok(body!)
+    }
+}
+
+impl ServerIdentity {
+    public verifySignature: self, message: CertificateVerify, offered: [UInt16], suite: record.Suite, transcriptHash: [UInt8] -> Result<Unit, Int> {
+        0 => index!
+        index! < (offered -> len) and offered[index!] != message.scheme
+            -> while { index! + 1 => index! }
+        index! < (offered -> len) -> unless { Result<Unit, Int>.Err(47) -> return }
+        Signer.Server -> signatureInput(suite, transcriptHash)? => signedInput
+        self.leaf -> verifyTls(Int(message.scheme), signedInput, message.signature)
+            -> unless { Result<Unit, Int>.Err(51) -> return }
+        Result<Unit, Int>.Ok
     }
 }

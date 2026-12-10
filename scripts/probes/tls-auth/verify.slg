@@ -1,3 +1,6 @@
+import std.crypto.x509 as x509
+import std.encoding.hex as hex
+import std.net.tls.hello as hello
 import std.net.tls.auth as auth
 import std.net.tls.record as record
 
@@ -105,6 +108,58 @@ certificateCases: -> Unit uses Console {
     }
 }
 
+decodeFixture text: Text -> Result<[UInt8; ~], Int> {
+    [UInt8; ~] => wire!
+    UIntSize(0) => index!
+    index! < (text -> len) -> while {
+        wire! -> push(text -> byte(index!))
+        index! + 1 => index!
+    }
+    hex.lower() -> decode(wire!, 512) -> when {
+        Ok(decoded) { Result<[UInt8; ~], Int>.Ok(decoded) }
+        Err(error) { Result<[UInt8; ~], Int>.Err(80) }
+    }
+}
+
+checkServerIdentity: -> Result<Unit, Int> uses Console {
+    "308201063081b9a003020102020101300506032b65703021311f301d06035504030c16536f6c6c616e6720544c532046697874757265204341301e170d3234303130313030303030305a170d3330303130313030303030305a3021311f301d06035504030c16536f6c6c616e6720544c532046697874757265204341302a300506032b6570032100db48478921444c723cef28139d160376b1eec5474606187fbbe6187e4d446ccda316301430120603551d130101ff040830060101ff020100300506032b65700341003addffd67b13ed5c481d4a7cac024431fe56aac633f157a4ed2df13c7fa9597b95f01472bb1d1603b3ff8c96fe57f1fbde556bb68a279b8a872f08382e853d04" -> decodeFixture? => root
+    "308201323081e5a003020102020102300506032b65703021311f301d06035504030c16536f6c6c616e6720544c532046697874757265204341301e170d3234303130313030303030305a170d3330303130313030303030305a301e311c301a06035504030c13746c732e6578616d706c652e696e76616c6964302a300506032b6570032100d5051c01f695df12ceed044fd8dba595710933ce27ce4b3649f2322fac7304b9a3453043300c0603551d130101ff04023000301e0603551d11041730158213746c732e6578616d706c652e696e76616c696430130603551d25040c300a06082b06010505070301300506032b6570034100ef78d38c9f81b393d99f31b2bc800bd4d6732ebce77d27a848cd86e608d094fc2e2e636fceb92995322843ed45739e579105e7a465d606c7389d5bac271ab405" -> decodeFixture? => der
+    "a40104460730829c153eb01389aa9260a92af3cc076b2e602cd002e69c7a3b61" -> decodeFixture? => hash
+    "280e17ed63880dd529678749afd40aba5ed5653306041d7670e2ddf8b1490cd72bd214c0ef1e6a33d6a2674db13511591d714758999fe9a4faa923b3bf7e3701" -> decodeFixture? => signature
+    x509.trustStore() => trust!
+    root -> x509.decode -> when {
+        Ok(anchor) { trust! -> add(anchor) }
+        Err(error) { Result<Unit, Int>.Err(80) -> return }
+    }
+    [auth.CertificateEntry; ~] => entries!
+    entries! -> push(auth.CertificateEntry { der: der, extensions: [hello.Extension; ~] })
+    auth.CertificateMessage { requestContext: [UInt8; ~], entries: entries! } => message
+    message -> encode? => body
+    body -> auth.decodeCertificate(1)? => received
+    received -> verifyServerIdentity(trust!, "tls.example.invalid", 1_767_225_600)? => identity
+    UInt16(2_055) -> auth.encodeCertificateVerify(signature)? => proofBody
+    proofBody -> auth.decodeCertificateVerify? => proof
+    [UInt16(2_055)] => offered
+    record.Suite.Aes128GcmSha256 => suite
+    identity -> verifySignature(proof, offered, suite, hash)?
+    true -> show("trusted server proves leaf key")
+    received -> verifyServerIdentity(trust!, "wrong.example.invalid", 1_767_225_600) -> when {
+        Ok(other) { false -> show("reject verified chain for wrong host") }
+        Err(alert) { (alert == 42) -> show("reject verified chain for wrong host") }
+    }
+    [UInt16(1_027)] => notOffered
+    identity -> verifySignature(proof, notOffered, suite, hash) -> when {
+        Ok { false -> show("reject unoffered CertificateVerify scheme") }
+        Err(alert) { (alert == 47) -> show("reject unoffered CertificateVerify scheme") }
+    }
+    [UInt8(0); 32] => wrongHash
+    identity -> verifySignature(proof, offered, suite, wrongHash) -> when {
+        Ok { false -> show("reject CertificateVerify for wrong transcript") }
+        Err(alert) { (alert == 51) -> show("reject CertificateVerify for wrong transcript") }
+    }
+    Result<Unit, Int>.Ok
+}
+
 main {
     [UInt8(127); 32] => sha256
     [UInt8(173); 48] => sha384
@@ -132,4 +187,8 @@ main {
         Err(alert) { (alert == 80) -> show("refuse empty signature on encode") }
     }
     certificateCases()
+    checkServerIdentity() -> when {
+        Ok {}
+        Err(alert) { false -> show("trusted server proves leaf key") }
+    }
 }
