@@ -3865,7 +3865,11 @@ and Ed25519. Extensions read are basicConstraints, keyUsage,
 extendedKeyUsage, and subjectAltName; a repeated extension is `Malformed`
 and any other critical extension is `UnsupportedExtension`.
 `Certificate.signs(child)`, `isValidAt(unixSeconds)`, and `matchesHost(host)`
-expose the individual checks. Host matching uses only subjectAltName: a
+expose the individual checks. `Certificate.verifyTls(scheme, message, signature)`
+checks the exact TLS 1.3 CertificateVerify input with the certificate's public
+key for RSA-PSS-RSAE with SHA-256/384/512, DER-encoded ECDSA with P-256/SHA-256,
+or Ed25519. It does not construct the TLS signature input or validate trust,
+usage, validity, or host identity. Host matching uses only subjectAltName: a
 dNSName matches under ASCII case folding, a leftmost `*` label matches exactly
 one non-empty label, an IPv4 literal matches only an iPAddress entry, and the
 subject common name is never used. `trustStore()` creates a `TrustStore`;
