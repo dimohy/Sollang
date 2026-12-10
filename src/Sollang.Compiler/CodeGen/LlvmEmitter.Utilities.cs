@@ -440,6 +440,7 @@ internal sealed partial class LlvmEmitter
     private void ClearLocalState()
     {
         _currentHoistedAllocas = null;
+        _releasedOwnerFlag = null;
         _currentAsyncDiagnosticHeader = "null";
         _locals.Clear();
         _mutableLocals.Clear();
@@ -813,6 +814,13 @@ internal sealed partial class LlvmEmitter
 
     private void DropOwnedRuntimeValue(RuntimeValue value)
     {
+        // The frame plan admits a local record only when its sole owned field
+        // uses frame storage. No field of this instance needs a heap drop.
+        if (value is RuntimeStruct { HasStackField: true })
+        {
+            return;
+        }
+
         if (IsCustomOwnedType(value.Type)
             && value is not (RuntimeStaticIntArray or RuntimeStaticTextArray or RuntimeStaticInlineArray or RuntimeSourceText))
         {
@@ -1573,7 +1581,8 @@ internal sealed partial class LlvmEmitter
         Expression expression,
         string ownerName,
         bool isResult,
-        BoundType? ownerType = null)
+        BoundType? ownerType = null,
+        bool anyPath = false)
     {
         if (isResult && expression is NameExpression name && name.Name == ownerName)
         {
@@ -1606,7 +1615,7 @@ internal sealed partial class LlvmEmitter
                 definition.Fields.First(field => field.Name == initializer.Name) is { Type: var fieldType }
                 && _program.Types.ContainsOwnedStorage(fieldType)
                 && !CopiesFixedStorageField(initializer.Value, fieldType)
-                && TransfersOwnerName(initializer.Value, ownerName, isResult: true, ownerType: ownerType)))
+                && TransfersOwnerName(initializer.Value, ownerName, isResult: true, ownerType: ownerType, anyPath: anyPath)))
             {
                 return true;
             }
@@ -1615,7 +1624,7 @@ internal sealed partial class LlvmEmitter
         if (isResult
             && expression is CallExpression enumConstructor
             && enumConstructor.Path.Count >= 2
-            && _program.Types.TryResolve(
+            && TryResolveRuntimeTypeName(
                 string.Join('.', enumConstructor.Path.Take(enumConstructor.Path.Count - 1)),
                 out var enumType)
             && _program.Types.IsEnum(enumType)
@@ -1623,7 +1632,7 @@ internal sealed partial class LlvmEmitter
                 variant => variant.Name == enumConstructor.Path[^1])?.PayloadType is { } payloadType
             && _program.Types.ContainsOwnedStorage(payloadType)
             && enumConstructor.Arguments.Any(argument =>
-                TransfersOwnerName(argument, ownerName, isResult: true, ownerType: ownerType)))
+                TransfersOwnerName(argument, ownerName, isResult: true, ownerType: ownerType, anyPath: anyPath)))
         {
             return true;
         }
@@ -1640,13 +1649,14 @@ internal sealed partial class LlvmEmitter
                 attempt.Value,
                 ownerName,
                 isResult: false,
-                ownerType: ownerType))
+                ownerType: ownerType,
+                anyPath: anyPath))
         {
             return true;
         }
 
         if (expression is FlowExpression flow
-            && FlowTransfersOwnerName(flow, ownerName, ownerType))
+            && FlowTransfersOwnerName(flow, ownerName, ownerType, anyPath))
         {
             return true;
         }
@@ -1666,7 +1676,8 @@ internal sealed partial class LlvmEmitter
                 && TransfersOwnerName(
                     arm.Body,
                     bindingName,
-                    payloadType)))
+                    payloadType,
+                    anyPath: anyPath)))
         {
             return true;
         }
@@ -1676,7 +1687,16 @@ internal sealed partial class LlvmEmitter
                 enumMatch.Subject,
                 ownerName,
                 isResult: false,
-                ownerType: ownerType))
+                ownerType: ownerType,
+                anyPath: anyPath))
+        {
+            return true;
+        }
+
+        // A runtime transfer flag covers the arms that keep the owner.
+        if (anyPath
+            && expression is EnumMatchExpression alternativeMatch
+            && alternativeMatch.Arms.Any(arm => TransfersOwnerName(arm.Body, ownerName, ownerType, anyPath)))
         {
             return true;
         }
@@ -1686,28 +1706,40 @@ internal sealed partial class LlvmEmitter
                 whenSubject,
                 ownerName,
                 isResult: false,
-                ownerType: ownerType))
+                ownerType: ownerType,
+                anyPath: anyPath))
         {
             return true;
         }
 
-        if (expression is IfExpression conditional && conditional.Else is not null)
+        if (expression is IfExpression conditional)
         {
-            return Shared.FunctionTypeBindingPolicy.OwnershipAlternativesTransfer(
-                TransfersOwnerName(conditional.Then, ownerName, ownerType),
-                TransfersOwnerName(conditional.Else, ownerName, ownerType));
+            var thenTransfers = TransfersOwnerName(conditional.Then, ownerName, ownerType, anyPath);
+            var elseTransfers = conditional.Else is not null
+                && TransfersOwnerName(conditional.Else, ownerName, ownerType, anyPath);
+            return anyPath
+                ? thenTransfers || elseTransfers
+                : Shared.FunctionTypeBindingPolicy.OwnershipAlternativesTransfer(thenTransfers, elseTransfers);
         }
 
-        return expression is WhenExpression whenExpression
-            && Shared.FunctionTypeBindingPolicy.OwnershipAlternativesTransfer(
-                TransfersOwnerName(whenExpression.Else, ownerName, ownerType),
-                whenExpression.Arms.All(arm => TransfersOwnerName(arm.Body, ownerName, ownerType)));
+        if (expression is not WhenExpression whenExpression)
+        {
+            return false;
+        }
+
+        var fallbackTransfers = TransfersOwnerName(whenExpression.Else, ownerName, ownerType, anyPath);
+        return anyPath
+            ? fallbackTransfers || whenExpression.Arms.Any(arm => TransfersOwnerName(arm.Body, ownerName, ownerType, anyPath))
+            : Shared.FunctionTypeBindingPolicy.OwnershipAlternativesTransfer(
+                fallbackTransfers,
+                whenExpression.Arms.All(arm => TransfersOwnerName(arm.Body, ownerName, ownerType, anyPath)));
     }
 
     private bool FlowTransfersOwnerName(
         FlowExpression flow,
         string ownerName,
-        BoundType? ownerType)
+        BoundType? ownerType,
+        bool anyPath = false)
     {
         BoundType? currentType = flow.Source is NameExpression sourceName
             ? _locals.TryGetValue(sourceName.Name, out var sourceValue)
@@ -1721,6 +1753,16 @@ internal sealed partial class LlvmEmitter
 
         foreach (var target in flow.Targets)
         {
+            if (_program.ContainerIntrinsics.TryGetValue(target, out var intrinsic)
+                && intrinsic == ContainerIntrinsicKind.OwnedArrayPush)
+            {
+                // The typed push stores an owner in the array even though it
+                // has no declared move parameter. Enum-arm cleanup must
+                // release the original subject's ownership on that path.
+                return TransfersOwnerName(target.Arguments[0], ownerName, isResult: true, ownerType: ownerType,
+                    anyPath: anyPath);
+            }
+
             if (!TryResolveFlowTargetFunction(target, currentType, out var function))
             {
                 currentType = null;
@@ -1743,7 +1785,8 @@ internal sealed partial class LlvmEmitter
                             target.Arguments[index],
                             ownerName,
                             isResult: true,
-                            ownerType: ownerType))
+                            ownerType: ownerType,
+                            anyPath: anyPath))
                     {
                         return true;
                     }
@@ -1784,7 +1827,11 @@ internal sealed partial class LlvmEmitter
         return false;
     }
 
-    private bool TransfersOwnerName(BlockBody body, string ownerName, BoundType? ownerType = null)
+    private bool TransfersOwnerName(
+        BlockBody body,
+        string ownerName,
+        BoundType? ownerType = null,
+        bool anyPath = false)
     {
         foreach (var statement in body.Statements)
         {
@@ -1802,14 +1849,15 @@ internal sealed partial class LlvmEmitter
                     expression,
                     ownerName,
                     isResult: isTransferDestination,
-                    ownerType: ownerType))
+                    ownerType: ownerType,
+                    anyPath: anyPath))
             {
                 return true;
             }
         }
 
         return body.Value is not null
-            && TransfersOwnerName(body.Value, ownerName, isResult: true, ownerType: ownerType);
+            && TransfersOwnerName(body.Value, ownerName, isResult: true, ownerType: ownerType, anyPath: anyPath);
     }
 
     private string? GetBlockTransferredOwnerName(BlockBody body)
@@ -1979,7 +2027,7 @@ internal sealed partial class LlvmEmitter
         bool IsEvent)
         : RuntimeValue(StreamType);
 
-    private sealed record RuntimeStruct(BoundType StructType, string ValueName) : RuntimeValue(StructType);
+    private sealed record RuntimeStruct(BoundType StructType, string ValueName, bool HasStackField = false) : RuntimeValue(StructType);
 
     private sealed record RuntimeEnum(BoundType EnumType, string ValueName) : RuntimeValue(EnumType);
 

@@ -138,7 +138,7 @@ internal sealed partial class LlvmEmitter
             arm => arm.Condition is EnumPatternExpression { BindingName: { } bindingName } pattern
                 && definition.Variants.First(candidate => candidate.Name == pattern.VariantName).PayloadType is { } payloadType
                 && _program.Types.ContainsOwnedStorage(payloadType)
-                && TransfersOwnerName(arm.Body, bindingName, payloadType));
+                && TransfersOwnerName(arm.Body, bindingName, payloadType, anyPath: true));
         var transfersAnyPayload = armTransfers.Values.Any(static transfers => transfers);
         var subjectOwnerName = expression.Subject switch
         {

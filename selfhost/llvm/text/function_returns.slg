@@ -245,7 +245,11 @@ emitFunctionReturn functionIndex: Int, expressionStart: Int, functionEnd: Int, e
                         }
                 }
             false => dropCandidateMoved!
-            dropCandidateTransferredToAggregate! -> if { true => dropCandidateMoved! }
+            # A path-flagged binding clears its flag at the consuming aggregate,
+            # so a transfer on one branch must not suppress the guarded drop.
+            dropCandidateTransferredToAggregate!
+                and not (dropCandidate.kind == 17 and (dropIndex! -> namedBindingNeedsOwnershipFlag(state)))
+                -> if { true => dropCandidateMoved! }
             state.frozenEnumMatchConsumed -> ownershipEmitter.enumMatchConsumes(dropIndex!, dropCandidate.kind, dropCandidate.operand0)
                 -> if { true => dropCandidateMoved! }
             false => dropCandidateHasPartialMoves!

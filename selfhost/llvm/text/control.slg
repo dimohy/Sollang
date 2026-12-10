@@ -500,6 +500,22 @@ regionStatementPrecedes candidateIndex: Int, rootIndex: Int, scopeIndex: Int, lo
         or (candidateOrder.phase == rootOrder.phase and candidateOrder.position < rootOrder.position)
 }
 
+# A flat flow can leave a producer and its consumer as sibling roots on one
+# source node, such as `pause() -> await`. The consumer completes later.
+regionStatementConsumes laterIndex: Int, earlierIndex: Int, context: ref emitterContext.EmitContext -> Bool {
+    context.ir[laterIndex] => later
+    later.operand1 == earlierIndex -> if { true -> return }
+    later.operand0 => input!
+    0 => depth!
+    input! >= 0 and depth! < 4 -> while {
+        input! == earlierIndex -> if { true -> return }
+        context.ir[input!] => inputNode
+        inputNode.kind == 5 or inputNode.kind == 17 -> if { inputNode.operand0 => input! } else { -1 => input! }
+        depth! + 1 => depth!
+    }
+    false
+}
+
 projectRegionStatement candidateIndex: Int, regionIndex: Int, localStart: Int, localEnd: Int, bindingViaOperand: Bool, known: mut [Bool; ~], scopes: mut [Int; ~], roots: mut [Int; ~], previousKnown: mut [Bool; ~], previousRoots: mut [Int; ~], context: ref emitterContext.EmitContext, state: ref CoreEmitterState -> Unit {
     regionIndex => scope!
     candidateIndex => child!
@@ -537,6 +553,8 @@ projectRegionStatement candidateIndex: Int, regionIndex: Int, localStart: Int, l
                 -> if {
                     previousRoot! < 0
                         or (previousRoot! -> regionStatementPrecedes(search!, scope!, localStart, localEnd, context, state))
+                        or (not (search! -> regionStatementPrecedes(previousRoot!, scope!, localStart, localEnd, context, state))
+                        and (search! -> regionStatementConsumes(previousRoot!, context)))
                         -> if {
                             search! => previousRoot!
                         }
@@ -1408,6 +1426,19 @@ writeEnumMatchInput matchIndex: Int, subjectIndex: Int, ownerIndex: Int, conditi
     }
 }
 
+enumArmVariantCarriesPayload armIndex: Int, subject: typedIr.TypedIrNode, context: ref emitterContext.EmitContext, state: ref CoreEmitterState -> Bool {
+    true => carries!
+    subject -> effectiveTypeId(context, state) => subjectTypeId
+    subjectTypeId >= 0 and subjectTypeId < (context.types -> len)
+        -> if {
+            context.types[subjectTypeId] => subjectType
+            subjectType.kind == 7 and subjectType.origin == 4 and subjectType.symbol == 0
+                and context.ir[armIndex].opcode == 0
+                -> if { false => carries! }
+        }
+    carries!
+}
+
 emitEnumMatchWithSubjectDomain matchIndex: Int, conditionIndex: Int, emissionOrder: [Int], context: ref emitterContext.EmitContext, state: ref CoreEmitterState -> Unit uses Console, Process {
     context.ir[matchIndex] => match
     match.operand0 -> materializedEnumSubject(context, state) => subject
@@ -1531,11 +1562,14 @@ emitEnumMatchWithSubjectDomain matchIndex: Int, conditionIndex: Int, emissionOrd
         }
         "match$(matchIndex)_arm$(armOrdinal!):" -> println
         armIndex! -> matchArmBindingValueIndex(context, state) => armBindingIndex
+        # Like C# `variant.PayloadType`, the arm tag decides whether a payload
+        # exists; Option `None` shares the `Some` payload node type.
+        armIndex! -> enumArmVariantCarriesPayload(subject, context, state) => armCarriesPayload
         false => armBindingTransferred!
         false => armBindingCopied!
         armBindingIndex -> patternBindingNeedsOwnershipFlag(context, state) => armBindingHasOwnershipFlag
         armBindingIndex -> asyncFrameBindingRoot(matchOwner!, context, state) => patternFrameRoot
-        armBindingIndex >= 0 -> if {
+        armBindingIndex >= 0 and armCarriesPayload -> if {
             context.ir[armBindingIndex] => armBinding
             not (armBinding.typeOrigin == 1 and armBinding.typeSymbol == 0)
                 -> if {
@@ -1721,6 +1755,7 @@ emitEnumMatchWithSubjectDomain matchIndex: Int, conditionIndex: Int, emissionOrd
                     armBindingMoveIndex! + 1 => armBindingMoveIndex!
                 }
             armBindingIndex >= 0
+                and armCarriesPayload
                 and matchOwnsSubject
                 and context.ir[armBindingIndex].typeId >= 0
                 and ((context.ir[armBindingIndex].typeId -> semanticTypeOwns(context, state))

@@ -67,6 +67,25 @@ internal sealed partial class LlvmEmitter
         _activeFunctions.Write(instruction);
     }
 
+    // Entry-block storage is reinitialized by every async activation, so this
+    // flag stays false on paths that resume after their owner was released.
+    private string? ReleasedOwnerFlag()
+    {
+        if (_currentHoistedAllocas is not { } entry)
+        {
+            return null;
+        }
+        if (_releasedOwnerFlag is { } cached && ReferenceEquals(cached.Sink, entry))
+        {
+            return cached.Flag;
+        }
+        var flag = NextTemp("released_owner_flag");
+        entry.Write($"  {flag} = alloca i1, align 1{Environment.NewLine}");
+        entry.Write($"  store i1 false, ptr {flag}, align 1{Environment.NewLine}");
+        _releasedOwnerFlag = (entry, flag);
+        return flag;
+    }
+
     private void EmitLoad(string target, string typeName, string pointer, int align)
     {
         RequireStorageType(typeName, $"load '{target}'");

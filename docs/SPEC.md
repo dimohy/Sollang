@@ -3913,6 +3913,19 @@ the connect, send, and receive operations to share one deadline. Cancellation
 uses the supplied value and cannot interrupt a synchronous socket call in
 flight.
 
+To read a response head that can be cancelled while it waits, call
+`exchange -> beginReceive(cancellation)`. It moves the exchange's transport to
+an `std.io.socket.AsyncStream` and returns an `AsyncHeadReader`. A
+cancellation value with `requested: true` returns `Cancelled` before the
+conversion. Each `reader -> read() -> await` reads one fragment and returns
+`AsyncHeadProgress.NeedMore(reader)` until the head is complete. It then
+returns `Ready(AsyncResponse)`, which retains the head bytes, body policy, and
+connection semantics. A peer that closes before the head is complete returns
+`PeerClosed`. Cancelling the task while a read is parked consumes the reader.
+Its stream and buffers are released after the native completion drains, and
+the request is never replayed. Body reads on `AsyncResponse` are not yet
+asynchronous.
+
 ## Numeric Expressions
 
 Numeric expressions use stable, fixed-width primitives:

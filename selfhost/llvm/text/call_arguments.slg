@@ -255,6 +255,30 @@ writeReferenceRootValue rootBinding: Int, ownerIndex: Int, context: ref emitterC
             rootBinding -> referenceRootValueIndex(context, state) -> writeValue(ownerIndex, context, state)
         }
 }
+emitReferenceTemporaryRootStore rootBinding: Int, callIndex: Int, ordinal: Int, ownerIndex: Int, context: ref emitterContext.EmitContext, state: ref CoreEmitterState -> Unit uses Console, Process {
+    rootBinding -> referenceRootStorageType(context) => storageType
+    # After a suspension the binding's current value lives in its frame
+    # local, not in the initializer value computed before the await.
+    -1 => frameRoot!
+    ownerIndex >= 0 and context.ir[ownerIndex].kind == 0
+        -> if { rootBinding -> asyncFrameBindingRoot(ownerIndex, context, state) => frameRoot! }
+    frameRoot! >= 0 -> if {
+        "  %callref$(callIndex -> valueNameId(state))_arg$(ordinal)_root = load " -> print
+        storageType -> writeAggregateFieldTypeId(context, state)
+        ", ptr " -> print
+        frameRoot! -> writeAsyncLocalAddress(context, state)
+        ", align " -> print
+        context.ir[frameRoot!] -> asyncFrameValueAlign(context, state) -> writeDecimalLine
+    }
+    "  store " -> print
+    storageType -> writeAggregateFieldTypeId(context, state)
+    " " -> print
+    frameRoot! >= 0 -> if { "%callref$(callIndex -> valueNameId(state))_arg$(ordinal)_root" -> print } else {
+        rootBinding -> writeReferenceRootValue(ownerIndex, context, state)
+    }
+    ", ptr %callref$(callIndex -> valueNameId(state))_arg$(ordinal), align " -> print
+    storageType -> runtimeAggregateStorageAlignment(context) -> writeDecimalLine
+}
 writeReferenceRootAddress rootBinding: Int, ownerIndex: Int, context: ref emitterContext.EmitContext, state: ref CoreEmitterState -> Unit uses Console, Process {
     rootBinding -> directEachRoleAddressOwner(context, state) => eachOwner
     eachOwner >= 0 -> if {

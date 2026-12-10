@@ -1,0 +1,40 @@
+struct Holder {
+    data: [UInt8; ~]
+}
+
+enum Outcome {
+    Kept(Holder)
+    Number(Int)
+}
+
+make: -> [UInt8; ~] {
+    [UInt8; ~] => seed!
+    seed! -> push(1)
+    seed! -> push(2)
+    seed!
+}
+
+pick n: Int -> Option<Int> {
+    n > 2 -> if { Option<Int>.Some(n) -> return }
+    Option<Int>.None
+}
+
+# Only the None arm transfers the array, so the Some arm still owns it.
+branch n: Int -> Outcome {
+    make() => values
+    pick(n) -> when {
+        Some(v) { Outcome.Number(v) }
+        None { Outcome.Kept(Holder { data: values }) }
+    }
+}
+
+main {
+    branch(3) -> when {
+        Kept(holder) { "kept=$(holder.data -> len)" -> println }
+        Number(v) { "number=$v" -> println }
+    }
+    branch(1) -> when {
+        Kept(holder) { "kept=$(holder.data -> len)" -> println }
+        Number(v) { "number=$v" -> println }
+    }
+}

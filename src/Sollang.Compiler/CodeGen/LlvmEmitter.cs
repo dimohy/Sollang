@@ -119,6 +119,7 @@ internal sealed partial class LlvmEmitter
     private string _currentBlockLabel = "entry";
     private bool _currentBlockTerminated;
     private MemoryOutputSink? _currentHoistedAllocas;
+    private (MemoryOutputSink Sink, string Flag)? _releasedOwnerFlag;
     private readonly Stack<LoopContext> _loopContexts = new();
     private readonly Stack<LocalScope> _asyncScopeSnapshots = new();
     private AsyncCfgLowering? _activeAsyncCfg;

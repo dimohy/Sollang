@@ -5209,6 +5209,12 @@ resolveFinalProjectedMethods nodes: mut [TypedIrNode; ~], prepared: ref semantic
                                     6 => finalProjectedMethod!.kind
                                     finalProjectedTargetSource! => finalProjectedMethod!.targetModule
                                     finalProjectedTargetSymbol! => finalProjectedMethod!.symbol
+                                    # A late receiver can select an async method; its call
+                                    # produces a Task exactly as an early resolution does.
+                                    prepared.package.ranges[finalProjectedTargetSource!] => finalProjectedTargetRange
+                                    (prepared.package.symbols[finalProjectedTargetRange.symbolStart + finalProjectedTargetSymbol!].flags / 8) % 2 == 1
+                                        and (finalProjectedMethod!.flags / 8) % 2 == 0
+                                        -> if { finalProjectedMethod!.flags + 8 => finalProjectedMethod!.flags }
                                     finalProjectedTargetSource! -> functionResultTypeId(finalProjectedTargetSymbol!, prepared, recursiveTypes, frozenRecursiveSemanticTypes)
                                         => finalProjectedResultTypeId
                                     finalProjectedResultTypeId >= 0 -> if {
