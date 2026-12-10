@@ -1,0 +1,242 @@
+import std.compress.brotli as brotli
+import std.compress.gzip as gzip
+import std.compress.zstd as zstd
+import std.net.http.content as content
+
+policy maxDecoded: Int, ratio: Int -> content.DecodingPolicy => content.DecodingPolicy {
+    maxEncodedBytes: 4_096
+    maxDecodedBytes: maxDecoded
+    maxExpansionRatio: ratio
+    maxWindowBytes: 1_048_576
+    acceptGzip: true
+    acceptBrotli: true
+    acceptZstd: true
+}
+
+describe error: content.Error -> Text => error -> when {
+    InvalidPolicy { "invalid-policy" }
+    InvalidField { "invalid-field" }
+    MultipleCodings { "multiple-codings" }
+    UnknownCoding { "unknown-coding" }
+    NotAccepted { "not-accepted" }
+    EncodedLimitExceeded { "encoded-limit" }
+    DecodedLimitExceeded { "decoded-limit" }
+    ExpansionRatioExceeded { "expansion-ratio" }
+    Gzip(_) { "gzip-error" }
+    Brotli(_) { "brotli-error" }
+    Zstd(_) { "zstd-error" }
+}
+
+name coding: content.Coding -> Text => coding -> when {
+    Identity { "identity" }
+    Gzip { "gzip" }
+    Brotli { "br" }
+    Zstd { "zstd" }
+}
+
+source count: Int -> [UInt8; ~] {
+    [UInt8; ~] => bytes!
+    0 => index!
+    index! < count -> while {
+        bytes! -> push(UInt8(65 + index! % 7))
+        index! + 1 => index!
+    }
+    bytes!
+}
+
+repeated count: Int -> [UInt8; ~] {
+    [UInt8; ~] => bytes!
+    0 => index!
+    index! < count -> while {
+        bytes! -> push(65)
+        index! + 1 => index!
+    }
+    bytes!
+}
+
+# A single-segment zstd frame whose one RLE block expands 10 bytes into 200.
+rleFrame: -> [UInt8; ~] {
+    [UInt8; ~] => bytes!
+    bytes! -> push(40)
+    bytes! -> push(181)
+    bytes! -> push(47)
+    bytes! -> push(253)
+    bytes! -> push(32)
+    bytes! -> push(200)
+    bytes! -> push(67)
+    bytes! -> push(6)
+    bytes! -> push(0)
+    bytes! -> push(65)
+    bytes!
+}
+
+copy input: [UInt8], start: Int, count: Int -> [UInt8; ~] {
+    [UInt8; ~] => bytes!
+    0 => index!
+    index! < count -> while {
+        bytes! -> push(input[start + index!])
+        index! + 1 => index!
+    }
+    bytes!
+}
+
+matches left: [UInt8], right: [UInt8] -> Bool {
+    (left -> len) == (right -> len) -> unless { false -> return }
+    0 => index!
+    index! < (left -> len) -> while {
+        left[index!] == right[index!] -> unless { false -> return }
+        index! + 1 => index!
+    }
+    true
+}
+
+field policy: content.DecodingPolicy, label: Text, value: Text -> Unit uses Console {
+    policy -> coding(value) -> when {
+        Ok(coding) { "field $(label)=$(coding -> name)" -> println }
+        Err(error) { "field $(label)=$(error -> describe)" -> println }
+    }
+}
+
+# Feeds the encoded body in two writes, then publishes the decoded body.
+decode policy: content.DecodingPolicy, label: Text, coding: content.Coding, encoded: [UInt8], expected: [UInt8] -> Unit uses Console {
+    policy -> decoder(coding) -> when {
+        Err(error) { "decode $(label)=$(error -> describe)" -> println }
+        Ok(decoder) {
+            decoder => decoder!
+            (encoded -> len) / 2 => half
+            [UInt8; ~] => output!
+            output! -> push(42)
+            "" => failure!
+            decoder! -> write(encoded -> copy(0, half)) -> when {
+                Err(error) { error -> describe => failure! }
+                Ok(_) {}
+            }
+            (failure! -> len) == 0 -> if {
+                decoder! -> write(encoded -> copy(half, (encoded -> len) - half)) -> when {
+                    Err(error) { error -> describe => failure! }
+                    Ok(_) {}
+                }
+            }
+            decoder! -> encodedCount => consumed
+            decoder! -> finish(output!) => finished
+            (failure! -> len) == 0 -> if {
+                finished -> when {
+                    Err(error) { "decode $(label)=$(error -> describe),kept=$(output! -> len)" -> println }
+                    Ok(written) {
+                        (output! -> len) == written + 1
+                            and (output! -> copy(1, written) -> matches(expected)) => valid
+                        "decode $(label)=ok,in=$(consumed),out=$(written),valid=$(valid)" -> println
+                    }
+                }
+            } else {
+                "decode $(label)=$(failure!),kept=$(output! -> len)" -> println
+            }
+        }
+    }
+}
+
+main {
+    policy(4_096, 8) => wide
+    wide -> acceptEncoding => advertised
+    "accept=$(advertised)" -> println
+    content.DecodingPolicy {
+        maxEncodedBytes: 4_096
+        maxDecodedBytes: 4_096
+        maxExpansionRatio: 8
+        maxWindowBytes: 1_048_576
+        acceptGzip: true
+        acceptBrotli: false
+        acceptZstd: false
+    } => gzipOnly
+    gzipOnly -> acceptEncoding => gzipAdvertised
+    "accept-gzip-only=$(gzipAdvertised)" -> println
+
+    wide -> field("empty", "")
+    wide -> field("gzip", " GZip ")
+    wide -> field("x-gzip", "x-gzip")
+    wide -> field("br", "br")
+    wide -> field("zstd", "zstd")
+    wide -> field("identity", "identity")
+    wide -> field("stacked", "gzip, br")
+    wide -> field("unknown", "compress")
+    wide -> field("invalid", "gzip;q=1")
+    gzipOnly -> field("not-accepted", "br")
+    policy(4_096, 0) -> field("invalid-policy", "gzip")
+
+    source(600) => plain
+    wide -> decode("identity", content.Coding.Identity, plain, plain)
+
+    gzip.Limits { maxOutputBytes: 4_096, maxExpansionRatio: 100 } -> codec -> when {
+        Err(_) { "gzip-codec=false" -> println }
+        Ok(codec) => codec -> compress(plain) -> when {
+            Err(_) { "gzip-compress=false" -> println }
+            Ok(encoded) {
+                wide -> decode("gzip", content.Coding.Gzip, encoded, plain)
+                policy(100, 8) -> decode("gzip-decoded-limit", content.Coding.Gzip, encoded, plain)
+                content.DecodingPolicy {
+                    maxEncodedBytes: 64
+                    maxDecodedBytes: 4_096
+                    maxExpansionRatio: 8
+                    maxWindowBytes: 1_048_576
+                    acceptGzip: true
+                    acceptBrotli: true
+                    acceptZstd: true
+                } -> decode("gzip-encoded-limit", content.Coding.Gzip, encoded, plain)
+                gzipOnly -> decode("not-accepted", content.Coding.Brotli, encoded, plain)
+                encoded -> copy(0, (encoded -> len) - 3) => truncated
+                wide -> decode("gzip-truncated", content.Coding.Gzip, truncated, plain)
+            }
+        }
+    }
+
+    repeated(2_000) => bomb
+    gzip.Limits { maxOutputBytes: 4_096, maxExpansionRatio: 1_000 } -> codec -> when {
+        Err(_) { "gzip-codec=false" -> println }
+        Ok(codec) => codec -> compressFixed(bomb) -> when {
+            Err(_) { "gzip-fixed=false" -> println }
+            Ok(encoded) {
+                policy(4_096, 4) -> decode("gzip-ratio", content.Coding.Gzip, encoded, bomb)
+                policy(4_096, 1_000) -> decode("gzip-ratio-allowed", content.Coding.Gzip, encoded, bomb)
+            }
+        }
+    }
+
+    brotli.Limits {
+        maxEncodedBytes: 4_096
+        maxDecodedBytes: 4_096
+        maxWindowBytes: 65_520
+        maxMetaBlocks: 16
+        maxMetadataBytes: 0
+    } -> codec -> when {
+        Err(_) { "brotli-codec=false" -> println }
+        Ok(codec) => codec -> compress(plain) -> when {
+            Err(_) { "brotli-compress=false" -> println }
+            Ok(encoded) {
+                wide -> decode("br", content.Coding.Brotli, encoded, plain)
+                policy(100, 8) -> decode("br-decoded-limit", content.Coding.Brotli, encoded, plain)
+            }
+        }
+    }
+
+    zstd.Limits {
+        maxEncodedBytes: 4_096
+        maxDecodedBytes: 4_096
+        maxWindowBytes: 4_096
+        maxFrames: 1
+        maxSkippableFrameBytes: 0
+    } -> codec(zstd.FrameOptions { checksum: true }) -> when {
+        Err(_) { "zstd-codec=false" -> println }
+        Ok(codec) => codec -> compress(plain) -> when {
+            Err(_) { "zstd-compress=false" -> println }
+            Ok(encoded) {
+                wide -> decode("zstd", content.Coding.Zstd, encoded, plain)
+                policy(100, 8) -> decode("zstd-decoded-limit", content.Coding.Zstd, encoded, plain)
+            }
+        }
+    }
+
+    rleFrame() => rle
+    repeated(200) => expanded
+    policy(4_096, 8) -> decode("zstd-ratio", content.Coding.Zstd, rle, expanded)
+    policy(4_096, 20) -> decode("zstd-ratio-allowed", content.Coding.Zstd, rle, expanded)
+}

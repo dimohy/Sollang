@@ -1,0 +1,335 @@
+namespace std.net.http.content
+
+import std.compress.brotli as brotli
+import std.compress.gzip as gzip
+import std.compress.zstd as zstd
+import std.net.http.content as model
+
+# RFC 9110 section 8.4 content-coding decoding with explicit limits. Callers
+# choose when to decode, which codings to accept, and how much expansion is
+# allowed. Stacked codings are refused rather than unwrapped implicitly. A
+# failed decoder never appends to the caller's output.
+public enum Coding {
+    Identity
+    Gzip
+    Brotli
+    Zstd
+}
+
+public struct DecodingPolicy {
+    public maxEncodedBytes: Int
+    public maxDecodedBytes: Int
+    public maxExpansionRatio: Int
+    public maxWindowBytes: Int
+    public acceptGzip: Bool
+    public acceptBrotli: Bool
+    public acceptZstd: Bool
+}
+
+public enum Error {
+    InvalidPolicy
+    InvalidField
+    MultipleCodings
+    UnknownCoding
+    NotAccepted
+    EncodedLimitExceeded
+    DecodedLimitExceeded
+    ExpansionRatioExceeded
+    Gzip(gzip.Error)
+    Brotli(brotli.Error)
+    Zstd(zstd.Error)
+}
+
+enum Stage {
+    Identity([UInt8; ~])
+    Gzip(gzip.Decoder)
+    Brotli(brotli.Decoder)
+    Zstd(zstd.Decoder)
+}
+
+public struct ContentDecoder {
+    maxEncodedBytes: Int
+    maxDecodedBytes: Int
+    maxExpansionRatio: Int
+    encodedBytes: Int
+    stage: Stage
+}
+# Each gzip member or zstd frame costs a header; this bounds concatenations.
+maxMembers: -> Int => 16
+
+isOws byte: UInt8 -> Bool => byte == ' ' or byte == '\t'
+
+lowerAscii byte: UInt8 -> UInt8 {
+    byte >= 'A' and byte <= 'Z' -> if { (byte + UInt8('a' - 'A')) -> return }
+    byte
+}
+
+tokenIs value: Text, start: UIntSize, length: UIntSize, expected: Text -> Bool {
+    length == (expected -> len) -> unless { false -> return }
+    UIntSize(0) => index!
+    index! < length -> while {
+        ((value -> byte(start + index!)) -> lowerAscii) == (expected -> byte(index!))
+            -> unless { false -> return }
+        index! + 1 => index!
+    }
+    true
+}
+
+isTokenByte byte: UInt8 -> Bool {
+    (byte >= 'a' and byte <= 'z') or (byte >= 'A' and byte <= 'Z') or (byte >= '0' and byte <= '9')
+        or byte == '!' or byte == '#' or byte == '$' or byte == '%' or byte == '&'
+        or byte == '\'' or byte == '*' or byte == '+' or byte == '-' or byte == '.'
+        or byte == '^' or byte == '_' or byte == '`' or byte == '|' or byte == '~'
+}
+
+codingError error: Error -> Result<Coding, Error> => Result<Coding, Error>.Err(error)
+
+codingResult coding: Coding -> Result<Coding, Error> => Result<Coding, Error>.Ok(coding)
+
+tokenCoding value: Text, start: UIntSize, length: UIntSize -> Result<Coding, Error> {
+    value -> tokenIs(start, length, "gzip") -> if { codingResult(model.Coding.Gzip) -> return }
+    value -> tokenIs(start, length, "x-gzip") -> if { codingResult(model.Coding.Gzip) -> return }
+    value -> tokenIs(start, length, "br") -> if { codingResult(model.Coding.Brotli) -> return }
+    value -> tokenIs(start, length, "zstd") -> if { codingResult(model.Coding.Zstd) -> return }
+    value -> tokenIs(start, length, "identity") -> if { codingResult(model.Coding.Identity) -> return }
+    codingError(model.Error.UnknownCoding)
+}
+
+decoderError error: Error -> Result<ContentDecoder, Error> => Result<ContentDecoder, Error>.Err(error)
+
+stageError error: Error -> Result<Stage, Error> => Result<Stage, Error>.Err(error)
+
+intError error: Error -> Result<Int, Error> => Result<Int, Error>.Err(error)
+
+appendAll output: mut [UInt8; ~], input: [UInt8] -> Unit {
+    output -> reserve((output -> len) + (input -> len))
+    0 => index!
+    index! < (input -> len) -> while {
+        output -> push(input[index!])
+        index! + 1 => index!
+    }
+}
+
+exceedsRatio produced: Int, encoded: Int, ratio: Int -> Bool {
+    encoded > 0 -> unless { (produced > 0) -> return }
+    produced / encoded > ratio or (produced / encoded == ratio and produced % encoded > 0)
+}
+
+impl DecodingPolicy {
+    valid: self -> Bool {
+        self.maxEncodedBytes > 0 and self.maxDecodedBytes >= 0
+            and self.maxExpansionRatio > 0 and self.maxWindowBytes >= 1_008
+    }
+
+    accepts: self, coding: Coding -> Bool => coding -> when {
+        Identity { true }
+        Gzip { self.acceptGzip }
+        Brotli { self.acceptBrotli }
+        Zstd { self.acceptZstd }
+    }
+
+    # The Accept-Encoding field value that advertises exactly this policy.
+    public acceptEncoding: self -> Text {
+        self.acceptGzip -> if {
+            self.acceptBrotli -> if {
+                self.acceptZstd -> if { "gzip, br, zstd" -> return }
+                "gzip, br" -> return
+            }
+            self.acceptZstd -> if { "gzip, zstd" -> return }
+            "gzip" -> return
+        }
+        self.acceptBrotli -> if {
+            self.acceptZstd -> if { "br, zstd" -> return }
+            "br" -> return
+        }
+        self.acceptZstd -> if { "zstd" -> return }
+        "identity"
+    }
+
+    # Selects the coding named by one Content-Encoding field value. An empty
+    # value means identity. Stacked codings are refused.
+    public coding: self, value: Text -> Result<Coding, Error> {
+        self -> valid -> unless { codingError(model.Error.InvalidPolicy) -> return }
+        value -> len => length
+        UIntSize(0) => start!
+        start! < length and ((value -> byte(start!)) -> isOws)
+            -> while { start! + 1 => start! }
+        length => end!
+        end! > start! and ((value -> byte(end! - 1)) -> isOws)
+            -> while { end! - 1 => end! }
+        end! > start! -> unless { Result<Coding, Error>.Ok(model.Coding.Identity) -> return }
+        start! => index!
+        index! < end! and ((value -> byte(index!)) -> isTokenByte)
+            -> while { index! + 1 => index! }
+        index! < end! -> if {
+            (value -> byte(index!)) == ','
+                -> if { codingError(model.Error.MultipleCodings) -> return }
+            codingError(model.Error.InvalidField) -> return
+        }
+        value -> tokenCoding(start!, end! - start!)? => coding
+        self -> accepts(coding) -> unless { codingError(model.Error.NotAccepted) -> return }
+        Result<Coding, Error>.Ok(coding)
+    }
+
+    public decoder: self, coding: Coding -> Result<ContentDecoder, Error> {
+        self -> valid -> unless { decoderError(model.Error.InvalidPolicy) -> return }
+        self -> accepts(coding) -> unless { decoderError(model.Error.NotAccepted) -> return }
+        self -> stage(coding)? => stage
+
+        Result<ContentDecoder, Error>.Ok(ContentDecoder {
+            maxEncodedBytes: self.maxEncodedBytes
+            maxDecodedBytes: self.maxDecodedBytes
+            maxExpansionRatio: self.maxExpansionRatio
+            encodedBytes: 0
+            stage: stage
+        })
+    }
+
+    stage: self, coding: Coding -> Result<Stage, Error> => coding -> when {
+        Identity { Result<Stage, Error>.Ok(model.Stage.Identity([UInt8; ~])) }
+        Gzip { self -> gzipStage }
+        Brotli { self -> brotliStage }
+        Zstd { self -> zstdStage }
+    }
+
+    gzipStage: self -> Result<Stage, Error> {
+        gzip.Limits {
+            maxOutputBytes: self.maxDecodedBytes
+            maxExpansionRatio: self.maxExpansionRatio
+        } -> codec -> when {
+            Err(error) { stageError(model.Error.Gzip(error)) -> return }
+            Ok(codec) { codec }
+        } => codec
+        codec -> decoder(gzip.DecoderLimits {
+            maxInputBytes: self.maxEncodedBytes
+            maxMembers: maxMembers()
+        }) -> when {
+            Err(error) { stageError(model.Error.Gzip(error)) }
+            Ok(decoder) { Result<Stage, Error>.Ok(model.Stage.Gzip(decoder)) }
+        }
+    }
+
+    brotliStage: self -> Result<Stage, Error> {
+        brotli.Limits {
+            maxEncodedBytes: self.maxEncodedBytes
+            maxDecodedBytes: self.maxDecodedBytes
+            maxWindowBytes: self.maxWindowBytes
+            maxMetaBlocks: self.maxEncodedBytes
+            maxMetadataBytes: self.maxEncodedBytes
+        } -> codec -> when {
+            Err(error) { stageError(model.Error.Brotli(error)) -> return }
+            Ok(codec) { codec }
+        } => codec
+        codec -> decoder -> when {
+            Err(error) { stageError(model.Error.Brotli(error)) }
+            Ok(decoder) { Result<Stage, Error>.Ok(model.Stage.Brotli(decoder)) }
+        }
+    }
+
+    zstdStage: self -> Result<Stage, Error> {
+        zstd.Limits {
+            maxEncodedBytes: self.maxEncodedBytes
+            maxDecodedBytes: self.maxDecodedBytes
+            maxWindowBytes: self.maxWindowBytes
+            maxFrames: maxMembers()
+            maxSkippableFrameBytes: self.maxEncodedBytes
+        } -> codec(zstd.FrameOptions { checksum: false }) -> when {
+            Err(error) { stageError(model.Error.Zstd(error)) -> return }
+            Ok(codec) { codec }
+        } => codec
+        codec -> decoder -> when {
+            Err(error) { stageError(model.Error.Zstd(error)) }
+            Ok(decoder) { Result<Stage, Error>.Ok(model.Stage.Zstd(decoder)) }
+        }
+    }
+}
+
+impl ContentDecoder {
+    public encodedCount: self -> Int => self.encodedBytes
+
+    # Accepts the next encoded body bytes. The encoded limit is checked before
+    # any byte is buffered or decoded.
+    public write: mut self, input: [UInt8] -> Result<Int, Error> {
+        (input -> len) <= self.maxEncodedBytes - self.encodedBytes
+            -> unless { intError(model.Error.EncodedLimitExceeded) -> return }
+        self.encodedBytes + (input -> len) => self.encodedBytes
+        # Take the stage out for mutation; every arm stores it back.
+        self.stage => stage
+        model.Stage.Identity([UInt8; ~]) => self.stage
+        stage -> when {
+            Identity(bytes) {
+                bytes => bytes!
+                bytes! -> appendAll(input)
+                model.Stage.Identity(bytes!) => self.stage
+            }
+            Gzip(decoder) {
+                decoder => decoder!
+                decoder! -> write(input) => written
+                model.Stage.Gzip(decoder!) => self.stage
+                written -> when {
+                    Err(error) { intError(model.Error.Gzip(error)) -> return }
+                    Ok(_) {}
+                }
+            }
+            Brotli(decoder) {
+                decoder => decoder!
+                decoder! -> write(input) => written
+                model.Stage.Brotli(decoder!) => self.stage
+                written -> when {
+                    Err(error) { intError(model.Error.Brotli(error)) -> return }
+                    Ok(_) {}
+                }
+            }
+            Zstd(decoder) {
+                decoder => decoder!
+                decoder! -> write(input) => written
+                model.Stage.Zstd(decoder!) => self.stage
+                written -> when {
+                    Err(error) { intError(model.Error.Zstd(error)) -> return }
+                    Ok(_) {}
+                }
+            }
+        }
+        Result<Int, Error>.Ok(input -> len)
+    }
+
+    # Completes decoding and appends the decoded body only after every limit
+    # holds. Returns the number of appended bytes.
+    public finish: move self, output: mut [UInt8; ~] -> Result<Int, Error> {
+        self.encodedBytes => encoded
+        self.maxDecodedBytes => maxDecoded
+        self.maxExpansionRatio => ratio
+        self.stage => stage
+        [UInt8; ~] => decoded!
+        stage -> when {
+            Identity(bytes) {
+                decoded! -> appendAll(bytes)
+                false
+            }
+            Gzip(decoder) {
+                decoder -> finish(decoded!) -> when {
+                    Err(error) { intError(model.Error.Gzip(error)) -> return }
+                    Ok(_) { true }
+                }
+            }
+            Brotli(decoder) {
+                decoder -> finish(decoded!) -> when {
+                    Err(error) { intError(model.Error.Brotli(error)) -> return }
+                    Ok(_) { true }
+                }
+            }
+            Zstd(decoder) {
+                decoder -> finish(decoded!) -> when {
+                    Err(error) { intError(model.Error.Zstd(error)) -> return }
+                    Ok(_) { true }
+                }
+            }
+        } => compressed
+        decoded! -> len => produced
+        produced <= maxDecoded -> unless { intError(model.Error.DecodedLimitExceeded) -> return }
+        compressed and produced -> exceedsRatio(encoded, ratio)
+            -> if { intError(model.Error.ExpansionRatioExceeded) -> return }
+        output -> appendAll(decoded!)
+        Result<Int, Error>.Ok(produced)
+    }
+}

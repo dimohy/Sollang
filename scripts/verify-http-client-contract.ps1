@@ -34,6 +34,8 @@ $asyncTransferFixturePath = Join-Path $root $contract.asyncTransferFixture
 $asyncTransferExpectedPath = [System.IO.Path]::ChangeExtension($asyncTransferFixturePath, '.stdout.txt')
 $redirectFixturePath = Join-Path $root $contract.redirectFixture
 $redirectExpectedPath = [System.IO.Path]::ChangeExtension($redirectFixturePath, '.stdout.txt')
+$contentFixturePath = Join-Path $root $contract.contentDecodingFixture
+$contentExpectedPath = [System.IO.Path]::ChangeExtension($contentFixturePath, '.stdout.txt')
 $socketConnectFixturePath = Join-Path $root $contract.socketConnectFixture
 $socketConnectExpectedPath = [System.IO.Path]::ChangeExtension($socketConnectFixturePath, '.stdout.txt')
 foreach ($path in @(
@@ -41,6 +43,7 @@ foreach ($path in @(
     $responseControlFixturePath, $responseControlExpectedPath, $sendControlFixturePath, $sendControlExpectedPath,
     $connectControlFixturePath, $connectControlExpectedPath, $asyncHeadFixturePath, $asyncHeadExpectedPath,
     $asyncTransferFixturePath, $asyncTransferExpectedPath, $redirectFixturePath, $redirectExpectedPath,
+    $contentFixturePath, $contentExpectedPath,
     $socketConnectFixturePath, $socketConnectExpectedPath
 )) {
     if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
@@ -177,6 +180,49 @@ $redirectLabels = @([System.IO.File]::ReadLines($redirectExpectedPath) | ForEach
 foreach ($label in @('post-302', 'post-307-relative', 'head-303-query', 'downgrade', 'cross-origin', 'cross-origin-allowed', 'missing', 'dot-segment', 'userinfo', 'hops')) {
     if ($label -notin $redirectLabels -or -not $redirectFixture.Contains('"' + $label + '"', [System.StringComparison]::Ordinal)) {
         throw "HTTP redirect fixture no longer proves: $label"
+    }
+}
+
+$contentSource = [System.IO.File]::ReadAllText((Join-Path $root "stdlib\std\net\http\content.slg"))
+foreach ($required in @(
+    "namespace std.net.http.content",
+    "public struct DecodingPolicy",
+    "public struct ContentDecoder",
+    "public coding: self, value: Text -> Result<Coding, Error>",
+    "public decoder: self, coding: Coding -> Result<ContentDecoder, Error>",
+    "public write: mut self, input: [UInt8] -> Result<Int, Error>",
+    "public finish: move self, output: mut [UInt8; ~] -> Result<Int, Error>",
+    "model.Error.MultipleCodings",
+    "model.Error.EncodedLimitExceeded",
+    "model.Error.DecodedLimitExceeded",
+    "model.Error.ExpansionRatioExceeded"
+)) {
+    if (-not $contentSource.Contains($required, [System.StringComparison]::Ordinal)) {
+        throw "HTTP content decoding policy is missing: $required"
+    }
+}
+foreach ($forbidden in @("import std.net.socket", "import std.io.socket", "import std.net.http.client", "uses Network")) {
+    if ($contentSource.Contains($forbidden, [System.StringComparison]::Ordinal)) {
+        throw "HTTP content decoding policy must stay transport-free: $forbidden"
+    }
+}
+$contentFixture = [System.IO.File]::ReadAllText($contentFixturePath)
+$contentExpected = @([System.IO.File]::ReadLines($contentExpectedPath))
+foreach ($expected in @(
+    'field stacked=multiple-codings',
+    'field unknown=unknown-coding',
+    'field not-accepted=not-accepted',
+    'decode gzip=ok,in=623,out=600,valid=true',
+    'decode gzip-encoded-limit=encoded-limit,kept=1',
+    'decode br=ok,in=604,out=600,valid=true',
+    'decode zstd=ok,in=617,out=600,valid=true',
+    'decode zstd-decoded-limit=zstd-error,kept=1',
+    'decode zstd-ratio=expansion-ratio,kept=1',
+    'decode zstd-ratio-allowed=ok,in=10,out=200,valid=true'
+)) {
+    $label = ($expected -split '=', 2)[0] -replace '^(field|decode) ', ''
+    if ($expected -notin $contentExpected -or -not $contentFixture.Contains('"' + $label + '"', [System.StringComparison]::Ordinal)) {
+        throw "HTTP content decoding fixture no longer proves: $expected"
     }
 }
 

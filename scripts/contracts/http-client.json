@@ -8,6 +8,7 @@
     "stdlib/std/net/http/body.slg",
     "stdlib/std/net/http.slg",
     "stdlib/std/net/http/redirect.slg",
+    "stdlib/std/net/http/content.slg",
     "stdlib/std/io/socket.slg",
     "stdlib/std/net/socket.slg",
     "stdlib/sys/runtime/socket.slg"
@@ -20,6 +21,7 @@
   "asyncHeadFixture": "scripts/probes/http-client-async-head/loopback.slg",
   "asyncTransferFixture": "scripts/probes/http-client-async-transfer/loopback.slg",
   "redirectFixture": "scripts/probes/http-redirect/decisions.slg",
+  "contentDecodingFixture": "scripts/probes/http-content-decoding/decode.slg",
   "socketConnectFixture": "scripts/probes/tcp-connect-within/loopback.slg",
   "officialReferences": [
     "https://www.rfc-editor.org/rfc/rfc9110.html",
@@ -64,7 +66,12 @@
     "Pool.close",
     "RedirectPolicy.decide",
     "Decision.Follow",
-    "Decision.Refuse"
+    "Decision.Refuse",
+    "DecodingPolicy.acceptEncoding",
+    "DecodingPolicy.coding",
+    "DecodingPolicy.decoder",
+    "ContentDecoder.write",
+    "ContentDecoder.finish"
   ],
   "invariants": [
     "all public stateful operations are inherent instance methods",
@@ -109,13 +116,19 @@
     "cross-origin redirects and HTTPS to HTTP downgrades are refused unless the policy allows them",
     "a cross-origin step requires dropping credentials and a method change requires dropping the body",
     "Location userinfo dot segments non-visible bytes and non-HTTP schemes are refused",
-    "the hop limit is checked before any Location is followed"
+    "the hop limit is checked before any Location is followed",
+    "content decoding is a separate explicit policy that the Client never applies implicitly",
+    "one Content-Encoding coding of identity gzip x-gzip br or zstd is selected case-insensitively",
+    "stacked unknown malformed or unaccepted content codings are refused instead of passed through",
+    "the encoded byte limit is checked before input is buffered or decoded",
+    "decoded size and expansion ratio limits hold before any decoded byte is appended",
+    "a failed content decoder leaves the caller output unchanged"
   ],
   "unsupported": [
     "DNS name resolution",
     "TLS negotiation and certificate policy",
     "automatic redirect following inside Client or Pool",
-    "automatic decompression",
+    "automatic decompression inside Client or Pool",
     "async transport recycling into the synchronous connection pool",
     "informational response chaining",
     "HTTP/2 and HTTP/3 framing",
