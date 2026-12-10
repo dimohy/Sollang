@@ -1,0 +1,103 @@
+import std.net.tls.hello as hello
+
+clientWire: -> [UInt8; 108] => [
+3, 3, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12,
+13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27,
+28, 29, 30, 31, 2, 170, 187, 0, 6, 19, 1, 19, 2, 19, 4,
+1, 0, 0, 59, 0, 43, 0, 3, 2, 3, 4, 0, 10, 0, 6,
+0, 4, 0, 29, 0, 23, 0, 51, 0, 38, 0, 36, 0, 29, 0,
+32, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14,
+15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29,
+30, 31, 32]
+
+serverWire: -> [UInt8; 88] => [
+3, 3, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13,
+14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28,
+29, 30, 31, 32, 2, 170, 187, 19, 1, 0, 0, 46, 0, 43, 0,
+2, 3, 4, 0, 51, 0, 36, 0, 29, 0, 32, 51, 52, 53, 54,
+55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69,
+70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82]
+
+show passed: Bool, label: Text -> Unit uses Console {
+    passed -> if { "$label: PASS" -> println } else { "$label: FAIL" -> println }
+}
+
+reject serverWire: [UInt8], clientWire: [UInt8], expected: Int, label: Text -> Result<Unit, Int> uses Console {
+    clientWire -> hello.decodeClientHello? => client
+    serverWire -> hello.decodeServerHello -> when {
+        Ok(server) {
+            server -> validateTcp(client) -> when {
+                Ok(selection) { false -> show(label) }
+                Err(alert) { (alert == expected) -> show(label) }
+            }
+        }
+        Err(alert) { (alert == expected) -> show(label) }
+    }
+    Result<Unit, Int>.Ok
+}
+
+run: -> Result<Unit, Int> uses Console {
+    clientWire() => offer!
+    serverWire() => reply!
+    offer! -> hello.decodeClientHello? => client
+    reply! -> hello.decodeServerHello? => server
+    server -> validateTcp(client)? => selection
+    selection.suite -> when {
+        Aes128GcmSha256 { true }
+        Aes256GcmSha384 { false }
+        ChaCha20Poly1305Sha256 { false }
+    } => matchingSuite
+    (matchingSuite and selection.share.group == 29
+        and (selection.share.key -> len) == 32 and selection.share.key[0] == 51)
+        -> show("accept matching server selection")
+
+    188 => reply![36]
+    reply! -> reject(offer!, 47, "reject different legacy session ID")?
+    187 => reply![36]
+
+    3 => reply![38]
+    reply! -> reject(offer!, 47, "reject unoffered cipher suite")?
+    4 => reply![38]
+    reply! -> reject(offer!, 47, "reject unsupported offered cipher suite")?
+    1 => reply![38]
+
+    23 => reply![53]
+    reply! -> reject(offer!, 47, "reject supported group without a client share")?
+    29 => reply![53]
+    24 => offer![63]
+    reply! -> reject(offer!, 47, "reject share outside client supported groups")?
+    29 => offer![63]
+
+    33 => reply![55]
+    reply! -> reject(offer!, 50, "reject truncated server share")?
+    32 => reply![55]
+
+    41 => reply![49]
+    reply! -> reject(offer!, 47, "reject PSK selection in certificate profile")?
+    43 => reply![49]
+    reply! -> reject(offer!, 47, "reject repeated server extensions")?
+    51 => reply![49]
+
+    3 => reply![47]
+    reply! -> reject(offer!, 70, "reject TLS 1.2 server version")?
+    4 => reply![47]
+    3 => offer![55]
+    reply! -> reject(offer!, 70, "reject TLS 1.3 server when client omitted TLS 1.3")?
+    4 => offer![55]
+
+    hello.retryRandom() => marker
+    0 => index!
+    index! < 32 -> while {
+        marker[index!] => reply![2 + index!]
+        index! + 1 => index!
+    }
+    reply! -> reject(offer!, 10, "reject retry on final server hello path")?
+    Result<Unit, Int>.Ok
+}
+
+main {
+    run() -> when {
+        Ok {}
+        Err(alert) { false -> show("invalid fixture") }
+    }
+}
