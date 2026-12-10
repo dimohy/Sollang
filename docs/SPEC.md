@@ -4477,6 +4477,10 @@ elements must be rejected. A match payload with transfer authority remains
 eligible for ownership transfer. A `move` parameter has exactly one cleanup path. When a
 `move self` method consumes one projected owned field, cleanup drops only the
 remaining live sibling fields and never invokes the full owner drop afterward.
+Each live sibling keeps its complete cleanup, whether it is an owned enum, a
+resource handle, or an aggregate. Cleanup descends field by field only through
+an ordinary struct field that contains the moved path, on fall-through, early
+return, and `?` propagation alike.
 The semantic ownership check tracks the complete projected place. After an
 owned field is moved, a later read or transfer of that field, its ancestor, or
 its descendant is rejected before LLVM generation with the overlapping owned

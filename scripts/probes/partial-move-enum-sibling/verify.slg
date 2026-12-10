@@ -1,0 +1,155 @@
+enum Key {
+    Bytes([UInt8; ~])
+    Empty
+}
+
+struct Holder {
+    key: Key
+}
+
+struct Direct {
+    side: [UInt8; ~]
+    key: Key
+}
+
+struct Nested {
+    holder: Holder
+    side: [UInt8; ~]
+}
+
+bytes value: UInt8, count: Int -> [UInt8; ~] {
+    [UInt8; ~] => output!
+    0 => index!
+    index! < count -> while {
+        output! -> push(value)
+        index! + 1 => index!
+    }
+    output!
+}
+
+makeDirect count: Int -> Direct => Direct { side: bytes(1, count), key: Key.Bytes(bytes(2, count + 1)) }
+
+makeNested count: Int -> Nested => Nested { holder: Holder { key: Key.Bytes(bytes(3, count)) }, side: bytes(4, count + 2) }
+
+keyLength key: move Key -> Int {
+    key -> when {
+        Bytes(data) { data -> len }
+        Empty { 0 }
+    }
+}
+
+holderLength holder: move Holder -> Int => keyLength(holder.key)
+
+sideLength side: move [UInt8; ~] -> Int => side -> len
+
+check reject: Bool, code: Int -> Result<Int, Int> {
+    reject -> if { Result<Int, Int>.Err(code) -> return }
+    Result<Int, Int>.Ok(0)
+}
+
+direct input: move Direct, reject: Bool -> Result<Int, Int> {
+    reject -> if { Result<Int, Int>.Err(1) -> return }
+    Result<Int, Int>.Ok(sideLength(input.side))
+}
+
+propagated input: move Direct, reject: Bool -> Result<Int, Int> {
+    check(reject, 2)? => base
+    Result<Int, Int>.Ok(base + sideLength(input.side))
+}
+
+transfer input: move Direct, takeKey: Bool -> Int {
+    takeKey -> if { keyLength(input.key) -> return }
+    sideLength(input.side)
+}
+
+replace input: move Direct, fresh: Bool -> Direct {
+    fresh -> if { Direct { side: bytes(5, 2), key: Key.Bytes(bytes(6, 3)) } -> return }
+    Direct { side: bytes(5, 2), key: input.key }
+}
+
+choose input: move Direct, selection: Option<Int> -> Direct {
+    selection -> when {
+        Some(count) { Direct { side: bytes(5, count), key: Key.Bytes(bytes(6, count)) } -> return }
+        None {}
+    }
+    Direct { side: bytes(5, 1), key: input.key }
+}
+
+impl Nested {
+    finish: move self, reject: Bool -> Result<Int, Int> {
+        reject -> if { Result<Int, Int>.Err(3) -> return }
+        self.side => side
+        Result<Int, Int>.Ok(sideLength(side) + holderLength(self.holder))
+    }
+
+    keep: move self, reject: Bool -> Result<Int, Int> {
+        reject -> if { Result<Int, Int>.Err(4) -> return }
+        Result<Int, Int>.Ok(sideLength(self.side))
+    }
+}
+
+report label: Text, outcome: Result<Int, Int> -> Unit uses Console {
+    outcome -> when {
+        Ok(value) { "$label ok=$value" -> println }
+        Err(code) { "$label err=$code" -> println }
+    }
+}
+
+describe label: Text, value: move Direct -> Unit uses Console {
+    value.side -> len => side
+    keyLength(value.key) => key
+    "$label side=$side key=$key" -> println
+}
+
+directCase label: Text, input: move Direct, reject: Bool -> Unit uses Console {
+    direct(input, reject) => outcome
+    report(label, outcome)
+}
+
+propagatedCase label: Text, input: move Direct, reject: Bool -> Unit uses Console {
+    propagated(input, reject) => outcome
+    report(label, outcome)
+}
+
+transferCase label: Text, input: move Direct, takeKey: Bool -> Unit uses Console {
+    transfer(input, takeKey) => length
+    "$label length=$length" -> println
+}
+
+replaceCase label: Text, input: move Direct, fresh: Bool -> Unit uses Console {
+    replace(input, fresh) => replaced
+    describe(label, replaced)
+}
+
+chooseCase label: Text, input: move Direct, selection: Option<Int> -> Unit uses Console {
+    choose(input, selection) => chosen
+    describe(label, chosen)
+}
+
+finishCase label: Text, input: move Nested, reject: Bool -> Unit uses Console {
+    input -> finish(reject) => outcome
+    report(label, outcome)
+}
+
+keepCase label: Text, input: move Nested, reject: Bool -> Unit uses Console {
+    input -> keep(reject) => outcome
+    report(label, outcome)
+}
+
+main {
+    directCase("direct-reject", makeDirect(1), true)
+    directCase("direct-accept", makeDirect(2), false)
+    directCase("direct-empty", Direct { side: bytes(1, 3), key: Key.Empty }, true)
+    propagatedCase("propagated-reject", makeDirect(1), true)
+    propagatedCase("propagated-accept", makeDirect(4), false)
+    transferCase("transfer-key", makeDirect(5), true)
+    transferCase("transfer-side", makeDirect(5), false)
+    replaceCase("replace-fresh", makeDirect(7), true)
+    replaceCase("replace-keep", makeDirect(7), false)
+    chooseCase("choose-some", makeDirect(8), Option<Int>.Some(4))
+    chooseCase("choose-none", makeDirect(8), Option<Int>.None)
+    finishCase("nested-finish-reject", makeNested(1), true)
+    finishCase("nested-finish-accept", makeNested(2), false)
+    keepCase("nested-keep-reject", makeNested(3), true)
+    keepCase("nested-keep-accept", makeNested(4), false)
+}
