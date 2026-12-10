@@ -2828,6 +2828,11 @@ an exactly framed nonempty signature vector. `Signer.signatureInput`
 constructs the role-specific TLS 1.3 signed message from a transcript hash
 of the negotiated suite's length. The handshake caller selects the scheme
 and verifies the signature and certificate chain separately.
+`CertificateMessage` preserves the Certificate request context, leaf-first
+entry order, opaque DER bytes, and per-entry extensions. The decoder takes
+a caller-supplied entry limit and checks the exact framing and handshake
+body limit. An empty list is structurally valid; the handshake caller
+checks the request context, which peer may send an empty list, and trust.
 `std.net.tls.hello` decodes and encodes TLS 1.3 ClientHello and ServerHello
 bodies without the outer handshake header. It checks the legacy version and
 compression fields, session ID length, cipher-suite vector framing, and exact
@@ -2841,6 +2846,10 @@ version is listed first; a missing extension does not offer TLS 1.3.
 `retryGroup` reads a retry's two-byte selected group if its key-share
 extension is present. The caller still enforces the retry sequence and
 checks the selected group against the first ClientHello.
+`decodeExtensions` reads one length-prefixed extension vector at the
+specified byte offsets (exclusive end). `encodeExtensions` returns the
+vector contents without its two-byte length prefix. Both reject duplicate
+extension kinds.
 `std.net.tls.framing` incrementally separates TLS records (five-byte header)
 and handshake messages (four-byte header) across fragmented or coalesced input.
 An `Inbox` returns `Pending` until a frame is available, then returns its

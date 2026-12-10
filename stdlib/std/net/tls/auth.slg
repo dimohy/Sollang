@@ -1,5 +1,6 @@
 namespace std.net.tls.auth
 
+import std.net.tls.hello as hello
 import std.net.tls.record as record
 
 public enum Signer {
@@ -10,6 +11,42 @@ public enum Signer {
 public struct CertificateVerify {
     public scheme: UInt16
     public signature: [UInt8; ~]
+}
+
+public struct CertificateEntry {
+    public der: [UInt8; ~]
+    public extensions: [hello.Extension; ~]
+}
+
+public struct CertificateMessage {
+    public requestContext: [UInt8; ~]
+    public entries: [CertificateEntry; ~]
+}
+
+maxHandshakeBody: -> Int => 16_777_215
+
+read24 bytes: [UInt8], offset: Int -> Int {
+    Int(bytes[offset]) * 65_536 + Int(bytes[offset + 1]) * 256 + Int(bytes[offset + 2])
+}
+
+write24 bytes: mut [UInt8; ~], offset: Int, value: Int -> Unit {
+    UInt8(value / 65_536) => bytes[offset]
+    UInt8(value / 256 % 256) => bytes[offset + 1]
+    UInt8(value % 256) => bytes[offset + 2]
+}
+
+appendRange output: mut [UInt8; ~], source: [UInt8], offset: Int, count: Int -> Unit {
+    0 => index!
+    index! < count -> while {
+        output -> push(source[offset + index!])
+        index! + 1 => index!
+    }
+}
+
+copyRange source: [UInt8], offset: Int, count: Int -> [UInt8; ~] {
+    [UInt8; ~] => output!
+    output! -> appendRange(source, offset, count)
+    output!
 }
 
 impl Signer {
@@ -50,27 +87,80 @@ impl UInt16 {
         body! -> push(UInt8(self % 256))
         body! -> push(UInt8(size / 256))
         body! -> push(UInt8(size % 256))
-        0 => index!
-        index! < size -> while {
-            body! -> push(signature[index!])
-            index! + 1 => index!
-        }
+        body! -> appendRange(signature, 0, size)
         Result<[UInt8; ~], Int>.Ok(body!)
     }
 }
 
 impl [UInt8] {
+    public decodeCertificate: self, maxEntries: Int -> Result<CertificateMessage, Int> {
+        maxEntries >= 0 -> unless { Result<CertificateMessage, Int>.Err(80) -> return }
+        self -> len => size
+        size >= 4 and size <= maxHandshakeBody() -> unless { Result<CertificateMessage, Int>.Err(50) -> return }
+        Int(self[0]) => contextSize
+        contextSize <= size - 4 -> unless { Result<CertificateMessage, Int>.Err(50) -> return }
+        contextSize + 4 => cursor!
+        read24(self, contextSize + 1) == size - cursor!
+            -> unless { Result<CertificateMessage, Int>.Err(50) -> return }
+        [CertificateEntry; ~] => entries!
+        cursor! < size -> while {
+            (entries! -> len) < maxEntries -> unless { Result<CertificateMessage, Int>.Err(42) -> return }
+            size - cursor! >= 6 -> unless { Result<CertificateMessage, Int>.Err(50) -> return }
+            read24(self, cursor!) => derSize
+            derSize >= 1 and derSize <= size - cursor! - 5
+                -> unless { Result<CertificateMessage, Int>.Err(50) -> return }
+            cursor! + 3 + derSize => extensionsOffset
+            Int(self[extensionsOffset]) * 256 + Int(self[extensionsOffset + 1]) => extensionsSize
+            extensionsOffset + 2 + extensionsSize => next
+            hello.decodeExtensions(self, extensionsOffset, next)? => extensions
+            copyRange(self, cursor! + 3, derSize) => der
+            entries! -> push(CertificateEntry { der: der, extensions: extensions })
+            next => cursor!
+        }
+        copyRange(self, 1, contextSize) => context
+        Result<CertificateMessage, Int>.Ok(CertificateMessage { requestContext: context, entries: entries! })
+    }
+
     public decodeCertificateVerify: self -> Result<CertificateVerify, Int> {
         (self -> len) >= 5 -> unless { Result<CertificateVerify, Int>.Err(50) -> return }
         UInt16(self[0]) * 256 + UInt16(self[1]) => scheme
         Int(self[2]) * 256 + Int(self[3]) => size
         size == (self -> len) - 4 -> unless { Result<CertificateVerify, Int>.Err(50) -> return }
-        [UInt8; ~] => signature!
+        copyRange(self, 4, size) => signature
+        Result<CertificateVerify, Int>.Ok(CertificateVerify { scheme: scheme, signature: signature })
+    }
+}
+
+impl CertificateMessage {
+    public encode: self -> Result<[UInt8; ~], Int> {
+        self.requestContext -> len => contextSize
+        contextSize <= 255 -> unless { Result<[UInt8; ~], Int>.Err(80) -> return }
+        [UInt8; ~] => body!
+        body! -> push(UInt8(contextSize))
+        body! -> appendRange(self.requestContext, 0, contextSize)
+        body! -> push(0)
+        body! -> push(0)
+        body! -> push(0)
         0 => index!
-        index! < size -> while {
-            signature! -> push(self[index! + 4])
+        index! < (self.entries -> len) -> while {
+            self.entries[index!].der -> len => derSize
+            body! -> len => offset
+            maxHandshakeBody() - offset - 5 => room
+            derSize >= 1 and derSize <= room -> unless { Result<[UInt8; ~], Int>.Err(80) -> return }
+            hello.encodeExtensions(self.entries[index!].extensions)? => extensions
+            extensions -> len => extensionsSize
+            extensionsSize <= room - derSize -> unless { Result<[UInt8; ~], Int>.Err(80) -> return }
+            body! -> push(0)
+            body! -> push(0)
+            body! -> push(0)
+            body! -> write24(offset, derSize)
+            body! -> appendRange(self.entries[index!].der, 0, derSize)
+            body! -> push(UInt8(extensionsSize / 256))
+            body! -> push(UInt8(extensionsSize % 256))
+            body! -> appendRange(extensions, 0, extensionsSize)
             index! + 1 => index!
         }
-        Result<CertificateVerify, Int>.Ok(CertificateVerify { scheme: scheme, signature: signature! })
+        body! -> write24(1 + contextSize, (body! -> len) - contextSize - 4)
+        Result<[UInt8; ~], Int>.Ok(body!)
     }
 }
