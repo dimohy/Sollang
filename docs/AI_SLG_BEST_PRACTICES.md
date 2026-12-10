@@ -1998,6 +1998,10 @@ the concrete sink ABI.
 
 ## 17. Design stdlib surfaces as contracts
 
+`std.net.tls.record` protects records after traffic secrets have been
+established. Use a separate `Protection` owner for each direction and treat
+record errors as fatal; this layer does not establish a TLS connection.
+
 For JSON user models, declare an ordered `std.text.json.schema.ObjectSchema`.
 Borrow the existing `Document` and supply reusable index slots. Convert the
 selected values to the caller's nominal type only after `bind` succeeds. Keep

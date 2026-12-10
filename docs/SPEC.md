@@ -2796,6 +2796,18 @@ TLS 1.3 label expansion, key derivation, and traffic-secret updates borrow the
 secret as a `[UInt8]` receiver. Returned key material uses fixed-array storage.
 QUIC traffic-secret callers use the same update method through
 `std.crypto.tls13_keys`.
+`std.net.tls.record` is the pure TLS 1.3 record-protection layer, not a
+TLS connection API. `protection(suite, secret)` creates one direction from
+a traffic secret of exactly the negotiated hash length. The supported suites
+are AES-128-GCM/SHA-256, AES-256-GCM/SHA-384, and
+ChaCha20-Poly1305/SHA-256. `seal(type, content)` emits a full TLSCiphertext
+record with at most 16,384 content bytes. `open(header, payload)` authenticates
+the five-byte header and its declared ciphertext payload before returning
+owned content with padding removed. Both operations return TLS alert
+descriptions on error. Use independent instances for read and write, treat
+record errors as fatal to the connection, and consume the old instance via
+`update()` to derive the next traffic secret and reset the record sequence.
+Each instance limits its key to 2^24 records.
 Ed25519 and X25519 key operations borrow byte views as receivers. QUIC
 header classification, packet opening, and TLS handshake message encoding
 use their byte inputs as receivers. Batch frame encoding mutates the supplied

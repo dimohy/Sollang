@@ -1,0 +1,263 @@
+namespace std.net.tls.record
+
+import std.crypto.aes128_gcm as gcm
+import std.crypto.bits as bits
+import std.crypto.chacha20_poly1305 as chacha
+import std.crypto.hmac_sha256 as hmac256
+import std.crypto.hmac_sha384 as hmac384
+# These suites correspond to TLS wire values 0x1301, 0x1302, and 0x1303.
+public enum Suite {
+    Aes128GcmSha256
+    Aes256GcmSha384
+    ChaCha20Poly1305Sha256
+}
+
+validContentType value: UInt8 -> Bool => value == 21 or value == 22 or value == 23
+
+impl Suite {
+    public hashLength: self -> Int {
+        self -> when {
+            Aes128GcmSha256 { 32 }
+            Aes256GcmSha384 { 48 }
+            ChaCha20Poly1305Sha256 { 32 }
+        }
+    }
+}
+
+pushAll output: mut [UInt8; ~], source: [UInt8] -> Unit {
+    0 => index!
+    index! < (source -> len) -> while {
+        output -> push(source[index!])
+        index! + 1 => index!
+    }
+}
+
+hmac suite: Suite, key: [UInt8], data: [UInt8] -> [UInt8; ~] {
+    [UInt8; ~] => output!
+    (suite -> hashLength) == 48 -> if {
+        key -> hmac384.create => hasher!
+        hasher! -> update(data)
+        hasher! -> finish => value
+        output! -> pushAll(value)
+    } else {
+        key -> hmac256.create => hasher!
+        hasher! -> update(data)
+        hasher! -> finish => value
+        output! -> pushAll(value)
+    }
+    output!
+}
+
+expandLabel suite: Suite, secret: [UInt8], label: Text, length: Int -> [UInt8; ~] {
+    [UInt8; ~] => info!
+    info! -> push(UInt8(length / 256))
+    info! -> push(UInt8(length % 256))
+    info! -> push(UInt8(6 + (label -> len)))
+    info! -> push('t')
+    info! -> push('l')
+    info! -> push('s')
+    info! -> push('1')
+    info! -> push('3')
+    info! -> push(' ')
+    UIntSize(0) => labelIndex!
+    labelIndex! < (label -> len) -> while {
+        info! -> push(label -> byte(labelIndex!))
+        labelIndex! + 1 => labelIndex!
+    }
+    # Record keys, IVs, and traffic updates use empty context and one HKDF block.
+    info! -> push(0)
+    info! -> push(1)
+    hmac(suite, secret, info!) => expanded
+    [UInt8; ~] => output!
+    0 => index!
+    index! < length -> while {
+        output! -> push(expanded[index!])
+        index! + 1 => index!
+    }
+    output!
+}
+
+enum Cipher {
+    Gcm(gcm.Key)
+    ChaCha(chacha.Key)
+}
+
+public struct Inner {
+    public contentType: UInt8
+    public content: [UInt8; ~]
+}
+
+# One direction of record protection. The sequence number counts records
+# sealed or opened under the current traffic secret.
+public struct Protection {
+    suite: Suite
+    cipher: Cipher
+    iv: [UInt8; 12]
+    secret: [UInt8; ~]
+    sequence: UInt64
+}
+
+public protection suite: Suite, secret: [UInt8] -> Result<Protection, Int> {
+    (secret -> len) == (suite -> hashLength) -> unless { Result<Protection, Int>.Err(47) -> return }
+    Result<Protection, Int>.Ok(prepare(suite, secret))
+}
+
+prepare suite: Suite, secret: [UInt8] -> Protection {
+    expandLabel(suite, secret, "iv", 12) => ivBytes
+    [UInt8(0); 12] => iv!
+    0 => ivIndex!
+    ivIndex! < 12 -> while {
+        ivBytes[ivIndex!] => iv![ivIndex!]
+        ivIndex! + 1 => ivIndex!
+    }
+    suite -> when {
+        Aes128GcmSha256 { Cipher.Gcm(gcm.prepare(key16(suite, secret))) }
+        Aes256GcmSha384 { Cipher.Gcm(gcm.prepare256(key32(suite, secret))) }
+        ChaCha20Poly1305Sha256 { Cipher.ChaCha(chacha.prepare(key32(suite, secret))) }
+    } => cipher
+    [UInt8; ~] => stored!
+    stored! -> pushAll(secret)
+    Protection {
+        suite: suite
+        cipher: cipher
+        iv: iv!
+        secret: stored!
+        sequence: 0
+    }
+}
+
+key16 suite: Suite, secret: [UInt8] -> [UInt8; 16] {
+    expandLabel(suite, secret, "key", 16) => keyBytes
+    [UInt8(0); 16] => key!
+    0 => index!
+    index! < 16 -> while {
+        keyBytes[index!] => key![index!]
+        index! + 1 => index!
+    }
+    key!
+}
+
+key32 suite: Suite, secret: [UInt8] -> [UInt8; 32] {
+    expandLabel(suite, secret, "key", 32) => keyBytes
+    [UInt8(0); 32] => key!
+    0 => index!
+    index! < 32 -> while {
+        keyBytes[index!] => key![index!]
+        index! + 1 => index!
+    }
+    key!
+}
+
+impl Protection {
+    # The next traffic secret after a KeyUpdate, with a reset sequence.
+    public update: move self -> Protection {
+        expandLabel(self.suite, self.secret, "traffic upd", self.suite -> hashLength) => secret
+        prepare(self.suite, secret)
+    }
+
+    nonce: self -> [UInt8; 12] {
+        self.iv => nonce!
+        self.sequence => value!
+        11 => index!
+        index! >= 4 -> while {
+            UInt8(UInt32(nonce![index!]) -> bits.xor(UInt32(value! % 256))) => nonce![index!]
+            value! / 256 => value!
+            index! - 1 => index!
+        }
+        nonce!
+    }
+
+    # A complete TLSCiphertext record carrying `content` of `contentType`.
+    public seal: mut self, contentType: UInt8, content: [UInt8] -> Result<[UInt8; ~], Int> {
+        contentType -> validContentType -> unless { Result<[UInt8; ~], Int>.Err(10) -> return }
+        (content -> len) == 0 and contentType != 23 -> if { Result<[UInt8; ~], Int>.Err(10) -> return }
+        (content -> len) <= 16_384 -> unless { Result<[UInt8; ~], Int>.Err(22) -> return }
+        # A conservative per-key record ceiling below the TLS AES-GCM limit.
+        self.sequence < 16_777_216 -> unless { Result<[UInt8; ~], Int>.Err(80) -> return }
+        [UInt8; ~] => inner!
+        inner! -> pushAll(content)
+        inner! -> push(contentType)
+        (inner! -> len) + 16 => length
+        [UInt8(23), 3, 3, UInt8(length / 256), UInt8(length % 256)] => header
+        self -> nonce => nonce
+        [UInt8; ~] => output!
+        output! -> pushAll(header)
+        self.cipher -> when {
+            Gcm(key) {
+                key -> seal(nonce, header, inner!) => sealed
+                output! -> pushAll(sealed.ciphertext)
+                output! -> pushAll(sealed.tag)
+            }
+            ChaCha(key) {
+                key -> seal(nonce, header, inner!) => sealed
+                output! -> pushAll(sealed.ciphertext)
+                output! -> pushAll(sealed.tag)
+            }
+        }
+        self.sequence + 1 => self.sequence
+        Result<[UInt8; ~], Int>.Ok(output!)
+    }
+
+    decrypt: self, header: [UInt8], ciphertext: [UInt8], tag: [UInt8; 16] -> Result<[UInt8; ~], Int> {
+        self -> nonce => nonce
+        self.cipher -> when {
+            Gcm(key) {
+                key -> open(nonce, header, ciphertext, tag) -> when {
+                    Plaintext(bytes) { Result<[UInt8; ~], Int>.Ok(bytes) }
+                    InvalidTag(code) { Result<[UInt8; ~], Int>.Err(20) }
+                }
+            }
+            ChaCha(key) {
+                key -> open(nonce, header, ciphertext, tag) -> when {
+                    Plaintext(bytes) { Result<[UInt8; ~], Int>.Ok(bytes) }
+                    InvalidTag(code) { Result<[UInt8; ~], Int>.Err(20) }
+                }
+            }
+        }
+    }
+
+    # Opens one record payload; errors carry RFC 8446 alert descriptions.
+    public open: mut self, header: [UInt8], payload: [UInt8] -> Result<Inner, Int> {
+        payload -> len => length
+        (header -> len) == 5 -> unless { Result<Inner, Int>.Err(50) -> return }
+        header[0] == 23 and header[1] == 3 and header[2] == 3
+            -> unless { Result<Inner, Int>.Err(10) -> return }
+        Int(header[3]) * 256 + Int(header[4]) == length
+            -> unless { Result<Inner, Int>.Err(50) -> return }
+        length <= 16_640 -> unless { Result<Inner, Int>.Err(22) -> return }
+        length >= 17 -> unless { Result<Inner, Int>.Err(20) -> return }
+        self.sequence < 16_777_216 -> unless { Result<Inner, Int>.Err(80) -> return }
+        [UInt8; ~] => ciphertext!
+        0 => index!
+        index! < length - 16 -> while {
+            ciphertext! -> push(payload[index!])
+            index! + 1 => index!
+        }
+        [UInt8(0); 16] => tag!
+        0 => tagIndex!
+        tagIndex! < 16 -> while {
+            payload[length - 16 + tagIndex!] => tag![tagIndex!]
+            tagIndex! + 1 => tagIndex!
+        }
+        self -> decrypt(header, ciphertext!, tag!)? => plaintext
+        self.sequence + 1 => self.sequence
+        -1 => last!
+        0 => scan!
+        scan! < (plaintext -> len) -> while {
+            plaintext[scan!] != 0 -> if { scan! => last! }
+            scan! + 1 => scan!
+        }
+        last! >= 0 -> unless { Result<Inner, Int>.Err(10) -> return }
+        last! <= 16_384 -> unless { Result<Inner, Int>.Err(22) -> return }
+        plaintext[last!] => contentType
+        contentType -> validContentType -> unless { Result<Inner, Int>.Err(10) -> return }
+        last! > 0 or contentType == 23 -> unless { Result<Inner, Int>.Err(10) -> return }
+        [UInt8; ~] => content!
+        0 => copyIndex!
+        copyIndex! < last! -> while {
+            content! -> push(plaintext[copyIndex!])
+            copyIndex! + 1 => copyIndex!
+        }
+        Result<Inner, Int>.Ok(Inner { contentType: contentType, content: content! })
+    }
+}
