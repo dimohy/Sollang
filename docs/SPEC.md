@@ -2833,6 +2833,14 @@ entry order, opaque DER bytes, and per-entry extensions. The decoder takes
 a caller-supplied entry limit and checks the exact framing and handshake
 body limit. An empty list is structurally valid; the handshake caller
 checks the request context, which peer may send an empty list, and trust.
+`CertificateMessage.verifyServerIdentity` requires an empty request context
+and a nonempty DER chain, and validates the server name and chain against
+the caller's trust store and time. The resulting `ServerIdentity` is not
+proof that the peer holds the key. `ServerIdentity.verifySignature` requires
+an offered scheme and verifies CertificateVerify against the validated
+leaf key and the supplied handshake transcript hash. The handshake caller
+still checks which per-certificate extensions were offered and verifies
+Finished before accepting application data.
 `std.net.tls.hello` decodes and encodes TLS 1.3 ClientHello and ServerHello
 bodies without the outer handshake header. It checks the legacy version and
 compression fields, session ID length, cipher-suite vector framing, and exact
