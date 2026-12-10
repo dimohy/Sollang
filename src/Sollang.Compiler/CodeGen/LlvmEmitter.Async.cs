@@ -232,9 +232,9 @@ internal sealed partial class LlvmEmitter
             var point = cfgPlan!.Points[stateIndex - 1];
             if (point.OwnsPrimaryInput)
             {
-                DropCancelledAsyncInput(function);
+                DropCancelledAsyncInput(function, point.MovedInputFields);
             }
-            DropCancelledAsyncAdditionalInputs(function, point.OwnedAdditionalInputIndexes);
+            DropCancelledAsyncAdditionalInputs(function, point.OwnedAdditionalInputIndexes, point.MovedInputFields);
             if (!point.IsYield)
             {
                 CancelStoredChild(function);
@@ -258,7 +258,9 @@ internal sealed partial class LlvmEmitter
         EmitFunctionLine();
     }
 
-    private void DropCancelledAsyncInput(BoundFunction function)
+    private void DropCancelledAsyncInput(
+        BoundFunction function,
+        IReadOnlyDictionary<string, HashSet<string>>? movedFields = null)
     {
         if (function.InputOwnership != BoundFunctionInputOwnership.Move
             || function.InputType is not { } inputType
@@ -271,7 +273,23 @@ internal sealed partial class LlvmEmitter
             "%context", function.InputType, function.ReturnType, AsyncInputField, "cancel_input_address");
         var input = NextTemp("cancel_input");
         EmitLoad(input, AsyncStorageLlvmType(inputType), inputAddress, RuntimeAlignment(inputType));
-        DropOwnedRuntimeValue(DematerializeAggregateValue(inputType, input));
+        DropCancelledAsyncOwnedStorage(
+            DematerializeAggregateValue(inputType, input),
+            movedFields?.GetValueOrDefault(function.InputName ?? "it"));
+    }
+
+    private void DropCancelledAsyncOwnedStorage(RuntimeValue value, IReadOnlyCollection<string>? movedFields)
+    {
+        if (value is RuntimeStruct structure && movedFields is { Count: > 0 })
+        {
+            DropOwnedStructFieldsExceptTransferred(
+                structure,
+                movedFields.Select(static path => (IReadOnlyList<string>)path.Split('.')).ToArray());
+        }
+        else
+        {
+            DropOwnedRuntimeValue(value);
+        }
     }
 
     private void DropCancelledAsyncResult(BoundFunction function)
@@ -358,19 +376,7 @@ internal sealed partial class LlvmEmitter
             }
             else if (_program.Types.ContainsOwnedStorage(spill.Type))
             {
-                var value = DematerializeAggregateValue(spill.Type, loaded);
-                if (value is RuntimeStruct structure && spill.MovedOwnedFields.Count > 0)
-                {
-                    DropOwnedStructFieldsExceptTransferred(
-                        structure,
-                        spill.MovedOwnedFields
-                            .Select(static path => (IReadOnlyList<string>)path.Split('.'))
-                            .ToArray());
-                }
-                else
-                {
-                    DropOwnedRuntimeValue(value);
-                }
+                DropCancelledAsyncOwnedStorage(DematerializeAggregateValue(spill.Type, loaded), spill.MovedOwnedFields);
             }
             if (retainedEnd is not null)
             {
@@ -784,7 +790,7 @@ internal sealed partial class LlvmEmitter
                     .Select(scope => CaptureAsyncScopeBinding(scope, name)).ToArray();
             }
         }
-        point.SetRuntimeShape(spillPlans, ownsPrimaryInput, ownedAdditionalInputIndexes);
+        point.SetRuntimeShape(spillPlans, ownsPrimaryInput, ownedAdditionalInputIndexes, movedInputFields);
         var spills = BuildRuntimeAsyncSpills(point.Spills);
         StoreAsyncSpills(lowering.Function, spills);
         foreach (var spill in spills)
@@ -1953,7 +1959,8 @@ internal sealed partial class LlvmEmitter
 
     private void DropCancelledAsyncAdditionalInputs(
         BoundFunction function,
-        IReadOnlyCollection<int>? ownedInputIndexes = null)
+        IReadOnlyCollection<int>? ownedInputIndexes = null,
+        IReadOnlyDictionary<string, HashSet<string>>? movedFields = null)
     {
         var parameters = function.AdditionalParameters ?? [];
         for (var index = 0; index < parameters.Count; index++)
@@ -1974,7 +1981,9 @@ internal sealed partial class LlvmEmitter
                 AsyncAdditionalParameterStart + index,
                 AsyncStorageLlvmType(parameter.Type),
                 RuntimeAlignment(parameter.Type));
-            DropOwnedRuntimeValue(DematerializeAggregateValue(parameter.Type, value));
+            DropCancelledAsyncOwnedStorage(
+                DematerializeAggregateValue(parameter.Type, value),
+                movedFields?.GetValueOrDefault(parameter.Name));
         }
     }
 
@@ -2102,14 +2111,18 @@ internal sealed partial class LlvmEmitter
 
         public IReadOnlyList<int> OwnedAdditionalInputIndexes { get; private set; } = [];
 
+        public IReadOnlyDictionary<string, HashSet<string>>? MovedInputFields { get; private set; }
+
         public void SetRuntimeShape(
             IReadOnlyList<AsyncSpillPlan> spills,
             bool ownsPrimaryInput,
-            IReadOnlyList<int> ownedAdditionalInputIndexes)
+            IReadOnlyList<int> ownedAdditionalInputIndexes,
+            IReadOnlyDictionary<string, HashSet<string>> movedInputFields)
         {
             Spills = spills;
             OwnsPrimaryInput = ownsPrimaryInput;
             OwnedAdditionalInputIndexes = ownedAdditionalInputIndexes;
+            MovedInputFields = movedInputFields;
         }
     }
 

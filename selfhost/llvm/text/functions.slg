@@ -1011,7 +1011,7 @@ emitAsyncCancelledTaskSpills point: typedIr.CoroutineSuspendPoint, context: ref 
     }
 }
 
-emitAsyncCancelledInputs functionIndex: Int, beforeAst: Int, cancelState: Int, context: ref emitterContext.EmitContext, state: ref CoreEmitterState -> Unit uses Console {
+emitAsyncCancelledInputs functionIndex: Int, beforeAst: Int, cancelState: Int, context: ref emitterContext.EmitContext, state: ref CoreEmitterState -> Unit uses Console, Process {
     context.ir[functionIndex] => function
     function.operand1 => parameterIndex!
     parameterIndex! < 0 -> if { function.nextOperand => parameterIndex! }
@@ -1021,15 +1021,42 @@ emitAsyncCancelledInputs functionIndex: Int, beforeAst: Int, cancelState: Int, c
             and (parameter.typeId -> semanticTypeOwns(context, state))
             -> if {
                 false => transferred!
+                false => partiallyMoved!
                 beforeAst >= 0 -> if {
                     context.nodes[context.ranges[function.sourceModule].astStart + beforeAst].start => suspendStart
                     context.moves -> each ownershipMove {
-                        ownershipMove.memberIr < 0 and ownershipMove.sourceModule == parameter.sourceModule and ownershipMove.symbol == parameter.symbol
+                        ownershipMove.sourceModule == parameter.sourceModule and ownershipMove.symbol == parameter.symbol
                             and ownershipMove.regionIr == function.operand0
                             and (context.ir[ownershipMove.siteIr] -> sourceStart(context, state)) < suspendStart
-                            -> if { true => transferred! }
+                            -> if {
+                                ownershipMove.memberIr < 0 -> if { true => transferred! } else { true => partiallyMoved! }
+                            }
                     }
                 }
+                # Like C# `MovedInputFields`, fields moved out before the
+                # suspension belong to their new owners; drop only the rest.
+                partiallyMoved! and not transferred!
+                    and (parameter -> isNominalStructType)
+                    and ((parameterIndex! -> projectedEnumMatchFields(context, state)) -> len) == 0
+                    -> if {
+                        DropGlueRequest {
+                            typeId: parameter.typeId
+                            typeOrigin: parameter.typeOrigin
+                            typeModule: parameter.typeModule
+                            typeSymbol: parameter.typeSymbol
+                            valueKind: 1
+                            valueIndex: -1
+                            nameRoot: 900000000 + (cancelState + 1) * 10000 + parameterIndex!
+                            pathCode: 0
+                            bindingIndex: parameterIndex!
+                            regionIndex: function.operand0
+                            beforeAst: beforeAst
+                            parentTask: -1
+                            fieldOrdinal: -1
+                            hasPartialMoves: true
+                        } -> emitDropGlue(-1, context, state)
+                        true => transferred!
+                    }
                 not transferred! -> if {
                     parameterIndex! -> emitWholeParameterDrop(functionIndex, cancelState, context, state)
                 }

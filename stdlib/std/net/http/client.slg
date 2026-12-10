@@ -1,6 +1,7 @@
 namespace std.net.http.client
 
 import std.io.async as asyncio
+import std.io.socket as asyncSocket
 import std.net as net
 import std.net.http as http
 import std.net.http.body as body
@@ -99,6 +100,31 @@ public struct Response {
     public head: http.ResponseHead
     public bodyCursor: UIntSize
     origin: Option<Origin>
+}
+
+public struct AsyncHeadReader {
+    channel: asyncSocket.AsyncStream
+    bytes: [UInt8; ~]
+    scratch: [UInt8; ~]
+    parser: http.Parser
+    bodyPolicy: body.BodyPolicy
+    maxHeadBytes: Int
+    semantics: request.ResponseSemantics
+    requestConnection: request.ConnectionMode
+}
+
+public enum AsyncHeadProgress {
+    NeedMore(AsyncHeadReader)
+    Ready(AsyncResponse)
+}
+
+public struct AsyncResponse {
+    public channel: asyncSocket.AsyncStream
+    public bytes: [UInt8; ~]
+    public head: http.ResponseHead
+    public bodyPolicy: body.BodyPolicy
+    public semantics: request.ResponseSemantics
+    public requestConnection: request.ConnectionMode
 }
 
 public struct ResponseBody {
@@ -561,8 +587,99 @@ impl Client {
     }
 }
 
+beginResponseRead transport: move socket.TcpStream, cancellation: asyncio.Cancellation -> Result<asyncSocket.AsyncStream, Error> uses Network {
+    cancellation.requested -> if { Result<asyncSocket.AsyncStream, Error>.Err(model.Error.Cancelled) -> return }
+    transport -> asyncSocket.asyncStream -> when {
+        Err(failure) { Result<asyncSocket.AsyncStream, Error>.Err(model.Error.Socket(failure.error)) }
+        Ok(channel) { Result<asyncSocket.AsyncStream, Error>.Ok(channel) }
+    }
+}
+
+responseFragment completion: move Result<asyncSocket.ReadSuccess, asyncSocket.ReadFailure> -> Result<asyncSocket.ReadSuccess, Error> => completion -> when {
+    Err(failure) { Result<asyncSocket.ReadSuccess, Error>.Err(model.Error.Socket(failure.error)) }
+    Ok(received) => received.end -> if {
+        Result<asyncSocket.ReadSuccess, Error>.Err(model.Error.PeerClosed)
+    } else { Result<asyncSocket.ReadSuccess, Error>.Ok(received) }
+}
+
+impl AsyncHeadReader {
+    # The Task owns this reader and any native read submitted for it.
+    public read: move self -> async Result<AsyncHeadProgress, Error> uses Network {
+        self.parser => parser
+        self.bodyPolicy => bodyPolicy
+        self.maxHeadBytes => maxHeadBytes
+        self.semantics => semantics
+        self.requestConnection => requestConnection
+        self.bytes => bytes!
+        self.scratch => scratch!
+        self.channel => channel
+        maxHeadBytes - (bytes! -> len) => remaining
+        (scratch! -> len) > remaining -> while {
+            scratch! -> take((scratch! -> len) - 1) => removed
+        }
+        channel -> readIntoAsync(scratch!, asyncio.Cancellation { requested: false }) => waiting
+        waiting -> await => completion
+        completion -> responseFragment? => read
+        read.channel => returnedChannel
+        read.buffer => returnedScratch
+        Int(read.count) => count
+        0 => index!
+        index! < count -> while {
+            bytes! -> push(returnedScratch[index!])
+            index! + 1 => index!
+        }
+        parseResponseHead(parser, bytes!, maxHeadBytes)? => candidate
+        candidate -> when {
+            Some(head) {
+                Result<AsyncHeadProgress, Error>.Ok(AsyncHeadProgress.Ready(AsyncResponse {
+                    channel: returnedChannel
+                    bytes: bytes!
+                    head: head
+                    bodyPolicy: bodyPolicy
+                    semantics: semantics
+                    requestConnection: requestConnection
+                }))
+            }
+            None {
+                Result<AsyncHeadProgress, Error>.Ok(AsyncHeadProgress.NeedMore(AsyncHeadReader {
+                    channel: returnedChannel
+                    bytes: bytes!
+                    scratch: returnedScratch
+                    parser: parser
+                    bodyPolicy: bodyPolicy
+                    maxHeadBytes: maxHeadBytes
+                    semantics: semantics
+                    requestConnection: requestConnection
+                }))
+            }
+        }
+    }
+}
+
 impl Exchange {
     public receive: move self -> Result<Response, Error> uses Network => self -> readResponseFresh
+
+    public beginReceive: move self, cancellation: asyncio.Cancellation -> Result<AsyncHeadReader, Error> uses Network {
+        self.transport => transport
+        transport -> beginResponseRead(cancellation)? => channel
+        [UInt8; ~] => bytes!
+        bytes! -> reserve(self.maxHeadBytes)
+        self.bodyBufferBytes < self.maxHeadBytes
+            -> if { self.bodyBufferBytes } else { self.maxHeadBytes } => capacity
+        [UInt8; ~] => scratch!
+        scratch! -> reserve(capacity)
+        (scratch! -> len) < capacity -> while { scratch! -> push(0) }
+        Result<AsyncHeadReader, Error>.Ok(AsyncHeadReader {
+            channel: channel
+            bytes: bytes!
+            scratch: scratch!
+            parser: self.parser
+            bodyPolicy: self.bodyPolicy
+            maxHeadBytes: self.maxHeadBytes
+            semantics: self.semantics
+            requestConnection: self.requestConnection
+        })
+    }
 
     # The same deadline applies across all fragments of the response head.
     public receiveBefore: move self, control: IoControl -> Result<Response, Error> uses Network, Clock {

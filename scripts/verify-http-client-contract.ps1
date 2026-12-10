@@ -28,12 +28,15 @@ $sendControlFixturePath = Join-Path $root $contract.sendControlFixture
 $sendControlExpectedPath = [System.IO.Path]::ChangeExtension($sendControlFixturePath, '.stdout.txt')
 $connectControlFixturePath = Join-Path $root $contract.connectControlFixture
 $connectControlExpectedPath = [System.IO.Path]::ChangeExtension($connectControlFixturePath, '.stdout.txt')
+$asyncHeadFixturePath = Join-Path $root $contract.asyncHeadFixture
+$asyncHeadExpectedPath = [System.IO.Path]::ChangeExtension($asyncHeadFixturePath, '.stdout.txt')
 $socketConnectFixturePath = Join-Path $root $contract.socketConnectFixture
 $socketConnectExpectedPath = [System.IO.Path]::ChangeExtension($socketConnectFixturePath, '.stdout.txt')
 foreach ($path in @(
     $fixturePath, $expectedPath, $poolFixturePath, $poolExpectedPath,
     $responseControlFixturePath, $responseControlExpectedPath, $sendControlFixturePath, $sendControlExpectedPath,
-    $connectControlFixturePath, $connectControlExpectedPath, $socketConnectFixturePath, $socketConnectExpectedPath
+    $connectControlFixturePath, $connectControlExpectedPath, $asyncHeadFixturePath, $asyncHeadExpectedPath,
+    $socketConnectFixturePath, $socketConnectExpectedPath
 )) {
     if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
         throw "HTTP client evidence is missing: $path"
@@ -64,6 +67,10 @@ foreach ($required in @(
     "public readInto: mut self",
     "public readIntoBefore: move self",
     "public struct IoControl",
+    "public struct AsyncHeadReader",
+    "public enum AsyncHeadProgress",
+    "public beginReceive: move self, cancellation: asyncio.Cancellation",
+    "public read: move self -> async Result<AsyncHeadProgress, Error>",
     "public finish: move self",
     "public retain: mut self, outcome: move ResponseOutcome",
     "samePoolEndpoint(endpoint, origin.endpoint)",
@@ -109,6 +116,17 @@ foreach ($required in @(
 )) {
     if (-not $fixture.Contains($required, [System.StringComparison]::Ordinal)) {
         throw "HTTP client fixture no longer proves: $required"
+    }
+}
+
+$asyncHeadFixture = [System.IO.File]::ReadAllText($asyncHeadFixturePath)
+foreach ($required in @(
+    "beginReceive(",
+    '"async-head=complete"',
+    '"async-head=parked-cancel-closed"'
+)) {
+    if (-not $asyncHeadFixture.Contains($required, [System.StringComparison]::Ordinal)) {
+        throw "HTTP client async head fixture no longer proves: $required"
     }
 }
 

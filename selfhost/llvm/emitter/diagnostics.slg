@@ -5423,6 +5423,14 @@ public emitResultPropagationOwnerDiagnostics context: ref emitterContext.EmitCon
     }
 }
 
+ownedResultPropagationAwaitsTask source: typedIr.TypedIrNode, context: ref emitterContext.EmitContext -> Bool {
+    source -> typedIr.isAsyncExpressionRead -> if { false -> return }
+    source.kind != 5 or source.sourceModule < 0 or source.sourceModule >= (context.ranges -> len)
+        or source.astNode < 0 or source.astNode >= context.ranges[source.sourceModule].astCount
+        -> if { false -> return }
+    context.awaitSourceByAst[context.ranges[source.sourceModule].astStart + source.astNode]
+}
+
 ownedResultPropagationUsesNamedPlace propagationIndex: Int, context: ref emitterContext.EmitContext -> Bool {
     context.ir[propagationIndex] => propagation
     propagation.kind != 30 or propagation.operand0 < 0 or propagation.operand0 >= (context.ir -> len)
@@ -5433,6 +5441,9 @@ ownedResultPropagationUsesNamedPlace propagationIndex: Int, context: ref emitter
     context.nodes[context.ranges[propagation.sourceModule].astStart + propagation.astNode].kind != 82
         -> if { false -> return }
     context.ir[propagation.operand0] => source
+    # Await consumes its Task and yields a temporary Result, like any flow.
+    source -> ownedResultPropagationAwaitsTask(context)
+        -> if { false -> return }
     source.kind == 5 and source.typeId >= 0 and source.typeId < (context.types -> len)
         and context.types[source.typeId].kind == 8 -> if {
             propagationIndex -> resultPropagationErrorTypeMismatch(context)

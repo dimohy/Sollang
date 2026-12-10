@@ -122,6 +122,7 @@ $cases = @(
     @{name='1579-borrowed-record-literal-cleanup';expected=(Get-Content (Join-Path $repoRoot 'examples/regression/expected/1579-borrowed-record-literal-cleanup.stdout.txt') -Raw).Replace("`r`n","`n").TrimEnd();allocations=1},
     @{name='1580-borrowed-array-literal-cleanup';expected=(Get-Content (Join-Path $repoRoot 'examples/regression/expected/1580-borrowed-array-literal-cleanup.stdout.txt') -Raw).Replace("`r`n","`n").TrimEnd();allocations=1},
     @{name='1581-borrowed-enum-literal-cleanup';expected=(Get-Content (Join-Path $repoRoot 'examples/regression/expected/1581-borrowed-enum-literal-cleanup.stdout.txt') -Raw).Replace("`r`n","`n").TrimEnd();allocations=1},
+    @{name='2925-branch-aggregate-transfer-cleanup';expected=(Get-Content (Join-Path $repoRoot 'examples/regression/expected/2925-branch-aggregate-transfer-cleanup.stdout.txt') -Raw).Replace("`r`n","`n").TrimEnd();allocations=2},
     @{name='2723-invalid-artifact-type-count-admission';expected='rejected';allocations=1;buildJobs=8;buildTimeoutMilliseconds=300000}
 )
 if ($Fixture.Count -gt 0) {

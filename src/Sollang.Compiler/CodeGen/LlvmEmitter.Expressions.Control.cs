@@ -994,17 +994,21 @@ internal sealed partial class LlvmEmitter
 
         foreach (var (name, entryPointer) in entryScope.BorrowedOwnedTransferFlags)
         {
+            // A path without the binding has no retained owner. Its entry flag
+            // may belong to an activation that ended at a later suspension.
+            string IncomingFlag(LocalScope scope) =>
+                entryScope.Locals.ContainsKey(name) && !scope.Locals.ContainsKey(name)
+                    ? ReleasedOwnerFlag() ?? entryPointer
+                    : scope.BorrowedOwnedTransferFlags.GetValueOrDefault(name, entryPointer);
             var pointers = incoming
-                .Select(item => item.Scope.BorrowedOwnedTransferFlags.GetValueOrDefault(name, entryPointer))
+                .Select(item => IncomingFlag(item.Scope))
                 .Distinct(StringComparer.Ordinal)
                 .ToArray();
             _borrowedOwnedTransferFlags[name] = pointers.Length == 1
                 ? pointers[0]
                 : EmitAsyncPointerPhi(
                     $"async_{name}_owned_flag",
-                    incoming.Select(item => (
-                        item.Scope.BorrowedOwnedTransferFlags.GetValueOrDefault(name, entryPointer),
-                        item.Label)).ToArray());
+                    incoming.Select(item => (IncomingFlag(item.Scope), item.Label)).ToArray());
         }
 
         MergeOwnedStructFieldMoves(entryScope, incoming, requireEntryMask: false);
