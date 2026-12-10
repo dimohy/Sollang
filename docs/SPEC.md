@@ -3827,6 +3827,32 @@ wrong digest length, a signature not exactly the modulus length or not below
 the modulus, and any encoding mismatch. Exponentiation uses 16-bit Montgomery
 limbs over public data only; the module provides no signing or decryption.
 
+`std.crypto.x509` decodes RFC 5280 certificates and validates a TLS server
+path. `decode(der: [UInt8]) -> Result<Certificate, Error>` requires strict
+definite-length DER with no trailing bytes, a v1 or v3 `TBSCertificate`
+whose signature algorithm equals the outer one, UTCTime or GeneralizedTime
+validity converted to Unix seconds, and an RSA, P-256, or Ed25519
+`SubjectPublicKeyInfo` that the matching key module accepts. Signatures are
+RSASSA-PKCS1-v1_5 or RSASSA-PSS (RFC 4055 parameters with a salt as long as
+the digest) over SHA-256/384/512, ECDSA over P-256 with SHA-256 or SHA-384,
+and Ed25519. Extensions read are basicConstraints, keyUsage,
+extendedKeyUsage, and subjectAltName; a repeated extension is `Malformed`
+and any other critical extension is `UnsupportedExtension`.
+`Certificate.signs(child)`, `isValidAt(unixSeconds)`, and `matchesHost(host)`
+expose the individual checks. Host matching uses only subjectAltName: a
+dNSName matches under ASCII case folding, a leftmost `*` label matches exactly
+one non-empty label, an IPv4 literal matches only an iPAddress entry, and the
+subject common name is never used. `trustStore()` creates a `TrustStore`;
+`add(certificate)` moves in an anchor, and `verify(leaf, intermediates, host,
+unixSeconds) -> Result<Unit, Error>` requires the leaf to be valid at the
+given time, to permit serverAuth and digitalSignature when those extensions
+are present, and to match `host`, then builds a path through at most eight
+unordered intermediates. Each intermediate must sign its child, be a CA with
+keyCertSign, satisfy its pathLenConstraint, and be valid at that time; an
+anchor is trusted by name and key and only its validity is checked. Errors
+report the closest failed issuer check (`InvalidSignature`, `NotAuthority`,
+`PathLength`, `KeyUsage`, or `Expired`), otherwise `UnknownIssuer`.
+Revocation, name constraints, and certificate policies are not implemented.
 The current purpose-oriented file and random libraries follow the same wrapper
 pattern:
 
