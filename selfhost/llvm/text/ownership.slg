@@ -2185,7 +2185,7 @@ emitDropGlue request: DropGlueRequest, edgeNodeIndex: Int, context: ref emitterC
             "dropg$(dropTask.nameRoot)_field$(dropTask.fieldOrdinal)_drop:" -> println
         }
         not (dropTask.valueIndex -> isPlannedContainerPayload(context, state))
-            and not dropTaskMoved! and not dropTaskIsFixedField and dropTask.typeId >= 0 and (projectedFieldGuard! or not dropTask.hasPartialMoves or (dropTask.fieldOrdinal >= 0 and context.types[dropTask.typeId].kind != 1)) and (dropTask.typeId -> semanticTypeOwns(context, state)) and not (dropTask -> knownBorrowedSourceTextDrop(context))
+            and not dropTaskMoved! and not dropTaskIsFixedField and dropTask.typeId >= 0 and (projectedFieldGuard! or not dropTask.hasPartialMoves or (dropTask.fieldOrdinal >= 0 and not (dropTask.typeId -> partialMoveDescendsField(context, state)))) and (dropTask.typeId -> semanticTypeOwns(context, state)) and not (dropTask -> knownBorrowedSourceTextDrop(context))
             -> if {
                 false => dropTaskNeedsFixedReload!
                 false => dropTaskHasInlineArrayAbi!
@@ -3435,6 +3435,18 @@ isNominalEnumType typeId: Int, context: ref emitterContext.EmitContext, state: r
             -> if { true => result! }
     }
     result!
+}
+# A projected owned-field move can pass only through an ordinary field-wise
+# struct. Enums, resource handles and runtime-defined nominal values keep
+# their canonical destruction unless that exact field was moved.
+partialMoveDescendsField typeId: Int, context: ref emitterContext.EmitContext, state: ref CoreEmitterState -> Bool {
+    typeId >= 0 and typeId < (context.types -> len)
+        and context.types[typeId].kind == 1
+        and (context.types[typeId].origin == 0 or context.types[typeId].origin == 2)
+        and not (typeId -> isNominalEnumType(context, state))
+        and not (typeId -> isOwnedSocketType(context, state))
+        and not (typeId -> isOwnedProcessChildType(context, state))
+        and not (typeId -> isOwnedFileType(context, state))
 }
 sameNominalTypeIdentity leftTypeId: Int, rightTypeId: Int, context: ref emitterContext.EmitContext -> Bool {
     false => same!
