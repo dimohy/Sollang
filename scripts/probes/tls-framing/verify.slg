@@ -1,0 +1,100 @@
+import std.net.tls.framing as framing
+
+show passed: Bool, label: Text -> Unit uses Console {
+    passed -> if { "$label: PASS" -> println } else { "$label: FAIL" -> println }
+}
+
+checkPending inbox: mut framing.Inbox, label: Text -> Result<Unit, Int> uses Console {
+    inbox -> take? -> when {
+        Pending { true -> show(label) }
+        Ready(frame) { false -> show(label) }
+    }
+    Result<Unit, Int>.Ok
+}
+
+checkFrame inbox: mut framing.Inbox, expectedKind: UInt8, expectedHeader: Int, expectedBody: [UInt8], label: Text -> Result<Unit, Int> uses Console {
+    inbox -> take? -> when {
+        Pending { false -> show(label) }
+        Ready(frame) {
+            frame.kind == expectedKind and (frame.header -> len) == expectedHeader and (frame.body -> len) == (expectedBody -> len) => equal!
+            0 => index!
+            equal! and index! < (expectedBody -> len) -> while {
+                frame.body[index!] == expectedBody[index!] => equal!
+                index! + 1 => index!
+            }
+            equal! -> show(label)
+        }
+    }
+    Result<Unit, Int>.Ok
+}
+
+records: -> Result<Unit, Int> uses Console {
+    framing.records() => input!
+    [UInt8(22), 3] => prefix
+    [UInt8(3), 0, 3, 10] => middle
+    [UInt8(11), 12, 21, 3, 3, 0, 2, 1, 0] => suffix
+    [UInt8(10), 11, 12] => first
+    [UInt8(1), 0] => second
+    input! -> push(prefix)?
+    checkPending(input!, "record header fragment")?
+    input! -> push(middle)?
+    checkPending(input!, "record body fragment")?
+    input! -> push(suffix)?
+    checkFrame(input!, 22, 5, first, "first record")?
+    checkFrame(input!, 21, 5, second, "second record")?
+    UInt8(22) -> framing.encodePlaintext(first)? => wire
+    (wire -> len) == 8 and wire[0] == 22 and wire[1] == 3 and wire[2] == 3 and wire[3] == 0 and wire[4] == 3 and wire[5] == 10 and wire[7] == 12 => exact
+    exact -> show("plaintext bytes")
+    Result<Unit, Int>.Ok
+}
+
+handshakes: -> Result<Unit, Int> uses Console {
+    framing.handshakes(64)? => input!
+    [UInt8(11), 0, 0, 2, 52] => prefix
+    [UInt8(53), 20, 0, 0, 0] => suffix
+    [UInt8(52), 53] => certificate
+    [UInt8; ~] => empty
+    input! -> push(prefix)?
+    checkPending(input!, "handshake body fragment")?
+    input! -> push(suffix)?
+    checkFrame(input!, 11, 4, certificate, "first handshake")?
+    checkFrame(input!, 20, 4, empty, "second handshake")?
+    UInt8(11) -> framing.encodeHandshake(certificate)? => wire
+    (wire -> len) == 6 and wire[0] == 11 and wire[1] == 0 and wire[2] == 0 and wire[3] == 2 and wire[4] == 52 and wire[5] == 53 => exact
+    exact -> show("handshake bytes")
+    [UInt8(11), 0, 0, 65] => oversized
+    input! -> push(oversized)?
+    input! -> take -> when {
+        Ok(read) { false -> show("oversized handshake") }
+        Err(alert) { (alert == 22) -> show("oversized handshake") }
+    }
+    input! -> push(prefix) -> when {
+        Ok { false -> show("terminal failure") }
+        Err(alert) { (alert == 22) -> show("terminal failure") }
+    }
+    Result<Unit, Int>.Ok
+}
+
+wrap: -> Result<Unit, Int> uses Console {
+    framing.handshakes(16_384)? => input!
+    [UInt8(9); 16_384] => body
+    UInt8(11) -> framing.encodeHandshake(body)? => wire
+    input! -> push(wire)?
+    checkFrame(input!, 11, 4, body, "before ring wrap")?
+    input! -> push(wire)?
+    checkFrame(input!, 11, 4, body, "across ring wrap")?
+    Result<Unit, Int>.Ok
+}
+
+report outcome: move Result<Unit, Int> -> Unit uses Console {
+    outcome -> when {
+        Ok {}
+        Err(alert) { false -> show("unexpected alert") }
+    }
+}
+
+main {
+    records() -> report
+    handshakes() -> report
+    wrap() -> report
+}
