@@ -301,8 +301,11 @@ the ClientHello. It checks the ServerHello suite, echoed session ID and key
 share against the offer, builds the second ClientHello from validated retry
 parameters, and verifies the retry through the final ServerHello. The client
 can now send its generated offer to a transport and derive handshake keys
-after an ordinary ServerHello or one HelloRetryRequest; it does not yet
-provide an authenticated TCP stream.
+after an ordinary ServerHello or one HelloRetryRequest. It authenticates the
+server flight against a caller trust store and host name, answers a
+CertificateRequest with an empty Certificate, verifies server Finished and
+derives application traffic keys. Post-handshake messages, closure and the
+TCP stream adapter remain.
 
 P2 text data and paths status refinement: `std.text.glob.Pattern` now provides
 a pure, bounded, case-sensitive whole-text wildcard matcher over borrowed UTF-8.

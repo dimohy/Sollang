@@ -24,6 +24,11 @@ public struct CertificateMessage {
     public entries: [CertificateEntry; ~]
 }
 
+public struct CertificateRequest {
+    public requestContext: [UInt8; ~]
+    public extensions: [hello.Extension; ~]
+}
+
 public struct ServerIdentity {
     leaf: x509.Certificate
 }
@@ -143,6 +148,16 @@ impl [UInt8] {
         Result<CertificateMessage, Int>.Ok(CertificateMessage { requestContext: context, entries: entries! })
     }
 
+    public decodeCertificateRequest: self -> Result<CertificateRequest, Int> {
+        self -> len => size
+        size >= 3 and size <= maxHandshakeBody() -> unless { Result<CertificateRequest, Int>.Err(50) -> return }
+        Int(self[0]) => contextSize
+        contextSize <= size - 3 -> unless { Result<CertificateRequest, Int>.Err(50) -> return }
+        hello.decodeExtensions(self, contextSize + 1, size)? => extensions
+        copyRange(self, 1, contextSize) => context
+        Result<CertificateRequest, Int>.Ok(CertificateRequest { requestContext: context, extensions: extensions })
+    }
+
     public decodeCertificateVerify: self -> Result<CertificateVerify, Int> {
         (self -> len) >= 5 -> unless { Result<CertificateVerify, Int>.Err(50) -> return }
         UInt16(self[0]) * 256 + UInt16(self[1]) => scheme
@@ -200,6 +215,22 @@ impl CertificateMessage {
             index! + 1 => index!
         }
         body! -> write24(1 + contextSize, (body! -> len) - contextSize - 4)
+        Result<[UInt8; ~], Int>.Ok(body!)
+    }
+}
+
+impl CertificateRequest {
+    public encode: self -> Result<[UInt8; ~], Int> {
+        self.requestContext -> len => contextSize
+        contextSize <= 255 -> unless { Result<[UInt8; ~], Int>.Err(80) -> return }
+        hello.encodeExtensions(self.extensions)? => extensions
+        extensions -> len => extensionsSize
+        [UInt8; ~] => body!
+        body! -> push(UInt8(contextSize))
+        body! -> appendRange(self.requestContext, 0, contextSize)
+        body! -> push(UInt8(extensionsSize / 256))
+        body! -> push(UInt8(extensionsSize % 256))
+        body! -> appendRange(extensions, 0, extensionsSize)
         Result<[UInt8; ~], Int>.Ok(body!)
     }
 }
