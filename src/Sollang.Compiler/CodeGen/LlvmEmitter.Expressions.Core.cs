@@ -824,7 +824,7 @@ internal sealed partial class LlvmEmitter
             && elements.All(value => value.Type == elements[0].Type))
         {
             var arrayType = _program.Types.GetOrAddFixedStaticArray(elements[0].Type, elements.Length);
-            return EmitStaticInlineArrayLiteral(arrayType, elements);
+            return EmitStaticInlineArrayLiteral(expression, arrayType, elements);
         }
 
         throw new SollangException("fixed array elements must have one supported runtime type");
@@ -1088,6 +1088,7 @@ internal sealed partial class LlvmEmitter
     }
 
     private RuntimeStaticInlineArray EmitStaticInlineArrayLiteral(
+        ArrayLiteralExpression expression,
         BoundType arrayType,
         IReadOnlyList<RuntimeValue> elements)
     {
@@ -1103,6 +1104,12 @@ internal sealed partial class LlvmEmitter
         for (var i = 0; i < elements.Count; i++)
         {
             StoreStaticInlineArrayElement(pointer, definition, i, elements[i]);
+        }
+
+        if (definition.FixedLength is not null && _program.Types.ContainsOwnedStorage(definition.ElementType))
+        {
+            RemoveOwnedLiteralSources(expression, arrayType);
+            _accountedOwnedLiterals.Add(expression);
         }
 
         return new RuntimeStaticInlineArray(

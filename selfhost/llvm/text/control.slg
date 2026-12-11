@@ -1691,9 +1691,12 @@ emitEnumMatchWithSubjectDomain matchIndex: Int, conditionIndex: Int, emissionOrd
                     false => fixedArmResultPromoted!
                     # Fixed arm results share the branch contract: a fresh temporary
                     # or arm-local owner transfers, while other storage is copied.
+                    # A payload whose elements own storage has no shallow copy, so
+                    # the pattern binding transfers its backing to the result.
                     matchResultType.typeId >= 0
                         and context.types[matchResultType.typeId].kind == 4
                         and (armValueIndex -> fixedBranchTransferredBacking(emittedArmRegion, context, state)) < 0
+                        and (not armValueUsesBlockBinding or (matchResultType.typeId -> fixedStructCopyState(0, context)) == 1)
                         -> if {
                             armValueIndex -> emitFixedArrayStorageCopy(matchOwner!, matchResultType.typeId, armIndex!, context, state)
                             true => fixedArmResultPromoted!

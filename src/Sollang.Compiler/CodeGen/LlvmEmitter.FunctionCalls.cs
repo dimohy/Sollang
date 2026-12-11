@@ -864,7 +864,7 @@ internal sealed partial class LlvmEmitter
             {
                 return EmitStaticTextArrayLiteral(fixedArray, elements.Cast<RuntimeText>().ToArray());
             }
-            return EmitStaticInlineArrayLiteral(expectedType, elements);
+            return EmitStaticInlineArrayLiteral(fixedArray, expectedType, elements);
         }
         if (expression is ArrayRepeatExpression contextualRepeat
             && (expectedType == BoundType.DynamicIntArray
@@ -905,7 +905,7 @@ internal sealed partial class LlvmEmitter
                 return EmitStaticIntArrayLiteral(array, elements.Cast<RuntimeInt>().ToArray());
             }
             var arrayType = _program.Types.GetOrAddStaticArray(elementType);
-            return EmitStaticInlineArrayLiteral(arrayType, elements);
+            return EmitStaticInlineArrayLiteral(array, arrayType, elements);
         }
         if (IsIntegerType(expectedType)
             && TryGetIntegerLiteralText(expression, out var integerLiteral))
