@@ -1,0 +1,294 @@
+{
+  "schemaVersion": 1,
+  "status": "paired-verified",
+  "observedAtUtc": "2026-12-11T14:22:27.0000000Z",
+  "baseCommit": "e7b7f27d9",
+  "scope": "Non-fixed owned control results passed as arguments. An if, Bool when, subject when or enum-match result that owns storage, such as a growable array or a struct with owned fields, may be passed directly as a default-ownership argument, a flow stage, an interpolation call argument or the len receiver; the native compiler releases the joined result once after the call, as the managed compiler does.",
+  "units": [
+    {
+      "name": "nonfixed-control-result-argument",
+      "sources": [
+        "selfhost/llvm/text/call_arguments.slg",
+        "selfhost/llvm/text/core_calls.slg"
+      ],
+      "summary": "Native borrowed-call cleanup treats every if/when/match result as an owning producer, and len resolves a parenthesized control-result receiver through aggregateValueIndex."
+    }
+  ],
+  "sources": [
+    {
+      "path": "selfhost/llvm/text/call_arguments.slg",
+      "sha256": "8EC44D4954BBF6A4EB01E24FFEDD038C51CF12B5190E72C2AAE1130D33E94A8B"
+    },
+    {
+      "path": "selfhost/llvm/text/core_calls.slg",
+      "sha256": "2C39250E87F1C1C7FC2F4C6236EC8024F5B0BDB244E38ABD9AD73AAC45E960D6"
+    },
+    {
+      "path": "scripts/probes/fixed-control-result/nonfixed-arguments.slg",
+      "sha256": "4CC029B897410CF806659CE210B1B5621B7B433E397AB89652488B3FDFBE6FCC"
+    },
+    {
+      "path": "scripts/probes/fixed-control-result/nonfixed-arguments.stdout.txt",
+      "sha256": "7C06481D84219565C88DA0A1BDC56FC67B7E86D010BD64051E94462B4580895C"
+    },
+    {
+      "path": "scripts/probes/fixed-control-result/nonfixed-argument-contexts.slg",
+      "sha256": "AD3865D646395960E9690D1949BFA6353EC8C8041AFFA944245CA467F01BBF19"
+    },
+    {
+      "path": "scripts/probes/fixed-control-result/nonfixed-argument-contexts.stdout.txt",
+      "sha256": "5A9E6C9428AEA75E3520F14D270392E5174411CCC9669F644F637BD40E5E2E45"
+    }
+  ],
+  "compilerProducts": [
+    {
+      "path": "W:/MyWorks/Sollang/artifacts/scratch/v05-fixed-owning-elements-managed/msbuild/bin/Sollang.Compiler/release/Sollang.Compiler.dll",
+      "sha256": "546A3D3C814C1EB26941FA29D8488A764D9A77718FCCD52EAA5E5F53D6823350"
+    },
+    {
+      "path": "L:/Artifacts/Sollang/v30-nonfixed-argument-native-build/product/sollangc.exe",
+      "sha256": "D469C8D842BB5E52909C25F061F4E8229CCC05D8E6DECFDCFA952D74831011A7"
+    }
+  ],
+  "nativeBuild": {
+    "path": "L:/Artifacts/Sollang/v30-nonfixed-argument-native-build/product/result.json",
+    "sha256": "E0B430300EFC84DBD4761408D985F00391F1F684790219CB6D0C0F00077DDD1F",
+    "inputs": 407,
+    "inputsChangedSinceBuild": 0
+  },
+  "baselineFailures": [
+    {
+      "path": "L:/Artifacts/Sollang/v30-fixed-owning-baseline/baseline.json",
+      "sha256": "6BD807FB16CC375A0E2B26947C833C2F48A1248933186D28B04D5EC5248B25A7",
+      "compiler": "L:/Artifacts/Sollang/v29c-projection-column-native-build/product/sollangc.exe",
+      "finding": "With the preceding unit's compiler, 16 of 24 isolated argument cases leaked the joined result (4 to 32 bytes under linux-x64-asan); the clean cases were Text results, named subjects and direct call or literal controls. The v26 compiler leaked 3 of the 3 cases it ran."
+    },
+    {
+      "path": "L:/Artifacts/Sollang/v30-fixed-owning-baseline/v29c-contexts-build.txt",
+      "sha256": "37EC07EF15BF130DBA53A748B35406133BE19EDC4E33C71F46D8CC8C468708FA",
+      "compiler": "L:/Artifacts/Sollang/v29c-projection-column-native-build/product/sollangc.exe",
+      "finding": "nonfixed-argument-contexts.slg failed to link with \"use of undefined value '%v118'\": len printed the transparent wrapper of a parenthesized control result instead of its canonical value."
+    }
+  ],
+  "sourceComparison": "Managed TrackReadonlyCallTemporary releases every anonymous owned argument after a borrowed call: TakeReadonlyTemporaryOwner returns the argument value when IsAnonymousOwnedExpression holds (anything other than a name or a field or index chain rooted in a name) and IsOwnedContainerRuntimeValue holds, so if, when and enum-match results are released once after the call. Native emitBorrowedTemporaryDrop treated only fixed control results (promotedFixedArrayCall) as owning producers, so non-fixed results passed to default-ownership parameters leaked. It now treats every if (18), enum match (27), Bool when (33) and subject when (34) result as an owning producer, keeps the fixed-backing path for fixed results, and leaves the release to the existing dropBorrowedOwner conditions (default ownership, owning type trait, non-fixed type). emitReadonlyScalarTemporaryDrop routes intrinsic receivers such as len through the same function. emitLengthValue printed %v<operand0>, which is undefined when the receiver is the transparent wrapper (kind 9, opcode -1) of a parenthesized control result; it now resolves the receiver with aggregateValueIndex, the selection call arguments already use. Fold results (kind 32) cannot carry an owned accumulator in either compiler, and both compilers reject passing a control result directly to a move parameter.",
+  "executionRecords": [
+    {
+      "result": {
+        "path": "L:/Artifacts/Sollang/v30-matrix-nonfixed-managed/result.json",
+        "sha256": "CADB4D35DD7E9DDDF9B72CF9EAB970F548606EA5E24F775BB90346CF13A4163E"
+      },
+      "compiler": "managed",
+      "probe": "fixed-control-result/nonfixed-arguments",
+      "configurations": [
+        "windows-x64",
+        "linux-x64",
+        "linux-x64-asan"
+      ],
+      "exactOutputLines": 10
+    },
+    {
+      "result": {
+        "path": "L:/Artifacts/Sollang/v30-n-nonfixed/result.json",
+        "sha256": "8534FF33F3124FD72D9D119086A1AEA021DBD13F8AF0E711AF5BB958B1CE3B81"
+      },
+      "compiler": "native",
+      "probe": "fixed-control-result/nonfixed-arguments",
+      "configurations": [
+        "windows-x64",
+        "linux-x64",
+        "linux-x64-asan"
+      ],
+      "exactOutputLines": 10
+    },
+    {
+      "result": {
+        "path": "L:/Artifacts/Sollang/v30-m-contexts/result.json",
+        "sha256": "BB49FB21C471B1EE8280C2364324EE88AF3E73E03E2C431705A1DCA661D86F2E"
+      },
+      "compiler": "managed",
+      "probe": "fixed-control-result/nonfixed-argument-contexts",
+      "configurations": [
+        "windows-x64",
+        "linux-x64",
+        "linux-x64-asan"
+      ],
+      "exactOutputLines": 12
+    },
+    {
+      "result": {
+        "path": "L:/Artifacts/Sollang/v30-n-contexts/result.json",
+        "sha256": "2974E5A25CBC0B255615897DD8AFDDF57FE925ABB5E7705CAB74BBE182C0FEA1"
+      },
+      "compiler": "native",
+      "probe": "fixed-control-result/nonfixed-argument-contexts",
+      "configurations": [
+        "windows-x64",
+        "linux-x64",
+        "linux-x64-asan"
+      ],
+      "exactOutputLines": 12
+    }
+  ],
+  "relatedControls": [
+    {
+      "result": {
+        "path": "L:/Artifacts/Sollang/v30-n-owned-elements/result.json",
+        "sha256": "EEC0C9A6A67BC16E5024ACE7111B32571FB92C8AD988A8A9FFA9D7DBE8F79FC3"
+      },
+      "compiler": "native",
+      "probe": "fixed-control-result/owned-elements",
+      "configurations": [
+        "windows-x64",
+        "linux-x64",
+        "linux-x64-asan"
+      ],
+      "exactOutputLines": 6
+    },
+    {
+      "result": {
+        "path": "L:/Artifacts/Sollang/v30-n-arm-transfers/result.json",
+        "sha256": "9F0F4B3EB067B7084C1854A3B5512BCF08440D498207E8C1CB3BCA58D78DDBE4"
+      },
+      "compiler": "native",
+      "probe": "fixed-control-result/owned-arm-transfers",
+      "configurations": [
+        "windows-x64",
+        "linux-x64",
+        "linux-x64-asan"
+      ],
+      "exactOutputLines": 9
+    },
+    {
+      "result": {
+        "path": "L:/Artifacts/Sollang/v30-fixed-owning-diagnostics/result.json",
+        "sha256": "9C19FCC646B381DDEA57D43C70F4F96C44E3E203BC0E39B5EB1AF00F00889222"
+      },
+      "compiler": "managed and native",
+      "probe": "fixed-control-result/projection-result and projection-borrowed-result",
+      "configurations": [
+        "windows-x64 build diagnostics"
+      ],
+      "exactDiagnostics": 6
+    },
+    {
+      "probe": "46 owned control-result, block-result and projection cases",
+      "path": "L:/Artifacts/Sollang/v29-owned-fixed-cases/native3.log",
+      "sha256": "6372975D66F5E51CB582A032D0B2AB1BC0C172BA1E0D3AEDD1A188F8A4C7D24E",
+      "managedPath": "L:/Artifacts/Sollang/v29-owned-fixed-cases/managed.log",
+      "managedSha256": "88FCFFBE4AEF0E317A0E07EA409C47D228523E18EBF148A316638E3454792DD4",
+      "runner": "L:/Artifacts/Sollang/v29-owned-fixed-cases/run.ps1",
+      "runnerSha256": "9F0B45E71730AFE697E82D9DEA802056DDA7DE7F054CD3DC6552D10B5F607DE8",
+      "compiler": "L:/Artifacts/Sollang/v30-nonfixed-argument-native-build/product/sollangc.exe",
+      "identical": 45,
+      "total": 46,
+      "difference": "c02-outer-reuse: both compilers reject with the same first diagnostic; the native compiler also reports the same diagnostic for a second line. Pre-existing."
+    },
+    {
+      "path": "L:/Artifacts/Sollang/v29c-probe-sweep/native30.json",
+      "sha256": "914827503D72A21542E91EA0AF34D41B8FADBC098F2ABD3BA65288EFF00CBE50",
+      "compiler": "L:/Artifacts/Sollang/v30-nonfixed-argument-native-build/product/sollangc.exe",
+      "scope": "every scripts/probes/**/*.stdout.txt probe, windows-x64 -O1, exact stdout",
+      "passed": 128,
+      "total": 156,
+      "baseline": {
+        "path": "L:/Artifacts/Sollang/v29c-probe-sweep/native2.json",
+        "sha256": "5468A0B03BA882CBBCBE2CF05B6350597C952122F500033E99CBC727ACF8EEC6",
+        "compiler": "L:/Artifacts/Sollang/v29c-projection-column-native-build/product/sollangc.exe",
+        "passed": 125,
+        "total": 153
+      },
+      "regressions": 0,
+      "repairedProbes": [],
+      "addedProbes": [
+        "fixed-control-result/nonfixed-argument-contexts.slg",
+        "fixed-control-result/nonfixed-arguments.slg",
+        "fixed-control-result/owned-arm-transfers.slg"
+      ],
+      "remainingFailures": "Every other non-passing probe also fails on the baseline compiler and is outside this unit."
+    }
+  ],
+  "stdlibSourcePreflight": {
+    "path": "L:/Artifacts/Sollang/v31-nonfixed-stdlib-source/result.json",
+    "sha256": "8539658925B8EB62D603EB05DD20799FD3E89617EA4968048D022FB171992866",
+    "fullStdlibSourceCount": 162,
+    "activeStdlibBodyCount": 2518,
+    "stdlibBodyCount": 2548,
+    "checkedSemanticDiagnosticCount": 0
+  },
+  "authoritativeFormat": {
+    "verifiedSources": 402,
+    "compiler": "W:/MyWorks/Sollang/artifacts/scratch/v05-fixed-owning-elements-managed/msbuild/bin/Sollang.Compiler/release/Sollang.Compiler.dll"
+  },
+  "selfhostStages": {
+    "stage2": {
+      "compiler": "L:/Artifacts/Sollang/v30-nonfixed-argument-native-build/product/sollangc.exe",
+      "path": "L:/Artifacts/Sollang/v30b-stage2/product/result.json",
+      "sha256": "CA1EBC330A5E84711956DBB76FDE39742B1F50BAD49DA8D8F36A02AE59818A70",
+      "product": "7346CF24394D19928BDEE6B76AC8E83629527F8F67A33200BF80FBD4369C9AAF",
+      "seconds": 408
+    },
+    "stage3": {
+      "compiler": "L:/Artifacts/Sollang/v30b-stage2/product/sollangc.exe",
+      "path": "L:/Artifacts/Sollang/v30b-stage3/product/result.json",
+      "sha256": "5A8334DAA02BC65D6F2CCF48D0B5C71554B06295C16F172A1E5A39F48AFDD3E1",
+      "product": "5C848477F1A6E7C3ADAFA39AC3D16F6382D16F195F9D7C3D29F7F43DAAE50770",
+      "seconds": 559
+    },
+    "executableComparison": "Both executables are 14984192 bytes and differ only in the PE TimeDateStamp at offsets 0x80-0x81.",
+    "formalFixedPoint": "Not claimed. The formal gate still requires normalized Stage2/Stage3 LLVM equality after the clean exhaustive sweep."
+  },
+  "preexistingDivergences": {
+    "record": {
+      "path": "L:/Artifacts/Sollang/v30-fixed-owning-baseline/preexisting/result.json",
+      "sha256": "511CB506EC21D8BBE4D3498B1AAC0C573295CC878F1F7A72A078B2EE57C4FBFB"
+    },
+    "cases": [
+      {
+        "name": "if-result-index",
+        "source": "L:/Artifacts/Sollang/v30-fixed-owning-baseline/preexisting/r02-index.slg",
+        "managed": "builds; runs; ASan LeakSanitizer reports 16 bytes (managed-r02-index.asan.stderr.txt)",
+        "native": "builds; runs; ASan LeakSanitizer reports 16 bytes (v30-r02-index.asan.stderr.txt)",
+        "finding": "Indexing an owned if result leaks in both compilers; outside the argument and len receiver scope.",
+        "sha256": "2E8D65D70027397A6046239F7145DC138ED4E15C132E48D176F797D4BB078BF0"
+      },
+      {
+        "name": "if-result-contains",
+        "source": "L:/Artifacts/Sollang/v30-fixed-owning-baseline/preexisting/r03-contains.slg",
+        "managed": "semantic error at 9:14: owned heap containers must be bound directly so the compiler can prove and insert their drop (managed-r03-contains.build.txt)",
+        "native": "builds; prints 3; ASan LeakSanitizer reports a leak (v30-r03-contains.build.txt, v30-r03-contains.asan.stderr.txt)",
+        "finding": "Native accepts an owned if result as a contains receiver that managed rejects.",
+        "sha256": "F3616E171EC936C1716860C50115CFA64B81EBC8D3B7DC70785C41F65543AA12"
+      },
+      {
+        "name": "if-result-each",
+        "source": "L:/Artifacts/Sollang/v30-fixed-owning-baseline/preexisting/r04-each.slg",
+        "managed": "builds; prints 2 and 3; ASan LeakSanitizer reports 16 bytes (managed-r04-each.build.txt, managed-r04-each.asan.stderr.txt)",
+        "native": "invalid LLVM IR: use of undefined value '%v4' (v30-r04-each.build.txt)",
+        "finding": "An owned if result as an each receiver leaks in managed and emits an undefined value in native.",
+        "sha256": "A3F754D140C83EE9A3EEC54F7F13530F3279AFD3818835A0706F7CB40B5B56B8"
+      },
+      {
+        "name": "malformed-when-len",
+        "source": "L:/Artifacts/Sollang/v30-fixed-owning-baseline/preexisting/r06-when-len.slg",
+        "managed": "semantic error at 9:10: enum pattern matching expects an enum subject (managed-r06-when-len.build.txt)",
+        "native": "S018 enum match has no canonical enum subject (v30-r06-when-len.build.txt)",
+        "finding": "Both reject; diagnostics differ in form.",
+        "sha256": "0613884E681819D28BBE0A69829A020FAF93B7FA234D56E0BF399ED2069F8C21"
+      },
+      {
+        "name": "owned-fold-accumulator-argument",
+        "source": "L:/Artifacts/Sollang/v30-fixed-owning-baseline/preexisting/f01-fold-arg.slg",
+        "managed": "semantic error at 10:24: fold initial value must be an integer (managed-f01-fold-arg.build.txt)",
+        "native": "V001 resolved call argument plan does not match its concrete runtime parameter contract (v30-f01-fold-arg.build.txt)",
+        "finding": "Both reject; native reports a verification failure instead of a semantic diagnostic.",
+        "sha256": "411611FA590F4B2148A60E6E8DFB2188B827CC93F78CAEA44992324DDB8CE836"
+      }
+    ]
+  },
+  "completed": 4,
+  "total": 4,
+  "inputsStable": true,
+  "sanitizerFindings": 0,
+  "claimsGoalComplete": false,
+  "nextStep": "Resolve async branch ownership mismatches, then diagnostic code 55 parity for box expressions and if/when blocks in call arguments. Control-result receivers of index, each and contains need a managed fix first."
+}

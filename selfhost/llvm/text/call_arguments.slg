@@ -1847,12 +1847,14 @@ emitBorrowedTemporaryDrop argumentIndex: Int, callIndex: Int, ordinal: Int, whil
         context.ir[argument.operand0].operand0
     } else { valueIndex }) => producerIndex
     context.ir[producerIndex] => value
-    # A fixed control result owns the backing its arms normalized.
-    (producerIndex -> promotedFixedArrayCall(context, state)) == producerIndex
-        and (value.kind == 18 or value.kind == 27 or value.kind == 33 or value.kind == 34)
+    # Control results move a block-local owner out of their arms, so the
+    # borrowed call owns the merged value. A fixed control result owns the
+    # backing its arms normalized.
+    value.kind == 18 or value.kind == 27 or value.kind == 33 or value.kind == 34 => controlResult
+    controlResult and (producerIndex -> promotedFixedArrayCall(context, state)) == producerIndex
         => fixedControlResult
     (producerIndex -> readonlyTemporaryProducer(context, state))
-        or fixedControlResult
+        or controlResult
         or (suspendedOwner and (value -> isResolvedAwaitNode(context))) => owningProducer
     not owningProducer or value.typeId < 0 or value.typeId >= (context.types -> len)
         -> if { return }

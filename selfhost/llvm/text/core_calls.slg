@@ -4058,6 +4058,9 @@ emitLengthIntrinsic callIndex: Int, ownerIndex: Int, context: ref emitterContext
 emitLengthValue callIndex: Int, ownerIndex: Int, context: ref emitterContext.EmitContext, state: ref CoreEmitterState -> Unit uses Console, Process {
     context.ir[callIndex] => call
     context.ir[call.operand0] => base
+    # A parenthesized control result reaches len through its transparent
+    # wrapper; read the canonical producer, as call arguments do.
+    call.operand0 -> aggregateValueIndex(context, state) => receiverValueIndex
     base -> integerNodeWidth(context, state) => lengthReceiverIntegerWidth
     lengthReceiverIntegerWidth > 0 -> if {
         "; sollang compiler error S042: len receiver resolves to scalar i$lengthReceiverIntegerWidth at ir $callIndex (receiver $(call.operand0), receiverKind $(base.kind), receiverType $(base.typeId)/$(base.typeKind)/$(base.typeOrigin)/$(base.typeModule)/$(base.typeSymbol), source $(call.sourceModule), ast $(call.astNode))" -> println
@@ -4094,7 +4097,7 @@ emitLengthValue callIndex: Int, ownerIndex: Int, context: ref emitterContext.Emi
         boundedTypeId -> writeSemanticTypeId(context, state)
         " " -> print
         boundedMutableParameterOrdinal >= 0 or boundedMutableRoot! >= 0 or boundedReadonlyReference!
-            -> if { "%v$(callIndex -> valueNameId(state))_length_source" -> print } else { call.operand0 -> writeValue(ownerIndex, context, state) }
+            -> if { "%v$(callIndex -> valueNameId(state))_length_source" -> print } else { receiverValueIndex -> writeValue(ownerIndex, context, state) }
         ", 0" -> println
         resultWidth == 32 -> if { "  %v$(callIndex -> valueNameId(state)) = trunc i64 %v$(callIndex -> valueNameId(state))_raw to i32" -> println }
         return
@@ -4173,7 +4176,7 @@ emitLengthValue callIndex: Int, ownerIndex: Int, context: ref emitterContext.Emi
             mutableRoot! >= 0 or readonlyReference! -> if {
                 "%v$(callIndex -> valueNameId(state))_length_source" -> print
             } else {
-                call.operand0 -> writeValue(ownerIndex, context, state)
+                receiverValueIndex -> writeValue(ownerIndex, context, state)
             }
             ", " -> print
             "1" -> println
