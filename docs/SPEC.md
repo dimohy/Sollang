@@ -4505,8 +4505,10 @@ that storage. A borrowed fixed payload may be copied only when its elements
 and owned fields satisfy the fixed-storage copy contract; noncopyable owned
 elements must be rejected. A match payload with transfer authority remains
 eligible for ownership transfer. A `move` parameter has exactly one cleanup path. When a
-`move self` method consumes one projected owned field, cleanup drops only the
-remaining live sibling fields and never invokes the full owner drop afterward.
+`move self` method or another `move` parameter consumes one or more projected
+owned fields, including several fields gathered into one struct literal, nested
+literal, or enum payload result, cleanup drops only the remaining live sibling
+fields and never invokes the full owner drop afterward.
 Each live sibling keeps its complete cleanup, whether it is an owned enum, a
 resource handle, or an aggregate. Cleanup descends field by field only through
 an ordinary struct field that contains the moved path, on fall-through, early

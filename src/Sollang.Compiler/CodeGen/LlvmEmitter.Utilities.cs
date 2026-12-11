@@ -732,10 +732,10 @@ internal sealed partial class LlvmEmitter
     {
         if (transferredExpression is null
             || !_program.Types.IsStruct(storedValue.Type)
-            || GetTransferredOwnedStructFieldPath(
+            || GetTransferredOwnedStructFieldPaths(
                 transferredExpression,
                 ownerName,
-                storedValue.Type) is not { } transferredFieldName)
+                storedValue.Type) is not { } transferredFieldPaths)
         {
             return false;
         }
@@ -746,7 +746,7 @@ internal sealed partial class LlvmEmitter
         DropOwnedStructFieldsExceptMoved(
             ownerName,
             (RuntimeStruct)owner,
-            transferredFieldName);
+            [.. transferredFieldPaths]);
         EndMutableContainerSlotLifetime(ownerName);
         return true;
     }
@@ -1452,7 +1452,10 @@ internal sealed partial class LlvmEmitter
         return null;
     }
 
-    private string? GetTransferredOwnedStructFieldPath(
+    // A result can move several owned fields out of one owner, for example
+    // through a struct literal. Every moved path is excluded from the owner's
+    // residual cleanup; the remaining owned fields are still dropped.
+    private IReadOnlyList<string>? GetTransferredOwnedStructFieldPaths(
         Expression expression,
         string ownerName,
         BoundType ownerType)
@@ -1472,7 +1475,7 @@ internal sealed partial class LlvmEmitter
                 projectedType = field.Type;
             }
             return _program.Types.ContainsOwnedStorage(projectedType)
-                ? string.Join('.', fieldPath)
+                ? [string.Join('.', fieldPath)]
                 : null;
         }
 
@@ -1483,12 +1486,12 @@ internal sealed partial class LlvmEmitter
                 out var enumType)
             && _program.Types.IsEnum(enumType))
         {
-            return CommonTransferredFieldPath(enumConstructor.Arguments, ownerName, ownerType);
+            return UnionTransferredFieldPaths(enumConstructor.Arguments, ownerName, ownerType);
         }
 
         if (expression is StructLiteralExpression structure)
         {
-            return CommonTransferredFieldPath(
+            return UnionTransferredFieldPaths(
                 structure.Fields.Select(static initializer => initializer.Value),
                 ownerName,
                 ownerType);
@@ -1496,16 +1499,13 @@ internal sealed partial class LlvmEmitter
 
         if (expression is IfExpression conditional && conditional.Else is not null)
         {
-            var thenField = conditional.Then.Value is { } thenValue
-                ? GetTransferredOwnedStructFieldPath(thenValue, ownerName, ownerType)
+            var thenFields = conditional.Then.Value is { } thenValue
+                ? GetTransferredOwnedStructFieldPaths(thenValue, ownerName, ownerType)
                 : null;
-            var elseField = conditional.Else.Value is { } elseValue
-                ? GetTransferredOwnedStructFieldPath(elseValue, ownerName, ownerType)
+            var elseFields = conditional.Else.Value is { } elseValue
+                ? GetTransferredOwnedStructFieldPaths(elseValue, ownerName, ownerType)
                 : null;
-            return thenField is not null
-                && string.Equals(thenField, elseField, StringComparison.Ordinal)
-                    ? thenField
-                    : null;
+            return SameTransferredFieldPaths(thenFields, elseFields) ? thenFields : null;
         }
 
         if (expression is WhenExpression whenExpression)
@@ -1518,38 +1518,46 @@ internal sealed partial class LlvmEmitter
                 return null;
             }
             var fields = branches.Select(branch =>
-                    GetTransferredOwnedStructFieldPath(branch.Value!, ownerName, ownerType))
+                    GetTransferredOwnedStructFieldPaths(branch.Value!, ownerName, ownerType))
                 .ToArray();
-            return fields[0] is { } firstField
-                && fields.All(field => string.Equals(field, firstField, StringComparison.Ordinal))
-                    ? firstField
-                    : null;
+            return fields.All(field => SameTransferredFieldPaths(fields[0], field))
+                ? fields[0]
+                : null;
         }
 
         return null;
     }
 
-    private string? CommonTransferredFieldPath(
+    private IReadOnlyList<string>? UnionTransferredFieldPaths(
         IEnumerable<Expression> expressions,
         string ownerName,
         BoundType ownerType)
     {
-        string? common = null;
+        var paths = new List<string>();
         foreach (var expression in expressions)
         {
-            var fieldName = GetTransferredOwnedStructFieldPath(expression, ownerName, ownerType);
-            if (fieldName is null)
+            if (GetTransferredOwnedStructFieldPaths(expression, ownerName, ownerType) is not { } transferred)
             {
                 continue;
             }
-            if (common is not null && !string.Equals(common, fieldName, StringComparison.Ordinal))
+            foreach (var path in transferred)
             {
-                return null;
+                if (!paths.Contains(path, StringComparer.Ordinal))
+                {
+                    paths.Add(path);
+                }
             }
-            common = fieldName;
         }
-        return common;
+        return paths.Count > 0 ? paths : null;
     }
+
+    private static bool SameTransferredFieldPaths(
+        IReadOnlyList<string>? left,
+        IReadOnlyList<string>? right) =>
+        left is not null
+        && right is not null
+        && left.Count == right.Count
+        && left.ToHashSet(StringComparer.Ordinal).SetEquals(right);
 
     private string? GetFunctionResultTransferredOwnerName(
         BoundFunction function,
@@ -1592,7 +1600,7 @@ internal sealed partial class LlvmEmitter
         if (isResult
             && expression is FieldAccessExpression
             && ownerType is { } knownOwnerType
-            && GetTransferredOwnedStructFieldPath(expression, ownerName, knownOwnerType) is not null)
+            && GetTransferredOwnedStructFieldPaths(expression, ownerName, knownOwnerType) is not null)
         {
             return true;
         }

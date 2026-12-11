@@ -1,0 +1,65 @@
+struct Inner {
+    items: [UInt8; ~]
+    flag: Bool
+}
+
+struct Outer {
+    head: [UInt8; ~]
+    inner: Inner
+}
+
+struct Pair {
+    left: [UInt8; ~]
+    right: [UInt8; ~]
+}
+
+struct Flight {
+    first: [UInt8; ~]
+    second: [UInt8; ~]
+    rest: [UInt8; ~]
+}
+
+impl Flight {
+    nested: move self -> Outer {
+        Outer {
+            head: self.first
+            inner: Inner { items: self.second, flag: true }
+        }
+    }
+}
+
+pair source: move Flight -> Pair {
+    Pair { left: source.first, right: source.second }
+}
+
+wrapped source: move Flight -> Option<Pair> {
+    Option<Pair>.Some(Pair { left: source.second, right: source.first })
+}
+
+bytes count: Int -> [UInt8; ~] {
+    [UInt8; ~] => out!
+    0 => index!
+    index! < count -> while {
+        out! -> push(UInt8(index!))
+        index! + 1 => index!
+    }
+    out!
+}
+
+makeFlight base: Int -> Flight {
+    Flight { first: bytes(base), second: bytes(base + 1), rest: bytes(40) }
+}
+
+main {
+    makeFlight(3) => nestedSource
+    nestedSource -> nested => outer
+    "nested=$(outer.head -> len),$(outer.inner.items -> len)" -> println
+    makeFlight(5) => pairSource
+    pairSource -> pair => both
+    "pair=$(both.left -> len),$(both.right -> len)" -> println
+    makeFlight(7) => wrappedSource
+    wrappedSource -> wrapped -> when {
+        Some(value) { "wrapped=$(value.left -> len),$(value.right -> len)" -> println }
+        None { "wrapped=none" -> println }
+    }
+}
