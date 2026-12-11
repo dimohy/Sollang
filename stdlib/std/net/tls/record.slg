@@ -77,17 +77,38 @@ public protection suite: Suite, secret: [UInt8] -> Result<Protection, Int> {
     Result<Protection, Int>.Ok(prepare(suite, secret))
 }
 
-prepare suite: Suite, secret: [UInt8] -> Protection {
+ivFor suite: Suite, secret: [UInt8] -> [UInt8; 12] {
     (suite -> hashLength) == 48 -> if {
         secret -> hkdf.expandLabelSha38412("iv", [])
     } else {
         secret -> hkdf.expandLabel12("iv", [])
-    } => iv
+    }
+}
+
+cipherFor suite: Suite, secret: [UInt8] -> Cipher {
     suite -> when {
         Aes128GcmSha256 { Cipher.Gcm(gcm.prepare(secret -> hkdf.expandLabel16("key", []))) }
         Aes256GcmSha384 { Cipher.Gcm(gcm.prepare256(secret -> hkdf.expandLabelSha38432("key", []))) }
         ChaCha20Poly1305Sha256 { Cipher.ChaCha(chacha.prepare(secret -> hkdf.expandLabel32("key", []))) }
-    } => cipher
+    }
+}
+
+# The traffic secret that follows `secret` after a KeyUpdate.
+nextSecret suite: Suite, secret: [UInt8] -> [UInt8; ~] {
+    [UInt8; ~] => next!
+    (suite -> hashLength) == 48 -> if {
+        secret -> hkdf.expandLabelSha38448("traffic upd", []) => expanded
+        next! -> pushAll(expanded)
+    } else {
+        secret -> hkdf.expandLabel32("traffic upd", []) => expanded
+        next! -> pushAll(expanded)
+    }
+    next!
+}
+
+prepare suite: Suite, secret: [UInt8] -> Protection {
+    ivFor(suite, secret) => iv
+    cipherFor(suite, secret) => cipher
     [UInt8; ~] => stored!
     stored! -> pushAll(secret)
     Protection {
@@ -102,12 +123,18 @@ prepare suite: Suite, secret: [UInt8] -> Protection {
 impl Protection {
     # The next traffic secret after a KeyUpdate, with a reset sequence.
     public update: move self -> Protection {
-        (self.suite -> hashLength) == 48 -> if {
-            self.secret -> hkdf.expandLabelSha38448("traffic upd", []) => secret
-            prepare(self.suite, secret) -> return
-        }
-        self.secret -> hkdf.expandLabel32("traffic upd", []) => secret
+        nextSecret(self.suite, self.secret) => secret
         prepare(self.suite, secret)
+    }
+
+    # Switches this direction to the next traffic secret in place and resets
+    # the record sequence.
+    public rekey: mut self -> Unit {
+        nextSecret(self.suite, self.secret) => secret
+        ivFor(self.suite, secret) => self.iv
+        cipherFor(self.suite, secret) => self.cipher
+        secret => self.secret
+        0 => self.sequence
     }
 
     nonce: self -> [UInt8; 12] {

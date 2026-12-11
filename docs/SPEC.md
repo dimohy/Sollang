@@ -2807,6 +2807,7 @@ owned content with padding removed. Both operations return TLS alert
 descriptions on error. Use independent instances for read and write, treat
 record errors as fatal to the connection, and consume the old instance via
 `update()` to derive the next traffic secret and reset the record sequence.
+`rekey()` performs the same change in place on a mutable instance.
 Each instance limits its key to 2^24 records.
 `std.net.tls.keys` derives TLS 1.3 traffic secrets for non-PSK handshakes
 using SHA-256 or SHA-384 as selected by the cipher suite. A 32-byte
@@ -2922,10 +2923,27 @@ ends the flight with that description, which `peerAlert` reports.
 final protected handshake record, which contains an empty Certificate when the
 server sent a CertificateRequest followed by client Finished, the selected
 ALPN name and a `Session` holding the application traffic keys. Before server
-Finished it fails with alert 80. `Session.seal` protects application data,
-and `Session.open` accepts only application data records; a record error or
-any other content type is terminal. Post-handshake messages, closure and the
-socket are not handled at this layer.
+Finished it fails with alert 80. `Session.seal(data)` protects at most
+16,384 bytes of application data as one record; larger data fails with alert
+22 and leaves the session unchanged. `Session.open(header, payload)` returns
+`Received.Data` with application bytes, `Received.Control` after a
+post-handshake handshake record or a user_canceled alert, and `Received.Closed`
+for close_notify and every later record. `peerClosed` reports whether
+close_notify arrived, so a transport that ends before it was truncated.
+Post-handshake messages may be fragmented or coalesced across handshake
+records but must not be interleaved with another content type.
+NewSessionTicket is validated and discarded: its lifetime must not exceed
+seven days, its ticket must be nonempty, its extensions must be exactly
+framed, and an early_data extension must carry a four-byte limit. KeyUpdate
+needs a one-byte value of 0 or 1 and must end its record; it switches the
+read key, and a request makes the next `seal` return a KeyUpdate record
+before its data. `Session.update(request)` seals a KeyUpdate and switches the
+write key. `Session.close` seals close_notify; later `seal`, `update` and
+`close` calls fail with alert 80 while `open` continues. Any other
+post-handshake message, including CertificateRequest, is unexpected. Any
+other alert is fatal and reported by `peerAlert`. Record, message, alert and
+sealing errors are terminal, and later calls return the same alert. The
+socket is not handled at this layer.
 For a HelloRetryRequest, `Offer.retry` consumes the initial offer and
 returns a `RetriedOffer`. A cookie-only retry retains the private share;
 a group request generates a fresh share in precisely that group. Send
