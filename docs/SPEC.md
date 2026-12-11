@@ -4781,6 +4781,11 @@ fields remain responsible for their own cleanup and are dropped once.
 Returning a copyable fixed payload from a match arm copies its backing before
 the arm exits. The result owns that copy; the original payload retains its
 cleanup responsibility. This is a value copy rather than an ownership transfer.
+A fixed payload whose elements own storage, such as `[Bag; 2]`, has no shallow
+copy. Returning that pattern binding from its arm transfers the payload backing
+and every element's cleanup to the joined result; the arm does not release the
+payload again. A fixed array literal whose elements are named owned locals
+takes those element owners in the same way.
 An owning enum constructor can instead take a named heap-backed fixed local
 as its payload. The enum receives that backing and its cleanup responsibility;
 the enclosing arm must not release the transferred local backing again.
@@ -5379,6 +5384,12 @@ already borrows external bytes retains those external origins.
   to the surrounding binding. Moving an outer owner out through an inner block
   result is rejected, except when every return branch transfers the current
   function's own `move` input to the function result.
+- A field projection whose type owns storage, such as `holder.values`, cannot
+  be the result of a block, `if`/`when`/match arm, function body or `return`:
+  the projected storage still belongs to its root owner. Return the root owner
+  or create a fresh value in that block instead. Copyable fixed-storage
+  projections are copied. When the root is a binding borrowed from outside the
+  block, the borrowed-owner diagnostic is reported instead.
 - User functions may return concrete `[T; ~]` and `{K: V}` owners. The returned
   owner must be bound directly by the caller so the caller owns the drop point.
   Calling such a function as an anonymous flow source is rejected.

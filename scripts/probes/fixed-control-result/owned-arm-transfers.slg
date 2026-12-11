@@ -1,0 +1,78 @@
+struct Bag {
+    public values: [Int; ~]
+}
+
+pair seed: Int -> [Bag; 2] {
+    Bag { values: [seed, seed; ~] } => first
+    Bag { values: [seed + 1, seed + 1; ~] } => second
+    [first, second]
+}
+
+offer seed: Int -> Result<[Bag; 2], Int> {
+    seed < 0 -> if { Result<[Bag; 2], Int>.Err(0 - seed) -> return }
+    Result<[Bag; 2], Int>.Ok(pair(seed))
+}
+
+maybe seed: Int -> Option<[Bag; 2]> {
+    seed > 0 -> if { Option<[Bag; 2]>.Some(pair(seed)) -> return }
+    Option<[Bag; 2]>.None
+}
+
+check fail: Bool -> Result<Unit, Int> {
+    fail -> if { Result<Unit, Int>.Err(7) -> return }
+    Result<Unit, Int>.Ok
+}
+
+sum values: [Bag; 2] -> Int => values[0].values[0] + values[1].values[0]
+
+fromOption seed: Int -> Int {
+    maybe(seed) -> when {
+        Some(found) { found }
+        None { pair(0) }
+    } => picked
+    sum(picked)
+}
+
+argumentOption seed: Int -> Int {
+    sum(maybe(seed) -> when {
+        Some(found) { found }
+        None { pair(0) }
+    })
+}
+
+questionArm seed: Int, fail: Bool -> Result<Int, Int> {
+    offer(seed) -> when {
+        Ok(payload) { payload }
+        Err(code) { Result<Int, Int>.Err(code) -> return }
+    } => picked
+    check(fail)?
+    Result<Int, Int>.Ok(sum(picked))
+}
+
+mutablePicked seed: Int -> Int {
+    offer(seed) -> when {
+        Ok(payload) { payload }
+        Err(code) { pair(code) }
+    } => picked!
+    Bag { values: [40, 40; ~] } => picked![0]
+    sum(picked!)
+}
+
+report result: Result<Int, Int> -> Unit uses Console {
+    result -> when {
+        Ok(value) { "ok $value" -> println }
+        Err(code) { "err $code" -> println }
+    }
+}
+
+main {
+    fromOption(4) -> println
+    fromOption(0) -> println
+    argumentOption(6) -> println
+    argumentOption(0) -> println
+    report(questionArm(1, false))
+    report(questionArm(1, true))
+    report(questionArm(-3, false))
+    mutablePicked(2) -> println
+    mutablePicked(-3) -> println
+}

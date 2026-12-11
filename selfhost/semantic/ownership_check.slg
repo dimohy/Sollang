@@ -183,6 +183,7 @@ public parallelSourceTextResultCode: -> Int { 52 }
 public moveInputReturnCoverageCode: -> Int { 53 }
 public asyncLoopContinueOwnershipCode: -> Int { 54 }
 public nestedOwnedParameterCallCode: -> Int { 55 }
+public ownedProjectionResultCode: -> Int { 56 }
 public borrowedTextBlockEscapeCode: -> Int { 50 }
 
 public struct ReadonlyReferencePathStep {
@@ -568,6 +569,7 @@ public isBlockingDiagnostic diagnosticIndex: Int, diagnostics: ref [OwnershipDia
                     or diagnostic.code == moveInputReturnCoverageCode()
                     or diagnostic.code == asyncLoopContinueOwnershipCode()
                     or diagnostic.code == nestedOwnedParameterCallCode()
+                    or diagnostic.code == ownedProjectionResultCode()
             }
         }
 }
@@ -6985,6 +6987,14 @@ analyzeResolvedLoweredContextWithReturnSites prepared: ref semanticContext.Seman
                             and ownedEscapeValue.astNode >= 0 and ownedEscapeValue.astNode < ownedEscapeRange.astCount
                             -> if {
                                 prepared.package.nodes[ownedEscapeRange.astStart + ownedEscapeValue.astNode] => ownedEscapeAst
+                                ownedEscapeAst.start => ownedEscapeStart!
+                                # A returned field projection reports C#'s field-access coordinate.
+                                not reachesOwnedStorage! and ownedEscapeValue.kind == 13
+                                    and ownedEscapeAst.kind == 36 and ownedEscapeAst.operatorKind == grammar.tokenIdDot()
+                                    -> if {
+                                        prepared.package -> semanticContext.indexExpressionSourceAsts => projectionSourceAsts
+                                        prepared.package -> semanticDiagnostics.ordinaryFieldDiagnosticOffset(projectionSourceAsts, ownedEscapeValue.sourceModule, ownedEscapeValue.astNode) => ownedEscapeStart!
+                                    }
                                 reachesOwnedReturn! and not reachesOwnedStorage! and ownedEscapeValue.kind == 5
                                     and ownedEscapeValue.typeId >= 0 and types[ownedEscapeValue.typeId].kind != 8
                                     -> if { 1 } else { 0 } => ownedEscapeReturnKind
@@ -7015,12 +7025,118 @@ analyzeResolvedLoweredContextWithReturnSites prepared: ref semanticContext.Seman
                                     actualSymbol: ownedEscapeUseIndex!
                                     actualBuiltin: ownedEscapeUse.typeSymbol
                                     readonlyReferencePath: -1
-                                    span: syntax.SourceSpan { fileId: ownedEscapeUse.sourceModule, start: ownedEscapeAst.start, length: ownedEscapeAst.length }
+                                    span: syntax.SourceSpan { fileId: ownedEscapeUse.sourceModule, start: ownedEscapeStart!, length: ownedEscapeAst.start + ownedEscapeAst.length - ownedEscapeStart! }
                                 })
                             }
                     }
             }
         ownedEscapeUseIndex! + 1 => ownedEscapeUseIndex!
+    }
+
+    # A field projection still names storage owned by its root, so it cannot
+    # become an owned block, arm, function or return result. A root borrowed
+    # from outside a block result keeps the borrowed-result diagnostic.
+    0 => projectionResultIndex!
+    projectionResultIndex! < (typed -> len) -> while {
+        typed[projectionResultIndex!] => projectionResult
+        projectionResult.parent => projectionSite
+        projectionResult.kind == 13 and activeBodies[projectionResultIndex!]
+            and projectionSite >= 0 and projectionSite < (typed -> len)
+            and projectionResult.typeId >= 0 and projectionResult.typeId < (types -> len)
+            and types[projectionResult.typeId].kind != 8
+            and projectionResult.sourceModule >= 0
+            and projectionResult.sourceModule < (prepared.package.ranges -> len)
+            -> if {
+                typed[projectionSite] => site
+                false => blockResult!
+                false => functionResult!
+                site.kind == 19 and site.operand1 == projectionResultIndex! and site.parent >= 0
+                    -> if {
+                        typed[site.parent].kind => blockOwnerKind
+                        blockOwnerKind == 0 or blockOwnerKind == 1 or blockOwnerKind == 11
+                            or blockOwnerKind == 17 or blockOwnerKind == 18 or blockOwnerKind == 19
+                            or blockOwnerKind == 23 or blockOwnerKind == 27
+                            or blockOwnerKind == 33 or blockOwnerKind == 34
+                            -> if { true => blockResult! }
+                    }
+                (site.kind == 1 or site.kind == 23) and site.operand0 == projectionResultIndex!
+                    -> if {
+                        projectionResultIndex! -> moveSourceFunction => resultFunction
+                        resultFunction >= 0 and typed[resultFunction].typeId >= 0
+                            and typed[resultFunction].typeId < (types -> len)
+                            and types[typed[resultFunction].typeId].kind != 8
+                            -> if { true => functionResult! }
+                    }
+                (blockResult! or functionResult!)
+                    and (prepared -> semanticTypeContainsOwnedStorageCached(types, fields, ownedStorageByType!, projectionResult.typeId))
+                    and not (prepared -> semanticContext.typeRequiresFixedStorageCopy(types, projectionResult.typeId))
+                    -> if {
+                        prepared.package.ranges[projectionResult.sourceModule] => projectionRange
+                        projectionResult.astNode >= 0 and projectionResult.astNode < projectionRange.astCount
+                            -> if {
+                                prepared.package.nodes[projectionRange.astStart + projectionResult.astNode] => projectionAst
+                                projectionAst.start => projectionStart!
+                                projectionAst.kind == 36 and projectionAst.operatorKind == grammar.tokenIdDot()
+                                    -> if {
+                                        prepared.package -> semanticContext.indexExpressionSourceAsts => projectionSourceAsts
+                                        prepared.package -> semanticDiagnostics.ordinaryFieldDiagnosticOffset(projectionSourceAsts, projectionResult.sourceModule, projectionResult.astNode) => projectionStart!
+                                    }
+                                false => projectionReported!
+                                diagnostics! -> each existing {
+                                    (existing.code == 25 or existing.code == 26 or existing.code == ownedProjectionResultCode())
+                                        and existing.sourceModule == projectionResult.sourceModule
+                                        and (existing.span.start == projectionAst.start or existing.span.start == projectionStart!)
+                                        -> if { true => projectionReported! }
+                                }
+                                typed -> placeProjectionRoot(projectionResultIndex!) => projectionRootIr
+                                typed -> resolvedPlaceRootBinding(projectionResultIndex!) => projectionRootBinding
+                                blockResult! and projectionRootIr >= 0 and projectionRootIr < (typed -> len)
+                                    and typed[projectionRootIr].kind == 5
+                                    and projectionRootBinding >= 0 and projectionRootBinding < (typed -> len)
+                                    and (typed[projectionRootBinding].kind == 17
+                                    or ((typed[projectionRootBinding].kind == 10 or typed[projectionRootBinding].kind == 29)
+                                    and (projectionResultIndex! -> borrowedMoveSourceBinding(parameterIrBySymbol!)) >= 0))
+                                    and not (projectionRootBinding -> nodeBelongsTo(projectionSite))
+                                    and (projectionRootBinding -> moveSourceFunction) == (projectionResultIndex! -> moveSourceFunction)
+                                    => borrowedRoot
+                                not projectionReported! and borrowedRoot -> if {
+                                    typed[projectionRootIr] => rootRead
+                                    projectionResultIndex! -> moveSourceFunction => rootFunction
+                                    diagnostics! -> push(OwnershipDiagnostic {
+                                        code: 25
+                                        sourceModule: projectionResult.sourceModule
+                                        functionSymbol: typed[rootFunction].symbol
+                                        expectedOrigin: 0
+                                        expectedModule: typed[rootFunction].sourceModule
+                                        expectedSymbol: projectionRootBinding
+                                        actualOrigin: rootRead.typeOrigin
+                                        actualModule: rootRead.typeModule
+                                        actualSymbol: projectionRootIr
+                                        actualBuiltin: rootRead.typeSymbol
+                                        readonlyReferencePath: -1
+                                        span: syntax.SourceSpan { fileId: projectionResult.sourceModule, start: projectionStart!, length: projectionAst.start + projectionAst.length - projectionStart! }
+                                    })
+                                }
+                                not projectionReported! and not borrowedRoot -> if {
+                                    diagnostics! -> push(OwnershipDiagnostic {
+                                        code: ownedProjectionResultCode()
+                                        sourceModule: projectionResult.sourceModule
+                                        functionSymbol: -1
+                                        expectedOrigin: -1
+                                        expectedModule: -1
+                                        expectedSymbol: -1
+                                        actualOrigin: projectionResult.astNode
+                                        actualModule: -1
+                                        actualSymbol: projectionResultIndex!
+                                        actualBuiltin: -1
+                                        readonlyReferencePath: -1
+                                        span: syntax.SourceSpan { fileId: projectionResult.sourceModule, start: projectionStart!, length: projectionAst.start + projectionAst.length - projectionStart! }
+                                    })
+                                }
+                            }
+                    }
+            }
+        projectionResultIndex! + 1 => projectionResultIndex!
     }
     [MutableBorrowSite; ~] => mutableBorrowSites!
     0 => mutableBorrowCallIndex!

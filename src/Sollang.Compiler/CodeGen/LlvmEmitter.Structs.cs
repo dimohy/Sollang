@@ -9,7 +9,7 @@ namespace Sollang.Compiler.CodeGen;
 
 internal sealed partial class LlvmEmitter
 {
-    private readonly HashSet<Expression> _accountedOwnedStructLiterals =
+    private readonly HashSet<Expression> _accountedOwnedLiterals =
         new(ReferenceEqualityComparer.Instance);
     private int _ownedStructLiteralDepth;
 
@@ -174,7 +174,7 @@ internal sealed partial class LlvmEmitter
         if (_ownedStructLiteralDepth == 1)
         {
             AccountOwnedStructLiteralSources(expression, type);
-            _accountedOwnedStructLiterals.Add(expression);
+            _accountedOwnedLiterals.Add(expression);
         }
 
         var usesStackField = expression.Fields.Any(field =>
@@ -397,7 +397,7 @@ internal sealed partial class LlvmEmitter
         if (_ownedStructLiteralDepth == 1)
         {
             AccountOwnedStructLiteralSources(expression, definition.Id);
-            _accountedOwnedStructLiterals.Add(expression);
+            _accountedOwnedLiterals.Add(expression);
         }
         return new RuntimeStruct(definition.Id, aggregate);
     }
@@ -451,7 +451,7 @@ internal sealed partial class LlvmEmitter
         if (_ownedStructLiteralDepth == 1)
         {
             AccountOwnedStructLiteralSources(expression, type);
-            _accountedOwnedStructLiterals.Add(expression);
+            _accountedOwnedLiterals.Add(expression);
         }
         return new RuntimeStruct(type, aggregate);
     }
@@ -508,7 +508,7 @@ internal sealed partial class LlvmEmitter
             return;
         }
 
-        if (_accountedOwnedStructLiterals.Contains(expression))
+        if (_accountedOwnedLiterals.Contains(expression))
         {
             return;
         }
