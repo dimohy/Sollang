@@ -244,6 +244,8 @@ TCP/UDP, and a reachable pure Sollang
 QUIC/TLS/cryptography stack. Strict, bounded, streaming hexadecimal and Base64
 codecs are also implemented in pure Sollang. Those are strengths to preserve,
 not reasons to grow one monolithic ambient runtime.
+AES-128-GCM and AES-256-GCM share the same authentication check: `Key.open`
+compares all 16 tag bytes and rejects a mismatch before decrypting the ciphertext.
 The URI foundation now adds bounded RFC 3986 reference parsing and strict
 component-aware percent encoding without DNS, IDNA, file, or network effects.
 The JSON foundation adds a strict bounded token reader and an instance-owned,

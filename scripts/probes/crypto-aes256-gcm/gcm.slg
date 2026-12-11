@@ -1,3 +1,5 @@
+namespace std.crypto.aes128_gcm
+
 import std.crypto.aes128 as aes128
 import std.crypto.aes128_gcm as gcm
 import std.crypto.aes128_gcm_result as results
@@ -117,6 +119,15 @@ main {
     badTag![0] / 2 => badTag![0]
     key -> open(iv, aad, sealed.ciphertext, badTag!) => badTagResult
     "open-bad-tag=$(openLabel(badTagResult, plaintext))" -> println
+    0 => badTag![0]
+    0 => badTag![1]
+    key -> open(iv, aad, sealed.ciphertext, badTag!) => twoByteResult
+    "open-bad-tag-two-bytes=$(openLabel(twoByteResult, plaintext))" -> println
     key128 -> open(iv, aad, sealed.ciphertext, sealed.tag) => wrongKeyResult
     "open-wrong-key-size-schedule=$(openLabel(wrongKeyResult, plaintext))" -> println
+
+    [UInt8(0); 16] => reference
+    [UInt8(1), 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] => different
+    verifyTag(reference, different) => equal
+    "two-byte-difference-equal=$equal" -> println
 }

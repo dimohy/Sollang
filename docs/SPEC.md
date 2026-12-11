@@ -3975,7 +3975,9 @@ schedule of 240 bytes into the same `aes128.Key`; `encryptBlock` derives its
 round count from the schedule length, so `prepare` keys run 10 rounds and
 `prepare256` keys run 14. `std.crypto.aes128_gcm.prepare256` builds the
 matching GCM `Key` for `TLS_AES_256_GCM_SHA384`; `seal` and `open` are shared
-with AES-128-GCM. CPU-specialized `encryptBlock` kernels accelerate only the
+with AES-128-GCM. For both key sizes, `open` compares all 16 tag bytes
+without an early exit. Any difference returns `InvalidTag` before decryption.
+CPU-specialized `encryptBlock` kernels accelerate only the
 176-byte AES-128 schedule and run the portable rounds for every other length.
 
 `std.crypto.p256` implements NIST P-256 (secp256r1) for TLS 1.3 key exchange
