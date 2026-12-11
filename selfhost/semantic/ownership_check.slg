@@ -182,6 +182,7 @@ public taskOperationContractCode: -> Int { 51 }
 public parallelSourceTextResultCode: -> Int { 52 }
 public moveInputReturnCoverageCode: -> Int { 53 }
 public asyncLoopContinueOwnershipCode: -> Int { 54 }
+public nestedOwnedParameterCallCode: -> Int { 55 }
 public borrowedTextBlockEscapeCode: -> Int { 50 }
 
 public struct ReadonlyReferencePathStep {
@@ -206,6 +207,97 @@ public struct OwnershipDiagnostic {
     public actualBuiltin: Int
     public readonlyReferencePath: Int
     public span: syntax.SourceSpan
+}
+
+# Mirror the C# owned-call search: member access, struct and product literals
+# hide nested calls from the enclosing expression, while a flow source is
+# searched. Prefix flows of a multi-step flow keep the source position.
+ownedParameterCallNestedAncestor prepared: ref semanticContext.SemanticSnapshot, sourceModule: Int, callAst: Int -> Int {
+    sourceModule < 0 or sourceModule >= (prepared.package.ranges -> len)
+        -> if { -1 -> return }
+    prepared.package.ranges[sourceModule] => range
+    callAst < 0 or callAst >= range.astCount -> if { -1 -> return }
+    prepared.package.nodes[range.astStart + callAst] => callNode
+    callAst => childAst!
+    callNode.parent => ancestorAst!
+    -1 => invalidAncestor!
+    false => flowSource!
+    false => regionCrossed!
+    0 => depth!
+    ancestorAst! >= 0 and ancestorAst! < range.astCount and depth! < range.astCount
+        -> while {
+            prepared.package.nodes[range.astStart + childAst!] => child
+            prepared.package.nodes[range.astStart + ancestorAst!] => ancestor
+            ancestor.kind == 43 -> if { true => regionCrossed! }
+            ancestor.kind == 36 or ancestor.kind == 39 or ancestor.kind == 40
+                or ancestor.kind == 71 or ancestor.kind == 72 => hidesNestedCalls
+            hidesNestedCalls and not regionCrossed! -> if { -1 -> return }
+            ancestor.kind == 10
+                -> if {
+                    child.kind != 10 -> if { child.firstToken == ancestor.firstToken => flowSource! }
+                    flowSource! -> if { ancestorAst! => invalidAncestor! }
+                }
+            ancestor.kind != 10 -> if { false => flowSource! }
+            ancestor.kind == 11 or ancestor.kind == 13
+                or (ancestor.kind >= 18 and ancestor.kind <= 25)
+                or ancestor.kind == 37 or ancestor.kind == 38 or ancestor.kind == 41
+                or ancestor.kind == 63 or ancestor.kind == 64 or ancestor.kind == 70
+                -> if { ancestorAst! => invalidAncestor! }
+            ancestorAst! => childAst!
+            ancestor.parent => ancestorAst!
+            depth! + 1 => depth!
+        }
+    invalidAncestor!
+}
+
+ownedParameterCallInUnitBody typed: ref [typedIr.TypedIrNode; ~], types: ref [typeIds.SemanticType; ~], callIr: Int -> Bool {
+    callIr < 0 or callIr >= (typed -> len) -> if { false -> return }
+    callIr => functionIr!
+    0 => depth!
+    functionIr! >= 0 and functionIr! < (typed -> len) and depth! < (typed -> len)
+        and typed[functionIr!].kind != 0
+        -> while {
+            typed[functionIr!].parent => functionIr!
+            depth! + 1 => depth!
+        }
+    functionIr! < 0 or functionIr! >= (typed -> len)
+        -> if { true -> return }
+    typed[functionIr!].kind != 0 -> if { false -> return }
+    typed[functionIr!].typeKind == 8 -> return
+    typed[functionIr!].typeId >= 0 and typed[functionIr!].typeId < (types -> len)
+        and types[typed[functionIr!].typeId].kind == 8
+}
+
+# An owned call at the expression root accepts its arguments as written; a
+# flow source or flow target is not a root.
+ownedParameterRootCall prepared: ref semanticContext.SemanticSnapshot, typed: ref [typedIr.TypedIrNode; ~], functionIrBySymbol: ref [Int; ~], sourceModule: Int, rootAst: Int -> Bool {
+    prepared.package.ranges[sourceModule] => range
+    rootAst < 0 or rootAst >= range.astCount -> if { false -> return }
+    prepared.package.nodes[range.astStart + rootAst] => root
+    root.kind != 11 -> if { false -> return }
+    root.parent >= 0 and root.parent < range.astCount
+        and prepared.package.nodes[range.astStart + root.parent].kind == 10
+        -> if { false -> return }
+    0 => callIr!
+    callIr! < (typed -> len) -> while {
+        typed[callIr!] => call
+        call.kind == 6 and call.astNode == rootAst and call.sourceModule == sourceModule
+            and call.symbol >= 0 and call.targetModule >= 0
+            and call.targetModule < (prepared.package.ranges -> len)
+            -> if {
+                prepared.package.ranges[call.targetModule] => targetRange
+                call.symbol < targetRange.symbolCount
+                    and targetRange.symbolStart + call.symbol < (functionIrBySymbol -> len)
+                    -> if {
+                        functionIrBySymbol[targetRange.symbolStart + call.symbol] => functionIr
+                        functionIr >= 0 and functionIr < (typed -> len)
+                            and typed[functionIr].flags % 2 == 1
+                            -> if { true -> return }
+                    }
+            }
+        callIr! + 1 => callIr!
+    }
+    false
 }
 
 # Keep diagnostics copyable. The analysis owns path storage and diagnostics
@@ -475,6 +567,7 @@ public isBlockingDiagnostic diagnosticIndex: Int, diagnostics: ref [OwnershipDia
                     or diagnostic.code == borrowedTextBlockEscapeCode()
                     or diagnostic.code == moveInputReturnCoverageCode()
                     or diagnostic.code == asyncLoopContinueOwnershipCode()
+                    or diagnostic.code == nestedOwnedParameterCallCode()
             }
         }
 }
@@ -4691,25 +4784,33 @@ analyzeResolvedLoweredContextWithReturnSites prepared: ref semanticContext.Seman
                         -> if { bindingIr! -> return }
                     typed[matchIr!].operand0 => subjectIr!
                 } else {
-                    subject.kind == 5 -> if {
-                        subject.operand0 => nextSubject!
-                        nextSubject! < 0 and subject.symbol >= 0
-                            and subject.sourceModule >= 0 and subject.sourceModule < (prepared.package.ranges -> len)
-                            -> if {
-                                prepared.package.ranges[subject.sourceModule] => subjectRange
-                                subject.symbol < subjectRange.symbolCount
-                                    -> if { parametersBySymbol[subjectRange.symbolStart + subject.symbol] => nextSubject! }
-                            }
-                        nextSubject! => subjectIr!
-                    } else {
-                        # An outer captured owner remains borrowed by this function.
-                        subject.kind == 17 and (subjectIr! -> moveSourceFunction) != (valueIr -> moveSourceFunction)
+                    subject.kind == 13 -> if {
+                        typed -> placeProjectionRoot(subjectIr!) => projectedSubjectRoot
+                        projectedSubjectRoot < 0 or projectedSubjectRoot >= (typed -> len)
+                            or typed[projectedSubjectRoot].kind != 5
                             -> if { bindingIr! -> return }
-                        subject.kind == 17 or subject.kind == 6 or subject.kind == 18 or subject.kind == 26
-                            or subject.kind == 27 or subject.kind == 30 or subject.kind == 33 or subject.kind == 34
-                            or (subject.kind == 9 and subject.opcode != -1)
-                            -> if { -1 -> return }
-                        bindingIr! -> return
+                        projectedSubjectRoot => subjectIr!
+                    } else {
+                        subject.kind == 5 -> if {
+                            subject.operand0 => nextSubject!
+                            nextSubject! < 0 and subject.symbol >= 0
+                                and subject.sourceModule >= 0 and subject.sourceModule < (prepared.package.ranges -> len)
+                                -> if {
+                                    prepared.package.ranges[subject.sourceModule] => subjectRange
+                                    subject.symbol < subjectRange.symbolCount
+                                        -> if { parametersBySymbol[subjectRange.symbolStart + subject.symbol] => nextSubject! }
+                                }
+                            nextSubject! => subjectIr!
+                        } else {
+                            # An outer captured owner remains borrowed by this function.
+                            subject.kind == 17 and (subjectIr! -> moveSourceFunction) != (valueIr -> moveSourceFunction)
+                                -> if { bindingIr! -> return }
+                            subject.kind == 17 or subject.kind == 6 or subject.kind == 18 or subject.kind == 26
+                                or subject.kind == 27 or subject.kind == 30 or subject.kind == 33 or subject.kind == 34
+                                or (subject.kind == 9 and subject.opcode != -1)
+                                -> if { -1 -> return }
+                            bindingIr! -> return
+                        }
                     }
                 }
                 subjectHops! + 1 => subjectHops!
@@ -6044,6 +6145,63 @@ analyzeResolvedLoweredContextWithReturnSites prepared: ref semanticContext.Seman
     }
     [OwnershipDiagnostic; ~] => diagnostics!
     [ReadonlyReferenceLoan; ~] => diagnosticReferencePaths!
+    0 => ownedCallIndex!
+    ownedCallIndex! < (typed -> len) -> while {
+        typed[ownedCallIndex!] => ownedCall
+        ownedCall.kind == 6 and activeBodies[ownedCallIndex!] and ownedCall.symbol >= 0
+            and ownedCall.targetModule >= 0 and ownedCall.targetModule < (prepared.package.ranges -> len)
+            and ownedCall.sourceModule >= 0 and ownedCall.sourceModule < (prepared.package.ranges -> len)
+            and ownedCall.astNode >= 0
+            and (typed -> ownedParameterCallInUnitBody(types, ownedCallIndex!))
+            -> if {
+                prepared.package.ranges[ownedCall.targetModule] => targetRange
+                ownedCall.symbol < targetRange.symbolCount
+                    -> if {
+                        targetRange.symbolStart + ownedCall.symbol => targetSymbolIndex
+                        functionIrBySymbol![targetSymbolIndex] => targetFunctionIr
+                        targetFunctionIr >= 0 and targetFunctionIr < (typed -> len)
+                            and typed[targetFunctionIr].flags % 2 == 1
+                            -> if {
+                                prepared -> ownedParameterCallNestedAncestor(ownedCall.sourceModule, ownedCall.astNode) => nestedAncestor
+                                nestedAncestor >= 0
+                                    and not (prepared -> ownedParameterRootCall(typed, functionIrBySymbol!, ownedCall.sourceModule, nestedAncestor))
+                                    -> if {
+                                        prepared.package.ranges[ownedCall.sourceModule] => sourceRange
+                                        prepared.package.nodes[sourceRange.astStart + nestedAncestor] => expression
+                                        false => duplicate!
+                                        diagnostics! -> each existing {
+                                            existing.code == nestedOwnedParameterCallCode()
+                                                and existing.sourceModule == ownedCall.sourceModule
+                                                and existing.span.start == expression.start
+                                                and existing.span.length == expression.length
+                                                -> if { true => duplicate! }
+                                        }
+                                        not duplicate! -> if {
+                                            diagnostics! -> push(OwnershipDiagnostic {
+                                                code: nestedOwnedParameterCallCode()
+                                                sourceModule: ownedCall.sourceModule
+                                                functionSymbol: -1
+                                                expectedOrigin: -1
+                                                expectedModule: -1
+                                                expectedSymbol: -1
+                                                actualOrigin: nestedAncestor
+                                                actualModule: -1
+                                                actualSymbol: ownedCallIndex!
+                                                actualBuiltin: -1
+                                                readonlyReferencePath: -1
+                                                span: syntax.SourceSpan {
+                                                    fileId: ownedCall.sourceModule
+                                                    start: expression.start
+                                                    length: expression.length
+                                                }
+                                            })
+                                        }
+                                    }
+                            }
+                    }
+            }
+        ownedCallIndex! + 1 => ownedCallIndex!
+    }
     typed -> typedIr.moveInputReturnFacts(prepared, types, moves!) => inputReturns
     inputReturns -> each fact {
         (fact.disposition -> typedIr.moveInputReturnIsMixed) and fact.resultIr >= 0

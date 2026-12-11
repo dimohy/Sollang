@@ -241,6 +241,18 @@ emitHoistedControlAllocas ownerIndex: Int, startIndex: Int, endIndex: Int, inclu
                 "  %arg$(pathOwnedParameterIndex!)_field$(field)_owned = alloca i1, align 1" -> println
                 "  store i1 true, ptr %arg$(pathOwnedParameterIndex!)_field$(field)_owned, align 1" -> println
             }
+            startIndex => projectedMatchIndex!
+            projectedMatchIndex! < endIndex -> while {
+                context.ir[projectedMatchIndex!] => projectedMatch
+                projectedMatch.kind == 27
+                    and (projectedMatchIndex! -> projectedEnumMatchParameter(context, state)) == pathOwnedParameterIndex!
+                    and (projectedMatchIndex! -> projectedEnumMatchPathDepth(context)) > 1
+                    -> if {
+                        "  %enum_match$(projectedMatchIndex!)_projected_owned = alloca i1, align 1" -> println
+                        "  store i1 true, ptr %enum_match$(projectedMatchIndex!)_projected_owned, align 1" -> println
+                    }
+                projectedMatchIndex! + 1 => projectedMatchIndex!
+            }
             pathOwnedParameterOrdinal! + 1 => pathOwnedParameterOrdinal!
             context -> parameterIndexAtOrdinal(ownerIndex, pathOwnedParameterOrdinal!) => pathOwnedParameterIndex!
         }

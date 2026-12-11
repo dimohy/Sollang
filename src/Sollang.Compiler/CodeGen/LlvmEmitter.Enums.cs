@@ -140,12 +140,11 @@ internal sealed partial class LlvmEmitter
                 && _program.Types.ContainsOwnedStorage(payloadType)
                 && TransfersOwnerName(arm.Body, bindingName, payloadType, anyPath: true));
         var transfersAnyPayload = armTransfers.Values.Any(static transfers => transfers);
-        var subjectOwnerName = expression.Subject switch
-        {
-            NameExpression name => name.Name,
-            FieldAccessExpression { Source: NameExpression owner } => owner.Name,
-            _ => null
-        };
+        var subjectOwnerName = expression.Subject is NameExpression name
+            ? name.Name
+            : TryGetOwnedFieldProjection(expression.Subject, out var projectedOwnerName, out _)
+                ? projectedOwnerName
+                : null;
         var outerOwnedLocals = _locals
             .Where(local => !string.Equals(local.Key, subjectOwnerName, StringComparison.Ordinal)
                 && local.Value != subject
@@ -160,7 +159,7 @@ internal sealed partial class LlvmEmitter
             && _program.Types.ContainsOwnedStorage(payloadType));
         var removedNamedSubject = false;
         RuntimeStruct? removedProjectedOwner = null;
-        BoundStructField? projectedSubjectField = null;
+        IReadOnlyList<string>? projectedSubjectFieldPath = null;
         if (ownsStorage
             && bindsAnyOwnedPayload
             && transfersAnyPayload
@@ -182,24 +181,18 @@ internal sealed partial class LlvmEmitter
         else if (ownsStorage
             && bindsAnyOwnedPayload
             && transfersAnyPayload
-            && expression.Subject is FieldAccessExpression
-            {
-                Source: NameExpression ownerName,
-                FieldName: var fieldName
-            }
-            && !_mutableLocals.Contains(ownerName.Name)
+            && TryGetOwnedFieldProjection(expression.Subject, out var ownerName, out var fieldPath)
+            && !_mutableLocals.Contains(ownerName)
             && (!IsBorrowedOwnedPlace(expression.Subject)
-                || HasOwnedMatchPayloadCleanup(ownerName.Name))
-            && _locals.TryGetValue(ownerName.Name, out var ownerValue)
+                || HasOwnedMatchPayloadCleanup(ownerName))
+            && _locals.TryGetValue(ownerName, out var ownerValue)
             && ownerValue is RuntimeStruct ownerStruct
             && _program.Types.IsStruct(ownerStruct.Type)
-            && _program.Types.GetStruct(ownerStruct.Type).Fields.FirstOrDefault(
-                field => string.Equals(field.Name, fieldName, StringComparison.Ordinal)) is { } ownerField
-            && ownerField.Type == subject.Type)
+            && OwnedFieldProjectionTypeMatches(ownerStruct.Type, fieldPath, subject.Type))
         {
             removedProjectedOwner = ownerStruct;
-            projectedSubjectField = ownerField;
-            RemoveLocal(ownerName.Name);
+            projectedSubjectFieldPath = fieldPath;
+            RemoveLocal(ownerName);
         }
 
         var entryScope = CaptureLocals();
@@ -253,7 +246,7 @@ internal sealed partial class LlvmEmitter
                 payloadTransferFlag,
                 armOwnsPayload,
                 removedProjectedOwner,
-                projectedSubjectField,
+                projectedSubjectFieldPath,
                 expectedResultType);
             if (pattern.BindingName is not null
                 && armResult.ExitScope.BorrowedOwnedTransferFlags.TryGetValue(
@@ -270,11 +263,13 @@ internal sealed partial class LlvmEmitter
                     DropOwnedProjectedSubjectIfRetained(
                         payloadTransferFlag,
                         removedProjectedOwner,
-                        projectedSubjectField!.Name);
+                        projectedSubjectFieldPath!);
                 }
                 else if (armTransfers[arm])
                 {
-                    DropOwnedStructFieldsExcept(removedProjectedOwner, projectedSubjectField!.Name);
+                    DropOwnedStructFieldsExceptTransferred(
+                        removedProjectedOwner,
+                        [projectedSubjectFieldPath!]);
                 }
                 else
                 {
@@ -529,7 +524,7 @@ internal sealed partial class LlvmEmitter
         string? payloadTransferFlag,
         bool ownsPayload,
         RuntimeStruct? projectedOwner,
-        BoundStructField? projectedField,
+        IReadOnlyList<string>? projectedFieldPath,
         BoundType? expectedResultType = null)
     {
         var outerLocals = CaptureLocals();
@@ -551,7 +546,7 @@ internal sealed partial class LlvmEmitter
                             bindingName,
                             payload,
                             payloadTransferFlag,
-                            ExcludedProjectedField: null));
+                            ExcludedProjectedPath: null));
                     }
                     if (payloadTransferFlag is not null)
                     {
@@ -566,7 +561,7 @@ internal sealed partial class LlvmEmitter
                     ownsPayload ? bindingName : null,
                     projectedOwner,
                     RetainedFlag: null,
-                    ownsPayload ? projectedField!.Name : null));
+                    ownsPayload ? string.Join('.', projectedFieldPath!) : null));
             }
             return EmitScopedBlockBody(body, expectedResultType);
         }
@@ -616,7 +611,7 @@ internal sealed partial class LlvmEmitter
     private void DropOwnedProjectedSubjectIfRetained(
         string retainedFlag,
         RuntimeStruct owner,
-        string projectedFieldName)
+        IReadOnlyList<string> projectedFieldPath)
     {
         var retained = NextTemp("enum_payload_retained");
         EmitLoad(retained, "i1", retainedFlag, 1);
@@ -632,7 +627,7 @@ internal sealed partial class LlvmEmitter
         EmitFunctionLine();
         EmitLabel(movedLabel);
         _currentBlockLabel = movedLabel;
-        DropOwnedStructFieldsExcept(owner, projectedFieldName);
+        DropOwnedStructFieldsExceptTransferred(owner, [projectedFieldPath]);
         EmitBranch(doneLabel);
         EmitFunctionLine();
         EmitLabel(doneLabel);

@@ -121,25 +121,109 @@ projectedEnumMatchParameter matchIndex: Int, context: ref emitterContext.EmitCon
         -> unless { -1 -> return }
     context.ir[matchIndex] => match
     match.kind == 27 and match.operand0 >= 0 -> unless { -1 -> return }
-    context.ir[match.operand0] => field
-    field.kind == 13 and field.operand0 >= 0 and field.symbol >= 0
+    context.ir[match.operand0] => finalField
+    finalField.kind == 13 and finalField.operand0 >= 0 and finalField.symbol >= 0
         -> unless { -1 -> return }
-    context.ir[field.operand0] => root
-    root.kind == 5 and root.operand0 < 0 -> unless { -1 -> return }
+    match.operand0 => fieldIndex!
+    context.ir[fieldIndex!] => pathField!
+    pathField!.operand0 => rootIndex!
+    context.ir[rootIndex!] => rootNode!
+    rootNode!.kind == 13 -> while {
+        rootIndex! => fieldIndex!
+        context.ir[fieldIndex!] => pathField!
+        pathField!.operand0 < 0 or pathField!.symbol < 0
+            -> if { -1 -> return }
+        pathField!.operand0 => rootIndex!
+        context.ir[rootIndex!] => rootNode!
+    }
+    rootNode!.kind == 5 and rootNode!.operand0 < 0
+        -> unless { -1 -> return }
     match.parent => owner!
     owner! >= 0 and context.ir[owner!].kind != 0 and context.ir[owner!].kind != 11
         -> while { context.ir[owner!].parent => owner! }
     owner! >= 0 and context.ir[owner!].kind == 0 and context.ir[owner!].flags / 8 % 2 == 0
         -> unless { -1 -> return }
-    context -> parameterIndexForFunction(owner!, root.symbol) => parameterIndex
+    context -> parameterIndexForFunction(owner!, rootNode!.symbol) => parameterIndex
     parameterIndex >= 0 -> unless { -1 -> return }
     context.ir[parameterIndex] => parameter
-    parameter.sourceModule == root.sourceModule and parameter.flags % 2 == 1
-        and parameter.typeId == root.typeId and (parameter -> isNominalStructType)
-        and field.typeId >= 0 and (field.typeId -> semanticTypeOwns(context, state))
+    parameter.sourceModule == rootNode!.sourceModule and parameter.flags % 2 == 1
+        and parameter.typeId == rootNode!.typeId and (parameter -> isNominalStructType)
+        and finalField.typeId >= 0 and (finalField.typeId -> semanticTypeOwns(context, state))
         and (matchIndex -> enumMatchTransfersPayload(context, state))
         -> if { parameterIndex -> return }
     -1
+}
+
+projectedEnumMatchPathDepth matchIndex: Int, context: ref emitterContext.EmitContext -> Int {
+    matchIndex >= 0 and matchIndex < (context.ir -> len)
+        -> unless { 0 -> return }
+    context.ir[matchIndex] => match
+    match.kind == 27 and match.operand0 >= 0 -> unless { 0 -> return }
+    match.operand0 => fieldIndex!
+    0 => depth!
+    fieldIndex! >= 0 and fieldIndex! < (context.ir -> len)
+        and context.ir[fieldIndex!].kind == 13
+        -> while {
+            context.ir[fieldIndex!].operand0 => fieldIndex!
+            depth! + 1 => depth!
+        }
+    fieldIndex! >= 0 and fieldIndex! < (context.ir -> len)
+        and context.ir[fieldIndex!].kind == 5
+        -> if { depth! -> return }
+    0
+}
+
+projectedEnumMatchRootFieldOrdinal matchIndex: Int, context: ref emitterContext.EmitContext -> Int {
+    matchIndex >= 0 and matchIndex < (context.ir -> len)
+        -> unless { -1 -> return }
+    context.ir[matchIndex] => match
+    match.kind == 27 and match.operand0 >= 0 -> unless { -1 -> return }
+    match.operand0 => fieldIndex!
+    -1 => rootField!
+    fieldIndex! >= 0 and fieldIndex! < (context.ir -> len)
+        and context.ir[fieldIndex!].kind == 13 -> while {
+            context.ir[fieldIndex!] => field
+            field.symbol < 0 or field.operand0 < 0 -> if { -1 -> return }
+            field.symbol => rootField!
+            field.operand0 => fieldIndex!
+        }
+    fieldIndex! >= 0 and fieldIndex! < (context.ir -> len)
+        and context.ir[fieldIndex!].kind == 5
+        -> if { rootField! -> return }
+    -1
+}
+
+projectedEnumMatchPathMatchesDropTask matchIndex: Int, dropTaskIndex: Int, tasks: ref [DropGlueRequest; ~], parameterIndex: Int, context: ref emitterContext.EmitContext, state: ref CoreEmitterState -> Bool {
+    (matchIndex -> projectedEnumMatchParameter(context, state)) != parameterIndex
+        -> if { false -> return }
+    matchIndex -> projectedEnumMatchPathDepth(context) => matchDepth
+    dropTaskIndex < 0 or dropTaskIndex >= (tasks -> len)
+        -> if { false -> return }
+    dropTaskIndex => taskCursor!
+    0 => taskDepth!
+    taskCursor! >= 0 and tasks[taskCursor!].fieldOrdinal >= 0
+        -> while {
+            taskDepth! + 1 => taskDepth!
+            tasks[taskCursor!].parentTask => taskCursor!
+        }
+    taskCursor! < 0 or tasks[taskCursor!].parentTask >= 0
+        or tasks[taskCursor!].fieldOrdinal >= 0
+        or taskDepth! != matchDepth or matchDepth < 2
+        -> if { false -> return }
+    context.ir[matchIndex].operand0 => fieldIndex!
+    dropTaskIndex => taskCursor!
+    fieldIndex! >= 0 and fieldIndex! < (context.ir -> len) and taskCursor! >= 0
+        and context.ir[fieldIndex!].kind == 13
+        -> while {
+            context.ir[fieldIndex!] => field
+            field.kind != 13 or tasks[taskCursor!].fieldOrdinal != field.symbol
+                -> if { false -> return }
+            field.operand0 => fieldIndex!
+            tasks[taskCursor!].parentTask => taskCursor!
+        }
+    taskCursor! >= 0 and tasks[taskCursor!].fieldOrdinal < 0 and tasks[taskCursor!].parentTask < 0
+        and fieldIndex! >= 0 and fieldIndex! < (context.ir -> len)
+        and context.ir[fieldIndex!].kind == 5
 }
 
 projectedEnumMatchFields parameterIndex: Int, context: ref emitterContext.EmitContext, state: ref CoreEmitterState -> [Int; ~] {
@@ -154,10 +238,12 @@ projectedEnumMatchFields parameterIndex: Int, context: ref emitterContext.EmitCo
     index! < end -> while {
         (index! -> projectedEnumMatchParameter(context, state)) == parameterIndex
             -> if {
-                context.ir[context.ir[index!].operand0].symbol => field
-                false => seen!
-                fields! -> each previous { previous == field -> if { true => seen! } }
-                not seen! -> if { fields! -> push(field) }
+                index! -> projectedEnumMatchRootFieldOrdinal(context) => field
+                field >= 0 -> if {
+                    false => seen!
+                    fields! -> each previous { previous == field -> if { true => seen! } }
+                    not seen! -> if { fields! -> push(field) }
+                }
             }
         index! + 1 => index!
     }
@@ -321,6 +407,41 @@ interpolationPatternTransferEligible bindingIndex: Int, functionIndex: Int, cont
         context.ir[subjectIndex!] => subject
         subject.typeId >= 0 and context.types[subject.typeId].kind == 8
             -> if { false -> return }
+        subject.kind == 13 -> if {
+            context.ir -> ownershipCheck.placeProjectionRoot(subjectIndex!) => projectedSourceIndex
+            projectedSourceIndex < 0 or projectedSourceIndex >= (context.ir -> len)
+                -> if { false -> return }
+            context.ir[projectedSourceIndex] => projectedSource
+            projectedSource.typeId >= 0 and context.types[projectedSource.typeId].kind == 8
+                -> if { false -> return }
+            projectedSource.kind == 5 -> if {
+                context -> parameterIndexForFunction(functionIndex, projectedSource.symbol) => projectedParameter
+                projectedParameter >= 0 -> if {
+                    context.ir[projectedParameter] => formal
+                    formal.sourceModule == projectedSource.sourceModule
+                        -> if {
+                            formal.flags % 2 == 1 -> return
+                            false -> return
+                        }
+                }
+                projectedSource.operand0 >= 0 and projectedSource.operand0 < (context.ir -> len)
+                    -> if {
+                        context.ir[projectedSource.operand0] => projectedBinding
+                        projectedBinding.kind == 17 or projectedBinding.kind == 29
+                            or projectedBinding.kind == 10 -> if { false -> return }
+                        true -> return
+                    }
+                true -> return
+            } else {
+                projectedSource.kind == 10 -> if {
+                    projectedSource.flags % 2 == 1 -> return
+                    false -> return
+                }
+                projectedSource.kind == 17 or projectedSource.kind == 29
+                    -> if { false -> return }
+                true -> return
+            }
+        }
         subject.kind == 29 -> if {
             subject.parent => matchIndex!
             matchIndex! >= 0 and context.ir[matchIndex!].kind != 27 and context.ir[matchIndex!].kind != 0 and context.ir[matchIndex!].kind != 11
@@ -2146,6 +2267,40 @@ emitDropGlue request: DropGlueRequest, edgeNodeIndex: Int, context: ref emitterC
                         -> if { true => dropTaskMoved! }
                 }
             }
+        0 => projectedPathFlagCount!
+        dropTask.bindingIndex >= 0 and dropTask.hasPartialMoves
+            -> if {
+                0 => projectedMatchIndex!
+                projectedMatchIndex! < (context.ir -> len) -> while {
+                    context.ir[projectedMatchIndex!] => projectedMatch
+                    projectedMatch.kind == 27
+                        and (projectedMatchIndex! -> projectedEnumMatchPathMatchesDropTask(
+                    dropTaskIndex!, dropTasks!, dropTask.bindingIndex, context, state))
+                        -> if {
+                            "  %dropg$(dropTask.nameRoot)_projected_flag$(projectedPathFlagCount!) = load i1, ptr %enum_match$(projectedMatchIndex!)_projected_owned, align 1" -> println
+                            projectedMatchIndex! -> projectedEnumMatchRootFieldOrdinal(context) => projectedRootField
+                            "  %dropg$(dropTask.nameRoot)_projected_field$(projectedPathFlagCount!) = load i1, ptr %arg$(dropTask.bindingIndex)_field$(projectedRootField)_owned, align 1" -> println
+                            "  %dropg$(dropTask.nameRoot)_projected_guard$(projectedPathFlagCount!) = and i1 %dropg$(dropTask.nameRoot)_projected_flag$(projectedPathFlagCount!), %dropg$(dropTask.nameRoot)_projected_field$(projectedPathFlagCount!)" -> println
+                            projectedPathFlagCount! == 0 -> if {
+                                "  %dropg$(dropTask.nameRoot)_projected_live0 = or i1 %dropg$(dropTask.nameRoot)_projected_guard0, false" -> println
+                            } else {
+                                "  %dropg$(dropTask.nameRoot)_projected_live$(projectedPathFlagCount!) = and i1 %dropg$(dropTask.nameRoot)_projected_live$(projectedPathFlagCount! - 1), %dropg$(dropTask.nameRoot)_projected_guard$(projectedPathFlagCount!)" -> println
+                            }
+                            projectedPathFlagCount! + 1 => projectedPathFlagCount!
+                        }
+                    projectedMatchIndex! + 1 => projectedMatchIndex!
+                }
+            }
+        projectedPathFlagCount! > 0 -> if {
+            "  br i1 " -> print
+            projectedPathFlagCount! == 1 -> if {
+                "%dropg$(dropTask.nameRoot)_projected_live0" -> print
+            } else {
+                "%dropg$(dropTask.nameRoot)_projected_live$(projectedPathFlagCount! - 1)" -> print
+            }
+            ", label %dropg$(dropTask.nameRoot)_projected$(dropTaskIndex!)_drop, label %dropg$(dropTask.nameRoot)_projected$(dropTaskIndex!)_done" -> println
+            "dropg$(dropTask.nameRoot)_projected$(dropTaskIndex!)_drop:" -> println
+        }
         dropTask.typeId >= 0 and context.types[dropTask.typeId].kind == 4
             and dropTask.valueKind == 2 and dropTask.parentTask >= 0
             => dropTaskIsFixedField
@@ -2182,13 +2337,14 @@ emitDropGlue request: DropGlueRequest, edgeNodeIndex: Int, context: ref emitterC
                     field == dropTask.fieldOrdinal -> if { true => projectedFieldGuard! }
                 }
             }
-        projectedFieldGuard! -> if {
-            "  %dropg$(dropTask.nameRoot)_field$(dropTask.fieldOrdinal)_live = load i1, ptr %arg$(dropTask.bindingIndex)_field$(dropTask.fieldOrdinal)_owned, align 1" -> println
-            "  br i1 %dropg$(dropTask.nameRoot)_field$(dropTask.fieldOrdinal)_live, label %dropg$(dropTask.nameRoot)_field$(dropTask.fieldOrdinal)_drop, label %dropg$(dropTask.nameRoot)_field$(dropTask.fieldOrdinal)_done" -> println
-            "dropg$(dropTask.nameRoot)_field$(dropTask.fieldOrdinal)_drop:" -> println
-        }
+        projectedFieldGuard! and not (dropTask.hasPartialMoves and (dropTask.typeId -> partialMoveDescendsField(context, state)))
+            -> if {
+                "  %dropg$(dropTask.nameRoot)_field$(dropTask.fieldOrdinal)_live = load i1, ptr %arg$(dropTask.bindingIndex)_field$(dropTask.fieldOrdinal)_owned, align 1" -> println
+                "  br i1 %dropg$(dropTask.nameRoot)_field$(dropTask.fieldOrdinal)_live, label %dropg$(dropTask.nameRoot)_field$(dropTask.fieldOrdinal)_drop, label %dropg$(dropTask.nameRoot)_field$(dropTask.fieldOrdinal)_done" -> println
+                "dropg$(dropTask.nameRoot)_field$(dropTask.fieldOrdinal)_drop:" -> println
+            }
         not (dropTask.valueIndex -> isPlannedContainerPayload(context, state))
-            and not dropTaskMoved! and not dropTaskIsFixedField and dropTask.typeId >= 0 and (projectedFieldGuard! or not dropTask.hasPartialMoves or (dropTask.fieldOrdinal >= 0 and not (dropTask.typeId -> partialMoveDescendsField(context, state)))) and (dropTask.typeId -> semanticTypeOwns(context, state)) and not (dropTask -> knownBorrowedSourceTextDrop(context))
+            and not dropTaskMoved! and not dropTaskIsFixedField and dropTask.typeId >= 0 and (not dropTask.hasPartialMoves or (dropTask.fieldOrdinal >= 0 and not (dropTask.typeId -> partialMoveDescendsField(context, state)))) and (dropTask.typeId -> semanticTypeOwns(context, state)) and not (dropTask -> knownBorrowedSourceTextDrop(context))
             -> if {
                 false => dropTaskNeedsFixedReload!
                 false => dropTaskHasInlineArrayAbi!
@@ -2296,8 +2452,48 @@ emitDropGlue request: DropGlueRequest, edgeNodeIndex: Int, context: ref emitterC
                                                 }
                                         }
                                     }
+                                not dropTaskMoved! and dropTask.hasPartialMoves
+                                    and (dropTask.typeId -> hasCanonicalDropFields(context))
+                                    and (dropTask.typeId -> partialMoveDescendsField(context, state))
+                                    and not (dropTask.typeId -> directCopyableFixedStructType(context))
+                                    -> if {
+                                        context.fields -> each field {
+                                            field.status == 0 and field.ownerType == dropTask.typeId
+                                                and field.fieldType >= 0 and field.fieldType < (context.types -> len)
+                                                and (context.types[field.fieldType].kind == 4
+                                                or (field.fieldType -> semanticTypeOwns(context, state)))
+                                                -> if {
+                                                    context.types[field.fieldType] => fieldType
+                                                    dropTasks! -> len => productFieldPath
+                                                    "  %dropg$(dropTask.nameRoot)_p$productFieldPath = extractvalue " -> print
+                                                    dropTask.typeId -> writeSemanticTypeId(context, state)
+                                                    " " -> print
+                                                    dropTask -> emitDropValueName(context, state)
+                                                    ", $(field.ordinal)" -> println
+                                                    dropTasks! -> push(DropGlueRequest {
+                                                        typeId: field.fieldType
+                                                        typeOrigin: fieldType.kind == 1 -> if { fieldType.origin } else { -1 }
+                                                        typeModule: fieldType.module
+                                                        typeSymbol: fieldType.symbol
+                                                        valueKind: 2
+                                                        valueIndex: -1
+                                                        nameRoot: dropTask.nameRoot
+                                                        pathCode: productFieldPath
+                                                        bindingIndex: dropTask.bindingIndex
+                                                        regionIndex: dropTask.regionIndex
+                                                        beforeAst: dropTask.beforeAst
+                                                        parentTask: dropTaskIndex!
+                                                        fieldOrdinal: field.ordinal
+                                                        hasPartialMoves: dropTask.hasPartialMoves
+                                                    })
+                                                }
+                                        }
+                                    }
                                 not dropTaskMoved! and not dropTaskIsProduct
-                                    and (dropTask.typeOrigin == 0 or dropTask.typeOrigin == 2)
+                                    and ((dropTask.typeOrigin == 0 or dropTask.typeOrigin == 2)
+                                    or (dropTask.typeId -> partialMoveDescendsField(context, state)))
+                                    and (not dropTask.hasPartialMoves
+                                    or not (dropTask.typeId -> hasCanonicalDropFields(context)))
                                     -> if {
                                         context.ranges[dropTask.typeModule] => dropStructRange
                                         0 => dropFieldOrdinal!
@@ -2393,9 +2589,14 @@ emitDropGlue request: DropGlueRequest, edgeNodeIndex: Int, context: ref emitterC
                             }
                     }
             }
-        projectedFieldGuard! -> if {
-            "  br label %dropg$(dropTask.nameRoot)_field$(dropTask.fieldOrdinal)_done" -> println
-            "dropg$(dropTask.nameRoot)_field$(dropTask.fieldOrdinal)_done:" -> println
+        projectedFieldGuard! and not (dropTask.hasPartialMoves and (dropTask.typeId -> partialMoveDescendsField(context, state)))
+            -> if {
+                "  br label %dropg$(dropTask.nameRoot)_field$(dropTask.fieldOrdinal)_done" -> println
+                "dropg$(dropTask.nameRoot)_field$(dropTask.fieldOrdinal)_done:" -> println
+            }
+        projectedPathFlagCount! > 0 -> if {
+            "  br label %dropg$(dropTask.nameRoot)_projected$(dropTaskIndex!)_done" -> println
+            "dropg$(dropTask.nameRoot)_projected$(dropTaskIndex!)_done:" -> println
         }
         dropTaskIndex! + 1 => dropTaskIndex!
     }
@@ -3439,17 +3640,34 @@ isNominalEnumType typeId: Int, context: ref emitterContext.EmitContext, state: r
     }
     result!
 }
-# A projected owned-field move can pass only through an ordinary field-wise
-# struct. Enums, resource handles and runtime-defined nominal values keep
-# their canonical destruction unless that exact field was moved.
+# A partial path can descend through field-wise nominal structs and structural
+# products; enums and resource handles keep their canonical destruction.
+hasCanonicalDropFields typeId: Int, context: ref emitterContext.EmitContext -> Bool {
+    false => found!
+    typeId >= 0 and typeId < (context.types -> len)
+        and (context.types[typeId].kind == 1 or context.types[typeId].kind == 10)
+        -> if {
+            context.fields -> each field {
+                field.status == 0 and field.ownerType == typeId
+                    -> if { true => found! }
+            }
+        }
+    found!
+}
 partialMoveDescendsField typeId: Int, context: ref emitterContext.EmitContext, state: ref CoreEmitterState -> Bool {
     typeId >= 0 and typeId < (context.types -> len)
-        and context.types[typeId].kind == 1
-        and (context.types[typeId].origin == 0 or context.types[typeId].origin == 2)
+        and (context.types[typeId].kind == 10
+        and (typeId -> hasCanonicalDropFields(context))
+        or (context.types[typeId].kind == 1
+        and context.types[typeId].module >= 0
+        and context.types[typeId].origin != 16
         and not (typeId -> isNominalEnumType(context, state))
         and not (typeId -> isOwnedSocketType(context, state))
         and not (typeId -> isOwnedProcessChildType(context, state))
         and not (typeId -> isOwnedFileType(context, state))
+        and ((typeId -> hasCanonicalDropFields(context))
+        or context.types[typeId].origin == 0
+        or context.types[typeId].origin == 2)))
 }
 sameNominalTypeIdentity leftTypeId: Int, rightTypeId: Int, context: ref emitterContext.EmitContext -> Bool {
     false => same!

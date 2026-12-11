@@ -775,10 +775,12 @@ internal sealed partial class LlvmEmitter
 
     private void DropTerminatingOwnedCleanupObligation(TerminatingOwnedCleanupObligation obligation)
     {
-        if (obligation.ExcludedProjectedField is { } excludedField
+        if (obligation.ExcludedProjectedPath is { } excludedPath
             && obligation.Value is RuntimeStruct projectedOwner)
         {
-            DropOwnedStructFieldsExcept(projectedOwner, excludedField);
+            DropOwnedStructFieldsExceptTransferred(
+                projectedOwner,
+                [excludedPath.Split('.')]);
             return;
         }
         // Early return/break/continue must honor the same projected transfers
@@ -2200,7 +2202,7 @@ internal sealed partial class LlvmEmitter
         string? BindingName,
         RuntimeValue Value,
         string? RetainedFlag,
-        string? ExcludedProjectedField);
+        string? ExcludedProjectedPath);
 
     private sealed record LoopContext(
         string ContinueLabel,
@@ -2289,7 +2291,7 @@ internal sealed partial class LlvmEmitter
                     static bool SameObligation(TerminatingOwnedCleanupObligation left,
                         TerminatingOwnedCleanupObligation right) =>
                         left.BindingId == right.BindingId
-                        && left.ExcludedProjectedField == right.ExcludedProjectedField
+                        && left.ExcludedProjectedPath == right.ExcludedProjectedPath
                         && left.RetainedFlag == right.RetainedFlag;
                     if (survivor.TerminatingOwnedCleanupObligations.Any(
                             other => SameObligation(obligation, other))

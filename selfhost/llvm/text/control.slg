@@ -1631,8 +1631,13 @@ emitEnumMatchWithSubjectDomain matchIndex: Int, conditionIndex: Int, emissionOrd
             projectedParameter >= 0 and armBinding.symbol >= 0
                 and armBinding.typeId >= 0 and (armBinding.typeId -> semanticTypeOwns(context, state))
                 -> if {
-                    context.ir[match.operand0].symbol => field
-                    "  store i1 false, ptr %arg$(projectedParameter)_field$(field)_owned, align 1" -> println
+                    matchIndex -> projectedEnumMatchPathDepth(context) => projectedPathDepth
+                    projectedPathDepth > 1 -> if {
+                        "  store i1 false, ptr %enum_match$(matchIndex)_projected_owned, align 1" -> println
+                    } else {
+                        matchIndex -> projectedEnumMatchRootFieldOrdinal(context) => field
+                        "  store i1 false, ptr %arg$(projectedParameter)_field$(field)_owned, align 1" -> println
+                    }
                 }
             patternFrameRoot >= 0 -> if {
                 "  store " -> print
