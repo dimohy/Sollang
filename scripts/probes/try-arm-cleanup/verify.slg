@@ -1,0 +1,161 @@
+struct Frame {
+    public body: [UInt8; ~]
+}
+
+enum Poll {
+    Pending
+    Ready(Frame)
+}
+
+fill n: Int -> [UInt8; ~] {
+    [UInt8; ~] => out!
+    0 => i!
+    i! < n -> while {
+        out! -> push(1)
+        i! + 1 => i!
+    }
+    out!
+}
+
+append bytes: mut [UInt8; ~], input: [UInt8] -> Unit {
+    0 => i!
+    i! < (input -> len) -> while {
+        bytes -> push(input[i!])
+        i! + 1 => i!
+    }
+}
+
+check data: [UInt8], fail: Bool -> Result<Unit, Int> {
+    fail -> if { Result<Unit, Int>.Err(7) -> return }
+    Result<Unit, Int>.Ok
+}
+
+armQuestion stage: Int, fail: Bool -> Result<Unit, Int> {
+    stage -> when {
+        == 0 {
+            fill(64) => local
+            check(local, fail)?
+        }
+        else {}
+    }
+    Result<Unit, Int>.Ok
+}
+
+armQuestionBranch stage: Int, fail: Bool -> Result<Unit, Int> {
+    stage -> when {
+        == 0 {
+            fail -> if {
+                fill(16) => skipped
+            } else {
+                fill(48) => local
+                check(local, fail)?
+            }
+        }
+        == 1 {
+            fill(40) => local
+            check(local, fail)?
+        }
+        else {}
+    }
+    Result<Unit, Int>.Ok
+}
+
+take n: Int -> Result<Poll, Int> {
+    Result<Poll, Int>.Ok(Poll.Ready(Frame { body: fill(n) }))
+}
+
+consume frame: Frame, fail: Bool -> Result<Unit, Int> {
+    check(frame.body, fail)
+}
+
+loopQuestion fail: Bool -> Result<Unit, Int> {
+    true => reading!
+    reading! -> while {
+        take(32)? -> when {
+            Pending { false => reading! }
+            Ready(frame) {
+                consume(frame, fail)?
+                false => reading!
+            }
+        }
+    }
+    Result<Unit, Int>.Ok
+}
+
+wrap data: [UInt8] -> Result<[UInt8; ~], Int> {
+    Result<[UInt8; ~], Int>.Ok(fill(data -> len))
+}
+
+armReturn stage: Int, fail: Bool -> Result<Unit, Int> {
+    stage -> when {
+        == 0 {
+            fill(64) => local
+            check(local, false)?
+            fail -> if { Result<Unit, Int>.Err(7) -> return }
+        }
+        else {}
+    }
+    Result<Unit, Int>.Ok
+}
+
+loopReturn fail: Bool -> Result<Unit, Int> {
+    true => reading!
+    reading! -> while {
+        take(32)? -> when {
+            Pending { false => reading! }
+            Ready(frame) {
+                fail -> if { Result<Unit, Int>.Err(7) -> return }
+                consume(frame, false)?
+                false => reading!
+            }
+        }
+    }
+    Result<Unit, Int>.Ok
+}
+
+encode scheme: UInt16, data: [UInt8] -> Result<[UInt8; ~], Int> {
+    Result<[UInt8; ~], Int>.Ok(fill((data -> len) + 2))
+}
+
+mutableTail fault: Int -> Result<[UInt8; ~], Int> {
+    fill(24) => signature
+    [UInt8; ~] => bytes!
+    bytes! -> append(signature)
+    fault == 5 -> if { 255 - bytes![0] => bytes![0] }
+    fault == 6 -> if { UInt16(1_025) } else { UInt16(2_055) } => scheme
+    scheme -> encode(bytes!)? => body
+    wrap(body)
+}
+
+report label: Text, result: Result<Unit, Int> -> Unit uses Console {
+    result -> when {
+        Ok { "$label ok" -> println }
+        Err(code) { "$label err $code" -> println }
+    }
+}
+
+main {
+    report("arm pass", armQuestion(0, false))
+    report("arm fail", armQuestion(0, true))
+    report("branch pass", armQuestionBranch(0, false))
+    report("branch fail", armQuestionBranch(0, true))
+    report("second fail", armQuestionBranch(1, true))
+    report("loop pass", loopQuestion(false))
+    report("loop fail", loopQuestion(true))
+    report("return arm fail", armReturn(0, true))
+    report("return loop fail", loopReturn(true))
+    mutableTail(0) -> when {
+        Ok(value) {
+            value -> len => count
+            "tail $count" -> println
+        }
+        Err(code) { "tail err $code" -> println }
+    }
+    mutableTail(6) -> when {
+        Ok(value) {
+            value -> len => count
+            "tail6 $count" -> println
+        }
+        Err(code) { "tail6 err $code" -> println }
+    }
+}

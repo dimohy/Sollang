@@ -1657,16 +1657,18 @@ emitEnumMatchWithSubjectDomain matchIndex: Int, conditionIndex: Int, emissionOrd
                     (armBindingIndex >= 0 and armValue.kind == 5 and armValue.parent != armIndex! and (armValue.operand0 == armBindingIndex or armValue.symbol == resolvedArmBindingSymbol)) => armValueUsesBlockBinding
                     armValueUsesBlockBinding -> if { true => armBindingTransferred! }
                     false => fixedArmResultPromoted!
+                    # Fixed arm results share the branch contract: a fresh temporary
+                    # or arm-local owner transfers, while other storage is copied.
                     matchResultType.typeId >= 0
                         and context.types[matchResultType.typeId].kind == 4
+                        and (armValueIndex -> fixedBranchTransferredBacking(emittedArmRegion, context, state)) < 0
                         -> if {
-                            armValueIndex -> emitFixedArrayReturnPromotion(matchOwner!, matchResultType.typeId, armIndex!, context, state)
-                                => fixedArmResultPromoted!
-                            fixedArmResultPromoted! and armValueUsesBlockBinding
-                                -> if {
-                                    true => armBindingCopied!
-                                    false => armBindingTransferred!
-                                }
+                            armValueIndex -> emitFixedArrayStorageCopy(matchOwner!, matchResultType.typeId, armIndex!, context, state)
+                            true => fixedArmResultPromoted!
+                            armValueUsesBlockBinding -> if {
+                                true => armBindingCopied!
+                                false => armBindingTransferred!
+                            }
                         }
                     0 => safeMatchTypeIndex!
                     matchResultType.typeId >= 0 -> if { matchResultType.typeId => safeMatchTypeIndex! }

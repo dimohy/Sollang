@@ -1847,13 +1847,18 @@ emitBorrowedTemporaryDrop argumentIndex: Int, callIndex: Int, ordinal: Int, whil
         context.ir[argument.operand0].operand0
     } else { valueIndex }) => producerIndex
     context.ir[producerIndex] => value
+    # A fixed control result owns the backing its arms normalized.
+    (producerIndex -> promotedFixedArrayCall(context, state)) == producerIndex
+        and (value.kind == 18 or value.kind == 27 or value.kind == 33 or value.kind == 34)
+        => fixedControlResult
     (producerIndex -> readonlyTemporaryProducer(context, state))
+        or fixedControlResult
         or (suspendedOwner and (value -> isResolvedAwaitNode(context))) => owningProducer
     not owningProducer or value.typeId < 0 or value.typeId >= (context.types -> len)
         -> if { return }
     (producerIndex -> freshEmptyArrayCallParameter(context, state)) >= 0 => dropEmptyArrayBacking
     dropEmptyArrayBacking => dropFixedBacking!
-    (value.kind == 6 or (value.kind == 14 and (producerIndex -> fixedArrayLiteralNeedsHeap(context, state))))
+    (value.kind == 6 or fixedControlResult or (value.kind == 14 and (producerIndex -> fixedArrayLiteralNeedsHeap(context, state))))
         and context.types[value.typeId].kind == 4
         and formalTypeId >= 0 and formalTypeId < (context.types -> len)
         -> if {

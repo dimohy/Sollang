@@ -1941,9 +1941,12 @@ bindingValueDominatesEdge valueIndex: Int, bindingRegion: Int, edgeNodeIndex: In
                         }
                     edgeOrderPosition! < 0 -> if { context.ir[edgeRoot!].parent => edgeRoot! }
                 }
+            # A shared scheduled ancestor cannot order a nested value against a
+            # nested edge; source position and structure below decide that pair.
             valueOrderPosition! >= 0
                 and edgeOrderPosition! >= 0
-                and valueOrderPosition! >= edgeOrderPosition!
+                and (valueOrderPosition! > edgeOrderPosition!
+                or (valueOrderPosition! == edgeOrderPosition! and valueRoot! == valueIndex))
                 -> if {
                     false => dominates!
                 }
@@ -2028,7 +2031,8 @@ emitOwnedDrops request: OwnedDropRequest, emissionOrder: [Int], context: ref emi
     ownedTransferredValue! >= 0
         -> if {
             ownedTransferredValue! -> ownedValueSourceIndex(context, state) => ownedTransferredBacking!
-            context.ir[ownedDropEdgeNode].kind == 18
+            (context.ir[ownedDropEdgeNode].kind == 18 or context.ir[ownedDropEdgeNode].kind == 27
+                or context.ir[ownedDropEdgeNode].kind == 33 or context.ir[ownedDropEdgeNode].kind == 34)
                 and context.ir[ownedDropEdgeNode].typeId >= 0
                 and context.types[context.ir[ownedDropEdgeNode].typeId].kind == 4
                 -> if {
@@ -2060,11 +2064,11 @@ emitOwnedDrops request: OwnedDropRequest, emissionOrder: [Int], context: ref emi
     ownedDropIndex! > ownedDropStart -> while {
         ownedDropIndex! - 1 => ownedDropIndex!
         context.ir[ownedDropIndex!] => ownedDropCandidate
-        # An explicit return exits the active match arm as well as its body.
-        # Fallthrough payload cleanup remains owned by emitEnumMatch.
+        # An explicit return or a propagated error exits the active match arm
+        # as well as its body. Fallthrough payload cleanup remains owned by emitEnumMatch.
         (request.beforeAst >= 0
             and ownedDropEdgeNode >= 0 and ownedDropEdgeNode < (context.ir -> len)
-            and context.ir[ownedDropEdgeNode].kind == 23
+            and (context.ir[ownedDropEdgeNode].kind == 23 or request.edgeIndex % 10 == 6)
             and ownedDropCandidate.kind == 29
             and (ownedDropIndex! -> patternBindingOwnsPayload(context, state))) => ownedDropIsPattern
         (ownedDropCandidate.kind == 17 or ownedDropIsPattern) => ownedDropCandidateIsBinding

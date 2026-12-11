@@ -4895,6 +4895,31 @@ emitDeferredTextCaptureStore valueIndex: Int, ownerIndex: Int, controlIndex: Int
     "  store i64 $(produced), ptr %deferred_text$(controlIndex)_tag, align 8" -> println
 }
 
+# Maps a value branch ordinal to the region its result store and cleanup use.
+# A `when` numbers its conditional arms in order; its else arm follows them.
+fixedResultBranchRegion controlIndex: Int, branchOrdinal: Int, context: ref emitterContext.EmitContext, state: ref CoreEmitterState -> Int {
+    context.ir[controlIndex] => control
+    control.kind == 18 -> if {
+        branchOrdinal == 0 -> if { control.operand1 -> return }
+        control.nextOperand -> return
+    }
+    (control.kind == 33 -> if { control.operand0 } else { control.operand1 }) => armIndex!
+    0 => armOrdinal!
+    armIndex! >= 0 and armOrdinal! < branchOrdinal and context.ir[armIndex!].parent == controlIndex
+        -> while {
+            context.ir[armIndex!].nextOperand => armIndex!
+            armOrdinal! + 1 => armOrdinal!
+        }
+    armIndex! >= 0 and context.ir[armIndex!].parent == controlIndex
+        -> unless { -1 -> return }
+    context.ir[armIndex!] => arm
+    arm -> sourceNode(context, state) => armSource
+    arm.kind == 19 and armSource.kind == 58
+        and arm.operand1 >= 0
+        and (control.kind == 33 or context.ir[arm.operand1].kind == 19)
+        -> if { arm.operand1 -> return }
+    armIndex!
+}
 emitIfResultStore resultNode: typedIr.TypedIrNode, valueIndex: Int, ownerIndex: Int, ifIndex: Int, branchOrdinal: Int, context: ref emitterContext.EmitContext, state: ref CoreEmitterState -> Unit uses Console, Process {
     ifIndex -> isDeferredTextChoice(context, state)
         -> if {
@@ -4909,10 +4934,11 @@ emitIfResultStore resultNode: typedIr.TypedIrNode, valueIndex: Int, ownerIndex: 
             false => fixedBranchCopied!
             # Fixed branch results have one owned backing contract on every arm.
             # Reuse a fresh local owner; copy borrowed storage and outer bindings.
-            resultNode.kind == 18 and resultNode.typeId >= 0
+            (resultNode.kind == 18 or resultNode.kind == 33 or resultNode.kind == 34)
+                and resultNode.typeId >= 0
                 and context.types[resultNode.typeId].kind == 4
                 -> if {
-                    (branchOrdinal == 0 -> if { resultNode.operand1 } else { resultNode.nextOperand }) => branchRegion
+                    ifIndex -> fixedResultBranchRegion(branchOrdinal, context, state) => branchRegion
                     valueIndex -> fixedBranchTransferredBacking(branchRegion, context, state) => transferredBacking
                     transferredBacking < 0 -> if {
                         "  %if$(ifIndex -> valueNameId(state))_fixed$(branchOrdinal)_source = extractvalue %sollang.int_slice " -> print
