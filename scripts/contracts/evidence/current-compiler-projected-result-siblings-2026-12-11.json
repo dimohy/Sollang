@@ -1,0 +1,88 @@
+{
+  "schemaVersion": 1,
+  "status": "paired-verified",
+  "observedAtUtc": "2026-12-11T01:29:45.3735962Z",
+  "baseCommit": "2ea4fe822",
+  "scope": "Residual cleanup when one move result takes several projected owned fields from the same owner",
+  "sources": [
+    {
+      "path": "src/Sollang.Compiler/CodeGen/LlvmEmitter.Utilities.cs",
+      "sha256": "DF1D6A0E6CC3D283852AC35ACBD622A04170C8DDA3E6A332F4D29EBB5737ED50"
+    },
+    {
+      "path": "scripts/probes/additional-move-ownership/projected-result-siblings.slg",
+      "sha256": "B1C430F6A01160F36EE261EE651098478CD430D0F0E22FF5B204479389F13B73"
+    },
+    {
+      "path": "scripts/probes/additional-move-ownership/projected-result-siblings.stdout.txt",
+      "sha256": "F7F1B19E8D308793D8C75D4DA88FC5CF41C80A91323B10436BC4C279A26C89EF"
+    },
+    {
+      "path": "selfhost/llvm/text/ownership.slg",
+      "sha256": "3B096F38AACB29E1331EC662F8DB1DBD95E3FE4A52A7E498ACDBDE598BF402E6"
+    }
+  ],
+  "compilerProducts": [
+    {
+      "path": "L:/Artifacts/Sollang/v05-csharp-projected-build/msbuild/bin/Sollang.Compiler/release/Sollang.Compiler.dll",
+      "sha256": "0CE538CCBB3251497C1F74D1648C3264257D0BB8957DAB1275F3E1CB4C4ECE20"
+    },
+    {
+      "path": "L:/Artifacts/Sollang/v05-native-whenfix-build/product/sollangc.exe",
+      "sha256": "9F7919FFB0B8322C7254AE66104C641B6C494812993D4CFCC3EB8C3123E4268E"
+    }
+  ],
+  "nativeBuild": {
+    "path": "L:/Artifacts/Sollang/v05-native-whenfix-build/product/result.json",
+    "sha256": "0C1AA29AE3F1AA6BF7ABFC7E41349FB2984E68A3FE8E7AB3D8751F2F54CCBCD3"
+  },
+  "relatedControls": {
+    "passed": 17,
+    "total": 17,
+    "compiler": "managed",
+    "configurations": [
+      "windows-x64",
+      "linux-x64-asan"
+    ],
+    "summary": "L:/Artifacts/Sollang/v05-csharp-projected-controls/summary.txt"
+  },
+  "rootCause": "The C# emitter reduced the projected fields that a move result takes from its owner to one common path. A struct literal or enum payload that moved two different fields therefore returned no path, the owner was treated as fully transferred, and its remaining owned fields were never dropped.",
+  "reproducedBeforeRepair": "managed linux-x64-asan: LeakSanitizer 128 bytes in 2 allocations; native linux-x64-asan clean",
+  "unblocked": "Managed TLS client session and authentication probes leaked ServerFlight fields left after the Session literal moved two projected fields; both pass with this compiler in the TLS post-handshake unit.",
+  "selfHostParity": "selfhost/llvm/text/ownership.slg emitReturnParameterDrops already drops every unmoved owned field of a partially moved move parameter, independent of the moved-path count; the native probe passed before the C# change.",
+  "repair": "GetTransferredOwnedStructFieldPaths returns every moved path from struct literals, nested literals and enum payloads. Branches keep requiring the same set on every arm. The residual drop excludes exactly those paths.",
+  "executionRecords": [
+    {
+      "result": {
+        "path": "L:/Artifacts/Sollang/v05-projected-siblings-managed-1/result.json",
+        "sha256": "29AB13631A4D245A61B4D6C002D2568B5252B037F91AB69CBFC751514DB2A9EF"
+      },
+      "compiler": "managed",
+      "configurations": [
+        "windows-x64",
+        "linux-x64",
+        "linux-x64-asan"
+      ],
+      "exactOutputLines": 3
+    },
+    {
+      "result": {
+        "path": "L:/Artifacts/Sollang/v05-projected-siblings-native-1/result.json",
+        "sha256": "8259CF35B29B3726156064EE84766FEDBA9D04D8CFDEDF908F396357D1841F3B"
+      },
+      "compiler": "native",
+      "configurations": [
+        "windows-x64",
+        "linux-x64",
+        "linux-x64-asan"
+      ],
+      "exactOutputLines": 3
+    }
+  ],
+  "completed": 6,
+  "total": 6,
+  "inputsStable": true,
+  "sanitizerFindings": 0,
+  "claimsGoalComplete": false,
+  "nextStep": "Record the TLS client post-handshake session with this managed compiler"
+}
