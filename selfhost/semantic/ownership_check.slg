@@ -6462,6 +6462,10 @@ analyzeResolvedLoweredContextWithReturnSites prepared: ref semanticContext.Seman
     # A terminating alternative has no ownership state at the continuation.
     # Compare only live alternatives, using the same Typed IR termination table
     # that seals control values, and reject a retained path beside a moved path.
+    # A mixed alternative makes each enclosing if, when and enum match mixed,
+    # as C# combines branch dispositions. C# checks an if before its blocks and
+    # a when after its arms, and never reports a match: the outermost mixed if
+    # wins, otherwise the innermost mixed when.
     0 => alternativeMoveIndex!
     alternativeMoveIndex! < (moves! -> len) -> while {
         moves![alternativeMoveIndex!] => alternativeMove
@@ -6475,106 +6479,127 @@ analyzeResolvedLoweredContextWithReturnSites prepared: ref semanticContext.Seman
             and (prepared -> semanticTypeContainsOwnedStorageCached(types, fields, ownedStorageByType!, typed[alternativeMove.bindingIr].typeId))
             -> if {
                 alternativeMove.regionIr => movingAlternative!
-                typed[movingAlternative!].parent => alternativeControlSearch!
-                alternativeControlSearch! >= 0 and alternativeControlSearch! < (typed -> len)
-                    and typed[alternativeControlSearch!].kind == 19
-                    and typed[alternativeControlSearch!].operand1 == movingAlternative!
-                    -> if {
-                        typed[alternativeControlSearch!].parent => selectionIndex
-                        selectionIndex >= 0 and selectionIndex < (typed -> len)
-                            and (typed[selectionIndex].kind == 33 or typed[selectionIndex].kind == 34)
+                false => mixedAlternativePath!
+                -1 => reportedAlternativeControl!
+                true => walkingAlternatives!
+                0 => alternativeWalkDepth!
+                walkingAlternatives! and alternativeWalkDepth! < (typed -> len)
+                    -> while {
+                        false => walkingAlternatives!
+                        movingAlternative! >= 0 and movingAlternative! < (typed -> len)
+                            and typed[movingAlternative!].kind == 19
+                            and not terminatingControls[movingAlternative!]
                             -> if {
-                                alternativeControlSearch! => movingAlternative!
-                                selectionIndex => alternativeControlSearch!
-                            }
-                    }
-                alternativeControlSearch! => alternativeControlIndex
-                alternativeControlIndex >= 0
-                    and alternativeControlIndex < (typed -> len)
-                    and (typed[alternativeControlIndex].kind == 18 or typed[alternativeControlIndex].kind == 33
-                    or typed[alternativeControlIndex].kind == 34)
-                    and (alternativeMove -> bindingDeclaredBeforeControl(alternativeControlIndex))
-                    -> if {
-                        typed[alternativeControlIndex] => alternativeControl
-                        [Int; ~] => alternativeRegions!
-                        alternativeControl.kind == 18 -> if {
-                            alternativeRegions! -> push(alternativeControl.operand1)
-                            alternativeRegions! -> push(alternativeControl.nextOperand)
-                        } else {
-                            alternativeControl.operand1 => alternativeArm!
-                            alternativeControl.kind == 33 -> if { alternativeControl.operand0 => alternativeArm! }
-                            0 => alternativeArmEdges!
-                            alternativeArm! >= 0 and alternativeArm! < (typed -> len)
-                                and typed[alternativeArm!].parent == alternativeControlIndex
-                                and alternativeArmEdges! < (typed -> len)
-                                -> while {
-                                    alternativeRegions! -> push(alternativeArm!)
-                                    typed[alternativeArm!].nextOperand => alternativeArm!
-                                    alternativeArmEdges! + 1 => alternativeArmEdges!
-                                }
-                        }
-                        false => retainingAlternativeContinues!
-                        alternativeRegions! -> each alternativeRegion {
-                            alternativeRegion != movingAlternative! -> if {
-                                alternativeRegion < 0 -> if {
-                                    true => retainingAlternativeContinues!
-                                } else {
-                                    alternativeRegion -> alternativeBody => retainingAlternativeRegion
-                                    not terminatingControls[retainingAlternativeRegion]
-                                        -> if {
-                                            retainingAlternativeRegion -> regionTransfersBindingResult(alternativeMove) => retainingAlternativeMoves!
-                                            0 => retainingMoveSearch!
-                                            retainingMoveSearch! < (moves! -> len) and not retainingAlternativeMoves!
+                                typed[movingAlternative!].parent => alternativeControlSearch!
+                                alternativeControlSearch! >= 0 and alternativeControlSearch! < (typed -> len)
+                                    and typed[alternativeControlSearch!].kind == 19
+                                    and typed[alternativeControlSearch!].operand1 == movingAlternative!
+                                    -> if {
+                                        typed[alternativeControlSearch!].parent => selectionIndex
+                                        selectionIndex >= 0 and selectionIndex < (typed -> len)
+                                            and (typed[selectionIndex].kind == 27 or typed[selectionIndex].kind == 33
+                                            or typed[selectionIndex].kind == 34)
+                                            -> if {
+                                                alternativeControlSearch! => movingAlternative!
+                                                selectionIndex => alternativeControlSearch!
+                                            }
+                                    }
+                                alternativeControlSearch! => alternativeControlIndex
+                                alternativeControlIndex >= 0
+                                    and alternativeControlIndex < (typed -> len)
+                                    and (typed[alternativeControlIndex].kind == 18 or typed[alternativeControlIndex].kind == 27
+                                    or typed[alternativeControlIndex].kind == 33 or typed[alternativeControlIndex].kind == 34)
+                                    and (alternativeMove -> bindingDeclaredBeforeControl(alternativeControlIndex))
+                                    -> if {
+                                        typed[alternativeControlIndex] => alternativeControl
+                                        [Int; ~] => alternativeRegions!
+                                        alternativeControl.kind == 18 -> if {
+                                            alternativeRegions! -> push(alternativeControl.operand1)
+                                            alternativeRegions! -> push(alternativeControl.nextOperand)
+                                        } else {
+                                            alternativeControl.operand1 => alternativeArm!
+                                            alternativeControl.kind == 33 -> if { alternativeControl.operand0 => alternativeArm! }
+                                            0 => alternativeArmEdges!
+                                            alternativeArm! >= 0 and alternativeArm! < (typed -> len)
+                                                and typed[alternativeArm!].parent == alternativeControlIndex
+                                                and alternativeArmEdges! < (typed -> len)
                                                 -> while {
-                                                    moves![retainingMoveSearch!] => retainingMove
-                                                    retainingMove.sourceModule == alternativeMove.sourceModule
-                                                        and retainingMove.symbol == alternativeMove.symbol
-                                                        and retainingMove.regionIr >= 0
-                                                        and retainingMove.regionIr < (typed -> len)
-                                                        and not terminatingControls[retainingMove.regionIr]
-                                                        and (retainingMove.siteIr -> nodeBelongsTo(retainingAlternativeRegion))
-                                                        -> if { true => retainingAlternativeMoves! }
-                                                    retainingMoveSearch! + 1 => retainingMoveSearch!
+                                                    alternativeRegions! -> push(alternativeArm!)
+                                                    typed[alternativeArm!].nextOperand => alternativeArm!
+                                                    alternativeArmEdges! + 1 => alternativeArmEdges!
                                                 }
-                                            not retainingAlternativeMoves!
-                                                -> if { true => retainingAlternativeContinues! }
                                         }
-                                }
+                                        false => retainingAlternativeContinues!
+                                        alternativeRegions! -> each alternativeRegion {
+                                            alternativeRegion != movingAlternative! -> if {
+                                                alternativeRegion < 0 -> if {
+                                                    true => retainingAlternativeContinues!
+                                                } else {
+                                                    alternativeRegion -> alternativeBody => retainingAlternativeRegion
+                                                    not terminatingControls[retainingAlternativeRegion]
+                                                        -> if {
+                                                            retainingAlternativeRegion -> regionTransfersBindingResult(alternativeMove) => retainingAlternativeMoves!
+                                                            0 => retainingMoveSearch!
+                                                            retainingMoveSearch! < (moves! -> len) and not retainingAlternativeMoves!
+                                                                -> while {
+                                                                    moves![retainingMoveSearch!] => retainingMove
+                                                                    retainingMove.sourceModule == alternativeMove.sourceModule
+                                                                        and retainingMove.symbol == alternativeMove.symbol
+                                                                        and retainingMove.regionIr >= 0
+                                                                        and retainingMove.regionIr < (typed -> len)
+                                                                        and not terminatingControls[retainingMove.regionIr]
+                                                                        and (retainingMove.siteIr -> nodeBelongsTo(retainingAlternativeRegion))
+                                                                        -> if { true => retainingAlternativeMoves! }
+                                                                    retainingMoveSearch! + 1 => retainingMoveSearch!
+                                                                }
+                                                            not retainingAlternativeMoves!
+                                                                -> if { true => retainingAlternativeContinues! }
+                                                        }
+                                                }
+                                            }
+                                        }
+                                        mixedAlternativePath! or retainingAlternativeContinues! => mixedAlternativePath!
+                                        mixedAlternativePath! and (alternativeControl.kind == 18
+                                            or (reportedAlternativeControl! < 0 and alternativeControl.kind != 27))
+                                            -> if { alternativeControlIndex => reportedAlternativeControl! }
+                                        alternativeControlIndex -> moveRegionFor => movingAlternative!
+                                        true => walkingAlternatives!
+                                    }
                             }
-                        }
-                        retainingAlternativeContinues! -> if {
-                            false => duplicateAlternativeDiagnostic!
-                            0 => existingAlternativeDiagnosticIndex!
-                            existingAlternativeDiagnosticIndex! < (diagnostics! -> len)
-                                and not duplicateAlternativeDiagnostic! -> while {
-                                    diagnostics![existingAlternativeDiagnosticIndex!] => existingAlternativeDiagnostic
-                                    existingAlternativeDiagnostic.code == 33
-                                        and existingAlternativeDiagnostic.sourceModule == alternativeMove.sourceModule
-                                        and existingAlternativeDiagnostic.actualOrigin == alternativeControlIndex
-                                        and typed[existingAlternativeDiagnostic.actualSymbol].symbol == alternativeMove.symbol
-                                        -> if { true => duplicateAlternativeDiagnostic! }
-                                    existingAlternativeDiagnosticIndex! + 1 => existingAlternativeDiagnosticIndex!
-                                }
-                            not duplicateAlternativeDiagnostic! -> if {
-                                prepared.package.ranges[alternativeMove.sourceModule] => alternativeRange
-                                prepared.package.nodes[alternativeRange.astStart + alternativeControl.astNode] => alternativeAst
-                                diagnostics! -> appendBodyDiagnostic(alternativeControlIndex, OwnershipDiagnostic {
-                                    code: 33
-                                    sourceModule: alternativeMove.sourceModule
-                                    functionSymbol: -1
-                                    expectedOrigin: -1
-                                    expectedModule: -1
-                                    expectedSymbol: -1
-                                    actualOrigin: alternativeControlIndex
-                                    actualModule: -1
-                                    actualSymbol: alternativeMove.bindingIr
-                                    actualBuiltin: -1
-                                    readonlyReferencePath: -1
-                                    span: syntax.SourceSpan { fileId: alternativeMove.sourceModule, start: alternativeAst.start, length: alternativeAst.length }
-                                })
-                            }
-                        }
+                        alternativeWalkDepth! + 1 => alternativeWalkDepth!
                     }
+                reportedAlternativeControl! >= 0 -> if {
+                    false => duplicateAlternativeDiagnostic!
+                    0 => existingAlternativeDiagnosticIndex!
+                    existingAlternativeDiagnosticIndex! < (diagnostics! -> len)
+                        and not duplicateAlternativeDiagnostic! -> while {
+                            diagnostics![existingAlternativeDiagnosticIndex!] => existingAlternativeDiagnostic
+                            existingAlternativeDiagnostic.code == 33
+                                and existingAlternativeDiagnostic.sourceModule == alternativeMove.sourceModule
+                                and existingAlternativeDiagnostic.actualOrigin == reportedAlternativeControl!
+                                and typed[existingAlternativeDiagnostic.actualSymbol].symbol == alternativeMove.symbol
+                                -> if { true => duplicateAlternativeDiagnostic! }
+                            existingAlternativeDiagnosticIndex! + 1 => existingAlternativeDiagnosticIndex!
+                        }
+                    not duplicateAlternativeDiagnostic! -> if {
+                        prepared.package.ranges[alternativeMove.sourceModule] => alternativeRange
+                        prepared.package.nodes[alternativeRange.astStart + typed[reportedAlternativeControl!].astNode] => alternativeAst
+                        diagnostics! -> appendBodyDiagnostic(reportedAlternativeControl!, OwnershipDiagnostic {
+                            code: 33
+                            sourceModule: alternativeMove.sourceModule
+                            functionSymbol: -1
+                            expectedOrigin: -1
+                            expectedModule: -1
+                            expectedSymbol: -1
+                            actualOrigin: reportedAlternativeControl!
+                            actualModule: -1
+                            actualSymbol: alternativeMove.bindingIr
+                            actualBuiltin: -1
+                            readonlyReferencePath: -1
+                            span: syntax.SourceSpan { fileId: alternativeMove.sourceModule, start: alternativeAst.start, length: alternativeAst.length }
+                        })
+                    }
+                }
             }
         alternativeMoveIndex! + 1 => alternativeMoveIndex!
     }

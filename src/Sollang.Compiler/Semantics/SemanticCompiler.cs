@@ -42,6 +42,8 @@ internal sealed partial class SemanticCompiler
         new(ReferenceEqualityComparer.Instance);
     private readonly Dictionary<Expression, IReadOnlyList<string>> _ownedContainerMutationTransfers =
         new(ReferenceEqualityComparer.Instance);
+    private readonly Dictionary<Expression, IReadOnlyList<string>> _ownedLiteralBindingTransfers =
+        new(ReferenceEqualityComparer.Instance);
     private readonly HashSet<BoundFunction> _validatingGenericSpecializations = new(ReferenceEqualityComparer.Instance);
     private readonly Dictionary<BoundFunction, IReadOnlyDictionary<string, BoundType>> _functionBindings =
         new(ReferenceEqualityComparer.Instance);
@@ -5290,6 +5292,22 @@ internal sealed partial class SemanticCompiler
                         .Select(static transfer => transfer.OwnerName)
                         .Distinct(StringComparer.Ordinal)
                         .ToArray();
+                    // Branch ownership compares continuing paths. A literal or
+                    // enum payload that captures a whole owner consumes it on
+                    // its path just like a direct move argument.
+                    IReadOnlyList<OwnedLiteralTransfer> constructorTransfers = binding.Value is CallExpression constructorCall
+                        ? GetOwnedEnumConstructorTransfers(constructorCall, bindings)
+                        : [];
+                    var wholeLiteralCaptureNames = aggregateLiteralTransfers
+                        .Concat(constructorTransfers)
+                        .Where(static transfer => transfer.FieldPath.Count == 0)
+                        .Select(static transfer => transfer.OwnerName)
+                        .Distinct(StringComparer.Ordinal)
+                        .ToArray();
+                    if (wholeLiteralCaptureNames.Length > 0)
+                    {
+                        _ownedLiteralBindingTransfers[binding.Value] = wholeLiteralCaptureNames;
+                    }
                     RejectBorrowedOwnedStorageTransfers(
                         aggregateLiteralSourceNames,
                         binding.Value.Line,
@@ -17801,6 +17819,13 @@ internal sealed partial class SemanticCompiler
                     CollectOwnedLiteralSourceNames(element, elementType, bindings, transferred);
                 }
                 break;
+            case ArrayLiteralExpression { ElementType: null } inferredArray
+                when inferredAggregateType is { } arrayType
+                     && (_types.IsStaticArray(arrayType)
+                         || _types.IsDynamicArray(arrayType)
+                         || _types.IsBoundedArray(arrayType)):
+                CollectOwnedLiteralSourceNames(inferredArray, arrayType, bindings, transferred);
+                break;
             case DictionaryLiteralExpression
                 {
                     KeyType: { } keyTypeName,
@@ -18422,12 +18447,15 @@ internal sealed partial class SemanticCompiler
                 }
             }
         }
-        if ((_types.IsDynamicArray(expectedType) || _types.IsBoundedArray(expectedType))
+        if ((_types.IsDynamicArray(expectedType) || _types.IsBoundedArray(expectedType)
+                || _types.IsStaticArray(expectedType))
             && expression is ArrayLiteralExpression array)
         {
             var elementType = _types.IsBoundedArray(expectedType)
                 ? _types.GetBoundedArray(expectedType).ElementType
-                : _types.GetDynamicArray(expectedType).ElementType;
+                : _types.IsStaticArray(expectedType)
+                    ? _types.GetStaticArray(expectedType).ElementType
+                    : _types.GetDynamicArray(expectedType).ElementType;
             foreach (var element in array.Elements)
             {
                 CollectOwnedLiteralSourceNames(element, elementType, bindings, consumed);
@@ -18824,6 +18852,13 @@ internal sealed partial class SemanticCompiler
             return MoveInputDisposition.Transferred;
         }
 
+        if (continuingPathsOnly
+            && _ownedLiteralBindingTransfers.TryGetValue(expression, out var literalTransfers)
+            && literalTransfers.Contains(inputName, StringComparer.Ordinal))
+        {
+            return MoveInputDisposition.Transferred;
+        }
+
         if (string.Equals(
             GetMoveConsumingContainerSourceName(expression, functions),
             inputName,
@@ -18993,7 +19028,8 @@ internal sealed partial class SemanticCompiler
     private void ValidateOwnedParameterConsumptionExpression(
         Expression expression,
         IReadOnlyDictionary<string, BoundFunction> functions,
-        IReadOnlyDictionary<string, BoundType> bindings)
+        IReadOnlyDictionary<string, BoundType> bindings,
+        bool checkNestedCalls = true)
     {
         if (expression is TryExpression { Value: CallExpression attemptedCall }
             && IsOwnedParameterCall(attemptedCall, functions))
@@ -19003,12 +19039,12 @@ internal sealed partial class SemanticCompiler
 
         if (expression is IfExpression conditional)
         {
-            ValidateOwnedParameterConsumptionExpression(conditional.Condition, functions, bindings);
+            ValidateOwnedParameterConsumptionExpression(conditional.Condition, functions, bindings, checkNestedCalls);
             ValidateAlternativeOwnedParameterConsumption(expression, functions, bindings);
-            ValidateOwnedParameterConsumptionBlock(conditional.Then, functions, bindings);
+            ValidateOwnedParameterConsumptionBlock(conditional.Then, functions, bindings, checkNestedCalls);
             if (conditional.Else is not null)
             {
-                ValidateOwnedParameterConsumptionBlock(conditional.Else, functions, bindings);
+                ValidateOwnedParameterConsumptionBlock(conditional.Else, functions, bindings, checkNestedCalls);
             }
             return;
         }
@@ -19017,21 +19053,42 @@ internal sealed partial class SemanticCompiler
         {
             if (selection.Subject is not null)
             {
-                ValidateOwnedParameterConsumptionExpression(selection.Subject, functions, bindings);
+                ValidateOwnedParameterConsumptionExpression(selection.Subject, functions, bindings, checkNestedCalls);
             }
             foreach (var arm in selection.Arms)
             {
-                ValidateOwnedParameterConsumptionExpression(arm.Condition, functions, bindings);
-                ValidateOwnedParameterConsumptionBlock(arm.Body, functions, bindings);
+                ValidateOwnedParameterConsumptionExpression(arm.Condition, functions, bindings, checkNestedCalls);
+                ValidateOwnedParameterConsumptionBlock(arm.Body, functions, bindings, checkNestedCalls);
             }
-            ValidateOwnedParameterConsumptionBlock(selection.Else, functions, bindings);
+            ValidateOwnedParameterConsumptionBlock(selection.Else, functions, bindings, checkNestedCalls);
             ValidateAlternativeOwnedParameterConsumption(expression, functions, bindings);
             return;
         }
 
         if (expression is TryExpression attempt)
         {
-            ValidateOwnedParameterConsumptionExpression(attempt.Value, functions, bindings);
+            ValidateOwnedParameterConsumptionExpression(attempt.Value, functions, bindings, checkNestedCalls);
+            return;
+        }
+
+        // Match emission reconciles an owner consumed by only some arms, but
+        // if/when controls nested in an arm still need the branch rule. The
+        // nested-call rule does not reach into match arms.
+        if (expression is EnumMatchExpression enumMatch)
+        {
+            foreach (var arm in enumMatch.Arms)
+            {
+                ValidateOwnedParameterConsumptionBlock(arm.Body, functions, bindings, checkNestedCalls: false);
+            }
+            if (enumMatch.Else is not null)
+            {
+                ValidateOwnedParameterConsumptionBlock(enumMatch.Else, functions, bindings, checkNestedCalls: false);
+            }
+            return;
+        }
+
+        if (!checkNestedCalls)
+        {
             return;
         }
 
@@ -19089,7 +19146,8 @@ internal sealed partial class SemanticCompiler
     private void ValidateOwnedParameterConsumptionBlock(
         BlockBody body,
         IReadOnlyDictionary<string, BoundFunction> functions,
-        IReadOnlyDictionary<string, BoundType> bindings)
+        IReadOnlyDictionary<string, BoundType> bindings,
+        bool checkNestedCalls = true)
     {
         foreach (var statement in body.Statements)
         {
@@ -19097,7 +19155,7 @@ internal sealed partial class SemanticCompiler
             {
                 foreach (var block in pipeline.Calls)
                 {
-                    ValidateOwnedParameterConsumptionExpression(block.Source, functions, bindings);
+                    ValidateOwnedParameterConsumptionExpression(block.Source, functions, bindings, checkNestedCalls);
                 }
                 continue;
             }
@@ -19114,12 +19172,12 @@ internal sealed partial class SemanticCompiler
             };
             if (nested is not null)
             {
-                ValidateOwnedParameterConsumptionExpression(nested, functions, bindings);
+                ValidateOwnedParameterConsumptionExpression(nested, functions, bindings, checkNestedCalls);
             }
         }
         if (body.Value is not null)
         {
-            ValidateOwnedParameterConsumptionExpression(body.Value, functions, bindings);
+            ValidateOwnedParameterConsumptionExpression(body.Value, functions, bindings, checkNestedCalls);
         }
     }
 
