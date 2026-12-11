@@ -1,0 +1,515 @@
+import std.crypto.ed25519 as ed25519
+import std.crypto.x509 as x509
+import std.encoding.hex as hex
+import std.net.tls.auth as auth
+import std.net.tls.client as client
+import std.net.tls.framing as framing
+import std.net.tls.hello as hello
+import std.net.tls.key_share as share
+import std.net.tls.keys as keys
+import std.net.tls.record as record
+show passed: Bool, label: Text -> Unit uses Console {
+    passed -> if { "$label: PASS" -> println } else { "$label: FAIL" -> println }
+}
+
+part bytes: [UInt8], start: Int, end: Int -> [UInt8; ~] {
+    [UInt8; ~] => result!
+    start => i!
+    i! < end -> while {
+        result! -> push(bytes[i!])
+        i! + 1 => i!
+    }
+    result!
+}
+
+append bytes: mut [UInt8; ~], input: [UInt8] -> Unit {
+    0 => i!
+    i! < (input -> len) -> while {
+        bytes -> push(input[i!])
+        i! + 1 => i!
+    }
+}
+
+same left: [UInt8], right: [UInt8] -> Bool {
+    (left -> len) == (right -> len) -> unless { false -> return }
+    0 => i!
+    i! < (left -> len) -> while {
+        left[i!] == right[i!] -> unless { false -> return }
+        i! + 1 => i!
+    }
+    true
+}
+
+extension kind: UInt16, data: [UInt8] -> hello.Extension {
+    hello.Extension { kind: kind, data: part(data, 0, data -> len) }
+}
+
+decodeFixture text: Text -> Result<[UInt8; ~], Int> {
+    [UInt8; ~] => wire!
+    UIntSize(0) => index!
+    index! < (text -> len) -> while {
+        wire! -> push(text -> byte(index!))
+        index! + 1 => index!
+    }
+    hex.lower() -> decode(wire!, 512) -> when {
+        Ok(decoded) { Result<[UInt8; ~], Int>.Ok(decoded) }
+        Err(error) { Result<[UInt8; ~], Int>.Err(80) }
+    }
+}
+
+# Test-only Ed25519 root and peer.test leaf valid from 2026 to 2036.
+rootFixture: -> Result<[UInt8; ~], Int> {
+    "308201093081bca003020102020151300506032b6570301c311a301806035504030c11536f6c6c616e67205465737420526f6f74301e170d3236303130313030303030305a170d3336303130313030303030305a301c311a301806035504030c11536f6c6c616e67205465737420526f6f74302a300506032b6570032100b0255f6a182f04413ae0eca2bb7a69bf29965e33f790344ca154fe357a1330efa3233021300f0603551d130101ff040530030101ff300e0603551d0f0101ff040403020204300506032b65700341002e94b07189582ac478d9ddac0c1b41e95b6a1f26bea99b5ea00e600b397e947511bbe24a083fb36461aba0a7f4caa392830c8d3f16887ebc18d421a8636f1305" -> decodeFixture
+}
+
+leafFixture: -> Result<[UInt8; ~], Int> {
+    "308201293081dca003020102020152300506032b6570301c311a301806035504030c11536f6c6c616e67205465737420526f6f74301e170d3236303130313030303030305a170d3336303130313030303030305a30143112301006035504030c09706565722e74657374302a300506032b6570032100e1b1f8d61d756a06cfdf8d50d88874d5684eb7ff9824fef23bd7273970101baba34b3049300c0603551d130101ff04023000300e0603551d0f0101ff04040302078030130603551d25040c300a06082b0601050507030130140603551d11040d300b8209706565722e74657374300506032b6570034100e99f4773eaa8cc1b767bcfe2b61f02d3f1e3da74ef9b53e4e3d1ecac849ff4543ccfb7df227cf77499f8f71e861a614b983e0f99b889204e7bdac70465087c04" -> decodeFixture
+}
+
+leafSeed: -> Result<[UInt8; ~], Int> {
+    "9bbaa07bee7da57279a2f974011bda11be509644590f2f1df16605e3e30bc6ad" -> decodeFixture
+}
+
+localKey group: share.Group -> Result<share.Local, Int> uses Random {
+    group -> generate -> when {
+        Ok(local) { Result<share.Local, Int>.Ok(local) }
+        Err(error) { Result<share.Local, Int>.Err(80) }
+    }
+}
+
+serverKeys local: move share.Local, peer: [UInt8], suite: record.Suite, transcript: [UInt8] -> Result<keys.HandshakeSecrets, Int> {
+    local -> agree(peer) -> when {
+        Ok(secret) {
+            transcript -> keys.transcriptHash(suite) => hash
+            secret -> keys.handshake(suite, hash) -> when {
+                Ok(secrets) { Result<keys.HandshakeSecrets, Int>.Ok(secrets) }
+                Err(error) { Result<keys.HandshakeSecrets, Int>.Err(80) }
+            }
+        }
+        Err(error) { Result<keys.HandshakeSecrets, Int>.Err(47) }
+    }
+}
+
+serverHello key: hello.KeyShare, suite: record.Suite -> Result<[UInt8; ~], Int> {
+    [hello.Extension; ~] => extensions!
+    extensions! -> push(extension(43, [3, 4]))
+    extensions! -> push(key -> encodeServerShare?)
+    hello.ServerHello { random: [9; 32], sessionId: [UInt8; ~], suite: suite -> code, extensions: extensions! } => reply
+    reply -> encode
+}
+
+encryptedExtensions: -> Result<[UInt8; ~], Int> {
+    [hello.Extension; ~] => extensions!
+    extensions! -> push(extension(16, [0, 3, 2, 104, 50]))
+    hello.EncryptedExtensions { extensions: extensions! } => message
+    message -> encode? => body
+    UInt8(8) -> framing.encodeHandshake(body)
+}
+
+certificate: -> Result<[UInt8; ~], Int> {
+    leafFixture()? => der
+    [auth.CertificateEntry; ~] => entries!
+    entries! -> push(auth.CertificateEntry { der: der, extensions: [hello.Extension; ~] })
+    auth.CertificateMessage { requestContext: [UInt8; ~], entries: entries! } => message
+    message -> encode? => body
+    UInt8(11) -> framing.encodeHandshake(body)
+}
+
+certificateVerify suite: record.Suite, transcript: [UInt8] -> Result<[UInt8; ~], Int> {
+    transcript -> keys.transcriptHash(suite) => hash
+    auth.Signer.Server -> signatureInput(suite, hash)? => input
+    leafSeed()? => seed
+    seed -> ed25519.sign(input) -> when {
+        Ok(value) { value }
+        Err(error) { Result<[UInt8; ~], Int>.Err(80) -> return }
+    } => signature
+    UInt16(2_055) -> auth.encodeCertificateVerify(signature)? => body
+    UInt8(15) -> framing.encodeHandshake(body)
+}
+
+serverFinished secrets: keys.HandshakeSecrets, suite: record.Suite, transcript: [UInt8] -> Result<[UInt8; ~], Int> {
+    transcript -> keys.transcriptHash(suite) => hash
+    secrets.traffic.server -> keys.finished(suite, hash) -> when {
+        Ok(data) { data }
+        Err(error) { Result<[UInt8; ~], Int>.Err(80) -> return }
+    } => data
+    UInt8(20) -> framing.encodeHandshake(data)
+}
+
+verifier: -> Result<client.Verifier, Int> {
+    x509.trustStore() => trust!
+    rootFixture()? => root
+    root -> x509.decode -> when {
+        Ok(anchor) { trust! -> add(anchor) }
+        Err(error) { Result<client.Verifier, Int>.Err(80) -> return }
+    }
+    Result<client.Verifier, Int>.Ok(client.Verifier { trust: trust!, host: "peer.test", unixSeconds: 1_800_000_000 })
+}
+
+# The client session and the server's two record directions.
+struct Peer {
+    session: client.Session
+    reader: record.Protection
+    writer: record.Protection
+}
+
+establish group: share.Group, suite: record.Suite -> Result<Peer, Int> uses Random {
+    hello.protocols() => protocols!
+    protocols! -> add([104, 50])?
+    client.start("peer.test", protocols!, group)? => start
+    start -> message? => first
+    part(first, 4, first -> len) => offerBody
+    offerBody -> hello.decodeClientHello? => offer
+    offer -> keyShares? => shares
+    group -> localKey? => server
+    hello.KeyShare { group: group -> code, key: server -> publicKey } => key
+    key -> serverHello(suite)? => reply
+    start -> acceptServerHello(reply)? => flight!
+    [UInt8; ~] => transcript!
+    transcript! -> append(first)
+    UInt8(2) -> framing.encodeHandshake(reply)? => replyMessage
+    transcript! -> append(replyMessage)
+    serverKeys(server, shares[0].key, suite, transcript!)? => secrets
+    [UInt8; ~] => messages!
+    encryptedExtensions()? => ee
+    transcript! -> append(ee)
+    messages! -> append(ee)
+    certificate()? => chain
+    transcript! -> append(chain)
+    messages! -> append(chain)
+    certificateVerify(suite, transcript!)? => proof
+    transcript! -> append(proof)
+    messages! -> append(proof)
+    serverFinished(secrets, suite, transcript!)? => finished
+    transcript! -> append(finished)
+    messages! -> append(finished)
+    record.protection(suite, secrets.traffic.server)? => sender!
+    sender! -> seal(22, messages!)? => wire
+    verifier()? => policy
+    part(wire, 0, 5) => header
+    part(wire, 5, wire -> len) => body
+    flight! -> receive(header, body, policy)? => verified
+    verified -> unless { Result<Peer, Int>.Err(997) -> return }
+    transcript! -> keys.transcriptHash(suite) => serverFinishedHash
+    flight! -> complete? => established
+    secrets -> application(serverFinishedHash) -> when {
+        Ok(traffic) { traffic }
+        Err(error) { Result<Peer, Int>.Err(80) -> return }
+    } => traffic
+    record.protection(suite, traffic.client)? => reader
+    record.protection(suite, traffic.server)? => writer
+    Result<Peer, Int>.Ok(Peer { session: established.session, reader: reader, writer: writer })
+}
+
+# Seals `content` as the server and opens it with the client session.
+toClient peer: mut Peer, contentType: UInt8, content: [UInt8] -> Result<client.Received, Int> {
+    peer.writer -> seal(contentType, content)? => wire
+    part(wire, 0, 5) => header
+    part(wire, 5, wire -> len) => body
+    peer.session -> open(header, body)
+}
+
+# Opens each client record as the server, following client KeyUpdates.
+fromClient peer: mut Peer, wire: [UInt8] -> Result<[record.Inner; ~], Int> {
+    [record.Inner; ~] => records!
+    0 => offset!
+    offset! < (wire -> len) -> while {
+        offset! + 5 <= (wire -> len) -> unless { Result<[record.Inner; ~], Int>.Err(50) -> return }
+        offset! + 5 + Int(wire[offset! + 3]) * 256 + Int(wire[offset! + 4]) => end
+        part(wire, offset!, offset! + 5) => header
+        part(wire, offset! + 5, end) => body
+        peer.reader -> open(header, body)? => inner
+        inner.contentType == 22 and inner.content[0] == 24
+            -> if { peer.reader -> rekey }
+        records! -> push(inner)
+        end => offset!
+    }
+    Result<[record.Inner; ~], Int>.Ok(records!)
+}
+
+isData received: client.Received, expected: [UInt8] -> Bool {
+    received -> when {
+        Data(bytes) { same(bytes, expected) }
+        Control { false }
+        Closed { false }
+    }
+}
+
+isControl received: client.Received -> Bool {
+    received -> when {
+        Data(bytes) { false }
+        Control { true }
+        Closed { false }
+    }
+}
+
+isClosed received: client.Received -> Bool {
+    received -> when {
+        Data(bytes) { false }
+        Control { false }
+        Closed { true }
+    }
+}
+
+rejects result: Result<client.Received, Int>, alert: Int -> Bool {
+    result -> when {
+        Ok(received) { false }
+        Err(code) { code == alert }
+    }
+}
+
+sealRejects result: Result<[UInt8; ~], Int>, alert: Int -> Bool {
+    result -> when {
+        Ok(bytes) { false }
+        Err(code) { code == alert }
+    }
+}
+
+# One server record holding exactly `content` of `contentType`.
+holds records: [record.Inner], index: Int, contentType: UInt8, content: [UInt8] -> Bool {
+    index < (records -> len) -> unless { false -> return }
+    records[index].contentType == contentType and same(records[index].content, content)
+}
+
+ticket longLived: Bool -> [UInt8; ~] {
+    [UInt8(4), 0, 0, 25, 0, 0, 28, 32, 1, 2, 3, 4, 1, 0, 0, 3, 7, 7, 7, 0, 8, 0, 42, 0, 4, 0, 0, 64, 0] => message!
+    longLived -> if {
+        9 => message![5]
+        58 => message![6]
+        129 => message![7]
+    }
+    [UInt8; ~] => result!
+    result! -> append(message!)
+    result!
+}
+
+keyUpdate value: UInt8 -> [UInt8; ~] {
+    [UInt8(24), 0, 0, 1, 0] => message!
+    value => message![4]
+    [UInt8; ~] => result!
+    result! -> append(message!)
+    result!
+}
+
+ok: -> [UInt8; ~] {
+    [UInt8; ~] => bytes!
+    bytes! -> append([111, 107])
+    bytes!
+}
+
+hi: -> [UInt8; ~] {
+    [UInt8; ~] => bytes!
+    bytes! -> append([104, 105])
+    bytes!
+}
+
+ticketThenData group: share.Group, suite: record.Suite -> Result<Bool, Int> uses Random {
+    establish(group, suite)? => peer!
+    ticket(false) => valid
+    peer! -> toClient(22, valid)? => first
+    peer! -> toClient(23, ok())? => second
+    peer!.session -> seal(hi())? => outbound
+    peer! -> fromClient(outbound)? => records
+    Result<Bool, Int>.Ok(isControl(first) and isData(second, ok()) and (records -> len) == 1 and holds(records, 0, 23, hi()))
+}
+
+fragmentedTicket group: share.Group, suite: record.Suite -> Result<Bool, Int> uses Random {
+    establish(group, suite)? => peer!
+    ticket(false) => valid
+    part(valid, 0, 10) => head
+    part(valid, 10, valid -> len) => tail
+    peer! -> toClient(22, head)? => first
+    peer! -> toClient(22, tail)? => second
+    peer! -> toClient(23, ok())? => third
+    Result<Bool, Int>.Ok(isControl(first) and isControl(second) and isData(third, ok()))
+}
+
+serverUpdate group: share.Group, suite: record.Suite -> Result<Bool, Int> uses Random {
+    establish(group, suite)? => peer!
+    keyUpdate(0) => update
+    peer! -> toClient(22, update)? => first
+    peer!.writer -> rekey
+    peer! -> toClient(23, ok())? => second
+    peer!.session -> seal(hi())? => outbound
+    peer! -> fromClient(outbound)? => records
+    Result<Bool, Int>.Ok(isControl(first) and isData(second, ok()) and (records -> len) == 1 and holds(records, 0, 23, hi()))
+}
+
+requestedUpdate group: share.Group, suite: record.Suite -> Result<Bool, Int> uses Random {
+    establish(group, suite)? => peer!
+    keyUpdate(1) => update
+    peer! -> toClient(22, update)? => first
+    peer!.writer -> rekey
+    peer! -> toClient(23, ok())? => second
+    peer!.session -> seal(hi())? => outbound
+    peer! -> fromClient(outbound)? => records
+    keyUpdate(0) => answer
+    peer!.session -> seal(ok())? => later
+    peer! -> fromClient(later)? => after
+    isControl(first) and isData(second, ok()) => received
+    (records -> len) == 2 and holds(records, 0, 22, answer) and holds(records, 1, 23, hi()) => answered
+    Result<Bool, Int>.Ok(received and answered and (after -> len) == 1 and holds(after, 0, 23, ok()))
+}
+
+clientUpdate group: share.Group, suite: record.Suite -> Result<Bool, Int> uses Random {
+    establish(group, suite)? => peer!
+    peer!.session -> update(true)? => outbound
+    peer! -> fromClient(outbound)? => records
+    keyUpdate(1) => request
+    peer!.session -> seal(hi())? => later
+    peer! -> fromClient(later)? => after
+    Result<Bool, Int>.Ok((records -> len) == 1 and holds(records, 0, 22, request) and holds(after, 0, 23, hi()))
+}
+
+closure group: share.Group, suite: record.Suite -> Result<Bool, Int> uses Random {
+    establish(group, suite)? => peer!
+    peer! -> toClient(23, ok())? => first
+    peer!.session -> peerClosed => early
+    peer! -> toClient(21, [1, 0])? => closed
+    peer!.session -> peerClosed => ended
+    peer! -> toClient(23, ok())? => ignored
+    peer!.session -> seal(hi())? => halfClosed
+    peer! -> fromClient(halfClosed)? => data
+    peer!.session -> close? => notify
+    peer! -> fromClient(notify)? => alert
+    peer!.session -> seal(hi()) => refused
+    isData(first, ok()) and not early and isClosed(closed) and ended and isClosed(ignored) => reading
+    holds(data, 0, 23, hi()) and holds(alert, 0, 21, [1, 0]) and sealRejects(refused, 80) => writing
+    Result<Bool, Int>.Ok(reading and writing)
+}
+
+userCanceled group: share.Group, suite: record.Suite -> Result<Bool, Int> uses Random {
+    establish(group, suite)? => peer!
+    peer! -> toClient(21, [1, 90])? => first
+    peer! -> toClient(23, ok())? => second
+    Result<Bool, Int>.Ok(isControl(first) and isData(second, ok()) and not (peer!.session -> peerClosed))
+}
+
+oversizedSeal group: share.Group, suite: record.Suite -> Result<Bool, Int> uses Random {
+    establish(group, suite)? => peer!
+    [UInt8(0); 16_385] => large
+    peer!.session -> seal(large) => refused
+    peer!.session -> seal(hi())? => outbound
+    peer! -> fromClient(outbound)? => records
+    Result<Bool, Int>.Ok(sealRejects(refused, 22) and holds(records, 0, 23, hi()))
+}
+
+# Faults: 1 KeyUpdate with a following message, 2 interleaved data,
+# 3 KeyUpdate value, 4 KeyUpdate length, 5 ticket lifetime,
+# 6 CertificateRequest, 7 fatal alert, 8 tampered record, 9 stale key.
+reject group: share.Group, suite: record.Suite, fault: Int -> Result<Int, Int> uses Random {
+    establish(group, suite)? => peer!
+    [UInt8; ~] => content!
+    UInt8(22) => contentType!
+    fault == 1 -> if {
+        keyUpdate(0) => update
+        content! -> append(update)
+        ticket(false) => valid
+        content! -> append(valid)
+    }
+    fault == 2 -> if {
+        ticket(false) => valid
+        part(valid, 0, 6) => head
+        peer! -> toClient(22, head)? => partial
+        isControl(partial) -> unless { Result<Int, Int>.Ok(996) -> return }
+        content! -> append(ok())
+        23 => contentType!
+    }
+    fault == 3 -> if {
+        keyUpdate(2) => update
+        content! -> append(update)
+    }
+    fault == 4 -> if { content! -> append([24, 0, 0, 2, 0, 0]) }
+    fault == 5 -> if {
+        ticket(true) => invalid
+        content! -> append(invalid)
+    }
+    fault == 6 -> if { content! -> append([13, 0, 0, 1, 0]) }
+    fault == 7 -> if {
+        content! -> append([2, 40])
+        21 => contentType!
+    }
+    fault == 8 -> if {
+        peer!.writer -> seal(23, ok())? => wire!
+        255 - wire![7] => wire![7]
+        part(wire!, 0, 5) => header
+        part(wire!, 5, wire! -> len) => body
+        peer!.session -> open(header, body) => tampered
+        tampered -> when {
+            Ok(received) { Result<Int, Int>.Ok(995) -> return }
+            Err(alert) {}
+        }
+        content! -> append(ok())
+        23 => contentType!
+    }
+    fault == 9 -> if {
+        keyUpdate(0) => update
+        peer! -> toClient(22, update)? => first
+        isControl(first) -> unless { Result<Int, Int>.Ok(996) -> return }
+        content! -> append(ok())
+        23 => contentType!
+    }
+    peer! -> toClient(contentType!, content!) => result
+    result -> when {
+        Ok(received) { Result<Int, Int>.Ok(0) -> return }
+        Err(alert) { alert }
+    } => outcome
+    # Every error is terminal: a valid record and sealing both fail again.
+    peer! -> toClient(23, ok()) => again
+    peer!.session -> seal(hi()) => blocked
+    peer!.session -> peerAlert -> when {
+        Some(alert) { alert == outcome and fault == 7 }
+        None { fault != 7 }
+    } => consistent
+    rejects(again, outcome) and sealRejects(blocked, outcome) and consistent
+        -> unless { Result<Int, Int>.Ok(994) -> return }
+    Result<Int, Int>.Ok(outcome)
+}
+
+check result: Result<Bool, Int>, label: Text -> Unit uses Console {
+    result -> when {
+        Ok(passed) { passed -> show(label) }
+        Err(alert) {
+            "$label setup alert $alert" -> println
+            false -> show(label)
+        }
+    }
+}
+
+expect group: share.Group, suite: record.Suite, fault: Int, expected: Int, label: Text -> Unit uses Random, Console {
+    reject(group, suite, fault) -> when {
+        Ok(outcome) {
+            outcome == expected -> unless { "$label outcome $outcome" -> println }
+            (outcome == expected) -> show(label)
+        }
+        Err(alert) {
+            "$label setup alert $alert" -> println
+            false -> show(label)
+        }
+    }
+}
+
+main {
+    share.Group.X25519 => x25519
+    record.Suite.Aes128GcmSha256 => aes
+    ticketThenData(x25519, aes) -> check("discard NewSessionTicket before application data")
+    fragmentedTicket(x25519, aes) -> check("reassemble NewSessionTicket across records")
+    serverUpdate(x25519, aes) -> check("follow server KeyUpdate with AES-128")
+    serverUpdate(share.Group.P256, record.Suite.Aes256GcmSha384) -> check("follow server KeyUpdate with AES-256 SHA-384")
+    serverUpdate(x25519, record.Suite.ChaCha20Poly1305Sha256) -> check("follow server KeyUpdate with ChaCha20")
+    requestedUpdate(x25519, aes) -> check("answer update_requested before the next data")
+    requestedUpdate(share.Group.P256, record.Suite.Aes256GcmSha384) -> check("answer update_requested with SHA-384")
+    clientUpdate(x25519, aes) -> check("send client KeyUpdate and switch write keys")
+    closure(x25519, aes) -> check("close_notify ends reading and keeps writing open")
+    userCanceled(x25519, aes) -> check("user_canceled alert is not fatal")
+    oversizedSeal(x25519, aes) -> check("refuse oversized data without failing the session")
+    expect(x25519, aes, 1, 10, "reject a message after KeyUpdate in one record")
+    expect(x25519, aes, 2, 10, "reject data inside a fragmented handshake message")
+    expect(x25519, aes, 3, 47, "reject invalid KeyUpdate value")
+    expect(x25519, aes, 4, 50, "reject malformed KeyUpdate length")
+    expect(x25519, aes, 5, 47, "reject ticket lifetime over seven days")
+    expect(x25519, aes, 6, 10, "reject post-handshake CertificateRequest")
+    expect(x25519, aes, 7, 40, "surface fatal alert and stay failed")
+    expect(x25519, aes, 8, 20, "fail permanently after a tampered record")
+    expect(x25519, aes, 9, 20, "reject records under the replaced server key")
+}

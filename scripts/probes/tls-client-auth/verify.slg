@@ -323,8 +323,13 @@ handshake group: share.Group, suite: record.Suite, fault: Int, chunk: Int -> Res
     part(inbound, 0, 5) => inboundHeader
     part(inbound, 5, inbound -> len) => inboundBody
     session! -> open(inboundHeader, inboundBody)? => response
+    response -> when {
+        Data(bytes) { same(bytes, answer) }
+        Control { false }
+        Closed { false }
+    } => answered
     negotiated and flightMatches and request.contentType == 23 and same(request.content, greeting)
-        and same(response, answer) => verified
+        and answered => verified
     verified -> unless { Result<Int, Int>.Ok(994) -> return }
     Result<Int, Int>.Ok(0)
 }

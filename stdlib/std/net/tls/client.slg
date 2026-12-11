@@ -47,7 +47,19 @@ public struct ServerFlight {
 public struct Session {
     reader: record.Protection
     writer: record.Protection
+    messages: framing.Inbox
+    respond: Bool
+    closing: Bool
+    ended: Bool
+    alert: Int
     failure: Int
+}
+
+# What one opened server record means for the application.
+public enum Received {
+    Data([UInt8; ~])
+    Control
+    Closed
 }
 
 public struct Established {
@@ -134,6 +146,28 @@ offeredSchemes offer: hello.ClientHello -> [UInt16; ~] {
     schemes!
 }
 
+# Validates a NewSessionTicket body. The client does not resume sessions,
+# so a valid ticket is discarded.
+checkTicket body: [UInt8] -> Result<Unit, Int> {
+    body -> len => size
+    size >= 9 -> unless { Result<Unit, Int>.Err(50) -> return }
+    Int(body[0]) * 16_777_216 + Int(body[1]) * 65_536 + Int(body[2]) * 256 + Int(body[3]) => lifetime
+    lifetime <= 604_800 -> unless { Result<Unit, Int>.Err(47) -> return }
+    9 + Int(body[8]) => ticketAt
+    size >= ticketAt + 2 -> unless { Result<Unit, Int>.Err(50) -> return }
+    Int(body[ticketAt]) * 256 + Int(body[ticketAt + 1]) => ticketLength
+    ticketLength >= 1 -> unless { Result<Unit, Int>.Err(50) -> return }
+    ticketAt + 2 + ticketLength => extensionsAt
+    size >= extensionsAt -> unless { Result<Unit, Int>.Err(50) -> return }
+    hello.decodeExtensions(body, extensionsAt, size)? => extensions
+    0 => index!
+    index! < (extensions -> len) -> while {
+        extensions[index!].kind == 42 and (extensions[index!].data -> len) != 4
+            -> if { Result<Unit, Int>.Err(50) -> return }
+        index! + 1 => index!
+    }
+    Result<Unit, Int>.Ok
+}
 impl Offer {
     public message: self -> Result<[UInt8; ~], Int> {
         self.hello -> encode? => body
@@ -367,34 +401,147 @@ impl ServerFlight {
         Result<Established, Int>.Ok(Established {
             records: records
             protocol: self.protocol
-            session: Session { reader: reader, writer: writer, failure: 0 }
+            session: Session {
+                reader: reader
+                writer: writer
+                messages: self.messages
+                respond: false
+                closing: false
+                ended: false
+                alert: -1
+                failure: 0
+            }
         })
     }
 }
 
 impl Session {
-    # Seals application data into one record of at most 16,384 bytes.
-    public seal: mut self, data: [UInt8] -> Result<[UInt8; ~], Int> {
-        self.failure == 0 -> unless { Result<[UInt8; ~], Int>.Err(self.failure) -> return }
-        self.writer -> seal(23, data)
+    # The alert description the server sent, if any.
+    public peerAlert: self -> Option<Int> {
+        self.alert >= 0 -> if { Option<Int>.Some(self.alert) } else { Option<Int>.None }
     }
 
-    # Opens one server record and returns its application data. A record
-    # error or any other content type is terminal.
-    public open: mut self, header: [UInt8], payload: [UInt8] -> Result<[UInt8; ~], Int> {
-        self.failure == 0 -> unless { Result<[UInt8; ~], Int>.Err(self.failure) -> return }
-        self.reader -> open(header, payload) -> when {
-            Ok(inner) {
-                inner.contentType == 23 -> unless {
-                    10 => self.failure
-                    Result<[UInt8; ~], Int>.Err(10) -> return
-                }
-                Result<[UInt8; ~], Int>.Ok(inner.content)
-            }
+    # True once the server's close_notify arrived. A transport that ends
+    # before then was truncated.
+    public peerClosed: self -> Bool => self.ended
+
+    writable: self -> Result<Unit, Int> {
+        self.alert < 0 -> unless { Result<Unit, Int>.Err(self.alert) -> return }
+        self.failure == 0 -> unless { Result<Unit, Int>.Err(self.failure) -> return }
+        self.closing -> if { Result<Unit, Int>.Err(80) -> return }
+        Result<Unit, Int>.Ok
+    }
+
+    sealRecord: mut self, contentType: UInt8, content: [UInt8] -> Result<[UInt8; ~], Int> {
+        self.writer -> seal(contentType, content) -> when {
+            Ok(records) { Result<[UInt8; ~], Int>.Ok(records) }
             Err(alert) {
                 alert => self.failure
                 Result<[UInt8; ~], Int>.Err(alert)
             }
         }
+    }
+
+    sealUpdate: mut self, request: Bool -> Result<[UInt8; ~], Int> {
+        [UInt8(0)] => body!
+        request -> if { 1 => body![0] }
+        UInt8(24) -> framing.encodeHandshake(body!)? => message
+        self -> sealRecord(22, message)? => sealed
+        self.writer -> rekey
+        false => self.respond
+        Result<[UInt8; ~], Int>.Ok(sealed)
+    }
+
+    # Seals application data into one record of at most 16,384 bytes. A
+    # KeyUpdate that the server requested precedes it in the returned bytes.
+    # Oversized data fails without changing the session; other errors are
+    # terminal.
+    public seal: mut self, data: [UInt8] -> Result<[UInt8; ~], Int> {
+        self -> writable?
+        (data -> len) <= 16_384 -> unless { Result<[UInt8; ~], Int>.Err(22) -> return }
+        [UInt8; ~] => output!
+        self.respond -> if {
+            self -> sealUpdate(false)? => update
+            output! -> append(update)
+        }
+        self -> sealRecord(23, data)? => sealed
+        output! -> append(sealed)
+        Result<[UInt8; ~], Int>.Ok(output!)
+    }
+
+    # Seals a KeyUpdate and switches to the next client traffic secret. With
+    # `request` the server must answer with a KeyUpdate of its own.
+    public update: mut self, request: Bool -> Result<[UInt8; ~], Int> {
+        self -> writable?
+        self -> sealUpdate(request)
+    }
+
+    # Seals close_notify. Later `seal` and `update` calls fail, while `open`
+    # continues until the server closes.
+    public close: mut self -> Result<[UInt8; ~], Int> {
+        self -> writable?
+        [UInt8(1), 0] => alert
+        self -> sealRecord(21, alert)? => sealed
+        true => self.closing
+        Result<[UInt8; ~], Int>.Ok(sealed)
+    }
+
+    # Opens one server record. Application data returns `Data`; a processed
+    # post-handshake record or user_canceled returns `Control`; close_notify
+    # returns `Closed`, and later records are ignored. Errors are terminal.
+    public open: mut self, header: [UInt8], payload: [UInt8] -> Result<Received, Int> {
+        self.alert < 0 -> unless { Result<Received, Int>.Err(self.alert) -> return }
+        self.failure == 0 -> unless { Result<Received, Int>.Err(self.failure) -> return }
+        self.ended -> if { Result<Received, Int>.Ok(Received.Closed) -> return }
+        self -> receive(header, payload) -> when {
+            Ok(received) { Result<Received, Int>.Ok(received) }
+            Err(alert) {
+                self.alert < 0 -> if { alert => self.failure }
+                Result<Received, Int>.Err(alert)
+            }
+        }
+    }
+
+    receive: mut self, header: [UInt8], payload: [UInt8] -> Result<Received, Int> {
+        self.reader -> open(header, payload)? => inner
+        inner.contentType == 22 -> if {
+            self.messages -> push(inner.content)?
+            true => reading!
+            reading! -> while {
+                self.messages -> take? -> when {
+                    Pending { false => reading! }
+                    Ready(frame) { self -> accept(frame)? }
+                }
+            }
+            Result<Received, Int>.Ok(Received.Control) -> return
+        }
+        # Handshake messages are not interleaved with other content types.
+        (self.messages -> buffered) == 0 -> unless { Result<Received, Int>.Err(10) -> return }
+        inner.contentType == 21 -> if {
+            (inner.content -> len) == 2 -> unless { Result<Received, Int>.Err(50) -> return }
+            Int(inner.content[1]) => description
+            description == 0 -> if {
+                true => self.ended
+                Result<Received, Int>.Ok(Received.Closed) -> return
+            }
+            description == 90 -> if { Result<Received, Int>.Ok(Received.Control) -> return }
+            description => self.alert
+            Result<Received, Int>.Err(description) -> return
+        }
+        Result<Received, Int>.Ok(Received.Data(inner.content))
+    }
+
+    # NewSessionTicket and KeyUpdate are the only post-handshake messages; the
+    # offer did not enable post-handshake client authentication.
+    accept: mut self, frame: framing.Frame -> Result<Unit, Int> {
+        frame.kind == 4 -> if { checkTicket(frame.body) -> return }
+        frame.kind == 24 -> unless { Result<Unit, Int>.Err(10) -> return }
+        (frame.body -> len) == 1 -> unless { Result<Unit, Int>.Err(50) -> return }
+        frame.body[0] <= 1 -> unless { Result<Unit, Int>.Err(47) -> return }
+        # A key change must end the record that carries it.
+        (self.messages -> buffered) == 0 -> unless { Result<Unit, Int>.Err(10) -> return }
+        self.reader -> rekey
+        frame.body[0] == 1 -> if { true => self.respond }
+        Result<Unit, Int>.Ok
     }
 }

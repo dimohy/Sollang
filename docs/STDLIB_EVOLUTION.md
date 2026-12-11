@@ -304,8 +304,10 @@ can now send its generated offer to a transport and derive handshake keys
 after an ordinary ServerHello or one HelloRetryRequest. It authenticates the
 server flight against a caller trust store and host name, answers a
 CertificateRequest with an empty Certificate, verifies server Finished and
-derives application traffic keys. Post-handshake messages, closure and the
-TCP stream adapter remain.
+derives application traffic keys. The client session validates and discards
+NewSessionTicket, follows and answers KeyUpdate, sends its own KeyUpdate,
+handles close_notify as a half-close and treats other alerts as fatal. The
+TCP stream adapter remains.
 
 P2 text data and paths status refinement: `std.text.glob.Pattern` now provides
 a pure, bounded, case-sensitive whole-text wildcard matcher over borrowed UTF-8.
