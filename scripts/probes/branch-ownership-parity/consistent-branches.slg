@@ -1,0 +1,181 @@
+struct Holder {
+    public values: [Int; ~]
+}
+
+struct Boxed {
+    public value: box Int
+}
+
+take boxed: move box Int -> Int {
+    2
+}
+
+takeValues values: move [Int; ~] -> Int {
+    values -> len
+}
+
+consume boxed: move box Int -> async Int {
+    5
+}
+
+offer seed: Int -> Result<Int, Int> {
+    seed < 0 -> if { Result<Int, Int>.Err(seed) -> return }
+    Result<Int, Int>.Ok(seed)
+}
+
+# A literal that captures the whole owner consumes it like a move call.
+holderOrTaken flag: Bool -> Int {
+    [1, 2, 3; ~] => owned
+    flag -> if {
+        Holder { values: owned } => holder
+        holder.values -> len
+    } else {
+        owned -> takeValues
+    }
+}
+
+boxedOrTaken flag: Bool -> async Int {
+    box 7 => owned
+    consume(box 5) => first
+    first -> await => ready
+    flag -> if {
+        Boxed { value: owned } => holder
+        ready + 10
+    } else {
+        owned -> take
+    }
+}
+
+fixedOrTaken flag: Bool -> Int {
+    box 1 => owned
+    flag -> if {
+        [owned] => items
+        20
+    } else {
+        owned -> take
+    }
+}
+
+nestedEveryPath seed: Int -> async Int {
+    box 1 => owned
+    consume(box 5) => first
+    first -> await => ready
+    seed > 0 -> if {
+        seed > 5 -> if {
+            owned -> take
+        } else {
+            owned -> take => taken
+            ready + taken
+        }
+    } else {
+        owned -> take => other
+        30 + other
+    }
+}
+
+# Match arms reconcile an owner consumed by only some of them.
+matchOneArm seed: Int -> Int {
+    box 1 => owned
+    offer(seed) -> when {
+        Ok(v) { owned -> take }
+        Err(e) { 40 }
+    }
+}
+
+matchArmsInsideIf seed: Int -> Int {
+    box 1 => owned
+    seed > 0 -> if {
+        offer(seed - 3) -> when {
+            Ok(v) { owned -> take }
+            Err(e) {
+                owned -> take => lost
+                50 + lost
+            }
+        }
+    } else {
+        owned -> take => other
+        60 + other
+    }
+}
+
+ifInsideMatchArm seed: Int -> Int {
+    box 1 => owned
+    offer(seed) -> when {
+        Ok(v) {
+            v > 5 -> if {
+                owned -> take
+            } else {
+                owned -> take => taken
+                70 + taken
+            }
+        }
+        Err(e) { 80 }
+    }
+}
+
+# A terminating path does not reach the join.
+terminatingOuterPath seed: Int -> Int {
+    box 1 => owned
+    seed > 0 -> if {
+        seed > 5 -> if { owned -> take => a } else { owned -> take => b }
+        90 -> return
+    } else { }
+    100
+}
+
+# An array literal in one arm consumes the owner on that arm only.
+matchFixedArrayArm seed: Int -> Int {
+    box 1 => owned
+    offer(seed) -> when {
+        Ok(v) {
+            [owned] => items
+            110 + (items -> len)
+        }
+        Err(e) { 120 }
+    }
+}
+
+matchGrowableArrayArm seed: Int -> Int {
+    box 1 => owned
+    box 2 => other
+    offer(seed) -> when {
+        Ok(v) {
+            [owned, other; ~] => items!
+            v > 5 -> if { items! -> push(box 3) }
+            130 + (items! -> len)
+        }
+        Err(e) { 140 }
+    }
+}
+
+main {
+    holderOrTaken(true) -> println
+    holderOrTaken(false) -> println
+    boxedOrTaken(true) => boxedPending
+    boxedPending -> await -> println
+    boxedOrTaken(false) => takenPending
+    takenPending -> await -> println
+    fixedOrTaken(true) -> println
+    fixedOrTaken(false) -> println
+    nestedEveryPath(9) => nestedHigh
+    nestedHigh -> await -> println
+    nestedEveryPath(1) => nestedLow
+    nestedLow -> await -> println
+    nestedEveryPath(0) => nestedElse
+    nestedElse -> await -> println
+    matchOneArm(1) -> println
+    matchOneArm(-1) -> println
+    matchArmsInsideIf(4) -> println
+    matchArmsInsideIf(1) -> println
+    matchArmsInsideIf(0) -> println
+    ifInsideMatchArm(9) -> println
+    ifInsideMatchArm(1) -> println
+    ifInsideMatchArm(-1) -> println
+    terminatingOuterPath(1) -> println
+    terminatingOuterPath(0) -> println
+    matchFixedArrayArm(1) -> println
+    matchFixedArrayArm(-1) -> println
+    matchGrowableArrayArm(1) -> println
+    matchGrowableArrayArm(9) -> println
+    matchGrowableArrayArm(-1) -> println
+}

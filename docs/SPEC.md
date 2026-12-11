@@ -5200,6 +5200,15 @@ Container rules:
   subject remains a move on every continuing arm; returning arms contribute no
   ownership state to the continuation. Mixed ownership is diagnosed during
   semantic analysis at the containing control expression.
+  A struct, product, enum or array literal that captures a whole named owner,
+  including an untyped array literal such as `[owned]`, consumes that owner
+  like a `move` input. An `if` or `when` must consume an owner declared before
+  it on every continuing branch or on none of them, and this rule also applies
+  through nested `if` and `when` expressions and inside enum-match arms. The
+  diagnostic names the outermost mixed `if` around the consuming path, or the
+  innermost mixed `when` when that path has no mixed `if`. An enum match itself
+  may consume an outer owner on only some arms; the owner is released exactly
+  once, by the consuming arm's transfer or by cleanup on the other arms.
 - Storing a value in an array element, struct field, or collection consumes the
   source binding only when its canonical type recursively owns storage or a
   unique resource. An imported struct containing only copyable fields remains
