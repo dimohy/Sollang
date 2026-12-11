@@ -1,0 +1,240 @@
+zeros: -> [UInt8; 4] => [0; 4]
+
+fresh seed: Int -> [UInt8; 4] {
+    zeros() => out!
+    0 => i!
+    i! < 4 -> while {
+        UInt8(seed + i!) => out![i!]
+        i! + 1 => i!
+    }
+    out!
+}
+
+make seed: Int -> Result<[UInt8; 4], Int> {
+    seed < 0 -> if { Result<[UInt8; 4], Int>.Err(seed) -> return }
+    Result<[UInt8; 4], Int>.Ok(fresh(seed))
+}
+
+sum data: [UInt8] -> Int {
+    0 => total!
+    0 => i!
+    i! < (data -> len) -> while {
+        total! + Int(data[i!]) => total!
+        i! + 1 => i!
+    }
+    total!
+}
+
+check fail: Bool -> Result<Unit, Int> {
+    fail -> if { Result<Unit, Int>.Err(7) -> return }
+    Result<Unit, Int>.Ok
+}
+
+payloadArm seed: Int -> Int {
+    make(seed) -> when {
+        Ok(value) { value }
+        Err(code) { zeros() }
+    } => picked
+    sum(picked)
+}
+
+tempArm seed: Int -> Int {
+    make(seed) -> when {
+        Ok(value) { fresh(Int(value[0]) + 1) }
+        Err(code) { fresh(0 - code) }
+    } => picked
+    sum(picked)
+}
+
+innerArm seed: Int -> Int {
+    make(seed) -> when {
+        Ok(value) {
+            fresh(Int(value[1])) => inner
+            inner
+        }
+        Err(code) { zeros() }
+    } => picked
+    sum(picked)
+}
+
+outerArm seed: Int -> Int {
+    fresh(9) => outer
+    make(seed) -> when {
+        Ok(value) { outer }
+        Err(code) { outer }
+    } => picked
+    sum(picked) + sum(outer)
+}
+
+literalPick seed: Int -> [UInt8; 4] {
+    make(seed) -> when {
+        Ok(value) { [UInt8(1), 2, 3, 4] }
+        Err(code) { [UInt8(5), 6, 7, 8] }
+    }
+}
+
+literalArm seed: Int -> Int {
+    literalPick(seed) => picked
+    sum(picked)
+}
+
+returnArm seed: Int -> [UInt8; 4] {
+    make(seed) -> when {
+        Ok(value) { value }
+        Err(code) { zeros() }
+    }
+}
+
+mutableArm seed: Int -> Int {
+    make(seed) -> when {
+        Ok(value) { value }
+        Err(code) { zeros() }
+    } => picked!
+    40 => picked![0]
+    sum(picked!)
+}
+
+questionArm seed: Int, fail: Bool -> Result<Int, Int> {
+    make(seed) -> when {
+        Ok(value) { value }
+        Err(code) { Result<Int, Int>.Err(code) -> return }
+    } => picked
+    check(fail)?
+    Result<Int, Int>.Ok(sum(picked))
+}
+
+mutableInnerArm seed: Int -> Int {
+    make(seed) -> when {
+        Ok(value) {
+            fresh(Int(value[2])) => inner!
+            7 => inner![0]
+            inner!
+        }
+        Err(code) { zeros() }
+    } => picked
+    sum(picked)
+}
+
+argumentArm seed: Int -> Int {
+    sum(make(seed) -> when {
+        Ok(value) { value }
+        Err(code) { zeros() }
+    })
+}
+
+ifControl flag: Bool -> Int {
+    flag -> if { fresh(1) } else { fresh(2) } => picked
+    sum(picked)
+}
+
+whenControl stage: Int -> Int {
+    stage -> when {
+        == 0 { fresh(3) }
+        else { fresh(4) }
+    } => picked
+    sum(picked)
+}
+
+whenOuter stage: Int -> Int {
+    fresh(5) => outer
+    stage -> when {
+        == 0 { outer }
+        else { fresh(6) }
+    } => picked
+    sum(picked) + sum(outer)
+}
+
+whenLocal stage: Int -> Int {
+    stage -> when {
+        == 0 {
+            fresh(7) => local
+            local
+        }
+        else {
+            zeros() => local!
+            9 => local![0]
+            local!
+        }
+    } => picked
+    sum(picked)
+}
+
+conditionWhen stage: Int -> Int {
+    fresh(2) => outer
+    when {
+        stage == 0 { fresh(1) }
+        stage == 1 { outer }
+        else {
+            fresh(3) => local
+            local
+        }
+    } => picked
+    sum(picked) + sum(outer)
+}
+
+ifArgument flag: Bool -> Int {
+    fresh(8) => outer
+    sum(flag -> if { fresh(1) } else { outer }) + sum(outer)
+}
+
+whenArgument stage: Int -> Int => sum(stage -> when { == 0 { fresh(2) } else { zeros() } })
+
+reportValue label: Text, result: Result<Int, Int> -> Unit uses Console {
+    result -> when {
+        Ok(value) { "$label ok $value" -> println }
+        Err(code) { "$label err $code" -> println }
+    }
+}
+
+main {
+    payloadArm(1) => payload
+    "payload $payload" -> println
+    payloadArm(-2) => payloadErr
+    "payload err $payloadErr" -> println
+    tempArm(1) => temp
+    "temp $temp" -> println
+    tempArm(-2) => tempErr
+    "temp err $tempErr" -> println
+    innerArm(3) => inner
+    "inner $inner" -> println
+    outerArm(1) => outer
+    "outer $outer" -> println
+    outerArm(-1) => outerErr
+    "outer err $outerErr" -> println
+    literalArm(1) => literal
+    "literal $literal" -> println
+    literalArm(-1) => literalErr
+    "literal err $literalErr" -> println
+    returnArm(5) => returned
+    sum(returned) => returnedSum
+    "return $returnedSum" -> println
+    mutableArm(2) => mutable
+    "mutable $mutable" -> println
+    reportValue("question pass", questionArm(1, false))
+    reportValue("question fail", questionArm(1, true))
+    reportValue("question err", questionArm(-3, false))
+    ifControl(true) => ifTrue
+    "if $ifTrue" -> println
+    mutableInnerArm(4) => mutableInner
+    "mutable inner $mutableInner" -> println
+    argumentArm(6) => argument
+    "argument $argument" -> println
+    whenControl(1) => whenElse
+    "when $whenElse" -> println
+    whenOuter(0) => whenOuterAlias
+    whenOuter(1) => whenOuterFresh
+    "when outer $whenOuterAlias $whenOuterFresh" -> println
+    whenLocal(0) => whenLocalFresh
+    whenLocal(1) => whenLocalMutable
+    "when local $whenLocalFresh $whenLocalMutable" -> println
+    conditionWhen(0) => conditionFresh
+    conditionWhen(1) => conditionOuter
+    conditionWhen(2) => conditionLocal
+    "condition when $conditionFresh $conditionOuter $conditionLocal" -> println
+    ifArgument(true) => ifArgumentFresh
+    ifArgument(false) => ifArgumentOuter
+    "if argument $ifArgumentFresh $ifArgumentOuter" -> println
+    whenArgument(0) => whenArgumentFresh
+    whenArgument(1) => whenArgumentZero
+    "when argument $whenArgumentFresh $whenArgumentZero" -> println
+}

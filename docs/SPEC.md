@@ -4720,6 +4720,13 @@ When a branch produces a copyable fixed-array value from an outer binding,
 the branch result receives independent backing and the outer binding remains
 available after the join. The same rule applies to copyable fixed-storage
 struct results.
+Each value arm of an `if`, a boolean or subject `when`, and an enum match that
+yields a fixed array gives the joined result exactly one owned backing. An arm
+transfers a fresh or arm-local backing and copies any other storage. A bound
+result keeps that cleanup until transfer or scope exit, and a result passed
+directly as a default-ownership argument is released after the call. A `?`
+exit inside an arm releases the arm's live local bindings and its owned
+pattern payload before the error propagates.
 When an owned enum match binds a fixed-array payload, the bound payload owns
 its backing independently of whether its elements need cleanup. A continuing
 arm releases that backing at scope exit unless it transfers the payload.

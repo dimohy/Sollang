@@ -13,11 +13,6 @@ fixedArrayReturnNeedsPromotion valueIndex: Int, ownerIndex: Int, context: ref em
     valueIndex -> ownedValueSourceIndex(context, state) => sourceIndex
     sourceIndex -> promotedFixedArrayCall(context, state) => backingCall
     backingCall >= 0 -> if { false -> return }
-    # Enum arms materialize fixed storage before their local cleanup edge.
-    # The merged descriptor therefore transfers an already-owned backing.
-    sourceIndex >= 0 and sourceIndex < (context.ir -> len)
-        and context.ir[sourceIndex].kind == 27
-        -> if { false -> return }
     # A binding that copied a parameter or field already owns heap storage.
     sourceIndex >= 0 and sourceIndex < (context.ir -> len)
         and context.ir[sourceIndex].kind == 17
@@ -33,6 +28,11 @@ fixedArrayReturnNeedsPromotion valueIndex: Int, ownerIndex: Int, context: ref em
 emitFixedArrayReturnPromotion valueIndex: Int, ownerIndex: Int, typeId: Int, nameRoot: Int, context: ref emitterContext.EmitContext, state: ref CoreEmitterState -> Bool uses Console, Process {
     valueIndex -> fixedArrayReturnNeedsPromotion(ownerIndex, context, state)
         -> unless { false -> return }
+    valueIndex -> emitFixedArrayStorageCopy(ownerIndex, typeId, nameRoot, context, state)
+    true
+}
+
+emitFixedArrayStorageCopy valueIndex: Int, ownerIndex: Int, typeId: Int, nameRoot: Int, context: ref emitterContext.EmitContext, state: ref CoreEmitterState -> Unit uses Console, Process {
     "  %return_fixed$(nameRoot)_source = extractvalue %sollang.int_slice " -> print
     valueIndex -> writeValue(ownerIndex, context, state)
     ", 0" -> println
@@ -41,7 +41,6 @@ emitFixedArrayReturnPromotion valueIndex: Int, ownerIndex: Int, typeId: Int, nam
     "  call void @llvm.memcpy.p0.p0.i64(ptr %return_fixed$(nameRoot)_data, ptr %return_fixed$(nameRoot)_source, i64 $(context.typeSizes[typeId]), i1 false)" -> println
     "  %return_fixed$(nameRoot)_0 = insertvalue %sollang.int_slice poison, ptr %return_fixed$(nameRoot)_data, 0" -> println
     "  %return_fixed$(nameRoot) = insertvalue %sollang.int_slice %return_fixed$(nameRoot)_0, i64 $(context.types[typeId].length), 1" -> println
-    true
 }
 
 # A borrowed parameter, or a field projection of one, still belongs to the
