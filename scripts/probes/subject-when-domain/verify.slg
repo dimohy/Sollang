@@ -1,0 +1,71 @@
+# A subject when evaluates its subject once in the domain where the when runs.
+# Loop, branch and logical conditions supply that domain; every arm compares
+# against the single read, so a call subject runs its side effect only once.
+tick label: Text, value: Int -> Int uses Console {
+    label -> println
+    value
+}
+
+loopLocal limit: Int -> Int {
+    0 => index!
+    index! < limit and (index! -> when {
+        < 2 => true
+        else => false
+    }) -> while { index! + 1 => index! }
+    index!
+}
+
+loopCall limit: Int -> Int uses Console {
+    0 => index!
+    index! < limit and (tick("loop", index!) -> when {
+        < 2 => true
+        == 2 => true
+        else => false
+    }) -> while { index! + 1 => index! }
+    index!
+}
+
+loopRange limit: Int -> Int {
+    0 => index!
+    index! < limit and (index! -> when {
+        0..<3 => true
+        else => false
+    }) -> while { index! + 1 => index! }
+    index!
+}
+
+branchLocal start: Int -> Text {
+    start => value!
+    value! + 1 => value!
+    value! > 0 and (value! -> when {
+        == 3 => true
+        else => false
+    }) -> if { "three" } else { "other" }
+}
+
+logicalCall enabled: Bool -> Bool uses Console {
+    enabled and (tick("logical", 4) -> when {
+        < 2 => false
+        == 4 => true
+        else => false
+    })
+}
+
+plainCall seed: Int -> Text uses Console {
+    tick("plain", seed) -> when {
+        < 2 => "small"
+        == 5 => "five"
+        else => "large"
+    }
+}
+
+main {
+    loopLocal(5) -> println
+    loopCall(5) -> println
+    loopRange(5) -> println
+    branchLocal(2) -> println
+    branchLocal(4) -> println
+    logicalCall(false) -> println
+    logicalCall(true) -> println
+    plainCall(5) -> println
+}

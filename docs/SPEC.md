@@ -6791,7 +6791,8 @@ score -> when {
 
 This form is equivalent to the full-condition form for ordered integer
 comparisons, but the subject expression is evaluated once before the branch
-chain. Every signed, unsigned, pointer-sized, and code-point integer subject is
+chain, including when the `when` itself is part of a loop, branch, or
+short-circuit condition. Every signed, unsigned, pointer-sized, and code-point integer subject is
 supported. Numeric literal arm operands are contextually typed from the
 subject; nonliteral operands must have the same integer type. The current
 shorthand supports `==`, `!=`, `<`, `<=`, `>`, and `>=`.

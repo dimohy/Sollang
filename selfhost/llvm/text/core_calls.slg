@@ -3484,17 +3484,10 @@ writeComparisonOperandValue valueIndex: Int, ownerIndex: Int, whileIndex: Int, c
     context.ir[valueIndex] => value
     # Subject-when arms reuse the value evaluated before their conditions.
     # That value belongs to the outer flow, not to a loop's reload domain.
-    whileIndex >= 0 and whileIndex < (context.ir -> len)
-        and context.ir[whileIndex].kind == 19
-        and context.ir[whileIndex].parent >= 0
+    valueIndex -> isSubjectWhenArmSubject(whileIndex, context)
         -> if {
-            context.ir[whileIndex].parent => subjectControlIndex
-            context.ir[subjectControlIndex].kind == 34
-                and context.ir[subjectControlIndex].operand0 == valueIndex
-                -> if {
-                    subjectControlIndex -> writeSubjectWhenValue(ownerIndex, context, state)
-                    return
-                }
+            context.ir[whileIndex].parent -> writeSubjectWhenValue(state)
+            return
         }
     value -> isUserBlockScope -> if {
         valueIndex -> aggregateValueIndex(context, state) => resultIndex
@@ -3526,22 +3519,18 @@ writeComparisonOperandValue valueIndex: Int, ownerIndex: Int, whileIndex: Int, c
             }
         }
 }
-writeSubjectWhenValue whenIndex: Int, ownerIndex: Int, context: ref emitterContext.EmitContext, state: ref CoreEmitterState -> Unit uses Console, Process {
-    context.ir[whenIndex].operand0 => subjectIndex
-    (context.ir[subjectIndex] -> referenceValueTypeId(context, state)) >= 0
-        -> if { "%when$(whenIndex -> valueNameId(state))_subject_read" -> print } else {
-            subjectIndex -> writeValue(ownerIndex, context, state)
-        }
+writeSubjectWhenValue whenIndex: Int, state: ref CoreEmitterState -> Unit uses Console {
+    "%when$(whenIndex -> valueNameId(state))_subject_read" -> print
 }
 
-writeSubjectWhenOperand whenIndex: Int, ownerIndex: Int, context: ref emitterContext.EmitContext, state: ref CoreEmitterState -> Unit uses Console, Process {
+writeSubjectWhenOperand whenIndex: Int, context: ref emitterContext.EmitContext, state: ref CoreEmitterState -> Unit uses Console, Process {
     context.ir[whenIndex].operand0 => subjectIndex
     context.ir[subjectIndex] -> referenceValueTypeId(context, state) => readTypeId
     readTypeId >= 0 -> if {
         readTypeId -> writeAggregateFieldTypeId(context, state)
-        " " -> print
-        whenIndex -> writeSubjectWhenValue(ownerIndex, context, state)
-    } else { subjectIndex -> writeReadOperand(ownerIndex, context, state) }
+    } else { context.ir[subjectIndex] -> writeIrType(context, state) }
+    " " -> print
+    whenIndex -> writeSubjectWhenValue(state)
 }
 emitComparisonTextProducer textIndex: Int, ownerIndex: Int, context: ref emitterContext.EmitContext, state: ref CoreEmitterState -> Unit uses Console, Process {
     context.ir[textIndex] => textNode
