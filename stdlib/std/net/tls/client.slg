@@ -1,6 +1,8 @@
 namespace std.net.tls.client
 
 import std.crypto.random as random
+import std.crypto.x509 as x509
+import std.net.tls.auth as auth
 import std.net.tls.framing as framing
 import std.net.tls.hello as hello
 import std.net.tls.key_share as share
@@ -18,14 +20,45 @@ public struct RetriedOffer {
     prefix: [UInt8; ~]
 }
 
+# The caller's server authentication policy for one handshake.
+public struct Verifier {
+    public trust: x509.TrustStore
+    public host: Text
+    public unixSeconds: Int
+}
+
+# Stages: 0 EncryptedExtensions, 1 CertificateRequest or Certificate,
+# 2 CertificateVerify, 3 Finished, 4 complete.
 public struct ServerFlight {
     offer: hello.ClientHello
     suite: record.Suite
     transcript: [UInt8; ~]
     secrets: keys.HandshakeSecrets
     reader: record.Protection
+    messages: framing.Inbox
+    stage: Int
+    requested: Bool
+    identity: Option<auth.ServerIdentity>
+    protocol: Option<[UInt8; ~]>
+    alert: Int
     failure: Int
 }
+
+public struct Session {
+    reader: record.Protection
+    writer: record.Protection
+    failure: Int
+}
+
+public struct Established {
+    public records: [UInt8; ~]
+    public protocol: Option<[UInt8; ~]>
+    public session: Session
+}
+
+maxHandshakeMessage: -> Int => 131_072
+
+maxCertificates: -> Int => 8
 
 freshRandom: -> Result<[UInt8; 32], Int> uses Random {
     random.secure() -> bytes(32) -> when {
@@ -70,6 +103,35 @@ sharedSecret local: move share.Local, peer: [UInt8] -> Result<[UInt8; 32], Int> 
         Ok(secret) { Result<[UInt8; 32], Int>.Ok(secret) }
         Err(error) { Result<[UInt8; 32], Int>.Err(47) }
     }
+}
+
+hasExtension extensions: [hello.Extension], kind: UInt16 -> Bool {
+    0 => index!
+    index! < (extensions -> len) -> while {
+        extensions[index!].kind == kind -> if { true -> return }
+        index! + 1 => index!
+    }
+    false
+}
+
+# The CertificateVerify schemes from the offer's signature_algorithms list.
+offeredSchemes offer: hello.ClientHello -> [UInt16; ~] {
+    [UInt16; ~] => schemes!
+    0 => index!
+    index! < (offer.extensions -> len) -> while {
+        offer.extensions[index!].kind == 13 -> if {
+            2 => offset!
+            offer.extensions[index!].data -> len => size
+            offset! + 1 < size -> while {
+                UInt16(offer.extensions[index!].data[offset!]) => high
+                UInt16(offer.extensions[index!].data[offset! + 1]) => low
+                schemes! -> push(high * 256 + low)
+                offset! + 2 => offset!
+            }
+        }
+        index! + 1 => index!
+    }
+    schemes!
 }
 
 impl Offer {
@@ -126,12 +188,19 @@ impl Offer {
             Err(error) { Result<ServerFlight, Int>.Err(80) -> return }
         } => secrets
         record.protection(selection.suite, secrets.traffic.server)? => reader
+        framing.handshakes(maxHandshakeMessage())? => messages
         Result<ServerFlight, Int>.Ok(ServerFlight {
             offer: self.hello
             suite: selection.suite
             transcript: transcript!
             secrets: secrets
             reader: reader
+            messages: messages
+            stage: 0
+            requested: false
+            identity: Option<auth.ServerIdentity>.None
+            protocol: Option<[UInt8; ~]>.None
+            alert: -1
             failure: 0
         })
     }
@@ -152,11 +221,171 @@ impl RetriedOffer {
 }
 
 impl ServerFlight {
-    public openHandshake: mut self, header: [UInt8], payload: [UInt8] -> Result<[UInt8; ~], Int> {
+    # The alert description the server sent, if any.
+    public peerAlert: self -> Option<Int> {
+        self.alert >= 0 -> if { Option<Int>.Some(self.alert) } else { Option<Int>.None }
+    }
+
+    # Processes one record of the server's encrypted flight. Returns true once
+    # the server Finished has been verified; every error is terminal.
+    public receive: mut self, header: [UInt8], payload: [UInt8], verifier: Verifier -> Result<Bool, Int> {
+        self.alert < 0 -> unless { Result<Bool, Int>.Err(self.alert) -> return }
+        self.failure == 0 -> unless { Result<Bool, Int>.Err(self.failure) -> return }
+        self -> step(header, payload, verifier) -> when {
+            Ok(verified) { Result<Bool, Int>.Ok(verified) }
+            Err(alert) {
+                self.alert < 0 -> if { alert => self.failure }
+                Result<Bool, Int>.Err(alert)
+            }
+        }
+    }
+
+    step: mut self, header: [UInt8], payload: [UInt8], verifier: Verifier -> Result<Bool, Int> {
+        self.stage < 4 -> unless { Result<Bool, Int>.Err(10) -> return }
+        (header -> len) == 5 -> unless { Result<Bool, Int>.Err(50) -> return }
+        header[0] == 20 -> if {
+            # RFC 8446 section 5 drops a compatibility change_cipher_spec.
+            header[1] == 3 and header[2] == 3 and header[3] == 0 and header[4] == 1
+                and (payload -> len) == 1 and payload[0] == 1
+                -> unless { Result<Bool, Int>.Err(10) -> return }
+            Result<Bool, Int>.Ok(false) -> return
+        }
+        header[0] == 23 -> unless { Result<Bool, Int>.Err(10) -> return }
+        self.reader -> open(header, payload)? => inner
+        inner.contentType == 21 -> if {
+            (inner.content -> len) == 2 -> unless { Result<Bool, Int>.Err(50) -> return }
+            Int(inner.content[1]) => self.alert
+            Result<Bool, Int>.Err(self.alert) -> return
+        }
+        inner.contentType == 22 -> unless { Result<Bool, Int>.Err(10) -> return }
+        self.messages -> push(inner.content)?
+        true => reading!
+        reading! -> while {
+            self.messages -> take? -> when {
+                Pending { false => reading! }
+                Ready(frame) { self -> accept(frame, verifier)? }
+            }
+        }
+        # Handshake messages must not span the change to application keys.
+        self.stage == 4 and (self.messages -> buffered) > 0
+            -> if { Result<Bool, Int>.Err(10) -> return }
+        Result<Bool, Int>.Ok(self.stage == 4)
+    }
+
+    accept: mut self, frame: framing.Frame, verifier: Verifier -> Result<Unit, Int> {
+        frame.kind => kind
+        self.stage => stage
+        stage -> when {
+            == 0 {
+                kind == 8 -> unless { Result<Unit, Int>.Err(10) -> return }
+                frame.body -> hello.decodeEncryptedExtensions? => extensions
+                extensions -> validateTcp(self.offer)? => protocol
+                protocol => self.protocol
+                1 => self.stage
+            }
+            == 1 {
+                kind == 13 and not self.requested -> if {
+                    frame.body -> auth.decodeCertificateRequest? => request
+                    (request.requestContext -> len) == 0
+                        -> unless { Result<Unit, Int>.Err(47) -> return }
+                    hasExtension(request.extensions, 13)
+                        -> unless { Result<Unit, Int>.Err(109) -> return }
+                    true => self.requested
+                } else {
+                    kind == 11 -> unless { Result<Unit, Int>.Err(10) -> return }
+                    frame.body -> auth.decodeCertificate(maxCertificates())? => message
+                    (message.entries -> len) >= 1 -> unless { Result<Unit, Int>.Err(50) -> return }
+                    # The offer requested no certificate extensions.
+                    0 => entry!
+                    entry! < (message.entries -> len) -> while {
+                        (message.entries[entry!].extensions -> len) == 0
+                            -> unless { Result<Unit, Int>.Err(110) -> return }
+                        entry! + 1 => entry!
+                    }
+                    message -> verifyServerIdentity(verifier.trust, verifier.host, verifier.unixSeconds)? => identity
+                    Option<auth.ServerIdentity>.Some(identity) => self.identity
+                    2 => self.stage
+                }
+            }
+            == 2 {
+                kind == 15 -> unless { Result<Unit, Int>.Err(10) -> return }
+                frame.body -> auth.decodeCertificateVerify? => message
+                self.transcript -> keys.transcriptHash(self.suite) => hash
+                offeredSchemes(self.offer) => schemes
+                self.identity -> when {
+                    Some(identity) { identity -> verifySignature(message, schemes, self.suite, hash)? }
+                    None { Result<Unit, Int>.Err(80) -> return }
+                }
+                3 => self.stage
+            }
+            == 3 {
+                kind == 20 -> unless { Result<Unit, Int>.Err(10) -> return }
+                self.transcript -> keys.transcriptHash(self.suite) => hash
+                self.secrets.traffic.server -> keys.verifyFinished(self.suite, hash, frame.body) -> when {
+                    Ok {}
+                    Err(error) { Result<Unit, Int>.Err(51) -> return }
+                }
+                4 => self.stage
+            }
+            else { Result<Unit, Int>.Err(10) -> return }
+        }
+        self.transcript -> append(frame.header)
+        self.transcript -> append(frame.body)
+        Result<Unit, Int>.Ok
+    }
+
+    # Consumes a verified flight. Returns the client's final handshake record,
+    # the negotiated ALPN protocol and the application traffic session.
+    public complete: move self -> Result<Established, Int> {
+        self.stage == 4 and self.failure == 0 and self.alert < 0
+            -> unless { Result<Established, Int>.Err(80) -> return }
+        self.transcript => transcript!
+        transcript! -> keys.transcriptHash(self.suite) => serverFinishedHash
+        [UInt8; ~] => flight!
+        self.requested -> if {
+            auth.CertificateMessage { requestContext: [UInt8; ~], entries: [auth.CertificateEntry; ~] } => empty
+            empty -> encode? => body
+            UInt8(11) -> framing.encodeHandshake(body)? => certificate
+            transcript! -> append(certificate)
+            flight! -> append(certificate)
+        }
+        transcript! -> keys.transcriptHash(self.suite) => hash
+        self.secrets.traffic.client -> keys.finished(self.suite, hash) -> when {
+            Ok(data) { data }
+            Err(error) { Result<Established, Int>.Err(80) -> return }
+        } => verifyData
+        UInt8(20) -> framing.encodeHandshake(verifyData)? => finished
+        flight! -> append(finished)
+        record.protection(self.suite, self.secrets.traffic.client)? => sender!
+        sender! -> seal(22, flight!)? => records
+        self.secrets -> application(serverFinishedHash) -> when {
+            Ok(traffic) { traffic }
+            Err(error) { Result<Established, Int>.Err(80) -> return }
+        } => traffic
+        record.protection(self.suite, traffic.server)? => reader
+        record.protection(self.suite, traffic.client)? => writer
+        Result<Established, Int>.Ok(Established {
+            records: records
+            protocol: self.protocol
+            session: Session { reader: reader, writer: writer, failure: 0 }
+        })
+    }
+}
+
+impl Session {
+    # Seals application data into one record of at most 16,384 bytes.
+    public seal: mut self, data: [UInt8] -> Result<[UInt8; ~], Int> {
+        self.failure == 0 -> unless { Result<[UInt8; ~], Int>.Err(self.failure) -> return }
+        self.writer -> seal(23, data)
+    }
+
+    # Opens one server record and returns its application data. A record
+    # error or any other content type is terminal.
+    public open: mut self, header: [UInt8], payload: [UInt8] -> Result<[UInt8; ~], Int> {
         self.failure == 0 -> unless { Result<[UInt8; ~], Int>.Err(self.failure) -> return }
         self.reader -> open(header, payload) -> when {
             Ok(inner) {
-                inner.contentType == 22 -> unless {
+                inner.contentType == 23 -> unless {
                     10 => self.failure
                     Result<[UInt8; ~], Int>.Err(10) -> return
                 }

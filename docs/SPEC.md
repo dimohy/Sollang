@@ -2841,6 +2841,9 @@ an offered scheme and verifies CertificateVerify against the validated
 leaf key and the supplied handshake transcript hash. The handshake caller
 still checks which per-certificate extensions were offered and verifies
 Finished before accepting application data.
+`CertificateRequest` preserves its request context and extension vector;
+`decodeCertificateRequest` checks exact framing and rejects repeated
+extensions, and `encode` writes the same body without the handshake header.
 `std.net.tls.hello` decodes and encodes TLS 1.3 ClientHello and ServerHello
 bodies without the outer handshake header. It checks the legacy version and
 compression fields, session ID length, cipher-suite vector framing, and exact
@@ -2900,10 +2903,29 @@ returns the ClientHello with its handshake header, not a record header.
 `Offer.acceptServerHello` consumes the offer and checks a non-retry
 ServerHello body against it before performing key agreement. The ordered
 ClientHello and ServerHello handshake messages determine the handshake traffic
-keys. `ServerFlight.openHandshake` uses a single advancing server-direction
-record reader and returns handshake fragments only; a record error or an
-unexpected content type is terminal. This step does not authenticate the
-server, release application data or open a socket.
+keys. `ServerFlight.receive(header, payload, verifier)` processes one server
+record against a `Verifier` that holds the trust store, expected host name
+and Unix time. It drops only the exact compatibility change_cipher_spec
+record and otherwise requires protected handshake records. It reassembles
+fragmented or coalesced handshake messages and enforces the order
+EncryptedExtensions, an optional CertificateRequest, Certificate,
+CertificateVerify and Finished. EncryptedExtensions must satisfy
+`validateTcp` and fixes the ALPN result. Certificate needs a nonempty chain
+without per-entry extensions, which the offer never requests, and is validated
+with `verifyServerIdentity`. CertificateVerify must use an offered scheme and
+verify against the leaf key. Finished must match the server handshake traffic
+secret. `receive` returns `true` once Finished verifies; handshake bytes left
+after Finished, an unexpected record or message, and every other failure are
+terminal, and later calls return the same alert. A protected alert record
+ends the flight with that description, which `peerAlert` reports.
+`ServerFlight.complete` consumes a verified flight. It returns the client's
+final protected handshake record, which contains an empty Certificate when the
+server sent a CertificateRequest followed by client Finished, the selected
+ALPN name and a `Session` holding the application traffic keys. Before server
+Finished it fails with alert 80. `Session.seal` protects application data,
+and `Session.open` accepts only application data records; a record error or
+any other content type is terminal. Post-handshake messages, closure and the
+socket are not handled at this layer.
 For a HelloRetryRequest, `Offer.retry` consumes the initial offer and
 returns a `RetriedOffer`. A cookie-only retry retains the private share;
 a group request generates a fresh share in precisely that group. Send

@@ -1,3 +1,4 @@
+import std.crypto.x509 as x509
 import std.net.tls.client as client
 import std.net.tls.framing as framing
 import std.net.tls.hello as hello
@@ -114,10 +115,11 @@ serverKeys local: move share.Local, peer: [UInt8], suite: record.Suite, transcri
     }
 }
 
-receive flight: mut client.ServerFlight, wire: [UInt8] -> Result<[UInt8; ~], Int> {
+receive flight: mut client.ServerFlight, wire: [UInt8] -> Result<Bool, Int> {
+    client.Verifier { trust: x509.trustStore(), host: "peer.test", unixSeconds: 0 } => verifier
     part(wire, 0, 5) => header
     part(wire, 5, wire -> len) => body
-    flight -> openHandshake(header, body)
+    flight -> receive(header, body, verifier)
 }
 
 append bytes: mut [UInt8; ~], input: [UInt8] -> Unit {
@@ -180,8 +182,8 @@ retryExchange groupChange: Bool, group: share.Group, suite: record.Suite, label:
     record.protection(suite, secrets.traffic.server)? => sender!
     [UInt8(8), 0, 0, 2, 0, 0] => ee
     sender! -> seal(22, ee)? => wire
-    receive(flight!, wire)? => decrypted
-    same(decrypted, ee) -> show(label)
+    receive(flight!, wire)? => verified
+    (not verified) -> show(label)
     Result<Unit, Int>.Ok
 }
 
@@ -224,8 +226,8 @@ exchange group: share.Group, suite: record.Suite, label: Text -> Result<Unit, In
     record.protection(suite, secrets.traffic.server)? => sender!
     [UInt8(8), 0, 0, 2, 0, 0] => ee
     sender! -> seal(22, ee)? => wire
-    receive(flight!, wire)? => decrypted
-    same(decrypted, ee) -> show(label)
+    receive(flight!, wire)? => verified
+    (not verified) -> show(label)
     sender! -> seal(23, [1])? => early
     receive(flight!, early) -> when {
         Ok(data) { false -> show("refuse application data before authentication") }

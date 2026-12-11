@@ -1,0 +1,362 @@
+import std.crypto.ed25519 as ed25519
+import std.crypto.x509 as x509
+import std.encoding.hex as hex
+import std.net.tls.auth as auth
+import std.net.tls.client as client
+import std.net.tls.framing as framing
+import std.net.tls.hello as hello
+import std.net.tls.key_share as share
+import std.net.tls.keys as keys
+import std.net.tls.record as record
+
+show passed: Bool, label: Text -> Unit uses Console {
+    passed -> if { "$label: PASS" -> println } else { "$label: FAIL" -> println }
+}
+
+part bytes: [UInt8], start: Int, end: Int -> [UInt8; ~] {
+    [UInt8; ~] => result!
+    start => i!
+    i! < end -> while {
+        result! -> push(bytes[i!])
+        i! + 1 => i!
+    }
+    result!
+}
+
+append bytes: mut [UInt8; ~], input: [UInt8] -> Unit {
+    0 => i!
+    i! < (input -> len) -> while {
+        bytes -> push(input[i!])
+        i! + 1 => i!
+    }
+}
+
+same left: [UInt8], right: [UInt8] -> Bool {
+    (left -> len) == (right -> len) -> unless { false -> return }
+    0 => i!
+    i! < (left -> len) -> while {
+        left[i!] == right[i!] -> unless { false -> return }
+        i! + 1 => i!
+    }
+    true
+}
+
+extension kind: UInt16, data: [UInt8] -> hello.Extension {
+    hello.Extension { kind: kind, data: part(data, 0, data -> len) }
+}
+
+decodeFixture text: Text -> Result<[UInt8; ~], Int> {
+    [UInt8; ~] => wire!
+    UIntSize(0) => index!
+    index! < (text -> len) -> while {
+        wire! -> push(text -> byte(index!))
+        index! + 1 => index!
+    }
+    hex.lower() -> decode(wire!, 512) -> when {
+        Ok(decoded) { Result<[UInt8; ~], Int>.Ok(decoded) }
+        Err(error) { Result<[UInt8; ~], Int>.Err(80) }
+    }
+}
+
+# Test-only Ed25519 root and peer.test leaf valid from 2026 to 2036.
+rootFixture: -> Result<[UInt8; ~], Int> {
+    "308201093081bca003020102020151300506032b6570301c311a301806035504030c11536f6c6c616e67205465737420526f6f74301e170d3236303130313030303030305a170d3336303130313030303030305a301c311a301806035504030c11536f6c6c616e67205465737420526f6f74302a300506032b6570032100b0255f6a182f04413ae0eca2bb7a69bf29965e33f790344ca154fe357a1330efa3233021300f0603551d130101ff040530030101ff300e0603551d0f0101ff040403020204300506032b65700341002e94b07189582ac478d9ddac0c1b41e95b6a1f26bea99b5ea00e600b397e947511bbe24a083fb36461aba0a7f4caa392830c8d3f16887ebc18d421a8636f1305" -> decodeFixture
+}
+
+leafFixture: -> Result<[UInt8; ~], Int> {
+    "308201293081dca003020102020152300506032b6570301c311a301806035504030c11536f6c6c616e67205465737420526f6f74301e170d3236303130313030303030305a170d3336303130313030303030305a30143112301006035504030c09706565722e74657374302a300506032b6570032100e1b1f8d61d756a06cfdf8d50d88874d5684eb7ff9824fef23bd7273970101baba34b3049300c0603551d130101ff04023000300e0603551d0f0101ff04040302078030130603551d25040c300a06082b0601050507030130140603551d11040d300b8209706565722e74657374300506032b6570034100e99f4773eaa8cc1b767bcfe2b61f02d3f1e3da74ef9b53e4e3d1ecac849ff4543ccfb7df227cf77499f8f71e861a614b983e0f99b889204e7bdac70465087c04" -> decodeFixture
+}
+
+leafSeed: -> Result<[UInt8; ~], Int> {
+    "9bbaa07bee7da57279a2f974011bda11be509644590f2f1df16605e3e30bc6ad" -> decodeFixture
+}
+
+localKey group: share.Group -> Result<share.Local, Int> uses Random {
+    group -> generate -> when {
+        Ok(local) { Result<share.Local, Int>.Ok(local) }
+        Err(error) { Result<share.Local, Int>.Err(80) }
+    }
+}
+
+serverKeys local: move share.Local, peer: [UInt8], suite: record.Suite, transcript: [UInt8] -> Result<keys.HandshakeSecrets, Int> {
+    local -> agree(peer) -> when {
+        Ok(secret) {
+            transcript -> keys.transcriptHash(suite) => hash
+            secret -> keys.handshake(suite, hash) -> when {
+                Ok(secrets) { Result<keys.HandshakeSecrets, Int>.Ok(secrets) }
+                Err(error) { Result<keys.HandshakeSecrets, Int>.Err(80) }
+            }
+        }
+        Err(error) { Result<keys.HandshakeSecrets, Int>.Err(47) }
+    }
+}
+
+serverHello key: hello.KeyShare, suite: record.Suite -> Result<[UInt8; ~], Int> {
+    [hello.Extension; ~] => extensions!
+    extensions! -> push(extension(43, [3, 4]))
+    extensions! -> push(key -> encodeServerShare?)
+    hello.ServerHello { random: [9; 32], sessionId: [UInt8; ~], suite: suite -> code, extensions: extensions! } => reply
+    reply -> encode
+}
+
+encryptedExtensions: -> Result<[UInt8; ~], Int> {
+    [hello.Extension; ~] => extensions!
+    extensions! -> push(extension(16, [0, 3, 2, 104, 50]))
+    hello.EncryptedExtensions { extensions: extensions! } => message
+    message -> encode? => body
+    UInt8(8) -> framing.encodeHandshake(body)
+}
+
+certificateRequest: -> Result<[UInt8; ~], Int> {
+    [hello.Extension; ~] => extensions!
+    extensions! -> push(extension(13, [0, 2, 8, 7]))
+    auth.CertificateRequest { requestContext: [UInt8; ~], extensions: extensions! } => request
+    request -> encode? => body
+    UInt8(13) -> framing.encodeHandshake(body)
+}
+
+certificate fault: Int -> Result<[UInt8; ~], Int> {
+    leafFixture()? => der
+    [hello.Extension; ~] => extensions!
+    [UInt8; ~] => empty
+    fault == 8 -> if { extensions! -> push(extension(18, empty)) }
+    [auth.CertificateEntry; ~] => entries!
+    entries! -> push(auth.CertificateEntry { der: der, extensions: extensions! })
+    auth.CertificateMessage { requestContext: [UInt8; ~], entries: entries! } => message
+    message -> encode? => body
+    UInt8(11) -> framing.encodeHandshake(body)
+}
+
+certificateVerify suite: record.Suite, transcript: [UInt8], fault: Int -> Result<[UInt8; ~], Int> {
+    transcript -> keys.transcriptHash(suite) => hash
+    auth.Signer.Server -> signatureInput(suite, hash)? => input
+    leafSeed()? => seed
+    seed -> ed25519.sign(input) -> when {
+        Ok(value) { value }
+        Err(error) { Result<[UInt8; ~], Int>.Err(80) -> return }
+    } => signature
+    [UInt8; ~] => bytes!
+    bytes! -> append(signature)
+    fault == 5 -> if { 255 - bytes![0] => bytes![0] }
+    fault == 6 -> if { UInt16(1_025) } else { UInt16(2_055) } => scheme
+    scheme -> auth.encodeCertificateVerify(bytes!)? => body
+    UInt8(15) -> framing.encodeHandshake(body)
+}
+
+serverFinished secrets: keys.HandshakeSecrets, suite: record.Suite, transcript: [UInt8], fault: Int -> Result<[UInt8; ~], Int> {
+    transcript -> keys.transcriptHash(suite) => hash
+    secrets.traffic.server -> keys.finished(suite, hash) -> when {
+        Ok(data) { data }
+        Err(error) { Result<[UInt8; ~], Int>.Err(80) -> return }
+    } => data
+    [UInt8; ~] => verify!
+    verify! -> append(data)
+    fault == 7 -> if { 255 - verify![0] => verify![0] }
+    UInt8(20) -> framing.encodeHandshake(verify!)
+}
+
+verifier fault: Int -> Result<client.Verifier, Int> {
+    x509.trustStore() => trust!
+    fault == 3 -> unless {
+        rootFixture()? => root
+        root -> x509.decode -> when {
+            Ok(anchor) { trust! -> add(anchor) }
+            Err(error) { Result<client.Verifier, Int>.Err(80) -> return }
+        }
+    }
+    fault == 2 -> if { "other.test" } else { "peer.test" } => host
+    fault == 4 -> if { 2_100_000_000 } else { 1_800_000_000 } => now
+    Result<client.Verifier, Int>.Ok(client.Verifier { trust: trust!, host: host, unixSeconds: now })
+}
+
+# Returns 0 once the server Finished verifies, 1 if the stream ends first,
+# or the alert that stopped the flight.
+deliver flight: mut client.ServerFlight, wire: [UInt8], policy: client.Verifier, chunk: Int -> Result<Int, Int> {
+    framing.records() => inbox!
+    0 => offset!
+    offset! < (wire -> len) -> while {
+        (wire -> len) - offset! => remaining
+        remaining < chunk -> if { remaining } else { chunk } => size
+        part(wire, offset!, offset! + size) => piece
+        inbox! -> push(piece)?
+        true => reading!
+        reading! -> while {
+            inbox! -> take? -> when {
+                Pending { false => reading! }
+                Ready(frame) {
+                    flight -> receive(frame.header, frame.body, policy) -> when {
+                        Ok(verified) { verified -> if { Result<Int, Int>.Ok(0) -> return } }
+                        Err(alert) { Result<Int, Int>.Ok(alert) -> return }
+                    }
+                }
+            }
+        }
+        offset! + size => offset!
+    }
+    Result<Int, Int>.Ok(1)
+}
+
+# Faults: 0 none, 1 order, 2 host, 3 issuer, 4 expiry, 5 signature,
+# 6 scheme, 7 Finished, 8 entry extension, 9 trailing bytes, 10 alert,
+# 11 CertificateRequest, 12 missing Finished.
+handshake group: share.Group, suite: record.Suite, fault: Int, chunk: Int -> Result<Int, Int> uses Random {
+    hello.protocols() => protocols!
+    protocols! -> add([104, 50])?
+    client.start("peer.test", protocols!, group)? => start
+    start -> message? => first
+    part(first, 4, first -> len) => offerBody
+    offerBody -> hello.decodeClientHello? => offer
+    offer -> keyShares? => shares
+    group -> localKey? => server
+    hello.KeyShare { group: group -> code, key: server -> publicKey } => key
+    key -> serverHello(suite)? => reply
+    start -> acceptServerHello(reply)? => flight!
+    [UInt8; ~] => transcript!
+    transcript! -> append(first)
+    UInt8(2) -> framing.encodeHandshake(reply)? => replyMessage
+    transcript! -> append(replyMessage)
+    serverKeys(server, shares[0].key, suite, transcript!)? => secrets
+
+    encryptedExtensions()? => ee
+    transcript! -> append(ee)
+    [UInt8; ~] => opening!
+    fault == 1 -> unless { opening! -> append(ee) }
+    fault == 11 -> if {
+        certificateRequest()? => request
+        transcript! -> append(request)
+        opening! -> append(request)
+    }
+    certificate(fault)? => chain
+    transcript! -> append(chain)
+    opening! -> append(chain)
+    fault == 1 -> if { opening! -> append(ee) }
+    certificateVerify(suite, transcript!, fault)? => proof
+    transcript! -> append(proof)
+    serverFinished(secrets, suite, transcript!, fault)? => finished
+    transcript! -> append(finished)
+    (finished -> len) / 2 => split
+    [UInt8; ~] => middle!
+    middle! -> append(proof)
+    part(finished, 0, split) => head
+    middle! -> append(head)
+    part(finished, split, finished -> len) => tail!
+    fault == 9 -> if { tail! -> append([20, 0]) }
+
+    record.protection(suite, secrets.traffic.server)? => sender!
+    [UInt8; ~] => wire!
+    [UInt8(20), 3, 3, 0, 1, 1] => compatibility
+    wire! -> append(compatibility)
+    sender! -> seal(22, opening!)? => openingRecord
+    wire! -> append(openingRecord)
+    fault == 10 -> if {
+        sender! -> seal(21, [2, 40])? => alert
+        wire! -> append(alert)
+    } else {
+        sender! -> seal(22, middle!)? => middleRecord
+        wire! -> append(middleRecord)
+        fault == 12 -> unless {
+            sender! -> seal(22, tail!)? => tailRecord
+            wire! -> append(tailRecord)
+        }
+    }
+
+    verifier(fault)? => policy
+    deliver(flight!, wire!, policy, chunk)? => outcome
+    outcome > 1 -> if {
+        flight! -> peerAlert -> when {
+            Some(alert) { alert == outcome and fault == 10 }
+            None { fault != 10 }
+        } => consistent
+        consistent -> unless { Result<Int, Int>.Ok(996) -> return }
+        [UInt8(20), 3, 3, 0, 1] => ccsHeader
+        [UInt8(1)] => ccsBody
+        flight! -> receive(ccsHeader, ccsBody, policy) -> when {
+            Ok(verified) { Result<Int, Int>.Ok(995) -> return }
+            Err(again) { again == outcome -> unless { Result<Int, Int>.Ok(995) -> return } }
+        }
+        Result<Int, Int>.Ok(outcome) -> return
+    }
+    flight! -> complete -> when {
+        Ok(value) { value }
+        Err(alert) { Result<Int, Int>.Ok(alert) -> return }
+    } => established
+    outcome == 0 -> unless { Result<Int, Int>.Ok(997) -> return }
+
+    established.protocol -> when {
+        Some(name) { same(name, [104, 50]) }
+        None { false }
+    } => negotiated
+    transcript! -> keys.transcriptHash(suite) => serverFinishedHash
+    [UInt8; ~] => expected!
+    fault == 11 -> if {
+        [UInt8(11), 0, 0, 4, 0, 0, 0, 0] => empty
+        transcript! -> append(empty)
+        expected! -> append(empty)
+    }
+    transcript! -> keys.transcriptHash(suite) => clientHash
+    secrets.traffic.client -> keys.finished(suite, clientHash) -> when {
+        Ok(data) { data }
+        Err(error) { Result<Int, Int>.Err(80) -> return }
+    } => clientVerify
+    UInt8(20) -> framing.encodeHandshake(clientVerify)? => clientFinished
+    expected! -> append(clientFinished)
+    record.protection(suite, secrets.traffic.client)? => opener!
+    part(established.records, 0, 5) => flightHeader
+    part(established.records, 5, established.records -> len) => flightBody
+    opener! -> open(flightHeader, flightBody)? => clientFlight
+    clientFlight.contentType == 22 and same(clientFlight.content, expected!) => flightMatches
+
+    secrets -> application(serverFinishedHash) -> when {
+        Ok(traffic) { traffic }
+        Err(error) { Result<Int, Int>.Err(80) -> return }
+    } => traffic
+    record.protection(suite, traffic.client)? => serverReader!
+    record.protection(suite, traffic.server)? => serverWriter!
+    established.session => session!
+    [UInt8(104), 105] => greeting
+    session! -> seal(greeting)? => outbound
+    part(outbound, 0, 5) => outboundHeader
+    part(outbound, 5, outbound -> len) => outboundBody
+    serverReader! -> open(outboundHeader, outboundBody)? => request
+    [UInt8(111), 107] => answer
+    serverWriter! -> seal(23, answer)? => inbound
+    part(inbound, 0, 5) => inboundHeader
+    part(inbound, 5, inbound -> len) => inboundBody
+    session! -> open(inboundHeader, inboundBody)? => response
+    negotiated and flightMatches and request.contentType == 23 and same(request.content, greeting)
+        and same(response, answer) => verified
+    verified -> unless { Result<Int, Int>.Ok(994) -> return }
+    Result<Int, Int>.Ok(0)
+}
+
+check group: share.Group, suite: record.Suite, fault: Int, chunk: Int, expected: Int, label: Text -> Unit uses Random, Console {
+    handshake(group, suite, fault, chunk) -> when {
+        Ok(outcome) {
+            outcome == expected -> unless { "$label outcome $outcome" -> println }
+            (outcome == expected) -> show(label)
+        }
+        Err(alert) {
+            "$label setup alert $alert" -> println
+            false -> show(label)
+        }
+    }
+}
+
+main {
+    share.Group.X25519 => x25519
+    record.Suite.Aes128GcmSha256 => aes
+    check(x25519, aes, 0, 1, 0, "X25519 AES-128 flight authenticates byte by byte")
+    check(share.Group.P256, record.Suite.Aes256GcmSha384, 0, 4_096, 0, "P-256 AES-256 SHA-384 flight authenticates coalesced")
+    check(x25519, record.Suite.ChaCha20Poly1305Sha256, 11, 97, 0, "CertificateRequest receives empty client Certificate")
+    check(x25519, aes, 1, 97, 10, "reject Certificate before EncryptedExtensions")
+    check(x25519, aes, 2, 97, 42, "reject certificate for another host")
+    check(x25519, aes, 3, 97, 48, "reject untrusted issuer")
+    check(x25519, aes, 4, 97, 45, "reject expired certificate")
+    check(x25519, aes, 5, 97, 51, "reject tampered CertificateVerify")
+    check(x25519, aes, 6, 97, 47, "reject unoffered signature scheme")
+    check(x25519, aes, 7, 97, 51, "reject tampered server Finished")
+    check(x25519, aes, 8, 97, 110, "reject unrequested certificate extension")
+    check(x25519, aes, 9, 97, 10, "reject handshake bytes after server Finished")
+    check(x25519, aes, 10, 97, 40, "surface encrypted handshake_failure alert")
+    check(x25519, aes, 12, 97, 80, "refuse completion before server Finished")
+}
