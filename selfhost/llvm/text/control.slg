@@ -1276,6 +1276,17 @@ isSubjectWhenRangeCondition rangeIndex: Int, armIndex: Int, context: ref emitter
         and context.ir[arm.parent].kind == 34
 }
 
+# A subject-when arm compares against the subject read bound before the arms.
+# Its condition domain must not evaluate the subject node again.
+isSubjectWhenArmSubject valueIndex: Int, armIndex: Int, context: ref emitterContext.EmitContext -> Bool {
+    armIndex < 0 or armIndex >= (context.ir -> len)
+        -> if { false -> return }
+    context.ir[armIndex] => arm
+    arm.kind == 19 and arm.parent >= 0 and arm.parent < (context.ir -> len)
+        and context.ir[arm.parent].kind == 34
+        and context.ir[arm.parent].operand0 == valueIndex
+}
+
 # The condition emitter schedules both bound expression trees before this leaf.
 # Combining their comparisons eagerly preserves source-order bound effects.
 emitSubjectWhenRangeCondition rangeIndex: Int, armIndex: Int, ownerIndex: Int, context: ref emitterContext.EmitContext, state: ref CoreEmitterState -> Unit uses Console, Process {
@@ -1284,7 +1295,7 @@ emitSubjectWhenRangeCondition rangeIndex: Int, armIndex: Int, ownerIndex: Int, c
     context.ir[context.ir[whenIndex].operand0] -> integerNodeSigned(context, state) => signed
     "  %while$(armIndex -> valueNameId(state))_v$(rangeIndex -> valueNameId(state))_lower = " -> print
     signed -> if { "icmp sge " -> print } else { "icmp uge " -> print }
-    whenIndex -> writeSubjectWhenOperand(ownerIndex, context, state)
+    whenIndex -> writeSubjectWhenOperand(context, state)
     ", " -> print
     range.operand0 -> writeComparisonOperandValue(ownerIndex, armIndex, context, state)
     "" -> println
@@ -1292,7 +1303,7 @@ emitSubjectWhenRangeCondition rangeIndex: Int, armIndex: Int, ownerIndex: Int, c
     range.opcode == grammar.tokenIdRangeUntil() -> if {
         signed -> if { "icmp slt " -> print } else { "icmp ult " -> print }
     } else { signed -> if { "icmp sle " -> print } else { "icmp ule " -> print } }
-    whenIndex -> writeSubjectWhenOperand(ownerIndex, context, state)
+    whenIndex -> writeSubjectWhenOperand(context, state)
     ", " -> print
     range.operand1 -> writeComparisonOperandValue(ownerIndex, armIndex, context, state)
     "" -> println
@@ -1300,6 +1311,12 @@ emitSubjectWhenRangeCondition rangeIndex: Int, armIndex: Int, ownerIndex: Int, c
 }
 
 emitSubjectWhen whenIndex: Int, emissionOrder: [Int], context: ref emitterContext.EmitContext, state: ref CoreEmitterState -> Unit uses Console, Process {
+    whenIndex -> emitSubjectWhenWithSubjectDomain(-1, emissionOrder, context, state)
+}
+
+# The subject is evaluated once where the when itself runs. A condition domain
+# supplies its own short-circuit value; every arm compares against this read.
+emitSubjectWhenWithSubjectDomain whenIndex: Int, conditionIndex: Int, emissionOrder: [Int], context: ref emitterContext.EmitContext, state: ref CoreEmitterState -> Unit uses Console, Process {
     context.ir[whenIndex] => subjectWhen
     context.ir[subjectWhen.operand0] => subject
     whenIndex => whenOwner!
@@ -1309,8 +1326,8 @@ emitSubjectWhen whenIndex: Int, emissionOrder: [Int], context: ref emitterContex
         }
     whenIndex -> controlValueUsed(whenOwner!, context, state) => whenValueUsed
     subject -> referenceValueTypeId(context, state) => subjectReadTypeId
+    "  %when$(whenIndex -> valueNameId(state))_subject_read = " -> print
     subjectReadTypeId >= 0 -> if {
-        "  %when$(whenIndex -> valueNameId(state))_subject_read = " -> print
         subjectWhen.operand0 -> referenceParameterValueIsMaterialized(whenOwner!, context, state)
             -> if {
                 "freeze " -> print
@@ -1323,6 +1340,16 @@ emitSubjectWhen whenIndex: Int, emissionOrder: [Int], context: ref emitterContex
                 whenOwner! -> writeForwardedReferenceValue(subjectWhen.operand0, context, state)
                 ", align $(context.typeAligns[subjectReadTypeId])" -> println
             }
+    } else {
+        "freeze " -> print
+        conditionIndex < 0 -> if {
+            subjectWhen.operand0 -> writeReadOperand(whenOwner!, context, state)
+        } else {
+            subject -> writeIrType(context, state)
+            " " -> print
+            WhileValueRequest { whileIndex: conditionIndex, ownerIndex: whenOwner!, nodeIndex: subjectWhen.operand0 } -> writeWhileValue(context, state)
+        }
+        "" -> println
     }
     false => whenHasArm!
     false => whenHasElse!

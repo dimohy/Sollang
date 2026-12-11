@@ -1487,6 +1487,10 @@ Use subject-style `when` when one value is compared against variants, values,
 or ranges. Keep enum and protocol dispatch exhaustive; do not add a broad
 `else` merely to survive future variants.
 
+A `when` inside a loop condition reads its subject once per condition
+evaluation, not once for the whole loop or once for each arm. On the right
+of a short-circuit operator, it reads the subject only if that operand runs.
+
 Range bounds may be names, member reads, or calls without extra grouping:
 `lower()..upper()` is a numeric condition, not an enum pattern. Evaluate the
 subject once; for each reached range arm, evaluate the lower bound and then
