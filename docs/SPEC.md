@@ -4775,6 +4775,9 @@ When an owned enum match binds a fixed-array payload, the bound payload owns
 its backing independently of whether its elements need cleanup. A continuing
 arm releases that backing at scope exit unless it transfers the payload.
 A borrowed enum subject retains its original cleanup responsibility.
+When an owned payload is matched through nested struct-field projections,
+transferring that payload transfers only the projected path; owned sibling
+fields remain responsible for their own cleanup and are dropped once.
 Returning a copyable fixed payload from a match arm copies its backing before
 the arm exits. The result owns that copy; the original payload retains its
 cleanup responsibility. This is a value copy rather than an ownership transfer.
@@ -5181,6 +5184,13 @@ Container rules:
   Reading a named readonly receiver materializes one reference layer for
   dispatch and value compatibility. Its declared borrowed origin still governs
   move rejection and mutable-owner checks.
+  A call that consumes a `move` input must be a direct expression or a direct
+  flow target fed by a named owner. Do not nest that call inside another call's
+  argument, a flow source or another expression; bind its result first, then
+  use the binding. A statement-level call that itself consumes a `move` input
+  may receive such calls as arguments, and member access or struct and product
+  literals end the search for nested calls. The compiler reports this
+  restriction during semantic analysis, before LLVM generation.
   A `when` or enum-match subject is evaluated before its arms. A move in that
   subject remains a move on every continuing arm; returning arms contribute no
   ownership state to the continuation. Mixed ownership is diagnosed during

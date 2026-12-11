@@ -1,0 +1,52 @@
+enum Payload {
+    Bytes([UInt8; ~])
+    Empty
+}
+
+struct Box {
+    payload: Payload
+}
+
+struct Owner {
+    side: [UInt8; ~]
+    box: Box
+}
+
+bytes value: UInt8 -> [UInt8; ~] {
+    [UInt8; ~] => output!
+    output! -> push(value)
+    output!
+}
+
+owner payload: move Payload -> Owner {
+    Owner { side: bytes(7), box: Box { payload: payload } }
+}
+
+extract input: move Owner, keepPayload: Bool, reject: Bool -> Result<[UInt8; ~], Int> {
+    reject -> if { Result<[UInt8; ~], Int>.Err(1) -> return }
+    keepPayload -> if {
+        input.box.payload -> when {
+            Bytes(data) { Result<[UInt8; ~], Int>.Ok(data) -> return }
+            Empty { Result<[UInt8; ~], Int>.Err(2) -> return }
+        }
+    }
+    Result<[UInt8; ~], Int>.Ok(input.side)
+}
+
+report outcome: move Result<[UInt8; ~], Int> -> Unit uses Console {
+    outcome -> when {
+        Ok(data) { "$((data -> len)) bytes; value=$(data[0])" -> println }
+        Err(code) { "error=$code" -> println }
+    }
+}
+
+main {
+    owner(Payload.Bytes(bytes(11))) => first
+    owner(Payload.Bytes(bytes(12))) => second
+    owner(Payload.Bytes(bytes(13))) => third
+    owner(Payload.Empty) => fourth
+    report(extract(first, false, false))
+    report(extract(second, true, false))
+    report(extract(third, false, true))
+    report(extract(fourth, true, false))
+}

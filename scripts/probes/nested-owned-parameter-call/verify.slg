@@ -1,0 +1,49 @@
+import std.crypto.rsa
+import std.io.socket
+import sys.directory
+import sys.path
+
+struct Owner {
+    items: [Int; ~]
+}
+
+items value: Int -> [Int; ~] {
+    [Int; ~] => result!
+    result! -> push(value)
+    result!
+}
+
+make value: Int -> Owner => Owner { items: items(value) }
+
+consume owner: move Owner -> Int => owner.items -> len
+
+forward owner: move Owner -> Owner => owner
+
+relay value: Int -> Int => value
+
+struct Count {
+    value: Int
+}
+
+count value: Int -> Count => Count { value: value }
+
+main {
+    make(1) => directOwner
+    consume(directOwner) => directResult
+    relay(directResult) => directCheck
+    "direct=$directCheck" -> println
+
+    make(2) => flowOwner
+    flowOwner -> consume() -> relay() => flowResult
+    relay(flowResult) => flowCheck
+    "flow=$flowCheck" -> println
+
+    make(3) => nestedOwner
+    consume(forward(nestedOwner)) => nestedResult
+    relay(nestedResult) => nestedCheck
+    "nested=$nestedCheck" -> println
+
+    make(4) => memberOwner
+    count(consume(memberOwner)).value => memberResult
+    "member=$memberResult" -> println
+}
