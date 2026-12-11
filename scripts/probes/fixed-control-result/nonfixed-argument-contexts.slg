@@ -1,0 +1,78 @@
+struct Named {
+    public label: Text
+    public values: [Int; ~]
+}
+
+count values: [Int; ~] -> Int => Int(values -> len)
+
+both left: [Int; ~], right: [Int; ~] -> Int => Int(left -> len) + Int(right -> len)
+
+first named: Named -> Int => named.values[0]
+
+make seed: Int -> Result<[Int; ~], Int> {
+    seed < 0 -> if { Result<[Int; ~], Int>.Err(0 - seed) -> return }
+    Result<[Int; ~], Int>.Ok([seed, seed, seed; ~])
+}
+
+fresh size: Int -> [Int; ~] {
+    [Int; ~] => out!
+    0 => i!
+    i! < size -> while {
+        out! -> push(i!)
+        i! + 1 => i!
+    }
+    out!
+}
+
+wrap values: [Int; ~] -> [Int; ~] {
+    fresh(Int(values -> len) + 1)
+}
+
+named seed: Int -> Int {
+    make(seed) => result
+    count(result -> when {
+        Ok(payload) { payload }
+        Err(code) { fresh(code) }
+    })
+}
+
+pick stage: Int -> Int {
+    first(stage -> when {
+        == 0 { Named { label: "z", values: fresh(3) } }
+        else { Named { label: "o", values: [stage, stage; ~] } }
+    })
+}
+
+main {
+    false => flag
+    (flag -> if { fresh(2) } else { fresh(3) }) -> count -> println
+    0 => total!
+    0 => i!
+    i! < 4 -> while {
+        total! + count(i! % 2 == 0 -> if { fresh(i!) } else { [9; ~] }) => total!
+        i! + 1 => i!
+    }
+    total! -> println
+    true => on
+    "n=$(count(on -> if { fresh(3) } else { fresh(1) }))" -> println
+    count(wrap(on -> if { fresh(2) } else { fresh(3) })) -> println
+    3 => n
+    count(when {
+        n > 5 { fresh(1) }
+        else { fresh(n) }
+    }) -> println
+    both(on -> if { fresh(1) } else { fresh(2) }, on -> if { fresh(3) } else { fresh(4) }) -> println
+    named(4) -> println
+    named(-2) -> println
+    pick(0) -> println
+    pick(5) -> println
+    Int((on -> if { fresh(2) } else { fresh(3) }) -> len) -> println
+    0 => index!
+    0 => sum!
+    index! < 3 -> while {
+        index! == 1 => chosen
+        sum! + Int((chosen -> if { fresh(2) } else { fresh(3) }) -> len) => sum!
+        index! + 1 => index!
+    }
+    sum! -> println
+}

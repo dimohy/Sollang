@@ -5384,6 +5384,11 @@ already borrows external bytes retains those external origins.
   to the surrounding binding. Moving an outer owner out through an inner block
   result is rejected, except when every return branch transfers the current
   function's own `move` input to the function result.
+- An `if`, `when` or enum-match result that owns storage, such as a growable
+  array or a struct with owned fields, may be passed directly as a
+  default-ownership argument or be the receiver of `len`. The call borrows the
+  joined result, which is released once after the call returns. Passing it
+  directly to a `move` parameter is rejected; bind it first.
 - A field projection whose type owns storage, such as `holder.values`, cannot
   be the result of a block, `if`/`when`/match arm, function body or `return`:
   the projected storage still belongs to its root owner. Return the root owner
