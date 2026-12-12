@@ -210,6 +210,13 @@ public struct OwnershipDiagnostic {
     public span: syntax.SourceSpan
 }
 
+enclosesOwnershipFailure outer: OwnershipDiagnostic, inner: OwnershipDiagnostic -> Bool {
+    inner.sourceModule == outer.sourceModule
+        and inner.span.start >= outer.span.start
+        and inner.span.start + inner.span.length <= outer.span.start + outer.span.length
+        and inner.span.length < outer.span.length
+}
+
 # Statements are checked independently, including inside literals and match
 # arms. A terminal arm value instead belongs to its enclosing expression.
 ownedParameterCallStatementRoot prepared: ref semanticContext.SemanticSnapshot, sourceModule: Int, rootAst: Int -> Bool {
@@ -6255,20 +6262,7 @@ analyzeResolvedLoweredContextWithReturnSites prepared: ref semanticContext.Seman
             }
         ownedCallIndex! + 1 => ownedCallIndex!
     }
-    # Block statements are validated before the enclosing expression in C#.
-    # Do not add a containing-expression error when its block already failed.
     [OwnershipDiagnostic; ~] => diagnostics!
-    nestedCallDiagnostics! -> each candidate {
-        false => containsFailure!
-        nestedCallDiagnostics! -> each inner {
-            inner.sourceModule == candidate.sourceModule
-                and inner.span.start >= candidate.span.start
-                and inner.span.start + inner.span.length <= candidate.span.start + candidate.span.length
-                and inner.span.length < candidate.span.length
-                -> if { true => containsFailure! }
-        }
-        not containsFailure! -> if { diagnostics! -> push(candidate) }
-    }
     typed -> typedIr.moveInputReturnFacts(prepared, types, moves!) => inputReturns
     inputReturns -> each fact {
         (fact.disposition -> typedIr.moveInputReturnIsMixed) and fact.resultIr >= 0
@@ -6329,6 +6323,19 @@ analyzeResolvedLoweredContextWithReturnSites prepared: ref semanticContext.Seman
                 }
             }
         ownedCallIndex! + 1 => ownedCallIndex!
+    }
+    # Argument and block validation precede the enclosing expression in C#.
+    # Keep the specific named-owner error even for additional move arguments.
+    nestedCallDiagnostics! -> each candidate {
+        false => containsFailure!
+        diagnostics! -> each argument {
+            argument.code == 39 and (candidate -> enclosesOwnershipFailure(argument))
+                -> if { true => containsFailure! }
+        }
+        nestedCallDiagnostics! -> each inner {
+            candidate -> enclosesOwnershipFailure(inner) -> if { true => containsFailure! }
+        }
+        not containsFailure! -> if { diagnostics! -> push(candidate) }
     }
     # Reuse the parser's interpolation identity; never infer it from '$' text.
     [Int; ~] => deferredTokenStarts!
