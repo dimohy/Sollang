@@ -136,6 +136,17 @@ function Normalize([string]$Text) {
     return $Text.Replace("`r`n", "`n").TrimEnd()
 }
 
+function ConvertTo-C92AuditEntry([string]$Llvm) {
+    # Both Windows emitters use the same no-argument program entry. Keep the
+    # process wrapper's call linked, but let the audit shim own main.
+    $entries = [regex]::Matches($Llvm, '(?m)^define [^\r\n@]*@(?:sollang_start|main|slg_program_main)\(')
+    if ($entries.Count -ne 1 -or
+        $Llvm -cnotmatch '(?m)^define (?:dso_local )?i32 @sollang_start\(\)(?: local_unnamed_addr)? \{\r?$') {
+        throw 'C92_AUDIT_ENTRY_SHAPE: expected one Windows program entry'
+    }
+    return $Llvm.Replace('@sollang_start()', '@slg_program_main()')
+}
+
 $executionRecords = [Collections.Generic.List[object]]::new()
 function Run([string]$File, [string[]]$Arguments, [string]$Description) {
     $executionPath = Join-Path $OutputDirectory ('process-{0:D3}.json' -f $executionRecords.Count)
@@ -196,13 +207,12 @@ foreach ($entry in $paths.GetEnumerator()) {
 }
 $hashes = [ordered]@{}
 if (-not [string]::IsNullOrWhiteSpace($CompilerBuildResult)) {
-    $paths[$Compiler] = $Compiler
-    $paths[$CompilerBuildResult] = $CompilerBuildResult
+    $paths.compilerBuild = $CompilerBuildResult
 }
-foreach ($entry in $paths.GetEnumerator()) { $hashes[$entry.Key] = Hash $entry.Value }
+foreach ($entry in $paths.GetEnumerator()) { $hashes[$entry.Value] = Hash $entry.Value }
 if (-not [string]::IsNullOrWhiteSpace($ExpectedCompilerSha256) -and
-    $hashes.compiler -cne $ExpectedCompilerSha256) {
-    throw "C92 compiler hash mismatch: expected=$ExpectedCompilerSha256 actual=$($hashes.compiler)"
+    $hashes[$paths.compiler] -cne $ExpectedCompilerSha256) {
+    throw "C92 compiler hash mismatch: expected=$ExpectedCompilerSha256 actual=$($hashes[$paths.compiler])"
 }
 
 $coverage = Get-Content -LiteralPath $paths.coverageContract -Raw | ConvertFrom-Json
@@ -211,7 +221,6 @@ for ($index = 0; $index -lt $cases.Count; $index++) {
     $expectedExit = if ($cases[$index].kind -eq 'negative') { 1 } else { 0 }
     if ($coverage.cases[$index].id -cne $cases[$index].id -or $coverage.cases[$index].exit -ne $expectedExit) { throw 'C92_COVERAGE_CONTRACT_CHANGED' }
 }
-$hashes[$paths.coverageContract] = $hashes.coverageContract
 
 function New-C92CaseRecord {
     param([System.Collections.IDictionary]$Case, [object]$AuditContract, [string]$SeedSha256)
@@ -252,7 +261,7 @@ function New-C92CaseRecord {
 
 function New-C92ResultRecord {
     param([object[]]$Results, [string[]]$Failures, [string[]]$Drift,
-          [System.Collections.IDictionary]$Hashes, [System.Collections.IDictionary]$GeneratedHashes,
+          [System.Collections.IDictionary]$Paths, [System.Collections.IDictionary]$Hashes, [System.Collections.IDictionary]$GeneratedHashes,
           [string]$ExpectedCompilerSha256, [string]$SeedSha256,
           [object[]]$ProcessRecords = @())
     [ordered]@{
@@ -263,10 +272,10 @@ function New-C92ResultRecord {
         status = if ($failures.Count -eq 0) { 'passed' } else { 'failed' }
         completed = @($results | Where-Object passed).Count
         total = 6
-        compilerSha256 = $hashes.compiler
+        compilerSha256 = $hashes[$paths.compiler]
         expectedCompilerSha256 = if ([string]::IsNullOrWhiteSpace($ExpectedCompilerSha256)) { $null } else { $ExpectedCompilerSha256 }
-        auditContractSha256 = $hashes.auditContract
-        deterministicRandomShimSha256 = $hashes.deterministicRandomShim
+        auditContractSha256 = $hashes[$paths.auditContract]
+        deterministicRandomShimSha256 = $hashes[$paths.deterministicRandomShim]
         deterministicSeedSha256 = $seedSha256
         generatedOutputHashes = $generatedHashes
         processes = @($ProcessRecords)
@@ -282,7 +291,7 @@ function New-C92ResultRecord {
 $preflightResults = @(foreach ($case in $cases) {
     [pscustomobject](New-C92CaseRecord -Case $case -AuditContract $auditContract -SeedSha256 $seedSha256)
 })
-$preflightRecord = New-C92ResultRecord -Results $preflightResults -Failures @('C92_RESULT_SCHEMA_PREFLIGHT') -Drift @() -Hashes $hashes -GeneratedHashes ([ordered]@{}) -ExpectedCompilerSha256 $ExpectedCompilerSha256 -SeedSha256 $seedSha256
+$preflightRecord = New-C92ResultRecord -Results $preflightResults -Failures @('C92_RESULT_SCHEMA_PREFLIGHT') -Drift @() -Paths $paths -Hashes $hashes -GeneratedHashes ([ordered]@{}) -ExpectedCompilerSha256 $ExpectedCompilerSha256 -SeedSha256 $seedSha256
 $preflightJson = $preflightRecord | ConvertTo-Json -Depth 8
 [IO.File]::WriteAllText((Join-Path $OutputDirectory 'result-schema-preflight.json'), $preflightJson, [Text.UTF8Encoding]::new($false))
 try {
@@ -387,13 +396,8 @@ $results = foreach ($case in $cases) {
                     throw 'P1206 production LLVM does not retain the real BCrypt provider'
                 }
                 $item.productionUsesRealBCrypt = if ($case.id -eq 'P1206') { $true } else { $null }
-                $auditText = $llvmText.Replace('call ptr @sollang_alloc(', 'call ptr @audit_malloc(').Replace('call void @sollang_free(', 'call void @audit_free(').Replace('call ptr @realloc(', 'call ptr @audit_realloc(').Replace('@sollang_start()', '@slg_program_main()').Replace('declare dllimport i32 @BCryptGenRandom(ptr, ptr, i32, i32)', 'declare i32 @audit_BCryptGenRandom(ptr, ptr, i32, i32)').Replace('call i32 @BCryptGenRandom(', 'call i32 @audit_BCryptGenRandom(')
-                if ($compilerExtension -eq '.exe') {
-                    if (([regex]::Matches($auditText, '(?m)^define i32 @main\(\) \{')).Count -ne 1) {
-                        throw 'C92_NATIVE_AUDIT_ENTRY_SHAPE: expected one main definition'
-                    }
-                    $auditText = $auditText.Replace('define i32 @main()', 'define i32 @slg_program_main()').Replace('call ptr @malloc(', 'call ptr @audit_malloc(').Replace('call void @free(', 'call void @audit_free(')
-                }
+                $auditText = ConvertTo-C92AuditEntry $llvmText
+                $auditText = $auditText.Replace('call ptr @sollang_alloc(', 'call ptr @audit_malloc(').Replace('call void @sollang_free(', 'call void @audit_free(').Replace('call ptr @realloc(', 'call ptr @audit_realloc(').Replace('declare dllimport i32 @BCryptGenRandom(ptr, ptr, i32, i32)', 'declare i32 @audit_BCryptGenRandom(ptr, ptr, i32, i32)').Replace('call i32 @BCryptGenRandom(', 'call i32 @audit_BCryptGenRandom(')
                 $item.auditUsesDeterministicRandom = if ($case.id -eq 'P1206') {
                     $auditText -match 'call i32 @audit_BCryptGenRandom\(' -and
                         $auditText -notmatch 'call i32 @BCryptGenRandom\('
@@ -463,7 +467,7 @@ $results = foreach ($case in $cases) {
 
 $drift = @()
 foreach ($entry in $paths.GetEnumerator()) {
-    if ((Hash $entry.Value) -cne $hashes[$entry.Key]) { $drift += $entry.Key }
+    if ((Hash $entry.Value) -cne $hashes[$entry.Value]) { $drift += $entry.Key }
 }
 $failures = @($results | Where-Object { -not $_.passed } | ForEach-Object id)
 if ($drift.Count -gt 0) { $failures += 'C92_INPUT_DRIFT' }
@@ -472,7 +476,7 @@ $generatedHashes = [ordered]@{}
 Get-ChildItem -LiteralPath $OutputDirectory -File -Recurse -Force | Where-Object {
     $_.Name -match '\.(?:ll|bc\d*|obj|o|exe|dll|pdb|lib|a|wasm)$' -or $_.FullName -match '[\\/]\.sollang-cache[\\/]'
 } | ForEach-Object { $generatedHashes[$_.FullName] = Hash $_.FullName }
-$record = New-C92ResultRecord -Results @($results) -Failures $failures -Drift $drift -Hashes $hashes -GeneratedHashes $generatedHashes -ExpectedCompilerSha256 $ExpectedCompilerSha256 -SeedSha256 $seedSha256 -ProcessRecords @($executionRecords.ToArray())
+$record = New-C92ResultRecord -Results @($results) -Failures $failures -Drift $drift -Paths $paths -Hashes $hashes -GeneratedHashes $generatedHashes -ExpectedCompilerSha256 $ExpectedCompilerSha256 -SeedSha256 $seedSha256 -ProcessRecords @($executionRecords.ToArray())
 $json = ($record | ConvertTo-Json -Depth 8) + "`n"
 
 $resultPath = Join-Path $OutputDirectory 'result.json'
@@ -484,6 +488,6 @@ if (-not ($json | Test-Json -SchemaFile $schema -ErrorAction Stop)) {
 if ($record.status -ne 'passed') {
     throw "C92 failed: $($failures -join ', '); result=$resultPath"
 }
-Write-Host "[C92 additional move ownership] PASS 6/6 compiler=$($hashes.compiler) result=$resultPath"
+Write-Host "[C92 additional move ownership] PASS 6/6 compiler=$($hashes[$paths.compiler]) result=$resultPath"
 
 Complete-VerifiedArtifactOutput -OutputDirectory $OutputDirectory -PlanOnly:$PrepareCleanup
