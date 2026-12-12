@@ -975,6 +975,7 @@ if ($Verification -in @('Stage2','Stage3')) {
         $ManagedLinkCompiler = [IO.Path]::GetFullPath($ManagedLinkCompiler, $repositoryRoot)
         if (-not [IO.File]::Exists($ManagedLinkCompiler)) { throw 'Explicit Windows managed link compiler is missing' }
     }
+    . (Join-Path $PSScriptRoot 'windows-stage-shared-runtime.ps1')
     if ($ManagedRecoveryBuildDirectory) {
         $ManagedRecoveryBuildDirectory = [IO.Path]::GetFullPath($ManagedRecoveryBuildDirectory, $repositoryRoot)
         $recoveryProofPath = Join-Path $ManagedRecoveryBuildDirectory 'result.json'
@@ -982,17 +983,12 @@ if ($Verification -in @('Stage2','Stage3')) {
             throw 'Explicit Stage2 managed recovery build lacks its result record'
         }
         $recoveryProof = Get-Content -LiteralPath $recoveryProofPath -Raw | ConvertFrom-Json -AsHashtable
-        $recoveryProduct = if ($recoveryProof.phaseMode -ceq 'explicit-separated-emission-and-production-link') {
-            $recoveryProof.compilerProduct
-        } else {
-            Join-Path $ManagedRecoveryBuildDirectory 'compiler.exe'
-        }
+        $recoveryProduct = Resolve-WindowsStageRecoveryProduct $recoveryProof $ManagedRecoveryBuildDirectory
         if (-not [IO.File]::Exists($recoveryProduct)) {
             throw 'Explicit Stage2 managed recovery build lacks its compiler'
         }
     }
     if ($ExactArtifactRoot -or $StageArtifactRoot) {
-        . (Join-Path $PSScriptRoot 'windows-stage-shared-runtime.ps1')
         $defaultArtifactRoot = Join-Path $repositoryRoot 'artifacts/example-tests'
         if ($StageArtifactRoot) {
             $StageArtifactRoot = Resolve-WindowsStageExactArtifactRoot -RepositoryRoot $repositoryRoot `

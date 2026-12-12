@@ -290,11 +290,9 @@ if ($SeedMode -eq 'Slg') {
     $checkpointInputs += $stage2Path, $stage2ArtifactReceiptPath, $stage2FingerprintPath
 } elseif ($ManagedRecoveryBuildDirectory) {
     $recoveryInput = Join-Path $ManagedRecoveryBuildDirectory 'result.json'
-    $recoveryProof = Get-Content -LiteralPath $recoveryInput -Raw | ConvertFrom-Json
+    $recoveryProof = Get-Content -LiteralPath $recoveryInput -Raw | ConvertFrom-Json -AsHashtable
     $checkpointInputs += $recoveryInput
-    $checkpointInputs += if ($recoveryProof.phaseMode -ceq 'explicit-separated-emission-and-production-link') {
-        $recoveryProof.compilerProduct
-    } else { Join-Path $ManagedRecoveryBuildDirectory 'compiler.exe' }
+    $checkpointInputs += Resolve-WindowsStageRecoveryProduct $recoveryProof $ManagedRecoveryBuildDirectory
 }
 $preNativeOutputs = $preNativeControlFiles + $preNativeCandidateFiles
 $preNativeFingerprint = Get-WindowsStage2CheckpointFingerprint -RepositoryRoot $repoRoot -Settings $checkpointSettings -InputPath $checkpointInputs
@@ -459,11 +457,8 @@ if ($SeedMode -eq "Slg") {
             throw 'Managed recovery build proof changed during Stage1 admission'
         }
         $recoveryProof = [Text.Encoding]::UTF8.GetString($recoveryProofBytes) | ConvertFrom-Json -AsHashtable
-        $recoveryCompiler = if ($recoveryProof.phaseMode -ceq 'explicit-separated-emission-and-production-link') {
-            (Resolve-Path -LiteralPath $recoveryProof.compilerProduct).Path
-        } else {
-            (Resolve-Path -LiteralPath (Join-Path $buildDirectory 'compiler.exe')).Path
-        }
+        $recoveryProduct = Resolve-WindowsStageRecoveryProduct $recoveryProof $buildDirectory
+        $recoveryCompiler = (Resolve-Path -LiteralPath $recoveryProduct).Path
         $verifiedSeedHash = $admission.inputHashes[$recoveryCompiler]
         if ($admission.status -ne 'passed' -or $admission.completed -ne 2 -or $admission.total -ne 2 -or
             -not $admission.inputsStable -or -not $admission.processesStopped -or
