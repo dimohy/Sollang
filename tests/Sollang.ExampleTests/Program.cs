@@ -724,11 +724,13 @@ if (reusedSelfHostCompiler is null && expectedFiles.Any(IsReusableSelfHostCompil
             Console.Out.Flush();
             var driverArguments = new List<string> { compilerDll, "build" };
             driverArguments.AddRange(selfHostDriverSources);
+            // Amortize optimization across the reusable compiler's invocations.
+            // The programs it compiles keep their own optimization setting.
             driverArguments.AddRange([
                 "-o", selfHostDriverPath,
                 "--target", "windows-x64",
                 "--llvm", llvmDir,
-                "-O1"
+                "-O2"
             ]);
             var driverBuild = RunCompiler(driverArguments, input: null, repoRoot, relayOutput: true);
             if (driverBuild.ExitCode != 0)

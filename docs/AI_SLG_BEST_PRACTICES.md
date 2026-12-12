@@ -2575,6 +2575,13 @@ recorded commands must still name the original owner; reject unrelated owners.
 The driver options apply only to reusable selfhost compiler cases. Ordinary
 program cases use --compiler. When both need validation, run a reusable case's
 --validate-inputs-only check separately before the ordinary program checks.
+For repeated Windows compilations, build the reusable compiler at `-O2`
+(`-Optimization O2` with `build-focused-selfhost-compiler.ps1`). Keep the
+program's requested optimization level and any explicitly pinned product.
+Compare the same sources, target, worker limits and cache state. Report
+compiler construction, program compilation and program execution separately.
+Use process timestamps for each phase. Concurrent durations can overlap and
+must not be added together to claim elapsed wall time.
 For `verify-example-test-catalog.py`, identify that tree with `--fixture-root`;
 the runner must belong to that exact repository root. Generated output and
 compiler retention remain owned by the controller's repository.
