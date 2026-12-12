@@ -123,6 +123,32 @@ $expectedPrivateFields = [ordered]@{
     'stdlib/std/net/quic/transport_parameters.slg' = 1
     # HMAC owns both hash states; callers use update/finish without replacing them.
     'stdlib/std/crypto/hmac_sha256.slg' = 2
+    # Keep prepared key material, the hash input and validated curve coordinates
+    # inside the modules that check their encoding and range.
+    'stdlib/std/crypto/chacha20_poly1305.slg' = 1
+    'stdlib/std/crypto/hmac_sha384.slg' = 2
+    'stdlib/std/crypto/p256.slg' = 3
+    'stdlib/std/crypto/rsa.slg' = 6
+    # DER ranges refer to the parsed certificate. Trust anchors are owned by the store.
+    'stdlib/std/crypto/x509.slg' = 19
+    # Pool membership, origin, pending writes, framing and decoder limits belong
+    # to the HTTP state machines. Authority offsets refer to the checked head.
+    'stdlib/std/net/http/client.slg' = 25
+    'stdlib/std/net/http/content.slg' = 5
+    'stdlib/std/net/http/request.slg' = 2
+    # The handshake owns the authenticated leaf, offers, transcript, framing
+    # cursor and traffic secrets. Record protection advances its own sequence.
+    'stdlib/std/net/tls/auth.slg' = 1
+    'stdlib/std/net/tls/client.slg' = 25
+    'stdlib/std/net/tls/framing.slg' = 7
+    'stdlib/std/net/tls/hello.slg' = 4
+    'stdlib/std/net/tls/key_share.slg' = 1
+    'stdlib/std/net/tls/keys.slg' = 2
+    'stdlib/std/net/tls/record.slg' = 5
+    # Decimal precision, scale and rounding must agree with the validated units.
+    # Object schemas keep their checked field set and unknown-member policy.
+    'stdlib/std/text/json.slg' = 6
+    'stdlib/std/text/json/schema.slg' = 2
     # GZIP codec, encoder, framed decoder, and raw DEFLATE decoder fields are
     # validated streaming state; callers use checked factories and write/finish.
     'stdlib/std/compress/gzip.slg' = 51
