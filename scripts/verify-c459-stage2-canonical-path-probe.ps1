@@ -1,12 +1,15 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$OutputDirectory,
+    [Parameter(Mandatory)][string]$CompilerLinkBridgeProof,
+    [string]$ManagedLinkCompiler = '',
     [string]$CandidateCompiler = 'artifacts/example-tests/selfhost-stage1-verification.exe'
 )
 
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 . (Join-Path $PSScriptRoot 'verification-process.ps1')
+. (Join-Path $PSScriptRoot 'selfhost-windows-llvm-link.ps1')
 
 $root = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
 $output = [IO.Path]::GetFullPath($OutputDirectory)
@@ -38,11 +41,15 @@ function Save-Result([string]$Status, [int]$ExitCode) {
 try {
     $fixture = Join-Path $root 'tests/Sollang.ExampleTests/Fixtures/selfhost-stage2-path-normalize-result.slg'
     $pathSource = Join-Path $root 'stdlib/sys/path.slg'
-    $runtimeManifest = Join-Path $root 'tests/Sollang.ExampleTests/Fixtures/selfhost-compiler-runtime.sources.txt'
+    $stdlibRoot = Join-Path $root 'stdlib'
     $llvmRoot = Join-Path $root '.tools/llvm-22.1.8'
     $llvmAs = Join-Path $llvmRoot 'bin/llvm-as.exe'
-    $clang = Join-Path $llvmRoot 'bin/clang.exe'
-    foreach ($path in @($candidatePath, $fixture, $pathSource, $runtimeManifest, $llvmAs, $clang)) {
+    $bridgeJson = & python (Join-Path $PSScriptRoot 'verify-cpu-aes-dispatch.py') --bridge-proof $CompilerLinkBridgeProof --validate-bridge-only
+    if ($LASTEXITCODE -ne 0) { throw 'C459 compiler link bridge preflight failed' }
+    $bridge = $bridgeJson | ConvertFrom-Json
+    $link = New-SelfhostWindowsLlvmLinkPlan -RepositoryRoot $root -BridgePath $bridge.bridge `
+        -LlvmRoot $llvmRoot -ManagedCompilerPath $ManagedLinkCompiler
+    foreach ($path in @($candidatePath, $fixture, $pathSource, $stdlibRoot, $llvmAs) + $link.Inputs) {
         if (-not (Test-Path -LiteralPath $path)) { throw "C459 required input is missing: $path" }
     }
 
@@ -63,13 +70,11 @@ try {
     }
     $completed++
 
-    $runtimeSources = @(Get-Content -LiteralPath $runtimeManifest |
-        Where-Object { -not [string]::IsNullOrWhiteSpace($_) } |
-        ForEach-Object { (Resolve-Path -LiteralPath (Join-Path $root $_.Trim())).Path })
+    # Match Stage2 so only modules from the standard library own the sys namespace.
     $llvm = Join-Path $output 'canonical-path-probe.ll'
     $emissionError = Join-Path $output 'canonical-path-probe.err'
     Invoke-VerificationProcessToFile -FilePath $candidatePath `
-        -ArgumentList (@('windows', $fixture) + $runtimeSources) `
+        -ArgumentList @('windows-stdlib', $stdlibRoot, $fixture) `
         -Description 'C459 current Stage1 canonical path probe emission' `
         -OutputPath $llvm -ErrorPath $emissionError -TimeoutMilliseconds 600000
     if ((Get-Item -LiteralPath $emissionError).Length -ne 0) {
@@ -83,8 +88,7 @@ try {
     & $llvmAs $llvm -o $bitcode
     if ($LASTEXITCODE -ne 0) { throw 'C459 llvm-as failed' }
     $executable = Join-Path $output 'canonical-path-probe.exe'
-    & $clang -Wno-override-module $llvm -o $executable -lshell32 -lbcrypt -lws2_32 -Xlinker /subsystem:console
-    if ($LASTEXITCODE -ne 0) { throw 'C459 native link failed' }
+    Invoke-SelfhostWindowsLlvmLink -LinkPlan $link -LlvmPath $llvm -ExecutablePath $executable
     $completed++
 
     $stdout = Join-Path $output 'canonical-path-probe.stdout.txt'
