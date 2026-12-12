@@ -97,10 +97,21 @@ $helperNames = foreach ($relativePath in $fragmentPaths) {
     }
 }
 $helperNames = @($helperNames | Sort-Object -Unique)
-if ($helperNames.Count -ne 605) {
-    throw "Expected 605 stateful split declarations, found $($helperNames.Count). Update the ABI gate with the intentional split."
+if ($helperNames.Count -ne 615) {
+    throw "Expected 615 stateful split declarations, found $($helperNames.Count). Update the ABI gate with the intentional split."
 }
 $requiredStatefulHelpers = @(
+    "asyncPointHasSlot"
+    "emitBorrowedFixedStructReturnCopy"
+    "emitDirectNumericConversion"
+    "emitFixedArrayStorageCopy"
+    "emitReferenceTemporaryRootStore"
+    "emitReturnParameterDrops"
+    "emitSubjectWhenWithSubjectDomain"
+    "enumArmVariantCarriesPayload"
+    "fixedResultBranchRegion"
+    "partialMoveDescendsField"
+    "projectedEnumMatchPathMatchesDropTask"
     "boundedIntrinsicDictionaryTypeId"
     "emitAsyncFileScalarCall"
     "usesReachableAsyncFileRuntime"
@@ -149,8 +160,8 @@ $readonlyHelpers = foreach ($relativePath in $readonlyFragmentPaths) {
     }
 }
 $readonlyHelpers = @($readonlyHelpers | Sort-Object LlvmName -Unique)
-if ($readonlyHelpers.Count -ne 231) {
-    throw "Expected 231 readonly-context helpers, found $($readonlyHelpers.Count). Update the ABI gate with the intentional split."
+if ($readonlyHelpers.Count -ne 233) {
+    throw "Expected 233 readonly-context helpers, found $($readonlyHelpers.Count). Update the ABI gate with the intentional split."
 }
 $requiredDiagnosticReadonlyHelpers = @(
     "boundedDictionaryInitializerDiagnostics"
