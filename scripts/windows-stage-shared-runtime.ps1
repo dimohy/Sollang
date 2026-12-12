@@ -1,3 +1,21 @@
+function Resolve-WindowsStageRecoveryProduct {
+    param(
+        [Parameter(Mandatory)][System.Collections.IDictionary]$Proof,
+        [Parameter(Mandatory)][string]$BuildDirectory
+    )
+
+    # Match SelfHostCompilerProduct.Validate. Single-command builds omit phaseMode.
+    # A separated build must identify its own product, even if compiler.exe exists.
+    if ($Proof['phaseMode'] -ceq 'explicit-separated-emission-and-production-link') {
+        $product = $Proof['compilerProduct']
+        if ($product -isnot [string] -or -not [IO.Path]::IsPathFullyQualified($product)) {
+            throw 'Separated managed recovery build requires an absolute compilerProduct'
+        }
+        return [IO.Path]::GetFullPath($product)
+    }
+    return Join-Path $BuildDirectory 'compiler.exe'
+}
+
 function Get-WindowsStageExternalArtifactRoot {
     if (-not $env:LOCALAPPDATA) { return }
     $local = Get-Item -LiteralPath (Join-Path $env:LOCALAPPDATA 'Sollang') -ErrorAction SilentlyContinue
