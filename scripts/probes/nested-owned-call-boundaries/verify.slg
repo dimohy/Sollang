@@ -1,0 +1,74 @@
+take boxed: move box Int -> Int { 2 }
+
+relay value: Int -> Int => value
+
+struct Count {
+    public value: Int
+}
+
+offer seed: Int -> Result<Int, Int> {
+    seed < 0 -> if { Result<Int, Int>.Err(seed) -> return }
+    Result<Int, Int>.Ok(seed)
+}
+
+boxedCall seed: Int -> Unit uses Console {
+    box seed => owned
+    box relay(take(owned)) => boxed
+    boxed -> take => result
+    result -> println
+}
+
+returnedCall seed: Int -> Int {
+    box seed => owned
+    relay(take(owned))
+}
+
+expressionCall owned: move box Int -> Int => relay(take(owned))
+
+asyncReturnedCall seed: Int -> async Int {
+    box seed => owned
+    relay(take(owned))
+}
+
+returnedIf seed: Int -> Int {
+    box seed => owned
+    relay(seed > 0 -> if { take(owned) } else { take(owned) })
+}
+
+fieldIf seed: Int -> Unit uses Console {
+    box seed => owned
+    Count { value: seed > 0 -> if {
+            take(owned) => taken
+            taken
+        } else {
+            take(owned)
+    } }.value => result
+    result -> println
+}
+
+matchValue seed: Int -> Unit uses Console {
+    box seed => owned
+    offer(seed) -> when {
+        Ok(v) { relay(take(owned)) -> println }
+        else { relay(take(owned)) -> println }
+    }
+}
+
+main {
+    boxedCall(1)
+    box 2 => owned
+    box take(owned) => boxed
+    boxed -> take => result
+    result -> println
+    returnedCall(3) -> println
+    expressionCall(box 4) => expressionResult
+    expressionResult -> println
+    asyncReturnedCall(5) => pending
+    pending -> await -> println
+    returnedIf(1) -> println
+    returnedIf(0) -> println
+    fieldIf(1)
+    fieldIf(0)
+    matchValue(1)
+    matchValue(-1)
+}

@@ -5193,9 +5193,15 @@ Container rules:
   flow target fed by a named owner. Do not nest that call inside another call's
   argument, a flow source or another expression; bind its result first, then
   use the binding. A statement-level call that itself consumes a `move` input
-  may receive such calls as arguments, and member access or struct and product
-  literals end the search for nested calls. The compiler reports this
-  restriction during semantic analysis, before LLVM generation.
+  may receive such calls as arguments. Member access, `box`, struct and product
+  literals, and enum-match expressions end the enclosing search for nested
+  calls. Statements inside those expressions still validate their own binding
+  values, explicit returns and expression statements. The search through an
+  `if` or `when` used as a call argument includes its block statements and final
+  values, in both Unit- and value-returning functions. A function's implicit
+  final value is checked by this restriction only when its body is Unit-typed;
+  its preceding statements are checked regardless of the result type. The
+  compiler reports this restriction during semantic analysis, before LLVM generation.
   A `when` or enum-match subject is evaluated before its arms. A move in that
   subject remains a move on every continuing arm; returning arms contribute no
   ownership state to the continuation. Mixed ownership is diagnosed during
