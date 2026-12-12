@@ -377,8 +377,9 @@ if (resultOutputDirectory is not null)
     }
     Directory.CreateDirectory(resultOutputDirectory);
 }
+var fixtureArtifactsDir = Path.Combine(repoRoot, "artifacts", "example-tests");
 var baseArtifactsDir = resultOutputDirectory is null
-    ? Path.Combine(repoRoot, "artifacts", "example-tests")
+    ? fixtureArtifactsDir
     : Path.Combine(resultOutputDirectory, "compiler-artifacts");
 var artifactsDir = testTarget == TestTarget.WindowsX64
     ? baseArtifactsDir
@@ -653,6 +654,11 @@ if (validateInputsOnly)
     Console.WriteLine($"Input preflight {(valid ? "PASS" : "FAIL")}; executed 0/{expectedFiles.Length + diagnosticFiles.Length} cases.");
     return valid ? 0 : 2;
 }
+
+// Programs run from repoRoot. Their relative file paths do not follow
+// --output-directory, and directory.create only creates the final component.
+if (resultOutputDirectory is not null && expectedFiles.Length != 0)
+    Directory.CreateDirectory(fixtureArtifactsDir);
 
 var selfHostDriverPath = reusedSelfHostCompiler?.CompilerPath
     ?? Path.Combine(baseArtifactsDir, "selfhost-sollangc-driver.exe");
