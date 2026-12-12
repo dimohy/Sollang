@@ -9113,7 +9113,12 @@ collectionFlowContract prepared: ref semanticContext.SemanticSnapshot, resolved:
     receiverType.kind == 3 or receiverType.kind == 12 => arrayTarget
     not arrayTarget and not dictionaryTarget and receiverType.symbol != 7
         -> if { previous -> return }
-    not arrayTarget and not dictionaryTarget and not readonlyTarget! and not consumingTarget!
+    # Indexed projections have their own readonly-only diagnostic. For declared
+    # calls, check anonymous heap owners before checking the mutable place.
+    not arrayTarget and not dictionaryTarget => queueTarget
+    declaredTarget! and (receiverType -> typeIds.hasDirectOwnedStorage)
+        and prepared.package.nodes[ownerRoot!].kind != 41 => declaredHeapTarget
+    (queueTarget or declaredHeapTarget) and not readonlyTarget! and not consumingTarget!
         and prepared.package.nodes[ownerRoot!].kind != 15
         and prepared.package.nodes[ownerRoot!].kind != 16
         -> if {
