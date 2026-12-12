@@ -210,10 +210,41 @@ public struct OwnershipDiagnostic {
     public span: syntax.SourceSpan
 }
 
-# Mirror the C# owned-call search: member access, struct and product literals
-# hide nested calls from the enclosing expression, while a flow source is
-# searched. Prefix flows of a multi-step flow keep the source position.
-ownedParameterCallNestedAncestor prepared: ref semanticContext.SemanticSnapshot, sourceModule: Int, callAst: Int -> Int {
+# Statements are checked independently, including inside literals and match
+# arms. A terminal arm value instead belongs to its enclosing expression.
+ownedParameterCallStatementRoot prepared: ref semanticContext.SemanticSnapshot, sourceModule: Int, rootAst: Int -> Bool {
+    prepared.package.ranges[sourceModule] => range
+    prepared.package.nodes[range.astStart + rootAst] => root
+    prepared.package.nodes[range.astStart + root.parent] => parent
+    parent.firstToken + parent.tokenCount => endToken
+    root.firstToken + root.tokenCount => nextToken!
+    nextToken! < endToken
+        and (prepared.package.tokens[range.tokenStart + nextToken!].kind == grammar.tokenIdNewLine()
+        or prepared.package.tokens[range.tokenStart + nextToken!].kind == grammar.triviaIdWhitespace()
+        or prepared.package.tokens[range.tokenStart + nextToken!].kind == grammar.triviaIdComment())
+        -> while { nextToken! + 1 => nextToken! }
+    nextToken! < endToken
+        and prepared.package.tokens[range.tokenStart + nextToken!].kind != grammar.tokenIdRightBrace()
+}
+
+ownedParameterCallEnumMatch prepared: ref semanticContext.SemanticSnapshot, sourceModule: Int, selectionAst: Int -> Bool {
+    prepared.package.ranges[sourceModule] => range
+    selectionAst + 1 => child!
+    child! < range.astCount and prepared.package.nodes[range.astStart + child!].parent >= selectionAst
+        -> while {
+            prepared.package.nodes[range.astStart + child!] => node
+            node.kind == 59 and node.parent >= 0
+                and prepared.package.nodes[range.astStart + node.parent].parent == selectionAst
+                -> if { true -> return }
+            child! + 1 => child!
+        }
+    false
+}
+
+# Mirror ContainsOwnedParameterCall and its validation roots. Box/member/record
+# expressions and enum matches end the enclosing search; bindings and explicit
+# returns still validate their own expressions in every function.
+ownedParameterCallNestedAncestor prepared: ref semanticContext.SemanticSnapshot, sourceModule: Int, callAst: Int, unitBody: Bool -> Int {
     sourceModule < 0 or sourceModule >= (prepared.package.ranges -> len)
         -> if { -1 -> return }
     prepared.package.ranges[sourceModule] => range
@@ -223,16 +254,34 @@ ownedParameterCallNestedAncestor prepared: ref semanticContext.SemanticSnapshot,
     callNode.parent => ancestorAst!
     -1 => invalidAncestor!
     false => flowSource!
-    false => regionCrossed!
     0 => depth!
     ancestorAst! >= 0 and ancestorAst! < range.astCount and depth! < range.astCount
         -> while {
             prepared.package.nodes[range.astStart + childAst!] => child
             prepared.package.nodes[range.astStart + ancestorAst!] => ancestor
-            ancestor.kind == 43 -> if { true => regionCrossed! }
-            ancestor.kind == 36 or ancestor.kind == 39 or ancestor.kind == 40
+            ancestor.kind == 9 or ancestor.kind == 47 or ancestor.kind == 46
+                -> if { invalidAncestor! -> return }
+            ancestor.kind == 7 or ancestor.kind == 31
+                -> if {
+                    unitBody or (prepared -> ownedParameterCallStatementRoot(sourceModule, childAst!))
+                        -> if { invalidAncestor! -> return }
+                    -1 -> return
+                }
+            ancestor.kind == 8 -> if { invalidAncestor! -> return }
+            ancestor.kind == 43
+                and (prepared -> ownedParameterCallStatementRoot(sourceModule, childAst!))
+                -> if { invalidAncestor! -> return }
+            ancestor.kind == 58
+                and (prepared -> ownedParameterCallEnumMatch(sourceModule, ancestor.parent))
+                -> if { -1 -> return }
+            ancestor.kind == 43 and ancestor.parent >= 0
+                and (prepared.package.nodes[range.astStart + ancestor.parent].kind == 56
+                or prepared.package.nodes[range.astStart + ancestor.parent].kind == 57)
+                and (prepared -> ownedParameterCallEnumMatch(sourceModule, ancestor.parent))
+                -> if { -1 -> return }
+            ancestor.kind == 23 or ancestor.kind == 36 or ancestor.kind == 39 or ancestor.kind == 40
                 or ancestor.kind == 71 or ancestor.kind == 72 => hidesNestedCalls
-            hidesNestedCalls and not regionCrossed! -> if { -1 -> return }
+            hidesNestedCalls -> if { -1 -> return }
             ancestor.kind == 10
                 -> if {
                     child.kind != 10 -> if { child.firstToken == ancestor.firstToken => flowSource! }
@@ -240,7 +289,7 @@ ownedParameterCallNestedAncestor prepared: ref semanticContext.SemanticSnapshot,
                 }
             ancestor.kind != 10 -> if { false => flowSource! }
             ancestor.kind == 11 or ancestor.kind == 13
-                or (ancestor.kind >= 18 and ancestor.kind <= 25)
+                or (ancestor.kind >= 18 and ancestor.kind <= 25 and ancestor.kind != 23)
                 or ancestor.kind == 37 or ancestor.kind == 38 or ancestor.kind == 41
                 or ancestor.kind == 63 or ancestor.kind == 64 or ancestor.kind == 70
                 -> if { ancestorAst! => invalidAncestor! }
@@ -264,9 +313,11 @@ ownedParameterCallInUnitBody typed: ref [typedIr.TypedIrNode; ~], types: ref [ty
     functionIr! < 0 or functionIr! >= (typed -> len)
         -> if { true -> return }
     typed[functionIr!].kind != 0 -> if { false -> return }
-    typed[functionIr!].typeKind == 8 -> return
+    typed[functionIr!].typeOrigin == 1 and typed[functionIr!].typeSymbol == 0
+        -> if { true -> return }
     typed[functionIr!].typeId >= 0 and typed[functionIr!].typeId < (types -> len)
-        and types[typed[functionIr!].typeId].kind == 8
+        and types[typed[functionIr!].typeId].origin == 1
+        and types[typed[functionIr!].typeId].symbol == 0
 }
 
 # An owned call at the expression root accepts its arguments as written; a
@@ -6145,7 +6196,7 @@ analyzeResolvedLoweredContextWithReturnSites prepared: ref semanticContext.Seman
             }
         bindingIndex! + 1 => bindingIndex!
     }
-    [OwnershipDiagnostic; ~] => diagnostics!
+    [OwnershipDiagnostic; ~] => nestedCallDiagnostics!
     [ReadonlyReferenceLoan; ~] => diagnosticReferencePaths!
     0 => ownedCallIndex!
     ownedCallIndex! < (typed -> len) -> while {
@@ -6154,7 +6205,6 @@ analyzeResolvedLoweredContextWithReturnSites prepared: ref semanticContext.Seman
             and ownedCall.targetModule >= 0 and ownedCall.targetModule < (prepared.package.ranges -> len)
             and ownedCall.sourceModule >= 0 and ownedCall.sourceModule < (prepared.package.ranges -> len)
             and ownedCall.astNode >= 0
-            and (typed -> ownedParameterCallInUnitBody(types, ownedCallIndex!))
             -> if {
                 prepared.package.ranges[ownedCall.targetModule] => targetRange
                 ownedCall.symbol < targetRange.symbolCount
@@ -6164,14 +6214,15 @@ analyzeResolvedLoweredContextWithReturnSites prepared: ref semanticContext.Seman
                         targetFunctionIr >= 0 and targetFunctionIr < (typed -> len)
                             and typed[targetFunctionIr].flags % 2 == 1
                             -> if {
-                                prepared -> ownedParameterCallNestedAncestor(ownedCall.sourceModule, ownedCall.astNode) => nestedAncestor
+                                typed -> ownedParameterCallInUnitBody(types, ownedCallIndex!) => unitBody
+                                prepared -> ownedParameterCallNestedAncestor(ownedCall.sourceModule, ownedCall.astNode, unitBody) => nestedAncestor
                                 nestedAncestor >= 0
                                     and not (prepared -> ownedParameterRootCall(typed, functionIrBySymbol!, ownedCall.sourceModule, nestedAncestor))
                                     -> if {
                                         prepared.package.ranges[ownedCall.sourceModule] => sourceRange
                                         prepared.package.nodes[sourceRange.astStart + nestedAncestor] => expression
                                         false => duplicate!
-                                        diagnostics! -> each existing {
+                                        nestedCallDiagnostics! -> each existing {
                                             existing.code == nestedOwnedParameterCallCode()
                                                 and existing.sourceModule == ownedCall.sourceModule
                                                 and existing.span.start == expression.start
@@ -6179,7 +6230,7 @@ analyzeResolvedLoweredContextWithReturnSites prepared: ref semanticContext.Seman
                                                 -> if { true => duplicate! }
                                         }
                                         not duplicate! -> if {
-                                            diagnostics! -> push(OwnershipDiagnostic {
+                                            nestedCallDiagnostics! -> push(OwnershipDiagnostic {
                                                 code: nestedOwnedParameterCallCode()
                                                 sourceModule: ownedCall.sourceModule
                                                 functionSymbol: -1
@@ -6203,6 +6254,20 @@ analyzeResolvedLoweredContextWithReturnSites prepared: ref semanticContext.Seman
                     }
             }
         ownedCallIndex! + 1 => ownedCallIndex!
+    }
+    # Block statements are validated before the enclosing expression in C#.
+    # Do not add a containing-expression error when its block already failed.
+    [OwnershipDiagnostic; ~] => diagnostics!
+    nestedCallDiagnostics! -> each candidate {
+        false => containsFailure!
+        nestedCallDiagnostics! -> each inner {
+            inner.sourceModule == candidate.sourceModule
+                and inner.span.start >= candidate.span.start
+                and inner.span.start + inner.span.length <= candidate.span.start + candidate.span.length
+                and inner.span.length < candidate.span.length
+                -> if { true => containsFailure! }
+        }
+        not containsFailure! -> if { diagnostics! -> push(candidate) }
     }
     typed -> typedIr.moveInputReturnFacts(prepared, types, moves!) => inputReturns
     inputReturns -> each fact {

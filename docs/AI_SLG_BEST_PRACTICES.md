@@ -864,6 +864,10 @@ Treat owners as affine:
   to every `move` parameter; first and additional arguments follow the same
   rule. Bind a nested owned field to a name before passing it;
 - use `ref` for readonly borrowing and `mut` for mutable borrowing;
+- bind the result of a consuming call before passing it to another call.
+  An `if` or `when` inside an argument does not hide consuming calls in its
+  blocks. Keep this explicit even where the current nested-call search ends
+  at a `box`, member access, aggregate literal or enum match;
 - treat equal-valued constant indices as one borrowed place: changing `0` to
   `00`, `0_0`, or `-0` cannot bypass a live element loan;
 - extract a nested owned field only from an affine local or a `move` input;
