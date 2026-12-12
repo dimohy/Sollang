@@ -5202,6 +5202,8 @@ Container rules:
   final value is checked by this restriction only when its body is Unit-typed;
   its preceding statements are checked regardless of the result type. The
   compiler reports this restriction during semantic analysis, before LLVM generation.
+  If a move argument fails the named-owner check, report that argument's
+  error without an additional nested-call error on the enclosing expression.
   A `when` or enum-match subject is evaluated before its arms. A move in that
   subject remains a move on every continuing arm; returning arms contribute no
   ownership state to the continuation. Mixed ownership is diagnosed during
