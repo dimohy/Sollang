@@ -2557,6 +2557,16 @@ When the example runner is hosted in a frozen fixture tree, specify
 source tree that actually produced the reused compiler. The original build's
 absolute source paths, hashes and binary identity still require verification;
 the fixture tree retains its own separately pinned original inputs.
+Before a managed sweep that imports generated policies, run
+`dotnet <producer.dll> selfhost-sync --root <root> --check` against both
+the production root and the actual execution tree. File hashes alone do
+not establish agreement with the policy sources embedded in the producer.
+If a historical snapshot needs a different projection, preserve the snapshot.
+Materialize the producer's corresponding C# policy sources in a separate
+execution tree, regenerate only the policy outputs there with that producer,
+and repeat the check before pinning the new inputs. Record the input changes
+and revalidate affected fixtures. Keep exact LLVM expectations specific to
+their library snapshot and verify linked behavior against the reference.
 For separated products, read the PE entry from the pinned producer assembly's
 WindowsLinkPolicy.ExecutableArguments; the callable logical main is a separate
 boundary. A qualification record may live beside the original output directory
