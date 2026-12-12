@@ -1028,7 +1028,9 @@ Initial binding rules:
   spelling: `0`, `00`, `0_0`, and `-0` identify the same element. A live loan
   from that element prevents its mutation or transfer through any such spelling.
 - Mutating container operations require a mutable owner binding with a `!`
-  suffix.
+  suffix. When an anonymous growable array or dictionary flows into a
+  mutably borrowing function, the compiler first reports that the owner
+  must be bound directly so it can be dropped.
 - A mutably borrowing call remains in that same ownership context when its
   result becomes the source of a following `->` pipeline target.
 - Type inference determines the binding's type from the initializer.
