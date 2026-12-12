@@ -87,13 +87,18 @@ def main():
                     for case in production["cases"]),
             "OWNED_INDEX_UNIT_PRODUCTION_LINK")
     audit = next(case for case in production["cases"] if case["id"] == "P1206")
-    require(audit.get("allocationCount") == audit.get("releaseCount") == 169877
+    audit_contract = ROOT / "scripts/contracts/p1206-deterministic-allocation-audit.json"
+    expected = read(audit_contract)
+    count = expected["expectedAllocationCount"]
+    require(production.get("auditContractSha256") == sha(audit_contract)
+            and count == expected["expectedReleaseCount"] and count > 0
+            and audit.get("expectedAllocationCount") == audit.get("allocationCount") == audit.get("releaseCount") == count
             and audit.get("invalidReleaseCount") == 0 and audit.get("auditRunCount") == 3
             and len(audit.get("auditRuns", [])) == 3
-            and all(run.get("exact") is True and run.get("allocationCount") == run.get("releaseCount") == 169877
+            and all(run.get("exact") is True and run.get("allocationCount") == run.get("releaseCount") == count
                     and run.get("invalidReleaseCount") == 0 for run in audit["auditRuns"]), "OWNED_INDEX_UNIT_PRODUCTION_AUDIT")
     paths = [args.managed, args.paired, args.phase, args.phase_contract, args.related,
-             args.related_contract, args.production, build_path, contract, driver, helper, Path(__file__),
+             args.related_contract, args.production, audit_contract, build_path, contract, driver, helper, Path(__file__),
              ROOT / 'scripts/verification_focused_proof.py']
     record = {"schemaVersion": 1, "status": "passed", "unit": "C385-owned-index-noncall-semantic-boundary",
               "managedCompleted": 19, "managedTotal": 19, "pairedCompleted": 19, "pairedTotal": 19,
