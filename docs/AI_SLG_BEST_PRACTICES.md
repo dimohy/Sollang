@@ -192,6 +192,10 @@ mutable owner and store the resized heap handle through that field's place.
 A readonly root fails before emission; a nested field chain retains the named
 mutable binding diagnostic. Check the final flow target, writable owner, and
 argument count in that order. Projected `pop` does not share this support.
+Use a named mutable container for `reserve`, `put`, and `putIfAbsent`. A
+mutable receiver does not make `self.values` a named container binding.
+For `reserve`, check the bounded storage restriction before flow finality,
+then check the writable binding and the single `Int` capacity argument.
 Inside interpolation, resolve a method for the canonical receiver before a
 same-named free function, and a declared function before a spelling-based
 collection intrinsic. Commit one declaration before result and argument type
