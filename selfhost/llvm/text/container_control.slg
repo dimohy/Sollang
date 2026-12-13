@@ -2067,6 +2067,10 @@ emitOwnedDrops request: OwnedDropRequest, emissionOrder: [Int], context: ref emi
     ownedDropIndex! > ownedDropStart -> while {
         ownedDropIndex! - 1 => ownedDropIndex!
         context.ir[ownedDropIndex!] => ownedDropCandidate
+        # Every cleanup below belongs to this region. Exclude sibling
+        # scopes before inspecting their moves or transferred storage.
+        ownedDropCandidate.parent != request.regionIndex
+            -> if { continue }
         # An explicit return or a propagated error exits the active match arm
         # as well as its body. Fallthrough payload cleanup remains owned by emitEnumMatch.
         (request.beforeAst >= 0
@@ -2074,19 +2078,13 @@ emitOwnedDrops request: OwnedDropRequest, emissionOrder: [Int], context: ref emi
             and (context.ir[ownedDropEdgeNode].kind == 23 or request.edgeIndex % 10 == 6)
             and ownedDropCandidate.kind == 29
             and (ownedDropIndex! -> patternBindingOwnsPayload(context, state))) => ownedDropIsPattern
-        (ownedDropCandidate.kind == 17 or ownedDropIsPattern) => ownedDropCandidateIsBinding
-        true => ownedDropBeforeEdge!
-        request.beforeAst >= 0 -> if {
-            (ownedDropCandidate -> sourceStart(context, state)) >= dropBeforeEnd!
-                -> if { false => ownedDropBeforeEdge! }
-        }
-        ownedDropBeforeEdge!
-            and ownedDropCandidate.kind == 17
-            and ownedDropCandidate.operand0 >= 0
+        ownedDropCandidate.kind != 17 and not ownedDropIsPattern
+            -> if { continue }
+        request.beforeAst >= 0 and (ownedDropCandidate -> sourceStart(context, state)) >= dropBeforeEnd!
+            -> if { continue }
+        ownedDropCandidate.kind == 17 and ownedDropCandidate.operand0 >= 0
             and not (ownedDropCandidate.operand0 -> bindingValueDominatesEdge(request.regionIndex, ownedDropEdgeNode, emissionOrder, context, state))
-            -> if {
-                false => ownedDropBeforeEdge!
-            }
+            -> if { continue }
         false => ownedDropMoved!
         ownedDropIndex! -> isUserBlockBorrowedRoleBinding(context)
             -> if { true => ownedDropMoved! }
@@ -2096,13 +2094,13 @@ emitOwnedDrops request: OwnedDropRequest, emissionOrder: [Int], context: ref emi
         false => ownedFixedBackingReleased!
         true => ownedDropIsRoot!
         ownedDropIndex! => ownedDropRoot!
-        ownedDropCandidateIsBinding and ownedDropCandidate.parent == request.regionIndex and ((ownedDropCandidate -> ownsType) or (ownedDropCandidate.typeId >= 0 and ((ownedDropCandidate.typeId < (context.types -> len) and context.types[ownedDropCandidate.typeId].kind == 4) or (ownedDropCandidate.typeId -> semanticTypeOwns(context, state)) or (ownedDropCandidate.typeId -> directCopyableFixedStructType(context)))))
+        ownedDropCandidate.typeId -> directCopyableFixedStructType(context) => ownedDropFixedStruct
+        (ownedDropCandidate -> ownsType) or (ownedDropCandidate.typeId >= 0
+            and ((ownedDropCandidate.typeId < (context.types -> len) and context.types[ownedDropCandidate.typeId].kind == 4)
+            or (ownedDropCandidate.typeId -> semanticTypeOwns(context, state)) or ownedDropFixedStruct))
             -> if {
                 ownedDropIndex! -> mutableBindingRoot(context, state) => ownedDropRoot!
                 ownedDropRoot! != ownedDropIndex! -> if { false => ownedDropIsRoot! }
-            }
-        ownedDropCandidateIsBinding and ((ownedDropCandidate -> ownsType) or (ownedDropCandidate.typeId >= 0 and ((ownedDropCandidate.typeId < (context.types -> len) and context.types[ownedDropCandidate.typeId].kind == 4) or (ownedDropCandidate.typeId -> semanticTypeOwns(context, state)) or (ownedDropCandidate.typeId -> directCopyableFixedStructType(context)))))
-            -> if {
                 0 => ownedTransferredRootIndex!
                 ownedTransferredRootIndex! < Int(ownedTransferredRoots -> len)
                     and not ownedDropMoved!
@@ -2117,14 +2115,21 @@ emitOwnedDrops request: OwnedDropRequest, emissionOrder: [Int], context: ref emi
                 ownedMoveIndex! < (context.moves -> len) and not ownedDropMoved!
                     -> while {
                         context.moves[ownedMoveIndex!] => ownedMove
+                        # A symbol is local to its module. Unrelated moves
+                        # never need a walk up this exit's parent chain.
+                        ownedMove.sourceModule != ownedDropCandidate.sourceModule or ownedMove.symbol != ownedDropCandidate.symbol
+                            -> if {
+                                ownedMoveIndex! + 1 => ownedMoveIndex!
+                                continue
+                            }
                         (ownedMove.regionIr == request.regionIndex or (ownedMove.regionIr -> ownershipRegionContainsEdge(ownedDropEdgeNode, context, state))) => ownedMoveOnEdge
                         # A partial move may originate in a nested control region on
                         # this early-return edge. Test activity in the move's own
                         # ownership region; the outer cleanup region cannot identify
                         # a field transferred inside the nested if/while path.
-                        ownedMove.memberIr >= 0 and ownedMove.sourceModule == ownedDropCandidate.sourceModule and ownedMove.symbol == ownedDropCandidate.symbol and ownedMoveOnEdge and (ownedMoveIndex! -> partialMoveActiveBefore(ownedMove.regionIr, request.beforeAst, context, state))
+                        ownedMove.memberIr >= 0 and ownedMoveOnEdge and (ownedMoveIndex! -> partialMoveActiveBefore(ownedMove.regionIr, request.beforeAst, context, state))
                             -> if { true => ownedDropHasPartialMoves! }
-                        ownedMove.memberIr < 0 and ownedMove.sourceModule == ownedDropCandidate.sourceModule and ownedMove.symbol == ownedDropCandidate.symbol and ownedMoveOnEdge
+                        ownedMove.memberIr < 0 and ownedMoveOnEdge
                             -> if {
                                 context.ir[ownedMove.siteIr] => ownedMoveCall
                                 true => ownedMoveBeforeEdge!
@@ -2212,8 +2217,8 @@ emitOwnedDrops request: OwnedDropRequest, emissionOrder: [Int], context: ref emi
                         => ownedDropParameterIndex!
                 }
             }
-        ((ownedDropIsPattern or (ownedDropIndex! -> namedBindingNeedsOwnershipFlag(state))) and ownedDropBeforeEdge! and ownedDropIsRoot!
-            and not ownedDropMoved! and ownedDropCandidate.parent == request.regionIndex
+        ((ownedDropIsPattern or (ownedDropIndex! -> namedBindingNeedsOwnershipFlag(state))) and ownedDropIsRoot!
+            and not ownedDropMoved!
             and ownedDropCandidate.symbol != ownedTransferredSymbol!
             and ((ownedDropIndex! -> patternBindingNeedsOwnershipFlag(context, state))
             or (ownedDropIndex! -> namedBindingNeedsOwnershipFlag(state)))) => ownedDropPatternFlagGuard
@@ -2222,15 +2227,14 @@ emitOwnedDrops request: OwnedDropRequest, emissionOrder: [Int], context: ref emi
             "  br i1 %patternreturn$(request.edgeIndex)_b$(ownedDropIndex! -> valueNameId(state))_owned, label %patternreturn$(request.edgeIndex)_b$(ownedDropIndex! -> valueNameId(state))_drop, label %patternreturn$(request.edgeIndex)_b$(ownedDropIndex! -> valueNameId(state))_done" -> println
             "patternreturn$(request.edgeIndex)_b$(ownedDropIndex! -> valueNameId(state))_drop:" -> println
         }
-        ownedDropBeforeEdge! and ownedDropIsRoot! and not ownedDropMoved!
-            and ownedDropCandidateIsBinding and ownedDropCandidate.parent == request.regionIndex
+        ownedDropIsRoot! and not ownedDropMoved!
             and ownedDropCandidate.symbol != ownedTransferredSymbol!
             and (ownedDropCandidate -> isAsyncTaskValue(context))
             -> if {
                 ownedDropIndex! -> emitScopedTaskDrop(ownedDropOwner!, request.regionIndex, request.beforeAst, request.edgeIndex, context, state)
                 true => ownedDropMoved!
             }
-        ownedDropBeforeEdge! and ownedDropIsRoot! and not ownedDropMoved! and not ownedDropHasPartialMoves! and ownedDropCandidateIsBinding and ownedDropCandidate.parent == request.regionIndex and ownedDropCandidate.typeId >= 0 and (ownedDropCandidate.typeId -> semanticTypeOwns(context, state)) and ownedDropCandidate.symbol != ownedTransferredSymbol! and not (ownedDropValueIndex! -> isPlannedContainerPayload(context, state))
+        ownedDropIsRoot! and not ownedDropMoved! and not ownedDropHasPartialMoves! and ownedDropCandidate.typeId >= 0 and (ownedDropCandidate.typeId -> semanticTypeOwns(context, state)) and ownedDropCandidate.symbol != ownedTransferredSymbol! and not (ownedDropValueIndex! -> isPlannedContainerPayload(context, state))
             -> if {
                 false => ownedDropNeedsInlineArrayReload!
                 context.types[ownedDropCandidate.typeId].kind == 4 => ownedDropHasInlineArrayAbi
@@ -2330,7 +2334,7 @@ emitOwnedDrops request: OwnedDropRequest, emissionOrder: [Int], context: ref emi
                     true => ownedFixedBackingReleased!
                 }
             }
-        ownedDropBeforeEdge! and ownedDropIsRoot! and not ownedDropMoved! and ownedDropCandidateIsBinding and ownedDropCandidate.parent == request.regionIndex and ownedDropCandidate.typeId < 0 and (ownedDropCandidate -> isDynamicArrayType) and ownedDropCandidate.symbol != ownedTransferredSymbol! and not (ownedDropValueIndex! -> isPlannedContainerPayload(context, state))
+        ownedDropIsRoot! and not ownedDropMoved! and ownedDropCandidate.typeId < 0 and (ownedDropCandidate -> isDynamicArrayType) and ownedDropCandidate.symbol != ownedTransferredSymbol! and not (ownedDropValueIndex! -> isPlannedContainerPayload(context, state))
             -> if {
                 ownedDropCandidate.flags == 1 -> if {
                     "  " -> print
@@ -2353,7 +2357,7 @@ emitOwnedDrops request: OwnedDropRequest, emissionOrder: [Int], context: ref emi
                 request.edgeIndex -> writeCleanupName(cleanupBindingIndex, context, state)
                 ")" -> println
             }
-        ownedDropBeforeEdge! and ownedDropIsRoot! and not ownedDropMoved! and ownedDropCandidateIsBinding and ownedDropCandidate.parent == request.regionIndex and ownedDropCandidate.typeId < 0 and (ownedDropCandidate -> isDictionaryType) and ownedDropCandidate.symbol != ownedTransferredSymbol! and not (ownedDropValueIndex! -> isPlannedContainerPayload(context, state))
+        ownedDropIsRoot! and not ownedDropMoved! and ownedDropCandidate.typeId < 0 and (ownedDropCandidate -> isDictionaryType) and ownedDropCandidate.symbol != ownedTransferredSymbol! and not (ownedDropValueIndex! -> isPlannedContainerPayload(context, state))
             -> if {
                 ownedDropCandidate.flags == 1 -> if {
                     "  " -> print
@@ -2376,7 +2380,7 @@ emitOwnedDrops request: OwnedDropRequest, emissionOrder: [Int], context: ref emi
                 request.edgeIndex -> writeCleanupName(cleanupBindingIndex, context, state)
                 "_keys)" -> println
             }
-        ownedDropBeforeEdge! and ownedDropIsRoot! and not ownedDropMoved! and ownedDropCandidateIsBinding and ownedDropCandidate.parent == request.regionIndex and ownedDropCandidate.typeId < 0 and ownedDropCandidate.typeOrigin == 16 and ownedDropCandidate.symbol != ownedTransferredSymbol!
+        ownedDropIsRoot! and not ownedDropMoved! and ownedDropCandidate.typeId < 0 and ownedDropCandidate.typeOrigin == 16 and ownedDropCandidate.symbol != ownedTransferredSymbol!
             -> if {
                 ownedDropCandidate.flags == 1 -> if {
                     "  " -> print
@@ -2420,7 +2424,7 @@ emitOwnedDrops request: OwnedDropRequest, emissionOrder: [Int], context: ref emi
                 request.edgeIndex -> writeCleanupName(cleanupBindingIndex, context, state)
                 "_data)" -> println
             }
-        ownedDropBeforeEdge! and ownedDropIsRoot! and not ownedDropMoved! and ownedDropCandidateIsBinding and ownedDropCandidate.parent == request.regionIndex and (ownedDropCandidate.typeId < 0 or ownedDropHasPartialMoves!) and (ownedDropCandidate -> isGenericEnumType) and ownedDropCandidate.symbol != ownedTransferredSymbol!
+        ownedDropIsRoot! and not ownedDropMoved! and (ownedDropCandidate.typeId < 0 or ownedDropHasPartialMoves!) and (ownedDropCandidate -> isGenericEnumType) and ownedDropCandidate.symbol != ownedTransferredSymbol!
             -> if {
                 0 => ownedEnumValueKind!
                 ownedDropParameterIndex! >= 0 -> if { 3 => ownedEnumValueKind! }
@@ -2436,10 +2440,10 @@ emitOwnedDrops request: OwnedDropRequest, emissionOrder: [Int], context: ref emi
                     regionIndex: request.regionIndex
                 } -> emitEnumDrop(context, state)
             }
-        (ownedDropCandidate.typeId -> directCopyableFixedStructType(context))
+        ownedDropFixedStruct
             and not (ownedDropCandidate.typeId -> semanticTypeOwns(context, state)) => ownedDropCopiedFixedStorage
-        ownedDropBeforeEdge! and ownedDropIsRoot! and not ownedDropMoved! and ownedDropCandidateIsBinding
-            and ownedDropCandidate.parent == request.regionIndex and ownedDropCandidate.symbol != ownedTransferredSymbol!
+        ownedDropIsRoot! and not ownedDropMoved!
+            and ownedDropCandidate.symbol != ownedTransferredSymbol!
             and (ownedDropCopiedFixedStorage or ((ownedDropCandidate -> isNominalStructType)
             and (ownedDropCandidate.typeId < 0 or ownedDropHasPartialMoves!)))
             -> if {
@@ -2490,7 +2494,6 @@ emitOwnedDrops request: OwnedDropRequest, emissionOrder: [Int], context: ref emi
             -> if { ownedDropCandidate.operand0 => ownedBackingValue! }
         false => fixedBackingTransferred!
         # Only a local with actual fixed backing needs a transferred-root check.
-        # The scan also visits region nodes, which have no binding-name token.
         ownedBackingValue! >= 0
             and ownedTransferredValue! >= 0 and ownedTransferredValue! < (context.ir -> len)
             -> if {
@@ -2504,7 +2507,7 @@ emitOwnedDrops request: OwnedDropRequest, emissionOrder: [Int], context: ref emi
                     transferredFixedRoot == droppedFixedRoot => fixedBackingTransferred!
                 }
             }
-        ownedBackingValue! >= 0 and ownedDropBeforeEdge! and not ownedFixedBackingReleased! and ownedDropCandidate.parent == request.regionIndex
+        ownedBackingValue! >= 0 and not ownedFixedBackingReleased!
             and not ownedDropMoved!
             and ownedBackingValue! != ownedTransferredBacking!
             and not fixedBackingTransferred!
@@ -2512,8 +2515,7 @@ emitOwnedDrops request: OwnedDropRequest, emissionOrder: [Int], context: ref emi
             -> if {
                 ownedBackingValue! -> emitPromotedFixedBackingDrop(request.edgeIndex, context, state)
             }
-        ownedDropIsPattern and ownedDropBeforeEdge! and ownedDropIsRoot! and not ownedDropMoved!
-            and ownedDropCandidate.parent == request.regionIndex
+        ownedDropIsPattern and ownedDropIsRoot! and not ownedDropMoved!
             and ownedDropCandidate.symbol != ownedTransferredSymbol!
             and ownedDropCandidate.typeId >= 0
             and context.types[ownedDropCandidate.typeId].kind == 4
@@ -2526,8 +2528,7 @@ emitOwnedDrops request: OwnedDropRequest, emissionOrder: [Int], context: ref emi
             "  br label %patternreturn$(request.edgeIndex)_b$(ownedDropIndex! -> valueNameId(state))_done" -> println
             "patternreturn$(request.edgeIndex)_b$(ownedDropIndex! -> valueNameId(state))_done:" -> println
         }
-        ownedDropBeforeEdge! and ownedDropIsRoot! and ownedDropCandidateIsBinding
-            and ownedDropCandidate.parent == request.regionIndex
+        ownedDropIsRoot!
             -> if { ownedDropIndex! -> emitMutableHeaderEnd(context) }
     }
 }
