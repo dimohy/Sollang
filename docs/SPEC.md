@@ -1032,9 +1032,11 @@ Initial binding rules:
   spelling: `0`, `00`, `0_0`, and `-0` identify the same element. A live loan
   from that element prevents its mutation or transfer through any such spelling.
 - Mutating container operations require a mutable owner binding with a `!`
-  suffix. When an anonymous growable array or dictionary flows into a
-  mutably borrowing function, the compiler first reports that the owner
-  must be bound directly so it can be dropped.
+  suffix. An anonymous growable array or dictionary may flow directly into
+  a readonly or consuming first target. For other calls, including
+  `capacity` and `contains`, the compiler first reports that the owner must
+  be bound directly so it can be dropped. Parentheses around a branch
+  result do not give that result an owner binding.
 - A mutably borrowing call remains in that same ownership context when its
   result becomes the source of a following `->` pipeline target.
 - Type inference determines the binding's type from the initializer.
