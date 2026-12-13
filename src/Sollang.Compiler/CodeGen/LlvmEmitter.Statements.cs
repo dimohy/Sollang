@@ -1807,6 +1807,9 @@ internal sealed partial class LlvmEmitter
             return;
         }
 
+        // Keep the backing alive across iterations and visible to early-return
+        // cleanup. Both an empty input and a break reach the common exit.
+        var iteratorOwner = RetainIteratorTemporary(statement.Source, source);
         var bodyLabel = NextLabel("array_each_body");
         var continueLabel = NextLabel("array_each_continue");
         var endLabel = NextLabel("array_each_end");
@@ -1851,6 +1854,11 @@ internal sealed partial class LlvmEmitter
         EmitConditionalBranch(done, endLabel, bodyLabel);
         EmitLabel(endLabel);
         _currentBlockLabel = endLabel;
+        if (iteratorOwner is not null)
+        {
+            DropOwnedLocal(iteratorOwner, _locals[iteratorOwner]);
+            RemoveLocal(iteratorOwner);
+        }
     }
 
     private void EmitUserBlockFunctionCall(
@@ -2843,7 +2851,7 @@ internal sealed partial class LlvmEmitter
                 names[index] = name;
                 callSite.Locals.Locals.Add(name, arguments[index]);
                 callSite.Locals.BorrowedOwnedLocals.Add(name);
-                RetainAsyncIteratorTemporaries((call.Arguments ?? [])[index], arguments[index]);
+                RetainIteratorTemporary((call.Arguments ?? [])[index], arguments[index]);
             }
             return names;
         }
@@ -3389,7 +3397,7 @@ internal sealed partial class LlvmEmitter
         var outer = CaptureLocals();
         var sourceName = NextAsyncBindingName("each_source");
         var indexName = NextAsyncBindingName("each_index");
-        RetainAsyncIteratorTemporaries(statement.Source, ownershipSource ?? source);
+        RetainIteratorTemporary(statement.Source, ownershipSource ?? source);
         _locals.Add(sourceName, source);
         _locals.Add(indexName, new RuntimeInt(BoundType.Int64, "0"));
         // The iterator carrier always borrows its backing. Fresh backing is
@@ -3438,7 +3446,7 @@ internal sealed partial class LlvmEmitter
         var sourceName = NextAsyncBindingName("text_source");
         var indexName = NextAsyncBindingName("text_index");
         var widthName = NextAsyncBindingName("text_width");
-        RetainAsyncIteratorTemporaries(statement.Source, text);
+        RetainIteratorTemporary(statement.Source, text);
         _locals.Add(sourceName, text);
         _locals.Add(indexName, new RuntimeInt(BoundType.Int64, "0"));
         _locals.Add(widthName, new RuntimeInt(BoundType.Int64, "0"));
@@ -3495,12 +3503,13 @@ internal sealed partial class LlvmEmitter
         }
     }
 
-    private void RetainAsyncIteratorTemporaries(Expression expression, RuntimeValue source)
+    private string? RetainIteratorTemporary(Expression expression, RuntimeValue source)
     {
-        var owners = new List<RuntimeValue>();
-        TrackReadonlyCallTemporary(expression, source, owners);
-        foreach (var owner in owners)
-            _locals.Add(NextAsyncBindingName("iterator_owner"), owner);
+        if (TakeReadonlyTemporaryOwner(expression, source) is not { } owner)
+            return null;
+        var name = NextAsyncBindingName("iterator_owner");
+        _locals.Add(name, owner);
+        return name;
     }
 
     private sealed record AsyncLoopCarryBinding(LocalScope Scope, string Name);

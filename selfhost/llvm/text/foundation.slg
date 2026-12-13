@@ -4746,7 +4746,16 @@ isDirectTextEachSource source: typedIr.TypedIrNode, context: ref emitterContext.
     } else { false }
 }
 
-emitDirectEachEnd eachIndex: Int, bodyTerminated: Bool, context: ref emitterContext.EmitContext, state: ref CoreEmitterState -> Unit uses Console, Process {
+emitEachTemporaryDrop eachIndex: Int, edgeIndex: Int, ownerIndex: Int, context: ref emitterContext.EmitContext, state: ref CoreEmitterState -> Unit uses Console, Process {
+    context.ir[eachIndex].operand0 => sourceIndex
+    context.ir[sourceIndex] => source
+    source.kind == 5 or (eachIndex -> asyncIntIteratorIsPersistent(context, state))
+        -> if { return }
+    [Int; ~] => droppedOwners!
+    sourceIndex -> emitBorrowedTemporaryDrop(edgeIndex, eachIndex, -1, ownerIndex, source.typeId, 0, droppedOwners!, context, state)
+}
+
+emitDirectEachEnd eachIndex: Int, bodyTerminated: Bool, ownerIndex: Int, context: ref emitterContext.EmitContext, state: ref CoreEmitterState -> Unit uses Console, Process {
     not bodyTerminated -> if {
         OwnedDropRequest { regionIndex: eachIndex, beforeAst: -1, edgeIndex: eachIndex * 10 + 7, transferredSymbol: -1 } -> emitOwnedDrops([Int; ~], context, state)
         eachIndex -> streamPipelineOwner(context) => pipeline
@@ -4774,6 +4783,7 @@ emitDirectEachEnd eachIndex: Int, bodyTerminated: Bool, context: ref emitterCont
         }
     "  br label %each$(eachIndex -> valueNameId(state))_header" -> println
     "each$(eachIndex -> valueNameId(state))_exit:" -> println
+    eachIndex -> emitEachTemporaryDrop(eachIndex, ownerIndex, context, state)
 }
 
 emitDirectDictionaryEachStorage prefix: Text, sourceIndex: Int, ownerIndex: Int, ownerTypeId: Int, context: ref emitterContext.EmitContext, state: ref CoreEmitterState -> Unit uses Console, Process {
@@ -4831,7 +4841,9 @@ emitDirectDictionaryEachItem prefix: Text, source: typedIr.TypedIrNode, dictiona
 emitDirectEachStart eachIndex: Int, ownerIndex: Int, ownerStart: Int, ownerEnd: Int, context: ref emitterContext.EmitContext, state: ref CoreEmitterState -> Unit uses Console, Process {
     context.ir[eachIndex] => eachNode
     context.ir[ownerIndex] => owner
-    context.ir[eachNode.operand0] => eachSource
+    # The flow wrapper has no storage. Use the value produced at the merge.
+    eachNode.operand0 -> aggregateValueIndex(context, state) => eachSourceIndex
+    context.ir[eachSourceIndex] => eachSource
     eachSource -> isArgumentsType => eachArguments
     eachSource -> isDirectTextEachSource(context) => eachText
     eachNode.opcode == typedIr.repeatOpcode() => eachRepeat
@@ -4922,7 +4934,7 @@ emitDirectEachStart eachIndex: Int, ownerIndex: Int, ownerStart: Int, ownerEnd: 
                     " " -> print
                     eachReadonlyReference! -> if { "%each$(eachIndex -> valueNameId(state))_source" -> print } else {
                         eachSource.kind == 5 and owner.operand1 >= 0 and eachSource.symbol == context.ir[owner.operand1].symbol
-                            -> if { "%arg" -> print } else { "%v$(eachNode.operand0 -> valueNameId(state))" -> print }
+                            -> if { "%arg" -> print } else { "%v$(eachSourceIndex -> valueNameId(state))" -> print }
                     }
                     ", 0" -> println
                     "  %each$(eachIndex -> valueNameId(state))_length = extractvalue " -> print
@@ -4930,7 +4942,7 @@ emitDirectEachStart eachIndex: Int, ownerIndex: Int, ownerStart: Int, ownerEnd: 
                     " " -> print
                     eachReadonlyReference! -> if { "%each$(eachIndex -> valueNameId(state))_source" -> print } else {
                         eachSource.kind == 5 and owner.operand1 >= 0 and eachSource.symbol == context.ir[owner.operand1].symbol
-                            -> if { "%arg" -> print } else { "%v$(eachNode.operand0 -> valueNameId(state))" -> print }
+                            -> if { "%arg" -> print } else { "%v$(eachSourceIndex -> valueNameId(state))" -> print }
                     }
                     ", 1" -> println
                 }

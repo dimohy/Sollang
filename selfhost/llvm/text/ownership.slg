@@ -875,6 +875,17 @@ writeCleanupValueName valueIndex: Int, parameterIndex: Int, functionIndex: Int, 
 emitReturnParameterDrops ownerIndex: Int, edgeIndex: Int, operandIndex: Int, transferredSymbol: Int, context: ref emitterContext.EmitContext, state: ref CoreEmitterState -> Unit uses Console, Process {
     context.ir[ownerIndex] => returnOwner
     context.ir[edgeIndex] => edge
+    # Returning from the body bypasses the iterator exit. A return while
+    # evaluating the receiver precedes the lifetime of that iterator.
+    edgeIndex => child!
+    edge.parent => ancestor!
+    ancestor! >= 0 and ancestor! != ownerIndex -> while {
+        (ancestor! -> isDirectEachEmission(context, state))
+            and child! != context.ir[ancestor!].operand0
+            -> if { ancestor! -> emitEachTemporaryDrop(edgeIndex, ownerIndex, context, state) }
+        ancestor! => child!
+        context.ir[ancestor!].parent => ancestor!
+    }
     0 => returnParameterOrdinal!
     context -> parameterIndexAtOrdinal(ownerIndex, returnParameterOrdinal!) => returnParameterIndex!
     returnParameterIndex! >= 0 -> while {
