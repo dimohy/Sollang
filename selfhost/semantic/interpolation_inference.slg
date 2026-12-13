@@ -2654,6 +2654,37 @@ public preIrDisplayTypeByNode prepared: ref semanticContext.SemanticSnapshot, bi
     typesByNode!
 }
 
+# Ordinary flow expressions share a source AST across all specializations.
+# Match the enclosing template first, then select the value within each
+# concrete body using the same bounds as canonicalInterpolationValueIndex.
+canonicalDisplayType prepared: ref semanticContext.SemanticSnapshot, sourceModule: Int, valueAst: Int, instances: ref [typedIr.GenericFunctionInstance; ~], ir: ref [typedIr.TypedIrNode; ~], types: ref [typeIds.SemanticType; ~], queryIndex: ref typedIr.SourceValueQueryIndex -> Int {
+    sourceModule -> typedIr.indexedSourceExpressionValueIndex(valueAst, 0, Int(ir -> len), prepared.package.ranges, prepared.package.nodes, ir, queryIndex) => selected
+    selected < 0 -> if { -1 -> return }
+    ir[selected].typeId => original
+    original < 0 or original >= (types -> len) or not types[original].containsParameter
+        -> if { original -> return }
+    selected => owner!
+    owner! >= 0 and ir[owner!].kind != 0 and ir[owner!].kind != 11
+        -> while { owner! - 1 => owner! }
+    owner! < 0 or ir[owner!].kind != 0 -> if { original -> return }
+    original => result!
+    instances -> each instance {
+        instance.status == 0 and instance.templateNode == owner!
+            -> if {
+                sourceModule -> typedIr.indexedSourceExpressionValueIndex(valueAst, instance.functionNode + 1, instance.functionNode + instance.nodeCount, prepared.package.ranges, prepared.package.nodes, ir, queryIndex) => value
+                value < 0 -> if { original -> return }
+                ir[value].typeId => concrete
+                concrete < 0 or concrete >= (types -> len) or types[concrete].containsParameter
+                    -> if { original -> return }
+                types[concrete] => actual
+                actual.kind != 1 or actual.origin != 1 or not (actual.symbol -> displayableBuiltinSymbol)
+                    -> if { concrete -> return }
+                concrete => result!
+            }
+    }
+    result!
+}
+
 # C# infers each interpolation root and accepts only Text, Bool or an integer.
 # An unresolved type remains undecided; a known incompatible type is reported
 # before LLVM emits a printer call for it.
@@ -2759,7 +2790,11 @@ public invalidDisplayTypeByNode prepared: ref semanticContext.SemanticSnapshot, 
                 -> if {
                     prepared -> sourceModuleAt(nodeIndex!) => sourceModule
                     sourceModule >= 0 -> if {
-                        prepared -> indexedExpressionTypeId(plan, bindingFacts, ir, types, fields, sourceModule, nodeIndex!, queryIndex) => typeId!
+                        node.kind == 17 -> if {
+                            prepared -> canonicalDisplayType(sourceModule, node.valueAst, genericInstances, ir, types, queryIndex)
+                        } else {
+                            prepared -> expressionTypeId(plan, bindingFacts, ir, types, fields, sourceModule, nodeIndex!)
+                        } => typeId!
                         localEnumMembers[nodeIndex!].status == 3
                             -> if { localEnumMembers[nodeIndex!].typeId => typeId! }
                         typeId! >= 0 and typeId! < (types -> len) -> if {
