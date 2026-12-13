@@ -821,7 +821,10 @@ var started = 0;
 var completed = 0;
 var totalTests = expectedFiles.Length + diagnosticFiles.Length;
 var progressLock = new object();
-Console.WriteLine($"[0/{totalTests}] Running {suite.ToString().ToLowerInvariant()} suite for {TestTargetName(testTarget)} with {jobs} worker(s).");
+var selection = exactFilters.Count + filters.Count + affectedPaths.Count > 0
+    ? $"selected cases (exact={exactFilters.Count}, filters={filters.Count}, affected={affectedPaths.Count})"
+    : $"{suite.ToString().ToLowerInvariant()} suite";
+Console.WriteLine($"[0/{totalTests}] Running {selection} for {TestTargetName(testTarget)} with {jobs} worker(s).");
 Console.Out.Flush();
 
 void ReportStarted(string name)
