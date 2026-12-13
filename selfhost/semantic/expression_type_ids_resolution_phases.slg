@@ -3337,7 +3337,68 @@ resolveCompositeLiteralTypes prepared: ref semanticContext.SemanticSnapshot, typ
 
 }
 
-resolveStructuralProductTypes prepared: ref semanticContext.SemanticSnapshot, types: mut [typeIds.SemanticType; ~], fields: mut [typeIds.NominalField; ~], expressions: mut [ExpressionTypeId; ~], expressionIndexByAst: mut [Int; ~], productSources: [Int], productAsts: [Int] -> Bool {
+# Expression coordinates are appended within one resolution core. A retry
+# may change a type in place, so retain only the nearest expression index.
+struct ProductExpressionIndex {
+    indexed: Int
+    byElement: [Int; ~]
+    distanceByElement: [Int; ~]
+}
+
+newProductExpressionIndex package: ref analysis.PackageAnalysis, hasProducts: Bool -> ProductExpressionIndex {
+    [Int; ~] => byElement!
+    [Int; ~] => distanceByElement!
+    hasProducts -> if {
+        package.nodes -> each _ {
+            byElement! -> push(-1)
+            distanceByElement! -> push(1000000)
+        }
+    }
+    ProductExpressionIndex { indexed: 0, byElement: byElement!, distanceByElement: distanceByElement! }
+}
+
+indexNewProductExpressions prepared: ref semanticContext.SemanticSnapshot, expressions: ref [ExpressionTypeId; ~], first: Int, byElement: mut [Int; ~], distanceByElement: mut [Int; ~] -> Unit {
+    first => indexedProductExpressions!
+    indexedProductExpressions! < (expressions -> len)
+        -> while {
+            expressions[indexedProductExpressions!] => indexedProductExpression
+            indexedProductExpression.sourceModule >= 0
+                and indexedProductExpression.sourceModule < (prepared.package.ranges -> len)
+                -> if {
+                    prepared.package.ranges[indexedProductExpression.sourceModule] => indexedProductRange
+                    indexedProductExpression.astNode => indexedProductAst
+                    prepared.package.nodes[indexedProductRange.astStart + indexedProductAst] => indexedProductNode
+                    indexedProductNode.parent => productExpressionAncestor!
+                    indexedProductNode.kind == 72 -> if { indexedProductAst => productExpressionAncestor! }
+                    1 => productExpressionDistance!
+                    true => productExpressionSearching!
+                    productExpressionAncestor! >= 0 and productExpressionSearching!
+                        -> while {
+                            indexedProductRange.astStart + productExpressionAncestor! => productAncestorGlobal
+                            prepared.package.nodes[productAncestorGlobal] => productAncestor
+                            productAncestor.kind == 72 -> if {
+                                productExpressionDistance! < distanceByElement[productAncestorGlobal]
+                                    -> if {
+                                        indexedProductExpressions! => byElement[productAncestorGlobal]
+                                        productExpressionDistance! => distanceByElement[productAncestorGlobal]
+                                    }
+                                false => productExpressionSearching!
+                            } else {
+                                productAncestor.kind == 71 or productAncestor.kind == 36
+                                    -> if {
+                                        false => productExpressionSearching!
+                                    } else {
+                                        productAncestor.parent => productExpressionAncestor!
+                                        productExpressionDistance! + 1 => productExpressionDistance!
+                                    }
+                            }
+                        }
+                }
+            indexedProductExpressions! + 1 => indexedProductExpressions!
+        }
+}
+
+resolveStructuralProductTypes prepared: ref semanticContext.SemanticSnapshot, types: mut [typeIds.SemanticType; ~], fields: mut [typeIds.NominalField; ~], expressions: mut [ExpressionTypeId; ~], expressionIndexByAst: mut [Int; ~], productSources: [Int], productAsts: [Int], productIndex: mut ProductExpressionIndex, children: ref ContextualRecordIndex -> Bool {
     # Structural products preserve every field type, exact label token, and
     # declaration order. They are canonicalized against the shared field table
     # instead of being collapsed to a homogeneous array or a nominal stand-in.
@@ -3346,56 +3407,13 @@ resolveStructuralProductTypes prepared: ref semanticContext.SemanticSnapshot, ty
     [Int; ~] => productLastField!
     [Int; ~] => productNextField!
     (productAsts -> len) == 0 -> if { false -> return }
-    [Int; ~] => productExpressionByElement!
-    [Int; ~] => productExpressionDistanceByElement!
-    prepared.package.nodes -> each _ {
-        productExpressionByElement! -> push(-1)
-        productExpressionDistanceByElement! -> push(1000000)
-    }
-    0 => indexedProductExpressions!
     0 => productCandidateIndex!
     productCandidateIndex! < (productAsts -> len)
         -> while {
-            # Coordinates remain fixed while inferred types stay live. Index
-            # each expression once, including nested products appended by an
-            # earlier candidate in this pass; retain the first nearest result.
-            indexedProductExpressions! < (expressions -> len)
-                -> while {
-                    expressions[indexedProductExpressions!] => indexedProductExpression
-                    indexedProductExpression.sourceModule >= 0
-                        and indexedProductExpression.sourceModule < (prepared.package.ranges -> len)
-                        -> if {
-                            prepared.package.ranges[indexedProductExpression.sourceModule] => indexedProductRange
-                            indexedProductExpression.astNode => indexedProductAst
-                            prepared.package.nodes[indexedProductRange.astStart + indexedProductAst] => indexedProductNode
-                            indexedProductNode.parent => productExpressionAncestor!
-                            indexedProductNode.kind == 72 -> if { indexedProductAst => productExpressionAncestor! }
-                            1 => productExpressionDistance!
-                            true => productExpressionSearching!
-                            productExpressionAncestor! >= 0 and productExpressionSearching!
-                                -> while {
-                                    indexedProductRange.astStart + productExpressionAncestor! => productAncestorGlobal
-                                    prepared.package.nodes[productAncestorGlobal] => productAncestor
-                                    productAncestor.kind == 72 -> if {
-                                        productExpressionDistance! < productExpressionDistanceByElement![productAncestorGlobal]
-                                            -> if {
-                                                indexedProductExpressions! => productExpressionByElement![productAncestorGlobal]
-                                                productExpressionDistance! => productExpressionDistanceByElement![productAncestorGlobal]
-                                            }
-                                        false => productExpressionSearching!
-                                    } else {
-                                        productAncestor.kind == 71 or productAncestor.kind == 36
-                                            -> if {
-                                                false => productExpressionSearching!
-                                            } else {
-                                                productAncestor.parent => productExpressionAncestor!
-                                                productExpressionDistance! + 1 => productExpressionDistance!
-                                            }
-                                    }
-                                }
-                        }
-                    indexedProductExpressions! + 1 => indexedProductExpressions!
-                }
+            productIndex.indexed < (expressions -> len) -> if {
+                prepared -> indexNewProductExpressions(expressions, productIndex.indexed, productIndex.byElement, productIndex.distanceByElement)
+                expressions -> len => productIndex.indexed
+            }
             productSources[productCandidateIndex!] => productSourceIndex
             productAsts[productCandidateIndex!] => productAstIndex
             prepared.package.sources[productSourceIndex] -> len => productSourceLength
@@ -3412,11 +3430,11 @@ resolveStructuralProductTypes prepared: ref semanticContext.SemanticSnapshot, ty
                 false => findingProductElement!
                 -1 => nextProductElement!
                 UIntSize(0) => nextProductElementStart!
-                0 => productElementSearch!
-                productElementSearch! < productRange.astCount
+                children.firstChild[productGlobalAst] => productElementSearch!
+                productElementSearch! >= 0
                     -> while {
-                        prepared.package.nodes[productRange.astStart + productElementSearch!] => productElementCandidate
-                        productElementCandidate.kind == 72 and productElementCandidate.parent == productAstIndex
+                        prepared.package.nodes[productElementSearch!] => productElementCandidate
+                        productElementCandidate.kind == 72
                             -> if {
                                 previousProductElement! < 0 or productElementCandidate.start > previousProductElementStart!
                                     -> if {
@@ -3427,12 +3445,12 @@ resolveStructuralProductTypes prepared: ref semanticContext.SemanticSnapshot, ty
                                             }
                                     }
                             }
-                        productElementSearch! + 1 => productElementSearch!
+                        children.nextChild[productElementSearch!] => productElementSearch!
                     }
                 nextProductElement! >= 0 -> if {
-                    prepared.package.nodes[productRange.astStart + nextProductElement!] => productElement
+                    prepared.package.nodes[nextProductElement!] => productElement
                     -1 => productElementType!
-                    productExpressionByElement![productRange.astStart + nextProductElement!] => productExpressionIndex
+                    productIndex.byElement[nextProductElement!] => productExpressionIndex
                     productExpressionIndex >= 0 -> if {
                         types -> typeIds.materializedReadTypeId(expressions[productExpressionIndex].typeId) => productElementType!
                     }
