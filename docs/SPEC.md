@@ -6708,6 +6708,11 @@ value -> return
 return # Unit functions only
 ```
 
+At the start of a statement, `return` requires a newline, a closing brace,
+or the end of the input. A following expression, including one in
+parentheses, is an error at its first token. To return a field value,
+write `(holder).value -> return`.
+
 The returned owner transfers to the caller. Every other active owned local is
 dropped in reverse declaration order before the LLVM `ret` terminator. The
 reference compiler supports scalar, aggregate, borrowed-reference, and Unit returns; the
