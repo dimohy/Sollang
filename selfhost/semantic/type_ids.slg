@@ -1905,8 +1905,10 @@ public resolveAnalyzedSeeded package: analysis.PackageAnalysis, seed: ref Semant
             dynSource! + 1 => dynSource!
         }
 
+    0 => qualifiedStart!
     0 => sourceIndex!
     sourceIndex! < (package.sources -> len) -> while {
+        qualifiedResults -> qualified.sourceEnd(qualifiedStart!, sourceIndex!) => qualifiedEnd
         package -> qualified.hasLocalNestedStructs(sourceIndex!) => hasNestedStructs
         package.sources[sourceIndex!] -> len => sourceLength
         package.sources[sourceIndex!] -> slice(UIntSize(0), sourceLength) => source
@@ -1986,19 +1988,15 @@ public resolveAnalyzedSeeded package: analysis.PackageAnalysis, seed: ref Semant
                                 }
                                 term.kind == 1 -> if {
                                     -1 => qualifiedIndex!
-                                    0 => qualifiedSearch!
-                                    qualifiedSearch! < (qualifiedResults -> len)
-                                        -> while {
-                                            qualifiedResults[qualifiedSearch!] => candidate
-                                            candidate.sourceModule == sourceIndex! -> if {
-                                                package.nodes[sourceRange.astStart + candidate.pathAst] => candidatePath
-                                                term.nameToken == candidatePath.firstToken
-                                                    -> if {
-                                                        qualifiedSearch! => qualifiedIndex!
-                                                    }
-                                            }
-                                            qualifiedSearch! + 1 => qualifiedSearch!
+                                    qualifiedStart! => qualifiedSearch!
+                                    qualifiedSearch! < qualifiedEnd -> while {
+                                        qualifiedResults[qualifiedSearch!] => candidate
+                                        package.nodes[sourceRange.astStart + candidate.pathAst] => candidatePath
+                                        term.nameToken == candidatePath.firstToken -> if {
+                                            qualifiedSearch! => qualifiedIndex!
                                         }
+                                        qualifiedSearch! + 1 => qualifiedSearch!
+                                    }
                                     qualifiedIndex! >= 0 -> if {
                                         qualifiedResults[qualifiedIndex!] => imported
                                         2 => origin!
@@ -2515,6 +2513,7 @@ public resolveAnalyzedSeeded package: analysis.PackageAnalysis, seed: ref Semant
                 }
             fieldSymbolIndex! + 1 => fieldSymbolIndex!
         }
+        qualifiedEnd => qualifiedStart!
         sourceIndex! + 1 => sourceIndex!
     }
 

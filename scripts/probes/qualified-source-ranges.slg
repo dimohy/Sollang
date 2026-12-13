@@ -1,0 +1,40 @@
+import sollang.compiler.semantic.type_ids as typeIds
+import sollang.compiler.semantic.type_resolve as typeResolve
+
+# Use the additional sources of regression 120. The two consumers have the
+# same local token positions but bind the same alias to different modules.
+main {
+    [
+    """
+    namespace first.model
+    public struct Value { }
+    """,
+    """
+    namespace first.client
+    import first.model as model
+    struct Pair { left: model.Value, right: model.Value }
+    """,
+    """
+    namespace second.model
+    public struct Value { }
+    """,
+    """
+    namespace second.client
+    import second.model as model
+    struct Pair { left: model.Value, right: model.Value }
+    """,
+    """
+    namespace last.client
+    struct Empty { }
+    """; ~
+    ] => sources
+    sources -> typeResolve.resolve => paths
+    paths -> each item {
+        "path=$(item.sourceModule),$(item.targetModule),$(item.status)" -> println
+    }
+    sources -> typeIds.resolve => resolved
+    resolved.references -> each item {
+        resolved.types[item.typeId] => target
+        "type=$(item.sourceModule),$(target.module),$(item.status)" -> println
+    }
+}
