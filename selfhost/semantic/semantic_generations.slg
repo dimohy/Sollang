@@ -205,10 +205,11 @@ public capturePreparedWithDigests prepared: ref context.SemanticSnapshot, finalT
 # recomputed checksum cannot make an omitted dependency admissible.
 public restore words: ref [UInt64; ~], prepared: ref context.SemanticSnapshot, paths: ref [Text; ~], identity: CompilationIdentity, declarationFingerprint: [UInt8] -> owners.RestoredOwnerCalls {
     prepared.package -> interfaces.declarationIdentitiesAnalyzed(prepared.modules) => declarations
-    words -> restoreWithDeclarations(prepared, paths, identity, declarationFingerprint, declarations)
+    (prepared.package.ranges -> len) -> digests.emptyCache => moduleDigests!
+    words -> restoreWithDeclarations(prepared, paths, identity, declarationFingerprint, declarations, moduleDigests!)
 }
 
-public restoreWithDeclarations words: ref [UInt64; ~], prepared: ref context.SemanticSnapshot, paths: ref [Text; ~], identity: CompilationIdentity, declarationFingerprint: [UInt8], declarations: ref interfaces.DeclarationIdentityIndex -> owners.RestoredOwnerCalls {
+public restoreWithDeclarations words: ref [UInt64; ~], prepared: ref context.SemanticSnapshot, paths: ref [Text; ~], identity: CompilationIdentity, declarationFingerprint: [UInt8], declarations: ref interfaces.DeclarationIdentityIndex, moduleDigests: mut digests.DigestCache -> owners.RestoredOwnerCalls {
     (words -> len) < 72 or (words -> len) > 16000000 or (declarationFingerprint -> len) != 32
         -> if { 10 -> owners.failedRestoration -> return }
     words[0] != 6002245308512486734 or words[1] != 1 or words[2] != UInt64(words -> len)
@@ -254,10 +255,10 @@ public restoreWithDeclarations words: ref [UInt64; ~], prepared: ref context.Sem
             }
         selected! < 0 or (prepared -> included(exactModules!, selected!))
             -> if { 14 -> owners.failedRestoration -> return }
-        prepared.package -> digests.capture(prepared.modules, paths, selected!) => current
-        current.status != 0 -> if { 14 -> owners.failedRestoration -> return }
+        prepared.package -> digests.cachedIndex(prepared.modules, paths, selected!, moduleDigests) => entry
+        moduleDigests.entries[entry].status != 0 -> if { 14 -> owners.failedRestoration -> return }
         0..<32 -> each index {
-            words[cursor! + index] != UInt64(current.bytes[index])
+            words[cursor! + index] != UInt64(moduleDigests.entries[entry].bytes[index])
                 -> if { 14 -> owners.failedRestoration -> return }
         }
         cursor! + 32 => cursor!
@@ -266,6 +267,7 @@ public restoreWithDeclarations words: ref [UInt64; ~], prepared: ref context.Sem
     }
     payloadLength != contentLength - cursor! -> if { 10 -> owners.failedRestoration -> return }
     [UInt64; ~] => payload!
+    payload! -> reserve(payloadLength)
     0..<payloadLength -> each index { payload! -> push(words[cursor! + index]) }
     payload! -> owners.restoreWithDeclarations(prepared.package, prepared.semantic, declarations) => restored
     restored.status != 0 -> if { restored -> return }

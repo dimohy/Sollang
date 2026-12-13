@@ -131,7 +131,9 @@ public validate words: ref [UInt64; ~] -> Int {
     0
 }
 
-public load path: Text -> Loaded uses File {
+# This private reader establishes only the byte length. Both public paths
+# validate the frame before inspecting its contents.
+readFrame path: Text -> Loaded uses File {
     path -> libraryInterfaces.readSourcePath -> when {
         Err(code) { code -> failedLoad -> return }
         Ok(mapped) {
@@ -142,16 +144,24 @@ public load path: Text -> Loaded uses File {
             bytes -> readWord(16) != UInt64(length / 8)
                 -> if { 21 -> failedLoad -> return }
             [UInt64; ~] => words!
+            words! -> reserve(Int(length / 8))
             UIntSize(0) => offset!
             offset! < length -> while {
                 words! -> push(bytes -> readWord(offset!))
                 offset! + 8 => offset!
             }
-            words! -> validate => status
-            status != 0 -> if { status -> failedLoad -> return }
             Loaded { words: words!, status: 0 } -> return
         }
     }
+}
+
+public load path: Text -> Loaded uses File {
+    path -> readFrame => frame
+    frame.status == 0 -> if {
+        frame.words -> validate => status
+        status != 0 -> if { status -> failedLoad -> return }
+    }
+    frame
 }
 
 public configurationIdentity configuration: Text -> UInt64 {
@@ -208,6 +218,12 @@ public resolveWithExternalResults initialPrepared: move context.SemanticSnapshot
     initialPrepared -> resolveWithExternalResultsWithExecutionMode(loaded, paths, identity, externalResults, externalContext, false)
 }
 
+# The resolver checks caller-supplied and file-backed frames identically.
+public resolveFile initialPrepared: move context.SemanticSnapshot, cache: ref Request, paths: ref [Text; ~], externalResults: ref [expressions.ExpressionTypeId; ~], externalContext: ref [UInt8; ~], supportsComputePool: Bool -> Result<Resolution, Int> uses File {
+    cache.destination -> readFrame => frame
+    initialPrepared -> resolveWithExternalResultsWithExecutionMode(frame, paths, cache.identity, externalResults, externalContext, supportsComputePool)
+}
+
 public resolveWithExternalResultsWithExecutionMode initialPrepared: move context.SemanticSnapshot, loaded: ref Loaded, paths: ref [Text; ~], identity: generations.CompilationIdentity, externalResults: ref [expressions.ExpressionTypeId; ~], externalContext: ref [UInt8; ~], supportsComputePool: Bool -> Result<Resolution, Int> {
     initialPrepared -> fingerprints.capture => fingerprint
     fingerprint.status != 0 -> if { 15 -> Result<Resolution, Int>.Err -> return }
@@ -222,6 +238,9 @@ public resolveWithExternalResultsWithExecutionMode initialPrepared: move context
     } else {
         fingerprint.bytes
     } => declarationFingerprint
+    # The ordered input files and module identities are fixed for this
+    # resolution, including publication of the next generation.
+    (initialPrepared.package.ranges -> len) -> digests.emptyCache => moduleDigests!
     initialPrepared -> generations.emptySeeds => seeds!
     initialPrepared => prepared!
     0 => reused!
@@ -248,8 +267,9 @@ public resolveWithExternalResultsWithExecutionMode initialPrepared: move context
                     Int(loaded.words[cursor! + 1]) => length
                     loaded.words[cursor!] == 0 -> if {
                         [UInt64; ~] => payload!
+                        payload! -> reserve(length)
                         0..<length -> each index { payload! -> push(loaded.words[cursor! + 2 + index]) }
-                        payload! -> generations.restoreWithDeclarations(prepared!, paths, identity, declarationFingerprint, declarations) => restored
+                        payload! -> generations.restoreWithDeclarations(prepared!, paths, identity, declarationFingerprint, declarations, moduleDigests!) => restored
                         # The owning restoration result is consumed on both paths;
                         # appendRestoredOwner rejects failed admission before mutation.
                         restored -> generations.appendRestoredOwner(prepared!, seeds!) => status
@@ -278,7 +298,6 @@ public resolveWithExternalResultsWithExecutionMode initialPrepared: move context
             } => arrayPlan
             UInt64(arrayPlan -> len) => words![8]
             arrayPlan -> each word { words! -> push(word) }
-            sourceCount -> digests.emptyCache => moduleDigests!
             0..<sourceCount -> each source {
                 captureAllowed! -> if {
                     resolved.prepared -> generations.capturePreparedWithDigests(resolved.types, paths, source, identity, declarationFingerprint, captureMetadata, moduleDigests!) => encoded
@@ -333,6 +352,7 @@ writeStage words: ref [UInt64; ~], temporary: Text, claimNew: Bool -> Int uses F
     claimNew and (temporary -> file.createExclusive) != 1
         -> if { 36 -> return }
     [UInt8; ~] => bytes!
+    bytes! -> reserve(Int(words -> len) * 8)
     words -> each word {
         word => value!
         0..<8 -> each {
