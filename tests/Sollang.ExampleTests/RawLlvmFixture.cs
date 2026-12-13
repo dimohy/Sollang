@@ -5,6 +5,11 @@ using System.Text.RegularExpressions;
 // the ordinary build/run path.
 internal static class RawLlvmFixture
 {
+    internal static IEnumerable<string> RootSources(string root) =>
+        Directory.EnumerateFiles(root, "*.slg", SearchOption.AllDirectories)
+            .Where(path => path.EndsWith(".slg", StringComparison.Ordinal))
+            .Order(StringComparer.Ordinal);
+
     internal static bool SupportsCanonicalProviderEmission(string source)
     {
         var raw = Regex.Matches(source, "\"\"\"\\r?\\n.*?\\r?\\n[ \\t]*\"\"\"", RegexOptions.Singleline);

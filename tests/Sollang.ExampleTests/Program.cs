@@ -618,6 +618,7 @@ if (resultOutputDirectory is not null)
                 Path.Combine(repoRoot, "tests", "Sollang.ExampleTests", "Program.cs"),
                 Path.Combine(repoRoot, "tests", "Sollang.ExampleTests", "ExampleTestResults.cs"),
                 Path.Combine(repoRoot, "tests", "Sollang.ExampleTests", "CompilerComparisonCoverage.cs"),
+                Path.Combine(repoRoot, "tests", "Sollang.ExampleTests", "RawLlvmFixture.cs"),
                 Path.Combine(repoRoot, "tests", "Sollang.ExampleTests", "WindowsFixtureLink.cs"),
                 windowsPolicyAssembly,
                 Path.Combine(repoRoot, "tests", "Sollang.ExampleTests", "CompilerDiagnosticAssertions.cs"),
@@ -967,26 +968,28 @@ Parallel.ForEach(
                 .Where(static line => !string.IsNullOrWhiteSpace(line))
                 .Select(static line => line.Trim())
                 .ToArray();
-            var sourceRoot = roots[0];
+            var sourceRoot = Path.GetFullPath(roots[0], repoRoot);
             // A root can supply canonical providers to explicit raw fixture sources.
             // Root-only fixtures keep their existing discovery/entry-point contract.
             var hasExplicitSources = outerSource.Contains("\"\"\"", StringComparison.Ordinal);
             driverArguments[0] += hasExplicitSources ? "-stdlib" : "-root";
-            driverArguments.Add(Path.GetFullPath(sourceRoot, repoRoot));
+            driverArguments.Add(sourceRoot);
             if (hasExplicitSources)
             {
                 var explicitSources = MaterializeSelfHostSources(
                     name, ExtractRawMultilineStrings(outerSource), artifactsDir);
                 driverArguments.AddRange(explicitSources);
-                selfHostSourcePaths = Directory.EnumerateFiles(
-                        Path.GetFullPath(sourceRoot, repoRoot), "*.slg", SearchOption.AllDirectories)
-                    .Order(StringComparer.Ordinal)
-                    .Concat(explicitSources)
-                    .ToArray();
+                if (compareCompilers)
+                    selfHostSourcePaths = RawLlvmFixture.RootSources(sourceRoot).Concat(explicitSources).ToArray();
             }
             else if (roots.Length == 2 && selfHostMode == "windows")
             {
-                driverArguments.Add(Path.GetFullPath(roots[1], repoRoot));
+                var libraryRoot = Path.GetFullPath(roots[1], repoRoot);
+                driverArguments.Add(libraryRoot);
+                // windows-root discovers the user tree separately from its prelude.
+                if (compareCompilers)
+                    selfHostSourcePaths = RawLlvmFixture.RootSources(libraryRoot)
+                        .Concat(RawLlvmFixture.RootSources(sourceRoot)).ToArray();
             }
         }
         else
@@ -1338,8 +1341,14 @@ Parallel.ForEach(
                 return;
             }
 
-            if (compareCompilers && selfHostSourcePaths is not null)
+            if (compareCompilers && reusableSelfHostTest)
             {
+                if (selfHostSourcePaths is not { Length: > 0 })
+                {
+                    Console.Error.WriteLine($"FAIL {name}: missing reference sources for linked selfhost program");
+                    Interlocked.Increment(ref failures);
+                    return;
+                }
                 var referencePath = Path.Combine(artifactsDir, CompilationArtifactStem(name, TestTargetName(linkedTarget)) + ".reference" + TestExecutableSuffix(linkedTarget));
                 var referenceArguments = new List<string> { compilerDll, "build" };
                 referenceArguments.AddRange(selfHostSourcePaths);
