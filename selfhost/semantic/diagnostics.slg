@@ -6587,6 +6587,59 @@ firstImplicitWhenSubjectDiagnostic package: ref analysis.PackageAnalysis, ir: re
     ExpressionOperandDiagnostic { code: 0, sourceModule: -1, astNode: -1, operandAst: -1, operatorKind: -1, locationOffset: 0, operandTypeSymbol: -1, operandTypeId: -1, firstTypeId: -1 }
 }
 
+# Match InferFoldExpression in evaluation order. The accumulator is Int
+# even for an empty input. Its initial expression and the body's result
+# must be checked before an invalid value reaches the i32 accumulator slot.
+foldOperandContract package: ref analysis.PackageAnalysis, resolved: ref expressionTypeIds.ExpressionTypeIdSet, sourceModule: Int, foldAst: Int, sourceAsts: ref [Int; ~], typesByAst: ref [Int; ~], firstChild: ref [Int; ~], lastChild: ref [Int; ~], previous: ExpressionOperandDiagnostic -> ExpressionOperandDiagnostic {
+    package.ranges[sourceModule] => range
+    range.astStart + foldAst => foldGlobal
+    package.nodes[foldGlobal] => foldNode
+    sourceAsts[range.astStart + foldNode.parent] => sourceAst
+    sourceAst < 0 or sourceAst >= range.astCount -> if { previous -> return }
+    range.astStart + sourceAst => sourceGlobal
+    firstChild[foldGlobal] => initial
+    lastChild[foldGlobal] => body
+    resolved.types -> typeIds.builtinTypeId(2) => intType
+    0 => role!
+    role! < 3 -> while {
+        sourceGlobal => operand!
+        role! == 1 -> if { initial => operand! }
+        role! == 2 -> if {
+            body < 0 or package.nodes[body].kind != 43 -> if { previous -> return }
+            lastChild[body] => operand!
+        }
+        operand! < 0 -> if { previous -> return }
+        typesByAst[operand!] => actual!
+        role! == 0 or package.nodes[operand!].kind == 15
+            -> if { resolved.types -> typeIds.materializedReadTypeId(actual!) => actual! }
+        actual! < 0 or actual! >= (resolved.types -> len)
+            -> if { previous -> return }
+        resolved.types[actual!] => value
+        value.status != 0 or value.containsParameter -> if { previous -> return }
+        role! == 0 -> if { resolved.types -> typeIds.foldInputTypeSupported(actual!) } else { actual! == intType } => valid
+        not valid -> if {
+            operand! - range.astStart => operandAst
+            package.nodes[operand!].start => offset!
+            role! == 1 -> if {
+                package -> expressionDiagnosticOffset(sourceAsts, sourceModule, operandAst) => offset!
+            }
+            role! == 2 -> if {
+                ast.previousSignificant(package.tokens, range.tokenStart + package.nodes[body].firstToken, range.tokenStart + foldNode.firstToken) => brace
+                brace >= range.tokenStart and package.tokens[brace].kind == grammar.tokenIdLeftBrace()
+                    -> if { package.tokens[brace].span.start => offset! }
+            }
+            ExpressionOperandDiagnostic {
+                code: 70, sourceModule: sourceModule, astNode: foldAst,
+                operandAst: operandAst, operatorKind: role!, locationOffset: offset!,
+                operandTypeSymbol: value.symbol, operandTypeId: actual!, firstTypeId: intType
+            } => candidate
+            package -> chooseExpressionOperandDiagnostic(resolved.fields, candidate, previous) -> return
+        }
+        role! + 1 => role!
+    }
+    previous
+}
+
 public firstExpressionOperandDiagnostic package: ref analysis.PackageAnalysis, prepared: ref semanticContext.SemanticSnapshot, resolved: ref expressionTypeIds.ExpressionTypeIdSet, ir: ref [typedIr.TypedIrNode; ~], mutableNames: ref [UnresolvedMutableNameDiagnostic; ~], pointerBitWidth: Int -> ExpressionOperandDiagnostic {
     # C# binds every declaration (including local declarations) before bodies.
     prepared -> effects.indexDeclaredEffects => declaredEffects
@@ -7494,28 +7547,7 @@ public firstExpressionOperandDiagnostic package: ref analysis.PackageAnalysis, p
             logical.kind == 64 and logical.parent >= 0
                 and package.nodes[range.astStart + logical.parent].kind == 10
                 -> if {
-                    sourceAstByExpression[range.astStart + logical.parent] => foldSourceAst
-                    foldSourceAst >= 0 and foldSourceAst < range.astCount
-                        -> if {
-                            resolved.types -> typeIds.materializedReadTypeId(typeIdByAst![range.astStart + foldSourceAst]) => foldSourceTypeId
-                            foldSourceTypeId >= 0 and foldSourceTypeId < (resolved.types -> len)
-                                -> if {
-                                    resolved.types[foldSourceTypeId] => foldSourceType
-                                    foldSourceType.status == 0 and not foldSourceType.containsParameter
-                                        and not (resolved.types -> typeIds.foldInputTypeSupported(foldSourceTypeId))
-                                        -> if {
-                                            ExpressionOperandDiagnostic {
-                                                code: 70, sourceModule: sourceIndex!, astNode: astIndex!
-                                                operandAst: foldSourceAst, operatorKind: -1
-                                                locationOffset: package.nodes[range.astStart + foldSourceAst].start
-                                                operandTypeSymbol: foldSourceType.symbol
-                                                operandTypeId: foldSourceTypeId, firstTypeId: -1
-                                            } => candidate
-                                            package -> expressionDiagnosticPrecedes(resolved.fields, candidate, selected!)
-                                                -> if { candidate => selected! }
-                                        }
-                                }
-                        }
+                    package -> foldOperandContract(resolved, sourceIndex!, astIndex!, sourceAstByExpression, typeIdByAst!, firstChildByAst!, lastChildByAst!, selected!) => selected!
                 }
             false => bareYieldOwned!
             logical.kind == 16 and logical.payloadToken >= 0 and logical.payloadToken < range.tokenCount

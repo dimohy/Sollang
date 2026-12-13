@@ -624,8 +624,10 @@ Notes:
 - In a one-input function using the default input binding `it`, a subject-style
   `when` without an explicit subject uses `it` as the subject. Explicitly named
   inputs should still use `input -> when { ... }`.
-- `range -> fold initial acc, item { nextAcc }` returns the final integer
-  accumulator value after direct loop lowering.
+- `range -> fold initial acc, item { nextAcc }` returns the final `Int`
+  accumulator value. The compiler checks the source first, then requires
+  both `initial` and the continuing body result to be `Int`. These checks
+  also apply when the source is an array or the loop has no iterations.
 - `+`, `-`, `*`, and `/` require matching numeric types; `%` is integer-only.
   Inside interpolation, a numeric literal on the right takes the validated
   left operand type when that context permits it. Entry expressions, function
