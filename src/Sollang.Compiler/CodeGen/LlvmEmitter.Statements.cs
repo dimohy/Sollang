@@ -1854,11 +1854,7 @@ internal sealed partial class LlvmEmitter
         EmitConditionalBranch(done, endLabel, bodyLabel);
         EmitLabel(endLabel);
         _currentBlockLabel = endLabel;
-        if (iteratorOwner is not null)
-        {
-            DropOwnedLocal(iteratorOwner, _locals[iteratorOwner]);
-            RemoveLocal(iteratorOwner);
-        }
+        ReleaseIteratorTemporary(iteratorOwner);
     }
 
     private void EmitUserBlockFunctionCall(
@@ -3510,6 +3506,14 @@ internal sealed partial class LlvmEmitter
         var name = NextAsyncBindingName("iterator_owner");
         _locals.Add(name, owner);
         return name;
+    }
+
+    private void ReleaseIteratorTemporary(string? name)
+    {
+        if (name is null)
+            return;
+        DropOwnedLocal(name, _locals[name]);
+        RemoveLocal(name);
     }
 
     private sealed record AsyncLoopCarryBinding(LocalScope Scope, string Name);

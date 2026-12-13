@@ -42,22 +42,23 @@ emitFoldRoleValue valueIndex: Int, ownerIndex: Int, context: ref emitterContext.
 
 emitFoldExpression expressionIndex: Int, functionIndex: Int, expressionEnd: Int, emissionOrder: [Int], context: ref emitterContext.EmitContext, state: ref CoreEmitterState -> Unit uses Console, Process {
     context.ir[expressionIndex] => expression
-    context.ir[expression.operand0] => foldSource
+    expression.operand0 -> aggregateValueIndex(context, state) => foldSourceIndex
+    context.ir[foldSourceIndex] => foldSource
     foldSource -> typeQueries.isRange(context) => isRangeFold
     foldSource -> effectiveTypeId(context, state) => foldStorageTypeId
     context.types -> typeIds.materializedReadTypeId(foldStorageTypeId) => foldReadTypeId
     "  %fold$(expressionIndex -> valueNameId(state))_source = " -> print
     (foldSource -> referenceValueTypeId(context, state)) >= 0
-        and not (expression.operand0 -> referenceParameterValueIsMaterialized(functionIndex, context, state))
+        and not (foldSourceIndex -> referenceParameterValueIsMaterialized(functionIndex, context, state))
         -> if {
             "load " -> print
             foldReadTypeId -> writeAggregateFieldTypeId(context, state)
             ", ptr " -> print
-            expression.operand0 -> writeValue(functionIndex, context, state)
+            foldSourceIndex -> writeValue(functionIndex, context, state)
             ", align $(context.typeAligns[foldReadTypeId])" -> println
         } else {
             "freeze " -> print
-            expression.operand0 -> writeReadOperand(functionIndex, context, state)
+            foldSourceIndex -> writeReadOperand(functionIndex, context, state)
             "" -> println
         }
     "  %fold$(expressionIndex -> valueNameId(state))_acc_slot = alloca i32, align 4" -> println
@@ -127,6 +128,7 @@ emitFoldExpression expressionIndex: Int, functionIndex: Int, expressionEnd: Int,
     "  br label %fold$(expressionIndex -> valueNameId(state))_header" -> println
     "fold$(expressionIndex -> valueNameId(state))_exit:" -> println
     "  %v$(expressionIndex -> valueNameId(state)) = load i32, ptr %fold$(expressionIndex -> valueNameId(state))_acc_slot, align 4" -> println
+    expressionIndex -> emitIteratorTemporaryDrop(expressionIndex, functionIndex, context, state)
 }
 
 isInlineBlockFunctionTemplate functionIndex: Int, context: ref emitterContext.EmitContext -> Bool {

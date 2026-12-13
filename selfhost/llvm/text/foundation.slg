@@ -4746,13 +4746,17 @@ isDirectTextEachSource source: typedIr.TypedIrNode, context: ref emitterContext.
     } else { false }
 }
 
-emitEachTemporaryDrop eachIndex: Int, edgeIndex: Int, ownerIndex: Int, context: ref emitterContext.EmitContext, state: ref CoreEmitterState -> Unit uses Console, Process {
-    context.ir[eachIndex].operand0 => sourceIndex
+# Both each and fold borrow a source through the last load. Named storage
+# belongs to its enclosing scope and a persistent each owns its async frame.
+emitIteratorTemporaryDrop iteratorIndex: Int, edgeIndex: Int, ownerIndex: Int, context: ref emitterContext.EmitContext, state: ref CoreEmitterState -> Unit uses Console, Process {
+    context.ir[iteratorIndex] => iterator
+    iterator.operand0 => sourceIndex
     context.ir[sourceIndex] => source
-    source.kind == 5 or (eachIndex -> asyncIntIteratorIsPersistent(context, state))
+    source.kind == 5 or (source -> typeQueries.isRange(context))
+        or (iterator.kind != 32 and (iteratorIndex -> asyncIntIteratorIsPersistent(context, state)))
         -> if { return }
     [Int; ~] => droppedOwners!
-    sourceIndex -> emitBorrowedTemporaryDrop(edgeIndex, eachIndex, -1, ownerIndex, source.typeId, 0, droppedOwners!, context, state)
+    sourceIndex -> emitBorrowedTemporaryDrop(edgeIndex, iteratorIndex, -1, ownerIndex, source.typeId, 0, droppedOwners!, context, state)
 }
 
 emitDirectEachEnd eachIndex: Int, bodyTerminated: Bool, ownerIndex: Int, context: ref emitterContext.EmitContext, state: ref CoreEmitterState -> Unit uses Console, Process {
@@ -4783,7 +4787,7 @@ emitDirectEachEnd eachIndex: Int, bodyTerminated: Bool, ownerIndex: Int, context
         }
     "  br label %each$(eachIndex -> valueNameId(state))_header" -> println
     "each$(eachIndex -> valueNameId(state))_exit:" -> println
-    eachIndex -> emitEachTemporaryDrop(eachIndex, ownerIndex, context, state)
+    eachIndex -> emitIteratorTemporaryDrop(eachIndex, ownerIndex, context, state)
 }
 
 emitDirectDictionaryEachStorage prefix: Text, sourceIndex: Int, ownerIndex: Int, ownerTypeId: Int, context: ref emitterContext.EmitContext, state: ref CoreEmitterState -> Unit uses Console, Process {

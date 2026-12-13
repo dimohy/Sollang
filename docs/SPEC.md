@@ -697,7 +697,10 @@ Notes:
 - An unnamed array produced for `each` stays alive across all iterations,
   including `continue`. The loop releases it once on exhaustion (including
   an empty input), `break`, or an early return from the body. Named array
-  owners retain their enclosing lifetime.
+  owners retain their enclosing lifetime. An array `fold` likewise borrows
+  its source until the accumulator is complete. It releases an unnamed
+  owner once on exit, including when it returns the initial value for an
+  empty input. A named source remains usable after the fold.
 - The complete expression immediately before `-> each` determines the role's
   element type. In `receiver -> make(argument) -> each item { ... }`, `item`
   has the element type of `make`'s result; neither the receiver nor an
