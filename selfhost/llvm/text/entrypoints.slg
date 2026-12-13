@@ -654,19 +654,25 @@ emitCheckedProduct sources: move [Text; ~], diagnosticPaths: [Text; ~], paths: [
     } => context!
     context! -> emitArrayBoundSyntaxDiagnostic(diagnosticPaths)
         -> if { 1 -> return }
-    context! -> checkedContextDiagnosticCount => diagnosticCount!
-    diagnosticCount! == 0 -> if {
-        context! -> emitInterpolationSemanticWarnings
-        context! -> emitOrdinarySemanticWarnings(userSourceStart)
+    # Target restrictions apply only to a successfully checked program.
+    context! -> checkedContextDiagnosticCount => diagnosticCount
+    diagnosticCount > 0 -> if {
+        context! -> diagnostics.emitBlockingDiagnostics
+        (context! -> diagnostics.blockingDiagnosticCount) == 0
+            -> if {
+                context! -> emitIrInvariantDiagnostics
+            }
+        diagnosticCount -> return
     }
+    context! -> emitInterpolationSemanticWarnings
+    context! -> emitOrdinarySemanticWarnings(userSourceStart)
     product -> collectProductTargetRejections(context!) => targetRejections
-    diagnosticCount! + targetRejections.count => diagnosticCount!
-    diagnosticCount! == 0 and target.architecture == 2 and (context! -> diagnostics.requiresNativeArm64AggregateAbi)
+    targetRejections.count == 0 and target.architecture == 2 and (context! -> diagnostics.requiresNativeArm64AggregateAbi)
         -> if {
             "sollang: native C aggregate arguments and returns require AAPCS64 lowering on linux-arm64" -> println
             1 -> return
         }
-    diagnosticCount! == 0 -> if {
+    targetRejections.count == 0 -> if {
         product.sharedLibrary -> if {
             context! -> collectLibraryDeclarations(0, userSourceStart) => declarations
             context! -> prepareLibraryInterface(declarations, targetName, product.libraryFile) -> when {
@@ -730,14 +736,9 @@ emitCheckedProduct sources: move [Text; ~], diagnosticPaths: [Text; ~], paths: [
             cache.enabled -> if { codegenUnits.endStreamedUnits() }
         }
     } else {
-        context! -> diagnostics.emitBlockingDiagnostics
-        context! -> diagnostics.blockingDiagnosticCount => emittedSemanticCount
-        emittedSemanticCount == 0 -> if {
-            context! -> emitIrInvariantDiagnostics
-        }
         targetRejections -> emitProductTargetRejections(product, (diagnosticPaths -> len) > 0)
     }
-    diagnosticCount!
+    targetRejections.count
 }
 
 public emitLinuxChecked sources: move [Text; ~] -> Int uses Console, File, Process {
