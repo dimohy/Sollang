@@ -33,12 +33,17 @@ internal static class RawLlvmFixtureTests
             Check("different-api-is-not-reusable", source.Replace("llvm.emit", "llvm.inspect"), false);
             Check("root-only-is-not-raw", "import sollang.compiler.llvm.text as llvm\nmain { sources -> llvm.emit }", false);
             Check("comment-is-not-source", "# " + source.Replace("\n", "\n# "), false);
+            var tree = Path.GetFullPath("examples/regression/fixtures/429-selfhost-root");
+            var paths = RawLlvmFixture.RootSources(tree).Select(path => Path.GetRelativePath(tree, path));
+            if (!paths.SequenceEqual(["Alpha.slg", "Zeta.slg", Path.Combine("nested", "Beta.slg")]))
+                throw new InvalidOperationException("Unexpected user root reference files");
+            cases.Add(new { id = "reference-user-root", status = "passed" });
             CheckProducerCoverage(cases);
         }
         catch (Exception error) { failure = error.ToString(); }
         AtomicResultFile.Write(resultPath, JsonSerializer.Serialize(new
         {
-            status = failure is null ? "passed" : "failed", completed = cases.Count, total = 23,
+            status = failure is null ? "passed" : "failed", completed = cases.Count, total = 24,
             cases, failure
         }, new JsonSerializerOptions { WriteIndented = true }));
         return failure is null ? 0 : 1;
