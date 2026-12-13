@@ -1123,9 +1123,17 @@ sealResolvedContext nodes: mut [TypedIrNode; ~], prepared: ref semanticContext.S
             }
         finalWrappedSearch! + 1 => finalWrappedSearch!
     }
+    # Producer identities stay fixed. A match can redirect nextOperand,
+    # so read the current edge when visiting each producer.
+    [Int; ~] => fileResultProducers!
     0 => finalWrapperTypeIndex!
     finalWrapperTypeIndex! < (nodes -> len) -> while {
         nodes[finalWrapperTypeIndex!] => finalWrapperType!
+        (finalWrapperType!.kind == 6 or finalWrapperType!.kind == 9)
+            and finalWrapperType!.opcode <= -216
+            and finalWrapperType!.opcode >= -221
+            and finalWrapperType!.typeKind == 7
+            -> if { fileResultProducers! -> push(finalWrapperTypeIndex!) }
         finalWrapperType!.kind == 9
             and finalWrapperType!.opcode == -1
             and finalWrappedValueByNode![finalWrapperTypeIndex!] >= 0
@@ -1169,33 +1177,26 @@ sealResolvedContext nodes: mut [TypedIrNode; ~], prepared: ref semanticContext.S
             -> if {
                 -1 => finalFileMatchSubject!
                 false => finalFileMatchAmbiguous!
-                0 => finalFileMatchSearch!
-                finalFileMatchSearch! < (nodes -> len)
-                    -> while {
-                        nodes[finalFileMatchSearch!] => finalFileMatchCandidate
-                        false => finalFileMatchCandidateOwnsMatch!
-                        finalFileMatchCandidate.nextOperand == finalWrappedMatchIndex!
-                            -> if { true => finalFileMatchCandidateOwnsMatch! }
-                        finalFileMatchCandidate.parent >= 0
-                            and finalFileMatchCandidate.parent < (nodes -> len)
-                            and nodes[finalFileMatchCandidate.parent].kind == 9
-                            and nodes[finalFileMatchCandidate.parent].opcode == -1
-                            and nodes[finalFileMatchCandidate.parent].nextOperand == finalWrappedMatchIndex!
-                            and finalWrappedValueByNode![finalFileMatchCandidate.parent] == finalFileMatchSearch!
-                            -> if { true => finalFileMatchCandidateOwnsMatch! }
-                        (finalFileMatchCandidate.kind == 6 or finalFileMatchCandidate.kind == 9)
-                            and finalFileMatchCandidate.opcode <= -216
-                            and finalFileMatchCandidate.opcode >= -221
-                            and finalFileMatchCandidate.typeKind == 7
-                            and finalFileMatchCandidateOwnsMatch!
-                            -> if {
-                                finalFileMatchSubject! >= 0
-                                    -> if { true => finalFileMatchAmbiguous! } else {
-                                        finalFileMatchSearch! => finalFileMatchSubject!
-                                    }
-                            }
-                        finalFileMatchSearch! + 1 => finalFileMatchSearch!
-                    }
+                fileResultProducers! -> each producerIndex {
+                    nodes[producerIndex] => finalFileMatchCandidate
+                    false => finalFileMatchCandidateOwnsMatch!
+                    finalFileMatchCandidate.nextOperand == finalWrappedMatchIndex!
+                        -> if { true => finalFileMatchCandidateOwnsMatch! }
+                    finalFileMatchCandidate.parent >= 0
+                        and finalFileMatchCandidate.parent < (nodes -> len)
+                        and nodes[finalFileMatchCandidate.parent].kind == 9
+                        and nodes[finalFileMatchCandidate.parent].opcode == -1
+                        and nodes[finalFileMatchCandidate.parent].nextOperand == finalWrappedMatchIndex!
+                        and finalWrappedValueByNode![finalFileMatchCandidate.parent] == producerIndex
+                        -> if { true => finalFileMatchCandidateOwnsMatch! }
+                    finalFileMatchCandidateOwnsMatch!
+                        -> if {
+                            finalFileMatchSubject! >= 0
+                                -> if { true => finalFileMatchAmbiguous! } else {
+                                    producerIndex => finalFileMatchSubject!
+                                }
+                        }
+                }
                 finalFileMatchSubject! >= 0 and not finalFileMatchAmbiguous!
                     -> if {
                         nodes[finalFileMatchSubject!] => finalFileMatchSubjectNode!
