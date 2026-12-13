@@ -51,6 +51,52 @@ class ArtifactLifecycleTests(unittest.TestCase):
         return subprocess.run(['pwsh', '-NoProfile', '-File', str(Path(__file__).parent / 'Invoke-CompletedArtifactCleanup.ps1'),
                                '-Plan', str(path), '-Execute'], capture_output=True, text=True, encoding='utf-8')
 
+    def test_linux_example_cleanup_requires_matching_compile_output(self):
+        output = self.output()
+        result = output / 'result.json'
+        record = json.loads(result.read_text(encoding='utf-8'))
+        case = '2546-enum-nested-aggregate-layout'
+        folder = output / 'compiler-artifacts/linux-x64'
+        folder.mkdir(parents=True)
+        # Actual ExampleTests.CompilationArtifactStem for this case and target.
+        binary = folder / 'SpLNwQIeyb9ZC2mg090rnHW4fW3cyM50tkKKaO61dak.linux'
+        unrelated = folder / 'unrelated.linux'
+        for path in (binary, unrelated):
+            path.write_bytes(b'\x7fELF')
+        command = ['compiler.exe', 'build', 'source.slg', '-o', str(binary), '--target', 'linux-x64']
+        process = dict(case=case, role='compile', exit=0, actualExit=0,
+                       shutdownConfirmed=True, command=command)
+        record.update(target='linux-x64', outputDirectory=str(output), verificationScope='regression',
+                      cases=[dict(id=case, status='passed', processes=[0])], processes=[process])
+
+        def plan_for(data):
+            result.write_text(json.dumps(data), encoding='utf-8')
+            return self.plan()
+
+        plan = plan_for(record)
+        selected = {Path(row['path']) for row in plan['targets']}
+        self.assertIn(binary, selected)
+        self.assertNotIn(unrelated, selected)
+        for changed in (dict(role='run'), dict(case='unknown'), dict(actualExit=1),
+                        dict(shutdownConfirmed=False), dict(command=command[:-1] + ['windows-x64']),
+                        dict(command=command[:4] + [str(unrelated)] + command[5:])):
+            with self.subTest(change=changed):
+                denied = plan_for(dict(record, processes=[dict(process, **changed)]))
+                self.assertFalse(any(row['path'].endswith('.linux') for row in denied['targets']))
+        for cases in ([], [dict(id=case, status='passed', processes=[1])]):
+            self.assertNotIn(str(binary), {row['path'] for row in plan_for(dict(record, cases=cases))['targets']})
+        pins = {**record['inputHashesStart'], str(binary): hashlib.sha256(binary.read_bytes()).hexdigest()}
+        pinned = dict(record, inputHashesStart=pins, inputHashesEnd=pins)
+        self.assertNotIn(str(binary), {row['path'] for row in plan_for(pinned)['targets']})
+        forged = plan_for(record)
+        next(row for row in forged['targets'] if row['path'] == str(binary))['path'] = str(unrelated)
+        with self.assertRaisesRegex(ValueError, 'ARTIFACT_TARGET_NOT_GENERATED'):
+            policy.validate_plan(forged)
+        execution = self.execute(plan_for(record))
+        self.assertEqual(execution.returncode, 0, execution.stderr)
+        self.assertFalse(binary.exists())
+        self.assertTrue(unrelated.exists())
+
     def test_summary_case_counts_do_not_supply_expected_exits(self):
         summary = self.repo / 'summary.json'
         for value in (12, None, {'id': 'sample', 'expectedExit': 7}):
