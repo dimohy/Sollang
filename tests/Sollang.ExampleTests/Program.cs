@@ -930,7 +930,7 @@ Parallel.ForEach(
     var stdoutLlvmValidationPath = Path.Combine(expectedDir, name + ".stdout.llvm.validate.txt");
     var stdoutLlvmExecutionPath = Path.Combine(expectedDir, name + ".stdout.llvm.execute.txt");
     var windowsLlvmExecutionPath = Path.Combine(expectedDir, name + ".stdout.llvm.windows-x64.execute.txt");
-    var linuxLlvmExecutionPath = Path.Combine(expectedDir, name + ".stdout.llvm.linux-x64.execute.txt");
+    var linuxLlvmExecutionPath = LinkedLlvmExecutionTarget.LinuxExpectation(expectedDir, name);
     var hasStdoutLlvmExecution = File.Exists(stdoutLlvmExecutionPath)
         || File.Exists(windowsLlvmExecutionPath) || File.Exists(linuxLlvmExecutionPath);
     // An execution expectation necessarily requires assembly and linking even
