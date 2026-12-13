@@ -88,7 +88,7 @@ if (args.Length > 0 && args[0] == "--semantic-type-cache-codec")
 }
 
 var filters = new List<string>();
-var exactFilters = new List<string>();
+var exactFilters = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 var affectedFiles = new List<string>();
 var suite = TestSuite.Full;
 var skipBootstrap = false;
@@ -529,8 +529,11 @@ var allDiagnosticFiles = Directory.Exists(diagnosticDir)
 Console.WriteLine(
     $"[catalog] user={userExampleFiles.Length}, regression={allExpectedFiles.Length}, "
     + $"diagnostics={allDiagnosticFiles.Length}, total-fixtures={allExpectedFiles.Length + allDiagnosticFiles.Length}");
+static string ExampleId(string file) => Path.GetFileName(file)[..^".stdout.txt".Length];
+static string DiagnosticId(string file) => "diagnostic/" + Path.GetFileNameWithoutExtension(file);
+
 var expectedFiles = allExpectedFiles
-    .Where(file => MatchesFilters(Path.GetFileName(file)[..^".stdout.txt".Length], filters, exactFilters))
+    .Where(file => MatchesFilters(ExampleId(file), filters, exactFilters))
     .Where(file => MatchesSuite(file, suite))
     .Where(file => testTarget == TestTarget.LinuxX64
         || !Path.GetFileName(file).EndsWith(".linux-x64.stdout.txt", StringComparison.Ordinal))
@@ -539,14 +542,14 @@ var expectedFiles = allExpectedFiles
     .Where(file => testTarget == TestTarget.WindowsX64
         || !File.Exists(Path.Combine(
             expectedDir,
-            Path.GetFileName(file)[..^".stdout.txt".Length] + ".windows-only.txt")))
+            ExampleId(file) + ".windows-only.txt")))
     .Where(file => MatchesAffectedExpected(file, repoRoot, expectedDir, affectedPaths, affectedGraph))
     .OrderByDescending(IsExpensiveSelfHostLlvmTest)
     .ThenBy(file => file, StringComparer.Ordinal)
     .ToArray();
 var diagnosticFiles = allDiagnosticFiles
     .Where(file => suite != TestSuite.Llvm && suite != TestSuite.SelfHost && suite != TestSuite.Semantic)
-    .Where(file => MatchesFilters("diagnostic/" + Path.GetFileNameWithoutExtension(file), filters, exactFilters))
+    .Where(file => MatchesFilters(DiagnosticId(file), filters, exactFilters))
     .Where(file => MatchesAffectedDiagnostic(file, diagnosticDir, repoRoot, affectedPaths, affectedGraph))
     .ToArray();
 
@@ -554,6 +557,24 @@ if (allExpectedFiles.Length == 0)
 {
     Console.Error.WriteLine("No expected stdout files found.");
     return 1;
+}
+var selectedCatalog = expectedFiles.Select(ExampleId).Concat(diagnosticFiles.Select(DiagnosticId)).ToArray();
+if (exactFilters.Count > 0)
+{
+    // A valid name in a batch must not hide a typo or a source without an oracle.
+    var omitted = new HashSet<string>(exactFilters, exactFilters.Comparer);
+    omitted.ExceptWith(selectedCatalog);
+    if (omitted.Count > 0)
+    {
+        var unknown = omitted.Except(allExpectedFiles.Select(ExampleId)
+            .Concat(allDiagnosticFiles.Select(DiagnosticId)), exactFilters.Comparer).ToArray();
+        if (unknown.Length > 0)
+        {
+            Console.Error.WriteLine($"Unknown --exact test name(s): {string.Join(", ", unknown)}");
+            return 2;
+        }
+        Console.WriteLine($"[catalog] Excluded by suite, target or affected paths: {string.Join(", ", omitted)}");
+    }
 }
 if (expectedFiles.Length + diagnosticFiles.Length == 0)
 {
@@ -610,9 +631,7 @@ if (resultOutputDirectory is not null)
     {
         var inputs = CollectResultInputs(repoRoot, expectedDir, diagnosticDir, expectedFiles, diagnosticFiles, testTarget)
             .Concat(registryFixtureInputs);
-        results = new ExampleTestResults(resultOutputDirectory, compilerDll, TestTargetName(testTarget),
-            expectedFiles.Select(file => Path.GetFileName(file)[..^".stdout.txt".Length])
-                .Concat(diagnosticFiles.Select(file => "diagnostic/" + Path.GetFileNameWithoutExtension(file))).ToArray(),
+        results = new ExampleTestResults(resultOutputDirectory, compilerDll, TestTargetName(testTarget), selectedCatalog,
             inputs, CreateCompilerInvocation([compilerDll]).IdentityPaths.Concat(new[]
             {
                 Path.Combine(repoRoot, "tests", "Sollang.ExampleTests", "Program.cs"),
@@ -1671,9 +1690,9 @@ static string FindRepositoryRoot(string startPath)
 static bool MatchesFilters(
     string name,
     IReadOnlyList<string> filters,
-    IReadOnlyList<string> exactFilters) => (filters.Count == 0 && exactFilters.Count == 0)
+    IReadOnlySet<string> exactFilters) => (filters.Count == 0 && exactFilters.Count == 0)
     || filters.Any(filter => name.Contains(filter, StringComparison.OrdinalIgnoreCase))
-    || exactFilters.Any(filter => name.Equals(filter, StringComparison.OrdinalIgnoreCase));
+    || exactFilters.Contains(name);
 
 static bool MatchesSuite(string path, TestSuite suite) => suite switch
 {
