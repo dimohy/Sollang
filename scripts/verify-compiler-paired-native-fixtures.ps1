@@ -5,6 +5,7 @@ param(
     [Parameter(Mandatory)][string[]]$Fixture,
     [Parameter(Mandatory)][string]$OutputDirectory,
     [ValidateRange(1000, 180000)][int]$TimeoutMilliseconds = 120000,
+    [string]$ContextBuildPlan = '',
     [string[]]$AdditionalInput = @(),
     [string[]]$ReusableCompilerDirectories = @(),
     [string]$FormatCheckCompiler = '',
@@ -64,6 +65,28 @@ $root = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
 $managed = (Resolve-Path -LiteralPath $ManagedCompiler).Path
 $selfhost = (Resolve-Path -LiteralPath $SelfhostCompiler).Path
 $compilers = @(Get-PairedFixtureCompilers $managed $selfhost $CompilerSide)
+$contextBuildLimit = 0
+if ($ContextBuildPlan) {
+    if ($Fixture.Count -ne 1 -or $Fixture[0] -cne '1999-selfhost-context-fixture-suite' -or
+        $compilers.Count -ne 2 -or $LlvmObservationContract) {
+        throw 'CONTEXT_BUILD_SCOPE_INVALID'
+    }
+    $contextPlanFile = (Resolve-Path -LiteralPath (Join-Path $root $ContextBuildPlan)).Path
+    $contextRunner = Join-Path $PSScriptRoot 'run-context-fixture-pairs.ps1'
+    $contextPlanHash = (Get-FileHash -LiteralPath $contextPlanFile).Hash
+    & $contextRunner -Check -PlanPath $ContextBuildPlan
+    $contextPlan = Get-Content -LiteralPath $contextPlanFile -Raw | ConvertFrom-Json
+    if ((Get-FileHash -LiteralPath $contextPlanFile).Hash -cne $contextPlanHash -or
+        (Resolve-Path -LiteralPath $contextPlan.managedCompiler).Path -cne $managed -or
+        (Resolve-Path -LiteralPath $contextPlan.selfhostCompiler).Path -cne $selfhost) {
+        throw 'CONTEXT_BUILD_PLAN_MISMATCH'
+    }
+    $contextBuildLimit = [int]$contextPlan.timeoutMillisecondsPerCompilerBuild
+    $AdditionalInput += @($contextPlanFile, $contextRunner, $contextPlan.managedFirstResult, $contextPlan.nativeBuildResult) + @(
+        $contextPlan.additionalInputs | ForEach-Object {
+            if ([IO.Path]::IsPathRooted($_)) { $_ } else { Join-Path $root $_ }
+        })
+}
 $llvmRoot = Join-Path $root '.tools/llvm-22.1.8'
 $llvmAs = Join-Path $llvmRoot 'bin/llvm-as.exe'
 $closure = Join-Path $PSScriptRoot 'verify-llvm-direct-call-closure.ps1'
@@ -205,6 +228,11 @@ function Invoke-CaseProcess([string]$file, [string[]]$arguments, [string]$descri
 function Normalized([string]$value) { $value.Replace("`r`n", "`n") }
 
 $startHashes = InputHashes
+if ($contextBuildLimit -and ($startHashes[$contextPlanFile] -cne $contextPlanHash -or
+    $startHashes[$managed] -cne $contextPlan.managedCompilerSha256 -or
+    $startHashes[$selfhost] -cne $contextPlan.selfhostCompilerSha256)) {
+    throw 'CONTEXT_BUILD_INPUT_DRIFT'
+}
 [IO.Directory]::CreateDirectory($output) | Out-Null
 $rows = [System.Collections.Generic.List[object]]::new()
 $formatRows = [System.Collections.Generic.List[object]]::new()
@@ -231,7 +259,14 @@ try {
     foreach ($case in $cases) {
         $expected = if ($case.Runtime) { Normalized $case.Runtime.stdout } else { Normalized ([IO.File]::ReadAllText($case.Expected)) }
         foreach ($compiler in $compilers) {
-            $script:pairedCaseClock = [Diagnostics.Stopwatch]::StartNew()
+            # The compiler-source suite has its own per-build allowance. Its
+            # assembly, closure and runtime still share the ordinary case limit.
+            $buildLimit = $TimeoutMilliseconds
+            if ($contextBuildLimit) {
+                $buildLimit = $contextBuildLimit
+            } else {
+                $script:pairedCaseClock = [Diagnostics.Stopwatch]::StartNew()
+            }
             $prefix = Join-Path $output "$($case.Name).$($compiler.Name)"
             $exe = "$prefix.exe"
             $arguments = @('build') + @($case.Sources) + @('-o', $exe, '--target', 'windows-x64',
@@ -239,11 +274,12 @@ try {
             if ($compiler.Stdlib) { $arguments += @('--stdlib', $stdlib) }
             if ([IO.Path]::GetExtension($compiler.Path) -ieq '.dll') {
                 $build = Invoke-CaseProcess 'dotnet' (@($compiler.Path) + $arguments) `
-                    "paired $($case.Name) $($compiler.Name) build" "$prefix.build"
+                    "paired $($case.Name) $($compiler.Name) build" "$prefix.build" $buildLimit
             } else {
                 $build = Invoke-CaseProcess $compiler.Path $arguments `
-                    "paired $($case.Name) $($compiler.Name) build" "$prefix.build"
+                    "paired $($case.Name) $($compiler.Name) build" "$prefix.build" $buildLimit
             }
+            if ($contextBuildLimit) { $script:pairedCaseClock = [Diagnostics.Stopwatch]::StartNew() }
             $llvmPaths = @(@("$prefix.ll", "$exe.ll") | Where-Object {
                 Test-Path -LiteralPath $_ -PathType Leaf
             })
@@ -299,6 +335,7 @@ try {
                 runtimeStderr = $actualStderr
                 llvmObservation = $observationLink
                 caseBudgetMilliseconds = $TimeoutMilliseconds
+                separateBuildBudgetMilliseconds = $contextBuildLimit
                 caseElapsedMilliseconds = $script:pairedCaseClock.ElapsedMilliseconds
             })
             $script:pairedCaseClock.Stop()

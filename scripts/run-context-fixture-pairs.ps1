@@ -70,15 +70,11 @@ foreach ($fixture in $plan.fixtures) {
 if ($Check) { Write-Output 'CONTEXT_PAIR_PLAN_VALIDATED'; return }
 if ([string]::IsNullOrWhiteSpace($OutputDirectory)) { throw 'Context fixture output directory is required' }
 if (Test-Path -LiteralPath $OutputDirectory) { throw "Context fixture output already exists: $OutputDirectory" }
-$additionalInputs = @($planFile, $PSCommandPath, $plan.managedFirstResult, $plan.nativeBuildResult) + @(
-    $plan.additionalInputs | ForEach-Object {
-        if ([IO.Path]::IsPathRooted($_)) { $_ } else { Join-Path $root $_ }
-    })
 $reusableCompilers = if ($plan.PSObject.Properties.Name -contains 'reusableCompilerDirectories') {
     @($plan.reusableCompilerDirectories)
 } else { @() }
 & (Join-Path $PSScriptRoot 'verify-compiler-paired-native-fixtures.ps1') `
     -ManagedCompiler $plan.managedCompiler -SelfhostCompiler $plan.selfhostCompiler `
     -Fixture @($plan.fixtures) -OutputDirectory $OutputDirectory `
-    -TimeoutMilliseconds $plan.timeoutMillisecondsPerCompilerBuild `
-    -AdditionalInput $additionalInputs -ReusableCompilerDirectories $reusableCompilers
+    -ContextBuildPlan $PlanPath `
+    -ReusableCompilerDirectories $reusableCompilers

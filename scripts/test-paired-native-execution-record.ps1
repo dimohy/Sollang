@@ -34,7 +34,7 @@ $script:pairedCaseClock = $null
 $shellPath = (Get-Process -Id $PID).Path
 $rows = [Collections.Generic.List[object]]::new()
 $failure = $null
-$expectedControls = 26 + [int]([bool]$PreviousWrapper) + [int]([bool]$PreviousBudgetWrapper)
+$expectedControls = 29 + [int]([bool]$PreviousWrapper) + [int]([bool]$PreviousBudgetWrapper)
 try {
     foreach ($functionName in @('Get-PairedSharedLlvmInputs', 'Assert-PairedSharedLlvm')) {
         $sharedFunction = @($ast.FindAll({ param($node)
@@ -121,6 +121,24 @@ try {
         throw 'PAIRED_CASE_BUDGET_PERMISSION_EXPANSION_NOT_REJECTED'
     }
     $rows.Add([ordered]@{ id = 'case-budget-above180-seconds-rejected-before-launch'; passed = $true })
+    $suite = '1999-selfhost-context-fixture-suite'
+    foreach ($invalid in @(
+        @{ id = 'context-budget-rejects-other-fixture'; fixture = 'unused' },
+        @{ id = 'context-budget-rejects-single-side'; fixture = $suite; CompilerSide = @('selfhost') },
+        @{ id = 'context-budget-rejects-llvm-contract'; fixture = $suite; LlvmObservationContract = $helper }
+    )) {
+        $id = $invalid.id
+        $invalid.Remove('id')
+        $rejection = $null
+        try {
+            & $wrapper -ManagedCompiler $wrapper -SelfhostCompiler $helper -OutputDirectory $overbudgetOutput `
+                -ContextBuildPlan 'scripts/contracts/context-fixture-pair-plan.json' @invalid
+        } catch { $rejection = $_.Exception.Message }
+        if ($rejection -cne 'CONTEXT_BUILD_SCOPE_INVALID' -or (Test-Path -LiteralPath $overbudgetOutput)) {
+            throw "CONTEXT_BUILD_SCOPE_NOT_REJECTED: $id"
+        }
+        $rows.Add([ordered]@{ id = $id; passed = $true })
+    }
     $checkCaseBudget = {
         param($functionText, $controlPrefix)
         . ([ScriptBlock]::Create($functionText))
