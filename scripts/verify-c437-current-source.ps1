@@ -17,29 +17,34 @@ function Convert-C437AuditLlvm {
     param([Parameter(Mandatory)][string]$LlvmText,
           [Parameter(Mandatory)][ValidateSet('managed','native')][string]$CompilerKind,
           [Parameter(Mandatory)][string]$CaseId)
-    $auditText=$LlvmText
-    if ($auditText.Contains('@c437_audit_')) { throw "C437 $CaseId input is already instrumented" }
-    if ($CompilerKind -ceq 'native') {
-        if ([regex]::Matches($auditText,'(?m)^define i32 @main\(\) \{').Count -ne 1) { throw "C437 $CaseId native entry ABI mismatch" }
-        $auditText=[regex]::Replace($auditText,'(?m)^define i32 @main\(\) \{','define i32 @slg_program_main() {')
-    } else {
-        $auditText=$auditText.Replace('@sollang_start()','@slg_program_main()')
+    # The Windows process wrapper calls a separate, returning program entry.
+    # Both compilers emit sollang_start. Older native products emitted main.
+    # Keep quoted LLVM bytes, quoted identifiers and comments out of the audit.
+    $parts = [regex]::Split($LlvmText, '("(?:[^"\\]|\\.)*"|;[^\r\n]*)')
+    $code = for ($i = 0; $i -lt $parts.Length; $i += 2) { $parts[$i] }
+    $code = $code -join ' '
+    if ($code.Contains('@c437_audit_')) { throw "C437 $CaseId input is already instrumented" }
+    $entries = [regex]::Matches($code, '(?m)^define (?:dso_local )?i32 @(sollang_start|main)\(\)(?: local_unnamed_addr)? \{')
+    if ($entries.Count -ne 1 -or $code.Contains('@slg_program_main(') -or
+        ($CompilerKind -ceq 'managed' -and $entries[0].Groups[1].Value -cne 'sollang_start')) {
+        throw "C437 $CaseId $CompilerKind entry ABI mismatch"
     }
-    # Allocation ABI is independent of the frontend entry ABI. Current Native
-    # emission uses the same Sollang allocation functions as the C# compiler.
-    foreach ($allocator in @('malloc','sollang_alloc')) {
-        $auditText=$auditText.Replace("call ptr @$allocator(",'call ptr @c437_audit_malloc(')
+    $entry = '@' + $entries[0].Groups[1].Value + '()'
+    for ($i = 0; $i -lt $parts.Length; $i += 2) {
+        $text = $parts[$i].Replace($entry, '@slg_program_main()')
+        foreach ($allocator in @('malloc','sollang_alloc')) {
+            $text = $text.Replace("call ptr @$allocator(", 'call ptr @c437_audit_malloc(')
+        }
+        foreach ($reallocator in @('realloc','sollang_realloc')) {
+            $text = $text.Replace("call ptr @$reallocator(", 'call ptr @c437_audit_realloc(')
+        }
+        $text = [regex]::Replace($text, '(call void|ptr) @(?:sollang_free|free)(?![-a-zA-Z$._0-9])', '$1 @c437_audit_free')
+        if ($text -cmatch '(?m)^(?!\s*(?:declare|define)\b)[^\r\n]*(?:call (?:ptr|void)|ptr) @(?:sollang_alloc|sollang_free|sollang_realloc|malloc|free|realloc)(?![-a-zA-Z$._0-9])') {
+            throw "C437 $CaseId uninstrumented allocation ABI"
+        }
+        $parts[$i] = $text
     }
-    foreach ($release in @('free','sollang_free')) {
-        $auditText=$auditText.Replace("call void @$release(",'call void @c437_audit_free(').Replace("ptr @$release",'ptr @c437_audit_free')
-    }
-    foreach ($reallocator in @('realloc','sollang_realloc')) {
-        $auditText=$auditText.Replace("call ptr @$reallocator(",'call ptr @c437_audit_realloc(')
-    }
-    if ($auditText -match '(?m)^(?!\s*(?:declare|define)\b)[^\r\n]*(?:call (?:ptr|void)|ptr) @(?:sollang_alloc|sollang_free|sollang_realloc|malloc|free|realloc)\b') {
-        throw "C437 $CaseId uninstrumented allocation ABI"
-    }
-    return $auditText
+    return $parts -join ''
 }
 
 function Hash([string]$Path) { (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash }
