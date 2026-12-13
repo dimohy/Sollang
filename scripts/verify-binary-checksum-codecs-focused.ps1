@@ -268,10 +268,40 @@ $formatSources = @($moduleSources) + @($negativeAuthority.source)
 $formatCompleted = 0
 foreach ($formatSource in $formatSources) {
     $format = Invoke-CheckedProcess -FilePath $pwshPath -ArgumentList @(
-        "-NoProfile", "-File", $formatVerifier, "-Check", "-Source", $formatSource
+        "-NoProfile", "-File", $formatVerifier, "-Compiler", $compilerPath, "-Check", "-Source", $formatSource
     ) -Description "Binary/checksum focused format $formatSource"
     Assert-Success $format "Binary/checksum focused format $formatSource"
     $formatCompleted++
+}
+
+$negativeResults = [Collections.Generic.List[object]]::new()
+foreach ($case in $negativeAuthority) {
+    $sourcePath = Join-Path $root $case.source
+    $artifact = Join-Path $outputRoot "$($case.id).exe"
+    $beforeFiles = @(Get-ChildItem -LiteralPath $outputRoot -Recurse -File | Select-Object -ExpandProperty FullName)
+    $compile = Invoke-Compiler -ArgumentList @(
+        "build", $sourcePath, "-o", $artifact,
+        "--target", "windows-x64", "-O0", "--llvm", $llvmRoot
+    ) -Description "$($case.id) negative compilation"
+    if (-not $compile.HasExited -or $compile.ExitCode -eq 0) { throw "$($case.id) unexpectedly compiled" }
+    if (-not [string]::IsNullOrEmpty($compile.Stdout)) { throw "$($case.id) negative compilation produced stdout`n$($compile.Stdout)" }
+    $actualDiagnostic = Normalize-ExactOutput $compile.Stderr
+    if ($actualDiagnostic -cne $case.diagnostic) {
+        throw "$($case.id) diagnostic mismatch`nExpected: $($case.diagnostic)`nActual: $actualDiagnostic"
+    }
+    if (Test-Path -LiteralPath $artifact) { throw "$($case.id) produced an executable before semantic rejection" }
+    $afterFiles = @(Get-ChildItem -LiteralPath $outputRoot -Recurse -File | Select-Object -ExpandProperty FullName)
+    $newFiles = @($afterFiles | Where-Object { $beforeFiles -cnotcontains $_ })
+    if ($newFiles.Count -ne 0) { throw "$($case.id) produced files before semantic rejection: $($newFiles -join ', ')" }
+    $negativeResults.Add([ordered]@{
+        id = $case.id
+        status = "passed"
+        exitCode = $compile.ExitCode
+        processExited = $compile.HasExited
+        diagnostic = $actualDiagnostic
+        preArtifactRejection = $true
+    })
+    Write-Host "[binary/checksum negative $($negativeResults.Count)/3] PASS $($case.id)"
 }
 
 $positiveResults = [Collections.Generic.List[object]]::new()
@@ -281,7 +311,7 @@ foreach ($case in $positiveAuthority) {
     $expectedOutput = Normalize-ExactOutput ([IO.File]::ReadAllText($expectedPath))
     foreach ($target in @("windows-x64", "linux-x64", "wasm32-browser")) {
         foreach ($optimization in @("O0", "O2")) {
-            $extension = if ($target -ceq "windows-x64") { ".exe" } elseif ($target -ceq "linux-x64") { ".linux" } else { ".wasm" }
+            $extension = if ($target -ceq "windows-x64") { ".exe" } elseif ($target -ceq "linux-x64") { ".elf" } else { ".wasm" }
             $artifact = Join-Path $outputRoot "$($case.id).$target.$optimization$extension"
             $compile = Invoke-Compiler -ArgumentList @(
                 "build", $sourcePath, "-o", $artifact,
@@ -320,36 +350,6 @@ foreach ($case in $positiveAuthority) {
             Write-Host "[binary/checksum positive $($positiveResults.Count)/24] PASS $($case.id) $target $optimization"
         }
     }
-}
-
-$negativeResults = [Collections.Generic.List[object]]::new()
-foreach ($case in $negativeAuthority) {
-    $sourcePath = Join-Path $root $case.source
-    $artifact = Join-Path $outputRoot "$($case.id).exe"
-    $beforeFiles = @(Get-ChildItem -LiteralPath $outputRoot -Recurse -File | Select-Object -ExpandProperty FullName)
-    $compile = Invoke-Compiler -ArgumentList @(
-        "build", $sourcePath, "-o", $artifact,
-        "--target", "windows-x64", "-O0", "--llvm", $llvmRoot
-    ) -Description "$($case.id) negative compilation"
-    if (-not $compile.HasExited -or $compile.ExitCode -eq 0) { throw "$($case.id) unexpectedly compiled" }
-    if (-not [string]::IsNullOrEmpty($compile.Stdout)) { throw "$($case.id) negative compilation produced stdout`n$($compile.Stdout)" }
-    $actualDiagnostic = Normalize-ExactOutput $compile.Stderr
-    if ($actualDiagnostic -cne $case.diagnostic) {
-        throw "$($case.id) diagnostic mismatch`nExpected: $($case.diagnostic)`nActual: $actualDiagnostic"
-    }
-    if (Test-Path -LiteralPath $artifact) { throw "$($case.id) produced an executable before semantic rejection" }
-    $afterFiles = @(Get-ChildItem -LiteralPath $outputRoot -Recurse -File | Select-Object -ExpandProperty FullName)
-    $newFiles = @($afterFiles | Where-Object { $beforeFiles -cnotcontains $_ })
-    if ($newFiles.Count -ne 0) { throw "$($case.id) produced files before semantic rejection: $($newFiles -join ', ')" }
-    $negativeResults.Add([ordered]@{
-        id = $case.id
-        status = "passed"
-        exitCode = $compile.ExitCode
-        processExited = $compile.HasExited
-        diagnostic = $actualDiagnostic
-        preArtifactRejection = $true
-    })
-    Write-Host "[binary/checksum negative $($negativeResults.Count)/3] PASS $($case.id)"
 }
 
 $endingHashes = Get-InputHashes
