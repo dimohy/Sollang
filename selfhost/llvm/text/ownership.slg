@@ -197,26 +197,22 @@ projectedEnumMatchPathMatchesDropTask matchIndex: Int, dropTaskIndex: Int, tasks
     (matchIndex -> projectedEnumMatchParameter(context, state)) != parameterIndex
         -> if { false -> return }
     matchIndex -> projectedEnumMatchPathDepth(context) => matchDepth
+    matchDepth < 2 -> if { false -> return }
+    context.ir[matchIndex].operand0 -> memberPathMatchesDropTask(dropTaskIndex, tasks, context)
+}
+
+# Match the full projection from leaf to root. Structural products have field
+# ordinals just like named structs, but no source module to search for fields.
+memberPathMatchesDropTask memberIndex: Int, dropTaskIndex: Int, tasks: ref [DropGlueRequest; ~], context: ref emitterContext.EmitContext -> Bool {
     dropTaskIndex < 0 or dropTaskIndex >= (tasks -> len)
         -> if { false -> return }
-    dropTaskIndex => taskCursor!
-    0 => taskDepth!
-    taskCursor! >= 0 and tasks[taskCursor!].fieldOrdinal >= 0
-        -> while {
-            taskDepth! + 1 => taskDepth!
-            tasks[taskCursor!].parentTask => taskCursor!
-        }
-    taskCursor! < 0 or tasks[taskCursor!].parentTask >= 0
-        or tasks[taskCursor!].fieldOrdinal >= 0
-        or taskDepth! != matchDepth or matchDepth < 2
-        -> if { false -> return }
-    context.ir[matchIndex].operand0 => fieldIndex!
+    memberIndex => fieldIndex!
     dropTaskIndex => taskCursor!
     fieldIndex! >= 0 and fieldIndex! < (context.ir -> len) and taskCursor! >= 0
         and context.ir[fieldIndex!].kind == 13
         -> while {
             context.ir[fieldIndex!] => field
-            field.kind != 13 or tasks[taskCursor!].fieldOrdinal != field.symbol
+            field.symbol < 0 or tasks[taskCursor!].fieldOrdinal != field.symbol
                 -> if { false -> return }
             field.operand0 => fieldIndex!
             tasks[taskCursor!].parentTask => taskCursor!
@@ -2190,92 +2186,8 @@ emitDropGlue request: DropGlueRequest, edgeNodeIndex: Int, context: ref emitterC
                                 }
                                 context.nodes[dropGlueRange.astStart + dropGlueSite.astNode].start <= context.nodes[dropGlueRange.astStart + dropGlueBinding.astNode].start
                                     -> if { false => dropGlueMoveBeforeEdge! }
-                                0 => dropTaskDepth!
-                                dropTaskIndex! => dropTaskCursor!
-                                dropTaskCursor! >= 0 and dropTasks![dropTaskCursor!].fieldOrdinal >= 0
-                                    -> while {
-                                        dropTaskDepth! + 1 => dropTaskDepth!
-                                        dropTasks![dropTaskCursor!].parentTask => dropTaskCursor!
-                                    }
-                                context.ir[dropGlueMove.memberIr] => dropMoveMember
-                                context.ranges[dropMoveMember.sourceModule] => dropMoveRange
-                                context.nodes[dropMoveRange.astStart + dropMoveMember.astNode] => dropMoveAst
-                                -1 => dropMoveDepth!
-                                dropMoveAst.firstToken => dropMoveTokenIndex!
-                                dropMoveTokenIndex! < dropMoveAst.firstToken + dropMoveAst.tokenCount
-                                    -> while {
-                                        context.tokens[dropMoveRange.tokenStart + dropMoveTokenIndex!].kind == grammar.tokenIdIdentifier()
-                                            -> if { dropMoveDepth! + 1 => dropMoveDepth! }
-                                        dropMoveTokenIndex! + 1 => dropMoveTokenIndex!
-                                    }
-                                dropTaskDepth! == dropMoveDepth! => sameDropPath!
-                                dropGlueBinding.typeOrigin => dropMoveCurrentOrigin!
-                                dropGlueBinding.typeModule => dropMoveCurrentModule!
-                                dropGlueBinding.typeSymbol => dropMoveCurrentSymbol!
-                                0 => dropMoveIdentifierOrdinal!
-                                dropMoveAst.firstToken => dropMoveTokenIndex!
-                                sameDropPath! and dropMoveTokenIndex! < dropMoveAst.firstToken + dropMoveAst.tokenCount
-                                    -> while {
-                                        context.tokens[dropMoveRange.tokenStart + dropMoveTokenIndex!].kind == grammar.tokenIdIdentifier()
-                                            -> if {
-                                                dropMoveIdentifierOrdinal! > 0 -> if {
-                                                    dropMoveCurrentModule! => dropMoveOwnerSource!
-                                                    dropMoveCurrentOrigin! == 2 -> if { context.modules[dropMoveCurrentModule!].sourceIndex => dropMoveOwnerSource! }
-                                                    context.ranges[dropMoveOwnerSource!] => dropMoveOwnerRange
-                                                    -1 => dropMoveFieldOrdinal!
-                                                    -1 => dropMoveFieldTypeNode!
-                                                    0 => dropMoveCandidateOrdinal!
-                                                    0 => dropMoveFieldIndex!
-                                                    dropMoveFieldIndex! < dropMoveOwnerRange.symbolCount
-                                                        -> while {
-                                                            context.symbols[dropMoveOwnerRange.symbolStart + dropMoveFieldIndex!] => dropMoveField
-                                                            dropMoveField.kind == 26 and dropMoveField.parent == dropMoveCurrentSymbol!
-                                                                -> if {
-                                                                    context.tokens[dropMoveRange.tokenStart + dropMoveTokenIndex!] => dropMoveName
-                                                                    context.tokens[dropMoveOwnerRange.tokenStart + dropMoveField.nameToken] => dropMoveFieldName
-                                                                    dropMoveName.span.length == dropMoveFieldName.span.length => dropMoveEqual!
-                                                                    UIntSize(0) => dropMoveNameByte!
-                                                                    dropMoveEqual! and dropMoveNameByte! < dropMoveName.span.length
-                                                                        -> while {
-                                                                            context.sources[dropMoveMember.sourceModule] -> byte(dropMoveName.span.start + dropMoveNameByte!) => dropMoveByte
-                                                                            context.sources[dropMoveOwnerSource!] -> byte(dropMoveFieldName.span.start + dropMoveNameByte!) => dropMoveFieldByte
-                                                                            dropMoveByte != dropMoveFieldByte -> if { false => dropMoveEqual! }
-                                                                            dropMoveNameByte! + 1 => dropMoveNameByte!
-                                                                        }
-                                                                    dropMoveEqual! -> if {
-                                                                        dropMoveCandidateOrdinal! => dropMoveFieldOrdinal!
-                                                                        dropMoveField.typeNode => dropMoveFieldTypeNode!
-                                                                    }
-                                                                    dropMoveCandidateOrdinal! + 1 => dropMoveCandidateOrdinal!
-                                                                }
-                                                            dropMoveFieldIndex! + 1 => dropMoveFieldIndex!
-                                                        }
-                                                    dropTaskIndex! => dropTaskCursor!
-                                                    dropTaskDepth! - dropMoveIdentifierOrdinal! => dropTaskParentSteps!
-                                                    dropTaskParentSteps! > 0 -> while {
-                                                        dropTasks![dropTaskCursor!].parentTask => dropTaskCursor!
-                                                        dropTaskParentSteps! - 1 => dropTaskParentSteps!
-                                                    }
-                                                    dropMoveFieldOrdinal! < 0 or dropTasks![dropTaskCursor!].fieldOrdinal != dropMoveFieldOrdinal!
-                                                        -> if { false => sameDropPath! }
-                                                    0 => dropMoveNominalIndex!
-                                                    dropMoveNominalIndex! < (context.nominal -> len)
-                                                        -> while {
-                                                            context.nominal[dropMoveNominalIndex!] => dropMoveNominalType
-                                                            dropMoveNominalType.sourceModule == dropMoveOwnerSource! and dropMoveNominalType.typeAst == dropMoveFieldTypeNode!
-                                                                -> if {
-                                                                    dropMoveNominalType.origin => dropMoveCurrentOrigin!
-                                                                    dropMoveNominalType.targetModule => dropMoveCurrentModule!
-                                                                    dropMoveNominalType.targetSymbol => dropMoveCurrentSymbol!
-                                                                }
-                                                            dropMoveNominalIndex! + 1 => dropMoveNominalIndex!
-                                                        }
-                                                }
-                                                dropMoveIdentifierOrdinal! + 1 => dropMoveIdentifierOrdinal!
-                                            }
-                                        dropMoveTokenIndex! + 1 => dropMoveTokenIndex!
-                                    }
-                                dropGlueMoveBeforeEdge! and sameDropPath! -> if { true => dropTaskMoved! }
+                                dropGlueMoveBeforeEdge! and (dropGlueMove.memberIr -> memberPathMatchesDropTask(dropTaskIndex!, dropTasks!, context))
+                                    -> if { true => dropTaskMoved! }
                             }
                         dropGlueMoveIndex! + 1 => dropGlueMoveIndex!
                     }
