@@ -291,86 +291,70 @@ comGeneratedResultTypeId recursiveTypes: ref [typeIds.SemanticType; ~], sourceIn
     resultTypeId!
 }
 
-nominalVariantTag sourceIndex: Int, variantToken: syntax.SyntaxToken, prepared: ref semanticContext.SemanticSnapshot -> Int {
-    prepared.package.ranges[sourceIndex] => variantRange
-    prepared.package.sources[sourceIndex] -> len => variantSourceLength
-    prepared.package.sources[sourceIndex] -> slice(UIntSize(0), variantSourceLength) => variantSource
-    -1 => tag!
-    0 => candidateIndex!
-    candidateIndex! < variantRange.astCount -> while {
-        prepared.package.nodes[variantRange.astStart + candidateIndex!] => candidate
-        candidate.kind == 27 and candidate.parent >= 0 and prepared.package.nodes[variantRange.astStart + candidate.parent].kind == 4 and candidate.payloadToken >= 0
-            -> if {
-                prepared.package.tokens[variantRange.tokenStart + candidate.payloadToken] => candidateToken
-                candidateToken.span.length == variantToken.span.length
-                    -> if {
-                        true => sameName!
-                        UIntSize(0) => byteIndex!
-                        sameName! and byteIndex! < variantToken.span.length
-                            -> while {
-                                (variantSource -> byte(candidateToken.span.start + byteIndex!)) != (variantSource -> byte(variantToken.span.start + byteIndex!))
-                                    -> if { false => sameName! }
-                                byteIndex! + 1 => byteIndex!
-                            }
-                        sameName! -> if {
-                            0 => ordinal!
-                            0 => ordinalSearch!
-                            ordinalSearch! < variantRange.astCount -> while {
-                                prepared.package.nodes[variantRange.astStart + ordinalSearch!] => sibling
-                                sibling.kind == 27 and sibling.parent == candidate.parent and sibling.start < candidate.start
-                                    -> if { ordinal! + 1 => ordinal! }
-                                ordinalSearch! + 1 => ordinalSearch!
-                            }
-                            ordinal! => tag!
-                        }
-                    }
-            }
-        candidateIndex! + 1 => candidateIndex!
-    }
-    tag! < 0 -> if {
-        false => ambiguousImportedTag!
-        0 => importedSourceIndex!
-        importedSourceIndex! < (prepared.package.ranges -> len) and not ambiguousImportedTag!
-            -> while {
-                prepared.package.ranges[importedSourceIndex!] => importedRange
-                0 => importedCandidateIndex!
-                importedCandidateIndex! < importedRange.astCount
-                    -> while {
-                        prepared.package.nodes[importedRange.astStart + importedCandidateIndex!] => importedCandidate
-                        importedCandidate.kind == 27 and importedCandidate.parent >= 0 and prepared.package.nodes[importedRange.astStart + importedCandidate.parent].kind == 4 and importedCandidate.payloadToken >= 0
-                            -> if {
-                                prepared.package.tokens[importedRange.tokenStart + importedCandidate.payloadToken] => importedCandidateToken
-                                importedCandidateToken.span.length == variantToken.span.length => importedSameName!
-                                UIntSize(0) => importedByteIndex!
-                                importedSameName! and importedByteIndex! < variantToken.span.length
-                                    -> while {
-                                        (prepared.package.sources[importedSourceIndex!] -> byte(importedCandidateToken.span.start + importedByteIndex!)) != (variantSource -> byte(variantToken.span.start + importedByteIndex!))
-                                            -> if { false => importedSameName! }
-                                        importedByteIndex! + 1 => importedByteIndex!
-                                    }
-                                importedSameName! -> if {
-                                    0 => importedOrdinal!
-                                    0 => importedOrdinalSearch!
-                                    importedOrdinalSearch! < importedRange.astCount
-                                        -> while {
-                                            prepared.package.nodes[importedRange.astStart + importedOrdinalSearch!] => importedSibling
-                                            importedSibling.kind == 27 and importedSibling.parent == importedCandidate.parent and importedSibling.start < importedCandidate.start
-                                                -> if { importedOrdinal! + 1 => importedOrdinal! }
-                                            importedOrdinalSearch! + 1 => importedOrdinalSearch!
-                                        }
-                                    tag! < 0 -> if { importedOrdinal! => tag! } else {
-                                        tag! != importedOrdinal! -> if { true => ambiguousImportedTag! }
-                                    }
-                                }
-                            }
-                        importedCandidateIndex! + 1 => importedCandidateIndex!
-                    }
-                importedSourceIndex! + 1 => importedSourceIndex!
-            }
-        ambiguousImportedTag! -> if { -1 => tag! }
-    }
-    tag!
+# Only field-like declarations under an enum participate in the provisional
+# pattern lookup. Keep module and AST order, including unnamed siblings that
+# contribute to the source ordinal. The typed subject is resolved separately.
+struct NominalVariantLocation {
+    sourceIndex: Int
+    nameStart: UIntSize
+    nameLength: UIntSize
+    ordinal: Int
 }
+
+indexNominalVariants prepared: ref semanticContext.SemanticSnapshot -> [NominalVariantLocation; ~] {
+    [NominalVariantLocation; ~] => variants!
+    0 => sourceIndex!
+    prepared.package.ranges -> each range {
+        [Int; ~] => declarations!
+        0..<range.astCount -> each index {
+            prepared.package.nodes[range.astStart + index] => node
+            node.kind == 27 and node.parent >= 0 and prepared.package.nodes[range.astStart + node.parent].kind == 4
+                -> if { declarations! -> push(index) }
+        }
+        declarations! -> each index {
+            prepared.package.nodes[range.astStart + index] => candidate
+            candidate.payloadToken >= 0 -> if {
+                0 => ordinal!
+                declarations! -> each other {
+                    prepared.package.nodes[range.astStart + other] => sibling
+                    sibling.parent == candidate.parent and sibling.start < candidate.start
+                        -> if { ordinal! + 1 => ordinal! }
+                }
+                prepared.package.tokens[range.tokenStart + candidate.payloadToken] => name
+                variants! -> push(NominalVariantLocation { sourceIndex: sourceIndex!, nameStart: name.span.start, nameLength: name.span.length, ordinal: ordinal! })
+            }
+        }
+        sourceIndex! + 1 => sourceIndex!
+    }
+    variants!
+}
+
+nominalVariantTag sourceIndex: Int, variantToken: syntax.SyntaxToken, prepared: ref semanticContext.SemanticSnapshot, variants: ref [NominalVariantLocation; ~] -> Int {
+    -1 => localTag!
+    -1 => importedTag!
+    false => ambiguous!
+    variants -> each location {
+        location.nameLength == variantToken.span.length => matches!
+        UIntSize(0) => offset!
+        matches! and offset! < location.nameLength -> while {
+            (prepared.package.sources[location.sourceIndex] -> byte(location.nameStart + offset!)) != (prepared.package.sources[sourceIndex] -> byte(variantToken.span.start + offset!))
+                -> if { false => matches! }
+            offset! + 1 => offset!
+        }
+        matches! -> if {
+            location.sourceIndex == sourceIndex -> if {
+                location.ordinal => localTag!
+            } else {
+                importedTag! >= 0 and importedTag! != location.ordinal
+                    -> if { true => ambiguous! }
+                location.ordinal => importedTag!
+            }
+        }
+    }
+    localTag! >= 0 -> if { localTag! -> return }
+    ambiguous! -> if { -1 } else { importedTag! }
+}
+
 nominalVariantTagForType variantSourceModule: Int, subjectType: typeIds.SemanticType, variantToken: syntax.SyntaxToken, prepared: ref semanticContext.SemanticSnapshot -> Int {
     subjectType.module => ownerSourceModule!
     subjectType.origin == 2 -> if {

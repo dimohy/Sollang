@@ -1,0 +1,58 @@
+namespace sollang.compiler.ir.typed
+
+import sollang.compiler.semantic.context as semanticContext
+import sys.process as process
+
+# Look up a spelling before subject typing. An absent probe token is a
+# broken test input, distinct from a token with no unique imported ordinal.
+checkVariant prepared: ref semanticContext.SemanticSnapshot, variants: ref [NominalVariantLocation; ~], sourceIndex: Int, spelling: Text, expected: Int -> Unit uses Process {
+    prepared.package.ranges[sourceIndex] => range
+    0..<range.tokenCount -> each index {
+        prepared.package.tokens[range.tokenStart + index] => token
+        token.span.length == (spelling -> len)
+            and (prepared.package.sources[sourceIndex] -> slice(token.span.start, token.span.length)) == spelling
+            -> if {
+                (sourceIndex -> nominalVariantTag(token, prepared, variants)) != expected
+                    -> if { process.exit(1) }
+                return
+            }
+    }
+    process.exit(2)
+}
+
+main {
+    """
+    namespace sample.first
+    enum First {
+        Shared
+        Equal
+        Unique(Int)
+    }
+    """ => first
+    """
+    namespace sample.second
+    enum Second {
+        Other
+        Equal
+        Shared
+    }
+    """ => second
+    """
+    main {
+        Shared
+        Equal
+        Unique
+        Missing
+    }
+    """ => consumer
+    [first, second, consumer; ~] -> semanticContext.prepare => prepared
+    prepared -> indexNominalVariants => variants
+    (variants -> len) != 6 -> if { process.exit(3) }
+    prepared -> checkVariant(variants, 0, "Shared", 0)
+    prepared -> checkVariant(variants, 1, "Shared", 2)
+    prepared -> checkVariant(variants, 2, "Shared", -1)
+    prepared -> checkVariant(variants, 2, "Equal", 1)
+    prepared -> checkVariant(variants, 2, "Unique", 2)
+    prepared -> checkVariant(variants, 2, "Missing", -1)
+    "variant tags ok" -> println
+}
