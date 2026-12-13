@@ -219,25 +219,43 @@ define i32 @main() {{
     return '\n'.join([next_body, drop_body, signal_body, stubs])
 
 
+def join_context(module, body):
+    # C# emits an inline aggregate, SLG a named one. Latest also caches the
+    # event payloads, whose types can themselves refer to other named types.
+    contexts = set(re.findall(r'getelementptr (.+), ptr %context, i32 0, i32 \d+', body))
+    if len(contexts) != 1:
+        raise ValueError('EXACT_SINGLE_MOUSE_JOIN_CONTEXT_REQUIRED')
+    context = contexts.pop()
+    types = dict(re.findall(r'^(%[\w.]+) = type (.+)$', module, re.M))
+    layout = types.get(context, context)
+    if not re.match(r'^\{ %sollang\.event_stream, %sollang\.event_stream, ptr[, }]', layout):
+        raise ValueError('TWO_MOUSE_INPUTS_AND_RUNTIME_REQUIRED')
+    definitions = {}
+    pending = [context]
+    while pending:
+        for name in re.findall(r'%[\w.]+', pending.pop()):
+            if name in definitions:
+                continue
+            if name not in types:
+                raise ValueError('MISSING_JOIN_TYPE: ' + name)
+            definitions[name] = f'{name} = type {types[name]}'
+            pending.append(types[name])
+    return context, '\n'.join(definitions.values())
+
+
 def join_module(module, cancel_only):
     names = re.findall(r'^define[^\n]*@(sollang_(?:stream_join_\d+|join_\d+)_drop)\(', module, re.M)
     if len(names) != 1:
         raise ValueError('EXACT_SINGLE_MOUSE_JOIN_REQUIRED')
     name = names[0]
     body = function(module, name)
-    context_types = re.findall(r'^%sollang\.join\.\d+ = type \{[^\n]+\}', module, re.M)
-    if len(context_types) > 1:
-        raise ValueError('EXACT_SINGLE_MOUSE_JOIN_CONTEXT_REQUIRED')
+    context, definitions = join_context(module, body)
     two_phase = ', i1 ' in body.splitlines()[0]
     mode = ', i1 ' + ('false' if cancel_only else 'true') if two_phase else ''
     signature = ', i1 %destroy' if two_phase else ''
     branch = 'br i1 %destroy, label %destroy_input, label %cancel_input' if two_phase else 'br label %destroy_input'
-    return '%sollang.event_stream = type { ptr, ptr, ptr }\n' + '\n'.join(context_types) + '\n' + body + '\n' + COUNTERS + f'''
-@ctx = internal global {{ %sollang.event_stream, %sollang.event_stream, ptr }} {{
-  %sollang.event_stream {{ ptr inttoptr(i64 1 to ptr), ptr null, ptr @input_lifecycle }},
-  %sollang.event_stream {{ ptr inttoptr(i64 2 to ptr), ptr null, ptr @input_lifecycle }},
-  ptr null
-}}
+    return definitions + '\n' + body + '\n' + COUNTERS + f'''
+@ctx = internal global {context} zeroinitializer
 @cancelled_inputs = internal global i32 0
 @destroyed_inputs = internal global i32 0
 define internal void @sollang_stream_join_runtime_cancel(ptr %runtime) {{ ret void }}
@@ -264,6 +282,10 @@ destroy_input:
   ret void
 }}
 define i32 @main() {{
+  %first = getelementptr {context}, ptr @ctx, i32 0, i32 0
+  %second = getelementptr {context}, ptr @ctx, i32 0, i32 1
+  store %sollang.event_stream {{ ptr inttoptr(i64 1 to ptr), ptr null, ptr @input_lifecycle }}, ptr %first
+  store %sollang.event_stream {{ ptr inttoptr(i64 2 to ptr), ptr null, ptr @input_lifecycle }}, ptr %second
   call void @{name}(ptr @ctx{mode})
   %cancelled = load i32, ptr @cancelled_inputs
   %cancel_ok = icmp eq i32 %cancelled, 2
