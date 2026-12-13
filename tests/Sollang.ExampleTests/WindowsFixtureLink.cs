@@ -3,6 +3,17 @@ using System.Runtime.Loader;
 internal sealed record WindowsFixtureLink(string Clang, string Librarian, string[] CompilerArguments,
     string[] LinkerArguments, (string Name, string Definition)[] Libraries)
 {
+    // The native compiler emits LLVM, but the Windows linker policy is managed.
+    // A separated product already pins its policy assembly in the link command.
+    internal static string PolicyAssembly(string compiler, IReadOnlyList<string>? productionLink)
+    {
+        if (productionLink is not null) return productionLink[2];
+        if (Path.GetExtension(compiler).Equals(".dll", StringComparison.OrdinalIgnoreCase)) return compiler;
+        return LlvmAssertions.IsManagedProducer(compiler)
+            ? Path.ChangeExtension(compiler, ".dll")
+            : Path.Combine(AppContext.BaseDirectory, "Sollang.Compiler.dll");
+    }
+
     internal static WindowsFixtureLink? Create(string compilerAssembly, string toolchainRoot, string llvm,
         IReadOnlyList<string> explicitArguments)
     {
