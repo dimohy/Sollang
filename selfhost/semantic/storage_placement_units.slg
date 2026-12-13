@@ -131,14 +131,8 @@ walk nodeIndex: Int, frameIndex: Int, scopeAst: Int, nextPosition: Int, package:
         and lastExecutable[node.parent] == nodeIndex
         and (node.parent -> resultScope(package, sourceModule))
         -> if { true => isResult! }
-    false => syntheticStage!
-    node.kind == 48 and node.parent >= 0 -> if {
-        package.nodes[range.astStart + node.parent] => parent
-        parent.kind == 48
-            and node.start < (package -> semanticContext.blockCallbackStartOffset(sourceModule, node.parent))
-            -> if { true => syntheticStage! }
-    }
-    ((node.kind -> statementKind) or node.flags / 524288 % 2 == 1 or isResult!) and not syntheticStage!
+    node.kind == 48 and (package -> semanticContext.isBlockPipelineStage(sourceModule, nodeIndex)) => syntheticStage
+    ((node.kind -> statementKind) or node.flags / 524288 % 2 == 1 or isResult!) and not syntheticStage
         -> if {
             units -> push(SourceUnit { astNode: nodeIndex, locationToken: nodeIndex -> locationToken(package, sourceModule, indexed), frameAst: frameIndex, scopeAst: scopeAst, position: position!, isResult: isResult! })
             position! + 1 => position!
