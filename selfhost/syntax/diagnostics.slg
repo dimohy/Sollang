@@ -486,10 +486,8 @@ eventExpectedCodes events: [parser.ParseEvent; ~] -> [Int; ~] {
 }
 
 # The parser can retain several alternatives at the same furthest token.  The
-# default remains its deterministic final alternative.  Only the exact empty
-# product-label shape `(: Type` or `, : Type` selects Identifier, matching the
-# canonical product-field contract without changing unrelated dictionary or
-# missing-field-type diagnostics.
+# default is the final alternative unless the managed parser has already
+# committed to a more specific token at that position.
 public preferredExpectedCode source: Text, diagnostic: SyntaxDiagnostic -> Int {
     source -> preferredExpectedCodeForRule(diagnostic, grammar.startRule())
 }
@@ -533,12 +531,15 @@ preferredExpectedCodeForRule source: Text, diagnostic: SyntaxDiagnostic, startRu
                     }
             }
     }
-    # The managed fixed-length type parser ends at its required Tilde branch
-    # when a minus follows the semicolon; the bounded branch is only a match.
-    diagnostic.foundKind == grammar.tokenIdMinus() and diagnostic.tokenIndex > 0
+    # After a list's semicolon the managed parser tries <=, then requires ~.
+    # Keep the same required token for a negative type extent. A single-item
+    # repeat and a capacity after <= have different candidate sets.
+    (selected! == grammar.tokenIdLessEqual() or diagnostic.foundKind == grammar.tokenIdMinus())
+        and diagnostic.tokenIndex > 0
         -> if {
             diagnostic.tokenIndex - 1 => previous!
-            previous! >= 0 and tokens[previous!].kind >= grammar.triviaIdWhitespace()
+            previous! >= 0 and (tokens[previous!].kind >= grammar.triviaIdWhitespace()
+                or tokens[previous!].kind == grammar.tokenIdNewLine())
                 -> while { previous! - 1 => previous! }
             previous! >= 0 and tokens[previous!].kind == grammar.tokenIdSemicolon()
                 -> if {
