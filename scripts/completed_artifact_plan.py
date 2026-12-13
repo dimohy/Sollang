@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import collections
 import copy
 import datetime as dt
@@ -541,14 +542,49 @@ def is_msbuild_cache(path: Path, roots: set[Path]) -> bool:
     return path.suffix.casefold() == '.cache' and any(path.resolve().is_relative_to(root) for root in roots)
 
 
-def generated_file(path: Path) -> bool:
-    return bool(GENERATED.search(path.name)) or (
+def linux_example_outputs(output: Path) -> set[Path]:
+    """Only ExampleTests owns the .linux executables it explicitly compiled."""
+    folder = output / 'compiler-artifacts/linux-x64'
+    if not folder.is_dir() or not (output / 'result.json').is_file():
+        return set()
+    record = json.loads((output / 'result.json').read_text(encoding='utf-8-sig'))
+    if (record.get('target') != 'linux-x64' or record.get('outputDirectory') != str(output)
+            or record.get('status') != 'passed' or not isinstance(record.get('processes'), list)
+            or not isinstance(record.get('cases'), list)):
+        return set()
+    owners = {item['id']: item['processes'] for item in record['cases']
+              if isinstance(item, dict) and item.get('status') == 'passed'
+              and isinstance(item.get('id'), str) and isinstance(item.get('processes'), list)}
+    binaries = set()
+    for index, process in enumerate(record['processes']):
+        if not isinstance(process, dict) or process.get('role') != 'compile':
+            continue
+        case = process.get('case')
+        args = process.get('command')
+        if (not isinstance(case, str) or not case or index not in owners.get(case, ())
+                or process.get('shutdownConfirmed') is not True
+                or process.get('actualExit') != 0 or process.get('exit') != 0
+                or not isinstance(args, list) or 'build' not in args
+                or args.count('-o') != 1 or args.count('--target') != 1):
+            continue
+        # Match CompilationArtifactStem, not arbitrary file names from a result.
+        digest = hashlib.sha256((case + '\0linux-x64').encode('utf-8')).digest()
+        binary = folder / (base64.urlsafe_b64encode(digest).decode('ascii').rstrip('=') + '.linux')
+        out, target = args.index('-o'), args.index('--target')
+        if args[out + 1:out + 2] == [str(binary)] and args[target + 1:target + 2] == ['linux-x64']:
+            binaries.add(binary)
+    return binaries
+
+
+def generated_file(path: Path, linux_outputs: set[Path]) -> bool:
+    return path in linux_outputs or bool(GENERATED.search(path.name)) or (
         path.suffix.casefold() == '.def' and path.parent.name.endswith('.slg-tmp'))
 
 
 def generated_targets(repo: Path, directory: Path, preserve_compiler: bool) -> list[dict]:
     targets = []
     inputs = declared_input_paths(directory)
+    linux_outputs = linux_example_outputs(directory)
     msbuild_roots = msbuild_cache_roots(repo, directory)
     stack = [directory]
     while stack:
@@ -573,7 +609,7 @@ def generated_targets(repo: Path, directory: Path, preserve_compiler: bool) -> l
                 in_cache = '.sollang-cache' in path.parts or is_msbuild_cache(path, msbuild_roots)
                 if path.suffix.lower() in load_policy()['preservedExtensions']:
                     continue
-                if not in_cache and not generated_file(path):
+                if not in_cache and not generated_file(path, linux_outputs):
                     continue
                 if preserve_compiler and (path == directory / 'compiler.exe' or in_cache):
                     continue
@@ -2310,6 +2346,7 @@ def validate_plan(plan: dict, *, archived_inputs=None, completed_execution=None)
     if plan['files'] != len(plan['targets']) or plan['logicalBytes'] != sum(x['bytes'] for x in plan['targets']):
         raise ValueError('ARTIFACT_PLAN_COUNTS_INVALID')
     input_fixtures = {name: declared_input_paths(output) for name, output in outputs.items()}
+    linux_outputs = {name: linux_example_outputs(output) for name, output in outputs.items()}
     msbuild_roots = {name: msbuild_cache_roots(repo, output) for name, output in outputs.items()}
     for target in plan['targets']:
         path = assert_artifact_path(repo, Path(target['path']))
@@ -2325,7 +2362,8 @@ def validate_plan(plan: dict, *, archived_inputs=None, completed_execution=None)
         if json.loads((output / 'result.json').read_text(encoding='utf-8-sig')).get('pendingConsumerProtection') and not any(part.endswith('.slg-tmp') for part in path.parts) and not any(row['output'] == str(output) and row['disposition'] == 'consumer-retired' for row in plan['completionRecords']):
             raise ValueError('ARTIFACT_PENDING_CONSUMER_PROTECTED')
         in_cache = '.sollang-cache' in path.parts or is_msbuild_cache(path, msbuild_roots[str(output)])
-        if path.suffix.lower() in load_policy()['preservedExtensions'] or (not in_cache and not generated_file(path)):
+        if path.suffix.lower() in load_policy()['preservedExtensions'] or (
+                not in_cache and not generated_file(path, linux_outputs[str(output)])):
             raise ValueError('ARTIFACT_TARGET_NOT_GENERATED')
         if str(output) in protected and (path == output / 'compiler.exe' or in_cache):
             raise ValueError('ARTIFACT_TARGET_REUSABLE_PROTECTED')
