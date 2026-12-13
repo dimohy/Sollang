@@ -311,7 +311,24 @@ lowerOrdinaryFunctionExpressions nodes: mut [TypedIrNode; ~], astToIr: mut [Int;
                 patternSubjectPosition! < functionNodeEnd
                     -> while {
                         frozenFunctionNodeIndices[patternSubjectPosition!] => patternSubjectSearch
+                        patternSubjectPosition! + 1 => patternSubjectPosition!
                         prepared.package.nodes[sourceRange.astStart + patternSubjectSearch] => patternSubjectAst
+                        # Only the nearest preceding subject can contribute a payload.
+                        # Exclude unrelated nodes before walking calls and resolved names.
+                        patternSubjectAst.parent == patternSubjectFlowAst => patternSubjectBelongs!
+                        not patternSubjectBelongs! and patternSubjectAst.parent >= 0
+                            -> if {
+                                prepared.package.nodes[sourceRange.astStart + patternSubjectAst.parent] => patternSubjectOwner
+                                patternSubjectOwner.kind == 10
+                                    and patternSubjectOwner.parent == patternSubjectFlowAst
+                                    and patternSubjectOwner.start == patternSubjectAst.start
+                                    and patternSubjectOwner.length == patternSubjectAst.length
+                                    -> if { true => patternSubjectBelongs! }
+                            }
+                        not patternSubjectBelongs!
+                            or patternSubjectAst.start >= prepared.package.nodes[sourceRange.astStart + patternMatchAst].start
+                            or (patternSubjectTypeId! >= 0 and patternSubjectAst.start <= patternSubjectStart!)
+                            -> if { continue }
                         frozenRecursiveTypeByAst[sourceRange.astStart + patternSubjectSearch] => patternSubjectCandidateType!
                         patternSubjectCandidateType! < 0 -> if {
                             0 => generatedPatternCallSearch!
@@ -367,16 +384,6 @@ lowerOrdinaryFunctionExpressions nodes: mut [TypedIrNode; ~], astToIr: mut [Int;
                                     localPatternFunctionSearch! + 1 => localPatternFunctionSearch!
                                 }
                         }
-                        patternSubjectAst.parent == patternSubjectFlowAst => patternSubjectBelongs!
-                        not patternSubjectBelongs! and patternSubjectAst.parent >= 0
-                            -> if {
-                                prepared.package.nodes[sourceRange.astStart + patternSubjectAst.parent] => patternSubjectOwner
-                                patternSubjectOwner.kind == 10
-                                    and patternSubjectOwner.parent == patternSubjectFlowAst
-                                    and patternSubjectOwner.start == patternSubjectAst.start
-                                    and patternSubjectOwner.length == patternSubjectAst.length
-                                    -> if { true => patternSubjectBelongs! }
-                            }
                         # A transparent value-flow owner can carry a
                         # provisional Unit type at the same source
                         # start as its resolved call child. Imported
@@ -386,58 +393,53 @@ lowerOrdinaryFunctionExpressions nodes: mut [TypedIrNode; ~], astToIr: mut [Int;
                         # subject shape the already-resolved Typed IR
                         # call result is the nearest authority, followed
                         # by the semantic call's declared result.
-                        patternSubjectBelongs! -> if {
-                            0 => patternSubjectIrSearch!
-                            patternSubjectIrSearch! < (nodes -> len) -> while {
-                                nodes[patternSubjectIrSearch!] => patternSubjectIr
-                                (patternSubjectIr.kind == 6 or patternSubjectIr.kind == 9)
-                                    and patternSubjectIr.sourceModule == sourceIndex
-                                    and patternSubjectIr.astNode >= 0
-                                    and patternSubjectIr.typeId >= 0
-                                    -> if {
-                                        prepared.package.nodes[sourceRange.astStart + patternSubjectIr.astNode] => patternSubjectIrAst
-                                        patternSubjectIr.astNode == patternSubjectSearch
-                                            or (patternSubjectIrAst.parent == patternSubjectSearch
-                                            and patternSubjectIrAst.start == patternSubjectAst.start
-                                            and patternSubjectIrAst.length == patternSubjectAst.length)
-                                            -> if { patternSubjectIr.typeId => patternSubjectCandidateType! }
-                                    }
-                                patternSubjectIrSearch! + 1 => patternSubjectIrSearch!
-                            }
-                            0 => patternSubjectCallSearch!
-                            patternSubjectCallSearch! < (prepared.calls -> len)
-                                -> while {
-                                    prepared.calls[patternSubjectCallSearch!] => patternSubjectCall
-                                    patternSubjectCall.status == 0
-                                        and patternSubjectCall.sourceModule == sourceIndex
-                                        and patternSubjectCall.callAst >= 0
-                                        and patternSubjectCall.callAst < sourceRange.astCount
-                                        and patternSubjectCall.targetSourceModule >= 0
-                                        and patternSubjectCall.functionSymbol >= 0
-                                        -> if {
-                                            prepared.package.nodes[sourceRange.astStart + patternSubjectCall.callAst] => patternSubjectCallAst
-                                            patternSubjectCall.callAst == patternSubjectSearch
-                                                or (patternSubjectCallAst.parent == patternSubjectSearch
-                                                and patternSubjectCallAst.start == patternSubjectAst.start
-                                                and patternSubjectCallAst.length == patternSubjectAst.length)
-                                                -> if {
-                                                    patternSubjectCall.targetSourceModule -> functionResultTypeId(patternSubjectCall.functionSymbol, prepared, recursiveTypes, frozenRecursiveSemanticTypes) => patternSubjectCallTypeId
-                                                    patternSubjectCallTypeId >= 0 -> if { patternSubjectCallTypeId => patternSubjectCandidateType! }
-                                                }
-                                        }
-                                    patternSubjectCallSearch! + 1 => patternSubjectCallSearch!
+                        0 => patternSubjectIrSearch!
+                        patternSubjectIrSearch! < (nodes -> len) -> while {
+                            nodes[patternSubjectIrSearch!] => patternSubjectIr
+                            (patternSubjectIr.kind == 6 or patternSubjectIr.kind == 9)
+                                and patternSubjectIr.sourceModule == sourceIndex
+                                and patternSubjectIr.astNode >= 0
+                                and patternSubjectIr.typeId >= 0
+                                -> if {
+                                    prepared.package.nodes[sourceRange.astStart + patternSubjectIr.astNode] => patternSubjectIrAst
+                                    patternSubjectIr.astNode == patternSubjectSearch
+                                        or (patternSubjectIrAst.parent == patternSubjectSearch
+                                        and patternSubjectIrAst.start == patternSubjectAst.start
+                                        and patternSubjectIrAst.length == patternSubjectAst.length)
+                                        -> if { patternSubjectIr.typeId => patternSubjectCandidateType! }
                                 }
+                            patternSubjectIrSearch! + 1 => patternSubjectIrSearch!
                         }
-                        frozenRecursiveSemanticTypes -> typeIds.materializedReadTypeId(patternSubjectCandidateType!) => patternSubjectCandidateType!
-                        patternSubjectBelongs! and patternSubjectAst.start < prepared.package.nodes[sourceRange.astStart + patternMatchAst].start and patternSubjectCandidateType! >= 0 and (frozenRecursiveSemanticTypes[patternSubjectCandidateType!].kind == 7 or frozenRecursiveSemanticTypes[patternSubjectCandidateType!].kind == 1)
-                            -> if {
-                                patternSubjectTypeId! < 0 or patternSubjectAst.start > patternSubjectStart!
+                        0 => patternSubjectCallSearch!
+                        patternSubjectCallSearch! < (prepared.calls -> len)
+                            -> while {
+                                prepared.calls[patternSubjectCallSearch!] => patternSubjectCall
+                                patternSubjectCall.status == 0
+                                    and patternSubjectCall.sourceModule == sourceIndex
+                                    and patternSubjectCall.callAst >= 0
+                                    and patternSubjectCall.callAst < sourceRange.astCount
+                                    and patternSubjectCall.targetSourceModule >= 0
+                                    and patternSubjectCall.functionSymbol >= 0
                                     -> if {
-                                        patternSubjectCandidateType! => patternSubjectTypeId!
-                                        patternSubjectAst.start => patternSubjectStart!
+                                        prepared.package.nodes[sourceRange.astStart + patternSubjectCall.callAst] => patternSubjectCallAst
+                                        patternSubjectCall.callAst == patternSubjectSearch
+                                            or (patternSubjectCallAst.parent == patternSubjectSearch
+                                            and patternSubjectCallAst.start == patternSubjectAst.start
+                                            and patternSubjectCallAst.length == patternSubjectAst.length)
+                                            -> if {
+                                                patternSubjectCall.targetSourceModule -> functionResultTypeId(patternSubjectCall.functionSymbol, prepared, recursiveTypes, frozenRecursiveSemanticTypes) => patternSubjectCallTypeId
+                                                patternSubjectCallTypeId >= 0 -> if { patternSubjectCallTypeId => patternSubjectCandidateType! }
+                                            }
                                     }
+                                patternSubjectCallSearch! + 1 => patternSubjectCallSearch!
                             }
-                        patternSubjectPosition! + 1 => patternSubjectPosition!
+                        frozenRecursiveSemanticTypes -> typeIds.materializedReadTypeId(patternSubjectCandidateType!) => patternSubjectCandidateType!
+                        patternSubjectCandidateType! >= 0
+                            and (frozenRecursiveSemanticTypes[patternSubjectCandidateType!].kind == 7 or frozenRecursiveSemanticTypes[patternSubjectCandidateType!].kind == 1)
+                            -> if {
+                                patternSubjectCandidateType! => patternSubjectTypeId!
+                                patternSubjectAst.start => patternSubjectStart!
+                            }
                     }
                 # The semantic call table is the final subject-type
                 # authority. A normalized nullary call can own the flow
