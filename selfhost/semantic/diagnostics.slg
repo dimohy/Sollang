@@ -494,6 +494,9 @@ public firstCallArityDiagnostic prepared: ref semanticContext.SemanticSnapshot, 
     CallArityDiagnostic { nativePathStyle: false, runtimeRequest: false, genericTypeArguments: false, sourceModule: -1, callAst: -1, targetPathAst: -1, targetSourceModule: -1, functionSymbol: -1, expectedAdditionalArguments: -1 } => selected!
     prepared.package -> semanticContext.indexFlowSourcesByAst => flowSources
     prepared.package -> semanticContext.indexDirectFlowTargetPathsByAst => targetPaths
+    # Share the source-ordered child index across calls. Links use package
+    # offsets; diagnostic paths remain local to the source module.
+    prepared.package -> expressionTypeIds.indexContextualRecords => children
     prepared.calls -> each call {
         call.status == 0 and call.sourceModule >= 0 and call.sourceModule < (prepared.package.ranges -> len)
             and call.targetSourceModule >= 0 and call.targetSourceModule < (prepared.package.ranges -> len)
@@ -520,15 +523,13 @@ public firstCallArityDiagnostic prepared: ref semanticContext.SemanticSnapshot, 
                             }
                             -1 => pathAst!
                             prepared.package.nodes[range.astStart + call.callAst].cstRuleId == grammar.ruleIdTypeApplicationExpression() => explicitTypes!
-                            0 => childIndex!
-                            childIndex! < range.astCount -> while {
-                                prepared.package.nodes[range.astStart + childIndex!] => child
-                                child.parent == call.callAst -> if {
-                                    child.kind == 16 -> if { childIndex! => pathAst! }
-                                    child.cstRuleId == grammar.ruleIdTypeApplicationExpression()
-                                        -> if { true => explicitTypes! }
-                                }
-                                childIndex! + 1 => childIndex!
+                            children.firstChild[range.astStart + call.callAst] => childIndex!
+                            childIndex! >= 0 -> while {
+                                prepared.package.nodes[childIndex!] => child
+                                child.kind == 16 -> if { childIndex! - range.astStart => pathAst! }
+                                child.cstRuleId == grammar.ruleIdTypeApplicationExpression()
+                                    -> if { true => explicitTypes! }
+                                children.nextChild[childIndex!] => childIndex!
                             }
                             genericCount! > 0 and not explicitTypes!
                                 and (prepared.package -> diagnosticOriginBefore(call.sourceModule, call.callAst, selected!.sourceModule, selected!.callAst))
@@ -550,7 +551,7 @@ public firstCallArityDiagnostic prepared: ref semanticContext.SemanticSnapshot, 
                             prepared.package -> semanticContext.functionParameterSymbolsInSourceOrder(call.targetSourceModule, call.functionSymbol) => parameters
                             parameters -> len => expectedTotal!
                         }
-                        prepared.package -> semanticContext.callArgumentAsts(call, flowSources) => arguments
+                        prepared.package -> semanticContext.indexedCallArgumentAsts(call, flowSources, children.firstChild, children.nextChild) => arguments
                         (arguments -> len) == 0
                             and (prepared.package -> calls.displayFunctionSymbol(prepared.modules, call.targetSourceModule, call.functionSymbol, prepared.standardLibrarySourceStart, prepared.standardLibrarySourceCount)) == -102
                             -> if { 0 => expectedTotal! }
@@ -566,24 +567,23 @@ public firstCallArityDiagnostic prepared: ref semanticContext.SemanticSnapshot, 
                                 targetPaths[range.astStart + call.callAst] => targetPath!
                                 prepared.package.nodes[range.astStart + call.callAst].kind == 10 and targetPath! < 0
                                     -> if {
-                                        0 => childAst!
-                                        childAst! < range.astCount -> while {
-                                            prepared.package.nodes[range.astStart + childAst!] => child
-                                            child.parent == call.callAst
-                                                and range.astStart + childAst! != flowSources[range.astStart + call.callAst]
+                                        children.firstChild[range.astStart + call.callAst] => childAst!
+                                        childAst! >= 0 -> while {
+                                            prepared.package.nodes[childAst!] => child
+                                            childAst! != flowSources[range.astStart + call.callAst]
                                                 and (child.kind == 11 or child.kind == 48 or child.kind == 77)
-                                                -> if { targetPaths[range.astStart + childAst!] => targetPath! }
-                                            childAst! + 1 => childAst!
+                                                -> if { targetPaths[childAst!] => targetPath! }
+                                            children.nextChild[childAst!] => childAst!
                                         }
                                     }
                                 prepared.package.nodes[range.astStart + call.callAst].kind == 11
                                     -> if {
-                                        0 => childAst!
-                                        childAst! < range.astCount -> while {
-                                            prepared.package.nodes[range.astStart + childAst!] => child
-                                            child.parent == call.callAst and child.kind == 16
-                                                -> if { childAst! => targetPath! }
-                                            childAst! + 1 => childAst!
+                                        children.firstChild[range.astStart + call.callAst] => childAst!
+                                        childAst! >= 0 -> while {
+                                            prepared.package.nodes[childAst!] => child
+                                            child.kind == 16
+                                                -> if { childAst! - range.astStart => targetPath! }
+                                            children.nextChild[childAst!] => childAst!
                                         }
                                     }
                                 CallArityDiagnostic {
