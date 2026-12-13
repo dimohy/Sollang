@@ -1002,6 +1002,11 @@ resolvePaths prepared: semanticContext.SemanticSnapshot, types: mut [typeIds.Sem
     prepared.package -> semanticContext.indexExpressionSourceAsts => pathSourceAstByAst
     [Int; ~] => nearestPathAncestorByAst!
     [Int; ~] => nearestPathDistanceByAst!
+    # Visit only source-bearing paths, retaining module and local AST order.
+    [Int; ~] => pathAsts!
+    [Int; ~] => pathEndBySource!
+    [Int; ~] => pathBaseExpression!
+    [Int; ~] => pathBaseDistance!
     0 => semanticAncestorSeed!
     semanticAncestorSeed! < (prepared.package.nodes -> len)
         -> while {
@@ -1009,6 +1014,8 @@ resolvePaths prepared: semanticContext.SemanticSnapshot, types: mut [typeIds.Sem
             nearestBindingDistanceByAst! -> push(1000000)
             nearestPathAncestorByAst! -> push(-1)
             nearestPathDistanceByAst! -> push(1000000)
+            pathBaseExpression! -> push(-1)
+            pathBaseDistance! -> push(1000000)
             semanticAncestorSeed! + 1 => semanticAncestorSeed!
         }
     0 => semanticAncestorSource!
@@ -1033,23 +1040,34 @@ resolvePaths prepared: semanticContext.SemanticSnapshot, types: mut [typeIds.Sem
                                     semanticDistance! + 1 => semanticDistance!
                                 }
                         }
+                    pathSourceAstByAst[semanticAncestorGlobal] >= 0
+                        -> if { pathAsts! -> push(semanticAncestorAst!) }
+                    semanticAncestorAst! => pathChild!
                     prepared.package.nodes[semanticAncestorGlobal].parent => pathSemanticParent!
                     1 => pathSemanticDistance!
-                    pathSemanticParent! >= 0 and nearestPathAncestorByAst![semanticAncestorGlobal] < 0
+                    pathSemanticParent! >= 0
                         -> while {
                             semanticAncestorRange.astStart + pathSemanticParent! => pathSemanticParentGlobal
                             prepared.package.nodes[pathSemanticParentGlobal] => pathSemanticParentNode
                             pathSemanticParentNode.kind == 36 or pathSemanticParentNode.kind == 41 or pathSemanticParentNode.kind == 10
                                 -> if {
-                                    pathSemanticParentGlobal => nearestPathAncestorByAst![semanticAncestorGlobal]
-                                    pathSemanticDistance! => nearestPathDistanceByAst![semanticAncestorGlobal]
+                                    # Stop at the first path even if this subtree is an
+                                    # index or a call argument. It cannot supply an outer base.
+                                    pathSourceAstByAst[pathSemanticParentGlobal] == pathChild!
+                                        -> if {
+                                            pathSemanticParentGlobal => nearestPathAncestorByAst![semanticAncestorGlobal]
+                                            pathSemanticDistance! => nearestPathDistanceByAst![semanticAncestorGlobal]
+                                        }
+                                    -1 => pathSemanticParent!
                                 } else {
+                                    pathSemanticParent! => pathChild!
                                     pathSemanticParentNode.parent => pathSemanticParent!
                                     pathSemanticDistance! + 1 => pathSemanticDistance!
                                 }
                         }
                     semanticAncestorAst! + 1 => semanticAncestorAst!
                 }
+            pathEndBySource! -> push(Int(pathAsts! -> len))
             semanticAncestorSource! + 1 => semanticAncestorSource!
         }
 
@@ -2872,34 +2890,20 @@ resolvePaths prepared: semanticContext.SemanticSnapshot, types: mut [typeIds.Sem
         true => pathRoundChanged!
         pathRoundChanged! -> while {
             false => pathRoundChanged!
-            [Int; ~] => pathBaseExpression!
-            [Int; ~] => pathBaseDistance!
-            0 => pathSeed!
-            pathSeed! < (prepared.package.nodes -> len) -> while {
-                pathBaseExpression! -> push(-1)
-                pathBaseDistance! -> push(1000000)
-                pathSeed! + 1 => pathSeed!
-            }
             0 => pathCandidateIndex!
             pathCandidateIndex! < (expressions -> len) -> while {
                 expressions[pathCandidateIndex!] => pathCandidate
                 pathCandidate.status == 0 and pathCandidate.typeId >= 0 and pathCandidate.typeId < (types -> len)
                     -> if {
                         prepared.package.ranges[pathCandidate.sourceModule] => pathCandidateRange
-                        prepared.package.nodes[pathCandidateRange.astStart + pathCandidate.astNode] => pathCandidateNode
                         pathCandidateRange.astStart + pathCandidate.astNode => pathCandidateGlobal
                         nearestPathAncestorByAst![pathCandidateGlobal] => pathAncestorGlobal
                         nearestPathDistanceByAst![pathCandidateGlobal] => pathDistance
                         pathAncestorGlobal >= 0 -> if {
                             prepared.package.nodes[pathAncestorGlobal] => pathAncestorNode
-                            # Canonical path resolution must also revisit an AST that
-                            # has a legacy inferred entry. Indexed-member chains can
-                            # initially inherit the aggregate base type; skipping an
-                            # existing entry permanently preserves that stale type.
-                            false => usablePathBase!
-                            prepared.package -> semanticContext.expressionBelongsToSource(pathSourceAstByAst, pathCandidate.sourceModule, pathAncestorGlobal - pathCandidateRange.astStart, pathCandidate.astNode) => belongsToPathSource
-                            pathAncestorNode.kind == 36 and belongsToPathSource
-                                -> if { true => usablePathBase! }
+                            # The base subtree is fixed, but a subscript can become
+                            # indexable as more expression types are resolved.
+                            pathAncestorNode.kind != 41 => usablePathBase!
                             pathAncestorNode.kind == 41 -> if {
                                 pathCandidate.typeId => indexedCandidateTypeId!
                                 types[indexedCandidateTypeId!].kind == 8 and types[indexedCandidateTypeId!].first >= 0
@@ -2907,16 +2911,9 @@ resolvePaths prepared: semanticContext.SemanticSnapshot, types: mut [typeIds.Sem
                                         types[indexedCandidateTypeId!].first => indexedCandidateTypeId!
                                     }
                                 types[indexedCandidateTypeId!] => indexedCandidateType
-                                belongsToPathSource and ((indexedCandidateType.kind >= 2 and indexedCandidateType.kind <= 5) or indexedCandidateType.kind == 13 or (indexedCandidateType.kind == 1 and indexedCandidateType.origin == 1 and (indexedCandidateType.symbol == 16 or indexedCandidateType.symbol == 24)))
+                                (indexedCandidateType.kind >= 2 and indexedCandidateType.kind <= 5) or indexedCandidateType.kind == 13 or (indexedCandidateType.kind == 1 and indexedCandidateType.origin == 1 and (indexedCandidateType.symbol == 16 or indexedCandidateType.symbol == 24))
                                     -> if { true => usablePathBase! }
                             }
-                            # A mutating take flow derives its result from the owned
-                            # array element or dictionary value. The source expression
-                            # is the nearest typed child; the index/key argument is
-                            # nested below the flow target call and therefore cannot
-                            # replace that base.
-                            pathAncestorNode.kind == 10 and belongsToPathSource
-                                -> if { true => usablePathBase! }
                             usablePathBase! and pathDistance < pathBaseDistance![pathAncestorGlobal]
                                 -> if {
                                     pathCandidateIndex! => pathBaseExpression![pathAncestorGlobal]
@@ -2926,15 +2923,17 @@ resolvePaths prepared: semanticContext.SemanticSnapshot, types: mut [typeIds.Sem
                     }
                 pathCandidateIndex! + 1 => pathCandidateIndex!
             }
+            0 => pathCursor!
             0 => pathSourceIndex!
             pathSourceIndex! < (prepared.package.sources -> len)
                 -> while {
                     prepared.package.sources[pathSourceIndex!] -> len => pathSourceLength
                     prepared.package.sources[pathSourceIndex!] -> slice(UIntSize(0), pathSourceLength) => pathSource
                     prepared.package.ranges[pathSourceIndex!] => pathRange
-                    0 => pathAstIndex!
-                    pathAstIndex! < pathRange.astCount -> while {
-                        pathRange.astStart + pathAstIndex! => pathGlobalAst
+                    pathEndBySource![pathSourceIndex!] => pathEnd
+                    pathCursor! < pathEnd -> while {
+                        pathAsts![pathCursor!] => pathAstIndex
+                        pathRange.astStart + pathAstIndex => pathGlobalAst
                         prepared.package.nodes[pathGlobalAst] => pathNode
                         pathNode.kind == 77 and pathSourceAstByAst[pathGlobalAst] >= 0
                             -> if {
@@ -2943,6 +2942,10 @@ resolvePaths prepared: semanticContext.SemanticSnapshot, types: mut [typeIds.Sem
                             }
                         pathBaseExpression![pathGlobalAst] >= 0 -> if {
                             expressions[pathBaseExpression![pathGlobalAst]] => baseExpression
+                            # Each selected base is consumed once. The next round
+                            # must choose again, including for already typed paths.
+                            -1 => pathBaseExpression![pathGlobalAst]
+                            1000000 => pathBaseDistance![pathGlobalAst]
                             # `len` is representation-sensitive at the semantic
                             # boundary: containers expose Int even though their LLVM
                             # handles retain an i64 physical length, while Text,
@@ -3081,7 +3084,7 @@ resolvePaths prepared: semanticContext.SemanticSnapshot, types: mut [typeIds.Sem
                                                     expressions -> len => canonicalLengthExpression!
                                                     expressions -> push(ExpressionTypeId {
                                                         sourceModule: pathSourceIndex!
-                                                        astNode: pathAstIndex!
+                                                        astNode: pathAstIndex
                                                         typeId: canonicalCollectionFlowType!
                                                         status: 0
                                                     })
@@ -3179,7 +3182,7 @@ resolvePaths prepared: semanticContext.SemanticSnapshot, types: mut [typeIds.Sem
                                     expressionIndexByAst[pathGlobalAst] => memberExpressionIndex!
                                     memberExpressionIndex! < 0 -> if {
                                         expressions -> len => memberExpressionIndex!
-                                        expressions -> push(ExpressionTypeId { sourceModule: pathSourceIndex!, astNode: pathAstIndex!, typeId: memberCurrentType!, status: 0 })
+                                        expressions -> push(ExpressionTypeId { sourceModule: pathSourceIndex!, astNode: pathAstIndex, typeId: memberCurrentType!, status: 0 })
                                         memberExpressionIndex! => expressionIndexByAst[pathGlobalAst]
                                         true => pathChanged!
                                         true => pathRoundChanged!
@@ -3216,7 +3219,7 @@ resolvePaths prepared: semanticContext.SemanticSnapshot, types: mut [typeIds.Sem
                                     expressionIndexByAst[pathGlobalAst] => indexExpressionIndex!
                                     indexExpressionIndex! < 0 -> if {
                                         expressions -> len => indexExpressionIndex!
-                                        expressions -> push(ExpressionTypeId { sourceModule: pathSourceIndex!, astNode: pathAstIndex!, typeId: indexedElementType!, status: 0 })
+                                        expressions -> push(ExpressionTypeId { sourceModule: pathSourceIndex!, astNode: pathAstIndex, typeId: indexedElementType!, status: 0 })
                                         indexExpressionIndex! => expressionIndexByAst[pathGlobalAst]
                                         true => pathChanged!
                                         true => pathRoundChanged!
@@ -3251,7 +3254,7 @@ resolvePaths prepared: semanticContext.SemanticSnapshot, types: mut [typeIds.Sem
                                         expressionIndexByAst[pathGlobalAst] => takeExpressionIndex!
                                         takeExpressionIndex! < 0 -> if {
                                             expressions -> len => takeExpressionIndex!
-                                            expressions -> push(ExpressionTypeId { sourceModule: pathSourceIndex!, astNode: pathAstIndex!, typeId: takeResultType!, status: 0 })
+                                            expressions -> push(ExpressionTypeId { sourceModule: pathSourceIndex!, astNode: pathAstIndex, typeId: takeResultType!, status: 0 })
                                             takeExpressionIndex! => expressionIndexByAst[pathGlobalAst]
                                             true => pathChanged!
                                             true => pathRoundChanged!
@@ -3270,7 +3273,7 @@ resolvePaths prepared: semanticContext.SemanticSnapshot, types: mut [typeIds.Sem
                                 }
                             }
                         }
-                        pathAstIndex! + 1 => pathAstIndex!
+                        pathCursor! + 1 => pathCursor!
                     }
                     pathSourceIndex! + 1 => pathSourceIndex!
                 }
