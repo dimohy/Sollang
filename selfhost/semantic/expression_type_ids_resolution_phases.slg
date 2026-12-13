@@ -2581,13 +2581,20 @@ resolveContextualRecordFieldValue package: ref analysis.PackageAnalysis, types: 
     pendingIndex! < (pendingValues! -> len) -> while {
         pendingValues![pendingIndex!] => selected
         pendingTypes![pendingIndex!] => expected
+        pendingIndex! + 1 => pendingIndex!
         types[expected] => target
         package.nodes[selected].kind == 37 and (target.kind == 3 or target.kind == 4 or target.kind == 12)
             -> if {
+                # Field context guides value literals, including [value,; ~].
+                # An explicit element type in [T; ~] must resolve on its own.
+                index.firstChild[selected] => element!
+                element! >= 0 -> if {
+                    package.nodes[element!].kind => kind
+                    kind == 12 or kind == 16 -> if { continue }
+                }
                 expected => expectedContextByAst[selected]
                 setContextualRecordExpressionType(expressions, expressionIndexByAst, sourceModule, selected - range.astStart, selected, expected)
                     -> if { true => changed! }
-                index.firstChild[selected] => element!
                 element! >= 0 -> while {
                     package.nodes[element!].kind != 12 -> if {
                         pendingValues! -> push(element!)
@@ -2607,7 +2614,6 @@ resolveContextualRecordFieldValue package: ref analysis.PackageAnalysis, types: 
                         }
                     }
             }
-        pendingIndex! + 1 => pendingIndex!
     }
     changed!
 }
