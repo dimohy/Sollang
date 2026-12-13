@@ -194,6 +194,12 @@ public capturePrepared prepared: ref context.SemanticSnapshot, finalTypes: ref e
 }
 
 public restore words: ref [UInt64; ~], package: ref analysis.PackageAnalysis, current: ref typeIds.SemanticTypeSet -> RestoredOwnerCalls {
+    package -> modules.identitiesAnalyzed => identities
+    package -> interfaces.declarationIdentitiesAnalyzed(identities) => declarations
+    words -> restoreWithDeclarations(package, current, declarations)
+}
+
+public restoreWithDeclarations words: ref [UInt64; ~], package: ref analysis.PackageAnalysis, current: ref typeIds.SemanticTypeSet, declarations: ref interfaces.DeclarationIdentityIndex -> RestoredOwnerCalls {
     (words -> len) < 6 -> if { 1 -> failedRestoration -> return }
     words[0] != 6002245308495514451 or words[1] != 2 or words[2] != UInt64(words -> len)
         or words[3] > UInt64((words -> len) - 6)
@@ -204,11 +210,9 @@ public restore words: ref [UInt64; ~], package: ref analysis.PackageAnalysis, cu
         -> if { 1 -> failedRestoration -> return }
     [UInt64; ~] => ownerWords!
     0..<Int(words[3]) -> each index { ownerWords! -> push(words[6 + index]) }
-    ownerWords! -> ownerTypes.restore(package, current) => owner
+    ownerWords! -> ownerTypes.restoreWithDeclarations(package, current, declarations) => owner
     owner.status != 0 -> if { owner.status -> failedRestoration -> return }
     package.ranges[owner.sourceModule] => range
-    package -> modules.identitiesAnalyzed => moduleIds
-    package -> interfaces.declarationIdentitiesAnalyzed(moduleIds) => declarations
     [calls.ModuleCallResolution; ~] => targets!
     [expressions.ResolvedCallArgument; ~] => arguments!
     [Bool; ~] => seen!

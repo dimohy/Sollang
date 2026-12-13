@@ -1,6 +1,7 @@
 namespace sollang.compiler.semantic.owner_type_facts
 
 import sollang.compiler.semantic.analysis as analysis
+import sollang.compiler.semantic.modules as modules
 import sollang.compiler.semantic.context as context
 import sollang.compiler.semantic.expression_type_ids as expressions
 import sollang.compiler.semantic.module_interfaces as interfaces
@@ -125,6 +126,12 @@ public capturePreparedWithRoots prepared: ref context.SemanticSnapshot, finalTyp
 # All identity, bounds, duplicate and type/field checks precede publication.
 # Failure returns empty owned arrays and never mutates current semantic state.
 public restore words: ref [UInt64; ~], package: ref analysis.PackageAnalysis, current: ref typeIds.SemanticTypeSet -> RestoredOwnerTypeFacts {
+    package -> modules.identitiesAnalyzed => identities
+    package -> interfaces.declarationIdentitiesAnalyzed(identities) => declarations
+    words -> restoreWithDeclarations(package, current, declarations)
+}
+
+public restoreWithDeclarations words: ref [UInt64; ~], package: ref analysis.PackageAnalysis, current: ref typeIds.SemanticTypeSet, declarations: ref interfaces.DeclarationIdentityIndex -> RestoredOwnerTypeFacts {
     (words -> len) < 7 -> if { 1 -> failedRestoration -> return }
     words[0] != 6002245308478540870 or words[1] != 1 or words[2] != UInt64(words -> len)
         or words[3] > UInt64((words -> len) - 7)
@@ -186,7 +193,7 @@ public restore words: ref [UInt64; ~], package: ref analysis.PackageAnalysis, cu
     }
     [UInt64; ~] => typeWords!
     0..<typeLength -> each offset { typeWords! -> push(words[typeStart + offset]) }
-    typeWords! -> artifacts.restoreRecipes(package, current) => restored
+    typeWords! -> artifacts.restoreRecipesWithDeclarations(package, current, declarations) => restored
     restored.status != 0 -> if { restored.status -> failedRestoration -> return }
     [BindingTypeFact; ~] => bindings!
     [expressions.ExpressionTypeId; ~] => values!
