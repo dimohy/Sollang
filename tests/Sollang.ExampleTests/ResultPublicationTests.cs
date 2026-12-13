@@ -11,6 +11,7 @@ internal static class ResultPublicationTests
         var root = resultPath + ".cases";
         if (Directory.Exists(root)) throw new IOException("Test case directory already exists.");
         Directory.CreateDirectory(root);
+        const int total = 6;
         var cases = new List<object>();
         try
         {
@@ -111,19 +112,37 @@ internal static class ResultPublicationTests
                 using var final = JsonDocument.Parse(File.ReadAllText(path));
                 Require(final.RootElement.GetProperty("version").GetInt32() == 40, "final publication was lost");
             });
+            Check("case-wait-is-part-of-total", () =>
+            {
+                var directory = Directory.CreateDirectory(Path.Combine(root, "timing")).FullName;
+                const string name = "case-timing";
+                var results = new ExampleTestResults(directory, typeof(ExampleTestResults).Assembly.Location,
+                    "windows-x64", [name], [], [], verificationScope: "publication-test");
+                ExampleTestResults.StartCase(name);
+                ExampleTestResults.CompleteCase(name, true, TimeSpan.FromMilliseconds(1500), TimeSpan.FromMilliseconds(250));
+                Require(results.Finish(true), "case timing publication failed");
+                using var run = JsonDocument.Parse(File.ReadAllBytes(Path.Combine(directory, "result.json")));
+                var row = run.RootElement.GetProperty("cases")[0];
+                using var detail = JsonDocument.Parse(File.ReadAllBytes(row.GetProperty("resultPath").GetString()!));
+                foreach (var record in new[] { row, detail.RootElement })
+                {
+                    Require(record.GetProperty("durationMilliseconds").GetDouble() == 1500, "case budget changed");
+                    Require(record.GetProperty("mutexWaitMilliseconds").GetDouble() == 250, "mutex wait was lost");
+                }
+            });
             AtomicResultFile.Write(resultPath, JsonSerializer.Serialize(new
             {
-                schemaVersion = 1, status = "passed", completed = cases.Count, total = 5,
+                schemaVersion = 1, status = "passed", completed = cases.Count, total,
                 cases, processesStopped = true
             }, new JsonSerializerOptions { WriteIndented = true }));
-            Console.WriteLine($"Result publication regression PASS {cases.Count}/5");
+            Console.WriteLine($"Result publication regression PASS {cases.Count}/{total}");
             return 0;
         }
         catch (Exception error)
         {
             File.WriteAllText(resultPath, JsonSerializer.Serialize(new
             {
-                schemaVersion = 1, status = "failed", completed = cases.Count, total = 5,
+                schemaVersion = 1, status = "failed", completed = cases.Count, total,
                 cases, failure = error.ToString(), processesStopped = true
             }));
             Console.Error.WriteLine(error);
