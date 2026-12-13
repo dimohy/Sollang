@@ -794,10 +794,10 @@ Assert-MatchCount $typedCore 'results! -> appendAndReleaseFunctionResults\(await
 Assert-Contains $typedSourceLowering 'functionAwaitResult!.nodes -> repairDiscardedDirectAsyncAwaits(prepared)' "source-local async await repair before result merge"
 Assert-NotContains $typedCore 'globalFunctionRequests!' "rejected compiler-wide function request lifetime"
 Assert-NotContains $typedCore 'appendAndReleaseFunctionResultRange' "rejected long-lived compiler-wide result ranges"
-$sourceLoweringDeclarationOffset = $typedSourceLowering.IndexOf('lowerSource requestedSourceIndex: Int, parallelFunctions: Bool', [StringComparison]::Ordinal)
-$sourceRequestCollectionOffset = $typedSourceLowering.IndexOf('[FunctionLowerRequest; ~] => sourceFunctionRequests!', $sourceLoweringDeclarationOffset, [StringComparison]::Ordinal)
-$sourceFunctionDispatchOffset = $typedSourceLowering.IndexOf('sourceFunctionRequests! -> lowerFunctionRequests(parallelFunctions, profileFunctionLimit, prepared', $sourceRequestCollectionOffset, [StringComparison]::Ordinal)
-$sourceFunctionMergeOffset = $typedSourceLowering.IndexOf('results! -> appendAndReleaseFunctionResults(awaitedFunctionResults!)', $sourceFunctionDispatchOffset, [StringComparison]::Ordinal)
+$sourceLoweringDeclarationOffset = $typedSourceLowering.IndexOf('lowerSource requestedSourceIndex: Int, nominalVariants: ref [NominalVariantLocation; ~], parallelFunctions: Bool', [StringComparison]::Ordinal)
+$sourceRequestCollectionOffset = $typedSourceLowering.IndexOf('[FunctionLowerRequest; ~] => sourceFunctionRequests!', [StringComparison]::Ordinal)
+$sourceFunctionDispatchOffset = $typedSourceLowering.IndexOf('sourceFunctionRequests! -> lowerFunctionRequests(parallelFunctions, profileFunctionLimit, prepared', [StringComparison]::Ordinal)
+$sourceFunctionMergeOffset = $typedSourceLowering.IndexOf('results! -> appendAndReleaseFunctionResults(awaitedFunctionResults!)', [StringComparison]::Ordinal)
 $orderedSourceAssemblyOffset = $typed.IndexOf('0 => sourceLowerIndex!', [StringComparison]::Ordinal)
 if ($sourceLoweringDeclarationOffset -lt 0 -or
     $sourceRequestCollectionOffset -le $sourceLoweringDeclarationOffset -or
@@ -827,7 +827,7 @@ Assert-Contains $semanticContext 'pathNode.parent => pathAncestor!' "only direct
 Assert-Contains $semanticContext 'package.tokens[sourceRange.tokenStart + pathNode.payloadToken].span.start >= callNode.start + callNode.length' "resolved call member token must trail the complete callee"
 Assert-Contains $semanticContext 'callNode.start + callNode.length < pathNode.start + pathNode.length' "resolved call requires real trailing field suffix"
 Assert-MatchCount ($typedOrdinaryFunction + "`n" + $typedSourceLowering) 'prepared\.callResultMemberByAst\[' 3 "entry and ordinary lowering and callee-wrapper classification share call-result member index"
-Assert-Contains $typedOrdinaryFunction 'and not prepared.callResultMemberByAst[range.astStart + wrapperAst]' "a call-result field cannot be treated as a transparent callee wrapper"
+Assert-Matches $typedOrdinaryFunction '(?s)range\.astStart \+ wrapperAst => wrapperIndex\s+canonicalTypesByAst\[wrapperIndex\] => wrapperTypeId\s+wrapperTypeId < 0[^\r\n]*\s+or canonicalTypesByAst\[childIndex\] != wrapperTypeId\s+or prepared\.callResultMemberByAst\[wrapperIndex\]\s+-> if \{ false -> return \}' "a call-result field cannot be treated as a transparent callee wrapper"
 Assert-Contains $typedOrdinaryFunction 'knownCallResultMemberExpression!' "ordinary resolved-call-result field projection preservation"
 Assert-Contains $typedSourceLowering 'knownEntryCallResultMemberExpression!' "entry resolved-call-result field projection preservation"
 Assert-Contains $typedOrdinaryFunction 'prepared.callResultMemberByAst[sourceRange.astStart + expressionAstIndex]' "ordinary indexed call-result member lookup"
@@ -1141,7 +1141,8 @@ if ($nativePrepareCalls -ne 2 -or $serialPrepareCalls -ne 1) {
 }
 
 Assert-Matches $typedCore '(?s)resolvedFlowIntrinsicOpcode source:.*?selectedConsole! -> if \{ -1 -> return \}\s+prepared\.package\.nodes\[globalAst\] => flowNode' "selected final printer cannot inherit a producer intrinsic opcode"
-Assert-Contains $expressionTypeIdsPaths 'and sourceType.symbol == expectedReceiver and not selectedDeclaredFunction!' "declared materialize target precedes builtin type seeding"
+Assert-Matches $expressionTypeIdsPaths '(?s)indexArenaFlows prepared:.*?signature\.operation <= 0 and name != "materialize".*?prepared\.calls\[callIndex\] => selected\s+selected\.status == 0 and selected\.targetSourceModule >= 0 and selected\.functionSymbol >= 0\s+-> if \{ continue \}\s+\}\s+flows! -> push\(ArenaFlow' "declared materialize target precedes builtin type seeding"
+Assert-Matches $expressionTypeIdsPaths 'receiver\.kind != 1 or receiver\.origin != 1 or receiver\.symbol != expectedReceiver\s+-> if \{ continue \}\s+types -> typeIds\.builtinTypeId\(flow\.resultSymbol\)' "arena and materialize builtins require their exact receiver"
 Assert-Matches $expressionTypeIdsPaths '(?s)controlResultNode\.parent >= 0.*?controlResultNode\.parent < controlResultRange\.astCount.*?\.kind == 10.*?and \(prepared\.controlProducerWrapperByAst\[controlResultRange\.astStart \+ controlResultNode\.parent\].*?or controlResultNode\.start \+ controlResultNode\.length ==.*?controlFlowGlobalAst.*?controlResultType! => existingControlFlow!\.typeId' "completed control prefixes publish their result type across trailing whitespace using the canonical structural index"
 Assert-Contains $semanticDiagnostics 'flowSource! >= 0 and materializeTarget! >= 0 and not declaredArenaTarget!' "declared materialize target precedes builtin argument diagnosis"
 Assert-Contains $typedCore "public isSocketRuntimeOpcode" "socket runtime opcode predicate"
@@ -1607,8 +1608,8 @@ Assert-Contains $controlAllocasMeasurement 'Invoke-VerificationProcessToFile' "W
 Assert-Contains $typedCore "public isBuiltinTargetlessCall" "canonical targetless builtin-call predicate"
 Assert-Contains $typedCore "public isBuiltinFloatConversionCall" "builtin float conversion classification"
 Assert-Contains $typedCore "public isBuiltinNumericConversionCall" "shared numeric conversion classification"
-Assert-Contains $expressionTypeIds "resolveArithmeticExpressionTypes prepared:" "canonical arithmetic result type phase"
-Assert-Contains $expressionTypeIds "resolveArithmeticExpressionTypes(prepared, types!, expressions!, expressionIndexByAst!)" "arithmetic result type committed before paths"
+Assert-Contains $expressionTypeIds 'resolveArithmeticExpressionTypes operands: ref [ArithmeticOperand; ~]' "canonical arithmetic result type phase"
+Assert-Matches $expressionTypeIds '(?s)indexArithmeticOperands\(numericContextIndex\) => arithmeticOperands\s+resolveArithmeticExpressionTypes\(arithmeticOperands, types!, expressions!, expressionIndexByAst!\).*?resolvePaths\(prepared, [^\r\n]*arithmeticOperands,' "arithmetic result type committed before paths"
 Assert-Contains $typedSourceLowering "knownEntryNumericIndex >= 0 and recursiveEntryExpressionTypeId! < 0" "entry canonical numeric type precedes nearest legacy descendant"
 Assert-Contains $typedOrdinaryFunction "knownNumericIndex >= 0 and recursiveExpressionTypeId! < 0" "function canonical numeric type precedes nearest legacy descendant"
 Assert-Contains $typedResolvedContextFinalize "finalArithmeticLeftIsFloat or finalArithmeticRightIsFloat or finalArithmeticLeftRank > 0 or finalArithmeticRightRank > 0" "float arithmetic cannot be resealed as an integer"
