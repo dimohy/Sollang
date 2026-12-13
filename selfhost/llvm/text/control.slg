@@ -41,25 +41,20 @@ enumMatchArmRegion armIndex: Int, context: ref emitterContext.EmitContext, state
 
 enumMatchReturns matchIndex: Int, context: ref emitterContext.EmitContext, state: ref CoreEmitterState -> Bool {
     context.ir[matchIndex] => match
-    false => hasArm!
-    true => allArmsReturn!
     match.operand1 => armIndex!
     armIndex! >= 0 -> while {
-        true => hasArm!
         context.ir[armIndex!] => arm
         armIndex! -> enumMatchArmRegion(context, state) => armRegion
         armRegion -> regionReturns(context, state)
-            -> unless { false => allArmsReturn! }
+            -> unless { false -> return }
         arm.nextOperand => armIndex!
     }
-    hasArm! and allArmsReturn!
+    match.operand1 >= 0
 }
 
 whenReturns whenIndex: Int, context: ref emitterContext.EmitContext, state: ref CoreEmitterState -> Bool {
     context.ir[whenIndex] => whenNode
-    false => hasArm!
     false => hasElse!
-    true => allArmsReturn!
     whenNode.operand1 => armIndex!
     whenNode.kind == 33 -> if { whenNode.operand0 => armIndex! }
     true => armOpen!
@@ -68,17 +63,16 @@ whenReturns whenIndex: Int, context: ref emitterContext.EmitContext, state: ref 
         arm.parent != whenIndex -> if {
             false => armOpen!
         } else {
-            true => hasArm!
             arm -> sourceNode(context, state) => armSource
             armIndex! => armRegion!
             armSource.kind == 58 and arm.operand1 >= 0
                 -> if { arm.operand1 => armRegion! } else { true => hasElse! }
             armRegion! -> regionReturns(context, state)
-                -> unless { false => allArmsReturn! }
+                -> unless { false -> return }
             arm.nextOperand => armIndex!
         }
     }
-    hasArm! and hasElse! and allArmsReturn!
+    hasElse!
 }
 
 controlReturns controlIndex: Int, context: ref emitterContext.EmitContext, state: ref CoreEmitterState -> Bool {
@@ -152,14 +146,13 @@ terminatingControlReturns controlIndex: Int, context: ref emitterContext.EmitCon
 }
 
 regionReturns regionIndex: Int, context: ref emitterContext.EmitContext, state: ref CoreEmitterState -> Bool {
-    false => returns!
     # A function body may point directly at its source-final control rather
     # than at a synthetic region wrapper.  Treat that control through the
     # same all-paths-return and later-sibling predicate used by scheduling and
     # control emission; otherwise emitFunctionReturn tries to return an SSA
     # value that an all-return control intentionally never materializes.
     regionIndex -> terminatingControlReturns(context, state)
-        -> if { true => returns! }
+        -> if { true -> return }
     context.ir[regionIndex] => returnRegion
     -1 => canonicalTerminal!
     returnRegion.kind == 1 -> if {
@@ -174,30 +167,29 @@ regionReturns regionIndex: Int, context: ref emitterContext.EmitContext, state: 
         and canonicalTerminal! < (context.ir -> len)
         and (canonicalTerminal! -> terminatingControlReturns(context, state))
         -> if {
-            true => returns!
+            true -> return
         }
+    # A canonical result can also appear in the direct child list. A flow
+    # wrapper has already checked its consumer via terminatingControlReturns.
+    # Re-entering that subtree here doubles the work at each nesting level.
+    returnRegion.kind == 9 and returnRegion.opcode == -1
+        -> if { returnRegion.operand1 => canonicalTerminal! }
     context.ir[regionIndex].parent => returnOwner!
     returnOwner! >= 0 and context.ir[returnOwner!].kind != 0 and context.ir[returnOwner!].kind != 11
         -> while { context.ir[returnOwner!].parent => returnOwner! }
     returnOwner! + 1 => returnSearch!
     returnOwner! -> functionEnd(context, state) => returnEnd
-    returnSearch! < returnEnd and not returns! -> while {
-        context.ir[returnSearch!].kind == 23 and context.ir[returnSearch!].parent == regionIndex
-            -> if { true => returns! }
+    returnSearch! < returnEnd -> while {
+        context.ir[returnSearch!] => child
+        child.parent == regionIndex -> if {
+            child.kind == 23 -> if { true -> return }
+            returnSearch! != canonicalTerminal!
+                and (returnSearch! -> terminatingControlReturns(context, state))
+                -> if { true -> return }
+        }
         returnSearch! + 1 => returnSearch!
     }
-    not returns! -> if {
-        returnOwner! + 1 => terminatingControlSearch!
-        terminatingControlSearch! < returnEnd and not returns!
-            -> while {
-                context.ir[terminatingControlSearch!] => terminatingControl
-                terminatingControl.parent == regionIndex
-                    and (terminatingControlSearch! -> terminatingControlReturns(context, state))
-                    -> if { true => returns! }
-                terminatingControlSearch! + 1 => terminatingControlSearch!
-            }
-    }
-    returns!
+    false
 }
 emitResultPropagationValue tryIndex: Int, operandIndex: Int, parentIndex: Int, tryAst: Int, ownerIndex: Int, emissionOrder: [Int], context: ref emitterContext.EmitContext, state: ref CoreEmitterState -> Unit uses Console, Process {
     operandIndex < 0 or operandIndex >= (context.ir -> len)
