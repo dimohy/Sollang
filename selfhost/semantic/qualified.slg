@@ -199,14 +199,50 @@ qualifiedFunctionPathMatches package: ref analysis.PackageAnalysis, sourceIndex:
     right! >= targetRange.tokenCount or package.tokens[targetRange.tokenStart + right!].kind != grammar.tokenIdDot()
 }
 
+# Bucket chains retain source order, including multiple files in one namespace.
+# A hash narrows the candidates. Only the original token comparison admits one.
+struct NamespaceIndex {
+    heads: [Int; ~]
+    next: [Int; ~]
+}
+
+indexNamespaces identities: ref [modules.ModuleIdentity; ~] -> NamespaceIndex {
+    (identities -> len) * 2 + 1 => capacity
+    [Int; ~] => heads!
+    [Int; ~] => next!
+    (heads! -> len) < capacity -> while { heads! -> push(-1) }
+    (next! -> len) < (identities -> len) -> while { next! -> push(-1) }
+    identities -> len => cursor!
+    cursor! > 0 -> while {
+        cursor! - 1 => cursor!
+        Int(identities[cursor!].pathHash % UInt64(capacity)) => bucket
+        heads![bucket] => next![cursor!]
+        cursor! => heads![bucket]
+    }
+    NamespaceIndex { heads: heads!, next: next! }
+}
+
+namespaceHead index: ref NamespaceIndex, hash: UInt64 -> Int {
+    index.heads[Int(hash % UInt64(index.heads -> len))]
+}
+
+matchingNamespace package: ref analysis.PackageAnalysis, identities: ref [modules.ModuleIdentity; ~], index: ref NamespaceIndex, request: modules.ImportEdge, first: Int -> Int {
+    first => cursor!
+    cursor! >= 0 -> while {
+        package -> modules.importTargetsAnalyzedModule(identities, request, cursor!)
+            -> if { cursor! -> return }
+        index.next[cursor!] => cursor!
+    }
+    -1
+}
+
 # Preserve a known namespace even when the remaining member path is missing.
 # Exact member/enum resolution runs first; this fallback never resolves a leaf.
-canonicalNamespacePrefix package: ref analysis.PackageAnalysis, identities: ref [modules.ModuleIdentity; ~], sourceIndex: Int, firstToken: Int, lastToken: Int -> Int {
+canonicalNamespacePrefix package: ref analysis.PackageAnalysis, identities: ref [modules.ModuleIdentity; ~], index: ref NamespaceIndex, sourceIndex: Int, firstToken: Int, lastToken: Int -> Int {
     package.ranges[sourceIndex] => range
     package.tokens[range.tokenStart + firstToken].span.start => start
     UInt64(1469598103934665603) => hash!
     -1 => matchedModule!
-    -1 => matchedToken!
     firstToken => cursor!
     cursor! < lastToken -> while {
         package.tokens[range.tokenStart + cursor!] => token
@@ -219,16 +255,8 @@ canonicalNamespacePrefix package: ref analysis.PackageAnalysis, identities: ref 
                 }
                 token.kind == grammar.tokenIdIdentifier() -> if {
                     modules.ImportEdge { sourceModule: sourceIndex, targetHash: hash!, pathStart: start, pathLength: token.span.start + token.span.length - start, aliasToken: -1 } => request
-                    0 => moduleIndex!
-                    moduleIndex! < (identities -> len) and cursor! > matchedToken!
-                        -> while {
-                            package -> modules.importTargetsAnalyzedModule(identities, request, moduleIndex!)
-                                -> if {
-                                    moduleIndex! => matchedModule!
-                                    cursor! => matchedToken!
-                                }
-                            moduleIndex! + 1 => moduleIndex!
-                        }
+                    package -> matchingNamespace(identities, index, request, index -> namespaceHead(hash!)) => found
+                    found >= 0 -> if { found => matchedModule! }
                 }
             }
         cursor! + 1 => cursor!
@@ -243,6 +271,7 @@ public resolve sources: [Text; ~] -> [QualifiedResolution; ~] {
 }
 public resolveAnalyzed package: analysis.PackageAnalysis -> [QualifiedResolution; ~] {
     package -> modules.identitiesAnalyzed => identities
+    identities -> indexNamespaces => namespaces
     package -> modules.importsAnalyzed => imports
     package -> moduleResolve.resolveAnalyzed => resolvedImports
     # Index the uncommon explicit declaration paths once, rather than scanning
@@ -269,6 +298,13 @@ public resolveAnalyzed package: analysis.PackageAnalysis -> [QualifiedResolution
     imports -> len => importCount
     0 => sourceIndex!
     sourceIndex! < sourceCount -> while {
+        -1 => currentModule!
+        0 => currentModuleSearch!
+        currentModuleSearch! < (identities -> len) -> while {
+            identities[currentModuleSearch!].sourceIndex == sourceIndex!
+                -> if { currentModuleSearch! => currentModule! }
+            currentModuleSearch! + 1 => currentModuleSearch!
+        }
         package -> hasLocalNestedStructs(sourceIndex!) => hasNestedStructs
         package.sources[sourceIndex!] -> len => sourceLength
         package.sources[sourceIndex!] -> slice(UIntSize(0), sourceLength) => source
@@ -326,13 +362,6 @@ public resolveAnalyzed package: analysis.PackageAnalysis -> [QualifiedResolution
                     and not valueRootByToken![firstIdentifier!]
                     -> if {
                         false => localVariantResolved!
-                        -1 => currentModule!
-                        0 => currentModuleSearch!
-                        currentModuleSearch! < (identities -> len) -> while {
-                            identities[currentModuleSearch!].sourceIndex == sourceIndex!
-                                -> if { currentModuleSearch! => currentModule! }
-                            currentModuleSearch! + 1 => currentModuleSearch!
-                        }
                         0 => qualifiedFunctionIndex!
                         not localVariantResolved! and qualifiedFunctionIndex! < (qualifiedFunctions! -> len)
                             -> while {
@@ -740,106 +769,99 @@ public resolveAnalyzed package: analysis.PackageAnalysis -> [QualifiedResolution
                             # An exact namespace prefix wins. Otherwise the final two
                             # identifiers may name an enum and its variant within a
                             # canonical namespace, just as with an imported alias.
-                            false => exactQualifiedModule!
-                            0 => exactQualifiedModuleSearch!
-                            exactQualifiedModuleSearch! < (identities -> len)
-                                -> while {
-                                    package -> modules.importTargetsAnalyzedModule(identities, namespaceRequest, exactQualifiedModuleSearch!)
-                                        -> if { true => exactQualifiedModule! }
-                                    exactQualifiedModuleSearch! + 1 => exactQualifiedModuleSearch!
-                                }
-                            0 => qualifiedModuleSearch!
-                            qualifiedModuleSearch! < (identities -> len)
+                            package -> matchingNamespace(identities, namespaces, namespaceRequest, namespaces -> namespaceHead(namespaceRequest.targetHash)) => exactModule
+                            exactModule < 0 and ownerPrefixIdentifier! >= 0 => qualifiedEnumMember
+                            qualifiedEnumMember -> if { ownerNamespaceRequest } else { namespaceRequest } => selectedNamespace
+                            exactModule => qualifiedModuleSearch!
+                            qualifiedEnumMember -> if {
+                                package -> matchingNamespace(identities, namespaces, selectedNamespace, namespaces -> namespaceHead(selectedNamespace.targetHash)) => qualifiedModuleSearch!
+                            }
+                            qualifiedModuleSearch! >= 0 and qualifiedModuleSymbol! < 0
                                 -> while {
                                     identities[qualifiedModuleSearch!] => qualifiedIdentity
-                                    not exactQualifiedModule! and ownerPrefixIdentifier! >= 0
-                                        and (package -> modules.importTargetsAnalyzedModule(identities, ownerNamespaceRequest, qualifiedModuleSearch!))
-                                        => qualifiedEnumMember
-                                    (package -> modules.importTargetsAnalyzedModule(identities, namespaceRequest, qualifiedModuleSearch!)) or qualifiedEnumMember
-                                        -> if {
-                                            true => qualifiedModuleFound!
-                                            qualifiedModuleTarget! < 0 -> if { qualifiedModuleSearch! => qualifiedModuleTarget! }
-                                            qualifiedIdentity.sourceIndex => qualifiedSourceIndex
-                                            package.sources[qualifiedSourceIndex] -> len => qualifiedSourceLength
-                                            package.sources[qualifiedSourceIndex] -> slice(UIntSize(0), qualifiedSourceLength) => qualifiedSource
-                                            package.ranges[qualifiedSourceIndex] => qualifiedRange
-                                            0 => qualifiedSymbolSearch!
-                                            qualifiedSymbolSearch! < qualifiedRange.symbolCount
-                                                -> while {
-                                                    package.symbols[qualifiedRange.symbolStart + qualifiedSymbolSearch!] => qualifiedCandidate
-                                                    qualifiedCandidate.parent < 0 and qualifiedCandidate.kind != 6 and qualifiedCandidate.nameToken >= 0
-                                                        -> if {
-                                                            package.tokens[qualifiedRange.tokenStart + qualifiedCandidate.nameToken] => qualifiedCandidateName
-                                                            lastIdentifier! => qualifiedMemberToken!
-                                                            qualifiedEnumMember -> if { previousIdentifier! => qualifiedMemberToken! }
-                                                            package.tokens[sourceRange.tokenStart + qualifiedMemberToken!] => qualifiedMemberName
-                                                            qualifiedCandidateName.span.length == qualifiedMemberName.span.length => qualifiedMemberEqual!
-                                                            UIntSize(0) => qualifiedMemberByte!
-                                                            qualifiedMemberEqual! and qualifiedMemberByte! < qualifiedCandidateName.span.length
-                                                                -> while {
-                                                                    (qualifiedSource -> byte(qualifiedCandidateName.span.start + qualifiedMemberByte!)) != (source -> byte(qualifiedMemberName.span.start + qualifiedMemberByte!))
-                                                                        -> if {
-                                                                            false => qualifiedMemberEqual!
-                                                                        }
-                                                                    qualifiedMemberByte! + 1 => qualifiedMemberByte!
+                                    true => qualifiedModuleFound!
+                                    qualifiedModuleTarget! < 0 -> if { qualifiedModuleSearch! => qualifiedModuleTarget! }
+                                    qualifiedIdentity.sourceIndex => qualifiedSourceIndex
+                                    package.sources[qualifiedSourceIndex] -> len => qualifiedSourceLength
+                                    package.sources[qualifiedSourceIndex] -> slice(UIntSize(0), qualifiedSourceLength) => qualifiedSource
+                                    package.ranges[qualifiedSourceIndex] => qualifiedRange
+                                    0 => qualifiedSymbolSearch!
+                                    qualifiedSymbolSearch! < qualifiedRange.symbolCount
+                                        -> while {
+                                            package.symbols[qualifiedRange.symbolStart + qualifiedSymbolSearch!] => qualifiedCandidate
+                                            qualifiedCandidate.parent < 0 and qualifiedCandidate.kind != 6 and qualifiedCandidate.nameToken >= 0
+                                                -> if {
+                                                    package.tokens[qualifiedRange.tokenStart + qualifiedCandidate.nameToken] => qualifiedCandidateName
+                                                    lastIdentifier! => qualifiedMemberToken!
+                                                    qualifiedEnumMember -> if { previousIdentifier! => qualifiedMemberToken! }
+                                                    package.tokens[sourceRange.tokenStart + qualifiedMemberToken!] => qualifiedMemberName
+                                                    qualifiedCandidateName.span.length == qualifiedMemberName.span.length => qualifiedMemberEqual!
+                                                    UIntSize(0) => qualifiedMemberByte!
+                                                    qualifiedMemberEqual! and qualifiedMemberByte! < qualifiedCandidateName.span.length
+                                                        -> while {
+                                                            (qualifiedSource -> byte(qualifiedCandidateName.span.start + qualifiedMemberByte!)) != (source -> byte(qualifiedMemberName.span.start + qualifiedMemberByte!))
+                                                                -> if {
+                                                                    false => qualifiedMemberEqual!
                                                                 }
-                                                            qualifiedMemberEqual! -> if {
-                                                                qualifiedModuleSearch! => qualifiedModuleTarget!
-                                                                false => qualifiedMethodResolved!
-                                                                qualifiedEnumMember -> if {
-                                                                    qualifiedCandidate.kind == 4 -> if {
-                                                                        0 => qualifiedVariantSearch!
-                                                                        qualifiedVariantSearch! < qualifiedRange.symbolCount
-                                                                            -> while {
-                                                                                package.symbols[qualifiedRange.symbolStart + qualifiedVariantSearch!] => qualifiedVariant
-                                                                                qualifiedVariant.kind == 27 and qualifiedVariant.parent == qualifiedSymbolSearch!
-                                                                                    and qualifiedVariant.nameToken >= 0 -> if {
-                                                                                        package.tokens[qualifiedRange.tokenStart + qualifiedVariant.nameToken] => qualifiedVariantName
-                                                                                        package.tokens[sourceRange.tokenStart + lastIdentifier!] => qualifiedVariantReference
-                                                                                        qualifiedVariantName.span.length == qualifiedVariantReference.span.length => qualifiedVariantEqual!
-                                                                                        UIntSize(0) => qualifiedVariantByte!
-                                                                                        qualifiedVariantEqual! and qualifiedVariantByte! < qualifiedVariantName.span.length
-                                                                                            -> while {
-                                                                                                (qualifiedSource -> byte(qualifiedVariantName.span.start + qualifiedVariantByte!)) != (source -> byte(qualifiedVariantReference.span.start + qualifiedVariantByte!))
-                                                                                                    -> if { false => qualifiedVariantEqual! }
-                                                                                                qualifiedVariantByte! + 1 => qualifiedVariantByte!
-                                                                                            }
-                                                                                        qualifiedVariantEqual! -> if { qualifiedVariantSearch! => qualifiedModuleSymbol! }
-                                                                                    }
-                                                                                qualifiedVariantSearch! + 1 => qualifiedVariantSearch!
-                                                                            }
-                                                                    }
-                                                                    qualifiedModuleSymbol! < 0 and (qualifiedCandidate.kind == 3 or qualifiedCandidate.kind == 4)
-                                                                        -> if {
-                                                                            source -> slice(qualifiedMemberName.span.start, qualifiedMemberName.span.length) => ownerName
-                                                                            package.tokens[sourceRange.tokenStart + lastIdentifier!] => memberToken
-                                                                            source -> slice(memberToken.span.start, memberToken.span.length) => memberName
-                                                                            package -> resolveNominalFunction(identities, sourceIndex!, qualifiedModuleSearch!, ownerName, memberName) => method
-                                                                            method.symbol >= 0 -> if {
-                                                                                method.moduleIndex => qualifiedModuleTarget!
-                                                                                method.symbol => qualifiedModuleSymbol!
-                                                                                method.isAccessible => qualifiedModulePublic!
-                                                                                true => qualifiedMethodResolved!
-                                                                            }
-                                                                        }
-                                                                } else { qualifiedSymbolSearch! => qualifiedModuleSymbol! }
-                                                                not qualifiedMethodResolved! and (qualifiedCandidate.flags / 4 % 2 == 1
-                                                                    or modules.sameLogicalAnalyzedSource(package.sources, identities, sourceIndex!, qualifiedSourceIndex, package.tokens, package.ranges))
-                                                                    -> if { true => qualifiedModulePublic! }
-                                                                qualifiedModuleSymbol! >= 0 -> if {
-                                                                    qualifiedRange.symbolCount => qualifiedSymbolSearch!
-                                                                    identities -> len => qualifiedModuleSearch!
-                                                                }
-                                                            }
+                                                            qualifiedMemberByte! + 1 => qualifiedMemberByte!
                                                         }
-                                                    qualifiedSymbolSearch! + 1 => qualifiedSymbolSearch!
+                                                    qualifiedMemberEqual! -> if {
+                                                        qualifiedModuleSearch! => qualifiedModuleTarget!
+                                                        false => qualifiedMethodResolved!
+                                                        qualifiedEnumMember -> if {
+                                                            qualifiedCandidate.kind == 4 -> if {
+                                                                0 => qualifiedVariantSearch!
+                                                                qualifiedVariantSearch! < qualifiedRange.symbolCount
+                                                                    -> while {
+                                                                        package.symbols[qualifiedRange.symbolStart + qualifiedVariantSearch!] => qualifiedVariant
+                                                                        qualifiedVariant.kind == 27 and qualifiedVariant.parent == qualifiedSymbolSearch!
+                                                                            and qualifiedVariant.nameToken >= 0 -> if {
+                                                                                package.tokens[qualifiedRange.tokenStart + qualifiedVariant.nameToken] => qualifiedVariantName
+                                                                                package.tokens[sourceRange.tokenStart + lastIdentifier!] => qualifiedVariantReference
+                                                                                qualifiedVariantName.span.length == qualifiedVariantReference.span.length => qualifiedVariantEqual!
+                                                                                UIntSize(0) => qualifiedVariantByte!
+                                                                                qualifiedVariantEqual! and qualifiedVariantByte! < qualifiedVariantName.span.length
+                                                                                    -> while {
+                                                                                        (qualifiedSource -> byte(qualifiedVariantName.span.start + qualifiedVariantByte!)) != (source -> byte(qualifiedVariantReference.span.start + qualifiedVariantByte!))
+                                                                                            -> if { false => qualifiedVariantEqual! }
+                                                                                        qualifiedVariantByte! + 1 => qualifiedVariantByte!
+                                                                                    }
+                                                                                qualifiedVariantEqual! -> if { qualifiedVariantSearch! => qualifiedModuleSymbol! }
+                                                                            }
+                                                                        qualifiedVariantSearch! + 1 => qualifiedVariantSearch!
+                                                                    }
+                                                            }
+                                                            qualifiedModuleSymbol! < 0 and (qualifiedCandidate.kind == 3 or qualifiedCandidate.kind == 4)
+                                                                -> if {
+                                                                    source -> slice(qualifiedMemberName.span.start, qualifiedMemberName.span.length) => ownerName
+                                                                    package.tokens[sourceRange.tokenStart + lastIdentifier!] => memberToken
+                                                                    source -> slice(memberToken.span.start, memberToken.span.length) => memberName
+                                                                    package -> resolveNominalFunction(identities, sourceIndex!, qualifiedModuleSearch!, ownerName, memberName) => method
+                                                                    method.symbol >= 0 -> if {
+                                                                        method.moduleIndex => qualifiedModuleTarget!
+                                                                        method.symbol => qualifiedModuleSymbol!
+                                                                        method.isAccessible => qualifiedModulePublic!
+                                                                        true => qualifiedMethodResolved!
+                                                                    }
+                                                                }
+                                                        } else { qualifiedSymbolSearch! => qualifiedModuleSymbol! }
+                                                        not qualifiedMethodResolved! and (qualifiedCandidate.flags / 4 % 2 == 1
+                                                            or modules.sameLogicalAnalyzedSource(package.sources, identities, sourceIndex!, qualifiedSourceIndex, package.tokens, package.ranges))
+                                                            -> if { true => qualifiedModulePublic! }
+                                                        qualifiedModuleSymbol! >= 0 -> if {
+                                                            qualifiedRange.symbolCount => qualifiedSymbolSearch!
+                                                        }
+                                                    }
                                                 }
+                                            qualifiedSymbolSearch! + 1 => qualifiedSymbolSearch!
                                         }
-                                    qualifiedModuleSearch! + 1 => qualifiedModuleSearch!
+                                    qualifiedModuleSymbol! < 0 -> if {
+                                        package -> matchingNamespace(identities, namespaces, selectedNamespace, namespaces.next[qualifiedModuleSearch!]) => qualifiedModuleSearch!
+                                    }
                                 }
                             not qualifiedModuleFound! and not (package -> qualifiedFunctionUsesImportAlias(imports, sourceIndex!, firstIdentifier!))
                                 -> if {
-                                    package -> canonicalNamespacePrefix(identities, sourceIndex!, firstIdentifier!, lastIdentifier!) => missingNamespace
+                                    package -> canonicalNamespacePrefix(identities, namespaces, sourceIndex!, firstIdentifier!, lastIdentifier!) => missingNamespace
                                     missingNamespace >= 0 -> if {
                                         true => qualifiedModuleFound!
                                         missingNamespace => qualifiedModuleTarget!
