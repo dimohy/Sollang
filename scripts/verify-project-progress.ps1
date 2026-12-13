@@ -1,11 +1,35 @@
 [CmdletBinding()]
 param(
     [string]$RepositoryRoot = (Split-Path -Parent $PSScriptRoot),
-    [switch]$ProjectionOnly
+    [switch]$ProjectionOnly,
+    [switch]$RequireFinalSweepReady
 )
 
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
+
+function Assert-FinalSweepReady {
+    param([Parameter(Mandatory)][object]$Goal)
+
+    # Only for a new run. Failures inside a pinned run must not stop its remaining cases.
+    $sequence = $Goal.verificationSequence
+    $previous = $sequence.runningSweep
+    if ($sequence.finalSweepStatus -cne 'pending' -or $previous.status -cin @('running', 'active')) {
+        throw 'FINAL_SWEEP_NOT_NEW'
+    }
+    if (-not $previous.PSObject.Properties['additionalSweepPermitted'] -or
+        $previous.additionalSweepPermitted -isnot [bool] -or -not $previous.additionalSweepPermitted) {
+        throw 'FINAL_SWEEP_REVIEW_PENDING'
+    }
+    $work = $Goal.currentWork
+    if ($Goal.compiler.open -ne 0 -or @($Goal.queuedUnits).Count -ne 0 -or
+        $Goal.implementationParity.complete -ne $Goal.implementationParity.total -or
+        $work.status -cne 'complete' -or $work.stepsTotal -le 0 -or
+        $work.stepsComplete -ne $work.stepsTotal -or $work.focusedTotal -le 0 -or
+        $work.focusedComplete -ne $work.focusedTotal) {
+        throw 'FINAL_SWEEP_UNIT_CHECKS_PENDING'
+    }
+}
 
 function Assert-ProjectStageProgress {
     param([object]$Rendered, [object[]]$DeclaredGates)
@@ -39,6 +63,9 @@ function Assert-ProjectStageProgress {
 $RepositoryRoot = [IO.Path]::GetFullPath($RepositoryRoot)
 $progress = & (Join-Path $RepositoryRoot 'scripts\show-project-progress.ps1') `
     -RepositoryRoot $RepositoryRoot -AsJson | ConvertFrom-Json
+if ($RequireFinalSweepReady) {
+    Assert-FinalSweepReady -Goal $progress.currentGoal
+}
 if (-not $ProjectionOnly) {
     & (Join-Path $PSScriptRoot 'verify-interpolation-semantic-parity.ps1') -RepositoryRoot $RepositoryRoot
     if (-not $?) { throw 'interpolation semantic parity mapping is invalid' }

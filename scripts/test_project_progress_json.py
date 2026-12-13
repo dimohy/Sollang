@@ -14,6 +14,63 @@ ROOT = Path(__file__).resolve().parent.parent
 
 
 class ProjectProgressJsonTests(unittest.TestCase):
+    def test_final_sweep_requires_review_and_finished_units(self):
+        command = r"""
+$ErrorActionPreference = 'Stop'; Set-StrictMode -Version Latest
+$request = $input | ConvertFrom-Json
+$tokens = $null; $errors = $null
+$ast = [System.Management.Automation.Language.Parser]::ParseFile($request.validator, [ref]$tokens, [ref]$errors)
+if ($errors.Count) { throw 'VALIDATOR_PARSE_FAILED' }
+$ast.FindAll({ param($a)
+    $a -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -ceq 'Assert-FinalSweepReady'
+}, $true) | ForEach-Object { Invoke-Expression $_.Extent.Text }
+foreach ($goal in $request.cases) {
+    try { Assert-FinalSweepReady -Goal $goal; 'ready' }
+    catch { $_.Exception.Message }
+}
+"""
+        ready = {
+            "verificationSequence": {"finalSweepStatus": "pending", "runningSweep": {
+                "status": "passed", "additionalSweepPermitted": True}},
+            "compiler": {"open": 0, "candidateFixed": 499},
+            "queuedUnits": [],
+            "implementationParity": {"complete": 7, "total": 7},
+            "currentWork": {"status": "complete", "stepsTotal": 3, "stepsComplete": 3,
+                            "focusedTotal": 7, "focusedComplete": 7},
+        }
+        cases = [ready]
+        expected = ["ready"]
+        for field, value, error in [
+            ("verificationSequence.runningSweep.additionalSweepPermitted", False, "REVIEW_PENDING"),
+            ("verificationSequence.runningSweep.additionalSweepPermitted", "true", "REVIEW_PENDING"),
+            ("verificationSequence.runningSweep.additionalSweepPermitted", None, "REVIEW_PENDING"),
+            ("verificationSequence.runningSweep.status", "running", "NOT_NEW"),
+            ("verificationSequence.finalSweepStatus", "complete", "NOT_NEW"),
+            ("compiler.open", 1, "UNIT_CHECKS_PENDING"),
+            ("queuedUnits", [{"id": "pending"}], "UNIT_CHECKS_PENDING"),
+            ("implementationParity.complete", 6, "UNIT_CHECKS_PENDING"),
+            ("currentWork.status", "active", "UNIT_CHECKS_PENDING"),
+            ("currentWork.stepsComplete", 2, "UNIT_CHECKS_PENDING"),
+            ("currentWork.focusedComplete", 6, "UNIT_CHECKS_PENDING"),
+        ]:
+            case = copy.deepcopy(ready)
+            *parents, key = field.split(".")
+            obj = case
+            for parent in parents:
+                obj = obj[parent]
+            if value is None:
+                del obj[key]
+            else:
+                obj[key] = value
+            cases.append(case)
+            expected.append("FINAL_SWEEP_" + error)
+        result = subprocess.run(
+            [shutil.which("pwsh") or "pwsh", "-NoProfile", "-Command", command],
+            input=json.dumps({"validator": str(ROOT / "scripts/verify-project-progress.ps1"),
+                              "cases": cases}),
+            capture_output=True, text=True, encoding="utf-8", timeout=30, check=True)
+        self.assertEqual(result.stdout.splitlines(), expected)
+
     def test_report_preserves_nested_evidence_and_counts(self):
         names = ("active-goal-progress", "compiler-defects",
                  "stdlib-evolution-progress", "stabilization-progress")
