@@ -1,0 +1,44 @@
+namespace sollang.probes.profile_sources
+
+import sollang.compiler.semantic.context as context
+import sollang.compiler.source_root as sourceRoot
+import sys.file as file
+import sys.path as path
+import sys.process as process
+import sys.runtime as runtime
+
+# Usage: probe [--stdlib ROOT] SOURCE...
+# Only files discovered under the selected root form the standard-library
+# prefix. A list of explicit sources alone has no standard-library authority.
+public prepare: -> context.SemanticSnapshot uses File, Console, Process {
+    process.arguments() => arguments
+    [file.SourceText; ~] => sources!
+    UIntSize(1) => index!
+    (arguments -> len) > 1 and arguments[1] == "--stdlib"
+        -> if {
+            (arguments -> len) < 3 -> if {
+                "profile: --stdlib requires a directory" -> runtime.eprintln
+                process.exit(1)
+            }
+            arguments[2] -> path.fromText(path.nativeStyle()) => root
+            root -> sourceRoot.discoverDirect => paths
+            (paths -> len) == 0 -> if {
+                "profile: no standard library sources found" -> runtime.eprintln
+                process.exit(1)
+            }
+            paths -> sourceRoot.referenceOrder -> each sourceIndex {
+                paths[sourceIndex] -> pathText -> file.mapText => owner
+                sources! -> push(owner)
+            }
+            3 => index!
+        }
+    sources! -> len => prefix
+    index! < (arguments -> len) -> while {
+        arguments[index!] -> file.mapText => owner
+        sources! -> push(owner)
+        index! + 1 => index!
+    }
+    sources! -> context.prepareSources => prepared!
+    prefix => prepared!.standardLibrarySourceCount
+    prepared! -> context.freeze
+}
