@@ -9,29 +9,24 @@ $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 . (Join-Path $PSScriptRoot 'verification-process.ps1')
 . (Join-Path $PSScriptRoot 'native-exact-fixture-receipt.ps1')
+. (Join-Path $PSScriptRoot 'ArtifactLifecycle.ps1')
 
 $root = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
 $compiler = (Resolve-Path -LiteralPath $Compiler).Path
 $compilerHash = (Get-FileHash -LiteralPath $compiler -Algorithm SHA256).Hash
 $output = [IO.Path]::GetFullPath($OutputDirectory)
+Initialize-ArtifactOutput -OutputDirectory $output
+if (Test-Path -LiteralPath $output) { throw 'C435_OUTPUT_ALREADY_EXISTS' }
 [IO.Directory]::CreateDirectory($output) | Out-Null
 $resultPath = Join-Path $output 'result.json'
 $llvmRoot = (Resolve-Path -LiteralPath (Join-Path $root '.tools/llvm-22.1.8')).Path
 $llvmAs = Join-Path $llvmRoot 'bin/llvm-as.exe'
 $clang = Join-Path $llvmRoot 'bin/clang.exe'
 $stdlib = (Resolve-Path -LiteralPath (Join-Path $root 'stdlib')).Path
-$probeName = 'terminal-subject-when-all-return'
-$fixtureNames = @(
-    $probeName,
-    '1352-selfhost-consuming-call-owned-outcome',
-    '1361-selfhost-nested-all-return-control',
-    '1382-selfhost-terminal-flow-control-return',
-    '1381-selfhost-terminal-return-only-if',
-    '1379-selfhost-nested-control-implicit-return',
-    '1380-selfhost-final-binding-return-selection',
-    '1214-gzip-transactional-streaming-decoder',
-    '1215-gzip-incremental-byte-boundaries'
-)
+$contractPath = Join-Path $PSScriptRoot 'contracts/c435-terminal-control.json'
+$contract = Get-Content -LiteralPath $contractPath -Raw | ConvertFrom-Json
+$probeName = [IO.Path]::GetFileNameWithoutExtension($contract.probe)
+$fixtureNames = @($contract.focusedFixtures)
 $levels = @('O0', 'O2')
 $total = $fixtureNames.Count * $levels.Count
 $completed = 0
@@ -41,14 +36,17 @@ $caseResults = [Collections.Generic.List[object]]::new()
 $cases = @($fixtureNames | ForEach-Object {
     $name = $_
     $source = if ($name -ceq $probeName) {
-        Join-Path $root 'scripts/probes/gzip-stream-api/terminal-subject-when-all-return.slg'
+        Join-Path $root $contract.probe
     } else {
         Join-Path $root "examples/regression/$name.slg"
     }
-    $expected = if ($name -ceq $probeName) { $null } else {
-        Join-Path $root "examples/regression/expected/$name.stdout.txt"
+    $expectedDirectory = if ($name -ceq $probeName) { Split-Path -Parent $source } else {
+        Join-Path $root 'examples/regression/expected'
     }
-    [pscustomobject]@{ Name = $name; Source = $source; Expected = $expected }
+    $expected = Join-Path $expectedDirectory "$name.stdout.txt"
+    $diagnostics = Join-Path $expectedDirectory "$name.compiler.stderr.exact.txt"
+    if (-not (Test-Path -LiteralPath $diagnostics -PathType Leaf)) { $diagnostics = '' }
+    [pscustomobject]@{ Name = $name; Source = $source; Expected = $expected; Diagnostics = $diagnostics }
 })
 
 $compilerManifest = Join-Path $root 'tests/Sollang.ExampleTests/Fixtures/selfhost-sollangc-driver.sources.txt'
@@ -63,12 +61,13 @@ $inputPaths = @(
     (Join-Path $PSScriptRoot 'verification-process.ps1'),
     (Join-Path $PSScriptRoot 'native-exact-fixture-receipt.ps1'),
     (Join-Path $PSScriptRoot 'verify-llvm-direct-call-closure.ps1'),
-    (Join-Path $PSScriptRoot 'contracts/c435-terminal-control.json'),
+    $contractPath,
+    (Join-Path $PSScriptRoot 'ArtifactLifecycle.ps1'),
     (Join-Path $PSScriptRoot 'contracts/c435-terminal-control.schema.json'),
     $llvmAs,
     $clang
 ) + $compilerSources + @(Get-NativeExactOrderedSourceClosure -Root $stdlib) +
-    @($cases | ForEach-Object { $_.Source; if ($null -ne $_.Expected) { $_.Expected } })
+    @($cases | ForEach-Object { $_.Source; $_.Expected; if ($_.Diagnostics) { $_.Diagnostics } })
 foreach ($path in $inputPaths) {
     if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
         throw "C435 matrix input is missing: $path"
@@ -84,6 +83,7 @@ function Get-CurrentInputFingerprint {
     Get-NativeExactFixtureInputFingerprint -RepositoryRoot $root -Settings $settings -InputPath $inputPaths
 }
 $inputFingerprint = Get-CurrentInputFingerprint
+$inputHashes = Get-NativeExactPhaseHashes $root $inputPaths
 
 function Save-Result([string]$Status, [int]$ExitCode) {
     $endFingerprint = Get-CurrentInputFingerprint
@@ -91,6 +91,12 @@ function Save-Result([string]$Status, [int]$ExitCode) {
         $failureIds.Add('C435_INPUT_DRIFT')
         $Status = 'failed'
         $ExitCode = 1
+    }
+    $generated = [ordered]@{}
+    if ($Status -ceq 'passed') {
+        Get-ChildItem -LiteralPath $output -File -Recurse -Force | Where-Object {
+            $_.Extension -in '.ll', '.bc', '.exe', '.obj', '.lib' -or $_.FullName -match '[\\/]\.sollang-cache[\\/]'
+        } | ForEach-Object { $generated[$_.FullName] = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash }
     }
     $record = [ordered]@{
         schemaVersion = 1
@@ -101,8 +107,11 @@ function Save-Result([string]$Status, [int]$ExitCode) {
         exitCode = $ExitCode
         failureIds = @($failureIds)
         inputFingerprint = $inputFingerprint
+        inputHashes = $inputHashes
         finalInputFingerprint = $endFingerprint
         inputsStable = $inputFingerprint -ceq $endFingerprint
+        processesStopped = $Status -ceq 'passed'
+        generatedOutputHashes = $generated
         compilerSha256 = $compilerHash
         results = @($caseResults)
     }
@@ -139,11 +148,17 @@ try {
                 "-$level", '--keep-temps') "C435 $caseId build" `
                 (Join-Path $output "$caseId.build.txt")
             if ($build.ExitCode -ne 0 -or
-                [regex]::IsMatch(($build.Stdout + $build.Stderr), '(?m)^(?:warning S\d+|note N\d+)\b') -or
                 -not (Test-Path -LiteralPath $llvm -PathType Leaf) -or
                 -not (Test-Path -LiteralPath $exe -PathType Leaf)) {
                 $failureIds.Add("C435_BUILD_$caseId")
-                throw "C435 $caseId build failed or emitted a warning/note"
+                throw "C435 $caseId build failed or did not produce both outputs"
+            }
+            try {
+                Assert-NativeExactCompilerDiagnostics -Stdout $build.Stdout -Stderr $build.Stderr -ExpectedExactPath $case.Diagnostics
+                if (-not $case.Diagnostics -and $build.Stderr.Length -ne 0) { throw 'C435_UNEXPECTED_STDERR' }
+            } catch {
+                $failureIds.Add("C435_DIAGNOSTICS_$caseId")
+                throw
             }
             & (Join-Path $PSScriptRoot 'verify-llvm-direct-call-closure.ps1') -LlvmPath $llvm
             if ($LASTEXITCODE -ne 0) {
@@ -158,10 +173,8 @@ try {
             }
             $run = Invoke-Logged $exe @() "C435 $caseId exact execution" `
                 (Join-Path $output "$caseId.run.txt")
-            $actual = $run.Stdout.Replace("`r`n", "`n").TrimEnd("`n")
-            $expected = if ($null -eq $case.Expected) { '7' } else {
-                [IO.File]::ReadAllText($case.Expected).Replace("`r`n", "`n").TrimEnd("`n")
-            }
+            $actual = $run.Stdout.Replace("`r`n", "`n")
+            $expected = [IO.File]::ReadAllText($case.Expected).Replace("`r`n", "`n")
             if ($run.ExitCode -ne 0 -or $run.Stderr.Length -ne 0 -or $actual -cne $expected) {
                 $failureIds.Add("C435_EXACT_$caseId")
                 throw "C435 $caseId exact execution differed"
@@ -169,6 +182,7 @@ try {
             $caseResults.Add([pscustomobject]@{
                 name = $case.Name
                 optimization = $level
+                diagnostics = $build.Stderr.Replace("`r`n", "`n")
                 llvmSha256 = (Get-FileHash -LiteralPath $llvm -Algorithm SHA256).Hash
                 executableSha256 = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash
                 status = 'passed'
@@ -190,3 +204,4 @@ try {
     Save-Result 'failed' 1
     throw
 }
+Complete-VerifiedArtifactOutput -OutputDirectory $output

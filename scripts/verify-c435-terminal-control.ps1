@@ -32,14 +32,14 @@ if (-not (Test-Path -LiteralPath $probePath -PathType Leaf)) {
 $probe = [IO.File]::ReadAllText($probePath)
 
 function Test-C435Authority([string]$Control, [string]$Scheduling) {
-    $directRegion = '(?s)regionReturns regionIndex:.*?regionIndex -> terminatingControlReturns\(context, state\)\s*-> if \{ true => returns! \}.*?context\.ir\[regionIndex\] => returnRegion'
+    $directRegion = '(?s)regionReturns regionIndex:.*?regionIndex -> terminatingControlReturns\(context, state\)\s*-> if \{ true -> return \}\s*context\.ir\[regionIndex\] => returnRegion'
     $sharedTerminal = '(?s)terminatingControlReturns controlIndex:.*?candidateIndex! -> controlReturns\(context, state\)\s*and \(candidateIndex! -> controlIsLastRegionChild\(context, state\)\)'
     $wrapper = '(?s)terminatingControlReturns controlIndex:.*?candidate\.kind == 9\s*and candidate\.opcode == -1\s*and candidate\.operand1 >= 0\s*and candidate\.operand1 < \(context\.ir -> len\)\s*and context\.ir\[candidate\.operand1\]\.parent == candidateIndex!'
-    $subjectWhenMerge = '(?s)not \(whenHasArm! and whenHasElse!\) -> if \{ false => whenAllArmsReturn! \}.*?whenAllArmsReturn!\s*and not \(whenIndex -> controlIsLastRegionChild\(context, state\)\)\s*-> if \{ false => whenAllArmsReturn! \}.*?not whenAllArmsReturn! -> if \{'
+    $subjectWhenMerge = '(?s)emitSubjectWhenWithSubjectDomain whenIndex:.*?not \(whenHasArm! and whenHasElse!\) -> if \{ false => whenAllArmsReturn! \}.*?whenAllArmsReturn!\s*and not \(whenIndex -> controlIsLastRegionChild\(context, state\)\)\s*-> if \{ false => whenAllArmsReturn! \}.*?not whenAllArmsReturn! -> if \{'
     $scheduler = '(?s)reachableCandidate -> terminatingControlReturns\(context, state\).*?false => reachableExpressionOpen!'
     $armRegion = '(?s)whenReturns whenIndex:.*?arm -> sourceNode\(context, state\) => armSource\s+armIndex! => armRegion!\s+armSource\.kind == 58 and arm\.operand1 >= 0\s+-> if \{ arm\.operand1 => armRegion! \} else \{ true => hasElse! \}\s+armRegion! -> regionReturns\(context, state\)'
     $booleanArmRegion = '(?s)emitBooleanWhen whenIndex:.*?returnArm -> sourceNode\(context, state\) => returnArmSource\s+returnArmIndex! => returnArmRegion!\s+returnArmSource\.kind == 58 and returnArm\.operand1 >= 0\s+-> if \{ returnArm\.operand1 => returnArmRegion! \} else \{ true => whenHasElse! \}\s+returnArmRegion! -> regionReturns\(context, state\)'
-    $subjectArmRegion = '(?s)emitSubjectWhen whenIndex:.*?returnArm -> sourceNode\(context, state\) => returnArmSource\s+returnArmIndex! => returnArmRegion!\s+returnArmSource\.kind == 58 and returnArm\.operand1 >= 0\s+-> if \{ returnArm\.operand1 => returnArmRegion! \} else \{ true => whenHasElse! \}\s+returnArmRegion! -> regionReturns\(context, state\)'
+    $subjectArmRegion = '(?s)emitSubjectWhenWithSubjectDomain whenIndex:.*?returnArm -> sourceNode\(context, state\) => returnArmSource\s+returnArmIndex! => returnArmRegion!\s+returnArmSource\.kind == 58 and returnArm\.operand1 >= 0\s+-> if \{ returnArm\.operand1 => returnArmRegion! \} else \{ true => whenHasElse! \}\s+returnArmRegion! -> regionReturns\(context, state\)'
     return $Control -match $directRegion -and
         $Control -match $sharedTerminal -and
         $Control -match $wrapper -and
@@ -88,7 +88,7 @@ $mutations = [ordered]@{
         scheduling = $scheduling
     }
     'always-emit-subject-when-merge' = @{
-        control = $control.Replace('not whenAllArmsReturn! -> if {', 'true -> if {')
+        control = ([regex]'(?s)(emitSubjectWhenWithSubjectDomain whenIndex:.*?)not whenAllArmsReturn! -> if \{').Replace($control, '$1true -> if {', 1)
         scheduling = $scheduling
     }
     'misclassify-else-as-conditional' = @{
@@ -118,4 +118,4 @@ foreach ($id in $expectedMutationIds) {
     $rejected++
 }
 
-Write-Output "C435 terminal control: PASS authority 8/8, probe 1/1, retained fixtures $($fixturePaths.Count)/$($fixturePaths.Count), mutations $rejected/$($expectedMutationIds.Count); rebuilt selfhost 0/1 pending."
+Write-Output "C435 terminal control: PASS authority 8/8, probe 1/1, retained fixtures $($fixturePaths.Count)/$($fixturePaths.Count), mutations $rejected/$($expectedMutationIds.Count); static checks only."
