@@ -147,6 +147,57 @@ def validate_build(root, phase, side, build, expected, binary=None):
                 "source was not an actual build input")
 
 
+def direct_build_view(root, phase, side, inventory, record_path, binary_path):
+    """Project one supervised CLI build onto a phase, without granting execution credit."""
+    root = root.resolve()
+    require(inventory.get("phase") == phase and inventory.get("status") == "reviewed",
+            "expected a reviewed inventory for the requested phase")
+    _, expanded = source_sets(root, phase, inventory)
+    expected = expanded[side]
+    record_path = authority.phase_local_file(root, record_path)
+    binary_path = authority.phase_local_file(root, binary_path)
+
+    def reference(path):
+        name = path.relative_to(root).as_posix() if path.is_relative_to(root) else str(path)
+        return {"path": name, "sha256": authority.file_hash(path)}
+
+    record = reference(record_path)
+    _, actual = build_evidence(root, record)
+    processes = actual.get("processes", [])
+    require(actual.get("completed") == actual.get("total") == 1 and len(processes) == 1
+            and not any(actual.get(key) for key in ("failure", "failureId", "failureIds", "orphanProcessIds",
+                                                    "activeProcess", "canceled", "cancelled", "timedOut")),
+            "expected one complete compiler build")
+    process = processes[0]
+    command = process.get("command", [])
+    require(process.get("shutdownConfirmed") is True and process.get("exit") == 0
+            and not process.get("orphanProcessIds") and len(command) >= 5
+            and command[1:2] == ["build"] and command.count("-o") == 1
+            and command.index("-o") + 1 < len(command), "invalid compiler build process")
+    output = authority.phase_path(root, command[command.index("-o") + 1])
+    if side == "managed":
+        require(Path(command[0]).stem.lower() == "dotnet"
+                and authority.phase_path(root, command[2]) == root / "src/Sollang.Compiler/Sollang.Compiler.csproj"
+                and output / "Sollang.Compiler.dll" == binary_path, "managed compiler build target differs")
+    else:
+        driver = root / "tests/Sollang.ExampleTests/Fixtures/selfhost-sollangc-driver.slg"
+        require(authority.phase_path(root, command[2]) == driver and output == binary_path
+                and actual.get("compilerSha256") == authority.file_hash(binary_path),
+                "selfhost compiler build target differs")
+    pins = actual.get("inputHashes", {})
+    require(all(actual.get(key, pins) == pins for key in ("inputHashesStart", "inputHashesEnd")),
+            "compiler build input snapshots differ")
+    provenance = {name: {"method": "direct-build-input", "record": record,
+                         "inputKey": str((root / name).resolve())} for name in expected}
+    view = {"schemaVersion": 1, "phase": phase, "compilerSide": side, "status": actual.get("status"),
+            "completed": actual["completed"], "total": actual["total"], "exitCode": process["exit"],
+            "inputStable": actual.get("inputsStable"), "canceled": False, "failureIds": [],
+            "orphanProcessIds": [], "binary": reference(binary_path), "actualBuildRecord": record,
+            "sourceHashesStart": expected, "sourceHashesEnd": expected, "sourceProvenance": provenance}
+    validate_build(root, phase, side, view, expected)
+    return view
+
+
 def runtime_inputs(root, inventory):
     references = inventory.get("runtimeInputs", [])
     require(isinstance(references, list), "runtime inputs must be a list")
@@ -227,9 +278,17 @@ def main():
     parser.add_argument("--phase", choices=authority.PHASE_SCOPES)
     parser.add_argument("--inventory", type=Path)
     parser.add_argument("--build-view", type=Path)
+    parser.add_argument("--from-build", type=Path, help="Emit a source-only view of a supervised CLI build")
+    parser.add_argument("--binary", type=Path)
     parser.add_argument("--side", choices=("managed", "selfhost"))
     args = parser.parse_args()
-    if args.enrich:
+    if args.from_build or args.binary:
+        if args.enrich or args.build_view or not all((args.phase, args.inventory, args.side,
+                                                     args.from_build, args.binary)):
+            parser.error("--from-build requires --binary, --phase, --inventory and --side only")
+        result = direct_build_view(args.root, args.phase, args.side, read(args.inventory),
+                                   args.from_build, args.binary)
+    elif args.enrich:
         require(args.runner is not None, "runner required")
         result = enrich(args.root, json.load(sys.stdin), args.runner)
     else:
