@@ -99,7 +99,9 @@ internal static class IncrementalFrontendCache
                 var manifests = ManifestPaths(options).ToArray();
                 var sources = compilation.Sources
                     .OrderByDescending(static source => source.IsStandardLibrary)
-                    .ThenBy(static source => source.Path, PathComparer)
+                    // Discovery uses ordinal order on every host. Windows path equality
+                    // would place keys.slg before key_share.slg and invalidate a warm build.
+                    .ThenBy(static source => source.Path, StringComparer.Ordinal)
                     .ToArray();
                 var additionalInputs = sources
                     .SelectMany(static source => source.AdditionalInputs ?? [])

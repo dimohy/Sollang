@@ -56,6 +56,9 @@ with VerificationContractLease(list(map(Path,inputs))):
    if name=='exact':
     assert reused==total and (args.native or args.semantic_reuse or 'exact' in status)
     if args.semantic_reuse:assert '[frontend-cache] exact hit' not in log
+    elif not args.native:
+     assert '[frontend-cache] exact hit; skipped parsing and semantic analysis' in log,log
+     assert '[product-cache] exact hit; skipped linking' in log,log
    if name=='body-change':assert beta==previous[(1,'cache.beta')] and 0<reused<total
    if name=='type-change':
     assert beta['implementation']!=previous[(1,'cache.beta')]['implementation'];assert reused<total;type_units=current
