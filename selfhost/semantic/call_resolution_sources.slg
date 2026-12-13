@@ -1427,6 +1427,57 @@ indexBindingReceiverNames sourceIndex: Int, package: ref analysis.PackageAnalysi
     BindingReceiverNameIndex { first: first!, rows: rows!, next: next! }
 }
 
+struct SiblingFunction {
+    moduleIndex: Int
+    sourceIndex: Int
+    symbolIndex: Int
+    name: syntax.SyntaxToken
+}
+
+struct SiblingFunctionIndex {
+    functions: [SiblingFunction; ~]
+    heads: [Int; ~]
+    next: [Int; ~]
+}
+
+# Sibling lookup admits private functions, unlike open imports. Qualified
+# declarations belong to the typed receiver search, not lexical fallback.
+indexSiblingFunctions package: ref analysis.PackageAnalysis, identities: ref [modules.ModuleIdentity; ~], fragments: ref [Int; ~], sourceIndex: Int -> SiblingFunctionIndex {
+    [SiblingFunction; ~] => functions!
+    [Int; ~] => heads!
+    [Int; ~] => next!
+    heads! -> push(-1)
+    fragments -> each fragment {
+        identities[fragment].sourceIndex => sibling
+        sibling != sourceIndex -> if {
+            package.ranges[sibling] => range
+            0 => index!
+            index! < range.symbolCount -> while {
+                package.symbols[range.symbolStart + index!] => candidate
+                candidate.kind == 7 and candidate.nameToken >= 0 and candidate.nameToken < range.tokenCount
+                    and not (candidate -> symbols.hasQualifiedFunctionName(package.tokens, range.tokenStart, range.tokenCount))
+                    -> if {
+                        package.tokens[range.tokenStart + candidate.nameToken] => name
+                        functions! -> push(SiblingFunction { moduleIndex: fragment, sourceIndex: sibling, symbolIndex: index!, name: name })
+                        heads! -> push(-1)
+                        next! -> push(-1)
+                    }
+                index! + 1 => index!
+            }
+        }
+    }
+    # Reverse insertion retains declaration order. Length narrows the search,
+    # but only an exact byte match participates in ambiguity detection.
+    Int(functions! -> len) - 1 => item!
+    item! >= 0 -> while {
+        Int(functions![item!].name.span.length % UIntSize(heads! -> len)) => bucket
+        heads![bucket] => next![item!]
+        item! => heads![bucket]
+        item! - 1 => item!
+    }
+    SiblingFunctionIndex { functions: functions!, heads: heads!, next: next! }
+}
+
 resolveSourceTypedWithDeclarations sourceIndex: Int, package: ref analysis.PackageAnalysis, semantic: ref typeIds.SemanticTypeSet, identities: ref [modules.ModuleIdentity; ~], imports: ref [modules.ImportEdge; ~], resolvedImports: ref [moduleResolve.ResolvedImport; ~], qualifiedResults: ref [qualified.QualifiedResolution; ~], declaredIntrinsicNames: ref [DeclaredIntrinsicCallableName; ~], receiverTypeByCallAst: ref [Int; ~], resolvedTypes: ref [typeIds.SemanticType; ~], declarations: ref TypedMethodDeclarationFacts, referenceIndex: ref TypedMethodReferenceIndex, storedFields: ref StoredFieldIndex -> [ModuleCallResolution; ~] {
     [ModuleCallResolution; ~] => results!
     package.ranges[sourceIndex] => literalRange
@@ -1791,6 +1842,17 @@ resolveSourceTypedWithDeclarations sourceIndex: Int, package: ref analysis.Packa
         propertySeed! + 1 => propertySeed!
     }
     sourceIndex -> indexBindingReceiverNames(package) => bindingReceiverNames
+    # Both passes search the same namespace. Keep module indices in source
+    # order, including this file for receiver lookups but not sibling calls.
+    [Int; ~] => localFragments!
+    0 => fragmentModule!
+    sourceIndex < (identities -> len) and fragmentModule! < (identities -> len)
+        -> while {
+            package -> samePreparedMethodNamespace(identities, declarations, fragmentModule!, sourceIndex)
+                -> if { localFragments! -> push(fragmentModule!) }
+            fragmentModule! + 1 => fragmentModule!
+        }
+    indexSiblingFunctions(package, identities, localFragments!, sourceIndex) => siblingFunctions
     0 => typedResolutionPass!
     typedResolutionPass! < 2 -> while {
         0 => localIndex!
@@ -2025,56 +2087,33 @@ resolveSourceTypedWithDeclarations sourceIndex: Int, package: ref analysis.Packa
                     and not local.intrinsicFallback
                     and (localCallNode.kind == 10 or localCallNode.kind == 11 or localCallNode.kind == 48 or localCallNode.kind == 77)
                     -> if {
-                        identities[sourceIndex] => currentIdentity
-                        0 => siblingModuleIndex!
-                        siblingModuleIndex! < (identities -> len) -> while {
-                            identities[siblingModuleIndex!] => siblingIdentity
-                            siblingIdentity.sourceIndex != sourceIndex and modules.sameLogicalAnalyzedSource(package.sources, identities, siblingIdentity.sourceIndex, currentIdentity.sourceIndex, package.tokens, package.ranges)
-                                -> if {
-                                    siblingIdentity.sourceIndex => siblingSource
-                                    package.ranges[siblingSource] => siblingRange
-                                    package.sources[siblingSource] -> len => siblingLength
-                                    package.sources[siblingSource] -> slice(UIntSize(0), siblingLength) => siblingText
-                                    0 => siblingSymbolIndex!
-                                    siblingSymbolIndex! < siblingRange.symbolCount
-                                        -> while {
-                                            package.symbols[siblingRange.symbolStart + siblingSymbolIndex!] => siblingCandidate
-                                            # Same-namespace global functions are valid lexical
-                                            # fallbacks. Inherent methods are never selected by
-                                            # spelling alone: the typed receiver lookup below owns
-                                            # their owner identity and overload choice.
-                                            siblingCandidate.kind == 7
-                                                and not (siblingCandidate -> symbols.hasQualifiedFunctionName(package.tokens, siblingRange.tokenStart, siblingRange.tokenCount))
-                                                -> if {
-                                                    package.tokens[sourceRange.tokenStart + local.nameToken] => siblingCallName
-                                                    package.tokens[siblingRange.tokenStart + siblingCandidate.nameToken] => siblingFunctionName
-                                                    siblingCallName.span.length == siblingFunctionName.span.length => siblingNameEqual!
-                                                    UIntSize(0) => siblingNameByte!
-                                                    siblingNameEqual! and siblingNameByte! < siblingCallName.span.length
-                                                        -> while {
-                                                            (source -> byte(siblingCallName.span.start + siblingNameByte!)) != (siblingText -> byte(siblingFunctionName.span.start + siblingNameByte!))
-                                                                -> if {
-                                                                    false => siblingNameEqual!
-                                                                }
-                                                            siblingNameByte! + 1 => siblingNameByte!
-                                                        }
-                                                    siblingNameEqual! -> if {
-                                                        siblingFound! -> if {
-                                                            true => siblingAmbiguous!
-                                                        } else {
-                                                            true => siblingFound!
-                                                            0 => resolvedOrigin!
-                                                            siblingModuleIndex! => resolvedTargetModule!
-                                                            siblingSource => resolvedTargetSource!
-                                                            siblingSymbolIndex! => resolvedFunctionSymbol!
-                                                            0 => resolvedStatus!
-                                                        }
-                                                    }
-                                                }
-                                            siblingSymbolIndex! + 1 => siblingSymbolIndex!
-                                        }
+                        package.tokens[sourceRange.tokenStart + local.nameToken] => siblingCallName
+                        Int(siblingCallName.span.length % UIntSize(siblingFunctions.heads -> len)) => siblingBucket
+                        siblingFunctions.heads[siblingBucket] => siblingEntry!
+                        siblingEntry! >= 0 -> while {
+                            siblingFunctions.functions[siblingEntry!] => sibling
+                            sibling.name => siblingFunctionName
+                            siblingCallName.span.length == siblingFunctionName.span.length => siblingNameEqual!
+                            UIntSize(0) => siblingNameByte!
+                            siblingNameEqual! and siblingNameByte! < siblingCallName.span.length
+                                -> while {
+                                    (source -> byte(siblingCallName.span.start + siblingNameByte!)) != (package.sources[sibling.sourceIndex] -> byte(siblingFunctionName.span.start + siblingNameByte!))
+                                        -> if { false => siblingNameEqual! }
+                                    siblingNameByte! + 1 => siblingNameByte!
                                 }
-                            siblingModuleIndex! + 1 => siblingModuleIndex!
+                            siblingNameEqual! -> if {
+                                siblingFound! -> if {
+                                    true => siblingAmbiguous!
+                                } else {
+                                    true => siblingFound!
+                                    0 => resolvedOrigin!
+                                    sibling.moduleIndex => resolvedTargetModule!
+                                    sibling.sourceIndex => resolvedTargetSource!
+                                    sibling.symbolIndex => resolvedFunctionSymbol!
+                                    0 => resolvedStatus!
+                                }
+                            }
+                            siblingFunctions.next[siblingEntry!] => siblingEntry!
                         }
                         siblingAmbiguous! -> if {
                             sourceIndex => resolvedTargetModule!
@@ -2143,79 +2182,74 @@ resolveSourceTypedWithDeclarations sourceIndex: Int, package: ref analysis.Packa
                                         => siblingVariantOwnerName
                                     package.tokens[sourceRange.tokenStart + siblingVariantNameToken!]
                                         => siblingVariantName
-                                    identities[sourceIndex] => siblingVariantCurrentIdentity
                                     false => siblingVariantFound!
                                     false => siblingVariantAmbiguous!
-                                    0 => siblingVariantModuleIndex!
-                                    siblingVariantModuleIndex! < (identities -> len)
-                                        -> while {
-                                            identities[siblingVariantModuleIndex!] => siblingVariantIdentity
-                                            siblingVariantIdentity.sourceIndex != sourceIndex
-                                                and modules.sameLogicalAnalyzedSource(package.sources, identities, siblingVariantIdentity.sourceIndex, siblingVariantCurrentIdentity.sourceIndex, package.tokens, package.ranges)
-                                                -> if {
-                                                    siblingVariantIdentity.sourceIndex => siblingVariantSource
-                                                    package.ranges[siblingVariantSource] => siblingVariantRange
-                                                    package.sources[siblingVariantSource] -> len => siblingVariantSourceLength
-                                                    package.sources[siblingVariantSource]
-                                                        -> slice(UIntSize(0), siblingVariantSourceLength)
-                                                        => siblingVariantText
-                                                    0 => siblingVariantSymbolIndex!
-                                                    siblingVariantSymbolIndex! < siblingVariantRange.symbolCount
-                                                        -> while {
-                                                            package.symbols[siblingVariantRange.symbolStart + siblingVariantSymbolIndex!]
-                                                                => siblingVariantSymbol
-                                                            siblingVariantSymbol.kind == 27
-                                                                and siblingVariantSymbol.typeNode >= 0
-                                                                and siblingVariantSymbol.parent >= 0
-                                                                and siblingVariantSymbol.nameToken >= 0
-                                                                -> if {
-                                                                    package.symbols[siblingVariantRange.symbolStart + siblingVariantSymbol.parent]
-                                                                        => siblingVariantOwner
-                                                                    siblingVariantOwner.kind == 4
-                                                                        and siblingVariantOwner.nameToken >= 0
-                                                                        -> if {
-                                                                            package.tokens[siblingVariantRange.tokenStart + siblingVariantSymbol.nameToken]
-                                                                                => siblingVariantDeclarationName
-                                                                            package.tokens[siblingVariantRange.tokenStart + siblingVariantOwner.nameToken]
-                                                                                => siblingVariantOwnerDeclarationName
-                                                                            siblingVariantName.span.length == siblingVariantDeclarationName.span.length
-                                                                                => siblingVariantNameEqual!
-                                                                            UIntSize(0) => siblingVariantNameByte!
-                                                                            siblingVariantNameEqual!
-                                                                                and siblingVariantNameByte! < siblingVariantName.span.length
-                                                                                -> while {
-                                                                                    (source -> byte(siblingVariantName.span.start + siblingVariantNameByte!)) != (siblingVariantText -> byte(siblingVariantDeclarationName.span.start + siblingVariantNameByte!))
-                                                                                        -> if { false => siblingVariantNameEqual! }
-                                                                                    siblingVariantNameByte! + 1 => siblingVariantNameByte!
+                                    localFragments! -> each siblingVariantModuleIndex {
+                                        identities[siblingVariantModuleIndex] => siblingVariantIdentity
+                                        siblingVariantIdentity.sourceIndex != sourceIndex
+                                            -> if {
+                                                siblingVariantIdentity.sourceIndex => siblingVariantSource
+                                                package.ranges[siblingVariantSource] => siblingVariantRange
+                                                package.sources[siblingVariantSource] -> len => siblingVariantSourceLength
+                                                package.sources[siblingVariantSource]
+                                                    -> slice(UIntSize(0), siblingVariantSourceLength)
+                                                    => siblingVariantText
+                                                0 => siblingVariantSymbolIndex!
+                                                siblingVariantSymbolIndex! < siblingVariantRange.symbolCount
+                                                    -> while {
+                                                        package.symbols[siblingVariantRange.symbolStart + siblingVariantSymbolIndex!]
+                                                            => siblingVariantSymbol
+                                                        siblingVariantSymbol.kind == 27
+                                                            and siblingVariantSymbol.typeNode >= 0
+                                                            and siblingVariantSymbol.parent >= 0
+                                                            and siblingVariantSymbol.nameToken >= 0
+                                                            -> if {
+                                                                package.symbols[siblingVariantRange.symbolStart + siblingVariantSymbol.parent]
+                                                                    => siblingVariantOwner
+                                                                siblingVariantOwner.kind == 4
+                                                                    and siblingVariantOwner.nameToken >= 0
+                                                                    -> if {
+                                                                        package.tokens[siblingVariantRange.tokenStart + siblingVariantSymbol.nameToken]
+                                                                            => siblingVariantDeclarationName
+                                                                        package.tokens[siblingVariantRange.tokenStart + siblingVariantOwner.nameToken]
+                                                                            => siblingVariantOwnerDeclarationName
+                                                                        siblingVariantName.span.length == siblingVariantDeclarationName.span.length
+                                                                            => siblingVariantNameEqual!
+                                                                        UIntSize(0) => siblingVariantNameByte!
+                                                                        siblingVariantNameEqual!
+                                                                            and siblingVariantNameByte! < siblingVariantName.span.length
+                                                                            -> while {
+                                                                                (source -> byte(siblingVariantName.span.start + siblingVariantNameByte!)) != (siblingVariantText -> byte(siblingVariantDeclarationName.span.start + siblingVariantNameByte!))
+                                                                                    -> if { false => siblingVariantNameEqual! }
+                                                                                siblingVariantNameByte! + 1 => siblingVariantNameByte!
+                                                                            }
+                                                                        siblingVariantOwnerName.span.length == siblingVariantOwnerDeclarationName.span.length
+                                                                            => siblingVariantOwnerEqual!
+                                                                        UIntSize(0) => siblingVariantOwnerByte!
+                                                                        siblingVariantOwnerEqual!
+                                                                            and siblingVariantOwnerByte! < siblingVariantOwnerName.span.length
+                                                                            -> while {
+                                                                                (source -> byte(siblingVariantOwnerName.span.start + siblingVariantOwnerByte!)) != (siblingVariantText -> byte(siblingVariantOwnerDeclarationName.span.start + siblingVariantOwnerByte!))
+                                                                                    -> if { false => siblingVariantOwnerEqual! }
+                                                                                siblingVariantOwnerByte! + 1 => siblingVariantOwnerByte!
+                                                                            }
+                                                                        siblingVariantNameEqual! and siblingVariantOwnerEqual!
+                                                                            -> if {
+                                                                                siblingVariantFound! -> if {
+                                                                                    true => siblingVariantAmbiguous!
+                                                                                } else {
+                                                                                    true => siblingVariantFound!
+                                                                                    siblingVariantModuleIndex => resolvedTargetModule!
+                                                                                    siblingVariantSource => resolvedTargetSource!
+                                                                                    siblingVariantSymbolIndex! => resolvedFunctionSymbol!
                                                                                 }
-                                                                            siblingVariantOwnerName.span.length == siblingVariantOwnerDeclarationName.span.length
-                                                                                => siblingVariantOwnerEqual!
-                                                                            UIntSize(0) => siblingVariantOwnerByte!
-                                                                            siblingVariantOwnerEqual!
-                                                                                and siblingVariantOwnerByte! < siblingVariantOwnerName.span.length
-                                                                                -> while {
-                                                                                    (source -> byte(siblingVariantOwnerName.span.start + siblingVariantOwnerByte!)) != (siblingVariantText -> byte(siblingVariantOwnerDeclarationName.span.start + siblingVariantOwnerByte!))
-                                                                                        -> if { false => siblingVariantOwnerEqual! }
-                                                                                    siblingVariantOwnerByte! + 1 => siblingVariantOwnerByte!
-                                                                                }
-                                                                            siblingVariantNameEqual! and siblingVariantOwnerEqual!
-                                                                                -> if {
-                                                                                    siblingVariantFound! -> if {
-                                                                                        true => siblingVariantAmbiguous!
-                                                                                    } else {
-                                                                                        true => siblingVariantFound!
-                                                                                        siblingVariantModuleIndex! => resolvedTargetModule!
-                                                                                        siblingVariantSource => resolvedTargetSource!
-                                                                                        siblingVariantSymbolIndex! => resolvedFunctionSymbol!
-                                                                                    }
-                                                                                }
-                                                                        }
-                                                                }
-                                                            siblingVariantSymbolIndex! + 1 => siblingVariantSymbolIndex!
-                                                        }
-                                                }
-                                            siblingVariantModuleIndex! + 1 => siblingVariantModuleIndex!
-                                        }
+                                                                            }
+                                                                    }
+                                                            }
+                                                        siblingVariantSymbolIndex! + 1 => siblingVariantSymbolIndex!
+                                                    }
+                                            }
+                                    }
                                     siblingVariantFound! and not siblingVariantAmbiguous!
                                         -> if { 0 => resolvedStatus! }
                                     siblingVariantAmbiguous! -> if {
@@ -2371,65 +2405,55 @@ resolveSourceTypedWithDeclarations sourceIndex: Int, package: ref analysis.Packa
                                                                 implicitReceiverTargetToken! >= 0 -> if {
                                                                     package.tokens[sourceRange.tokenStart + implicitReceiverTargetToken!]
                                                                         => implicitReceiverTargetName
-                                                                    identities[sourceIndex] => implicitReceiverSourceIdentity
                                                                     false => implicitReceiverTargetAmbiguous!
-                                                                    0 => implicitReceiverModuleIndex!
-                                                                    implicitReceiverModuleIndex! < (identities -> len)
-                                                                        -> while {
-                                                                            identities[implicitReceiverModuleIndex!]
-                                                                                => implicitReceiverCandidateIdentity
-                                                                            modules.sameLogicalAnalyzedSource(package.sources, identities, implicitReceiverCandidateIdentity.sourceIndex, implicitReceiverSourceIdentity.sourceIndex, package.tokens, package.ranges)
-                                                                                -> if {
-                                                                                    implicitReceiverCandidateIdentity.sourceIndex
-                                                                                        => implicitReceiverCandidateSource
-                                                                                    package.ranges[implicitReceiverCandidateSource]
-                                                                                        => implicitReceiverCandidateRange
-                                                                                    package.sources[implicitReceiverCandidateSource] -> len
-                                                                                        => implicitReceiverCandidateLength
-                                                                                    package.sources[implicitReceiverCandidateSource] -> slice(UIntSize(0), implicitReceiverCandidateLength)
-                                                                                        => implicitReceiverCandidateText
-                                                                                    0 => implicitReceiverSymbolIndex!
-                                                                                    implicitReceiverSymbolIndex! < implicitReceiverCandidateRange.symbolCount
-                                                                                        -> while {
-                                                                                            package.symbols[implicitReceiverCandidateRange.symbolStart + implicitReceiverSymbolIndex!]
-                                                                                                => implicitReceiverCandidate
-                                                                                            (implicitReceiverCandidate.kind == 3
-                                                                                                or implicitReceiverCandidate.kind == 4)
-                                                                                                and implicitReceiverCandidate.parent < 0
-                                                                                                -> if {
-                                                                                                    package.tokens[implicitReceiverCandidateRange.tokenStart + implicitReceiverCandidate.nameToken]
-                                                                                                        => implicitReceiverCandidateName
-                                                                                                    implicitReceiverCandidateName.span.length == implicitReceiverTargetName.span.length
-                                                                                                        => implicitReceiverNameEqual!
-                                                                                                    UIntSize(0) => implicitReceiverNameByte!
-                                                                                                    implicitReceiverNameEqual!
-                                                                                                        and implicitReceiverNameByte! < implicitReceiverTargetName.span.length
-                                                                                                        -> while {
-                                                                                                            (implicitReceiverCandidateText -> byte(implicitReceiverCandidateName.span.start + implicitReceiverNameByte!)) != (source -> byte(implicitReceiverTargetName.span.start + implicitReceiverNameByte!))
-                                                                                                                -> if {
-                                                                                                                    false => implicitReceiverNameEqual!
-                                                                                                                }
-                                                                                                            implicitReceiverNameByte! + 1
-                                                                                                                => implicitReceiverNameByte!
-                                                                                                        }
-                                                                                                    implicitReceiverNameEqual! -> if {
-                                                                                                        implicitReceiverTargetSymbol! >= 0 -> if {
-                                                                                                            true => implicitReceiverTargetAmbiguous!
-                                                                                                        } else {
-                                                                                                            implicitReceiverModuleIndex!
-                                                                                                                => implicitReceiverTargetModule!
-                                                                                                            implicitReceiverSymbolIndex!
-                                                                                                                => implicitReceiverTargetSymbol!
-                                                                                                        }
+                                                                    localFragments! -> each implicitReceiverModuleIndex {
+                                                                        identities[implicitReceiverModuleIndex].sourceIndex
+                                                                            => implicitReceiverCandidateSource
+                                                                        package.ranges[implicitReceiverCandidateSource]
+                                                                            => implicitReceiverCandidateRange
+                                                                        package.sources[implicitReceiverCandidateSource] -> len
+                                                                            => implicitReceiverCandidateLength
+                                                                        package.sources[implicitReceiverCandidateSource] -> slice(UIntSize(0), implicitReceiverCandidateLength)
+                                                                            => implicitReceiverCandidateText
+                                                                        0 => implicitReceiverSymbolIndex!
+                                                                        implicitReceiverSymbolIndex! < implicitReceiverCandidateRange.symbolCount
+                                                                            -> while {
+                                                                                package.symbols[implicitReceiverCandidateRange.symbolStart + implicitReceiverSymbolIndex!]
+                                                                                    => implicitReceiverCandidate
+                                                                                (implicitReceiverCandidate.kind == 3
+                                                                                    or implicitReceiverCandidate.kind == 4)
+                                                                                    and implicitReceiverCandidate.parent < 0
+                                                                                    -> if {
+                                                                                        package.tokens[implicitReceiverCandidateRange.tokenStart + implicitReceiverCandidate.nameToken]
+                                                                                            => implicitReceiverCandidateName
+                                                                                        implicitReceiverCandidateName.span.length == implicitReceiverTargetName.span.length
+                                                                                            => implicitReceiverNameEqual!
+                                                                                        UIntSize(0) => implicitReceiverNameByte!
+                                                                                        implicitReceiverNameEqual!
+                                                                                            and implicitReceiverNameByte! < implicitReceiverTargetName.span.length
+                                                                                            -> while {
+                                                                                                (implicitReceiverCandidateText -> byte(implicitReceiverCandidateName.span.start + implicitReceiverNameByte!)) != (source -> byte(implicitReceiverTargetName.span.start + implicitReceiverNameByte!))
+                                                                                                    -> if {
+                                                                                                        false => implicitReceiverNameEqual!
                                                                                                     }
-                                                                                                }
-                                                                                            implicitReceiverSymbolIndex! + 1
-                                                                                                => implicitReceiverSymbolIndex!
+                                                                                                implicitReceiverNameByte! + 1
+                                                                                                    => implicitReceiverNameByte!
+                                                                                            }
+                                                                                        implicitReceiverNameEqual! -> if {
+                                                                                            implicitReceiverTargetSymbol! >= 0 -> if {
+                                                                                                true => implicitReceiverTargetAmbiguous!
+                                                                                            } else {
+                                                                                                implicitReceiverModuleIndex
+                                                                                                    => implicitReceiverTargetModule!
+                                                                                                implicitReceiverSymbolIndex!
+                                                                                                    => implicitReceiverTargetSymbol!
+                                                                                            }
                                                                                         }
-                                                                                }
-                                                                            implicitReceiverModuleIndex! + 1
-                                                                                => implicitReceiverModuleIndex!
-                                                                        }
+                                                                                    }
+                                                                                implicitReceiverSymbolIndex! + 1
+                                                                                    => implicitReceiverSymbolIndex!
+                                                                            }
+                                                                    }
                                                                     implicitReceiverTargetAmbiguous! -> if {
                                                                         -1 => implicitReceiverTargetModule!
                                                                         -1 => implicitReceiverTargetSymbol!
@@ -3225,62 +3249,54 @@ resolveSourceTypedWithDeclarations sourceIndex: Int, package: ref analysis.Packa
                                             not receiverLiteralFeedsCall!
                                                 and not receiverLiteralQualified!
                                                 -> if {
-                                                    identities[sourceIndex] => receiverLiteralIdentity
                                                     false => receiverLiteralFound!
                                                     false => receiverLiteralAmbiguous!
-                                                    0 => receiverLiteralModule!
-                                                    receiverLiteralModule! < (identities -> len)
-                                                        -> while {
-                                                            identities[receiverLiteralModule!] => receiverLiteralCandidateIdentity
-                                                            modules.sameLogicalAnalyzedSource(package.sources, identities, receiverLiteralCandidateIdentity.sourceIndex, receiverLiteralIdentity.sourceIndex, package.tokens, package.ranges)
-                                                                -> if {
-                                                                    receiverLiteralCandidateIdentity.sourceIndex
-                                                                        => receiverLiteralSource
-                                                                    package.ranges[receiverLiteralSource]
-                                                                        => receiverLiteralRange
-                                                                    package.sources[receiverLiteralSource] -> len
-                                                                        => receiverLiteralSourceLength
-                                                                    package.sources[receiverLiteralSource]
-                                                                        -> slice(UIntSize(0), receiverLiteralSourceLength)
-                                                                        => receiverLiteralText
-                                                                    0 => receiverLiteralSymbol!
-                                                                    receiverLiteralSymbol! < receiverLiteralRange.symbolCount
-                                                                        -> while {
-                                                                            package.symbols[receiverLiteralRange.symbolStart + receiverLiteralSymbol!]
-                                                                                => receiverLiteralCandidateSymbol
-                                                                            receiverLiteralCandidateSymbol.parent < 0
-                                                                                and (receiverLiteralCandidateSymbol.kind == 3
-                                                                                or receiverLiteralCandidateSymbol.kind == 4)
-                                                                                -> if {
-                                                                                    package.tokens[receiverLiteralRange.tokenStart + receiverLiteralCandidateSymbol.nameToken]
-                                                                                        => receiverLiteralCandidateName
-                                                                                    receiverLiteralCandidateName.span.length == receiverLiteralName.span.length
-                                                                                        => receiverLiteralNameEqual!
-                                                                                    UIntSize(0) => receiverLiteralByte!
-                                                                                    receiverLiteralNameEqual!
-                                                                                        and receiverLiteralByte! < receiverLiteralName.span.length
-                                                                                        -> while {
-                                                                                            (receiverLiteralText -> byte(receiverLiteralCandidateName.span.start + receiverLiteralByte!)) != (source -> byte(receiverLiteralName.span.start + receiverLiteralByte!))
-                                                                                                -> if {
-                                                                                                    false => receiverLiteralNameEqual!
-                                                                                                }
-                                                                                            receiverLiteralByte! + 1 => receiverLiteralByte!
-                                                                                        }
-                                                                                    receiverLiteralNameEqual! -> if {
-                                                                                        receiverLiteralFound! -> if {
-                                                                                            true => receiverLiteralAmbiguous!
-                                                                                        } else {
-                                                                                            true => receiverLiteralFound!
-                                                                                            receiverLiteralModule! => receiverTypeModule!
-                                                                                            receiverLiteralSymbol! => receiverTypeSymbol!
-                                                                                        }
+                                                    localFragments! -> each receiverLiteralModule {
+                                                        identities[receiverLiteralModule].sourceIndex
+                                                            => receiverLiteralSource
+                                                        package.ranges[receiverLiteralSource]
+                                                            => receiverLiteralRange
+                                                        package.sources[receiverLiteralSource] -> len
+                                                            => receiverLiteralSourceLength
+                                                        package.sources[receiverLiteralSource]
+                                                            -> slice(UIntSize(0), receiverLiteralSourceLength)
+                                                            => receiverLiteralText
+                                                        0 => receiverLiteralSymbol!
+                                                        receiverLiteralSymbol! < receiverLiteralRange.symbolCount
+                                                            -> while {
+                                                                package.symbols[receiverLiteralRange.symbolStart + receiverLiteralSymbol!]
+                                                                    => receiverLiteralCandidateSymbol
+                                                                receiverLiteralCandidateSymbol.parent < 0
+                                                                    and (receiverLiteralCandidateSymbol.kind == 3
+                                                                    or receiverLiteralCandidateSymbol.kind == 4)
+                                                                    -> if {
+                                                                        package.tokens[receiverLiteralRange.tokenStart + receiverLiteralCandidateSymbol.nameToken]
+                                                                            => receiverLiteralCandidateName
+                                                                        receiverLiteralCandidateName.span.length == receiverLiteralName.span.length
+                                                                            => receiverLiteralNameEqual!
+                                                                        UIntSize(0) => receiverLiteralByte!
+                                                                        receiverLiteralNameEqual!
+                                                                            and receiverLiteralByte! < receiverLiteralName.span.length
+                                                                            -> while {
+                                                                                (receiverLiteralText -> byte(receiverLiteralCandidateName.span.start + receiverLiteralByte!)) != (source -> byte(receiverLiteralName.span.start + receiverLiteralByte!))
+                                                                                    -> if {
+                                                                                        false => receiverLiteralNameEqual!
                                                                                     }
-                                                                                }
-                                                                            receiverLiteralSymbol! + 1 => receiverLiteralSymbol!
+                                                                                receiverLiteralByte! + 1 => receiverLiteralByte!
+                                                                            }
+                                                                        receiverLiteralNameEqual! -> if {
+                                                                            receiverLiteralFound! -> if {
+                                                                                true => receiverLiteralAmbiguous!
+                                                                            } else {
+                                                                                true => receiverLiteralFound!
+                                                                                receiverLiteralModule => receiverTypeModule!
+                                                                                receiverLiteralSymbol! => receiverTypeSymbol!
+                                                                            }
                                                                         }
-                                                                }
-                                                            receiverLiteralModule! + 1 => receiverLiteralModule!
-                                                        }
+                                                                    }
+                                                                receiverLiteralSymbol! + 1 => receiverLiteralSymbol!
+                                                            }
+                                                    }
                                                     receiverLiteralAmbiguous! -> if {
                                                         -1 => receiverTypeModule!
                                                         -1 => receiverTypeSymbol!
@@ -3503,61 +3519,52 @@ resolveSourceTypedWithDeclarations sourceIndex: Int, package: ref analysis.Packa
                                     => directLiteral
                                 package.tokens[sourceRange.tokenStart + directLiteral.payloadToken]
                                     => directLiteralName
-                                identities[sourceIndex] => directLiteralIdentity
                                 false => directLiteralFound!
                                 false => directLiteralAmbiguous!
-                                0 => directLiteralModule!
-                                directLiteralModule! < (identities -> len)
-                                    -> while {
-                                        identities[directLiteralModule!]
-                                            => directLiteralCandidateIdentity
-                                        modules.sameLogicalAnalyzedSource(package.sources, identities, directLiteralCandidateIdentity.sourceIndex, directLiteralIdentity.sourceIndex, package.tokens, package.ranges)
-                                            -> if {
-                                                directLiteralCandidateIdentity.sourceIndex
-                                                    => directLiteralSource
-                                                package.ranges[directLiteralSource]
-                                                    => directLiteralRange
-                                                package.sources[directLiteralSource] -> len
-                                                    => directLiteralSourceLength
-                                                package.sources[directLiteralSource]
-                                                    -> slice(UIntSize(0), directLiteralSourceLength)
-                                                    => directLiteralText
-                                                0 => directLiteralSymbol!
-                                                directLiteralSymbol! < directLiteralRange.symbolCount
-                                                    -> while {
-                                                        package.symbols[directLiteralRange.symbolStart + directLiteralSymbol!]
-                                                            => directLiteralCandidateSymbol
-                                                        directLiteralCandidateSymbol.parent < 0
-                                                            and (directLiteralCandidateSymbol.kind == 3
-                                                            or directLiteralCandidateSymbol.kind == 4)
-                                                            -> if {
-                                                                package.tokens[directLiteralRange.tokenStart + directLiteralCandidateSymbol.nameToken]
-                                                                    => directLiteralCandidateName
-                                                                directLiteralCandidateName.span.length == directLiteralName.span.length
-                                                                    => directLiteralNameEqual!
-                                                                UIntSize(0) => directLiteralByte!
-                                                                directLiteralNameEqual!
-                                                                    and directLiteralByte! < directLiteralName.span.length
-                                                                    -> while {
-                                                                        (directLiteralText -> byte(directLiteralCandidateName.span.start + directLiteralByte!)) != (source -> byte(directLiteralName.span.start + directLiteralByte!))
-                                                                            -> if { false => directLiteralNameEqual! }
-                                                                        directLiteralByte! + 1 => directLiteralByte!
-                                                                    }
-                                                                directLiteralNameEqual! -> if {
-                                                                    directLiteralFound! -> if {
-                                                                        true => directLiteralAmbiguous!
-                                                                    } else {
-                                                                        true => directLiteralFound!
-                                                                        directLiteralModule! => receiverTypeModule!
-                                                                        directLiteralSymbol! => receiverTypeSymbol!
-                                                                    }
-                                                                }
-                                                            }
-                                                        directLiteralSymbol! + 1 => directLiteralSymbol!
+                                localFragments! -> each directLiteralModule {
+                                    identities[directLiteralModule].sourceIndex
+                                        => directLiteralSource
+                                    package.ranges[directLiteralSource]
+                                        => directLiteralRange
+                                    package.sources[directLiteralSource] -> len
+                                        => directLiteralSourceLength
+                                    package.sources[directLiteralSource]
+                                        -> slice(UIntSize(0), directLiteralSourceLength)
+                                        => directLiteralText
+                                    0 => directLiteralSymbol!
+                                    directLiteralSymbol! < directLiteralRange.symbolCount
+                                        -> while {
+                                            package.symbols[directLiteralRange.symbolStart + directLiteralSymbol!]
+                                                => directLiteralCandidateSymbol
+                                            directLiteralCandidateSymbol.parent < 0
+                                                and (directLiteralCandidateSymbol.kind == 3
+                                                or directLiteralCandidateSymbol.kind == 4)
+                                                -> if {
+                                                    package.tokens[directLiteralRange.tokenStart + directLiteralCandidateSymbol.nameToken]
+                                                        => directLiteralCandidateName
+                                                    directLiteralCandidateName.span.length == directLiteralName.span.length
+                                                        => directLiteralNameEqual!
+                                                    UIntSize(0) => directLiteralByte!
+                                                    directLiteralNameEqual!
+                                                        and directLiteralByte! < directLiteralName.span.length
+                                                        -> while {
+                                                            (directLiteralText -> byte(directLiteralCandidateName.span.start + directLiteralByte!)) != (source -> byte(directLiteralName.span.start + directLiteralByte!))
+                                                                -> if { false => directLiteralNameEqual! }
+                                                            directLiteralByte! + 1 => directLiteralByte!
+                                                        }
+                                                    directLiteralNameEqual! -> if {
+                                                        directLiteralFound! -> if {
+                                                            true => directLiteralAmbiguous!
+                                                        } else {
+                                                            true => directLiteralFound!
+                                                            directLiteralModule => receiverTypeModule!
+                                                            directLiteralSymbol! => receiverTypeSymbol!
+                                                        }
                                                     }
-                                            }
-                                        directLiteralModule! + 1 => directLiteralModule!
-                                    }
+                                                }
+                                            directLiteralSymbol! + 1 => directLiteralSymbol!
+                                        }
+                                }
                                 directLiteralAmbiguous! -> if {
                                     -1 => receiverTypeModule!
                                     -1 => receiverTypeSymbol!
