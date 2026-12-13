@@ -4266,6 +4266,14 @@ emitFlowTargetName context: ref emitterContext.EmitContext, sourceModule: Int, n
     context.sources[sourceModule] -> slice(nameStart, nameLength) -> print
 }
 
+emitMissingCallParentheses context: ref emitterContext.EmitContext, call: calls.ModuleCallResolution, pathAst: Int -> Unit uses Console {
+    "zero-input function '" -> print
+    context -> emitSemanticCallPathName(call, pathAst, false)
+    "' must be called with parentheses: '" -> print
+    context -> emitSemanticCallPathName(call, pathAst, false)
+    "()'" -> println
+}
+
 emitCallDiagnostic context: ref emitterContext.EmitContext, callIndex: Int -> Unit uses Console {
     context.calls[callIndex] => call
     context -> isBlockingUnresolvedCall(callIndex)
@@ -4309,7 +4317,9 @@ emitCallDiagnostic context: ref emitterContext.EmitContext, callIndex: Int -> Un
                     "; sollang semantic error: function '$name' expects an argument and must use call or flow syntax (source $(call.sourceModule), byte $nameStart, length $nameLength)" -> println
                 } else {
                     call.status == 5 -> if {
-                        "; sollang semantic error: zero-input function '$name' must be called with parentheses: '$name()' (source $(call.sourceModule), byte $nameStart, length $nameLength)" -> println
+                        context -> semanticSourceOffsetLocation(call.sourceModule, nameStart) => location
+                        context -> emitSemanticPrefixAtLocation(call.sourceModule, location)
+                        context -> emitMissingCallParentheses(call, call.callAst)
                     } else {
                         context -> emitOpenImportAmbiguity(call, nameToken, name) => emittedAmbiguity
                         not emittedAmbiguity -> if {
@@ -6807,11 +6817,7 @@ emitExpressionOperandDiagnostics context: ref emitterContext.EmitContext -> Unit
                     targetModule: diagnostic.firstTypeId, targetSourceModule: diagnostic.firstTypeId,
                     functionSymbol: diagnostic.operandTypeSymbol, status: 0
                 } => call
-                "zero-input function '" -> print
-                context -> emitSemanticCallPathName(call, diagnostic.operandAst, false)
-                "' must be called with parentheses: '" -> print
-                context -> emitSemanticCallPathName(call, diagnostic.operandAst, false)
-                "()'" -> println
+                context -> emitMissingCallParentheses(call, diagnostic.operandAst)
                 return
             }
             context.tokens[sourceRange.tokenStart + nameAst.payloadToken] => nameToken
