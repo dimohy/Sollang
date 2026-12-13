@@ -604,5 +604,6 @@ if ($nativeArgument.ExitCode -ne 1 -or $managedArgument.ExitCode -ne 1 -or $nati
 Write-Output "[4/4] PASS framing, EOF, shutdown, and argument parity"
 Invoke-FocusedPositionCases (Join-Path $PSScriptRoot "contracts\lsp-newline-positions.json") "paired"
 Invoke-FocusedPositionCases (Join-Path $PSScriptRoot "contracts\lsp-diagnostic-messages.json") "paired"
+Invoke-FocusedPositionCases (Join-Path $PSScriptRoot "contracts\lsp-parser-boundaries.json") "paired"
 
 Invoke-JsonAdmissionCases (Join-Path $PSScriptRoot "contracts\lsp-json-admission.json") "paired"
