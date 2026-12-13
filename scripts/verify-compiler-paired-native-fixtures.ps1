@@ -267,8 +267,14 @@ try {
             } else {
                 $script:pairedCaseClock = [Diagnostics.Stopwatch]::StartNew()
             }
-            $prefix = Join-Path $output "$($case.Name).$($compiler.Name)"
-            $exe = "$prefix.exe"
+            $name = "$($case.Name).$($compiler.Name)"
+            $prefix = Join-Path $output $name
+            # Fixtures may publish state next to their executable (for example
+            # .sollang-cache/generation.semantic). Each run needs a cold directory.
+            $runDirectory = Join-Path $output "run-$($rows.Count)"
+            New-Item -ItemType Directory -Path $runDirectory -ErrorAction Stop | Out-Null
+            $product = Join-Path $runDirectory $name
+            $exe = "$product.exe"
             $arguments = @('build') + @($case.Sources) + @('-o', $exe, '--target', 'windows-x64',
                 '--llvm', $llvmRoot, '-O1', '--jobs', [string]$Jobs, '--keep-temps')
             if ($compiler.Stdlib) { $arguments += @('--stdlib', $stdlib) }
@@ -280,7 +286,7 @@ try {
                     "paired $($case.Name) $($compiler.Name) build" "$prefix.build" $buildLimit
             }
             if ($contextBuildLimit) { $script:pairedCaseClock = [Diagnostics.Stopwatch]::StartNew() }
-            $llvmPaths = @(@("$prefix.ll", "$exe.ll") | Where-Object {
+            $llvmPaths = @(@("$product.ll", "$exe.ll") | Where-Object {
                 Test-Path -LiteralPath $_ -PathType Leaf
             })
             # This paired consumer requires the entire declared compiler stderr,
