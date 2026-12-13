@@ -1076,11 +1076,52 @@ readonlyPropertyCandidate package: ref analysis.PackageAnalysis, sourceIndex: In
     true
 }
 
-propertyHasStoredField package: ref analysis.PackageAnalysis, semantic: ref typeIds.SemanticTypeSet, sourceIndex: Int, nameToken: Int, receiverTypeId: Int -> Bool {
+# Group candidates by declaration, not by type ID: local and imported
+# references can name the same owner. The final match still checks the
+# canonical arguments. Owners without a declaration share the last slot.
+struct StoredFieldIndex {
+    heads: [Int; ~]
+    next: [Int; ~]
+}
+
+storedFieldSlot package: ref analysis.PackageAnalysis, owner: ref typeIds.SemanticType -> Int {
+    owner.module >= 0 and owner.module < (package.ranges -> len)
+        and owner.symbol >= 0 and owner.symbol < package.ranges[owner.module].symbolCount
+        -> if { package.ranges[owner.module].symbolStart + owner.symbol -> return }
+    package.symbols -> len
+}
+
+indexStoredFields package: ref analysis.PackageAnalysis, semantic: ref typeIds.SemanticTypeSet -> StoredFieldIndex {
+    [Int; ~] => heads!
+    [Int; ~] => next!
+    package.symbols -> each symbol { heads! -> push(-1) }
+    heads! -> push(-1)
+    semantic.fields -> each field { next! -> push(-1) }
+    Int(semantic.fields -> len) - 1 => index!
+    index! >= 0 -> while {
+        semantic.fields[index!] => field
+        field.status == 0 and field.ownerType >= 0 and field.ownerType < (semantic.types -> len)
+            -> if {
+                package -> storedFieldSlot(semantic.types[field.ownerType]) => slot
+                heads![slot] => next![index!]
+                index! => heads![slot]
+            }
+        index! - 1 => index!
+    }
+    StoredFieldIndex { heads: heads!, next: next! }
+}
+
+propertyHasStoredField package: ref analysis.PackageAnalysis, semantic: ref typeIds.SemanticTypeSet, storedFields: ref StoredFieldIndex, sourceIndex: Int, nameToken: Int, receiverTypeId: Int -> Bool {
     package.ranges[sourceIndex] => range
     package.tokens[range.tokenStart + nameToken] => name
-    semantic.fields -> each field {
-        field.status == 0 and typedMethodOwnerMatches(semantic.types, receiverTypeId, field.ownerType, false)
+    receiverTypeId < 0 or receiverTypeId >= (semantic.types -> len)
+        -> if { false -> return }
+    package -> storedFieldSlot(semantic.types[receiverTypeId]) => slot
+    storedFields.heads[slot] => index!
+    index! >= 0 -> while {
+        semantic.fields[index!] => field
+        storedFields.next[index!] => index!
+        typedMethodOwnerMatches(semantic.types, receiverTypeId, field.ownerType, false)
             -> if {
                 package.ranges[field.sourceModule] => fieldRange
                 field.labelToken => fieldNameToken!
@@ -1386,7 +1427,7 @@ indexBindingReceiverNames sourceIndex: Int, package: ref analysis.PackageAnalysi
     BindingReceiverNameIndex { first: first!, rows: rows!, next: next! }
 }
 
-resolveSourceTypedWithDeclarations sourceIndex: Int, package: ref analysis.PackageAnalysis, semantic: ref typeIds.SemanticTypeSet, identities: ref [modules.ModuleIdentity; ~], imports: ref [modules.ImportEdge; ~], resolvedImports: ref [moduleResolve.ResolvedImport; ~], qualifiedResults: ref [qualified.QualifiedResolution; ~], declaredIntrinsicNames: ref [DeclaredIntrinsicCallableName; ~], receiverTypeByCallAst: ref [Int; ~], resolvedTypes: ref [typeIds.SemanticType; ~], declarations: ref TypedMethodDeclarationFacts, referenceIndex: ref TypedMethodReferenceIndex -> [ModuleCallResolution; ~] {
+resolveSourceTypedWithDeclarations sourceIndex: Int, package: ref analysis.PackageAnalysis, semantic: ref typeIds.SemanticTypeSet, identities: ref [modules.ModuleIdentity; ~], imports: ref [modules.ImportEdge; ~], resolvedImports: ref [moduleResolve.ResolvedImport; ~], qualifiedResults: ref [qualified.QualifiedResolution; ~], declaredIntrinsicNames: ref [DeclaredIntrinsicCallableName; ~], receiverTypeByCallAst: ref [Int; ~], resolvedTypes: ref [typeIds.SemanticType; ~], declarations: ref TypedMethodDeclarationFacts, referenceIndex: ref TypedMethodReferenceIndex, storedFields: ref StoredFieldIndex -> [ModuleCallResolution; ~] {
     [ModuleCallResolution; ~] => results!
     package.ranges[sourceIndex] => literalRange
     indexReceiverLiterals(package.nodes, literalRange.astStart, literalRange.astCount) => literalAstIndex
@@ -4019,7 +4060,7 @@ resolveSourceTypedWithDeclarations sourceIndex: Int, package: ref analysis.Packa
                         receiverTypeModule! => openReceiverTypeModule!
                         receiverTypeSymbol! => openReceiverTypeSymbol!
                         receiverTypeId! => openReceiverTypeId!
-                        receiverTypeId! >= 0 and (not readonlyProperty or not propertyHasStoredField(package, semantic, sourceIndex, exactCallNameToken!, receiverTypeId!))
+                        receiverTypeId! >= 0 and (not readonlyProperty or not propertyHasStoredField(package, semantic, storedFields, sourceIndex, exactCallNameToken!, receiverTypeId!))
                             -> if {
                                 TypedMethodRequest {
                                     sourceModule: sourceIndex
