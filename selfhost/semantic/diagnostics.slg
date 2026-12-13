@@ -9034,7 +9034,7 @@ taskFlowContract prepared: ref semanticContext.SemanticSnapshot, resolved: ref e
         -> if { diagnostic } else { previous }
 }
 
-# Match C#: first reject unbound owners, then check push finality, place, arity and element type.
+# Match the managed order for collection flows: owner, finality, place, arity, operand.
 collectionFlowContract prepared: ref semanticContext.SemanticSnapshot, resolved: ref expressionTypeIds.ExpressionTypeIdSet, sourceModule: Int, flowAst: Int, flowSource: Int, typesByAst: ref [Int; ~], sourceAsts: ref [Int; ~], symbolsByAst: ref [Int; ~], firstChild: ref [Int; ~], nextChild: ref [Int; ~], previous: ExpressionOperandDiagnostic -> ExpressionOperandDiagnostic {
     flowSource < 0 -> if { previous -> return }
     resolved.types -> typeIds.materializedReadTypeId(typesByAst[flowSource]) => receiverTypeId
@@ -9042,8 +9042,8 @@ collectionFlowContract prepared: ref semanticContext.SemanticSnapshot, resolved:
         -> if { previous -> return }
     resolved.types[receiverTypeId] => receiverType
     receiverType.kind == 5 or receiverType.kind == 13 => dictionaryTarget
-    receiverType.kind != 3 and receiverType.kind != 12 and not dictionaryTarget and not (receiverType.kind == 7 and receiverType.origin == 4
-        and (receiverType.symbol == 6 or receiverType.symbol == 7))
+    receiverType -> typeIds.isHeapCollection => heapCollection
+    not heapCollection and receiverType.kind != 12 and receiverType.kind != 13
         -> if { previous -> return }
     prepared.package.ranges[sourceModule] => range
     range.astStart + flowAst => globalFlow
@@ -9074,6 +9074,11 @@ collectionFlowContract prepared: ref semanticContext.SemanticSnapshot, resolved:
         -> if { previous -> return }
     prepared.package.tokens[range.tokenStart + target.payloadToken] => token
     prepared.package.sources[sourceModule] -> slice(token.span.start, token.span.length) => name
+    heapCollection and target.tokenCount == 1 and name == "reserve"
+        and (callIndex < 0 or prepared.calls[callIndex].functionSymbol < 0) => reserving
+    # Set is admitted here only for reserve. Its other operations use set contracts.
+    receiverType.kind == 7 and receiverType.symbol == 5 and not reserving
+        -> if { previous -> return }
     receiverType.kind == 3 and target.tokenCount == 1 and name == "pushAll"
         and (callIndex < 0 or prepared.calls[callIndex].functionSymbol < 0)
         -> if {
@@ -9186,7 +9191,7 @@ collectionFlowContract prepared: ref semanticContext.SemanticSnapshot, resolved:
             }
         }
     receiverType.kind == 3 or receiverType.kind == 12 => arrayTarget
-    not arrayTarget and not dictionaryTarget and receiverType.symbol != 7
+    not reserving and not arrayTarget and not dictionaryTarget and receiverType.symbol != 7
         -> if { previous -> return }
     # Both builtins and declared calls need a place for an anonymous owner
     # unless the first target borrows or consumes it. Indexed projections and
@@ -9218,9 +9223,10 @@ collectionFlowContract prepared: ref semanticContext.SemanticSnapshot, resolved:
     name == "push" and not dictionaryTarget => pushing
     name == "take" and (arrayTarget or dictionaryTarget) => taking
     dictionaryTarget and (name == "put" or name == "putIfAbsent") => inserting
-    declaredTarget! or target.tokenCount != 1 or not (pushing or taking or inserting)
+    declaredTarget! or target.tokenCount != 1 or not (pushing or taking or inserting or reserving)
         -> if { previous -> return }
-    receiver.kind == 36 and not inserting -> if {
+    # Only push and take accept a direct field as their writable receiver here.
+    receiver.kind == 36 and (pushing or taking) -> if {
         sourceAsts[flowSource] => receiverSource
         receiverSource >= 0 -> if { range.astStart + receiverSource => root! } else { -1 => root! }
     }
@@ -9248,13 +9254,13 @@ collectionFlowContract prepared: ref semanticContext.SemanticSnapshot, resolved:
                 -> if { 61 => failure! }
         }
     failure! == 0 and not inserting -> if {
-        -1 => pushedArgument!
+        -1 => operandIndex!
         0 => argumentCount!
         targetCall! >= 0 -> if {
             firstChild[targetCall!] => argument!
             argument! >= 0 -> while {
                 argument! != targetPath! -> if {
-                    argument! => pushedArgument!
+                    argument! => operandIndex!
                     argumentCount! + 1 => argumentCount!
                 }
                 nextChild[argument!] => argument!
@@ -9264,28 +9270,35 @@ collectionFlowContract prepared: ref semanticContext.SemanticSnapshot, resolved:
             60 => failure!
             target.start => offset!
         } else {
-            typesByAst[pushedArgument!] => actual
-            taking and arrayTarget -> if { resolved.types -> typeIds.builtinTypeId(2) } else { receiverType.first } => expected
+            typesByAst[operandIndex!] => actual
+            reserving or (taking and arrayTarget) -> if { resolved.types -> typeIds.builtinTypeId(2) } else { receiverType.first } => expected
             actual >= 0 and expected >= 0
                 and not (resolved.types -> indexedOperandTypesMatch(actual, expected))
-                and (taking or not (prepared.package -> arrayElementUsesNumericLiteralContext(resolved.types, firstChild, pushedArgument!, expected, sourceModule)))
+                and (taking or reserving or not (prepared.package -> arrayElementUsesNumericLiteralContext(resolved.types, firstChild, operandIndex!, expected, sourceModule)))
                 -> if {
-                    pushedArgument! - range.astStart => argumentAst
+                    operandIndex! - range.astStart => argumentAst
                     prepared.package -> expressionDiagnosticOffset(sourceAsts, sourceModule, argumentAst) => argumentOffset
-                    ExpressionOperandDiagnostic {
-                        code: taking -> if { 96 } else { 95 }, sourceModule: sourceModule,
-                        astNode: taking -> if { argumentAst } else { flowAst }, operandAst: argumentAst,
-                        operatorKind: -252, locationOffset: argumentOffset, operandTypeSymbol: -1,
-                        operandTypeId: actual, firstTypeId: expected
-                    } => diagnostic
-                    prepared.package -> expressionDiagnosticPrecedes(resolved.fields, diagnostic, previous)
-                        -> if { diagnostic -> return }
+                    reserving -> if {
+                        60 => failure!
+                        2 => failureKind!
+                        argumentOffset => offset!
+                    } else {
+                        ExpressionOperandDiagnostic {
+                            code: taking -> if { 96 } else { 95 }, sourceModule: sourceModule,
+                            astNode: taking -> if { argumentAst } else { flowAst }, operandAst: argumentAst,
+                            operatorKind: -252, locationOffset: argumentOffset, operandTypeSymbol: -1,
+                            operandTypeId: actual, firstTypeId: expected
+                        } => diagnostic
+                        prepared.package -> expressionDiagnosticPrecedes(resolved.fields, diagnostic, previous)
+                            -> if { diagnostic -> return }
+                    }
                 }
         }
     }
     failure! == 0 -> if { previous -> return }
     -252 => operation!
     taking -> if { -213 => operation! }
+    reserving -> if { -271 => operation! }
     inserting -> if { name == "put" -> if { -223 } else { -303 } => operation! }
     ExpressionOperandDiagnostic {
         code: failure!, sourceModule: sourceModule,

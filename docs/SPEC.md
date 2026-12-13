@@ -5127,7 +5127,10 @@ Container rules:
   resident key/value and destroys the incoming equal key and unused value
   exactly once. No entry pointer escapes across a possible rehash.
   Heap arrays, heaps, deques, dictionaries, and sets accept
-  `owner! -> reserve(nonnegativeCount)`. Arrays and heaps reserve exact element
+  `owner! -> reserve(nonnegativeCount)`. The intrinsic must end the value
+  flow and takes one `Int` argument. Like dictionary `put` and `putIfAbsent`,
+  it requires a named mutable container binding. A field of a mutable owner
+  does not satisfy this requirement. Arrays and heaps reserve exact element
   slots; deques round upward to a power of two; dictionaries and sets compute
   enough power-of-two buckets to keep the requested entry count at or below
   7/8 load. A request no larger than current capacity is a no-op. Bounded
