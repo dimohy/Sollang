@@ -928,6 +928,11 @@ resolveArenaFlows flows: ref [ArenaFlow; ~], types: ref [typeIds.SemanticType; ~
     changed!
 }
 
+struct ControlResultSite {
+    sourceModule: Int
+    astNode: Int
+}
+
 resolvePaths prepared: semanticContext.SemanticSnapshot, types: mut [typeIds.SemanticType; ~], references: ref [typeIds.TypeReference; ~], sourceReferences: ref TypeReferenceIndex, referenceIndexByTypeAst: ref [Int; ~], argumentBindings: ref [semanticContext.CallArgumentBinding; ~], fields: mut [typeIds.NominalField; ~], expressions: mut [ExpressionTypeId; ~], expressionIndexByAst: mut [Int; ~], flowTargetTokenByAst: [Int], productSources: [Int], productAsts: [Int], streamRoleTypeBySymbol: mut [Int; ~], patternBindingTypeBySymbol: mut [Int; ~], expectedContextByAst: mut [Int; ~], callbackArgumentIndex: ref CallArgumentBindingIndex, contextualRecords: ref ContextualRecordIndex, declaredReturns: ref [Int; ~] -> Unit {
     prepared.package -> semanticContext.indexMutableBindingOwners => mutableOwners
     prepared.package -> indexResolvedNameReferences => nameReferences
@@ -997,6 +1002,7 @@ resolvePaths prepared: semanticContext.SemanticSnapshot, types: mut [typeIds.Sem
             controlBranchDistanceByAst! -> push(1000000)
             controlResultSeed! + 1 => controlResultSeed!
         }
+    [Int; ~] => controlBranches!
     0 => controlBranchSource!
     controlBranchSource! < (prepared.package.ranges -> len)
         -> while {
@@ -1007,6 +1013,7 @@ resolvePaths prepared: semanticContext.SemanticSnapshot, types: mut [typeIds.Sem
                     prepared.package.nodes[controlBranchRange.astStart + controlBranchAst!] => controlBranchNode
                     controlBranchNode.kind == 43 and controlBranchNode.parent >= 0
                         -> if {
+                            controlBranches! -> push(controlBranchRange.astStart + controlBranchAst!)
                             controlBranchRange.astStart + controlBranchNode.parent => controlOwnerGlobalAst
                             controlThenBranchByAst![controlOwnerGlobalAst] < 0
                                 -> if {
@@ -1034,6 +1041,9 @@ resolvePaths prepared: semanticContext.SemanticSnapshot, types: mut [typeIds.Sem
             controlDistanceByAst! -> push(1000000)
             controlAncestorSeed! + 1 => controlAncestorSeed!
         }
+    # Branch links are complete. Preserve source and AST order when publishing
+    # if and while results, even when a branch precedes its owner in the AST.
+    [ControlResultSite; ~] => controlResults!
     0 => controlAncestorSource!
     controlAncestorSource! < (prepared.package.ranges -> len)
         -> while {
@@ -1042,6 +1052,11 @@ resolvePaths prepared: semanticContext.SemanticSnapshot, types: mut [typeIds.Sem
             controlAncestorAst! < controlAncestorRange.astCount
                 -> while {
                     controlAncestorRange.astStart + controlAncestorAst! => controlAncestorGlobal
+                    prepared.package.nodes[controlAncestorGlobal].kind => controlKind
+                    (controlKind == 42 or controlKind == 44) and controlThenBranchByAst![controlAncestorGlobal] >= 0
+                        -> if {
+                            controlResults! -> push(ControlResultSite { sourceModule: controlAncestorSource!, astNode: controlAncestorAst! })
+                        }
                     controlAncestorAst! => controlRoot!
                     prepared.package.nodes[controlAncestorGlobal].parent => controlAncestor!
                     1 => controlDistance!
@@ -1245,14 +1260,11 @@ resolvePaths prepared: semanticContext.SemanticSnapshot, types: mut [typeIds.Sem
 
         # Aggregate each branch in one expression sweep, then seed a
         # value-producing if and its enclosing flow from the common result.
-        0 => controlBranchReset!
-        controlBranchReset! < (controlBranchTypeByAst! -> len)
-            -> while {
-                -1 => controlBranchTypeByAst![controlBranchReset!]
-                0 => controlBranchRootStartByAst![controlBranchReset!]
-                1000000 => controlBranchDistanceByAst![controlBranchReset!]
-                controlBranchReset! + 1 => controlBranchReset!
-            }
+        controlBranches! -> each branch {
+            -1 => controlBranchTypeByAst![branch]
+            0 => controlBranchRootStartByAst![branch]
+            1000000 => controlBranchDistanceByAst![branch]
+        }
         0 => controlExpressionSearch!
         controlExpressionSearch! < (expressions -> len)
             -> while {
@@ -1311,85 +1323,74 @@ resolvePaths prepared: semanticContext.SemanticSnapshot, types: mut [typeIds.Sem
                     }
                 controlExpressionSearch! + 1 => controlExpressionSearch!
             }
-        0 => controlResultSource!
-        controlResultSource! < (prepared.package.ranges -> len)
-            -> while {
-                prepared.package.ranges[controlResultSource!] => controlResultRange
-                0 => controlResultAst!
-                controlResultAst! < controlResultRange.astCount
-                    -> while {
-                        controlResultRange.astStart + controlResultAst! => controlResultGlobalAst
-                        prepared.package.nodes[controlResultGlobalAst] => controlResultNode
-                        controlThenBranchByAst![controlResultGlobalAst] => controlThenBranch
-                        controlElseBranchByAst![controlResultGlobalAst] => controlElseBranch
-                        (controlResultNode.kind == 42 or controlResultNode.kind == 44) and controlThenBranch >= 0
-                            -> if {
-                                -1 => controlResultType!
-                                controlElseBranch < 0 -> if {
-                                    types -> typeIds.builtinTypeId(0) => controlUnitType
-                                    # A while statement and statement-only if return Unit. Keep
-                                    # value-producing bodies unresolved so the
-                                    # existing missing-else diagnostic rejects them.
-                                    controlResultNode.kind == 44 or not continuationByAst[controlThenBranch]
-                                        or controlBranchTypeByAst![controlThenBranch] == controlUnitType
-                                        -> if { controlUnitType => controlResultType! }
-                                } else {
-                                    continuationByAst[controlThenBranch] and continuationByAst[controlElseBranch]
-                                        and controlBranchTypeByAst![controlThenBranch] >= 0
-                                        and controlBranchTypeByAst![controlThenBranch] == controlBranchTypeByAst![controlElseBranch]
-                                        -> if { controlBranchTypeByAst![controlThenBranch] => controlResultType! }
-                                    continuationByAst[controlThenBranch] and not continuationByAst[controlElseBranch]
-                                        -> if { controlBranchTypeByAst![controlThenBranch] => controlResultType! }
-                                    not continuationByAst[controlThenBranch] and continuationByAst[controlElseBranch]
-                                        -> if { controlBranchTypeByAst![controlElseBranch] => controlResultType! }
-                                }
-                                controlResultType! >= 0 -> if {
-                                    expressionIndexByAst[controlResultGlobalAst] => controlResultExpressionIndex!
-                                    controlResultExpressionIndex! < 0 -> if {
-                                        expressions -> len => controlResultExpressionIndex!
-                                        expressions -> push(ExpressionTypeId { sourceModule: controlResultSource!, astNode: controlResultAst!, typeId: controlResultType!, status: 0 })
-                                        controlResultExpressionIndex! => expressionIndexByAst[controlResultGlobalAst]
-                                        true => pathChanged!
-                                    } else {
-                                        expressions[controlResultExpressionIndex!] => existingControlResult!
-                                        existingControlResult!.typeId != controlResultType!
-                                            -> if {
-                                                controlResultType! => existingControlResult!.typeId
-                                                0 => existingControlResult!.status
-                                                existingControlResult! => expressions[controlResultExpressionIndex!]
-                                                true => pathChanged!
-                                            }
-                                    }
-                                    controlResultNode.parent >= 0
-                                        and controlResultNode.parent < controlResultRange.astCount
-                                        and prepared.package.nodes[controlResultRange.astStart + controlResultNode.parent].kind == 10
-                                        and (prepared.controlProducerWrapperByAst[controlResultRange.astStart + controlResultNode.parent]
-                                        or controlResultNode.start + controlResultNode.length == prepared.package.nodes[controlResultRange.astStart + controlResultNode.parent].start + prepared.package.nodes[controlResultRange.astStart + controlResultNode.parent].length)
-                                        -> if {
-                                            controlResultRange.astStart + controlResultNode.parent => controlFlowGlobalAst
-                                            expressionIndexByAst[controlFlowGlobalAst] => controlFlowExpressionIndex!
-                                            controlFlowExpressionIndex! < 0 -> if {
-                                                expressions -> len => controlFlowExpressionIndex!
-                                                expressions -> push(ExpressionTypeId { sourceModule: controlResultSource!, astNode: controlResultNode.parent, typeId: controlResultType!, status: 0 })
-                                                controlFlowExpressionIndex! => expressionIndexByAst[controlFlowGlobalAst]
-                                                true => pathChanged!
-                                            } else {
-                                                expressions[controlFlowExpressionIndex!] => existingControlFlow!
-                                                existingControlFlow!.typeId != controlResultType!
-                                                    -> if {
-                                                        controlResultType! => existingControlFlow!.typeId
-                                                        0 => existingControlFlow!.status
-                                                        existingControlFlow! => expressions[controlFlowExpressionIndex!]
-                                                        true => pathChanged!
-                                                    }
-                                            }
-                                        }
-                                }
-                            }
-                        controlResultAst! + 1 => controlResultAst!
-                    }
-                controlResultSource! + 1 => controlResultSource!
+        controlResults! -> each site {
+            prepared.package.ranges[site.sourceModule] => controlResultRange
+            controlResultRange.astStart + site.astNode => controlResultGlobalAst
+            prepared.package.nodes[controlResultGlobalAst] => controlResultNode
+            controlThenBranchByAst![controlResultGlobalAst] => controlThenBranch
+            controlElseBranchByAst![controlResultGlobalAst] => controlElseBranch
+            -1 => controlResultType!
+            controlElseBranch < 0 -> if {
+                types -> typeIds.builtinTypeId(0) => controlUnitType
+                # A while statement and statement-only if return Unit. Keep
+                # value-producing bodies unresolved so the
+                # existing missing-else diagnostic rejects them.
+                controlResultNode.kind == 44 or not continuationByAst[controlThenBranch]
+                    or controlBranchTypeByAst![controlThenBranch] == controlUnitType
+                    -> if { controlUnitType => controlResultType! }
+            } else {
+                continuationByAst[controlThenBranch] and continuationByAst[controlElseBranch]
+                    and controlBranchTypeByAst![controlThenBranch] >= 0
+                    and controlBranchTypeByAst![controlThenBranch] == controlBranchTypeByAst![controlElseBranch]
+                    -> if { controlBranchTypeByAst![controlThenBranch] => controlResultType! }
+                continuationByAst[controlThenBranch] and not continuationByAst[controlElseBranch]
+                    -> if { controlBranchTypeByAst![controlThenBranch] => controlResultType! }
+                not continuationByAst[controlThenBranch] and continuationByAst[controlElseBranch]
+                    -> if { controlBranchTypeByAst![controlElseBranch] => controlResultType! }
             }
+            controlResultType! >= 0 -> if {
+                expressionIndexByAst[controlResultGlobalAst] => controlResultExpressionIndex!
+                controlResultExpressionIndex! < 0 -> if {
+                    expressions -> len => controlResultExpressionIndex!
+                    expressions -> push(ExpressionTypeId { sourceModule: site.sourceModule, astNode: site.astNode, typeId: controlResultType!, status: 0 })
+                    controlResultExpressionIndex! => expressionIndexByAst[controlResultGlobalAst]
+                    true => pathChanged!
+                } else {
+                    expressions[controlResultExpressionIndex!] => existingControlResult!
+                    existingControlResult!.typeId != controlResultType!
+                        -> if {
+                            controlResultType! => existingControlResult!.typeId
+                            0 => existingControlResult!.status
+                            existingControlResult! => expressions[controlResultExpressionIndex!]
+                            true => pathChanged!
+                        }
+                }
+                controlResultNode.parent >= 0
+                    and controlResultNode.parent < controlResultRange.astCount
+                    and prepared.package.nodes[controlResultRange.astStart + controlResultNode.parent].kind == 10
+                    and (prepared.controlProducerWrapperByAst[controlResultRange.astStart + controlResultNode.parent]
+                    or controlResultNode.start + controlResultNode.length == prepared.package.nodes[controlResultRange.astStart + controlResultNode.parent].start + prepared.package.nodes[controlResultRange.astStart + controlResultNode.parent].length)
+                    -> if {
+                        controlResultRange.astStart + controlResultNode.parent => controlFlowGlobalAst
+                        expressionIndexByAst[controlFlowGlobalAst] => controlFlowExpressionIndex!
+                        controlFlowExpressionIndex! < 0 -> if {
+                            expressions -> len => controlFlowExpressionIndex!
+                            expressions -> push(ExpressionTypeId { sourceModule: site.sourceModule, astNode: controlResultNode.parent, typeId: controlResultType!, status: 0 })
+                            controlFlowExpressionIndex! => expressionIndexByAst[controlFlowGlobalAst]
+                            true => pathChanged!
+                        } else {
+                            expressions[controlFlowExpressionIndex!] => existingControlFlow!
+                            existingControlFlow!.typeId != controlResultType!
+                                -> if {
+                                    controlResultType! => existingControlFlow!.typeId
+                                    0 => existingControlFlow!.status
+                                    existingControlFlow! => expressions[controlFlowExpressionIndex!]
+                                    true => pathChanged!
+                                }
+                        }
+                    }
+            }
+        }
         # A private function whose primary input type is omitted receives its
         # type from the committed primary argument at each call site. The parser
         # records the omission in flag 16 and symbols.collectPrepared creates
