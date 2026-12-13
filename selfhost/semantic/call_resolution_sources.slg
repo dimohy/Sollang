@@ -322,6 +322,12 @@ typedMethodPrimaryMatches package: ref analysis.PackageAnalysis, references: ref
     false
 }
 
+isOpenFunction candidate: symbols.Symbol, package: ref analysis.PackageAnalysis, symbolStart: Int, symbolCount: Int -> Bool {
+    candidate.kind == 7 and candidate.flags / 4 % 2 == 1
+        and (candidate.parent < 0 or (candidate.parent < symbolCount
+        and package.symbols[symbolStart + candidate.parent].kind != 6))
+}
+
 # Immutable declaration facts; receiver selection and diagnostic ordering remain per call.
 public struct TypedMethodDeclarationFacts {
     ownerTypes: [Int; ~]
@@ -373,9 +379,7 @@ prepareTypedMethodDeclarationFactsIndexed package: ref analysis.PackageAnalysis,
         symbolIndex! < range.symbolCount -> while {
             package.symbols[range.symbolStart + symbolIndex!] => method
             method.kind == 5 and method.nameToken >= 0 -> if { true => foundTrait! }
-            method.kind == 7 and method.flags / 4 % 2 == 1
-                and (method.parent < 0 or (method.parent < range.symbolCount
-                and package.symbols[range.symbolStart + method.parent].kind != 6))
+            method -> isOpenFunction(package, range.symbolStart, range.symbolCount)
                 -> if { openFunctionSymbols! -> push(symbolIndex!) }
             (method.kind == 31 or method.kind == 7) and method.parent >= 0
                 and method.parent < range.symbolCount and method.nameToken >= 0
@@ -1441,38 +1445,72 @@ indexBindingReceiverNames sourceIndex: Int, package: ref analysis.PackageAnalysi
     BindingReceiverNameIndex { first: first!, rows: rows!, next: next! }
 }
 
-struct SiblingFunction {
+struct FreeFunction {
     moduleIndex: Int
     sourceIndex: Int
     symbolIndex: Int
     name: syntax.SyntaxToken
 }
 
-struct SiblingFunctionIndex {
-    functions: [SiblingFunction; ~]
+struct FreeFunctionIndex {
+    functions: [FreeFunction; ~]
     heads: [Int; ~]
     next: [Int; ~]
 }
 
-# Sibling lookup admits private functions, unlike open imports. Qualified
-# declarations belong to the typed receiver search, not lexical fallback.
-indexSiblingFunctions package: ref analysis.PackageAnalysis, identities: ref [modules.ModuleIdentity; ~], fragments: ref [Int; ~], sourceIndex: Int -> SiblingFunctionIndex {
-    [SiblingFunction; ~] => functions!
+matchesFreeFunctionName candidate: FreeFunction, package: ref analysis.PackageAnalysis, sourceIndex: Int, name: syntax.SyntaxToken -> Bool {
+    name.span.length != candidate.name.span.length
+        -> if { false -> return }
+    UIntSize(0) => offset!
+    offset! < name.span.length -> while {
+        (package.sources[sourceIndex] -> byte(name.span.start + offset!)) != (package.sources[candidate.sourceIndex] -> byte(candidate.name.span.start + offset!))
+            -> if { false -> return }
+        offset! + 1 => offset!
+    }
+    true
+}
+
+# Preserve import and fragment order, including repeated imports. Only the
+# namespace membership is shared. Per-call precedence still depends on the receiver.
+openImportFragments sourceIndex: Int, package: ref analysis.PackageAnalysis, identities: ref [modules.ModuleIdentity; ~], resolvedImports: ref [moduleResolve.ResolvedImport; ~], declarations: ref TypedMethodDeclarationFacts -> [Int; ~] {
+    [Int; ~] => fragments!
+    resolvedImports -> each imported {
+        imported.sourceModule == sourceIndex and imported.status == 0
+            -> if {
+                0 => fragment!
+                fragment! < (identities -> len) -> while {
+                    package -> samePreparedMethodNamespace(identities, declarations, fragment!, imported.targetModule)
+                        -> if { fragments! -> push(fragment!) }
+                    fragment! + 1 => fragment!
+                }
+            }
+    }
+    fragments!
+}
+
+# Siblings admit private functions but exclude qualified names and this source.
+# Open imports admit only public non-methods, including in the unprepared path.
+indexFreeFunctions package: ref analysis.PackageAnalysis, identities: ref [modules.ModuleIdentity; ~], fragments: ref [Int; ~], sourceIndex: Int, declarations: ref TypedMethodDeclarationFacts, openImport: Bool -> FreeFunctionIndex {
+    [FreeFunction; ~] => functions!
     [Int; ~] => heads!
     [Int; ~] => next!
     heads! -> push(-1)
+    openImport and (declarations.ownerTypes -> len) > 0 => prepared
     fragments -> each fragment {
-        identities[fragment].sourceIndex => sibling
-        sibling != sourceIndex -> if {
-            package.ranges[sibling] => range
+        identities[fragment].sourceIndex => target
+        openImport or target != sourceIndex -> if {
+            package.ranges[target] => range
+            prepared -> if { declarations.openFunctionCounts[target] } else { range.symbolCount } => count
             0 => index!
-            index! < range.symbolCount -> while {
-                package.symbols[range.symbolStart + index!] => candidate
+            index! < count -> while {
+                prepared -> if { declarations.openFunctionSymbols[declarations.openFunctionStarts[target] + index!] } else { index! } => symbolIndex
+                package.symbols[range.symbolStart + symbolIndex] => candidate
                 candidate.kind == 7 and candidate.nameToken >= 0 and candidate.nameToken < range.tokenCount
-                    and not (candidate -> symbols.hasQualifiedFunctionName(package.tokens, range.tokenStart, range.tokenCount))
+                    and ((openImport and (candidate -> isOpenFunction(package, range.symbolStart, range.symbolCount)))
+                    or (not openImport and not (candidate -> symbols.hasQualifiedFunctionName(package.tokens, range.tokenStart, range.tokenCount))))
                     -> if {
                         package.tokens[range.tokenStart + candidate.nameToken] => name
-                        functions! -> push(SiblingFunction { moduleIndex: fragment, sourceIndex: sibling, symbolIndex: index!, name: name })
+                        functions! -> push(FreeFunction { moduleIndex: fragment, sourceIndex: target, symbolIndex: symbolIndex, name: name })
                         heads! -> push(-1)
                         next! -> push(-1)
                     }
@@ -1489,7 +1527,7 @@ indexSiblingFunctions package: ref analysis.PackageAnalysis, identities: ref [mo
         item! => heads![bucket]
         item! - 1 => item!
     }
-    SiblingFunctionIndex { functions: functions!, heads: heads!, next: next! }
+    FreeFunctionIndex { functions: functions!, heads: heads!, next: next! }
 }
 
 resolveSourceTypedWithDeclarations sourceIndex: Int, package: ref analysis.PackageAnalysis, semantic: ref typeIds.SemanticTypeSet, identities: ref [modules.ModuleIdentity; ~], imports: ref [modules.ImportEdge; ~], resolvedImports: ref [moduleResolve.ResolvedImport; ~], qualifiedResults: ref [qualified.QualifiedResolution; ~], declaredIntrinsicNames: ref [DeclaredIntrinsicCallableName; ~], receiverTypeByCallAst: ref [Int; ~], resolvedTypes: ref [typeIds.SemanticType; ~], declarations: ref TypedMethodDeclarationFacts, referenceIndex: ref TypedMethodReferenceIndex, storedFields: ref StoredFieldIndex -> [ModuleCallResolution; ~] {
@@ -1866,7 +1904,9 @@ resolveSourceTypedWithDeclarations sourceIndex: Int, package: ref analysis.Packa
                 -> if { localFragments! -> push(fragmentModule!) }
             fragmentModule! + 1 => fragmentModule!
         }
-    indexSiblingFunctions(package, identities, localFragments!, sourceIndex) => siblingFunctions
+    indexFreeFunctions(package, identities, localFragments!, sourceIndex, declarations, false) => siblingFunctions
+    sourceIndex -> openImportFragments(package, identities, resolvedImports, declarations) => importedFragments
+    indexFreeFunctions(package, identities, importedFragments, sourceIndex, declarations, true) => importedFunctions
     0 => typedResolutionPass!
     typedResolutionPass! < 2 -> while {
         0 => localIndex!
@@ -2106,27 +2146,19 @@ resolveSourceTypedWithDeclarations sourceIndex: Int, package: ref analysis.Packa
                         siblingFunctions.heads[siblingBucket] => siblingEntry!
                         siblingEntry! >= 0 -> while {
                             siblingFunctions.functions[siblingEntry!] => sibling
-                            sibling.name => siblingFunctionName
-                            siblingCallName.span.length == siblingFunctionName.span.length => siblingNameEqual!
-                            UIntSize(0) => siblingNameByte!
-                            siblingNameEqual! and siblingNameByte! < siblingCallName.span.length
-                                -> while {
-                                    (source -> byte(siblingCallName.span.start + siblingNameByte!)) != (package.sources[sibling.sourceIndex] -> byte(siblingFunctionName.span.start + siblingNameByte!))
-                                        -> if { false => siblingNameEqual! }
-                                    siblingNameByte! + 1 => siblingNameByte!
+                            sibling -> matchesFreeFunctionName(package, sourceIndex, siblingCallName)
+                                -> if {
+                                    siblingFound! -> if {
+                                        true => siblingAmbiguous!
+                                    } else {
+                                        true => siblingFound!
+                                        0 => resolvedOrigin!
+                                        sibling.moduleIndex => resolvedTargetModule!
+                                        sibling.sourceIndex => resolvedTargetSource!
+                                        sibling.symbolIndex => resolvedFunctionSymbol!
+                                        0 => resolvedStatus!
+                                    }
                                 }
-                            siblingNameEqual! -> if {
-                                siblingFound! -> if {
-                                    true => siblingAmbiguous!
-                                } else {
-                                    true => siblingFound!
-                                    0 => resolvedOrigin!
-                                    sibling.moduleIndex => resolvedTargetModule!
-                                    sibling.sourceIndex => resolvedTargetSource!
-                                    sibling.symbolIndex => resolvedFunctionSymbol!
-                                    0 => resolvedStatus!
-                                }
-                            }
                             siblingFunctions.next[siblingEntry!] => siblingEntry!
                         }
                         siblingAmbiguous! -> if {
@@ -4166,88 +4198,25 @@ resolveSourceTypedWithDeclarations sourceIndex: Int, package: ref analysis.Packa
                     and (local.functionSymbol == -1 or localCallNode.kind == 10)
                     and (localCallNode.kind == 10 or localCallNode.kind == 11 or localCallNode.kind == 48 or localCallNode.kind == 77)
                     -> if {
-                        0 => openImportIndex!
-                        openImportIndex! < (resolvedImports -> len) -> while {
-                            resolvedImports[openImportIndex!] => openImport
-                            openImport.sourceModule == sourceIndex and openImport.status == 0
+                        package.tokens[sourceRange.tokenStart + local.nameToken] => importedCallName
+                        Int(importedCallName.span.length % UIntSize(importedFunctions.heads -> len)) => importedBucket
+                        importedFunctions.heads[importedBucket] => importedEntry!
+                        importedEntry! >= 0 -> while {
+                            importedFunctions.functions[importedEntry!] => imported
+                            imported -> matchesFreeFunctionName(package, sourceIndex, importedCallName)
                                 -> if {
-                                    identities[openImport.targetModule]
-                                        => openImportIdentity
-                                    0 => openFragmentModule!
-                                    openFragmentModule! < (identities -> len)
-                                        -> while {
-                                            identities[openFragmentModule!]
-                                                => openFragmentIdentity
-                                            modules.sameLogicalAnalyzedSource(package.sources, identities, openFragmentIdentity.sourceIndex, openImportIdentity.sourceIndex, package.tokens, package.ranges)
-                                                -> if {
-                                                    openFragmentIdentity.sourceIndex
-                                                        => openTargetSource
-                                                    package.ranges[openTargetSource]
-                                                        => openTargetRange
-                                                    package.sources[openTargetSource]
-                                                        -> len => openTargetLength
-                                                    package.sources[openTargetSource]
-                                                        -> slice(UIntSize(0), openTargetLength)
-                                                        => openTargetText
-                                                    (declarations.ownerTypes -> len) == 0 -> if { openTargetRange.symbolCount } else { declarations.openFunctionCounts[openTargetSource] } => openSymbolCount
-                                                    0 => openSymbolIndex!
-                                                    openSymbolIndex! < openSymbolCount
-                                                        -> while {
-                                                            (declarations.ownerTypes -> len) == 0 -> if { openSymbolIndex! } else { declarations.openFunctionSymbols[declarations.openFunctionStarts[openTargetSource] + openSymbolIndex!] } => openCandidateSymbol
-                                                            package.symbols[openTargetRange.symbolStart + openCandidateSymbol]
-                                                                => openCandidate
-                                                            false => openCandidateAccepted!
-                                                            openCandidate.kind == 7
-                                                                and (openCandidate.parent < 0
-                                                                or (openCandidate.parent < openTargetRange.symbolCount
-                                                                and package.symbols[openTargetRange.symbolStart + openCandidate.parent].kind != 6))
-                                                                -> if { true => openCandidateAccepted! }
-                                                            # Methods were selected once by resolveTypedMethod.
-                                                            # Only a genuine not-found reaches this free fallback.
-                                                            openCandidateAccepted!
-                                                                and openCandidate.flags / 4 % 2 == 1
-                                                                -> if {
-                                                                    package.tokens[sourceRange.tokenStart + local.nameToken]
-                                                                        => openCallName
-                                                                    package.tokens[openTargetRange.tokenStart + openCandidate.nameToken]
-                                                                        => openFunctionName
-                                                                    openCallName.span.length == openFunctionName.span.length
-                                                                        => openNameEqual!
-                                                                    UIntSize(0) => openNameByte!
-                                                                    openNameEqual!
-                                                                        and openNameByte! < openCallName.span.length
-                                                                        -> while {
-                                                                            (source -> byte(openCallName.span.start + openNameByte!)) != (openTargetText -> byte(openFunctionName.span.start + openNameByte!))
-                                                                                -> if {
-                                                                                    false => openNameEqual!
-                                                                                }
-                                                                            openNameByte! + 1 => openNameByte!
-                                                                        }
-                                                                    openNameEqual! -> if {
-                                                                        openImportFound! -> if {
-                                                                            true => openImportAmbiguous!
-                                                                        } else {
-                                                                            true => openImportFound!
-                                                                            1 => resolvedOrigin!
-                                                                            openFragmentModule!
-                                                                                => resolvedTargetModule!
-                                                                            openTargetSource
-                                                                                => resolvedTargetSource!
-                                                                            openCandidateSymbol
-                                                                                => resolvedFunctionSymbol!
-                                                                            0 => resolvedStatus!
-                                                                        }
-                                                                    }
-                                                                }
-                                                            openSymbolIndex! + 1
-                                                                => openSymbolIndex!
-                                                        }
-                                                }
-                                            openFragmentModule! + 1
-                                                => openFragmentModule!
-                                        }
+                                    openImportFound! -> if {
+                                        true => openImportAmbiguous!
+                                    } else {
+                                        true => openImportFound!
+                                        1 => resolvedOrigin!
+                                        imported.moduleIndex => resolvedTargetModule!
+                                        imported.sourceIndex => resolvedTargetSource!
+                                        imported.symbolIndex => resolvedFunctionSymbol!
+                                        0 => resolvedStatus!
+                                    }
                                 }
-                            openImportIndex! + 1 => openImportIndex!
+                            importedFunctions.next[importedEntry!] => importedEntry!
                         }
                         openImportAmbiguous! -> if {
                             sourceIndex => resolvedTargetModule!
