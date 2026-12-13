@@ -799,13 +799,9 @@ if (usesRegistryFixture)
 {
     PrepareRegistryDependencyFixture(baseArtifactsDir, compilerDll, repoRoot, registryFixtureSource);
 }
-if (testTarget == TestTarget.WindowsX64
-    && expectedFiles.Any(file => string.Equals(
-        Path.GetFileName(file),
-        "604-com-interface.stdout.txt",
-        StringComparison.Ordinal)))
-{
-    var fixtureBuild = Run(
+// Both COM examples load the same DLL relative to repoRoot. Build it once
+// under their shared case mutex, even when the embedded example runs alone.
+var comFixture = new Lazy<ProcessResult>(() => Run(
         "powershell.exe",
         [
             "-NoProfile",
@@ -817,15 +813,7 @@ if (testTarget == TestTarget.WindowsX64
         environment: new Dictionary<string, string>(StringComparer.Ordinal)
         {
             ["SOLLANG_LLVM_HOME"] = llvmDir
-        });
-    if (fixtureBuild.ExitCode != 0)
-    {
-        Console.Error.WriteLine("FAIL COM fixture build");
-        Console.Error.WriteLine(fixtureBuild.Stdout);
-        Console.Error.WriteLine(fixtureBuild.Stderr);
-        return 1;
-    }
-}
+        }, role: "fixture"));
 
 var failures = 0;
 var started = 0;
@@ -877,9 +865,11 @@ Parallel.ForEach(
     var passed = false;
     var managedReferenceVerified = false;
     ReportStarted(name);
+    var usesComFixture = testTarget == TestTarget.WindowsX64 && RequiresComRuntimeFixture(expectedFile);
+    var mutexScope = usesComFixture ? "com-interop" : name;
     using var testMutex = new Mutex(
         initiallyOwned: false,
-        TestMutexName(repoRoot, $"expected:{TestTargetName(testTarget)}:{name}"));
+        TestMutexName(repoRoot, $"expected:{TestTargetName(testTarget)}:{mutexScope}"));
     var testLockTaken = false;
     try
     {
@@ -890,6 +880,14 @@ Parallel.ForEach(
     catch (AbandonedMutexException)
     {
         testLockTaken = true;
+    }
+    if (usesComFixture && comFixture.Value is { ExitCode: not 0 } failedFixture)
+    {
+        Console.Error.WriteLine($"FAIL {name}: COM fixture build");
+        Console.Error.WriteLine(failedFixture.Stdout);
+        Console.Error.WriteLine(failedFixture.Stderr);
+        Interlocked.Increment(ref failures);
+        return;
     }
     var defaultSourcePath = Path.Combine(repoRoot, "examples", "regression", name + ".slg");
     var targetSourcePath = Path.Combine(repoRoot, "examples", "regression", name + "." + TestTargetName(testTarget) + ".slg");
@@ -1622,6 +1620,11 @@ static IEnumerable<string> CollectResultInputs(string repoRoot, string expectedD
             Path.GetFileName(file)[..^".stdout.txt".Length] + ".project.txt"))))
         Add(Path.Combine(repoRoot, "examples", "regression", "projects"));
     Add(Path.Combine(repoRoot, "stdlib"));
+    if (target == TestTarget.WindowsX64 && expectedFiles.Any(RequiresComRuntimeFixture))
+    {
+        Add(Path.Combine(repoRoot, "scripts", "build-com-interop-fixture.ps1"));
+        Add(Path.Combine(repoRoot, "tests", "com-interop", "com_fixture.c"));
+    }
     if (expectedFiles.Any(IsReusableSelfHostCompilerTest))
     {
         Add(Path.Combine(repoRoot, "selfhost"));
@@ -1630,6 +1633,9 @@ static IEnumerable<string> CollectResultInputs(string repoRoot, string expectedD
     }
     return inputs.Order(StringComparer.Ordinal).ToArray();
 }
+
+static bool RequiresComRuntimeFixture(string path) =>
+    Path.GetFileName(path) is "604-com-interface.stdout.txt" or "613-selfhost-com-runtime.stdout.txt";
 
 static string TestMutexName(string repoRoot, string scope)
 {
