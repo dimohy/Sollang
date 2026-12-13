@@ -1,6 +1,7 @@
 namespace sollang.compiler.semantic.semantic_cache
 
 import sollang.compiler.semantic.context as context
+import sollang.compiler.semantic.module_interfaces as interfaces
 import sollang.compiler.semantic.expression_type_ids as expressions
 import sollang.compiler.semantic.semantic_generations as generations
 import sollang.compiler.semantic.module_source_digests as digests
@@ -238,6 +239,9 @@ public resolveWithExternalResultsWithExecutionMode initialPrepared: move context
                 }
             }
             loadStatus! == 0 -> if {
+                # Admitting an owner extends the semantic types. The declarations
+                # and module identities belong to the unchanged input package.
+                prepared!.package -> interfaces.declarationIdentitiesAnalyzed(prepared!.modules) => declarations
                 9 + Int(loaded.words[8]) => cursor!
                 UInt64(0) => row!
                 row! < loaded.words[3] -> while {
@@ -245,7 +249,7 @@ public resolveWithExternalResultsWithExecutionMode initialPrepared: move context
                     loaded.words[cursor!] == 0 -> if {
                         [UInt64; ~] => payload!
                         0..<length -> each index { payload! -> push(loaded.words[cursor! + 2 + index]) }
-                        payload! -> generations.restore(prepared!, paths, identity, declarationFingerprint) => restored
+                        payload! -> generations.restoreWithDeclarations(prepared!, paths, identity, declarationFingerprint, declarations) => restored
                         # The owning restoration result is consumed on both paths;
                         # appendRestoredOwner rejects failed admission before mutation.
                         restored -> generations.appendRestoredOwner(prepared!, seeds!) => status

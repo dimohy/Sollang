@@ -1,6 +1,7 @@
 namespace sollang.compiler.semantic.semantic_generations
 
 import sollang.compiler.semantic.context as context
+import sollang.compiler.semantic.module_interfaces as interfaces
 import sollang.compiler.semantic.expression_type_ids as expressions
 import sollang.compiler.semantic.owner_call_facts as owners
 import sollang.compiler.semantic.owner_type_facts as ownerTypes
@@ -191,6 +192,11 @@ public capturePreparedWithDigests prepared: ref context.SemanticSnapshot, finalT
 # every generic target module must be in the exact namespace-group set; a
 # recomputed checksum cannot make an omitted dependency admissible.
 public restore words: ref [UInt64; ~], prepared: ref context.SemanticSnapshot, paths: ref [Text; ~], identity: CompilationIdentity, declarationFingerprint: [UInt8] -> owners.RestoredOwnerCalls {
+    prepared.package -> interfaces.declarationIdentitiesAnalyzed(prepared.modules) => declarations
+    words -> restoreWithDeclarations(prepared, paths, identity, declarationFingerprint, declarations)
+}
+
+public restoreWithDeclarations words: ref [UInt64; ~], prepared: ref context.SemanticSnapshot, paths: ref [Text; ~], identity: CompilationIdentity, declarationFingerprint: [UInt8], declarations: ref interfaces.DeclarationIdentityIndex -> owners.RestoredOwnerCalls {
     (words -> len) < 72 or (words -> len) > 16000000 or (declarationFingerprint -> len) != 32
         -> if { 10 -> owners.failedRestoration -> return }
     words[0] != 6002245308512486734 or words[1] != 1 or words[2] != UInt64(words -> len)
@@ -249,7 +255,7 @@ public restore words: ref [UInt64; ~], prepared: ref context.SemanticSnapshot, p
     payloadLength != contentLength - cursor! -> if { 10 -> owners.failedRestoration -> return }
     [UInt64; ~] => payload!
     0..<payloadLength -> each index { payload! -> push(words[cursor! + index]) }
-    payload! -> owners.restore(prepared.package, prepared.semantic) => restored
+    payload! -> owners.restoreWithDeclarations(prepared.package, prepared.semantic, declarations) => restored
     restored.status != 0 -> if { restored -> return }
     not (prepared -> included(exactModules!, restored.owner.sourceModule))
         -> if { 14 -> owners.failedRestoration -> return }

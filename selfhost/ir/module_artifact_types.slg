@@ -1187,12 +1187,16 @@ failedTypeRecipeRestoration status: Int -> RestoredTypeRecipes {
 # One transaction for a normal generation reader: no type arena is exposed
 # until exact field labels have also been connected to the current package.
 public restoreRecipes words: ref [UInt64; ~], package: ref analysis.PackageAnalysis, current: ref typeIds.SemanticTypeSet -> RestoredTypeRecipes {
+    package -> modules.identitiesAnalyzed => identities
+    package -> interfaces.declarationIdentitiesAnalyzed(identities) => declarations
+    words -> restoreRecipesWithDeclarations(package, current, declarations)
+}
+
+public restoreRecipesWithDeclarations words: ref [UInt64; ~], package: ref analysis.PackageAnalysis, current: ref typeIds.SemanticTypeSet, declarations: ref interfaces.DeclarationIdentityIndex -> RestoredTypeRecipes {
     words -> decodeRecipes => decoded
     decoded.status != 0 -> if { decoded.status -> failedTypeRecipeRestoration -> return }
     package -> captureTypeDetails(current) => currentDetails
     currentDetails.status != 0 -> if { currentDetails.status -> failedTypeRecipeRestoration -> return }
-    package -> modules.identitiesAnalyzed => identities
-    package -> interfaces.declarationIdentitiesAnalyzed(identities) => declarations
     decoded.types -> rebindWithDetails(decoded.details, decoded.declarations, declarations, current.types, currentDetails) => rebound
     rebound.status != 0 -> if { rebound.status -> failedTypeRecipeRestoration -> return }
     rebound -> materializeProductFields(package, current.fields, current.types) => fields
