@@ -1119,38 +1119,24 @@ legacyTypes recursive: ref expressionTypeIds.ExpressionTypeIdSet -> [expressionT
     projected!
 }
 
-# Typed-empty dictionaries have no value-expression child for their capacity.
-# Preserve the source capacity hint in the flat IR opcode so LLVM lowering does
-# not have to reinterpret a type child as an integer literal.
-collectionCapacityHint source: Text, node: ast.AstNode -> Int {
-    -1 => capacity!
-    0 => value!
-    false => afterSemicolon!
-    false => sawDigit!
-    false => validHint!
-    true => active!
-    UIntSize(0) => offset!
-    offset! < node.length and active! -> while {
-        source -> byte(node.start + offset!) => character
-        character == 59 -> if {
-            true => afterSemicolon!
-        } else {
-            afterSemicolon! and character >= 48 and character <= 57
-                -> if {
-                    value! * 10 + Int(character - 48) => value!
-                    true => sawDigit!
-                }
-            afterSemicolon! and not (character >= 48 and character <= 57) and character != '_' and character != 32 and character != 9 and character != 10 and character != 13 and character != 60 and character != 61
-                -> if {
-                    sawDigit! and (character == 126 or character == 125 or character == 93)
-                        -> if { true => validHint! }
-                    false => active!
-                }
-        }
-        offset! + 1 => offset!
-    }
-    validHint! -> if { value! => capacity! }
-    capacity!
+# Read the suffix immediately inside the literal's closing delimiter.
+# An element type or a nested value may have its own semicolon and extent.
+collectionCapacityHint source: Text, node: ast.AstNode, tokens: ref [syntax.SyntaxToken; ~], tokenStart: Int -> Int {
+    tokenStart + node.firstToken => first
+    tokens -> ast.previousSignificant(first + node.tokenCount, first) => closing
+    closing < first or (tokens[closing].kind != grammar.tokenIdRightBrace() and tokens[closing].kind != grammar.tokenIdRightBracket())
+        -> if { -1 -> return }
+    tokens -> ast.previousSignificant(closing, first) => number!
+    number! >= first and tokens[number!].kind == grammar.tokenIdTilde()
+        -> if { tokens -> ast.previousSignificant(number!, first) => number! }
+    number! < first or tokens[number!].kind != grammar.tokenIdNumber()
+        -> if { -1 -> return }
+    tokens -> ast.previousSignificant(number!, first) => separator!
+    separator! >= first and tokens[separator!].kind == grammar.tokenIdLessEqual()
+        -> if { tokens -> ast.previousSignificant(separator!, first) => separator! }
+    separator! < first or tokens[separator!].kind != grammar.tokenIdSemicolon()
+        -> if { -1 -> return }
+    source -> syntax.numericExtentTokenValue(tokens[number!])
 }
 
 lowerResolvedContextWithMode prepared: semanticContext.SemanticSnapshot, recursiveTypes: ref expressionTypeIds.ExpressionTypeIdSet, parallelFunctions: Bool, profileStopAfter: Int, profileSourceLimit: Int, profileFunctionLimit: Int -> [TypedIrNode; ~] {

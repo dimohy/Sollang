@@ -5073,8 +5073,11 @@ Container rules:
   next power of two at least `max(2 * entryCount, 4)`. An explicit empty
   capacity hint uses the same rule with `N` in place of `entryCount`, including
   `N = 0`; an empty dictionary without a hint retains zero capacity and null
-  storage. Capacity normalization and backing byte arithmetic use 64-bit
-  values: the valid `Int32` hint `2147483647` normalizes to `4294967296`
+  storage. Only a suffix after the complete value type supplies a hint.
+  For example, `{Int: [Int; 2]}` starts with zero buckets and
+  `{Int: [Int; 2]; 1_7~}` starts with 64. Capacity normalization and
+  backing byte arithmetic use 64-bit values. The valid `Int32` hint
+  `2147483647` normalizes to `4294967296`
   buckets, without wrapping or narrowing the source hint range. Initial
   entries use the dictionary's hash and probing rules to
   choose buckets, so spare capacity does not change lookup or insertion.
