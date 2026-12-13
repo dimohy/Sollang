@@ -13,9 +13,9 @@ if ([string]::IsNullOrWhiteSpace($Compiler)) { $Compiler = Join-Path $root 'src/
 $Compiler = (Resolve-Path -LiteralPath $Compiler).Path
 if ([string]::IsNullOrWhiteSpace($OutputDirectory)) { $OutputDirectory = Join-Path $root ('artifacts/scratch/socket-completion/w01-' + [guid]::NewGuid().ToString('N')) }
 $OutputDirectory = [IO.Path]::GetFullPath($OutputDirectory)
-[IO.Directory]::CreateDirectory($OutputDirectory) | Out-Null
 $paths = [ordered]@{
     compiler = $Compiler
+    expected = Join-Path $root 'scripts/probes/socket-completion/w01-create-capacity.stdout.txt'
     probe = Join-Path $root 'scripts/probes/socket-completion/w01-create-capacity.slg'
     contract = Join-Path $root 'scripts/contracts/socket-completion-reactor.json'
     contractSchema = Join-Path $root 'scripts/contracts/socket-completion-reactor.schema.json'
@@ -47,7 +47,13 @@ foreach ($entry in $paths.GetEnumerator()) {
 }
 $exe = Join-Path $OutputDirectory 'w01.exe'
 $ll = "$exe.ll"
-$expected = "duplicate=true,code=0,portsDistinct=true,returnedB=true,removedA=true,removedB=true`ncapacity=true,code=0,portsDistinct=true,returnedC=true,removedA=true,removedB=true`nw01=complete"
+$expected = [IO.File]::ReadAllText($paths.expected).Replace("`r`n", "`n") -creplace '\n\z', ''
+$schema = [IO.File]::ReadAllText($paths.resultSchema) | ConvertFrom-Json
+$passedRule = $schema.allOf | Where-Object { $_.if.properties.status.const -ceq 'passed' }
+if (-not [string]::Equals($expected, $passedRule.then.properties.stdout.const, [StringComparison]::Ordinal)) {
+    throw 'W01_EXPECTED_OUTPUT_MISMATCH'
+}
+[IO.Directory]::CreateDirectory($OutputDirectory) | Out-Null
 $failureIds = [Collections.Generic.List[string]]::new()
 $compileExit = -1
 $compileDiagnosticsClean = $false
@@ -72,8 +78,8 @@ try {
     if ($failureIds.Count -eq 0) {
         $native = Run $exe @() 'W01 native'
         $nativeExit = $native.ExitCode
-        $stdout = $native.Stdout.Replace("`r`n", "`n").TrimEnd()
-        if ($nativeExit -ne 0 -or -not [string]::IsNullOrWhiteSpace($native.Stderr) -or $stdout -cne $expected) { $failureIds.Add('W01_NATIVE_EXACT') }
+        $stdout = $native.Stdout.Replace("`r`n", "`n") -creplace '\n\z', ''
+        if ($nativeExit -ne 0 -or -not [string]::IsNullOrWhiteSpace($native.Stderr) -or -not [string]::Equals($stdout, $expected, [StringComparison]::Ordinal)) { $failureIds.Add('W01_NATIVE_EXACT') }
         $assembled = Run (Join-Path $root '.tools/llvm-22.1.8/bin/llvm-as.exe') @($ll, '-o', (Join-Path $OutputDirectory 'w01.bc')) 'W01 llvm-as'
         $llvmAsExit = $assembled.ExitCode
         if ($llvmAsExit -ne 0) { $failureIds.Add('W01_LLVM_AS') }

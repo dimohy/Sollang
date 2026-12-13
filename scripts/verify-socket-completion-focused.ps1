@@ -32,6 +32,7 @@ $x01StreamExpectedPath = Join-Path $root 'scripts/probes/socket-completion/x01-r
 $x02Source = Join-Path $root 'scripts/probes/socket-completion/x02-vacant-recycle-rejected.slg'
 $x02ExpectedPath = Join-Path $root 'scripts/probes/socket-completion/x02-vacant-recycle-rejected.stdout.txt'
 $w01Source = Join-Path $root 'scripts/probes/socket-completion/w01-create-capacity.slg'
+$w01Expected = Join-Path $root 'scripts/probes/socket-completion/w01-create-capacity.stdout.txt'
 $w01Verifier = Join-Path $root 'scripts/verify-socket-completion-w01.ps1'
 $w01ResultSchema = Join-Path $root 'scripts/contracts/socket-completion-w01-result.schema.json'
 $w04Source = Join-Path $root 'scripts/probes/socket-completion/w04-partial-send.slg'
@@ -100,7 +101,7 @@ $inputPaths = [ordered]@{
     x01Source = $x01Source; x01Expected = $x01ExpectedPath; x02Source = $x02Source; x02Expected = $x02ExpectedPath
     x01ReactorSource = $x01ReactorSource; x01ReactorExpected = $x01ReactorExpectedPath
     x01StreamSource = $x01StreamSource; x01StreamExpected = $x01StreamExpectedPath
-    w01Source = $w01Source; w01Verifier = $w01Verifier; w01ResultSchema = $w01ResultSchema
+    w01Source = $w01Source; w01Expected = $w01Expected; w01Verifier = $w01Verifier; w01ResultSchema = $w01ResultSchema
     w04Source = $w04Source; w04Expected = $w04Expected; w04Verifier = $w04Verifier; w04ResultSchema = $w04ResultSchema
     w05Source = $w05Source; w05Expected = $w05Expected; w05Verifier = $w05Verifier; w05ResultSchema = $w05ResultSchema
     w06Source = $w06Source; w06CancelExpected = $w06CancelExpected; w06CompletionExpected = $w06CompletionExpected
@@ -218,7 +219,8 @@ $w01ResultPath = Join-Path $w01Output 'result.json'
 $w01Result = if (Test-Path -LiteralPath $w01ResultPath -PathType Leaf) {
     [IO.File]::ReadAllText($w01ResultPath) | ConvertFrom-Json
 } else { $null }
-if ($w01Exit -ne 0 -or $null -eq $w01Result -or $w01Result.status -cne 'passed') { Add-Failure 'W01' }
+if ($w01Exit -ne 0 -or $null -eq $w01Result -or $w01Result.status -cne 'passed' -or
+    $w01Result.inputHashes.expected -cne $inputHashes.w01Expected) { Add-Failure 'W01' }
 $w01Llvm = Join-Path $w01Output 'w01.exe.ll'
 $w01Exe = Join-Path $w01Output 'w01.exe'
 $probeResults.Add([ordered]@{
