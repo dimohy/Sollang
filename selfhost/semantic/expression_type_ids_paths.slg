@@ -850,7 +850,7 @@ synchronizeExpressionSourceIndex expressions: ref [ExpressionTypeId; ~], sourceC
     }
 }
 
-resolvePaths prepared: semanticContext.SemanticSnapshot, types: mut [typeIds.SemanticType; ~], references: ref [typeIds.TypeReference; ~], sourceReferences: ref TypeReferenceIndex, referenceIndexByTypeAst: ref [Int; ~], argumentBindings: ref [semanticContext.CallArgumentBinding; ~], fields: mut [typeIds.NominalField; ~], expressions: mut [ExpressionTypeId; ~], expressionIndexByAst: mut [Int; ~], flowTargetTokenByAst: [Int], productSources: [Int], productAsts: [Int], streamRoleTypeBySymbol: mut [Int; ~], patternBindingTypeBySymbol: mut [Int; ~], expectedContextByAst: mut [Int; ~], callbackArgumentIndex: ref CallArgumentBindingIndex -> Unit {
+resolvePaths prepared: semanticContext.SemanticSnapshot, types: mut [typeIds.SemanticType; ~], references: ref [typeIds.TypeReference; ~], sourceReferences: ref TypeReferenceIndex, referenceIndexByTypeAst: ref [Int; ~], argumentBindings: ref [semanticContext.CallArgumentBinding; ~], fields: mut [typeIds.NominalField; ~], expressions: mut [ExpressionTypeId; ~], expressionIndexByAst: mut [Int; ~], flowTargetTokenByAst: [Int], productSources: [Int], productAsts: [Int], streamRoleTypeBySymbol: mut [Int; ~], patternBindingTypeBySymbol: mut [Int; ~], expectedContextByAst: mut [Int; ~], callbackArgumentIndex: ref CallArgumentBindingIndex, contextualRecords: ref ContextualRecordIndex, declaredReturns: ref [Int; ~] -> Unit {
     prepared.package -> semanticContext.indexMutableBindingOwners => mutableOwners
     prepared.package -> indexResolvedNameReferences => nameReferences
     prepared.package -> semanticContext.indexBindingValueAsts => bindingValues
@@ -1065,7 +1065,6 @@ resolvePaths prepared: semanticContext.SemanticSnapshot, types: mut [typeIds.Sem
     # intrinsic results from that source before selecting a branch's final
     # expression; an intrinsic argument is not the flow's result.
     prepared.package -> semanticContext.indexFlowSourcesByAst => flowSourceByAst
-    prepared.package -> indexContextualRecords => contextualRecords
     # A concrete nominal parameter owns an unqualified record argument's
     # field labels before ordinary name lookup and IR lowering run.
     argumentBindings -> each binding {
@@ -2425,13 +2424,13 @@ resolvePaths prepared: semanticContext.SemanticSnapshot, types: mut [typeIds.Sem
             }
         prepared -> resolvePatternPayloadTypes(types, expressions, expressionIndexByAst, patternBindingTypeBySymbol, contextualRecords.firstChild, contextualRecords.nextChild, nameReferences) => patternTypesChanged
         patternTypesChanged -> if { true => pathChanged! }
-        resolveDeclaredNumericReturnLiterals(prepared, types, references, expressions, expressionIndexByAst) => returnLiteralsChanged
+        resolveDeclaredNumericReturnLiterals(prepared, types, declaredReturns, expressions, expressionIndexByAst) => returnLiteralsChanged
         returnLiteralsChanged -> if { true => pathChanged! }
         prepared.package -> resolveWhenResultTypes(expressions, expressionIndexByAst, contextualRecords, continuationByAst, types -> typeIds.builtinTypeId(0)) => whenResultsChanged
         whenResultsChanged -> if { true => pathChanged! }
         resolveMutableRebindNumericTypes(prepared, types, mutableOwners, bindingValues, expressions, expressionIndexByAst, contextualRecords, expectedContextByAst) => mutableRebindChanged
-        resolveArrayNumericValueContexts(prepared, types, references, expressions, expressionIndexByAst, contextualRecords, expectedContextByAst) => arrayNumericChanged
-        resolveContextualNumericLiteralTypesWithExpectedContext(prepared, types, expressions, expressionIndexByAst, expectedContextByAst) => contextualNumericChanged
+        resolveArrayNumericValueContexts(prepared, types, references, expressions, expressionIndexByAst, contextualRecords, expectedContextByAst, declaredReturns) => arrayNumericChanged
+        resolveContextualNumericLiteralTypesWithExpectedContext(prepared, types, expressions, expressionIndexByAst, expectedContextByAst, contextualRecords) => contextualNumericChanged
         resolveMissingUnaryExpressionTypes(prepared, types, expressions, expressionIndexByAst) => unaryResultChanged
         resolveArithmeticExpressionTypes(prepared, types, expressions, expressionIndexByAst) => arithmeticResultChanged
         mutableRebindChanged or arrayNumericChanged or contextualNumericChanged or unaryResultChanged or arithmeticResultChanged
