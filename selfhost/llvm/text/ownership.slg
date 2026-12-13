@@ -3278,7 +3278,7 @@ emitSemanticDropHelpers active: [Int; ~], context: ref emitterContext.EmitContex
                 }
                 dropType.kind == 13 -> if {
                     (dropType.first >= 0 and context.typeTraits[dropType.first] % 2 == 1)
-                        or (dropType.second >= 0 and context.typeTraits[dropType.second] % 2 == 1)
+                        or (dropType.second -> storedValueNeedsDrop(context, state))
                         -> if {
                             dropTypeIndex! -> boundedDictionaryLayoutForType(context) => boundedLayout
                             "  %storage_owner = alloca " -> print
@@ -3312,16 +3312,14 @@ emitSemanticDropHelpers active: [Int; ~], context: ref emitterContext.EmitContex
                                     dropType.first -> writeSemanticTypeId(context, state)
                                     " %key)" -> println
                                 }
-                            dropType.second >= 0 and context.typeTraits[dropType.second] % 2 == 1
+                            dropType.second -> storedValueNeedsDrop(context, state)
                                 -> if {
                                     emitBoundedDictionaryEntryPointer("bounded_drop_value", "%bounded_drop_storage", "%index", boundedLayout.valueOffset, boundedLayout)
                                     "  %item_value = load " -> print
-                                    dropType.second -> writeSemanticTypeId(context, state)
+                                    dropType.second -> writeAggregateFieldTypeId(context, state)
                                     ", ptr %bounded_drop_value_ptr, align " -> print
                                     boundedLayout.valueAlign -> writeDecimalLine
-                                    "  call void @sollang_drop_t$(dropType.second)(" -> print
-                                    dropType.second -> writeSemanticTypeId(context, state)
-                                    " %item_value)" -> println
+                                    dropType.second -> emitStoredValueDrop("item_value", context, state)
                                 }
                             "  br label %continue" -> println
                             "continue:" -> println
@@ -3522,36 +3520,43 @@ emitSemanticDropHelpers active: [Int; ~], context: ref emitterContext.EmitContex
         dropTypeIndex! + 1 => dropTypeIndex!
     }
 }
-# Destruction of a stored enum payload includes its fixed descriptor backing.
-# Inline fixed-array drop glue only destroys elements and cannot free that carrier.
-emitStoredEnumPayloadDrop typeId: Int, name: Text, context: ref emitterContext.EmitContext, state: ref CoreEmitterState -> Unit uses Console {
-    typeId >= 0 -> if {
-        context.types[typeId] => payloadType
-        payloadType.kind == 4 -> if {
-            "  %$(name) = load %sollang.int_slice, ptr %payload, align 8" -> println
-            "  %$(name)_data = extractvalue %sollang.int_slice %$(name), 0" -> println
-            context.typeTraits[typeId] % 2 == 1 -> if {
-                "  %$(name)_elements = load " -> print
-                typeId -> writeSemanticTypeId(context, state)
-                ", ptr %$(name)_data, align " -> print
-                context.typeAligns[typeId] -> writeDecimalLine
-                "  call void @sollang_drop_t$(typeId)(" -> print
-                typeId -> writeSemanticTypeId(context, state)
-                " %$(name)_elements)" -> println
-            }
-            "  call void @sollang_free(ptr %$(name)_data)" -> println
-        } else {
-            context.typeTraits[typeId] % 2 == 1 -> if {
-                "  %$(name) = load " -> print
-                typeId -> writeSemanticTypeId(context, state)
-                ", ptr %payload, align " -> print
-                context.typeAligns[typeId] -> writeDecimalLine
-                "  call void @sollang_drop_t$(typeId)(" -> print
-                typeId -> writeSemanticTypeId(context, state)
-                " %$(name))" -> println
-            }
+# Stored fixed arrays own a slice backing allocation even for scalar elements.
+# The inline array helper only destroys elements, so release the backing last.
+storedValueNeedsDrop typeId: Int, context: ref emitterContext.EmitContext, state: ref CoreEmitterState -> Bool {
+    typeId >= 0 and (context.types[typeId].kind == 4 or (typeId -> semanticTypeOwns(context, state)))
+}
+
+emitStoredValueDrop typeId: Int, name: Text, context: ref emitterContext.EmitContext, state: ref CoreEmitterState -> Unit uses Console {
+    context.types[typeId].kind == 4 -> if {
+        "  %$(name)_data = extractvalue %sollang.int_slice %$(name), 0" -> println
+        typeId -> semanticTypeOwns(context, state) -> if {
+            "  %$(name)_elements = load " -> print
+            typeId -> writeSemanticTypeId(context, state)
+            ", ptr %$(name)_data, align " -> print
+            context.typeAligns[typeId] -> writeDecimalLine
+            "  call void @sollang_drop_t$(typeId)(" -> print
+            typeId -> writeSemanticTypeId(context, state)
+            " %$(name)_elements)" -> println
         }
+        "  call void @sollang_free(ptr %$(name)_data)" -> println
+    } else {
+        "  call void @sollang_drop_t$(typeId)(" -> print
+        typeId -> writeSemanticTypeId(context, state)
+        " %$(name))" -> println
     }
+}
+
+emitStoredEnumPayloadDrop typeId: Int, name: Text, context: ref emitterContext.EmitContext, state: ref CoreEmitterState -> Unit uses Console {
+    typeId -> storedValueNeedsDrop(context, state)
+        -> if {
+            "  %$(name) = load " -> print
+            typeId -> writeAggregateFieldTypeId(context, state)
+            ", ptr %payload, align " -> print
+            context.types[typeId].kind == 4 -> if { "8" -> println } else {
+                context.typeAligns[typeId] -> writeDecimalLine
+            }
+            typeId -> emitStoredValueDrop(name, context, state)
+        }
 }
 
 emitEnumPayloadDrop request: EnumPayloadDropRequest, context: ref emitterContext.EmitContext, state: ref CoreEmitterState -> Unit uses Console, Process {

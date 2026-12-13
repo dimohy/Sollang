@@ -2974,22 +2974,16 @@ emitBoundedDictionaryPut request: WhileValueRequest, context: ref emitterContext
             " %$(prefix)_query)" -> println
         }
     putNode.opcode == -303 -> if {
-        valueTypeId -> semanticTypeOwns(context, state)
-            -> if {
-                "  call void @sollang_drop_t$(valueTypeId)(" -> print
-                valueTypeId -> writeAggregateFieldTypeId(context, state)
-                " %$(prefix)_new_value)" -> println
-            }
+        valueTypeId -> storedValueNeedsDrop(context, state)
+            -> if { valueTypeId -> emitStoredValueDrop("$(prefix)_new_value", context, state) }
     } else {
         "$(prefix)_update_value" -> emitBoundedDictionaryEntryPointer("%$(prefix)_storage", "%$(prefix)_slot", layout.valueOffset, layout)
-        valueTypeId -> semanticTypeOwns(context, state)
+        valueTypeId -> storedValueNeedsDrop(context, state)
             -> if {
                 "  %$(prefix)_old_value = load " -> print
                 valueTypeId -> writeAggregateFieldTypeId(context, state)
                 ", ptr %$(prefix)_update_value_ptr, align $(layout.valueAlign)" -> println
-                "  call void @sollang_drop_t$(valueTypeId)(" -> print
-                valueTypeId -> writeAggregateFieldTypeId(context, state)
-                " %$(prefix)_old_value)" -> println
+                valueTypeId -> emitStoredValueDrop("$(prefix)_old_value", context, state)
             }
         "  store " -> print
         valueTypeId -> writeAggregateFieldTypeId(context, state)
