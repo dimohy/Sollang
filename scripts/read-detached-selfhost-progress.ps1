@@ -71,9 +71,9 @@ if ($verificationName -eq 'c341finalselfhost') {
     if ($logText -match '(?im)^\[C341 final selfhost\] PASS selfhost 20/20 production 3/3 ') { $focusedRouteCompleted = 23 }
     $current = $focusedRouteCompleted
 } elseif ($verificationName -eq 'c394finalcandidate') {
-    if ($logText -match '(?im)^Contextual integer literals: metadata helpers PASS 17/17 .* lexical bounds PASS 62/62') { $focusedRouteCompleted += 2 }
-    $focusedRouteCompleted += [regex]::Matches($logText, '(?im)^\[native exact batch \d+/2\] PASS ').Count
-    if ($logText -match '(?im)^\[C394 final candidate\] PASS contextual 17/17; lexical 62/62; expression 2/2; diagnostic 1/1;') { $focusedRouteCompleted = 4 }
+    if ($logText -match '(?im)^Contextual integer literals: metadata helpers PASS 20/20 .* lexical bounds PASS 62/62') { $focusedRouteCompleted += 2 }
+    if ($logText -match '(?im)^\[native exact batch\] PASS c394-final windows 2 fixtures\.') { $focusedRouteCompleted++ }
+    if ($logText -match '(?im)^\[C394 final candidate\] PASS contextual 20/20; lexical 62/62; expression 2/2; diagnostics 2/2;') { $focusedRouteCompleted = 4 }
     $focusedRouteCompleted = [math]::Min(4, $focusedRouteCompleted)
     $current = $focusedRouteCompleted
 } elseif ($verificationName -eq "selfhostdeferredtextstorage") {

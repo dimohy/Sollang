@@ -56,7 +56,7 @@ $contractPath = RepoPath 'scripts/contracts/c394-final-candidate.json'
 $schemaPath = RepoPath 'scripts/contracts/c394-final-candidate-result.schema.json'
 $contract = [IO.File]::ReadAllText($contractPath) | ConvertFrom-Json
 if ($contract.schemaVersion -ne 1 -or $contract.defectId -cne 'C2026-09-12-394' -or
-    $contract.contextualAssertionGroups -ne 17 -or $contract.lexicalPredicateCases -ne 62 -or
+    $contract.contextualAssertionGroups -ne 20 -or $contract.lexicalPredicateCases -ne 62 -or
     @($contract.expressionFixtures).Count -ne 2) {
     throw 'C394 final-candidate contract shape mismatch'
 }
@@ -111,7 +111,7 @@ $contextOutput = Join-Path $output 'contextual'
 $expressionOutput = Join-Path $output 'expression'
 $expressionLabel = 'c394-final'
 $expressionResultPath = Join-Path $expressionOutput "$expressionLabel-batch-results.json"
-$contextBundle = [ordered]@{ completed = 0; total = 17; result = $null }
+$contextBundle = [ordered]@{ completed = 0; total = $contract.contextualAssertionGroups; result = $null }
 $lexicalBundle = [ordered]@{ completed = 0; total = 62 }
 $expressionBundle = [ordered]@{ completed = 0; total = 2; result = $null }
 $diagnosticBundle = [ordered]@{ completed = 0; total = 1; exitCode = $null; llvmProduced = $null }
@@ -126,17 +126,18 @@ try {
     if ($LASTEXITCODE -ne 0) { throw "C394 contextual verifier failed: $($contextTranscript -join "`n")" }
     $contextResultPath = Join-Path $contextOutput 'result.json'
     $contextResult = [IO.File]::ReadAllText($contextResultPath) | ConvertFrom-Json
-    if ($contextResult.status -cne 'passed' -or $contextResult.completed -ne 17 -or $contextResult.total -ne 17 -or
+    if ($contextResult.status -cne 'passed' -or $contextResult.completed -ne $contract.contextualAssertionGroups -or $contextResult.total -ne $contract.contextualAssertionGroups -or
         $contextResult.signedAndRangeDiagnostics.completed -ne 62 -or
         $contextResult.signedAndRangeDiagnostics.total -ne 62 -or
         $contextResult.compilerSha256 -cne $ExpectedCandidateSha256 -or
         $contextResult.nativeCandidateTopology.candidateUnsealedNodeCount -ne 0) {
-        throw 'C394 contextual 17/17 or lexical 62/62 same-candidate invariant failed'
+        throw 'C394 contextual 20/20 or lexical 62/62 same-candidate invariant failed'
     }
-    $contextBundle.completed = 17
+    $contextBundle.completed = $contextResult.completed
     $contextBundle.result = $contextResultPath
     $lexicalBundle.completed = 62
 
+    Write-Host $contextTranscript[0]
     $phase = 'EXPRESSION'
     & $inputs.expressionVerifier -Compiler $candidate -Label $expressionLabel -Platform windows `
         -LlvmRoot (RepoPath '.tools/llvm-22.1.8') -StdlibRoot (RepoPath 'stdlib') `
@@ -202,4 +203,4 @@ if (-not ((Get-Content -LiteralPath $resultPath -Raw) | Test-Json -SchemaFile $s
     throw "C394 result schema failure: $resultPath"
 }
 if ($record.status -ne 'passed') { throw "C394 failed: $($failureIds -join ', '); result=$resultPath" }
-Write-Host "[C394 final candidate] PASS contextual 17/17; lexical 62/62; expression 2/2; diagnostics 2/2; result=$resultPath"
+Write-Host "[C394 final candidate] PASS contextual 20/20; lexical 62/62; expression 2/2; diagnostics 2/2; result=$resultPath"
