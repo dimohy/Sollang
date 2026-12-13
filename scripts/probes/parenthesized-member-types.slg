@@ -1,0 +1,26 @@
+import sollang.compiler.semantic.expression_type_ids as expressionTypes
+import sollang.probes.profile_sources as profileSources
+import sys.process as process
+
+# Count only the field projections of the entry module. A qualified function
+# name can have its own member node with the same start as the enclosing call.
+main {
+    profileSources.prepare() -> expressionTypes.resolveCallContext => resolved
+    resolved.prepared.standardLibrarySourceCount => entry
+    resolved.prepared.package.ranges[entry] => range
+    resolved.types.expressions -> each expression {
+        expression.sourceModule == entry -> if {
+            resolved.prepared.package.nodes[range.astStart + expression.astNode] => node
+            node.kind == 36 and node.length >= 10 -> if {
+                node.start + node.length - 10 => suffix
+                (resolved.prepared.package.sources[entry] -> slice(suffix, UIntSize(10))) == ".operation"
+                    -> if {
+                        expression.typeId < 0 or expression.typeId >= (resolved.types.types -> len)
+                            -> if { process.exit(1) }
+                        resolved.types.types[expression.typeId] => target
+                        "operation status=$(expression.status) kind=$(target.kind) origin=$(target.origin) symbol=$(target.symbol)" -> println
+                    }
+            }
+        }
+    }
+}
