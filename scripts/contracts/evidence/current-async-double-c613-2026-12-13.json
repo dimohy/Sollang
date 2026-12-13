@@ -1,0 +1,117 @@
+{
+  "schemaVersion": 1,
+  "status": "passed",
+  "base": "b374e5f393a18dae09351ff57e84c45e2a708713",
+  "observedAtUtc": "2026-12-13T12:15:35.791177+00:00",
+  "sources": [
+    {
+      "path": "examples/regression/expected/236-generic-async-results.common.llvm.regex-counts.txt",
+      "sha256": "6B9E40888B87BC065FBB5257042A5313D83A4B19264C6310AC27DC7C3E11266F"
+    }
+  ],
+  "completed": 4,
+  "passed": 4,
+  "total": 4,
+  "steps": [
+    {
+      "id": "windows-managed",
+      "status": "complete",
+      "record": {
+        "path": "artifacts/scratch/f52-windows-managed/result.json",
+        "sha256": "71983CF8BCEC42C15C5AB0458D569FF492E4208CE21D4398F2C79DCB171D0B13"
+      },
+      "llvmSha256": "7831C4A0FE9C3974598A62280C833095BDA9183759E040D86B267CF2C49BB0CA",
+      "compileAndLinkSeconds": 2.17739,
+      "runSeconds": 0.00402,
+      "negativeControls": 4
+    },
+    {
+      "id": "linux-managed",
+      "status": "complete",
+      "record": {
+        "path": "artifacts/scratch/f52-linux-managed/result.json",
+        "sha256": "961A294B1D408D2D836F123D610D0C6142422630F3B3B620D238C73CAA0A1D7C"
+      },
+      "llvmSha256": "E2E04B5EBC8C2396FDC3ED14EE3A8451ED7E0CE5994692318D2ADA784B07E807",
+      "compileAndLinkSeconds": 3.06831,
+      "runSeconds": 0.10227,
+      "negativeControls": 4
+    },
+    {
+      "id": "windows-native",
+      "status": "complete",
+      "record": {
+        "path": "artifacts/scratch/f52-windows-native/result.json",
+        "sha256": "8AAA49B9AB48EEB24CDB7DE26780FA5B3A0D661A91A3824ECD05F82D6F8D7210"
+      },
+      "llvmSha256": "DA789A635C49F82BCD7745E90F5A6811976DEF7E895BAFE564187CB5F417215F",
+      "compileAndLinkSeconds": 10.62665,
+      "runSeconds": 0.0046,
+      "negativeControls": 5
+    },
+    {
+      "id": "linux-native",
+      "status": "complete",
+      "record": {
+        "path": "artifacts/scratch/f52-linux-native/result.json",
+        "sha256": "A2D21774330028C6552E029D9FBB244DF27C4C33634FD2279EAC5E226C16A0B2"
+      },
+      "llvmSha256": "2A3A5C6745CBA10673AF8260725959659B51CD9D3AB26D8A1DCBE306F7E4569C",
+      "compileAndLinkSeconds": 10.5216,
+      "runSeconds": 0.09073,
+      "negativeControls": 5
+    }
+  ],
+  "defect": "C2026-10-19-613",
+  "scope": "Original 236 generic async task results on Windows x64 and Linux x64 (WSL Ubuntu), one direct program per compiler and target. Both pairs passed ExampleTests --compare-results, llvm-as -disable-output and verify-llvm-direct-call-closure.ps1. Timings include process startup and WSL for Linux execution.",
+  "managedFirst": {
+    "path": "artifacts/scratch/f52-236-managed/result.json",
+    "sha256": "8363A3F067D503AA05722ABA6421603D4749B4A01B1F21C9D33A85D9B1BC2C9E"
+  },
+  "nativeBefore": {
+    "path": "artifacts/scratch/f52-236-native/result.json",
+    "sha256": "9DB61FA1DB93E9DC9FC71101AFBD5AD5FCEA1334618C396F0E178D0F80D3E9B0"
+  },
+  "runner": {
+    "path": "artifacts/scratch/f31-runner/bin/Sollang.ExampleTests/release/Sollang.ExampleTests.dll",
+    "sha256": "31C6635A67CFCC66182D4CE325737E229D40C0DED5F492008F93E5BA7E12F3D2"
+  },
+  "sourceComparison": [
+    {
+      "path": "src/Sollang.Compiler/CodeGen/LlvmEmitter.Async.cs",
+      "sha256": "A899476FC8270365D34CF8D1F65BD2A02E9B31B3480ACCB5D802A401E12A5B24"
+    },
+    {
+      "path": "selfhost/llvm/text/functions.slg",
+      "sha256": "022DCC5BE6663C865076E0FC7EDF1777B45AA7C7C4BB37F8BA645E7F6B60888E"
+    },
+    {
+      "path": "tests/Sollang.ExampleTests/LlvmAssertions.cs",
+      "sha256": "37AEDFDD2D728FC385864A2CC049F058A8B4528F8362D0EE5CD7DB5CC3B60850"
+    }
+  ],
+  "finding": "EmitAsyncWorkerCompletion passes the declared ReturnType into EmitFunctionArgumentExpression before StoreAsyncResult. emitAsyncFunctionCompletion writes the logical function type to the task result field and returns i1 readiness. The example checks only >3.0 and the old managed rule only required store double. Both can accept a wrong value such as 4.0. The shared rule requires 3.5 in the worker itself and follows the frozen SSA value into the result store when present.",
+  "mutation": {
+    "command": "--verify-common-llvm <managed LLVM with 0x400C000000000000 changed only inside ratio_async_worker to 0x4010000000000000> 236-generic-async-results windows-x64 <new.json>",
+    "before": {
+      "path": "artifacts/scratch/f52-controls/managed-before.json",
+      "sha256": "FF6428CFA4576F5D70497689BE8FA659AA164E829D430D74D753DC64E8A02433"
+    },
+    "after": {
+      "path": "artifacts/scratch/f52-controls/managed-after.json",
+      "sha256": "967D03EC910E691F1B6CE02EFD608955E745D10B147CB4895199F928E5577887"
+    },
+    "excluded": "An exploratory --verify-common-llvm with native input rejected the unrelated managed collection spelling. Native checks use the SLG family selected by ExampleTests.",
+    "rejected": 18,
+    "controls": "On all four real outputs individually change the double constant to 4.0, change the store to float, replace the result pointer by %other_address, or insert a closing brace before the store. Also replace the stored SSA operand on both SLG outputs. Each change removed the single shared regex match."
+  },
+  "commands": [
+    "dotnet artifacts/scratch/f31-runner/bin/Sollang.ExampleTests/release/Sollang.ExampleTests.dll --skip-bootstrap --jobs 1 --compiler-jobs 4 --exact 236-generic-async-results --output-directory artifacts/scratch/f52-windows-managed --compiler artifacts/scratch/f45-managed-build/compiler/Sollang.Compiler.dll --target windows-x64",
+    "dotnet artifacts/scratch/f31-runner/bin/Sollang.ExampleTests/release/Sollang.ExampleTests.dll --skip-bootstrap --jobs 1 --compiler-jobs 4 --exact 236-generic-async-results --output-directory artifacts/scratch/f52-linux-managed --compiler artifacts/scratch/f45-managed-build/compiler/Sollang.Compiler.dll --target linux-x64",
+    "dotnet artifacts/scratch/f31-runner/bin/Sollang.ExampleTests/release/Sollang.ExampleTests.dll --skip-bootstrap --jobs 1 --compiler-jobs 4 --exact 236-generic-async-results --output-directory artifacts/scratch/f52-windows-native --compiler artifacts/f14d/compiler.exe --target windows-x64",
+    "dotnet artifacts/scratch/f31-runner/bin/Sollang.ExampleTests/release/Sollang.ExampleTests.dll --skip-bootstrap --jobs 1 --compiler-jobs 4 --exact 236-generic-async-results --output-directory artifacts/scratch/f52-linux-native --compiler artifacts/f14d/compiler.exe --target linux-x64"
+  ],
+  "limits": "Current managed and retained f14d native compiler. This checks the original direct fixture and producer-specific assertions. It does not reconstruct private historical variants, prove all current compiler source changes, or qualify a whole suite or any bootstrap stage.",
+  "claimsDefectPromotion": false,
+  "additionalSweepPermitted": false
+}
