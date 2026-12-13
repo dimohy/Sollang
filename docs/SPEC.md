@@ -694,6 +694,10 @@ Notes:
   cannot be transferred into another owning container through that binding or
   an owned field projection. Extract an owner with `take` before transferring
   it; copyable fixed-storage values keep their ordinary value-copy behavior.
+- An unnamed array produced for `each` stays alive across all iterations,
+  including `continue`. The loop releases it once on exhaustion (including
+  an empty input), `break`, or an early return from the body. Named array
+  owners retain their enclosing lifetime.
 - The complete expression immediately before `-> each` determines the role's
   element type. In `receiver -> make(argument) -> each item { ... }`, `item`
   has the element type of `make`'s result; neither the receiver nor an
