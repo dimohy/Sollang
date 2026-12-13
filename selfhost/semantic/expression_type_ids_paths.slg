@@ -850,6 +850,84 @@ synchronizeExpressionSourceIndex expressions: ref [ExpressionTypeId; ~], sourceC
     }
 }
 
+# Flow names and selected declarations belong to this prepared call table.
+# Only receiver and result types can change during path refinement.
+struct ArenaFlow {
+    sourceModule: Int
+    astNode: Int
+    globalAst: Int
+    sourceAst: Int
+    rawArena: Bool
+    resultSymbol: Int
+}
+
+indexArenaFlows prepared: ref semanticContext.SemanticSnapshot, targets: [Int], sources: ref [Int; ~] -> [ArenaFlow; ~] {
+    [ArenaFlow; ~] => flows!
+    0..<(prepared.package.ranges -> len) -> each sourceModule {
+        prepared.package.ranges[sourceModule] => range
+        prepared.package.sources[sourceModule] -> slice(UIntSize(0), prepared.package.sources[sourceModule] -> len) => source
+        0..<range.astCount -> each astNode {
+            range.astStart + astNode => globalAst
+            prepared.package.nodes[globalAst].kind != 10 or targets[globalAst] < 0 or sources[globalAst] < 0
+                -> if { continue }
+            prepared.package.tokens[range.tokenStart + targets[globalAst]] => token
+            source -> slice(token.span.start, token.span.length) => name
+            name -> calls.rawArenaIntrinsic => signature
+            signature.operation <= 0 and name != "materialize"
+                -> if { continue }
+            prepared.callIndexByAst[globalAst] => callIndex
+            callIndex >= 0 -> if {
+                prepared.calls[callIndex] => selected
+                selected.status == 0 and selected.targetSourceModule >= 0 and selected.functionSymbol >= 0
+                    -> if { continue }
+            }
+            flows! -> push(ArenaFlow {
+                sourceModule: sourceModule
+                astNode: astNode
+                globalAst: globalAst
+                sourceAst: sources[globalAst]
+                rawArena: signature.operation > 0
+                resultSymbol: name == "materialize" -> if { 1 } else { signature.resultSymbol }
+            })
+        }
+    }
+    flows!
+}
+
+resolveArenaFlows flows: ref [ArenaFlow; ~], types: ref [typeIds.SemanticType; ~], expressions: mut [ExpressionTypeId; ~], expressionIndexByAst: mut [Int; ~] -> Bool {
+    false => changed!
+    flows -> each flow {
+        expressionIndexByAst[flow.sourceAst] => sourceIndex
+        sourceIndex < 0 -> if { continue }
+        expressions[sourceIndex] => source
+        source.status != 0 or source.typeId < 0 or source.typeId >= (types -> len)
+            -> if { continue }
+        flow.rawArena -> if { types -> typeIds.materializedReadTypeId(source.typeId) } else { source.typeId } => receiverId
+        receiverId < 0 or receiverId >= (types -> len)
+            -> if { continue }
+        types[receiverId] => receiver
+        flow.rawArena -> if { 15 } else { 1 } => expectedReceiver
+        receiver.kind != 1 or receiver.origin != 1 or receiver.symbol != expectedReceiver
+            -> if { continue }
+
+        types -> typeIds.builtinTypeId(flow.resultSymbol) => resultType
+        expressionIndexByAst[flow.globalAst] => resultIndex
+        ExpressionTypeId { sourceModule: flow.sourceModule, astNode: flow.astNode, typeId: resultType, status: 0 } => result
+        resultIndex < 0 -> if {
+            expressions -> len => expressionIndexByAst[flow.globalAst]
+            expressions -> push(result)
+            true => changed!
+        } else {
+            flow.rawArena and (expressions[resultIndex].typeId != resultType or expressions[resultIndex].status != 0)
+                -> if {
+                    result => expressions[resultIndex]
+                    true => changed!
+                }
+        }
+    }
+    changed!
+}
+
 resolvePaths prepared: semanticContext.SemanticSnapshot, types: mut [typeIds.SemanticType; ~], references: ref [typeIds.TypeReference; ~], sourceReferences: ref TypeReferenceIndex, referenceIndexByTypeAst: ref [Int; ~], argumentBindings: ref [semanticContext.CallArgumentBinding; ~], fields: mut [typeIds.NominalField; ~], expressions: mut [ExpressionTypeId; ~], expressionIndexByAst: mut [Int; ~], flowTargetTokenByAst: [Int], productSources: [Int], productAsts: [Int], streamRoleTypeBySymbol: mut [Int; ~], patternBindingTypeBySymbol: mut [Int; ~], expectedContextByAst: mut [Int; ~], callbackArgumentIndex: ref CallArgumentBindingIndex, contextualRecords: ref ContextualRecordIndex, declaredReturns: ref [Int; ~] -> Unit {
     prepared.package -> semanticContext.indexMutableBindingOwners => mutableOwners
     prepared.package -> indexResolvedNameReferences => nameReferences
@@ -1083,6 +1161,7 @@ resolvePaths prepared: semanticContext.SemanticSnapshot, types: mut [typeIds.Sem
     # intrinsic results from that source before selecting a branch's final
     # expression; an intrinsic argument is not the flow's result.
     prepared.package -> semanticContext.indexFlowSourcesByAst => flowSourceByAst
+    prepared -> indexArenaFlows(flowTargetTokenByAst, flowSourceByAst) => arenaFlows
     # A concrete nominal parameter owns an unqualified record argument's
     # field labels before ordinary name lookup and IR lowering run.
     argumentBindings -> each binding {
@@ -1158,87 +1237,8 @@ resolvePaths prepared: semanticContext.SemanticSnapshot, types: mut [typeIds.Sem
         synchronizeFieldIndex(types, fields, firstFieldByOwnerType!, lastFieldByOwnerType!, nextFieldByField!, true)
         resolveContextualRecordTypes(prepared, types, fields, expressions, expressionIndexByAst, flowSourceByAst, contextualRecords, firstFieldByOwnerType!, nextFieldByField!, bindingValues, mutableOwners, references, expectedContextByAst)
             -> if { true => pathChanged! }
-        0 => intrinsicSource!
-        intrinsicSource! < (prepared.package.ranges -> len)
-            -> while {
-                prepared.package.ranges[intrinsicSource!] => intrinsicRange
-                prepared.package.sources[intrinsicSource!] -> len => intrinsicSourceLength
-                prepared.package.sources[intrinsicSource!] -> slice(UIntSize(0), intrinsicSourceLength)
-                    => intrinsicSourceText
-                0 => intrinsicAst!
-                intrinsicAst! < intrinsicRange.astCount
-                    -> while {
-                        intrinsicRange.astStart + intrinsicAst! => intrinsicGlobal
-                        prepared.package.nodes[intrinsicGlobal] => intrinsicFlow
-                        flowTargetTokenByAst[intrinsicGlobal] => intrinsicTarget
-                        flowSourceByAst[intrinsicGlobal] => intrinsicSourceGlobal
-                        intrinsicFlow.kind == 10 and intrinsicTarget >= 0
-                            and intrinsicSourceGlobal >= 0
-                            -> if {
-                                prepared.package.tokens[intrinsicRange.tokenStart + intrinsicTarget] => targetToken
-                                intrinsicSourceText -> slice(targetToken.span.start, targetToken.span.length) => intrinsicName
-                                intrinsicName -> calls.rawArenaIntrinsic => arenaSignature
-                                intrinsicName == "materialize" or arenaSignature.operation > 0
-                                    -> if {
-                                        expressionIndexByAst[intrinsicSourceGlobal] => sourceExpressionIndex
-                                        sourceExpressionIndex >= 0 -> if {
-                                            expressions[sourceExpressionIndex] => sourceExpression
-                                            sourceExpression.status == 0
-                                                and sourceExpression.typeId >= 0
-                                                and sourceExpression.typeId < (types -> len)
-                                                -> if {
-                                                    sourceExpression.typeId => sourceTypeId!
-                                                    arenaSignature.operation > 0 -> if {
-                                                        types -> typeIds.materializedReadTypeId(sourceExpression.typeId) => sourceTypeId!
-                                                    }
-                                                    sourceTypeId! < 0 or sourceTypeId! >= (types -> len)
-                                                        -> if {
-                                                            intrinsicAst! + 1 => intrinsicAst!
-                                                            continue
-                                                        }
-                                                    types[sourceTypeId!] => sourceType
-                                                    false => selectedDeclaredFunction!
-                                                    prepared.callIndexByAst[intrinsicGlobal] => selectedCall
-                                                    selectedCall >= 0
-                                                        -> if {
-                                                            prepared.calls[selectedCall] => selected
-                                                            selected.status == 0 and selected.targetSourceModule >= 0 and selected.functionSymbol >= 0
-                                                                -> if { true => selectedDeclaredFunction! }
-                                                        }
-                                                    intrinsicName == "materialize" -> if { 1 } else { 15 } => expectedReceiver
-                                                    sourceType.kind == 1 and sourceType.origin == 1
-                                                        and sourceType.symbol == expectedReceiver and not selectedDeclaredFunction!
-                                                        -> if {
-                                                            intrinsicGlobal => intrinsicResultAst
-                                                            expressionIndexByAst[intrinsicResultAst] => resultIndex!
-                                                            intrinsicName == "materialize" -> if { 1 } else { arenaSignature.resultSymbol } => resultSymbol
-                                                            types -> typeIds.builtinTypeId(resultSymbol) => resultTypeId
-                                                            resultIndex! < 0 -> if {
-                                                                expressions -> len => resultIndex!
-                                                                expressions -> push(ExpressionTypeId {
-                                                                    sourceModule: intrinsicSource!
-                                                                    astNode: intrinsicAst!
-                                                                    typeId: resultTypeId
-                                                                    status: 0
-                                                                })
-                                                                resultIndex! => expressionIndexByAst[intrinsicResultAst]
-                                                                true => pathChanged!
-                                                            } else {
-                                                                arenaSignature.operation > 0 and (expressions[resultIndex!].typeId != resultTypeId or expressions[resultIndex!].status != 0)
-                                                                    -> if {
-                                                                        ExpressionTypeId { sourceModule: intrinsicSource!, astNode: intrinsicAst!, typeId: resultTypeId, status: 0 } => expressions[resultIndex!]
-                                                                        true => pathChanged!
-                                                                    }
-                                                            }
-                                                        }
-                                                }
-                                        }
-                                    }
-                            }
-                        intrinsicAst! + 1 => intrinsicAst!
-                    }
-                intrinsicSource! + 1 => intrinsicSource!
-            }
+        resolveArenaFlows(arenaFlows, types, expressions, expressionIndexByAst)
+            -> if { true => pathChanged! }
         prepared -> resolveUserBlockResultTypes(types, references, referenceIndexByTypeAst,
         expressions, expressionIndexByAst, userBlockResultRoots, argumentBindings, firstUserBlockArgumentByAst!)
             -> if { true => pathChanged! }
