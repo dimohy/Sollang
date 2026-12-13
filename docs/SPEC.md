@@ -1413,6 +1413,12 @@ contribute function captures and additional parameter contracts. A readonly
 captured owner is read through its actual borrowed storage, including when a
 query inspects its header directly.
 
+An index read that copies a numeric value or a `Bool` out of an unnamed
+owning container releases the temporary owner after the load. Passing the
+scalar to another function does not transfer or release that owner again.
+Indexing a named or borrowed container preserves its existing lifetime.
+A projection that still depends on its parent keeps that parent alive.
+
 Range values use the same kind-31 materializer in entry bodies, ordinary
 functions, and nested control regions. The shared operation owns inclusive and
 exclusive-end normalization and the two-field product construction; an
