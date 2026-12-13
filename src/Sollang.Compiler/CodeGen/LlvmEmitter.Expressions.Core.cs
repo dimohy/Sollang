@@ -1284,27 +1284,26 @@ internal sealed partial class LlvmEmitter
 
     private RuntimeValue EmitIndexExpression(IndexExpression expression)
     {
-        var source = EmitExpression(expression.Source);
-        if (source is RuntimeReference reference)
-            source = LoadReference(reference);
+        var receiver = EmitExpression(expression.Source);
+        var source = receiver is RuntimeReference reference ? LoadReference(reference) : receiver;
         if (source is RuntimeInlineDictionary inlineDictionary)
         {
             var key = expression.Index is DictionaryLiteralExpression contextual
                 && _program.Types.IsStruct(inlineDictionary.KeyType)
                     ? EmitContextualStructLiteral(contextual, inlineDictionary.KeyType)
                     : EmitExpression(expression.Index);
-            return RecordAnonymousIndexProjection(
+            return FinishIndexProjection(
                 expression,
-                source,
+                receiver,
                 EmitInlineDictionaryLookup(inlineDictionary, key));
         }
         if (source is RuntimeMappedBytes mapped)
         {
-            return RecordAnonymousIndexProjection(expression, source, EmitMappedLoad(mapped, expression.Index));
+            return FinishIndexProjection(expression, receiver, EmitMappedLoad(mapped, expression.Index));
         }
         if (source is RuntimeArguments arguments)
         {
-            return RecordAnonymousIndexProjection(expression, source, EmitArgumentLoad(arguments, expression.Index));
+            return FinishIndexProjection(expression, receiver, EmitArgumentLoad(arguments, expression.Index));
         }
         var index = EmitIntExpression(expression.Index);
         var indexSize = EmitIntAsSize(index, "index_size");
@@ -1323,19 +1322,22 @@ internal sealed partial class LlvmEmitter
             RuntimeIntDictionary dictionary => EmitDictionaryLookup(dictionary, index.ValueName),
             _ => throw new SollangException("indexing expects an array or dictionary")
         };
-        return RecordAnonymousIndexProjection(expression, source, projected);
+        return FinishIndexProjection(expression, receiver, projected);
     }
 
-    private RuntimeValue RecordAnonymousIndexProjection(
+    private RuntimeValue FinishIndexProjection(
         IndexExpression expression,
         RuntimeValue source,
         RuntimeValue projected)
     {
-        if (IsAnonymousOwnedExpression(expression.Source)
-            && IsOwnedContainerRuntimeValue(source))
+        if (TakeReadonlyTemporaryOwner(expression.Source, source) is { } owner)
         {
-            _anonymousProjectionOwners[expression] =
-                _anonymousProjectionOwners.GetValueOrDefault(expression.Source) ?? source;
+            // A loaded scalar is independent of the backing storage. A view or
+            // aggregate can still need the complete parent until its last use.
+            if (projected is RuntimeInt or RuntimeFloat or RuntimeBool)
+                DropOwnedRuntimeValue(owner);
+            else
+                _anonymousProjectionOwners[expression] = owner;
         }
         return projected;
     }

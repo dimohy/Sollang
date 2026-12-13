@@ -1746,12 +1746,23 @@ readonlyTemporaryProducer valueIndex: Int, context: ref emitterContext.EmitConte
     true
 }
 
+scalarIndexResult value: typedIr.TypedIrNode, context: ref emitterContext.EmitContext -> Bool {
+    value.kind == 15 and value.typeId >= 0 and value.typeId < (context.types -> len)
+        -> unless { false -> return }
+    context.types[value.typeId] => result
+    result.kind == 1 and result.origin == 1
+        and (result.symbol == 23 or (result.symbol -> typeIds.isNumericBuiltinSymbol))
+}
+
 anonymousProjectionOwnerIndex valueIndex: Int, context: ref emitterContext.EmitContext, state: ref CoreEmitterState -> Int {
     valueIndex -> aggregateValueIndex(context, state) => projectionIndex!
     projectionIndex! >= 0 and projectionIndex! < (context.ir -> len)
         -> unless { -1 -> return }
     context.ir[projectionIndex!].kind == 13 or context.ir[projectionIndex!].kind == 15
         -> unless { -1 -> return }
+    # A scalar index already discharged its receiver after the load.
+    context.ir[projectionIndex!] -> scalarIndexResult(context)
+        -> if { -1 -> return }
     projectionIndex! >= 0 and projectionIndex! < (context.ir -> len)
         and (context.ir[projectionIndex!].kind == 13 or context.ir[projectionIndex!].kind == 15)
         -> while {

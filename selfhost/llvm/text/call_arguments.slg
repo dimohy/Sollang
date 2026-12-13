@@ -1789,6 +1789,16 @@ emitCallTemporaryDrop argumentIndex: Int, callIndex: Int, ordinal: Int, whileInd
     argumentIndex -> emitBorrowedTemporaryDrop(callIndex, ordinal, whileIndex, ownerIndex, parameter.typeId, parameter.flags, droppedOwners, context, state)
 }
 
+emitIndexTemporaryDrop index: Int, whileIndex: Int, ownerIndex: Int, context: ref emitterContext.EmitContext, state: ref CoreEmitterState -> Unit uses Console, Process {
+    context.ir[index] => projection
+    projection -> scalarIndexResult(context)
+        -> unless { return }
+    context.ir[projection.operand0] => receiver
+    receiver.kind == 5 and not (receiver -> typedIr.isAsyncExpressionRead)
+        -> if { return }
+    index -> emitReadonlyScalarTemporaryDrop(whileIndex, ownerIndex, context, state)
+}
+
 # Readonly intrinsic receivers obey the same owner and cleanup rules as formals.
 emitReadonlyScalarTemporaryDrop callIndex: Int, whileIndex: Int, ownerIndex: Int, context: ref emitterContext.EmitContext, state: ref CoreEmitterState -> Unit uses Console, Process {
     context.ir[callIndex] => call
