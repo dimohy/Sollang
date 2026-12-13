@@ -89,15 +89,14 @@ mutableBindingRoot bindingIndex: Int, context: ref emitterContext.EmitContext, s
             searchFunction! + 1 => candidateIndex!
             searchFunction! -> functionEnd(context, state) => candidateEnd!
         }
+    state.frozenNextMutableBinding[candidateIndex!] => candidateIndex!
     candidateIndex! < candidateEnd! -> while {
         context.ir[candidateIndex!] => candidate
         # Mutable rebindings can receive a fresh semantic symbol even
         # though they target the same lexical name. Function ownership,
         # ancestor visibility, and the byte-exact name comparison below
         # identify the storage root without merging sibling scopes.
-        ((candidate.kind == 17 and candidate.flags == 1)
-            or (candidate.kind == 10 and candidate.flags / 2 % 2 == 1))
-            and candidate.sourceModule == binding.sourceModule
+        candidate.sourceModule == binding.sourceModule
             -> if {
                 candidate.parent => candidateOwner!
                 candidateOwner! >= 0 and context.ir[candidateOwner!].kind != 0 and context.ir[candidateOwner!].kind != 1 and context.ir[candidateOwner!].kind != 11
@@ -113,23 +112,6 @@ mutableBindingRoot bindingIndex: Int, context: ref emitterContext.EmitContext, s
                         true => candidateOwnerMatches!
                     }
                 candidateOwnerMatches! -> if {
-                    candidate.parent => candidateScope!
-                    candidateScope! >= 0 and context.ir[candidateScope!].kind != 0 and context.ir[candidateScope!].kind != 1 and context.ir[candidateScope!].kind != 11 and context.ir[candidateScope!].kind != 19
-                        -> while {
-                            context.ir[candidateScope!].parent => candidateScope!
-                        }
-                    false => candidateVisible!
-                    bindingScope! => visibleScope!
-                    visibleScope! >= 0 and not candidateVisible!
-                        -> while {
-                            visibleScope! == candidateScope! -> if { true => candidateVisible! } else {
-                                context.ir[visibleScope!].parent => visibleScope!
-                                visibleScope! >= 0 and context.ir[visibleScope!].kind != 0 and context.ir[visibleScope!].kind != 1 and context.ir[visibleScope!].kind != 11 and context.ir[visibleScope!].kind != 19
-                                    -> while {
-                                        context.ir[visibleScope!].parent => visibleScope!
-                                    }
-                            }
-                        }
                     candidate -> sourceToken(context, state) => candidateName
                     candidateName.span.length == bindingName.span.length => sameName!
                     UIntSize(0) => nameByte!
@@ -140,16 +122,35 @@ mutableBindingRoot bindingIndex: Int, context: ref emitterContext.EmitContext, s
                             bindingByte != candidateByte -> if { false => sameName! }
                             nameByte! + 1 => nameByte!
                         }
-                    sameName! and candidateVisible! -> if {
-                        candidate -> sourceStart(context, state) => candidateStart
-                        candidateStart < rootStart! -> if {
-                            candidateIndex! => rootIndex!
-                            candidateStart => rootStart!
+                    sameName! -> if {
+                        candidate.parent => candidateScope!
+                        candidateScope! >= 0 and context.ir[candidateScope!].kind != 0 and context.ir[candidateScope!].kind != 1 and context.ir[candidateScope!].kind != 11 and context.ir[candidateScope!].kind != 19
+                            -> while {
+                                context.ir[candidateScope!].parent => candidateScope!
+                            }
+                        false => candidateVisible!
+                        bindingScope! => visibleScope!
+                        visibleScope! >= 0 and not candidateVisible!
+                            -> while {
+                                visibleScope! == candidateScope! -> if { true => candidateVisible! } else {
+                                    context.ir[visibleScope!].parent => visibleScope!
+                                    visibleScope! >= 0 and context.ir[visibleScope!].kind != 0 and context.ir[visibleScope!].kind != 1 and context.ir[visibleScope!].kind != 11 and context.ir[visibleScope!].kind != 19
+                                        -> while {
+                                            context.ir[visibleScope!].parent => visibleScope!
+                                        }
+                                }
+                            }
+                        candidateVisible! -> if {
+                            candidate -> sourceStart(context, state) => candidateStart
+                            candidateStart < rootStart! -> if {
+                                candidateIndex! => rootIndex!
+                                candidateStart => rootStart!
+                            }
                         }
                     }
                 }
             }
-        candidateIndex! + 1 => candidateIndex!
+        state.frozenNextMutableBinding[candidateIndex! + 1] => candidateIndex!
     }
     rootIndex!
 }
