@@ -2161,15 +2161,15 @@ public movesFrom ir: [TypedIrNode; ~], prepared: ref semanticContext.SemanticSna
                 preservedSource! >= 0 and (ir[preservedSource!] -> ownedMoveArgument(ir, prepared, types))
                     -> if { movedValueIrs! -> push(preservedSource!) }
             }
-        # Scalar-only nominal fields are copyable values. A direct field
-        # binding becomes a partial move when the field owns heap storage or a
-        # unique resource handle and therefore carries a drop obligation.
+        # A fixed-storage binding receives its own backing. Only a transfer
+        # removes the projected field from the source owner's cleanup.
         site.kind == 17
             and not (siteIndex! -> isBorrowedBlockInputBinding(ir, prepared.package.ranges, prepared.package.symbols))
             and site.operand0 >= 0
             and ir[site.operand0].kind == 13
             and ((ir[site.operand0].typeFlags / 2) % 2 == 1
             or (ir[site.operand0].typeFlags / 4) % 2 == 1)
+            and not (prepared -> semanticContext.typeRequiresFixedStorageCopy(types, site.typeId))
             -> if {
                 movedValueIrs! -> push(site.operand0)
             }
