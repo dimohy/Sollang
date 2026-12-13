@@ -1552,6 +1552,7 @@ public resolveModulesTypedWithDeclarationFactsWithExecutionMode package: analysi
         }
         bareSourceIndex! + 1 => bareSourceIndex!
     }
+    package -> indexStoredFields(semantic) => storedFields
     supportsComputePool -> if {
         [Int; ~] => sourceRequests!
         0 => sourceRequestIndex!
@@ -1561,7 +1562,7 @@ public resolveModulesTypedWithDeclarationFactsWithExecutionMode package: analysi
                     -> if { sourceRequests! -> push(sourceRequestIndex!) }
                 sourceRequestIndex! + 1 => sourceRequestIndex!
             }
-        sourceRequests! -> resolveSourceCallTablesParallel(package, semantic, receiverTypeByCallAst, resolvedTypes, identities, imports, resolvedImports, qualifiedResults, facts) => sourceTables!
+        sourceRequests! -> resolveSourceCallTablesParallel(package, semantic, receiverTypeByCallAst, resolvedTypes, identities, imports, resolvedImports, qualifiedResults, facts, storedFields) => sourceTables!
         (sourceTables! -> len) > 0 -> while {
             sourceTables! -> take(0) => sourceTable
             0 => sourceResultIndex!
@@ -1579,7 +1580,7 @@ public resolveModulesTypedWithDeclarationFactsWithExecutionMode package: analysi
                     sourceIndex! + 1 => sourceIndex!
                     continue
                 }
-            sourceIndex! -> resolveSourceTypedWithDeclarations(package, semantic, identities, imports, resolvedImports, qualifiedResults, facts.intrinsicNames, receiverTypeByCallAst, resolvedTypes, facts.declarations, facts.references) => sourceResults
+            sourceIndex! -> resolveSourceTypedWithDeclarations(package, semantic, identities, imports, resolvedImports, qualifiedResults, facts.intrinsicNames, receiverTypeByCallAst, resolvedTypes, facts.declarations, facts.references, storedFields) => sourceResults
             0 => sourceResultIndex!
             sourceResultIndex! < (sourceResults -> len) -> while {
                 results! -> push(sourceResults[sourceResultIndex!])
@@ -1665,12 +1666,12 @@ struct SourceCallTable {
     nodes: [ModuleCallResolution; ~]
 }
 
-resolveSourceCallTable sourceIndex: Int, package: ref analysis.PackageAnalysis, semantic: ref typeIds.SemanticTypeSet, receiverTypeByCallAst: ref [Int; ~], resolvedTypes: ref [typeIds.SemanticType; ~], identities: ref [modules.ModuleIdentity; ~], imports: ref [modules.ImportEdge; ~], resolvedImports: ref [moduleResolve.ResolvedImport; ~], qualifiedResults: ref [qualified.QualifiedResolution; ~], facts: ref ModuleCallFacts -> SourceCallTable {
-    sourceIndex -> resolveSourceTypedWithDeclarations(package, semantic, identities, imports, resolvedImports, qualifiedResults, facts.intrinsicNames, receiverTypeByCallAst, resolvedTypes, facts.declarations, facts.references) => nodes
+resolveSourceCallTable sourceIndex: Int, package: ref analysis.PackageAnalysis, semantic: ref typeIds.SemanticTypeSet, receiverTypeByCallAst: ref [Int; ~], resolvedTypes: ref [typeIds.SemanticType; ~], identities: ref [modules.ModuleIdentity; ~], imports: ref [modules.ImportEdge; ~], resolvedImports: ref [moduleResolve.ResolvedImport; ~], qualifiedResults: ref [qualified.QualifiedResolution; ~], facts: ref ModuleCallFacts, storedFields: ref StoredFieldIndex -> SourceCallTable {
+    sourceIndex -> resolveSourceTypedWithDeclarations(package, semantic, identities, imports, resolvedImports, qualifiedResults, facts.intrinsicNames, receiverTypeByCallAst, resolvedTypes, facts.declarations, facts.references, storedFields) => nodes
     SourceCallTable { nodes: nodes }
 }
 
-resolveSourceCallTablesParallel sourceRequests: [Int; ~], package: ref analysis.PackageAnalysis, semantic: ref typeIds.SemanticTypeSet, receiverTypeByCallAst: ref [Int; ~], resolvedTypes: ref [typeIds.SemanticType; ~], identities: ref [modules.ModuleIdentity; ~], imports: ref [modules.ImportEdge; ~], resolvedImports: ref [moduleResolve.ResolvedImport; ~], qualifiedResults: ref [qualified.QualifiedResolution; ~], facts: ref ModuleCallFacts -> [SourceCallTable; ~] {
-    sourceRequests -> parallel sourceIndex { sourceIndex -> resolveSourceCallTable(package, semantic, receiverTypeByCallAst, resolvedTypes, identities, imports, resolvedImports, qualifiedResults, facts) } => tables
+resolveSourceCallTablesParallel sourceRequests: [Int; ~], package: ref analysis.PackageAnalysis, semantic: ref typeIds.SemanticTypeSet, receiverTypeByCallAst: ref [Int; ~], resolvedTypes: ref [typeIds.SemanticType; ~], identities: ref [modules.ModuleIdentity; ~], imports: ref [modules.ImportEdge; ~], resolvedImports: ref [moduleResolve.ResolvedImport; ~], qualifiedResults: ref [qualified.QualifiedResolution; ~], facts: ref ModuleCallFacts, storedFields: ref StoredFieldIndex -> [SourceCallTable; ~] {
+    sourceRequests -> parallel sourceIndex { sourceIndex -> resolveSourceCallTable(package, semantic, receiverTypeByCallAst, resolvedTypes, identities, imports, resolvedImports, qualifiedResults, facts, storedFields) } => tables
     tables
 }
