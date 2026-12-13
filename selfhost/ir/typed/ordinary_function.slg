@@ -38,7 +38,7 @@ struct SourceLowerFacts {
 }
 
 # One immutable source fact set is borrowed by entry and all function workers.
-prepareSourceLowerFacts prepared: ref semanticContext.SemanticSnapshot, sourceIndex: Int, functionOwnerByAst: ref [Int; ~], types: ref [typeIds.SemanticType; ~], nearestCanonicalTypeByAst: ref [Int; ~], ownedStorageByType: ref [Bool; ~] -> SourceLowerFacts {
+prepareSourceLowerFacts prepared: ref semanticContext.SemanticSnapshot, sourceIndex: Int, functionOwnerByAst: ref [Int; ~], types: ref [typeIds.SemanticType; ~], nearestCanonicalTypeByAst: ref [Int; ~], ownedStorageByType: ref [Bool; ~], canonicalTypesByAst: ref [Int; ~], externalCalls: ref [expressionTypeIds.ExpressionTypeId; ~] -> SourceLowerFacts {
     prepared.package.ranges[sourceIndex] => sourceRange
     prepared.package.sources[sourceIndex] -> slice(UIntSize(0), prepared.package.sources[sourceIndex] -> len) => source
     [resolution.ResolvedName; ~] => resolvedNames!
@@ -164,6 +164,28 @@ prepareSourceLowerFacts prepared: ref semanticContext.SemanticSnapshot, sourceIn
                     transparentChildIndex! => firstChildByAst![child.parent]
                     sourceRange.astStart + child.parent => parentGlobalAst
                     prepared.package.nodes[parentGlobalAst] => parent
+                    # Follow the child's actual postfix ancestors once. A call
+                    # can cross a shorter qualifier, a constructor only its parent.
+                    child.kind == 11 or child.kind == 55 -> if {
+                        child.parent => wrapperAst!
+                        wrapperAst! >= 0 and wrapperAst! < sourceRange.astCount
+                            -> while {
+                                sourceRange.astStart + wrapperAst! => wrapperIndex
+                                prepared.package.nodes[wrapperIndex] => wrapper
+                                wrapper.kind != 36 or wrapper.start != child.start or wrapper.length > child.length
+                                    -> if { break }
+                                wrapper.length == child.length
+                                    and (prepared -> staticEnumConstructorOwnsWrapper(sourceIndex, wrapperAst!, transparentChildIndex!, canonicalTypesByAst, types, externalCalls))
+                                    -> if {
+                                        true => transparentEntryByAst![wrapperAst!]
+                                        functionOwnerByAst[wrapperIndex] >= 0
+                                            and functionOwnerByAst[childGlobalAst] == functionOwnerByAst[wrapperIndex]
+                                            -> if { true => transparentFunctionByAst![wrapperAst!] }
+                                    }
+                                child.kind == 55 -> if { break }
+                                wrapper.parent => wrapperAst!
+                            }
+                    }
                     parent.kind >= 18 and parent.kind <= 21
                         and child.start == parent.start and child.length == parent.length
                         -> if {
