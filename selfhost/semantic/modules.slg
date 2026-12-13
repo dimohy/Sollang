@@ -119,8 +119,9 @@ nextPathToken tokens: ref [syntax.SyntaxToken; ~], cursor: Int, tokenEnd: Int, i
     }
     tokenEnd
 }
-sameLogicalPath leftText: Text, rightText: Text, left: ModuleIdentity, right: ModuleIdentity, leftRange: analysis.SourceAnalysisRange, rightRange: analysis.SourceAnalysisRange, tokens: ref [syntax.SyntaxToken; ~] -> Bool {
-    left.pathHash != right.pathHash -> if { false -> return }
+# Reject unrelated modules before slicing source text. Equal hashes still
+# require a token comparison because distinct logical names can collide.
+samePathTokens leftText: Text, rightText: Text, left: ModuleIdentity, right: ModuleIdentity, leftRange: analysis.SourceAnalysisRange, rightRange: analysis.SourceAnalysisRange, tokens: ref [syntax.SyntaxToken; ~] -> Bool {
     left.pathLength == 0 or right.pathLength == 0
         -> if { left.pathLength == 0 and right.pathLength == 0 -> return }
     leftRange.tokenStart + leftRange.tokenCount => leftEnd
@@ -169,21 +170,27 @@ public sameLogicalSource sources: ref [Text; ~], identities: ref [ModuleIdentity
     leftSource < 0 or leftSource >= (identities -> len) or leftSource >= (sources -> len) or leftSource >= (ranges -> len)
         or rightSource < 0 or rightSource >= (identities -> len) or rightSource >= (sources -> len) or rightSource >= (ranges -> len)
         -> if { false -> return }
-    sameLogicalPath(sources[leftSource], sources[rightSource], identities[leftSource], identities[rightSource], ranges[leftSource], ranges[rightSource], tokens)
+    identities[leftSource].pathHash != identities[rightSource].pathHash
+        -> if { false -> return }
+    samePathTokens(sources[leftSource], sources[rightSource], identities[leftSource], identities[rightSource], ranges[leftSource], ranges[rightSource], tokens)
 }
 public sameLogicalAnalyzedSource sources: ref [file.SourceText; ~], identities: ref [ModuleIdentity; ~], leftSource: Int, rightSource: Int, tokens: ref [syntax.SyntaxToken; ~], ranges: ref [analysis.SourceAnalysisRange; ~] -> Bool {
     leftSource < 0 or leftSource >= (identities -> len) or leftSource >= (sources -> len) or leftSource >= (ranges -> len)
         or rightSource < 0 or rightSource >= (identities -> len) or rightSource >= (sources -> len) or rightSource >= (ranges -> len)
         -> if { false -> return }
+    identities[leftSource].pathHash != identities[rightSource].pathHash
+        -> if { false -> return }
     sources[leftSource] -> slice(UIntSize(0), sources[leftSource] -> len) => leftText
     sources[rightSource] -> slice(UIntSize(0), sources[rightSource] -> len) => rightText
-    sameLogicalPath(leftText, rightText, identities[leftSource], identities[rightSource], ranges[leftSource], ranges[rightSource], tokens)
+    samePathTokens(leftText, rightText, identities[leftSource], identities[rightSource], ranges[leftSource], ranges[rightSource], tokens)
 }
 
 public importTargetsAnalyzedModule package: ref analysis.PackageAnalysis, identities: ref [ModuleIdentity; ~], edge: ImportEdge, moduleIndex: Int -> Bool {
     moduleIndex < 0 or moduleIndex >= (identities -> len)
         or edge.sourceModule < 0 or edge.sourceModule >= (package.sources -> len)
         or edge.sourceModule >= (package.ranges -> len) or edge.pathLength == 0
+        -> if { false -> return }
+    edge.targetHash != identities[moduleIndex].pathHash
         -> if { false -> return }
     identities[moduleIndex] => target
     target.sourceIndex < 0 or target.sourceIndex >= (package.sources -> len)
@@ -192,7 +199,7 @@ public importTargetsAnalyzedModule package: ref analysis.PackageAnalysis, identi
     ModuleIdentity { sourceIndex: edge.sourceModule, pathHash: edge.targetHash, pathStart: edge.pathStart, pathLength: edge.pathLength, importCount: 0 } => requested
     package.sources[edge.sourceModule] -> slice(UIntSize(0), package.sources[edge.sourceModule] -> len) => leftText
     package.sources[target.sourceIndex] -> slice(UIntSize(0), package.sources[target.sourceIndex] -> len) => rightText
-    sameLogicalPath(leftText, rightText, requested, target, package.ranges[edge.sourceModule], package.ranges[target.sourceIndex], package.tokens)
+    samePathTokens(leftText, rightText, requested, target, package.ranges[edge.sourceModule], package.ranges[target.sourceIndex], package.tokens)
 }
 
 public identities sources: [Text; ~] -> [ModuleIdentity; ~] {
