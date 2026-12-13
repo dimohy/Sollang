@@ -333,6 +333,7 @@ prepareCoreEmitterStateWithRoots context: ref emitterContext.EmitContext, roots:
         captures!
     }
     [Int; ~] => functionEndCache!
+    [Int; ~] => nextMutableBinding!
     [Int; ~] => firstIrChildByParent!
     [Int; ~] => lastIrChildByParent!
     [Int; ~] => nextIrSiblingByNode!
@@ -341,11 +342,25 @@ prepareCoreEmitterStateWithRoots context: ref emitterContext.EmitContext, roots:
     0 => structuralCacheInit!
     structuralCacheInit! < (context.ir -> len) -> while {
         functionEndCache! -> push(-1)
+        nextMutableBinding! -> push(-1)
         firstIrChildByParent! -> push(-1)
         lastIrChildByParent! -> push(-1)
         nextIrSiblingByNode! -> push(-1)
         valuesHaveFunctionLocalDirectBindings! -> push(false)
         structuralCacheInit! + 1 => structuralCacheInit!
+    }
+    # Each position points to the first mutable binding or parameter at or
+    # after it. The end sentinel also handles an empty function.
+    context.ir -> len => mutableCursor!
+    mutableCursor! => nextMutable!
+    nextMutableBinding! -> push(nextMutable!)
+    mutableCursor! > 0 -> while {
+        mutableCursor! - 1 => mutableCursor!
+        context.ir[mutableCursor!] => mutableNode
+        (mutableNode.kind == 17 and mutableNode.flags == 1)
+            or (mutableNode.kind == 10 and mutableNode.flags / 2 % 2 == 1)
+            -> if { mutableCursor! => nextMutable! }
+        nextMutable! => nextMutableBinding![mutableCursor!]
     }
     # Preserve Typed IR order while indexing direct children once. Aggregate
     # wrapper resolution depends on the last compatible direct child, so a
@@ -509,6 +524,7 @@ prepareCoreEmitterStateWithRoots context: ref emitterContext.EmitContext, roots:
     # The indexes used by parallel emitters are constructed mutably once, then
     # copied into immutable snapshots before worker callbacks can capture them.
     functionEndCache! -> snapshotIntArray => frozenFunctionEnds
+    nextMutableBinding! -> snapshotIntArray => frozenNextMutableBinding
     firstIrChildByParent! -> snapshotIntArray => frozenFirstIrChildByParent
     nextIrSiblingByNode! -> snapshotIntArray => frozenNextIrSiblingByNode
     valuesHaveFunctionLocalDirectBindings! -> snapshotBoolArray => frozenValuesHaveFunctionLocalDirectBindings
@@ -597,6 +613,7 @@ prepareCoreEmitterStateWithRoots context: ref emitterContext.EmitContext, roots:
         coroutine: coroutine
         bodySchedules: [BodySchedulePlan; ~]
         frozenFunctionEnds: frozenFunctionEnds
+        frozenNextMutableBinding: frozenNextMutableBinding
         frozenFirstIrChildByParent: frozenFirstIrChildByParent
         frozenNextIrSiblingByNode: frozenNextIrSiblingByNode
         frozenValuesHaveFunctionLocalDirectBindings: frozenValuesHaveFunctionLocalDirectBindings
