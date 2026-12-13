@@ -452,6 +452,15 @@ public blockCallbackStartOffset package: ref analysis.PackageAnalysis, sourceMod
     callbackStart!
 }
 
+# Only a call before the enclosing callback supplies a synthetic pipeline result.
+# A nested statement in the callback has its own result binding.
+public isBlockPipelineStage package: ref analysis.PackageAnalysis, sourceModule: Int, callAst: Int -> Bool {
+    package.ranges[sourceModule] => range
+    package.nodes[range.astStart + callAst] => call
+    call.kind == 48 and call.parent >= 0 and package.nodes[range.astStart + call.parent].kind == 48
+        and call.start < (package -> blockCallbackStartOffset(sourceModule, call.parent))
+}
+
 # Public queries retain source scanning; binding collection supplies one child index.
 # Both entry paths share argument ownership, exclusion and source-order decisions.
 directCallReceiverForName package: ref analysis.PackageAnalysis, sourceModule: Int, nameIndex: Int -> Int {
