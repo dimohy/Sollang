@@ -1148,7 +1148,10 @@ and short-circuit conditions. An `unless` body executes only on the false
 condition edge in every scope.
 
 Enum `when` completeness is a semantic decision made from the resolved subject
-type and source patterns before Typed IR lowering. Without an `else` arm, a
+type and source patterns before Typed IR lowering. An explicit enum pattern
+requires an enum subject, even with an `else` arm. A non-enum subject is
+diagnosed at the subject expression. Relational and range conditions do not
+require an enum. Without an `else` arm, a
 missing variant is reported at the `when` token with its qualified enum and
 variant name. Multiple missing variants follow declaration order. Nominal enums,
 `Option<T>`, and `Result<T, E>` share this rule; generated arm counts do not
