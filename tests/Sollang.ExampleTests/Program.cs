@@ -352,6 +352,7 @@ if (selfHostCompilerBuildDirectory is not null)
         return 2;
     }
 }
+var windowsPolicyAssembly = WindowsFixtureLink.PolicyAssembly(compilerDll, reusedSelfHostCompiler?.WindowsLinkArguments);
 var expectedDir = Path.Combine(repoRoot, "examples", "regression", "expected");
 var regressionDir = Path.GetDirectoryName(expectedDir)!;
 var misplacedExpectations = Directory
@@ -616,6 +617,9 @@ if (resultOutputDirectory is not null)
             {
                 Path.Combine(repoRoot, "tests", "Sollang.ExampleTests", "Program.cs"),
                 Path.Combine(repoRoot, "tests", "Sollang.ExampleTests", "ExampleTestResults.cs"),
+                Path.Combine(repoRoot, "tests", "Sollang.ExampleTests", "CompilerComparisonCoverage.cs"),
+                Path.Combine(repoRoot, "tests", "Sollang.ExampleTests", "WindowsFixtureLink.cs"),
+                windowsPolicyAssembly,
                 Path.Combine(repoRoot, "tests", "Sollang.ExampleTests", "CompilerDiagnosticAssertions.cs"),
                 Path.Combine(repoRoot, "tests", "Sollang.ExampleTests", "AtomicResultFile.cs"),
                 Path.Combine(repoRoot, "tests", "Sollang.ExampleTests", "ResultPublicationTests.cs"),
@@ -1257,7 +1261,7 @@ Parallel.ForEach(
                 : null;
             ProcessResult link;
             var explicitWindowsLink = usesWindowsEntry && (productionLink is null || linkArguments.Length != 0)
-                ? WindowsFixtureLink.Create(productionLink?[2] ?? compilerDll, productionLink?[4] ?? llvmDir, actual, linkArguments)
+                ? WindowsFixtureLink.Create(windowsPolicyAssembly, productionLink?[4] ?? llvmDir, actual, linkArguments)
                 : null;
             if (explicitWindowsLink is not null)
             {

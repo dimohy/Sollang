@@ -36,6 +36,16 @@ internal static class LinkedLlvmExecutionTargetTests
             Check("duplicate-triple", () => Rejected(windows + linux, null, "LLVM_EXECUTION_TRIPLE_INVALID"));
             Check("wasm-is-not-host-executable", () => Rejected("target triple = \"wasm32-unknown-unknown\"\n", null, "LLVM_EXECUTION_TARGET_UNSUPPORTED"));
             Check("unknown-mode-no-fallback", () => Rejected(windows, "unknown", "LLVM_EXECUTION_DECLARED_MODE_UNSUPPORTED"));
+            Check("managed-policy-from-selected-dll", () =>
+                Require(WindowsFixtureLink.PolicyAssembly("reference.dll", null) == "reference.dll"));
+            Check("native-policy-from-runner", () =>
+            {
+                var policy = WindowsFixtureLink.PolicyAssembly("sollangc.exe", null);
+                Require(policy == Path.Combine(AppContext.BaseDirectory, "Sollang.Compiler.dll"));
+                Require(WindowsFixtureLink.Create(policy, AppContext.BaseDirectory, windows, []) is not null);
+            });
+            Check("separated-policy-from-verified-link", () =>
+                Require(WindowsFixtureLink.PolicyAssembly("sollangc.exe", ["host", "link", "verified.dll"]) == "verified.dll"));
         }
         catch (Exception error)
         {
@@ -44,7 +54,7 @@ internal static class LinkedLlvmExecutionTargetTests
         }
         AtomicResultFile.Write(resultPath, JsonSerializer.Serialize(new
         {
-            status = failed ? "failed" : "passed", completed = cases.Count, total = 8,
+            status = failed ? "failed" : "passed", completed = cases.Count, total = 11,
             cases, failure
         }, new JsonSerializerOptions { WriteIndented = true }));
         return failed ? 1 : 0;
