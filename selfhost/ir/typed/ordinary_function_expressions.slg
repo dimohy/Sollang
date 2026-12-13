@@ -69,78 +69,44 @@ nominalEnumConstructorTag prepared: ref semanticContext.SemanticSnapshot, source
     tag!
 }
 
-# Entry and ordinary lowering share the exact static enum wrapper ownership.
-# The frozen type index contains only successful semantic expression facts.
+# Called only for an exact-span postfix ancestor of a call or constructor.
+# A trailing member must keep its own value even when the types coincide.
 staticEnumConstructorOwnsWrapper prepared: ref semanticContext.SemanticSnapshot, sourceIndex: Int, wrapperAst: Int, childAst: Int, canonicalTypesByAst: ref [Int; ~], canonicalTypes: ref [typeIds.SemanticType; ~], externalCalls: ref [expressionTypeIds.ExpressionTypeId; ~] -> Bool {
-    false => ownsWrapper!
-    sourceIndex >= 0 and sourceIndex < (prepared.package.ranges -> len)
-        -> if {
-            prepared.package.ranges[sourceIndex] => range
-            wrapperAst >= 0 and wrapperAst < range.astCount
-                and childAst >= 0 and childAst < range.astCount
-                -> if {
-                    prepared.package.nodes[range.astStart + wrapperAst] => wrapper
-                    prepared.package.nodes[range.astStart + childAst] => child
-                    canonicalTypesByAst[range.astStart + wrapperAst] => wrapperTypeId
-                    child.parent == wrapperAst => constructorOwnsQualifier!
-                    child.kind == 11 and child.start == wrapper.start and child.length == wrapper.length
-                        -> if {
-                            child.parent => qualifierAst!
-                            not constructorOwnsQualifier! and qualifierAst! >= 0 and qualifierAst! < range.astCount
-                                -> while {
-                                    qualifierAst! == wrapperAst -> if {
-                                        true => constructorOwnsQualifier!
-                                    } else {
-                                        prepared.package.nodes[range.astStart + qualifierAst!] => qualifier
-                                        qualifier.kind == 36 and qualifier.start == child.start and qualifier.length <= child.length
-                                            -> if { qualifier.parent => qualifierAst! } else { -1 => qualifierAst! }
-                                    }
-                                }
-                        }
-                    wrapper.kind == 36 and constructorOwnsQualifier!
-                        and child.start == wrapper.start and child.length == wrapper.length
-                        and wrapperTypeId >= 0 and wrapperTypeId < (canonicalTypes -> len)
-                        and canonicalTypesByAst[range.astStart + childAst] == wrapperTypeId
-                        and not prepared.callResultMemberByAst[range.astStart + wrapperAst]
-                        -> if {
-                            canonicalTypes[wrapperTypeId] => wrapperType
-                            # A successful direct function call owns its complete
-                            # postfix envelope just as a static enum constructor
-                            # does. A trailing member has a different span and is
-                            # excluded by the canonical call-result member table.
-                            child.kind == 11 and wrapperType.status == 0 -> if {
-                                externalCalls -> each externalCall {
-                                    externalCall.status == 0 and externalCall.sourceModule == sourceIndex
-                                        and externalCall.astNode == childAst and externalCall.typeId == wrapperTypeId
-                                        -> if { true => ownsWrapper! }
-                                }
-                                prepared.callIndexByAst[range.astStart + childAst] => callIndex
-                                callIndex >= 0 and callIndex < (prepared.calls -> len)
-                                    -> if {
-                                        prepared.calls[callIndex] => call
-                                        call.status == 0 and call.sourceModule == sourceIndex and call.callAst == childAst
-                                            and call.targetSourceModule >= 0 and call.targetSourceModule < (prepared.package.ranges -> len)
-                                            -> if {
-                                                prepared.package.ranges[call.targetSourceModule] => targetRange
-                                                call.functionSymbol >= 0 and call.functionSymbol < targetRange.symbolCount
-                                                    -> if {
-                                                        prepared.package.symbols[targetRange.symbolStart + call.functionSymbol] => target
-                                                        target.kind == 7 or target.kind == 31 -> if { true => ownsWrapper! }
-                                                    }
-                                            }
-                                    }
-                            }
-                            wrapperType.kind == 1 or wrapperType.kind == 7
-                                -> if {
-                                    child.kind == 55 -> if { true => ownsWrapper! }
-                                    child.kind == 11
-                                        and (prepared -> nominalEnumConstructorTag(sourceIndex, childAst, canonicalTypesByAst, canonicalTypes)) >= 0
-                                        -> if { true => ownsWrapper! }
-                                }
-                        }
-                }
+    prepared.package.ranges[sourceIndex] => range
+    range.astStart + childAst => childIndex
+    range.astStart + wrapperAst => wrapperIndex
+    canonicalTypesByAst[wrapperIndex] => wrapperTypeId
+    wrapperTypeId < 0 or wrapperTypeId >= (canonicalTypes -> len)
+        or canonicalTypesByAst[childIndex] != wrapperTypeId
+        or prepared.callResultMemberByAst[wrapperIndex]
+        -> if { false -> return }
+    canonicalTypes[wrapperTypeId] => wrapperType
+    prepared.package.nodes[childIndex].kind == 55
+        -> if { (wrapperType.kind == 1 or wrapperType.kind == 7) -> return }
+    wrapperType.status == 0 -> if {
+        externalCalls -> each externalCall {
+            externalCall.status == 0 and externalCall.sourceModule == sourceIndex
+                and externalCall.astNode == childAst and externalCall.typeId == wrapperTypeId
+                -> if { true -> return }
         }
-    ownsWrapper!
+        prepared.callIndexByAst[childIndex] => callIndex
+        callIndex >= 0 and callIndex < (prepared.calls -> len)
+            -> if {
+                prepared.calls[callIndex] => call
+                call.status == 0 and call.sourceModule == sourceIndex and call.callAst == childAst
+                    and call.targetSourceModule >= 0 and call.targetSourceModule < (prepared.package.ranges -> len)
+                    -> if {
+                        prepared.package.ranges[call.targetSourceModule] => targetRange
+                        call.functionSymbol >= 0 and call.functionSymbol < targetRange.symbolCount
+                            -> if {
+                                prepared.package.symbols[targetRange.symbolStart + call.functionSymbol] => target
+                                target.kind == 7 or target.kind == 31 -> if { true -> return }
+                            }
+                    }
+            }
+    }
+    (wrapperType.kind == 1 or wrapperType.kind == 7)
+        and (prepared -> nominalEnumConstructorTag(sourceIndex, childAst, canonicalTypesByAst, canonicalTypes)) >= 0
 }
 
 # Lower one ordinary function body through an explicit borrowed work-unit
@@ -1464,14 +1430,6 @@ lowerOrdinaryFunctionExpressions nodes: mut [TypedIrNode; ~], astToIr: mut [Int;
                                 -> if { 5 => expressionKind! }
                             transparentFunctionByAst[expressionAstIndex] => transparentExpression!
                             expression.kind == 36 -> if {
-                                functionNodeStart => constructorWrapperChildPosition!
-                                constructorWrapperChildPosition! < functionNodeEnd
-                                    -> while {
-                                        frozenFunctionNodeIndices[constructorWrapperChildPosition!] => constructorWrapperChildAst
-                                        prepared -> staticEnumConstructorOwnsWrapper(sourceIndex, expressionAstIndex, constructorWrapperChildAst, frozenRecursiveTypeByAst, frozenRecursiveSemanticTypes, recursiveTypes.externalCallResults)
-                                            -> if { true => transparentExpression! }
-                                        constructorWrapperChildPosition! + 1 => constructorWrapperChildPosition!
-                                    }
                                 qualifiedFunctionPathByAst[expressionAstIndex]
                                     or prepared.qualifiedFunctionByParentAst[sourceRange.astStart + expressionAstIndex] >= 0
                                     => qualifiedFunctionPath
