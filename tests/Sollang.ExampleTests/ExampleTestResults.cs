@@ -345,6 +345,13 @@ internal sealed class ExampleTestResults
                 throw new InvalidOperationException("Comparison catalog, target or fixture inputs differ");
             var leftCases = left.GetProperty("cases").EnumerateArray().ToArray();
             var rightCases = right.GetProperty("cases").EnumerateArray().ToArray();
+            var leftRegression = left.TryGetProperty("regressionTestOnly", out var leftFlag) && leftFlag.ValueKind == JsonValueKind.True;
+            var rightRegression = right.TryGetProperty("regressionTestOnly", out var rightFlag) && rightFlag.ValueKind == JsonValueKind.True;
+            if (leftRegression != rightRegression)
+                throw new InvalidOperationException("Cannot mix synthetic regression fixtures with producer execution records");
+            if (!leftRegression && LlvmAssertions.IsManagedProducer(right.GetProperty("compiler").GetString()!))
+                throw new InvalidOperationException("A managed apphost cannot substitute for a native compiler");
+            var coverage = new CompilerComparisonCoverage();
             for (var index = 0; index < leftCases.Length; index++)
             {
                 using var leftCase = ReadCase(leftCases[index], left);
@@ -352,6 +359,8 @@ internal sealed class ExampleTestResults
                 var a = leftCase.RootElement;
                 var b = rightCase.RootElement;
                 CompareOracleDeclarations(a, b, left, right);
+                if (!leftRegression)
+                    coverage.Observe(left, right, a, b);
                 if (!SourcePins(a, left.GetProperty("outputDirectory").GetString()!)
                     .SequenceEqual(SourcePins(b, right.GetProperty("outputDirectory").GetString()!)))
                     throw new InvalidOperationException($"Actual command source inputs differ: {a.GetProperty("id").GetString()}");
@@ -390,13 +399,9 @@ internal sealed class ExampleTestResults
                 else if (kind != "compile-only")
                     throw new InvalidOperationException("Unknown comparison oracle kind");
             }
-            var leftRegression = left.TryGetProperty("regressionTestOnly", out var leftFlag) && leftFlag.ValueKind == JsonValueKind.True;
-            var rightRegression = right.TryGetProperty("regressionTestOnly", out var rightFlag) && rightFlag.ValueKind == JsonValueKind.True;
-            if (leftRegression != rightRegression)
-                throw new InvalidOperationException("Cannot mix synthetic regression fixtures with producer execution records");
             Console.WriteLine(leftRegression
                 ? $"PASS consumer regression {leftCases.Length}/{leftCases.Length}; synthetic fixtures; no producer comparison proof"
-                : $"PASS actual managed/native results {leftCases.Length}/{leftCases.Length}");
+                : coverage.Summary());
             return 0;
         }
         catch (Exception error) when (error is IOException or JsonException or InvalidOperationException or KeyNotFoundException)
@@ -528,7 +533,9 @@ internal sealed class ExampleTestResults
             throw new InvalidOperationException("Case record changed");
         var document = JsonDocument.Parse(bytes);
         if (document.RootElement.GetProperty("id").GetString() != row.GetProperty("id").GetString()
-            || document.RootElement.GetProperty("status").GetString() != "passed")
+            || document.RootElement.GetProperty("status").GetString() != "passed"
+            || document.RootElement.TryGetProperty("requiresSelfHostCompiler", out var driver) != row.TryGetProperty("requiresSelfHostCompiler", out var declared)
+            || driver.ValueKind != declared.ValueKind)
         {
             document.Dispose();
             throw new InvalidOperationException("Case record identity or status differs");
