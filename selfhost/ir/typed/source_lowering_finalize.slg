@@ -59,6 +59,12 @@ repairDirectIntrinsicBindingSources nodes: mut [TypedIrNode; ~], first: Int, end
     }
 }
 
+# Only expression-local parents need their own slot. Earlier parents share
+# slot zero and are distinguished by the exact parent check in the scan.
+siblingParentSlot parent: Int, expressionStart: Int -> Int {
+    parent < expressionStart -> if { 0 } else { parent - expressionStart + 1 }
+}
+
 sealSourceOrderedSiblingLinks nodes: mut [TypedIrNode; ~], prepared: ref semanticContext.SemanticSnapshot, sourceIndex: Int, expressionStart: Int, expressionEnd: Int -> Unit {
     prepared.package.ranges[sourceIndex] => sourceRange
     # Parent membership is stable while sibling links are sealed. Keep each
@@ -66,8 +72,9 @@ sealSourceOrderedSiblingLinks nodes: mut [TypedIrNode; ~], prepared: ref semanti
     [Int; ~] => siblingHeadByParent!
     [Int; ~] => siblingCandidateNext!
     [Bool; ~] => preservedTapArgument!
-    0 => siblingIndexSeed!
-    siblingIndexSeed! <= expressionEnd -> while {
+    siblingHeadByParent! -> push(-1)
+    expressionStart => siblingIndexSeed!
+    siblingIndexSeed! < expressionEnd -> while {
         siblingHeadByParent! -> push(-1)
         siblingCandidateNext! -> push(-1)
         preservedTapArgument! -> push(false)
@@ -77,24 +84,25 @@ sealSourceOrderedSiblingLinks nodes: mut [TypedIrNode; ~], prepared: ref semanti
     siblingIndexBuild! >= expressionStart
         -> while {
             nodes[siblingIndexBuild!] => indexedSibling
-            indexedSibling.parent + 1 => indexedSiblingParent
-            siblingHeadByParent![indexedSiblingParent] => siblingCandidateNext![siblingIndexBuild!]
+            indexedSibling.parent -> siblingParentSlot(expressionStart) => indexedSiblingParent
+            siblingHeadByParent![indexedSiblingParent] => siblingCandidateNext![siblingIndexBuild! - expressionStart]
             siblingIndexBuild! => siblingHeadByParent![indexedSiblingParent]
             indexedSibling.kind == 6
                 and indexedSibling.parent >= 0
                 and nodes[indexedSibling.parent].kind == 36
                 and indexedSibling.operand0 >= expressionStart
                 and indexedSibling.operand0 < expressionEnd
-                -> if { true => preservedTapArgument![indexedSibling.operand0] }
+                -> if { true => preservedTapArgument![indexedSibling.operand0 - expressionStart] }
             siblingIndexBuild! - 1 => siblingIndexBuild!
         }
     expressionStart => siblingIr!
     siblingIr! < expressionEnd -> while {
         nodes[siblingIr!] => sibling!
-        preservedTapArgument![siblingIr!] => preserveTapArgumentLink
+        preservedTapArgument![siblingIr! - expressionStart] => preserveTapArgumentLink
         -1 => nextSibling!
         UIntSize(0) => nextSiblingStart!
-        siblingHeadByParent![sibling!.parent + 1] => siblingSearch!
+        sibling!.parent -> siblingParentSlot(expressionStart) => parentSlot
+        siblingHeadByParent![parentSlot] => siblingSearch!
         siblingSearch! >= 0 -> while {
             nodes[siblingSearch!] => siblingCandidate
             sibling!.parent >= 0
@@ -113,7 +121,7 @@ sealSourceOrderedSiblingLinks nodes: mut [TypedIrNode; ~], prepared: ref semanti
                             siblingCandidateStart => nextSiblingStart!
                         }
                 }
-            siblingCandidateNext![siblingSearch!] => siblingSearch!
+            siblingCandidateNext![siblingSearch! - expressionStart] => siblingSearch!
         }
         preserveTapArgumentLink -> unless {
             nextSibling! => sibling!.nextOperand
