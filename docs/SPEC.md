@@ -1927,6 +1927,12 @@ structs, enums, and boxes cross into an async worker only through a `move` input
 the task becomes their sole owner. Mutable borrows and borrowed views are rejected
 because the caller could otherwise access the same storage while the worker runs.
 
+A native opaque handle declared with `handle ... drop` may enter an async
+function through a `move` input and leave it as an owned result. A struct that
+contains such handles follows the same rule, including inside a `Result`
+payload. The transfer gives the receiver sole responsibility for releasing
+the handle. It grants no permission to share a borrowed handle across tasks.
+
 The ordinary task-control record also stores the result address and completion
 callback needed when a task's originating worker is no longer statically known.
 On the native x64 targets its LLVM record occupies 160 bytes and the runtime

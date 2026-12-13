@@ -1191,6 +1191,18 @@ public typeIsAsyncTransferable snapshot: ref SemanticSnapshot, types: ref [typeI
     snapshot -> typeIsShareableValue(types, fields, payloadEdges, typeId, false)
 }
 
+# Kind 9 also covers COM interfaces. Only a declared native handle may
+# transfer here. Ownership checks still require move on the enclosing input.
+isAsyncNativeHandle package: ref analysis.PackageAnalysis, candidate: typeIds.SemanticType -> Bool {
+    candidate.module < 0 or candidate.module >= (package.ranges -> len)
+        -> if { false -> return }
+    package.ranges[candidate.module] => range
+    candidate.symbol < 0 or candidate.symbol >= range.symbolCount
+        -> if { false -> return }
+    package.symbols[range.symbolStart + candidate.symbol] => declaration
+    declaration.kind == 3 and declaration.flags / 65536 % 2 == 1
+}
+
 typeIsShareableValue snapshot: ref SemanticSnapshot, types: ref [typeIds.SemanticType; ~], fields: ref [typeIds.NominalField; ~], payloadEdges: ref [typeIds.PayloadEdge; ~], typeId: Int, allowSharedBorrows: Bool -> Bool {
     typeId < 0 or typeId >= (types -> len) -> if { false -> return }
     [Int; ~] => pendingTypes!
@@ -1265,7 +1277,10 @@ typeIsShareableValue snapshot: ref SemanticSnapshot, types: ref [typeIds.Semanti
                                                                 -> if {
                                                                     pendingType.first >= 0 -> if { pendingTypes! -> push(pendingType.first) }
                                                                     pendingType.second >= 0 -> if { pendingTypes! -> push(pendingType.second) }
-                                                                } else { false => shareable! }
+                                                                } else {
+                                                                    pendingType.kind == 9 and not allowSharedBorrows
+                                                                        and (snapshot.package -> isAsyncNativeHandle(pendingType)) => shareable!
+                                                                }
                                                         }
                                                 }
                                     } }

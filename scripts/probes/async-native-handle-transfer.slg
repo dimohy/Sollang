@@ -1,0 +1,22 @@
+import sollang.compiler.semantic.context as context
+import sollang.compiler.semantic.diagnostics as diagnostics
+import sollang.compiler.semantic.type_ids as typeIds
+import sollang.probes.profile_sources as profileSources
+
+# Check signature admission separately from ownership of the native handle.
+main {
+    profileSources.prepare() => prepared
+    prepared -> diagnostics.firstPreparedSignatureTypeDiagnostic => diagnostic
+    "signature=$(diagnostic.code)" -> println
+    [typeIds.PayloadEdge; ~] => edges
+    0..<(prepared.semantic.types -> len) -> each index {
+        prepared.semantic.types[index] => candidate
+        candidate.kind == 9 and candidate.module >= prepared.standardLibrarySourceCount
+            -> if {
+                prepared -> context.typeIsAsyncTransferable(prepared.semantic.types, prepared.semantic.fields, edges, index) => transferable
+                prepared -> context.typeIsParallelShareable(prepared.semantic.types, prepared.semantic.fields, edges, index) => shared
+                prepared -> context.typeContainsOwnedStorage(prepared.semantic.types, index) => owned
+                "handle transfer=$transferable shared=$shared owned=$owned" -> println
+            }
+    }
+}

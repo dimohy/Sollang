@@ -391,6 +391,11 @@ Native function headers accept `public` visibility. A status/out declaration
 places `try` before `public`, as in `try public read: -> Int32 as "read"`.
 These modifiers belong to the declaration, never to its name or input binding.
 
+Pass a native handle such as `counter.Counter` into an async function with
+`move`. If a struct owns the handle, move the whole struct. When the caller
+needs the handle again, return it in the task result and take it after
+`await`. Keep borrowed access within the lifetime of the current owner.
+
 Specify symbol, handle cleanup, ownership, error mapping, target availability,
 and ABI layout. Do not silently substitute a different library or portable path
 when a declared native dependency is absent. Wrap raw authority under
