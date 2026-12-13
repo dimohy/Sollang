@@ -79,6 +79,43 @@ explicitStandardEnumPattern prepared: ref semanticContext.SemanticSnapshot, reso
         explicitFamily: family, explicitFirst: firstType, explicitSecond: secondType! }
 }
 
+standardEnumSubject value: typeIds.SemanticType -> Bool {
+    value.kind == 7 and value.origin == 4 and (value.symbol == 0 or value.symbol == 1)
+}
+
+nominalEnumSubject package: ref analysis.PackageAnalysis, value: typeIds.SemanticType -> Bool {
+    value.kind != 1 or (value.origin != 0 and value.origin != 2)
+        or value.module < 0 or value.module >= (package.ranges -> len)
+        -> if { false -> return }
+    package.ranges[value.module] => range
+    value.symbol >= 0 and value.symbol < range.symbolCount
+        and package.symbols[range.symbolStart + value.symbol].kind == 4
+}
+
+# The same when target also represents range and relational arms. Only an
+# EnumPattern in this selection's own condition requires an enum receiver.
+hasEnumPattern package: ref analysis.PackageAnalysis, selection: Int, firstChild: ref [Int; ~], nextChild: ref [Int; ~] -> Bool {
+    firstChild[selection] => arm!
+    arm! >= 0 -> while {
+        package.nodes[arm!].kind == 58 -> if {
+            firstChild[arm!] => condition!
+            condition! >= 0 -> while {
+                package.nodes[condition!].kind == 59 -> if { true -> return }
+                package.nodes[condition!].kind == 70 -> if {
+                    firstChild[condition!] => pattern!
+                    pattern! >= 0 -> while {
+                        package.nodes[pattern!].kind == 59 -> if { true -> return }
+                        nextChild[pattern!] => pattern!
+                    }
+                }
+                nextChild[condition!] => condition!
+            }
+        }
+        nextChild[arm!] => arm!
+    }
+    false
+}
+
 public enumSelectionDiagnostics prepared: ref semanticContext.SemanticSnapshot, resolved: ref expressionTypeIds.ExpressionTypeIdSet -> EnumSelectionDiagnostics {
     prepared.package -> expressionTypeIds.indexContextualRecords => subjectChildren
     [Int; ~] => typeByAst!
@@ -108,17 +145,13 @@ public enumSelectionDiagnostics prepared: ref semanticContext.SemanticSnapshot, 
                     resolved.types -> typeIds.materializedReadTypeId(subjectType!) => enumTypeId
                     enumTypeId >= 0 -> if {
                         resolved.types[enumTypeId] => enumType
-                        enumType.kind == 7 and enumType.origin == 4 and (enumType.symbol == 0 or enumType.symbol == 1) => standard
+                        enumType -> standardEnumSubject => standard
                         -1 => ownerSource!
                         -1 => ownerSymbol!
-                        enumType.kind == 1 and (enumType.origin == 0 or enumType.origin == 2)
-                            and enumType.module >= 0 and enumType.module < (prepared.package.ranges -> len)
+                        prepared.package -> nominalEnumSubject(enumType)
                             -> if {
-                                prepared.package.ranges[enumType.module] => ownerRange
-                                enumType.symbol >= 0 and enumType.symbol < ownerRange.symbolCount
-                                    and prepared.package.symbols[ownerRange.symbolStart + enumType.symbol].kind == 4
-                                    -> if { enumType.module => ownerSource!
-                                        enumType.symbol => ownerSymbol! }
+                                enumType.module => ownerSource!
+                                enumType.symbol => ownerSymbol!
                             }
                         false => hasElse!
                         0 => child!
@@ -7422,36 +7455,42 @@ public firstExpressionOperandDiagnostic package: ref analysis.PackageAnalysis, p
                                 }
                         }
                 }
-            logical.kind == 56 -> if {
-                package -> expressionTypeIds.subjectWhenValueAstIndexed(sourceIndex!, astIndex!, typeIdByAst!, firstChildByAst!, nextChildByAst!) => enumSubjectAst
-                enumSubjectAst >= 0 and enumSubjectAst < range.astCount
-                    -> if {
-                        typeIdByAst![range.astStart + enumSubjectAst] => enumSubjectTypeId
-                        enumSubjectTypeId >= 0 and enumSubjectTypeId < (resolved.types -> len)
-                            -> if {
-                                # C# reads one reference layer from a bound name.
-                                # A call returning ref T remains a reference value,
-                                # so it cannot be used directly as an enum subject.
-                                resolved.types[enumSubjectTypeId].kind == 8
-                                    and package.nodes[range.astStart + enumSubjectAst].kind != 15
-                                    -> if {
-                                        ExpressionOperandDiagnostic {
-                                            code: 72
-                                            sourceModule: sourceIndex!
-                                            astNode: astIndex!
-                                            operandAst: enumSubjectAst
-                                            operatorKind: -1
-                                            locationOffset: package.nodes[range.astStart + enumSubjectAst].start
-                                            operandTypeSymbol: -1
-                                            operandTypeId: enumSubjectTypeId
-                                            firstTypeId: -1
-                                        } => candidate
-                                        package -> expressionDiagnosticPrecedes(resolved.fields, candidate, selected!)
-                                            -> if { candidate => selected! }
-                                    }
-                            }
-                    }
-            }
+            logical.kind == 56 and (package -> hasEnumPattern(range.astStart + astIndex!, firstChildByAst!, nextChildByAst!))
+                -> if {
+                    package -> expressionTypeIds.subjectWhenValueAstIndexed(sourceIndex!, astIndex!, typeIdByAst!, firstChildByAst!, nextChildByAst!) => enumSubjectAst
+                    enumSubjectAst >= 0 and enumSubjectAst < range.astCount
+                        -> if {
+                            typeIdByAst![range.astStart + enumSubjectAst] => enumSubjectTypeId
+                            enumSubjectTypeId >= 0 and enumSubjectTypeId < (resolved.types -> len)
+                                -> if {
+                                    # C# reads one reference layer from a bound name.
+                                    # A call returning ref T remains a reference value,
+                                    # so it cannot be used directly as an enum subject.
+                                    enumSubjectTypeId => valueId!
+                                    package.nodes[range.astStart + enumSubjectAst].kind == 15
+                                        -> if { resolved.types -> typeIds.materializedReadTypeId(enumSubjectTypeId) => valueId! }
+                                    valueId! >= 0 and valueId! < (resolved.types -> len)
+                                        and not resolved.types[valueId!].containsParameter
+                                        and not (resolved.types[valueId!] -> standardEnumSubject)
+                                        and not (package -> nominalEnumSubject(resolved.types[valueId!]))
+                                        -> if {
+                                            ExpressionOperandDiagnostic {
+                                                code: 72
+                                                sourceModule: sourceIndex!
+                                                astNode: astIndex!
+                                                operandAst: enumSubjectAst
+                                                operatorKind: -1
+                                                locationOffset: package.nodes[range.astStart + enumSubjectAst].start
+                                                operandTypeSymbol: -1
+                                                operandTypeId: enumSubjectTypeId
+                                                firstTypeId: -1
+                                            } => candidate
+                                            package -> expressionDiagnosticPrecedes(resolved.fields, candidate, selected!)
+                                                -> if { candidate => selected! }
+                                        }
+                                }
+                        }
+                }
             logical.kind == 64 and logical.parent >= 0
                 and package.nodes[range.astStart + logical.parent].kind == 10
                 -> if {
