@@ -284,98 +284,97 @@ resolveDeclaredBlockRoleReads prepared: ref semanticContext.SemanticSnapshot, ty
     changed!
 }
 
+struct ArithmeticOperand {
+    sourceModule: Int
+    astNode: Int
+    globalAst: Int
+    leftGlobal: Int
+    negated: Bool
+}
+
+# Operand identity is structural. Retain source order and prefer the widest
+# child at the earliest position, including wrappers that share a start.
+indexArithmeticOperands package: ref analysis.PackageAnalysis, children: ref ContextualRecordIndex -> [ArithmeticOperand; ~] {
+    [ArithmeticOperand; ~] => operands!
+    package.ranges -> each range {
+        0 => local!
+        local! < range.astCount -> while {
+            range.astStart + local! => global
+            package.nodes[global] => node
+            node.kind == 20 or node.kind == 21
+                or (node.kind == 22 and node.operatorKind == grammar.tokenIdMinus())
+                -> if {
+                    -1 => left!
+                    children.firstChild[global] => child!
+                    child! >= 0 -> while {
+                        package.nodes[child!] => candidate
+                        left! < 0 or candidate.start < package.nodes[left!].start
+                            or (candidate.start == package.nodes[left!].start and candidate.length > package.nodes[left!].length)
+                            -> if { child! => left! }
+                        children.nextChild[child!] => child!
+                    }
+                    # Literal negation waits for its contextual width.
+                    left! >= 0 and (node.kind != 22 or package.nodes[left!].kind != 14)
+                        -> if {
+                            operands! -> push(ArithmeticOperand {
+                                sourceModule: range.sourceModule
+                                astNode: local!
+                                globalAst: global
+                                leftGlobal: left!
+                                negated: node.kind == 22
+                            })
+                        }
+                }
+            local! + 1 => local!
+        }
+    }
+    operands!
+}
+
 # Arithmetic returns the resolved left operand type. The canonical result
 # belongs to the operator AST, before bindings and conversion arguments read it.
-resolveArithmeticExpressionTypes prepared: ref semanticContext.SemanticSnapshot, types: ref [typeIds.SemanticType; ~], expressions: mut [ExpressionTypeId; ~], expressionIndexByAst: mut [Int; ~] -> Bool {
-    [Int; ~] => leftChildByAst!
-    0 => childSeed!
-    childSeed! < (prepared.package.nodes -> len) -> while {
-        leftChildByAst! -> push(-1)
-        childSeed! + 1 => childSeed!
-    }
-    0 => sourceIndex!
-    sourceIndex! < (prepared.package.ranges -> len)
-        -> while {
-            prepared.package.ranges[sourceIndex!] => sourceRange
-            0 => childIndex!
-            childIndex! < sourceRange.astCount -> while {
-                prepared.package.nodes[sourceRange.astStart + childIndex!] => child
-                child.parent >= 0 and child.parent < sourceRange.astCount
-                    -> if {
-                        sourceRange.astStart + child.parent => parentGlobalAst
-                        leftChildByAst![parentGlobalAst] => previousChild
-                        previousChild < 0
-                            or child.start < prepared.package.nodes[sourceRange.astStart + previousChild].start
-                            or (child.start == prepared.package.nodes[sourceRange.astStart + previousChild].start
-                            and child.length > prepared.package.nodes[sourceRange.astStart + previousChild].length)
-                            -> if { childIndex! => leftChildByAst![parentGlobalAst] }
-                    }
-                childIndex! + 1 => childIndex!
-            }
-            sourceIndex! + 1 => sourceIndex!
-        }
-
+resolveArithmeticExpressionTypes operands: ref [ArithmeticOperand; ~], types: ref [typeIds.SemanticType; ~], expressions: mut [ExpressionTypeId; ~], expressionIndexByAst: mut [Int; ~] -> Bool {
     false => anyChanged!
     true => changed!
     changed! -> while {
         false => changed!
-        0 => arithmeticSource!
-        arithmeticSource! < (prepared.package.ranges -> len)
-            -> while {
-                prepared.package.ranges[arithmeticSource!] => arithmeticRange
-                0 => arithmeticAst!
-                arithmeticAst! < arithmeticRange.astCount -> while {
-                    arithmeticRange.astStart + arithmeticAst! => arithmeticGlobalAst
-                    prepared.package.nodes[arithmeticGlobalAst] => arithmeticNode
-                    arithmeticNode.kind == 20 or arithmeticNode.kind == 21
-                        or (arithmeticNode.kind == 22 and arithmeticNode.operatorKind == grammar.tokenIdMinus())
-                        -> if {
-                            leftChildByAst![arithmeticGlobalAst] => leftChild
-                            leftChild >= 0 -> if {
-                                expressionIndexByAst[arithmeticRange.astStart + leftChild] => leftExpressionIndex
-                                leftExpressionIndex >= 0 -> if {
-                                    types -> typeIds.materializedReadTypeId(expressions[leftExpressionIndex].typeId) => resultTypeId
-                                    resultTypeId >= 0 and resultTypeId < (types -> len)
+        operands -> each operand {
+            expressionIndexByAst[operand.leftGlobal] => leftExpressionIndex
+            leftExpressionIndex >= 0 -> if {
+                types -> typeIds.materializedReadTypeId(expressions[leftExpressionIndex].typeId) => resultTypeId
+                resultTypeId >= 0 and resultTypeId < (types -> len)
+                    -> if {
+                        types[resultTypeId] => resultType
+                        resultType.kind == 1 and resultType.origin == 1
+                            and ((resultType.symbol >= 2 and resultType.symbol <= 13)
+                            or (resultType.symbol >= 19 and resultType.symbol <= 22))
+                            and (not operand.negated or (resultType.symbol -> typeIds.isSignedNumericBuiltinSymbol))
+                            -> if {
+                                expressionIndexByAst[operand.globalAst] => resultIndex
+                                resultIndex < 0 -> if {
+                                    expressions -> len => nextIndex
+                                    expressions -> push(ExpressionTypeId {
+                                        sourceModule: operand.sourceModule
+                                        astNode: operand.astNode
+                                        typeId: resultTypeId
+                                        status: 0
+                                    })
+                                    nextIndex => expressionIndexByAst[operand.globalAst]
+                                    true => changed!
+                                } else {
+                                    expressions[resultIndex].typeId != resultTypeId
                                         -> if {
-                                            types[resultTypeId] => resultType
-                                            resultType.kind == 1 and resultType.origin == 1
-                                                and ((resultType.symbol >= 2 and resultType.symbol <= 13)
-                                                or (resultType.symbol >= 19 and resultType.symbol <= 22))
-                                                and (arithmeticNode.kind != 22
-                                                or ((resultType.symbol -> typeIds.isSignedNumericBuiltinSymbol)
-                                                and prepared.package.nodes[arithmeticRange.astStart + leftChild].kind != 14))
-                                                -> if {
-                                                    expressionIndexByAst[arithmeticGlobalAst] => resultIndex
-                                                    resultIndex < 0 -> if {
-                                                        expressions -> len => nextIndex
-                                                        expressions -> push(ExpressionTypeId {
-                                                            sourceModule: arithmeticSource!
-                                                            astNode: arithmeticAst!
-                                                            typeId: resultTypeId
-                                                            status: 0
-                                                        })
-                                                        nextIndex => expressionIndexByAst[arithmeticGlobalAst]
-                                                        true => changed!
-                                                        true => anyChanged!
-                                                    } else {
-                                                        expressions[resultIndex].typeId != resultTypeId
-                                                            -> if {
-                                                                expressions[resultIndex] => resultExpression!
-                                                                resultTypeId => resultExpression!.typeId
-                                                                resultExpression! => expressions[resultIndex]
-                                                                true => changed!
-                                                                true => anyChanged!
-                                                            }
-                                                    }
-                                                }
+                                            expressions[resultIndex] => resultExpression!
+                                            resultTypeId => resultExpression!.typeId
+                                            resultExpression! => expressions[resultIndex]
+                                            true => changed!
                                         }
                                 }
                             }
-                        }
-                    arithmeticAst! + 1 => arithmeticAst!
-                }
-                arithmeticSource! + 1 => arithmeticSource!
+                    }
             }
+        }
+        changed! -> if { true => anyChanged! }
     }
     anyChanged!
 }
