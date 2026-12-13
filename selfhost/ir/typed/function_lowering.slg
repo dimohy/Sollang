@@ -4476,6 +4476,12 @@ repairTrailingConsoleControlResults results: mut [TypedIrNode; ~], prepared: ref
 }
 
 sealLateNominalMemberTypes results: mut [TypedIrNode; ~], prepared: ref semanticContext.SemanticSnapshot, recursiveTypes: ref expressionTypeIds.ExpressionTypeIdSet, frozenRecursiveSemanticTypes: ref [typeIds.SemanticType; ~], recursiveTypeFlags: ref [Int; ~], changedTypeIndices: mut [Int; ~] -> Unit {
+    # The receiver may change between passes. Recheck it for every member,
+    # following only that owner's resolved fields in declaration order.
+    [Int; ~] => firstByOwner!
+    [Int; ~] => lastByOwner!
+    [Int; ~] => nextByField!
+    expressionTypeIds.synchronizeFieldIndex(frozenRecursiveSemanticTypes, recursiveTypes.fields, firstByOwner!, lastByOwner!, nextByField!, true)
     0 => memberIndex!
     memberIndex! < (results -> len) -> while {
         results[memberIndex!] => member!
@@ -4497,7 +4503,6 @@ sealLateNominalMemberTypes results: mut [TypedIrNode; ~], prepared: ref semantic
                             -> if { tokenIndex! => memberNameToken! }
                         tokenIndex! + 1 => tokenIndex!
                     }
-                0 => fieldIndex!
                 false => resolved!
                 (frozenRecursiveSemanticTypes[ownerType!] -> typeIds.isBuiltinStruct) and memberNameToken! >= 0
                     -> if {
@@ -4519,11 +4524,12 @@ sealLateNominalMemberTypes results: mut [TypedIrNode; ~], prepared: ref semantic
                             true => resolved!
                         }
                     }
-                fieldIndex! < (recursiveTypes.fields -> len) and not resolved!
+                firstByOwner![ownerType!] => fieldIndex!
+                fieldIndex! >= 0 and not resolved!
                     -> while {
                         recursiveTypes.fields[fieldIndex!] => field
                         field.ordinal == member!.symbol => fieldMatches!
-                        memberNameToken! >= 0 and field.status == 0 and field.ownerType == ownerType!
+                        memberNameToken! >= 0
                             -> if {
                                 prepared.package.ranges[field.sourceModule] => fieldRange
                                 field.labelToken => fieldNameToken!
@@ -4547,7 +4553,7 @@ sealLateNominalMemberTypes results: mut [TypedIrNode; ~], prepared: ref semantic
                                     prepared.package.sources[member!.sourceModule] -> slice(memberName.span.start, memberName.span.length) -> typeIds.structuralFieldNameMatches(0, memberName.span.length, field.ordinal) => fieldMatches!
                                 }
                             }
-                        field.status == 0 and field.ownerType == ownerType! and fieldMatches!
+                        fieldMatches!
                             -> if {
                                 field.ordinal => member!.symbol
                                 field.sourceModule => member!.targetModule
@@ -4562,7 +4568,7 @@ sealLateNominalMemberTypes results: mut [TypedIrNode; ~], prepared: ref semantic
                                 changedTypeIndices -> push(memberIndex!)
                                 true => resolved!
                             }
-                        fieldIndex! + 1 => fieldIndex!
+                        nextByField![fieldIndex!] => fieldIndex!
                     }
             }
         memberIndex! + 1 => memberIndex!
