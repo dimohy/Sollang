@@ -1,6 +1,8 @@
 namespace sollang.compiler.semantic.ownership_check
 
 import sollang.compiler.ir.typed as typedIr
+import sollang.compiler.semantic.context as semanticContext
+import sollang.compiler.semantic.type_ids as typeIds
 
 node kind: Int, module: Int, symbol: Int, target: Int -> typedIr.TypedIrNode {
     typedIr.TypedIrNode { kind: kind, parent: -1, sourceModule: module, astNode: -1, symbol: symbol, targetModule: target, typeOrigin: -1, typeModule: -1, typeSymbol: -1, typeId: -1, typeKind: -1, typeFlags: 0, payloadToken: -1, opcode: -1, operand0: -1, operand1: -1, nextOperand: -1, flags: 0 }
@@ -8,11 +10,29 @@ node kind: Int, module: Int, symbol: Int, target: Int -> typedIr.TypedIrNode {
 
 index typed: ref [typedIr.TypedIrNode; ~], call: Int, selected: Int -> BorrowedTextCallFunctionIndex {
     [Int; ~] => selections!
-    0..<Int(typed -> len) -> each { selections! -> push(-1) }
+    [Int; ~] => scalarVersionNext!
+    0..<Int(typed -> len) -> each {
+        selections! -> push(-1)
+        scalarVersionNext! -> push(-1)
+    }
     call >= 0 -> if { selected => selections![call] }
     typed -> typedIr.functionDeclarationIrs => candidates
     typed -> borrowedTextFunctionsByIdentity(candidates) => functions
-    BorrowedTextCallFunctionIndex { genericSelectionByCall: selections!, functionCandidates: candidates, functionsByIdentity: functions, interpolationResultTypes: [Int; ~], interpolationFunctionTargets: [Int; ~], interpolationRootByToken: [Int; ~], interpolationNextRoot: [Int; ~] }
+    [Text; ~] -> semanticContext.prepare => prepared
+    [typeIds.SemanticType; ~] => types
+    typed -> indexOwnershipIr(prepared, types) => irIndex
+    BorrowedTextCallFunctionIndex {
+        genericSelectionByCall: selections!
+        functionCandidates: candidates
+        functionsByIdentity: functions
+        interpolationResultTypes: [Int; ~]
+        interpolationFunctionTargets: [Int; ~]
+        interpolationRootByToken: [Int; ~]
+        interpolationNextRoot: [Int; ~]
+        scalarVersionHeads: {Int: Int}
+        scalarVersionNext: scalarVersionNext!
+        irIndex: irIndex
+    }
 }
 
 contract function: Int -> BorrowedTextReturn {
