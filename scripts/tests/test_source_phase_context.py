@@ -68,6 +68,56 @@ class SourcePhaseContextTests(unittest.TestCase):
             self.assertEqual(len(expanded[side]), 2)
             module.validate_build(self.root, self.phase, side, self.build(side), expanded[side])
 
+    def direct_record(self, side):
+        self.inventory.update(phase=self.phase, status="reviewed")
+        binary = self.root / ("Sollang.Compiler.dll" if side == "managed" else "compiler.exe")
+        binary.write_bytes(b"compiler")
+        command = (["dotnet", "build", "src/Sollang.Compiler/Sollang.Compiler.csproj", "-o", str(self.root)]
+                   if side == "managed" else
+                   ["Sollang.Compiler.exe", "build", "tests/Sollang.ExampleTests/Fixtures/selfhost-sollangc-driver.slg",
+                    "-o", str(binary)])
+        pins = {str(self.root / name): digest for name, digest in self.sources()[1][side].items()}
+        digest = module.authority.file_hash(binary)
+        return binary, {"status": "passed", "completed": 1, "total": 1,
+                        "inputsStable": True, "processesStopped": True, "inputHashes": pins,
+                        "generatedOutputHashes": {str(binary): digest}, "compilerSha256": digest,
+                        "processes": [{"command": command, "shutdownConfirmed": True, "exit": 0}]}
+
+    def project(self, side, binary, record):
+        path = self.root / "build.json"
+        path.write_text(json.dumps(record), encoding="utf-8")
+        return module.direct_build_view(self.root, self.phase, side, self.inventory, path, binary)
+
+    def test_project_direct_build_then_revalidate_after_input_changes(self):
+        for side in self.scopes:
+            binary, record = self.direct_record(side)
+            view = self.project(side, binary, record)
+            expected = self.sources()[1][side]
+            module.validate_build(self.root, self.phase, side, view, expected)
+            self.assertEqual(set(expected), set(view["sourceProvenance"]))
+            source = self.root / next(iter(expected))
+            source.write_bytes(b"modified")
+            with self.assertRaises(module.authority.PhaseClosureError):
+                module.validate_build(self.root, self.phase, side, view, self.sources()[1][side])
+            with self.assertRaises(module.authority.PhaseClosureError):
+                self.project(side, binary, record)
+
+    def test_direct_build_rejects_unproven_inputs_or_process(self):
+        for side in self.scopes:
+            binary, record = self.direct_record(side)
+            for change in ({"inputHashes": {}}, {"inputHashesEnd": {}}, {"generatedOutputHashes": {}},
+                           {"completed": 0}, {"orphanProcessIds": [1]}, {"processesStopped": False},
+                           {"inputsStable": False}, {"status": "failed"}):
+                with self.subTest(side=side, change=change), self.assertRaises(module.authority.PhaseClosureError):
+                    self.project(side, binary, record | change)
+            command = record["processes"][0]["command"]
+            for change in ({"exit": 1}, {"shutdownConfirmed": False},
+                           {"command": command[:2] + ["other"] + command[3:]},
+                           {"command": command[:-1] + ["other"]}):
+                changed = record | {"processes": [record["processes"][0] | change]}
+                with self.subTest(side=side, change=change), self.assertRaises(module.authority.PhaseClosureError):
+                    self.project(side, binary, changed)
+
     def test_missing_support_rejected(self):
         (self.root / self.files[2]).unlink()
         with self.assertRaises(module.authority.PhaseClosureError):
