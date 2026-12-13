@@ -641,6 +641,10 @@ internal sealed partial class LlvmEmitter
 
     private RuntimeInt EmitArrayFoldExpression(FoldExpression expression, RuntimeValue source)
     {
+        // The slice borrows its source through the last load. Keep an anonymous
+        // owner in scope for terminating edges and release it at the shared
+        // exit, including the zero-iteration path.
+        var iteratorOwner = RetainIteratorTemporary(expression.Source, source);
         var slice = CreateRuntimeIntSlice(source);
         var length = slice.LengthName;
 
@@ -690,6 +694,7 @@ internal sealed partial class LlvmEmitter
         _currentBlockLabel = endLabel;
         var result = NextTemp("array_fold");
         EmitPhi(result, "i32", (initial.ValueName, entryLabel), (nextAccumulator, continueLabel));
+        ReleaseIteratorTemporary(iteratorOwner);
         return new RuntimeInt(result);
     }
 
