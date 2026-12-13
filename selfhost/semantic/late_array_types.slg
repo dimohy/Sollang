@@ -2,13 +2,33 @@ namespace sollang.compiler.semantic.late_array_types
 
 import sollang.compiler.semantic.context as semanticContext
 import sollang.compiler.semantic.type_ids as typeIds
-import syntax.generated.slg as grammar
 
-public struct Candidate {
+public struct Site {
     public sourceModule: Int
     public astNode: Int
+    public globalAst: Int
+    public first: Int
+    public count: Int
+}
+
+public struct Candidate {
+    public expression: Int
+    public element: Int
+    public distance: Int
+}
+
+public struct LiteralIndex {
+    public sites: [Site; ~]
+    public elementByAst: [Int; ~]
+    public elementCount: Int
+    public candidates: [Candidate; ~]
+    public indexed: Int
+}
+
+public struct Element {
+    public distance: Int
     public typeId: Int
-    public status: Int
+    public homogeneous: Bool
 }
 
 public struct Resolved {
@@ -18,187 +38,128 @@ public struct Resolved {
     public typeId: Int
 }
 
-# Indexed/member paths are resolved after the first composite sweep. Resolve
-# each direct element subtree again at the path fixed point, and replace any
-# stale scalar or array shape before Typed IR can observe it.
-public resolve prepared: semanticContext.SemanticSnapshot, types: mut [typeIds.SemanticType; ~], candidates: [Candidate], expressionIndexByAst: [Int], expectedContextByAst: [Int] -> [Resolved; ~] {
-    [Int; ~] => nearestDistanceByChild!
-    [Int; ~] => nearestTypeByChild!
-    [Bool; ~] => nearestHomogeneousByChild!
-    [Int; ~] => directChildCount!
-    [Int; ~] => typedChildCount!
-    [Int; ~] => firstChildType!
-    [Bool; ~] => homogeneous!
-    0 => seed!
-    seed! < (prepared.package.nodes -> len) -> while {
-        nearestDistanceByChild! -> push(1_000_000)
-        nearestTypeByChild! -> push(-1)
-        nearestHomogeneousByChild! -> push(true)
-        directChildCount! -> push(0)
-        typedChildCount! -> push(0)
-        firstChildType! -> push(-1)
-        homogeneous! -> push(true)
-        seed! + 1 => seed!
-    }
-    0 => candidateIndex!
-    candidateIndex! < (candidates -> len) -> while {
-        candidates[candidateIndex!] => candidate
-        candidate.status == 0 and candidate.typeId >= 0
-            -> if {
-                types -> typeIds.materializedReadTypeId(candidate.typeId) => candidateValueTypeId
-                prepared.package.ranges[candidate.sourceModule] => candidateRange
-                prepared.package.nodes[candidateRange.astStart + candidate.astNode].parent
-                    => ancestor!
-                candidate.astNode => directChild!
-                1 => distance!
-                true => open!
-                ancestor! >= 0 and open! -> while {
-                    prepared.package.nodes[candidateRange.astStart + ancestor!] => ancestorNode
-                    candidateRange.astStart + ancestor! => ancestorGlobal
-                    ancestorNode.kind == 37 -> if {
-                        candidateRange.astStart + directChild! => directChildGlobal
-                        distance! < nearestDistanceByChild![directChildGlobal]
-                            -> if {
-                                distance! => nearestDistanceByChild![directChildGlobal]
-                                candidateValueTypeId => nearestTypeByChild![directChildGlobal]
-                                true => nearestHomogeneousByChild![directChildGlobal]
-                            } else {
-                                distance! == nearestDistanceByChild![directChildGlobal]
-                                    and candidateValueTypeId != nearestTypeByChild![directChildGlobal]
-                                    -> if { false => nearestHomogeneousByChild![directChildGlobal] }
-                            }
-                        false => open!
-                    } else {
-                        ancestor! => directChild!
-                        ancestorNode.parent => ancestor!
-                        distance! + 1 => distance!
-                    }
+# Number direct elements in source order. Even an empty literal can receive
+# a contextual array type, so retain its site without allocating an element.
+public indexLiterals prepared: ref semanticContext.SemanticSnapshot, firstChild: ref [Int; ~], nextChild: ref [Int; ~] -> LiteralIndex {
+    [Site; ~] => sites!
+    [Candidate; ~] => candidates
+    [Int; ~] => elementByAst!
+    prepared.package.nodes -> each _ { elementByAst! -> push(-1) }
+    0 => count!
+    prepared.package.ranges -> each range {
+        0 => local!
+        local! < range.astCount -> while {
+            range.astStart + local! => global
+            prepared.package.nodes[global].kind == 37 -> if {
+                count! => first
+                firstChild[global] => child!
+                child! >= 0 -> while {
+                    count! => elementByAst![child!]
+                    count! + 1 => count!
+                    nextChild[child!] => child!
                 }
+                sites! -> push(Site { sourceModule: range.sourceModule, astNode: local!, globalAst: global, first: first, count: count! - first })
             }
-        candidateIndex! + 1 => candidateIndex!
-    }
-
-    0 => childSourceIndex!
-    childSourceIndex! < (prepared.package.ranges -> len)
-        -> while {
-            prepared.package.ranges[childSourceIndex!] => childRange
-            0 => childAstIndex!
-            childAstIndex! < childRange.astCount -> while {
-                prepared.package.nodes[childRange.astStart + childAstIndex!] => childNode
-                childNode.parent >= 0 -> if {
-                    childRange.astStart + childNode.parent => parentGlobal
-                    prepared.package.nodes[parentGlobal].kind == 37
-                        -> if {
-                            directChildCount![parentGlobal] + 1 => directChildCount![parentGlobal]
-                            childRange.astStart + childAstIndex! => childGlobal
-                            nearestTypeByChild![childGlobal] >= 0
-                                and nearestHomogeneousByChild![childGlobal]
-                                -> if {
-                                    typedChildCount![parentGlobal] + 1 => typedChildCount![parentGlobal]
-                                    firstChildType![parentGlobal] < 0 -> if {
-                                        nearestTypeByChild![childGlobal] => firstChildType![parentGlobal]
-                                    } else {
-                                        nearestTypeByChild![childGlobal] != firstChildType![parentGlobal]
-                                            -> if { false => homogeneous![parentGlobal] }
-                                    }
-                                } else {
-                                    false => homogeneous![parentGlobal]
-                                }
-                        }
-                }
-                childAstIndex! + 1 => childAstIndex!
-            }
-            childSourceIndex! + 1 => childSourceIndex!
+            local! + 1 => local!
         }
+    }
+    LiteralIndex { sites: sites!, elementByAst: elementByAst!, elementCount: count!, candidates: candidates, indexed: 0 }
+}
 
+# Each expression belongs to the first enclosing array only. A nested
+# array's own expression can still be a candidate for its outer array.
+public indexCandidate prepared: ref semanticContext.SemanticSnapshot, index: mut LiteralIndex, sourceModule: Int, astNode: Int -> Unit {
+    prepared.package.ranges[sourceModule].astStart => start
+    astNode => current!
+    1 => distance!
+    current! >= 0 -> while {
+        index.elementByAst[start + current!] => element
+        element >= 0 -> if {
+            index.candidates -> push(Candidate { expression: index.indexed, element: element, distance: distance! })
+            break
+        }
+        prepared.package.nodes[start + current!].parent => current!
+        distance! + 1 => distance!
+    }
+    index.indexed + 1 => index.indexed
+}
+
+public resolve prepared: ref semanticContext.SemanticSnapshot, types: mut [typeIds.SemanticType; ~], sites: ref [Site; ~], elements: ref [Element; ~], expectedContextByAst: ref [Int; ~] -> [Resolved; ~] {
     [Resolved; ~] => resolved!
-    0 => sourceIndex!
-    sourceIndex! < (prepared.package.ranges -> len)
-        -> while {
-            prepared.package.ranges[sourceIndex!] => sourceRange
-            0 => astIndex!
-            astIndex! < sourceRange.astCount -> while {
-                prepared.package.nodes[sourceRange.astStart + astIndex!] => node
-                sourceRange.astStart + astIndex! => globalAst
-                expectedContextByAst[globalAst] => expectedType
-                node.kind == 37 and expectedType >= 0 and expectedType < (types -> len)
-                    and (types[expectedType].kind == 3 or types[expectedType].kind == 4 or types[expectedType].kind == 12)
-                    -> if {
-                        # This is provisional field context; array facts still validate
-                        # element compatibility, numeric range and storage extents.
-                        resolved! -> push(Resolved {
-                            sourceModule: sourceIndex!
-                            astNode: astIndex!
-                            globalAst: globalAst
-                            typeId: expectedType
-                        })
-                        astIndex! + 1 => astIndex!
-                        continue
-                    }
-                node.kind == 37
-                    and firstChildType![globalAst] >= 0
-                    and directChildCount![globalAst] > 0
-                    and typedChildCount![globalAst] == directChildCount![globalAst]
-                    and homogeneous![globalAst]
-                    -> if {
-                        prepared.package -> typeIds.arrayStorageSyntax(sourceIndex!, astIndex!) => storage
-                        storage.dynamic => dynamic
-                        storage.bounded => bounded
-                        storage.length => declaredLength
-                        4 => kind!
-                        directChildCount![globalAst] => length!
-                        dynamic -> if {
-                            3 => kind!
-                            -1 => length!
-                        }
-                        bounded -> if {
-                            12 => kind!
-                            declaredLength => length!
-                        }
-                        kind! == 4 and declaredLength >= 0
-                            -> if { declaredLength => length! }
-                        kind! == 4 and storage.isRepeat and declaredLength < 0
-                            -> if { -1 => length! }
-                        firstChildType![globalAst] => elementType
-                        -1 => typeId!
-                        0 => typeSearch!
-                        typeSearch! < (types -> len) and typeId! < 0 -> while {
-                            types[typeSearch!] => known
-                            known.kind == kind!
-                                and known.origin == -1
-                                and known.module == -1
-                                and known.symbol == -1
-                                and known.first == elementType
-                                and known.length == length!
-                                and known.status == 0
-                                -> if { typeSearch! => typeId! }
-                            typeSearch! + 1 => typeSearch!
-                        }
-                        typeId! < 0 -> if {
-                            types -> typeIds.allocateSemanticTypeSlot => typeId!
-                            typeIds.SemanticType {
-                                kind: kind!
-                                origin: -1
-                                module: -1
-                                symbol: -1
-                                first: elementType
-                                second: -1
-                                length: length!
-                                lengthHash: 0
-                                containsParameter: types[elementType].containsParameter
-                                status: 0
-                            } => types[typeId!]
-                        }
-                        resolved! -> push(Resolved {
-                            sourceModule: sourceIndex!
-                            astNode: astIndex!
-                            globalAst: globalAst
-                            typeId: typeId!
-                        })
-                    }
-                astIndex! + 1 => astIndex!
+    sites -> each site {
+        expectedContextByAst[site.globalAst] => expectedType
+        expectedType >= 0 and expectedType < (types -> len)
+            and (types[expectedType].kind == 3 or types[expectedType].kind == 4 or types[expectedType].kind == 12)
+            -> if {
+                # Array facts still validate the provisional field context.
+                resolved! -> push(Resolved { sourceModule: site.sourceModule, astNode: site.astNode, globalAst: site.globalAst, typeId: expectedType })
+                continue
             }
-            sourceIndex! + 1 => sourceIndex!
+        site.count == 0 -> if { continue }
+        elements[site.first].typeId => element
+        0 => ordinal!
+        ordinal! < site.count -> while {
+            elements[site.first + ordinal!] => child
+            not child.homogeneous or child.typeId != element
+                -> if { break }
+            ordinal! + 1 => ordinal!
         }
+        element >= 0 and ordinal! == site.count -> if {
+            prepared.package -> typeIds.arrayStorageSyntax(site.sourceModule, site.astNode) => storage
+            storage.dynamic => dynamic
+            storage.bounded => bounded
+            storage.length => declaredLength
+            4 => kind!
+            site.count => length!
+            dynamic -> if {
+                3 => kind!
+                -1 => length!
+            }
+            bounded -> if {
+                12 => kind!
+                declaredLength => length!
+            }
+            kind! == 4 and declaredLength >= 0
+                -> if { declaredLength => length! }
+            kind! == 4 and storage.isRepeat and declaredLength < 0
+                -> if { -1 => length! }
+            element => elementType
+            -1 => typeId!
+            0 => typeSearch!
+            typeSearch! < (types -> len) and typeId! < 0 -> while {
+                types[typeSearch!] => known
+                known.kind == kind!
+                    and known.origin == -1
+                    and known.module == -1
+                    and known.symbol == -1
+                    and known.first == elementType
+                    and known.length == length!
+                    and known.status == 0
+                    -> if { typeSearch! => typeId! }
+                typeSearch! + 1 => typeSearch!
+            }
+            typeId! < 0 -> if {
+                types -> typeIds.allocateSemanticTypeSlot => typeId!
+                typeIds.SemanticType {
+                    kind: kind!
+                    origin: -1
+                    module: -1
+                    symbol: -1
+                    first: elementType
+                    second: -1
+                    length: length!
+                    lengthHash: 0
+                    containsParameter: types[elementType].containsParameter
+                    status: 0
+                } => types[typeId!]
+            }
+            resolved! -> push(Resolved {
+                sourceModule: site.sourceModule
+                astNode: site.astNode
+                globalAst: site.globalAst
+                typeId: typeId!
+            })
+        }
+    }
     resolved!
 }
