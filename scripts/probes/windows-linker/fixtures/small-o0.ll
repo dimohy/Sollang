@@ -3,7 +3,7 @@ target triple = "x86_64-pc-windows-msvc"
 declare dllimport ptr @GetStdHandle(i32)
 declare dllimport i32 @WriteFile(ptr, ptr, i32, ptr, ptr)
 declare dllimport void @ExitProcess(i32) noreturn
-define void @sollang_start() {
+define void @sollang_process_start() noreturn {
 entry:
   %written = alloca i32, align 4
   %handle = call ptr @GetStdHandle(i32 -11)
