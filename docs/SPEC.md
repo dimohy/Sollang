@@ -5011,6 +5011,10 @@ Container rules:
   A repeat count creates elements. The capacity hint is checked before its
   trailing `~` and closing bracket. A repeat count is checked after the closing
   bracket, so a missing `]` takes priority over an invalid repeat count.
+- After a comma-separated list of array elements, `;` introduces either
+  `~` or `<=` followed by a capacity. A bare count is only a repetition
+  after a single element. For example, `[1, 2; 4]` reports an expected
+  `~` at `4`, while `[1, 2; <=4]` has bounded storage.
   Leading `[` expressions use array-literal parsing; an abandoned speculative
   enum-constructor type annotation cannot replace their diagnostics.
 - A bounded dictionary type capacity and a `BitSet<N>` size are positive decimal
