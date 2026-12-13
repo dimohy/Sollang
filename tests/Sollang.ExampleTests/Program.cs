@@ -857,11 +857,25 @@ void ReportStarted(string name)
     }
 }
 
-void ReportCompleted(string name, bool passed, TimeSpan elapsed)
+static TimeSpan WaitForCaseMutex(Mutex mutex)
+{
+    var started = Stopwatch.GetTimestamp();
+    try
+    {
+        mutex.WaitOne();
+    }
+    catch (AbandonedMutexException)
+    {
+        // WaitOne grants ownership when the previous owner has exited.
+    }
+    return Stopwatch.GetElapsedTime(started);
+}
+
+void ReportCompleted(string name, bool passed, TimeSpan elapsed, TimeSpan? mutexWait)
 {
     lock (progressLock)
     {
-        ExampleTestResults.CompleteCase(name, passed, elapsed);
+        ExampleTestResults.CompleteCase(name, passed, elapsed, mutexWait);
         var current = Interlocked.Increment(ref completed);
         Console.WriteLine($"[{current}/{totalTests}] {(passed ? "PASS" : "FAIL")} {name} ({elapsed.TotalSeconds:F2}s)");
         Console.Out.Flush();
@@ -893,17 +907,10 @@ Parallel.ForEach(
     using var testMutex = new Mutex(
         initiallyOwned: false,
         TestMutexName(repoRoot, $"expected:{TestTargetName(testTarget)}:{mutexScope}"));
-    var testLockTaken = false;
+    TimeSpan? mutexWait = null;
     try
     {
-    try
-    {
-        testLockTaken = testMutex.WaitOne();
-    }
-    catch (AbandonedMutexException)
-    {
-        testLockTaken = true;
-    }
+    mutexWait = WaitForCaseMutex(testMutex);
     if (usesComFixture && comFixture.Value is { ExitCode: not 0 } failedFixture)
     {
         Console.Error.WriteLine($"FAIL {name}: COM fixture build");
@@ -1449,11 +1456,11 @@ Parallel.ForEach(
     }
     finally
     {
-        if (testLockTaken)
+        if (mutexWait.HasValue)
         {
             testMutex.ReleaseMutex();
         }
-        ReportCompleted(name, passed, stopwatch.Elapsed);
+        ReportCompleted(name, passed, stopwatch.Elapsed, mutexWait);
     }
 });
 
@@ -1468,17 +1475,10 @@ Parallel.ForEach(diagnosticFiles, new ParallelOptions { MaxDegreeOfParallelism =
     using var testMutex = new Mutex(
         initiallyOwned: false,
         TestMutexName(repoRoot, $"diagnostic:{TestTargetName(testTarget)}:{name}"));
-    var testLockTaken = false;
+    TimeSpan? mutexWait = null;
     try
     {
-    try
-    {
-        testLockTaken = testMutex.WaitOne();
-    }
-    catch (AbandonedMutexException)
-    {
-        testLockTaken = true;
-    }
+    mutexWait = WaitForCaseMutex(testMutex);
     var targetExpectedPath = Path.Combine(
         diagnosticDir,
         name + "." + TestTargetName(testTarget) + ".stderr.contains.txt");
@@ -1551,11 +1551,11 @@ Parallel.ForEach(diagnosticFiles, new ParallelOptions { MaxDegreeOfParallelism =
     }
     finally
     {
-        if (testLockTaken)
+        if (mutexWait.HasValue)
         {
             testMutex.ReleaseMutex();
         }
-        ReportCompleted(displayName, passed, stopwatch.Elapsed);
+        ReportCompleted(displayName, passed, stopwatch.Elapsed, mutexWait);
     }
 });
 

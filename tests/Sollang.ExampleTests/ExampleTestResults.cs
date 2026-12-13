@@ -83,7 +83,7 @@ internal sealed class ExampleTestResults
         }
     }
 
-    internal static void CompleteCase(string name, bool passed, TimeSpan elapsed)
+    internal static void CompleteCase(string name, bool passed, TimeSpan elapsed, TimeSpan? mutexWait)
     {
         if (Current is { } results)
         {
@@ -91,7 +91,9 @@ internal sealed class ExampleTestResults
             {
                 var row = results.cases[name];
                 row.Status = results.Cancelled ? "cancelled" : passed ? "passed" : "failed";
+                // The whole-case budget includes contention between concurrent runners.
                 row.DurationMilliseconds = elapsed.TotalMilliseconds;
+                row.MutexWaitMilliseconds = mutexWait?.TotalMilliseconds;
                 results.Save(name);
             }
         }
@@ -276,7 +278,8 @@ internal sealed class ExampleTestResults
             var directory = Path.Combine(output, "cases", Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(row.Id))));
             Directory.CreateDirectory(directory);
             row.ResultPath = Path.Combine(directory, "result.json");
-            File.WriteAllText(row.ResultPath, JsonSerializer.Serialize(new { row.Id, row.Status, row.DurationMilliseconds, row.Oracle, row.RequiresSelfHostCompiler,
+            File.WriteAllText(row.ResultPath, JsonSerializer.Serialize(new { row.Id, row.Status, row.DurationMilliseconds,
+                row.MutexWaitMilliseconds, row.Oracle, row.RequiresSelfHostCompiler,
                 processes = row.Processes.Select(index => processes[index]) }, JsonOptions), new UTF8Encoding(false));
             row.ResultSha256 = Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(row.ResultPath)));
         }
@@ -293,6 +296,7 @@ internal sealed class ExampleTestResults
         public bool RequiresSelfHostCompiler { get; init; }
         public string Status { get; set; } = "pending";
         public double? DurationMilliseconds { get; set; }
+        public double? MutexWaitMilliseconds { get; set; }
         public object? Oracle { get; set; }
         public List<int> Processes { get; } = [];
         public string? ResultPath { get; set; }
