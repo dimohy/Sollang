@@ -459,16 +459,15 @@ resolveMutableRebindNumericTypes prepared: ref semanticContext.SemanticSnapshot,
 # explicit return values in their nearest lexical function. Unrelated earlier
 # statements, selection subjects, and independent named arm values do not inherit it.
 public declaredNumericReturnContextByAst package: ref analysis.PackageAnalysis, types: ref [typeIds.SemanticType; ~], references: [typeIds.TypeReference] -> [Int; ~] {
+    package -> indexContextualRecords => index
+    package -> indexedNumericReturnContexts(types, references, index.firstChild, index.nextChild)
+}
+
+indexedNumericReturnContexts package: ref analysis.PackageAnalysis, types: ref [typeIds.SemanticType; ~], references: [typeIds.TypeReference], firstChild: ref [Int; ~], nextChild: ref [Int; ~] -> [Int; ~] {
     [Int; ~] => expected!
-    [Int; ~] => firstChild!
-    [Int; ~] => lastChild!
-    [Int; ~] => nextChild!
     [Int; ~] => referenceType!
     package.nodes -> each node {
         expected! -> push(-1)
-        firstChild! -> push(-1)
-        lastChild! -> push(-1)
-        nextChild! -> push(-1)
         referenceType! -> push(-1)
     }
     references -> each reference {
@@ -478,21 +477,6 @@ public declaredNumericReturnContextByAst package: ref analysis.PackageAnalysis, 
                 reference.typeAst < range.astCount
                     -> if { reference.typeId => referenceType![range.astStart + reference.typeAst] }
             }
-    }
-    package.ranges -> each range {
-        0 => astIndex!
-        astIndex! < range.astCount -> while {
-            range.astStart + astIndex! => globalAst
-            package.nodes[globalAst] => node
-            node.parent >= 0 -> if {
-                range.astStart + node.parent => parentGlobal
-                firstChild![parentGlobal] < 0 -> if { globalAst => firstChild![parentGlobal] } else {
-                    globalAst => nextChild![lastChild![parentGlobal]]
-                }
-                globalAst => lastChild![parentGlobal]
-            }
-            astIndex! + 1 => astIndex!
-        }
     }
     [Int; ~] => pending!
     package.ranges -> each range {
@@ -522,13 +506,13 @@ public declaredNumericReturnContextByAst package: ref analysis.PackageAnalysis, 
                                     numericReturn! -> if {
                                         resultTypeId => expected![range.astStart + function.astNode]
                                         -1 => terminal!
-                                        firstChild![range.astStart + function.astNode] => child!
+                                        firstChild[range.astStart + function.astNode] => child!
                                         child! >= 0 -> while {
                                             package.nodes[child!] => candidate
                                             candidate.kind != 16 and candidate.kind != 17
                                                 and (terminal! < 0 or candidate.start > package.nodes[terminal!].start)
                                                 -> if { child! => terminal! }
-                                            nextChild![child!] => child!
+                                            nextChild[child!] => child!
                                         }
                                         terminal! >= 0 -> if {
                                             resultTypeId => expected![terminal!]
@@ -546,7 +530,7 @@ public declaredNumericReturnContextByAst package: ref analysis.PackageAnalysis, 
         astIndex! < range.astCount -> while {
             range.astStart + astIndex! => globalAst
             package.nodes[globalAst] => node
-            node.kind == 47 and firstChild![globalAst] >= 0
+            node.kind == 47 and firstChild[globalAst] >= 0
                 -> if {
                     node.parent => owner!
                     0 => ownerEdges!
@@ -561,7 +545,7 @@ public declaredNumericReturnContextByAst package: ref analysis.PackageAnalysis, 
                         and (package.nodes[range.astStart + owner!].kind == 7 or package.nodes[range.astStart + owner!].kind == 31)
                         and expected![range.astStart + owner!] >= 0
                         -> if {
-                            firstChild![globalAst] => value
+                            firstChild[globalAst] => value
                             expected![range.astStart + owner!] => expected![value]
                             pending! -> push(value)
                         }
@@ -576,11 +560,11 @@ public declaredNumericReturnContextByAst package: ref analysis.PackageAnalysis, 
         -1 => terminal!
         node.kind == 10 or node.kind == 43 or node.kind == 58
             -> if {
-                firstChild![globalAst] => child!
+                firstChild[globalAst] => child!
                 child! >= 0 -> while {
                     terminal! < 0 or package.nodes[child!].start > package.nodes[terminal!].start
                         -> if { child! => terminal! }
-                    nextChild![child!] => child!
+                    nextChild[child!] => child!
                 }
             }
         node.kind == 37 and expected![globalAst] >= 0
@@ -588,20 +572,20 @@ public declaredNumericReturnContextByAst package: ref analysis.PackageAnalysis, 
                 types[expected![globalAst]] => expectedArray
                 expectedArray.kind == 2 or expectedArray.kind == 3 or expectedArray.kind == 4 or expectedArray.kind == 12
                     -> if {
-                        firstChild![globalAst] => element!
+                        firstChild[globalAst] => element!
                         element! >= 0 -> while {
                             package.nodes[element!].kind != 12 -> if {
                                 expectedArray.first => expected![element!]
                                 pending! -> push(element!)
                             }
-                            nextChild![element!] => element!
+                            nextChild[element!] => element!
                         }
                     }
             }
         node.kind == 22 and node.operatorKind == grammar.tokenIdMinus()
-            and firstChild![globalAst] >= 0
-            and package.nodes[firstChild![globalAst]].kind == 14
-            -> if { firstChild![globalAst] => terminal! }
+            and firstChild[globalAst] >= 0
+            and package.nodes[firstChild[globalAst]].kind == 14
+            -> if { firstChild[globalAst] => terminal! }
         terminal! >= 0 -> if {
             expected![globalAst] => expected![terminal!]
             pending! -> push(terminal!)
@@ -611,14 +595,14 @@ public declaredNumericReturnContextByAst package: ref analysis.PackageAnalysis, 
         (node.kind == 42 or node.kind == 56 or node.kind == 57)
             and types[expected![globalAst]].kind == 1
             -> if {
-                firstChild![globalAst] => arm!
+                firstChild[globalAst] => arm!
                 arm! >= 0 -> while {
                     package.nodes[arm!].kind == 58 or package.nodes[arm!].kind == 43
                         -> if {
                             expected![globalAst] => expected![arm!]
                             pending! -> push(arm!)
                         }
-                    nextChild![arm!] => arm!
+                    nextChild[arm!] => arm!
                 }
             }
         pendingIndex! + 1 => pendingIndex!
@@ -626,8 +610,7 @@ public declaredNumericReturnContextByAst package: ref analysis.PackageAnalysis, 
     expected!
 }
 
-resolveDeclaredNumericReturnLiterals prepared: ref semanticContext.SemanticSnapshot, types: ref [typeIds.SemanticType; ~], references: [typeIds.TypeReference], expressions: mut [ExpressionTypeId; ~], expressionIndexByAst: mut [Int; ~] -> Bool {
-    prepared.package -> declaredNumericReturnContextByAst(types, references) => expected
+resolveDeclaredNumericReturnLiterals prepared: ref semanticContext.SemanticSnapshot, types: ref [typeIds.SemanticType; ~], expected: ref [Int; ~], expressions: mut [ExpressionTypeId; ~], expressionIndexByAst: mut [Int; ~] -> Bool {
     false => changed!
     prepared.package.ranges -> each range {
         prepared.package.sources[range.sourceModule] -> len => sourceLength
@@ -669,10 +652,10 @@ resolveDeclaredNumericReturnLiterals prepared: ref semanticContext.SemanticSnaps
 
 # Match InferNumericOperands: an independently typed numeric operand supplies
 # the type for a bare numeric literal before binary validation and IR lowering.
-resolveContextualNumericLiteralTypes prepared: ref semanticContext.SemanticSnapshot, types: ref [typeIds.SemanticType; ~], expressions: mut [ExpressionTypeId; ~], expressionIndexByAst: mut [Int; ~] -> Bool {
+resolveContextualNumericLiteralTypes prepared: ref semanticContext.SemanticSnapshot, types: ref [typeIds.SemanticType; ~], expressions: mut [ExpressionTypeId; ~], expressionIndexByAst: mut [Int; ~], index: ref ContextualRecordIndex -> Bool {
     [Int; ~] => expectedContextByAst!
     prepared.package.nodes -> each node { expectedContextByAst! -> push(-1) }
-    resolveContextualNumericLiteralTypesWithExpectedContext(prepared, types, expressions, expressionIndexByAst, expectedContextByAst!)
+    resolveContextualNumericLiteralTypesWithExpectedContext(prepared, types, expressions, expressionIndexByAst, expectedContextByAst!, index)
 }
 
 numericLiteralLeaf package: ref analysis.PackageAnalysis, globalAst: Int, firstChildByAst: ref [Int; ~] -> Int {
@@ -706,33 +689,8 @@ public contextualNumericOperand package: ref analysis.PackageAnalysis, globalAst
     false
 }
 
-resolveContextualNumericLiteralTypesWithExpectedContext prepared: ref semanticContext.SemanticSnapshot, types: ref [typeIds.SemanticType; ~], expressions: mut [ExpressionTypeId; ~], expressionIndexByAst: mut [Int; ~], expectedContextByAst: ref [Int; ~] -> Bool {
+resolveContextualNumericLiteralTypesWithExpectedContext prepared: ref semanticContext.SemanticSnapshot, types: ref [typeIds.SemanticType; ~], expressions: mut [ExpressionTypeId; ~], expressionIndexByAst: mut [Int; ~], expectedContextByAst: ref [Int; ~], index: ref ContextualRecordIndex -> Bool {
     false => changed!
-    [Int; ~] => firstChildByAst!
-    [Int; ~] => lastChildByAst!
-    [Int; ~] => nextChildByAst!
-    prepared.package.nodes -> each childSlot {
-        firstChildByAst! -> push(-1)
-        lastChildByAst! -> push(-1)
-        nextChildByAst! -> push(-1)
-    }
-    prepared.package.ranges -> each range {
-        0 => astIndex!
-        astIndex! < range.astCount -> while {
-            range.astStart + astIndex! => globalAst
-            prepared.package.nodes[globalAst].parent => parentAst
-            parentAst >= 0 and parentAst < range.astCount
-                -> if {
-                    range.astStart + parentAst => parentGlobal
-                    firstChildByAst![parentGlobal] < 0
-                        -> if { globalAst => firstChildByAst![parentGlobal] } else {
-                            globalAst => nextChildByAst![lastChildByAst![parentGlobal]]
-                        }
-                    globalAst => lastChildByAst![parentGlobal]
-                }
-            astIndex! + 1 => astIndex!
-        }
-    }
     prepared.package.ranges -> each range {
         prepared.package.sources[range.sourceModule] -> len => sourceLength
         prepared.package.sources[range.sourceModule] -> slice(UIntSize(0), sourceLength) => source
@@ -742,15 +700,15 @@ resolveContextualNumericLiteralTypesWithExpectedContext prepared: ref semanticCo
             prepared.package.nodes[binaryGlobal] => binary
             binary.kind == 18 or binary.kind == 19 or binary.kind == 20 or binary.kind == 21
                 -> if {
-                    firstChildByAst![binaryGlobal] => leftGlobal
+                    index.firstChild[binaryGlobal] => leftGlobal
                     leftGlobal >= 0 -> if {
-                        nextChildByAst![leftGlobal] => rightGlobal
-                        rightGlobal >= 0 and nextChildByAst![rightGlobal] < 0
+                        index.nextChild[leftGlobal] => rightGlobal
+                        rightGlobal >= 0 and index.nextChild[rightGlobal] < 0
                             -> if {
-                                prepared.package -> numericLiteralLeaf(leftGlobal, firstChildByAst!) => leftLeaf
-                                prepared.package -> numericLiteralLeaf(rightGlobal, firstChildByAst!) => rightLeaf
-                                prepared.package -> contextualNumericOperand(leftGlobal, firstChildByAst!, nextChildByAst!) => leftContextual
-                                prepared.package -> contextualNumericOperand(rightGlobal, firstChildByAst!, nextChildByAst!) => rightContextual
+                                prepared.package -> numericLiteralLeaf(leftGlobal, index.firstChild) => leftLeaf
+                                prepared.package -> numericLiteralLeaf(rightGlobal, index.firstChild) => rightLeaf
+                                prepared.package -> contextualNumericOperand(leftGlobal, index.firstChild, index.nextChild) => leftContextual
+                                prepared.package -> contextualNumericOperand(rightGlobal, index.firstChild, index.nextChild) => rightContextual
                                 leftLeaf >= 0 and not rightContextual
                                     -> if { leftGlobal } else {
                                         rightLeaf >= 0 and not leftContextual
@@ -776,7 +734,7 @@ resolveContextualNumericLiteralTypesWithExpectedContext prepared: ref semanticCo
                                                             expressionIndexByAst[leafGlobal] => leafIndex
                                                             -1 => previousLeafType!
                                                             leafIndex >= 0 -> if { expressions[leafIndex].typeId => previousLeafType! }
-                                                            contextualizeNumericCallArgumentArena(prepared, types, expressions, expressionIndexByAst, firstChildByAst!, nextChildByAst!, range.sourceModule, literalGlobal - range.astStart, anchorTypeId) => contextual
+                                                            contextualizeNumericCallArgumentArena(prepared, types, expressions, expressionIndexByAst, index.firstChild, index.nextChild, range.sourceModule, literalGlobal - range.astStart, anchorTypeId) => contextual
                                                             contextual and (previousType! != anchorTypeId or previousLeafType! != anchorTypeId)
                                                                 -> if { true => changed! }
                                                         }
@@ -802,9 +760,9 @@ resolveContextualNumericLiteralTypesWithExpectedContext prepared: ref semanticCo
                                                 anchorType.kind == 1 and anchorType.origin == 1
                                                     and symbol >= 2 and symbol <= 14
                                                     -> if {
-                                                        prepared.package -> contextualNumericValueAsts(firstChildByAst!, nextChildByAst!, controlGlobal, true) => values
+                                                        prepared.package -> contextualNumericValueAsts(index.firstChild, index.nextChild, controlGlobal, true) => values
                                                         values -> each valueGlobal {
-                                                            prepared.package -> numericLiteralLeaf(valueGlobal, firstChildByAst!) => number
+                                                            prepared.package -> numericLiteralLeaf(valueGlobal, index.firstChild) => number
                                                             number >= 0 -> if {
                                                                 prepared.package.nodes[number] => literal
                                                                 source -> numericLiteralRange.literalUsesFloatingSyntax(literal.start, literal.start + literal.length) => floating
@@ -2464,8 +2422,12 @@ public struct ArrayNumericValueContext {
 }
 
 public arrayNumericValueContexts package: ref analysis.PackageAnalysis, types: ref [typeIds.SemanticType; ~], references: [typeIds.TypeReference], typeByAst: ref [Int; ~], firstChild: ref [Int; ~], nextChild: ref [Int; ~], outerExpected: ref [Int; ~] -> [ArrayNumericValueContext; ~] {
+    package -> indexedNumericReturnContexts(types, references, firstChild, nextChild) => returns
+    package -> arrayNumericValueContextsWithReturns(types, references, typeByAst, firstChild, nextChild, outerExpected, returns)
+}
+
+arrayNumericValueContextsWithReturns package: ref analysis.PackageAnalysis, types: ref [typeIds.SemanticType; ~], references: [typeIds.TypeReference], typeByAst: ref [Int; ~], firstChild: ref [Int; ~], nextChild: ref [Int; ~], outerExpected: ref [Int; ~], returns: ref [Int; ~] -> [ArrayNumericValueContext; ~] {
     [ArrayNumericValueContext; ~] => contexts!
-    package -> declaredNumericReturnContextByAst(types, references) => returns
     package.ranges -> each range {
         0 => ast!
         ast! < range.astCount -> while {
@@ -2525,7 +2487,7 @@ public arrayNumericValueContexts package: ref analysis.PackageAnalysis, types: r
     contexts!
 }
 
-captureArrayNumericValueContexts package: ref analysis.PackageAnalysis, types: ref [typeIds.SemanticType; ~], references: [typeIds.TypeReference], expressions: ref [ExpressionTypeId; ~], expressionIndexByAst: ref [Int; ~], index: ref ContextualRecordIndex, outerExpected: ref [Int; ~] -> [ArrayNumericValueContext; ~] {
+captureArrayNumericValueContexts package: ref analysis.PackageAnalysis, types: ref [typeIds.SemanticType; ~], references: [typeIds.TypeReference], expressions: ref [ExpressionTypeId; ~], expressionIndexByAst: ref [Int; ~], index: ref ContextualRecordIndex, outerExpected: ref [Int; ~], returns: ref [Int; ~] -> [ArrayNumericValueContext; ~] {
     [Int; ~] => typeByAst!
     expressionIndexByAst -> each expressionIndex {
         -1 => actual!
@@ -2535,7 +2497,7 @@ captureArrayNumericValueContexts package: ref analysis.PackageAnalysis, types: r
         }
         typeByAst! -> push(actual!)
     }
-    package -> arrayNumericValueContexts(types, references, typeByAst!, index.firstChild, index.nextChild, outerExpected)
+    package -> arrayNumericValueContextsWithReturns(types, references, typeByAst!, index.firstChild, index.nextChild, outerExpected, returns)
 }
 
 public integerValueContextContains package: ref analysis.PackageAnalysis, sourceModule: Int, argumentAst: Int, valueAst: Int -> Bool {
@@ -2580,8 +2542,8 @@ resolveContextualNumericValueType package: ref analysis.PackageAnalysis, source:
     changed!
 }
 
-resolveArrayNumericValueContexts prepared: ref semanticContext.SemanticSnapshot, types: ref [typeIds.SemanticType; ~], references: [typeIds.TypeReference], expressions: mut [ExpressionTypeId; ~], expressionIndexByAst: mut [Int; ~], index: ref ContextualRecordIndex, expectedContextByAst: mut [Int; ~] -> Bool {
-    prepared.package -> captureArrayNumericValueContexts(types, references, expressions, expressionIndexByAst, index, expectedContextByAst) => contexts
+resolveArrayNumericValueContexts prepared: ref semanticContext.SemanticSnapshot, types: ref [typeIds.SemanticType; ~], references: [typeIds.TypeReference], expressions: mut [ExpressionTypeId; ~], expressionIndexByAst: mut [Int; ~], index: ref ContextualRecordIndex, expectedContextByAst: mut [Int; ~], returns: ref [Int; ~] -> Bool {
+    prepared.package -> captureArrayNumericValueContexts(types, references, expressions, expressionIndexByAst, index, expectedContextByAst, returns) => contexts
     false => changed!
     contexts -> each context {
         prepared.package.ranges[context.sourceModule] => range
