@@ -85,17 +85,29 @@ public resolveCurrent words: ref [UInt64; ~], initialPrepared: move context.Sema
 
 public checksum words: ref [UInt64; ~], count: Int -> [UInt8; 32] {
     sha256.create() => hasher!
-    [UInt8; ~] => bytes!
+    # Hash the little-endian frame in blocks without allocating a second frame.
+    [UInt8(0); 4096] => block!
+    0 => used!
     0 => index!
     index! < count -> while {
         words[index!] => word!
         0..<8 -> each {
-            bytes! -> push(UInt8(word! % 256))
+            UInt8(word! % 256) => block![used!]
+            used! + 1 => used!
             word! / 256 => word!
+        }
+        used! == (block! -> len) -> if {
+            hasher! -> update(block!)
+            0 => used!
         }
         index! + 1 => index!
     }
-    hasher! -> update(bytes!)
+    used! > 0 -> if {
+        [UInt8; ~] => tail!
+        tail! -> reserve(used!)
+        0..<used! -> each offset { tail! -> push(block![offset]) }
+        hasher! -> update(tail!)
+    }
     hasher! -> finish
 }
 
