@@ -39,7 +39,7 @@ bindTapStageInput callIndex: Int, inputIndex: Int, nodes: mut [TypedIrNode; ~] -
     call! => nodes[callIndex]
 }
 
-finalizeOrdinaryStructure nodes: mut [TypedIrNode; ~], astToIr: mut [Int; ~], resolvedNames: ref [resolution.ResolvedName; ~], prepared: ref semanticContext.SemanticSnapshot, frozenRecursiveSemanticTypes: ref [typeIds.SemanticType; ~], recursiveTypeFlags: ref [Int; ~], sourceIndex: Int, functionSymbolIndex: Int, functionIr: Int, expressionIrStart: Int, resultRootAst: Int, returnIr: Int, functionResultOrigin: Int, functionResultModule: Int, functionResultSymbol: Int, functionResultTypeId: Int -> Unit {
+finalizeOrdinaryStructure nodes: mut [TypedIrNode; ~], astToIr: mut [Int; ~], sourceFacts: ref SourceLowerFacts, prepared: ref semanticContext.SemanticSnapshot, frozenRecursiveSemanticTypes: ref [typeIds.SemanticType; ~], recursiveTypeFlags: ref [Int; ~], sourceIndex: Int, functionSymbolIndex: Int, functionIr: Int, expressionIrStart: Int, resultRootAst: Int, returnIr: Int, functionResultOrigin: Int, functionResultModule: Int, functionResultSymbol: Int, functionResultTypeId: Int -> Unit {
     prepared.package.ranges[sourceIndex] => sourceRange
     prepared.package.sources[sourceIndex] -> len => sourceLength
     prepared.package.sources[sourceIndex] -> slice(UIntSize(0), sourceLength) => source
@@ -175,13 +175,12 @@ finalizeOrdinaryStructure nodes: mut [TypedIrNode; ~], astToIr: mut [Int; ~], re
                         UIntSize(0) => directBinaryLeftEnd!
                         UIntSize(0) => directBinaryRightStart!
                         false => directBinaryRightFound!
-                        0 => directBinaryAstIndex!
-                        directBinaryAstIndex! < sourceRange.astCount -> while {
+                        sourceFacts.firstChildByAst[operatorIr!.astNode] => directBinaryAstIndex!
+                        directBinaryAstIndex! >= 0 -> while {
                             prepared.package.nodes[sourceRange.astStart + directBinaryAstIndex!]
                                 => directBinaryAst
                             astToIr[directBinaryAstIndex!] => directBinaryIr
-                            directBinaryAst.parent == operatorIr!.astNode
-                                and directBinaryIr >= expressionIrStart
+                            directBinaryIr >= expressionIrStart
                                 and directBinaryIr < expressionIrEnd
                                 and directBinaryIr != operandIrIndex! -> if {
                                     directBinaryAst.start + directBinaryAst.length
@@ -202,7 +201,7 @@ finalizeOrdinaryStructure nodes: mut [TypedIrNode; ~], astToIr: mut [Int; ~], re
                                             true => directBinaryRightFound!
                                         }
                                 }
-                            directBinaryAstIndex! + 1 => directBinaryAstIndex!
+                            sourceFacts.nextSiblingByAst[directBinaryAstIndex!] => directBinaryAstIndex!
                         }
                         directBinaryLeft! >= 0 and directBinaryRight! >= 0
                             -> if {

@@ -33,6 +33,8 @@ struct SourceLowerFacts {
     localMemberByAst: [Bool; ~]
     transparentEntryByAst: [Bool; ~]
     transparentFunctionByAst: [Bool; ~]
+    firstChildByAst: [Int; ~]
+    nextSiblingByAst: [Int; ~]
 }
 
 # One immutable source fact set is borrowed by entry and all function workers.
@@ -49,6 +51,8 @@ prepareSourceLowerFacts prepared: ref semanticContext.SemanticSnapshot, sourceIn
     [Int; ~] => qualifiedValueVariantIndexByAst!
     [Bool; ~] => transparentEntryByAst!
     [Bool; ~] => transparentFunctionByAst!
+    [Int; ~] => firstChildByAst!
+    [Int; ~] => nextSiblingByAst!
     0 => resolvedNameIndexSeed!
     resolvedNameIndexSeed! < sourceRange.astCount
         -> while {
@@ -61,6 +65,8 @@ prepareSourceLowerFacts prepared: ref semanticContext.SemanticSnapshot, sourceIn
             qualifiedValueVariantIndexByAst! -> push(-1)
             transparentEntryByAst! -> push(false)
             transparentFunctionByAst! -> push(false)
+            firstChildByAst! -> push(-1)
+            nextSiblingByAst! -> push(-1)
             resolvedNameIndexSeed! + 1 => resolvedNameIndexSeed!
         }
     0 => sourceNameOffset!
@@ -146,13 +152,16 @@ prepareSourceLowerFacts prepared: ref semanticContext.SemanticSnapshot, sourceIn
     # A precedence wrapper is transparent exactly when a direct child occupies
     # its full source span. Function workers additionally preserve the frozen
     # ownership filter, which excludes interpolation-owned AST nodes.
-    0 => transparentChildIndex!
-    transparentChildIndex! < sourceRange.astCount
+    # Prepend children in reverse so equal spans keep their original AST order.
+    sourceRange.astCount - 1 => transparentChildIndex!
+    transparentChildIndex! >= 0
         -> while {
             sourceRange.astStart + transparentChildIndex! => childGlobalAst
             prepared.package.nodes[childGlobalAst] => child
             child.parent >= 0 and child.parent < sourceRange.astCount
                 -> if {
+                    firstChildByAst![child.parent] => nextSiblingByAst![transparentChildIndex!]
+                    transparentChildIndex! => firstChildByAst![child.parent]
                     sourceRange.astStart + child.parent => parentGlobalAst
                     prepared.package.nodes[parentGlobalAst] => parent
                     parent.kind >= 18 and parent.kind <= 21
@@ -164,7 +173,7 @@ prepareSourceLowerFacts prepared: ref semanticContext.SemanticSnapshot, sourceIn
                                 -> if { true => transparentFunctionByAst![child.parent] }
                         }
                 }
-            transparentChildIndex! + 1 => transparentChildIndex!
+            transparentChildIndex! - 1 => transparentChildIndex!
         }
     SourceLowerFacts {
         names: resolvedNames!
@@ -178,6 +187,8 @@ prepareSourceLowerFacts prepared: ref semanticContext.SemanticSnapshot, sourceIn
         localMemberByAst: localMemberByParentAst
         transparentEntryByAst: transparentEntryByAst!
         transparentFunctionByAst: transparentFunctionByAst!
+        firstChildByAst: firstChildByAst!
+        nextSiblingByAst: nextSiblingByAst!
     }
 }
 
@@ -995,7 +1006,7 @@ lowerOrdinaryFunction request: FunctionLowerRequest, prepared: ref semanticConte
                 }
                 results! -> lowerOrdinaryFunctionExpressions(astToIr!, bindingIrBySymbol!, sourceFacts.names, sourceFacts.symbolsByAst, sourceFacts.qualifiedByAst, sourceFacts.functionPathByAst, sourceFacts.valueVariantByAst, sourceFacts.localMemberByAst, sourceFacts.transparentFunctionByAst, prepared, recursiveTypes, inferred, frozenRecursiveSemanticTypes, recursiveTypeFlags, frozenFunctionNodeIndices, frozenInferredIndexByAst, frozenNearestLegacyIndexByAst, frozenRecursiveTypeByAst, sourceIndex, symbolIndex, functionIr, resultRootAst!, returnIr, functionResultTypeId!, functionNodeStart, functionNodeEnd, parameterSymbol!, parameterTypeId!)
 
-                results! -> finalizeOrdinaryFunctionExpressions(astToIr!, sourceFacts.names, prepared, frozenRecursiveSemanticTypes, recursiveTypeFlags, sourceIndex, symbolIndex, functionIr, expressionIrStart, resultRootAst!, returnIr, functionResultOrigin!, functionResultModule!, functionResultSymbol!, functionResultTypeId!)
+                results! -> finalizeOrdinaryFunctionExpressions(astToIr!, sourceFacts, prepared, frozenRecursiveSemanticTypes, recursiveTypeFlags, sourceIndex, symbolIndex, functionIr, expressionIrStart, resultRootAst!, returnIr, functionResultOrigin!, functionResultModule!, functionResultSymbol!, functionResultTypeId!)
             }
     }
     results! -> sourceTypedIr
