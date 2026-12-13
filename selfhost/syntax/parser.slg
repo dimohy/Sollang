@@ -193,6 +193,18 @@ arrayRepeatSyntaxIssue source: Text, tokens: ref [syntax.SyntaxToken; ~], end: I
 
 legacySyntaxIssue source: Text, tokens: ref [syntax.SyntaxToken; ~], rule: Int, parentRule: Int, index: Int -> CommittedSyntaxIssue {
     tokens[index] => token
+    # A leading return commits the statement to the bare form. If its
+    # terminator is missing, do not retry the keyword as a call expression.
+    rule == grammar.ruleIdReturnStatement() and token.kind == grammar.tokenIdIdentifier()
+        and token.span.length == 6 and (source -> slice(token.span.start, token.span.length)) == "return"
+        -> if {
+            tokens -> nextSignificantToken(index) => following
+            following < (tokens -> len) -> if {
+                tokens[following].kind => kind
+                kind != grammar.tokenIdNewLine() and kind != grammar.tokenIdRightBrace() and kind != grammar.tokenIdEnd()
+                    -> if { CommittedSyntaxIssue { code: 8, tokenIndex: following } -> return }
+            }
+        }
     (rule == grammar.ruleIdFunctionBody() or rule == grammar.ruleIdWhenArmBody())
         and token.kind == grammar.tokenIdArrow()
         -> if { CommittedSyntaxIssue { code: 11, tokenIndex: index } -> return }
@@ -618,6 +630,7 @@ public parsePreparedRuleEvents request: ParseRequest, tokens: ref [syntax.Syntax
                     opcode == 3 -> if {
                         program[pc! + 1] => rule
                         not invalidSeen! and (rule == grammar.ruleIdFunctionBody()
+                            or rule == grammar.ruleIdReturnStatement()
                             or rule == grammar.ruleIdWhenArmBody()
                             or rule == grammar.ruleIdAtomExpression()
                             or rule == grammar.ruleIdCollectionElement())
