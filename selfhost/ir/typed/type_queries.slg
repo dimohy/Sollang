@@ -301,10 +301,27 @@ struct NominalVariantLocation {
     ordinal: Int
 }
 
-indexNominalVariants prepared: ref semanticContext.SemanticSnapshot -> [NominalVariantLocation; ~] {
+struct TraitNameLocation {
+    sourceIndex: Int
+    nameToken: Int
+}
+
+struct LoweringDeclarations {
+    variants: [NominalVariantLocation; ~]
+    traits: [TraitNameLocation; ~]
+}
+
+indexLoweringDeclarations prepared: ref semanticContext.SemanticSnapshot -> LoweringDeclarations {
+    [TraitNameLocation; ~] => traits!
     [NominalVariantLocation; ~] => variants!
     0 => sourceIndex!
     prepared.package.ranges -> each range {
+        0..<range.symbolCount -> each index {
+            prepared.package.symbols[range.symbolStart + index] => symbol
+            symbol.kind == 5 -> if {
+                traits! -> push(TraitNameLocation { sourceIndex: sourceIndex!, nameToken: symbol.nameToken })
+            }
+        }
         [Int; ~] => declarations!
         0..<range.astCount -> each index {
             prepared.package.nodes[range.astStart + index] => node
@@ -326,7 +343,29 @@ indexNominalVariants prepared: ref semanticContext.SemanticSnapshot -> [NominalV
         }
         sourceIndex! + 1 => sourceIndex!
     }
-    variants!
+    LoweringDeclarations { variants: variants!, traits: traits! }
+}
+
+# The last matching declaration determines local or imported dispatch.
+dispatchTraitSourceForToken sourceIndex: Int, tokenIndex: Int, prepared: ref semanticContext.SemanticSnapshot, declarationIndex: ref LoweringDeclarations -> Int {
+    tokenIndex < 0 -> if { -1 -> return }
+    prepared.package.tokens[prepared.package.ranges[sourceIndex].tokenStart + tokenIndex] => requested
+    declarationIndex.traits -> len => cursor!
+    cursor! > 0 -> while {
+        cursor! - 1 => cursor!
+        declarationIndex.traits[cursor!] => location
+        prepared.package.ranges[location.sourceIndex] => range
+        prepared.package.tokens[range.tokenStart + location.nameToken] => declared
+        declared.span.length == requested.span.length => matches!
+        UIntSize(0) => offset!
+        matches! and offset! < declared.span.length -> while {
+            (prepared.package.sources[location.sourceIndex] -> byte(declared.span.start + offset!)) != (prepared.package.sources[sourceIndex] -> byte(requested.span.start + offset!))
+                -> if { false => matches! }
+            offset! + 1 => offset!
+        }
+        matches! -> if { location.sourceIndex -> return }
+    }
+    -1
 }
 
 nominalVariantTag sourceIndex: Int, variantToken: syntax.SyntaxToken, prepared: ref semanticContext.SemanticSnapshot, variants: ref [NominalVariantLocation; ~] -> Int {

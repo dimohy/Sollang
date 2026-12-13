@@ -158,7 +158,7 @@ returnedArmGenericFlowTypeId expressionAstIndex: Int, resultRootAst: Int, functi
     -1
 }
 
-lowerOrdinaryFunctionExpressions nodes: mut [TypedIrNode; ~], astToIr: mut [Int; ~], bindingIrBySymbol: ref [Int; ~], resolvedNames: ref [resolution.ResolvedName; ~], resolvedSymbolByAst: ref [Int; ~], resolvedQualifiedByAst: ref [Bool; ~], qualifiedFunctionPathByAst: ref [Bool; ~], qualifiedValueVariantIndexByAst: ref [Int; ~], localMemberByParentAst: ref [Bool; ~], transparentFunctionByAst: ref [Bool; ~], nominalVariants: ref [NominalVariantLocation; ~], prepared: ref semanticContext.SemanticSnapshot, recursiveTypes: ref expressionTypeIds.ExpressionTypeIdSet, inferred: ref [expressionTypes.ExpressionType; ~], frozenRecursiveSemanticTypes: ref [typeIds.SemanticType; ~], recursiveTypeFlags: ref [Int; ~], frozenFunctionNodeIndices: ref [Int; ~], frozenInferredIndexByAst: ref [Int; ~], frozenNearestLegacyIndexByAst: ref [Int; ~], frozenRecursiveTypeByAst: ref [Int; ~], sourceIndex: Int, symbolIndex: Int, functionIr: Int, resultRootAst: Int, returnIr: Int, functionResultTypeId: Int, functionNodeStart: Int, functionNodeEnd: Int, parameterSymbol: Int, parameterTypeId: Int -> Unit {
+lowerOrdinaryFunctionExpressions nodes: mut [TypedIrNode; ~], astToIr: mut [Int; ~], bindingIrBySymbol: ref [Int; ~], resolvedNames: ref [resolution.ResolvedName; ~], resolvedSymbolByAst: ref [Int; ~], resolvedQualifiedByAst: ref [Bool; ~], qualifiedFunctionPathByAst: ref [Bool; ~], qualifiedValueVariantIndexByAst: ref [Int; ~], localMemberByParentAst: ref [Bool; ~], transparentFunctionByAst: ref [Bool; ~], firstChildByAst: ref [Int; ~], nextSiblingByAst: ref [Int; ~], declarationIndex: ref LoweringDeclarations, prepared: ref semanticContext.SemanticSnapshot, recursiveTypes: ref expressionTypeIds.ExpressionTypeIdSet, inferred: ref [expressionTypes.ExpressionType; ~], frozenRecursiveSemanticTypes: ref [typeIds.SemanticType; ~], recursiveTypeFlags: ref [Int; ~], frozenFunctionNodeIndices: ref [Int; ~], frozenInferredIndexByAst: ref [Int; ~], frozenNearestLegacyIndexByAst: ref [Int; ~], frozenRecursiveTypeByAst: ref [Int; ~], sourceIndex: Int, symbolIndex: Int, functionIr: Int, resultRootAst: Int, returnIr: Int, functionResultTypeId: Int, functionNodeStart: Int, functionNodeEnd: Int, parameterSymbol: Int, parameterTypeId: Int -> Unit {
     prepared.package.ranges[sourceIndex] => sourceRange
     prepared.package.sources[sourceIndex] -> len => sourceLength
     prepared.package.sources[sourceIndex] -> slice(UIntSize(0), sourceLength) => source
@@ -958,66 +958,32 @@ lowerOrdinaryFunctionExpressions nodes: mut [TypedIrNode; ~], astToIr: mut [Int;
                 -1 => knownDynDispatchPathIndex!
                 -1 => knownDynDispatchTraitToken!
                 -1 => knownDynDispatchMethodToken!
-                0 => knownDynDispatchPathSearch!
-                knownDynDispatchPathSearch! < sourceRange.astCount
-                    -> while {
-                        prepared.package.nodes[sourceRange.astStart + knownDynDispatchPathSearch!] => knownDynDispatchPath
-                        knownDynDispatchPath.kind == 16 and knownDynDispatchPath.parent == expressionAstIndex
-                            -> if {
-                                knownDynDispatchPathSearch! => knownDynDispatchPathIndex!
-                                knownDynDispatchPath.firstToken => knownDynDispatchTokenSearch!
-                                knownDynDispatchTokenSearch! < knownDynDispatchPath.firstToken + knownDynDispatchPath.tokenCount
-                                    -> while {
-                                        prepared.package.tokens[sourceRange.tokenStart + knownDynDispatchTokenSearch!] => knownDynDispatchToken
-                                        knownDynDispatchToken.kind == grammar.tokenIdIdentifier()
-                                            -> if {
-                                                knownDynDispatchMethodToken! >= 0 -> if { knownDynDispatchMethodToken! => knownDynDispatchTraitToken! }
-                                                knownDynDispatchTokenSearch! => knownDynDispatchMethodToken!
-                                            }
-                                        knownDynDispatchTokenSearch! + 1 => knownDynDispatchTokenSearch!
-                                    }
-                                0 => knownDynDispatchTraitModuleSearch!
-                                knownDynDispatchTraitModuleSearch! < (prepared.package.sources -> len)
-                                    -> while {
-                                        prepared.package.ranges[knownDynDispatchTraitModuleSearch!] => knownDynDispatchTraitRange
-                                        prepared.package.sources[knownDynDispatchTraitModuleSearch!] -> len => knownDynDispatchTraitSourceLength
-                                        prepared.package.sources[knownDynDispatchTraitModuleSearch!] -> slice(UIntSize(0), knownDynDispatchTraitSourceLength) => knownDynDispatchTraitSource
-                                        0 => knownDynDispatchTraitSearch!
-                                        knownDynDispatchTraitSearch! < knownDynDispatchTraitRange.symbolCount
-                                            -> while {
-                                                prepared.package.symbols[knownDynDispatchTraitRange.symbolStart + knownDynDispatchTraitSearch!] => knownDynDispatchTrait
-                                                knownDynDispatchTrait.kind == 5 and knownDynDispatchTraitToken! >= 0 and knownDynDispatchMethodToken! >= 0
-                                                    -> if {
-                                                        prepared.package.tokens[knownDynDispatchTraitRange.tokenStart + knownDynDispatchTrait.nameToken] => knownDynDispatchDeclaredName
-                                                        prepared.package.tokens[sourceRange.tokenStart + knownDynDispatchTraitToken!] => knownDynDispatchRequestedName
-                                                        knownDynDispatchDeclaredName.span.length == knownDynDispatchRequestedName.span.length => knownDynDispatchNameEqual!
-                                                        UIntSize(0) => knownDynDispatchNameByte!
-                                                        knownDynDispatchNameEqual! and knownDynDispatchNameByte! < knownDynDispatchDeclaredName.span.length
-                                                            -> while {
-                                                                (knownDynDispatchTraitSource -> byte(knownDynDispatchDeclaredName.span.start + knownDynDispatchNameByte!)) != (source -> byte(knownDynDispatchRequestedName.span.start + knownDynDispatchNameByte!))
-                                                                    -> if { false => knownDynDispatchNameEqual! }
-                                                                knownDynDispatchNameByte! + 1 => knownDynDispatchNameByte!
-                                                            }
-                                                        knownDynDispatchNameEqual! -> if { true => knownDynDispatchPath! }
-                                                    }
-                                                knownDynDispatchTraitSearch! + 1 => knownDynDispatchTraitSearch!
-                                            }
-                                        knownDynDispatchTraitModuleSearch! + 1 => knownDynDispatchTraitModuleSearch!
-                                    }
-                            }
-                        knownDynDispatchPathSearch! + 1 => knownDynDispatchPathSearch!
-                    }
                 -1 => knownDynDispatchSourceSymbol!
-                0 => knownDynDispatchSourceSearch!
-                knownDynDispatchSourceSearch! < sourceRange.astCount
-                    -> while {
-                        prepared.package.nodes[sourceRange.astStart + knownDynDispatchSourceSearch!] => knownDynDispatchSource
-                        knownDynDispatchSource.kind == 15 and knownDynDispatchSource.parent == expressionAstIndex
-                            -> if {
-                                resolvedSymbolByAst[knownDynDispatchSourceSearch!] => knownDynDispatchSourceSymbol!
-                            }
-                        knownDynDispatchSourceSearch! + 1 => knownDynDispatchSourceSearch!
+                firstChildByAst[expressionAstIndex] => dispatchChild!
+                dispatchChild! >= 0 -> while {
+                    prepared.package.nodes[sourceRange.astStart + dispatchChild!] => knownDynDispatchPath
+                    knownDynDispatchPath.kind == 15 -> if {
+                        resolvedSymbolByAst[dispatchChild!] => knownDynDispatchSourceSymbol!
                     }
+                    knownDynDispatchPath.kind == 16 -> if {
+                        dispatchChild! => knownDynDispatchPathIndex!
+                        knownDynDispatchPath.firstToken => knownDynDispatchTokenSearch!
+                        knownDynDispatchTokenSearch! < knownDynDispatchPath.firstToken + knownDynDispatchPath.tokenCount
+                            -> while {
+                                prepared.package.tokens[sourceRange.tokenStart + knownDynDispatchTokenSearch!] => knownDynDispatchToken
+                                knownDynDispatchToken.kind == grammar.tokenIdIdentifier()
+                                    -> if {
+                                        knownDynDispatchMethodToken! >= 0 -> if { knownDynDispatchMethodToken! => knownDynDispatchTraitToken! }
+                                        knownDynDispatchTokenSearch! => knownDynDispatchMethodToken!
+                                    }
+                                knownDynDispatchTokenSearch! + 1 => knownDynDispatchTokenSearch!
+                            }
+                        knownDynDispatchMethodToken! >= 0
+                            and (sourceIndex -> dispatchTraitSourceForToken(knownDynDispatchTraitToken!, prepared, declarationIndex)) >= 0
+                            -> if { true => knownDynDispatchPath! }
+                    }
+                    nextSiblingByAst[dispatchChild!] => dispatchChild!
+                }
                 false => knownDynDispatchSource!
                 knownDynDispatchSourceSymbol! >= 0 -> if {
                     prepared.package.symbols[sourceRange.symbolStart + knownDynDispatchSourceSymbol!] => knownDynDispatchSourceBinding
@@ -1202,7 +1168,7 @@ lowerOrdinaryFunctionExpressions nodes: mut [TypedIrNode; ~], astToIr: mut [Int;
                                     source -> byte(patternVariant.span.start) => patternVariantInitial
                                     patternVariantInitial == 69 or patternVariantInitial == 83
                                         -> if { 1 => controlOpcode! } else { 0 => controlOpcode! }
-                                    sourceIndex -> nominalVariantTag(patternVariant, prepared, nominalVariants) => nominalTag
+                                    sourceIndex -> nominalVariantTag(patternVariant, prepared, declarationIndex.variants) => nominalTag
                                     nominalTag >= 0 -> if { nominalTag => controlOpcode! }
                                 }
                             patternNodePosition! + 1 => patternNodePosition!
@@ -1582,43 +1548,11 @@ lowerOrdinaryFunctionExpressions nodes: mut [TypedIrNode; ~], astToIr: mut [Int;
                                                             }
                                                         dispatchTokenSearch! + 1 => dispatchTokenSearch!
                                                     }
-                                                false => dispatchTraitFound!
-                                                -1 => dispatchTraitSource!
-                                                0 => dispatchTraitModuleSearch!
-                                                dispatchTraitModuleSearch! < (prepared.package.sources -> len)
-                                                    -> while {
-                                                        prepared.package.ranges[dispatchTraitModuleSearch!] => dispatchCandidateRange
-                                                        prepared.package.sources[dispatchTraitModuleSearch!] -> len => dispatchCandidateLength
-                                                        prepared.package.sources[dispatchTraitModuleSearch!] -> slice(UIntSize(0), dispatchCandidateLength) => dispatchCandidateSource
-                                                        0 => dispatchTraitSearch!
-                                                        dispatchTraitSearch! < dispatchCandidateRange.symbolCount
-                                                            -> while {
-                                                                prepared.package.symbols[dispatchCandidateRange.symbolStart + dispatchTraitSearch!] => dispatchTraitCandidate
-                                                                dispatchTraitCandidate.kind == 5 and dispatchTraitToken! >= 0
-                                                                    -> if {
-                                                                        prepared.package.tokens[dispatchCandidateRange.tokenStart + dispatchTraitCandidate.nameToken] => dispatchDeclaredName
-                                                                        prepared.package.tokens[sourceRange.tokenStart + dispatchTraitToken!] => dispatchRequestedName
-                                                                        dispatchDeclaredName.span.length == dispatchRequestedName.span.length => dispatchNameEqual!
-                                                                        UIntSize(0) => dispatchNameByte!
-                                                                        dispatchNameEqual! and dispatchNameByte! < dispatchDeclaredName.span.length
-                                                                            -> while {
-                                                                                (dispatchCandidateSource -> byte(dispatchDeclaredName.span.start + dispatchNameByte!)) != (source -> byte(dispatchRequestedName.span.start + dispatchNameByte!))
-                                                                                    -> if { false => dispatchNameEqual! }
-                                                                                dispatchNameByte! + 1 => dispatchNameByte!
-                                                                            }
-                                                                        dispatchNameEqual! -> if {
-                                                                            true => dispatchTraitFound!
-                                                                            dispatchTraitModuleSearch! => dispatchTraitSource!
-                                                                        }
-                                                                    }
-                                                                dispatchTraitSearch! + 1 => dispatchTraitSearch!
-                                                            }
-                                                        dispatchTraitModuleSearch! + 1 => dispatchTraitModuleSearch!
-                                                    }
-                                                dispatchTraitFound! and dispatchMethodToken! >= 0
+                                                sourceIndex -> dispatchTraitSourceForToken(dispatchTraitToken!, prepared, declarationIndex) => dispatchTraitSource
+                                                dispatchTraitSource >= 0 and dispatchMethodToken! >= 0
                                                     -> if {
                                                         9 => expressionKind!
-                                                        dispatchTraitSource! == sourceIndex -> if {
+                                                        dispatchTraitSource == sourceIndex -> if {
                                                             -225 => expressionOpcode!
                                                             1 => expressionTypeOrigin!
                                                             -1 => expressionTypeModule!
