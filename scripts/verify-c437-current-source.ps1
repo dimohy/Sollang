@@ -73,16 +73,40 @@ function Find-Drift([System.Collections.IDictionary]$Start, [System.Collections.
     })
 }
 
-function Observe-Descendants([int]$RootProcessId, [Collections.Generic.HashSet[int]]$Observed) {
-    $rows = @(Get-CimInstance Win32_Process -Property ProcessId,ParentProcessId -ErrorAction Stop)
+function Observe-Descendants([int]$RootProcessId, [datetime]$RootStartedUtc, [hashtable]$Observed) {
+    # ParentProcessId survives the parent. Compare creation times at every
+    # edge, and revisit live parents even if an earlier poll saw them.
+    $rows = @(Get-CimInstance Win32_Process -Property ProcessId,ParentProcessId,CreationDate -ErrorAction Stop)
+    $children = @{}
+    $live = @{}
+    foreach ($row in $rows) {
+        $id = [int]$row.ProcessId
+        $parent = [int]$row.ParentProcessId
+        $live[$id] = $row.CreationDate.ToUniversalTime()
+        if (-not $children.ContainsKey($parent)) { $children[$parent] = [Collections.Generic.List[int]]::new() }
+        $children[$parent].Add($id)
+    }
     $frontier = [Collections.Generic.Queue[int]]::new()
     $frontier.Enqueue($RootProcessId)
+    foreach ($id in $Observed.Keys) {
+        if ($live[$id] -eq $Observed[$id]) { $frontier.Enqueue($id) }
+    }
     while ($frontier.Count -gt 0) {
         $parent = $frontier.Dequeue()
-        foreach ($row in $rows | Where-Object ParentProcessId -eq $parent) {
-            $descendantId = [int]$row.ProcessId
-            if ($Observed.Add($descendantId)) { $frontier.Enqueue($descendantId) }
+        $start = if ($parent -eq $RootProcessId) { $RootStartedUtc } else { $Observed[$parent] }
+        foreach ($id in $children[$parent]) {
+            if ($id -eq $RootProcessId -or $live[$id] -lt $start -or $Observed[$id] -eq $live[$id]) { continue }
+            $Observed[$id] = $live[$id]
+            $frontier.Enqueue($id)
         }
+    }
+}
+
+function Get-LiveDescendants([hashtable]$Observed) {
+    if ($Observed.Count -eq 0) { return }
+    foreach ($row in Get-CimInstance Win32_Process -Property ProcessId,CreationDate -ErrorAction Stop) {
+        $id = [int]$row.ProcessId
+        if ($Observed.ContainsKey($id) -and $Observed[$id] -eq $row.CreationDate.ToUniversalTime()) { $id }
     }
 }
 
@@ -116,37 +140,41 @@ function Run-Tracked([string]$File, [string[]]$Arguments, [string]$Description, 
     foreach ($argument in $Arguments) { [void]$start.ArgumentList.Add($argument) }
     $process = [Diagnostics.Process]::new(); $process.StartInfo = $start
     $stdout = [IO.MemoryStream]::new(); $stderr = [IO.MemoryStream]::new()
-    $observed = [Collections.Generic.HashSet[int]]::new()
+    $observed = @{}
     try {
         if (-not $process.Start()) { throw "$Description could not start" }
+        $startedUtc = $process.StartTime.ToUniversalTime()
+        # CIM_DATETIME has microsecond precision.
+        $startedUtc = $startedUtc.AddTicks(-($startedUtc.Ticks % 10))
         $trackedProcessId = $process.Id; [void]$rootProcessIds.Add($trackedProcessId)
         $stdoutCopy = $process.StandardOutput.BaseStream.CopyToAsync($stdout)
         $stderrCopy = $process.StandardError.BaseStream.CopyToAsync($stderr)
         $watch = [Diagnostics.Stopwatch]::StartNew()
         while (-not $process.WaitForExit(50)) {
-            Observe-Descendants $trackedProcessId $observed
+            Observe-Descendants $trackedProcessId $startedUtc $observed
             if ($watch.ElapsedMilliseconds -ge 120000) {
-                Observe-Descendants $trackedProcessId $observed
-                foreach ($child in $observed) { [void]$descendantProcessIds.Add($child); if (Get-Process -Id $child -ErrorAction SilentlyContinue) { [void]$orphanProcessIds.Add($child) } }
+                Observe-Descendants $trackedProcessId $startedUtc $observed
+                foreach ($child in $observed.Keys) { [void]$descendantProcessIds.Add($child) }
+                foreach ($child in Get-LiveDescendants $observed) { [void]$orphanProcessIds.Add($child) }
                 [void]$orphanProcessIds.Add($trackedProcessId)
                 throw "$Description exceeded 120000 ms; detached supervisor must resolve the live process tree"
             }
         }
-        Observe-Descendants $trackedProcessId $observed
+        Observe-Descendants $trackedProcessId $startedUtc $observed
         $process.WaitForExit(); [void]$stdoutCopy.GetAwaiter().GetResult(); [void]$stderrCopy.GetAwaiter().GetResult()
         $deadline = [DateTime]::UtcNow.AddSeconds(2)
         do {
-            $live = @($observed | Where-Object { Get-Process -Id $_ -ErrorAction SilentlyContinue })
+            $live = @(Get-LiveDescendants $observed)
             if ($live.Count -eq 0) { break }
             Start-Sleep -Milliseconds 50
         } while ([DateTime]::UtcNow -lt $deadline)
-        $orphans = @($observed | Where-Object { Get-Process -Id $_ -ErrorAction SilentlyContinue } | Sort-Object -Unique)
-        foreach ($child in $observed) { [void]$descendantProcessIds.Add($child) }
+        $orphans = @(Get-LiveDescendants $observed | Sort-Object -Unique)
+        foreach ($child in $observed.Keys) { [void]$descendantProcessIds.Add($child) }
         foreach ($child in $orphans) { [void]$orphanProcessIds.Add($child) }
         $stdoutBytes = $stdout.ToArray(); $stderrBytes = $stderr.ToArray()
         [pscustomobject][ordered]@{
             exitCode = $process.ExitCode; rootProcessId = $trackedProcessId
-            descendantProcessIds = @($observed | Sort-Object); orphanProcessIds = $orphans
+            descendantProcessIds = @($observed.Keys | Sort-Object); orphanProcessIds = $orphans
             stdout = Save-Stream $stdoutBytes "$LogPrefix.stdout.bin"
             stderr = Save-Stream $stderrBytes "$LogPrefix.stderr.bin"
         }
@@ -249,6 +277,10 @@ try {
                 $a=if($match.Success){[int]$match.Groups['a'].Value}else{-1};$r=if($match.Success){[int]$match.Groups['r'].Value}else{-1};$invalid=if($match.Success){[int]$match.Groups['i'].Value}else{-1}
                 $item.audit=[ordered]@{link=$auditLink;execute=$auditRun;allocationCount=$a;releaseCount=$r;invalidReleaseCount=$invalid;balanced=($auditRun.exitCode-eq0-and$a-eq$r-and$invalid-eq0)}
                 if (-not $item.audit.balanced -or $auditRun.stderr.byteCount -ne 0) { throw "C437 $($case.id) allocation audit failed" }
+            }
+            if ($orphanProcessIds.Count -gt 0) {
+                $item.status='failed'
+                throw "C437 $($case.id) left a process running"
             }
             $item.status='passed';$item.passed=$true;$record.completed++
         }

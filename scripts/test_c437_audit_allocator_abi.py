@@ -4,6 +4,42 @@ import subprocess
 import unittest
 
 
+class ProcessTrackingTests(unittest.TestCase):
+    def test_pid_reuse_and_late_descendants(self):
+        source = Path(__file__).with_name('verify-c437-current-source.ps1').resolve()
+        script = r'''
+$ErrorActionPreference = 'Stop'
+Set-StrictMode -Version Latest
+$tokens = $null; $errors = $null
+$ast = [System.Management.Automation.Language.Parser]::ParseFile($args[0], [ref]$tokens, [ref]$errors)
+if ($errors.Count) { throw 'Invalid production source' }
+foreach ($name in 'Observe-Descendants','Get-LiveDescendants') {
+    $function = $ast.Find({param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq $name}, $true)
+    . ([scriptblock]::Create($function.Extent.Text))
+}
+$start = [datetime]::UtcNow
+function New-Row($id, $parent, $offset) {
+    [pscustomobject]@{ProcessId=$id; ParentProcessId=$parent; CreationDate=$start.AddSeconds($offset)}
+}
+function Get-CimInstance { $script:snapshot }
+$seen = @{}
+$snapshot = @((New-Row 51292 47200 -900), (New-Row 25856 51292 -899), (New-Row 12 47200 0))
+Observe-Descendants 47200 $start $seen
+if ($seen.Count -ne 1 -or !$seen.ContainsKey(12)) { throw 'stale child or lost equal-time child' }
+$snapshot += @((New-Row 13 12 1), (New-Row 14 13 -1))
+Observe-Descendants 47200 $start $seen
+if ($seen.Count -ne 2 -or !$seen.ContainsKey(13)) { throw 'late child or stale grandchild' }
+$snapshot = @((New-Row 12 100 2), (New-Row 13 12 1))
+if ((@(Get-LiveDescendants $seen) -join ',') -cne '13') { throw 'live orphan lost or reused PID included' }
+$snapshot = @()
+if (@(Get-LiveDescendants $seen).Count) { throw 'exited descendants still live' }
+'''
+        script = script.replace('$args[0]', "'" + str(source).replace("'", "''") + "'")
+        result = subprocess.run(['pwsh', '-NoProfile', '-Command', script],
+                                capture_output=True, text=True, encoding='utf-8', timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+
 class AuditAllocationAbiTests(unittest.TestCase):
     def test_actual_converter_handles_both_allocation_abis_and_rejects_bypasses(self):
         source = Path(__file__).with_name('verify-c437-current-source.ps1').resolve()
