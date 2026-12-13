@@ -1,0 +1,31 @@
+import sollang.compiler.semantic.context as context
+import sollang.probes.profile_sources as profileSources
+import std.time as time
+import sys.process as process
+
+# Keep preparation outside the timer. Use multiple passes so fast inputs can
+# still be compared on clocks with a coarse millisecond resolution.
+measure prepared: ref context.SemanticSnapshot -> Result<Long, time.Error> uses Clock, Console {
+    time.monotonicClock() => clock
+    clock -> now => started
+    0 => count!
+    0..<10 -> each pass {
+        prepared.package -> context.resolveCallArgumentBindings(prepared.calls) => bindings
+        count! + Int(bindings -> len) => count!
+    }
+    clock -> now => finished
+    finished -> durationSince(started)? => duration
+    "sources=$(prepared.package.sources -> len) calls=$(prepared.calls -> len) passes=10 bindings=$(count!)" -> println
+    duration -> asMilliseconds -> Result<Long, time.Error>.Ok
+}
+
+main {
+    profileSources.prepare() => prepared
+    prepared -> measure -> when {
+        Err(error) {
+            "call binding profile clock failure" -> println
+            process.exit(1)
+        }
+        Ok(milliseconds) { "elapsed=$milliseconds" -> println }
+    }
+}
