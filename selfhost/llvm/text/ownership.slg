@@ -2419,7 +2419,9 @@ emitDropGlue request: DropGlueRequest, edgeNodeIndex: Int, context: ref emitterC
                             } else {
                                 dropTask.typeId >= 0 and dropTask.typeId < (context.types -> len)
                                     and context.types[dropTask.typeId].kind == 10 => dropTaskIsProduct
-                                not dropTaskMoved! and dropTaskIsProduct
+                                # A partial move also requires descending into live fixed
+                                # fields of nominal structs, including nested siblings.
+                                not dropTaskMoved! and (dropTaskIsProduct or dropTask.hasPartialMoves)
                                     and (dropTask.typeId -> directCopyableFixedStructType(context))
                                     -> if {
                                         context.fields -> each field {
