@@ -12,10 +12,54 @@ public struct ResolvedName {
     public nameToken: Int
 }
 
+struct ScopeIndex {
+    ownerByAst: [Int; ~]
+    firstChild: [Int; ~]
+    nextSibling: [Int; ~]
+}
+
+indexScopes table: ref [symbols.Symbol; ~], astCount: Int -> ScopeIndex {
+    [Int; ~] => ownerByAst!
+    [-1; ~] => firstChild!
+    [Int; ~] => nextSibling!
+    0..<astCount -> each _ { ownerByAst! -> push(-1) }
+    Int(table -> len) => count
+    0..<count -> each _ {
+        firstChild! -> push(-1)
+        nextSibling! -> push(-1)
+    }
+    # Prepending in reverse preserves declaration order and the first
+    # non-parameter owner on a shared AST node. Slot zero is the root scope.
+    count => index!
+    index! > 0 -> while {
+        index! - 1 => index!
+        table[index!] => symbol
+        symbol.kind != 35 and symbol.astNode >= 0 and symbol.astNode < astCount
+            -> if { index! => ownerByAst![symbol.astNode] }
+        symbol.parent >= -1 and symbol.parent < count
+            -> if {
+                symbol.parent + 1 => slot
+                firstChild![slot] => nextSibling![index!]
+                index! => firstChild![slot]
+            }
+    }
+    ScopeIndex { ownerByAst: ownerByAst!, firstChild: firstChild!, nextSibling: nextSibling! }
+}
+
+nearestScope nodes: ref [ast.AstNode; ~], scopes: ref ScopeIndex, start: Int -> Int {
+    start => owner!
+    owner! >= 0 -> while {
+        scopes.ownerByAst[owner!] => symbol
+        symbol >= 0 -> if { symbol -> return }
+        nodes[owner!].parent => owner!
+    }
+    -1
+}
+
 public resolvePrepared source: Text, nodes: ref [ast.AstNode; ~], symbolTable: ref [symbols.Symbol; ~], tokens: ref [syntax.SyntaxToken; ~] -> [ResolvedName; ~] {
     [ResolvedName; ~] => resolved!
     nodes -> len => astCount
-    symbolTable -> len => symbolCount
+    symbolTable -> indexScopes(Int(astCount)) => scopes
     0 => nameAstIndex!
 
     nameAstIndex! < astCount -> while {
@@ -51,7 +95,7 @@ public resolvePrepared source: Text, nodes: ref [ast.AstNode; ~], symbolTable: r
                     referenceSuffixToken! + 1 => referenceSuffixToken!
                 }
 
-            nodes -> symbols.nearestLexicalScope(symbolTable, nameAst.parent) => lexicalScope
+            nodes -> nearestScope(scopes, nameAst.parent) => lexicalScope
             nodes -> symbols.enclosingValueBindingAst(nameAst.parent) => bindingOwnerAst
             -1 => resolvedSymbol!
             lexicalScope => searchScope!
@@ -59,10 +103,10 @@ public resolvePrepared source: Text, nodes: ref [ast.AstNode; ~], symbolTable: r
             resolvedSymbol! < 0 and not scopesDone! -> while {
                 -1 => nearestSymbol!
                 UIntSize(0) => nearestStart!
-                0 => candidateSymbolIndex!
-                candidateSymbolIndex! < symbolCount -> while {
+                scopes.firstChild[searchScope! + 1] => candidateSymbolIndex!
+                candidateSymbolIndex! >= 0 -> while {
                     symbolTable[candidateSymbolIndex!] => candidate
-                    candidate.kind != 48 and candidate.kind != 58 and candidate.parent == searchScope!
+                    candidate.kind != 48 and candidate.kind != 58
                         and not (candidate -> symbols.hasQualifiedFunctionName(tokens, 0, tokens -> len))
                         -> if {
                             tokens[referenceNameToken!] => referenceName
@@ -147,7 +191,7 @@ public resolvePrepared source: Text, nodes: ref [ast.AstNode; ~], symbolTable: r
                                     }
                             }
                         }
-                    candidateSymbolIndex! + 1 => candidateSymbolIndex!
+                    scopes.nextSibling[candidateSymbolIndex!] => candidateSymbolIndex!
                 }
                 nearestSymbol! >= 0 -> if {
                     nearestSymbol! => resolvedSymbol!
