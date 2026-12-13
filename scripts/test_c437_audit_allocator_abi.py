@@ -30,8 +30,30 @@ foreach ($kind in @('managed','native')) {
         $passed++
     }
 }
+foreach ($kind in @('managed','native')) {
+    $entry=if($kind -ceq 'native'){'define i32 @sollang_start() {'}else{'define dso_local i32 @sollang_start() local_unnamed_addr {'}
+    $literal='@label = private constant [16 x i8] c"@sollang_start()"'
+    $comment='; @sollang_start() call ptr @malloc( ptr @free, @c437_audit_free'
+    $callback='  store ptr @free_extra, ptr %callback'
+    $wrapper='define void @sollang_process_start() noreturn {'
+    $module=@($literal,$comment,$entry,$callback,'  ret i32 0','}',$wrapper,'  %code = call i32 @sollang_start()','  unreachable','}') -join "`n"
+    $actual=Convert-C437AuditLlvm -LlvmText $module -CompilerKind $kind -CaseId current
+    foreach ($required in @($literal,$comment,$callback,$wrapper,$entry.Replace('@sollang_start()', '@slg_program_main()'),'  %code = call i32 @slg_program_main()')) {
+        if(-not $actual.Contains($required)){throw "Entry or literal drift: $required"}
+    }
+    $passed++
+}
 $rejected=0
-foreach($bad in @('define i32 @main() { call ptr @c437_audit_malloc(i64 8) }','define i32 @wrong_main() { }',('define i32 @main() {'+"`n call ptr @sollang_alloc (i64 8)`n}"))) {
+$invalid=@(
+    'define i32 @main() { call ptr @c437_audit_malloc(i64 8) }'
+    'define i32 @wrong_main() { }'
+    "define i32 @main() {`n call ptr @sollang_alloc (i64 8)`n}"
+    "define i32 @sollang_start() { }`ndefine i32 @main() { }"
+    "define i32 @sollang_start() { }`ndefine i32 @sollang_start() { }"
+    "define i32 @sollang_start() { }`ndefine i32 @slg_program_main() { }"
+    'define void @sollang_start() { }'
+)
+foreach($bad in $invalid) {
     try { Convert-C437AuditLlvm -LlvmText $bad -CompilerKind native -CaseId negative | Out-Null }
     catch { $rejected++;continue }
     throw "Forbidden audit bypass accepted: $bad"
@@ -42,7 +64,7 @@ foreach($bad in @('define i32 @main() { call ptr @c437_audit_malloc(i64 8) }','d
         result = subprocess.run(['pwsh', '-NoProfile', '-Command', script],
                                 capture_output=True, text=True, encoding='utf-8', timeout=30)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(json.loads(result.stdout), {'normal': 4, 'negativeRejected': 3})
+        self.assertEqual(json.loads(result.stdout), {'normal': 6, 'negativeRejected': 7})
 
 
 if __name__ == '__main__':
