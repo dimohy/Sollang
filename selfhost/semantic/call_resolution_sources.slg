@@ -107,6 +107,11 @@ typedMethodModulePrefixMatches sourceModule: Int, start: UIntSize, length: UIntS
 # Resolve a real source span through the same module and import-alias identities
 # used by qualified source paths. Interpolation paths need no fabricated AST.
 public resolveTypedMethodTraitPrefix sourceModule: Int, start: UIntSize, length: UIntSize, package: ref analysis.PackageAnalysis, identities: ref [modules.ModuleIdentity; ~], imports: ref [modules.ImportEdge; ~], resolvedImports: ref [moduleResolve.ResolvedImport; ~] -> TypedMethodQualifier {
+    [Bool; ~] => unprepared
+    resolveTypedMethodTraitPrefixIndexed(sourceModule, start, length, package, identities, imports, resolvedImports, unprepared)
+}
+
+resolveTypedMethodTraitPrefixIndexed sourceModule: Int, start: UIntSize, length: UIntSize, package: ref analysis.PackageAnalysis, identities: ref [modules.ModuleIdentity; ~], imports: ref [modules.ImportEdge; ~], resolvedImports: ref [moduleResolve.ResolvedImport; ~], hasNamedTrait: ref [Bool; ~] -> TypedMethodQualifier {
     TypedMethodQualifier { targetModule: -1, targetSymbol: -1, status: -1 } => missing
     sourceModule < 0 or sourceModule >= (package.sources -> len)
         or sourceModule >= (identities -> len) or length == 0
@@ -130,7 +135,10 @@ public resolveTypedMethodTraitPrefix sourceModule: Int, start: UIntSize, length:
         moduleIndex! < (identities -> len) -> while {
             identities[moduleIndex!] => identity
             identity.sourceIndex => targetSource
+            # A fragment without a named trait cannot affect either pass.
+            # The empty index retains the full search for unprepared callers.
             targetSource >= 0 and targetSource < (package.ranges -> len)
+                and ((hasNamedTrait -> len) == 0 or hasNamedTrait[targetSource])
                 and ((qualifierPass! == 0 and modules.sameLogicalAnalyzedSource(package.sources, identities, identity.sourceIndex, identities[sourceModule].sourceIndex, package.tokens, package.ranges))
                 or (qualifierPass! == 1 and not modules.sameLogicalAnalyzedSource(package.sources, identities, identity.sourceIndex, identities[sourceModule].sourceIndex, package.tokens, package.ranges)))
                 -> if {
@@ -319,6 +327,7 @@ public struct TypedMethodDeclarationFacts {
     ownerTypes: [Int; ~]
     primaryMatches: [Bool; ~]
     traitAsts: [Int; ~]
+    hasNamedTrait: [Bool; ~]
     methodSymbols: [Int; ~]
     methodStarts: [Int; ~]
     methodCounts: [Int; ~]
@@ -338,6 +347,7 @@ prepareTypedMethodDeclarationFactsIndexed package: ref analysis.PackageAnalysis,
     [Int; ~] => ownerTypes!
     [Bool; ~] => primaryMatches!
     [Int; ~] => traitAsts!
+    [Bool; ~] => hasNamedTrait!
     [Int; ~] => methodSymbols!
     [Int; ~] => methodStarts!
     [Int; ~] => methodCounts!
@@ -358,9 +368,11 @@ prepareTypedMethodDeclarationFactsIndexed package: ref analysis.PackageAnalysis,
         methodStarts! -> push(methodStart)
         openFunctionSymbols! -> len => openFunctionStart
         openFunctionStarts! -> push(openFunctionStart)
+        false => foundTrait!
         0 => symbolIndex!
         symbolIndex! < range.symbolCount -> while {
             package.symbols[range.symbolStart + symbolIndex!] => method
+            method.kind == 5 and method.nameToken >= 0 -> if { true => foundTrait! }
             method.kind == 7 and method.flags / 4 % 2 == 1
                 and (method.parent < 0 or (method.parent < range.symbolCount
                 and package.symbols[range.symbolStart + method.parent].kind != 6))
@@ -389,6 +401,7 @@ prepareTypedMethodDeclarationFactsIndexed package: ref analysis.PackageAnalysis,
             symbolIndex! + 1 => symbolIndex!
         }
         methodCounts! -> push((methodSymbols! -> len) - methodStart)
+        hasNamedTrait! -> push(foundTrait!)
         openFunctionCounts! -> push((openFunctionSymbols! -> len) - openFunctionStart)
     }
     [Bool; ~] => sameSourceNamespace!
@@ -429,13 +442,14 @@ prepareTypedMethodDeclarationFactsIndexed package: ref analysis.PackageAnalysis,
                 }
             }
     }
-    TypedMethodDeclarationFacts { ownerTypes: ownerTypes!, primaryMatches: primaryMatches!, traitAsts: traitAsts!, methodSymbols: methodSymbols!, methodStarts: methodStarts!, methodCounts: methodCounts!, openFunctionSymbols: openFunctionSymbols!, openFunctionStarts: openFunctionStarts!, openFunctionCounts: openFunctionCounts!, importReachability: importReachability!, sameSourceNamespace: sameSourceNamespace! }
+    TypedMethodDeclarationFacts { ownerTypes: ownerTypes!, primaryMatches: primaryMatches!, traitAsts: traitAsts!, hasNamedTrait: hasNamedTrait!, methodSymbols: methodSymbols!, methodStarts: methodStarts!, methodCounts: methodCounts!, openFunctionSymbols: openFunctionSymbols!, openFunctionStarts: openFunctionStarts!, openFunctionCounts: openFunctionCounts!, importReachability: importReachability!, sameSourceNamespace: sameSourceNamespace! }
 }
 
 public emptyTypedMethodDeclarationFacts: -> TypedMethodDeclarationFacts {
     [Int; ~] => ownerTypes
     [Bool; ~] => primaryMatches
     [Int; ~] => traitAsts
+    [Bool; ~] => hasNamedTrait
     [Int; ~] => methodSymbols
     [Int; ~] => methodStarts
     [Int; ~] => methodCounts
@@ -444,7 +458,7 @@ public emptyTypedMethodDeclarationFacts: -> TypedMethodDeclarationFacts {
     [Int; ~] => openFunctionCounts
     [Bool; ~] => importReachability
     [Bool; ~] => sameSourceNamespace
-    TypedMethodDeclarationFacts { ownerTypes: ownerTypes, primaryMatches: primaryMatches, traitAsts: traitAsts, methodSymbols: methodSymbols, methodStarts: methodStarts, methodCounts: methodCounts, openFunctionSymbols: openFunctionSymbols, openFunctionStarts: openFunctionStarts, openFunctionCounts: openFunctionCounts, importReachability: importReachability, sameSourceNamespace: sameSourceNamespace }
+    TypedMethodDeclarationFacts { ownerTypes: ownerTypes, primaryMatches: primaryMatches, traitAsts: traitAsts, hasNamedTrait: hasNamedTrait, methodSymbols: methodSymbols, methodStarts: methodStarts, methodCounts: methodCounts, openFunctionSymbols: openFunctionSymbols, openFunctionStarts: openFunctionStarts, openFunctionCounts: openFunctionCounts, importReachability: importReachability, sameSourceNamespace: sameSourceNamespace }
 }
 
 # This index belongs to the immutable package and module identities of the
@@ -503,7 +517,7 @@ public resolveTypedMethodWithDeclarations request: TypedMethodRequest, package: 
             -> if { 0 } else { -1 } } => requestedTrait!
     requestedTrait!.status < 0 and memberStart! > request.targetStart
         -> if {
-            resolveTypedMethodTraitPrefix(request.sourceModule, request.targetStart, memberStart! - request.targetStart - 1, package, identities, imports, resolvedImports) => requestedTrait!
+            resolveTypedMethodTraitPrefixIndexed(request.sourceModule, request.targetStart, memberStart! - request.targetStart - 1, package, identities, imports, resolvedImports, declarations.hasNamedTrait) => requestedTrait!
         }
     # Qualified trait, inherent exact/slice, then unqualified trait ambiguity.
     0 => selectionTier!
@@ -587,7 +601,7 @@ public resolveTypedMethodWithDeclarations request: TypedMethodRequest, package: 
                                                         TypedMethodQualifier { targetModule: -1, targetSymbol: -1, status: -1 } => traitIdentity!
                                                         traitAst >= 0 -> if {
                                                             package.nodes[range.astStart + traitAst] => traitPathNode
-                                                            resolveTypedMethodTraitPrefix(methodSource, traitPathNode.start, traitPathNode.length, package, identities, imports, resolvedImports) => traitIdentity!
+                                                            resolveTypedMethodTraitPrefixIndexed(methodSource, traitPathNode.start, traitPathNode.length, package, identities, imports, resolvedImports, declarations.hasNamedTrait) => traitIdentity!
                                                             qualifiedResults -> each traitPath {
                                                                 traitPath.sourceModule == methodSource and traitPath.pathAst == traitAst
                                                                     and traitPath.status == 0 -> if {
