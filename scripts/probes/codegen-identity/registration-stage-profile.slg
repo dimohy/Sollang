@@ -1,6 +1,6 @@
-import sollang.compiler.semantic.context as semanticContext
 import sollang.compiler.semantic.reference_prepared_type_ids as reference
 import std.time as time
+import sollang.probes.profile_sources as profileSources
 import sys.process as process
 import sys.runtime as runtime
 
@@ -25,13 +25,11 @@ sameIds left: ref [Int; ~], right: ref [Int; ~] -> Bool {
     true
 }
 
-profileRegistration paths: ref [Text; ~] -> Result<RegistrationProfile, Int> uses Clock, File, Console {
+profileRegistration: -> Result<RegistrationProfile, Int> uses Clock, File, Console, Process {
     time.monotonicClock() => clock
     "registration-phase=preparation" -> runtime.eprintln
     clock -> now => started
-    paths -> semanticContext.prepareFiles => prepared!
-    144 => prepared!.standardLibrarySourceCount
-    prepared! -> semanticContext.freeze => prepared
+    profileSources.prepare() => prepared
     clock -> now => preparedAt
     "registration-phase=metadata" -> runtime.eprintln
     prepared -> reference.registerMetadataSignatures -> when {
@@ -84,14 +82,7 @@ profileRegistration paths: ref [Text; ~] -> Result<RegistrationProfile, Int> use
 }
 
 main {
-    process.arguments() => arguments
-    [Text; ~] => paths!
-    UIntSize(1) => index!
-    index! < (arguments -> len) -> while {
-        paths! -> push(arguments[index!])
-        index! + 1 => index!
-    }
-    paths! -> profileRegistration -> when {
+    profileRegistration() -> when {
         Err(code) { "registration-stage-error=$code" -> println
             process.exit(code) }
         Ok(value) {
