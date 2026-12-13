@@ -2422,62 +2422,15 @@ public struct ArrayNumericValueContext {
 
 public arrayNumericValueContexts package: ref analysis.PackageAnalysis, types: ref [typeIds.SemanticType; ~], references: [typeIds.TypeReference], typeByAst: ref [Int; ~], firstChild: ref [Int; ~], nextChild: ref [Int; ~], outerExpected: ref [Int; ~] -> [ArrayNumericValueContext; ~] {
     package -> indexedNumericReturnContexts(types, references, firstChild, nextChild) => returns
-    package -> arrayNumericValueContextsWithReturns(types, references, typeByAst, firstChild, nextChild, outerExpected, returns)
-}
-
-arrayNumericValueContextsWithReturns package: ref analysis.PackageAnalysis, types: ref [typeIds.SemanticType; ~], references: [typeIds.TypeReference], typeByAst: ref [Int; ~], firstChild: ref [Int; ~], nextChild: ref [Int; ~], outerExpected: ref [Int; ~], returns: ref [Int; ~] -> [ArrayNumericValueContext; ~] {
     [ArrayNumericValueContext; ~] => contexts!
     package.ranges -> each range {
         0 => ast!
         ast! < range.astCount -> while {
             range.astStart + ast! => global
             package.nodes[global].kind == 37 -> if {
-                outerExpected[global] => owner!
-                owner! < 0 -> if { returns[global] => owner! }
-                owner! >= 0 and owner! < (types -> len) -> if {
-                    types[owner!] => candidate
-                    candidate.kind != 2 and candidate.kind != 3 and candidate.kind != 4 and candidate.kind != 12
-                        -> if { -1 => owner! }
-                } else { -1 => owner! }
-                # An explicit element annotation is a source contract. An
-                # inferred completed array type is never its own context.
-                owner! < 0 -> if {
-                    firstChild[global] => annotation!
-                    annotation! >= 0 -> while {
-                        package.nodes[annotation!].kind == 16 -> if {
-                            references -> each reference {
-                                reference.status == 0 and reference.sourceModule == range.sourceModule and reference.typeAst == annotation! - range.astStart
-                                    -> if { reference.typeId => owner! }
-                            }
-                        }
-                        nextChild[annotation!] => annotation!
-                    }
-                }
-                -1 => expected!
-                owner! >= 0 and owner! < (types -> len) -> if {
-                    types[owner!] => ownerType
-                    ownerType.kind == 2 or ownerType.kind == 3 or ownerType.kind == 4 or ownerType.kind == 12
-                        -> if { ownerType.first => expected! } else { owner! => expected! }
-                }
-                true => firstValue!
-                firstChild[global] => element!
-                element! >= 0 -> while {
-                    package.nodes[element!].kind != 12 and package.nodes[element!].kind != 16
-                        -> if {
-                            expected! >= 0 and expected! < (types -> len)
-                                -> if {
-                                    types[expected!] => target
-                                    target.kind == 1 and target.origin == 1 -> if {
-                                        contexts! -> push(ArrayNumericValueContext { sourceModule: range.sourceModule, valueAst: element! - range.astStart, expectedTypeId: expected! })
-                                    }
-                                } else {
-                                    firstValue! -> if {
-                                        types -> typeIds.materializedReadTypeId(typeByAst[element!]) => expected!
-                                    }
-                                }
-                            false => firstValue!
-                        }
-                    nextChild[element!] => element!
+                package -> firstArrayValue(firstChild[global], nextChild) => first
+                first >= 0 -> if {
+                    package -> appendArrayNumericContexts(types, references, firstChild, nextChild, outerExpected, returns, range.sourceModule, global, first, typeByAst[first], contexts!)
                 }
             }
             ast! + 1 => ast!
@@ -2486,17 +2439,84 @@ arrayNumericValueContextsWithReturns package: ref analysis.PackageAnalysis, type
     contexts!
 }
 
-captureArrayNumericValueContexts package: ref analysis.PackageAnalysis, types: ref [typeIds.SemanticType; ~], references: [typeIds.TypeReference], expressions: ref [ExpressionTypeId; ~], expressionIndexByAst: ref [Int; ~], index: ref ContextualRecordIndex, outerExpected: ref [Int; ~], returns: ref [Int; ~] -> [ArrayNumericValueContext; ~] {
-    [Int; ~] => typeByAst!
-    expressionIndexByAst -> each expressionIndex {
-        -1 => actual!
-        expressionIndex >= 0 -> if {
-            expressions[expressionIndex] => expression
-            expression.status == 0 -> if { expression.typeId => actual! }
-        }
-        typeByAst! -> push(actual!)
+# Type paths and annotations are not elements. A typed empty array has no
+# operand to contextualize, even when its annotation has a resolved type.
+firstArrayValue package: ref analysis.PackageAnalysis, start: Int, nextChild: ref [Int; ~] -> Int {
+    start => child!
+    child! >= 0 -> while {
+        package.nodes[child!].kind => kind
+        kind != 12 and kind != 16 -> if { child! -> return }
+        nextChild[child!] => child!
     }
-    package -> arrayNumericValueContextsWithReturns(types, references, typeByAst!, index.firstChild, index.nextChild, outerExpected, returns)
+    -1
+}
+
+appendArrayNumericContexts package: ref analysis.PackageAnalysis, types: ref [typeIds.SemanticType; ~], references: [typeIds.TypeReference], firstChild: ref [Int; ~], nextChild: ref [Int; ~], outerExpected: ref [Int; ~], returns: ref [Int; ~], sourceModule: Int, global: Int, firstValue: Int, firstType: Int, contexts: mut [ArrayNumericValueContext; ~] -> Unit {
+    package.ranges[sourceModule] => range
+    outerExpected[global] => owner!
+    owner! < 0 -> if { returns[global] => owner! }
+    owner! >= 0 and owner! < (types -> len) -> if {
+        types[owner!] => candidate
+        candidate.kind != 2 and candidate.kind != 3 and candidate.kind != 4 and candidate.kind != 12
+            -> if { -1 => owner! }
+    } else { -1 => owner! }
+    # An explicit element annotation is a source contract. An
+    # inferred completed array type is never its own context.
+    owner! < 0 -> if {
+        firstChild[global] => annotation!
+        annotation! >= 0 -> while {
+            package.nodes[annotation!].kind == 16 -> if {
+                references -> each reference {
+                    reference.status == 0 and reference.sourceModule == range.sourceModule and reference.typeAst == annotation! - range.astStart
+                        -> if { reference.typeId => owner! }
+                }
+            }
+            nextChild[annotation!] => annotation!
+        }
+    }
+    -1 => expected!
+    owner! >= 0 and owner! < (types -> len) -> if {
+        types[owner!] => ownerType
+        ownerType.kind == 2 or ownerType.kind == 3 or ownerType.kind == 4 or ownerType.kind == 12
+            -> if { ownerType.first => expected! } else { owner! => expected! }
+    }
+    firstValue => element!
+    element! >= 0 -> while {
+        package.nodes[element!].kind != 12 and package.nodes[element!].kind != 16
+            -> if {
+                expected! >= 0 and expected! < (types -> len)
+                    -> if {
+                        types[expected!] => target
+                        target.kind == 1 and target.origin == 1 -> if {
+                            contexts -> push(ArrayNumericValueContext { sourceModule: range.sourceModule, valueAst: element! - range.astStart, expectedTypeId: expected! })
+                        }
+                    } else {
+                        element! == firstValue -> if {
+                            types -> typeIds.materializedReadTypeId(firstType) => expected!
+                        }
+                    }
+            }
+        nextChild[element!] => element!
+    }
+}
+
+# The path solver already owns the literal sites in source and AST order.
+# Read the live first operand for each site before changing any expression.
+captureArrayNumericValueContexts package: ref analysis.PackageAnalysis, types: ref [typeIds.SemanticType; ~], references: [typeIds.TypeReference], expressions: ref [ExpressionTypeId; ~], expressionIndexByAst: ref [Int; ~], index: ref ContextualRecordIndex, sites: ref [lateArrayTypes.Site; ~], outerExpected: ref [Int; ~], returns: ref [Int; ~] -> [ArrayNumericValueContext; ~] {
+    [ArrayNumericValueContext; ~] => contexts!
+    sites -> each site {
+        package -> firstArrayValue(index.firstChild[site.globalAst], index.nextChild) => first
+        first >= 0 -> if {
+            -1 => actual!
+            expressionIndexByAst[first] => expressionIndex
+            expressionIndex >= 0 -> if {
+                expressions[expressionIndex] => expression
+                expression.status == 0 -> if { expression.typeId => actual! }
+            }
+            package -> appendArrayNumericContexts(types, references, index.firstChild, index.nextChild, outerExpected, returns, site.sourceModule, site.globalAst, first, actual!, contexts!)
+        }
+    }
+    contexts!
 }
 
 public integerValueContextContains package: ref analysis.PackageAnalysis, sourceModule: Int, argumentAst: Int, valueAst: Int -> Bool {
@@ -2541,8 +2561,8 @@ resolveContextualNumericValueType package: ref analysis.PackageAnalysis, source:
     changed!
 }
 
-resolveArrayNumericValueContexts prepared: ref semanticContext.SemanticSnapshot, types: ref [typeIds.SemanticType; ~], references: [typeIds.TypeReference], expressions: mut [ExpressionTypeId; ~], expressionIndexByAst: mut [Int; ~], index: ref ContextualRecordIndex, expectedContextByAst: mut [Int; ~], returns: ref [Int; ~] -> Bool {
-    prepared.package -> captureArrayNumericValueContexts(types, references, expressions, expressionIndexByAst, index, expectedContextByAst, returns) => contexts
+resolveArrayNumericValueContexts prepared: ref semanticContext.SemanticSnapshot, types: ref [typeIds.SemanticType; ~], references: [typeIds.TypeReference], expressions: mut [ExpressionTypeId; ~], expressionIndexByAst: mut [Int; ~], index: ref ContextualRecordIndex, sites: ref [lateArrayTypes.Site; ~], expectedContextByAst: mut [Int; ~], returns: ref [Int; ~] -> Bool {
+    prepared.package -> captureArrayNumericValueContexts(types, references, expressions, expressionIndexByAst, index, sites, expectedContextByAst, returns) => contexts
     false => changed!
     contexts -> each context {
         prepared.package.ranges[context.sourceModule] => range
