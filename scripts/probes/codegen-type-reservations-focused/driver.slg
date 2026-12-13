@@ -23,6 +23,9 @@ run: -> Unit uses Console {
     current!.types -> types.reserveStaticArrayType(target, integer, 9) => reserved
     not reserved -> if { "setup:initial" -> println
         return }
+    current!.types -> types.reserveStaticArrayType(target + 1, integer, 10)
+        -> unless { "setup:second" -> println
+            return }
     prepared.package -> artifacts.captureTypeDetailsAnalyzed(current!.types, current!.references, current!.fields) => details
     generations.CompilationIdentity { compiler: 1, target: 0, configuration: 1 } => identity
     current!.types -> arrays.capture(current!.fields, details, declarations, identity, fingerprint.bytes) -> when {
@@ -30,15 +33,38 @@ run: -> Unit uses Console {
         Err(code) { "capture:$code" -> println
             return }
     } => words
+    words[6] != 2 -> if { "missing-array-row" -> println
+        return }
     ["main {}",; ~] -> context.prepare => fresh
-    "fresh" -> report(words -> arrays.restore(prepared.package, fresh.semantic, identity, fingerprint.bytes))
+    words -> arrays.restore(prepared.package, fresh.semantic, identity, fingerprint.bytes) -> when {
+        Ok(table) {
+            (table.types -> len) > target + 1 and table.types[target].length == 9
+                and table.types[target + 1].length == 10
+                -> if { "fresh:accepted" -> println } else { "fresh:wrong-slots" -> println }
+        }
+        Err(code) { "fresh:$code" -> println }
+    }
+    [UInt64; ~] => empty!
+    0..<39 -> each index { empty! -> push(words[index]) }
+    0 => empty![6]
+    empty! -> arrays.restore(prepared.package, fresh.semantic, identity, fingerprint.bytes) -> when {
+        Ok(table) { (table.types -> len) != (fresh.semantic.types -> len)
+                -> if { "empty:changed" -> println } }
+        Err(code) { "empty:$code" -> println }
+    }
+    empty! -> push(0)
+    empty! -> arrays.restore(prepared.package, fresh.semantic, identity, fingerprint.bytes) -> when {
+        Ok(_) { "trailing:accepted" -> println }
+        Err(code) { code != 43 -> if { "trailing:$code" -> println } }
+    }
     "same" -> report(words -> arrays.restore(prepared.package, current!, identity, fingerprint.bytes))
     fresh.semantic => collision!
-    collision!.types -> types.reserveStaticArrayType(target, integer, 11) => occupied
+    collision!.types -> types.reserveStaticArrayType(target + 1, integer, 11) => occupied
     not occupied -> if { "setup:collision" -> println
         return }
     "collision" -> report(words -> arrays.restore(prepared.package, collision!, identity, fingerprint.bytes))
-    collision!.types[target].length != 11 -> if { "collision-input-mutated" -> println }
+    not (collision!.types[target] -> types.vacantSemanticTypeSlot)
+        or collision!.types[target + 1].length != 11 -> if { "collision-input-mutated" -> println }
     ["main {}",; ~] -> context.prepare => other
     other.semantic => duplicate!
     duplicate!.types -> types.reserveStaticArrayType(target + 1, integer, 9) => aliased

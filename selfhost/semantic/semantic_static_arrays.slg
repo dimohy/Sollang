@@ -1,6 +1,7 @@
 namespace sollang.compiler.semantic.semantic_static_arrays
 
 import sollang.compiler.semantic.analysis as analysis
+import sollang.compiler.semantic.modules as modules
 import sollang.compiler.semantic.type_ids as types
 import sollang.compiler.semantic.module_interfaces as interfaces
 import sollang.compiler.semantic.semantic_generations as generations
@@ -62,6 +63,14 @@ public restore words: ref [UInt64; ~], package: ref analysis.PackageAnalysis, cu
     }
     current -> copySemantic => semantic!
     39 => cursor!
+    words[6] == 0 -> if {
+        cursor! != (words -> len) -> if { Result<types.SemanticTypeSet, Int>.Err(43) -> return }
+        Result<types.SemanticTypeSet, Int>.Ok(semantic!) -> return
+    }
+    # Array reservations change type slots, but every recipe in this plan
+    # resolves declarations against the same immutable package.
+    package -> modules.identitiesAnalyzed => identities
+    package -> interfaces.declarationIdentitiesAnalyzed(identities) => declarations
     -1 => previous!
     UInt64(0) => row!
     row! < words[6] -> while {
@@ -78,7 +87,7 @@ public restore words: ref [UInt64; ~], package: ref analysis.PackageAnalysis, cu
             -> if { Result<types.SemanticTypeSet, Int>.Err(43) -> return }
         [UInt64; ~] => recipe!
         0..<Int(recipeLength) -> each index { recipe! -> push(words[cursor! + index]) }
-        recipe! -> artifacts.restoreRecipes(package, semantic!) => restored
+        recipe! -> artifacts.restoreRecipesWithDeclarations(package, semantic!, declarations) => restored
         restored.status != 0 -> if { Result<types.SemanticTypeSet, Int>.Err(44) -> return }
         elementRecipe >= UInt64(restored.typeIds -> len)
             -> if { Result<types.SemanticTypeSet, Int>.Err(44) -> return }
