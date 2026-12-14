@@ -1748,12 +1748,11 @@ public lower sources: [Text; ~] -> [TypedIrNode; ~] {
 # Collection insertion transfers the completed argument only when that value
 # carries owned storage or a unique resource. A nested name used to compute a
 # scalar result remains a read of its owner.
-ownedMoveArgument value: TypedIrNode, ir: ref [TypedIrNode; ~], prepared: ref semanticContext.SemanticSnapshot, types: ref [typeIds.SemanticType; ~] -> Bool {
+ownedMoveArgument value: TypedIrNode, ir: ref [TypedIrNode; ~], prepared: ref semanticContext.SemanticSnapshot, types: ref [typeIds.SemanticType; ~], storage: mut [Int; ~] -> Bool {
     value -> isTaskOwnerValue(ir, prepared) -> if { true -> return }
     (value.typeFlags / 2) % 2 == 1 or (value.typeFlags / 4) % 2 == 1
         -> if { true -> return }
-    value.typeId >= 0 and value.typeId < (types -> len)
-        -> if { prepared -> semanticContext.typeContainsOwnedStorage(types, value.typeId) } else { false }
+    prepared -> semanticContext.typeContainsOwnedStorageCached(types, prepared.semantic.fields, storage, value.typeId)
 }
 
 # Full signed source/local coordinates, reversibly packed without hash-only
@@ -1971,6 +1970,7 @@ public branchStageInput callIndex: Int, ir: [TypedIrNode; ~], ranges: ref [analy
 }
 
 public movesFrom ir: [TypedIrNode; ~], prepared: ref semanticContext.SemanticSnapshot, types: ref [typeIds.SemanticType; ~] -> [MoveEvent; ~] {
+    types -> semanticContext.ownedStorageCache => ownedStorageByType!
     ir -> functionDeclarationIrs => functionIrs
     # Keep every declaration with the same full source and symbol identity.
     # Link backwards so move parameters are still visited in IR order.
@@ -1997,7 +1997,7 @@ public movesFrom ir: [TypedIrNode; ~], prepared: ref semanticContext.SemanticSna
         # A projected terminal value transfers into the callback result slot.
         # Its owner retains every sibling field in the callback's lexical scope.
         site.kind == 13 and site.parent >= 0
-            and (site -> ownedMoveArgument(ir, prepared, types))
+            and (site -> ownedMoveArgument(ir, prepared, types, ownedStorageByType!))
             -> if {
                 ir[site.parent] => callback
                 callback.kind == 6 and (callback.opcode == -207 or callback.opcode == -209)
@@ -2078,7 +2078,7 @@ public movesFrom ir: [TypedIrNode; ~], prepared: ref semanticContext.SemanticSna
         # A join consumes its product of affine stream handles. Keep the same
         # named-place move authority used for consuming calls and each terminals.
         site.kind == 43 and site.operand0 >= 0
-            and (ir[site.operand0] -> ownedMoveArgument(ir, prepared, types))
+            and (ir[site.operand0] -> ownedMoveArgument(ir, prepared, types, ownedStorageByType!))
             -> if { movedValueIrs! -> push(site.operand0) }
         # A value-producing process intrinsic is materialized as kind 9 when
         # its Result immediately feeds `when`. Its declared move receiver is
@@ -2126,7 +2126,7 @@ public movesFrom ir: [TypedIrNode; ~], prepared: ref semanticContext.SemanticSna
         (site.kind == 6 or site.kind == 9)
             and (site.opcode == -204 or site.opcode == -252 or site.opcode == -255)
             and site.operand1 >= 0
-            and (ir[site.operand1] -> ownedMoveArgument(ir, prepared, types))
+            and (ir[site.operand1] -> ownedMoveArgument(ir, prepared, types, ownedStorageByType!))
             -> if {
                 site.operand1 => pushedValueIr!
                 ir[pushedValueIr!].kind == 9 and ir[pushedValueIr!].opcode == -1
@@ -2157,7 +2157,7 @@ public movesFrom ir: [TypedIrNode; ~], prepared: ref semanticContext.SemanticSna
                     }
                 ir[pushedValueIr!] => pushedValue
                 (pushedValue.kind == 5 or pushedValue.kind == 13)
-                    and (pushedValue -> ownedMoveArgument(ir, prepared, types))
+                    and (pushedValue -> ownedMoveArgument(ir, prepared, types, ownedStorageByType!))
                     -> if {
                         movedValueIrs! -> push(pushedValueIr!)
                     }
@@ -2171,13 +2171,13 @@ public movesFrom ir: [TypedIrNode; ~], prepared: ref semanticContext.SemanticSna
                 site.operand1 => dictionaryKeyIr
                 ir[dictionaryKeyIr] => dictionaryKey
                 (dictionaryKey.kind == 5 or dictionaryKey.kind == 13)
-                    and (dictionaryKey -> ownedMoveArgument(ir, prepared, types))
+                    and (dictionaryKey -> ownedMoveArgument(ir, prepared, types, ownedStorageByType!))
                     -> if { movedValueIrs! -> push(dictionaryKeyIr) }
                 dictionaryKey.nextOperand >= 0 -> if {
                     dictionaryKey.nextOperand => dictionaryValueIr
                     ir[dictionaryValueIr] => dictionaryValue
                     (dictionaryValue.kind == 5 or dictionaryValue.kind == 13)
-                        and (dictionaryValue -> ownedMoveArgument(ir, prepared, types))
+                        and (dictionaryValue -> ownedMoveArgument(ir, prepared, types, ownedStorageByType!))
                         -> if { movedValueIrs! -> push(dictionaryValueIr) }
                 }
             }
@@ -2186,7 +2186,7 @@ public movesFrom ir: [TypedIrNode; ~], prepared: ref semanticContext.SemanticSna
         site.kind == 17 and not (siteIndex! -> isBorrowedBlockInputBinding(ir, prepared.package.ranges, prepared.package.symbols))
             and site.operand0 >= 0
             and ir[site.operand0].kind == 5
-            and (ir[site.operand0] -> ownedMoveArgument(ir, prepared, types))
+            and (ir[site.operand0] -> ownedMoveArgument(ir, prepared, types, ownedStorageByType!))
             and not (prepared -> semanticContext.typeRequiresFixedStorageCopy(types, site.typeId))
             -> if { movedValueIrs! -> push(site.operand0) }
         # A rebound tap transfers its preserved source, rather than duplicating
@@ -2198,7 +2198,7 @@ public movesFrom ir: [TypedIrNode; ~], prepared: ref semanticContext.SemanticSna
                 site.operand0 => preservedSource!
                 preservedSource! >= 0 and ir[preservedSource!].kind == 36
                     -> while { ir[preservedSource!].operand0 => preservedSource! }
-                preservedSource! >= 0 and (ir[preservedSource!] -> ownedMoveArgument(ir, prepared, types))
+                preservedSource! >= 0 and (ir[preservedSource!] -> ownedMoveArgument(ir, prepared, types, ownedStorageByType!))
                     -> if { movedValueIrs! -> push(preservedSource!) }
             }
         # A fixed-storage binding receives its own backing. Only a transfer
@@ -2216,14 +2216,14 @@ public movesFrom ir: [TypedIrNode; ~], prepared: ref semanticContext.SemanticSna
         # Replacing an owned struct field transfers the replacement value into
         # the aggregate just like an owned struct literal field does.
         site.kind == 25 and site.operand0 >= 0
-            and (ir[site.operand0] -> ownedMoveArgument(ir, prepared, types))
+            and (ir[site.operand0] -> ownedMoveArgument(ir, prepared, types, ownedStorageByType!))
             -> if {
                 movedValueIrs! -> push(site.operand0)
             }
         # Replacing an owned array element transfers the replacement value
         # into the indexed place and leaves the source binding uninitialized.
         site.kind == 24 and site.operand0 >= 0
-            and (ir[site.operand0] -> ownedMoveArgument(ir, prepared, types))
+            and (ir[site.operand0] -> ownedMoveArgument(ir, prepared, types, ownedStorageByType!))
             -> if {
                 movedValueIrs! -> push(site.operand0)
             }
@@ -2232,13 +2232,13 @@ public movesFrom ir: [TypedIrNode; ~], prepared: ref semanticContext.SemanticSna
         # paths exactly like consuming-call arguments so the former binding is
         # not dropped after the aggregate has taken ownership.
         (site.kind == 5 or site.kind == 13)
-            and (site -> ownedMoveArgument(ir, prepared, types))
+            and (site -> ownedMoveArgument(ir, prepared, types, ownedStorageByType!))
             -> if {
                 site.parent => aggregateOwner!
                 false => aggregateMemberPath!
                 aggregateOwner! >= 0 and ir[aggregateOwner!].kind != 0 and ir[aggregateOwner!].kind != 1 and ir[aggregateOwner!].kind != 6 and ir[aggregateOwner!].kind != 11 and ir[aggregateOwner!].kind != 12 and ir[aggregateOwner!].kind != 14 and ir[aggregateOwner!].kind != 16 and ir[aggregateOwner!].kind != 19 and ir[aggregateOwner!].kind != 20 and ir[aggregateOwner!].kind != 26 and ir[aggregateOwner!].kind != 35
                     and not (ir[aggregateOwner!].kind == 9 and ir[aggregateOwner!].opcode == -27)
-                    and (ir[aggregateOwner!] -> ownedMoveArgument(ir, prepared, types))
+                    and (ir[aggregateOwner!] -> ownedMoveArgument(ir, prepared, types, ownedStorageByType!))
                     -> while {
                         ir[aggregateOwner!].kind == 13 -> if { true => aggregateMemberPath! }
                         ir[aggregateOwner!].parent => aggregateOwner!
