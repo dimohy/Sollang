@@ -34,7 +34,13 @@ public buildRule request: BuildRequest -> [GreenNode; ~] {
 
 public buildPreparedRule request: BuildRequest, tokens: ref [syntax.SyntaxToken; ~], events: ref [parser.ParseEvent; ~] -> [GreenNode; ~] {
     request.source => source
+    # Only rule entries and recovery ranges become green nodes.
+    0 => nodeCount!
+    events -> each item {
+        item.kind == 0 or item.kind == 5 -> if { nodeCount! + 1 => nodeCount! }
+    }
     [GreenNode; ~] => nodes!
+    nodes! -> reserve(nodeCount!)
     [Int; ~] => nodeStack!
     0 => stackDepth!
 
