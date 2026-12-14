@@ -221,7 +221,38 @@ identityOrder words: ref [UInt64; ~], leftStart: Int, leftLength: Int, rightStar
 # Text's ordinary byte ordering is different for supplementary scalars.
 # Return2 retains the same invalid UTF-8 distinction as identityOrder.
 public compareIdentityText left: Text, right: Text -> Int {
+    # ASCII bytes are already ordinal units. Check both suffixes even when
+    # the order is known: malformed UTF-8 anywhere must still return 2.
+    left -> len => leftSize
+    right -> len => rightSize
+    UIntSize(0) => cursor!
+    0 => order!
+    cursor! < leftSize and cursor! < rightSize -> while {
+        left -> byte(cursor!) => a
+        right -> byte(cursor!) => b
+        a >= 128 or b >= 128 -> if { left -> compareUnicodeIdentityText(right) -> return }
+        order! == 0 and a != b -> if {
+            a < b -> if { -1 } else { 1 } => order!
+        }
+        cursor! + 1 => cursor!
+    }
+    cursor! < leftSize -> while {
+        (left -> byte(cursor!)) >= 128 -> if { left -> compareUnicodeIdentityText(right) -> return }
+        cursor! + 1 => cursor!
+    }
+    cursor! < rightSize -> while {
+        (right -> byte(cursor!)) >= 128 -> if { left -> compareUnicodeIdentityText(right) -> return }
+        cursor! + 1 => cursor!
+    }
+    order! != 0 -> if { order! -> return }
+    leftSize < rightSize -> if { -1 -> return }
+    leftSize > rightSize -> if { 1 -> return }
+    0
+}
+
+compareUnicodeIdentityText left: Text, right: Text -> Int {
     [UInt64; ~] => words!
+    words! -> reserve(Int(left -> len) + Int(right -> len))
     UIntSize(0) => index!
     index! < (left -> len) -> while {
         words! -> push(UInt64(left -> byte(index!)))
