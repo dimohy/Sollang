@@ -426,6 +426,74 @@ def validate_parsing_generation(root, generation_path):
     return shared_hashes
 
 
+def supervised_build_process(root, side, binary_path, actual):
+    """Check the recorded command, output, process lifetime and input snapshots."""
+    require(actual.get("status") == "passed" and actual.get("inputsStable") is True
+            and actual.get("processesStopped") is True, "actual build not successfully closed")
+    digest = file_hash(binary_path)
+    products = actual.get("generatedOutputHashes")
+    require(isinstance(products, dict) and products.get(str(binary_path), "") == digest,
+            "binary absent from actual build products")
+    processes = actual.get("processes", [])
+    require(type(actual.get("completed")) is int and type(actual.get("total")) is int
+            and actual["completed"] == actual["total"] == 1
+            and isinstance(processes, list) and len(processes) == 1 and isinstance(processes[0], dict)
+            and not any(actual.get(key) for key in ("failure", "failureId", "failureIds", "orphanProcessIds",
+                                                    "activeProcess", "canceled", "cancelled", "timedOut")),
+            "expected one complete compiler build")
+    process = processes[0]
+    command = process.get("command", [])
+    require(process.get("shutdownConfirmed") is True and type(process.get("exit")) is int and process["exit"] == 0
+            and not process.get("orphanProcessIds") and isinstance(command, list)
+            and all(isinstance(word, str) and word for word in command) and len(command) >= 5
+            and command[1:2] == ["build"] and command.count("-o") == 1
+            and command.index("-o") + 1 < len(command), "invalid compiler build process")
+    output = phase_path(root, command[command.index("-o") + 1])
+    if side == "managed":
+        require(Path(command[0]).stem.lower() == "dotnet"
+                and phase_path(root, command[2]) == root / "src/Sollang.Compiler/Sollang.Compiler.csproj"
+                and output / "Sollang.Compiler.dll" == binary_path, "managed compiler build target differs")
+    else:
+        require(side == "selfhost", "invalid compiler side")
+        driver = root / "tests/Sollang.ExampleTests/Fixtures/selfhost-sollangc-driver.slg"
+        require(phase_path(root, command[2]) == driver and output == binary_path
+                and actual.get("compilerSha256") == digest,
+                "selfhost compiler build target differs")
+    pins = actual.get("inputHashes")
+    require(isinstance(pins, dict) and pins
+            and all(actual.get(key, pins) == pins for key in ("inputHashesStart", "inputHashesEnd")),
+            "compiler build input snapshots differ")
+    return process
+
+
+def validate_parsing_documents(root, reference, binary_path, products, reviewed):
+    """Read back checksums from both PDBs involved in a direct managed build."""
+    require(isinstance(reference, dict), "managed parsing document record missing")
+    record = phase_local_file(root, reference.get("path", ""))
+    require(file_hash(record) == reference.get("sha256"), "managed parsing document record changed")
+    identity = normalize_phase_digest_fields(json.loads(record.read_text(encoding="utf-8-sig")))
+    required = {str(phase_local_file(root, name)): reviewed[name] for name in reviewed if name.endswith(".cs")}
+    require(identity.get("evidenceMode") == "portable-pdb-document-checksums"
+            and identity.get("status") == "passed" and identity.get("inputStable") is True
+            and identity.get("completed") == identity.get("total") == len(required)
+            and identity.get("sourceHashesAttested") == required,
+            "managed parsing declarations or generated documents differ")
+    rows = identity.get("binaries")
+    expected = {binary_path, binary_path.with_name("Sollang.Compiler.Generators.dll")}
+    require(isinstance(rows, list) and len(rows) == len(expected),
+            "incomplete managed parsing assembly evidence")
+    for row in rows:
+        require(isinstance(row, dict), "invalid managed parsing assembly evidence")
+        assembly = phase_local_file(root, row.get("path", ""))
+        pdb = phase_local_file(root, row.get("pdbPath", ""))
+        require(assembly in expected and pdb == assembly.with_suffix(".pdb")
+                and row.get("identityMatches") is True
+                and row.get("sha256") == products.get(str(assembly)) == file_hash(assembly)
+                and row.get("pdbSha256") == products.get(str(pdb)) == file_hash(pdb),
+                "managed parsing assembly or PDB differs")
+        expected.remove(assembly)
+
+
 def validate_retained_parsing_build(root, view, binary, source_hashes, shared_hashes, generation_path):
     """Authenticate the original build behind a parsing view of a retained product."""
     generation = phase_local_file(root, generation_path)
@@ -440,7 +508,24 @@ def validate_retained_parsing_build(root, view, binary, source_hashes, shared_ha
             'retained parsing build did not pass')
     require(view.get('directlyPinnedCompiledSources') == source_hashes, 'retained parsing compiler source scope differs')
 
-    if view['compilerSide'] == 'managed':
+    require(view.get("compilerSide") in ("managed", "selfhost"), "unrecognized parsing compiler side")
+    if view.get("buildMethod") == "supervised-cli":
+        side = view["compilerSide"]
+        product = phase_local_file(root, binary["path"])
+        require(file_hash(product) == binary.get("sha256"), "parsing compiler product differs")
+        process = supervised_build_process(root, side, product, actual)
+        inputs = actual["inputHashes"]
+        if side == "managed":
+            validate_parsing_documents(root, view.get("managedDocumentRecord"), product,
+                                       actual["generatedOutputHashes"], {**source_hashes, **shared_hashes})
+            names = ("syntax/sollang.lexer", "syntax/sollang.grammar", *PARSING_PRODUCERS)
+        else:
+            names = ("syntax/generated/sollang_grammar.slg",)
+            sources = {phase_path(root, arg) for arg in process["command"][2:] if arg.endswith(".slg")}
+            require(all(phase_path(root, name) in sources for name in (*source_hashes, *names)),
+                    "native parsing command lacks reviewed sources")
+        source_hashes = {**source_hashes, **{name: shared_hashes[name] for name in names}}
+    elif view['compilerSide'] == 'managed':
         require(actual.get('exitCode') == 0 and actual.get('processesStopped') is True
                 and actual.get('managedCompilerDllSha256') == binary['sha256']
                 and phase_path(root, actual.get('managedDll', '')) == phase_path(root, binary['path']),
@@ -924,6 +1009,8 @@ def validate_phase_closure(detail, phases, root):
             expected = {**{p: source_hashes[p] for p in side_sources[side]}, **shared_hashes}
             if phase == "parsing":
                 if "generationRecord" in build:
+                    require(build.get("buildMethod") != "supervised-cli",
+                            "supervised parsing builds must retain their actual build and generation records")
                     link(build, "generationRecord", generation_path)
                 else:
                     validate_retained_parsing_build(root, build, binary,
