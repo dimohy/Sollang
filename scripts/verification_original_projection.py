@@ -64,6 +64,21 @@ def _old_file(review, original, name):
     return path, expected.upper()
 
 
+def _fixture_source(review, original, name, source, projection):
+    """An expanded live probe does not replace the original execution's pinned program."""
+    retained = projection.get('originalFixtureSources', {})
+    if name not in retained:
+        return _old_file(review, original, name)
+    ref = retained[name]
+    pin = original['inputHashes'].get(str(review.local(name)))
+    require(isinstance(ref, dict) and set(ref) == {'path', 'sha256'}
+            and isinstance(ref['path'], str) and isinstance(pin, str)
+            and source == review.local(ref['path']) and source.suffix == '.slg'
+            and source != review.local(name) and ref['sha256'] == pin.upper() == review.hashes.hash(source),
+            'ORIGINAL_PHASE_PROJECTION_FIXTURE_SOURCE')
+    return source, pin.upper()
+
+
 def _text(path):
     return path.read_text(encoding='utf-8-sig')
 
@@ -1471,7 +1486,8 @@ def verify_original_record(review, row, seen):
         require(isinstance(projection, dict)
                 and set(projection) <= {'kind', 'terminalMarker', 'productionDependencies', 'metadataOnlyInputs',
                                         'productionSourceComparison', 'archivedWindowsLinkPolicyCorrection',
-                                        'originalMetadataSources', 'windowsSocketImportReview'},
+                                        'originalMetadataSources', 'windowsSocketImportReview',
+                                        'originalFixtureSources'},
                 'ORIGINAL_PHASE_PROJECTION_KIND')
         production = projection.get('productionDependencies', [])
         require(isinstance(production, list) and all(isinstance(x, str) for x in production)
@@ -1482,6 +1498,11 @@ def verify_original_record(review, row, seen):
         kind = projection.get('kind', 'exact-case-v1')
         require(kind in ('exact-case-v1', 'labelled-call-superset-v1'),
                 'ORIGINAL_PHASE_PROJECTION_KIND')
+        if 'originalFixtureSources' in projection:
+            retained = projection['originalFixtureSources']
+            require(kind == 'exact-case-v1' and isinstance(retained, dict) and bool(retained)
+                    and set(retained) <= {c['source'] for c in old_contract['cases']},
+                    'ORIGINAL_PHASE_PROJECTION_FIXTURE_SOURCE')
         reviewed = _reviewed_production_inputs(review, original, old_contract_ref, item['contract'],
                                                current_contract['cases'], projection.get('productionSourceComparison'))
         link_expectation = _windows_link_policy_expectation(review, old_contract, current_contract, reviewed,
@@ -1504,8 +1525,8 @@ def verify_original_record(review, row, seen):
                     'ORIGINAL_PHASE_PROJECTION_ORACLE')
             require(not old_case.get('requireNoLlvm') or case.get('requireNoLlvm') is True,
                     'ORIGINAL_PHASE_PROJECTION_NO_LLVM')
-            old_source, old_hash = _old_file(review, original, old_case['source'])
             source = review.local(review.source_root / case['source'])
+            old_source, old_hash = _fixture_source(review, original, old_case['source'], source, projection)
             source_hash = review.hashes.hash(source)
             old_additional = [_additional_file(review, original, x, projection, reviewed)[1]
                               for x in old_case.get('additionalSources', [])]
