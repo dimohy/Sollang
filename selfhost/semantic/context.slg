@@ -1357,6 +1357,24 @@ public typeContainsOwnedStorage snapshot: ref SemanticSnapshot, types: ref [type
     snapshot -> typeContainsOwnedStorageWithFields(types, snapshot.semantic.fields, typeId)
 }
 
+# Each cache belongs to one pass over an immutable snapshot, type table
+# and field set. A recursive walk must finish before publishing an answer.
+public ownedStorageCache types: ref [typeIds.SemanticType; ~] -> [Int; ~] {
+    [Int; ~] => results!
+    results! -> reserve(types -> len)
+    types -> each semanticType { results! -> push(-1) }
+    results!
+}
+
+public typeContainsOwnedStorageCached snapshot: ref SemanticSnapshot, types: ref [typeIds.SemanticType; ~], fields: ref [typeIds.NominalField; ~], results: mut [Int; ~], typeId: Int -> Bool {
+    typeId < 0 or typeId >= (types -> len) -> if { false -> return }
+    results[typeId] => cached
+    cached >= 0 -> if { cached == 1 -> return }
+    snapshot -> typeContainsOwnedStorageWithFields(types, fields, typeId) => owned
+    owned -> if { 1 } else { 0 } => results[typeId]
+    owned
+}
+
 public typeContainsOwnedStorageWithFields snapshot: ref SemanticSnapshot, types: ref [typeIds.SemanticType; ~], fields: ref [typeIds.NominalField; ~], typeId: Int -> Bool {
     typeId < 0 or typeId >= (types -> len) -> if { false -> return }
     types[typeId] => root

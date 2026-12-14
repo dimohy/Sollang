@@ -3238,17 +3238,6 @@ semanticTypeContainsOwnedStorage prepared: ref semanticContext.SemanticSnapshot,
     prepared -> semanticContext.typeContainsOwnedStorage(types, typeId)
 }
 
-semanticTypeContainsOwnedStorageCached prepared: ref semanticContext.SemanticSnapshot, types: ref [typeIds.SemanticType; ~], fields: ref [typeIds.NominalField; ~], results: mut [Int; ~], typeId: Int -> Bool {
-    typeId >= 0 and typeId < (types -> len) => valid
-    valid -> if {
-        results[typeId] => cached
-        cached >= 0 -> if { cached == 1 -> return }
-    }
-    prepared -> semanticContext.typeContainsOwnedStorageWithFields(types, fields, typeId) => owned
-    valid -> if { owned -> if { 1 } else { 0 } => results[typeId] }
-    owned
-}
-
 semanticTypeContainsReadonlyReference prepared: ref semanticContext.SemanticSnapshot, types: ref [typeIds.SemanticType; ~], typeId: Int -> Bool {
     prepared -> semanticTypeContainsBorrowKind(types, typeId, 8)
 }
@@ -4965,7 +4954,7 @@ analyzeResolvedLoweredContextWithReturnSites prepared: ref semanticContext.Seman
     materializedBlockInputIsBorrowed valueIr: Int -> Bool {
         valueIr -> typedIr.isBorrowedBlockInputBinding(typed, prepared.package.ranges, prepared.package.symbols)
     }
-    borrowedMoveSourceBinding valueIr: Int, parametersBySymbol: ref [Int; ~] -> Int {
+    borrowedMoveSourceBinding valueIr: Int, parametersBySymbol: ref [Int; ~], preparedStorage: mut [Int; ~] -> Int {
         typed -> placeProjectionRoot(valueIr) => rootIr
         rootIr < 0 or rootIr >= (typed -> len) -> if { -1 -> return }
         typed[rootIr] => root
@@ -4983,7 +4972,7 @@ analyzeResolvedLoweredContextWithReturnSites prepared: ref semanticContext.Seman
             -> if { -1 -> return }
         typed[bindingIr!] => binding
         types -> typeIds.materializedReadTypeId(root.typeId) => valueTypeId
-        not (prepared -> semanticContext.typeContainsOwnedStorage(types, valueTypeId))
+        not (prepared -> semanticContext.typeContainsOwnedStorageCached(types, prepared.semantic.fields, preparedStorage, valueTypeId))
             -> if { -1 -> return }
         bindingIr! => subjectIr!
         0 => subjectHops!
@@ -5041,8 +5030,8 @@ analyzeResolvedLoweredContextWithReturnSites prepared: ref semanticContext.Seman
     }
     # Keep the outer borrowed pattern which rejects a nested payload transfer.
     # A direct borrowed pattern has no intermediate payload and keeps E34.
-    nestedBorrowedPayloadRoot valueIr: Int, parametersBySymbol: ref [Int; ~] -> Int {
-        (valueIr -> borrowedMoveSourceBinding(parametersBySymbol)) < 0
+    nestedBorrowedPayloadRoot valueIr: Int, parametersBySymbol: ref [Int; ~], preparedStorage: mut [Int; ~] -> Int {
+        (valueIr -> borrowedMoveSourceBinding(parametersBySymbol, preparedStorage)) < 0
             -> if { -1 -> return }
         typed -> placeProjectionRoot(valueIr) => rootIr
         rootIr < 0 or rootIr >= (typed -> len) or typed[rootIr].kind != 5
@@ -5070,9 +5059,9 @@ analyzeResolvedLoweredContextWithReturnSites prepared: ref semanticContext.Seman
             }
         -1
     }
-    appendOwnedMoveCallDiagnostic valueIr: Int, callIr: Int, ordinal: Int, parametersBySymbol: ref [Int; ~], output: mut [OwnershipDiagnostic; ~] -> Unit {
+    appendOwnedMoveCallDiagnostic valueIr: Int, callIr: Int, ordinal: Int, parametersBySymbol: ref [Int; ~], preparedStorage: mut [Int; ~], output: mut [OwnershipDiagnostic; ~] -> Unit {
         not activeBodies[callIr] -> if { return }
-        valueIr -> borrowedMoveSourceBinding(parametersBySymbol) => borrowedBinding
+        valueIr -> borrowedMoveSourceBinding(parametersBySymbol, preparedStorage) => borrowedBinding
         typed[callIr] => resolvedCall
         prepared.package.ranges[resolvedCall.targetModule] => targetRange
         prepared.package.symbols[targetRange.symbolStart + resolvedCall.symbol] => targetDeclaration
@@ -5415,7 +5404,7 @@ analyzeResolvedLoweredContextWithReturnSites prepared: ref semanticContext.Seman
                 }
                 (node.kind == 12 or node.kind == 14 or node.kind == 16 or node.kind == 35
                     or (node.kind == 9 and node.opcode == -27))
-                    and (prepared -> semanticTypeContainsOwnedStorageCached(types, fields, ownedStorage, node.typeId))
+                    and (prepared -> semanticContext.typeContainsOwnedStorageCached(types, fields, ownedStorage, node.typeId))
                     -> unless { aggregate! -> return }
                 parent! => aggregate!
                 node.parent => parent!
@@ -6229,10 +6218,10 @@ analyzeResolvedLoweredContextWithReturnSites prepared: ref semanticContext.Seman
             and (candidateMove.siteIr -> useReachableAfterMove(useIndex))
             and not (moveIndex -> moveReinitializedBefore(candidateUseStart))
     }
-    # Reuse complete queries only for this immutable snapshot/type pair.
-    # Inference can extend types, so this cache must remain local to this pass.
-    [Int; ~] => ownedStorageByType!
-    types -> each semanticType { ownedStorageByType! -> push(-1) }
+    # Borrowed projections use the original fields. The remaining checks
+    # use resolved fields, whose ownership can differ for the same type.
+    types -> semanticContext.ownedStorageCache => preparedStorageByType!
+    types -> semanticContext.ownedStorageCache => ownedStorageByType!
     # Preserve the two existing target selection rules independently: primary
     # finds the first eligible move input; additional finds the first function.
     [Int; ~] => functionIrBySymbol!
@@ -6337,7 +6326,7 @@ analyzeResolvedLoweredContextWithReturnSites prepared: ref semanticContext.Seman
                     and typed[value.operand0].kind == 29
                     and (prepared -> enumPayloadStorageRequiresTransfer(types,
                 types -> typeIds.materializedReadTypeId(value.typeId)))
-                    and (binding.operand0 -> borrowedMoveSourceBinding(parameterIrBySymbol!)) < 0
+                    and (binding.operand0 -> borrowedMoveSourceBinding(parameterIrBySymbol!, preparedStorageByType!)) < 0
                     -> if {
                         false => alreadyRecorded!
                         moves! -> each event {
@@ -6463,7 +6452,7 @@ analyzeResolvedLoweredContextWithReturnSites prepared: ref semanticContext.Seman
                     targetRange.symbolStart + ownedCall.symbol => targetSymbolIndex
                     ownedCall.operand0 >= 0 and ownedCall.operand0 < (typed -> len)
                         and moveInputIrBySymbol![targetSymbolIndex] >= 0
-                        -> if { ownedCall.operand0 -> appendOwnedMoveCallDiagnostic(ownedCallIndex!, 0, parameterIrBySymbol!, diagnostics!) }
+                        -> if { ownedCall.operand0 -> appendOwnedMoveCallDiagnostic(ownedCallIndex!, 0, parameterIrBySymbol!, preparedStorageByType!, diagnostics!) }
                     functionIrBySymbol![targetSymbolIndex] => targetIr
                     targetIr >= 0 and ownedCall.operand1 >= 0 and ownedCall.operand1 < (typed -> len)
                         -> if {
@@ -6476,7 +6465,7 @@ analyzeResolvedLoweredContextWithReturnSites prepared: ref semanticContext.Seman
                                     typed[additionalParameterIr!] => parameter
                                     typed[additionalArgumentIr!] => argument
                                     parameter.flags % 2 == 1
-                                        -> if { additionalArgumentIr! -> appendOwnedMoveCallDiagnostic(ownedCallIndex!, additionalOrdinal!, parameterIrBySymbol!, diagnostics!) }
+                                        -> if { additionalArgumentIr! -> appendOwnedMoveCallDiagnostic(ownedCallIndex!, additionalOrdinal!, parameterIrBySymbol!, preparedStorageByType!, diagnostics!) }
                                     parameter.nextOperand => additionalParameterIr!
                                     argument.nextOperand => additionalArgumentIr!
                                     additionalOrdinal! + 1 => additionalOrdinal!
@@ -6599,7 +6588,7 @@ analyzeResolvedLoweredContextWithReturnSites prepared: ref semanticContext.Seman
             and directOwnedCopy.operand0 >= 0
             and directOwnedCopy.operand0 < (typed -> len)
             and typed[directOwnedCopy.operand0].kind == 5
-            and (prepared -> semanticTypeContainsOwnedStorageCached(types, fields, ownedStorageByType!, types -> typeIds.materializedReadTypeId(typed[directOwnedCopy.operand0].typeId)))
+            and (prepared -> semanticContext.typeContainsOwnedStorageCached(types, fields, ownedStorageByType!, types -> typeIds.materializedReadTypeId(typed[directOwnedCopy.operand0].typeId)))
             and not (prepared -> semanticContext.typeRequiresFixedStorageCopy(types, types -> typeIds.materializedReadTypeId(typed[directOwnedCopy.operand0].typeId)))
             -> if {
                 false => directOwnedCopyTransfers!
@@ -6617,7 +6606,7 @@ analyzeResolvedLoweredContextWithReturnSites prepared: ref semanticContext.Seman
                             and earlierFieldMove.siteIr >= 0 and earlierFieldMove.siteIr < (typed -> len)
                             and typed[earlierFieldMove.siteIr].kind != 13
                             and wholeCopyRead.sourceModule >= 0 and wholeCopyRead.sourceModule < (prepared.package.ranges -> len)
-                            and (prepared -> semanticTypeContainsOwnedStorageCached(types, fields, ownedStorageByType!, typed[earlierFieldMove.memberIr].typeId))
+                            and (prepared -> semanticContext.typeContainsOwnedStorageCached(types, fields, ownedStorageByType!, typed[earlierFieldMove.memberIr].typeId))
                             -> if {
                                 earlierFieldMove -> fieldMoveOwner => earlierFieldOwner
                                 earlierFieldOwner -> fieldMoveOwnerDisposition(earlierFieldMove) => earlierFieldDisposition
@@ -6636,7 +6625,7 @@ analyzeResolvedLoweredContextWithReturnSites prepared: ref semanticContext.Seman
                 directOwnedCopySource.operand0 >= 0
                     and directOwnedCopySource.operand0 < (typed -> len)
                     and typed[directOwnedCopySource.operand0].kind == 29
-                    and (directOwnedCopy.operand0 -> borrowedMoveSourceBinding(parameterIrBySymbol!)) < 0
+                    and (directOwnedCopy.operand0 -> borrowedMoveSourceBinding(parameterIrBySymbol!, preparedStorageByType!)) < 0
                     -> if {
                         # A match payload binder owns the selected enum payload.
                         # Its first affine binding transfers that owner; it is
@@ -6668,7 +6657,7 @@ analyzeResolvedLoweredContextWithReturnSites prepared: ref semanticContext.Seman
                             and directOwnedCopy.payloadToken < directOwnedCopyRange.tokenCount
                             -> if {
                                 prepared.package.tokens[directOwnedCopyRange.tokenStart + directOwnedCopy.payloadToken] => directOwnedCopyToken
-                                directOwnedCopy.operand0 -> nestedBorrowedPayloadRoot(parameterIrBySymbol!) => nestedBorrowedPayload
+                                directOwnedCopy.operand0 -> nestedBorrowedPayloadRoot(parameterIrBySymbol!, preparedStorageByType!) => nestedBorrowedPayload
                                 directOwnedCopyToken.span => creationSpan!
                                 nestedBorrowedPayload >= 0 -> if {
                                     typed[nestedBorrowedPayload] => outerPayload
@@ -6724,7 +6713,7 @@ analyzeResolvedLoweredContextWithReturnSites prepared: ref semanticContext.Seman
             and (alternativeMove -> moveConsumesWholeBinding)
             and alternativeMove.bindingIr >= 0
             and alternativeMove.bindingIr < (typed -> len)
-            and (prepared -> semanticTypeContainsOwnedStorageCached(types, fields, ownedStorageByType!, typed[alternativeMove.bindingIr].typeId))
+            and (prepared -> semanticContext.typeContainsOwnedStorageCached(types, fields, ownedStorageByType!, typed[alternativeMove.bindingIr].typeId))
             -> if {
                 alternativeMove.sourceModule -> typedIr.sourceLocalIdentity(alternativeMove.symbol) => alternativeIdentity
                 alternativeMove.regionIr => movingAlternative!
@@ -6862,7 +6851,7 @@ analyzeResolvedLoweredContextWithReturnSites prepared: ref semanticContext.Seman
             and indexedOwned.typeId < (types -> len)
             and types[indexedOwned.typeId].kind == 8 => readonlyOwnedPlace
         (indexedOwned.kind == 15 or readonlyOwnedPlace)
-            and (prepared -> semanticTypeContainsOwnedStorageCached(types, fields, ownedStorageByType!, types -> typeIds.materializedReadTypeId(indexedOwned.typeId)))
+            and (prepared -> semanticContext.typeContainsOwnedStorageCached(types, fields, ownedStorageByType!, types -> typeIds.materializedReadTypeId(indexedOwned.typeId)))
             -> if {
                 indexedOwnedIndex! => indexedOwnedValue!
                 indexedOwned.parent => indexedOwnedParent!
@@ -6878,7 +6867,7 @@ analyzeResolvedLoweredContextWithReturnSites prepared: ref semanticContext.Seman
                             } else { false => indexedOwnedProjection! }
                     }
                 indexedOwnedParent! >= 0 and indexedOwnedParent! < (typed -> len)
-                    and (prepared -> semanticTypeContainsOwnedStorageCached(types, fields, ownedStorageByType!, types -> typeIds.materializedReadTypeId(typed[indexedOwnedValue!].typeId)))
+                    and (prepared -> semanticContext.typeContainsOwnedStorageCached(types, fields, ownedStorageByType!, types -> typeIds.materializedReadTypeId(typed[indexedOwnedValue!].typeId)))
                     -> if {
                         typed[indexedOwnedParent!] => consumer
                         not readonlyOwnedPlace
@@ -6993,7 +6982,7 @@ analyzeResolvedLoweredContextWithReturnSites prepared: ref semanticContext.Seman
                                 priorMutableInBucket![priorMutableBindingSearch!] => priorMutableBindingSearch!
                             }
                         previousMutableBindingIr! >= 0
-                            and ((prepared -> semanticTypeContainsOwnedStorageCached(types, fields, ownedStorageByType!, typed[previousMutableBindingIr!].typeId))
+                            and ((prepared -> semanticContext.typeContainsOwnedStorageCached(types, fields, ownedStorageByType!, typed[previousMutableBindingIr!].typeId))
                             or (typed[previousMutableBindingIr!].typeKind >= 3 and typed[previousMutableBindingIr!].typeKind <= 6)
                             or typed[previousMutableBindingIr!].typeKind == 9
                             or typed[previousMutableBindingIr!].typeKind == 12
@@ -7040,14 +7029,14 @@ analyzeResolvedLoweredContextWithReturnSites prepared: ref semanticContext.Seman
                 ownedRegionResult.kind == 5 and ownedRegionResult.typeId >= 0
                     and ownedRegionResult.typeId < (types -> len)
                     and types[ownedRegionResult.typeId].kind != 8
-                    and (prepared -> semanticTypeContainsOwnedStorageCached(types, fields, ownedStorageByType!, ownedRegionResult.typeId))
+                    and (prepared -> semanticContext.typeContainsOwnedStorageCached(types, fields, ownedStorageByType!, ownedRegionResult.typeId))
                     and not (prepared -> semanticContext.typeRequiresFixedStorageCopy(types, ownedRegionResult.typeId))
                     -> if {
                         typed -> resolvedPlaceRootBinding(ownedRegionResultIr) => ownedRegionBindingIr
                         ownedRegionBindingIr >= 0 and ownedRegionBindingIr < (typed -> len)
                             and (typed[ownedRegionBindingIr].kind == 17
                             or ((typed[ownedRegionBindingIr].kind == 10 or typed[ownedRegionBindingIr].kind == 29)
-                            and (ownedRegionResultIr -> borrowedMoveSourceBinding(parameterIrBySymbol!)) >= 0))
+                            and (ownedRegionResultIr -> borrowedMoveSourceBinding(parameterIrBySymbol!, preparedStorageByType!)) >= 0))
                             and not (ownedRegionBindingIr -> nodeBelongsTo(ownedRegionIndex!))
                             and (ownedRegionBindingIr -> moveSourceFunction) == (ownedRegionResultIr -> moveSourceFunction)
                             and ownedRegionResult.sourceModule >= 0
@@ -7088,7 +7077,7 @@ analyzeResolvedLoweredContextWithReturnSites prepared: ref semanticContext.Seman
     0 => ownedEscapeUseIndex!
     ownedEscapeUseIndex! < (typed -> len) -> while {
         typed[ownedEscapeUseIndex!] => ownedEscapeUse
-        ownedEscapeUse.kind == 5 and (prepared -> semanticTypeContainsOwnedStorageCached(types, fields, ownedStorageByType!, types -> typeIds.materializedReadTypeId(ownedEscapeUse.typeId)))
+        ownedEscapeUse.kind == 5 and (prepared -> semanticContext.typeContainsOwnedStorageCached(types, fields, ownedStorageByType!, types -> typeIds.materializedReadTypeId(ownedEscapeUse.typeId)))
             -> if {
                 ownedEscapeUse.parent => ownedEscapeAncestor!
                 ownedEscapeUseIndex! => ownedEscapeChild!
@@ -7175,7 +7164,7 @@ analyzeResolvedLoweredContextWithReturnSites prepared: ref semanticContext.Seman
                                                                 or ownedEscapeParent.kind == 16
                                                                 or ownedEscapeParent.kind == 26
                                                                 or ownedEscapeParent.kind == 35)
-                                                                and (prepared -> semanticTypeContainsOwnedStorageCached(types, fields, ownedStorageByType!, ownedEscapeParent.typeId))
+                                                                and (prepared -> semanticContext.typeContainsOwnedStorageCached(types, fields, ownedStorageByType!, ownedEscapeParent.typeId))
                                                                 and not (ownedEscapeParent.kind == 13
                                                                 and (prepared -> semanticContext.typeRequiresFixedStorageCopy(types, types -> typeIds.materializedReadTypeId(ownedEscapeParent.typeId))))
                                                                 -> unless { false => ownershipPreserved! }
@@ -7246,10 +7235,10 @@ analyzeResolvedLoweredContextWithReturnSites prepared: ref semanticContext.Seman
                                 }
                             }
                     }
-                ownedEscapeUseIndex! -> borrowedMoveSourceBinding(parameterIrBySymbol!) => ownedEscapeBorrowedBinding
+                ownedEscapeUseIndex! -> borrowedMoveSourceBinding(parameterIrBySymbol!, preparedStorageByType!) => ownedEscapeBorrowedBinding
                 reachesOwnedStorage! -> if { ownedEscapeStorageValueIr! } else { ownedEscapeReturnValueIr! } => ownedEscapeValueIr
                 (reachesOwnedStorage! or (reachesOwnedReturn! and ownedEscapeFunctionIr! >= 0
-                    and (prepared -> semanticTypeContainsOwnedStorageCached(types, fields, ownedStorageByType!, typed[ownedEscapeFunctionIr!].typeId)))) and not ownedEscapeRoleDiagnosed!
+                    and (prepared -> semanticContext.typeContainsOwnedStorageCached(types, fields, ownedStorageByType!, typed[ownedEscapeFunctionIr!].typeId)))) and not ownedEscapeRoleDiagnosed!
                     and ownedEscapeFunctionIr! >= 0 and ownedEscapeBorrowedBinding >= 0
                     and ownedEscapeValueIr >= 0 and ownedEscapeValueIr < (typed -> len)
                     and not (prepared -> semanticContext.typeRequiresFixedStorageCopy(types, types -> typeIds.materializedReadTypeId(ownedEscapeUse.typeId)))
@@ -7342,7 +7331,7 @@ analyzeResolvedLoweredContextWithReturnSites prepared: ref semanticContext.Seman
                             -> if { true => functionResult! }
                     }
                 (blockResult! or functionResult!)
-                    and (prepared -> semanticTypeContainsOwnedStorageCached(types, fields, ownedStorageByType!, projectionResult.typeId))
+                    and (prepared -> semanticContext.typeContainsOwnedStorageCached(types, fields, ownedStorageByType!, projectionResult.typeId))
                     and not (prepared -> semanticContext.typeRequiresFixedStorageCopy(types, projectionResult.typeId))
                     -> if {
                         prepared.package.ranges[projectionResult.sourceModule] => projectionRange
@@ -7369,7 +7358,7 @@ analyzeResolvedLoweredContextWithReturnSites prepared: ref semanticContext.Seman
                                     and projectionRootBinding >= 0 and projectionRootBinding < (typed -> len)
                                     and (typed[projectionRootBinding].kind == 17
                                     or ((typed[projectionRootBinding].kind == 10 or typed[projectionRootBinding].kind == 29)
-                                    and (projectionResultIndex! -> borrowedMoveSourceBinding(parameterIrBySymbol!)) >= 0))
+                                    and (projectionResultIndex! -> borrowedMoveSourceBinding(parameterIrBySymbol!, preparedStorageByType!)) >= 0))
                                     and not (projectionRootBinding -> nodeBelongsTo(projectionSite))
                                     and (projectionRootBinding -> moveSourceFunction) == (projectionResultIndex! -> moveSourceFunction)
                                     => borrowedRoot
@@ -8291,7 +8280,7 @@ analyzeResolvedLoweredContextWithReturnSites prepared: ref semanticContext.Seman
                                 typed[escapeOwner!] => localOwner
                                 localOwner.kind == 10 => outerParameter
                                 outerParameter and localOwner.flags % 2 == 1 => movesOwner
-                                movesOwner and (prepared -> semanticTypeContainsOwnedStorageCached(types, fields, ownedStorageByType!, localOwner.typeId)) => ownsStorage
+                                movesOwner and (prepared -> semanticContext.typeContainsOwnedStorageCached(types, fields, ownedStorageByType!, localOwner.typeId)) => ownsStorage
                                 (localOwner.kind == 17 or localOwner.kind == 29 or localOwner.kind == 10)
                                     and borrowedTextReturnPolicy.requiresOriginCheck(outerParameter, movesOwner, ownsStorage)
                                     and (localOwner.kind != 10 or (not (escapedReturn.operand0 -> retainedAggregateReturn(escapeOwner!))
@@ -8425,7 +8414,7 @@ analyzeResolvedLoweredContextWithReturnSites prepared: ref semanticContext.Seman
         -> while {
             typed[independentBorrowFieldSearch!] => field
             field.kind == 13 and field.typeId >= 0 and field.typeId < (types -> len)
-                and (prepared -> semanticTypeContainsOwnedStorageCached(types, fields, ownedStorageByType!, field.typeId))
+                and (prepared -> semanticContext.typeContainsOwnedStorageCached(types, fields, ownedStorageByType!, field.typeId))
                 -> if {
                     prepared -> borrowedTextOwnedFieldRoot(types, typed, independentBorrowFieldSearch!, 0) => owner
                     owner >= 0 and (prepared -> borrowedTextIndependentFieldType(types, field.typeId, 0))
@@ -8650,7 +8639,7 @@ analyzeResolvedLoweredContextWithReturnSites prepared: ref semanticContext.Seman
                         and storedBorrowOwner.sourceModule == storedBorrowSite.sourceModule
                         and (typed -> borrowedTextFunctionIr(storedBorrowOwnerIr!)) == storedBorrowFunction
                         and storedBorrowOwner.typeId >= 0 and storedBorrowOwner.typeId < (types -> len)
-                        and (prepared -> semanticTypeContainsOwnedStorageCached(types, fields, ownedStorageByType!, storedBorrowOwner.typeId))
+                        and (prepared -> semanticContext.typeContainsOwnedStorageCached(types, fields, ownedStorageByType!, storedBorrowOwner.typeId))
                         -> if {
                             typed -> borrowedTextValueOriginFact(prepared, types, storedBorrowSiteIr, borrowedStoreSites, terminatingControls, borrowedReturns!, callFunctionIndex, borrowedTextViewTypes!, false, storedBorrowSite.operand1, storedBorrowOwnerIr!) => storedBorrowOrigin
                             storedBorrowOrigin.status == 2 and storedBorrowOrigin.usesOrigin
@@ -9171,7 +9160,7 @@ analyzeResolvedLoweredContextWithReturnSites prepared: ref semanticContext.Seman
                     -> if {
                         typed[partialMove.bindingIr] => carried
                         carried.kind == 17 and carried.flags % 2 == 0
-                            and (prepared -> semanticTypeContainsOwnedStorageCached(types, fields, ownedStorageByType!, carried.typeId))
+                            and (prepared -> semanticContext.typeContainsOwnedStorageCached(types, fields, ownedStorageByType!, carried.typeId))
                             -> if {
                                 partialMove.siteIr -> enclosingLoopFor => loop
                                 partialMove.siteIr -> moveSourceFunction => function
@@ -9275,7 +9264,7 @@ analyzeResolvedLoweredContextWithReturnSites prepared: ref semanticContext.Seman
             and partialMove.memberIr < (typed -> len)
             and partialMove.siteIr >= 0
             and partialMove.siteIr < (typed -> len)
-            and (prepared -> semanticTypeContainsOwnedStorageCached(types, fields, ownedStorageByType!, typed[partialMove.memberIr].typeId))
+            and (prepared -> semanticContext.typeContainsOwnedStorageCached(types, fields, ownedStorageByType!, typed[partialMove.memberIr].typeId))
         # C# records only non-mutable field moves! as immutable partial state.
             and partialMoveOwnerDisposition! != 2
             -> if {
@@ -9594,7 +9583,7 @@ analyzeResolvedLoweredContextWithReturnSites prepared: ref semanticContext.Seman
                                                             and siblingMove.memberIr < (typed -> len)
                                                             and siblingMove.siteIr >= 0
                                                             and siblingMove.siteIr < (typed -> len)
-                                                            and (prepared -> semanticTypeContainsOwnedStorageCached(types, fields, ownedStorageByType!, typed[siblingMove.memberIr].typeId))
+                                                            and (prepared -> semanticContext.typeContainsOwnedStorageCached(types, fields, ownedStorageByType!, typed[siblingMove.memberIr].typeId))
                                                             and (partialMove.memberIr -> sameOwnedFieldPlace(siblingMove.memberIr))
                                                             and not (siblingMoveIndex! -> moveReinitializedBefore(siblingEnd))
                                                             -> if { true => sameFieldAtJoin! }
@@ -9707,7 +9696,7 @@ analyzeResolvedLoweredContextWithReturnSites prepared: ref semanticContext.Seman
                             or ownedBlockResultType.kind == 4 or ownedBlockResultType.kind == 12
                             or (ownedBlockResultType -> typeIds.isDynamicArrayFamily)
                             or (ownedBlockResultType -> typeIds.isDictionaryFamily)
-                            or (prepared -> semanticTypeContainsOwnedStorageCached(types, fields, ownedStorageByType!, ownedBlockCall.typeId)))
+                            or (prepared -> semanticContext.typeContainsOwnedStorageCached(types, fields, ownedStorageByType!, ownedBlockCall.typeId)))
                             and not (typed -> retainedUserBlockScope(ownedBlockCallIndex!))
                             -> if {
                                 diagnostics! -> appendBodyDiagnostic(ownedBlockCallIndex!, OwnershipDiagnostic {
