@@ -1108,8 +1108,58 @@ synchronizePathExpressionSites sites: mut PathExpressionSites, package: ref anal
     index! => sites.indexed
 }
 
+struct StreamSource {
+    direct: Bool
+    selected: Bool
+}
+
+# Any successful stream call at this AST qualifies, even if another
+# resolution occupies the last slot in callIndexByAst. Types are still
+# inferred by the fixed point, so the index holds no element type.
+indexStreamSources prepared: ref semanticContext.SemanticSnapshot -> [StreamSource; ~] {
+    [StreamSource; ~] => sources!
+    prepared.calls -> each call {
+        call.status != 0 or call.sourceModule < 0 or call.sourceModule >= (prepared.package.ranges -> len)
+            or call.targetSourceModule < 0 or call.targetSourceModule >= (prepared.package.ranges -> len)
+            -> if { continue }
+        prepared.package.ranges[call.sourceModule] => range
+        prepared.package.ranges[call.targetSourceModule] => target
+        call.callAst < 0 or call.callAst >= range.astCount
+            or call.functionSymbol < 0 or call.functionSymbol >= target.symbolCount
+            -> if { continue }
+        prepared.package.symbols[target.symbolStart + call.functionSymbol] => function
+        function.flags / 64 % 2 != 1 -> if { continue }
+        (sources! -> len) == 0 -> if {
+            prepared.package.nodes -> len => count
+            sources! -> reserve(count)
+            0..<count -> each ast {
+                sources! -> push(StreamSource { direct: false, selected: false })
+            }
+        }
+        StreamSource { direct: true, selected: true } => sources![range.astStart + call.callAst]
+    }
+    (sources! -> len) == 0 -> if { sources! -> return }
+    # The last name at a site selects exactly one declaration. Read its
+    # direct call flag so that aliases cannot chain through earlier names.
+    prepared.package.ranges -> each range {
+        0..<range.nameCount -> each index {
+            prepared.package.names[range.nameStart + index] => name
+            name.astNode < 0 or name.astNode >= range.astCount
+                or name.symbol < 0 or name.symbol >= range.symbolCount
+                -> if { continue }
+            prepared.package.symbols[range.symbolStart + name.symbol].astNode => producer
+            producer >= 0 and producer < range.astCount
+                and sources![range.astStart + producer].direct => selected
+            range.astStart + name.astNode => site
+            StreamSource { direct: sources![site].direct, selected: selected } => sources![site]
+        }
+    }
+    sources!
+}
+
 resolvePaths prepared: semanticContext.SemanticSnapshot, mutableOwners: ref [Int; ~], userBlockResultRoots: ref [Int; ~], types: mut [typeIds.SemanticType; ~], references: ref [typeIds.TypeReference; ~], sourceReferences: ref TypeReferenceIndex, referenceIndexByTypeAst: ref [Int; ~], argumentBindings: ref [semanticContext.CallArgumentBinding; ~], fields: mut [typeIds.NominalField; ~], expressions: mut [ExpressionTypeId; ~], expressionIndexByAst: mut [Int; ~], flowTargetTokenByAst: [Int], productSources: [Int], productAsts: [Int], productIndex: mut ProductExpressionIndex, arrayIndex: mut lateArrayTypes.LiteralIndex, arithmeticOperands: ref [ArithmeticOperand; ~], streamRoleTypeBySymbol: mut [Int; ~], patternBindingTypeBySymbol: mut [Int; ~], expectedContextByAst: mut [Int; ~], callbackArgumentIndex: ref CallArgumentBindingIndex, contextualRecords: ref ContextualRecordIndex, declaredReturns: ref [Int; ~] -> Unit {
     prepared.package -> indexResolvedNameReferences => nameReferences
+    prepared -> indexStreamSources => streamSources
     prepared.package -> semanticContext.indexBindingValueAsts => bindingValues
     # A call operand can become typed during this fixed point. Its enclosing
     # box/collection must then publish its own type before binding propagation.
@@ -1858,30 +1908,11 @@ resolvePaths prepared: semanticContext.SemanticSnapshot, mutableOwners: ref [Int
                                             }
                                             eachElementType! < 0 and collectionRoleKind < 5
                                                 -> if {
-                                                    expressions[eachSourceExpression!] => eachStreamSourceExpression
-                                                    eachStreamSourceExpression.astNode => eachStreamProducerAst!
-                                                    0 => eachStreamNameSearch!
-                                                    eachStreamNameSearch! < eachReferenceRange.nameCount
-                                                        -> while {
-                                                            prepared.package.names[eachReferenceRange.nameStart + eachStreamNameSearch!] => eachStreamName
-                                                            eachStreamName.astNode == eachStreamSourceExpression.astNode
-                                                                -> if {
-                                                                    prepared.package.symbols[eachReferenceRange.symbolStart + eachStreamName.symbol].astNode => eachStreamProducerAst!
-                                                                }
-                                                            eachStreamNameSearch! + 1 => eachStreamNameSearch!
-                                                        }
-                                                    0 => eachStreamCallSearch!
-                                                    eachStreamCallSearch! < (prepared.calls -> len)
-                                                        -> while {
-                                                            prepared.calls[eachStreamCallSearch!] => eachStreamCall
-                                                            eachStreamCall.status == 0 and eachStreamCall.sourceModule == eachReferenceSource! and eachStreamCall.callAst == eachStreamProducerAst! and eachStreamCall.targetSourceModule >= 0
-                                                                -> if {
-                                                                    prepared.package.ranges[eachStreamCall.targetSourceModule] => eachStreamTargetRange
-                                                                    prepared.package.symbols[eachStreamTargetRange.symbolStart + eachStreamCall.functionSymbol] => eachStreamFunction
-                                                                    eachStreamFunction.flags / 64 % 2 == 1 -> if { eachStreamSourceExpression.typeId => eachElementType! }
-                                                                }
-                                                            eachStreamCallSearch! + 1 => eachStreamCallSearch!
-                                                        }
+                                                    expressions[eachSourceExpression!] => streamSource
+                                                    eachReferenceRange.astStart + streamSource.astNode => streamAst
+                                                    streamSource.astNode >= 0 and streamSource.astNode < eachReferenceRange.astCount
+                                                        and streamAst < (streamSources -> len) and streamSources[streamAst].selected
+                                                        -> if { streamSource.typeId => eachElementType! }
                                                 }
                                             eachElementType! >= 0 -> if {
                                                 eachReferenceRange.astStart + eachReference.astNode => eachReferenceGlobalAst
