@@ -47,6 +47,12 @@ struct SourceUnit {
     libraryIssue: Option<interfaces.LibraryInterface>
 }
 
+struct SourceSyntax {
+    accepted: Bool
+    tokens: [syntax.SyntaxToken; ~]
+    nodes: [ast.AstNode; ~]
+}
+
 public struct SourceSet {
     public status: Int
     public diagnostic: Text
@@ -166,24 +172,52 @@ executableRoot node: ast.AstNode, nodes: [ast.AstNode; ~] -> Bool {
     true
 }
 
-readSource location: ref path.Path, owner: Int, expectedModule: Text, dependencyRoot: Bool, names: ref [path.Path; ~], style: path.Style, target: Text -> SourceUnit uses File {
-    location -> pathText => locationText
-    locationText -> file.openRead -> when {
-        Err(_) {
-            SourceUnit { location: path.fromText(locationText, style), owner: owner, module: path.fromText("", style), imports: [path.Path; ~], hasEntry: false, status: 1, diagnosticNode: -1, libraryIssue: Option<interfaces.LibraryInterface>.None } -> return
-        }
-        Ok(_) {}
-    }
-    locationText -> file.mapText => mapped
+# Workers borrow only the mapped bytes. Tokens and AST nodes contain offsets,
+# so the ordered consumer can use them while the original mappings are live.
+prepareSource mapped: file.SourceText -> SourceSyntax {
     mapped -> slice(0, mapped -> len) => source
     source -> lexer.lex => tokens
     grammar.startRule() => startRule
     parser.ParseRequest { source: source, startRule: startRule } -> parser.parsePreparedRuleEvents(tokens) => events
     (events -> len) == 0 or events[(events -> len) - 1].value != 1
         -> if {
-            SourceUnit { location: path.fromText(locationText, style), owner: owner, module: path.fromText("", style), imports: [path.Path; ~], hasEntry: false, status: 5, diagnosticNode: -1, libraryIssue: Option<interfaces.LibraryInterface>.None } -> return
+            SourceSyntax { accepted: false, tokens: tokens, nodes: [ast.AstNode; ~] } -> return
         }
     source -> ast.lowerPreparedRule(startRule, tokens, events) => nodes
+    SourceSyntax { accepted: true, tokens: tokens, nodes: nodes }
+}
+
+prepareExplicitSources mappings: [file.SourceText; ~] -> [SourceSyntax; ~] {
+    (mappings -> len) > 1 -> if {
+        mappings -> parallel mapped { mapped -> prepareSource } => batch
+        batch -> return
+    }
+    [SourceSyntax; ~] => single!
+    (mappings -> len) == 1 -> if { single! -> push(mappings[0] -> prepareSource) }
+    single!
+}
+
+unreadableSource locationText: Text, owner: Int, style: path.Style -> SourceUnit {
+    SourceUnit { location: path.fromText(locationText, style), owner: owner, module: path.fromText("", style), imports: [path.Path; ~], hasEntry: false, status: 1, diagnosticNode: -1, libraryIssue: Option<interfaces.LibraryInterface>.None }
+}
+
+readSource location: ref path.Path, owner: Int, expectedModule: Text, dependencyRoot: Bool, names: ref [path.Path; ~], style: path.Style, target: Text -> SourceUnit uses File {
+    location -> pathText => locationText
+    locationText -> file.openRead -> when {
+        Err(_) { locationText -> unreadableSource(owner, style) -> return }
+        Ok(_) {}
+    }
+    locationText -> file.mapText => mapped
+    mapped -> prepareSource => parsed
+    location -> finishSource(mapped, parsed.accepted, parsed.tokens, parsed.nodes, owner, expectedModule, dependencyRoot, names, style, target)
+}
+
+finishSource location: ref path.Path, mapped: file.SourceText, accepted: Bool, tokens: ref [syntax.SyntaxToken; ~], nodes: ref [ast.AstNode; ~], owner: Int, expectedModule: Text, dependencyRoot: Bool, names: ref [path.Path; ~], style: path.Style, target: Text -> SourceUnit uses File {
+    location -> pathText => locationText
+    not accepted -> if {
+        SourceUnit { location: path.fromText(locationText, style), owner: owner, module: path.fromText("", style), imports: [path.Path; ~], hasEntry: false, status: 5, diagnosticNode: -1, libraryIssue: Option<interfaces.LibraryInterface>.None } -> return
+    }
+    mapped -> slice(0, mapped -> len) => source
     [Text; ~] => aliases!
     0..<Int(nodes -> len) -> each declarationIndex {
         nodes[declarationIndex] => declaration
@@ -585,32 +619,60 @@ public loadFilesForTarget roots: ref [Text; ~], target: Text, style: path.Style,
     }
     [path.Path; ~] => names!
     names! -> push(path.fromText("", style))
-    [SourceUnit; ~] => units!
+    [path.Path; ~] => locations!
+    [file.SourceText; ~] => mappings!
+    0 => deferredStatus!
+    "" => deferredDiagnostic!
     0 => rootIndex!
-    rootIndex! < (roots -> len) -> while {
-        roots[rootIndex!] -> path.fromText(style) -> absolute -> when {
-            Ok(location) { location }
-            Err(error) {
-                SourceSet { status: 8, diagnostic: error, sources: [path.Path; ~], owners: [Int; ~] } -> return
+    deferredStatus! == 0 and rootIndex! < (roots -> len)
+        -> while {
+            roots[rootIndex!] -> path.fromText(style) -> absolute -> when {
+                Err(error) {
+                    8 => deferredStatus!
+                    error -> materialize(diagnosticStorage) => deferredDiagnostic!
+                }
+                Ok(location) {
+                    location -> pathText => locationText
+                    false => existing!
+                    0 => pathIndex!
+                    not existing! and pathIndex! < (locations! -> len)
+                        -> while {
+                            locations![pathIndex!] -> pathText -> pathIdentity.equalsOrdinalIgnoreCase(locationText) => existing!
+                            pathIndex! + 1 => pathIndex!
+                        }
+                    not existing! -> if {
+                        locationText -> file.openRead -> when {
+                            Err(_) {
+                                locationText -> unreadableSource(0, style) => missing
+                                missing.status => deferredStatus!
+                                missing -> sourceDiagnostic("", names!, target, diagnosticStorage) => deferredDiagnostic!
+                            }
+                            Ok(_) {
+                                locationText -> file.mapText => mapped
+                                mappings! -> push(mapped)
+                                locations! -> push(location)
+                            }
+                        }
+                    }
+                }
             }
-        } => location
-        location -> pathText => locationText
-        false => existing!
-        0 => unitIndex!
-        unitIndex! < (units! -> len) -> while {
-            units![unitIndex!].location -> pathText -> pathIdentity.equalsOrdinalIgnoreCase(locationText)
-                -> if { true => existing! }
-            unitIndex! + 1 => unitIndex!
+            rootIndex! + 1 => rootIndex!
         }
-        not existing! -> if {
-            location -> readSource(0, "", false, names!, style, target) => unit
-            unit.status != 0 -> if {
-                unit -> sourceDiagnostic("", names!, target, diagnosticStorage) => diagnostic
-                SourceSet { status: unit.status, diagnostic: diagnostic, sources: [path.Path; ~], owners: [Int; ~] } -> return
-            }
-            units! -> push(unit)
+    # An earlier syntax or library error takes priority over a later path error.
+    mappings! -> prepareExplicitSources => prepared
+    [SourceUnit; ~] => units!
+    0 => preparedIndex!
+    preparedIndex! < (prepared -> len) -> while {
+        locations![preparedIndex!] -> finishSource(mappings![preparedIndex!], prepared[preparedIndex!].accepted, prepared[preparedIndex!].tokens, prepared[preparedIndex!].nodes, 0, "", false, names!, style, target) => unit
+        unit.status != 0 -> if {
+            unit -> sourceDiagnostic("", names!, target, diagnosticStorage) => diagnostic
+            SourceSet { status: unit.status, diagnostic: diagnostic, sources: [path.Path; ~], owners: [Int; ~] } -> return
         }
-        rootIndex! + 1 => rootIndex!
+        units! -> push(unit)
+        preparedIndex! + 1 => preparedIndex!
+    }
+    deferredStatus! != 0 -> if {
+        SourceSet { status: deferredStatus!, diagnostic: deferredDiagnostic!, sources: [path.Path; ~], owners: [Int; ~] } -> return
     }
     0 => entryCount!
     0 => entryIndex!
