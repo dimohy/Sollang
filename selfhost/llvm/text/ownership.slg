@@ -810,6 +810,8 @@ owningBindingSourceParameterSymbol bindingIndex: Int, functionIndex: Int, contex
 # Recover the value expected by the canonical drop helper at the consuming edge.
 emitWholeParameterDrop parameterIndex: Int, functionIndex: Int, edgeIndex: Int, context: ref emitterContext.EmitContext, state: ref CoreEmitterState -> Unit uses Console {
     context.ir[parameterIndex] => parameter
+    not (parameter.typeId -> requiresOwnedDropCall(context, state))
+        -> if { return }
     context.types[parameter.typeId].kind == 4 => inlineArray
     inlineArray -> if {
         "  %drop_parameter$(parameterIndex)_edge$(edgeIndex)_data = extractvalue %sollang.int_slice " -> print
@@ -2311,8 +2313,7 @@ emitDropGlue request: DropGlueRequest, edgeNodeIndex: Int, context: ref emitterC
                     "%$(prefix)_handle" -> materialize(valueStorage!) => handle
                     prefix -> emitBoundedArrayValueFromHandle(handle, dropTask.typeId, context, state)
                 }
-                # Empty bounded-dictionary glue must not force a by-value aggregate copy.
-                context.types[dropTask.typeId].kind != 13 or (dropTask.typeId -> boundedDictionaryEntriesNeedDrop(context, state))
+                dropTask.typeId -> requiresOwnedDropCall(context, state)
                     -> if {
                         "  call void @sollang_drop_t$(dropTask.typeId)(" -> print
                         dropTask.typeId -> writeSemanticTypeId(context, state)
@@ -3434,6 +3435,14 @@ emitSemanticDropHelpers active: [Int; ~], context: ref emitterContext.EmitContex
         dropTypeIndex! + 1 => dropTypeIndex!
     }
 }
+
+# Scalar bounded dictionaries remain affine. Passing their entire inline
+# storage to an empty drop helper would still force a by-value copy.
+requiresOwnedDropCall typeId: Int, context: ref emitterContext.EmitContext, state: ref CoreEmitterState -> Bool {
+    (typeId -> semanticTypeOwns(context, state))
+        and (context.types[typeId].kind != 13 or (typeId -> boundedDictionaryEntriesNeedDrop(context, state)))
+}
+
 boundedDictionaryEntriesNeedDrop typeId: Int, context: ref emitterContext.EmitContext, state: ref CoreEmitterState -> Bool {
     context.types[typeId] => dictionary
     (dictionary.first >= 0 and context.typeTraits[dictionary.first] % 2 == 1)
