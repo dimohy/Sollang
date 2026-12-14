@@ -2864,6 +2864,23 @@ normalizeResolvedContextualTypes nodes: mut [TypedIrNode; ~], prepared: ref sema
     }
 }
 
+# A condition is an enum pattern only when it has a direct pattern child.
+# Local AST numbers repeat across files. Keep one flag per package node.
+indexEnumPatternParents package: ref analysis.PackageAnalysis -> [Bool; ~] {
+    [Bool; ~] => parents!
+    package.nodes -> each node { parents! -> push(false) }
+    package.ranges -> each range {
+        0 => local!
+        local! < range.astCount -> while {
+            package.nodes[range.astStart + local!] => child
+            child.kind == 59 and child.parent >= 0 and child.parent < range.astCount
+                -> if { true => parents![range.astStart + child.parent] }
+            local! + 1 => local!
+        }
+    }
+    parents!
+}
+
 normalizeResolvedStructuralOperands nodes: mut [TypedIrNode; ~], prepared: ref semanticContext.SemanticSnapshot, recursiveTypes: ref expressionTypeIds.ExpressionTypeIdSet, inferred: ref [expressionTypes.ExpressionType; ~], frozenRecursiveSemanticTypes: ref [typeIds.SemanticType; ~], frozenRecursiveTypeByAst: ref [Int; ~], recursiveReferences: ref [typeIds.TypeReference; ~], recursiveTypeFlags: ref [Int; ~] -> Unit {
     # Collection and negative integer literals returned directly are contextually
     # typed by that function's declared result. Perform this after source IR
@@ -3190,6 +3207,7 @@ normalizeResolvedStructuralOperands nodes: mut [TypedIrNode; ~], prepared: ref s
     # link. Nested region planning can make an otherwise valid arm unreachable
     # from the control's first-arm chain, but its AST and IR parentage still
     # identify the exact subject control without a name or type heuristic.
+    prepared.package -> indexEnumPatternParents => enumPatternParents
     0 => subjectConditionRepairIndex!
     subjectConditionRepairIndex! < (nodes -> len)
         -> while {
@@ -3202,19 +3220,8 @@ normalizeResolvedStructuralOperands nodes: mut [TypedIrNode; ~], prepared: ref s
                     subjectConditionRepair!.astNode >= 0 and subjectConditionRepair!.astNode < subjectConditionRepairRange.astCount
                         -> if {
                             prepared.package.nodes[subjectConditionRepairRange.astStart + subjectConditionRepair!.astNode] => subjectConditionRepairAst
-                            false => subjectConditionEnumPattern!
-                            0 => subjectConditionChildSearch!
-                            subjectConditionChildSearch! < subjectConditionRepairRange.astCount
-                                -> while {
-                                    prepared.package.nodes[subjectConditionRepairRange.astStart + subjectConditionChildSearch!] => subjectConditionChild
-                                    subjectConditionChild.kind == 59 and subjectConditionChild.parent == subjectConditionRepair!.astNode
-                                        -> if {
-                                            true => subjectConditionEnumPattern!
-                                        }
-                                    subjectConditionChildSearch! + 1 => subjectConditionChildSearch!
-                                }
                             subjectConditionRepairAst.kind == 70
-                                and not subjectConditionEnumPattern!
+                                and not enumPatternParents[subjectConditionRepairRange.astStart + subjectConditionRepair!.astNode]
                                 and subjectConditionRepair!.parent >= 0
                                 and nodes[subjectConditionRepair!.parent].kind == 19
                                 -> if {
