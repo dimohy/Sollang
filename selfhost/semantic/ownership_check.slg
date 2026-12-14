@@ -1814,17 +1814,20 @@ borrowedTextStorageBinding index: ref OwnershipIrIndex, bindingIr: Int -> Int {
     bindingIr
 }
 
-# Mutable scalar versions share a canonical storage root, not a semantic symbol.
-# not a phi: query the reaching versions using the completed control regions.
+borrowedTextScalarType typeId: Int, types: ref [typeIds.SemanticType; ~] -> Bool {
+    typeId >= 0 and typeId < (types -> len) -> unless { false -> return }
+    types[typeId] => value
+    value.status == 0 and not value.containsParameter and value.kind == 1
+        and value.origin == 1 and value.symbol == 1
+}
+
+# Mutable scalar versions share a storage root. Use the completed control
+# regions to find the versions that reach each use.
 borrowedTextScalarSlot typed: ref [typedIr.TypedIrNode; ~], types: ref [typeIds.SemanticType; ~], valueIr: Int -> Bool {
     valueIr >= 0 and valueIr < (typed -> len) -> unless { false -> return }
     typed[valueIr] => value
     value.kind == 17 and value.flags % 2 == 1 and value.symbol >= 0
-        and value.typeId >= 0 and value.typeId < (types -> len)
-        -> unless { false -> return }
-    types[value.typeId] => slotType
-    slotType.status == 0 and not slotType.containsParameter and slotType.kind == 1
-        and slotType.origin == 1 and slotType.symbol == 1
+        and (value.typeId -> borrowedTextScalarType(types))
 }
 
 borrowedTextSameScalarSlot typed: ref [typedIr.TypedIrNode; ~], types: ref [typeIds.SemanticType; ~], index: ref OwnershipIrIndex, slotIr: Int, candidateIr: Int -> Bool {
@@ -2116,8 +2119,33 @@ borrowedTextScalarVersionReaches prepared: ref semanticContext.SemanticSnapshot,
     prepared.package.ranges[sourceModule] => range
     typed[definitionIr].astNode >= 0 and typed[definitionIr].astNode < range.astCount
         -> unless { true -> return }
-    prepared.package.nodes[range.astStart + typed[definitionIr].astNode].start => definitionStart
-    not (prepared -> borrowedTextScalarRegionMustReplace(typed, types, returnControls, definitionIr, regionIr, queryIr, definitionStart, 0, irIndex))
+    prepared.package.nodes[range.astStart + typed[definitionIr].astNode] => definition
+    # A value from a previous iteration enters through the loop header.
+    # Check the executed prefix of this iteration, including the current
+    # replacement itself when its RHS does not depend on the incoming slot.
+    typed -> borrowedTextCommonLoop(definitionIr, queryIr) => loopIr
+    loopIr >= 0 and definitionIr != queryIr
+        and typed[queryIr].astNode >= 0 and typed[queryIr].astNode < range.astCount
+        and typed[loopIr].astNode >= 0 and typed[loopIr].astNode < range.astCount
+        -> if {
+            definition.start => boundary!
+            definition.start + definition.length > prepared.package.nodes[range.astStart + typed[queryIr].astNode].start
+                or not (prepared -> referenceForwardUseReachable(typed, definitionIr, queryIr, irIndex.directExits))
+                -> if { prepared.package.nodes[range.astStart + typed[loopIr].astNode].start => boundary! }
+            typed[queryIr].parent => current!
+            0 => ascents!
+            current! >= 0 and current! < (typed -> len) and ascents! < (typed -> len)
+                -> while {
+                    (typed[current!].kind == 19 or typed[current!].kind == 20 or current! == loopIr)
+                        and (current! != regionIr or boundary! != definition.start)
+                        and (prepared -> borrowedTextScalarRegionMustReplace(typed, types, returnControls, definitionIr, current!, queryIr, boundary!, 0, irIndex))
+                        -> if { false -> return }
+                    current! == loopIr -> if { break }
+                    typed[current!].parent => current!
+                    ascents! + 1 => ascents!
+                }
+        }
+    not (prepared -> borrowedTextScalarRegionMustReplace(typed, types, returnControls, definitionIr, regionIr, queryIr, definition.start, 0, irIndex))
 }
 
 borrowedTextValueOrigin typed: ref [typedIr.TypedIrNode; ~], prepared: ref semanticContext.SemanticSnapshot, types: ref [typeIds.SemanticType; ~], querySiteIr: Int, storeSites: ref BorrowedTextStoreIndex, returnControls: ref [Bool; ~], contracts: ref [BorrowedTextReturn; ~], callFunctionIndex: ref BorrowedTextCallFunctionIndex, viewTypes: ref [Bool; ~], parameterLoans: Bool, concrete: Bool, valueIr: Int, originIr: Int, active: mut [Int; ~], depth: Int -> BorrowedTextOriginFact {
@@ -2400,7 +2428,9 @@ borrowedTextConcreteOrigin typed: ref [typedIr.TypedIrNode; ~], prepared: ref se
         source! -> return
     }
     valueIr => binding!
-    value.kind == 5 -> if { value.operand0 => binding! }
+    # A formal read may have no direct operand. Canonicalize whole-place
+    # reads so separate paths through the same owner also join as one loan.
+    value.kind == 5 -> if { typed -> resolvedPlaceRootBinding(valueIr) => binding! }
     binding! >= 0 and binding! < (typed -> len) -> if {
         typed[binding!] => definition
         definition.kind == 10 or definition.kind == 17 or definition.kind == 29
@@ -2408,7 +2438,7 @@ borrowedTextConcreteOrigin typed: ref [typedIr.TypedIrNode; ~], prepared: ref se
                 definition.typeId >= 0 and definition.typeId < (viewTypes -> len)
                     -> if {
                         not viewTypes[definition.typeId] -> if {
-                            BorrowedTextOriginFact { status: 2, usesOrigin: typed -> borrowedTextPlaceUsesOrigin(valueIr, originIr), placeIr: valueIr } -> return
+                            BorrowedTextOriginFact { status: 2, usesOrigin: typed -> borrowedTextPlaceUsesOrigin(valueIr, originIr), placeIr: binding! } -> return
                         }
                     }
                 (definition.typeOrigin == 1 and definition.typeSymbol == 24)
@@ -2420,7 +2450,7 @@ borrowedTextConcreteOrigin typed: ref [typedIr.TypedIrNode; ~], prepared: ref se
                         # origin still decides whether that loan uses this owner.
                         typed -> borrowedTextValueOrigin(prepared, types, querySiteIr, storeSites, returnControls, contracts, callFunctionIndex, viewTypes, true, false, valueIr, originIr, active, depth) => upstream
                         upstream.status == 2 or upstream.status == 3 -> if { upstream -> return }
-                        BorrowedTextOriginFact { status: 2, usesOrigin: typed -> borrowedTextPlaceUsesOrigin(valueIr, originIr), placeIr: valueIr } -> return
+                        BorrowedTextOriginFact { status: 2, usesOrigin: typed -> borrowedTextPlaceUsesOrigin(valueIr, originIr), placeIr: binding! } -> return
                     }
             }
     }
@@ -2913,7 +2943,21 @@ struct MutableBorrowSite {
     argumentIr: Int
 }
 
-mutableCallUsesBorrowedBinding typed: ref [typedIr.TypedIrNode; ~], site: MutableBorrowSite, bindingIr: Int -> Bool {
+# Use the existing declaration buckets to discard unrelated names before
+# looking for the string literal. Scope and reaching-version checks still
+# apply to the resolved declaration at the use site.
+borrowedTextInterpolationMayRead irIndex: ref OwnershipIrIndex, storageIr: Int, symbol: Int -> Bool {
+    storageIr < 0 or symbol < 0 -> if { false -> return }
+    irIndex.firstDeclarationBySymbol[symbol] => candidate!
+    candidate! >= 0 -> while {
+        irIndex.scalarStorageRoots[candidate!] == storageIr
+            -> if { true -> return }
+        irIndex.nextDeclaration[candidate!] => candidate!
+    }
+    false
+}
+
+mutableCallUsesBorrowedBinding typed: ref [typedIr.TypedIrNode; ~], types: ref [typeIds.SemanticType; ~], irIndex: ref OwnershipIrIndex, site: MutableBorrowSite, bindingIr: Int -> Bool {
     typed[site.siteIr] => call
     call.kind != 6 or call.targetModule < 0 or call.symbol < 0
         -> if { false -> return }
@@ -2921,8 +2965,11 @@ mutableCallUsesBorrowedBinding typed: ref [typedIr.TypedIrNode; ~], site: Mutabl
     0 => count!
     argument! >= 0 and argument! < (typed -> len) and count! < (typed -> len)
         -> while {
-            argument! != site.argumentIr and (typed -> resolvedPlaceRootBinding(argument!)) == bindingIr
-                -> if { true -> return }
+            argument! != site.argumentIr -> if {
+                typed -> resolvedPlaceRootBinding(argument!) => argumentBinding
+                argumentBinding == bindingIr or (typed -> borrowedTextSameScalarSlot(types, irIndex, bindingIr, argumentBinding))
+                    -> if { true -> return }
+            }
             typed[argument!].nextOperand => argument!
             count! + 1 => count!
         }
@@ -4464,15 +4511,27 @@ analyzeResolvedLoweredContextWithReturnSites prepared: ref semanticContext.Seman
     appendBodyDiagnostic output: mut [OwnershipDiagnostic; ~], siteIr: Int, diagnostic: OwnershipDiagnostic -> Unit {
         siteIr >= 0 and siteIr < (activeBodies -> len) and not activeBodies[siteIr]
             -> if { return }
-        # Alternate origin paths may reach the same owner and live view.
+        # Alternate paths may reach the same loan. C# stops at its first
+        # conflict. An immutable Text binding has only one version, even
+        # when several branches attempt to mutate the very same place.
         diagnostic.code == 21 -> if {
             output -> each previous {
                 previous.code == diagnostic.code and previous.sourceModule == diagnostic.sourceModule
                     and previous.functionSymbol == diagnostic.functionSymbol
                     and previous.expectedSymbol == diagnostic.expectedSymbol
                     and previous.actualSymbol == diagnostic.actualSymbol
-                    and previous.span.start == diagnostic.span.start and previous.span.length == diagnostic.span.length
-                    -> if { return }
+                    -> if {
+                        previous.span.start == diagnostic.span.start and previous.span.length == diagnostic.span.length
+                            -> if { return }
+                        previous.expectedModule == diagnostic.expectedModule
+                            and previous.span.start < diagnostic.span.start
+                            and diagnostic.actualSymbol >= 0 and diagnostic.actualSymbol < (typed -> len)
+                            -> if {
+                                typed[diagnostic.actualSymbol] => view
+                                view.kind == 17 and view.flags % 2 == 0 and (view.typeId -> borrowedTextScalarType(types))
+                                    -> if { return }
+                            }
+                    }
             }
         }
         output -> push(diagnostic)
@@ -5569,6 +5628,8 @@ analyzeResolvedLoweredContextWithReturnSites prepared: ref semanticContext.Seman
     liveBorrowedBindingAfterSite borrowedPrepared: ref semanticContext.SemanticSnapshot, borrowedTyped: ref [typedIr.TypedIrNode; ~], bindingIr: Int, siteIr: Int, carrierTypeId: Int, returnControls: ref [Bool; ~], referencePath: ref [ReadonlyReferencePathStep; ~], referenceTypes: ref [Bool; ~], irIndex: ref OwnershipIrIndex -> Int {
         false => used!
         bindingIr => liveBinding!
+        borrowedTyped -> borrowedTextScalarSlot(types, bindingIr) => scalarCarrier
+        irIndex -> borrowedTextStorageBinding(bindingIr) => storageBinding
         borrowedPrepared.package.ranges[borrowedTyped[siteIr].sourceModule] => useRange
         borrowedPrepared.package.nodes[useRange.astStart + borrowedTyped[siteIr].astNode].start => siteStart
         true => searchReachableUses
@@ -5641,7 +5702,7 @@ analyzeResolvedLoweredContextWithReturnSites prepared: ref semanticContext.Seman
                             }
                     }
                 siteStart >= 0 and use.kind == 5 and use.sourceModule == borrowedTyped[siteIr].sourceModule and use.astNode >= 0 and matchesCarrierUse!
-                    and (not (borrowedTyped -> borrowedTextScalarSlot(types, bindingIr)) or (borrowedPrepared -> borrowedTextScalarVersionReaches(borrowedTyped, types, returnControls, bindingIr, useIndex!, callFunctionIndex.irIndex)))
+                    and (not scalarCarrier or (borrowedPrepared -> borrowedTextScalarVersionReaches(borrowedTyped, types, returnControls, bindingIr, useIndex!, irIndex)))
                     and (carrierTypeId >= 0 or (borrowedPrepared -> borrowedTextCarrierUseTouchesLoan(types, borrowedTyped, useIndex!)))
                     and (carrierTypeId < 0 or use.operand0 != bindingIr or (borrowedPrepared -> readonlyCarrierUseTouchesReference(types, borrowedTyped, useIndex!, carrierTypeId)))
                     and (use.operand0 != bindingIr or (borrowedPrepared -> readonlyReferencePathTouchesUse(borrowedTyped, useIndex!, referencePath)))
@@ -5651,7 +5712,7 @@ analyzeResolvedLoweredContextWithReturnSites prepared: ref semanticContext.Seman
                             borrowedPrepared -> referenceForwardUseReachable(borrowedTyped, siteIr, useIndex!, irIndex.directExits)
                                 -> if { true => used! }
                         } else {
-                            borrowedTyped -> borrowedTextReachableBackedge(returnControls, siteIr, useIndex!, bindingIr) => reachesBackEdge
+                            borrowedTyped -> borrowedTextReachableBackedge(returnControls, siteIr, useIndex!, storageBinding) => reachesBackEdge
                             reachesBackEdge -> if { true => used! }
                         }
                         used! -> if { useBinding! => liveBinding! }
@@ -5670,7 +5731,8 @@ analyzeResolvedLoweredContextWithReturnSites prepared: ref semanticContext.Seman
                 analysisInterpolations![borrowedInterpolationIndex!] => borrowedInterpolation
                 analysisInterpolationModules![borrowedInterpolationIndex!] == borrowedTyped[siteIr].sourceModule
                     and borrowedInterpolation.kind == 1
-                    and borrowedInterpolation.symbol == borrowedTyped[bindingIr].symbol
+                    and (borrowedInterpolation.symbol == borrowedTyped[bindingIr].symbol
+                    or (scalarCarrier and (irIndex -> borrowedTextInterpolationMayRead(storageBinding, borrowedInterpolation.symbol))))
                     and (carrierTypeId >= 0 or (borrowedPrepared -> borrowedTextInterpolationUseTouchesLoan(types, borrowedTyped[bindingIr], borrowedInterpolationIndex!)))
                     and (borrowedPrepared -> readonlyReferencePathTouchesInterpolation(borrowedTyped[bindingIr].sourceModule, borrowedInterpolationIndex!, referencePath))
                     -> if {
@@ -5681,13 +5743,15 @@ analyzeResolvedLoweredContextWithReturnSites prepared: ref semanticContext.Seman
                                 borrowedStringUse.kind == 2
                                     and borrowedStringUse.sourceModule == borrowedTyped[siteIr].sourceModule
                                     and borrowedStringUse.payloadToken == borrowedInterpolation.sourceToken
+                                    and (not scalarCarrier or ((borrowedTyped -> borrowedTextSameScalarSlot(types, irIndex, bindingIr, borrowedTyped -> interpolationBindingIr(borrowedPrepared, borrowedStringUseIndex!, borrowedInterpolationIndex!, irIndex)))
+                                    and (borrowedPrepared -> borrowedTextScalarVersionReaches(borrowedTyped, types, returnControls, bindingIr, borrowedStringUseIndex!, irIndex))))
                                     -> if {
                                         borrowedInterpolation.payloadStart > siteStart
                                             -> if {
                                                 borrowedPrepared -> referenceForwardUseReachable(borrowedTyped, siteIr, borrowedStringUseIndex!, irIndex.directExits)
                                                     -> if { true => used! }
                                             } else {
-                                                borrowedTyped -> borrowedTextReachableBackedge(returnControls, siteIr, borrowedStringUseIndex!, bindingIr)
+                                                borrowedTyped -> borrowedTextReachableBackedge(returnControls, siteIr, borrowedStringUseIndex!, storageBinding)
                                                     -> if { true => used! }
                                             }
                                     }
@@ -8738,9 +8802,10 @@ analyzeResolvedLoweredContextWithReturnSites prepared: ref semanticContext.Seman
                             and (activeMutableBorrow.ownerPlaceIr -> placesOverlap(borrowedMutableSite.argumentIr))
                             and (typed[activeMutableBorrow.bindingIr].kind == 10
                             or (prepared -> borrowedTextBindingStartedBeforeSite(typed, types, callFunctionIndex, terminatingControls, activeMutableBorrow.bindingIr, borrowedMutableSite.siteIr)))
-                            and not (borrowedMutableSite.siteIr -> nodeBelongsTo(activeMutableBorrow.bindingIr))
+                            and ((typed -> borrowedTextScalarSlot(types, activeMutableBorrow.bindingIr))
+                            or not (borrowedMutableSite.siteIr -> nodeBelongsTo(activeMutableBorrow.bindingIr)))
                             and (typed -> borrowedTextValueUsesConcreteOrigin(prepared, types, borrowedMutableSite.siteIr, borrowedStoreSites, terminatingControls, borrowedReturns!, callFunctionIndex, borrowedTextViewTypes!, activeMutableBorrow.bindingIr, activeMutableBorrow.ownerBindingIr))
-                            and ((typed -> mutableCallUsesBorrowedBinding(borrowedMutableSite, activeMutableBorrow.bindingIr))
+                            and ((typed -> mutableCallUsesBorrowedBinding(types, callFunctionIndex.irIndex, borrowedMutableSite, activeMutableBorrow.bindingIr))
                             or (prepared -> borrowedBindingUsedAfterSite(typed, activeMutableBorrow.bindingIr, borrowedMutableSite.siteIr, -1, terminatingControls, referenceViewTypes, callFunctionIndex.irIndex)))
                             -> if {
                                 typed[borrowedMutableSite.argumentIr] => borrowedMutableArgument
@@ -8767,7 +8832,7 @@ analyzeResolvedLoweredContextWithReturnSites prepared: ref semanticContext.Seman
                                     expectedSymbol: borrowedMutableOwnerBinding
                                     actualOrigin: -1
                                     actualModule: -1
-                                    actualSymbol: activeMutableBorrow.bindingIr
+                                    actualSymbol: callFunctionIndex.irIndex -> borrowedTextStorageBinding(activeMutableBorrow.bindingIr)
                                     actualBuiltin: -1
                                     readonlyReferencePath: -1
                                     span: location!
