@@ -148,6 +148,32 @@ normalizeResolvedCore nodes: mut [TypedIrNode; ~], prepared: ref semanticContext
             }
         nullaryFlowSourceIndex! + 1 => nullaryFlowSourceIndex!
     }
+    # Field identity is fixed for this snapshot. Preserve declaration order
+    # within each owner and the last annotation at each source-local type AST.
+    [Int; ~] => memberFieldHeads!
+    [Int; ~] => memberFieldTails!
+    [Int; ~] => memberFieldLinks!
+    expressionTypeIds.synchronizeFieldIndex(frozenRecursiveSemanticTypes, recursiveTypes.fields, memberFieldHeads!, memberFieldTails!, memberFieldLinks!, true)
+    [Int; ~] => memberNominalByAst!
+    [Int; ~] => memberCompositeByAst!
+    memberNominalByAst! -> reserve(prepared.package.nodes -> len)
+    memberCompositeByAst! -> reserve(prepared.package.nodes -> len)
+    prepared.package.nodes -> each node {
+        memberNominalByAst! -> push(-1)
+        memberCompositeByAst! -> push(-1)
+    }
+    0..<Int(prepared.nominal -> len) -> each ordinal {
+        prepared.nominal[ordinal] => annotation
+        prepared.package.ranges[annotation.sourceModule] => annotationRange
+        annotation.typeAst >= 0 and annotation.typeAst < annotationRange.astCount
+            -> if { ordinal => memberNominalByAst![annotationRange.astStart + annotation.typeAst] }
+    }
+    0..<Int(prepared.composite -> len) -> each ordinal {
+        prepared.composite[ordinal] => annotation
+        prepared.package.ranges[annotation.sourceModule] => annotationRange
+        annotation.typeAst >= 0 and annotation.typeAst < annotationRange.astCount
+            -> if { ordinal => memberCompositeByAst![annotationRange.astStart + annotation.typeAst] }
+    }
     memberIndex! < (nodes -> len) -> while {
         nodes[memberIndex!] => member!
         member!.kind == 13 and member!.operand0 >= 0
@@ -191,8 +217,8 @@ normalizeResolvedCore nodes: mut [TypedIrNode; ~], prepared: ref semanticContext
                         canonicalMemberOwnerType! >= 0 and canonicalMemberToken.kind == grammar.tokenIdIdentifier()
                             -> if {
                                 -1 => canonicalMatchedFieldType!
-                                0 => canonicalMemberFieldIndex!
-                                canonicalMemberFieldIndex! < (recursiveTypes.fields -> len)
+                                memberFieldHeads![canonicalMemberOwnerType!] => canonicalMemberFieldIndex!
+                                canonicalMemberFieldIndex! >= 0
                                     -> while {
                                         recursiveTypes.fields[canonicalMemberFieldIndex!] => canonicalMemberField
                                         canonicalMemberField.status == 0 and canonicalMemberField.ownerType == canonicalMemberOwnerType!
@@ -248,7 +274,7 @@ normalizeResolvedCore nodes: mut [TypedIrNode; ~], prepared: ref semanticContext
                                                         }
                                                 }
                                             }
-                                        canonicalMemberFieldIndex! + 1 => canonicalMemberFieldIndex!
+                                        memberFieldLinks![canonicalMemberFieldIndex!] => canonicalMemberFieldIndex!
                                     }
                                 canonicalMatchedFieldType! => canonicalMemberOwnerType!
                                 canonicalMatchedFieldType! => canonicalResolvedMemberType!
@@ -296,12 +322,14 @@ normalizeResolvedCore nodes: mut [TypedIrNode; ~], prepared: ref semanticContext
                                                                 memberFieldOrdinal! => member!.symbol
                                                                 memberOwnerSource! => member!.targetModule
                                                                 -1 => memberFieldTypeIndex!
-                                                                0 => memberFieldTypeSearch!
-                                                                memberFieldTypeSearch! < (prepared.nominal -> len)
-                                                                    -> while {
-                                                                        prepared.nominal[memberFieldTypeSearch!].sourceModule == memberOwnerSource! and prepared.nominal[memberFieldTypeSearch!].typeAst == memberField.typeNode
-                                                                            -> if { memberFieldTypeSearch! => memberFieldTypeIndex! }
-                                                                        memberFieldTypeSearch! + 1 => memberFieldTypeSearch!
+                                                                -1 => memberCompositeIndex!
+                                                                -1 => memberTypeReferenceIndex!
+                                                                memberField.typeNode >= 0 and memberField.typeNode < memberOwnerRange.astCount
+                                                                    -> if {
+                                                                        memberOwnerRange.astStart + memberField.typeNode => annotationAst
+                                                                        memberNominalByAst![annotationAst] => memberFieldTypeIndex!
+                                                                        memberCompositeByAst![annotationAst] => memberCompositeIndex!
+                                                                        recursiveTypes.referenceIndexByTypeAst[annotationAst] => memberTypeReferenceIndex!
                                                                     }
                                                                 memberFieldTypeIndex! >= 0 -> if {
                                                                     prepared.nominal[memberFieldTypeIndex!] => memberFieldType
@@ -309,39 +337,27 @@ normalizeResolvedCore nodes: mut [TypedIrNode; ~], prepared: ref semanticContext
                                                                     memberFieldType.targetModule => memberCurrentModule!
                                                                     memberFieldType.targetSymbol => memberCurrentSymbol!
                                                                 } else {
-                                                                    0 => memberCompositeSearch!
-                                                                    memberCompositeSearch! < (prepared.composite -> len)
-                                                                        -> while {
-                                                                            prepared.composite[memberCompositeSearch!] => memberCompositeType
-                                                                            memberCompositeType.sourceModule == memberOwnerSource! and memberCompositeType.typeAst == memberField.typeNode
-                                                                                -> if {
-                                                                                    10 + memberCompositeType.kind => memberCurrentOrigin!
-                                                                                    memberCompositeType.kind == 5 -> if {
-                                                                                        memberCompositeType.keySymbol => memberCurrentModule!
-                                                                                        memberCompositeType.valueSymbol => memberCurrentSymbol!
-                                                                                    } else {
-                                                                                        memberCompositeType.elementModule => memberCurrentModule!
-                                                                                        memberCompositeType.elementSymbol => memberCurrentSymbol!
-                                                                                    }
-                                                                                }
-                                                                            memberCompositeSearch! + 1 => memberCompositeSearch!
+                                                                    memberCompositeIndex! >= 0 -> if {
+                                                                        prepared.composite[memberCompositeIndex!] => memberCompositeType
+                                                                        10 + memberCompositeType.kind => memberCurrentOrigin!
+                                                                        memberCompositeType.kind == 5 -> if {
+                                                                            memberCompositeType.keySymbol => memberCurrentModule!
+                                                                            memberCompositeType.valueSymbol => memberCurrentSymbol!
+                                                                        } else {
+                                                                            memberCompositeType.elementModule => memberCurrentModule!
+                                                                            memberCompositeType.elementSymbol => memberCurrentSymbol!
                                                                         }
+                                                                    }
                                                                 }
                                                                 memberCurrentOrigin! => member!.typeOrigin
                                                                 memberCurrentModule! => member!.typeModule
                                                                 memberCurrentSymbol! => member!.typeSymbol
-                                                                0 => memberTypeReferenceIndex!
-                                                                memberTypeReferenceIndex! < (recursiveReferences -> len)
-                                                                    -> while {
-                                                                        recursiveReferences[memberTypeReferenceIndex!] => memberTypeReference
-                                                                        memberTypeReference.status == 0 and memberTypeReference.sourceModule == memberOwnerSource! and memberTypeReference.typeAst == memberField.typeNode
-                                                                            -> if {
-                                                                                memberTypeReference.typeId => member!.typeId
-                                                                                frozenRecursiveSemanticTypes[memberTypeReference.typeId].kind => member!.typeKind
-                                                                                recursiveTypeFlags[memberTypeReference.typeId] => member!.typeFlags
-                                                                            }
-                                                                        memberTypeReferenceIndex! + 1 => memberTypeReferenceIndex!
-                                                                    }
+                                                                memberTypeReferenceIndex! >= 0 -> if {
+                                                                    recursiveReferences[memberTypeReferenceIndex!].typeId => memberResolvedType
+                                                                    memberResolvedType => member!.typeId
+                                                                    frozenRecursiveSemanticTypes[memberResolvedType].kind => member!.typeKind
+                                                                    recursiveTypeFlags[memberResolvedType] => member!.typeFlags
+                                                                }
                                                             }
                                                             memberFieldOrdinal! + 1 => memberFieldOrdinal!
                                                         }
