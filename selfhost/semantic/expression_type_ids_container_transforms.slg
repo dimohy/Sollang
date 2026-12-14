@@ -45,44 +45,61 @@ public containerTransformResultType types: ref [typeIds.SemanticType; ~], receiv
     -1
 }
 
-# This participates in the existing path/type fixed point. Exact immediate
-# receivers include an owned function result in a chained flow. Arguments are
-# never candidates for the receiver, and inferred bindings consume this type
-# before Typed IR lowering begins.
-resolveContainerTransformTypes prepared: ref semanticContext.SemanticSnapshot, types: ref [typeIds.SemanticType; ~], expressions: mut [ExpressionTypeId; ~], expressionIndexByAst: mut [Int; ~], flowSourceByAst: ref [Int; ~] -> Bool {
-    false => changed!
+# Only the target and its immediate receiver are fixed across path rounds.
+# The receiver's type can still be refined by a call, binding or earlier flow.
+struct ContainerTransformSite {
+    sourceModule: Int
+    flowAst: Int
+    globalFlow: Int
+    receiver: Int
+    kind: Int
+}
+
+indexContainerTransforms prepared: ref semanticContext.SemanticSnapshot, flowSourceByAst: ref [Int; ~] -> [ContainerTransformSite; ~] {
+    [ContainerTransformSite; ~] => sites!
     prepared.package.ranges -> each range {
-        0 => flowAst!
-        flowAst! < range.astCount -> while {
-            range.astStart + flowAst! => globalFlow
-            prepared -> containerTransformKind(range.sourceModule, flowAst!) => kind
-            flowSourceByAst[globalFlow] => receiverGlobal
-            kind > 0 and receiverGlobal >= 0 -> if {
-                expressionIndexByAst[receiverGlobal] => receiverExpression
-                receiverExpression >= 0 -> if {
-                    expressions[receiverExpression] => receiver
-                    receiver.status == 0 -> if {
-                        types -> containerTransformResultType(receiver.typeId, kind) => resultType
-                        resultType >= 0 -> if {
-                            expressionIndexByAst[globalFlow] => resultIndex!
-                            resultIndex! < 0 -> if {
-                                expressions -> len => resultIndex!
-                                expressions -> push(ExpressionTypeId { sourceModule: range.sourceModule, astNode: flowAst!, typeId: resultType, status: 0 })
-                                resultIndex! => expressionIndexByAst[globalFlow]
-                                true => changed!
-                            } else {
-                                expressions[resultIndex!] => existing
-                                existing.typeId != resultType or existing.status != 0
-                                    -> if {
-                                        ExpressionTypeId { sourceModule: range.sourceModule, astNode: flowAst!, typeId: resultType, status: 0 } => expressions[resultIndex!]
-                                        true => changed!
-                                    }
-                            }
-                        }
-                    }
-                }
+        0..<range.astCount -> each flowAst {
+            range.astStart + flowAst => globalFlow
+            flowSourceByAst[globalFlow] => receiver
+            receiver < 0 -> if { continue }
+            prepared -> containerTransformKind(range.sourceModule, flowAst) => kind
+            kind > 0 -> if {
+                sites! -> push(ContainerTransformSite {
+                    sourceModule: range.sourceModule
+                    flowAst: flowAst
+                    globalFlow: globalFlow
+                    receiver: receiver
+                    kind: kind
+                })
             }
-            flowAst! + 1 => flowAst!
+        }
+    }
+    sites!
+}
+
+resolveContainerTransformTypes sites: ref [ContainerTransformSite; ~], types: ref [typeIds.SemanticType; ~], expressions: mut [ExpressionTypeId; ~], expressionIndexByAst: mut [Int; ~] -> Bool {
+    false => changed!
+    sites -> each site {
+        expressionIndexByAst[site.receiver] => receiverExpression
+        receiverExpression < 0 -> if { continue }
+        expressions[receiverExpression] => receiver
+        receiver.status != 0 -> if { continue }
+        types -> containerTransformResultType(receiver.typeId, site.kind) => resultType
+        resultType < 0 -> if { continue }
+
+        expressionIndexByAst[site.globalFlow] => resultIndex
+        ExpressionTypeId { sourceModule: site.sourceModule, astNode: site.flowAst, typeId: resultType, status: 0 } => result
+        resultIndex < 0 -> if {
+            expressions -> len => expressionIndexByAst[site.globalFlow]
+            expressions -> push(result)
+            true => changed!
+        } else {
+            expressions[resultIndex] => existing
+            existing.typeId != resultType or existing.status != 0
+                -> if {
+                    result => expressions[resultIndex]
+                    true => changed!
+                }
         }
     }
     changed!
