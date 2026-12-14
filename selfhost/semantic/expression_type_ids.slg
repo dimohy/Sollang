@@ -3630,7 +3630,11 @@ callReceiverTypesEqual left: ref [Int; ~], right: ref [Int; ~] -> Bool {
 }
 
 callResolvedTypesEqual left: ref [typeIds.SemanticType; ~], right: ref [typeIds.SemanticType; ~] -> Bool {
-    (left -> len) != (right -> len) -> if { false -> return }
+    (left -> len) == (right -> len) and callResolvedTypePrefix(left, right)
+}
+
+callResolvedTypePrefix left: ref [typeIds.SemanticType; ~], right: ref [typeIds.SemanticType; ~] -> Bool {
+    (left -> len) > (right -> len) -> if { false -> return }
     0 => index!
     index! < (left -> len) -> while {
         left[index!] => previous
@@ -3644,6 +3648,27 @@ callResolvedTypesEqual left: ref [typeIds.SemanticType; ~], right: ref [typeIds.
     true
 }
 
+# The declaration facts and owner selection are fixed for this refinement.
+# A larger arena may make a previously invalid reference target readable.
+# Check that edge as well as the direct receiver of every call in the source.
+reusableCallSources package: ref analysis.PackageAnalysis, previous: ref [Int; ~], current: ref [Int; ~], previousTypes: ref [typeIds.SemanticType; ~] -> [Bool; ~] {
+    [Bool; ~] => reusable!
+    reusable! -> reserve(package.ranges -> len)
+    package.ranges -> each range {
+        true => same!
+        range.astStart => slot!
+        range.astStart + range.astCount => end
+        same! and slot! < end -> while {
+            previous[slot!] => receiver
+            receiver != current[slot!] or receiver >= (previousTypes -> len)
+                or (receiver >= 0 and previousTypes[receiver].kind == 8 and previousTypes[receiver].first >= (previousTypes -> len))
+                -> if { false => same! }
+            slot! + 1 => slot!
+        }
+        reusable! -> push(same!)
+    }
+    reusable!
+}
 
 completeResolvedCallContextSeeded initialPrepared: move semanticContext.SemanticSnapshot, initialTypes: move ExpressionTypeIdSet, seeds: ref CallContextSeeds, externalResults: ref [ExpressionTypeId; ~], supportsComputePool: Bool -> ResolvedCallContext {
     initialPrepared -> refineResolvedCallContext(initialTypes, seeds, externalResults, false, supportsComputePool)
@@ -3656,12 +3681,14 @@ refineResolvedCallContext initialPrepared: move semanticContext.SemanticSnapshot
     [Int; ~] => previousReceiverTypes
     [typeIds.SemanticType; ~] => previousResolvedTypes
     [calls.ModuleCallResolution; ~] => previousSeededCalls
-    initialPrepared -> refineResolvedCallContextWithMatchingInputs(initialTypes, seeds, externalResults, committedTypes, false, previousReceiverTypes, previousResolvedTypes, previousSeededCalls, declarationFacts, supportsComputePool)
+    initialPrepared.package -> semanticContext.indexFlowSourcesByAst => flowSources
+    calls.emptySourceCallRows() => previousRows
+    initialPrepared -> refineResolvedCallContextWithMatchingInputs(initialTypes, seeds, externalResults, committedTypes, false, previousReceiverTypes, previousResolvedTypes, previousSeededCalls, declarationFacts, flowSources, previousRows, supportsComputePool)
 }
 
-refineResolvedCallContextWithMatchingInputs initialPrepared: move semanticContext.SemanticSnapshot, initialTypes: move ExpressionTypeIdSet, seeds: ref CallContextSeeds, externalResults: ref [ExpressionTypeId; ~], committedTypes: Bool, hasPreviousMatchingInputs: Bool, previousReceiverTypes: ref [Int; ~], previousResolvedTypes: ref [typeIds.SemanticType; ~], previousSeededCalls: ref [calls.ModuleCallResolution; ~], declarationFacts: ref calls.ModuleCallFacts, supportsComputePool: Bool -> ResolvedCallContext {
-    initialPrepared.package -> semanticContext.indexFlowSourcesByAst => flowSources
+refineResolvedCallContextWithMatchingInputs initialPrepared: move semanticContext.SemanticSnapshot, initialTypes: move ExpressionTypeIdSet, seeds: ref CallContextSeeds, externalResults: ref [ExpressionTypeId; ~], committedTypes: Bool, hasPreviousMatchingInputs: Bool, previousReceiverTypes: ref [Int; ~], previousResolvedTypes: ref [typeIds.SemanticType; ~], previousSeededCalls: ref [calls.ModuleCallResolution; ~], declarationFacts: ref calls.ModuleCallFacts, flowSources: ref [Int; ~], previousRows: ref calls.SourceCallRows, supportsComputePool: Bool -> ResolvedCallContext {
     [Int; ~] => receiverTypeByCallAst!
+    receiverTypeByCallAst! -> reserve(initialPrepared.package.nodes -> len)
     initialPrepared.package.nodes -> each node { receiverTypeByCallAst! -> push(-1) }
     initialTypes.expressions -> each expression {
         initialPrepared.package.ranges[expression.sourceModule] => range
@@ -3689,13 +3716,19 @@ refineResolvedCallContextWithMatchingInputs initialPrepared: move semanticContex
     # contains its output and indexes; immutable declaration inputs are shared
     # throughout this refinement, so repeating the pure query adds no facts.
     hasPreviousMatchingInputs and committedTypes
-        and callReceiverTypesEqual(previousReceiverTypes, receiverTypeByCallAst!)
+        and (previousReceiverTypes -> len) == (receiverTypeByCallAst! -> len)
+        and callContextDecisionsEqual(previousSeededCalls, seededCalls!) => sameSeed
+    sameSeed and callReceiverTypesEqual(previousReceiverTypes, receiverTypeByCallAst!)
         and callResolvedTypesEqual(previousResolvedTypes, initialTypes.types)
-        and callContextDecisionsEqual(previousSeededCalls, seededCalls!)
         -> if {
             ResolvedCallContext { prepared: initialPrepared, types: initialTypes } -> return
         }
-    initialPrepared.package -> calls.resolveModulesTypedWithDeclarationFactsWithExecutionMode(
+    sameSeed and callResolvedTypePrefix(previousResolvedTypes, initialTypes.types)
+        -> if {
+            initialPrepared.package -> reusableCallSources(previousReceiverTypes, receiverTypeByCallAst!, previousResolvedTypes)
+        } else { [Bool; ~] } => reusable
+    calls.emptySourceCallRows() => collected!
+    initialPrepared.package -> calls.resolveModulesTypedWithSourceRows(
     initialPrepared.semantic,
     receiverTypeByCallAst!,
     initialTypes.types,
@@ -3706,7 +3739,10 @@ refineResolvedCallContextWithMatchingInputs initialPrepared: move semanticContex
     initialPrepared.resolvedImports,
     initialPrepared.qualified,
     declarationFacts,
-    supportsComputePool
+    supportsComputePool,
+    reusable,
+    previousRows,
+    collected!
     ) => resolvedCalls
     not callContextDecisionsEqual(initialPrepared.calls, resolvedCalls) => decisionsChanged
     # A committed round already owns the types for this exact prepared call
@@ -3724,7 +3760,7 @@ refineResolvedCallContextWithMatchingInputs initialPrepared: move semanticContex
         initialPrepared.package -> semanticContext.resolveCallArgumentBindings(initialPrepared.calls) => bindings
         initialTypes => resolved!
         completeCallAndEnumFactsSeeded(initialPrepared, resolved!, bindings, seeds)
-        initialPrepared -> refineResolvedCallContextWithMatchingInputs(resolved!, seeds, externalResults, true, false, previousReceiverTypes, previousResolvedTypes, previousSeededCalls, declarationFacts, supportsComputePool) -> return
+        initialPrepared -> refineResolvedCallContextWithMatchingInputs(resolved!, seeds, externalResults, true, false, previousReceiverTypes, previousResolvedTypes, previousSeededCalls, declarationFacts, flowSources, previousRows, supportsComputePool) -> return
     }
     initialPrepared => prepared!
     resolvedCalls => prepared!.calls
@@ -3735,7 +3771,7 @@ refineResolvedCallContextWithMatchingInputs initialPrepared: move semanticContex
     prepared!.package -> semanticContext.indexDeclaredMoveReadsByAst(prepared!.declaredMoveArgumentByAst) => prepared!.declaredMoveReadByAst
     prepared! -> semanticContext.freeze => finalPrepared
     finalPrepared -> resolveContextWithCallArgumentBindings(finalBindings, seeds, externalResults) => finalTypes
-    finalPrepared -> refineResolvedCallContextWithMatchingInputs(finalTypes, seeds, externalResults, true, true, receiverTypeByCallAst!, initialTypes.types, seededCalls!, declarationFacts, supportsComputePool)
+    finalPrepared -> refineResolvedCallContextWithMatchingInputs(finalTypes, seeds, externalResults, true, true, receiverTypeByCallAst!, initialTypes.types, seededCalls!, declarationFacts, flowSources, collected!, supportsComputePool)
 }
 
 # Measurement-only entry: exposes a completed pair, never initial type facts.
