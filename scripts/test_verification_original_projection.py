@@ -708,6 +708,24 @@ class OriginalRecordProjection(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'SOURCE'):
             verify_original_record(review, row, set())
 
+    def test_original_probe_executes_after_live_program_expands(self):
+        projection = {'originalFixtureSources': {'old.slg': self.current_source}}
+        review, row = self.setup_review(kind=projection)
+        self.file('old.slg', 'main { 1 -> println\n2 -> println }')
+        with self.assertRaisesRegex(ValueError, 'SOURCE_CHANGED'):
+            verify_original_record(review, {**row, 'originalProjection': {}}, set())
+        self.assertEqual(verify_original_record(review, row, set())['cases'], 1)
+
+    def test_original_probe_requires_exact_pinned_bytes_and_execution_path(self):
+        review, row = self.setup_review()
+        other = self.file('unused.slg', 'main { 1 -> println }')
+        changed = self.file('current.slg', 'main { 2 -> println }')
+        for sources in ({'other.slg': self.current_source}, {'old.slg': other},
+                        {'old.slg': self.current_source}, {'old.slg': changed}, {}):
+            row['originalProjection'] = {'originalFixtureSources': sources}
+            with self.subTest(sources=sources), self.assertRaisesRegex(ValueError, 'FIXTURE_SOURCE'):
+                verify_original_record(review, row, set())
+
     def test_changed_profile_is_rejected(self):
         review, row = self.setup_review(old_extra={'harnessBuildJobs': 1},
                                         current_extra={'harnessBuildJobs': 2})
