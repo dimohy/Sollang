@@ -381,38 +381,27 @@ resolveArithmeticExpressionTypes operands: ref [ArithmeticOperand; ~], types: re
 # Literal unary values wait until contextual inference has committed their
 # destination width. Fill only missing carriers; an existing contextual type
 # remains authoritative over the numeric leaf's initial default type.
-resolveMissingUnaryExpressionTypes prepared: ref semanticContext.SemanticSnapshot, types: ref [typeIds.SemanticType; ~], expressions: mut [ExpressionTypeId; ~], expressionIndexByAst: mut [Int; ~] -> Bool {
+resolveMissingUnaryExpressionTypes unaryOperands: ref [ArithmeticOperand; ~], types: ref [typeIds.SemanticType; ~], expressions: mut [ExpressionTypeId; ~], expressionIndexByAst: mut [Int; ~] -> Bool {
     false => anyChanged!
     true => changed!
     changed! -> while {
         false => changed!
-        prepared.package.ranges -> each range {
-            0 => childAst!
-            childAst! < range.astCount -> while {
-                prepared.package.nodes[range.astStart + childAst!] => child
-                child.parent >= 0 and child.parent < range.astCount
-                    -> if {
-                        range.astStart + child.parent => parentGlobal
-                        prepared.package.nodes[parentGlobal] => parent
-                        parent.kind == 22 and parent.operatorKind == grammar.tokenIdMinus()
-                            and expressionIndexByAst[parentGlobal] < 0 -> if {
-                                expressionIndexByAst[range.astStart + childAst!] => childExpression
-                                childExpression >= 0 -> if {
-                                    types -> typeIds.materializedReadTypeId(expressions[childExpression].typeId) => typeId
-                                    typeId >= 0 and typeId < (types -> len) -> if {
-                                        types[typeId] => type
-                                        type.kind == 1 and type.origin == 1 and (type.symbol -> typeIds.isSignedNumericBuiltinSymbol)
-                                            -> if {
-                                                expressions -> len => expressionIndexByAst[parentGlobal]
-                                                expressions -> push(ExpressionTypeId { sourceModule: range.sourceModule, astNode: child.parent, typeId: typeId, status: 0 })
-                                                true => changed!
-                                                true => anyChanged!
-                                            }
-                                    }
-                                }
+        unaryOperands -> each operand {
+            expressionIndexByAst[operand.globalAst] < 0 -> if {
+                expressionIndexByAst[operand.leftGlobal] => childExpression
+                childExpression >= 0 -> if {
+                    types -> typeIds.materializedReadTypeId(expressions[childExpression].typeId) => typeId
+                    typeId >= 0 and typeId < (types -> len) -> if {
+                        types[typeId] => type
+                        type.kind == 1 and type.origin == 1 and (type.symbol -> typeIds.isSignedNumericBuiltinSymbol)
+                            -> if {
+                                expressions -> len => expressionIndexByAst[operand.globalAst]
+                                expressions -> push(ExpressionTypeId { sourceModule: operand.sourceModule, astNode: operand.astNode, typeId: typeId, status: 0 })
+                                true => changed!
+                                true => anyChanged!
                             }
                     }
-                childAst! + 1 => childAst!
+                }
             }
         }
     }
@@ -2288,6 +2277,7 @@ public struct ContextualRecordIndex {
     public firstChild: [Int; ~]
     public nextChild: [Int; ~]
     records: [ContextualRecordAst; ~]
+    unaryOperands: [ArithmeticOperand; ~]
 }
 
 public indexContextualRecords package: ref analysis.PackageAnalysis -> ContextualRecordIndex {
@@ -2295,6 +2285,7 @@ public indexContextualRecords package: ref analysis.PackageAnalysis -> Contextua
     [Int; ~] => lastChild!
     [Int; ~] => nextChild!
     [ContextualRecordAst; ~] => records!
+    [ArithmeticOperand; ~] => unaryOperands!
     firstChild! -> reserve(package.nodes -> len)
     lastChild! -> reserve(package.nodes -> len)
     nextChild! -> reserve(package.nodes -> len)
@@ -2317,11 +2308,24 @@ public indexContextualRecords package: ref analysis.PackageAnalysis -> Contextua
                     global => nextChild![lastChild![parent]]
                 }
                 global => lastChild![parent]
+                # Keep all children in AST order, including numeric literals
+                # whose unary result waits for the contextual width.
+                node.parent < range.astCount and package.nodes[parent].kind == 22
+                    and package.nodes[parent].operatorKind == grammar.tokenIdMinus()
+                    -> if {
+                        unaryOperands! -> push(ArithmeticOperand {
+                            sourceModule: range.sourceModule
+                            astNode: node.parent
+                            globalAst: parent
+                            leftGlobal: global
+                            negated: true
+                        })
+                    }
             }
             local! + 1 => local!
         }
     }
-    ContextualRecordIndex { firstChild: firstChild!, nextChild: nextChild!, records: records! }
+    ContextualRecordIndex { firstChild: firstChild!, nextChild: nextChild!, records: records!, unaryOperands: unaryOperands! }
 }
 
 # Commit expected nominal identities in the existing type fixed point. A
@@ -2563,30 +2567,50 @@ resolveContextualNumericValueType package: ref analysis.PackageAnalysis, source:
     changed!
 }
 
+# Contextual numeric leaves have no branch queue. Arrays also limit the
+# inherited context to the argument subtree, unlike record fields.
+resolveNumericValueContext package: ref analysis.PackageAnalysis, source: ref Text, expressions: mut [ExpressionTypeId; ~], expressionIndexByAst: mut [Int; ~], index: ref ContextualRecordIndex, sourceModule: Int, root: Int, expected: Int, target: typeIds.SemanticType, withinArgument: Bool, expectedContextByAst: mut [Int; ~] -> Bool {
+    target.symbol -> typeIds.canonicalBuiltinSymbol => symbol
+    target.kind == 1 and target.origin == 1
+        and ((symbol >= 2 and symbol <= 4) or symbol == 6 or (symbol >= 8 and symbol <= 14) or symbol == 20 or symbol == 21)
+        -> unless { false -> return }
+    package.ranges[sourceModule].astStart => start
+    package.nodes[root].kind => kind
+    symbol == 20 or symbol == 21 => floating
+    floating or kind == 14 or kind == 22 -> if {
+        withinArgument and not (package -> integerValueContextContains(sourceModule, root - start, root - start))
+            -> if { false -> return }
+        package -> resolveContextualNumericValueType(source, expressions, expressionIndexByAst, index, sourceModule, root, expected, symbol, expectedContextByAst) -> return
+    }
+    package -> contextualNumericValueAsts(index.firstChild, index.nextChild, root, true) => values
+    false => changed!
+    values -> each value {
+        not withinArgument or (package -> integerValueContextContains(sourceModule, root - start, value - start))
+            -> if {
+                package -> resolveContextualNumericValueType(source, expressions, expressionIndexByAst, index, sourceModule, value, expected, symbol, expectedContextByAst)
+                    -> if { true => changed! }
+            }
+    }
+    changed!
+}
+
 resolveArrayNumericValueContexts prepared: ref semanticContext.SemanticSnapshot, types: ref [typeIds.SemanticType; ~], references: [typeIds.TypeReference], expressions: mut [ExpressionTypeId; ~], expressionIndexByAst: mut [Int; ~], index: ref ContextualRecordIndex, sites: ref [lateArrayTypes.Site; ~], expectedContextByAst: mut [Int; ~], returns: ref [Int; ~] -> Bool {
     prepared.package -> captureArrayNumericValueContexts(types, references, expressions, expressionIndexByAst, index, sites, expectedContextByAst, returns) => contexts
     false => changed!
     contexts -> each context {
         prepared.package.ranges[context.sourceModule] => range
-        types[context.expectedTypeId] => target
-        target.symbol -> typeIds.canonicalBuiltinSymbol => symbol
-        target.kind == 1 and target.origin == 1
-            and ((symbol >= 2 and symbol <= 4) or symbol == 6 or (symbol >= 8 and symbol <= 14) or symbol == 20 or symbol == 21)
-            -> if {
-                prepared.package.sources[context.sourceModule] -> len => sourceLength
-                prepared.package.sources[context.sourceModule] -> slice(UIntSize(0), sourceLength) => source
-                range.astStart + context.valueAst => root
-                prepared.package -> contextualNumericValueAsts(index.firstChild, index.nextChild, root, symbol != 20 and symbol != 21) => values
-                values -> each value {
-                    prepared.package -> integerValueContextContains(context.sourceModule, context.valueAst, value - range.astStart)
-                        -> if {
-                            prepared.package -> resolveContextualNumericValueType(source, expressions, expressionIndexByAst, index, context.sourceModule, value, context.expectedTypeId, symbol, expectedContextByAst)
-                                -> if { true => changed! }
-                        }
-                }
-            }
+        prepared.package.sources[context.sourceModule] -> len => sourceLength
+        prepared.package.sources[context.sourceModule] -> slice(UIntSize(0), sourceLength) => source
+        range.astStart + context.valueAst => root
+        prepared.package -> resolveNumericValueContext(source, expressions, expressionIndexByAst, index, context.sourceModule, root, context.expectedTypeId, types[context.expectedTypeId], true, expectedContextByAst)
+            -> if { true => changed! }
     }
     changed!
+}
+
+struct ContextualFieldValue {
+    ast: Int
+    typeId: Int
 }
 
 resolveContextualRecordFieldValue package: ref analysis.PackageAnalysis, types: ref [typeIds.SemanticType; ~], expressions: mut [ExpressionTypeId; ~], expressionIndexByAst: mut [Int; ~], index: ref ContextualRecordIndex, sourceModule: Int, valueAst: Int, expectedType: Int, expectedContextByAst: mut [Int; ~] -> Bool {
@@ -2594,15 +2618,16 @@ resolveContextualRecordFieldValue package: ref analysis.PackageAnalysis, types: 
     package.sources[sourceModule] -> len => sourceLength
     package.sources[sourceModule] -> slice(UIntSize(0), sourceLength) => source
     false => changed!
-    [Int; ~] => pendingValues!
-    [Int; ~] => pendingTypes!
-    pendingValues! -> push(valueAst)
-    pendingTypes! -> push(expectedType)
-    0 => pendingIndex!
-    pendingIndex! < (pendingValues! -> len) -> while {
-        pendingValues![pendingIndex!] => selected
-        pendingTypes![pendingIndex!] => expected
+    # Process the root directly. Only nested array elements need a queue.
+    [ContextualFieldValue; ~] => pending!
+    -1 => pendingIndex!
+    pendingIndex! < (pending! -> len) -> while {
+        pendingIndex! < 0 -> if {
+            ContextualFieldValue { ast: valueAst, typeId: expectedType }
+        } else { pending![pendingIndex!] } => item
         pendingIndex! + 1 => pendingIndex!
+        item.ast => selected
+        item.typeId => expected
         types[expected] => target
         package.nodes[selected].kind == 37 and (target.kind == 3 or target.kind == 4 or target.kind == 12)
             -> if {
@@ -2618,22 +2643,13 @@ resolveContextualRecordFieldValue package: ref analysis.PackageAnalysis, types: 
                     -> if { true => changed! }
                 element! >= 0 -> while {
                     package.nodes[element!].kind != 12 -> if {
-                        pendingValues! -> push(element!)
-                        pendingTypes! -> push(target.first)
+                        pending! -> push(ContextualFieldValue { ast: element!, typeId: target.first })
                     }
                     index.nextChild[element!] => element!
                 }
             } else {
-                target.symbol -> typeIds.canonicalBuiltinSymbol => symbol
-                target.kind == 1 and target.origin == 1
-                    and ((symbol >= 2 and symbol <= 4) or symbol == 6 or (symbol >= 8 and symbol <= 14) or symbol == 20 or symbol == 21)
-                    -> if {
-                        package -> contextualNumericValueAsts(index.firstChild, index.nextChild, selected, symbol != 20 and symbol != 21) => numericValues
-                        numericValues -> each numericValue {
-                            package -> resolveContextualNumericValueType(source, expressions, expressionIndexByAst, index, sourceModule, numericValue, expected, symbol, expectedContextByAst)
-                                -> if { true => changed! }
-                        }
-                    }
+                package -> resolveNumericValueContext(source, expressions, expressionIndexByAst, index, sourceModule, selected, expected, target, false, expectedContextByAst)
+                    -> if { true => changed! }
             }
     }
     changed!
