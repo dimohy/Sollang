@@ -589,6 +589,47 @@ lowerFrom request: LowerRequest -> [AstNode; ~] {
     source -> lowerPreparedRule(request.startRule, tokens, events)
 }
 
+# Parent indices can point forward to synthetic prefixes. Reverse insertion
+# preserves arena order without assuming that descendants are contiguous.
+struct AstChildLinks {
+    first: [Int; ~]
+    next: [Int; ~]
+}
+
+indexAstChildren nodes: ref [AstNode; ~] -> AstChildLinks {
+    [Int; ~] => first!
+    [Int; ~] => next!
+    first! -> reserve(nodes -> len)
+    next! -> reserve(nodes -> len)
+    0..<(nodes -> len) -> each index {
+        first! -> push(-1)
+        next! -> push(-1)
+    }
+    Int(nodes -> len) - 1 => child!
+    child! >= 0 -> while {
+        nodes[child!].parent => parent
+        parent >= 0 -> if {
+            first![parent] => next![child!]
+            child! => first![parent]
+        }
+        child! - 1 => child!
+    }
+    AstChildLinks { first: first!, next: next! }
+}
+
+# Signature types can sit below a parameter, but a nested function owns
+# its own signature. Stay within the declaration even for synthetic nodes.
+nextSignatureNode nodes: ref [AstNode; ~], links: ref AstChildLinks, declaration: Int, current: Int -> Int {
+    nodes[current].kind != 7 and links.first[current] >= 0
+        -> if { links.first[current] -> return }
+    current => cursor!
+    cursor! != declaration -> while {
+        links.next[cursor!] >= 0 -> if { links.next[cursor!] -> return }
+        nodes[cursor!].parent => cursor!
+    }
+    -1
+}
+
 public lowerPreparedRule source: Text, startRule: Int, tokens: ref [syntax.SyntaxToken; ~], events: ref [parser.ParseEvent; ~] -> [AstNode; ~] {
     cst.BuildRequest {
         source: source
@@ -1201,25 +1242,29 @@ public lowerPreparedRule source: Text, startRule: Int, tokens: ref [syntax.Synta
         cstIndex! + 1 => cstIndex!
     }
 
-    0 => postfixFixup!
-    postfixFixup! < (postfixFixupParents! -> len)
-        -> while {
-            postfixFixupParents![postfixFixup!] => postfixFixupParent
-            postfixFixupNodes![postfixFixup!] => postfixFixupNode
-            postfixFixupStarts![postfixFixup!] => postfixFixupStart
-            postfixFixupEnds![postfixFixup!] => postfixFixupEnd
-            0 => postfixFixupChild!
-            postfixFixupChild! < (ast! -> len) -> while {
-                ast![postfixFixupChild!] => postfixFixupChildNode!
-                postfixFixupChildNode!.parent == postfixFixupParent and postfixFixupChildNode!.start >= postfixFixupStart and postfixFixupChildNode!.start < postfixFixupEnd
-                    -> if {
-                        postfixFixupNode => postfixFixupChildNode!.parent
-                        postfixFixupChildNode! => ast![postfixFixupChild!]
-                    }
-                postfixFixupChild! + 1 => postfixFixupChild!
+    (postfixFixupParents! -> len) > 0 -> if {
+        # A fixup can only move a child away from its original parent.
+        ast! -> indexAstChildren => postfixChildren
+        0 => postfixFixup!
+        postfixFixup! < (postfixFixupParents! -> len)
+            -> while {
+                postfixFixupParents![postfixFixup!] => postfixFixupParent
+                postfixFixupNodes![postfixFixup!] => postfixFixupNode
+                postfixFixupStarts![postfixFixup!] => postfixFixupStart
+                postfixFixupEnds![postfixFixup!] => postfixFixupEnd
+                postfixChildren.first[postfixFixupParent] => postfixFixupChild!
+                postfixFixupChild! >= 0 -> while {
+                    ast![postfixFixupChild!] => postfixFixupChildNode!
+                    postfixFixupChildNode!.parent == postfixFixupParent and postfixFixupChildNode!.start >= postfixFixupStart and postfixFixupChildNode!.start < postfixFixupEnd
+                        -> if {
+                            postfixFixupNode => postfixFixupChildNode!.parent
+                            postfixFixupChildNode! => ast![postfixFixupChild!]
+                        }
+                    postfixChildren.next[postfixFixupChild!] => postfixFixupChild!
+                }
+                postfixFixup! + 1 => postfixFixup!
             }
-            postfixFixup! + 1 => postfixFixup!
-        }
+    }
     0 => postfixOuterFixup!
     postfixOuterFixup! < (postfixOuterParents! -> len)
         -> while {
@@ -1233,28 +1278,26 @@ public lowerPreparedRule source: Text, startRule: Int, tokens: ref [syntax.Synta
     # explicit left-associative binary tree so typed IR never drops the third
     # and later operands in expressions such as a or b or c.
     ast! -> len => infixAstCount
+    # Infix folding moves operands to new infix nodes only. The original
+    # flow nodes therefore retain their direct children until flow folding.
+    ast! -> indexAstChildren => expressionChildren
     0 => infixIndex!
     infixIndex! < infixAstCount -> while {
         ast![infixIndex!] => infixNode!
         infixNode!.kind >= 18 and infixNode!.kind <= 25
             -> if {
-                [Int; ~] => infixChildren!
-                0 => infixChildSearch!
-                infixChildSearch! < infixAstCount -> while {
-                    ast![infixChildSearch!].parent == infixIndex!
-                        -> if { infixChildren! -> push(infixChildSearch!) }
-                    infixChildSearch! + 1 => infixChildSearch!
-                }
-                (infixChildren! -> len) > 2 -> if {
-                    infixChildren![0] => infixLeft!
-                    1 => infixChildIndex!
-                    infixChildIndex! < (infixChildren! -> len) - 1
-                        -> while {
-                            infixChildren![infixChildIndex!] => infixRight
+                expressionChildren.first[infixIndex!] => firstOperand
+                firstOperand >= 0 -> if { expressionChildren.next[firstOperand] } else { -1 } => secondOperand
+                secondOperand >= 0 and expressionChildren.next[secondOperand] >= 0
+                    -> if {
+                        firstOperand => infixLeft!
+                        firstOperand => previousOperand!
+                        secondOperand => rightOperand!
+                        expressionChildren.next[rightOperand!] >= 0 -> while {
+                            rightOperand! => infixRight
                             ast![infixLeft!] => infixLeftNode!
                             ast![infixRight] => infixRightNode!
-                            infixChildren![infixChildIndex! - 1] => infixPrevious
-                            ast![infixPrevious] => infixPreviousNode
+                            ast![previousOperand!] => infixPreviousNode
                             infixPreviousNode.firstToken + infixPreviousNode.tokenCount => infixOperatorSearch!
                             infixNode!.operatorKind => nestedInfixOperator!
                             infixNode!.payloadToken => nestedInfixPayload!
@@ -1290,28 +1333,28 @@ public lowerPreparedRule source: Text, startRule: Int, tokens: ref [syntax.Synta
                                 length: infixRightNode!.start + infixRightNode!.length - infixLeftNode!.start
                             })
                             nestedInfixIndex => infixLeft!
-                            infixChildIndex! + 1 => infixChildIndex!
+                            infixRight => previousOperand!
+                            expressionChildren.next[infixRight] => rightOperand!
                         }
-                    (infixChildren! -> len) - 1 => rootRightChildIndex
-                    infixChildren![rootRightChildIndex] => rootRightChild
-                    infixChildren![rootRightChildIndex - 1] => rootPreviousChild
-                    ast![rootRightChild] => rootRightNode
-                    ast![rootPreviousChild] => rootPreviousNode
-                    rootPreviousNode.firstToken + rootPreviousNode.tokenCount => rootOperatorSearch!
-                    rootOperatorSearch! < rootRightNode.firstToken
-                        -> while {
-                            tokens[rootOperatorSearch!].kind => rootCandidateOperator
-                            rootCandidateOperator != grammar.triviaIdWhitespace() and rootCandidateOperator != grammar.triviaIdComment()
-                                -> if {
-                                    rootCandidateOperator => infixNode!.operatorKind
-                                    infixNode!.kind == 24 -> if { -24 => infixNode!.operatorKind }
-                                    infixNode!.kind == 25 -> if { -25 => infixNode!.operatorKind }
-                                    rootOperatorSearch! => infixNode!.payloadToken
-                                }
-                            rootOperatorSearch! + 1 => rootOperatorSearch!
-                        }
-                    infixNode! => ast![infixIndex!]
-                }
+                        rightOperand! => rootRightChild
+                        previousOperand! => rootPreviousChild
+                        ast![rootRightChild] => rootRightNode
+                        ast![rootPreviousChild] => rootPreviousNode
+                        rootPreviousNode.firstToken + rootPreviousNode.tokenCount => rootOperatorSearch!
+                        rootOperatorSearch! < rootRightNode.firstToken
+                            -> while {
+                                tokens[rootOperatorSearch!].kind => rootCandidateOperator
+                                rootCandidateOperator != grammar.triviaIdWhitespace() and rootCandidateOperator != grammar.triviaIdComment()
+                                    -> if {
+                                        rootCandidateOperator => infixNode!.operatorKind
+                                        infixNode!.kind == 24 -> if { -24 => infixNode!.operatorKind }
+                                        infixNode!.kind == 25 -> if { -25 => infixNode!.operatorKind }
+                                        rootOperatorSearch! => infixNode!.payloadToken
+                                    }
+                                rootOperatorSearch! + 1 => rootOperatorSearch!
+                            }
+                        infixNode! => ast![infixIndex!]
+                    }
             }
         infixIndex! + 1 => infixIndex!
     }
@@ -1319,22 +1362,19 @@ public lowerPreparedRule source: Text, startRule: Int, tokens: ref [syntax.Synta
     # The grammar stores every target of a flow chain under one flat node.
     # Normalize a -> f -> g into nested flow nodes equivalent to
     # (a -> f) -> g so call resolution and typed IR preserve every target.
-    0 => flowAstCount!
-    flowAstCount! < (ast! -> len) -> while {
-        flowAstCount! + 1 => flowAstCount!
-    }
+    Int(ast! -> len) => flowAstCount
     # A logical source can contain its own value-flow arrows. Freeze its
     # direct prefix boundary before any enclosing flow chain is rewritten.
     [Int; ~] => flowSourceEndByAst!
     0 => flowSourceSeed!
-    flowSourceSeed! < flowAstCount! -> while {
+    flowSourceSeed! < flowAstCount -> while {
         flowSourceEndByAst! -> push(ast![flowSourceSeed!].firstToken)
         flowSourceSeed! + 1 => flowSourceSeed!
     }
     0 => flowSourceChild!
-    flowSourceChild! < flowAstCount! -> while {
+    flowSourceChild! < flowAstCount -> while {
         ast![flowSourceChild!] => sourceChild
-        sourceChild.parent >= 0 and sourceChild.parent < flowAstCount!
+        sourceChild.parent >= 0 and sourceChild.parent < flowAstCount
             -> if {
                 ast![sourceChild.parent] => sourceFlow
                 sourceFlow.kind == 10 and sourceChild.firstToken == sourceFlow.firstToken
@@ -1348,7 +1388,7 @@ public lowerPreparedRule source: Text, startRule: Int, tokens: ref [syntax.Synta
     }
     0 => appendedFlowCount!
     0 => flowIndex!
-    flowIndex! < flowAstCount! -> while {
+    flowIndex! < flowAstCount -> while {
         ast![flowIndex!] => flowNode
         flowNode.kind == 10 -> if {
             [Int; ~] => flowArrows!
@@ -1373,7 +1413,7 @@ public lowerPreparedRule source: Text, startRule: Int, tokens: ref [syntax.Synta
                 flowTokenIndex! + 1 => flowTokenIndex!
             }
             (flowArrows! -> len) > 1 -> if {
-                flowAstCount! + appendedFlowCount! => nestedFlowStart
+                flowAstCount + appendedFlowCount! => nestedFlowStart
                 0 => nestedFlowIndex!
                 nestedFlowIndex! < (flowArrows! -> len) - 1 -> while {
                     flowArrows![nestedFlowIndex! + 1] => nestedFlowNextArrow
@@ -1405,8 +1445,8 @@ public lowerPreparedRule source: Text, startRule: Int, tokens: ref [syntax.Synta
                     appendedFlowCount! + 1 => appendedFlowCount!
                     nestedFlowIndex! + 1 => nestedFlowIndex!
                 }
-                0 => flowChildIndex!
-                flowChildIndex! < flowAstCount! -> while {
+                expressionChildren.first[flowIndex!] => flowChildIndex!
+                flowChildIndex! >= 0 -> while {
                     ast![flowChildIndex!] => flowChild!
                     flowChild!.parent == flowIndex! -> if {
                         0 => flowChildSegment!
@@ -1425,7 +1465,7 @@ public lowerPreparedRule source: Text, startRule: Int, tokens: ref [syntax.Synta
                             flowChild! => ast![flowChildIndex!]
                         }
                     }
-                    flowChildIndex! + 1 => flowChildIndex!
+                    expressionChildren.next[flowChildIndex!] => flowChildIndex!
                 }
             }
         }
@@ -1436,6 +1476,7 @@ public lowerPreparedRule source: Text, startRule: Int, tokens: ref [syntax.Synta
     # known. Path children provide qualified names; direct declarations scan
     # only their header token range.
     ast! -> len => astCount
+    ast! -> indexAstChildren => declarationChildren
     # Dictionary and composite types own their braces inside a signature.
     # Index those tokens once so header scans stop only at the function body.
     [Bool; ~] => typeOpeningBraceByToken!
@@ -1704,8 +1745,8 @@ public lowerPreparedRule source: Text, startRule: Int, tokens: ref [syntax.Synta
         declaration!.kind == 1 or declaration!.kind == 2 or declaration!.kind == 6 or declaration!.kind == 7
             -> if {
                 false => pathPayloadFound!
-                0 => childIndex!
-                childIndex! < astCount -> while {
+                declarationChildren.first[declarationIndex!] => childIndex!
+                childIndex! >= 0 -> while {
                     ast![childIndex!] => child
                     not pathPayloadFound! -> if {
                         child.parent == declarationIndex! and child.kind == 16
@@ -1720,7 +1761,7 @@ public lowerPreparedRule source: Text, startRule: Int, tokens: ref [syntax.Synta
                             child.firstToken + child.tokenCount > declarationSignatureHeaderEnd!
                                 -> if { child.firstToken + child.tokenCount => declarationSignatureHeaderEnd! }
                         }
-                    childIndex! + 1 => childIndex!
+                    declarationChildren.next[childIndex!] => childIndex!
                 }
             }
         declaration!.kind == 3 or declaration!.kind == 4 or declaration!.kind == 5 or declaration!.kind == 50
@@ -1954,47 +1995,28 @@ public lowerPreparedRule source: Text, startRule: Int, tokens: ref [syntax.Synta
                     }
                 declaration!.kind == 7 -> if {
                     declaration!.start + declaration!.length => declarationBodyStart!
-                    0 => declarationBodySearch!
-                    declarationBodySearch! < (ast! -> len) -> while {
+                    declarationChildren.first[declarationIndex!] => declarationBodySearch!
+                    declarationBodySearch! >= 0 -> while {
                         ast![declarationBodySearch!] => declarationBodyCandidate
                         declarationBodyCandidate.parent == declarationIndex! and signatureArrowToken! >= 0 and declarationBodyCandidate.start > tokens[signatureArrowToken!].span.start and declarationBodyCandidate.kind != 12 and declarationBodyCandidate.kind != 17 and declarationBodyCandidate.start < declarationBodyStart!
                             -> if {
                                 declarationBodyCandidate.start => declarationBodyStart!
                             }
-                        declarationBodySearch! + 1 => declarationBodySearch!
+                        declarationChildren.next[declarationBodySearch!] => declarationBodySearch!
                     }
                     false => declarationHasInputType!
                     false => declarationHasResultType!
-                    0 => declarationTypeSearch!
-                    declarationTypeSearch! < (ast! -> len) -> while {
-                        ast![declarationTypeSearch!] => declarationTypeCandidate
-                        declarationTypeCandidate.kind == 12 -> if {
-                            declarationTypeCandidate.parent => declarationTypeAncestor!
-                            false => declarationTypeBelongs!
-                            false => declarationTypeNested!
-                            declarationTypeAncestor! >= 0 and not declarationTypeBelongs! and not declarationTypeNested!
-                                -> while {
-                                    declarationTypeAncestor! == declarationIndex!
-                                        -> if {
-                                            true => declarationTypeBelongs!
-                                        } else {
-                                            ast![declarationTypeAncestor!].kind == 7 -> if {
-                                                true => declarationTypeNested!
-                                            } else {
-                                                ast![declarationTypeAncestor!].parent => declarationTypeAncestor!
-                                            }
-                                        }
-                                }
-                            declarationTypeBelongs! and declarationTypeCandidate.start < declarationBodyStart!
+                    declarationChildren.first[declarationIndex!] => declarationTypeSearch!
+                    signatureArrowToken! >= 0 and declarationTypeSearch! >= 0
+                        -> while {
+                            ast![declarationTypeSearch!] => declarationTypeCandidate
+                            declarationTypeCandidate.kind == 12 and declarationTypeCandidate.start < declarationBodyStart!
                                 -> if {
-                                    signatureArrowToken! >= 0 -> if {
-                                        declarationTypeCandidate.start < tokens[signatureArrowToken!].span.start
-                                            -> if { true => declarationHasInputType! } else { true => declarationHasResultType! }
-                                    }
+                                    declarationTypeCandidate.start < tokens[signatureArrowToken!].span.start
+                                        -> if { true => declarationHasInputType! } else { true => declarationHasResultType! }
                                 }
+                            ast! -> nextSignatureNode(declarationChildren, declarationIndex!, declarationTypeSearch!) => declarationTypeSearch!
                         }
-                        declarationTypeSearch! + 1 => declarationTypeSearch!
-                    }
                     declaration!.secondaryToken >= 0 and not declarationHasInputType!
                         -> if { declaration!.flags + 16 => declaration!.flags }
                     not declarationHasResultType! -> if { declaration!.flags + 32 => declaration!.flags }
@@ -2164,12 +2186,12 @@ public lowerPreparedRule source: Text, startRule: Int, tokens: ref [syntax.Synta
             # Explicit roles are the final three significant header tokens
             # before the brace owned by this fold's direct BlockBody.
             -1 => foldBodyToken!
-            0 => foldChild!
-            foldChild! < astCount -> while {
+            declarationChildren.first[declarationIndex!] => foldChild!
+            foldChild! >= 0 -> while {
                 ast![foldChild!] => child
                 child.parent == declarationIndex! and child.kind == 43
                     -> if { child.firstToken => foldBodyToken! }
-                foldChild! + 1 => foldChild!
+                declarationChildren.next[foldChild!] => foldChild!
             }
             foldBodyToken! >= 0 -> if {
                 previousSignificant(tokens, foldBodyToken!, declaration!.firstToken) => bodyBrace
