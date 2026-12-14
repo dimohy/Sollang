@@ -241,6 +241,38 @@ selectEnumSubjectPatches nodes: ref [TypedIrNode; ~], prepared: ref semanticCont
     selections!
 }
 
+struct NegatedArmLiteral {
+    node: Int
+    next: Int
+}
+
+struct NegatedArmLiteralIndex {
+    firstByParent: [Int; ~]
+    sites: [NegatedArmLiteral; ~]
+}
+
+# This pass only writes type metadata. Parent and operand links remain stable,
+# so the same index serves every match. Reverse insertion preserves IR order.
+indexNegatedArmLiterals nodes: ref [TypedIrNode; ~] -> NegatedArmLiteralIndex {
+    [Int; ~] => first!
+    [NegatedArmLiteral; ~] => sites!
+    0..<(nodes -> len) -> each slot { first! -> push(-1) }
+    (nodes -> len) - 1 => index!
+    index! >= 0 -> while {
+        nodes[index!] => candidate
+        candidate.kind == 7 and candidate.opcode == grammar.tokenIdMinus()
+            and candidate.parent >= 0 and candidate.parent < (nodes -> len)
+            and candidate.operand0 >= 0 and candidate.operand0 < (nodes -> len)
+            and nodes[candidate.operand0].kind == 3
+            -> if {
+                sites! -> push(NegatedArmLiteral { node: index!, next: first![candidate.parent] })
+                (sites! -> len) - 1 => first![candidate.parent]
+            }
+        index! - 1 => index!
+    }
+    NegatedArmLiteralIndex { firstByParent: first!, sites: sites! }
+}
+
 sealResolvedContext nodes: mut [TypedIrNode; ~], prepared: ref semanticContext.SemanticSnapshot, recursiveTypes: ref expressionTypeIds.ExpressionTypeIdSet, frozenRecursiveSemanticTypes: ref [typeIds.SemanticType; ~], recursiveTypeFlags: ref [Int; ~], runtimeSymbols: ref LateRuntimeSymbols -> [Int; ~] {
     # A bare numeric literal in binary arithmetic or comparison adopts the
     # exact type of its independently typed peer. Without this final
@@ -460,6 +492,7 @@ sealResolvedContext nodes: mut [TypedIrNode; ~], prepared: ref semanticContext.S
     # literal can otherwise retain the default Int type even when a preceding
     # payload arm establishes Long, causing LLVM to emit i32 subtraction and
     # select an unrelated same-typed payload temporary for the arm result.
+    nodes -> indexNegatedArmLiterals => negatedLiterals
     0 => enumArmNegatedLiteralRepairIndex!
     enumArmNegatedLiteralRepairIndex! < (nodes -> len)
         -> while {
@@ -477,35 +510,28 @@ sealResolvedContext nodes: mut [TypedIrNode; ~], prepared: ref semanticContext.S
                             enumArmNegatedLiteralMatch.operand1 => enumArmNegatedLiteralArmIndex!
                             enumArmNegatedLiteralArmIndex! >= 0 -> while {
                                 nodes[enumArmNegatedLiteralArmIndex!] => enumArmNegatedLiteralArm
-                                0 => enumArmNegatedLiteralCandidateIndex!
-                                enumArmNegatedLiteralCandidateIndex! < (nodes -> len)
-                                    -> while {
-                                        nodes[enumArmNegatedLiteralCandidateIndex!] => enumArmNegatedLiteralCandidate!
-                                        enumArmNegatedLiteralCandidate!.kind == 7
-                                            and enumArmNegatedLiteralCandidate!.opcode == grammar.tokenIdMinus()
-                                            and enumArmNegatedLiteralCandidate!.parent == enumArmNegatedLiteralArmIndex!
-                                            and enumArmNegatedLiteralCandidate!.operand0 >= 0
-                                            and enumArmNegatedLiteralCandidate!.operand0 < (nodes -> len)
-                                            and nodes[enumArmNegatedLiteralCandidate!.operand0].kind == 3
-                                            -> if {
-                                                nodes[enumArmNegatedLiteralCandidate!.operand0] => enumArmNegatedLiteralValue!
-                                                enumArmNegatedLiteralMatch.typeId => enumArmNegatedLiteralValue!.typeId
-                                                enumArmNegatedLiteralResultType.kind => enumArmNegatedLiteralValue!.typeKind
-                                                enumArmNegatedLiteralResultType.origin => enumArmNegatedLiteralValue!.typeOrigin
-                                                enumArmNegatedLiteralResultType.module => enumArmNegatedLiteralValue!.typeModule
-                                                enumArmNegatedLiteralResultType.symbol => enumArmNegatedLiteralValue!.typeSymbol
-                                                recursiveTypeFlags[enumArmNegatedLiteralMatch.typeId] => enumArmNegatedLiteralValue!.typeFlags
-                                                enumArmNegatedLiteralValue! => nodes[enumArmNegatedLiteralCandidate!.operand0]
-                                                enumArmNegatedLiteralMatch.typeId => enumArmNegatedLiteralCandidate!.typeId
-                                                enumArmNegatedLiteralResultType.kind => enumArmNegatedLiteralCandidate!.typeKind
-                                                enumArmNegatedLiteralResultType.origin => enumArmNegatedLiteralCandidate!.typeOrigin
-                                                enumArmNegatedLiteralResultType.module => enumArmNegatedLiteralCandidate!.typeModule
-                                                enumArmNegatedLiteralResultType.symbol => enumArmNegatedLiteralCandidate!.typeSymbol
-                                                recursiveTypeFlags[enumArmNegatedLiteralMatch.typeId] => enumArmNegatedLiteralCandidate!.typeFlags
-                                                enumArmNegatedLiteralCandidate! => nodes[enumArmNegatedLiteralCandidateIndex!]
-                                            }
-                                        enumArmNegatedLiteralCandidateIndex! + 1 => enumArmNegatedLiteralCandidateIndex!
-                                    }
+                                negatedLiterals.firstByParent[enumArmNegatedLiteralArmIndex!] => literalSite!
+                                literalSite! >= 0 -> while {
+                                    negatedLiterals.sites[literalSite!] => site
+                                    site.node => enumArmNegatedLiteralCandidateIndex
+                                    nodes[enumArmNegatedLiteralCandidateIndex] => enumArmNegatedLiteralCandidate!
+                                    nodes[enumArmNegatedLiteralCandidate!.operand0] => enumArmNegatedLiteralValue!
+                                    enumArmNegatedLiteralMatch.typeId => enumArmNegatedLiteralValue!.typeId
+                                    enumArmNegatedLiteralResultType.kind => enumArmNegatedLiteralValue!.typeKind
+                                    enumArmNegatedLiteralResultType.origin => enumArmNegatedLiteralValue!.typeOrigin
+                                    enumArmNegatedLiteralResultType.module => enumArmNegatedLiteralValue!.typeModule
+                                    enumArmNegatedLiteralResultType.symbol => enumArmNegatedLiteralValue!.typeSymbol
+                                    recursiveTypeFlags[enumArmNegatedLiteralMatch.typeId] => enumArmNegatedLiteralValue!.typeFlags
+                                    enumArmNegatedLiteralValue! => nodes[enumArmNegatedLiteralCandidate!.operand0]
+                                    enumArmNegatedLiteralMatch.typeId => enumArmNegatedLiteralCandidate!.typeId
+                                    enumArmNegatedLiteralResultType.kind => enumArmNegatedLiteralCandidate!.typeKind
+                                    enumArmNegatedLiteralResultType.origin => enumArmNegatedLiteralCandidate!.typeOrigin
+                                    enumArmNegatedLiteralResultType.module => enumArmNegatedLiteralCandidate!.typeModule
+                                    enumArmNegatedLiteralResultType.symbol => enumArmNegatedLiteralCandidate!.typeSymbol
+                                    recursiveTypeFlags[enumArmNegatedLiteralMatch.typeId] => enumArmNegatedLiteralCandidate!.typeFlags
+                                    enumArmNegatedLiteralCandidate! => nodes[enumArmNegatedLiteralCandidateIndex]
+                                    site.next => literalSite!
+                                }
                                 enumArmNegatedLiteralArm.nextOperand => enumArmNegatedLiteralArmIndex!
                             }
                         }
