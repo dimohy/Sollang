@@ -103,7 +103,7 @@ function New-Step([string]$FixtureId, [string]$CompilerKind) {
         executablePath = $null; validationExitCode = $null; validationStdoutPath = $null
         validationStderrPath = $null; diagnosticCountsExitCode = $null
         diagnosticCountsStdoutPath = $null; diagnosticCountsStderrPath = $null
-        semanticDiagnosticCount = $null; irDiagnosticCount = $null; failure = $null
+        semanticDiagnosticCount = $null; irDiagnosticCount = $null; irDiagnosticStatus = $null; failure = $null
     }
 }
 function Write-AtomicResult([string]$Path, [string]$Json) {
@@ -133,19 +133,51 @@ function Assert-ExactNames([string]$Directory, [string[]]$Expected) {
         if (-not $names.Contains($name)) { throw "C477_ARTIFACT_SET: $Directory missing $name; found $($entries.Name -join ',')" }
     }
 }
+function Assert-EmptyToolLogs([string]$Directory, [string[]]$Logs) {
+    foreach ($name in $Logs) {
+        $item = Get-Item -LiteralPath (Join-Path $Directory $name) -Force
+        if ($item.PSIsContainer -or $item.Length -ne 0) { throw "C477_TOOL_OUTPUT: expected an empty log at $($item.FullName)" }
+    }
+}
+function Assert-NativeBuildDirectory([string]$Directory, [string[]]$Files, [string[]]$Logs = @()) {
+    Assert-ExactNames $Directory ($Files + $Logs)
+    Assert-EmptyToolLogs $Directory $Logs
+    foreach ($name in $Files) {
+        $item = Get-Item -LiteralPath (Join-Path $Directory $name) -Force
+        if ($item.PSIsContainer -or $item.Length -eq 0) { throw "C477_ARTIFACT_TYPE: $($item.FullName) must be a nonempty file" }
+    }
+}
 function Assert-PositiveCaseTree([string]$CaseDirectory, [bool]$Managed) {
     $files = @('probe.exe', 'probe.bc', 'build.stdout.txt', 'build.stderr.txt', 'llvm-as.stdout.txt', 'llvm-as.stderr.txt', 'run.stdout.txt', 'run.stderr.txt')
     $files += 'probe.exe.ll'
-    if ($Managed) { $files += '.sollang-cache' }
+    $directories = @('.sollang-cache')
+    if (-not $Managed) {
+        $directories += '.l0.ll.slg-tmp'
+        $linkLogs = @('.e0.exe.stdout', '.e0.exe.stderr')
+        $files += $linkLogs
+    }
+    $files += $directories
     Assert-ExactNames $CaseDirectory $files
     foreach ($name in $files) {
         $path = Join-Path $CaseDirectory $name
-        if ($name -eq '.sollang-cache') {
+        if ($name -cin $directories) {
             if (-not (Test-Path -LiteralPath $path -PathType Container)) { throw "C477_ARTIFACT_TYPE: $path must be a directory" }
         } elseif (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw "C477_ARTIFACT_TYPE: $path must be a file" }
     }
-    if (-not $Managed) { return }
     $cache = Join-Path $CaseDirectory '.sollang-cache'
+    if (-not $Managed) {
+        # The native CLI retains the unit cache and the linker inputs with --keep-temps.
+        Assert-EmptyToolLogs $CaseDirectory $linkLogs
+        Assert-NativeBuildDirectory $cache @('probe.exe.native-windows-x64-O1.cgu', 'probe.exe.native-windows-x64-O1.semantic')
+        $toolLogs = foreach ($prefix in @('.e0.obj', 'kernel32.lib', 'shell32.lib', 'ucrtbase.lib')) {
+            "$prefix.stdout"
+            "$prefix.stderr"
+        }
+        Assert-NativeBuildDirectory (Join-Path $CaseDirectory '.l0.ll.slg-tmp') @(
+            '.e0.obj', 'kernel32.def', 'kernel32.lib', 'shell32.def', 'shell32.lib', 'ucrtbase.def', 'ucrtbase.lib'
+        ) $toolLogs
+        return
+    }
     $cacheEntries = @(Get-ChildItem -LiteralPath $cache -Force)
     if ($cacheEntries.Count -ne 4) { throw "C477_CACHE_SET: expected four cache files; found $($cacheEntries.Count)" }
     $stem = $null
@@ -225,8 +257,35 @@ function Invoke-Logged([string]$File, [string[]]$Arguments, [string]$WorkingDire
     }
 }
 
+function Test-SemanticStop([string]$Text) {
+    return $Text -cmatch '\Asemantic diagnostics = 1\r?\nir diagnostics = not run \(semantic failure\)\r?\n\z'
+}
+
+function Test-ExactNameDiagnostic([string]$Text, [string]$Expected) {
+    return $Text -cmatch ('\A' + [regex]::Escape($Expected) + '\r?\n\z')
+}
+
 $manifest = Assert-Manifest
+$diagnosticsPath = Join-Path $PSScriptRoot 'contracts/c477-mutable-name-diagnostics.json'
+$diagnostics = [IO.File]::ReadAllText($diagnosticsPath) | ConvertFrom-Json
+$missingBang = @($diagnostics.cases | Where-Object { $_.source -ceq $manifest.negative.source })
+if ($missingBang.Count -ne 1 -or $missingBang[0].exit -ne 1 -or
+    $missingBang[0].stderr -cnotmatch '\Asollang: semantic error at 5:5: [^\r\n]+\z' -or
+    -not $missingBang[0].stderr.Contains([IO.File]::ReadAllText((Resolve-Input $manifest.negative.expected)).Trim(), [StringComparison]::Ordinal)) {
+    throw 'C477_DIAGNOSTIC_ORACLE: missing exact diagnostic for the pinned negative'
+}
+$expectedDiagnostic = $missingBang[0].stderr
 if ($SelfTest) {
+    $stopText = "semantic diagnostics = 1`nir diagnostics = not run (semantic failure)`n"
+    if (-not (Test-SemanticStop $stopText) -or -not (Test-ExactNameDiagnostic "$expectedDiagnostic`r`n" $expectedDiagnostic)) {
+        throw 'C477_SELFTEST: valid semantic stop or exact diagnostic rejected'
+    }
+    foreach ($wrong in @("semantic diagnostics = 1`nir diagnostics = 0`n", $stopText.Replace('= 1', '= 5'), "$stopText`n")) {
+        if (Test-SemanticStop $wrong) { throw 'C477_SELFTEST: ambiguous IR status or cascade accepted' }
+    }
+    foreach ($wrong in @("$expectedDiagnostic`nextra`n", "$expectedDiagnostic`n$expectedDiagnostic`n", $expectedDiagnostic.Replace('5:5:', '5:19:') + "`n")) {
+        if (Test-ExactNameDiagnostic $wrong $expectedDiagnostic) { throw 'C477_SELFTEST: extra or misplaced diagnostic accepted' }
+    }
     $rootStart = [datetime]::UtcNow
     $recycledParent = @(
         [pscustomobject]@{ ProcessId = 101; ParentProcessId = 100; CreationDate = $rootStart.AddMinutes(-5).ToLocalTime() },
@@ -266,9 +325,9 @@ if ($SelfTest) {
         managedCompilerPath = 'managed'; managedCompilerSha256 = ('B' * 64)
         selfhostCompilerPath = 'selfhost'; selfhostCompilerSha256 = ('C' * 64)
         inputFingerprintStart = ('D' * 64); inputFingerprintEnd = $null; inputsStable = $false
-        negativeProofScope = 'pre-llvm-semantic-count-positive-and-strict-cli-nonzero-diagnostic-substring'
+        negativeProofScope = 'one-semantic-error-ir-not-run-and-exact-cli-name-diagnostic'
         negativeArtifactAuditScope = 'validation-directory-exact-and-strict-nested-compiler-output-only;negative-pair-root-and-cwd-stage-not-audited'
-        positiveArtifactAuditScope = 'exact-case-tree-including-managed-cache-and-keep-temps'
+        positiveArtifactAuditScope = 'exact-case-tree-including-both-caches-and-empty-native-tool-logs'
         processObservationScope = 'single-post-exit-CIM-parent-chain-snapshot;exited-intermediate-descendants-not-proven'
         completed = 0; passed = 0; steps = $sampleSteps; orphanProcessIds = @(); failureId = $null; failure = $null
     }
@@ -283,7 +342,7 @@ if ($SelfTest) {
             $sample.steps[$name].validationExitCode = 0; $sample.steps[$name].diagnosticCountsExitCode = 0
             $sample.steps[$name].validationStdoutPath = 'validate-stdout'; $sample.steps[$name].validationStderrPath = 'validate-stderr'
             $sample.steps[$name].diagnosticCountsStdoutPath = 'counts-stdout'; $sample.steps[$name].diagnosticCountsStderrPath = 'counts-stderr'
-            $sample.steps[$name].semanticDiagnosticCount = 1; $sample.steps[$name].irDiagnosticCount = 0
+            $sample.steps[$name].semanticDiagnosticCount = 1; $sample.steps[$name].irDiagnosticStatus = 'not-run-semantic-failure'
         }
         else {
             $sample.steps[$name].buildExitCode = 0; $sample.steps[$name].runExitCode = 0
@@ -292,6 +351,9 @@ if ($SelfTest) {
         }
     }
     if (-not (Test-Json -Json ($sample | ConvertTo-Json -Depth 12) -SchemaFile $resultSchemaPath)) { throw 'C477_SELFTEST: complete pass rejected' }
+    $sample.steps.negativePair.irDiagnosticCount = 0
+    if (Test-Json -Json ($sample | ConvertTo-Json -Depth 12) -SchemaFile $resultSchemaPath -ErrorAction SilentlyContinue) { throw 'C477_SELFTEST: skipped IR validation accepted as a zero count' }
+    $sample.steps.negativePair.irDiagnosticCount = $null
     $sample.orphanProcessIds = @(1234)
     if (Test-Json -Json ($sample | ConvertTo-Json -Depth 12) -SchemaFile $resultSchemaPath -ErrorAction SilentlyContinue) { throw 'C477_SELFTEST: orphaned pass accepted' }
     $script:selfTestDirectory = Join-Path ([IO.Path]::GetTempPath()) ("c477-selftest-$PID-$([guid]::NewGuid().ToString('N'))")
@@ -318,6 +380,35 @@ if ($SelfTest) {
             [IO.File]::WriteAllText((Join-Path $cache "probe.windows-x64.cpu1-d-r1-a3fe-f0.o1-executable.$suffix"), 'x')
         }
         Assert-PositiveCaseTree $script:selfTestDirectory $true
+        $nativeTree = [IO.Directory]::CreateDirectory((Join-Path $script:selfTestDirectory 'native')).FullName
+        foreach ($name in @('probe.exe', 'probe.bc', 'probe.exe.ll', 'build.stdout.txt', 'build.stderr.txt', 'llvm-as.stdout.txt', 'llvm-as.stderr.txt', 'run.stdout.txt', 'run.stderr.txt')) {
+            [IO.File]::WriteAllText((Join-Path $nativeTree $name), 'x')
+        }
+        $nativeCache = [IO.Directory]::CreateDirectory((Join-Path $nativeTree '.sollang-cache')).FullName
+        foreach ($suffix in @('cgu', 'semantic')) { [IO.File]::WriteAllText((Join-Path $nativeCache "probe.exe.native-windows-x64-O1.$suffix"), 'x') }
+        $nativeLink = [IO.Directory]::CreateDirectory((Join-Path $nativeTree '.l0.ll.slg-tmp')).FullName
+        foreach ($file in @('.e0.obj', 'kernel32.def', 'kernel32.lib', 'shell32.def', 'shell32.lib', 'ucrtbase.def', 'ucrtbase.lib')) {
+            [IO.File]::WriteAllText((Join-Path $nativeLink $file), 'x')
+        }
+        foreach ($prefix in @('.e0.exe', '.e0.obj', 'kernel32.lib', 'shell32.lib', 'ucrtbase.lib')) {
+            $dir = if ($prefix -ceq '.e0.exe') { $nativeTree } else { $nativeLink }
+            [IO.File]::WriteAllText((Join-Path $dir "$prefix.stdout"), '')
+            [IO.File]::WriteAllText((Join-Path $dir "$prefix.stderr"), '')
+        }
+        Assert-PositiveCaseTree $nativeTree $false
+        $toolError = Join-Path $nativeLink '.e0.obj.stderr'
+        [IO.File]::WriteAllText($toolError, 'warning: unexpected tool output')
+        $rejected = $false
+        try { Assert-PositiveCaseTree $nativeTree $false } catch { $rejected = $_.Exception.Message.StartsWith('C477_TOOL_OUTPUT:') }
+        if (-not $rejected) { throw 'C477_SELFTEST: nonempty tool log accepted' }
+        [IO.File]::WriteAllText($toolError, '')
+        [IO.File]::WriteAllText((Join-Path $nativeLink 'untracked.obj'), 'x')
+        $rejected = $false
+        try { Assert-PositiveCaseTree $nativeTree $false } catch { $rejected = $_.Exception.Message.StartsWith('C477_ARTIFACT_SET:') }
+        if (-not $rejected) { throw 'C477_SELFTEST: untracked linker input accepted' }
+        $nativeTreeFull = [IO.Path]::GetFullPath($nativeTree)
+        if ($nativeTreeFull -cne (Join-Path $script:selfTestDirectory 'native')) { throw 'C477_SELFTEST: invalid test directory' }
+        Remove-Item -LiteralPath $nativeTreeFull -Force -Recurse
         [IO.File]::WriteAllText((Join-Path $script:selfTestDirectory '.l0.ll'), 'x')
         $rejected = $false
         try { Assert-PositiveCaseTree $script:selfTestDirectory $true } catch { $rejected = $_.Exception.Message.StartsWith('C477_ARTIFACT_SET:') }
@@ -365,7 +456,7 @@ function Get-InputFingerprint {
     $managedCommon = Get-NativeExactWindowsCommonInputFingerprint -RepositoryRoot $root -CompilerPath $managedPath -StdlibRoot $stdlibPath -LlvmRoot $llvmPath
     $selfhostCommon = Get-NativeExactWindowsCommonInputFingerprint -RepositoryRoot $root -CompilerPath $selfhostPath -StdlibRoot $stdlibPath -LlvmRoot $llvmPath
     $settings = [ordered]@{ gate = 'c477-mutable-binding-parity-v1'; managedCommon = $managedCommon; selfhostCommon = $selfhostCommon; timeoutMilliseconds = [string]$TimeoutMilliseconds }
-    $files = @($PSCommandPath, $manifestPath, $manifestSchemaPath, $resultSchemaPath, $negativeRunnerPath, $negativeResultSchemaPath, $closurePath, $dotnetPath)
+    $files = @($PSCommandPath, $diagnosticsPath, $manifestPath, $manifestSchemaPath, $resultSchemaPath, $negativeRunnerPath, $negativeResultSchemaPath, $closurePath, $dotnetPath)
     foreach ($fixture in @($manifest.negative) + @($manifest.positives)) { $files += @((Resolve-Input $fixture.source), (Resolve-Input $fixture.expected)) }
     return Get-NativeExactFixtureInputFingerprint -RepositoryRoot $root -Settings $settings -InputPath $files
 }
@@ -400,9 +491,9 @@ $record = [ordered]@{
     managedCompilerPath = $managedPath; managedCompilerSha256 = Get-Sha $managedPath
     selfhostCompilerPath = $selfhostPath; selfhostCompilerSha256 = Get-Sha $selfhostPath
     inputFingerprintStart = $fingerprintStart; inputFingerprintEnd = $null; inputsStable = $false
-    negativeProofScope = 'pre-llvm-semantic-count-positive-and-strict-cli-nonzero-diagnostic-substring'
+    negativeProofScope = 'one-semantic-error-ir-not-run-and-exact-cli-name-diagnostic'
     negativeArtifactAuditScope = 'validation-directory-exact-and-strict-nested-compiler-output-only;negative-pair-root-and-cwd-stage-not-audited'
-    positiveArtifactAuditScope = 'exact-case-tree-including-managed-cache-and-keep-temps'
+    positiveArtifactAuditScope = 'exact-case-tree-including-both-caches-and-empty-native-tool-logs'
     processObservationScope = 'single-post-exit-CIM-parent-chain-snapshot;exited-intermediate-descendants-not-proven'
     completed = 0; passed = 0; steps = $steps; orphanProcessIds = @(); failureId = $null; failure = $null
 }
@@ -433,18 +524,17 @@ try {
             $negativeSource = Resolve-Input $manifest.negative.source
             $step.validationExitCode = Invoke-Logged $selfhostPath @('validate', $negativeSource) $validationDir 'c477 negative validate' $step.validationStdoutPath $step.validationStderrPath
             $validationText = [IO.File]::ReadAllText($step.validationStdoutPath)
-            if ($step.validationExitCode -ne 0 -or (Get-Item -LiteralPath $step.validationStderrPath).Length -ne 0 -or $validationText -cnotmatch '^checked diagnostics = ([1-9][0-9]*)\r?\n$') { throw 'C477_PRE_LLVM_VALIDATION_FAILED: expected one exact nonzero checked diagnostic count and empty stderr' }
+            if ($step.validationExitCode -ne 0 -or (Get-Item -LiteralPath $step.validationStderrPath).Length -ne 0 -or $validationText -cnotmatch '\Achecked diagnostics = ([1-9][0-9]*)\r?\n\z') { throw 'C477_PRE_LLVM_VALIDATION_FAILED: expected one exact nonzero checked diagnostic count and empty stderr' }
             $validatedCount = [int]$Matches[1]
             $step.diagnosticCountsExitCode = Invoke-Logged $selfhostPath @('diagnostic-counts', $negativeSource) $validationDir 'c477 negative diagnostic counts' $step.diagnosticCountsStdoutPath $step.diagnosticCountsStderrPath
             $countsStdout = [IO.File]::ReadAllText($step.diagnosticCountsStdoutPath)
             $countsStderr = [IO.File]::ReadAllText($step.diagnosticCountsStderrPath)
-            if ($step.diagnosticCountsExitCode -ne 0 -or $countsStdout -cnotmatch '^checked diagnostics = ([1-9][0-9]*)\r?\n$') { throw 'C477_SEMANTIC_COUNTS_FAILED: expected one exact nonzero diagnostic count' }
+            if ($step.diagnosticCountsExitCode -ne 0 -or $countsStdout -cnotmatch '\Achecked diagnostics = ([1-9][0-9]*)\r?\n\z') { throw 'C477_SEMANTIC_COUNTS_FAILED: expected one exact nonzero diagnostic count' }
             $countedTotal = [int]$Matches[1]
-            if ($countsStderr -cnotmatch '^semantic diagnostics = ([1-9][0-9]*)\r?\nir diagnostics = ([0-9]+)\r?\n$') { throw 'C477_SEMANTIC_COUNTS_FAILED: expected exact semantic and IR counts' }
-            $step.semanticDiagnosticCount = [int]$Matches[1]
-            $step.irDiagnosticCount = [int]$Matches[2]
-            if ($validatedCount -ne $countedTotal -or $countedTotal -ne ($step.semanticDiagnosticCount + $step.irDiagnosticCount)) { throw 'C477_SEMANTIC_COUNTS_MISMATCH: validate and diagnostic-counts differ' }
-            if ($step.irDiagnosticCount -ne 0) { throw "C477_IR_DIAGNOSTICS_PRESENT: expected semantic-only blocking; found $($step.irDiagnosticCount) IR diagnostics" }
+            if (-not (Test-SemanticStop $countsStderr)) { throw 'C477_SEMANTIC_COUNTS_FAILED: expected one semantic error and explicit IR skip' }
+            if ($validatedCount -ne 1 -or $countedTotal -ne 1) { throw 'C477_SEMANTIC_COUNTS_MISMATCH: validate and diagnostic-counts must both report one diagnostic' }
+            $step.semanticDiagnosticCount = $countedTotal
+            $step.irDiagnosticStatus = 'not-run-semantic-failure'
             Assert-ExactNames $validationDir @('validate.stdout.txt', 'validate.stderr.txt', 'diagnostic-counts.stdout.txt', 'diagnostic-counts.stderr.txt')
             $step.resultPath = Join-Path $caseDir 'result.json'
             & $negativeRunnerPath -ManagedCompiler $managedPath -SelfhostCompiler $selfhostPath -ManagedCompilerSha256 $ManagedCompilerSha256 -SelfhostCompilerSha256 $SelfhostCompilerSha256 -Source (Resolve-Input $manifest.negative.source) -Expected (Resolve-Input $manifest.negative.expected) -OutputDirectory $caseDir -RepositoryRoot $root -LlvmRoot $llvmPath -StdlibRoot $stdlibPath -TimeoutMilliseconds $TimeoutMilliseconds
@@ -452,6 +542,13 @@ try {
             if (-not (Test-Json -Json $negativeJson -SchemaFile $negativeResultSchemaPath)) { throw 'C477_NEGATIVE_RESULT_SCHEMA: nested result rejected' }
             $negativeResult = $negativeJson | ConvertFrom-Json
             if ($negativeResult.state -cne 'passed' -or -not $negativeResult.inputsStable -or $negativeResult.orphanProcessIds.Count -ne 0) { throw 'C477_NEGATIVE_FAILED: strict managed/selfhost result did not pass' }
+            foreach ($side in @('managed', 'selfhost')) {
+                $observed = $negativeResult.$side
+                if ($observed.exitCode -ne 1 -or (Get-Item -LiteralPath $observed.stdoutPath).Length -ne 0 -or
+                    -not (Test-ExactNameDiagnostic ([IO.File]::ReadAllText($observed.stderrPath)) $expectedDiagnostic)) {
+                    throw "C477_NEGATIVE_DIAGNOSTIC: $side must report only the first unresolved name at its exact position"
+                }
+            }
         } else {
             $fixture = if ($name -like '*Local') { $manifest.positives[0] } else { $manifest.positives[1] }
             $source = Resolve-Input $fixture.source
