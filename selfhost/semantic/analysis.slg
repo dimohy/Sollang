@@ -155,21 +155,27 @@ public struct CompletedSourceInterpolations {
 
 # Prepared adapters reuse the same real product without reparsing supplied AST.
 public completeSourceInterpolations source: Text, nodes: ref [ast.AstNode; ~], tokens: ref [syntax.SyntaxToken; ~], sourceSymbols: ref [symbols.Symbol; ~] -> CompletedSourceInterpolations {
-    [ast.AstNode; ~] => sourceNodes!
-    nodes -> each node { sourceNodes! -> push(node) }
-    [syntax.SyntaxToken; ~] => sourceTokens!
-    tokens -> each token { sourceTokens! -> push(token) }
-    [symbols.Symbol; ~] => interpolationSymbols!
-    sourceSymbols -> each symbol { interpolationSymbols! -> push(symbol) }
+    # Lower against one source-local copy, then extend those same tables.
     [ast.AstNode; ~] => interpolationNodes!
+    interpolationNodes! -> reserve(nodes -> len)
     nodes -> each node { interpolationNodes! -> push(node) }
     [syntax.SyntaxToken; ~] => interpolationTokens!
+    interpolationTokens! -> reserve(tokens -> len)
     tokens -> each token { interpolationTokens! -> push(token) }
+    [symbols.Symbol; ~] => interpolationSymbols!
+    interpolationSymbols! -> reserve(sourceSymbols -> len)
+    sourceSymbols -> each symbol { interpolationSymbols! -> push(symbol) }
     interpolation.PreparedInterpolationRequest {
         source: source, nodes: interpolationNodes!, tokens: interpolationTokens!, symbols: interpolationSymbols!
-    } -> interpolation.lowerPreparedWithTypes => interpolationProduct
+    } => request
+    request -> interpolation.lowerPreparedWithTypesBorrowed => interpolationProduct
+    request.nodes => sourceNodes!
+    request.tokens => sourceTokens!
+    request.symbols => completedPrefix
     sourceNodes! -> len => typeNodeStart
     sourceTokens! -> len => typeTokenStart
+    sourceNodes! -> reserve(typeNodeStart + (interpolationProduct.typeNodes -> len))
+    sourceTokens! -> reserve(typeTokenStart + (interpolationProduct.typeTokens -> len))
     interpolationProduct.typeNodes -> each typeNode {
         typeNode => relocated!
         relocated!.parent >= 0 -> if {
@@ -209,9 +215,7 @@ public completeSourceInterpolations source: Text, nodes: ref [ast.AstNode; ~], t
             node! => sourceInterpolations![interpolationIndex!]
             interpolationIndex! + 1 => interpolationIndex!
         }
-    [symbols.Symbol; ~] => completedPrefix!
-    sourceSymbols -> each symbol { completedPrefix! -> push(symbol) }
-    sourceNodes! -> symbols.extendPreparedWithTokens(typeNodeStart, completedPrefix!, sourceTokens!) => completedSymbols
+    sourceNodes! -> symbols.extendPreparedWithTokens(typeNodeStart, completedPrefix, sourceTokens!) => completedSymbols
     CompletedSourceInterpolations { symbols: completedSymbols, nodes: sourceNodes!, tokens: sourceTokens!, interpolations: sourceInterpolations! }
 }
 
