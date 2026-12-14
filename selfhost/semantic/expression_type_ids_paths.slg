@@ -951,6 +951,14 @@ enum CollectionOperation {
     Take
 }
 
+# Exclusive ends in source order. All candidate positions are local AST ids.
+struct InferenceSiteEnds {
+    branchEnd: Int
+    joinEnd: Int
+    dictionaryEnd: Int
+    indexEnd: Int
+}
+
 struct InferencePath {
     ast: Int
     operation: CollectionOperation
@@ -1176,6 +1184,14 @@ resolvePaths prepared: semanticContext.SemanticSnapshot, mutableOwners: ref [Int
             controlBranchDistanceByAst! -> push(1000000)
             controlResultSeed! + 1 => controlResultSeed!
         }
+    # Node kinds are immutable. Publish the candidate lists in the existing
+    # branch traversal, but resolve operand types anew on every pass.
+    [Int; ~] => branchSites!
+    [Int; ~] => joinSites!
+    [Int; ~] => dictionarySites!
+    [Int; ~] => indexSites!
+    [InferenceSiteEnds; ~] => siteEnds!
+    siteEnds! -> reserve(prepared.package.ranges -> len)
     [Int; ~] => controlBranches!
     0 => controlBranchSource!
     controlBranchSource! < (prepared.package.ranges -> len)
@@ -1185,6 +1201,11 @@ resolvePaths prepared: semanticContext.SemanticSnapshot, mutableOwners: ref [Int
             controlBranchAst! < controlBranchRange.astCount
                 -> while {
                     prepared.package.nodes[controlBranchRange.astStart + controlBranchAst!] => controlBranchNode
+                    controlBranchNode.kind == 73 or controlBranchNode.kind == 74 or controlBranchNode.kind == 78
+                        -> if { branchSites! -> push(controlBranchAst!) }
+                    controlBranchNode.kind == 81 -> if { joinSites! -> push(controlBranchAst!) }
+                    controlBranchNode.kind == 38 -> if { dictionarySites! -> push(controlBranchAst!) }
+                    controlBranchNode.kind == 41 -> if { indexSites! -> push(controlBranchAst!) }
                     controlBranchNode.kind == 43 and controlBranchNode.parent >= 0
                         -> if {
                             controlBranches! -> push(controlBranchRange.astStart + controlBranchAst!)
@@ -1198,6 +1219,12 @@ resolvePaths prepared: semanticContext.SemanticSnapshot, mutableOwners: ref [Int
                         }
                     controlBranchAst! + 1 => controlBranchAst!
                 }
+            siteEnds! -> push(InferenceSiteEnds {
+                branchEnd: branchSites! -> len
+                joinEnd: joinSites! -> len
+                dictionaryEnd: dictionarySites! -> len
+                indexEnd: indexSites! -> len
+            })
             controlBranchSource! + 1 => controlBranchSource!
         }
 
@@ -1884,15 +1911,17 @@ resolvePaths prepared: semanticContext.SemanticSnapshot, mutableOwners: ref [Int
         # Sequential and explicit parallel branches have the same structural
         # product result. Their execution policies differ after typed lowering;
         # labels and field types share ordinary product identity here.
+        0 => branchCursor!
         0 => branchSourceIndex!
         branchSourceIndex! < (prepared.package.ranges -> len)
             -> while {
                 prepared.package.ranges[branchSourceIndex!] => branchRange
                 prepared.package.sources[branchSourceIndex!] -> len => branchSourceLength
                 prepared.package.sources[branchSourceIndex!] -> slice(UIntSize(0), branchSourceLength) => branchSource
-                0 => branchAstIndex!
-                branchAstIndex! < branchRange.astCount -> while {
-                    prepared.package.nodes[branchRange.astStart + branchAstIndex!] => branchNode
+                siteEnds![branchSourceIndex!].branchEnd => branchEnd
+                branchCursor! < branchEnd -> while {
+                    branchSites![branchCursor!] => branchAstIndex
+                    prepared.package.nodes[branchRange.astStart + branchAstIndex] => branchNode
                     false => branchPartitionItemMissing!
                     branchNode.kind == 78 -> if {
                         branchNode.start + 10 => branchMissingBinderStart
@@ -1909,7 +1938,7 @@ resolvePaths prepared: semanticContext.SemanticSnapshot, mutableOwners: ref [Int
                                         false => branchMissingItemBelongs!
                                         branchMissingItemAncestor! >= 0 and not branchMissingItemBelongs!
                                             -> while {
-                                                branchMissingItemAncestor! == branchAstIndex!
+                                                branchMissingItemAncestor! == branchAstIndex
                                                     -> if { true => branchMissingItemBelongs! } else { prepared.package.nodes[branchRange.astStart + branchMissingItemAncestor!].parent => branchMissingItemAncestor! }
                                             }
                                         branchMissingItemBelongs! -> if {
@@ -1931,7 +1960,7 @@ resolvePaths prepared: semanticContext.SemanticSnapshot, mutableOwners: ref [Int
                     # first product was interned. Revisit branch dependencies;
                     # the existing interner preserves old product identities.
                     branchNode.kind == 73 or branchNode.kind == 74
-                        or (branchNode.kind == 78 and (expressionIndexByAst[branchRange.astStart + branchAstIndex!] < 0 or branchPartitionItemMissing!))
+                        or (branchNode.kind == 78 and (expressionIndexByAst[branchRange.astStart + branchAstIndex] < 0 or branchPartitionItemMissing!))
                         -> if {
                             [Int; ~] => branchFieldTypes!
                             [Int; ~] => branchFieldLabels!
@@ -1972,7 +2001,7 @@ resolvePaths prepared: semanticContext.SemanticSnapshot, mutableOwners: ref [Int
                                                         false => partitionItemBelongs!
                                                         partitionItemAncestor! >= 0 and not partitionItemBelongs!
                                                             -> while {
-                                                                partitionItemAncestor! == branchAstIndex! -> if { true => partitionItemBelongs! } else { prepared.package.nodes[branchRange.astStart + partitionItemAncestor!].parent => partitionItemAncestor! }
+                                                                partitionItemAncestor! == branchAstIndex -> if { true => partitionItemBelongs! } else { prepared.package.nodes[branchRange.astStart + partitionItemAncestor!].parent => partitionItemAncestor! }
                                                             }
                                                         partitionItemBelongs! -> if {
                                                             branchNode.start + 10 => partitionBinderStart
@@ -2014,7 +2043,7 @@ resolvePaths prepared: semanticContext.SemanticSnapshot, mutableOwners: ref [Int
                                                         false => partitionPredicateBelongs!
                                                         partitionPredicateAncestor! >= 0 and not partitionPredicateBelongs!
                                                             -> while {
-                                                                partitionPredicateAncestor! == branchAstIndex!
+                                                                partitionPredicateAncestor! == branchAstIndex
                                                                     -> if { true => partitionPredicateBelongs! } else { prepared.package.nodes[branchRange.astStart + partitionPredicateAncestor!].parent => partitionPredicateAncestor! }
                                                             }
                                                         partitionPredicateBelongs! -> if {
@@ -2050,7 +2079,7 @@ resolvePaths prepared: semanticContext.SemanticSnapshot, mutableOwners: ref [Int
                                 0 => branchArmSearch!
                                 branchArmSearch! < branchRange.astCount -> while {
                                     prepared.package.nodes[branchRange.astStart + branchArmSearch!] => branchArmCandidate
-                                    (branchNode.kind != 78 and branchArmCandidate.kind == 75 and branchArmCandidate.parent == branchAstIndex!) or (branchNode.kind == 78 and (branchArmCandidate.kind == 79 or branchArmCandidate.kind == 80) and branchArmCandidate.parent == branchAstIndex!)
+                                    (branchNode.kind != 78 and branchArmCandidate.kind == 75 and branchArmCandidate.parent == branchAstIndex) or (branchNode.kind == 78 and (branchArmCandidate.kind == 79 or branchArmCandidate.kind == 80) and branchArmCandidate.parent == branchAstIndex)
                                         -> if {
                                             previousBranchArm! < 0 or branchArmCandidate.start > previousBranchArmStart!
                                                 -> if {
@@ -2204,14 +2233,14 @@ resolvePaths prepared: semanticContext.SemanticSnapshot, mutableOwners: ref [Int
                                                 branchNewFieldOrdinal! + 1 => branchNewFieldOrdinal!
                                             }
                                     }
-                                    expressionIndexByAst[branchRange.astStart + branchAstIndex!] < 0
+                                    expressionIndexByAst[branchRange.astStart + branchAstIndex] < 0
                                         -> if {
                                             expressions -> len => branchExpressionIndex
-                                            expressions -> push(ExpressionTypeId { sourceModule: branchSourceIndex!, astNode: branchAstIndex!, typeId: branchProductType!, status: 0 })
-                                            branchExpressionIndex => expressionIndexByAst[branchRange.astStart + branchAstIndex!]
+                                            expressions -> push(ExpressionTypeId { sourceModule: branchSourceIndex!, astNode: branchAstIndex, typeId: branchProductType!, status: 0 })
+                                            branchExpressionIndex => expressionIndexByAst[branchRange.astStart + branchAstIndex]
                                             true => pathChanged!
                                         } else {
-                                            expressionIndexByAst[branchRange.astStart + branchAstIndex!] => branchExistingExpressionIndex
+                                            expressionIndexByAst[branchRange.astStart + branchAstIndex] => branchExistingExpressionIndex
                                             expressions[branchExistingExpressionIndex] => branchExistingExpression!
                                             branchExistingExpression!.typeId != branchProductType!
                                                 -> if {
@@ -2247,24 +2276,26 @@ resolvePaths prepared: semanticContext.SemanticSnapshot, mutableOwners: ref [Int
                                         }
                                 }
                         }
-                    branchAstIndex! + 1 => branchAstIndex!
+                    branchCursor! + 1 => branchCursor!
                 }
                 branchSourceIndex! + 1 => branchSourceIndex!
             }
         # Merge/latest return EventStream; concat/zip preserve any hot input. Zip/latest
         # preserve field order and labels in a structural product element, then
         # intern the matching Stream/EventStream wrapper around that product.
+        0 => joinCursor!
         0 => homogeneousJoinSource!
         homogeneousJoinSource! < (prepared.package.ranges -> len)
             -> while {
-                prepared.package.ranges[homogeneousJoinSource!] => homogeneousJoinRange
-                prepared.package.sources[homogeneousJoinSource!] -> len => homogeneousJoinSourceLength
-                prepared.package.sources[homogeneousJoinSource!] -> slice(UIntSize(0), homogeneousJoinSourceLength) => homogeneousJoinText
-                0 => homogeneousJoinAst!
-                homogeneousJoinAst! < homogeneousJoinRange.astCount
-                    -> while {
-                        prepared.package.nodes[homogeneousJoinRange.astStart + homogeneousJoinAst!] => homogeneousJoinNode
-                        homogeneousJoinNode.kind == 81 -> if {
+                siteEnds![homogeneousJoinSource!].joinEnd => joinEnd
+                joinCursor! < joinEnd
+                    -> if {
+                        prepared.package.ranges[homogeneousJoinSource!] => homogeneousJoinRange
+                        prepared.package.sources[homogeneousJoinSource!] -> len => homogeneousJoinSourceLength
+                        prepared.package.sources[homogeneousJoinSource!] -> slice(UIntSize(0), homogeneousJoinSourceLength) => homogeneousJoinText
+                        joinCursor! < joinEnd -> while {
+                            joinSites![joinCursor!] => homogeneousJoinAst
+                            prepared.package.nodes[homogeneousJoinRange.astStart + homogeneousJoinAst] => homogeneousJoinNode
                             TextMatchRequest { source: homogeneousJoinText, start: homogeneousJoinNode.start, length: homogeneousJoinNode.length, expected: "merge" } -> textMatches => homogeneousJoinIsMerge
                             TextMatchRequest { source: homogeneousJoinText, start: homogeneousJoinNode.start, length: homogeneousJoinNode.length, expected: "concat" } -> textMatches => homogeneousJoinIsConcat
                             TextMatchRequest { source: homogeneousJoinText, start: homogeneousJoinNode.start, length: homogeneousJoinNode.length, expected: "zip" } -> textMatches => homogeneousJoinIsZip
@@ -2601,8 +2632,8 @@ resolvePaths prepared: semanticContext.SemanticSnapshot, mutableOwners: ref [Int
                                         }
                                     homogeneousJoinFieldsMatch! and homogeneousJoinFieldCount! >= 2 and homogeneousJoinResultType! >= 0
                                         -> if {
-                                            homogeneousJoinRange.astStart + homogeneousJoinAst! => homogeneousJoinGlobalAst
-                                            ExpressionTypeId { sourceModule: homogeneousJoinSource!, astNode: homogeneousJoinAst!, typeId: homogeneousJoinResultType!, status: 0 } => homogeneousJoinExactType
+                                            homogeneousJoinRange.astStart + homogeneousJoinAst => homogeneousJoinGlobalAst
+                                            ExpressionTypeId { sourceModule: homogeneousJoinSource!, astNode: homogeneousJoinAst, typeId: homogeneousJoinResultType!, status: 0 } => homogeneousJoinExactType
                                             expressionIndexByAst[homogeneousJoinGlobalAst] >= 0
                                                 -> if {
                                                     expressionIndexByAst[homogeneousJoinGlobalAst] => homogeneousJoinExistingIndex
@@ -2643,8 +2674,8 @@ resolvePaths prepared: semanticContext.SemanticSnapshot, mutableOwners: ref [Int
                                             }
                                         }
                                 }
+                            joinCursor! + 1 => joinCursor!
                         }
-                        homogeneousJoinAst! + 1 => homogeneousJoinAst!
                     }
                 homogeneousJoinSource! + 1 => homogeneousJoinSource!
             }
@@ -3240,16 +3271,18 @@ resolvePaths prepared: semanticContext.SemanticSnapshot, mutableOwners: ref [Int
         lateArrayChanged -> if { true => pathChanged! }
         # Revisit dictionary literals whose values acquire enum types only after
         # the initial composite sweep through binding or indexed-path inference.
+        0 => dictionaryStart!
         0 => lateDictionarySourceIndex!
         lateDictionarySourceIndex! < (prepared.package.ranges -> len)
             -> while {
                 prepared.package.ranges[lateDictionarySourceIndex!] => lateDictionaryRange
                 # Flat AST parents precede children; infer dictionary children first.
-                lateDictionaryRange.astCount - 1 => lateDictionaryAstIndex!
-                lateDictionaryAstIndex! >= 0
+                siteEnds![lateDictionarySourceIndex!].dictionaryEnd => dictionaryEnd
+                dictionaryEnd - 1 => dictionaryCursor!
+                dictionaryCursor! >= dictionaryStart!
                     -> while {
-                        prepared.package.nodes[lateDictionaryRange.astStart + lateDictionaryAstIndex!] => lateDictionaryNode
-                        lateDictionaryRange.astStart + lateDictionaryAstIndex! => lateDictionaryGlobalAst
+                        dictionarySites![dictionaryCursor!] => lateDictionaryAstIndex
+                        lateDictionaryRange.astStart + lateDictionaryAstIndex => lateDictionaryGlobalAst
                         # A contextual nominal record shares the dictionary AST
                         # shape, but its declared owner type must not be replaced
                         # by a late structural dictionary guess.
@@ -3267,7 +3300,7 @@ resolvePaths prepared: semanticContext.SemanticSnapshot, mutableOwners: ref [Int
                         -1 => lateDictionaryFirstChild!
                         -1 => lateDictionarySecondChild!
                         contextualRecords.firstChild[lateDictionaryGlobalAst] => lateDictionaryChildSearch!
-                        lateDictionaryNode.kind == 38 and not contextualNominalLiteral!
+                        not contextualNominalLiteral!
                             -> if {
                                 lateDictionaryChildSearch! >= 0
                                     -> while {
@@ -3280,10 +3313,10 @@ resolvePaths prepared: semanticContext.SemanticSnapshot, mutableOwners: ref [Int
                                         contextualRecords.nextChild[lateDictionaryChildSearch!] => lateDictionaryChildSearch!
                                     }
                             }
-                        lateDictionaryNode.kind == 38 and not contextualNominalLiteral! and not declaredDictionaryTypes!
+                        not contextualNominalLiteral! and not declaredDictionaryTypes!
                             -> if {
                                 synchronizeExpressionSourceIndex(expressions, Int(prepared.package.ranges -> len), firstExpressionBySource!, lastExpressionBySource!, nextExpressionInSource!)
-                                prepared.package -> typeIds.arrayStorageSyntax(lateDictionarySourceIndex!, lateDictionaryAstIndex!) => lateDictionaryStorage
+                                prepared.package -> typeIds.arrayStorageSyntax(lateDictionarySourceIndex!, lateDictionaryAstIndex) => lateDictionaryStorage
                                 lateDictionaryStorage.bounded -> if { 13 } else { 5 } => lateDictionaryKind
                                 lateDictionaryStorage.bounded -> if { lateDictionaryStorage.length } else { -1 } => lateDictionaryLength
                                 -1 => lateDictionaryFirstType!
@@ -3388,61 +3421,61 @@ resolvePaths prepared: semanticContext.SemanticSnapshot, mutableOwners: ref [Int
                                                 lateDictionaryExisting! => expressions[expressionIndexByAst[lateDictionaryGlobalAst]]
                                             } else {
                                                 expressions -> len => lateDictionaryExpressionIndex
-                                                expressions -> push(ExpressionTypeId { sourceModule: lateDictionarySourceIndex!, astNode: lateDictionaryAstIndex!, typeId: lateDictionaryType!, status: 0 })
+                                                expressions -> push(ExpressionTypeId { sourceModule: lateDictionarySourceIndex!, astNode: lateDictionaryAstIndex, typeId: lateDictionaryType!, status: 0 })
                                                 lateDictionaryExpressionIndex => expressionIndexByAst[lateDictionaryGlobalAst]
                                             }
                                     }
                             }
-                        lateDictionaryAstIndex! - 1 => lateDictionaryAstIndex!
+                        dictionaryCursor! - 1 => dictionaryCursor!
                     }
+                dictionaryEnd => dictionaryStart!
                 lateDictionarySourceIndex! + 1 => lateDictionarySourceIndex!
             }
 
         # The late dictionary type must also feed an index expression in the same
         # pass; the normal path sweep has already run by this point.
+        0 => indexCursor!
         0 => lateDictionaryIndexSource!
         lateDictionaryIndexSource! < (prepared.package.ranges -> len)
             -> while {
                 prepared.package.ranges[lateDictionaryIndexSource!] => lateDictionaryIndexRange
-                0 => lateDictionaryIndexAst!
-                lateDictionaryIndexAst! < lateDictionaryIndexRange.astCount
+                siteEnds![lateDictionaryIndexSource!].indexEnd => indexEnd
+                indexCursor! < indexEnd
                     -> while {
-                        prepared.package.nodes[lateDictionaryIndexRange.astStart + lateDictionaryIndexAst!] => lateDictionaryIndexNode
-                        lateDictionaryIndexNode.kind == 41 -> if {
-                            lateDictionaryIndexRange.astStart + lateDictionaryIndexAst! => lateDictionaryIndexGlobal
-                            expressionIndexByAst[lateDictionaryIndexGlobal] < 0
-                                -> if {
-                                    synchronizeExpressionSourceIndex(expressions, Int(prepared.package.ranges -> len), firstExpressionBySource!, lastExpressionBySource!, nextExpressionInSource!)
-                                    -1 => lateDictionaryBaseType!
-                                    firstExpressionBySource![lateDictionaryIndexSource!] => lateDictionaryBaseSearch!
-                                    lateDictionaryBaseSearch! >= 0
-                                        -> while {
-                                            expressions[lateDictionaryBaseSearch!] => lateDictionaryBaseCandidate
-                                            lateDictionaryBaseCandidate.sourceModule == lateDictionaryIndexSource!
-                                                -> if {
-                                                    prepared.package.nodes[lateDictionaryIndexRange.astStart + lateDictionaryBaseCandidate.astNode].parent => lateDictionaryBaseAncestor!
-                                                    false => lateDictionaryBaseBelongs!
-                                                    lateDictionaryBaseAncestor! >= 0 and not lateDictionaryBaseBelongs!
-                                                        -> while {
-                                                            lateDictionaryBaseAncestor! == lateDictionaryIndexAst!
-                                                                -> if { true => lateDictionaryBaseBelongs! } else {
-                                                                    prepared.package.nodes[lateDictionaryIndexRange.astStart + lateDictionaryBaseAncestor!].parent => lateDictionaryBaseAncestor!
-                                                                }
-                                                        }
-                                                    lateDictionaryBaseBelongs! -> if { lateDictionaryBaseCandidate.typeId => lateDictionaryBaseType! }
-                                                }
-                                            nextExpressionInSource![lateDictionaryBaseSearch!] => lateDictionaryBaseSearch!
-                                        }
-                                    lateDictionaryBaseType! >= 0 and lateDictionaryBaseType! < (types -> len) and types[lateDictionaryBaseType!].kind == 5
-                                        -> if {
-                                            types[lateDictionaryBaseType!].second => lateDictionaryElementType
-                                            expressions -> len => lateDictionaryIndexExpression
-                                            expressions -> push(ExpressionTypeId { sourceModule: lateDictionaryIndexSource!, astNode: lateDictionaryIndexAst!, typeId: lateDictionaryElementType, status: 0 })
-                                            lateDictionaryIndexExpression => expressionIndexByAst[lateDictionaryIndexGlobal]
-                                        }
-                                }
-                        }
-                        lateDictionaryIndexAst! + 1 => lateDictionaryIndexAst!
+                        indexSites![indexCursor!] => lateDictionaryIndexAst
+                        lateDictionaryIndexRange.astStart + lateDictionaryIndexAst => lateDictionaryIndexGlobal
+                        expressionIndexByAst[lateDictionaryIndexGlobal] < 0
+                            -> if {
+                                synchronizeExpressionSourceIndex(expressions, Int(prepared.package.ranges -> len), firstExpressionBySource!, lastExpressionBySource!, nextExpressionInSource!)
+                                -1 => lateDictionaryBaseType!
+                                firstExpressionBySource![lateDictionaryIndexSource!] => lateDictionaryBaseSearch!
+                                lateDictionaryBaseSearch! >= 0
+                                    -> while {
+                                        expressions[lateDictionaryBaseSearch!] => lateDictionaryBaseCandidate
+                                        lateDictionaryBaseCandidate.sourceModule == lateDictionaryIndexSource!
+                                            -> if {
+                                                prepared.package.nodes[lateDictionaryIndexRange.astStart + lateDictionaryBaseCandidate.astNode].parent => lateDictionaryBaseAncestor!
+                                                false => lateDictionaryBaseBelongs!
+                                                lateDictionaryBaseAncestor! >= 0 and not lateDictionaryBaseBelongs!
+                                                    -> while {
+                                                        lateDictionaryBaseAncestor! == lateDictionaryIndexAst
+                                                            -> if { true => lateDictionaryBaseBelongs! } else {
+                                                                prepared.package.nodes[lateDictionaryIndexRange.astStart + lateDictionaryBaseAncestor!].parent => lateDictionaryBaseAncestor!
+                                                            }
+                                                    }
+                                                lateDictionaryBaseBelongs! -> if { lateDictionaryBaseCandidate.typeId => lateDictionaryBaseType! }
+                                            }
+                                        nextExpressionInSource![lateDictionaryBaseSearch!] => lateDictionaryBaseSearch!
+                                    }
+                                lateDictionaryBaseType! >= 0 and lateDictionaryBaseType! < (types -> len) and types[lateDictionaryBaseType!].kind == 5
+                                    -> if {
+                                        types[lateDictionaryBaseType!].second => lateDictionaryElementType
+                                        expressions -> len => lateDictionaryIndexExpression
+                                        expressions -> push(ExpressionTypeId { sourceModule: lateDictionaryIndexSource!, astNode: lateDictionaryIndexAst, typeId: lateDictionaryElementType, status: 0 })
+                                        lateDictionaryIndexExpression => expressionIndexByAst[lateDictionaryIndexGlobal]
+                                    }
+                            }
+                        indexCursor! + 1 => indexCursor!
                     }
                 lateDictionaryIndexSource! + 1 => lateDictionaryIndexSource!
             }
