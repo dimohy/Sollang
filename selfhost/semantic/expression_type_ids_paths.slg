@@ -155,6 +155,7 @@ publishInferredFunctionReturnTypes prepared: ref semanticContext.SemanticSnapsho
 # nested inside that expression. Index source roots before type fixed points.
 indexUserBlockResultRoots package: ref analysis.PackageAnalysis -> [Int; ~] {
     [Int; ~] => roots!
+    roots! -> reserve(package.nodes -> len)
     package.nodes -> each nodeSlot { roots! -> push(-1) }
     package.ranges -> each range {
         0 => index!
@@ -933,7 +934,7 @@ struct ControlResultSite {
     astNode: Int
 }
 
-resolvePaths prepared: semanticContext.SemanticSnapshot, mutableOwners: ref [Int; ~], types: mut [typeIds.SemanticType; ~], references: ref [typeIds.TypeReference; ~], sourceReferences: ref TypeReferenceIndex, referenceIndexByTypeAst: ref [Int; ~], argumentBindings: ref [semanticContext.CallArgumentBinding; ~], fields: mut [typeIds.NominalField; ~], expressions: mut [ExpressionTypeId; ~], expressionIndexByAst: mut [Int; ~], flowTargetTokenByAst: [Int], productSources: [Int], productAsts: [Int], productIndex: mut ProductExpressionIndex, arrayIndex: mut lateArrayTypes.LiteralIndex, arithmeticOperands: ref [ArithmeticOperand; ~], streamRoleTypeBySymbol: mut [Int; ~], patternBindingTypeBySymbol: mut [Int; ~], expectedContextByAst: mut [Int; ~], callbackArgumentIndex: ref CallArgumentBindingIndex, contextualRecords: ref ContextualRecordIndex, declaredReturns: ref [Int; ~] -> Unit {
+resolvePaths prepared: semanticContext.SemanticSnapshot, mutableOwners: ref [Int; ~], userBlockResultRoots: ref [Int; ~], types: mut [typeIds.SemanticType; ~], references: ref [typeIds.TypeReference; ~], sourceReferences: ref TypeReferenceIndex, referenceIndexByTypeAst: ref [Int; ~], argumentBindings: ref [semanticContext.CallArgumentBinding; ~], fields: mut [typeIds.NominalField; ~], expressions: mut [ExpressionTypeId; ~], expressionIndexByAst: mut [Int; ~], flowTargetTokenByAst: [Int], productSources: [Int], productAsts: [Int], productIndex: mut ProductExpressionIndex, arrayIndex: mut lateArrayTypes.LiteralIndex, arithmeticOperands: ref [ArithmeticOperand; ~], streamRoleTypeBySymbol: mut [Int; ~], patternBindingTypeBySymbol: mut [Int; ~], expectedContextByAst: mut [Int; ~], callbackArgumentIndex: ref CallArgumentBindingIndex, contextualRecords: ref ContextualRecordIndex, declaredReturns: ref [Int; ~] -> Unit {
     prepared.package -> indexResolvedNameReferences => nameReferences
     prepared.package -> semanticContext.indexBindingValueAsts => bindingValues
     # A call operand can become typed during this fixed point. Its enclosing
@@ -1210,8 +1211,8 @@ resolvePaths prepared: semanticContext.SemanticSnapshot, mutableOwners: ref [Int
                     }
             }
     }
-    prepared.package -> indexUserBlockResultRoots => userBlockResultRoots
     [Int; ~] => firstUserBlockArgumentByAst!
+    firstUserBlockArgumentByAst! -> reserve(prepared.package.nodes -> len)
     prepared.package.nodes -> each node { firstUserBlockArgumentByAst! -> push(-1) }
     0 => bindingIndex!
     bindingIndex! < (argumentBindings -> len) -> while {
@@ -1244,7 +1245,7 @@ resolvePaths prepared: semanticContext.SemanticSnapshot, mutableOwners: ref [Int
             -> if { true => pathChanged! }
         # Callback locals and member paths become concrete in these rounds.
         # Publish the completed terminal type before consumers inherit it.
-        resolveParallelRoleTypes(prepared, types, expressions, expressionIndexByAst)
+        resolveParallelRoleTypes(prepared, types, expressions, expressionIndexByAst, userBlockResultRoots)
             -> if { true => pathChanged! }
         containerTransforms -> resolveContainerTransformTypes(types, expressions, expressionIndexByAst)
             -> if { true => pathChanged! }
