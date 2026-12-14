@@ -485,6 +485,14 @@ emitNamedPlaceRead expressionIndex: Int, functionIndex: Int, context: ref emitte
                                         expression -> storageAlign(context, state) -> writeDecimalLine
                                     } else {
                                         context.ir[bindingValue.operand0] => bindingOperand
+                                        # An immutable literal already owns initialized storage.
+                                        # Reloading it lets LLVM select just the fields that are read.
+                                        expression.typeId == bindingOperand.typeId and (bindingOperand -> isBoundedDictionaryLiteral(context))
+                                            -> if {
+                                                expression.typeId -> boundedDictionaryLayoutForType(context) => layout
+                                                "  %v$(expressionIndex -> valueNameId(state)) = load %sollang.bounded_dictionary.t$(expression.typeId), ptr %v$(bindingValue.operand0 -> valueNameId(state))_owner, align $(layout.align)" -> println
+                                                return
+                                            }
                                         "  %v$(expressionIndex -> valueNameId(state)) = freeze " -> print
                                         expression -> writeIrType(context, state)
                                         " " -> print

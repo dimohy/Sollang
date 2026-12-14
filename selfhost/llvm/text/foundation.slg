@@ -896,7 +896,9 @@ emitBoundedDictionaryControlStore prefix: Text, storagePointer: Text, slot: Text
 emitBoundedDictionaryLiteralOwner nodeIndex: Int, context: ref emitterContext.EmitContext, state: ref CoreEmitterState -> Unit uses Console {
     context.ir[nodeIndex].typeId => dictionaryTypeId
     dictionaryTypeId -> boundedDictionaryLayoutForType(context) => layout
-    "  store %sollang.bounded_dictionary.t$(dictionaryTypeId) zeroinitializer, ptr %v$(nodeIndex -> valueNameId(state))_owner, align $(layout.align)" -> println
+    # Initialize the i64 length and all storage bytes without materializing
+    # a potentially large aggregate constant in the instruction selector.
+    "  call void @llvm.memset.p0.i64(ptr align $(layout.align) %v$(nodeIndex -> valueNameId(state))_owner, i8 0, i64 $(layout.storageSize + 8), i1 false)" -> println
     "v$(nodeIndex -> valueNameId(state))" -> emitBoundedDictionaryStoragePointer("%v$(nodeIndex -> valueNameId(state))_owner", dictionaryTypeId)
 }
 
