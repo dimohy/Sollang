@@ -34,6 +34,12 @@ $remarkFlags = @(
 
 프로덕션 명령에서 출력 경로를 새 파일로 바꾸고 `@remarkFlags`를 전달한다. 분할별로 경로를 구분한다. `-emit-llvm` 단계에서 보존한 비트코드는 `llvm-dis`로 풀어 비교한다. 빌드 검증용 `llvm-as`만 거친 `.bc`와 최적화가 끝난 `.bc`는 용도가 다르다. 패스가 성공하거나 실패한 이유를 해당 함수의 실제 명령과 연결한다. 분할 뒤 다시 최적화하면 최종 코드에서도 해당 연산이 남는지 확인한다.
 
+반복문에서는 다음 세 가지를 확인한다.
+
+- LLVM 22.1.8의 `llvm-bcanalyzer`는 함수 블록의 [58번 레코드](https://github.com/llvm/llvm-project/blob/llvmorg-22.1.8/llvm/include/llvm/Bitcode/LLVMBitCodes.h#L677)를 `UnknownCode58`로 표시한다. 비교기는 이를 `INST_FREEZE`로 센다. 다른 미확인 코드가 나오면 비교를 중단하고 사용한 버전의 정의를 확인한다.
+- [LLVM의 freeze 명세](https://releases.llvm.org/22.1.0/docs/LangRef.html#freeze-instruction)에 따르면 구조체에 적용한 `freeze`는 각 필드에 작용한다. 같은 필드를 여러 번 사용할 때는 한 번 고정한 값을 공유한다. 같은 값에 `freeze`를 반복하면 `undef`나 `poison`에서 서로 다른 값이 나올 수 있다.
+- 최종 실행 파일을 `llvm-objdump -d --no-show-raw-insn`으로 확인한다. 뒤로 가는 분기의 도착점부터 분기 명령까지 실제로 거치는 경로를 센다. 첫 저장 앞의 레지스터 이동도 포함한다. 여러 변경을 함께 시도할 때는 각 변경을 따로 적용한 경우도 같은 조건에서 측정한다.
+
 ## 3. 동작과 비용을 별도로 검증한다
 
 - 출력·소유권 검사는 기존 [집중 검증기](../../../../scripts/verify-c385-preir-call-numeric.py)와 관련 계약을 재사용한다. 배열 확장에는 [배열 복사 계약](../../../../scripts/contracts/dynamic-array-storage-copy.json)을 쓴다. 새 규칙은 기존 불량과 현재 정상 출력을 모두 검사한다.
