@@ -1498,7 +1498,13 @@ borrowedTextNodeBelongsTo typed: ref [typedIr.TypedIrNode; ~], nodeIndex: Int, a
     belongs!
 }
 
-borrowedTextCanonicalArrayStoreSites typed: ref [typedIr.TypedIrNode; ~], types: ref [typeIds.SemanticType; ~], viewTypes: ref [Bool; ~] -> [Int; ~] {
+struct BorrowedTextStoreIndex {
+    sites: [Int; ~]
+    firstByBinding: [Int; ~]
+    nextBySite: [Int; ~]
+}
+
+borrowedTextCanonicalArrayStoreSites typed: ref [typedIr.TypedIrNode; ~], types: ref [typeIds.SemanticType; ~], viewTypes: ref [Bool; ~] -> BorrowedTextStoreIndex {
     [Int; ~] => sites!
     0 => siteIr!
     siteIr! < (typed -> len) -> while {
@@ -1518,7 +1524,24 @@ borrowedTextCanonicalArrayStoreSites typed: ref [typedIr.TypedIrNode; ~], types:
             }
         siteIr! + 1 => siteIr!
     }
-    sites!
+    # The receiver place is fixed for this IR. Visibility and payload loans
+    # still depend on the query, especially across loop backedges.
+    [Int; ~] => firstByBinding!
+    [Int; ~] => nextBySite!
+    firstByBinding! -> reserve(typed -> len)
+    typed -> each node { firstByBinding! -> push(-1) }
+    sites! -> each storeIr { nextBySite! -> push(-1) }
+    Int(sites! -> len) - 1 => ordinal!
+    ordinal! >= 0 -> while {
+        typed[sites![ordinal!]].operand0 => receiver
+        typed -> resolvedPlaceRootBinding(receiver) => root
+        root >= 0 and root < (typed -> len) -> if {
+            firstByBinding![root] => nextBySite![ordinal!]
+            ordinal! => firstByBinding![root]
+        }
+        ordinal! - 1 => ordinal!
+    }
+    BorrowedTextStoreIndex { sites: sites!, firstByBinding: firstByBinding!, nextBySite: nextBySite! }
 }
 
 borrowedTextRepeatedControl node: typedIr.TypedIrNode -> Bool {
@@ -2078,7 +2101,7 @@ borrowedTextScalarVersionReaches prepared: ref semanticContext.SemanticSnapshot,
     not (prepared -> borrowedTextScalarRegionMustReplace(typed, types, returnControls, definitionIr, regionIr, queryIr, definitionStart, 0, irIndex))
 }
 
-borrowedTextValueOrigin typed: ref [typedIr.TypedIrNode; ~], prepared: ref semanticContext.SemanticSnapshot, types: ref [typeIds.SemanticType; ~], querySiteIr: Int, storeSites: ref [Int; ~], returnControls: ref [Bool; ~], contracts: ref [BorrowedTextReturn; ~], callFunctionIndex: ref BorrowedTextCallFunctionIndex, viewTypes: ref [Bool; ~], parameterLoans: Bool, concrete: Bool, valueIr: Int, originIr: Int, active: mut [Int; ~], depth: Int -> BorrowedTextOriginFact {
+borrowedTextValueOrigin typed: ref [typedIr.TypedIrNode; ~], prepared: ref semanticContext.SemanticSnapshot, types: ref [typeIds.SemanticType; ~], querySiteIr: Int, storeSites: ref BorrowedTextStoreIndex, returnControls: ref [Bool; ~], contracts: ref [BorrowedTextReturn; ~], callFunctionIndex: ref BorrowedTextCallFunctionIndex, viewTypes: ref [Bool; ~], parameterLoans: Bool, concrete: Bool, valueIr: Int, originIr: Int, active: mut [Int; ~], depth: Int -> BorrowedTextOriginFact {
     valueIr >= 0 and valueIr < (typed -> len)
         and originIr >= 0 and originIr < (typed -> len)
         -> unless { BorrowedTextOriginFact { status: 3, usesOrigin: false, placeIr: -1 } -> return }
@@ -2307,7 +2330,7 @@ borrowedTextPlaceUsesOrigin typed: ref [typedIr.TypedIrNode; ~], valuePlaceIr: I
 }
 
 # Selected-call loan registration and recursive values share parameter policy.
-borrowedTextCallArgumentOrigin typed: ref [typedIr.TypedIrNode; ~], prepared: ref semanticContext.SemanticSnapshot, types: ref [typeIds.SemanticType; ~], querySiteIr: Int, storeSites: ref [Int; ~], returnControls: ref [Bool; ~], contracts: ref [BorrowedTextReturn; ~], callFunctionIndex: ref BorrowedTextCallFunctionIndex, viewTypes: ref [Bool; ~], parameterLoans: Bool, concrete: Bool, argumentIr: Int, originIr: Int, contract: BorrowedTextReturn, active: mut [Int; ~], depth: Int -> BorrowedTextOriginFact {
+borrowedTextCallArgumentOrigin typed: ref [typedIr.TypedIrNode; ~], prepared: ref semanticContext.SemanticSnapshot, types: ref [typeIds.SemanticType; ~], querySiteIr: Int, storeSites: ref BorrowedTextStoreIndex, returnControls: ref [Bool; ~], contracts: ref [BorrowedTextReturn; ~], callFunctionIndex: ref BorrowedTextCallFunctionIndex, viewTypes: ref [Bool; ~], parameterLoans: Bool, concrete: Bool, argumentIr: Int, originIr: Int, contract: BorrowedTextReturn, active: mut [Int; ~], depth: Int -> BorrowedTextOriginFact {
     contract.concreteParameter and not contract.transfersOwner
         -> if {
             typed -> borrowedTextConcreteOrigin(prepared, types, querySiteIr, storeSites, returnControls, contracts, callFunctionIndex, viewTypes, parameterLoans, argumentIr, originIr, active, depth) -> return
@@ -2315,12 +2338,12 @@ borrowedTextCallArgumentOrigin typed: ref [typedIr.TypedIrNode; ~], prepared: re
     typed -> borrowedTextValueOrigin(prepared, types, querySiteIr, storeSites, returnControls, contracts, callFunctionIndex, viewTypes, parameterLoans, concrete and not contract.transfersOwner, argumentIr, originIr, active, depth)
 }
 
-borrowedTextCallArgumentOriginFact typed: ref [typedIr.TypedIrNode; ~], prepared: ref semanticContext.SemanticSnapshot, types: ref [typeIds.SemanticType; ~], querySiteIr: Int, storeSites: ref [Int; ~], returnControls: ref [Bool; ~], contracts: ref [BorrowedTextReturn; ~], callFunctionIndex: ref BorrowedTextCallFunctionIndex, viewTypes: ref [Bool; ~], argumentIr: Int, originIr: Int, contract: BorrowedTextReturn -> BorrowedTextOriginFact {
+borrowedTextCallArgumentOriginFact typed: ref [typedIr.TypedIrNode; ~], prepared: ref semanticContext.SemanticSnapshot, types: ref [typeIds.SemanticType; ~], querySiteIr: Int, storeSites: ref BorrowedTextStoreIndex, returnControls: ref [Bool; ~], contracts: ref [BorrowedTextReturn; ~], callFunctionIndex: ref BorrowedTextCallFunctionIndex, viewTypes: ref [Bool; ~], argumentIr: Int, originIr: Int, contract: BorrowedTextReturn -> BorrowedTextOriginFact {
     [Int; ~] => active!
     typed -> borrowedTextCallArgumentOrigin(prepared, types, querySiteIr, storeSites, returnControls, contracts, callFunctionIndex, viewTypes, false, true, argumentIr, originIr, contract, active!, 0)
 }
 
-borrowedTextConcreteOrigin typed: ref [typedIr.TypedIrNode; ~], prepared: ref semanticContext.SemanticSnapshot, types: ref [typeIds.SemanticType; ~], querySiteIr: Int, storeSites: ref [Int; ~], returnControls: ref [Bool; ~], contracts: ref [BorrowedTextReturn; ~], callFunctionIndex: ref BorrowedTextCallFunctionIndex, viewTypes: ref [Bool; ~], parameterLoans: Bool, valueIr: Int, originIr: Int, active: mut [Int; ~], depth: Int -> BorrowedTextOriginFact {
+borrowedTextConcreteOrigin typed: ref [typedIr.TypedIrNode; ~], prepared: ref semanticContext.SemanticSnapshot, types: ref [typeIds.SemanticType; ~], querySiteIr: Int, storeSites: ref BorrowedTextStoreIndex, returnControls: ref [Bool; ~], contracts: ref [BorrowedTextReturn; ~], callFunctionIndex: ref BorrowedTextCallFunctionIndex, viewTypes: ref [Bool; ~], parameterLoans: Bool, valueIr: Int, originIr: Int, active: mut [Int; ~], depth: Int -> BorrowedTextOriginFact {
     valueIr < 0 or valueIr >= (typed -> len) -> if {
         BorrowedTextOriginFact { status: 3, usesOrigin: false, placeIr: -1 } -> return
     }
@@ -2419,12 +2442,13 @@ borrowedTextEachRoleCall prepared: ref semanticContext.SemanticSnapshot, typed: 
     -1
 }
 
-borrowedTextStoredArrayOrigin typed: ref [typedIr.TypedIrNode; ~], prepared: ref semanticContext.SemanticSnapshot, types: ref [typeIds.SemanticType; ~], querySiteIr: Int, storeSites: ref [Int; ~], returnControls: ref [Bool; ~], contracts: ref [BorrowedTextReturn; ~], callFunctionIndex: ref BorrowedTextCallFunctionIndex, viewTypes: ref [Bool; ~], parameterLoans: Bool, concrete: Bool, bindingIr: Int, originIr: Int, active: mut [Int; ~], depth: Int -> BorrowedTextOriginFact {
+borrowedTextStoredArrayOrigin typed: ref [typedIr.TypedIrNode; ~], prepared: ref semanticContext.SemanticSnapshot, types: ref [typeIds.SemanticType; ~], querySiteIr: Int, storeSites: ref BorrowedTextStoreIndex, returnControls: ref [Bool; ~], contracts: ref [BorrowedTextReturn; ~], callFunctionIndex: ref BorrowedTextCallFunctionIndex, viewTypes: ref [Bool; ~], parameterLoans: Bool, concrete: Bool, bindingIr: Int, originIr: Int, active: mut [Int; ~], depth: Int -> BorrowedTextOriginFact {
     BorrowedTextOriginFact { status: 1, usesOrigin: false, placeIr: -1 } => stored!
-    storeSites -> each storeIr {
+    storeSites.firstByBinding[bindingIr] => ordinal!
+    ordinal! >= 0 -> while {
+        storeSites.sites[ordinal!] => storeIr
         typed[storeIr] => store
-        (typed -> resolvedPlaceRootBinding(store.operand0)) == bindingIr
-            and (prepared -> borrowedTextStoreVisible(typed, returnControls, storeIr, querySiteIr, callFunctionIndex.irIndex.directExits))
+        prepared -> borrowedTextStoreVisible(typed, returnControls, storeIr, querySiteIr, callFunctionIndex.irIndex.directExits)
             -> if {
                 # Re-query the payload at its evaluation boundary. A header-dependent
                 # each/name payload is never frozen to a first-iteration origin set.
@@ -2433,6 +2457,7 @@ borrowedTextStoredArrayOrigin typed: ref [typedIr.TypedIrNode; ~], prepared: ref
                 typed -> borrowedTextValueOrigin(prepared, types, storeIr, storeSites, returnControls, contracts, callFunctionIndex, viewTypes, parameterLoans, false, store.operand1, originIr, active, depth) => payload
                 stored! -> mergeBorrowedTextOrigin(payload, typed) => stored!
             }
+        storeSites.nextBySite[ordinal!] => ordinal!
     }
     stored!
 }
@@ -2496,7 +2521,7 @@ borrowedTextInterpolationArgument prepared: ref semanticContext.SemanticSnapshot
     -1
 }
 
-borrowedTextInterpolationOrigin typed: ref [typedIr.TypedIrNode; ~], prepared: ref semanticContext.SemanticSnapshot, types: ref [typeIds.SemanticType; ~], literalIr: Int, querySiteIr: Int, storeSites: ref [Int; ~], returnControls: ref [Bool; ~], contracts: ref [BorrowedTextReturn; ~], callFunctionIndex: ref BorrowedTextCallFunctionIndex, viewTypes: ref [Bool; ~], parameterLoans: Bool, concrete: Bool, nodeIndex: Int, originIr: Int, active: mut [Int; ~], depth: Int, interpolationDepth: Int -> BorrowedTextOriginFact {
+borrowedTextInterpolationOrigin typed: ref [typedIr.TypedIrNode; ~], prepared: ref semanticContext.SemanticSnapshot, types: ref [typeIds.SemanticType; ~], literalIr: Int, querySiteIr: Int, storeSites: ref BorrowedTextStoreIndex, returnControls: ref [Bool; ~], contracts: ref [BorrowedTextReturn; ~], callFunctionIndex: ref BorrowedTextCallFunctionIndex, viewTypes: ref [Bool; ~], parameterLoans: Bool, concrete: Bool, nodeIndex: Int, originIr: Int, active: mut [Int; ~], depth: Int, interpolationDepth: Int -> BorrowedTextOriginFact {
     nodeIndex >= 0 and nodeIndex < (prepared.interpolations -> len)
         and interpolationDepth < (prepared.interpolations -> len)
         -> unless { BorrowedTextOriginFact { status: 3, usesOrigin: false, placeIr: -1 } -> return }
@@ -2567,7 +2592,7 @@ borrowedTextInterpolationOrigin typed: ref [typedIr.TypedIrNode; ~], prepared: r
     BorrowedTextOriginFact { status: 0, usesOrigin: false, placeIr: -1 }
 }
 
-borrowedTextValueOriginCore typed: ref [typedIr.TypedIrNode; ~], prepared: ref semanticContext.SemanticSnapshot, types: ref [typeIds.SemanticType; ~], querySiteIr: Int, storeSites: ref [Int; ~], returnControls: ref [Bool; ~], contracts: ref [BorrowedTextReturn; ~], callFunctionIndex: ref BorrowedTextCallFunctionIndex, viewTypes: ref [Bool; ~], parameterLoans: Bool, concrete: Bool, valueIr: Int, originIr: Int, active: mut [Int; ~], depth: Int -> BorrowedTextOriginFact {
+borrowedTextValueOriginCore typed: ref [typedIr.TypedIrNode; ~], prepared: ref semanticContext.SemanticSnapshot, types: ref [typeIds.SemanticType; ~], querySiteIr: Int, storeSites: ref BorrowedTextStoreIndex, returnControls: ref [Bool; ~], contracts: ref [BorrowedTextReturn; ~], callFunctionIndex: ref BorrowedTextCallFunctionIndex, viewTypes: ref [Bool; ~], parameterLoans: Bool, concrete: Bool, valueIr: Int, originIr: Int, active: mut [Int; ~], depth: Int -> BorrowedTextOriginFact {
     typed[valueIr] => value
     typed -> borrowedTextProcessArgumentIndex(value)
         -> if {
@@ -2838,22 +2863,22 @@ borrowedTextValueOriginCore typed: ref [typedIr.TypedIrNode; ~], prepared: ref s
     BorrowedTextOriginFact { status: 0, usesOrigin: false, placeIr: -1 }
 }
 
-borrowedTextValueOriginFact typed: ref [typedIr.TypedIrNode; ~], prepared: ref semanticContext.SemanticSnapshot, types: ref [typeIds.SemanticType; ~], querySiteIr: Int, storeSites: ref [Int; ~], returnControls: ref [Bool; ~], contracts: ref [BorrowedTextReturn; ~], callFunctionIndex: ref BorrowedTextCallFunctionIndex, viewTypes: ref [Bool; ~], concrete: Bool, valueIr: Int, originIr: Int -> BorrowedTextOriginFact {
+borrowedTextValueOriginFact typed: ref [typedIr.TypedIrNode; ~], prepared: ref semanticContext.SemanticSnapshot, types: ref [typeIds.SemanticType; ~], querySiteIr: Int, storeSites: ref BorrowedTextStoreIndex, returnControls: ref [Bool; ~], contracts: ref [BorrowedTextReturn; ~], callFunctionIndex: ref BorrowedTextCallFunctionIndex, viewTypes: ref [Bool; ~], concrete: Bool, valueIr: Int, originIr: Int -> BorrowedTextOriginFact {
     [Int; ~] => active!
     typed -> borrowedTextValueOrigin(prepared, types, querySiteIr, storeSites, returnControls, contracts, callFunctionIndex, viewTypes, true, concrete, valueIr, originIr, active!, 0)
 }
 
-borrowedTextReturnOriginFact typed: ref [typedIr.TypedIrNode; ~], prepared: ref semanticContext.SemanticSnapshot, types: ref [typeIds.SemanticType; ~], querySiteIr: Int, storeSites: ref [Int; ~], returnControls: ref [Bool; ~], contracts: ref [BorrowedTextReturn; ~], callFunctionIndex: ref BorrowedTextCallFunctionIndex, viewTypes: ref [Bool; ~], valueIr: Int, originIr: Int -> BorrowedTextOriginFact {
+borrowedTextReturnOriginFact typed: ref [typedIr.TypedIrNode; ~], prepared: ref semanticContext.SemanticSnapshot, types: ref [typeIds.SemanticType; ~], querySiteIr: Int, storeSites: ref BorrowedTextStoreIndex, returnControls: ref [Bool; ~], contracts: ref [BorrowedTextReturn; ~], callFunctionIndex: ref BorrowedTextCallFunctionIndex, viewTypes: ref [Bool; ~], valueIr: Int, originIr: Int -> BorrowedTextOriginFact {
     [Int; ~] => active!
     typed -> borrowedTextValueOrigin(prepared, types, querySiteIr, storeSites, returnControls, contracts, callFunctionIndex, viewTypes, false, false, valueIr, originIr, active!, 0)
 }
 
-borrowedTextValueUsesOrigin typed: ref [typedIr.TypedIrNode; ~], prepared: ref semanticContext.SemanticSnapshot, types: ref [typeIds.SemanticType; ~], querySiteIr: Int, storeSites: ref [Int; ~], returnControls: ref [Bool; ~], contracts: ref [BorrowedTextReturn; ~], callFunctionIndex: ref BorrowedTextCallFunctionIndex, viewTypes: ref [Bool; ~], valueIr: Int, originIr: Int -> Bool {
+borrowedTextValueUsesOrigin typed: ref [typedIr.TypedIrNode; ~], prepared: ref semanticContext.SemanticSnapshot, types: ref [typeIds.SemanticType; ~], querySiteIr: Int, storeSites: ref BorrowedTextStoreIndex, returnControls: ref [Bool; ~], contracts: ref [BorrowedTextReturn; ~], callFunctionIndex: ref BorrowedTextCallFunctionIndex, viewTypes: ref [Bool; ~], valueIr: Int, originIr: Int -> Bool {
     typed -> borrowedTextValueOriginFact(prepared, types, querySiteIr, storeSites, returnControls, contracts, callFunctionIndex, viewTypes, false, valueIr, originIr) => fact
     fact.status == 2 and fact.usesOrigin
 }
 
-borrowedTextValueUsesConcreteOrigin typed: ref [typedIr.TypedIrNode; ~], prepared: ref semanticContext.SemanticSnapshot, types: ref [typeIds.SemanticType; ~], querySiteIr: Int, storeSites: ref [Int; ~], returnControls: ref [Bool; ~], contracts: ref [BorrowedTextReturn; ~], callFunctionIndex: ref BorrowedTextCallFunctionIndex, viewTypes: ref [Bool; ~], valueIr: Int, originIr: Int -> Bool {
+borrowedTextValueUsesConcreteOrigin typed: ref [typedIr.TypedIrNode; ~], prepared: ref semanticContext.SemanticSnapshot, types: ref [typeIds.SemanticType; ~], querySiteIr: Int, storeSites: ref BorrowedTextStoreIndex, returnControls: ref [Bool; ~], contracts: ref [BorrowedTextReturn; ~], callFunctionIndex: ref BorrowedTextCallFunctionIndex, viewTypes: ref [Bool; ~], valueIr: Int, originIr: Int -> Bool {
     typed -> borrowedTextValueOriginFact(prepared, types, querySiteIr, storeSites, returnControls, contracts, callFunctionIndex, viewTypes, true, valueIr, originIr) => fact
     fact.status == 2 and fact.usesOrigin
 }
@@ -6580,6 +6605,20 @@ analyzeResolvedLoweredContextWithReturnSites prepared: ref semanticContext.Seman
             }
         directOwnedCopyIndex! + 1 => directOwnedCopyIndex!
     }
+    # Retention is a same-source, same-symbol question. Index the complete
+    # move list, including projections, before checking live alternatives.
+    {UInt64: Int; 16~} => firstMoveByIdentity!
+    [Int; ~] => nextMoveByIdentity!
+    moves! -> each moved { nextMoveByIdentity! -> push(-1) }
+    Int(moves! -> len) - 1 => indexedAlternativeMove!
+    indexedAlternativeMove! >= 0 -> while {
+        moves![indexedAlternativeMove!] => moved
+        moved.sourceModule -> typedIr.sourceLocalIdentity(moved.symbol) => identity
+        firstMoveByIdentity! -> putIfAbsent(identity, -1) => seeded
+        firstMoveByIdentity![identity] => nextMoveByIdentity![indexedAlternativeMove!]
+        indexedAlternativeMove! => firstMoveByIdentity![identity]
+        indexedAlternativeMove! - 1 => indexedAlternativeMove!
+    }
     # A terminating alternative has no ownership state at the continuation.
     # Compare only live alternatives, using the same Typed IR termination table
     # that seals control values, and reject a retained path beside a moved path.
@@ -6599,6 +6638,7 @@ analyzeResolvedLoweredContextWithReturnSites prepared: ref semanticContext.Seman
             and alternativeMove.bindingIr < (typed -> len)
             and (prepared -> semanticTypeContainsOwnedStorageCached(types, fields, ownedStorageByType!, typed[alternativeMove.bindingIr].typeId))
             -> if {
+                alternativeMove.sourceModule -> typedIr.sourceLocalIdentity(alternativeMove.symbol) => alternativeIdentity
                 alternativeMove.regionIr => movingAlternative!
                 false => mixedAlternativePath!
                 -1 => reportedAlternativeControl!
@@ -6660,8 +6700,8 @@ analyzeResolvedLoweredContextWithReturnSites prepared: ref semanticContext.Seman
                                                     not terminatingControls[retainingAlternativeRegion]
                                                         -> if {
                                                             retainingAlternativeRegion -> regionTransfersBindingResult(alternativeMove) => retainingAlternativeMoves!
-                                                            0 => retainingMoveSearch!
-                                                            retainingMoveSearch! < (moves! -> len) and not retainingAlternativeMoves!
+                                                            firstMoveByIdentity![alternativeIdentity] => retainingMoveSearch!
+                                                            retainingMoveSearch! >= 0 and not retainingAlternativeMoves!
                                                                 -> while {
                                                                     moves![retainingMoveSearch!] => retainingMove
                                                                     retainingMove.sourceModule == alternativeMove.sourceModule
@@ -6671,7 +6711,7 @@ analyzeResolvedLoweredContextWithReturnSites prepared: ref semanticContext.Seman
                                                                         and not terminatingControls[retainingMove.regionIr]
                                                                         and (retainingMove.siteIr -> nodeBelongsTo(retainingAlternativeRegion))
                                                                         -> if { true => retainingAlternativeMoves! }
-                                                                    retainingMoveSearch! + 1 => retainingMoveSearch!
+                                                                    nextMoveByIdentity![retainingMoveSearch!] => retainingMoveSearch!
                                                                 }
                                                             not retainingAlternativeMoves!
                                                                 -> if { true => retainingAlternativeContinues! }
@@ -8526,7 +8566,7 @@ analyzeResolvedLoweredContextWithReturnSites prepared: ref semanticContext.Seman
     # receiver definition. Its payload is queried at the commit's pre-state.
     # Visibility is checked again at each mutation; future stores do not expire
     # or introduce a loan in an earlier evaluation.
-    borrowedStoreSites -> each storedBorrowSiteIr {
+    borrowedStoreSites.sites -> each storedBorrowSiteIr {
         typed[storedBorrowSiteIr] => storedBorrowSite
         typed -> resolvedPlaceRootBinding(storedBorrowSite.operand0) => storedBorrowReceiver
         storedBorrowReceiver >= 0 -> if {
@@ -8897,7 +8937,7 @@ analyzeResolvedLoweredContextWithReturnSites prepared: ref semanticContext.Seman
                                             }
                                         not borrowedViewUsedAfterMove! -> if {
                                             false => borrowedCarrierHasAppend!
-                                            borrowedStoreSites -> each borrowedAppendIr {
+                                            borrowedStoreSites.sites -> each borrowedAppendIr {
                                                 (typed -> resolvedPlaceRootBinding(typed[borrowedAppendIr].operand0)) == activeBorrowBindingIr
                                                     -> if { true => borrowedCarrierHasAppend! }
                                             }
