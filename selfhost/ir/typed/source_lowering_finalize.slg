@@ -65,6 +65,18 @@ siblingParentSlot parent: Int, expressionStart: Int -> Int {
     parent < expressionStart -> if { 0 } else { parent - expressionStart + 1 }
 }
 
+# Adjacent pairs certify the whole parent chain only when every pair
+# uses the same strict order. Mixed literal arrays need the full comparison.
+orderedSiblingPair nodes: ref [TypedIrNode; ~], prepared: ref semanticContext.SemanticSnapshot, astStart: Int, earlier: Int, later: Int -> Bool {
+    nodes[earlier] => left
+    nodes[later] => right
+    left.parent != right.parent -> if { false -> return }
+    left.parent >= 0 and (nodes[left.parent].kind == 14 or nodes[left.parent].kind == 16)
+        and (left.kind == 3 or right.kind == 3)
+        -> if { left.kind == 3 and right.kind == 3 and left.astNode < right.astNode -> return }
+    prepared.package.nodes[astStart + left.astNode].start < prepared.package.nodes[astStart + right.astNode].start
+}
+
 sealSourceOrderedSiblingLinks nodes: mut [TypedIrNode; ~], prepared: ref semanticContext.SemanticSnapshot, sourceIndex: Int, expressionStart: Int, expressionEnd: Int -> Unit {
     prepared.package.ranges[sourceIndex] => sourceRange
     # Parent membership is stable while sibling links are sealed. Keep each
@@ -72,12 +84,20 @@ sealSourceOrderedSiblingLinks nodes: mut [TypedIrNode; ~], prepared: ref semanti
     [Int; ~] => siblingHeadByParent!
     [Int; ~] => siblingCandidateNext!
     [Bool; ~] => preservedTapArgument!
+    [Bool; ~] => orderedByParent!
+    expressionEnd - expressionStart => count
+    siblingHeadByParent! -> reserve(count + 1)
+    siblingCandidateNext! -> reserve(count)
+    preservedTapArgument! -> reserve(count)
+    orderedByParent! -> reserve(count + 1)
     siblingHeadByParent! -> push(-1)
+    orderedByParent! -> push(true)
     expressionStart => siblingIndexSeed!
     siblingIndexSeed! < expressionEnd -> while {
         siblingHeadByParent! -> push(-1)
         siblingCandidateNext! -> push(-1)
         preservedTapArgument! -> push(false)
+        orderedByParent! -> push(true)
         siblingIndexSeed! + 1 => siblingIndexSeed!
     }
     expressionEnd - 1 => siblingIndexBuild!
@@ -85,7 +105,11 @@ sealSourceOrderedSiblingLinks nodes: mut [TypedIrNode; ~], prepared: ref semanti
         -> while {
             nodes[siblingIndexBuild!] => indexedSibling
             indexedSibling.parent -> siblingParentSlot(expressionStart) => indexedSiblingParent
-            siblingHeadByParent![indexedSiblingParent] => siblingCandidateNext![siblingIndexBuild! - expressionStart]
+            siblingHeadByParent![indexedSiblingParent] => later
+            later >= 0 and orderedByParent![indexedSiblingParent]
+                and not (nodes -> orderedSiblingPair(prepared, sourceRange.astStart, siblingIndexBuild!, later))
+                -> if { false => orderedByParent![indexedSiblingParent] }
+            later => siblingCandidateNext![siblingIndexBuild! - expressionStart]
             siblingIndexBuild! => siblingHeadByParent![indexedSiblingParent]
             indexedSibling.kind == 6
                 and indexedSibling.parent >= 0
@@ -98,35 +122,39 @@ sealSourceOrderedSiblingLinks nodes: mut [TypedIrNode; ~], prepared: ref semanti
     expressionStart => siblingIr!
     siblingIr! < expressionEnd -> while {
         nodes[siblingIr!] => sibling!
-        preservedTapArgument![siblingIr! - expressionStart] => preserveTapArgumentLink
-        -1 => nextSibling!
-        UIntSize(0) => nextSiblingStart!
         sibling!.parent -> siblingParentSlot(expressionStart) => parentSlot
-        siblingHeadByParent![parentSlot] => siblingSearch!
-        siblingSearch! >= 0 -> while {
-            nodes[siblingSearch!] => siblingCandidate
-            sibling!.parent >= 0
-                and (nodes[sibling!.parent].kind == 14 or nodes[sibling!.parent].kind == 16)
-                and siblingCandidate.kind == 3 and sibling!.kind == 3 => numericLiteralOrder
-            siblingCandidate.parent == sibling!.parent
-                and ((numericLiteralOrder and siblingCandidate.astNode > sibling!.astNode)
-                or (not numericLiteralOrder and prepared.package.nodes[sourceRange.astStart + siblingCandidate.astNode].start > prepared.package.nodes[sourceRange.astStart + sibling!.astNode].start))
-                -> if {
-                    prepared.package.nodes[sourceRange.astStart + siblingCandidate.astNode].start => siblingCandidateStart
-                    nextSibling! < 0
-                        or (numericLiteralOrder and nodes[nextSibling!].kind == 3 and siblingCandidate.astNode < nodes[nextSibling!].astNode)
-                        or ((not numericLiteralOrder or nodes[nextSibling!].kind != 3) and siblingCandidateStart < nextSiblingStart!)
-                        -> if {
-                            siblingSearch! => nextSibling!
-                            siblingCandidateStart => nextSiblingStart!
-                        }
+        preservedTapArgument![siblingIr! - expressionStart]
+            -> unless {
+                orderedByParent![parentSlot] -> if {
+                    siblingCandidateNext![siblingIr! - expressionStart] => sibling!.nextOperand
+                } else {
+                    -1 => nextSibling!
+                    UIntSize(0) => nextSiblingStart!
+                    siblingHeadByParent![parentSlot] => siblingSearch!
+                    siblingSearch! >= 0 -> while {
+                        nodes[siblingSearch!] => siblingCandidate
+                        sibling!.parent >= 0
+                            and (nodes[sibling!.parent].kind == 14 or nodes[sibling!.parent].kind == 16)
+                            and siblingCandidate.kind == 3 and sibling!.kind == 3 => numericLiteralOrder
+                        siblingCandidate.parent == sibling!.parent
+                            and ((numericLiteralOrder and siblingCandidate.astNode > sibling!.astNode)
+                            or (not numericLiteralOrder and prepared.package.nodes[sourceRange.astStart + siblingCandidate.astNode].start > prepared.package.nodes[sourceRange.astStart + sibling!.astNode].start))
+                            -> if {
+                                prepared.package.nodes[sourceRange.astStart + siblingCandidate.astNode].start => siblingCandidateStart
+                                nextSibling! < 0
+                                    or (numericLiteralOrder and nodes[nextSibling!].kind == 3 and siblingCandidate.astNode < nodes[nextSibling!].astNode)
+                                    or ((not numericLiteralOrder or nodes[nextSibling!].kind != 3) and siblingCandidateStart < nextSiblingStart!)
+                                    -> if {
+                                        siblingSearch! => nextSibling!
+                                        siblingCandidateStart => nextSiblingStart!
+                                    }
+                            }
+                        siblingCandidateNext![siblingSearch! - expressionStart] => siblingSearch!
+                    }
+                    nextSibling! => sibling!.nextOperand
                 }
-            siblingCandidateNext![siblingSearch! - expressionStart] => siblingSearch!
-        }
-        preserveTapArgumentLink -> unless {
-            nextSibling! => sibling!.nextOperand
-        }
-        sibling! => nodes[siblingIr!]
+                sibling! => nodes[siblingIr!]
+            }
         siblingIr! + 1 => siblingIr!
     }
 }
