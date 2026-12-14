@@ -40,15 +40,44 @@ def linked(reference):
     return read(reference_path(reference))
 
 
-def pins(values, binary=None, cleanup=None):
+def pins(values):
     require(isinstance(values, dict) and bool(values), "INPUTS_MISSING")
     for name, expected in values.items():
-        if binary and (ROOT / name).resolve() == (ROOT / binary["path"]).resolve():
-            require(expected == binary["sha256"], "EXECUTABLE_CHANGED")
+        # The phase authority hashes both live files and sealed originals.
+        authority.phase_input_file(ROOT, name, expected)
+
+
+class PhaseInputs:
+    """Check each shared file on first use and again before accepting one phase."""
+
+    def __init__(self, values):
+        pins(values)
+        self._checked = values.copy()
+
+    def check(self, values, binary=None, cleanup=None):
+        require(isinstance(values, dict) and bool(values), "INPUTS_MISSING")
+        product = None
+        if binary is not None:
+            # Executables belong to a single case. Always validate their own
+            # bytes or cleanup receipt, even when two cases use the same path.
+            product = binary["path"]
+            if product not in values:
+                path = (ROOT / product).resolve()
+                product = next((k for k in values if (ROOT / k).resolve() == path), None)
+            require(product is not None and values[product] == binary["sha256"], "EXECUTABLE_CHANGED")
             authority.validate_fixture_binary(ROOT, binary, cleanup)
-        else:
-            require(authority.file_hash(authority.phase_input_file(ROOT, name, expected)) == expected,
-                    "INPUT_CHANGED: " + name)
+        for name, expected in values.items():
+            if name == product:
+                continue
+            if name in self._checked:
+                require(self._checked[name] == expected, "INPUT_CHANGED: " + name)
+            else:
+                # Stage-specific tools may be absent from the phase manifest.
+                pins({name: expected})
+                self._checked[name] = expected
+
+    def recheck(self):
+        pins(self._checked)
 
 
 def archive_locations():
@@ -150,7 +179,7 @@ def verify(context, record_path):
             == record_inputs, "INPUT_SCOPE")
     require(proof["compilerRuntimeHashesStart"] == proof["compilerRuntimeHashesEnd"]
             == context["CompilerRuntimeHashes"], "RUNTIME_SCOPE")
-    pins(record_inputs)
+    phase_inputs = PhaseInputs(record_inputs)
     compiler_runtime_pins(context["CompilerRuntimeHashes"], context["CompilerBinary"])
     binaries = {side: contract["compilerBinaries"][side]}
     require(proof["compilerBinaries"] == binaries, "COMPILER")
@@ -207,7 +236,7 @@ def verify(context, record_path):
                     and all(inputs.get(k) == v for k, v in context["InputHashes"].items())
                     and outcome["compilerRuntimeHashesStart"] == outcome["compilerRuntimeHashesEnd"]
                     == context["CompilerRuntimeHashes"], "OUTCOME_INPUTS")
-            pins(inputs, compiled if stage == "run" else None, outcome.get("artifactCleanupEvidence"))
+            phase_inputs.check(inputs, compiled if stage == "run" else None, outcome.get("artifactCleanupEvidence"))
             if stage == "compile":
                 compiler = str(local(binaries[side]["path"]))
                 offset = 1 if compiler.lower().endswith(".dll") else 0
@@ -236,6 +265,7 @@ def verify(context, record_path):
                         and Path(cmd[-1]).resolve() == Path(str(local(stages[stage]["path"]))
                             [:-len(".grammar.json")] + ".generated.slg").resolve()
                         and "outputBinary" not in outcome and "executableBinary" not in outcome, "GRAMMAR_COMMAND")
+    phase_inputs.recheck()
     return {"status": "verified-read-only", "side": side, "completed": count, "total": count,
             "wholeFixtures": 405, "record": str(record_path), "recordSha256": authority.file_hash(record_path)}
 

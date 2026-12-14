@@ -54,6 +54,79 @@ class OracleTests(unittest.TestCase):
                 self.assertEqual(reader.reference_path(reference), code.resolve())
 
 
+class PhaseInputTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name).resolve()
+        location = patch.object(reader, "ROOT", self.root)
+        location.start()
+        self.addCleanup(location.stop)
+        self.main = self.write("source.slg", b"main {}")
+        self.tool = self.write("stage.exe", b"tool")
+
+    def write(self, name, data):
+        path = self.root / name
+        path.write_bytes(data)
+        return {name: reader.authority.file_hash(path)}
+
+    def test_shared_inputs_and_additional_tools_are_hashed_at_both_boundaries(self):
+        with patch.object(reader.authority, "file_hash", wraps=reader.authority.file_hash) as digest:
+            inputs = reader.PhaseInputs(self.main)
+            for _ in range(31):
+                inputs.check(self.main | self.tool)
+            inputs.recheck()
+            self.assertEqual(digest.call_count, 4)
+
+    def test_conflicting_digest_and_an_unverified_stage_tool_are_rejected(self):
+        inputs = reader.PhaseInputs(self.main)
+        with self.assertRaisesRegex(ValueError, "INPUT_CHANGED"):
+            inputs.check({"source.slg": "F" * 64})
+        with self.assertRaisesRegex(reader.authority.PhaseClosureError, "case execution input changed"):
+            inputs.check(self.main | {"stage.exe": "F" * 64})
+
+    def test_end_check_rereads_bytes_even_after_equal_length_change(self):
+        inputs = reader.PhaseInputs(self.main)
+        inputs.check(self.main | self.tool)
+        (self.root / "stage.exe").write_bytes(b"edit")
+        with self.assertRaisesRegex(reader.authority.PhaseClosureError, "case execution input changed"):
+            inputs.recheck()
+
+    def test_executable_has_to_be_present_and_revalidated_for_each_run(self):
+        product = self.write("program.exe", b"product")
+        binary = dict(path="program.exe", sha256=product["program.exe"])
+        inputs = reader.PhaseInputs(self.main)
+        for values in (self.main, self.main | {"program.exe": "F" * 64}):
+            with self.assertRaisesRegex(ValueError, "EXECUTABLE_CHANGED"):
+                inputs.check(values, binary)
+        inputs.check(self.main | {str(self.root / "program.exe"): binary["sha256"]}, binary)
+        inputs.check(self.main | product, binary)
+        (self.root / "program.exe").write_bytes(b"changed")
+        with self.assertRaises(reader.authority.PhaseClosureError):
+            inputs.check(self.main | product, binary)
+
+    def test_new_phase_does_not_trust_a_previous_success(self):
+        reader.PhaseInputs(self.main).recheck()
+        (self.root / "source.slg").write_bytes(b"changed")
+        with self.assertRaisesRegex(reader.authority.PhaseClosureError, "case execution input changed"):
+            reader.PhaseInputs(self.main)
+
+    def test_absent_program_needs_its_own_cleanup_evidence(self):
+        inputs = reader.PhaseInputs(self.main)
+        product = self.write("program.exe", b"product")
+        binary = dict(path="program.exe", sha256=product["program.exe"])
+        inputs.check(self.main | product, binary)
+        (self.root / "program.exe").unlink()
+        with self.assertRaisesRegex(reader.authority.PhaseClosureError, "missing fixture binary cleanup"):
+            inputs.check(self.main | product, binary)
+
+    def test_verified_outcome_does_not_waive_a_later_tool_hash(self):
+        inputs = reader.PhaseInputs(self.main)
+        inputs.check(self.main | self.tool)
+        with self.assertRaisesRegex(ValueError, "INPUT_CHANGED"):
+            inputs.check(self.main | {"stage.exe": "F" * 64})
+
+
 class CompilerRuntimeTests(unittest.TestCase):
     def test_native_empty_sidecars_still_require_actual_executable_hash(self):
         with tempfile.TemporaryDirectory() as directory:
