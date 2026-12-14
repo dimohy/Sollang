@@ -3140,7 +3140,7 @@ emitSemanticDropHelpers active: [Int; ~], context: ref emitterContext.EmitContex
                     "  %capacity = extractvalue %sollang.int_dictionary %value, 2" -> println
                     dropType.first -> dictionaryEntryLayoutForTypeIds(dropType.second, 0, 0, context, state) => dropEntryLayout
                     "dict" -> emitGrowableDictionaryPointers("%dict_storage", "%capacity", dropEntryLayout)
-                    (dropType.first >= 0 and context.typeTraits[dropType.first] % 2 == 1) or (dropType.second >= 0 and context.typeTraits[dropType.second] % 2 == 1)
+                    (dropType.first >= 0 and context.typeTraits[dropType.first] % 2 == 1) or (dropType.second -> storedValueNeedsDrop(context, state))
                         -> if {
                             "  br label %loop" -> println
                             "loop:" -> println
@@ -3166,18 +3166,16 @@ emitSemanticDropHelpers active: [Int; ~], context: ref emitterContext.EmitContex
                                     dropType.first -> writeSemanticTypeId(context, state)
                                     " %key)" -> println
                                 }
-                            dropType.second >= 0 and context.typeTraits[dropType.second] % 2 == 1
+                            dropType.second -> storedValueNeedsDrop(context, state)
                                 -> if {
                                     "  %value_slot = getelementptr " -> print
                                     dropEntryLayout -> writeDictionaryEntryStorageType
                                     ", ptr %dict_values, i64 %index" -> println
                                     "  %item_value = load " -> print
-                                    dropType.second -> writeSemanticTypeId(context, state)
+                                    dropType.second -> writeAggregateFieldTypeId(context, state)
                                     ", ptr %value_slot, align " -> print
-                                    context.typeAligns[dropType.second] -> writeDecimalLine
-                                    "  call void @sollang_drop_t$(dropType.second)(" -> print
-                                    dropType.second -> writeSemanticTypeId(context, state)
-                                    " %item_value)" -> println
+                                    dropType.second -> runtimeAggregateStorageAlignment(context) -> writeDecimalLine
+                                    dropType.second -> emitStoredValueDrop("item_value", context, state)
                                 }
                             "  br label %continue" -> println
                             "continue:" -> println

@@ -31,14 +31,12 @@ emitDictionaryLiteralReplacement request: DictionaryLiteralReplacement, context:
             request.keyTypeId -> writeSemanticTypeId(context, state)
             " $(request.incomingKey))" -> println
         }
-    request.valueTypeId -> semanticTypeOwns(context, state)
+    request.valueTypeId -> storedValueNeedsDrop(context, state)
         -> if {
             "  %$(request.prefix)_previous_value = load " -> print
             request.valueTypeId -> writeAggregateFieldTypeId(context, state)
             ", ptr $(request.previousValuePointer), align $(request.valueAlign)" -> println
-            "  call void @sollang_drop_t$(request.valueTypeId)(" -> print
-            request.valueTypeId -> writeAggregateFieldTypeId(context, state)
-            " %$(request.prefix)_previous_value)" -> println
+            request.valueTypeId -> emitStoredValueDrop("$(request.prefix)_previous_value", context, state)
         }
     "  br label %$(request.prefix)_key_done" -> println
     "$(request.prefix)_key_insert:" -> println
@@ -146,7 +144,7 @@ emitDictionaryLiteralSlot request: DictionaryLiteralSlotRequest, context: ref em
     "%$(prefix)_find_found" -> materialize(existsStorage!) => exists
     Arena(0) => previousValueStorage!
     "%$(prefix)_previous_value_ptr" -> materialize(previousValueStorage!) => previousValuePointer
-    request.valueTypeId >= 0 -> if { context.typeAligns[request.valueTypeId] } else {
+    request.valueTypeId >= 0 -> if { request.valueTypeId -> runtimeAggregateStorageAlignment(context) } else {
         request.valueSymbol -> legacyStorageAlign(context, state)
     } => valueAlign
     DictionaryLiteralReplacement {

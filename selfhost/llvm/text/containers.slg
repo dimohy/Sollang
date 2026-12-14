@@ -2448,9 +2448,9 @@ emitDictionaryRehashEntries prefix: Text, entryLayout: DictionaryEntryLayout, ke
     entryLayout -> writeDictionaryEntryStorageType
     ", ptr %$(prefix)_old_values, i64 %$(prefix)_rehash_index" -> println
     "  %$(prefix)_rehash_value = load " -> print
-    valueTypeId >= 0 -> if { valueTypeId -> writeSemanticTypeId(context, state) } else { valueSymbol -> llvmType(context, state) -> print }
+    valueTypeId >= 0 -> if { valueTypeId -> writeAggregateFieldTypeId(context, state) } else { valueSymbol -> llvmType(context, state) -> print }
     ", ptr %$(prefix)_rehash_value_ptr, align " -> print
-    valueTypeId >= 0 -> if { context.typeAligns[valueTypeId] -> writeDecimalLine } else { valueSymbol -> legacyStorageAlign(context, state) -> writeDecimalLine }
+    valueTypeId >= 0 -> if { valueTypeId -> runtimeAggregateStorageAlignment(context) -> writeDecimalLine } else { valueSymbol -> legacyStorageAlign(context, state) -> writeDecimalLine }
     keyIsText -> if {
         "  %$(prefix)_rehash_hash = call i64 @sollang_dictionary_hash_text(%sollang.text %$(prefix)_rehash_key)" -> println
     } else {
@@ -2527,9 +2527,9 @@ emitDictionaryRehashEntries prefix: Text, entryLayout: DictionaryEntryLayout, ke
     entryLayout -> writeDictionaryEntryStorageType
     ", ptr %$(prefix)_values, i64 %$(prefix)_rehash_slot" -> println
     "  store " -> print
-    valueTypeId >= 0 -> if { valueTypeId -> writeSemanticTypeId(context, state) } else { valueSymbol -> llvmType(context, state) -> print }
+    valueTypeId >= 0 -> if { valueTypeId -> writeAggregateFieldTypeId(context, state) } else { valueSymbol -> llvmType(context, state) -> print }
     " %$(prefix)_rehash_value, ptr %$(prefix)_rehash_new_value_ptr, align " -> print
-    valueTypeId >= 0 -> if { context.typeAligns[valueTypeId] -> writeDecimalLine } else { valueSymbol -> legacyStorageAlign(context, state) -> writeDecimalLine }
+    valueTypeId >= 0 -> if { valueTypeId -> runtimeAggregateStorageAlignment(context) -> writeDecimalLine } else { valueSymbol -> legacyStorageAlign(context, state) -> writeDecimalLine }
     "$(prefix)_rehash_store_control" -> emitDictionaryControlStore("%$(prefix)_controls", "%$(prefix)_rehash_slot", "%$(prefix)_rehash_h2", "%$(prefix)_capacity")
     "  br label %$(prefix)_rehash_advance" -> println
     "$(prefix)_rehash_advance:" -> println
@@ -2563,7 +2563,6 @@ emitDictionaryPut request: WhileValueRequest, context: ref emitterContext.EmitCo
     context.ir[putKeyIndex] => putKey
     putKey.nextOperand => putValueIndex
     putValueIndex >= 0 -> if {
-        context.ir[putValueIndex] => putValue
         putNode.operand0 -> mutableStorageRoot(context, state) => putRoot
         putNode.operand0 -> mutableBorrowParameterOrdinal(request.ownerIndex, context, state) => putBorrow
         putSource -> isDictionaryType -> if {
@@ -2580,11 +2579,8 @@ emitDictionaryPut request: WhileValueRequest, context: ref emitterContext.EmitCo
                 putDictionaryType.kind == 13 -> if { true => putBounded! }
             }
             -1 => putKeyStorageSize!
-            -1 => putValueStorageSize!
             putKeyTypeId! >= 0 -> if { context.typeSizes[putKeyTypeId!] => putKeyStorageSize! }
-            putValueTypeId! >= 0 -> if { context.typeSizes[putValueTypeId!] => putValueStorageSize! }
             putKeyStorageSize! < 0 -> if { putSource.typeModule -> storageSize(context, state) => putKeyStorageSize! }
-            putValueStorageSize! < 0 -> if { putSource.typeSymbol -> storageSize(context, state) => putValueStorageSize! }
             false => putKeyIsText!
             -1 => putHashMethod!
             -1 => putEqMethod!
@@ -2718,41 +2714,33 @@ emitDictionaryPut request: WhileValueRequest, context: ref emitterContext.EmitCo
                     ")" -> println
                 }
             putNode.opcode == -303 -> if {
-                putValueTypeId! >= 0 and (putValueTypeId! -> semanticTypeOwns(context, state))
+                putValueTypeId! -> storedValueNeedsDrop(context, state)
                     -> if {
-                        "  call void @sollang_drop_t$(putValueTypeId!)(" -> print
-                        putValueTypeId! -> writeSemanticTypeId(context, state)
+                        "  %put$(putIndex -> valueNameId(state))_rejected = freeze " -> print
+                        putValueTypeId! -> writeAggregateFieldTypeId(context, state)
                         " " -> print
-                        context.types[putValueTypeId!].kind == 12 -> if {
-                            putIndex -> writeDictionaryPutStoredValue(putValueIndex, request.ownerIndex, putValueTypeId!, context, state)
-                        } else {
-                            request.ownerIndex >= 0 and context.ir[request.ownerIndex].kind == 0
-                                and context.ir[request.ownerIndex].operand1 >= 0 and putValue.kind == 5
-                                and putValue.symbol == context.ir[context.ir[request.ownerIndex].operand1].symbol
-                                -> if { "%arg" -> print } else { "%v$(putValueIndex -> valueNameId(state))" -> print }
-                        }
-                        ")" -> println
+                        putIndex -> writeDictionaryPutStoredValue(putValueIndex, request.ownerIndex, putValueTypeId!, context, state)
+                        "" -> println
+                        putValueTypeId! -> emitStoredValueDrop("put$(putIndex -> valueNameId(state))_rejected", context, state)
                     }
             } else {
                 "  %put$(putIndex -> valueNameId(state))_update_in_place_ptr = getelementptr " -> print
                 putEntryLayout -> writeDictionaryEntryStorageType
                 ", ptr %put$(putIndex -> valueNameId(state))_old_values, i64 %put$(putIndex -> valueNameId(state))_lookup_slot" -> println
-                putValueTypeId! >= 0 and (putValueTypeId! -> semanticTypeOwns(context, state))
+                putValueTypeId! -> storedValueNeedsDrop(context, state)
                     -> if {
                         "  %put$(putIndex -> valueNameId(state))_update_previous = load " -> print
-                        putValueTypeId! -> writeSemanticTypeId(context, state)
+                        putValueTypeId! -> writeAggregateFieldTypeId(context, state)
                         ", ptr %put$(putIndex -> valueNameId(state))_update_in_place_ptr, align " -> print
-                        context.typeAligns[putValueTypeId!] -> writeDecimalLine
-                        "  call void @sollang_drop_t$(putValueTypeId!)(" -> print
-                        putValueTypeId! -> writeSemanticTypeId(context, state)
-                        " %put$(putIndex -> valueNameId(state))_update_previous)" -> println
+                        putValueTypeId! -> runtimeAggregateStorageAlignment(context) -> writeDecimalLine
+                        putValueTypeId! -> emitStoredValueDrop("put$(putIndex -> valueNameId(state))_update_previous", context, state)
                     }
                 "  store " -> print
-                putValueTypeId! >= 0 -> if { putValueTypeId! -> writeSemanticTypeId(context, state) } else { putSource.typeSymbol -> llvmType(context, state) -> print }
+                putValueTypeId! >= 0 -> if { putValueTypeId! -> writeAggregateFieldTypeId(context, state) } else { putSource.typeSymbol -> llvmType(context, state) -> print }
                 " " -> print
                 putIndex -> writeDictionaryPutStoredValue(putValueIndex, request.ownerIndex, putValueTypeId!, context, state)
                 ", ptr %put$(putIndex -> valueNameId(state))_update_in_place_ptr, align " -> print
-                putValueTypeId! >= 0 -> if { context.typeAligns[putValueTypeId!] -> writeDecimalLine } else { putSource.typeSymbol -> legacyStorageAlign(context, state) -> writeDecimalLine }
+                putValueTypeId! >= 0 -> if { putValueTypeId! -> runtimeAggregateStorageAlignment(context) -> writeDecimalLine } else { putSource.typeSymbol -> legacyStorageAlign(context, state) -> writeDecimalLine }
             }
             "  br label %put$(putIndex -> valueNameId(state))_complete" -> println
             "put$(putIndex -> valueNameId(state))_new_key:" -> println
@@ -2780,11 +2768,11 @@ emitDictionaryPut request: WhileValueRequest, context: ref emitterContext.EmitCo
             putEntryLayout -> writeDictionaryEntryStorageType
             ", ptr %put$(putIndex -> valueNameId(state))_old_values, i64 %put$(putIndex -> valueNameId(state))_new_key_slot" -> println
             "  store " -> print
-            putValueTypeId! >= 0 -> if { putValueTypeId! -> writeSemanticTypeId(context, state) } else { putSource.typeSymbol -> llvmType(context, state) -> print }
+            putValueTypeId! >= 0 -> if { putValueTypeId! -> writeAggregateFieldTypeId(context, state) } else { putSource.typeSymbol -> llvmType(context, state) -> print }
             " " -> print
             putIndex -> writeDictionaryPutStoredValue(putValueIndex, request.ownerIndex, putValueTypeId!, context, state)
             ", ptr %put$(putIndex -> valueNameId(state))_insert_in_place_value_ptr, align " -> print
-            putValueTypeId! >= 0 -> if { context.typeAligns[putValueTypeId!] -> writeDecimalLine } else { putSource.typeSymbol -> legacyStorageAlign(context, state) -> writeDecimalLine }
+            putValueTypeId! >= 0 -> if { putValueTypeId! -> runtimeAggregateStorageAlignment(context) -> writeDecimalLine } else { putSource.typeSymbol -> legacyStorageAlign(context, state) -> writeDecimalLine }
             "  %put$(putIndex -> valueNameId(state))_insert_in_place_control_ptr = getelementptr i8, ptr %put$(putIndex -> valueNameId(state))_old_controls, i64 %put$(putIndex -> valueNameId(state))_new_key_slot" -> println
             "put$(putIndex -> valueNameId(state))_insert_control" -> emitDictionaryControlStore("%put$(putIndex -> valueNameId(state))_old_controls", "%put$(putIndex -> valueNameId(state))_new_key_slot", "%put$(putIndex -> valueNameId(state))_h2", "%put$(putIndex -> valueNameId(state))_old_capacity")
             "  %put$(putIndex -> valueNameId(state))_in_place_result = insertvalue %sollang.int_dictionary " -> print
@@ -2854,11 +2842,11 @@ emitDictionaryPut request: WhileValueRequest, context: ref emitterContext.EmitCo
                 putEntryLayout -> writeDictionaryEntryStorageType
                 ", ptr %put$(putIndex -> valueNameId(state))_values, i64 %put$(putIndex -> valueNameId(state))_slot" -> println
                 "  store " -> print
-                putValueTypeId! >= 0 -> if { putValueTypeId! -> writeSemanticTypeId(context, state) } else { putSource.typeSymbol -> llvmType(context, state) -> print }
+                putValueTypeId! >= 0 -> if { putValueTypeId! -> writeAggregateFieldTypeId(context, state) } else { putSource.typeSymbol -> llvmType(context, state) -> print }
                 " " -> print
                 putIndex -> writeDictionaryPutStoredValue(putValueIndex, request.ownerIndex, putValueTypeId!, context, state)
                 ", ptr %put$(putIndex -> valueNameId(state))_insert_value_ptr, align " -> print
-                putValueTypeId! >= 0 -> if { context.typeAligns[putValueTypeId!] -> writeDecimalLine } else { putSource.typeSymbol -> legacyStorageAlign(context, state) -> writeDecimalLine }
+                putValueTypeId! >= 0 -> if { putValueTypeId! -> runtimeAggregateStorageAlignment(context) -> writeDecimalLine } else { putSource.typeSymbol -> legacyStorageAlign(context, state) -> writeDecimalLine }
                 "put$(putIndex -> valueNameId(state))_store_control" -> emitDictionaryControlStore("%put$(putIndex -> valueNameId(state))_controls", "%put$(putIndex -> valueNameId(state))_slot", "%put$(putIndex -> valueNameId(state))_h2", "%put$(putIndex -> valueNameId(state))_capacity")
                 "  %put$(putIndex -> valueNameId(state))_new_length = add i64 %put$(putIndex -> valueNameId(state))_old_length, 1" -> println
                 "put$(putIndex -> valueNameId(state))_result3" -> emitGrowableDictionaryOwner("%put$(putIndex -> valueNameId(state))_storage", "%put$(putIndex -> valueNameId(state))_new_length", "%put$(putIndex -> valueNameId(state))_capacity")
@@ -3331,9 +3319,9 @@ emitTake request: WhileValueRequest, context: ref emitterContext.EmitContext, st
         takeValueTypeId! >= 0 and context.types[takeValueTypeId!].kind == 12
             -> if { "_bounded_value" -> print }
         " = load " -> print
-        takeValueTypeId! >= 0 -> if { takeValueTypeId! -> writeSemanticTypeId(context, state) } else { takeSource.typeSymbol -> llvmType(context, state) -> print }
+        takeValueTypeId! >= 0 -> if { takeValueTypeId! -> writeAggregateFieldTypeId(context, state) } else { takeSource.typeSymbol -> llvmType(context, state) -> print }
         ", ptr %take$(takeIndex -> valueNameId(state))_value_ptr, align " -> print
-        takeValueTypeId! >= 0 -> if { context.typeAligns[takeValueTypeId!] -> writeDecimalLine } else { takeSource.typeSymbol -> legacyStorageAlign(context, state) -> writeDecimalLine }
+        takeValueTypeId! >= 0 -> if { takeValueTypeId! -> runtimeAggregateStorageAlignment(context) -> writeDecimalLine } else { takeSource.typeSymbol -> legacyStorageAlign(context, state) -> writeDecimalLine }
         takeValueTypeId! >= 0 and context.types[takeValueTypeId!].kind == 12
             -> if {
                 Arena(0) => takenPrefixStorage!
