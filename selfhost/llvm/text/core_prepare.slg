@@ -108,10 +108,9 @@ enumAbiStorageSizeCached cache: mut [Int; ~], typeId: Int, context: ref emitterC
                     payloadIndex! + 1 => payloadIndex!
                 }
                 context.types[nominalEnumTypeId!] => nominalEnumIdentity
-                0 => nominalEnumConstructorIndex!
-                nominalEnumConstructorIndex! < (context.ir -> len)
-                    -> while {
-                        context.ir[nominalEnumConstructorIndex!] => nominalEnumConstructor
+                state.frozenEnumPayloadConstructors
+                    -> each nominalEnumConstructorIndex {
+                        context.ir[nominalEnumConstructorIndex] => nominalEnumConstructor
                         false => nominalEnumConstructorBelongs!
                         nominalEnumConstructor.typeId == nominalEnumTypeId!
                             -> if { true => nominalEnumConstructorBelongs! }
@@ -125,9 +124,7 @@ enumAbiStorageSizeCached cache: mut [Int; ~], typeId: Int, context: ref emitterC
                                     and nominalEnumConstructorType.symbol == nominalEnumIdentity.symbol
                                     -> if { true => nominalEnumConstructorBelongs! }
                             }
-                        nominalEnumConstructor.kind == 26
-                            and nominalEnumConstructorBelongs!
-                            and nominalEnumConstructor.operand0 >= 0
+                        nominalEnumConstructorBelongs!
                             -> if {
                                 context.ir[nominalEnumConstructor.operand0] -> effectiveTypeId(context, state) => nominalEnumConstructorPayloadType
                                 nominalEnumConstructorPayloadType >= 0
@@ -139,7 +136,6 @@ enumAbiStorageSizeCached cache: mut [Int; ~], typeId: Int, context: ref emitterC
                                             -> if { nominalEnumConstructorPayloadSize => payloadSize! }
                                     }
                             }
-                        nominalEnumConstructorIndex! + 1 => nominalEnumConstructorIndex!
                     }
                 8 + ((payloadSize! + 7) / 8) * 8 => resolved!
             } else {
@@ -538,7 +534,11 @@ prepareCoreEmitterStateWithRoots context: ref emitterContext.EmitContext, roots:
     # Plan only emitted async owners against the final relocated IR. A wholly
     # synchronous compilation returns empty tables before scanning source ASTs.
     context.sources -> typedIr.coroutineTablesFromSources(context.ranges, context.nodes, context.tokens, context.ir, frozenReachableFunctions) => coroutine
+    # The layout pass needs constructor operands in IR order, including
+    # imported applications with different IDs for the same declaration.
+    [Int; ~] => enumPayloadConstructors!
     [Bool; ~] => enumMatchConsumed!
+    enumMatchConsumed! -> reserve(context.ir -> len)
     0 => enumMatchInitializeIndex!
     enumMatchInitializeIndex! < (context.ir -> len)
         -> while {
@@ -548,6 +548,8 @@ prepareCoreEmitterStateWithRoots context: ref emitterContext.EmitContext, roots:
     0 => enumMatchIndex!
     enumMatchIndex! < (context.ir -> len) -> while {
         context.ir[enumMatchIndex!] => enumMatch
+        enumMatch.kind == 26 and enumMatch.operand0 >= 0
+            -> if { enumPayloadConstructors! -> push(enumMatchIndex!) }
         enumMatch.kind == 27 and enumMatch.operand0 >= 0 and enumMatch.operand0 < (context.ir -> len)
             -> if {
                 context.ir[enumMatch.operand0] => enumMatchSubject
@@ -623,6 +625,7 @@ prepareCoreEmitterStateWithRoots context: ref emitterContext.EmitContext, roots:
         frozenFunctionCaptureOffsets: frozenFunctionCaptureOffsets
         frozenFunctionCaptureCounts: frozenFunctionCaptureCounts
         frozenFunctionCaptureValues: frozenFunctionCaptureValues
+        frozenEnumPayloadConstructors: enumPayloadConstructors!
         frozenEnumMatchConsumed: frozenEnumMatchConsumed
         frozenNamedBindingPathOwned: frozenNamedBindingPathOwned
         intrinsicRuntimeModule: intrinsicRuntimeModule!
@@ -1153,6 +1156,7 @@ emitCorePreambleFeatures context: ref emitterContext.EmitContext, profile: Bool,
     }
     profile -> if { "preamble before type declarations" -> runtime.eprintln }
     [Int; ~] => enumAbiSizeCache!
+    enumAbiSizeCache! -> reserve(context.types -> len)
     0 => enumAbiSizeCacheIndex!
     enumAbiSizeCacheIndex! < (context.types -> len)
         -> while {
@@ -1224,12 +1228,9 @@ emitCorePreambleFeatures context: ref emitterContext.EmitContext, profile: Bool,
                 # payload actually stored. Imported generic applications can keep
                 # an earlier equivalent type ID in the semantic arena, so include
                 # every concrete constructor operand when fixing the ABI width.
-                0 => enumConstructorIndex!
-                enumConstructorIndex! < (context.ir -> len) -> while {
-                    context.ir[enumConstructorIndex!] => enumConstructor
-                    enumConstructor.kind == 26
-                        and enumConstructor.typeId == enumTypeIndex!
-                        and enumConstructor.operand0 >= 0
+                state.frozenEnumPayloadConstructors -> each enumConstructorIndex {
+                    context.ir[enumConstructorIndex] => enumConstructor
+                    enumConstructor.typeId == enumTypeIndex!
                         -> if {
                             context.ir[enumConstructor.operand0] => enumConstructorPayload
                             enumConstructorPayload -> effectiveTypeId(context, state) => enumConstructorPayloadType
@@ -1246,7 +1247,6 @@ emitCorePreambleFeatures context: ref emitterContext.EmitContext, profile: Bool,
                                         -> if { enumConstructorPayloadSize! => enumPayloadSize! }
                                 }
                         }
-                    enumConstructorIndex! + 1 => enumConstructorIndex!
                 }
                 profile -> if { "preamble enum $(enumTypeIndex!) constructors complete" -> runtime.eprintln }
                 (enumPayloadSize! + 7) / 8 => enumPayloadWords
