@@ -2002,6 +2002,11 @@ finalizeResolvedContext nodes: mut [TypedIrNode; ~], prepared: ref semanticConte
             finalNestedControlNextByIr! -> push(-1)
             finalNestedControlNextSeed! + 1 => finalNestedControlNextSeed!
         }
+    # Span containment already covers ordinary descendants. Mark only
+    # ancestors whose control subtree can extend outside their own span.
+    [Bool; ~] => controlOutsideSpanByAst!
+    controlOutsideSpanByAst! -> reserve(prepared.package.nodes -> len)
+    prepared.package.nodes -> each node { controlOutsideSpanByAst! -> push(false) }
     0 => finalNestedControlSeedIndex!
     finalNestedControlSeedIndex! < (nodes -> len)
         -> while {
@@ -2013,6 +2018,16 @@ finalizeResolvedContext nodes: mut [TypedIrNode; ~], prepared: ref semanticConte
                 or finalNestedControlSeed.kind == 33
                 or finalNestedControlSeed.kind == 34)
                 -> if {
+                    prepared.package.ranges[finalNestedControlSeed.sourceModule].astStart => controlAstStart
+                    prepared.package.nodes[controlAstStart + finalNestedControlSeed.astNode] => controlAst
+                    controlAst.parent => controlAncestor!
+                    controlAncestor! >= 0 -> while {
+                        controlAstStart + controlAncestor! => ancestorAstIndex
+                        prepared.package.nodes[ancestorAstIndex] => ancestorAst
+                        controlAst.start < ancestorAst.start or controlAst.start + controlAst.length > ancestorAst.start + ancestorAst.length
+                            -> if { true => controlOutsideSpanByAst![ancestorAstIndex] }
+                        ancestorAst.parent => controlAncestor!
+                    }
                     finalNestedControlTailByModule![finalNestedControlSeed.sourceModule] => finalNestedControlTail
                     finalNestedControlTail >= 0 -> if {
                         finalNestedControlSeedIndex! => finalNestedControlNextByIr![finalNestedControlTail]
@@ -2035,6 +2050,7 @@ finalizeResolvedContext nodes: mut [TypedIrNode; ~], prepared: ref semanticConte
                     prepared.package.ranges[finalNestedControlBinary!.sourceModule] => finalNestedControlRange
                     prepared.package.nodes[finalNestedControlRange.astStart + finalNestedControlBinary!.astNode] => finalNestedControlBinaryAst
                     prepared.package.tokens[finalNestedControlRange.tokenStart + finalNestedControlBinary!.payloadToken] => finalNestedControlOperator
+                    controlOutsideSpanByAst![finalNestedControlRange.astStart + finalNestedControlBinary!.astNode] => checkControlAncestors
                     UIntSize(4_294_967_295) => finalNestedControlBestRightStart!
                     finalNestedControlHeadByModule![finalNestedControlBinary!.sourceModule] => finalNestedControlCandidateIndex!
                     finalNestedControlCandidateIndex! >= 0
@@ -2045,20 +2061,22 @@ finalizeResolvedContext nodes: mut [TypedIrNode; ~], prepared: ref semanticConte
                                 or finalNestedControlCandidate.kind == 27
                                 or finalNestedControlCandidate.kind == 33
                                 or finalNestedControlCandidate.kind == 34) -> if {
-                                    finalNestedControlCandidate.astNode => finalNestedControlAncestor!
-                                    false => finalNestedControlDescends!
-                                    finalNestedControlAncestor! >= 0
-                                        and not finalNestedControlDescends!
-                                        -> while {
-                                            finalNestedControlAncestor! == finalNestedControlBinary!.astNode
-                                                -> if { true => finalNestedControlDescends! } else {
-                                                    prepared.package.nodes[finalNestedControlRange.astStart + finalNestedControlAncestor!].parent => finalNestedControlAncestor!
+                                    prepared.package.nodes[finalNestedControlRange.astStart + finalNestedControlCandidate.astNode] => finalNestedControlAst
+                                    finalNestedControlAst.start >= finalNestedControlBinaryAst.start
+                                        and finalNestedControlAst.start + finalNestedControlAst.length <= finalNestedControlBinaryAst.start + finalNestedControlBinaryAst.length
+                                        => finalNestedControlDescends!
+                                    checkControlAncestors and not finalNestedControlDescends!
+                                        -> if {
+                                            finalNestedControlAst.parent => finalNestedControlAncestor!
+                                            finalNestedControlAncestor! >= 0 and not finalNestedControlDescends!
+                                                -> while {
+                                                    finalNestedControlAncestor! == finalNestedControlBinary!.astNode
+                                                        -> if { true => finalNestedControlDescends! } else {
+                                                            prepared.package.nodes[finalNestedControlRange.astStart + finalNestedControlAncestor!].parent => finalNestedControlAncestor!
+                                                        }
                                                 }
                                         }
-                                    prepared.package.nodes[finalNestedControlRange.astStart + finalNestedControlCandidate.astNode] => finalNestedControlAst
                                     finalNestedControlDescends!
-                                        or (finalNestedControlAst.start >= finalNestedControlBinaryAst.start
-                                        and finalNestedControlAst.start + finalNestedControlAst.length <= finalNestedControlBinaryAst.start + finalNestedControlBinaryAst.length)
                                         or (finalNestedControlBinary!.operand1 >= 0
                                         and finalNestedControlCandidate.operand0 == finalNestedControlBinary!.operand1
                                         and finalNestedControlAst.start >= finalNestedControlOperator.span.start)
