@@ -139,61 +139,111 @@ public declarationAncestor package: ref analysis.PackageAnalysis, sourceModule: 
     false
 }
 
-# Mutable stores and rebindings resolve the same nearest visible declaration.
-# AST ancestry excludes sibling lexical scopes even when symbol parents agree.
+isMutableDeclaration symbol: symbols.Symbol -> Bool {
+    (symbol.kind == 9 or symbol.kind == 61) and symbol.flags % 2 == 1
+}
+
+# Compare declarations by name and source position within visible scopes,
+# breaking ties in original symbol order even across different lexical scopes.
+selectEarlierDeclaration package: ref analysis.PackageAnalysis, range: analysis.SourceAnalysisRange, start: UIntSize, name: Text, candidate: Int, selected: Int -> Int {
+    package.symbols[candidate] => symbol
+    package.nodes[range.astStart + symbol.astNode].start => position
+    position >= start -> if { selected -> return }
+    selected >= 0 -> if {
+        package.nodes[range.astStart + package.symbols[selected].astNode].start => previous
+        position < previous or (position == previous and candidate >= selected)
+            -> if { selected -> return }
+    }
+    package.tokens[range.tokenStart + symbol.nameToken].span => span
+    (package.sources[range.sourceModule] -> slice(span.start, span.length)) == name
+        -> if { candidate } else { selected }
+}
+
+# One-off assignment queries share the same winning rule as the owner index.
 public nearestVisibleMutableBinding package: ref analysis.PackageAnalysis, sourceModule: Int, astNode: Int, nameToken: Int -> Int {
     package.ranges[sourceModule] => range
-    package.nodes[range.astStart + astNode] => currentAst
-    package.tokens[range.tokenStart + nameToken] => currentName
+    package.nodes[range.astStart + astNode].start => start
+    package.tokens[range.tokenStart + nameToken].span => span
+    package.sources[sourceModule] -> slice(span.start, span.length) => name
     -1 => selected!
-    UIntSize(0) => selectedStart!
-    0 => candidateIndex!
-    candidateIndex! < range.symbolCount -> while {
-        package.symbols[range.symbolStart + candidateIndex!] => candidate
-        (candidate.kind == 9 or candidate.kind == 61) and candidate.flags % 2 == 1
-            -> if {
-                package.nodes[range.astStart + candidate.astNode] => candidateAst
-                candidateAst.start < currentAst.start and (selected! < 0 or candidateAst.start > selectedStart!)
+    range.symbolStart => index!
+    index! < range.symbolStart + range.symbolCount
+        -> while {
+            package.symbols[index!] => candidate
+            candidate -> isMutableDeclaration -> if {
+                (package -> selectEarlierDeclaration(range, start, name, index!, selected!)) == index!
                     -> if {
                         package -> declarationScope(sourceModule, candidate.astNode) => scope
                         package -> declarationAncestor(sourceModule, scope, astNode)
-                            -> if {
-                                package.tokens[range.tokenStart + candidate.nameToken] => candidateName
-                                package.sources[sourceModule] -> slice(currentName.span.start, currentName.span.length) => name
-                                package.sources[sourceModule] -> slice(candidateName.span.start, candidateName.span.length) => previousName
-                                name == previousName -> if {
-                                    range.symbolStart + candidateIndex! => selected!
-                                    candidateAst.start => selectedStart!
-                                }
-                            }
+                            -> if { index! => selected! }
                     }
             }
-        candidateIndex! + 1 => candidateIndex!
-    }
+            index! + 1 => index!
+        }
     selected!
 }
 
-# Rebinding preserves a visible mutable declaration's identity. Symbol parents
-# alone omit branch blocks, so sibling declarations require AST scope ancestry.
+# Link each mutable declaration into its nearest scope once per source.
+# A query walks only its own ancestors, never the lists of sibling blocks.
+indexSourceMutableOwners package: ref analysis.PackageAnalysis, range: analysis.SourceAnalysisRange, owners: mut [Int; ~] -> Unit {
+    [Int; ~] => headByScope!
+    [Int; ~] => nextInScope!
+    headByScope! -> reserve(range.astCount)
+    nextInScope! -> reserve(range.symbolCount)
+    0 => seed!
+    seed! < range.astCount -> while {
+        headByScope! -> push(-1)
+        seed! + 1 => seed!
+    }
+    0 => local!
+    local! < range.symbolCount -> while {
+        range.symbolStart + local! => index
+        package.symbols[index] => symbol
+        nextInScope! -> push(-1)
+        symbol -> isMutableDeclaration -> if {
+            package -> declarationScope(range.sourceModule, symbol.astNode) => scope
+            scope >= 0 -> if {
+                headByScope![scope] => nextInScope![local!]
+                index => headByScope![scope]
+            }
+        }
+        local! + 1 => local!
+    }
+    range.symbolStart => currentIndex!
+    currentIndex! < range.symbolStart + range.symbolCount
+        -> while {
+            package.symbols[currentIndex!] => current
+            current -> isMutableDeclaration -> if {
+                package.nodes[range.astStart + current.astNode].start => start
+                package.tokens[range.tokenStart + current.nameToken].span => span
+                package.sources[range.sourceModule] -> slice(span.start, span.length) => name
+                -1 => selected!
+                current.astNode => ancestor!
+                ancestor! >= 0 -> while {
+                    headByScope![ancestor!] => candidate!
+                    candidate! >= 0 -> while {
+                        package -> selectEarlierDeclaration(range, start, name, candidate!, selected!) => selected!
+                        nextInScope![candidate! - range.symbolStart] => candidate!
+                    }
+                    package.nodes[range.astStart + ancestor!].parent => ancestor!
+                }
+                selected! >= 0 -> if { selected! => owners[currentIndex!] }
+            }
+            currentIndex! + 1 => currentIndex!
+        }
+}
+
 # Entries use package-global symbol indexes and retain self for new owners.
 public indexMutableBindingOwners package: ref analysis.PackageAnalysis -> [Int; ~] {
     [Int; ~] => owners!
+    owners! -> reserve(package.symbols -> len)
     0 => seed!
     seed! < (package.symbols -> len) -> while {
         owners! -> push(seed!)
         seed! + 1 => seed!
     }
     package.ranges -> each range {
-        0 => currentIndex!
-        currentIndex! < range.symbolCount -> while {
-            package.symbols[range.symbolStart + currentIndex!] => current
-            (current.kind == 9 or current.kind == 61) and current.flags % 2 == 1
-                -> if {
-                    package -> nearestVisibleMutableBinding(range.sourceModule, current.astNode, current.nameToken) => previous
-                    previous >= 0 -> if { previous => owners![range.symbolStart + currentIndex!] }
-                }
-            currentIndex! + 1 => currentIndex!
-        }
+        package -> indexSourceMutableOwners(range, owners!)
     }
     # Synthetic AST nodes need not be in source order. Resolve each strictly
     # earlier-declaration chain after every immediate owner has been indexed.
