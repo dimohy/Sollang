@@ -13,6 +13,15 @@ SLG beauty criteria change. Never append progress, defect histories, or build re
 Update `docs/SESSION_HANDOFF.md` only on an explicit user handoff request.
 Do not duplicate the guide or specification here.
 
+For Sollang compiler or generated-program performance work, apply
+[$sollang-llvm-optimization](.agents/skills/sollang-llvm-optimization/SKILL.md)
+at diagnosis and use it again to check the result. Also apply it before
+changing LLVM lowering, optimization or link settings, or a runtime path
+that affects allocation, copies, layout or hot loops. Read the linked file
+directly if skill discovery has not refreshed. Use the relevant checks for
+the affected path. Documentation-only edits and unrelated diagnostics do
+not trigger a benchmark or a compiler rebuild.
+
 Completed verification output follows `scripts/contracts/artifact-lifecycle.json`.
 After a successful, input-stable verification and process shutdown, use
 `scripts/ArtifactLifecycle.ps1` to remove owned generated binaries, LLVM
