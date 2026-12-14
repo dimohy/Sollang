@@ -1054,6 +1054,9 @@ source form without changing semantics:
   arguments supply that context. This applies to ordinary calls and additional
   flow arguments. An argument's own inferred type and completed-call revalidation
   do not make its required type constructor redundant.
+  A variant's declared payload type supplies this context for nominal enums
+  and for specialized `Option` and `Result` constructors, including the operands
+  of integer arithmetic in the payload.
   In a numeric binary expression without an earlier numeric context, an
   independently typed operand establishes the type for a literal conversion on
   the other side. Two explicit literal conversions then keep the left as the
