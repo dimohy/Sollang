@@ -1,0 +1,370 @@
+{
+  "schemaVersion": 1,
+  "status": "passed",
+  "observedAtUtc": "2026-12-14T14:23:10.973631+00:00",
+  "base": "0a3d567808a3c2af4302e92977d9b2eecf3b26cc",
+  "sources": [
+    {
+      "path": "examples/regression/expected/849-selfhost-llvm-bounded-inline-collections.stdout.txt",
+      "sha256": "DEEAB325A0A5A98AE7A6FA57D7702EB0997344BD7D261A8DE595775BF872BD9F"
+    }
+  ],
+  "steps": [
+    {
+      "id": "direct-managed",
+      "status": "complete",
+      "proof": {
+        "side": "managed",
+        "command": [
+          "W:\\MyWorks\\Sollang\\artifacts\\scratch\\f139-managed-build\\compiler\\Sollang.Compiler.exe",
+          "build",
+          "W:\\MyWorks\\Sollang\\artifacts\\scratch\\f297-input\\bounded.slg",
+          "-o",
+          "W:\\MyWorks\\Sollang\\artifacts\\scratch\\f297-bounded-m\\bounded\\probe.exe",
+          "--target",
+          "windows-x64",
+          "--keep-temps",
+          "--llvm",
+          "W:\\MyWorks\\Sollang\\.tools\\llvm-22.1.8"
+        ],
+        "buildMs": 3000,
+        "runMs": 109,
+        "result": {
+          "path": "artifacts/scratch/f297-bounded-m/result.json",
+          "sha256": "67849CFEFA3E6D2AC3E62235AA1D476A18E2599A9BCE83AA7F34611A6C3306CB"
+        },
+        "guard": {
+          "compiler": "managed",
+          "llvmSha256": "476FCB1BA08201687E48C671E23BD0F5F88B84D1B1A1830988DF50FF964A2F45",
+          "inlineOwners": 1,
+          "scalarDrops": 0
+        }
+      },
+      "source": {
+        "path": "artifacts/scratch/f297-input/bounded.slg",
+        "sha256": "15A14BF32C46AF7824BC827F88406DF7039538419B5766F2773898834EB398C8"
+      }
+    },
+    {
+      "id": "exact-delta",
+      "status": "complete",
+      "reference": [
+        {
+          "path": "src/Sollang.Compiler/CodeGen/LlvmEmitter.GenericDictionary.cs",
+          "sha256": "3F95809272BC591086F580157DFEDEA82393A48529D3DFA9AD888102E5228E06"
+        },
+        {
+          "path": "selfhost/llvm/text/foundation.slg",
+          "sha256": "F9945A8229AA2951E35EAC2C7B1E420005204CF7C607643C98E18A5647F87568"
+        },
+        {
+          "path": "selfhost/llvm/text/ownership.slg",
+          "sha256": "58381ED15452DB8CE134430B61881399829CD8B3F352C53D62C83D1280FA2B0A"
+        },
+        {
+          "path": "selfhost/llvm/text/runtime_preamble.slg",
+          "sha256": "B43224CC20FDF2AFDC082F3169A38D19FBEE5BBDF4B48DE6008221AB7F8A67AA"
+        },
+        {
+          "path": "scripts/verify-bounded-dictionary-llvm-ownership.ps1",
+          "sha256": "9439857D04778AAEA8E6FA3FF6DC1CC2C31EE13922CBD3C217AE3CFB19F2783F"
+        }
+      ],
+      "review": {
+        "path": "artifacts/scratch/f297-input/bounded-comparison.json",
+        "sha256": "20015391CDD0BB1A829A8D07CBB10ADA73C068F7BF088265DC1043A4040E9523"
+      },
+      "choices": [
+        "C# allocates the 160-byte local storage and zeroes 32 control bytes. Its scalar entries have no ownership cleanup. SLG returns the inline length and storage by value and must initialize all 168 bytes. Neither compiler should release scalar entries.",
+        "Preserve the scalar negative guard and the paired controls for owned entries, including duplicate replacement and exits. Retain byte-exact emission, assembly, native linking and runtime oracles."
+      ],
+      "hunks": [
+        "@@ -1558,0 +1559 @@\n",
+        "+declare void @llvm.memset.p0.i64(ptr, i8, i64, i1 immarg)",
+        "@@ -1761 +1762 @@\n",
+        "-  store %sollang.bounded_dictionary.t1214 zeroinitializer, ptr %v15_owner, align 8",
+        "+  call void @llvm.memset.p0.i64(ptr align 8 %v15_owner, i8 0, i64 168, i1 false)",
+        "@@ -1950,2 +1950,0 @@\n",
+        "-  %cleanup1184106_b118414_current = load %sollang.bounded_dictionary.t1214, ptr %slot4, align 8",
+        "-  call void @sollang_drop_t1214(%sollang.bounded_dictionary.t1214 %cleanup1184106_b118414_current)"
+      ],
+      "negative": {
+        "compiler": "selfhost",
+        "negative": "BOUNDED_SCALAR_REDUNDANT_DROP",
+        "llvmSha256": "568F47E54A226D2C418C7B6E42090F78CC85F4DF198AFAE29CC57001E09A9C54"
+      },
+      "updated": {
+        "path": "examples/regression/expected/849-selfhost-llvm-bounded-inline-collections.stdout.txt",
+        "sha256": "DEEAB325A0A5A98AE7A6FA57D7702EB0997344BD7D261A8DE595775BF872BD9F"
+      },
+      "unchanged": [
+        {
+          "path": "artifacts/f209i/examples/regression/expected/849-selfhost-llvm-bounded-inline-collections.stdout.llvm.validate.txt",
+          "sha256": "FD03A8337764D3CE67E2D344339C821537063840D25E6B0883EE23B7F2484F55"
+        },
+        {
+          "path": "artifacts/f209i/examples/regression/expected/849-selfhost-llvm-bounded-inline-collections.stdout.llvm.execute.txt",
+          "sha256": "1D856578B8223337A19E40B800985095BBDF99EE5E990D2C3F077A1055BD8B65"
+        }
+      ]
+    },
+    {
+      "id": "direct-native",
+      "status": "complete",
+      "proof": {
+        "side": "selfhost",
+        "command": [
+          "W:\\MyWorks\\Sollang\\artifacts\\scratch\\f274-pair\\compiler.exe",
+          "build",
+          "W:\\MyWorks\\Sollang\\artifacts\\scratch\\f297-input\\bounded.slg",
+          "-o",
+          "W:\\MyWorks\\Sollang\\artifacts\\scratch\\f297-bounded-paired\\bounded\\probe.exe",
+          "--target",
+          "windows-x64",
+          "--keep-temps",
+          "-O1",
+          "--llvm",
+          "W:\\MyWorks\\Sollang\\.tools\\llvm-22.1.8",
+          "--stdlib",
+          "W:\\MyWorks\\Sollang\\stdlib"
+        ],
+        "buildMs": 5563,
+        "runMs": 79,
+        "result": {
+          "path": "artifacts/scratch/f297-bounded-paired/result.json",
+          "sha256": "A085B2D72ADA9BF4AA8DC4B7450CE99CED2FED1AE91E6020AA7E83DB357CF8FA"
+        },
+        "guard": {
+          "compiler": "selfhost",
+          "llvmSha256": "382895D5A3CDD4368291ADA14080CB39650061829031F92BD4581F4A6AC62B7E",
+          "inlineOwners": 1,
+          "scalarDrops": 0
+        }
+      },
+      "paired": {
+        "path": "artifacts/scratch/f297-input/paired-guard.json",
+        "sha256": "4E9AFFB7D6457D78C5A21F0C218B63D6EE085F335C686422D8CC490CDE259666"
+      }
+    },
+    {
+      "id": "843-selfhost-llvm-parallel-event-stream-runtime-coexistence",
+      "status": "complete"
+    },
+    {
+      "id": "849-selfhost-llvm-bounded-inline-collections",
+      "status": "complete"
+    },
+    {
+      "id": "864-selfhost-llvm-collection-constructors",
+      "status": "complete"
+    },
+    {
+      "id": "867-selfhost-llvm-bitset-operations",
+      "status": "complete"
+    },
+    {
+      "id": "869-selfhost-llvm-deque-operations",
+      "status": "complete"
+    },
+    {
+      "id": "871-selfhost-llvm-binary-heap-operations",
+      "status": "complete"
+    },
+    {
+      "id": "872-selfhost-llvm-set-operations",
+      "status": "complete"
+    },
+    {
+      "id": "873-selfhost-llvm-owned-set-keys",
+      "status": "complete"
+    },
+    {
+      "id": "2877-dictionary-literal-bounded-owned-duplicate",
+      "status": "complete"
+    },
+    {
+      "id": "857-dictionary-put-if-absent",
+      "status": "complete"
+    },
+    {
+      "id": "858-dictionary-put-if-absent-owned",
+      "status": "complete"
+    }
+  ],
+  "completed": 14,
+  "total": 14,
+  "passed": 14,
+  "scope": "One expectation change. Compare the exact embedded program directly on C# and native SLG, replay all eight original LLVM fixtures and three interacting dictionary cases, keep required assembly and execution. The two LLVM oracle runs share the self-host driver.",
+  "managed": {
+    "path": "artifacts/scratch/f139-managed-build/compiler/Sollang.Compiler.dll",
+    "sha256": "2DBB5BD10F8D9F4A4396F65CFB9E931C8C3A61AC1297AF6ACED6DBFD5E9406DC"
+  },
+  "native": {
+    "path": "artifacts/scratch/f274-pair/compiler.exe",
+    "sha256": "8827B6D57F3F0EA4FDB8F4E8A89C8EEF80A035AA7CA1781DBB32094BC44D1539"
+  },
+  "build": {
+    "path": "artifacts/scratch/f274-pair/result.json",
+    "sha256": "C674D47F0298D074BD590C03B10B2231E1C941A90024F8A98464CA0AC4B72AED"
+  },
+  "buildMs": 114172,
+  "comparison": {
+    "path": "artifacts/scratch/f272-input/current.json",
+    "sha256": "C4587D3C2217DE670ECFAB453183DFF538CEE3B3C46921C5EC2A7A53DF55F273"
+  },
+  "integratedSourceInputs": [
+    {
+      "path": "selfhost/llvm/text/foundation.slg",
+      "sha256": "F9945A8229AA2951E35EAC2C7B1E420005204CF7C607643C98E18A5647F87568"
+    },
+    {
+      "path": "selfhost/llvm/text/core_prepare.slg",
+      "sha256": "927BDD8DC6C8515DAE3526A031D2F833A3DC7E0CA7A8FBB5CC1D9132436C13B5"
+    },
+    {
+      "path": "selfhost/llvm/text/ownership.slg",
+      "sha256": "58381ED15452DB8CE134430B61881399829CD8B3F352C53D62C83D1280FA2B0A"
+    },
+    {
+      "path": "selfhost/llvm/text/containers.slg",
+      "sha256": "55E6A7D317B6A6698D204432B3AB2702287E59658156638FB3D0A6F321F27B25"
+    },
+    {
+      "path": "selfhost/llvm/text/control_region_expressions.slg",
+      "sha256": "B190D78CA165489A854D400B828359D93CCF12979F2509700A87A27424D48F44"
+    },
+    {
+      "path": "selfhost/llvm/text/entry_expressions.slg",
+      "sha256": "C2CE848C49A39F479D6F13A5C66BB5A4F8E6F4055DF78095B30CF3389C7DF4E8"
+    },
+    {
+      "path": "selfhost/llvm/text/function_calls.slg",
+      "sha256": "F3832C250E459F83F247B5B76E93D2AB6B782BB9CF57B319F68A7272BDBA1AA3"
+    },
+    {
+      "path": "selfhost/llvm/text/core_calls.slg",
+      "sha256": "E0542B7A121D8DA4CAE17B4A24FAD755CB8E51927699EE5DC2A8BE05D35FE444"
+    },
+    {
+      "path": "selfhost/llvm/text/function_scheduling.slg",
+      "sha256": "C90CC37D7555BDDDF6E5A3DD415BCFEAE18DB920DC743C220A8661AA275D84A9"
+    }
+  ],
+  "staticReview": {
+    "path": "artifacts/scratch/f272-input/assertions-b.log",
+    "sha256": "6F514D7C92E3CF8E254DEA1DD2813AF973676993D5B40904827498D9233F0C69"
+  },
+  "semanticPreflight": {
+    "path": "artifacts/scratch/f274-semantics/result.json",
+    "sha256": "5FB4E7B99770AD9B7D82929586954ED58FE4E754B9ACE6E2E5EBF17C7589C0FB"
+  },
+  "stdlibPreflight": {
+    "path": "artifacts/scratch/f274-stdlib/result.json",
+    "sha256": "2E56B138E88F05BBA1F0F693700DA45E10D04ADCAF08D41575899914EC373C13"
+  },
+  "emissionPreflight": {
+    "path": "artifacts/scratch/f274-emission-m/result.json",
+    "sha256": "668AF1543A94F086059D0293A7830F3C873AB5C6566042C313998F4C18B56236"
+  },
+  "performanceProfile": {
+    "path": "scripts/contracts/evidence/current-optimized-compiler-allocation-and-order-2026-12-14.json",
+    "sha256": "C29DA6FA489FFED890A862217CE4BEA330A69A412CC4B828012B3031D603C216"
+  },
+  "additionalSweepPermitted": false,
+  "claimsDefectPromotion": false,
+  "priorReview": {
+    "path": "scripts/contracts/evidence/current-exact-emission-comparison-review-2026-12-14.json",
+    "sha256": "9DC6085CBAFFD44D7C1B0FD1F00353252BDD0DA590DE9F00EAA61CBEC3F27B30"
+  },
+  "driver": {
+    "path": "artifacts/f249d/result.json",
+    "sha256": "D8F6090EFEF0F99EF83C8A01573ED9187A0B06ED771EA3E89DD0B8433C663CC5"
+  },
+  "preEdit": [
+    {
+      "path": "examples/regression/expected/849-selfhost-llvm-bounded-inline-collections.stdout.txt",
+      "sha256": "568F47E54A226D2C418C7B6E42090F78CC85F4DF198AFAE29CC57001E09A9C54"
+    }
+  ],
+  "snapshot": {
+    "status": "passed",
+    "previous": "artifacts/f209i",
+    "previousInputs": [
+      {
+        "path": "artifacts/f251run/plan.json",
+        "sha256": "6EDE13963950E1F153C7735663120C167809E157CE26E871DD12521D593E72A3"
+      },
+      {
+        "path": "artifacts/scratch/f249-input/m/result.json",
+        "sha256": "7E27513FDA3A9AB2AC5F007DA5F527014586871E11E1041BD6A713BD2061EE0B"
+      },
+      {
+        "path": "artifacts/scratch/f249-input/n/result.json",
+        "sha256": "718BEAA12186C864E93F134EB119750312E99B02B59EA531EE0642944E9BF1DF"
+      }
+    ],
+    "count": 8709,
+    "unchanged": 8708,
+    "root": "artifacts/f299i",
+    "change": {
+      "path": "artifacts/f299i/examples/regression/expected/849-selfhost-llvm-bounded-inline-collections.stdout.txt",
+      "sha256": "9B69F30E6EBC834AF684CC5540C40E941660F3FCEE5DA884D6F188A79449415C"
+    },
+    "changeSource": {
+      "path": "examples/regression/expected/849-selfhost-llvm-bounded-inline-collections.stdout.txt",
+      "sha256": "DEEAB325A0A5A98AE7A6FA57D7702EB0997344BD7D261A8DE595775BF872BD9F"
+    },
+    "original": {
+      "path": "artifacts/f209i/examples/regression/expected/849-selfhost-llvm-bounded-inline-collections.stdout.txt",
+      "sha256": "A04586B84D67FFD442AA81C8C4542F13310D3E81DEFED9C3438CE557878C72AE"
+    },
+    "format": "Retain CRLF in the frozen runner inputs, LF in the checked-in exact LLVM. Do not copy runtime scratch files or process outputs."
+  },
+  "replays": {
+    "m": {
+      "record": {
+        "path": "artifacts/scratch/f297-frozen/m/result.json",
+        "sha256": "B0FBF357E73DE2AC2A2071921DD8F75780FFFB4250CA804F4F1C6759CD8FC918"
+      },
+      "owned": {
+        "path": "artifacts/scratch/f297-frozen/owned-m/result.json",
+        "sha256": "00EF971B18595003916D20E59FF1B0CEDA2E550974F8B72D6E1247E7462EDC19"
+      },
+      "observed": {
+        "path": "artifacts/scratch/f297-frozen/m/cases/E9D5172419BCE0CD4876AA43F388C08441215C0582F20D262654413DC847E77E/result.json",
+        "sha256": "4B0BF26D14D73E052B53ECBCE3BF9B5758D78084F752B490093E8DAFF9EBDFFE"
+      },
+      "count": 11,
+      "fixturePins": 433,
+      "originalBatch": {
+        "path": "artifacts/f251run/14-source-08/m/result.json",
+        "sha256": "26DCEED196AD9C7C63BB46C37D3D25E3C06D579D7A0FD6F332052EC97AB603FF"
+      }
+    },
+    "n": {
+      "record": {
+        "path": "artifacts/scratch/f297-frozen/n/result.json",
+        "sha256": "A02F3313D3CF7F329A1D321D7A3698F83B20B956E28C55D6A00AF0AA96384364"
+      },
+      "owned": {
+        "path": "artifacts/scratch/f297-frozen/owned-n/result.json",
+        "sha256": "3420BB30D574747FDA15CD48D908B6CDA5CFDD1C04FA05A449891C14B6B4D547"
+      },
+      "observed": {
+        "path": "artifacts/scratch/f297-frozen/n/cases/E9D5172419BCE0CD4876AA43F388C08441215C0582F20D262654413DC847E77E/result.json",
+        "sha256": "E7020133EC523024FD550D6D51112AAD9020E6D1256FAFE3A1CE45A2A9890AA2"
+      },
+      "count": 11,
+      "fixturePins": 433,
+      "originalBatch": {
+        "path": "artifacts/f251run/14-source-08/n/result.json",
+        "sha256": "A54F36C4ECF94D6B773C6F3CC85A62E6CDDEF367FAEA77C75D35CFCB19700455"
+      }
+    }
+  },
+  "actualComparison": {
+    "path": "artifacts/scratch/f297-frozen/owned-compare/result.json",
+    "sha256": "E7548DBF2703875855039AE030BF55A8801C25AD76CDCFADB4725BB5FA6C9CB9"
+  },
+  "limits": "Direct durations are single observations under concurrent load with different explicit flags (native -O1 and --stdlib). Do not use as speedup measurements. A fresh clean exhaustive comparison on the next fully checked compiler pair is still required."
+}
