@@ -1881,7 +1881,10 @@ Assert-Matches $functions '(?s)thenReturns and elseReturns! => ifAllBranchesRetu
 Assert-Contains $terminalFlowControlReturnFixture 'struct Parsed {' "terminal flow-control fixture owned outer payload"
 Assert-Contains $terminalFlowControlReturnFixture 'bytes: [UInt8; ~]' "terminal flow-control fixture retained cleanup owner"
 Assert-Matches $terminalFlowControlReturnFixture '(?s)Ok\(parsed\).*?self\.listener -> listen -> when.*?Ok\(value\).*?Result<Int, Int>\.Ok\(value\) -> return' "terminal flow-control fixture nested instance-call control topology"
-Assert-Contains $functionScheduling 'functionMutableRoots![scheduleCandidate! - functionIndex - 1] => cachedMutableReadRoot' "scheduler cached mutable-read root lookup"
+Assert-Matches $functionScheduling '(?s)schedulingMutableRoot index: Int, functionIndex: Int, roots: mut \[Int; ~\].*?index - functionIndex - 1 => slot\s+roots\[slot\] < 0 -> if \{.*?index -> mutableBindingRoot\(context, state\) => roots\[slot\].*?\n    roots\[slot\]\s+\}' "scheduler lazy mutable-root cache retains function-relative slots"
+Assert-Contains $functionScheduling 'scheduleCandidate! -> schedulingMutableRoot(functionIndex, functionMutableRoots!, context, state) => cachedMutableReadRoot' "scheduler cached mutable-read root lookup"
+Assert-Contains $functionScheduling 'scheduleNode.operand0 -> schedulingMutableRoot(functionIndex, functionMutableRoots!, context, state) => cachedMutableStorageRoot' "scheduler cached operand root lookup"
+Assert-Matches $functionScheduling 'canonicalRootAst >= 0 and \(state\.frozenCanonicalInterpolationRootByIr\[scheduledInit!\] != canonicalRootAst\s+or context\.ir\[scheduledInit!\]\.sourceModule != canonicalSource\) => outsideFragment\s+expressionScheduled! -> push\(outsideFragment\)' "canonical interpolation scheduling respects both source and root"
 Assert-NotContains $functionScheduling 'mutableReadBindingSearch! < functionEnd' "per-read full function mutable-binding scan"
 $directEmitContextLiteralCount = 0
 foreach ($contextSource in Get-ChildItem @(

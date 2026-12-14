@@ -382,23 +382,30 @@ materializeLexicalBindingsReady materializeIndex: Int, ownerIndex: Int, expressi
 }
 
 prepareFunctionExpressionOrder functionIndex: Int, functionEnd: Int, expressionStart: Int, context: ref emitterContext.EmitContext, state: ref CoreEmitterState -> [Int; ~] uses Console {
-    functionIndex -> prepareScopedExpressionOrder(functionEnd, expressionStart, -1, context, state)
+    functionIndex -> prepareScopedExpressionOrder(functionEnd, expressionStart, -1, -1, context, state)
+}
+
+# Cache only the mutable roots used by this schedule. An interpolation may
+# read a binding outside its own fragment, so keep function-relative indices.
+schedulingMutableRoot index: Int, functionIndex: Int, roots: mut [Int; ~], context: ref emitterContext.EmitContext, state: ref CoreEmitterState -> Int {
+    index - functionIndex - 1 => slot
+    roots[slot] < 0 -> if {
+        context.ir[index].kind => kind
+        kind == 5 or kind == 10 or kind == 17 -> if {
+            index -> mutableBindingRoot(context, state) => roots[slot]
+        }
+    }
+    roots[slot]
 }
 
 # Canonical interpolation is evaluated by its consumer inside the enclosing
 # branch/callback. Only regions inside that canonical root constrain this order.
-prepareScopedExpressionOrder functionIndex: Int, functionEnd: Int, expressionStart: Int, canonicalRootAst: Int, context: ref emitterContext.EmitContext, state: ref CoreEmitterState -> [Int; ~] uses Console {
-    # Mutable lexical roots require a function-local name and visibility scan.
-    # Cache every binding/read root once because readiness and effect ordering
-    # revisit the same nodes many times.
+prepareScopedExpressionOrder functionIndex: Int, functionEnd: Int, expressionStart: Int, canonicalSource: Int, canonicalRootAst: Int, context: ref emitterContext.EmitContext, state: ref CoreEmitterState -> [Int; ~] uses Console {
     [Int; ~] => functionMutableRoots!
+    functionMutableRoots! -> reserve(functionEnd - functionIndex - 1)
     functionIndex + 1 => mutableRootCacheIndex!
     mutableRootCacheIndex! < functionEnd -> while {
-        context.ir[mutableRootCacheIndex!] => mutableRootCacheNode
-        -1 => mutableRootCacheValue!
-        mutableRootCacheNode.kind == 5 or mutableRootCacheNode.kind == 10 or mutableRootCacheNode.kind == 17
-            -> if { mutableRootCacheIndex! -> mutableBindingRoot(context, state) => mutableRootCacheValue! }
-        functionMutableRoots! -> push(mutableRootCacheValue!)
+        functionMutableRoots! -> push(-1)
         mutableRootCacheIndex! + 1 => mutableRootCacheIndex!
     }
     [Bool; ~] => expressionScheduled!
@@ -407,9 +414,19 @@ prepareScopedExpressionOrder functionIndex: Int, functionEnd: Int, expressionSta
     [Int; ~] => schedulingSuspensionStatements!
     [Int; ~] => schedulingSuspensionCaptureOwners!
     [Int; ~] => schedulingSuspensionCaptureBindings!
+    # The enclosing statement schedules its own operands and effects. Keep
+    # their indices available for reads, but only schedule this fragment here.
+    functionEnd => firstCandidate!
+    expressionStart => candidateEnd!
     expressionStart => scheduledInit!
     scheduledInit! < functionEnd -> while {
-        expressionScheduled! -> push(false)
+        canonicalRootAst >= 0 and (state.frozenCanonicalInterpolationRootByIr[scheduledInit!] != canonicalRootAst
+            or context.ir[scheduledInit!].sourceModule != canonicalSource) => outsideFragment
+        expressionScheduled! -> push(outsideFragment)
+        not outsideFragment -> if {
+            scheduledInit! < firstCandidate! -> if { scheduledInit! => firstCandidate! }
+            scheduledInit! + 1 => candidateEnd!
+        }
         schedulingSuspensions! -> push(false)
         scheduledInit! + 1 => scheduledInit!
     }
@@ -464,7 +481,16 @@ prepareScopedExpressionOrder functionIndex: Int, functionEnd: Int, expressionSta
     expressionStart => containmentIndex!
     containmentIndex! < functionEnd -> while {
         context.ir[containmentIndex!] => containmentNode
-        canonicalRootAst >= 0 and state.frozenCanonicalInterpolationRootByIr[containmentIndex!] == canonicalRootAst => canonicalOwned
+        containmentNode -> isSchedulingValueCapture(context, state) => schedulingValueCapture
+        schedulingValueCaptures! -> push(schedulingValueCapture)
+        expressionScheduled![containmentIndex! - expressionStart]
+            -> if {
+                expressionInsideControlRegion! -> push(false)
+                expressionInsideLogicalValue! -> push(false)
+                containmentIndex! + 1 => containmentIndex!
+                continue
+            }
+        canonicalRootAst >= 0 => canonicalOwned
         containmentNode.parent => containmentAncestor!
         containmentNode.kind == 19 or ifConditionRoots![containmentIndex! - expressionStart] => containmentInsideControl!
         containmentAncestor! >= expressionStart and not containmentInsideControl!
@@ -508,16 +534,19 @@ prepareScopedExpressionOrder functionIndex: Int, functionEnd: Int, expressionSta
             }
         expressionInsideControlRegion! -> push(containmentInsideControl!)
         expressionInsideLogicalValue! -> push(containmentInsideLogical!)
-        containmentNode -> isSchedulingValueCapture(context, state) => schedulingValueCapture
-        schedulingValueCaptures! -> push(schedulingValueCapture)
         containmentIndex! + 1 => containmentIndex!
     }
     # Read and effect ordering only inspect nodes that can become observable
     # barriers. Freeze that sparse set once instead of rescanning every pure
     # expression on each readiness revisit.
     [Int; ~] => schedulingBarrierIndices!
-    expressionStart => schedulingBarrierIndex!
-    schedulingBarrierIndex! < functionEnd -> while {
+    firstCandidate! => schedulingBarrierIndex!
+    schedulingBarrierIndex! < candidateEnd! -> while {
+        expressionScheduled![schedulingBarrierIndex! - expressionStart]
+            -> if {
+                schedulingBarrierIndex! + 1 => schedulingBarrierIndex!
+                continue
+            }
         context.ir[schedulingBarrierIndex!] => schedulingBarrier
         schedulingSuspensions![schedulingBarrierIndex! - expressionStart]
             or schedulingValueCaptures![schedulingBarrierIndex! - expressionStart]
@@ -556,8 +585,8 @@ prepareScopedExpressionOrder functionIndex: Int, functionEnd: Int, expressionSta
                     }
                 pendingEachOrderIndex! - 1 => pendingEachOrderIndex!
             }
-        expressionStart => scheduleCandidate!
-        scheduleCandidate! < functionEnd -> while {
+        firstCandidate! => scheduleCandidate!
+        scheduleCandidate! < candidateEnd! -> while {
             not expressionScheduled![scheduleCandidate! - expressionStart]
                 -> if {
                     context.ir[scheduleCandidate!] => scheduleNode
@@ -628,7 +657,7 @@ prepareScopedExpressionOrder functionIndex: Int, functionEnd: Int, expressionSta
                         }
                     scheduleReady! and scheduleNode.kind == 5 and scheduleNode.operand0 >= expressionStart and scheduleNode.operand0 < functionEnd and context.ir[scheduleNode.operand0].kind == 17 and context.ir[scheduleNode.operand0].flags == 1
                         -> if {
-                            functionMutableRoots![scheduleNode.operand0 - functionIndex - 1] => scheduleMutableReadRoot
+                            scheduleNode.operand0 -> schedulingMutableRoot(functionIndex, functionMutableRoots!, context, state) => scheduleMutableReadRoot
                             # A mutable rebind reads the slot value that existed
                             # before its own store. Do not turn that read into a
                             # dependency on the store currently being scheduled.
@@ -921,7 +950,7 @@ prepareScopedExpressionOrder functionIndex: Int, functionEnd: Int, expressionSta
                                         true => exactReadBinding!
                                     }
                                 not exactReadBinding! -> if {
-                                    functionMutableRoots![scheduleCandidate! - functionIndex - 1] => cachedMutableReadRoot
+                                    scheduleCandidate! -> schedulingMutableRoot(functionIndex, functionMutableRoots!, context, state) => cachedMutableReadRoot
                                     cachedMutableReadRoot >= 0 and context.ir[cachedMutableReadRoot].kind == 17 and context.ir[cachedMutableReadRoot].flags == 1
                                         -> if {
                                             true => mutableRead!
@@ -936,7 +965,7 @@ prepareScopedExpressionOrder functionIndex: Int, functionEnd: Int, expressionSta
                                 scheduleNode.kind == 9 -> if {
                                     scheduleNode.operand0 > functionIndex and scheduleNode.operand0 < functionEnd
                                         -> if {
-                                            functionMutableRoots![scheduleNode.operand0 - functionIndex - 1] => cachedMutableStorageRoot
+                                            scheduleNode.operand0 -> schedulingMutableRoot(functionIndex, functionMutableRoots!, context, state) => cachedMutableStorageRoot
                                             cachedMutableStorageRoot >= 0 and context.ir[cachedMutableStorageRoot].kind == 17 and context.ir[cachedMutableStorageRoot].flags == 1
                                                 -> if { cachedMutableStorageRoot => mutableReadRoot! }
                                         } else {
@@ -1054,7 +1083,7 @@ prepareScopedExpressionOrder functionIndex: Int, functionEnd: Int, expressionSta
                             false => mutableRebindEffect!
                             scheduleNode.kind == 17 and scheduleNode.flags == 1
                                 -> if {
-                                    functionMutableRoots![scheduleCandidate! - functionIndex - 1] => scheduleEffectMutableRoot
+                                    scheduleCandidate! -> schedulingMutableRoot(functionIndex, functionMutableRoots!, context, state) => scheduleEffectMutableRoot
                                     scheduleEffectMutableRoot != scheduleCandidate!
                                         -> if { true => mutableRebindEffect! }
                                 }
