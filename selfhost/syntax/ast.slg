@@ -897,24 +897,20 @@ public lowerPreparedRule source: Text, startRule: Int, tokens: ref [syntax.Synta
                     # A nested flow owns its suffix just as a postfix does.
                     # Do not wrap later flow targets in the same propagation.
                     false => flowQuestionOwnedByChild!
-                    0 => flowQuestionCstSearch!
+                    # The CST stack appends each parent before its contiguous subtree.
+                    # The first link to a parent outside this subtree ends the search.
+                    cstIndex! + 1 => flowQuestionCstSearch!
                     flowQuestionCstSearch! < greenCount and not flowQuestionOwnedByChild!
+                        and green[flowQuestionCstSearch!].parent >= cstIndex!
                         -> while {
                             green[flowQuestionCstSearch!] => flowQuestionCst
-                            flowQuestionCstSearch! != cstIndex!
+                            operatorTokenIndex! >= flowQuestionCst.firstToken
+                                and operatorTokenIndex! < flowQuestionCst.firstToken + flowQuestionCst.tokenCount
                                 and (flowQuestionCst.ruleId == grammar.ruleIdPostfixExpression()
                                 or flowQuestionCst.ruleId == grammar.ruleIdFlowExpression()
                                 or flowQuestionCst.ruleId == grammar.ruleIdValueFlowExpression()
                                 or flowQuestionCst.ruleId == grammar.ruleIdControlFlowExpression())
-                                and operatorTokenIndex! >= flowQuestionCst.firstToken
-                                and operatorTokenIndex! < flowQuestionCst.firstToken + flowQuestionCst.tokenCount
-                                -> if {
-                                    flowQuestionCst.parent => flowQuestionAncestor!
-                                    flowQuestionAncestor! >= 0 and flowQuestionAncestor! != cstIndex!
-                                        -> while { green[flowQuestionAncestor!].parent => flowQuestionAncestor! }
-                                    flowQuestionAncestor! == cstIndex!
-                                        -> if { true => flowQuestionOwnedByChild! }
-                                }
+                                -> if { true => flowQuestionOwnedByChild! }
                             flowQuestionCstSearch! + 1 => flowQuestionCstSearch!
                         }
                     not flowQuestionOwnedByChild! -> if {
