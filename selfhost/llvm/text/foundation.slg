@@ -4887,20 +4887,26 @@ emitDirectEachStart eachIndex: Int, ownerIndex: Int, ownerStart: Int, ownerEnd: 
     }
     eachRange or eachRepeat -> if {
         eachRange -> if {
-            "  %each$(eachIndex -> valueNameId(state))_range = " -> print
             (eachSource -> referenceValueTypeId(context, state)) >= 0
                 and not (eachNode.operand0 -> referenceParameterValueIsMaterialized(ownerIndex, context, state))
                 -> if {
-                    "load { i32, i32 }, ptr " -> print
+                    "  %each$(eachIndex -> valueNameId(state))_range = load { i32, i32 }, ptr " -> print
                     eachNode.operand0 -> writeValue(ownerIndex, context, state)
                     ", align 4" -> println
+                    "  %each$(eachIndex -> valueNameId(state))_first = extractvalue { i32, i32 } %each$(eachIndex -> valueNameId(state))_range, 0" -> println
+                    "  %each$(eachIndex -> valueNameId(state))_last = extractvalue { i32, i32 } %each$(eachIndex -> valueNameId(state))_range, 1" -> println
                 } else {
-                    "freeze " -> print
+                    # Use the same materialized range for both extracts. Freeze
+                    # the scalar endpoints independently before sign extension.
+                    "  %each$(eachIndex -> valueNameId(state))_first_raw = extractvalue " -> print
                     eachNode.operand0 -> writeReadOperand(ownerIndex, context, state)
-                    "" -> println
+                    ", 0" -> println
+                    "  %each$(eachIndex -> valueNameId(state))_last_raw = extractvalue " -> print
+                    eachNode.operand0 -> writeReadOperand(ownerIndex, context, state)
+                    ", 1" -> println
+                    "  %each$(eachIndex -> valueNameId(state))_first = freeze i32 %each$(eachIndex -> valueNameId(state))_first_raw" -> println
+                    "  %each$(eachIndex -> valueNameId(state))_last = freeze i32 %each$(eachIndex -> valueNameId(state))_last_raw" -> println
                 }
-            "  %each$(eachIndex -> valueNameId(state))_first = extractvalue { i32, i32 } %each$(eachIndex -> valueNameId(state))_range, 0" -> println
-            "  %each$(eachIndex -> valueNameId(state))_last = extractvalue { i32, i32 } %each$(eachIndex -> valueNameId(state))_range, 1" -> println
             "  %each$(eachIndex -> valueNameId(state))_start = sext i32 %each$(eachIndex -> valueNameId(state))_first to i64" -> println
         }
         "  %each$(eachIndex -> valueNameId(state))_limit = sext i32 " -> print
