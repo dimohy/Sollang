@@ -1671,11 +1671,17 @@ public resolveModulesTyped package: analysis.PackageAnalysis, semantic: typeIds.
 }
 
 public resolveModulesTypedPrepared package: analysis.PackageAnalysis, semantic: typeIds.SemanticTypeSet, identities: ref [modules.ModuleIdentity; ~], imports: ref [modules.ImportEdge; ~], resolvedImports: ref [moduleResolve.ResolvedImport; ~], qualifiedResults: ref [qualified.QualifiedResolution; ~] -> [ModuleCallResolution; ~] {
+    package -> resolveModulesTypedPreparedWithExecutionMode(semantic, identities, imports, resolvedImports, qualifiedResults, false)
+}
+
+# Initial resolution uses the same per-source scheduling policy as refinement.
+public resolveModulesTypedPreparedWithExecutionMode package: analysis.PackageAnalysis, semantic: typeIds.SemanticTypeSet, identities: ref [modules.ModuleIdentity; ~], imports: ref [modules.ImportEdge; ~], resolvedImports: ref [moduleResolve.ResolvedImport; ~], qualifiedResults: ref [qualified.QualifiedResolution; ~], supportsComputePool: Bool -> [ModuleCallResolution; ~] {
     [Int; ~] => unresolvedReceiverTypeByCallAst!
     package.nodes -> each node { unresolvedReceiverTypeByCallAst! -> push(-1) }
     [Bool; ~] => owners
     [ModuleCallResolution; ~] => calls
-    package -> resolveModulesTypedWithPreparedFacts(semantic, unresolvedReceiverTypeByCallAst!, semantic.types, owners, calls, identities, imports, resolvedImports, qualifiedResults)
+    package -> prepareModuleCallFacts(semantic.references, identities, resolvedImports) => facts
+    package -> resolveModulesTypedWithDeclarationFactsWithExecutionMode(semantic, unresolvedReceiverTypeByCallAst!, semantic.types, owners, calls, identities, imports, resolvedImports, qualifiedResults, facts, supportsComputePool)
 }
 
 public resolveModulesAnalyzed package: analysis.PackageAnalysis -> [ModuleCallResolution; ~] {

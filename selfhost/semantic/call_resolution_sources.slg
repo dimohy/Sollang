@@ -1100,13 +1100,19 @@ readonlyPropertyCandidate package: ref analysis.PackageAnalysis, sourceIndex: In
 struct StoredFieldIndex {
     heads: [Int; ~]
     next: [Int; ~]
+    nominalHeads: [Int; ~]
+    previousNominal: [Int; ~]
+}
+
+receiverOwnerSlot package: ref analysis.PackageAnalysis, sourceModule: Int, symbol: Int -> Int {
+    sourceModule >= 0 and sourceModule < (package.ranges -> len)
+        and symbol >= 0 and symbol < package.ranges[sourceModule].symbolCount
+        -> if { package.ranges[sourceModule].symbolStart + symbol -> return }
+    package.symbols -> len
 }
 
 storedFieldSlot package: ref analysis.PackageAnalysis, owner: ref typeIds.SemanticType -> Int {
-    owner.module >= 0 and owner.module < (package.ranges -> len)
-        and owner.symbol >= 0 and owner.symbol < package.ranges[owner.module].symbolCount
-        -> if { package.ranges[owner.module].symbolStart + owner.symbol -> return }
-    package.symbols -> len
+    package -> receiverOwnerSlot(owner.module, owner.symbol)
 }
 
 indexStoredFields package: ref analysis.PackageAnalysis, semantic: ref typeIds.SemanticTypeSet -> StoredFieldIndex {
@@ -1126,7 +1132,74 @@ indexStoredFields package: ref analysis.PackageAnalysis, semantic: ref typeIds.S
             }
         index! - 1 => index!
     }
-    StoredFieldIndex { heads: heads!, next: next! }
+    # Type references of the same declaration may differ. Visit successful
+    # nominal candidates newest first to preserve the last matching type.
+    [Int; ~] => nominalHeads!
+    [Int; ~] => previousNominal!
+    nominalHeads! -> reserve(heads! -> len)
+    previousNominal! -> reserve(semantic.types -> len)
+    0..<(heads! -> len) -> each slotIndex { nominalHeads! -> push(-1) }
+    0..<(semantic.types -> len) -> each typeIndex {
+        semantic.types[typeIndex] => candidate
+        (candidate.kind == 1 or candidate.kind == 7) and candidate.origin != 4
+            and candidate.status == 0 and candidate.module >= 0 and candidate.symbol >= 0
+            -> if {
+                package -> storedFieldSlot(candidate) => ownerSlot
+                previousNominal! -> push(nominalHeads![ownerSlot])
+                typeIndex => nominalHeads![ownerSlot]
+            } else { previousNominal! -> push(-1) }
+    }
+    StoredFieldIndex { heads: heads!, next: next!, nominalHeads: nominalHeads!, previousNominal: previousNominal! }
+}
+
+lastReceiverNominalType package: ref analysis.PackageAnalysis, semantic: ref typeIds.SemanticTypeSet, storedFields: ref StoredFieldIndex, sourceModule: Int, symbol: Int -> Int {
+    package -> receiverOwnerSlot(sourceModule, symbol) => slot
+    storedFields.nominalHeads[slot] => index!
+    index! >= 0 -> while {
+        semantic.types[index!] => candidate
+        candidate.module == sourceModule and candidate.symbol == symbol
+            -> if { index! -> return }
+        storedFields.previousNominal[index!] => index!
+    }
+    -1
+}
+
+storedFieldNameMatches package: ref analysis.PackageAnalysis, field: ref typeIds.NominalField, sourceIndex: Int, name: syntax.SyntaxToken -> Bool {
+    package.ranges[field.sourceModule] => fieldRange
+    field.labelToken => fieldNameToken!
+    fieldNameToken! < 0 and field.fieldSymbol >= 0
+        -> if {
+            package.symbols[fieldRange.symbolStart + field.fieldSymbol].nameToken => fieldNameToken!
+        }
+    fieldNameToken! < 0 -> if { false -> return }
+    package.tokens[fieldRange.tokenStart + fieldNameToken!] => fieldName
+    fieldName.span.length != name.span.length -> if { false -> return }
+    UIntSize(0) => byteIndex!
+    byteIndex! < name.span.length -> while {
+        (package.sources[sourceIndex] -> byte(name.span.start + byteIndex!)) != (package.sources[field.sourceModule] -> byte(fieldName.span.start + byteIndex!))
+            -> if { false -> return }
+        byteIndex! + 1 => byteIndex!
+    }
+    true
+}
+
+# Projection accepts the same record declaration across type references.
+# Property disambiguation below still checks the full receiver arguments.
+projectedReceiverFieldType package: ref analysis.PackageAnalysis, semantic: ref typeIds.SemanticTypeSet, storedFields: ref StoredFieldIndex, sourceIndex: Int, name: syntax.SyntaxToken, ownerTypeId: Int -> Int {
+    semantic.types[ownerTypeId] => receiver
+    package -> storedFieldSlot(receiver) => slot
+    storedFields.heads[slot] => index!
+    -1 => selected!
+    index! >= 0 -> while {
+        semantic.fields[index!] => field
+        storedFields.next[index!] => index!
+        semantic.types[field.ownerType] => owner
+        (field.ownerType == ownerTypeId
+            or (owner.kind == 1 and receiver.kind == 1 and owner.module == receiver.module and owner.symbol == receiver.symbol))
+            and (package -> storedFieldNameMatches(field, sourceIndex, name))
+            -> if { field.fieldType => selected! }
+    }
+    selected!
 }
 
 propertyHasStoredField package: ref analysis.PackageAnalysis, semantic: ref typeIds.SemanticTypeSet, storedFields: ref StoredFieldIndex, sourceIndex: Int, nameToken: Int, receiverTypeId: Int -> Bool {
@@ -1140,25 +1213,8 @@ propertyHasStoredField package: ref analysis.PackageAnalysis, semantic: ref type
         semantic.fields[index!] => field
         storedFields.next[index!] => index!
         typedMethodOwnerMatches(semantic.types, receiverTypeId, field.ownerType, false)
-            -> if {
-                package.ranges[field.sourceModule] => fieldRange
-                field.labelToken => fieldNameToken!
-                fieldNameToken! < 0 and field.fieldSymbol >= 0
-                    -> if {
-                        package.symbols[fieldRange.symbolStart + field.fieldSymbol].nameToken => fieldNameToken!
-                    }
-                fieldNameToken! >= 0 -> if {
-                    package.tokens[fieldRange.tokenStart + fieldNameToken!] => fieldName
-                    fieldName.span.length == name.span.length => equal!
-                    UIntSize(0) => byteIndex!
-                    equal! and byteIndex! < name.span.length -> while {
-                        (package.sources[sourceIndex] -> byte(name.span.start + byteIndex!)) != (package.sources[field.sourceModule] -> byte(fieldName.span.start + byteIndex!))
-                            -> if { false => equal! }
-                        byteIndex! + 1 => byteIndex!
-                    }
-                    equal! -> if { true -> return }
-                }
-            }
+            and (package -> storedFieldNameMatches(field, sourceIndex, name))
+            -> if { true -> return }
     }
     false
 }
@@ -1215,10 +1271,19 @@ lastSourceReferenceIndex package: ref analysis.PackageAnalysis, references: ref 
     -1
 }
 
+struct QualifiedVariantEdge {
+    parentSymbol: Int
+    targetModule: Int
+    pathEnd: UIntSize
+    next: Int
+}
+
 struct QualifiedReceiverLiteralIndex {
     heads: [Int; ~]
     next: [Int; ~]
     rows: [Int; ~]
+    firstVariant: [Int; ~]
+    variants: [QualifiedVariantEdge; ~]
     ends: [UIntSize; ~]
 }
 
@@ -1228,6 +1293,10 @@ indexQualifiedReceiverLiterals package: ref analysis.PackageAnalysis, identities
     [Int; ~] => next!
     [Int; ~] => rows!
     [UIntSize; ~] => ends!
+    [Int; ~] => firstVariant!
+    [QualifiedVariantEdge; ~] => variants!
+    firstVariant! -> reserve(range.astCount)
+    0..<range.astCount -> each ast { firstVariant! -> push(-1) }
     0..<(range.astCount + 1) -> each ast { heads! -> push(-1) }
     # Reverse insertion retains ascending source-qualified order. Equal ends
     # intentionally retain the last matching row, as the original >= selector.
@@ -1238,19 +1307,33 @@ indexQualifiedReceiverLiterals package: ref analysis.PackageAnalysis, identities
         candidate.sourceModule == sourceIndex and candidate.status == 0
             and candidate.targetModule >= 0 and candidate.targetSymbol >= 0
             -> if {
+                package.nodes[range.astStart + candidate.pathAst] => path
+                identities[candidate.targetModule].sourceIndex => targetSource
+                package.ranges[targetSource] => targetRange
+                package.symbols[targetRange.symbolStart + candidate.targetSymbol] => target
+                target.parent >= 0 and package.symbols[targetRange.symbolStart + target.parent].kind == 4 => isVariant
                 candidate.pathAst => ancestor!
                 -1 => literal!
-                ancestor! >= 0 and literal! < 0 -> while {
-                    package.nodes[range.astStart + ancestor!] => node
-                    node.kind == 39 -> if { ancestor! => literal! }
-                    node.parent => ancestor!
-                }
+                ancestor! >= 0 and (isVariant or literal! < 0)
+                    -> while {
+                        package.nodes[range.astStart + ancestor!] => node
+                        # Each enclosing call can select this variant, including
+                        # a flow whose receiver contains a nested expression.
+                        isVariant -> if {
+                            variants! -> len => edge
+                            variants! -> push(QualifiedVariantEdge {
+                                parentSymbol: target.parent
+                                targetModule: candidate.targetModule
+                                pathEnd: path.start + path.length
+                                next: firstVariant![ancestor!]
+                            })
+                            edge => firstVariant![ancestor!]
+                        }
+                        node.kind == 39 and literal! < 0 -> if { ancestor! => literal! }
+                        node.parent => ancestor!
+                    }
                 literal! >= 0 -> if {
                     package.nodes[range.astStart + literal!] => literal
-                    package.nodes[range.astStart + candidate.pathAst] => path
-                    identities[candidate.targetModule].sourceIndex => targetSource
-                    package.ranges[targetSource] => targetRange
-                    package.symbols[targetRange.symbolStart + candidate.targetSymbol] => target
                     path.start == literal.start and (target.kind == 3 or target.kind == 4)
                         -> if {
                             Int(path.start % UIntSize(heads! -> len)) => bucket
@@ -1264,7 +1347,7 @@ indexQualifiedReceiverLiterals package: ref analysis.PackageAnalysis, identities
             }
         ordinal! - 1 => ordinal!
     }
-    QualifiedReceiverLiteralIndex { heads: heads!, next: next!, rows: rows!, ends: ends! }
+    QualifiedReceiverLiteralIndex { heads: heads!, next: next!, rows: rows!, ends: ends!, firstVariant: firstVariant!, variants: variants! }
 }
 
 struct ReceiverLiteralAstIndex {
@@ -1907,19 +1990,25 @@ resolveSourceTypedWithDeclarations sourceIndex: Int, package: ref analysis.Packa
     indexFreeFunctions(package, identities, localFragments!, sourceIndex, declarations, false) => siblingFunctions
     sourceIndex -> openImportFragments(package, identities, resolvedImports, declarations) => importedFragments
     indexFreeFunctions(package, identities, importedFragments, sourceIndex, declarations, true) => importedFunctions
+    # Only reads of the evolving result table can change a decision on
+    # the second pass. Keep those ordinals in the same publication order.
+    [Int; ~] => dependentCalls!
     0 => typedResolutionPass!
     typedResolutionPass! < 2 -> while {
-        0 => localIndex!
-        localIndex! < (localCalls! -> len) -> while {
-            localCalls![localIndex!] => local
+        typedResolutionPass! == 0 -> if { localCalls! -> len } else { dependentCalls! -> len } => passCount
+        0 => ordinal!
+        ordinal! < passCount -> while {
+            typedResolutionPass! == 0 -> if { ordinal! } else { dependentCalls![ordinal!] } => localIndex
+            false => readsCallResults!
+            localCalls![localIndex] => local
             package.nodes[sourceRange.astStart + local.callAst] => localCallNode
-            leftParenByCall![localIndex!] => callLeftParenToken
+            leftParenByCall![localIndex] => callLeftParenToken
             local.nameToken => exactCallNameToken!
             false => dottedDirectReceiver!
-            propertyCandidates![localIndex!] => readonlyProperty
+            propertyCandidates![localIndex] => readonlyProperty
             readonlyProperty -> if {
                 true => dottedDirectReceiver!
-                false => propertySelections![localIndex!]
+                false => propertySelections![localIndex]
             }
             localCallNode.kind == 11
                 and callLeftParenToken >= localCallNode.firstToken + 2
@@ -1929,7 +2018,7 @@ resolveSourceTypedWithDeclarations sourceIndex: Int, package: ref analysis.Packa
                     callLeftParenToken - 1 => exactCallNameToken!
                     true => dottedDirectReceiver!
                 }
-            qualifiedTargetByCall[localIndex!] => importedIndex
+            qualifiedTargetByCall[localIndex] => importedIndex
             0 => resolvedOrigin!
             sourceIndex => resolvedTargetModule!
             sourceIndex => resolvedTargetSource!
@@ -2327,9 +2416,9 @@ resolveSourceTypedWithDeclarations sourceIndex: Int, package: ref analysis.Packa
                             moduleFlowNameTokens![local.callAst] => receiverCallNameToken!
                         }
                         package.tokens[sourceRange.tokenStart + receiverCallNameToken!] => receiverCallName
-                        receiverSymbolByCall![localIndex!] => receiverSymbol
-                        receiverRootAstByCall![localIndex!] => receiverRootAst
-                        receiverStartByCall![localIndex!] => receiverStart
+                        receiverSymbolByCall![localIndex] => receiverSymbol
+                        receiverRootAstByCall![localIndex] => receiverRootAst
+                        receiverStartByCall![localIndex] => receiverStart
                         -1 => receiverTypeModule!
                         -1 => receiverTypeSymbol!
                         -1 => receiverTypeId!
@@ -2706,6 +2795,7 @@ resolveSourceTypedWithDeclarations sourceIndex: Int, package: ref analysis.Packa
                                         1000000 => receiverInitializerDistance!
                                         receiverBinding.astNode >= 0 and receiverBinding.astNode < (receiverRecovery.first -> len)
                                             -> if { receiverRecovery.first[receiverBinding.astNode] } else { -1 } => receiverResultEdge!
+                                        receiverResultEdge! >= 0 -> if { true => readsCallResults! }
                                         receiverResultEdge! >= 0 -> while {
                                             receiverRecovery.rows[receiverResultEdge!] => receiverResultIndex
                                             receiverResultIndex < (results! -> len) -> if {
@@ -2921,6 +3011,7 @@ resolveSourceTypedWithDeclarations sourceIndex: Int, package: ref analysis.Packa
                                                     bindingProjectionRoot.typeNode < 0
                                                         and bindingProjectionRoot.kind == 35
                                                         -> if {
+                                                            true => readsCallResults!
                                                             sourceIndex -> patternBindingTypeId(
                                                             bindingProjectionRoot,
                                                             package,
@@ -2968,75 +3059,9 @@ resolveSourceTypedWithDeclarations sourceIndex: Int, package: ref analysis.Packa
                                                                                 semantic.types[bindingProjectionOwnerTypeId!].first
                                                                                     => bindingProjectionOwnerTypeId!
                                                                             }
-                                                                        -1 => bindingProjectionFieldTypeId!
-                                                                        0 => bindingProjectionFieldIndex!
-                                                                        bindingProjectionFieldIndex! < (semantic.fields -> len)
-                                                                            -> while {
-                                                                                semantic.fields[bindingProjectionFieldIndex!]
-                                                                                    => bindingProjectionField
-                                                                                bindingProjectionField.ownerType == bindingProjectionOwnerTypeId!
-                                                                                    => bindingProjectionFieldOwnerMatches!
-                                                                                not bindingProjectionFieldOwnerMatches!
-                                                                                    and bindingProjectionField.ownerType >= 0
-                                                                                    and bindingProjectionField.ownerType < (semantic.types -> len)
-                                                                                    -> if {
-                                                                                        semantic.types[bindingProjectionField.ownerType]
-                                                                                            => bindingProjectionFieldOwnerType
-                                                                                        semantic.types[bindingProjectionOwnerTypeId!]
-                                                                                            => bindingProjectionReceiverType
-                                                                                        bindingProjectionFieldOwnerType.kind == 1
-                                                                                            and bindingProjectionReceiverType.kind == 1
-                                                                                            and bindingProjectionFieldOwnerType.module == bindingProjectionReceiverType.module
-                                                                                            and bindingProjectionFieldOwnerType.symbol == bindingProjectionReceiverType.symbol
-                                                                                            -> if { true => bindingProjectionFieldOwnerMatches! }
-                                                                                    }
-                                                                                bindingProjectionFieldOwnerMatches!
-                                                                                    and bindingProjectionField.status == 0
-                                                                                    -> if {
-                                                                                        package.ranges[bindingProjectionField.sourceModule]
-                                                                                            => bindingProjectionFieldRange
-                                                                                        bindingProjectionField.labelToken
-                                                                                            => bindingProjectionFieldNameTokenIndex!
-                                                                                        bindingProjectionFieldNameTokenIndex! < 0
-                                                                                            and bindingProjectionField.fieldSymbol >= 0
-                                                                                            -> if {
-                                                                                                package.symbols[bindingProjectionFieldRange.symbolStart + bindingProjectionField.fieldSymbol]
-                                                                                                    => bindingProjectionFieldSymbol
-                                                                                                bindingProjectionFieldSymbol.nameToken
-                                                                                                    => bindingProjectionFieldNameTokenIndex!
-                                                                                            }
-                                                                                        bindingProjectionFieldNameTokenIndex! >= 0 -> if {
-                                                                                            package.tokens[bindingProjectionFieldRange.tokenStart + bindingProjectionFieldNameTokenIndex!]
-                                                                                                => bindingProjectionFieldName
-                                                                                            package.sources[bindingProjectionField.sourceModule]
-                                                                                                -> len => bindingProjectionFieldSourceLength
-                                                                                            package.sources[bindingProjectionField.sourceModule]
-                                                                                                -> slice(UIntSize(0), bindingProjectionFieldSourceLength)
-                                                                                                => bindingProjectionFieldSource
-                                                                                            bindingProjectionToken.span.length == bindingProjectionFieldName.span.length
-                                                                                                => bindingProjectionFieldNameEqual!
-                                                                                            UIntSize(0) => bindingProjectionFieldNameByte!
-                                                                                            bindingProjectionFieldNameEqual!
-                                                                                                and bindingProjectionFieldNameByte! < bindingProjectionToken.span.length
-                                                                                                -> while {
-                                                                                                    (source -> byte(bindingProjectionToken.span.start + bindingProjectionFieldNameByte!)) != (bindingProjectionFieldSource -> byte(bindingProjectionFieldName.span.start + bindingProjectionFieldNameByte!))
-                                                                                                        -> if {
-                                                                                                            false => bindingProjectionFieldNameEqual!
-                                                                                                        }
-                                                                                                    bindingProjectionFieldNameByte! + 1
-                                                                                                        => bindingProjectionFieldNameByte!
-                                                                                                }
-                                                                                            bindingProjectionFieldNameEqual! -> if {
-                                                                                                bindingProjectionField.fieldType
-                                                                                                    => bindingProjectionFieldTypeId!
-                                                                                            }
-                                                                                        }
-                                                                                    }
-                                                                                bindingProjectionFieldIndex! + 1
-                                                                                    => bindingProjectionFieldIndex!
-                                                                            }
-                                                                        bindingProjectionFieldTypeId! >= 0 -> if {
-                                                                            bindingProjectionFieldTypeId!
+                                                                        package -> projectedReceiverFieldType(semantic, storedFields, sourceIndex, bindingProjectionToken, bindingProjectionOwnerTypeId!) => bindingProjectionFieldTypeId
+                                                                        bindingProjectionFieldTypeId >= 0 -> if {
+                                                                            bindingProjectionFieldTypeId
                                                                                 => bindingProjectionTypeId!
                                                                             true => bindingProjectionResolvedField!
                                                                         } else {
@@ -3389,6 +3414,7 @@ resolveSourceTypedWithDeclarations sourceIndex: Int, package: ref analysis.Packa
                                                     -1 => patternSubjectTargetSource!
                                                     -1 => patternSubjectFunctionSymbol!
                                                     UIntSize(0) => patternSubjectEnd!
+                                                    true => readsCallResults!
                                                     0 => patternSubjectLocalIndex!
                                                     patternSubjectLocalIndex! < (results! -> len)
                                                         -> while {
@@ -3641,24 +3667,8 @@ resolveSourceTypedWithDeclarations sourceIndex: Int, package: ref analysis.Packa
                         }
                         receiverTypeModule! >= 0 and receiverTypeSymbol! >= 0
                             -> if {
-                                0 => qualifiedLiteralTypeIndex!
-                                qualifiedLiteralTypeIndex! < (semantic.types -> len)
-                                    -> while {
-                                        semantic.types[qualifiedLiteralTypeIndex!]
-                                            => qualifiedLiteralType
-                                        (qualifiedLiteralType.kind == 1
-                                            or qualifiedLiteralType.kind == 7)
-                                            and qualifiedLiteralType.origin != 4
-                                            and qualifiedLiteralType.module == receiverTypeModule!
-                                            and qualifiedLiteralType.symbol == receiverTypeSymbol!
-                                            and qualifiedLiteralType.status == 0
-                                            -> if {
-                                                qualifiedLiteralTypeIndex!
-                                                    => receiverTypeId!
-                                            }
-                                        qualifiedLiteralTypeIndex! + 1
-                                            => qualifiedLiteralTypeIndex!
-                                    }
+                                package -> lastReceiverNominalType(semantic, storedFields, receiverTypeModule!, receiverTypeSymbol!) => literalOwner
+                                literalOwner >= 0 -> if { literalOwner => receiverTypeId! }
                             }
                         # A qualified enum variant is a value of its parent enum,
                         # not a function result. Recover that exact parent before
@@ -3667,54 +3677,17 @@ resolveSourceTypedWithDeclarations sourceIndex: Int, package: ref analysis.Packa
                         receiverTypeModule! < 0 or receiverTypeSymbol! < 0
                             -> if {
                                 UIntSize(0) => qualifiedVariantEnd!
-                                0 => qualifiedVariantIndex!
-                                qualifiedVariantIndex! < (sourceQualifiedIndices! -> len)
-                                    -> while {
-                                        qualifiedResults[sourceQualifiedIndices![qualifiedVariantIndex!]]
-                                            => qualifiedVariant
-                                        qualifiedVariant.sourceModule == sourceIndex
-                                            and qualifiedVariant.status == 0
-                                            and qualifiedVariant.targetModule >= 0
-                                            and qualifiedVariant.targetSymbol >= 0
-                                            -> if {
-                                                package.nodes[sourceRange.astStart + qualifiedVariant.pathAst]
-                                                    => qualifiedVariantPath
-                                                qualifiedVariant.pathAst
-                                                    => qualifiedVariantAncestor!
-                                                false => qualifiedVariantBelongs!
-                                                qualifiedVariantAncestor! >= 0
-                                                    and not qualifiedVariantBelongs!
-                                                    -> while {
-                                                        qualifiedVariantAncestor! == local.callAst
-                                                            -> if {
-                                                                true => qualifiedVariantBelongs!
-                                                            } else {
-                                                                package.nodes[sourceRange.astStart + qualifiedVariantAncestor!].parent
-                                                                    => qualifiedVariantAncestor!
-                                                            }
-                                                    }
-                                                identities[qualifiedVariant.targetModule].sourceIndex
-                                                    => qualifiedVariantSource
-                                                package.ranges[qualifiedVariantSource]
-                                                    => qualifiedVariantRange
-                                                package.symbols[qualifiedVariantRange.symbolStart + qualifiedVariant.targetSymbol]
-                                                    => qualifiedVariantSymbol
-                                                qualifiedVariantPath.start + qualifiedVariantPath.length
-                                                    => qualifiedVariantCandidateEnd
-                                                qualifiedVariantBelongs!
-                                                    and qualifiedVariantCandidateEnd <= receiverCallName.span.start
-                                                    and qualifiedVariantCandidateEnd >= qualifiedVariantEnd!
-                                                    and qualifiedVariantSymbol.parent >= 0
-                                                    and package.symbols[qualifiedVariantRange.symbolStart + qualifiedVariantSymbol.parent].kind == 4
-                                                    -> if {
-                                                        qualifiedVariantCandidateEnd => qualifiedVariantEnd!
-                                                        qualifiedVariant.targetModule => receiverTypeModule!
-                                                        qualifiedVariantSymbol.parent => receiverTypeSymbol!
-                                                    }
-                                            }
-                                        qualifiedVariantIndex! + 1
-                                            => qualifiedVariantIndex!
-                                    }
+                                qualifiedLiteralIndex.firstVariant[local.callAst] => variantEdge!
+                                variantEdge! >= 0 -> while {
+                                    qualifiedLiteralIndex.variants[variantEdge!] => variant
+                                    variant.pathEnd <= receiverCallName.span.start and variant.pathEnd >= qualifiedVariantEnd!
+                                        -> if {
+                                            variant.pathEnd => qualifiedVariantEnd!
+                                            variant.targetModule => receiverTypeModule!
+                                            variant.parentSymbol => receiverTypeSymbol!
+                                        }
+                                    variant.next => variantEdge!
+                                }
                             }
                         # A flow receiver can also be the result of an immediate
                         # call, with no lexical binding to carry its nominal type:
@@ -3745,6 +3718,7 @@ resolveSourceTypedWithDeclarations sourceIndex: Int, package: ref analysis.Packa
                                 -1 => directReceiverCallAst!
                                 -1 => directReceiverTargetSource!
                                 -1 => directReceiverFunctionSymbol!
+                                true => readsCallResults!
                                 0 => directReceiverResultIndex!
                                 directReceiverResultIndex! < (results! -> len)
                                     -> while {
@@ -3969,23 +3943,7 @@ resolveSourceTypedWithDeclarations sourceIndex: Int, package: ref analysis.Packa
                             and receiverTypeModule! >= 0
                             and receiverTypeSymbol! >= 0
                             -> if {
-                                0 => receiverNominalTypeSearch!
-                                receiverNominalTypeSearch! < (semantic.types -> len)
-                                    -> while {
-                                        semantic.types[receiverNominalTypeSearch!]
-                                            => receiverNominalTypeCandidate
-                                        (receiverNominalTypeCandidate.kind == 1
-                                            or receiverNominalTypeCandidate.kind == 7)
-                                            and receiverNominalTypeCandidate.origin != 4
-                                            and receiverNominalTypeCandidate.module == receiverTypeModule!
-                                            and receiverNominalTypeCandidate.symbol == receiverTypeSymbol!
-                                            and receiverNominalTypeCandidate.status == 0
-                                            -> if {
-                                                receiverNominalTypeSearch! => receiverTypeId!
-                                            }
-                                        receiverNominalTypeSearch! + 1
-                                            => receiverNominalTypeSearch!
-                                    }
+                                package -> lastReceiverNominalType(semantic, storedFields, receiverTypeModule!, receiverTypeSymbol!) => receiverTypeId!
                             }
                         # A bound receiver may be a field projection such as
                         # `endpoint.address`. Walk every identifier after the root
@@ -4005,83 +3963,10 @@ resolveSourceTypedWithDeclarations sourceIndex: Int, package: ref analysis.Packa
                                         receiverProjectionToken.kind == grammar.tokenIdIdentifier()
                                             and receiverProjectionToken.span.start > receiverStart
                                             -> if {
-                                                false => receiverFieldFound!
-                                                -1 => receiverFieldTypeId!
-                                                0 => receiverFieldIndex!
-                                                receiverFieldIndex! < (semantic.fields -> len)
-                                                    -> while {
-                                                        semantic.fields[receiverFieldIndex!] => receiverField
-                                                        receiverField.ownerType == receiverTypeId! => receiverFieldOwnerMatches!
-                                                        not receiverFieldOwnerMatches!
-                                                            and receiverField.ownerType >= 0
-                                                            and receiverField.ownerType < (semantic.types -> len)
-                                                            -> if {
-                                                                semantic.types[receiverField.ownerType] => receiverFieldOwnerType
-                                                                semantic.types[receiverTypeId!] => receiverFieldReceiverType
-                                                                receiverFieldOwnerType.kind == 1
-                                                                    and receiverFieldReceiverType.kind == 1
-                                                                    and receiverFieldOwnerType.module == receiverFieldReceiverType.module
-                                                                    and receiverFieldOwnerType.symbol == receiverFieldReceiverType.symbol
-                                                                    -> if { true => receiverFieldOwnerMatches! }
-                                                            }
-                                                        receiverFieldOwnerMatches! and receiverField.status == 0
-                                                            -> if {
-                                                                package.ranges[receiverField.sourceModule]
-                                                                    => receiverFieldRange
-                                                                receiverField.labelToken => receiverFieldNameTokenIndex!
-                                                                receiverFieldNameTokenIndex! < 0
-                                                                    and receiverField.fieldSymbol >= 0
-                                                                    -> if {
-                                                                        receiverFieldRange.symbolStart + receiverField.fieldSymbol
-                                                                            => receiverFieldSymbolIndex
-                                                                        package.symbols[receiverFieldSymbolIndex]
-                                                                            => receiverFieldSymbol
-                                                                        receiverFieldSymbol.nameToken
-                                                                            => receiverFieldNameTokenIndex!
-                                                                    }
-                                                                receiverFieldNameTokenIndex! >= 0 -> if {
-                                                                    receiverFieldRange.tokenStart + receiverFieldNameTokenIndex!
-                                                                        => receiverFieldGlobalNameTokenIndex
-                                                                    package.tokens[receiverFieldGlobalNameTokenIndex]
-                                                                        => receiverFieldNameToken
-                                                                    package.sources[receiverField.sourceModule]
-                                                                        -> len => receiverFieldSourceLength
-                                                                    package.sources[receiverField.sourceModule]
-                                                                        -> slice(UIntSize(0), receiverFieldSourceLength)
-                                                                        => receiverFieldSource
-                                                                    receiverProjectionToken.span.length == receiverFieldNameToken.span.length
-                                                                        => receiverFieldNameEqual!
-                                                                    UIntSize(0) => receiverFieldNameByte!
-                                                                    receiverFieldNameEqual!
-                                                                        and receiverFieldNameByte! < receiverProjectionToken.span.length
-                                                                        -> while {
-                                                                            receiverProjectionToken.span.start + receiverFieldNameByte!
-                                                                                => receiverProjectionByteIndex
-                                                                            receiverFieldNameToken.span.start + receiverFieldNameByte!
-                                                                                => receiverFieldByteIndex
-                                                                            source -> byte(receiverProjectionByteIndex)
-                                                                                => receiverProjectionByte
-                                                                            receiverFieldSource -> byte(receiverFieldByteIndex)
-                                                                                => receiverFieldByte
-                                                                            receiverProjectionByte != receiverFieldByte
-                                                                                -> if {
-                                                                                    false => receiverFieldNameEqual!
-                                                                                }
-                                                                            receiverFieldNameByte! + 1
-                                                                                => receiverFieldNameByte!
-                                                                        }
-                                                                    receiverFieldNameEqual! -> if {
-                                                                        true => receiverFieldFound!
-                                                                        receiverField.fieldType
-                                                                            => receiverFieldTypeId!
-                                                                    }
-                                                                }
-                                                            }
-                                                        receiverFieldIndex! + 1 => receiverFieldIndex!
-                                                    }
-                                                receiverFieldFound! and receiverFieldTypeId! >= 0
+                                                package -> projectedReceiverFieldType(semantic, storedFields, sourceIndex, receiverProjectionToken, receiverTypeId!) => receiverFieldTypeId
+                                                receiverFieldTypeId >= 0
                                                     -> if {
-                                                        receiverFieldTypeId! => receiverTypeId!
+                                                        receiverFieldTypeId => receiverTypeId!
                                                         semantic.types[receiverTypeId!].kind == 8
                                                             and semantic.types[receiverTypeId!].first >= 0
                                                             -> if {
@@ -4129,12 +4014,12 @@ resolveSourceTypedWithDeclarations sourceIndex: Int, package: ref analysis.Packa
                                 } => methodRequest
                                 resolveTypedMethodWithDeclarations(methodRequest, package, semantic.types, semantic.references, identities, imports, resolvedImports, qualifiedResults, declarations) => methodSelection
                                 readonlyProperty -> if {
-                                    methodSelection.status == 2 -> if { true => propertySelections![localIndex!] }
+                                    methodSelection.status == 2 -> if { true => propertySelections![localIndex] }
                                     methodSelection.status >= 0 and methodSelection.targetSourceModule >= 0 and methodSelection.functionSymbol >= 0
                                         -> if {
                                             package.ranges[methodSelection.targetSourceModule] => propertyMethodRange
                                             package.symbols[propertyMethodRange.symbolStart + methodSelection.functionSymbol] => propertyMethod
-                                            propertyMethod.flags % 4 == 0 -> if { true => propertySelections![localIndex!] }
+                                            propertyMethod.flags % 4 == 0 -> if { true => propertySelections![localIndex] }
                                         }
                                 }
                                 methodSelection.status >= 0 -> if {
@@ -4291,11 +4176,12 @@ resolveSourceTypedWithDeclarations sourceIndex: Int, package: ref analysis.Packa
                 status: resolvedStatus!
             } => typedResolvedCall
             typedResolutionPass! == 0 -> if {
+                readsCallResults! -> if { dependentCalls! -> push(localIndex) }
                 results! -> push(typedResolvedCall)
             } else {
-                typedResolvedCall => results![typedSourceResultStart + localIndex!]
+                typedResolvedCall => results![typedSourceResultStart + localIndex]
             }
-            localIndex! + 1 => localIndex!
+            ordinal! + 1 => ordinal!
         }
         typedResolutionPass! + 1 => typedResolutionPass!
     }

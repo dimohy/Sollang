@@ -1566,7 +1566,7 @@ public lowerAnalyzedInterpolations package: ref analysis.PackageAnalysis, identi
     AnalyzedInterpolations { ranges: ranges!, nodes: nodes! }
 }
 
-prepareAnalyzed packageAnalysis: move analysis.PackageAnalysis -> SemanticSnapshot {
+prepareAnalyzed packageAnalysis: move analysis.PackageAnalysis, supportsComputePool: Bool -> SemanticSnapshot {
     packageAnalysis -> typeIds.resolveAnalyzed => semanticSet
     packageAnalysis -> nominalTypes.resolveAnalyzed => nominalTypes
     packageAnalysis -> compositeTypes.resolveAnalyzed(semanticSet) => compositeTypes
@@ -1575,7 +1575,7 @@ prepareAnalyzed packageAnalysis: move analysis.PackageAnalysis -> SemanticSnapsh
     packageAnalysis -> moduleResolve.resolveAnalyzed => resolvedImports
     packageAnalysis -> qualified.resolveAnalyzed => qualifiedResults
     packageAnalysis -> indexQualifiedFunctionsByParentAst(moduleIdentities, qualifiedResults) => qualifiedFunctionByParentAst
-    packageAnalysis -> calls.resolveModulesTypedPrepared(semanticSet, moduleIdentities, importEdges, resolvedImports, qualifiedResults) => resolvedCalls
+    packageAnalysis -> calls.resolveModulesTypedPreparedWithExecutionMode(semanticSet, moduleIdentities, importEdges, resolvedImports, qualifiedResults, supportsComputePool) => resolvedCalls
     packageAnalysis -> indexCallsByAst(resolvedCalls) => callIndexByAst
     packageAnalysis -> indexCallResultMembersByAst(resolvedCalls) => callResultMemberByAst
     packageAnalysis -> indexControlProducerWrappersByAst => controlProducerWrapperByAst
@@ -1613,17 +1613,17 @@ prepareAnalyzed packageAnalysis: move analysis.PackageAnalysis -> SemanticSnapsh
 
 public prepareSources sources: move [file.SourceText; ~] -> SemanticSnapshot {
     sources -> analysis.analyzeSources => packageAnalysis
-    packageAnalysis -> prepareAnalyzed
+    packageAnalysis -> prepareAnalyzed(false)
 }
 
 public prepareSourcesParallel sources: move [file.SourceText; ~] -> SemanticSnapshot {
     sources -> analysis.analyzeSourcesParallel => packageAnalysis
-    packageAnalysis -> prepareAnalyzed
+    packageAnalysis -> prepareAnalyzed(false)
 }
 
 public prepareTestSources sources: move [file.SourceText; ~], sourceIndices: [Int; ~], symbolIndices: [Int; ~] -> SemanticSnapshot {
     sources -> analysis.analyzeTestSources(sourceIndices, symbolIndices) => packageAnalysis
-    packageAnalysis -> prepareAnalyzed
+    packageAnalysis -> prepareAnalyzed(false)
 }
 
 public prepare sources: [Text; ~] -> SemanticSnapshot {
@@ -1665,7 +1665,11 @@ public prepareParallelWithStandardLibrarySources sources: [Text; ~], standardLib
 }
 
 public prepareAnalyzedWithStandardLibrarySources packageAnalysis: move analysis.PackageAnalysis, standardLibrarySourceCount: Int -> SemanticSnapshot {
-    packageAnalysis -> prepareAnalyzed => snapshot!
+    packageAnalysis -> prepareAnalyzedWithExecutionMode(standardLibrarySourceCount, false)
+}
+
+public prepareAnalyzedWithExecutionMode packageAnalysis: move analysis.PackageAnalysis, standardLibrarySourceCount: Int, supportsComputePool: Bool -> SemanticSnapshot {
+    packageAnalysis -> prepareAnalyzed(supportsComputePool) => snapshot!
     standardLibrarySourceCount => snapshot!.standardLibrarySourceCount
     snapshot! -> freeze
 }
