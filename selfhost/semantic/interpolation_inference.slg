@@ -728,7 +728,7 @@ public preIrResultPropagationDecisionByNode prepared: ref semanticContext.Semant
 # Ownership and emission consume the same completed expression type decision.
 # In particular, a scalar projection of Text does not retain its Text loan.
 public resultTypeByNode prepared: ref semanticContext.SemanticSnapshot, plan: ref streamIr.StreamPlan, bindingFacts: ref expressionTypeIds.ExpressionTypeIdSet, ir: ref [typedIr.TypedIrNode; ~], types: ref [typeIds.SemanticType; ~], fields: ref [typeIds.NominalField; ~] -> [Int; ~] {
-    prepared.package.ranges -> typedIr.sourceValueQueryIndex(ir) => queryIndex
+    prepared.package.ranges -> typedIr.indexSourceExpressionValues(prepared.package.nodes, ir) => queryIndex
     [Int; ~] => resultTypes!
     0 => nodeIndex!
     nodeIndex! < (prepared.interpolations -> len)
@@ -2657,8 +2657,8 @@ public preIrDisplayTypeByNode prepared: ref semanticContext.SemanticSnapshot, bi
 # Ordinary flow expressions share a source AST across all specializations.
 # Match the enclosing template first, then select the value within each
 # concrete body using the same bounds as canonicalInterpolationValueIndex.
-canonicalDisplayType prepared: ref semanticContext.SemanticSnapshot, sourceModule: Int, valueAst: Int, instances: ref [typedIr.GenericFunctionInstance; ~], ir: ref [typedIr.TypedIrNode; ~], types: ref [typeIds.SemanticType; ~], queryIndex: ref typedIr.SourceValueQueryIndex -> Int {
-    sourceModule -> typedIr.indexedSourceExpressionValueIndex(valueAst, 0, Int(ir -> len), prepared.package.ranges, prepared.package.nodes, ir, queryIndex) => selected
+canonicalDisplayType prepared: ref semanticContext.SemanticSnapshot, sourceModule: Int, valueAst: Int, instances: ref [typedIr.GenericFunctionInstance; ~], ir: ref [typedIr.TypedIrNode; ~], types: ref [typeIds.SemanticType; ~], queryIndex: ref [Int; ~] -> Int {
+    sourceModule -> typedIr.indexedSourceExpressionValueIndex(valueAst, prepared.package.ranges, queryIndex) => selected
     selected < 0 -> if { -1 -> return }
     ir[selected].typeId => original
     original < 0 or original >= (types -> len) or not types[original].containsParameter
@@ -2671,7 +2671,7 @@ canonicalDisplayType prepared: ref semanticContext.SemanticSnapshot, sourceModul
     instances -> each instance {
         instance.status == 0 and instance.templateNode == owner!
             -> if {
-                sourceModule -> typedIr.indexedSourceExpressionValueIndex(valueAst, instance.functionNode + 1, instance.functionNode + instance.nodeCount, prepared.package.ranges, prepared.package.nodes, ir, queryIndex) => value
+                sourceModule -> typedIr.sourceExpressionValueIndex(valueAst, instance.functionNode + 1, instance.functionNode + instance.nodeCount, prepared.package.ranges, prepared.package.nodes, ir) => value
                 value < 0 -> if { original -> return }
                 ir[value].typeId => concrete
                 concrete < 0 or concrete >= (types -> len) or types[concrete].containsParameter
@@ -2689,7 +2689,7 @@ canonicalDisplayType prepared: ref semanticContext.SemanticSnapshot, sourceModul
 # An unresolved type remains undecided; a known incompatible type is reported
 # before LLVM emits a printer call for it.
 public invalidDisplayTypeByNode prepared: ref semanticContext.SemanticSnapshot, plan: ref streamIr.StreamPlan, bindingFacts: ref expressionTypeIds.ExpressionTypeIdSet, genericInstances: ref [typedIr.GenericFunctionInstance; ~], preIrDisplayTypes: ref [Int; ~], invalidIndexExpected: ref [Int; ~], propagationDecisions: ref [ResultPropagationDecision; ~], contextualDiagnostics: ref [expressionTypeIds.ContextualStructDiagnostic; ~], localEnumMembers: ref [LocalEnumMemberDecision; ~], invalidConversionArity: ref [Bool; ~], invalidConversionType: ref [Int; ~], invalidCodePointConversion: ref [Bool; ~], invalidConversionLiteral: ref [Int; ~], callNumericDiagnostics: ref [InterpolationCallArgumentDiagnostic; ~], ir: ref [typedIr.TypedIrNode; ~], types: ref [typeIds.SemanticType; ~], fields: ref [typeIds.NominalField; ~] -> [Int; ~] {
-    prepared.package.ranges -> typedIr.sourceValueQueryIndex(ir) => queryIndex
+    prepared.package.ranges -> typedIr.indexSourceExpressionValues(prepared.package.nodes, ir) => queryIndex
     [Bool; ~] => rootHasPriorError!
     prepared.interpolations -> each interpolationNode {
         rootHasPriorError! -> push(false)
@@ -2910,12 +2910,12 @@ public invalidCollectionIndexExpectedTypeByNode prepared: ref semanticContext.Se
     expectedByNode!
 }
 
-indexedExpressionTypeId prepared: ref semanticContext.SemanticSnapshot, plan: ref streamIr.StreamPlan, bindingFacts: ref expressionTypeIds.ExpressionTypeIdSet, ir: ref [typedIr.TypedIrNode; ~], types: ref [typeIds.SemanticType; ~], fields: ref [typeIds.NominalField; ~], sourceModule: Int, nodeIndex: Int, queryIndex: ref typedIr.SourceValueQueryIndex -> Int {
+indexedExpressionTypeId prepared: ref semanticContext.SemanticSnapshot, plan: ref streamIr.StreamPlan, bindingFacts: ref expressionTypeIds.ExpressionTypeIdSet, ir: ref [typedIr.TypedIrNode; ~], types: ref [typeIds.SemanticType; ~], fields: ref [typeIds.NominalField; ~], sourceModule: Int, nodeIndex: Int, queryIndex: ref [Int; ~] -> Int {
     nodeIndex < 0 or nodeIndex >= (prepared.interpolations -> len)
         -> if { -1 -> return }
     prepared.interpolations[nodeIndex] => node
     node.kind == 17 -> if {
-        sourceModule -> typedIr.indexedSourceExpressionValueIndex(node.valueAst, 0, Int(ir -> len), prepared.package.ranges, prepared.package.nodes, ir, queryIndex) => selected
+        sourceModule -> typedIr.indexedSourceExpressionValueIndex(node.valueAst, prepared.package.ranges, queryIndex) => selected
         selected >= 0 and ir[selected].typeId >= 0 and ir[selected].typeId < (types -> len)
             -> if { ir[selected].typeId -> return }
         -1 -> return

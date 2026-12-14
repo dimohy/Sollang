@@ -104,31 +104,57 @@ public struct TypedMethodQualifier {
     public status: Int
 }
 
-# Builtin flow borrowing follows the C# first-target decision. A committed
-# declaration (including mut/move shadows) takes precedence over the builtin.
-public readonlyIntrinsicFlowSource source: Text, sourceModule: Int, flowAst: Int, nodes: ref [ast.AstNode; ~], nodeOffset: Int, nodeCount: Int, tokens: ref [syntax.SyntaxToken; ~], tokenOffset: Int, resolved: ref [ModuleCallResolution; ~], canonicalSourceText: Bool -> Bool {
-    nodes[nodeOffset + flowAst].kind != 10 -> if { false -> return }
-    false => deferredNominalRejection!
+# The first direct target determines whether an indexed owner is borrowed.
+# A later flow target and an earlier call nested in an argument do not count.
+public struct IntrinsicFlowTarget {
+    public path: Int
+    public deferredNominalRejection: Bool
+}
+
+public indexIntrinsicFlowTargets package: ref analysis.PackageAnalysis, resolved: ref [ModuleCallResolution; ~] -> [IntrinsicFlowTarget; ~] {
+    IntrinsicFlowTarget { path: -1, deferredNominalRejection: false } => none
+    [IntrinsicFlowTarget; ~] => targets!
+    package.nodes -> each node { targets! -> push(none) }
+    package.ranges -> each range {
+        0..<range.astCount -> each index {
+            range.astStart + index => globalPath
+            package.nodes[globalPath] => target
+            target.kind != 16 or target.payloadToken < 0 or target.parent < 0 or target.parent >= range.astCount
+                -> if { continue }
+            range.astStart + target.parent => owner
+            package.nodes[owner].kind != 10 -> if { continue }
+            targets![owner].path => previous
+            previous < 0 or target.payloadToken < package.nodes[previous].payloadToken
+                -> if {
+                    IntrinsicFlowTarget { path: globalPath, deferredNominalRejection: false } => targets![owner]
+                }
+        }
+    }
+    # Any committed declaration wins, including a mut/move shadow. Only
+    # preliminary nominal rejections may be recovered by completed typing.
     resolved -> each call {
-        call.sourceModule == sourceModule and call.callAst == flowAst
+        call.sourceModule < 0 or call.sourceModule >= (package.ranges -> len)
+            -> if { continue }
+        package.ranges[call.sourceModule] => range
+        call.callAst < 0 or call.callAst >= range.astCount
+            -> if { continue }
+        range.astStart + call.callAst => owner
+        targets![owner].path => path
+        path < 0 -> if { continue }
+        call.status == 7 and call.functionSymbol == -1
             -> if {
-                canonicalSourceText and call.status == 7 and call.functionSymbol == -1
-                    -> if { true => deferredNominalRejection! } else { false -> return }
+                IntrinsicFlowTarget { path: path, deferredNominalRejection: true } => targets![owner]
+            } else {
+                none => targets![owner]
             }
     }
-    -1 => firstTarget!
-    0 => index!
-    index! < nodeCount -> while {
-        nodes[nodeOffset + index!] => target
-        target.parent == flowAst and target.kind == 16 and target.payloadToken >= 0
-            -> if {
-                firstTarget! < 0 or target.payloadToken < nodes[nodeOffset + firstTarget!].payloadToken
-                    -> if { index! => firstTarget! }
-            }
-        index! + 1 => index!
-    }
-    firstTarget! < 0 -> if { false -> return }
-    nodes[nodeOffset + firstTarget!] => target
+    targets!
+}
+
+public readonlyIntrinsicFlowSource source: Text, selected: IntrinsicFlowTarget, nodes: ref [ast.AstNode; ~], tokens: ref [syntax.SyntaxToken; ~], tokenOffset: Int, canonicalSourceText: Bool -> Bool {
+    selected.path < 0 or (selected.deferredNominalRejection and not canonicalSourceText)
+        -> if { false -> return }
+    nodes[selected.path] => target
     target.firstToken => tokenIndex!
     tokenIndex! < target.firstToken + target.tokenCount
         -> while {
@@ -141,7 +167,7 @@ public readonlyIntrinsicFlowSource source: Text, sourceModule: Int, flowAst: Int
     targetName == "len" or targetName == "byte" or targetName == "slice" => textMember
     # Completed typing identifies SourceText's intrinsic even if a restored
     # call context retained a preliminary nominal-member rejection.
-    deferredNominalRejection! -> if { textMember -> return }
+    selected.deferredNominalRejection -> if { textMember -> return }
     # Arena operations retain their storage owner. Writable access and live
     # loans are checked independently; even mutating operations do not move it.
     targetName -> rawArenaIntrinsic => arenaIntrinsic

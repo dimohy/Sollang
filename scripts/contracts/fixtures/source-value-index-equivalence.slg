@@ -1,0 +1,79 @@
+import sollang.compiler.ast as ast
+import sollang.compiler.ir.typed as typedIr
+import sollang.compiler.semantic.analysis as analysis
+
+sourceRange moduleIndex: Int, start: Int, count: Int -> analysis.SourceAnalysisRange {
+    analysis.SourceAnalysisRange {
+        sourceModule: moduleIndex, astStart: start, astCount: count,
+        tokenStart: 0, tokenCount: 0, symbolStart: 0, symbolCount: 0,
+        nameStart: 0, nameCount: 0, termStart: 0, termCount: 0,
+        typeStart: 0, typeCount: 0, literalStart: 0, literalCount: 0,
+        constantFailureStart: 0, constantFailureCount: 0
+    }
+}
+
+syntaxNode kind: Int, parent: Int, start: Int -> ast.AstNode {
+    ast.AstNode {
+        kind: kind, parent: parent, cstRuleId: -1, operatorKind: -1,
+        payloadToken: -1, secondaryToken: -1, tertiaryToken: -1, flags: 0,
+        firstToken: 0, tokenCount: 1, start: UIntSize(start), length: 1
+    }
+}
+
+valueNode kind: Int, moduleIndex: Int, local: Int -> typedIr.TypedIrNode {
+    typedIr.TypedIrNode {
+        kind: kind, parent: -1, sourceModule: moduleIndex, astNode: local,
+        symbol: -1, targetModule: -1, typeOrigin: -1, typeModule: -1,
+        typeSymbol: -1, typeId: -1, typeKind: -1, typeFlags: 0,
+        payloadToken: -1, opcode: -1, operand0: -1, operand1: -1,
+        nextOperand: -1, flags: 0
+    }
+}
+
+# The flow and its outer expression have different selection rules. Cross
+# module and invalid entries must never win, even with the same local AST.
+compareValues target: Int, start: Int, resultKind: Int -> Int {
+    [sourceRange(0, 0, 6), sourceRange(1, 6, 2); ~] => ranges
+    [
+    syntaxNode(3, -1, 0), syntaxNode(10, 0, 0), syntaxNode(16, 1, 2),
+    syntaxNode(target, 1, start), syntaxNode(3, 3, 4), syntaxNode(3, 1, 0),
+    syntaxNode(10, -1, 0), syntaxNode(3, 0, 1); ~
+    ] => nodes
+    [
+    valueNode(3, 1, 1), valueNode(3, -1, 0), valueNode(3, 2, 0),
+    valueNode(3, 0, -1), valueNode(3, 0, 6), valueNode(0, 0, 0),
+    valueNode(1, 0, 1), valueNode(11, 0, 1), valueNode(resultKind, 0, 4),
+    valueNode(3, 0, 5), valueNode(3, 0, 3), valueNode(resultKind, 0, 3),
+    valueNode(resultKind, 0, 3), valueNode(3, 1, 1); ~
+    ] => ir
+    ranges -> typedIr.indexSourceExpressionValues(nodes, ir) => index
+    0 => errors!
+    0..<(ranges -> len) -> each source {
+        ranges[source].astCount + 2 => limit
+        0..<limit -> each offset {
+            offset - 1 => root
+            source -> typedIr.sourceExpressionValueIndex(root, 0, Int(ir -> len), ranges, nodes, ir) => expected
+            source -> typedIr.indexedSourceExpressionValueIndex(root, ranges, index) => actual
+            actual != expected -> if { errors! + 1 => errors! }
+        }
+    }
+    errors!
+}
+
+main {
+    [16, 42, 44, 56, 57, 64] => targets
+    [3, 18, 20, 27, 33, 34, 32] => kinds
+    0 => scenarios!
+    0 => errors!
+    targets -> each target {
+        kinds -> each kind {
+            1..<4 -> each start {
+                target -> compareValues(start, kind) => differences
+                errors! + differences => errors!
+                scenarios! + 1 => scenarios!
+            }
+        }
+    }
+    scenarios! -> println
+    errors! -> println
+}
