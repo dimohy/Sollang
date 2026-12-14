@@ -53,6 +53,12 @@ def instruction_counts(report):
         if not columns or not columns[0].isdigit():
             continue
         name = columns[-1]
+        # LLVMBitCodes.h defines FUNC_CODE_INST_FREEZE = 58. LLVM 22's
+        # analyzer omits its name. This ID is specific to FUNCTION_BLOCK.
+        if name == "UnknownCode58":
+            name = "INST_FREEZE"
+        elif name.startswith("UnknownCode"):
+            raise ValueError(f"unrecognized FUNCTION_BLOCK record {name}")
         if name in rows:
             raise ValueError(f"duplicate bitcode record {name}")
         rows[name] = int(columns[0])

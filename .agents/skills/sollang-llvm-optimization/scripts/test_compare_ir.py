@@ -40,6 +40,59 @@ class IrComparisonTests(unittest.TestCase):
         self.assertEqual(result["before"]["counts"]["functions"], 2)
         self.assertFalse(any(result["afterMinusBefore"].values()))
 
+    def test_freeze_after_extract(self):
+        aggregate = b"""define i32 @sum({ i32, i32 } %pair) {
+  %both = freeze { i32, i32 } %pair
+  %x = extractvalue { i32, i32 } %both, 0
+  %y = extractvalue { i32, i32 } %both, 1
+  %z = add i32 %x, %y
+  ret i32 %z
+}
+"""
+        scalar = b"""define i32 @sum({ i32, i32 } %pair) {
+  %a = extractvalue { i32, i32 } %pair, 0
+  %b = extractvalue { i32, i32 } %pair, 1
+  %x = freeze i32 %a
+  %y = freeze i32 %b
+  %z = add i32 %x, %y
+  ret i32 %z
+}
+"""
+        result = self.compare(TRIPLE + aggregate, TRIPLE + scalar)
+        self.assertEqual(result["before"]["counts"].get("INST_FREEZE"), 1)
+        self.assertEqual(result["after"]["counts"].get("INST_FREEZE"), 2)
+        self.assertEqual(result["afterMinusBefore"]["INST_FREEZE"], 1)
+        self.assertEqual(result["afterMinusBefore"]["INST_EXTRACTVAL"], 0)
+
+    def test_unknown_function_record_is_not_silently_ignored(self):
+        report = """  Block ID #12 (FUNCTION_BLOCK):
+  Num Instances: 1
+  Num Records: 3
+  Record Histogram:
+    1  2  2.0  DECLAREBLOCKS
+    1  7  7.0  UnknownCode999
+    1  9  9.0  INST_RET
+"""
+        with self.assertRaisesRegex(ValueError, "UnknownCode999"):
+            compare_ir.instruction_counts(report)
+
+    def test_freeze_code_only_in_function_block(self):
+        report = """  Block ID #11 (CONSTANTS_BLOCK):
+  Record Histogram:
+    7  8  2.0  UnknownCode58
+  Block ID #12 (FUNCTION_BLOCK):
+  Num Instances: 1
+  Num Records: 3
+  Record Histogram:
+    1  2  2.0  DECLAREBLOCKS
+    1  9  9.0  INST_RET
+    1  6  6.0  UnknownCode58
+"""
+        records = compare_ir.instruction_counts(report)
+        self.assertEqual(records["INST_FREEZE"], 1)
+        named = report.replace("UnknownCode58", "INST_FREEZE")
+        self.assertEqual(records, compare_ir.instruction_counts(named))
+
     def test_invalid_ir(self):
         with self.assertRaisesRegex(ValueError, "llvm-as"):
             self.compare(TRIPLE + RETURN, TRIPLE + b"define void @broken() { ret i32 0 }\n")
