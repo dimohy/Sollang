@@ -279,6 +279,71 @@ matchesKeyword source: Text, token: syntax.SyntaxToken, expected: Text -> Bool {
     true
 }
 
+struct ExpressionMark {
+    eventDepth: Int
+    choiceDepth: Int
+    ancestorChecks: Int
+}
+
+struct ExpressionReplay {
+    startToken: Int
+    nextToken: Int
+    offset: Int
+    count: Int
+    generation: Int
+}
+
+struct ReplayWindow {
+    cursor: Int
+    generation: Int
+}
+
+# Each span is contiguous. After wrapping, only the untouched suffix
+# of the previous generation can still be read.
+readableAt entry: ExpressionReplay, window: ReplayWindow -> Bool {
+    entry.generation == window.generation
+        or (entry.generation == window.generation - 1 and entry.offset >= window.cursor)
+}
+
+copyParseEvents source: ref [ParseEvent; ~], offset: Int, count: Int, destination: mut [ParseEvent; ~], start: Int -> Unit {
+    destination -> len => used
+    0 => index!
+    index! < count and start + index! < used -> while {
+        source[offset + index!] => destination[start + index!]
+        index! + 1 => index!
+    }
+    index! < count -> while {
+        destination -> push(source[offset + index!])
+        index! + 1 => index!
+    }
+}
+
+rememberExpression events: ref [ParseEvent; ~], first: Int, end: Int, startToken: Int, nextToken: Int, window: ReplayWindow, entries: mut [ExpressionReplay; ~], buffer: mut [ParseEvent; ~] -> ReplayWindow {
+    end - first => count
+    # Bound the cost of retaining nested expressions. Larger expressions
+    # still use the ordinary parser. Only complete enter/exit spans qualify.
+    count <= 0 or count > 2048 or nextToken <= startToken
+        -> if { window -> return }
+    events[first] => opening
+    opening.kind != 0 or opening.value != grammar.ruleIdRangeOrLogicalExpression()
+        or opening.tokenIndex != startToken -> if { window -> return }
+    window.cursor => cursor!
+    window.generation => generation!
+    cursor! + count > 32768 -> if {
+        0 => cursor!
+        generation! + 1 => generation!
+    }
+    events -> copyParseEvents(first, count, buffer, cursor!)
+    ExpressionReplay {
+        startToken: startToken
+        nextToken: nextToken
+        offset: cursor!
+        count: count
+        generation: generation!
+    } => entries[startToken % (entries -> len)]
+    ReplayWindow { cursor: cursor! + count, generation: generation! }
+}
+
 public parseWithTables request: ParseRequest, tokens: ref [syntax.SyntaxToken; ~], tables: ref ParserTables -> [ParseEvent; ~] {
     request.source => source
 
@@ -338,6 +403,24 @@ public parseWithTables request: ParseRequest, tokens: ref [syntax.SyntaxToken; ~
     validatedStrings! -> reserve(failureTokenCount)
     0..<failureTokenCount -> each token { validatedStrings! -> push(false) }
     events! -> reserve(failureTokenCount)
+
+    # Only whole files need repeated range/logical alternatives. Never
+    # share state with another parse, including string interpolation.
+    grammar.ruleIdRangeOrLogicalExpression() => replayRule
+    startRule == grammar.startRule() and not invalidSeen! => replayEnabled
+    [ExpressionMark; ~] => expressionMarks!
+    [ExpressionReplay; ~] => replayEntries!
+    [ParseEvent; ~] => replayEvents!
+    ReplayWindow { cursor: 0, generation: 0 } => replayWindow!
+    1024 => replaySlots
+    replayEnabled -> if {
+        replayEntries! -> reserve(replaySlots)
+        ExpressionReplay { startToken: -1, nextToken: -1, offset: 0, count: 0, generation: 0 } => empty
+        0..<replaySlots -> each slot { replayEntries! -> push(empty) }
+    }
+    # Numeric type extents and public local declarations consult the
+    # surrounding rules. Never reuse a parse that depended on that stack.
+    0 => ancestorChecks!
 
     ParseEvent { kind: 0, value: startRule, tokenIndex: tokenIndex! } => startEvent
     events! -> push(startEvent)
@@ -401,6 +484,16 @@ public parseWithTables request: ParseRequest, tokens: ref [syntax.SyntaxToken; ~
                 events! -> push(exitEvent)
             }
             eventDepth! + 1 => eventDepth!
+            exitEvent.value == replayRule and replayEnabled and callDepth! > 0
+                -> if {
+                    expressionMarks![callDepth! - 1] => mark
+                    mark.choiceDepth == choiceDepth! and mark.ancestorChecks == ancestorChecks!
+                        -> if {
+                            activeRuleStarts![callDepth!] => start
+                            events! -> rememberExpression(mark.eventDepth, eventDepth!, start, tokenIndex!,
+                            replayWindow!, replayEntries!, replayEvents!) => replayWindow!
+                        }
+                }
             callDepth! == 0 -> if {
                 tokens -> len => tokenCount
                 (tokenIndex! == tokenCount or (tokenIndex! + 1 == tokenCount and tokens[tokenIndex!].kind == grammar.tokenIdEnd())) and not invalidSeen! => accepted!
@@ -428,6 +521,7 @@ public parseWithTables request: ParseRequest, tokens: ref [syntax.SyntaxToken; ~
                         and activeRules![callDepth!] == grammar.ruleIdTypeAnnotation()
                         and ancestorDepth! <= callDepth!
                         -> while {
+                            ancestorDepth! == 0 -> if { ancestorChecks! + 1 => ancestorChecks! }
                             activeRules![ancestorDepth!] == grammar.ruleIdEnumConstructorExpression()
                                 and (tokens[activeRuleStarts![ancestorDepth!]].kind == grammar.tokenIdLeftBracket()
                                 or tokens[activeRuleStarts![ancestorDepth!]].kind == grammar.tokenIdLeftBrace())
@@ -690,6 +784,27 @@ public parseWithTables request: ParseRequest, tokens: ref [syntax.SyntaxToken; ~
                                     false => running!
                                 }
                             } else {
+                                rule == replayRule and replayEnabled -> if {
+                                    replayEntries![tokenIndex! % replaySlots] => entry
+                                    entry.startToken == tokenIndex! and (entry -> readableAt(replayWindow!))
+                                        -> if {
+                                            replayEvents! -> copyParseEvents(entry.offset, entry.count, events!, eventDepth!)
+                                            eventDepth! + entry.count => eventDepth!
+                                            entry.nextToken => tokenIndex!
+                                            pc! + 2 => pc!
+                                            continue
+                                        }
+                                    ExpressionMark {
+                                        eventDepth: eventDepth!
+                                        choiceDepth: choiceDepth!
+                                        ancestorChecks: ancestorChecks!
+                                    } => mark
+                                    # Backtracking restores callDepth. A new call overwrites
+                                    # the abandoned mark at that depth without unwinding it.
+                                    (expressionMarks! -> len) <= callDepth!
+                                        -> while { expressionMarks! -> push(mark) }
+                                    mark => expressionMarks![callDepth!]
+                                }
                                 returnPcs! -> len => returnCount
                                 callDepth! < returnCount -> if {
                                     pc! + 2 => returnPcs![callDepth!]
@@ -828,6 +943,7 @@ public parseWithTables request: ParseRequest, tokens: ref [syntax.SyntaxToken; ~
                                                         false => localFunction!
                                                         declarationText == "public" and not invalidSeen!
                                                             -> if {
+                                                                ancestorChecks! + 1 => ancestorChecks!
                                                                 0 => parentRuleIndex!
                                                                 not localFunction! and parentRuleIndex! < callDepth!
                                                                     -> while {
