@@ -1505,10 +1505,30 @@ public resolveModulesTypedWithDeclarationFacts package: analysis.PackageAnalysis
     package -> resolveModulesTypedWithDeclarationFactsWithExecutionMode(semantic, receiverTypeByCallAst, resolvedTypes, seededOwners, seededCalls, identities, imports, resolvedImports, qualifiedResults, facts, false)
 }
 
+# These ranges contain raw per-source decisions, before global error
+# suppression or alias resolution. They never cross a preparation boundary.
+public struct SourceCallRows {
+    offsets: [Int; ~]
+    nodes: [ModuleCallResolution; ~]
+}
+
+public emptySourceCallRows: -> SourceCallRows {
+    SourceCallRows { offsets: [Int; ~], nodes: [ModuleCallResolution; ~] }
+}
+
 public resolveModulesTypedWithDeclarationFactsWithExecutionMode package: analysis.PackageAnalysis, semantic: typeIds.SemanticTypeSet, receiverTypeByCallAst: ref [Int; ~], resolvedTypes: ref [typeIds.SemanticType; ~], seededOwners: ref [Bool; ~], seededCalls: ref [ModuleCallResolution; ~], identities: ref [modules.ModuleIdentity; ~], imports: ref [modules.ImportEdge; ~], resolvedImports: ref [moduleResolve.ResolvedImport; ~], qualifiedResults: ref [qualified.QualifiedResolution; ~], facts: ref ModuleCallFacts, supportsComputePool: Bool -> [ModuleCallResolution; ~] {
+    [Bool; ~] => reusable
+    emptySourceCallRows() => prior
+    emptySourceCallRows() => collected!
+    package -> resolveModulesTypedWithSourceRows(semantic, receiverTypeByCallAst, resolvedTypes, seededOwners, seededCalls, identities, imports, resolvedImports, qualifiedResults, facts, supportsComputePool, reusable, prior, collected!)
+}
+
+public resolveModulesTypedWithSourceRows package: analysis.PackageAnalysis, semantic: typeIds.SemanticTypeSet, receiverTypeByCallAst: ref [Int; ~], resolvedTypes: ref [typeIds.SemanticType; ~], seededOwners: ref [Bool; ~], seededCalls: ref [ModuleCallResolution; ~], identities: ref [modules.ModuleIdentity; ~], imports: ref [modules.ImportEdge; ~], resolvedImports: ref [moduleResolve.ResolvedImport; ~], qualifiedResults: ref [qualified.QualifiedResolution; ~], facts: ref ModuleCallFacts, supportsComputePool: Bool, reusable: ref [Bool; ~], prior: ref SourceCallRows, collected: mut SourceCallRows -> [ModuleCallResolution; ~] {
     [Bool; ~] => resolvedNameByAst!
+    resolvedNameByAst! -> reserve(package.nodes -> len)
     package.nodes -> each node { resolvedNameByAst! -> push(false) }
     [ModuleCallResolution; ~] => results!
+    results! -> reserve(prior.nodes -> len)
     seededCalls -> each call {
         call.sourceModule >= 0 and call.sourceModule < (seededOwners -> len) and seededOwners[call.sourceModule]
             -> if { results! -> push(call) }
@@ -1575,49 +1595,58 @@ public resolveModulesTypedWithDeclarationFactsWithExecutionMode package: analysi
         bareSourceIndex! + 1 => bareSourceIndex!
     }
     package -> indexStoredFields(semantic) => storedFields
+    # Only changed sources enter the pool. Merge their results with the
+    # unchanged raw ranges in package order, including empty and seeded slots.
+    (prior.offsets -> len) == (package.sources -> len) + 1 and (reusable -> len) == (package.sources -> len) => hasPrior
+    [Int; ~] => sourceRequests!
     supportsComputePool -> if {
-        [Int; ~] => sourceRequests!
         0 => sourceRequestIndex!
         sourceRequestIndex! < (package.sources -> len)
             -> while {
                 not (sourceRequestIndex! < (seededOwners -> len) and seededOwners[sourceRequestIndex!])
+                    and not (hasPrior and reusable[sourceRequestIndex!])
                     -> if { sourceRequests! -> push(sourceRequestIndex!) }
                 sourceRequestIndex! + 1 => sourceRequestIndex!
             }
-        sourceRequests! -> resolveSourceCallTablesParallel(package, semantic, receiverTypeByCallAst, resolvedTypes, identities, imports, resolvedImports, qualifiedResults, facts, storedFields) => sourceTables!
-        (sourceTables! -> len) > 0 -> while {
-            sourceTables! -> take(0) => sourceTable
-            0 => sourceResultIndex!
-            sourceResultIndex! < (sourceTable.nodes -> len)
-                -> while {
-                    results! -> push(sourceTable.nodes[sourceResultIndex!])
-                    sourceResultIndex! + 1 => sourceResultIndex!
-                }
-        }
-    } else {
-        0 => sourceIndex!
-        sourceIndex! < (package.sources -> len) -> while {
-            sourceIndex! < (seededOwners -> len) and seededOwners[sourceIndex!]
-                -> if {
-                    sourceIndex! + 1 => sourceIndex!
-                    continue
-                }
-            sourceIndex! -> resolveSourceTypedWithDeclarations(package, semantic, identities, imports, resolvedImports, qualifiedResults, facts.intrinsicNames, receiverTypeByCallAst, resolvedTypes, facts.declarations, facts.references, storedFields) => sourceResults
-            0 => sourceResultIndex!
-            sourceResultIndex! < (sourceResults -> len) -> while {
-                results! -> push(sourceResults[sourceResultIndex!])
-                sourceResultIndex! + 1 => sourceResultIndex!
-            }
-            sourceIndex! + 1 => sourceIndex!
-        }
     }
+    (sourceRequests! -> len) > 0 -> if {
+        sourceRequests! -> resolveSourceCallTablesParallel(package, semantic, receiverTypeByCallAst, resolvedTypes, identities, imports, resolvedImports, qualifiedResults, facts, storedFields)
+    } else { [SourceCallTable; ~] } => sourceTables
+    0 => tableIndex!
+    0 => sourceIndex!
+    sourceIndex! < (package.sources -> len) -> while {
+        collected.offsets -> push(results! -> len)
+        not (sourceIndex! < (seededOwners -> len) and seededOwners[sourceIndex!])
+            -> if {
+                hasPrior and reusable[sourceIndex!] -> if {
+                    prior.offsets[sourceIndex!] => row!
+                    row! < prior.offsets[sourceIndex! + 1] -> while {
+                        results! -> push(prior.nodes[row!])
+                        row! + 1 => row!
+                    }
+                } else {
+                    supportsComputePool -> if {
+                        sourceTables[tableIndex!] -> appendSourceCalls(results!)
+                        tableIndex! + 1 => tableIndex!
+                    } else {
+                        sourceIndex! -> resolveSourceTypedWithDeclarations(package, semantic, identities, imports, resolvedImports, qualifiedResults, facts.intrinsicNames, receiverTypeByCallAst, resolvedTypes, facts.declarations, facts.references, storedFields) => sourceResults
+                        sourceResults -> each call { results! -> push(call) }
+                    }
+                }
+            }
+        sourceIndex! + 1 => sourceIndex!
+    }
+    collected.offsets -> push(results! -> len)
     [ModuleCallResolution; ~] => filteredResults!
+    filteredResults! -> reserve(results! -> len)
     # Duplicate errors are local to one source AST and function identity.
     # Keep accepted order while avoiding a scan of every earlier call.
     # The final bucket retains nonaddressable seeded rows under the same
     # complete key comparison; it never assigns them a valid AST identity.
     [Int; ~] => firstErrorByAst!
     [Int; ~] => nextErrorByResult!
+    firstErrorByAst! -> reserve((package.nodes -> len) + 1)
+    nextErrorByResult! -> reserve(results! -> len)
     0 => errorBucketSeed!
     errorBucketSeed! <= (package.nodes -> len) -> while {
         firstErrorByAst! -> push(-1)
@@ -1660,6 +1689,7 @@ public resolveModulesTypedWithDeclarationFactsWithExecutionMode package: analysi
             }
         resultIndex! + 1 => resultIndex!
     }
+    results! => collected.nodes
     filteredResults! -> commitAnalyzedGlobalFunctionAliases(package, identities)
     filteredResults!
 }
@@ -1692,6 +1722,10 @@ public resolveModulesAnalyzed package: analysis.PackageAnalysis -> [ModuleCallRe
 
 struct SourceCallTable {
     nodes: [ModuleCallResolution; ~]
+}
+
+appendSourceCalls table: ref SourceCallTable, results: mut [ModuleCallResolution; ~] -> Unit {
+    table.nodes -> each call { results -> push(call) }
 }
 
 resolveSourceCallTable sourceIndex: Int, package: ref analysis.PackageAnalysis, semantic: ref typeIds.SemanticTypeSet, receiverTypeByCallAst: ref [Int; ~], resolvedTypes: ref [typeIds.SemanticType; ~], identities: ref [modules.ModuleIdentity; ~], imports: ref [modules.ImportEdge; ~], resolvedImports: ref [moduleResolve.ResolvedImport; ~], qualifiedResults: ref [qualified.QualifiedResolution; ~], facts: ref ModuleCallFacts, storedFields: ref StoredFieldIndex -> SourceCallTable {
