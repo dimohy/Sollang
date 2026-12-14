@@ -637,6 +637,9 @@ emitCoreRuntimePreamble dropTypeActive: [Int; ~], intrinsicRuntimeModule: Int, r
     entryFeatures.usesComInterop => usesComInterop
     usesArrayAllocation! or usesCollectionCapacityTrap! or usesDictionary! or usesBoundedDictionary! or usesEnumMatch! or usesSourceText or usesMappedBytes or usesTextEach! or usesAsyncRuntime or hasNativeDeclarations or usesComInterop or (context -> usesReachableOwnedFileRuntime(state))
         -> if { "declare void @llvm.trap()" -> println }
+    # The WebAssembly and parallel output runtimes declare this intrinsic.
+    usesBoundedDictionary! and context.pointerBitWidth != 32 and not (context -> diagnostics.usesParallelRuntime)
+        -> if { "declare void @llvm.memset.p0.i64(ptr, i8, i64, i1 immarg)" -> println }
     context -> emitRawArenaRuntime(state)
     usesDictionary! -> if { "declare i16 @llvm.cttz.i16(i16, i1)" -> println }
     usesBitSetCount! -> if { "declare i64 @llvm.ctpop.i64(i64)" -> println }
