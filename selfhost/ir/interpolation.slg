@@ -2,6 +2,7 @@ namespace sollang.compiler.ir.interpolation
 
 import sollang.compiler.ast as ast
 import sollang.compiler.lexer as lexer
+import sollang.compiler.parser as parser
 import sollang.compiler.semantic.symbols as symbols
 import sollang.compiler.syntax as syntax
 import sollang.compiler.syntax.unicode_identifier as unicodeIdentifier
@@ -211,6 +212,8 @@ lowerPreparedProduct request: move PreparedInterpolationRequest, retainOrdinaryF
     request.source => source
     0 => segmentIndex!
 
+    parser.parserTables() => fragmentTables
+    grammar.ruleIdExpression() => fragmentRule
     0 => stringTokenIndex!
     stringTokenIndex! < (request.tokens -> len) -> while {
         request.tokens[stringTokenIndex!] => stringToken
@@ -256,8 +259,10 @@ lowerPreparedProduct request: move PreparedInterpolationRequest, retainOrdinaryF
                         }
                         depth! == 0 -> if {
                             source -> slice(fragmentStart!, fragmentEnd! - fragmentStart!) => fragment
-                            fragment -> ast.lowerExpression => fragmentAst
                             fragment -> lexer.lex => fragmentTokens
+                            parser.ParseRequest { source: fragment, startRule: fragmentRule }
+                                -> parser.parseWithTables(fragmentTokens, fragmentTables) => fragmentEvents
+                            fragment -> ast.lowerPreparedRule(fragmentRule, fragmentTokens, fragmentEvents) => fragmentAst
                             [Int; ~] => qualifiedCallByPath!
                             [Int; ~] => qualifiedPathByCall!
                             fragmentAst -> each candidate {
