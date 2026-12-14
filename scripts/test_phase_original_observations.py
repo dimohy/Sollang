@@ -8,6 +8,36 @@ from unittest.mock import patch
 
 from phase_original_observations import MODEL, OriginalScopeReview
 from phase_auxiliary_observations import current_llvm_product
+from phase_native_producers import _symbol_products
+
+
+class FunctionSymbolProducts(unittest.TestCase):
+    def test_single_side_layouts(self):
+        for side in ('managed', 'selfhost'):
+            prefix = Path('proof') / ('2838-function-symbol-identity.' + side)
+            bc = Path(str(prefix) + '.bc')
+            for folder in (prefix.parent, prefix.parent / 'run-0'):
+                with self.subTest(side=side, folder=folder):
+                    exe = folder / (prefix.name + '.exe')
+                    llvm = Path(str(exe) + '.ll')
+                    files = dict.fromkeys(map(str, (exe, llvm, bc, folder / '.sollang-cache/group.cgu')))
+                    self.assertEqual(_symbol_products(prefix, files), (exe, llvm, bc))
+
+    def test_mixed_or_unowned_products_are_not_a_single_run(self):
+        prefix = Path('proof/2838-function-symbol-identity.managed')
+        exe = prefix.name + '.exe'
+        llvm = exe + '.ll'
+        bc = prefix.name + '.bc'
+        for files in (
+            (exe, 'run-0/' + llvm, bc),
+            ('run-0/' + exe, 'run-0/' + llvm, 'run-0/' + bc),
+            ('run-1/' + exe, 'run-1/' + llvm, bc),
+            (exe, llvm, bc, 'run-0/' + exe),
+            (exe, llvm),
+            (exe, llvm, bc, '../unrelated.exe'),
+        ):
+            with self.subTest(files=files), self.assertRaisesRegex(ValueError, 'ORIGINAL_SYMBOL_PRODUCT_SET'):
+                _symbol_products(prefix, {str(prefix.parent / name): '' for name in files})
 
 
 class OriginalObservationAdmission(unittest.TestCase):

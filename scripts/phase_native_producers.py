@@ -425,13 +425,27 @@ def native_producer(review, saved):
     host = shutil.which('pwsh')
     require(host is not None, 'ORIGINAL_NATIVE_RECEIPT_TOOL_MISSING')
     checked = subprocess.run([host, '-NoProfile', '-Command', INPUT_CHECK], input=json.dumps(payload),
-                             capture_output=True, text=True, timeout=60, check=False)
+                             capture_output=True, encoding='utf-8', timeout=60, check=False)
     require(checked.returncode == 0 and not checked.stderr, 'ORIGINAL_NATIVE_CURRENT_RECEIPT_CHECK_FAILED: '+checked.stderr)
     result = json.loads(checked.stdout)
     require(result['status'] == 'verified-current-original-native-inputs'
             and result['completed'] == len(rows) and result['common'] == payload['common'],
             'ORIGINAL_NATIVE_CURRENT_RECEIPT_SCOPE')
     return saved
+
+
+def _symbol_products(prefix, hashes):
+    """Match one closed, single-side run in either supported paired-runner layout."""
+    # The isolated runner moves the compiler's outputs into run-0. The separate
+    # assembler still writes the bitcode next to the four process records.
+    bitcode = Path(str(prefix) + '.bc')
+    products = {name for name in hashes if name.endswith(('.exe', '.ll', '.bc'))}
+    for directory in (prefix.parent / 'run-0', prefix.parent):
+        executable = directory / (prefix.name + '.exe')
+        llvm = Path(str(executable) + '.ll')
+        if products == {str(executable), str(llvm), str(bitcode)}:
+            return executable, llvm, bitcode
+    raise ValueError('VERIFICATION_OBSERVATION_ORIGINAL_SYMBOL_PRODUCT_SET')
 
 
 def function_symbol_observation(review, saved):
@@ -486,7 +500,7 @@ def function_symbol_observation(review, saved):
             'ORIGINAL_SYMBOL_CURRENT_ORACLE')
     folder = review.local(saved['currentRecord']['path']).parent
     prefix = folder / f'{case_name}.{side}'
-    exe, llvm, bitcode = (Path(str(prefix) + suffix) for suffix in ('.exe', '.exe.ll', '.bc'))
+    exe, llvm, bitcode = _symbol_products(prefix, current['generatedOutputHashes'])
     for artifact in (exe, llvm, bitcode):
         authority.validate_fixture_binary(root, {'path': str(artifact),
             'sha256': current['generatedOutputHashes'][str(artifact)]}, saved['cleanup'])
