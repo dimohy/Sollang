@@ -533,21 +533,33 @@ struct CoreEmitterState {
 
 # A fixed array's backing bytes and its value stored in another aggregate
 # have different layouts. The latter is the { ptr, i64 } value ABI.
+dictionaryFieldLayout typeId: Int, symbol: Int, context: ref emitterContext.EmitContext, state: ref CoreEmitterState -> TypeLayout {
+    typeId >= 0 -> if {
+        context.types[typeId] -> aggregateFieldLayout(context.typeSizes[typeId], context.typeAligns[typeId]) -> return
+    }
+    TypeLayout { size: symbol -> storageSize(context, state), align: symbol -> legacyStorageAlign(context, state), status: 0 }
+}
 
 dictionaryEntryLayoutForTypeIds keyTypeId: Int, valueTypeId: Int, keySymbol: Int, valueSymbol: Int, context: ref emitterContext.EmitContext, state: ref CoreEmitterState -> DictionaryEntryLayout {
-    keySymbol -> storageSize(context, state) => keySize!
-    valueSymbol -> storageSize(context, state) => valueSize!
-    keySymbol -> legacyStorageAlign(context, state) => keyAlign!
-    valueSymbol -> legacyStorageAlign(context, state) => valueAlign!
-    keyTypeId >= 0 -> if {
-        context.typeSizes[keyTypeId] => keySize!
-        context.typeAligns[keyTypeId] => keyAlign!
-    }
-    valueTypeId >= 0 -> if {
-        context.typeSizes[valueTypeId] => valueSize!
-        context.typeAligns[valueTypeId] => valueAlign!
-    }
-    keySize! -> dictionaryEntryLayout(keyAlign!, valueSize!, valueAlign!)
+    keyTypeId -> dictionaryFieldLayout(keySymbol, context, state) => key
+    valueTypeId -> dictionaryFieldLayout(valueSymbol, context, state) => value
+    key.size -> dictionaryEntryLayout(key.align, value.size, value.align)
+}
+
+dictionaryLiteralEntryLayout key: TypeLayout, valueTypeId: Int, valueSymbol: Int, firstKeyIndex: Int, context: ref emitterContext.EmitContext, state: ref CoreEmitterState -> DictionaryEntryLayout {
+    # Late recursive dictionary types can leave the value type unresolved.
+    # A readonly reference in the typed IR still occupies one pointer.
+    firstKeyIndex >= 0 and context.ir[firstKeyIndex].nextOperand >= 0
+        -> if {
+            context.ir[context.ir[firstKeyIndex].nextOperand] => firstValue
+            firstValue.typeKind == 8 or (firstValue.typeId >= 0 and context.types[firstValue.typeId].kind == 8)
+                -> if {
+                    context.pointerBitWidth / 8 => width
+                    key.size -> dictionaryEntryLayout(key.align, width, width) -> return
+                }
+        }
+    valueTypeId -> dictionaryFieldLayout(valueSymbol, context, state) => value
+    key.size -> dictionaryEntryLayout(key.align, value.size, value.align)
 }
 
 emitGrowableDictionaryPointers prefix: Text, storagePointer: Text, capacity: Text, layout: DictionaryEntryLayout -> Unit uses Console {
@@ -2858,8 +2870,9 @@ emitInterpolationDictionaryIndex labelIndex: Int, nodeIndex: Int, nodes: ref [in
     entryLayout -> writeDictionaryEntryStorageType
     ", ptr %$(prefix)_values, i64 %$(prefix)_slot" -> println
     "  %$(prefix) = load " -> print
-    valueTypeId -> writeSemanticTypeId(context, state)
-    ", ptr %$(prefix)_value_ptr, align $(context.typeAligns[valueTypeId])" -> println
+    valueTypeId -> writeAggregateFieldTypeId(context, state)
+    ", ptr %$(prefix)_value_ptr, align " -> print
+    valueTypeId -> runtimeAggregateStorageAlignment(context) -> writeDecimalLine
 }
 
 emitInterpolationContextualStruct labelIndex: Int, nodeIndex: Int, nodes: ref [interpolation.InterpolationNode; ~], sourceModule: Int, ownerIndex: Int, beforeIndex: Int, lexicalLoads: Bool, recursiveValues: Bool, context: ref emitterContext.EmitContext, state: ref CoreEmitterState -> Unit uses Console, Process {
@@ -4593,6 +4606,10 @@ fixedArrayLiteralNeedsHeap nodeIndex: Int, context: ref emitterContext.EmitConte
                     parent.kind == 17 and parent.operand0 == nodeIndex
                         and node.operand0 >= 0 and context.ir[node.operand0].kind != 3
                         -> if { true => needsHeap! }
+                    # A dictionary entry or an indexed assignment consumes the array
+                    # descriptor. Its backing must outlive the expression's stack slot.
+                    parent.kind == 16 or (parent.kind == 24 and parent.operand0 == nodeIndex)
+                        -> if { true -> return }
                     parent.kind == 0 or parent.kind == 1 or parent.kind == 6 or parent.kind == 9 or parent.kind == 12 or parent.kind == 23 or parent.kind == 26 or parent.kind == 35
                         -> if { true => needsHeap! }
                 }

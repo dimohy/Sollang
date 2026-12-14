@@ -1160,19 +1160,7 @@ emitRegionArrayExpressions regionNodeIndex: Int, ownerIndex: Int, context: ref e
                         canonicalRegionDictionaryType.second => regionDictionaryValueTypeId!
                     }
             }
-            regionNode.typeModule -> storageSize(context, state) => regionDictionaryKeyStorageSize!
-            regionNode.typeSymbol -> storageSize(context, state) => regionDictionaryValueStorageSize!
-            regionNode.typeModule -> legacyStorageAlign(context, state) => regionDictionaryKeyStorageAlign!
-            regionNode.typeSymbol -> legacyStorageAlign(context, state) => regionDictionaryValueStorageAlign!
-            regionDictionaryKeyTypeId! >= 0 -> if {
-                context.typeSizes[regionDictionaryKeyTypeId!] => regionDictionaryKeyStorageSize!
-                context.typeAligns[regionDictionaryKeyTypeId!] => regionDictionaryKeyStorageAlign!
-            }
-            regionDictionaryValueTypeId! >= 0 -> if {
-                context.typeSizes[regionDictionaryValueTypeId!] => regionDictionaryValueStorageSize!
-                context.typeAligns[regionDictionaryValueTypeId!] => regionDictionaryValueStorageAlign!
-            }
-            regionDictionaryItemStart => regionDictionaryFirstKeyIndex
+            regionDictionaryKeyTypeId! -> dictionaryFieldLayout(regionNode.typeModule, context, state) => regionDictionaryKeyLayout
             -1 => regionControlHashWidth!
             regionDictionaryCapacity > 0 and regionDictionaryKeyTypeId! >= 0
                 and regionDictionaryKeyTypeId! < (context.types -> len)
@@ -1184,13 +1172,13 @@ emitRegionArrayExpressions regionNodeIndex: Int, ownerIndex: Int, context: ref e
                                 -> if { 1 => regionControlHashWidth! } else {
                                     (regionControlKeyType.symbol -> integerWidth(context, state)) > 0
                                         -> if {
-                                            regionDictionaryKeyStorageSize! == 1
+                                            regionDictionaryKeyLayout.size == 1
                                                 -> if { 8 => regionControlHashWidth! }
-                                            regionDictionaryKeyStorageSize! == 2
+                                            regionDictionaryKeyLayout.size == 2
                                                 -> if { 16 => regionControlHashWidth! }
-                                            regionDictionaryKeyStorageSize! == 4
+                                            regionDictionaryKeyLayout.size == 4
                                                 -> if { 32 => regionControlHashWidth! }
-                                            regionDictionaryKeyStorageSize! == 8
+                                            regionDictionaryKeyLayout.size == 8
                                                 -> if { 64 => regionControlHashWidth! }
                                         }
                                 }
@@ -1198,15 +1186,7 @@ emitRegionArrayExpressions regionNodeIndex: Int, ownerIndex: Int, context: ref e
                 }
             -1 => regionControlHashMethod!
             regionDictionaryKeyTypeId! >= 0 -> if { regionDictionaryKeyTypeId! -> traitMethodSymbol("Hash", "hash", context, state) => regionControlHashMethod! }
-            regionDictionaryFirstKeyIndex >= 0 and context.ir[regionDictionaryFirstKeyIndex].nextOperand >= 0
-                -> if {
-                    (context.ir[context.ir[regionDictionaryFirstKeyIndex].nextOperand].typeKind == 8) or (context.ir[context.ir[regionDictionaryFirstKeyIndex].nextOperand].typeId >= 0 and context.types[context.ir[context.ir[regionDictionaryFirstKeyIndex].nextOperand].typeId].kind == 8)
-                        -> if {
-                            context.pointerBitWidth / 8 => regionDictionaryValueStorageSize!
-                            context.pointerBitWidth / 8 => regionDictionaryValueStorageAlign!
-                        }
-                }
-            regionDictionaryKeyStorageSize! -> dictionaryEntryLayout(regionDictionaryKeyStorageAlign!, regionDictionaryValueStorageSize!, regionDictionaryValueStorageAlign!) => regionDictionaryEntryLayout
+            regionDictionaryKeyLayout -> dictionaryLiteralEntryLayout(regionDictionaryValueTypeId!, regionNode.typeSymbol, regionDictionaryItemStart, context, state) => regionDictionaryEntryLayout
             regionDictionaryCapacity == 0 -> if {
                 "  %v$(regionNodeIndex -> valueNameId(state))_storage = getelementptr i8, ptr null, i64 0" -> println
                 "v$(regionNodeIndex -> valueNameId(state))" -> emitGrowableDictionaryPointers("%v$(regionNodeIndex -> valueNameId(state))_storage", "0", regionDictionaryEntryLayout)
@@ -1236,7 +1216,7 @@ emitRegionArrayExpressions regionNodeIndex: Int, ownerIndex: Int, context: ref e
                 "  store " -> print
                 regionDictionaryItem.typeKind == 8 or (regionDictionaryItem.typeId >= 0 and context.types[regionDictionaryItem.typeId].kind == 8)
                     -> if { "ptr" -> print } else { regionDictionaryItemTypeId >= 0
-                            -> if { regionDictionaryItemTypeId -> writeSemanticTypeId(context, state) } else { regionDictionaryItemSymbol -> llvmType(context, state) -> print } }
+                            -> if { regionDictionaryItemTypeId -> writeAggregateFieldTypeId(context, state) } else { regionDictionaryItemSymbol -> llvmType(context, state) -> print } }
                 " " -> print
                 regionDictionaryItemTypeId >= 0 and context.types[regionDictionaryItemTypeId].kind == 12
                     -> if { "%v$(regionNodeIndex -> valueNameId(state))_$(regionDictionarySide)_bounded$(regionDictionaryEntryPosition)" -> print } else {
@@ -1245,7 +1225,7 @@ emitRegionArrayExpressions regionNodeIndex: Int, ownerIndex: Int, context: ref e
                 ", ptr %v$(regionNodeIndex -> valueNameId(state))_$(regionDictionarySide)_ptr$(regionDictionaryEntryPosition), align " -> print
                 regionDictionaryItem.typeKind == 8 or (regionDictionaryItem.typeId >= 0 and context.types[regionDictionaryItem.typeId].kind == 8)
                     -> if { context.pointerBitWidth / 8 -> writeDecimalLine } else { regionDictionaryItemTypeId >= 0
-                            -> if { context.typeAligns[regionDictionaryItemTypeId] -> writeDecimalLine } else { regionDictionaryItemSymbol -> legacyStorageAlign(context, state) -> writeDecimalLine } }
+                            -> if { regionDictionaryItemTypeId -> runtimeAggregateStorageAlignment(context) -> writeDecimalLine } else { regionDictionaryItemSymbol -> legacyStorageAlign(context, state) -> writeDecimalLine } }
                 regionDictionaryItemPosition! % 2 == 0 -> if {
                     "v$(regionNodeIndex -> valueNameId(state))_literal$(regionDictionaryEntryPosition)_control" -> emitDictionaryControlStore("%v$(regionNodeIndex -> valueNameId(state))_controls", "%v$(regionNodeIndex -> valueNameId(state))_literal$(regionDictionaryEntryPosition)_slot", "%v$(regionNodeIndex -> valueNameId(state))_literal$(regionDictionaryEntryPosition)_h2", "$(regionDictionaryCapacity)")
                     "  br label %v$(regionNodeIndex -> valueNameId(state))_literal$(regionDictionaryEntryPosition)_key_done" -> println
@@ -1475,9 +1455,9 @@ emitIndexRead regionNodeIndex: Int, ownerIndex: Int, context: ref emitterContext
                 "  " -> print
                 regionNodeIndex -> writeMemberStorageValueName(context, state)
                 " = load " -> print
-                regionIndexedDictionaryValueTypeId! >= 0 -> if { regionIndexedDictionaryValueTypeId! -> writeSemanticTypeId(context, state) } else { regionIndexedValue.typeSymbol -> llvmType(context, state) -> print }
+                regionIndexedDictionaryValueTypeId! >= 0 -> if { regionIndexedDictionaryValueTypeId! -> writeAggregateFieldTypeId(context, state) } else { regionIndexedValue.typeSymbol -> llvmType(context, state) -> print }
                 ", ptr %v$(regionNodeIndex -> valueNameId(state))_value_ptr, align " -> print
-                regionIndexedDictionaryValueTypeId! >= 0 -> if { context.typeAligns[regionIndexedDictionaryValueTypeId!] -> writeDecimalLine } else { regionIndexedValue.typeSymbol -> legacyStorageAlign(context, state) -> writeDecimalLine }
+                regionIndexedDictionaryValueTypeId! >= 0 -> if { regionIndexedDictionaryValueTypeId! -> runtimeAggregateStorageAlignment(context) -> writeDecimalLine } else { regionIndexedValue.typeSymbol -> legacyStorageAlign(context, state) -> writeDecimalLine }
             } else {
                 regionIndexedMutableParameterOrdinal >= 0 and not regionIndexedMutableUsesStructPointer
                     -> if {

@@ -1454,28 +1454,8 @@ emitFunctionEnumExpressions expressionIndex: Int, functionIndex: Int, functionEn
                         canonicalDictionaryType.second => dictionaryValueTypeId!
                     }
             }
-            expression.typeModule -> storageSize(context, state) => dictionaryKeyStorageSize!
-            expression.typeSymbol -> storageSize(context, state) => dictionaryValueStorageSize!
-            expression.typeModule -> legacyStorageAlign(context, state) => dictionaryKeyStorageAlign!
-            expression.typeSymbol -> legacyStorageAlign(context, state) => dictionaryValueStorageAlign!
-            dictionaryKeyTypeId! >= 0 -> if {
-                context.typeSizes[dictionaryKeyTypeId!] => dictionaryKeyStorageSize!
-                context.typeAligns[dictionaryKeyTypeId!] => dictionaryKeyStorageAlign!
-            }
-            dictionaryValueTypeId! >= 0 -> if {
-                context.typeSizes[dictionaryValueTypeId!] => dictionaryValueStorageSize!
-                context.typeAligns[dictionaryValueTypeId!] => dictionaryValueStorageAlign!
-            }
-            dictionaryItemStart => dictionaryFirstKeyIndex
-            dictionaryFirstKeyIndex >= 0 and context.ir[dictionaryFirstKeyIndex].nextOperand >= 0
-                -> if {
-                    (context.ir[context.ir[dictionaryFirstKeyIndex].nextOperand].typeKind == 8) or (context.ir[context.ir[dictionaryFirstKeyIndex].nextOperand].typeId >= 0 and context.types[context.ir[context.ir[dictionaryFirstKeyIndex].nextOperand].typeId].kind == 8)
-                        -> if {
-                            context.pointerBitWidth / 8 => dictionaryValueStorageSize!
-                            context.pointerBitWidth / 8 => dictionaryValueStorageAlign!
-                        }
-                }
-            dictionaryKeyStorageSize! -> dictionaryEntryLayout(dictionaryKeyStorageAlign!, dictionaryValueStorageSize!, dictionaryValueStorageAlign!) => dictionaryEntryLayout
+            dictionaryKeyTypeId! -> dictionaryFieldLayout(expression.typeModule, context, state) => dictionaryKeyLayout
+            dictionaryKeyLayout -> dictionaryLiteralEntryLayout(dictionaryValueTypeId!, expression.typeSymbol, dictionaryItemStart, context, state) => dictionaryEntryLayout
             dictionaryCapacity == 0 -> if {
                 "  %v$(expressionIndex -> valueNameId(state))_storage = getelementptr i8, ptr null, i64 0" -> println
                 "v$(expressionIndex -> valueNameId(state))" -> emitGrowableDictionaryPointers("%v$(expressionIndex -> valueNameId(state))_storage", "0", dictionaryEntryLayout)
@@ -1495,13 +1475,13 @@ emitFunctionEnumExpressions expressionIndex: Int, functionIndex: Int, functionEn
                                     -> if { 1 => dictionaryControlHashWidth! } else {
                                         (dictionaryControlKeyType.symbol -> integerWidth(context, state)) > 0
                                             -> if {
-                                                dictionaryKeyStorageSize! == 1
+                                                dictionaryKeyLayout.size == 1
                                                     -> if { 8 => dictionaryControlHashWidth! }
-                                                dictionaryKeyStorageSize! == 2
+                                                dictionaryKeyLayout.size == 2
                                                     -> if { 16 => dictionaryControlHashWidth! }
-                                                dictionaryKeyStorageSize! == 4
+                                                dictionaryKeyLayout.size == 4
                                                     -> if { 32 => dictionaryControlHashWidth! }
-                                                dictionaryKeyStorageSize! == 8
+                                                dictionaryKeyLayout.size == 8
                                                     -> if { 64 => dictionaryControlHashWidth! }
                                             }
                                     }
@@ -1531,7 +1511,7 @@ emitFunctionEnumExpressions expressionIndex: Int, functionIndex: Int, functionEn
                 "  store " -> print
                 dictionaryItem.typeKind == 8 or (dictionaryItem.typeId >= 0 and context.types[dictionaryItem.typeId].kind == 8)
                     -> if { "ptr" -> print } else { dictionaryItemTypeId >= 0
-                            -> if { dictionaryItemTypeId -> writeSemanticTypeId(context, state) } else { dictionaryItemSymbol -> llvmType(context, state) -> print } }
+                            -> if { dictionaryItemTypeId -> writeAggregateFieldTypeId(context, state) } else { dictionaryItemSymbol -> llvmType(context, state) -> print } }
                 " " -> print
                 dictionaryItemTypeId >= 0 and context.types[dictionaryItemTypeId].kind == 12
                     -> if { "%v$(expressionIndex -> valueNameId(state))_$(dictionarySide)_bounded$(dictionaryEntryPosition)" -> print } else {
@@ -1540,7 +1520,7 @@ emitFunctionEnumExpressions expressionIndex: Int, functionIndex: Int, functionEn
                 ", ptr %v$(expressionIndex -> valueNameId(state))_$(dictionarySide)_ptr$(dictionaryEntryPosition), align " -> print
                 dictionaryItem.typeKind == 8 or (dictionaryItem.typeId >= 0 and context.types[dictionaryItem.typeId].kind == 8)
                     -> if { context.pointerBitWidth / 8 -> writeDecimalLine } else { dictionaryItemTypeId >= 0
-                            -> if { context.typeAligns[dictionaryItemTypeId] -> writeDecimalLine } else { dictionaryItemSymbol -> legacyStorageAlign(context, state) -> writeDecimalLine } }
+                            -> if { dictionaryItemTypeId -> runtimeAggregateStorageAlignment(context) -> writeDecimalLine } else { dictionaryItemSymbol -> legacyStorageAlign(context, state) -> writeDecimalLine } }
                 dictionaryItemPosition! % 2 == 0 -> if {
                     "v$(expressionIndex -> valueNameId(state))_literal$(dictionaryEntryPosition)_control" -> emitDictionaryControlStore("%v$(expressionIndex -> valueNameId(state))_controls", "%v$(expressionIndex -> valueNameId(state))_literal$(dictionaryEntryPosition)_slot", "%v$(expressionIndex -> valueNameId(state))_literal$(dictionaryEntryPosition)_h2", "$(dictionaryCapacity)")
                     "  br label %v$(expressionIndex -> valueNameId(state))_literal$(dictionaryEntryPosition)_key_done" -> println
@@ -1734,9 +1714,9 @@ emitGrowableDictionaryIndex request: WhileValueRequest, dictionaryTypeId: Int, r
     indexedDictionaryValueTypeId! >= 0 and context.types[indexedDictionaryValueTypeId!].kind == 12
         -> if { "_bounded_value" -> print }
     " = load " -> print
-    indexedDictionaryValueTypeId! >= 0 -> if { indexedDictionaryValueTypeId! -> writeSemanticTypeId(context, state) } else { indexedArray.typeSymbol -> llvmType(context, state) -> print }
+    indexedDictionaryValueTypeId! >= 0 -> if { indexedDictionaryValueTypeId! -> writeAggregateFieldTypeId(context, state) } else { indexedArray.typeSymbol -> llvmType(context, state) -> print }
     ", ptr %$(prefix)_value_ptr, align " -> print
-    indexedDictionaryValueTypeId! >= 0 -> if { context.typeAligns[indexedDictionaryValueTypeId!] -> writeDecimalLine } else { indexedArray.typeSymbol -> legacyStorageAlign(context, state) -> writeDecimalLine }
+    indexedDictionaryValueTypeId! >= 0 -> if { indexedDictionaryValueTypeId! -> runtimeAggregateStorageAlignment(context) -> writeDecimalLine } else { indexedArray.typeSymbol -> legacyStorageAlign(context, state) -> writeDecimalLine }
     prefix -> emitStoredBoundedValueHandle(indexedDictionaryValueTypeId!, context, state)
 }
 
