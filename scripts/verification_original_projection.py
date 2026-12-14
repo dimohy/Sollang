@@ -754,12 +754,17 @@ def _current_registry_original_record(review, row, oldq, q, original, current_re
     new_roles = [k for k in roles if _same_reference(q[k], current_ref)]
     require(len(old_roles) == 1 and old_roles == new_roles,
             'ORIGINAL_PHASE_PROJECTION_REGISTRY_ROLE')
-    require(oldq['registeredComparison'] == q['registeredComparison'],
-            'ORIGINAL_PHASE_PROJECTION_REGISTRY_ORACLE')
     role = old_roles[0]
     old_managed, managed = (review.linked(value['managedResult']) for value in (oldq, q))
     old_build, build = (review.linked(value['sourceObserverBuild']) for value in (oldq, q))
     old_native, native = (review.linked(value['nativeResult']) for value in (oldq, q))
+    replay = 'historicalReplay' in q
+    if replay:
+        from verification_registry_history import verify_registry_history
+        verify_registry_history(review, oldq, q, old_managed, managed, old_native, native, build)
+    else:
+        require(oldq['registeredComparison'] == q['registeredComparison'],
+                'ORIGINAL_PHASE_PROJECTION_REGISTRY_ORACLE')
     current = review.linked(current_ref)
     ids = [c['id'] for c in original['cases']]
     require(ids == [c['id'] for c in current['cases']]
@@ -776,9 +781,10 @@ def _current_registry_original_record(review, row, oldq, q, original, current_re
     before = streams(old_managed, oldq['managedResult'])['run.stdout']
     after = streams(managed, q['managedResult'])['run.stdout']
     expected = old_managed['cases'][0]['observation']
-    require(expected == managed['cases'][0]['observation']
-            == json.loads(review.local(before['stdoutPath']).read_bytes())
-            == json.loads(review.local(after['stdoutPath']).read_bytes())
+    actual = managed['cases'][0]['observation']
+    require((replay or expected == actual)
+            and expected == json.loads(review.local(before['stdoutPath']).read_bytes())
+            and actual == json.loads(review.local(after['stdoutPath']).read_bytes())
             and before['command'][-1] == after['command'][-1] == 'registered-type-universe-named-vectors',
             'ORIGINAL_PHASE_PROJECTION_REGISTRY_ORACLE')
     for records, qualification in (((old_build, old_native), oldq), ((build, native), q)):
@@ -791,7 +797,7 @@ def _current_registry_original_record(review, row, oldq, q, original, current_re
     native_streams = streams(native, q['nativeResult'])
     for stream, mode in (('universe.stdout', 'universe-windows'), ('selection.stdout', 'registry-windows')):
         old_process, process = old_native_streams[stream], native_streams[stream]
-        require(old_process['stdoutSha256'] == process['stdoutSha256']
+        require((replay or old_process['stdoutSha256'] == process['stdoutSha256'])
                 and old_process['command'][1] == process['command'][1] == mode
                 and old_process['command'][3:5] == process['command'][3:5] == ['unused-cache', 'unused-staged'],
                 'ORIGINAL_PHASE_PROJECTION_REGISTRY_COMMAND')
@@ -801,7 +807,8 @@ def _current_registry_original_record(review, row, oldq, q, original, current_re
                 == review.hashes.hash(fixture) == native['inputHashes'].get(str(fixture)),
                 'ORIGINAL_PHASE_PROJECTION_REGISTRY_SOURCE')
     require(all(old_native[k] == native[k] for k in
-                ('maximumCaseSeconds', 'maximumAggregateSeconds', 'retryCount', 'expectedDefinitions')),
+                ('maximumCaseSeconds', 'maximumAggregateSeconds', 'retryCount'))
+            and (replay or old_native['expectedDefinitions'] == native['expectedDefinitions']),
             'ORIGINAL_PHASE_PROJECTION_REGISTRY_PROFILE')
 
     if role == 'sourceObserverBuild':
