@@ -1,0 +1,48 @@
+namespace sollang.compiler.semantic.expression_type_ids
+
+import sollang.compiler.semantic.calls as calls
+import sollang.probes.profile_sources as profileSources
+import sollang.compiler.semantic.context as semanticContext
+
+# Resolve the final receiver table from scratch, independently of the per-source
+# refinement. The library contains both stable and changing receiver types.
+matchesFreshCalls resolved: ref ResolvedCallContext -> Bool {
+    resolved.prepared.package -> semanticContext.indexFlowSourcesByAst => flow
+    [Int; ~] => receivers!
+    resolved.prepared.package.nodes -> each _ { receivers! -> push(-1) }
+    resolved.types.expressions -> each row {
+        resolved.prepared.package.ranges[row.sourceModule].astStart => start
+        start + row.astNode => global
+        resolved.prepared.package.nodes[global].parent => parent
+        parent >= 0 and flow[start + parent] == global and row.status == 0
+            and row.typeId >= 0 and row.typeId < (resolved.types.types -> len)
+            and not resolved.types.types[row.typeId].containsParameter
+            -> if { row.typeId => receivers![start + parent] }
+    }
+    resolved.prepared.package -> calls.resolveModulesTypedWithReceiverTypes(resolved.prepared.semantic, receivers!, resolved.types.types) => fresh
+    callContextDecisionsEqual(fresh, resolved.prepared.calls)
+}
+
+sameRows first: ref ExpressionTypeIdSet, second: ref ExpressionTypeIdSet -> Bool {
+    (first.expressions -> len) != (second.expressions -> len)
+        -> if { false -> return }
+    0..<(first.expressions -> len) -> each index {
+        first.expressions[index] => a
+        second.expressions[index] => b
+        a.sourceModule != b.sourceModule or a.astNode != b.astNode or a.typeId != b.typeId or a.status != b.status
+            -> if { false -> return }
+    }
+    callResolvedTypesEqual(first.types, second.types)
+}
+
+main {
+    profileSources.prepare() => initial
+    profileSources.prepare() -> resolveCallContext => sequential
+    [ExpressionTypeId; ~] => external
+    profileSources.prepare() -> resolveCallContextWithExternalResultsWithExecutionMode(external, true) => pooled
+    not callContextDecisionsEqual(initial.calls, sequential.prepared.calls) => changed
+    sequential -> matchesFreshCalls => fresh
+    callContextDecisionsEqual(sequential.prepared.calls, pooled.prepared.calls) => sameCalls
+    sequential.types -> sameRows(pooled.types) => sameTypes
+    "changed=$changed fresh=$fresh calls=$sameCalls types=$sameTypes" -> println
+}
