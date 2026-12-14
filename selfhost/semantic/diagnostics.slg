@@ -458,7 +458,7 @@ directCallExpectedArguments prepared: ref semanticContext.SemanticSnapshot, call
     parameters -> len
 }
 
-directArityOwnsUnknownName prepared: ref semanticContext.SemanticSnapshot, resolved: ref expressionTypeIds.ExpressionTypeIdSet, sourceModule: Int, nameAst: Int -> Bool {
+directArityOwnsUnknownName prepared: ref semanticContext.SemanticSnapshot, resolved: ref expressionTypeIds.ExpressionTypeIdSet, sourceModule: Int, nameAst: Int, flowSources: ref [Int; ~], firstChildByAst: ref [Int; ~], nextChildByAst: ref [Int; ~] -> Bool {
     prepared.package.ranges[sourceModule] => range
     nameAst => argumentRoot!
     prepared.package.nodes[range.astStart + nameAst].parent => ownerAst!
@@ -472,9 +472,9 @@ directArityOwnsUnknownName prepared: ref semanticContext.SemanticSnapshot, resol
                             prepared -> directCallExpectedArguments(call) => expectedCount
                             expectedCount >= 0 and (prepared -> declarationBodyIsActive(resolved, sourceModule, ownerAst!))
                                 -> if {
-                                    # This exact direct-call branch never consumes a flow-source slot.
-                                    [Int; ~] => unusedFlowSources
-                                    prepared.package -> semanticContext.callArgumentAsts(call, unusedFlowSources) => arguments
+                                    # A direct call can be the source of an enclosing flow.
+                                    # Use the same indexed operands as the arity diagnostic.
+                                    prepared.package -> semanticContext.indexedCallArgumentAsts(call, flowSources, firstChildByAst, nextChildByAst) => arguments
                                     (arguments -> len) != expectedCount -> if {
                                         arguments -> each argument {
                                             argument == range.astStart + argumentRoot! -> if { true -> return }
@@ -6733,7 +6733,7 @@ public firstExpressionOperandDiagnostic package: ref analysis.PackageAnalysis, p
     package -> modules.identitiesAnalyzed => identities
     package -> expressionTypeIds.continuationFlags => continuationByAst
     package -> semanticContext.indexExpressionSourceAsts => sourceAstByExpression
-    package -> semanticContext.indexFlowSourcesByAst => taskFlowSources
+    package -> semanticContext.indexFlowSourcesByAst => diagnosticFlowSources
     [Int; ~] => typeIdByAst!
     [Int; ~] => floatingLiteralTypeByAst!
     ir -> typedIr.taskValueAsts(prepared, resolved.types) => taskValueByAst
@@ -7733,7 +7733,7 @@ public firstExpressionOperandDiagnostic package: ref analysis.PackageAnalysis, p
                 and not bareYieldOwned!
                 and not resolved.contextualRecordLabelByAst[range.astStart + astIndex!]
                 and logical.payloadToken >= 0 and logical.payloadToken < range.tokenCount
-                and (typeIdByAst![range.astStart + astIndex!] < 0 or bareFunctionStatus! >= 0)
+                and (typeIdByAst![range.astStart + astIndex!] < 0 or bareFunctionStatus! >= 0 or (mutableNames -> len) > 0)
                 and not qualifiedRootByToken![range.tokenStart + logical.payloadToken]
                 -> if {
                     package.tokens[range.tokenStart + logical.payloadToken] => nameToken
@@ -7747,19 +7747,21 @@ public firstExpressionOperandDiagnostic package: ref analysis.PackageAnalysis, p
                                 -> if { true => interpolationOwned! }
                             owner.parent => nameOwner!
                         }
-                    false => mutableDiagnosticOwned!
+                    # A contextual type does not make an unresolved local visible.
+                    # Select that name before errors derived from its use.
+                    false => unresolvedMutable!
                     mutableNames -> each mutableDiagnostic {
                         mutableDiagnostic.sourceModule == sourceIndex!
                             and mutableDiagnostic.span.start == nameToken.span.start
                             and mutableDiagnostic.span.length == nameToken.span.length
-                            -> if { true => mutableDiagnosticOwned! }
+                            -> if { true => unresolvedMutable! }
                     }
-                    prepared -> directArityOwnsUnknownName(resolved, sourceIndex!, astIndex!) => directArityOwned
                     0 => nameDiagnosticCode!
-                    resolvedSymbolByAst![range.astStart + astIndex!] < 0 and typeIdByAst![range.astStart + astIndex!] < 0
+                    unresolvedMutable! or (resolvedSymbolByAst![range.astStart + astIndex!] < 0 and typeIdByAst![range.astStart + astIndex!] < 0)
                         -> if { 23 => nameDiagnosticCode! }
                     bareFunctionStatus! >= 0 -> if { 28 => nameDiagnosticCode! }
-                    nameDiagnosticCode! > 0 and not interpolationOwned! and not mutableDiagnosticOwned! and not directArityOwned
+                    nameDiagnosticCode! > 0 and not interpolationOwned!
+                        and not (prepared -> directArityOwnsUnknownName(resolved, sourceIndex!, astIndex!, diagnosticFlowSources, firstChildByAst!, nextChildByAst!))
                         -> if {
                             ExpressionOperandDiagnostic {
                                 code: nameDiagnosticCode!
@@ -7812,7 +7814,7 @@ public firstExpressionOperandDiagnostic package: ref analysis.PackageAnalysis, p
                     child.kind == 11 -> if { flowChild! => materializeCall! }
                     nextChildByAst![flowChild!] => flowChild!
                 }
-                prepared -> taskFlowContract(resolved, sourceIndex!, astIndex!, flowSource!, typeIdByAst!, taskValueByAst, taskFlowSources, firstChildByAst!, nextChildByAst!, selected!) => selected!
+                prepared -> taskFlowContract(resolved, sourceIndex!, astIndex!, flowSource!, typeIdByAst!, taskValueByAst, diagnosticFlowSources, firstChildByAst!, nextChildByAst!, selected!) => selected!
                 # Parentheses can put the receiver after the start of its flow.
                 sourceAstByExpression[flowGlobal] => collectionSource
                 collectionSource >= 0 -> if {
