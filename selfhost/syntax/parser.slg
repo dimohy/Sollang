@@ -344,6 +344,22 @@ rememberExpression events: ref [ParseEvent; ~], first: Int, end: Int, startToken
     ReplayWindow { cursor: cursor! + count, generation: generation! }
 }
 
+# One bit per (token, rule). A failed slot stays set until this parse ends.
+struct FailedRuleWord {
+    flags: BitSet<64>
+}
+
+markFailed words: mut [FailedRuleWord; ~], slot: Int -> Unit {
+    slot / 64 => index
+    words[index].flags => flags!
+    flags! -> set(slot % 64)
+    FailedRuleWord { flags: flags! } => words[index]
+}
+
+ruleFailed words: ref [FailedRuleWord; ~], slot: Int -> Bool {
+    words[slot / 64].flags -> contains(slot % 64)
+}
+
 public parseWithTables request: ParseRequest, tokens: ref [syntax.SyntaxToken; ~], tables: ref ParserTables -> [ParseEvent; ~] {
     request.source => source
 
@@ -361,7 +377,7 @@ public parseWithTables request: ParseRequest, tokens: ref [syntax.SyntaxToken; ~
     [Int; ~] => functionCommitChoiceDepths!
     0 => functionCommitCount!
     0 => functionChoiceBarrier!
-    [Bool; ~] => failedRules!
+    [FailedRuleWord; ~] => failedRules!
     [Bool; ~] => validatedStrings!
     # The furthest failure position never decreases. Keep first-seen order
     # separately from membership. Keywords occupy negative codes, followed
@@ -406,8 +422,10 @@ public parseWithTables request: ParseRequest, tokens: ref [syntax.SyntaxToken; ~
     tables.offsets -> len => failureRuleCount
     tokens -> len => failureTokenCount
     failureRuleCount * (failureTokenCount + 1) => failureCacheSize
-    failedRules! -> reserve(failureCacheSize)
-    0..<failureCacheSize -> each slot { failedRules! -> push(false) }
+    failureCacheSize % 64 == 0 -> if { 0 } else { 1 } => partialWord
+    failureCacheSize / 64 + partialWord => wordCount
+    failedRules! -> reserve(wordCount)
+    0..<wordCount -> each { failedRules! -> push(FailedRuleWord { flags: BitSet<64>() }) }
     validatedStrings! -> reserve(failureTokenCount)
     0..<failureTokenCount -> each token { validatedStrings! -> push(false) }
     events! -> reserve(failureTokenCount)
@@ -667,7 +685,7 @@ public parseWithTables request: ParseRequest, tokens: ref [syntax.SyntaxToken; ~
                         activeRules![failedDepth!] => failedRule
                         activeRuleStarts![failedDepth!] => failedToken
                         failedToken * failureRuleCount + failedRule => failedSlot
-                        true => failedRules![failedSlot]
+                        failedRules! -> markFailed(failedSlot)
                         failedDepth! + 1 => failedDepth!
                     }
                     choiceDepth! > functionChoiceBarrier! -> if {
@@ -719,7 +737,7 @@ public parseWithTables request: ParseRequest, tokens: ref [syntax.SyntaxToken; ~
                                 activeRules![keywordFailedDepth!] => keywordFailedRule
                                 activeRuleStarts![keywordFailedDepth!] => keywordFailedToken
                                 keywordFailedToken * failureRuleCount + keywordFailedRule => keywordFailedSlot
-                                true => failedRules![keywordFailedSlot]
+                                failedRules! -> markFailed(keywordFailedSlot)
                                 keywordFailedDepth! + 1 => keywordFailedDepth!
                             }
                             choiceDepth! > functionChoiceBarrier! -> if {
@@ -750,7 +768,7 @@ public parseWithTables request: ParseRequest, tokens: ref [syntax.SyntaxToken; ~
                                 }
                             }
                         tokenIndex! * failureRuleCount + rule => failureSlot
-                        failedRules![failureSlot]
+                        failedRules! -> ruleFailed(failureSlot)
                             -> if {
                                 choiceDepth! > functionChoiceBarrier! -> if {
                                     choiceDepth! - 1 => choiceDepth!
@@ -764,7 +782,7 @@ public parseWithTables request: ParseRequest, tokens: ref [syntax.SyntaxToken; ~
                                         activeRules![failedDepth!] => failedRule
                                         activeRuleStarts![failedDepth!] => failedToken
                                         failedToken * failureRuleCount + failedRule => failedSlot
-                                        true => failedRules![failedSlot]
+                                        failedRules! -> markFailed(failedSlot)
                                         failedDepth! + 1 => failedDepth!
                                     }
                                     false => running!
@@ -868,7 +886,7 @@ public parseWithTables request: ParseRequest, tokens: ref [syntax.SyntaxToken; ~
                                                 activeRules![lookaheadFailedDepth!] => lookaheadFailedRule
                                                 activeRuleStarts![lookaheadFailedDepth!] => lookaheadFailedToken
                                                 lookaheadFailedToken * failureRuleCount + lookaheadFailedRule => lookaheadFailedSlot
-                                                true => failedRules![lookaheadFailedSlot]
+                                                failedRules! -> markFailed(lookaheadFailedSlot)
                                                 lookaheadFailedDepth! + 1 => lookaheadFailedDepth!
                                             }
                                             choiceDepth! > functionChoiceBarrier! -> if {
@@ -896,7 +914,7 @@ public parseWithTables request: ParseRequest, tokens: ref [syntax.SyntaxToken; ~
                                                         activeRules![rejectedFailedDepth!] => rejectedFailedRule
                                                         activeRuleStarts![rejectedFailedDepth!] => rejectedFailedToken
                                                         rejectedFailedToken * failureRuleCount + rejectedFailedRule => rejectedFailedSlot
-                                                        true => failedRules![rejectedFailedSlot]
+                                                        failedRules! -> markFailed(rejectedFailedSlot)
                                                         rejectedFailedDepth! + 1 => rejectedFailedDepth!
                                                     }
                                                     choiceDepth! > functionChoiceBarrier! -> if {
@@ -996,7 +1014,7 @@ public parseWithTables request: ParseRequest, tokens: ref [syntax.SyntaxToken; ~
                     [grammar.ruleIdStatementEnd(), grammar.ruleIdPrimaryExpression(), grammar.ruleIdTypeName()]
                         -> each failedRule {
                             expectedAtToken! * failureRuleCount + failedRule => slot
-                            failedRules![slot]
+                            failedRules! -> ruleFailed(slot)
                                 -> if {
                                     ParseEvent { kind: 6, value: failedRule, tokenIndex: expectedAtToken! } => failedEvent
                                     eventDepth! < (events! -> len)
