@@ -16,6 +16,7 @@ import time
 from pathlib import Path
 
 from completed_artifact_plan import initialize_output, cleanup_output, assert_output_shutdown
+import verification_example_runtime
 from verification_execution import VerificationExecution
 
 
@@ -125,12 +126,15 @@ def main() -> None:
     if dotnet is None or not runner.is_file() or not compiler.is_file():
         raise ValueError('CATALOG_EXECUTOR_MISSING')
     pins = dict(proof['inputHashes'])
+    verification_example_runtime.pin_windows_runtime_inputs(
+        fixture_repo, (row['id'] for row in rows), pins)
     if selection_path is not None:
         pins[str(selection_path)] = sha(selection_path)
     if candidate_plan is not None:
         pins[str(candidate_plan)] = sha(candidate_plan)
     closure_tool = fixture_repo / 'scripts/update-example-source-manifests.ps1'
     for path in (proof_path, runner, compiler, Path(__file__).resolve(),
+                 Path(verification_example_runtime.__file__).resolve(),
                  repo / 'scripts/verification_execution.py',
                  repo / 'scripts/completed_artifact_plan.py', closure_tool,
                  fixture_repo / 'scripts/source-module-header.ps1',
