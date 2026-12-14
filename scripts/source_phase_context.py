@@ -163,30 +163,7 @@ def direct_build_view(root, phase, side, inventory, record_path, binary_path):
 
     record = reference(record_path)
     _, actual = build_evidence(root, record)
-    processes = actual.get("processes", [])
-    require(actual.get("completed") == actual.get("total") == 1 and len(processes) == 1
-            and not any(actual.get(key) for key in ("failure", "failureId", "failureIds", "orphanProcessIds",
-                                                    "activeProcess", "canceled", "cancelled", "timedOut")),
-            "expected one complete compiler build")
-    process = processes[0]
-    command = process.get("command", [])
-    require(process.get("shutdownConfirmed") is True and process.get("exit") == 0
-            and not process.get("orphanProcessIds") and len(command) >= 5
-            and command[1:2] == ["build"] and command.count("-o") == 1
-            and command.index("-o") + 1 < len(command), "invalid compiler build process")
-    output = authority.phase_path(root, command[command.index("-o") + 1])
-    if side == "managed":
-        require(Path(command[0]).stem.lower() == "dotnet"
-                and authority.phase_path(root, command[2]) == root / "src/Sollang.Compiler/Sollang.Compiler.csproj"
-                and output / "Sollang.Compiler.dll" == binary_path, "managed compiler build target differs")
-    else:
-        driver = root / "tests/Sollang.ExampleTests/Fixtures/selfhost-sollangc-driver.slg"
-        require(authority.phase_path(root, command[2]) == driver and output == binary_path
-                and actual.get("compilerSha256") == authority.file_hash(binary_path),
-                "selfhost compiler build target differs")
-    pins = actual.get("inputHashes", {})
-    require(all(actual.get(key, pins) == pins for key in ("inputHashesStart", "inputHashesEnd")),
-            "compiler build input snapshots differ")
+    process = authority.supervised_build_process(root, side, binary_path, authority.normalize_phase_digest_fields(actual))
     provenance = {name: {"method": "direct-build-input", "record": record,
                          "inputKey": str((root / name).resolve())} for name in expected}
     view = {"schemaVersion": 1, "phase": phase, "compilerSide": side, "status": actual.get("status"),

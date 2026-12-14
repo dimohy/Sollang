@@ -118,6 +118,92 @@ class SourcePhaseContextTests(unittest.TestCase):
                 with self.subTest(side=side, change=change), self.assertRaises(module.authority.PhaseClosureError):
                     self.project(side, binary, changed)
 
+    def check_parsing_build(self, side, *, change_build=None, change_documents=None):
+        authority = module.authority
+        binary, actual = self.direct_record(side)
+
+        def pin(path):
+            return {"path": str(path), "sha256": authority.file_hash(path)}
+
+        def record(name, data):
+            path = self.root / name
+            path.write_text(json.dumps(data), encoding="utf-8")
+            return pin(path)
+
+        direct = self.sources()[0][side]
+        shared = {}
+        for name in authority.PARSING_SHARED_DEPENDENCIES:
+            path = self.root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(name, encoding="utf-8")
+            shared[name] = authority.file_hash(path)
+        generation = record("generation.json", {"phase": "parsing"})
+        view = {"compilerSide": side, "buildMethod": "supervised-cli",
+                "directlyPinnedCompiledSources": direct, "actualManagedGenerationRecord": generation}
+        if side == "managed":
+            names = ["syntax/sollang.lexer", "syntax/sollang.grammar", *authority.PARSING_PRODUCERS]
+            assemblies = []
+            for assembly in (binary, self.root / "Sollang.Compiler.Generators.dll"):
+                if assembly != binary:
+                    assembly.write_bytes(b"generator")
+                pdb = assembly.with_suffix(".pdb")
+                pdb.write_bytes(assembly.name.encode())
+                actual["generatedOutputHashes"][str(assembly)] = authority.file_hash(assembly)
+                actual["generatedOutputHashes"][str(pdb)] = authority.file_hash(pdb)
+                assemblies.append({**pin(assembly), "pdbPath": str(pdb), "pdbSha256": authority.file_hash(pdb),
+                                   "identityMatches": True})
+            documents = {str(self.root / name): digest for name, digest in (direct | shared).items()
+                         if name.endswith(".cs")}
+            evidence = {"status": "passed", "inputStable": True,
+                        "evidenceMode": "portable-pdb-document-checksums",
+                        "completed": len(documents), "total": len(documents),
+                        "sourceHashesAttested": documents, "binaries": assemblies}
+            if change_documents:
+                change_documents(evidence)
+            view["managedDocumentRecord"] = record("documents.json", evidence)
+        else:
+            names = ["syntax/generated/sollang_grammar.slg"]
+            actual["processes"][0]["command"][3:3] = [*direct, *names]
+        actual["inputHashes"].update({str(self.root / name): shared[name] for name in names})
+        if change_build:
+            change_build(actual)
+        view["actualBuildRecord"] = record("original.json", actual)
+        authority.validate_retained_parsing_build(self.root, view, pin(binary), direct, shared, generation["path"])
+
+    def test_direct_parsing_build_retains_both_generation_links(self):
+        for side in ("managed", "selfhost"):
+            self.check_parsing_build(side)
+
+    def test_managed_parsing_rejects_missing_or_stale_documents(self):
+        for change in (
+            lambda data: data.update(inputStable=False),
+            lambda data: data["sourceHashesAttested"].popitem(),
+            lambda data: data["binaries"].pop(),
+            lambda data: data["binaries"][0].update(identityMatches=False),
+            lambda data: data["binaries"][1].update(pdbSha256="0" * 64),
+            lambda data: data.update(binaries=[data["binaries"][0]] * 2),
+        ):
+            with self.subTest(change=change), self.assertRaises(module.authority.PhaseClosureError):
+                self.check_parsing_build("managed", change_documents=change)
+
+    def test_direct_parsing_build_rejects_missing_inputs_and_failed_processes(self):
+        for side, required in (("managed", "syntax/sollang.grammar"),
+                               ("selfhost", "syntax/generated/sollang_grammar.slg")):
+            for change in (
+                lambda data: data["inputHashes"].pop(str(self.root / required)),
+                lambda data: data.update(generatedOutputHashes={}),
+                lambda data: data.update(inputHashesEnd={}),
+                lambda data: data.update(completed=True),
+                lambda data: data["processes"][0].update(exit=False),
+                lambda data: data["processes"][0].update(shutdownConfirmed=False),
+                lambda data: data["processes"][0].update(exit=1),
+            ):
+                with self.subTest(side=side, change=change), self.assertRaises(module.authority.PhaseClosureError):
+                    self.check_parsing_build(side, change_build=change)
+        with self.assertRaisesRegex(module.authority.PhaseClosureError, "native parsing command"):
+            self.check_parsing_build("selfhost", change_build=lambda data:
+                                     data["processes"][0]["command"].remove("syntax/generated/sollang_grammar.slg"))
+
     def test_missing_support_rejected(self):
         (self.root / self.files[2]).unlink()
         with self.assertRaises(module.authority.PhaseClosureError):
