@@ -52,6 +52,8 @@ class CoroutineReview:
         require(set(self.diagnostics) == {c['id'] for c in self.cases if c['expectation'] == 'compiler-rejected'}
                 and all('$' not in v and '`' not in v for v in self.diagnostics.values()), 'COROUTINE_DIAGNOSTIC_CONTRACT_CHANGED')
         self.archived_inputs = {}
+        self.historical_stdlib = None
+        self.archived_dotnet = None
         self.closure_rechecks = {}
         self.historical_shell = None
         self.closure_shell = None
@@ -70,7 +72,8 @@ class CoroutineReview:
         archive_path = Path(archive_path).resolve()
         self.hashes.hash(archive_path)
         archive = read(archive_path)
-        require(archive.get('schemaVersion') == 2
+        version = archive.get('schemaVersion')
+        require(version in (2, 3)
                 and archive.get('status') == 'verified-archived-historical-coroutine-project-inputs'
                 and self.linked(archive['originalQualification'])[0] == self.path
                 and self.linked(archive['originalComposite'])[0] == (ROOT / composite_ref['path']).resolve(),
@@ -81,14 +84,29 @@ class CoroutineReview:
             require(path.is_absolute() and path.name.lower() == 'pwsh.exe'
                     and self.hashes.hash(path) == shell['sha256'].upper(), 'COROUTINE_CURRENT_SHELL_CHANGED')
             self.closure_shell = path
-        allowed = {str(ROOT / name) for name in (
-            'scripts/verify-managed-async-task-observability-matrix.ps1',
-            'scripts/verification_llvm_allocation.py', 'stdlib/std/net/quic/protection.slg')}
+        allowed = {str(self.controller), str(ROOT / 'scripts/verification_llvm_allocation.py')}
         historical_closure = str(ROOT / 'scripts/verify-llvm-direct-call-closure.ps1')
-        require(set(archive['inputs']) in (allowed, allowed | {historical_closure}), 'COROUTINE_ARCHIVE_SCOPE')
+        if version == 2:
+            allowed.add(str(ROOT / 'stdlib/std/net/quic/protection.slg'))
+            require(set(archive['inputs']) in (allowed, allowed | {historical_closure}), 'COROUTINE_ARCHIVE_SCOPE')
+        else:
+            from verification_stdlib_history import check_library_history, library_pins
+            self.historical_stdlib = library_pins(ROOT, composite['inputHashesStart'])
+            _, changed, _ = check_library_history(self.hashes, ROOT, ROOT, self.historical_stdlib,
+                                                  archive_path, archive['inputs'])
+            allowed.update((historical_closure, str(ROOT / 'scripts/run-focused-command-plan.py')))
+            allowed.update(str(ROOT / name) for name in changed)
+            require(set(archive['inputs']) == allowed, 'COROUTINE_ARCHIVE_SCOPE')
+            if 'managedHost' in archive:
+                host = archive['managedHost']
+                saved = Path(host['path']).resolve()
+                require(saved == archive_path.parent / 'host/dotnet.exe'
+                        and self.hashes.hash(saved) == host['sha256'].upper(), 'COROUTINE_HOST_ARCHIVE_CHANGED')
+                self.archived_dotnet = saved
         for name, ref in archive['inputs'].items():
             path = Path(ref['path']).resolve()
             require(path.is_relative_to(archive_path.parent)
+                    and (version == 2 or path == archive_path.parent / Path(name).relative_to(ROOT))
                     and composite['inputHashesStart'].get(name, '').upper()
                        == ref['sha256'].upper() == self.hashes.hash(path), 'COROUTINE_ARCHIVE_INPUT_CHANGED')
             self.archived_inputs[Path(name)] = path
@@ -149,7 +167,7 @@ class CoroutineReview:
         self.hashes.hash(path)
         return Path(path).read_bytes()
 
-    def primitive_children(self, directory):
+    def primitive_children(self, directory, compiler):
         children = []
         for path in sorted(directory.glob('process-*/result.json')):
             digest = self.hashes.hash(path)
@@ -162,9 +180,16 @@ class CoroutineReview:
             require(process['exit'] == record['programExit'], 'COROUTINE_CHILD_EXIT_CHANGED')
             historical_shell = self.observe_closure_shell(process, record['inputHashes'])
             for name, digest in record['inputHashes'].items():
-                if Path(name) != historical_shell:
-                    require(self.hashes.hash(self.observed_input_path(name, digest)) == digest.upper(),
-                            'COROUTINE_CHILD_INPUT_CHANGED')
+                if Path(name) == historical_shell:
+                    continue
+                observed = self.observed_input_path(name, digest)
+                if (self.archived_dotnet and compiler.suffix.lower() == '.dll'
+                        and Path(name) == Path(shutil.which('dotnet')).resolve()
+                        and process['command'][:2] == [name, str(compiler)]):
+                    # Only read the old host bytes. The pinned child command
+                    # and its original input digest are still authoritative.
+                    observed = self.archived_dotnet
+                require(self.hashes.hash(observed) == digest.upper(), 'COROUTINE_CHILD_INPUT_CHANGED')
             children.append(process)
         require(bool(children), 'COROUTINE_CHILDREN_MISSING')
         return children
@@ -227,13 +252,22 @@ class CoroutineReview:
                 path = paths[name]
             require(self.hashes.hash(self.observed_input_path(path, digest)) == digest.upper(),
                     'COROUTINE_RUNTIME_INPUT_CHANGED')
-        require({Path(n[7:]).as_posix() for n in record['inputHashesStart'] if n.startswith('stdlib:')} ==
-                {p.relative_to(ROOT).as_posix() for p in (ROOT / 'stdlib').rglob('*.slg')}, 'COROUTINE_STDLIB_SCOPE_CHANGED')
+        self.check_library_inputs(record['inputHashesStart'])
         return compiler
+
+    def check_library_inputs(self, inputs):
+        rows = [(Path(n[7:]).as_posix(), h.upper()) for n, h in inputs.items() if n.startswith('stdlib:')]
+        pins = dict(rows)
+        require(len(pins) == len(rows), 'COROUTINE_STDLIB_SCOPE_CHANGED')
+        if self.historical_stdlib is not None:
+            require(pins == self.historical_stdlib, 'COROUTINE_STDLIB_HISTORY_CHANGED')
+        else:
+            require(pins.keys() == {p.relative_to(ROOT).as_posix() for p in (ROOT / 'stdlib').rglob('*.slg')},
+                    'COROUTINE_STDLIB_SCOPE_CHANGED')
 
     def side(self, path, record, selected, managed_path, comparison, native=False):
         compiler = self.runtime_inputs(record, managed_path, comparison)
-        children = self.primitive_children(path.parent)
+        children = self.primitive_children(path.parent, compiler)
         closure_shell = (self.historical_shell[0] if self.historical_shell
                          else self.closure_shell or Path(shutil.which('pwsh')).resolve())
         rows = {c['id']: c for c in record['cases']}

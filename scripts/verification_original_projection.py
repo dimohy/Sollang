@@ -1004,6 +1004,21 @@ def _cache_managed_dependencies(path, compiler_name):
             projects[library], descriptor['libraries'][library])
 
 
+def _cache_library_annotations(review, contract, previous, current):
+    path = review.source_root / 'scripts/contracts/cache-stdlib-annotations.json'
+    require(review.local(contract['path']) == path, 'ORIGINAL_PHASE_PROJECTION_CACHE_FACTS')
+    plan = review.linked(contract)
+    require(plan.get('schemaVersion') == 1 and bool(plan.get('sources')),
+            'ORIGINAL_PHASE_PROJECTION_CACHE_FACTS')
+    extra = {}
+    for name, module in plan['sources'].items():
+        require(name not in previous and current.get(name) == module['sha256']
+                and module['annotations'] and not extra.keys() & module['annotations'].keys(),
+                'ORIGINAL_PHASE_PROJECTION_CACHE_FACTS')
+        extra.update(module['annotations'])
+    return extra
+
+
 def _cache_original_record(review, row, reference, proof, original, seen):
     """Keep original cache cases, producer, facts and commands across relocation."""
     from verification_cache_observations import cache_observations
@@ -1066,6 +1081,7 @@ def _cache_original_record(review, row, reference, proof, original, seen):
     producer = review.root / 'scripts/verify-contextual-numeric-cache.py'
     require(original['inputHashes'].get(str(producer), '').upper() == review.hashes.hash(producer),
             'ORIGINAL_PHASE_PROJECTION_CACHE_PRODUCER')
+    additions = {}
     if archive is None:
         for name, digest in original['inputHashes'].items():
             path = review.local(name)
@@ -1077,6 +1093,25 @@ def _cache_original_record(review, row, reference, proof, original, seen):
     else:
         before = _cache_inputs_by_role(review, original, review.root, roots[0], review.local(builds[0][0]))
         after = _cache_inputs_by_role(review, current, review.source_root, roots[1], compiler)
+        if 'stdlibRequalification' in q:
+            from verification_stdlib_history import verify_library_transition
+            comparison = review.linked(q['sourceComparison'])
+            require(comparison.get('status') == 'compared-before-slg-edit'
+                    and comparison['stdlibRequalification'] == q['stdlibRequalification']
+                    and comparison['verifiedOriginalInputArchive'] == archive,
+                    'ORIGINAL_PHASE_PROJECTION_CACHE_SOURCE')
+            original_comparison = review.linked(comparison['sourceComparisonBeforeNative'])
+            require(all(comparison.get(k) == v for k, v in original_comparison.items()),
+                    'ORIGINAL_PHASE_PROJECTION_CACHE_SOURCE')
+            libraries = verify_library_transition(review, original, current, q['stdlibRequalification'], archive)
+            if (mode, kind) == ('managed', 'numeric') and 'additionalAnnotations' in comparison:
+                additions = _cache_library_annotations(review, comparison['additionalAnnotations'], *libraries)
+            # Compare all remaining roles as before. Only verified library
+            # paths can differ in membership between these executions.
+            for roles, library in zip((before, after), libraries):
+                for path, digest in library.items():
+                    pin = roles.pop(('repository', path), None)
+                    require(pin is not None and pin[1] == digest, 'ORIGINAL_PHASE_PROJECTION_CACHE_SOURCE')
         require(before.keys() == after.keys(), 'ORIGINAL_PHASE_PROJECTION_CACHE_SOURCE')
         refreshed = q.get('requalifiedInputs', {})
         used_refreshes = set()
@@ -1139,9 +1174,15 @@ def _cache_original_record(review, row, reference, proof, original, seen):
     fields = {'numeric': ('numericAnnotations', 'mainModule', 'runStdout'),
               'generic-closure': ('helperSha256', 'stdoutMatchesExpected'),
               'link-failure': ('expectedBuildExit', 'expectedToolExit', 'expectedTool', 'preserved')}[kind]
-    require(all(all(field in before and before[field] == after.get(field) for field in fields)
-                for before, after in zip(original['cases'], current['cases'])),
-            'ORIGINAL_PHASE_PROJECTION_CACHE_FACTS')
+    for before, after in zip(original['cases'], current['cases'], strict=True):
+        if additions:
+            # Older annotations (including those in the original library) must
+            # all survive unchanged. Require every added key on cold and warm.
+            previous = before['numericAnnotations']
+            require(not previous.keys() & additions.keys(), 'ORIGINAL_PHASE_PROJECTION_CACHE_FACTS')
+            before = dict(before, numericAnnotations={**previous, **additions})
+        require(all(field in before and before[field] == after.get(field) for field in fields),
+                'ORIGINAL_PHASE_PROJECTION_CACHE_FACTS')
     identity = ('cache-production-original-record', str(review.local(current_ref['path'])))
     require(identity not in seen, 'ORIGINAL_PHASE_PROJECTION_DUPLICATE_BUILD')
     seen.add(identity)
