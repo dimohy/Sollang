@@ -934,6 +934,37 @@ struct ControlResultSite {
     astNode: Int
 }
 
+# AST positions do not change as types converge. Append each ordinal to the
+# applicable lists once, in publication order. The consumers still read the
+# current type, status, canonical row and winning distance on every pass.
+struct PathExpressionSites {
+    indexed: Int
+    controls: [Int; ~]
+    bindings: [Int; ~]
+    bases: [Int; ~]
+}
+
+synchronizePathExpressionSites sites: mut PathExpressionSites, package: ref analysis.PackageAnalysis, expressions: ref [ExpressionTypeId; ~], controlBranches: ref [Int; ~], bindingSymbols: ref [Int; ~], bindingAncestors: ref [Int; ~], pathAncestors: ref [Int; ~] -> Unit {
+    sites.indexed => index!
+    index! < (expressions -> len) -> while {
+        expressions[index!] => expression
+        expression.sourceModule >= 0 and expression.sourceModule < (package.ranges -> len)
+            -> if {
+                package.ranges[expression.sourceModule] => range
+                expression.astNode >= 0 and expression.astNode < range.astCount
+                    -> if {
+                        range.astStart + expression.astNode => globalAst
+                        controlBranches[globalAst] >= 0 -> if { sites.controls -> push(index!) }
+                        bindingSymbols[globalAst] >= 0 or bindingAncestors[globalAst] >= 0
+                            -> if { sites.bindings -> push(index!) }
+                        pathAncestors[globalAst] >= 0 -> if { sites.bases -> push(index!) }
+                    }
+            }
+        index! + 1 => index!
+    }
+    index! => sites.indexed
+}
+
 resolvePaths prepared: semanticContext.SemanticSnapshot, mutableOwners: ref [Int; ~], userBlockResultRoots: ref [Int; ~], types: mut [typeIds.SemanticType; ~], references: ref [typeIds.TypeReference; ~], sourceReferences: ref TypeReferenceIndex, referenceIndexByTypeAst: ref [Int; ~], argumentBindings: ref [semanticContext.CallArgumentBinding; ~], fields: mut [typeIds.NominalField; ~], expressions: mut [ExpressionTypeId; ~], expressionIndexByAst: mut [Int; ~], flowTargetTokenByAst: [Int], productSources: [Int], productAsts: [Int], productIndex: mut ProductExpressionIndex, arrayIndex: mut lateArrayTypes.LiteralIndex, arithmeticOperands: ref [ArithmeticOperand; ~], streamRoleTypeBySymbol: mut [Int; ~], patternBindingTypeBySymbol: mut [Int; ~], expectedContextByAst: mut [Int; ~], callbackArgumentIndex: ref CallArgumentBindingIndex, contextualRecords: ref ContextualRecordIndex, declaredReturns: ref [Int; ~] -> Unit {
     prepared.package -> indexResolvedNameReferences => nameReferences
     prepared.package -> semanticContext.indexBindingValueAsts => bindingValues
@@ -952,6 +983,7 @@ resolvePaths prepared: semanticContext.SemanticSnapshot, mutableOwners: ref [Int
     # An omitted input is constrained by its committed primary argument AST,
     # never by an already-typed expression nested inside that argument.
     [Int; ~] => primaryArgumentByCall!
+    primaryArgumentByCall! -> reserve(prepared.calls -> len)
     prepared.calls -> each call { primaryArgumentByCall! -> push(-1) }
     argumentBindings -> each binding {
         binding.parameterOrdinal == 0 and binding.argumentAst >= 0
@@ -965,6 +997,8 @@ resolvePaths prepared: semanticContext.SemanticSnapshot, mutableOwners: ref [Int
     # round walks typed expressions once and records the nearest usable base
     # for every still-untyped path, avoiding the legacy AST x expression scan.
     [Int; ~] => bindingSymbolByAst!
+    prepared.package.nodes -> len => pathNodeCount
+    bindingSymbolByAst! -> reserve(pathNodeCount)
     0 => bindingAstSeed!
     bindingAstSeed! < (prepared.package.nodes -> len)
         -> while {
@@ -992,6 +1026,11 @@ resolvePaths prepared: semanticContext.SemanticSnapshot, mutableOwners: ref [Int
     [Int; ~] => controlBranchTypeByAst!
     [UIntSize; ~] => controlBranchRootStartByAst!
     [Int; ~] => controlBranchDistanceByAst!
+    controlThenBranchByAst! -> reserve(pathNodeCount)
+    controlElseBranchByAst! -> reserve(pathNodeCount)
+    controlBranchTypeByAst! -> reserve(pathNodeCount)
+    controlBranchRootStartByAst! -> reserve(pathNodeCount)
+    controlBranchDistanceByAst! -> reserve(pathNodeCount)
     0 => controlResultSeed!
     controlResultSeed! < (prepared.package.nodes -> len)
         -> while {
@@ -1033,6 +1072,9 @@ resolvePaths prepared: semanticContext.SemanticSnapshot, mutableOwners: ref [Int
     [Int; ~] => controlRootByAst!
     [Int; ~] => controlBranchByAst!
     [Int; ~] => controlDistanceByAst!
+    controlRootByAst! -> reserve(pathNodeCount)
+    controlBranchByAst! -> reserve(pathNodeCount)
+    controlDistanceByAst! -> reserve(pathNodeCount)
     0 => controlAncestorSeed!
     controlAncestorSeed! < (prepared.package.nodes -> len)
         -> while {
@@ -1100,6 +1142,12 @@ resolvePaths prepared: semanticContext.SemanticSnapshot, mutableOwners: ref [Int
     [Int; ~] => pathEndBySource!
     [Int; ~] => pathBaseExpression!
     [Int; ~] => pathBaseDistance!
+    nearestBindingAncestorByAst! -> reserve(pathNodeCount)
+    nearestBindingDistanceByAst! -> reserve(pathNodeCount)
+    nearestPathAncestorByAst! -> reserve(pathNodeCount)
+    nearestPathDistanceByAst! -> reserve(pathNodeCount)
+    pathBaseExpression! -> reserve(pathNodeCount)
+    pathBaseDistance! -> reserve(pathNodeCount)
     0 => semanticAncestorSeed!
     semanticAncestorSeed! < (prepared.package.nodes -> len)
         -> while {
@@ -1238,6 +1286,7 @@ resolvePaths prepared: semanticContext.SemanticSnapshot, mutableOwners: ref [Int
     [Int; ~] => firstExpressionBySource!
     [Int; ~] => lastExpressionBySource!
     [Int; ~] => nextExpressionInSource!
+    PathExpressionSites { indexed: 0, controls: [Int; ~], bindings: [Int; ~], bases: [Int; ~] } => sites!
     true => pathChanged!
     pathChanged! -> while {
         false => pathChanged!
@@ -1259,71 +1308,69 @@ resolvePaths prepared: semanticContext.SemanticSnapshot, mutableOwners: ref [Int
         expressions, expressionIndexByAst, userBlockResultRoots, argumentBindings, firstUserBlockArgumentByAst!)
             -> if { true => pathChanged! }
 
-        # Aggregate each branch in one expression sweep, then seed a
+        # Aggregate the indexed branch contributions, then seed a
         # value-producing if and its enclosing flow from the common result.
         controlBranches! -> each branch {
             -1 => controlBranchTypeByAst![branch]
             0 => controlBranchRootStartByAst![branch]
             1000000 => controlBranchDistanceByAst![branch]
         }
-        0 => controlExpressionSearch!
-        controlExpressionSearch! < (expressions -> len)
-            -> while {
-                expressions[controlExpressionSearch!] => controlExpression
-                controlExpression.status == 0 and controlExpression.sourceModule >= 0 and controlExpression.sourceModule < (prepared.package.ranges -> len)
-                    -> if {
-                        prepared.package.ranges[controlExpression.sourceModule] => controlExpressionRange
-                        controlExpressionRange.astStart + controlExpression.astNode => controlExpressionGlobal
-                        controlRootByAst![controlExpressionGlobal] => controlExpressionRoot
-                        controlBranchByAst![controlExpressionGlobal] => controlExpressionBranch
-                        controlDistanceByAst![controlExpressionGlobal] => controlExpressionDistance!
-                        controlExpressionBranch >= 0 -> if {
-                            prepared.package.nodes[controlExpressionRange.astStart + controlExpression.astNode] => controlExpressionNode
-                            prepared.package.nodes[controlExpressionRange.astStart + controlExpressionRoot] => controlExpressionRootNode
-                            controlExpression.typeId => controlExpressionResultType!
-                            controlExpressionRootNode.start => controlExpressionResultStart!
-                            controlExpressionRootNode.kind == 10 -> if {
-                                controlExpressionNode.start => controlExpressionResultStart!
-                                expressionIndexByAst[controlExpressionRange.astStart + controlExpressionRoot] => flowRootTypeIndex
-                                flowRootTypeIndex >= 0 -> if {
-                                    expressions[flowRootTypeIndex] => flowRootType
-                                    flowRootType.status == 0 -> if {
-                                        flowRootType.typeId => controlExpressionResultType!
-                                        0 => controlExpressionDistance!
-                                    }
-                                }
-                            } else {
-                                expressionIndexByAst[controlExpressionRange.astStart + controlExpressionRoot] => controlExpressionRootTypeIndex
-                                controlExpressionRootTypeIndex >= 0 -> if {
-                                    expressions[controlExpressionRootTypeIndex] => controlExpressionRootType
-                                    controlExpressionRootType.status == 0 -> if {
-                                        controlExpressionRootType.typeId => controlExpressionResultType!
-                                        0 => controlExpressionDistance!
-                                    }
-                                }
-                            }
-                            # A declaration or assignment consumes its initializer.
-                            # InferBlockBody in C# returns Unit for these statement
-                            # tails, while the binding keeps its own value type.
-                            controlExpressionRootNode.kind == 9 or controlExpressionRootNode.kind == 53
-                                or controlExpressionRootNode.kind == 54 or controlExpressionRootNode.kind == 61
-                                -> if {
-                                    types -> typeIds.builtinTypeId(0) => controlExpressionResultType!
-                                    controlExpressionRootNode.start => controlExpressionResultStart!
+        sites! -> synchronizePathExpressionSites(prepared.package, expressions, controlBranchByAst!, bindingSymbolByAst!, nearestBindingAncestorByAst!, nearestPathAncestorByAst!)
+        sites!.controls -> each controlExpressionSearch {
+            expressions[controlExpressionSearch] => controlExpression
+            controlExpression.status == 0 and controlExpression.sourceModule >= 0 and controlExpression.sourceModule < (prepared.package.ranges -> len)
+                -> if {
+                    prepared.package.ranges[controlExpression.sourceModule] => controlExpressionRange
+                    controlExpressionRange.astStart + controlExpression.astNode => controlExpressionGlobal
+                    controlRootByAst![controlExpressionGlobal] => controlExpressionRoot
+                    controlBranchByAst![controlExpressionGlobal] => controlExpressionBranch
+                    controlDistanceByAst![controlExpressionGlobal] => controlExpressionDistance!
+                    controlExpressionBranch >= 0 -> if {
+                        prepared.package.nodes[controlExpressionRange.astStart + controlExpression.astNode] => controlExpressionNode
+                        prepared.package.nodes[controlExpressionRange.astStart + controlExpressionRoot] => controlExpressionRootNode
+                        controlExpression.typeId => controlExpressionResultType!
+                        controlExpressionRootNode.start => controlExpressionResultStart!
+                        controlExpressionRootNode.kind == 10 -> if {
+                            controlExpressionNode.start => controlExpressionResultStart!
+                            expressionIndexByAst[controlExpressionRange.astStart + controlExpressionRoot] => flowRootTypeIndex
+                            flowRootTypeIndex >= 0 -> if {
+                                expressions[flowRootTypeIndex] => flowRootType
+                                flowRootType.status == 0 -> if {
+                                    flowRootType.typeId => controlExpressionResultType!
                                     0 => controlExpressionDistance!
                                 }
-                            controlBranchTypeByAst![controlExpressionBranch] < 0
-                                or controlExpressionResultStart! > controlBranchRootStartByAst![controlExpressionBranch]
-                                or (controlExpressionResultStart! == controlBranchRootStartByAst![controlExpressionBranch] and controlExpressionDistance! < controlBranchDistanceByAst![controlExpressionBranch])
-                                -> if {
-                                    controlExpressionResultType! => controlBranchTypeByAst![controlExpressionBranch]
-                                    controlExpressionResultStart! => controlBranchRootStartByAst![controlExpressionBranch]
-                                    controlExpressionDistance! => controlBranchDistanceByAst![controlExpressionBranch]
+                            }
+                        } else {
+                            expressionIndexByAst[controlExpressionRange.astStart + controlExpressionRoot] => controlExpressionRootTypeIndex
+                            controlExpressionRootTypeIndex >= 0 -> if {
+                                expressions[controlExpressionRootTypeIndex] => controlExpressionRootType
+                                controlExpressionRootType.status == 0 -> if {
+                                    controlExpressionRootType.typeId => controlExpressionResultType!
+                                    0 => controlExpressionDistance!
                                 }
+                            }
                         }
+                        # A declaration or assignment consumes its initializer.
+                        # InferBlockBody in C# returns Unit for these statement
+                        # tails, while the binding keeps its own value type.
+                        controlExpressionRootNode.kind == 9 or controlExpressionRootNode.kind == 53
+                            or controlExpressionRootNode.kind == 54 or controlExpressionRootNode.kind == 61
+                            -> if {
+                                types -> typeIds.builtinTypeId(0) => controlExpressionResultType!
+                                controlExpressionRootNode.start => controlExpressionResultStart!
+                                0 => controlExpressionDistance!
+                            }
+                        controlBranchTypeByAst![controlExpressionBranch] < 0
+                            or controlExpressionResultStart! > controlBranchRootStartByAst![controlExpressionBranch]
+                            or (controlExpressionResultStart! == controlBranchRootStartByAst![controlExpressionBranch] and controlExpressionDistance! < controlBranchDistanceByAst![controlExpressionBranch])
+                            -> if {
+                                controlExpressionResultType! => controlBranchTypeByAst![controlExpressionBranch]
+                                controlExpressionResultStart! => controlBranchRootStartByAst![controlExpressionBranch]
+                                controlExpressionDistance! => controlBranchDistanceByAst![controlExpressionBranch]
+                            }
                     }
-                controlExpressionSearch! + 1 => controlExpressionSearch!
-            }
+                }
+        }
         controlResults! -> each site {
             prepared.package.ranges[site.sourceModule] => controlResultRange
             controlResultRange.astStart + site.astNode => controlResultGlobalAst
@@ -2458,6 +2505,9 @@ resolvePaths prepared: semanticContext.SemanticSnapshot, mutableOwners: ref [Int
         [Int; ~] => bindingValueType!
         [Int; ~] => bindingValueDistance!
         [UIntSize; ~] => bindingValueStart!
+        bindingValueType! -> reserve(prepared.package.symbols -> len)
+        bindingValueDistance! -> reserve(prepared.package.symbols -> len)
+        bindingValueStart! -> reserve(prepared.package.symbols -> len)
         0 => bindingValueSeed!
         bindingValueSeed! < (prepared.package.symbols -> len)
             -> while {
@@ -2466,72 +2516,70 @@ resolvePaths prepared: semanticContext.SemanticSnapshot, mutableOwners: ref [Int
                 bindingValueStart! -> push(0)
                 bindingValueSeed! + 1 => bindingValueSeed!
             }
-        0 => bindingCandidateIndex!
-        bindingCandidateIndex! < (expressions -> len)
-            -> while {
-                expressions[bindingCandidateIndex!] => bindingCandidate
-                false => canonicalBindingCandidate!
-                bindingCandidate.sourceModule >= 0
-                    and bindingCandidate.sourceModule < (prepared.package.ranges -> len)
-                    -> if {
-                        prepared.package.ranges[bindingCandidate.sourceModule] => candidateRange
-                        bindingCandidate.astNode >= 0 and bindingCandidate.astNode < candidateRange.astCount
-                            -> if {
-                                expressionIndexByAst[candidateRange.astStart + bindingCandidate.astNode] == bindingCandidateIndex!
-                                    -> if { true => canonicalBindingCandidate! }
-                            }
-                    }
-                bindingCandidate.status == 0 and bindingCandidate.typeId >= 0
-                    and canonicalBindingCandidate!
-                    -> if {
-                        prepared.package.ranges[bindingCandidate.sourceModule] => bindingCandidateRange
-                        bindingCandidateRange.astStart + bindingCandidate.astNode => bindingCandidateGlobalAst
-                        prepared.package.nodes[bindingCandidateGlobalAst] => bindingCandidateNode
-                        bindingSymbolByAst![bindingCandidateGlobalAst] => directBindingGlobalSymbol
-                        directBindingGlobalSymbol >= 0 -> if {
-                            bindingCandidate.typeId => bindingValueType![directBindingGlobalSymbol]
-                            0 => bindingValueDistance![directBindingGlobalSymbol]
-                            bindingCandidateNode.start => bindingValueStart![directBindingGlobalSymbol]
+        sites! -> synchronizePathExpressionSites(prepared.package, expressions, controlBranchByAst!, bindingSymbolByAst!, nearestBindingAncestorByAst!, nearestPathAncestorByAst!)
+        sites!.bindings -> each bindingCandidateIndex {
+            expressions[bindingCandidateIndex] => bindingCandidate
+            false => canonicalBindingCandidate!
+            bindingCandidate.sourceModule >= 0
+                and bindingCandidate.sourceModule < (prepared.package.ranges -> len)
+                -> if {
+                    prepared.package.ranges[bindingCandidate.sourceModule] => candidateRange
+                    bindingCandidate.astNode >= 0 and bindingCandidate.astNode < candidateRange.astCount
+                        -> if {
+                            expressionIndexByAst[candidateRange.astStart + bindingCandidate.astNode] == bindingCandidateIndex
+                                -> if { true => canonicalBindingCandidate! }
                         }
-                        nearestBindingAncestorByAst![bindingCandidateGlobalAst] => bindingAncestorGlobal!
-                        nearestBindingDistanceByAst![bindingCandidateGlobalAst] => bindingDistance!
-                        bindingAncestorGlobal! >= 0 -> while {
-                            bindingSymbolByAst![bindingAncestorGlobal!] => bindingGlobalSymbol
-                            bindingGlobalSymbol >= 0 -> if {
-                                types[bindingCandidate.typeId] => bindingCandidateType
-                                (bindingCandidateType.kind == 7 and bindingCandidateType.origin == 4 and bindingCandidateType.symbol >= 5 and bindingCandidateType.symbol <= 7) => bindingCandidateIsCollection
-                                false => bindingExistingIsCollection!
-                                bindingValueType![bindingGlobalSymbol] >= 0 -> if {
-                                    types[bindingValueType![bindingGlobalSymbol]] => bindingExistingType
-                                    (bindingExistingType.kind == 7 and bindingExistingType.origin == 4 and bindingExistingType.symbol >= 5 and bindingExistingType.symbol <= 7) => bindingExistingIsCollection!
-                                }
-                                (bindingDistance! < bindingValueDistance![bindingGlobalSymbol] or (bindingDistance! == bindingValueDistance![bindingGlobalSymbol] and bindingCandidateNode.start > bindingValueStart![bindingGlobalSymbol])) => bindingCandidateWins!
-                                bindingCandidateIsCollection and not bindingExistingIsCollection! and bindingCandidateNode.start <= bindingValueStart![bindingGlobalSymbol]
-                                    -> if { true => bindingCandidateWins! }
-                                bindingExistingIsCollection! and not bindingCandidateIsCollection and bindingValueStart![bindingGlobalSymbol] <= bindingCandidateNode.start
+                }
+            bindingCandidate.status == 0 and bindingCandidate.typeId >= 0
+                and canonicalBindingCandidate!
+                -> if {
+                    prepared.package.ranges[bindingCandidate.sourceModule] => bindingCandidateRange
+                    bindingCandidateRange.astStart + bindingCandidate.astNode => bindingCandidateGlobalAst
+                    prepared.package.nodes[bindingCandidateGlobalAst] => bindingCandidateNode
+                    bindingSymbolByAst![bindingCandidateGlobalAst] => directBindingGlobalSymbol
+                    directBindingGlobalSymbol >= 0 -> if {
+                        bindingCandidate.typeId => bindingValueType![directBindingGlobalSymbol]
+                        0 => bindingValueDistance![directBindingGlobalSymbol]
+                        bindingCandidateNode.start => bindingValueStart![directBindingGlobalSymbol]
+                    }
+                    nearestBindingAncestorByAst![bindingCandidateGlobalAst] => bindingAncestorGlobal!
+                    nearestBindingDistanceByAst![bindingCandidateGlobalAst] => bindingDistance!
+                    bindingAncestorGlobal! >= 0 -> while {
+                        bindingSymbolByAst![bindingAncestorGlobal!] => bindingGlobalSymbol
+                        bindingGlobalSymbol >= 0 -> if {
+                            types[bindingCandidate.typeId] => bindingCandidateType
+                            (bindingCandidateType.kind == 7 and bindingCandidateType.origin == 4 and bindingCandidateType.symbol >= 5 and bindingCandidateType.symbol <= 7) => bindingCandidateIsCollection
+                            false => bindingExistingIsCollection!
+                            bindingValueType![bindingGlobalSymbol] >= 0 -> if {
+                                types[bindingValueType![bindingGlobalSymbol]] => bindingExistingType
+                                (bindingExistingType.kind == 7 and bindingExistingType.origin == 4 and bindingExistingType.symbol >= 5 and bindingExistingType.symbol <= 7) => bindingExistingIsCollection!
+                            }
+                            (bindingDistance! < bindingValueDistance![bindingGlobalSymbol] or (bindingDistance! == bindingValueDistance![bindingGlobalSymbol] and bindingCandidateNode.start > bindingValueStart![bindingGlobalSymbol])) => bindingCandidateWins!
+                            bindingCandidateIsCollection and not bindingExistingIsCollection! and bindingCandidateNode.start <= bindingValueStart![bindingGlobalSymbol]
+                                -> if { true => bindingCandidateWins! }
+                            bindingExistingIsCollection! and not bindingCandidateIsCollection and bindingValueStart![bindingGlobalSymbol] <= bindingCandidateNode.start
+                                -> if { false => bindingCandidateWins! }
+                            # A nested element cannot provisionally stand for an
+                            # untyped initializer. Same-span canonical wrappers
+                            # remain eligible after their producer is resolved.
+                            bindingValues[bindingGlobalSymbol] => initializerGlobalAst
+                            initializerGlobalAst < 0 -> if { false => bindingCandidateWins! } else {
+                                prepared.package.nodes[initializerGlobalAst] => initializerNode
+                                bindingCandidateNode.start != initializerNode.start
+                                    or bindingCandidateNode.length != initializerNode.length
                                     -> if { false => bindingCandidateWins! }
-                                # A nested element cannot provisionally stand for an
-                                # untyped initializer. Same-span canonical wrappers
-                                # remain eligible after their producer is resolved.
-                                bindingValues[bindingGlobalSymbol] => initializerGlobalAst
-                                initializerGlobalAst < 0 -> if { false => bindingCandidateWins! } else {
-                                    prepared.package.nodes[initializerGlobalAst] => initializerNode
-                                    bindingCandidateNode.start != initializerNode.start
-                                        or bindingCandidateNode.length != initializerNode.length
-                                        -> if { false => bindingCandidateWins! }
-                                }
-                                bindingCandidateWins! -> if {
-                                    bindingCandidate.typeId => bindingValueType![bindingGlobalSymbol]
-                                    bindingDistance! => bindingValueDistance![bindingGlobalSymbol]
-                                    bindingCandidateNode.start => bindingValueStart![bindingGlobalSymbol]
-                                }
                             }
-                            nearestBindingDistanceByAst![bindingAncestorGlobal!] + bindingDistance! => bindingDistance!
-                            nearestBindingAncestorByAst![bindingAncestorGlobal!] => bindingAncestorGlobal!
+                            bindingCandidateWins! -> if {
+                                bindingCandidate.typeId => bindingValueType![bindingGlobalSymbol]
+                                bindingDistance! => bindingValueDistance![bindingGlobalSymbol]
+                                bindingCandidateNode.start => bindingValueStart![bindingGlobalSymbol]
+                            }
                         }
+                        nearestBindingDistanceByAst![bindingAncestorGlobal!] + bindingDistance! => bindingDistance!
+                        nearestBindingAncestorByAst![bindingAncestorGlobal!] => bindingAncestorGlobal!
                     }
-                bindingCandidateIndex! + 1 => bindingCandidateIndex!
-            }
+                }
+        }
         0 => bindingReferenceSource!
         bindingReferenceSource! < (prepared.package.ranges -> len)
             -> while {
@@ -2892,9 +2940,9 @@ resolvePaths prepared: semanticContext.SemanticSnapshot, mutableOwners: ref [Int
         true => pathRoundChanged!
         pathRoundChanged! -> while {
             false => pathRoundChanged!
-            0 => pathCandidateIndex!
-            pathCandidateIndex! < (expressions -> len) -> while {
-                expressions[pathCandidateIndex!] => pathCandidate
+            sites! -> synchronizePathExpressionSites(prepared.package, expressions, controlBranchByAst!, bindingSymbolByAst!, nearestBindingAncestorByAst!, nearestPathAncestorByAst!)
+            sites!.bases -> each pathCandidateIndex {
+                expressions[pathCandidateIndex] => pathCandidate
                 pathCandidate.status == 0 and pathCandidate.typeId >= 0 and pathCandidate.typeId < (types -> len)
                     -> if {
                         prepared.package.ranges[pathCandidate.sourceModule] => pathCandidateRange
@@ -2918,12 +2966,11 @@ resolvePaths prepared: semanticContext.SemanticSnapshot, mutableOwners: ref [Int
                             }
                             usablePathBase! and pathDistance < pathBaseDistance![pathAncestorGlobal]
                                 -> if {
-                                    pathCandidateIndex! => pathBaseExpression![pathAncestorGlobal]
+                                    pathCandidateIndex => pathBaseExpression![pathAncestorGlobal]
                                     pathDistance => pathBaseDistance![pathAncestorGlobal]
                                 }
                         }
                     }
-                pathCandidateIndex! + 1 => pathCandidateIndex!
             }
             0 => pathCursor!
             0 => pathSourceIndex!
