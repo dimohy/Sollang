@@ -107,13 +107,13 @@ requestKeyOrder modules: ref [ModuleCodegenKey; ~] -> [Int; ~] {
     order!
 }
 
-appendSourceRequestKey module: ref CompilationModule, catalog: ref CompilationModules, selected: Int, ambient: UInt64, universe: UInt64, emissions: ref [ModuleEmission; ~], keys: mut [ModuleCodegenKey; ~], interfaces: mut [Field; ~] -> Result<Unit, CodegenRequestError> {
+appendSourceRequestKey module: ref CompilationModule, catalog: ref CompilationModules, edges: ref ModuleDependencies, selected: Int, ambient: UInt64, universe: UInt64, emissions: ref [ModuleEmission; ~], keys: mut [ModuleCodegenKey; ~], interfaces: mut [Field; ~] -> Result<Unit, CodegenRequestError> {
     arithmetic.envelopeChecksumSeed() => emissionHash!
     emissions -> each emission {
         compareFieldText(module.identity, emission.identity) == 0
             -> if { emission.hash => emissionHash! }
     }
-    catalog -> dependencyInterfaceFields(selected) -> when {
+    catalog -> indexedDependencyInterfaceFields(selected, edges) -> when {
         Err(error) { Result<Unit, CodegenRequestError>.Err(CodegenRequestError.Dependency(error)) -> return }
         Ok(fields) { fields }
     } => dependencies
@@ -152,10 +152,11 @@ public buildCompilationCodegenRequest catalog: ref CompilationModules, universe:
         emissionIndex! + 1 => emissionIndex!
     }
     catalog -> ambientStandardLibraryHash => ambient
+    catalog -> indexModuleDependencies => edges
     [ModuleCodegenKey; ~] => keys!
     [Field; ~] => interfaces!
     catalog.order -> each selected {
-        catalog.modules[selected] -> appendSourceRequestKey(catalog, selected, ambient, universe, emissions, keys!, interfaces!) -> when {
+        catalog.modules[selected] -> appendSourceRequestKey(catalog, edges, selected, ambient, universe, emissions, keys!, interfaces!) -> when {
             Err(error) { Result<CompilationCodegenRequest, CodegenRequestError>.Err(error) -> return }
             Ok {}
         }

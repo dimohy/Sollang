@@ -4,27 +4,39 @@ import sollang.compiler.llvm.codegen_cache_policy as arithmetic
 
 public enum ModuleDependencyError { InvalidModule }
 
-containsModule modules: ref [Int; ~], selected: Int -> Bool {
-    modules -> each module { module == selected -> if { true -> return } }
-    false
+struct ModuleDependencies {
+    starts: [Int; ~]
+    targets: [Int; ~]
 }
 
-appendDirectDependencies module: ref CompilationModule, catalog: ref CompilationModules, visited: mut [Int; ~] -> Unit {
-    module.imports -> each name {
-        0 => candidate!
-        candidate! < (catalog.modules -> len) -> while {
-            compareFieldText(name, catalog.modules[candidate!].identity) == 0
-                -> if {
-                    visited -> containsModule(candidate!) -> unless { visited -> push(candidate!) }
-                    break
-                }
-            candidate! + 1 => candidate!
+# Resolve each import once for this catalog, keeping the first complete
+# identity match. Missing modules have no edge.
+indexModuleDependencies catalog: ref CompilationModules -> ModuleDependencies {
+    [Int; ~] => starts!
+    [Int; ~] => targets!
+    starts! -> reserve((catalog.modules -> len) + 1)
+    catalog.modules -> each module {
+        starts! -> push(targets! -> len)
+        module.imports -> each name {
+            0 => candidate!
+            candidate! < (catalog.modules -> len) -> while {
+                (name.bytes -> len) == (catalog.modules[candidate!].identity.bytes -> len)
+                    and compareFieldText(name, catalog.modules[candidate!].identity) == 0
+                    -> if {
+                        targets! -> push(candidate!)
+                        break
+                    }
+                candidate! + 1 => candidate!
+            }
         }
     }
+    starts! -> push(targets! -> len)
+    ModuleDependencies { starts: starts!, targets: targets! }
 }
 
 copyIdentityField field: ref Field -> Field {
     [UInt8; ~] => bytes!
+    bytes! -> reserve(field.bytes -> len)
     field.bytes -> each byte { bytes! -> push(byte) }
     Field { bytes: bytes! }
 }
@@ -35,14 +47,33 @@ copyIdentityField field: ref Field -> Field {
 public dependencyInterfaceFields catalog: ref CompilationModules, module: Int -> Result<[Field; ~], ModuleDependencyError> {
     module < 0 or module >= (catalog.modules -> len)
         -> if { Result<[Field; ~], ModuleDependencyError>.Err(ModuleDependencyError.InvalidModule) -> return }
+    catalog -> indexModuleDependencies => edges
+    catalog -> indexedDependencyInterfaceFields(module, edges)
+}
+
+indexedDependencyInterfaceFields catalog: ref CompilationModules, module: Int, edges: ref ModuleDependencies -> Result<[Field; ~], ModuleDependencyError> {
+    [Bool; ~] => seen!
+    seen! -> reserve(catalog.modules -> len)
+    catalog.modules -> each _ { seen! -> push(false) }
+    true => seen![module]
     [Int; ~] => visited!
     visited! -> push(module)
     0 => cursor!
     cursor! < (visited! -> len) -> while {
-        catalog.modules[visited![cursor!]] -> appendDirectDependencies(catalog, visited!)
+        visited![cursor!] => current
+        edges.starts[current] => edge!
+        edge! < edges.starts[current + 1] -> while {
+            edges.targets[edge!] => target
+            not seen![target] -> if {
+                true => seen![target]
+                visited! -> push(target)
+            }
+            edge! + 1 => edge!
+        }
         cursor! + 1 => cursor!
     }
     [Int; ~] => order!
+    order! -> reserve((visited! -> len) - 1)
     1 => index!
     index! < (visited! -> len) -> while {
         visited![index!] => selected
@@ -58,6 +89,7 @@ public dependencyInterfaceFields catalog: ref CompilationModules, module: Int ->
         index! + 1 => index!
     }
     [Field; ~] => fields!
+    fields! -> reserve((order! -> len) * 2)
     order! -> each selected {
         catalog.modules[selected].identity -> copyIdentityField => name
         fields! -> push(name)
