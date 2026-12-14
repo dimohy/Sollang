@@ -1278,6 +1278,11 @@ struct QualifiedVariantEdge {
     next: Int
 }
 
+struct QualifiedReceiverOwner {
+    targetModule: Int
+    symbol: Int
+}
+
 struct QualifiedReceiverLiteralIndex {
     heads: [Int; ~]
     next: [Int; ~]
@@ -1285,6 +1290,7 @@ struct QualifiedReceiverLiteralIndex {
     firstVariant: [Int; ~]
     variants: [QualifiedVariantEdge; ~]
     ends: [UIntSize; ~]
+    ownerByAst: [QualifiedReceiverOwner; ~]
 }
 
 indexQualifiedReceiverLiterals package: ref analysis.PackageAnalysis, identities: ref [modules.ModuleIdentity; ~], qualifiedResults: ref [qualified.QualifiedResolution; ~], sourceQualifiedIndices: ref [Int; ~], sourceIndex: Int -> QualifiedReceiverLiteralIndex {
@@ -1295,31 +1301,64 @@ indexQualifiedReceiverLiterals package: ref analysis.PackageAnalysis, identities
     [UIntSize; ~] => ends!
     [Int; ~] => firstVariant!
     [QualifiedVariantEdge; ~] => variants!
+    [QualifiedReceiverOwner; ~] => ownerByAst!
+    (sourceQualifiedIndices -> len) > 0 => hasQualifiedPaths
+    hasQualifiedPaths -> if { ownerByAst! -> reserve(range.astCount) }
     firstVariant! -> reserve(range.astCount)
-    0..<range.astCount -> each ast { firstVariant! -> push(-1) }
+    QualifiedReceiverOwner { targetModule: -1, symbol: -1 } => missing
+    0..<range.astCount -> each ast {
+        firstVariant! -> push(-1)
+        hasQualifiedPaths -> if { ownerByAst! -> push(missing) }
+    }
     0..<(range.astCount + 1) -> each ast { heads! -> push(-1) }
     # Reverse insertion retains ascending source-qualified order. Equal ends
     # intentionally retain the last matching row, as the original >= selector.
-    (sourceQualifiedIndices -> len) - 1 => ordinal!
-    ordinal! >= 0 -> while {
+    sourceQualifiedIndices -> len => ordinal!
+    ordinal! > 0 -> while {
+        ordinal! - 1 => ordinal!
         sourceQualifiedIndices[ordinal!] => row
         qualifiedResults[row] => candidate
         candidate.sourceModule == sourceIndex and candidate.status == 0
-            and candidate.targetModule >= 0 and candidate.targetSymbol >= 0
+            and candidate.targetModule >= 0 and candidate.targetModule < (identities -> len)
+            and candidate.targetSymbol >= 0 and candidate.pathAst >= 0 and candidate.pathAst < range.astCount
             -> if {
                 package.nodes[range.astStart + candidate.pathAst] => path
                 identities[candidate.targetModule].sourceIndex => targetSource
                 package.ranges[targetSource] => targetRange
+                candidate.targetSymbol >= targetRange.symbolCount
+                    -> if { continue }
                 package.symbols[targetRange.symbolStart + candidate.targetSymbol] => target
-                target.parent >= 0 and package.symbols[targetRange.symbolStart + target.parent].kind == 4 => isVariant
+                -1 => ownerSymbol!
+                false => isVariant!
+                target.kind == 3 or target.kind == 4 -> if {
+                    candidate.targetSymbol => ownerSymbol!
+                }
+                target.parent >= 0 and target.parent < targetRange.symbolCount
+                    -> if {
+                        package.symbols[targetRange.symbolStart + target.parent].kind => parentKind
+                        parentKind == 4 => isVariant!
+                        ownerSymbol! < 0 and (parentKind == 3 or parentKind == 4)
+                            -> if { target.parent => ownerSymbol! }
+                    }
+                ownerSymbol! >= 0 => assignOwner!
                 candidate.pathAst => ancestor!
                 -1 => literal!
-                ancestor! >= 0 and (isVariant or literal! < 0)
+                ancestor! >= 0 and (assignOwner! or isVariant! or literal! < 0)
                     -> while {
                         package.nodes[range.astStart + ancestor!] => node
+                        # The first eligible path in reverse order wins. Once an
+                        # ancestor has an owner, its parents are already covered.
+                        assignOwner! -> if {
+                            ownerByAst![ancestor!].symbol >= 0 -> if {
+                                false => assignOwner!
+                            } else {
+                                QualifiedReceiverOwner { targetModule: candidate.targetModule, symbol: ownerSymbol! }
+                                    => ownerByAst![ancestor!]
+                            }
+                        }
                         # Each enclosing call can select this variant, including
                         # a flow whose receiver contains a nested expression.
-                        isVariant -> if {
+                        isVariant! -> if {
                             variants! -> len => edge
                             variants! -> push(QualifiedVariantEdge {
                                 parentSymbol: target.parent
@@ -1345,9 +1384,16 @@ indexQualifiedReceiverLiterals package: ref analysis.PackageAnalysis, identities
                         }
                 }
             }
-        ordinal! - 1 => ordinal!
     }
-    QualifiedReceiverLiteralIndex { heads: heads!, next: next!, rows: rows!, ends: ends!, firstVariant: firstVariant!, variants: variants! }
+    QualifiedReceiverLiteralIndex {
+        heads: heads!
+        next: next!
+        rows: rows!
+        ends: ends!
+        firstVariant: firstVariant!
+        variants: variants!
+        ownerByAst: ownerByAst!
+    }
 }
 
 struct ReceiverLiteralAstIndex {
@@ -2625,66 +2671,14 @@ resolveSourceTypedWithDeclarations sourceIndex: Int, package: ref analysis.Packa
                                                     }
                                             }
                                     }
-                                0 => receiverQualifiedIndex!
-                                receiverQualifiedIndex! < (sourceQualifiedIndices! -> len)
-                                    and not implicitReceiverBinding!
-                                    -> while {
-                                        qualifiedResults[sourceQualifiedIndices![receiverQualifiedIndex!]] => receiverQualified
-                                        receiverQualified.sourceModule == sourceIndex and receiverQualified.status == 0
-                                            -> if {
-                                                receiverQualified.pathAst => receiverQualifiedAncestor!
-                                                false => receiverQualifiedBelongs!
-                                                receiverQualifiedAncestor! >= 0 and not receiverQualifiedBelongs!
-                                                    -> while {
-                                                        receiverQualifiedAncestor! == receiverBinding.astNode
-                                                            -> if {
-                                                                true => receiverQualifiedBelongs!
-                                                            } else {
-                                                                package.nodes[sourceRange.astStart + receiverQualifiedAncestor!].parent => receiverQualifiedAncestor!
-                                                            }
-                                                    }
-                                                receiverQualifiedBelongs!
-                                                    and receiverQualified.targetModule >= 0
-                                                    and receiverQualified.targetModule < (identities -> len)
-                                                    -> if {
-                                                        identities[receiverQualified.targetModule].sourceIndex
-                                                            => receiverQualifiedTargetSource
-                                                        package.ranges[receiverQualifiedTargetSource]
-                                                            => receiverQualifiedTargetRange
-                                                        receiverQualified.targetSymbol >= 0
-                                                            and receiverQualified.targetSymbol < receiverQualifiedTargetRange.symbolCount
-                                                            -> if {
-                                                                package.symbols[receiverQualifiedTargetRange.symbolStart + receiverQualified.targetSymbol]
-                                                                    => receiverQualifiedTarget
-                                                                -1 => receiverQualifiedOwnerSymbol!
-                                                                receiverQualifiedTarget.kind == 3
-                                                                    or receiverQualifiedTarget.kind == 4
-                                                                    -> if {
-                                                                        receiverQualified.targetSymbol
-                                                                            => receiverQualifiedOwnerSymbol!
-                                                                    }
-                                                                receiverQualifiedOwnerSymbol! < 0
-                                                                    and receiverQualifiedTarget.parent >= 0
-                                                                    -> if {
-                                                                        package.symbols[receiverQualifiedTargetRange.symbolStart + receiverQualifiedTarget.parent]
-                                                                            => receiverQualifiedParent
-                                                                        receiverQualifiedParent.kind == 3
-                                                                            or receiverQualifiedParent.kind == 4
-                                                                            -> if {
-                                                                                receiverQualifiedTarget.parent
-                                                                                    => receiverQualifiedOwnerSymbol!
-                                                                            }
-                                                                    }
-                                                                receiverQualifiedOwnerSymbol! >= 0 -> if {
-                                                                    receiverQualified.targetModule
-                                                                        => receiverTypeModule!
-                                                                    receiverQualifiedOwnerSymbol!
-                                                                        => receiverTypeSymbol!
-                                                                }
-                                                            }
-                                                    }
-                                            }
-                                        receiverQualifiedIndex! + 1 => receiverQualifiedIndex!
+                                not implicitReceiverBinding! and receiverBinding.astNode >= 0
+                                    and receiverBinding.astNode < (qualifiedLiteralIndex.ownerByAst -> len)
+                                    -> if {
+                                        qualifiedLiteralIndex.ownerByAst[receiverBinding.astNode] => owner
+                                        owner.symbol >= 0 -> if {
+                                            owner.targetModule => receiverTypeModule!
+                                            owner.symbol => receiverTypeSymbol!
+                                        }
                                     }
 
                                 # A declared parameter or local already owns an exact
@@ -2693,7 +2687,7 @@ resolveSourceTypedWithDeclarations sourceIndex: Int, package: ref analysis.Packa
                                 # nested inside another call (for example
                                 # `bind(local -> unified, certificate)`) are not always
                                 # descendants of the flow-call AST, so the broader
-                                # qualified-path scan above can legitimately miss them.
+                                # qualified path index can legitimately miss them.
                                 receiverBinding.typeNode => declaredReceiverTypeNode!
                                 declaredReceiverTypeNode! < 0
                                     and receiverBinding.kind == 35
