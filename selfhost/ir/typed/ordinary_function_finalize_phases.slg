@@ -970,7 +970,32 @@ bindImplicitWhenSubjects nodes: mut [TypedIrNode; ~], prepared: ref semanticCont
     }
 }
 
-finalizeOrdinaryControls nodes: mut [TypedIrNode; ~], astToIr: mut [Int; ~], resolvedNames: ref [resolution.ResolvedName; ~], prepared: ref semanticContext.SemanticSnapshot, frozenRecursiveSemanticTypes: ref [typeIds.SemanticType; ~], recursiveTypeFlags: ref [Int; ~], sourceIndex: Int, functionSymbolIndex: Int, functionIr: Int, expressionIrStart: Int, resultRootAst: Int, returnIr: Int, functionResultOrigin: Int, functionResultModule: Int, functionResultSymbol: Int, functionResultTypeId: Int -> Unit {
+# A pattern may be directly under its arm or under one condition wrapper.
+# AST order can interleave wrappers. Keep the first usable payload for the
+# subject lookup and the last pattern for the arm tag independently.
+armPatternSites facts: ref SourceLowerFacts, prepared: ref semanticContext.SemanticSnapshot, astStart: Int, arm: Int -> (firstPayload: Int, lastPattern: Int) {
+    -1 => firstPayload!
+    -1 => lastPattern!
+    facts.firstChildByAst[arm] => child!
+    child! >= 0 -> while {
+        prepared.package.nodes[astStart + child!].kind == 70 => wrapped
+        wrapped -> if { facts.firstChildByAst[child!] } else { child! } => candidate!
+        candidate! >= 0 -> while {
+            prepared.package.nodes[astStart + candidate!] => pattern
+            pattern.kind == 59 -> if {
+                candidate! > lastPattern! -> if { candidate! => lastPattern! }
+                pattern.payloadToken >= 0 and (firstPayload! < 0 or candidate! < firstPayload!)
+                    -> if { candidate! => firstPayload! }
+            }
+            wrapped -> unless { break }
+            facts.nextSiblingByAst[candidate!] => candidate!
+        }
+        facts.nextSiblingByAst[child!] => child!
+    }
+    (firstPayload: firstPayload!, lastPattern: lastPattern!)
+}
+
+finalizeOrdinaryControls nodes: mut [TypedIrNode; ~], astToIr: mut [Int; ~], sourceFacts: ref SourceLowerFacts, prepared: ref semanticContext.SemanticSnapshot, frozenRecursiveSemanticTypes: ref [typeIds.SemanticType; ~], recursiveTypeFlags: ref [Int; ~], sourceIndex: Int, functionSymbolIndex: Int, functionIr: Int, expressionIrStart: Int, resultRootAst: Int, returnIr: Int, functionResultOrigin: Int, functionResultModule: Int, functionResultSymbol: Int, functionResultTypeId: Int -> Unit {
     prepared.package.ranges[sourceIndex] => sourceRange
     prepared.package.sources[sourceIndex] -> len => sourceLength
     prepared.package.sources[sourceIndex] -> slice(UIntSize(0), sourceLength) => source
@@ -1077,40 +1102,37 @@ finalizeOrdinaryControls nodes: mut [TypedIrNode; ~], astToIr: mut [Int; ~], res
                 # A flow-level `?` wraps the preserved FlowExpression
                 # AST. Normalized call lowering maps that child AST to
                 # the terminal call IR, whose IR parent remains the
-                # enclosing function. Recover the operand through the
-                # authoritative AST-to-IR map before unwrapping regions.
+                # enclosing function. Visit the direct AST children in their
+                # original order before unwrapping the result regions.
                 tryOperandIr! < 0 -> if {
-                    0 => tryAstChildSearch!
-                    tryAstChildSearch! < sourceRange.astCount -> while {
-                        prepared.package.nodes[sourceRange.astStart + tryAstChildSearch!].parent == control!.astNode
-                            -> if {
-                                UIntSize(0) => tryFlowOperandStart!
-                                expressionIrStart => tryFlowOperandSearch!
-                                tryFlowOperandSearch! < expressionIrEnd -> while {
-                                    nodes[tryFlowOperandSearch!] => tryFlowOperandCandidate
-                                    tryFlowOperandCandidate.astNode => tryFlowOperandAncestor!
-                                    false => tryFlowOperandDescends!
-                                    tryFlowOperandAncestor! >= 0 and not tryFlowOperandDescends!
-                                        -> while {
-                                            tryFlowOperandAncestor! == tryAstChildSearch!
-                                                -> if { true => tryFlowOperandDescends! } else {
-                                                    prepared.package.nodes[sourceRange.astStart + tryFlowOperandAncestor!].parent => tryFlowOperandAncestor!
-                                                }
+                    sourceFacts.firstChildByAst[control!.astNode] => tryAstChildSearch!
+                    tryAstChildSearch! >= 0 -> while {
+                        UIntSize(0) => tryFlowOperandStart!
+                        expressionIrStart => tryFlowOperandSearch!
+                        tryFlowOperandSearch! < expressionIrEnd -> while {
+                            nodes[tryFlowOperandSearch!] => tryFlowOperandCandidate
+                            tryFlowOperandCandidate.astNode => tryFlowOperandAncestor!
+                            false => tryFlowOperandDescends!
+                            tryFlowOperandAncestor! >= 0 and not tryFlowOperandDescends!
+                                -> while {
+                                    tryFlowOperandAncestor! == tryAstChildSearch!
+                                        -> if { true => tryFlowOperandDescends! } else {
+                                            prepared.package.nodes[sourceRange.astStart + tryFlowOperandAncestor!].parent => tryFlowOperandAncestor!
                                         }
-                                    tryFlowOperandDescends!
-                                        and (tryFlowOperandCandidate.typeId -> intrinsicResultTypeId(frozenRecursiveSemanticTypes)) >= 0
-                                        -> if {
-                                            prepared.package.nodes[sourceRange.astStart + tryFlowOperandCandidate.astNode].start => tryFlowOperandCandidateStart
-                                            tryOperandIr! < 0 or tryFlowOperandCandidateStart >= tryFlowOperandStart!
-                                                -> if {
-                                                    tryFlowOperandSearch! => tryOperandIr!
-                                                    tryFlowOperandCandidateStart => tryFlowOperandStart!
-                                                }
-                                        }
-                                    tryFlowOperandSearch! + 1 => tryFlowOperandSearch!
                                 }
-                            }
-                        tryAstChildSearch! + 1 => tryAstChildSearch!
+                            tryFlowOperandDescends!
+                                and (tryFlowOperandCandidate.typeId -> intrinsicResultTypeId(frozenRecursiveSemanticTypes)) >= 0
+                                -> if {
+                                    prepared.package.nodes[sourceRange.astStart + tryFlowOperandCandidate.astNode].start => tryFlowOperandCandidateStart
+                                    tryOperandIr! < 0 or tryFlowOperandCandidateStart >= tryFlowOperandStart!
+                                        -> if {
+                                            tryFlowOperandSearch! => tryOperandIr!
+                                            tryFlowOperandCandidateStart => tryFlowOperandStart!
+                                        }
+                                }
+                            tryFlowOperandSearch! + 1 => tryFlowOperandSearch!
+                        }
+                        sourceFacts.nextSiblingByAst[tryAstChildSearch!] => tryAstChildSearch!
                     }
                 }
                 true => tryOperandUnwrap!
@@ -1158,25 +1180,21 @@ finalizeOrdinaryControls nodes: mut [TypedIrNode; ~], astToIr: mut [Int; ~], res
         control!.kind == 27 -> if {
             prepared.package.nodes[sourceRange.astStart + control!.astNode].parent => matchFlowAst
             false => matchUsesEnumPattern!
+            -1 => firstPatternWithPayload!
+            sourceFacts.firstChildByAst[control!.astNode] => matchArm!
+            matchArm! >= 0 -> while {
+                prepared.package.nodes[sourceRange.astStart + matchArm!].kind == 58
+                    -> if {
+                        sourceFacts -> armPatternSites(prepared, sourceRange.astStart, matchArm!) => sites
+                        sites.lastPattern >= 0 -> if { true => matchUsesEnumPattern! }
+                        sites.firstPayload >= 0 and (firstPatternWithPayload! < 0 or sites.firstPayload < firstPatternWithPayload!)
+                            -> if { sites.firstPayload => firstPatternWithPayload! }
+                    }
+                sourceFacts.nextSiblingByAst[matchArm!] => matchArm!
+            }
             -1 => matchPatternToken!
-            0 => matchPatternSearch!
-            matchPatternSearch! < sourceRange.astCount -> while {
-                prepared.package.nodes[sourceRange.astStart + matchPatternSearch!] => matchPatternCandidate
-                matchPatternCandidate.parent => matchPatternOwner!
-                matchPatternOwner! >= 0 and prepared.package.nodes[sourceRange.astStart + matchPatternOwner!].kind == 70
-                    -> if {
-                        prepared.package.nodes[sourceRange.astStart + matchPatternOwner!].parent => matchPatternOwner!
-                    }
-                matchPatternCandidate.kind == 59
-                    and matchPatternOwner! >= 0
-                    and prepared.package.nodes[sourceRange.astStart + matchPatternOwner!].kind == 58
-                    and prepared.package.nodes[sourceRange.astStart + matchPatternOwner!].parent == control!.astNode
-                    -> if {
-                        true => matchUsesEnumPattern!
-                        matchPatternToken! < 0 and matchPatternCandidate.payloadToken >= 0
-                            -> if { matchPatternCandidate.payloadToken => matchPatternToken! }
-                    }
-                matchPatternSearch! + 1 => matchPatternSearch!
+            firstPatternWithPayload! >= 0 -> if {
+                prepared.package.nodes[sourceRange.astStart + firstPatternWithPayload!].payloadToken => matchPatternToken!
             }
             -1 => matchSubject!
             false => matchSubjectEnum!
@@ -1368,24 +1386,9 @@ finalizeOrdinaryControls nodes: mut [TypedIrNode; ~], astToIr: mut [Int; ~], res
                     matchArmTagIndex! >= 0 and matchArmTagIndex! < expressionIrEnd and nodes[matchArmTagIndex!].parent == controlIrIndex!
                         -> while {
                             nodes[matchArmTagIndex!] => matchArmTag!
-                            -1 => matchArmPatternAst!
-                            0 => matchArmPatternSearch!
-                            matchArmPatternSearch! < sourceRange.astCount
-                                -> while {
-                                    prepared.package.nodes[sourceRange.astStart + matchArmPatternSearch!] => matchArmPatternCandidate
-                                    matchArmPatternCandidate.parent => matchArmPatternParent!
-                                    matchArmPatternParent! >= 0 and prepared.package.nodes[sourceRange.astStart + matchArmPatternParent!].kind == 70
-                                        -> if {
-                                            prepared.package.nodes[sourceRange.astStart + matchArmPatternParent!].parent => matchArmPatternParent!
-                                        }
-                                    matchArmPatternCandidate.kind == 59 and matchArmPatternParent! == matchArmTag!.astNode
-                                        -> if {
-                                            matchArmPatternSearch! => matchArmPatternAst!
-                                        }
-                                    matchArmPatternSearch! + 1 => matchArmPatternSearch!
-                                }
-                            matchArmPatternAst! >= 0 -> if {
-                                prepared.package.nodes[sourceRange.astStart + matchArmPatternAst!] => matchArmPattern
+                            sourceFacts -> armPatternSites(prepared, sourceRange.astStart, matchArmTag!.astNode) => armSites
+                            armSites.lastPattern >= 0 -> if {
+                                prepared.package.nodes[sourceRange.astStart + armSites.lastPattern] => matchArmPattern
                                 prepared.package.tokens[sourceRange.tokenStart + matchArmPattern.payloadToken] => matchArmVariantToken
                                 sourceIndex -> nominalVariantTagForType(matchSubjectType, matchArmVariantToken, prepared) => matchArmNominalTag
                                 matchArmNominalTag >= 0 -> if {
@@ -1409,20 +1412,19 @@ finalizeOrdinaryControls nodes: mut [TypedIrNode; ~], astToIr: mut [Int; ~], res
                             -> if {
                                 nodes[whenArmCandidate.operand0] => whenCondition!
                                 -1 => whenConditionNameAst!
-                                0 => whenConditionAstSearch!
-                                whenConditionAstSearch! < sourceRange.astCount
-                                    -> while {
-                                        prepared.package.nodes[sourceRange.astStart + whenConditionAstSearch!].kind == 15 and prepared.package.nodes[sourceRange.astStart + whenConditionAstSearch!].parent == whenCondition!.astNode
-                                            -> if { whenConditionAstSearch! => whenConditionNameAst! }
-                                        whenConditionAstSearch! + 1 => whenConditionAstSearch!
-                                    }
+                                sourceFacts.firstChildByAst[whenCondition!.astNode] => whenConditionAstSearch!
+                                whenConditionAstSearch! >= 0 -> while {
+                                    prepared.package.nodes[sourceRange.astStart + whenConditionAstSearch!].kind == 15
+                                        -> if { whenConditionAstSearch! => whenConditionNameAst! }
+                                    sourceFacts.nextSiblingByAst[whenConditionAstSearch!] => whenConditionAstSearch!
+                                }
                                 -1 => whenConditionNameIr!
                                 whenConditionNameAst! >= 0 -> if {
                                     -1 => whenConditionPatternSymbolIndex!
                                     0 => whenConditionPatternResolutionSearch!
-                                    whenConditionPatternResolutionSearch! < (resolvedNames -> len)
+                                    whenConditionPatternResolutionSearch! < (sourceFacts.names -> len)
                                         -> while {
-                                            resolvedNames[whenConditionPatternResolutionSearch!] => whenConditionPatternResolution
+                                            sourceFacts.names[whenConditionPatternResolutionSearch!] => whenConditionPatternResolution
                                             whenConditionPatternResolution.astNode == whenConditionNameAst!
                                                 and whenConditionPatternResolution.symbol >= 0
                                                 -> if {
@@ -1460,28 +1462,34 @@ finalizeOrdinaryControls nodes: mut [TypedIrNode; ~], astToIr: mut [Int; ~], res
             prepared.package.nodes[sourceRange.astStart + control!.astNode].parent => controlFlowAst
             -1 => conditionIr!
             UIntSize(0) => conditionStart!
-            1000000 => conditionDistance!
+            -1 => conditionDistance!
+            prepared.package.nodes[sourceRange.astStart + control!.astNode].start => controlStart
             expressionIrStart => conditionSearch!
             conditionSearch! < expressionIrEnd -> while {
                 nodes[conditionSearch!] => conditionCandidate
-                prepared.package.nodes[sourceRange.astStart + conditionCandidate.astNode].parent => conditionAncestor!
-                1 => candidateConditionDistance!
-                false => conditionBelongsToFlow!
-                conditionAncestor! >= 0 and not conditionBelongsToFlow!
-                    -> while {
-                        conditionAncestor! == controlFlowAst -> if { true => conditionBelongsToFlow! } else {
-                            prepared.package.nodes[sourceRange.astStart + conditionAncestor!].parent => conditionAncestor!
-                            candidateConditionDistance! + 1 => candidateConditionDistance!
-                        }
-                    }
-                conditionBelongsToFlow! and ((conditionCandidate.typeOrigin == 1 and conditionCandidate.typeSymbol == 23) or (conditionCandidate.typeId >= 0 and frozenRecursiveSemanticTypes[conditionCandidate.typeId].origin == 1 and frozenRecursiveSemanticTypes[conditionCandidate.typeId].symbol == 23)) and prepared.package.nodes[sourceRange.astStart + conditionCandidate.astNode].start + prepared.package.nodes[sourceRange.astStart + conditionCandidate.astNode].length <= prepared.package.nodes[sourceRange.astStart + control!.astNode].start
+                # Only an earlier Bool can be the condition. Read the current
+                # node since prior controls can update operand types.
+                (conditionCandidate.typeOrigin == 1 and conditionCandidate.typeSymbol == 23)
+                    or (conditionCandidate.typeId >= 0 and frozenRecursiveSemanticTypes[conditionCandidate.typeId].origin == 1
+                    and frozenRecursiveSemanticTypes[conditionCandidate.typeId].symbol == 23)
                     -> if {
-                        prepared.package.nodes[sourceRange.astStart + conditionCandidate.astNode].start => candidateStart
-                        conditionIr! < 0 or candidateConditionDistance! < conditionDistance! or (candidateConditionDistance! == conditionDistance! and candidateStart > conditionStart!)
+                        prepared.package.nodes[sourceRange.astStart + conditionCandidate.astNode] => candidateAst
+                        candidateAst.start + candidateAst.length <= controlStart
                             -> if {
-                                conditionSearch! => conditionIr!
-                                candidateStart => conditionStart!
-                                candidateConditionDistance! => conditionDistance!
+                                candidateAst.parent => ancestor!
+                                1 => distance!
+                                ancestor! >= 0 and ancestor! != controlFlowAst and (conditionIr! < 0 or distance! < conditionDistance!)
+                                    -> while {
+                                        prepared.package.nodes[sourceRange.astStart + ancestor!].parent => ancestor!
+                                        distance! + 1 => distance!
+                                    }
+                                ancestor! >= 0 and ancestor! == controlFlowAst
+                                    and (conditionIr! < 0 or distance! < conditionDistance! or (distance! == conditionDistance! and candidateAst.start > conditionStart!))
+                                    -> if {
+                                        conditionSearch! => conditionIr!
+                                        candidateAst.start => conditionStart!
+                                        distance! => conditionDistance!
+                                    }
                             }
                     }
                 conditionSearch! + 1 => conditionSearch!
