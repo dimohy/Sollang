@@ -68,8 +68,11 @@ indexDirectExits nodes: ref [typedIr.TypedIrNode; ~] -> DirectExitIndex {
 indexOwnershipIr nodes: ref [typedIr.TypedIrNode; ~], prepared: ref semanticContext.SemanticSnapshot, types: ref [typeIds.SemanticType; ~] -> OwnershipIrIndex {
     [Int; ~] => first!
     [Int; ~] => next!
+    first! -> reserve(nodes -> len)
+    next! -> reserve(nodes -> len)
     {Int: Int} => firstDeclarationBySymbol!
     [Int; ~] => nextDeclaration!
+    nextDeclaration! -> reserve(nodes -> len)
     prepared.interpolations -> each node {
         node.kind == 1 and node.symbol >= 0 -> if {
             firstDeclarationBySymbol! -> putIfAbsent(node.symbol, -1) => inserted
@@ -88,9 +91,12 @@ indexOwnershipIr nodes: ref [typedIr.TypedIrNode; ~], prepared: ref semanticCont
             cursor! => first![parent]
         }
         nodes[cursor!] => node
-        (node.kind == 10 or node.kind == 17 or node.kind == 29) and node.symbol >= 0
+        # Move roots can be reads with no matching declaration. Keep an empty
+        # bucket for those reads, including signed synthetic symbol numbers.
+        node.kind == 5 or node.kind == 10 or node.kind == 17 or node.kind == 29
+            -> if { firstDeclarationBySymbol! -> putIfAbsent(node.symbol, -1) => seeded }
+        node.kind == 10 or node.kind == 17 or node.kind == 29
             -> if {
-                firstDeclarationBySymbol! -> putIfAbsent(node.symbol, -1) => inserted
                 firstDeclarationBySymbol![node.symbol] => nextDeclaration![cursor!]
                 cursor! => firstDeclarationBySymbol![node.symbol]
             }
@@ -1006,6 +1012,19 @@ struct BorrowedTextOriginFact {
     status: Int
     usesOrigin: Bool
     placeIr: Int
+}
+
+# Retention checks are predicates on the current function alone. Visit its
+# descendants without walking the rest of the package or nested functions.
+nextRetentionNode typed: ref [typedIr.TypedIrNode; ~], index: ref OwnershipIrIndex, functionIr: Int, nodeIr: Int -> Int {
+    typed[nodeIr].kind != 0 and index.firstChild[nodeIr] >= 0
+        -> if { index.firstChild[nodeIr] -> return }
+    nodeIr => cursor!
+    cursor! >= 0 and cursor! != functionIr -> while {
+        index.nextChild[cursor!] >= 0 -> if { index.nextChild[cursor!] -> return }
+        typed[cursor!].parent => cursor!
+    }
+    -1
 }
 
 borrowedTextFunctionIr typed: ref [typedIr.TypedIrNode; ~], nodeIr: Int -> Int {
@@ -4704,18 +4723,15 @@ analyzeResolvedLoweredContextWithReturnSites prepared: ref semanticContext.Seman
             calleeIr < 0 or calleeIr >= (typed -> len) or typed[calleeIr].typeId != retainedFunction.typeId
                 -> if { false -> return }
             # The formal cannot be shadowed or read by a preceding statement.
-            0 => precedingIr!
-            precedingIr! < (typed -> len) -> while {
-                (typed -> borrowedTextFunctionIr(precedingIr!)) == functionIr
-                    -> if {
-                        typed[precedingIr!] => preceding
-                        (preceding.kind == 17 or preceding.kind == 29) and (formalIr -> sameBindingName(precedingIr!))
-                            -> if { false -> return }
-                        precedingIr! -> retainedFormalRead(formalIr)
-                            and not (retainedFunction.sourceModule -> retainedAstBelongsTo(preceding.astNode, forwardingExpressionAst))
-                            -> if { false -> return }
-                    }
-                precedingIr! + 1 => precedingIr!
+            callFunctionIndex.irIndex.firstChild[functionIr] => precedingIr!
+            precedingIr! >= 0 -> while {
+                typed[precedingIr!] => preceding
+                (preceding.kind == 17 or preceding.kind == 29) and (formalIr -> sameBindingName(precedingIr!))
+                    -> if { false -> return }
+                precedingIr! -> retainedFormalRead(formalIr)
+                    and not (retainedFunction.sourceModule -> retainedAstBelongsTo(preceding.astNode, forwardingExpressionAst))
+                    -> if { false -> return }
+                typed -> nextRetentionNode(callFunctionIndex.irIndex, functionIr, precedingIr!) => precedingIr!
             }
             typed[calleeIr].operand1 => calleeFormalIr!
             calleeFormalIr! < 0 -> if { typed[calleeIr].nextOperand => calleeFormalIr! }
@@ -4790,9 +4806,9 @@ analyzeResolvedLoweredContextWithReturnSites prepared: ref semanticContext.Seman
         prepared.semantic.fields[slot] => retainedField
         slot -> retainedOwnerFieldToken => retainedToken
         retainedToken < 0 -> if { false -> return }
-        0 => use!
-        use! < (typed -> len) -> while {
-            use! != result! and use! != returnIr and (typed -> borrowedTextFunctionIr(use!)) == functionIr
+        callFunctionIndex.irIndex.firstChild[functionIr] => use!
+        use! >= 0 -> while {
+            use! != result! and use! != returnIr
                 -> if {
                     typed[use!] => candidate
                     candidate.kind == 17 and use! != owner! and (owner! -> sameBindingName(use!))
@@ -4832,7 +4848,7 @@ analyzeResolvedLoweredContextWithReturnSites prepared: ref semanticContext.Seman
                             knownSibling! -> unless { false -> return }
                         }
                 }
-            use! + 1 => use!
+            typed -> nextRetentionNode(callFunctionIndex.irIndex, functionIr, use!) => use!
         }
         true
     }
@@ -5942,8 +5958,8 @@ analyzeResolvedLoweredContextWithReturnSites prepared: ref semanticContext.Seman
             -> if {
                 prepared.package.ranges[moveEvent.sourceModule] => declarationRange
                 prepared.package.nodes[declarationRange.astStart + typed[controlIndex].astNode].start => controlStart
-                0 => declarationSearch!
-                declarationSearch! < (typed -> len) and not declared!
+                callFunctionIndex.irIndex.firstDeclarationBySymbol[moveEvent.symbol] => declarationSearch!
+                declarationSearch! >= 0 and not declared!
                     -> while {
                         typed[declarationSearch!] => declarationCandidate
                         (declarationCandidate.kind == 10 or declarationCandidate.kind == 17)
@@ -5955,7 +5971,7 @@ analyzeResolvedLoweredContextWithReturnSites prepared: ref semanticContext.Seman
                                 prepared.package.nodes[declarationRange.astStart + declarationCandidate.astNode].start < controlStart
                                     -> if { true => declared! }
                             }
-                        declarationSearch! + 1 => declarationSearch!
+                        callFunctionIndex.irIndex.nextDeclaration[declarationSearch!] => declarationSearch!
                     }
             }
         declared!
@@ -7752,37 +7768,34 @@ analyzeResolvedLoweredContextWithReturnSites prepared: ref semanticContext.Seman
             escapingReferenceFunctionIndex! + 1 => escapingReferenceFunctionIndex!
         }
 
-    # These ordered candidates preserve the original IR traversal. Only calls
-    # can supply returned loans; only assignments, rebindings and recorded
-    # move sites can invalidate an owner. Moves are complete before this pass.
+    # Preserve IR order for both mutation sites and moves at a site. Multiple
+    # projections can move together; the first overlap selects the diagnostic.
+    [Int; ~] => firstMoveAtSite!
+    [Int; ~] => nextMoveAtSite!
+    firstMoveAtSite! -> reserve(typed -> len)
+    nextMoveAtSite! -> reserve(moves! -> len)
+    typed -> each node { firstMoveAtSite! -> push(-1) }
+    moves! -> each event { nextMoveAtSite! -> push(-1) }
+    Int(moves! -> len) - 1 => siteMove!
+    siteMove! >= 0 -> while {
+        moves![siteMove!].siteIr => site
+        site >= 0 and site < (typed -> len) -> if {
+            firstMoveAtSite![site] => nextMoveAtSite![siteMove!]
+            siteMove! => firstMoveAtSite![site]
+        }
+        siteMove! - 1 => siteMove!
+    }
     [Int; ~] => referenceCallSites!
-    [Bool; ~] => referenceMutationCandidates!
+    [Int; ~] => referenceMutationSites!
     0 => referenceCandidateIndex!
     referenceCandidateIndex! < (typed -> len) -> while {
         typed[referenceCandidateIndex!] => candidate
         candidate.kind == 6 and candidate.operand0 >= 0
-            -> if {
-                referenceCallSites! -> push(referenceCandidateIndex!)
-            }
-        referenceMutationCandidates! -> push(candidate.kind == 17 or candidate.kind == 24 or candidate.kind == 25)
+            -> if { referenceCallSites! -> push(referenceCandidateIndex!) }
+        candidate.kind == 17 or candidate.kind == 24 or candidate.kind == 25 or firstMoveAtSite![referenceCandidateIndex!] >= 0
+            -> if { referenceMutationSites! -> push(referenceCandidateIndex!) }
         referenceCandidateIndex! + 1 => referenceCandidateIndex!
     }
-    moves! -> each recordedMove {
-        recordedMove.siteIr >= 0 and recordedMove.siteIr < (typed -> len)
-            -> if {
-                true => referenceMutationCandidates![recordedMove.siteIr]
-            }
-    }
-    [Int; ~] => referenceMutationSites!
-    0 => referenceMutationCandidateIndex!
-    referenceMutationCandidateIndex! < (typed -> len)
-        -> while {
-            referenceMutationCandidates![referenceMutationCandidateIndex!]
-                -> if {
-                    referenceMutationSites! -> push(referenceMutationCandidateIndex!)
-                }
-            referenceMutationCandidateIndex! + 1 => referenceMutationCandidateIndex!
-        }
 
     # A mutable owner may be borrowed, but its storage cannot change while a
     # returned readonly reference still has a reachable use. All possible
@@ -7811,18 +7824,15 @@ analyzeResolvedLoweredContextWithReturnSites prepared: ref semanticContext.Seman
                     }
                 not referenceBindingIsReadonlyReference! and referenceBindingValue.kind == 16
                     -> if {
-                        0 => referenceBindingChildIndex!
-                        not referenceBindingIsReadonlyReference! and referenceBindingChildIndex! < (typed -> len)
+                        callFunctionIndex.irIndex.firstChild[referenceBindingValueIr!] => referenceBindingChildIndex!
+                        not referenceBindingIsReadonlyReference! and referenceBindingChildIndex! >= 0
                             -> while {
-                                typed[referenceBindingChildIndex!].parent == referenceBindingValueIr!
+                                typed[referenceBindingChildIndex!].kind == 26 and typed[referenceBindingChildIndex!].operand0 >= 0 and typed[referenceBindingChildIndex!].operand0 < (typed -> len)
                                     -> if {
-                                        typed[referenceBindingChildIndex!].kind == 26 and typed[referenceBindingChildIndex!].operand0 >= 0 and typed[referenceBindingChildIndex!].operand0 < (typed -> len)
-                                            -> if {
-                                                typed[typed[referenceBindingChildIndex!].operand0].kind == 6 and typed[typed[referenceBindingChildIndex!].operand0].typeKind == 8
-                                                    -> if { true => referenceBindingIsReadonlyReference! }
-                                            }
+                                        typed[typed[referenceBindingChildIndex!].operand0].kind == 6 and typed[typed[referenceBindingChildIndex!].operand0].typeKind == 8
+                                            -> if { true => referenceBindingIsReadonlyReference! }
                                     }
-                                referenceBindingChildIndex! + 1 => referenceBindingChildIndex!
+                                callFunctionIndex.irIndex.nextChild[referenceBindingChildIndex!] => referenceBindingChildIndex!
                             }
                     }
             }
@@ -7916,22 +7926,19 @@ analyzeResolvedLoweredContextWithReturnSites prepared: ref semanticContext.Seman
                                                         # the moved place. Whole-owner moves! overlap every
                                                         # projection; partial moves! retain place precision.
                                                         referenceMutationIndex => referenceMutationDiagnosticIr!
-                                                        0 => referenceMoveIndex!
-                                                        referenceOwnerBinding >= 0 and not mutatesReferenceOwner! and referenceMoveIndex! < (moves! -> len)
+                                                        firstMoveAtSite![referenceMutationIndex] => referenceMoveIndex!
+                                                        referenceOwnerBinding >= 0 and not mutatesReferenceOwner! and referenceMoveIndex! >= 0
                                                             -> while {
                                                                 moves![referenceMoveIndex!] => referenceMove
-                                                                referenceMove.siteIr == referenceMutationIndex
+                                                                referenceMove.sourceModule == typed[referenceOwnerBinding].sourceModule and referenceMove.symbol == typed[referenceOwnerBinding].symbol
                                                                     -> if {
-                                                                        referenceMove.sourceModule == typed[referenceOwnerBinding].sourceModule and referenceMove.symbol == typed[referenceOwnerBinding].symbol
+                                                                        referenceArgumentIr! -> placesOverlap(referenceMove.memberIr)
                                                                             -> if {
-                                                                                referenceArgumentIr! -> placesOverlap(referenceMove.memberIr)
-                                                                                    -> if {
-                                                                                        true => mutatesReferenceOwner!
-                                                                                        referenceMove.memberIr >= 0 -> if { referenceMove.memberIr } else { referenceMove.valueIr } => referenceMutationDiagnosticIr!
-                                                                                    }
+                                                                                true => mutatesReferenceOwner!
+                                                                                referenceMove.memberIr >= 0 -> if { referenceMove.memberIr } else { referenceMove.valueIr } => referenceMutationDiagnosticIr!
                                                                             }
                                                                     }
-                                                                referenceMoveIndex! + 1 => referenceMoveIndex!
+                                                                nextMoveAtSite![referenceMoveIndex!] => referenceMoveIndex!
                                                             }
                                                         mutatesReferenceOwner! and referenceBindingIndex! < referenceMutationIndex
                                                             and (prepared -> borrowedTextBindingStartedBeforeSite(typed, types, callFunctionIndex, terminatingControls, referenceBindingIndex!, referenceMutationIndex))
