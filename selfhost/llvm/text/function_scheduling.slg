@@ -398,6 +398,102 @@ schedulingMutableRoot index: Int, functionIndex: Int, roots: mut [Int; ~], conte
     roots[slot]
 }
 
+# The order can be revisited many times. Only membership in a control
+# region is stable. Its external operands must still be checked each time.
+struct SchedulingControlUse {
+    index: Int
+    next: Int
+}
+
+secondControlRoot node: typedIr.TypedIrNode -> Int {
+    node.kind == 20 -> if { node.operand0 -> return }
+    node.kind == 18 -> if { node.nextOperand -> return }
+    -1
+}
+
+registerControlRoot root: Int, expressionStart: Int, irCount: Int, heads: mut [Int; ~] -> Unit {
+    root >= expressionStart and root < irCount -> if {
+        root - expressionStart => slot
+        # -2 denotes an unrelated expression, -1 an empty use list.
+        (heads -> len) <= slot -> while { heads -> push(-2) }
+        -1 => heads[slot]
+    }
+}
+
+indexControlUses expressionStart: Int, functionEnd: Int, context: ref emitterContext.EmitContext, heads: mut [Int; ~], usesByRoot: mut [SchedulingControlUse; ~] -> Unit {
+    (heads -> len) == 0 -> if { return }
+    # Walk strict ancestors, including parents outside the local fragment.
+    # Prepend in reverse so the reads of each region stay in source IR order.
+    functionEnd - 1 => useIndex!
+    useIndex! >= expressionStart -> while {
+        context.ir[useIndex!] => useNode
+        (useNode.operand0 >= expressionStart and useNode.operand0 < functionEnd)
+            or (useNode.operand1 >= expressionStart and useNode.operand1 < functionEnd)
+            -> if {
+                useNode.parent => ancestor!
+                ancestor! >= expressionStart -> while {
+                    ancestor! - expressionStart => slot
+                    slot < (heads -> len) and heads[slot] != -2 -> if {
+                        Int(usesByRoot -> len) => link
+                        usesByRoot -> push(SchedulingControlUse { index: useIndex!, next: heads[slot] })
+                        link => heads[slot]
+                    }
+                    context.ir[ancestor!].parent => ancestor!
+                }
+            }
+        useIndex! - 1 => useIndex!
+    }
+}
+
+# An immutable read depends on its initializer. A direct use may also
+# name the control itself or one of its region roots.
+insideControlBody start: Int, primary: Int, secondary: Int, expressionStart: Int, context: ref emitterContext.EmitContext -> Bool {
+    start => ancestor!
+    ancestor! >= expressionStart -> while {
+        ancestor! == primary or ancestor! == secondary
+            -> if { true -> return }
+        context.ir[ancestor!].parent => ancestor!
+    }
+    false
+}
+
+controlRegionReady root: Int, candidate: Int, secondary: Int, expressionStart: Int, functionEnd: Int, heads: ref [Int; ~], usesByRoot: ref [SchedulingControlUse; ~], expressionScheduled: ref [Bool; ~], context: ref emitterContext.EmitContext -> Bool {
+    root < expressionStart or root - expressionStart >= (heads -> len)
+        -> if { true -> return }
+    context.ir[candidate].operand1 => primary
+    heads[root - expressionStart] => controlDependencySearch!
+    true => scheduleReady!
+    controlDependencySearch! >= 0 and scheduleReady!
+        -> while {
+            usesByRoot[controlDependencySearch!] => dependency
+            context.ir[dependency.index] => controlDependencyUse
+            controlDependencyUse.kind == 5 and controlDependencyUse.operand0 >= expressionStart and controlDependencyUse.operand0 < functionEnd
+                and context.ir[controlDependencyUse.operand0].kind == 17 and context.ir[controlDependencyUse.operand0].flags != 1
+                -> if {
+                    context.ir[controlDependencyUse.operand0].operand0 => controlDependencyValue
+                    controlDependencyValue >= expressionStart and controlDependencyValue < functionEnd
+                        and not expressionScheduled[controlDependencyValue - expressionStart]
+                        and not (context.ir[controlDependencyValue].parent -> insideControlBody(primary, secondary, expressionStart, context))
+                        -> if { false => scheduleReady! }
+                }
+            0 => controlDirectOperandIndex!
+            controlDirectOperandIndex! < 2 and scheduleReady!
+                -> while {
+                    controlDependencyUse.operand0 => controlDirectOperand!
+                    controlDirectOperandIndex! == 1 -> if { controlDependencyUse.operand1 => controlDirectOperand! }
+                    controlDirectOperand! >= expressionStart and controlDirectOperand! < functionEnd
+                        and not expressionScheduled[controlDirectOperand! - expressionStart]
+                        and controlDirectOperand! != candidate
+                        and not (context.ir[controlDirectOperand!].kind == 17 and context.ir[controlDirectOperand!].flags == 1)
+                        and not (controlDirectOperand! -> insideControlBody(primary, secondary, expressionStart, context))
+                        -> if { false => scheduleReady! }
+                    controlDirectOperandIndex! + 1 => controlDirectOperandIndex!
+                }
+            dependency.next => controlDependencySearch!
+        }
+    scheduleReady!
+}
+
 # Canonical interpolation is evaluated by its consumer inside the enclosing
 # branch/callback. Only regions inside that canonical root constrain this order.
 prepareScopedExpressionOrder functionIndex: Int, functionEnd: Int, expressionStart: Int, canonicalSource: Int, canonicalRootAst: Int, context: ref emitterContext.EmitContext, state: ref CoreEmitterState -> [Int; ~] uses Console {
@@ -540,6 +636,7 @@ prepareScopedExpressionOrder functionIndex: Int, functionEnd: Int, expressionSta
     # barriers. Freeze that sparse set once instead of rescanning every pure
     # expression on each readiness revisit.
     [Int; ~] => schedulingBarrierIndices!
+    [Int; ~] => firstControlUse!
     firstCandidate! => schedulingBarrierIndex!
     schedulingBarrierIndex! < candidateEnd! -> while {
         expressionScheduled![schedulingBarrierIndex! - expressionStart]
@@ -548,6 +645,12 @@ prepareScopedExpressionOrder functionIndex: Int, functionEnd: Int, expressionSta
                 continue
             }
         context.ir[schedulingBarrierIndex!] => schedulingBarrier
+        not expressionInsideControlRegion![schedulingBarrierIndex! - expressionStart]
+            and ((schedulingBarrier -> isSchedulingControlEffect) or schedulingBarrier.kind == 33)
+            -> if {
+                schedulingBarrier.operand1 -> registerControlRoot(expressionStart, Int(context.ir -> len), firstControlUse!)
+                schedulingBarrier -> secondControlRoot -> registerControlRoot(expressionStart, Int(context.ir -> len), firstControlUse!)
+            }
         schedulingSuspensions![schedulingBarrierIndex! - expressionStart]
             or schedulingValueCaptures![schedulingBarrierIndex! - expressionStart]
             or schedulingBarrier.kind == 6
@@ -559,6 +662,8 @@ prepareScopedExpressionOrder functionIndex: Int, functionEnd: Int, expressionSta
             -> if { schedulingBarrierIndices! -> push(schedulingBarrierIndex!) }
         schedulingBarrierIndex! + 1 => schedulingBarrierIndex!
     }
+    [SchedulingControlUse; ~] => controlUses!
+    expressionStart -> indexControlUses(functionEnd, context, firstControlUse!, controlUses!)
     [Int; ~] => expressionOrder!
     true => scheduleProgress!
     scheduleProgress! -> while {
@@ -575,10 +680,12 @@ prepareScopedExpressionOrder functionIndex: Int, functionEnd: Int, expressionSta
                         expressionStart => orderedEachBodySearch!
                         orderedEachBodySearch! < functionEnd and not orderedEachHasPendingBody!
                             -> while {
-                                NodeAncestorRequest { nodeIndex: orderedEachBodySearch!, ownerIndex: orderedEachCandidate } => orderedEachAncestorRequest
-                                orderedEachAncestorRequest -> irDescendsFrom(context, state) => orderedEachInside
-                                not expressionScheduled![orderedEachBodySearch! - expressionStart] and orderedEachInside
-                                    -> if { true => orderedEachHasPendingBody! }
+                                not expressionScheduled![orderedEachBodySearch! - expressionStart]
+                                    -> if {
+                                        NodeAncestorRequest { nodeIndex: orderedEachBodySearch!, ownerIndex: orderedEachCandidate } => orderedEachAncestorRequest
+                                        orderedEachAncestorRequest -> irDescendsFrom(context, state)
+                                            -> if { true => orderedEachHasPendingBody! }
+                                    }
                                 orderedEachBodySearch! + 1 => orderedEachBodySearch!
                             }
                         orderedEachHasPendingBody! -> if { orderedEachCandidate => pendingEach! }
@@ -832,70 +939,11 @@ prepareScopedExpressionOrder functionIndex: Int, functionEnd: Int, expressionSta
                         }
                     scheduleReady! and ((scheduleNode -> isSchedulingControlEffect) or scheduleNode.kind == 33)
                         -> if {
-                            expressionStart => controlDependencySearch!
-                            controlDependencySearch! < functionEnd and scheduleReady!
-                                -> while {
-                                    context.ir[controlDependencySearch!] => controlDependencyUse
-                                    controlDependencyUse.parent => controlDependencyAncestor!
-                                    false => controlDependencyInside!
-                                    controlDependencyAncestor! >= expressionStart and not controlDependencyInside!
-                                        -> while {
-                                            controlDependencyAncestor! == scheduleNode.operand1 or (scheduleNode.kind == 20 and controlDependencyAncestor! == scheduleNode.operand0) or (scheduleNode.kind == 18 and scheduleNode.nextOperand >= 0 and controlDependencyAncestor! == scheduleNode.nextOperand)
-                                                -> if { true => controlDependencyInside! } else { context.ir[controlDependencyAncestor!].parent => controlDependencyAncestor! }
-                                        }
-                                    controlDependencyInside! and controlDependencyUse.kind == 5 and controlDependencyUse.operand0 >= expressionStart and controlDependencyUse.operand0 < functionEnd and context.ir[controlDependencyUse.operand0].kind == 17 and context.ir[controlDependencyUse.operand0].flags != 1
-                                        -> if {
-                                            context.ir[controlDependencyUse.operand0].operand0 => controlDependencyValue
-                                            controlDependencyValue >= expressionStart and controlDependencyValue < functionEnd
-                                                -> if {
-                                                    context.ir[controlDependencyValue].parent => controlDependencyValueAncestor!
-                                                    false => controlDependencyValueInside!
-                                                    controlDependencyValueAncestor! >= expressionStart and not controlDependencyValueInside!
-                                                        -> while {
-                                                            controlDependencyValueAncestor! == scheduleNode.operand1 or (scheduleNode.kind == 20 and controlDependencyValueAncestor! == scheduleNode.operand0) or (scheduleNode.kind == 18 and scheduleNode.nextOperand >= 0 and controlDependencyValueAncestor! == scheduleNode.nextOperand)
-                                                                -> if { true => controlDependencyValueInside! } else { context.ir[controlDependencyValueAncestor!].parent => controlDependencyValueAncestor! }
-                                                        }
-                                                    not controlDependencyValueInside! and not expressionScheduled![controlDependencyValue - expressionStart]
-                                                        -> if { false => scheduleReady! }
-                                                }
-                                        }
-                                    controlDependencyInside! -> if {
-                                        0 => controlDirectOperandIndex!
-                                        controlDirectOperandIndex! < 2 and scheduleReady!
-                                            -> while {
-                                                controlDependencyUse.operand0 => controlDirectOperand!
-                                                controlDirectOperandIndex! == 1 -> if { controlDependencyUse.operand1 => controlDirectOperand! }
-                                                controlDirectOperand! >= expressionStart
-                                                    and controlDirectOperand! < functionEnd
-                                                    and context.ir[controlDirectOperand!].kind == 17
-                                                    and context.ir[controlDirectOperand!].flags == 1
-                                                    -> if {
-                                                        -1 => controlDirectOperand!
-                                                    }
-                                                controlDirectOperand! >= expressionStart and controlDirectOperand! < functionEnd
-                                                    -> if {
-                                                        context.ir[controlDirectOperand!].parent => controlDirectOperandAncestor!
-                                                        false => controlDirectOperandInside!
-                                                        controlDirectOperand! == scheduleNode.operand1
-                                                            -> if { true => controlDirectOperandInside! }
-                                                        controlDirectOperand! == scheduleCandidate!
-                                                            -> if { true => controlDirectOperandInside! }
-                                                        scheduleNode.kind == 20 and controlDirectOperand! == scheduleNode.operand0
-                                                            -> if { true => controlDirectOperandInside! }
-                                                        scheduleNode.kind == 18 and scheduleNode.nextOperand >= 0 and controlDirectOperand! == scheduleNode.nextOperand
-                                                            -> if { true => controlDirectOperandInside! }
-                                                        controlDirectOperandAncestor! >= expressionStart and not controlDirectOperandInside!
-                                                            -> while {
-                                                                controlDirectOperandAncestor! == scheduleNode.operand1 or (scheduleNode.kind == 20 and controlDirectOperandAncestor! == scheduleNode.operand0) or (scheduleNode.kind == 18 and scheduleNode.nextOperand >= 0 and controlDirectOperandAncestor! == scheduleNode.nextOperand)
-                                                                    -> if { true => controlDirectOperandInside! } else { context.ir[controlDirectOperandAncestor!].parent => controlDirectOperandAncestor! }
-                                                            }
-                                                        not controlDirectOperandInside! and not expressionScheduled![controlDirectOperand! - expressionStart]
-                                                            -> if { false => scheduleReady! }
-                                                    }
-                                                controlDirectOperandIndex! + 1 => controlDirectOperandIndex!
-                                            }
-                                    }
-                                    controlDependencySearch! + 1 => controlDependencySearch!
+                            scheduleNode -> secondControlRoot => secondary
+                            scheduleNode.operand1 -> controlRegionReady(scheduleCandidate!, secondary, expressionStart, functionEnd, firstControlUse!, controlUses!, expressionScheduled!, context) => scheduleReady!
+                            scheduleReady! and secondary >= expressionStart and secondary != scheduleNode.operand1
+                                -> if {
+                                    secondary -> controlRegionReady(scheduleCandidate!, secondary, expressionStart, functionEnd, firstControlUse!, controlUses!, expressionScheduled!, context) => scheduleReady!
                                 }
                         }
                     # Opening each pins scheduling to its body until completion.
@@ -909,6 +957,11 @@ prepareScopedExpressionOrder functionIndex: Int, functionEnd: Int, expressionSta
                             expressionStart => priorControlValueSearch!
                             priorControlValueSearch! < functionEnd and scheduleReady!
                                 -> while {
+                                    expressionScheduled![priorControlValueSearch! - expressionStart]
+                                        -> if {
+                                            priorControlValueSearch! + 1 => priorControlValueSearch!
+                                            continue
+                                        }
                                     context.ir[priorControlValueSearch!] => priorControlValue
                                     priorControlValue.parent => priorControlValueAncestor!
                                     false => priorControlValueInsideRegion!
@@ -924,7 +977,7 @@ prepareScopedExpressionOrder functionIndex: Int, functionEnd: Int, expressionSta
                                         }
                                     NodeAncestorRequest { nodeIndex: scheduleCandidate!, ownerIndex: priorControlValueSearch! } => priorControlValueOwnerRequest
                                     priorControlValueOwnerRequest -> irDescendsFrom(context, state) => priorControlValueOwnsControl
-                                    not expressionScheduled![priorControlValueSearch! - expressionStart] and not priorControlValueInsideRegion! and not priorControlValueOwnsControl and not (priorControlValue.kind == 17 and priorControlValue.operand0 == scheduleCandidate!) and (priorControlValue -> schedulingPrecedes(scheduleNode, context, state))
+                                    not priorControlValueInsideRegion! and not priorControlValueOwnsControl and not (priorControlValue.kind == 17 and priorControlValue.operand0 == scheduleCandidate!) and (priorControlValue -> schedulingPrecedes(scheduleNode, context, state))
                                         -> if {
                                             false => scheduleReady!
                                         }
