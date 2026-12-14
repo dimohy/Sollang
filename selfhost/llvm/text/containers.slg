@@ -2716,12 +2716,21 @@ emitDictionaryPut request: WhileValueRequest, context: ref emitterContext.EmitCo
             putNode.opcode == -303 -> if {
                 putValueTypeId! -> storedValueNeedsDrop(context, state)
                     -> if {
-                        "  %put$(putIndex -> valueNameId(state))_rejected = freeze " -> print
-                        putValueTypeId! -> writeAggregateFieldTypeId(context, state)
-                        " " -> print
-                        putIndex -> writeDictionaryPutStoredValue(putValueIndex, request.ownerIndex, putValueTypeId!, context, state)
-                        "" -> println
-                        putValueTypeId! -> emitStoredValueDrop("put$(putIndex -> valueNameId(state))_rejected", context, state)
+                        context.types[putValueTypeId!].kind == 4 -> if {
+                            # A stored array needs a named descriptor to release its backing.
+                            "  %put$(putIndex -> valueNameId(state))_rejected = freeze " -> print
+                            putValueTypeId! -> writeAggregateFieldTypeId(context, state)
+                            " " -> print
+                            putIndex -> writeDictionaryPutStoredValue(putValueIndex, request.ownerIndex, putValueTypeId!, context, state)
+                            "" -> println
+                            putValueTypeId! -> emitStoredValueDrop("put$(putIndex -> valueNameId(state))_rejected", context, state)
+                        } else {
+                            "  call void @sollang_drop_t$(putValueTypeId!)(" -> print
+                            putValueTypeId! -> writeSemanticTypeId(context, state)
+                            " " -> print
+                            putIndex -> writeDictionaryPutStoredValue(putValueIndex, request.ownerIndex, putValueTypeId!, context, state)
+                            ")" -> println
+                        }
                     }
             } else {
                 "  %put$(putIndex -> valueNameId(state))_update_in_place_ptr = getelementptr " -> print
