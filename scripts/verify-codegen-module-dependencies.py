@@ -9,6 +9,7 @@ import shutil
 from verification_execution import VerificationExecution
 from verification_contract_lease import VerificationContractLease
 from verification_fingerprints import managed_runtime_inputs
+from verification_source_proof import current_build_inputs
 from completed_artifact_plan import initialize_output
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -24,8 +25,13 @@ def main():
     parser.add_argument('--compiler', type=Path, required=True)
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--reference-result', type=Path)
-    parser.add_argument('--emitter', type=Path)
+    native = parser.add_mutually_exclusive_group()
+    native.add_argument('--emitter', type=Path)
+    native.add_argument('--native-compiler', type=Path)
     args = parser.parse_args()
+    product = args.native_compiler or args.emitter
+    if bool(product) != bool(args.reference_result):
+        parser.error('paired verification needs both a managed reference and a native product')
     compiler = args.compiler.resolve()
     output = args.output.resolve()
     probe = ROOT / 'scripts/probes/codegen-module-dependencies'
@@ -40,14 +46,20 @@ def main():
         assert reference['status'] == 'passed' and reference['completed'] == reference['total'] == 2
         assert reference['inputsStable'] and reference['processesStopped']
         assert all(sha(p) == digest for p, digest in reference['inputHashes'].items())
-        assert args.emitter, 'paired verification requires the current source emitter'
+        if reference['inputHashes'].get(str(compiler)) != sha(compiler):
+            raise ValueError('managed compiler differs from the reference')
         manifest = probe / 'sources.txt'
         sources = [ROOT / s for s in manifest.read_text(encoding='utf-8-sig').splitlines() if s]
-        producer_path = args.emitter.parent / 'result.json'
+        producer_path = product.resolve().parent / 'result.json'
         producer = json.loads(producer_path.read_text(encoding='utf-8'))
         assert producer['status'] == 'passed' and producer['inputsStable'] and producer['processesStopped']
         assert all(sha(p) == digest for p, digest in producer['inputHashes'].items())
-        inputs += [args.reference_result, manifest, *sources, args.emitter, producer_path,
+        if args.native_compiler:
+            if producer.get('compilerSha256') != sha(product):
+                raise ValueError('native compiler differs from the verified build')
+            inputs += current_build_inputs(ROOT, producer)
+        inputs += [args.reference_result, manifest, *sources, product, producer_path,
+                   ROOT / 'scripts/verification_source_proof.py',
                    *map(Path, producer['inputHashes'])]
     fingerprints = {str(p.resolve()): sha(p) for p in inputs}
     initialize_output(ROOT, output, reusable_directories=[B / p / 'compiler-build01'
@@ -98,9 +110,11 @@ def main():
                          ('standard-reverse', 'standard', 2, fixtures[1::-1] + fixtures[:1:-1])]
                 for backend in ['managed', 'slg']:
                     executable = output / (backend + '.exe')
-                    if backend == 'managed':
-                        run([compiler, 'build', *sources, '-o', executable, '--target', 'windows-x64',
-                             '--llvm', ROOT / '.tools/llvm-22.1.8', '--jobs', 24, '-O2'], 'managed-build')
+                    if backend == 'managed' or args.native_compiler:
+                        driver = compiler if backend == 'managed' else args.native_compiler.resolve()
+                        options = [] if backend == 'managed' else ['--stdlib', ROOT / 'stdlib']
+                        run([driver, 'build', *sources, '-o', executable, '--target', 'windows-x64',
+                             '--llvm', ROOT / '.tools/llvm-22.1.8', '--jobs', 24, '-O2', *options], backend + '-build')
                     else:
                         done = run([args.emitter, 'plain-windows', ROOT / 'stdlib', output / 'unused.semantic',
                                     output / 'unused-stage.semantic', *sources], 'emit')

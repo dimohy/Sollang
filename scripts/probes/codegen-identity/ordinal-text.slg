@@ -1,0 +1,42 @@
+import sollang.compiler.llvm.codegen_units as units
+import sys.file as file
+
+compareBytes left: [UInt8; ~], right: [UInt8; ~] -> Unit uses Console {
+    left -> file.borrowBytes => a
+    right -> file.borrowBytes => b
+    (a -> slice(0, a -> len)) -> units.compareIdentityText(b -> slice(0, b -> len)) -> println
+}
+
+main {
+    "" -> units.compareIdentityText("") -> println
+    "" -> units.compareIdentityText("x") -> println
+    "x" -> units.compareIdentityText("") -> println
+    "sys.io" -> units.compareIdentityText("sys.io") -> println
+    "sys" -> units.compareIdentityText("sys.io") -> println
+    "sys.io" -> units.compareIdentityText("sys") -> println
+    "Z" -> units.compareIdentityText("a") -> println
+    [120, 0, 122; ~] -> compareBytes([120, 0, 97; ~])
+    "A" -> units.compareIdentityText("a") -> println
+
+    # Compare UTF-16 units, including a supplementary scalar against U+E000.
+    "가" -> units.compareIdentityText("각") -> println
+    "𐀀" -> units.compareIdentityText("") -> println
+    "" -> units.compareIdentityText("𐀀") -> println
+    "𐀀" -> units.compareIdentityText("𐀁") -> println
+    "𐀀" -> units.compareIdentityText("𐐀") -> println
+    "가𐀀b" -> units.compareIdentityText("가𐀀a") -> println
+    "x가" -> units.compareIdentityText("x가") -> println
+    "x" -> units.compareIdentityText("x") -> println
+    "é" -> units.compareIdentityText("é") -> println
+
+    # Invalid UTF-8 anywhere, including after an unequal prefix, returns 2.
+    [97; ~] -> compareBytes([98, 255; ~])
+    [97, 194; ~] -> compareBytes([98; ~])
+    [97, 128; ~] -> compareBytes([97, 128; ~])
+    [192, 128; ~] -> compareBytes([0; ~])
+    [224, 128, 128; ~] -> compareBytes([UInt8; ~])
+    [237, 160, 128; ~] -> compareBytes([97; ~])
+    [244, 144, 128, 128; ~] -> compareBytes([98; ~])
+    [97; ~] -> compareBytes([240, 144, 128; ~])
+    [UInt8; ~] -> compareBytes([254; ~])
+}
