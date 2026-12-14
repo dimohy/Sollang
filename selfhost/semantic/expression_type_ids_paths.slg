@@ -934,17 +934,131 @@ struct ControlResultSite {
     astNode: Int
 }
 
+# Only the receiver varies during path inference. Resolve the spelling and
+# declaration once, retaining the independent take rule for ordinary calls.
+enum CollectionOperation {
+    Other
+    Length
+    Capacity
+    Count
+    Contains
+    BitWrite
+    DequePush
+    DequeRead
+    Push
+    HeapRead
+    SetMutation
+    Take
+}
+
+struct InferencePath {
+    ast: Int
+    operation: CollectionOperation
+}
+
+collectionOperation name: Text, ordinary: Bool, declared: Bool -> CollectionOperation {
+    ordinary and name == "take" -> if { CollectionOperation.Take -> return }
+    declared -> if { CollectionOperation.Other -> return }
+    name == "len" -> if { CollectionOperation.Length -> return }
+    name == "capacity" -> if { CollectionOperation.Capacity -> return }
+    name == "count" -> if { CollectionOperation.Count -> return }
+    name == "contains" -> if { CollectionOperation.Contains -> return }
+    name == "set" or name == "clear" -> if { CollectionOperation.BitWrite -> return }
+    name == "pushFront" or name == "pushBack" -> if { CollectionOperation.DequePush -> return }
+    name == "front" or name == "back" or name == "popFront" or name == "popBack"
+        -> if { CollectionOperation.DequeRead -> return }
+    name == "push" -> if { CollectionOperation.Push -> return }
+    name == "peek" or name == "pop" -> if { CollectionOperation.HeapRead -> return }
+    name == "insert" or name == "remove" -> if { CollectionOperation.SetMutation -> return }
+    CollectionOperation.Other
+}
+
+# The semantic length of containers is Int even when the LLVM field is i64.
+# Text, SourceText, Arguments, and mapped bytes keep their existing UIntSize.
+collectionResultType operation: CollectionOperation, typeId: Int, types: ref [typeIds.SemanticType; ~] -> Int {
+    types[typeId] => source
+    source.kind == 8 and source.first >= 0 -> if { source.first } else { typeId } => receiverId
+    types[receiverId] => receiver
+    receiver.kind == 7 and receiver.origin == 4 => builtin
+    builtin and receiver.symbol >= 5 and receiver.symbol <= 7 => collection
+    operation -> when {
+        Other => -1
+        Length {
+            (receiver.kind >= 2 and receiver.kind <= 5) or receiver.kind == 12 or receiver.kind == 14 or collection
+                -> if { 2 } else { -1 }
+        }
+        Capacity {
+            receiver.kind == 3 or receiver.kind == 5 or receiver.kind == 13 or collection
+                -> if { 2 } else {
+                    receiver.kind == 1 and receiver.origin == 1 and receiver.symbol == ("Arena" -> typeIds.builtinSymbolByName)
+                        -> if { 13 } else { -1 }
+                }
+        }
+        Count { receiver.kind == 14 -> if { 2 } else { -1 } }
+        Contains {
+            receiver.kind == 14 or (builtin and receiver.symbol == 5)
+                -> if { 23 } else { -1 }
+        }
+        BitWrite { receiver.kind == 14 -> if { 0 } else { -1 } }
+        DequePush { builtin and receiver.symbol == 6 -> if { 0 } else { -1 } }
+        DequeRead { builtin and receiver.symbol == 6 -> if { receiver.first } else { -1 } }
+        Push {
+            # A completed push returns Unit, not its receiver or argument.
+            receiver.kind == 3 or receiver.kind == 12 -> if { types -> typeIds.builtinTypeId(0) } else {
+                builtin and receiver.symbol == 7 -> if { 0 } else { -1 }
+            }
+        }
+        HeapRead { builtin and receiver.symbol == 7 -> if { receiver.first } else { -1 } }
+        SetMutation { builtin and receiver.symbol == 5 -> if { 23 } else { -1 } }
+        Take {
+            source.kind == 3 -> if { source.first } else {
+                source.kind == 5 or source.kind == 13 -> if { source.second } else { -1 }
+            }
+        }
+    }
+}
+
+struct BindingTypeSite {
+    expression: Int
+    globalAst: Int
+    symbol: Int
+    distance: Int
+}
+
+struct PathBaseSite {
+    expression: Int
+    path: Int
+    distance: Int
+}
+
+# Reusing an existing slot must retain its published source identity.
+setPathExpressionType expressions: mut [ExpressionTypeId; ~], expressionIndexByAst: mut [Int; ~], sourceModule: Int, ast: Int, globalAst: Int, typeId: Int -> Bool {
+    expressionIndexByAst[globalAst] => existing
+    existing < 0 -> if {
+        expressions -> len => expressionIndexByAst[globalAst]
+        expressions -> push(ExpressionTypeId { sourceModule: sourceModule, astNode: ast, typeId: typeId, status: 0 })
+        true -> return
+    }
+    expressions[existing] => value!
+    value!.typeId == typeId and value!.status == 0
+        -> if { false -> return }
+    typeId => value!.typeId
+    0 => value!.status
+    value! => expressions[existing]
+    true
+}
+
 # AST positions do not change as types converge. Append each ordinal to the
 # applicable lists once, in publication order. The consumers still read the
 # current type, status, canonical row and winning distance on every pass.
 struct PathExpressionSites {
     indexed: Int
     controls: [Int; ~]
-    bindings: [Int; ~]
-    bases: [Int; ~]
+    bindings: [BindingTypeSite; ~]
+    bases: [PathBaseSite; ~]
 }
 
-synchronizePathExpressionSites sites: mut PathExpressionSites, package: ref analysis.PackageAnalysis, expressions: ref [ExpressionTypeId; ~], controlBranches: ref [Int; ~], bindingSymbols: ref [Int; ~], bindingAncestors: ref [Int; ~], pathAncestors: ref [Int; ~] -> Unit {
+synchronizePathExpressionSites sites: mut PathExpressionSites, package: ref analysis.PackageAnalysis, expressions: ref [ExpressionTypeId; ~], controlBranches: ref [Int; ~], bindingSymbols: ref [Int; ~], bindingAncestors: ref [Int; ~], bindingDistances: ref [Int; ~], bindingValues: ref [Int; ~], pathAncestors: ref [Int; ~], pathDistances: ref [Int; ~], activePaths: ref [Int; ~] -> Unit {
     sites.indexed => index!
     index! < (expressions -> len) -> while {
         expressions[index!] => expression
@@ -955,9 +1069,30 @@ synchronizePathExpressionSites sites: mut PathExpressionSites, package: ref anal
                     -> if {
                         range.astStart + expression.astNode => globalAst
                         controlBranches[globalAst] >= 0 -> if { sites.controls -> push(index!) }
-                        bindingSymbols[globalAst] >= 0 or bindingAncestors[globalAst] >= 0
-                            -> if { sites.bindings -> push(index!) }
-                        pathAncestors[globalAst] >= 0 -> if { sites.bases -> push(index!) }
+                        bindingSymbols[globalAst] >= 0 -> if {
+                            sites.bindings -> push(BindingTypeSite { expression: index!, globalAst: globalAst, symbol: bindingSymbols[globalAst], distance: 0 })
+                        }
+                        # Only a complete initializer or a same-span wrapper
+                        # can contribute. Preserve inner-to-outer tie order.
+                        bindingAncestors[globalAst] => ancestor!
+                        bindingDistances[globalAst] => distance!
+                        ancestor! >= 0 -> while {
+                            bindingSymbols[ancestor!] => symbol
+                            symbol >= 0 -> if {
+                                bindingValues[symbol] => initializer
+                                initializer >= 0 and package.nodes[globalAst].start == package.nodes[initializer].start
+                                    and package.nodes[globalAst].length == package.nodes[initializer].length
+                                    -> if {
+                                        sites.bindings -> push(BindingTypeSite { expression: index!, globalAst: globalAst, symbol: symbol, distance: distance! })
+                                    }
+                            }
+                            bindingDistances[ancestor!] + distance! => distance!
+                            bindingAncestors[ancestor!] => ancestor!
+                        }
+                        pathAncestors[globalAst] => path
+                        path >= 0 and activePaths[path] >= 0 -> if {
+                            sites.bases -> push(PathBaseSite { expression: index!, path: path, distance: pathDistances[globalAst] })
+                        }
                     }
             }
         index! + 1 => index!
@@ -1138,7 +1273,7 @@ resolvePaths prepared: semanticContext.SemanticSnapshot, mutableOwners: ref [Int
     [Int; ~] => nearestPathAncestorByAst!
     [Int; ~] => nearestPathDistanceByAst!
     # Visit only source-bearing paths, retaining module and local AST order.
-    [Int; ~] => pathAsts!
+    [InferencePath; ~] => pathAsts!
     [Int; ~] => pathEndBySource!
     [Int; ~] => pathBaseExpression!
     [Int; ~] => pathBaseDistance!
@@ -1156,13 +1291,15 @@ resolvePaths prepared: semanticContext.SemanticSnapshot, mutableOwners: ref [Int
             nearestPathAncestorByAst! -> push(-1)
             nearestPathDistanceByAst! -> push(1000000)
             pathBaseExpression! -> push(-1)
-            pathBaseDistance! -> push(1000000)
+            pathBaseDistance! -> push(-1)
             semanticAncestorSeed! + 1 => semanticAncestorSeed!
         }
     0 => semanticAncestorSource!
     semanticAncestorSource! < (prepared.package.ranges -> len)
         -> while {
             prepared.package.ranges[semanticAncestorSource!] => semanticAncestorRange
+            prepared.package.sources[semanticAncestorSource!] -> len => ancestorSourceLength
+            prepared.package.sources[semanticAncestorSource!] -> slice(UIntSize(0), ancestorSourceLength) => ancestorSource
             0 => semanticAncestorAst!
             semanticAncestorAst! < semanticAncestorRange.astCount
                 -> while {
@@ -1181,8 +1318,30 @@ resolvePaths prepared: semanticContext.SemanticSnapshot, mutableOwners: ref [Int
                                     semanticDistance! + 1 => semanticDistance!
                                 }
                         }
-                    pathSourceAstByAst[semanticAncestorGlobal] >= 0
-                        -> if { pathAsts! -> push(semanticAncestorAst!) }
+                    pathSourceAstByAst[semanticAncestorGlobal] => inputAst
+                    inputAst >= 0 -> if {
+                        prepared.package.nodes[semanticAncestorGlobal].kind => pathKind
+                        pathKind == 36 or pathKind == 41 -> if {
+                            pathAsts! -> push(InferencePath { ast: semanticAncestorAst!, operation: CollectionOperation.Other })
+                            1000000 => pathBaseDistance![semanticAncestorGlobal]
+                        } else {
+                            flowTargetTokenByAst[semanticAncestorGlobal] => target
+                            pathKind == 10 or pathKind == 77 => isCall
+                            target >= 0 and isCall -> if {
+                                prepared.package.tokens[semanticAncestorRange.tokenStart + target].span => span
+                                ancestorSource -> slice(span.start, span.length) => name
+                                prepared -> semanticContext.hasDeclaredCallTarget(semanticAncestorGlobal) => declared
+                                name -> collectionOperation(pathKind == 10, declared) => operation
+                                operation -> when {
+                                    Other {}
+                                    else {
+                                        pathAsts! -> push(InferencePath { ast: semanticAncestorAst!, operation: operation })
+                                        1000000 => pathBaseDistance![semanticAncestorGlobal]
+                                    }
+                                }
+                            }
+                        }
+                    }
                     semanticAncestorAst! => pathChild!
                     prepared.package.nodes[semanticAncestorGlobal].parent => pathSemanticParent!
                     1 => pathSemanticDistance!
@@ -1286,7 +1445,7 @@ resolvePaths prepared: semanticContext.SemanticSnapshot, mutableOwners: ref [Int
     [Int; ~] => firstExpressionBySource!
     [Int; ~] => lastExpressionBySource!
     [Int; ~] => nextExpressionInSource!
-    PathExpressionSites { indexed: 0, controls: [Int; ~], bindings: [Int; ~], bases: [Int; ~] } => sites!
+    PathExpressionSites { indexed: 0, controls: [Int; ~], bindings: [BindingTypeSite; ~], bases: [PathBaseSite; ~] } => sites!
     true => pathChanged!
     pathChanged! -> while {
         false => pathChanged!
@@ -1315,7 +1474,7 @@ resolvePaths prepared: semanticContext.SemanticSnapshot, mutableOwners: ref [Int
             0 => controlBranchRootStartByAst![branch]
             1000000 => controlBranchDistanceByAst![branch]
         }
-        sites! -> synchronizePathExpressionSites(prepared.package, expressions, controlBranchByAst!, bindingSymbolByAst!, nearestBindingAncestorByAst!, nearestPathAncestorByAst!)
+        sites! -> synchronizePathExpressionSites(prepared.package, expressions, controlBranchByAst!, bindingSymbolByAst!, nearestBindingAncestorByAst!, nearestBindingDistanceByAst!, bindingValues, nearestPathAncestorByAst!, nearestPathDistanceByAst!, pathBaseDistance!)
         sites!.controls -> each controlExpressionSearch {
             expressions[controlExpressionSearch] => controlExpression
             controlExpression.status == 0 and controlExpression.sourceModule >= 0 and controlExpression.sourceModule < (prepared.package.ranges -> len)
@@ -2498,7 +2657,7 @@ resolvePaths prepared: semanticContext.SemanticSnapshot, mutableOwners: ref [Int
         resolveMutableRebindNumericTypes(prepared, types, mutableOwners, bindingValues, expressions, expressionIndexByAst, contextualRecords, expectedContextByAst) => mutableRebindChanged
         resolveArrayNumericValueContexts(prepared, types, references, expressions, expressionIndexByAst, contextualRecords, arrayIndex.sites, expectedContextByAst, declaredReturns) => arrayNumericChanged
         resolveContextualNumericLiteralTypesWithExpectedContext(prepared, types, expressions, expressionIndexByAst, expectedContextByAst, contextualRecords) => contextualNumericChanged
-        resolveMissingUnaryExpressionTypes(prepared, types, expressions, expressionIndexByAst) => unaryResultChanged
+        resolveMissingUnaryExpressionTypes(contextualRecords.unaryOperands, types, expressions, expressionIndexByAst) => unaryResultChanged
         resolveArithmeticExpressionTypes(arithmeticOperands, types, expressions, expressionIndexByAst) => arithmeticResultChanged
         mutableRebindChanged or arrayNumericChanged or contextualNumericChanged or unaryResultChanged or arithmeticResultChanged
             -> if { true => pathChanged! }
@@ -2516,67 +2675,36 @@ resolvePaths prepared: semanticContext.SemanticSnapshot, mutableOwners: ref [Int
                 bindingValueStart! -> push(0)
                 bindingValueSeed! + 1 => bindingValueSeed!
             }
-        sites! -> synchronizePathExpressionSites(prepared.package, expressions, controlBranchByAst!, bindingSymbolByAst!, nearestBindingAncestorByAst!, nearestPathAncestorByAst!)
-        sites!.bindings -> each bindingCandidateIndex {
-            expressions[bindingCandidateIndex] => bindingCandidate
-            false => canonicalBindingCandidate!
-            bindingCandidate.sourceModule >= 0
-                and bindingCandidate.sourceModule < (prepared.package.ranges -> len)
-                -> if {
-                    prepared.package.ranges[bindingCandidate.sourceModule] => candidateRange
-                    bindingCandidate.astNode >= 0 and bindingCandidate.astNode < candidateRange.astCount
-                        -> if {
-                            expressionIndexByAst[candidateRange.astStart + bindingCandidate.astNode] == bindingCandidateIndex
-                                -> if { true => canonicalBindingCandidate! }
-                        }
-                }
+        sites! -> synchronizePathExpressionSites(prepared.package, expressions, controlBranchByAst!, bindingSymbolByAst!, nearestBindingAncestorByAst!, nearestBindingDistanceByAst!, bindingValues, nearestPathAncestorByAst!, nearestPathDistanceByAst!, pathBaseDistance!)
+        sites!.bindings -> each bindingSite {
+            expressions[bindingSite.expression] => bindingCandidate
             bindingCandidate.status == 0 and bindingCandidate.typeId >= 0
-                and canonicalBindingCandidate!
+                and expressionIndexByAst[bindingSite.globalAst] == bindingSite.expression
                 -> if {
-                    prepared.package.ranges[bindingCandidate.sourceModule] => bindingCandidateRange
-                    bindingCandidateRange.astStart + bindingCandidate.astNode => bindingCandidateGlobalAst
-                    prepared.package.nodes[bindingCandidateGlobalAst] => bindingCandidateNode
-                    bindingSymbolByAst![bindingCandidateGlobalAst] => directBindingGlobalSymbol
-                    directBindingGlobalSymbol >= 0 -> if {
-                        bindingCandidate.typeId => bindingValueType![directBindingGlobalSymbol]
-                        0 => bindingValueDistance![directBindingGlobalSymbol]
-                        bindingCandidateNode.start => bindingValueStart![directBindingGlobalSymbol]
-                    }
-                    nearestBindingAncestorByAst![bindingCandidateGlobalAst] => bindingAncestorGlobal!
-                    nearestBindingDistanceByAst![bindingCandidateGlobalAst] => bindingDistance!
-                    bindingAncestorGlobal! >= 0 -> while {
-                        bindingSymbolByAst![bindingAncestorGlobal!] => bindingGlobalSymbol
-                        bindingGlobalSymbol >= 0 -> if {
-                            types[bindingCandidate.typeId] => bindingCandidateType
-                            (bindingCandidateType.kind == 7 and bindingCandidateType.origin == 4 and bindingCandidateType.symbol >= 5 and bindingCandidateType.symbol <= 7) => bindingCandidateIsCollection
-                            false => bindingExistingIsCollection!
-                            bindingValueType![bindingGlobalSymbol] >= 0 -> if {
-                                types[bindingValueType![bindingGlobalSymbol]] => bindingExistingType
-                                (bindingExistingType.kind == 7 and bindingExistingType.origin == 4 and bindingExistingType.symbol >= 5 and bindingExistingType.symbol <= 7) => bindingExistingIsCollection!
-                            }
-                            (bindingDistance! < bindingValueDistance![bindingGlobalSymbol] or (bindingDistance! == bindingValueDistance![bindingGlobalSymbol] and bindingCandidateNode.start > bindingValueStart![bindingGlobalSymbol])) => bindingCandidateWins!
-                            bindingCandidateIsCollection and not bindingExistingIsCollection! and bindingCandidateNode.start <= bindingValueStart![bindingGlobalSymbol]
-                                -> if { true => bindingCandidateWins! }
-                            bindingExistingIsCollection! and not bindingCandidateIsCollection and bindingValueStart![bindingGlobalSymbol] <= bindingCandidateNode.start
-                                -> if { false => bindingCandidateWins! }
-                            # A nested element cannot provisionally stand for an
-                            # untyped initializer. Same-span canonical wrappers
-                            # remain eligible after their producer is resolved.
-                            bindingValues[bindingGlobalSymbol] => initializerGlobalAst
-                            initializerGlobalAst < 0 -> if { false => bindingCandidateWins! } else {
-                                prepared.package.nodes[initializerGlobalAst] => initializerNode
-                                bindingCandidateNode.start != initializerNode.start
-                                    or bindingCandidateNode.length != initializerNode.length
-                                    -> if { false => bindingCandidateWins! }
-                            }
-                            bindingCandidateWins! -> if {
-                                bindingCandidate.typeId => bindingValueType![bindingGlobalSymbol]
-                                bindingDistance! => bindingValueDistance![bindingGlobalSymbol]
-                                bindingCandidateNode.start => bindingValueStart![bindingGlobalSymbol]
-                            }
+                    prepared.package.nodes[bindingSite.globalAst] => bindingCandidateNode
+                    bindingSite.symbol => bindingGlobalSymbol
+                    bindingSite.distance == 0 -> if {
+                        bindingCandidate.typeId => bindingValueType![bindingGlobalSymbol]
+                        0 => bindingValueDistance![bindingGlobalSymbol]
+                        bindingCandidateNode.start => bindingValueStart![bindingGlobalSymbol]
+                    } else {
+                        types[bindingCandidate.typeId] => bindingCandidateType
+                        (bindingCandidateType.kind == 7 and bindingCandidateType.origin == 4 and bindingCandidateType.symbol >= 5 and bindingCandidateType.symbol <= 7) => bindingCandidateIsCollection
+                        false => bindingExistingIsCollection!
+                        bindingValueType![bindingGlobalSymbol] >= 0 -> if {
+                            types[bindingValueType![bindingGlobalSymbol]] => bindingExistingType
+                            (bindingExistingType.kind == 7 and bindingExistingType.origin == 4 and bindingExistingType.symbol >= 5 and bindingExistingType.symbol <= 7) => bindingExistingIsCollection!
                         }
-                        nearestBindingDistanceByAst![bindingAncestorGlobal!] + bindingDistance! => bindingDistance!
-                        nearestBindingAncestorByAst![bindingAncestorGlobal!] => bindingAncestorGlobal!
+                        (bindingSite.distance < bindingValueDistance![bindingGlobalSymbol] or (bindingSite.distance == bindingValueDistance![bindingGlobalSymbol] and bindingCandidateNode.start > bindingValueStart![bindingGlobalSymbol])) => bindingCandidateWins!
+                        bindingCandidateIsCollection and not bindingExistingIsCollection! and bindingCandidateNode.start <= bindingValueStart![bindingGlobalSymbol]
+                            -> if { true => bindingCandidateWins! }
+                        bindingExistingIsCollection! and not bindingCandidateIsCollection and bindingValueStart![bindingGlobalSymbol] <= bindingCandidateNode.start
+                            -> if { false => bindingCandidateWins! }
+                        bindingCandidateWins! -> if {
+                            bindingCandidate.typeId => bindingValueType![bindingGlobalSymbol]
+                            bindingSite.distance => bindingValueDistance![bindingGlobalSymbol]
+                            bindingCandidateNode.start => bindingValueStart![bindingGlobalSymbol]
+                        }
                     }
                 }
         }
@@ -2940,35 +3068,30 @@ resolvePaths prepared: semanticContext.SemanticSnapshot, mutableOwners: ref [Int
         true => pathRoundChanged!
         pathRoundChanged! -> while {
             false => pathRoundChanged!
-            sites! -> synchronizePathExpressionSites(prepared.package, expressions, controlBranchByAst!, bindingSymbolByAst!, nearestBindingAncestorByAst!, nearestPathAncestorByAst!)
-            sites!.bases -> each pathCandidateIndex {
-                expressions[pathCandidateIndex] => pathCandidate
+            sites! -> synchronizePathExpressionSites(prepared.package, expressions, controlBranchByAst!, bindingSymbolByAst!, nearestBindingAncestorByAst!, nearestBindingDistanceByAst!, bindingValues, nearestPathAncestorByAst!, nearestPathDistanceByAst!, pathBaseDistance!)
+            sites!.bases -> each baseSite {
+                expressions[baseSite.expression] => pathCandidate
                 pathCandidate.status == 0 and pathCandidate.typeId >= 0 and pathCandidate.typeId < (types -> len)
+                    and baseSite.distance < pathBaseDistance![baseSite.path]
                     -> if {
-                        prepared.package.ranges[pathCandidate.sourceModule] => pathCandidateRange
-                        pathCandidateRange.astStart + pathCandidate.astNode => pathCandidateGlobal
-                        nearestPathAncestorByAst![pathCandidateGlobal] => pathAncestorGlobal
-                        nearestPathDistanceByAst![pathCandidateGlobal] => pathDistance
-                        pathAncestorGlobal >= 0 -> if {
-                            prepared.package.nodes[pathAncestorGlobal] => pathAncestorNode
-                            # The base subtree is fixed, but a subscript can become
-                            # indexable as more expression types are resolved.
-                            pathAncestorNode.kind != 41 => usablePathBase!
-                            pathAncestorNode.kind == 41 -> if {
-                                pathCandidate.typeId => indexedCandidateTypeId!
-                                types[indexedCandidateTypeId!].kind == 8 and types[indexedCandidateTypeId!].first >= 0
-                                    -> if {
-                                        types[indexedCandidateTypeId!].first => indexedCandidateTypeId!
-                                    }
-                                types[indexedCandidateTypeId!] => indexedCandidateType
-                                (indexedCandidateType.kind >= 2 and indexedCandidateType.kind <= 5) or indexedCandidateType.kind == 13 or (indexedCandidateType.kind == 1 and indexedCandidateType.origin == 1 and (indexedCandidateType.symbol == 16 or indexedCandidateType.symbol == 24))
-                                    -> if { true => usablePathBase! }
-                            }
-                            usablePathBase! and pathDistance < pathBaseDistance![pathAncestorGlobal]
+                        baseSite.path => pathAncestorGlobal
+                        prepared.package.nodes[pathAncestorGlobal] => pathAncestorNode
+                        # The base subtree is fixed, but a subscript can become
+                        # indexable as more expression types are resolved.
+                        pathAncestorNode.kind != 41 => usablePathBase!
+                        pathAncestorNode.kind == 41 -> if {
+                            pathCandidate.typeId => indexedCandidateTypeId!
+                            types[indexedCandidateTypeId!].kind == 8 and types[indexedCandidateTypeId!].first >= 0
                                 -> if {
-                                    pathCandidateIndex => pathBaseExpression![pathAncestorGlobal]
-                                    pathDistance => pathBaseDistance![pathAncestorGlobal]
+                                    types[indexedCandidateTypeId!].first => indexedCandidateTypeId!
                                 }
+                            types[indexedCandidateTypeId!] => indexedCandidateType
+                            (indexedCandidateType.kind >= 2 and indexedCandidateType.kind <= 5) or indexedCandidateType.kind == 13 or (indexedCandidateType.kind == 1 and indexedCandidateType.origin == 1 and (indexedCandidateType.symbol == 16 or indexedCandidateType.symbol == 24))
+                                -> if { true => usablePathBase! }
+                        }
+                        usablePathBase! -> if {
+                            baseSite.expression => pathBaseExpression![pathAncestorGlobal]
+                            baseSite.distance => pathBaseDistance![pathAncestorGlobal]
                         }
                     }
             }
@@ -2981,7 +3104,8 @@ resolvePaths prepared: semanticContext.SemanticSnapshot, mutableOwners: ref [Int
                     prepared.package.ranges[pathSourceIndex!] => pathRange
                     pathEndBySource![pathSourceIndex!] => pathEnd
                     pathCursor! < pathEnd -> while {
-                        pathAsts![pathCursor!] => pathAstIndex
+                        pathAsts![pathCursor!] => pathSite
+                        pathSite.ast => pathAstIndex
                         pathRange.astStart + pathAstIndex => pathGlobalAst
                         prepared.package.nodes[pathGlobalAst] => pathNode
                         pathNode.kind == 77 and pathSourceAstByAst[pathGlobalAst] >= 0
@@ -2995,165 +3119,14 @@ resolvePaths prepared: semanticContext.SemanticSnapshot, mutableOwners: ref [Int
                             # must choose again, including for already typed paths.
                             -1 => pathBaseExpression![pathGlobalAst]
                             1000000 => pathBaseDistance![pathGlobalAst]
-                            # `len` is representation-sensitive at the semantic
-                            # boundary: containers expose Int even though their LLVM
-                            # handles retain an i64 physical length, while Text,
-                            # SourceText, Arguments, and mapped bytes expose UIntSize.
-                            # Resolve that distinction in the canonical recursive arena
-                            # so it cannot be overwritten by the conservative seed.
-                            (pathNode.kind == 10 or pathNode.kind == 77) and not (prepared -> semanticContext.hasDeclaredCallTarget(pathGlobalAst))
-                                -> if {
-                                    false => canonicalLengthFlow!
-                                    false => canonicalCapacityFlow!
-                                    false => canonicalBitSetCountFlow!
-                                    false => canonicalBitSetContainsFlow!
-                                    false => canonicalBitSetSetFlow!
-                                    false => canonicalBitSetClearFlow!
-                                    false => canonicalDequePushFlow!
-                                    false => canonicalDequeReadFlow!
-                                    false => canonicalCollectionPushFlow!
-                                    false => canonicalHeapReadFlow!
-                                    false => canonicalSetBoolFlow!
-                                    flowTargetTokenByAst[pathGlobalAst] => canonicalLengthToken
-                                    canonicalLengthToken >= 0 -> if {
-                                        prepared.package.tokens[pathRange.tokenStart + canonicalLengthToken] => canonicalLengthName
-                                        TextMatchRequest {
-                                            source: pathSource
-                                            start: canonicalLengthName.span.start
-                                            length: canonicalLengthName.span.length
-                                            expected: "len"
-                                        } -> textMatches -> if { true => canonicalLengthFlow! }
-                                        TextMatchRequest {
-                                            source: pathSource
-                                            start: canonicalLengthName.span.start
-                                            length: canonicalLengthName.span.length
-                                            expected: "capacity"
-                                        } -> textMatches -> if { true => canonicalCapacityFlow! }
-                                        TextMatchRequest {
-                                            source: pathSource
-                                            start: canonicalLengthName.span.start
-                                            length: canonicalLengthName.span.length
-                                            expected: "count"
-                                        } -> textMatches -> if { true => canonicalBitSetCountFlow! }
-                                        TextMatchRequest {
-                                            source: pathSource
-                                            start: canonicalLengthName.span.start
-                                            length: canonicalLengthName.span.length
-                                            expected: "contains"
-                                        } -> textMatches -> if { true => canonicalBitSetContainsFlow! }
-                                        TextMatchRequest {
-                                            source: pathSource
-                                            start: canonicalLengthName.span.start
-                                            length: canonicalLengthName.span.length
-                                            expected: "set"
-                                        } -> textMatches -> if { true => canonicalBitSetSetFlow! }
-                                        TextMatchRequest {
-                                            source: pathSource
-                                            start: canonicalLengthName.span.start
-                                            length: canonicalLengthName.span.length
-                                            expected: "clear"
-                                        } -> textMatches -> if { true => canonicalBitSetClearFlow! }
-                                        TextMatchRequest { source: pathSource, start: canonicalLengthName.span.start, length: canonicalLengthName.span.length, expected: "pushFront" } -> textMatches
-                                            -> if { true => canonicalDequePushFlow! }
-                                        TextMatchRequest { source: pathSource, start: canonicalLengthName.span.start, length: canonicalLengthName.span.length, expected: "pushBack" } -> textMatches
-                                            -> if { true => canonicalDequePushFlow! }
-                                        TextMatchRequest { source: pathSource, start: canonicalLengthName.span.start, length: canonicalLengthName.span.length, expected: "front" } -> textMatches
-                                            -> if { true => canonicalDequeReadFlow! }
-                                        TextMatchRequest { source: pathSource, start: canonicalLengthName.span.start, length: canonicalLengthName.span.length, expected: "back" } -> textMatches
-                                            -> if { true => canonicalDequeReadFlow! }
-                                        TextMatchRequest { source: pathSource, start: canonicalLengthName.span.start, length: canonicalLengthName.span.length, expected: "popFront" } -> textMatches
-                                            -> if { true => canonicalDequeReadFlow! }
-                                        TextMatchRequest { source: pathSource, start: canonicalLengthName.span.start, length: canonicalLengthName.span.length, expected: "popBack" } -> textMatches
-                                            -> if { true => canonicalDequeReadFlow! }
-                                        TextMatchRequest { source: pathSource, start: canonicalLengthName.span.start, length: canonicalLengthName.span.length, expected: "push" } -> textMatches
-                                            -> if { true => canonicalCollectionPushFlow! }
-                                        TextMatchRequest { source: pathSource, start: canonicalLengthName.span.start, length: canonicalLengthName.span.length, expected: "peek" } -> textMatches
-                                            -> if { true => canonicalHeapReadFlow! }
-                                        TextMatchRequest { source: pathSource, start: canonicalLengthName.span.start, length: canonicalLengthName.span.length, expected: "pop" } -> textMatches
-                                            -> if { true => canonicalHeapReadFlow! }
-                                        TextMatchRequest { source: pathSource, start: canonicalLengthName.span.start, length: canonicalLengthName.span.length, expected: "insert" } -> textMatches
-                                            -> if { true => canonicalSetBoolFlow! }
-                                        TextMatchRequest { source: pathSource, start: canonicalLengthName.span.start, length: canonicalLengthName.span.length, expected: "contains" } -> textMatches
-                                            -> if { true => canonicalSetBoolFlow! }
-                                        TextMatchRequest { source: pathSource, start: canonicalLengthName.span.start, length: canonicalLengthName.span.length, expected: "remove" } -> textMatches
-                                            -> if { true => canonicalSetBoolFlow! }
+                            pathNode.kind == 10 or pathNode.kind == 77 -> if {
+                                pathSite.operation -> collectionResultType(baseExpression.typeId, types) => resultType
+                                resultType >= 0 and setPathExpressionType(expressions, expressionIndexByAst, pathSourceIndex!, pathAstIndex, pathGlobalAst, resultType)
+                                    -> if {
+                                        true => pathChanged!
+                                        true => pathRoundChanged!
                                     }
-                                    canonicalLengthFlow! or canonicalCapacityFlow! or canonicalBitSetCountFlow! or canonicalBitSetContainsFlow! or canonicalBitSetSetFlow! or canonicalBitSetClearFlow! or canonicalDequePushFlow! or canonicalDequeReadFlow! or canonicalCollectionPushFlow! or canonicalHeapReadFlow! or canonicalSetBoolFlow!
-                                        -> if {
-                                            baseExpression.typeId => canonicalLengthBaseTypeId!
-                                            types[canonicalLengthBaseTypeId!].kind == 8 and types[canonicalLengthBaseTypeId!].first >= 0
-                                                -> if {
-                                                    types[canonicalLengthBaseTypeId!].first => canonicalLengthBaseTypeId!
-                                                }
-                                            types[canonicalLengthBaseTypeId!] => canonicalLengthBaseType
-                                            -1 => canonicalCollectionFlowType!
-                                            canonicalCapacityFlow! -> if {
-                                                canonicalLengthBaseType.kind == 3 or canonicalLengthBaseType.kind == 5 or canonicalLengthBaseType.kind == 13
-                                                    or (canonicalLengthBaseType.kind == 7 and canonicalLengthBaseType.origin == 4 and canonicalLengthBaseType.symbol >= 5 and canonicalLengthBaseType.symbol <= 7)
-                                                    -> if { 2 => canonicalCollectionFlowType! }
-                                                canonicalLengthBaseType.kind == 1 and canonicalLengthBaseType.origin == 1
-                                                    and canonicalLengthBaseType.symbol == ("Arena" -> typeIds.builtinSymbolByName)
-                                                    -> if { 13 => canonicalCollectionFlowType! }
-                                            }
-                                            # A completed push consumes its argument and returns Unit.
-                                            # Keep that result separate from the array receiver and
-                                            # argument so branch inference cannot retain an earlier value.
-                                            canonicalCollectionPushFlow! and (canonicalLengthBaseType.kind == 3 or canonicalLengthBaseType.kind == 12)
-                                                -> if { types -> typeIds.builtinTypeId(0) => canonicalCollectionFlowType! }
-                                            canonicalLengthFlow! and ((canonicalLengthBaseType.kind >= 2 and canonicalLengthBaseType.kind <= 5) or canonicalLengthBaseType.kind == 12)
-                                                -> if {
-                                                    2 => canonicalCollectionFlowType!
-                                                }
-                                            canonicalLengthBaseType.kind == 14 -> if {
-                                                canonicalLengthFlow! or canonicalBitSetCountFlow!
-                                                    -> if { 2 => canonicalCollectionFlowType! }
-                                                canonicalBitSetContainsFlow! -> if { 23 => canonicalCollectionFlowType! }
-                                                canonicalBitSetSetFlow! or canonicalBitSetClearFlow!
-                                                    -> if { 0 => canonicalCollectionFlowType! }
-                                            }
-                                            canonicalLengthBaseType.kind == 7 and canonicalLengthBaseType.origin == 4 and canonicalLengthBaseType.symbol >= 5 and canonicalLengthBaseType.symbol <= 7 and canonicalLengthFlow!
-                                                -> if { 2 => canonicalCollectionFlowType! }
-                                            canonicalLengthBaseType.kind == 7 and canonicalLengthBaseType.origin == 4 and canonicalLengthBaseType.symbol == 6
-                                                -> if {
-                                                    canonicalDequePushFlow! -> if { 0 => canonicalCollectionFlowType! }
-                                                    canonicalDequeReadFlow! and canonicalLengthBaseType.first >= 0
-                                                        -> if { canonicalLengthBaseType.first => canonicalCollectionFlowType! }
-                                                }
-                                            canonicalLengthBaseType.kind == 7 and canonicalLengthBaseType.origin == 4 and canonicalLengthBaseType.symbol == 7
-                                                -> if {
-                                                    canonicalCollectionPushFlow! -> if { 0 => canonicalCollectionFlowType! }
-                                                    canonicalHeapReadFlow! and canonicalLengthBaseType.first >= 0
-                                                        -> if { canonicalLengthBaseType.first => canonicalCollectionFlowType! }
-                                                }
-                                            canonicalLengthBaseType.kind == 7 and canonicalLengthBaseType.origin == 4 and canonicalLengthBaseType.symbol == 5 and canonicalSetBoolFlow!
-                                                -> if { 23 => canonicalCollectionFlowType! }
-                                            canonicalCollectionFlowType! >= 0 -> if {
-                                                expressionIndexByAst[pathGlobalAst] => canonicalLengthExpression!
-                                                canonicalLengthExpression! < 0 -> if {
-                                                    expressions -> len => canonicalLengthExpression!
-                                                    expressions -> push(ExpressionTypeId {
-                                                        sourceModule: pathSourceIndex!
-                                                        astNode: pathAstIndex
-                                                        typeId: canonicalCollectionFlowType!
-                                                        status: 0
-                                                    })
-                                                    canonicalLengthExpression! => expressionIndexByAst[pathGlobalAst]
-                                                    true => pathChanged!
-                                                    true => pathRoundChanged!
-                                                } else {
-                                                    expressions[canonicalLengthExpression!] => existingCanonicalLength!
-                                                    existingCanonicalLength!.typeId != canonicalCollectionFlowType! or existingCanonicalLength!.status != 0
-                                                        -> if {
-                                                            canonicalCollectionFlowType! => existingCanonicalLength!.typeId
-                                                            0 => existingCanonicalLength!.status
-                                                            existingCanonicalLength! => expressions[canonicalLengthExpression!]
-                                                            true => pathChanged!
-                                                            true => pathRoundChanged!
-                                                        }
-                                                }
-                                            }
-                                        }
-                                }
+                            }
                             pathNode.kind == 36 -> if {
                                 baseExpression.typeId => memberCurrentType!
                                 false => memberReadonlyProjection!
@@ -3227,26 +3200,12 @@ resolvePaths prepared: semanticContext.SemanticSnapshot, mutableOwners: ref [Int
                                             }
                                         memberTokenIndex! + 1 => memberTokenIndex!
                                     }
-                                memberPathValid! and memberResolvedField! -> if {
-                                    expressionIndexByAst[pathGlobalAst] => memberExpressionIndex!
-                                    memberExpressionIndex! < 0 -> if {
-                                        expressions -> len => memberExpressionIndex!
-                                        expressions -> push(ExpressionTypeId { sourceModule: pathSourceIndex!, astNode: pathAstIndex, typeId: memberCurrentType!, status: 0 })
-                                        memberExpressionIndex! => expressionIndexByAst[pathGlobalAst]
+                                memberPathValid! and memberResolvedField!
+                                    and setPathExpressionType(expressions, expressionIndexByAst, pathSourceIndex!, pathAstIndex, pathGlobalAst, memberCurrentType!)
+                                    -> if {
                                         true => pathChanged!
                                         true => pathRoundChanged!
-                                    } else {
-                                        expressions[memberExpressionIndex!] => existingMemberExpression!
-                                        existingMemberExpression!.typeId != memberCurrentType! or existingMemberExpression!.status != 0
-                                            -> if {
-                                                memberCurrentType! => existingMemberExpression!.typeId
-                                                0 => existingMemberExpression!.status
-                                                existingMemberExpression! => expressions[memberExpressionIndex!]
-                                                true => pathChanged!
-                                                true => pathRoundChanged!
-                                            }
                                     }
-                                }
                             }
                             pathNode.kind == 41 -> if {
                                 baseExpression.typeId => indexedBaseTypeId!
@@ -3264,62 +3223,12 @@ resolvePaths prepared: semanticContext.SemanticSnapshot, mutableOwners: ref [Int
                                     -> if { 1 => indexedElementType! }
                                 indexedBaseType.kind == 1 and indexedBaseType.origin == 1 and indexedBaseType.symbol == 24
                                     -> if { 8 => indexedElementType! }
-                                indexedElementType! >= 0 -> if {
-                                    expressionIndexByAst[pathGlobalAst] => indexExpressionIndex!
-                                    indexExpressionIndex! < 0 -> if {
-                                        expressions -> len => indexExpressionIndex!
-                                        expressions -> push(ExpressionTypeId { sourceModule: pathSourceIndex!, astNode: pathAstIndex, typeId: indexedElementType!, status: 0 })
-                                        indexExpressionIndex! => expressionIndexByAst[pathGlobalAst]
+                                indexedElementType! >= 0
+                                    and setPathExpressionType(expressions, expressionIndexByAst, pathSourceIndex!, pathAstIndex, pathGlobalAst, indexedElementType!)
+                                    -> if {
                                         true => pathChanged!
                                         true => pathRoundChanged!
-                                    } else {
-                                        expressions[indexExpressionIndex!] => existingIndexExpression!
-                                        existingIndexExpression!.typeId != indexedElementType! or existingIndexExpression!.status != 0
-                                            -> if {
-                                                indexedElementType! => existingIndexExpression!.typeId
-                                                0 => existingIndexExpression!.status
-                                                existingIndexExpression! => expressions[indexExpressionIndex!]
-                                                true => pathChanged!
-                                                true => pathRoundChanged!
-                                            }
                                     }
-                                }
-                            }
-                            pathNode.kind == 10 -> if {
-                                false => takeFlow!
-                                flowTargetTokenByAst[pathGlobalAst] => takeTargetToken
-                                takeTargetToken >= 0 -> if {
-                                    prepared.package.tokens[pathRange.tokenStart + takeTargetToken] => takeTargetName
-                                    TextMatchRequest { source: pathSource, start: takeTargetName.span.start, length: takeTargetName.span.length, expected: "take" } -> textMatches
-                                        -> if { true => takeFlow! }
-                                }
-                                takeFlow! -> if {
-                                    types[baseExpression.typeId] => takeBaseType
-                                    -1 => takeResultType!
-                                    takeBaseType.kind == 3 -> if { takeBaseType.first => takeResultType! }
-                                    takeBaseType.kind == 5 or takeBaseType.kind == 13
-                                        -> if { takeBaseType.second => takeResultType! }
-                                    takeResultType! >= 0 -> if {
-                                        expressionIndexByAst[pathGlobalAst] => takeExpressionIndex!
-                                        takeExpressionIndex! < 0 -> if {
-                                            expressions -> len => takeExpressionIndex!
-                                            expressions -> push(ExpressionTypeId { sourceModule: pathSourceIndex!, astNode: pathAstIndex, typeId: takeResultType!, status: 0 })
-                                            takeExpressionIndex! => expressionIndexByAst[pathGlobalAst]
-                                            true => pathChanged!
-                                            true => pathRoundChanged!
-                                        } else {
-                                            expressions[takeExpressionIndex!] => existingTakeExpression!
-                                            existingTakeExpression!.typeId != takeResultType! or existingTakeExpression!.status != 0
-                                                -> if {
-                                                    takeResultType! => existingTakeExpression!.typeId
-                                                    0 => existingTakeExpression!.status
-                                                    existingTakeExpression! => expressions[takeExpressionIndex!]
-                                                    true => pathChanged!
-                                                    true => pathRoundChanged!
-                                                }
-                                        }
-                                    }
-                                }
                             }
                         }
                         pathCursor! + 1 => pathCursor!

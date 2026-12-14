@@ -1358,13 +1358,17 @@ public typeContainsOwnedStorage snapshot: ref SemanticSnapshot, types: ref [type
 }
 
 public typeContainsOwnedStorageWithFields snapshot: ref SemanticSnapshot, types: ref [typeIds.SemanticType; ~], fields: ref [typeIds.NominalField; ~], typeId: Int -> Bool {
-    # A builtin owns storage directly or not at all. No traversal is needed.
-    typeId >= 0 and typeId < (types -> len) and types[typeId].kind == 1 and types[typeId].origin == 1
-        -> if { types[typeId] -> typeIds.hasDirectOwnedStorage -> return }
+    typeId < 0 or typeId >= (types -> len) -> if { false -> return }
+    types[typeId] => root
+    root -> typeIds.hasDirectOwnedStorage -> if { true -> return }
+    # Only nominal declarations and composite children require a traversal.
+    not (root -> typeIds.inheritsChildOwnedStorage)
+        and not (root.kind == 1 and (root.origin == 0 or root.origin == 2))
+        -> if { false -> return }
     [Int; ~] => pending!
     [Int; ~] => visited!
     false => contains!
-    typeId >= 0 -> if { pending! -> push(typeId) }
+    pending! -> push(typeId)
     0 => pendingIndex!
     not contains! and pendingIndex! < (pending! -> len)
         -> while {
