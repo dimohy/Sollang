@@ -1230,6 +1230,29 @@ firstCallLeftParenToken node: ast.AstNode, tokens: ref [syntax.SyntaxToken; ~], 
     end
 }
 
+# Each selected call has one AST and one opening parenthesis. A path in
+# a payload is ineligible. Equal end positions keep the later AST row.
+indexVariantCallPaths nodes: ref [ast.AstNode; ~], start: Int, count: Int, callByAst: ref [Int; ~], leftParenByCall: ref [Int; ~] -> [Int; ~] {
+    [Int; ~] => paths!
+    paths! -> reserve(leftParenByCall -> len)
+    leftParenByCall -> each { paths! -> push(-1) }
+    0 => index!
+    index! < count -> while {
+        nodes[start + index!] => path
+        path.kind == 16 and path.parent >= 0 and path.parent < count
+            -> if {
+                callByAst[path.parent] => call
+                call >= 0 and path.firstToken + path.tokenCount <= leftParenByCall[call]
+                    -> if {
+                        paths![call] => previous
+                        previous < 0 or path.start + path.length >= nodes[start + previous].start + nodes[start + previous].length
+                            -> if { index! => paths![call] }
+                    }
+            }
+        index! + 1 => index!
+    }
+    paths!
+}
 indexQualifiedCallTargets sourceIndex: Int, package: ref analysis.PackageAnalysis, localCalls: ref [TypedCallCandidate; ~], callByAst: ref [Int; ~], sourceQualifiedIndices: ref [Int; ~], qualifiedResults: ref [qualified.QualifiedResolution; ~], leftParenByCall: ref [Int; ~] -> [Int; ~] {
     package.ranges[sourceIndex] => range
     [Int; ~] => targets!
@@ -2013,6 +2036,7 @@ resolveSourceTypedWithDeclarations sourceIndex: Int, package: ref analysis.Packa
             => leftParen
         leftParenByCall! -> push(leftParen)
     }
+    package.nodes -> indexVariantCallPaths(sourceRange.astStart, sourceRange.astCount, receiverCallByAst!, leftParenByCall!) => variantPaths
     indexQualifiedCallTargets(sourceIndex, package, localCalls!, receiverCallByAst!, sourceQualifiedIndices!, qualifiedResults, leftParenByCall!) => qualifiedTargetByCall
     results! -> len => typedSourceResultStart
     indexReceiverRecovery(package.nodes, sourceRange.astStart, sourceRange.astCount, sourceIndex, localCalls!, qualifiedTargetByCall, qualifiedResults, results!) => receiverRecovery
@@ -2313,29 +2337,9 @@ resolveSourceTypedWithDeclarations sourceIndex: Int, package: ref analysis.Packa
                     and resolvedFunctionSymbol! < 0
                     and localCallNode.kind == 11
                     -> if {
-                        -1 => siblingVariantPathAst!
-                        UIntSize(0) => siblingVariantPathEnd!
-                        0 => siblingVariantAstIndex!
-                        siblingVariantAstIndex! < sourceRange.astCount
-                            -> while {
-                                package.nodes[sourceRange.astStart + siblingVariantAstIndex!]
-                                    => siblingVariantPathCandidate
-                                siblingVariantPathCandidate.kind == 16
-                                    and siblingVariantPathCandidate.parent == local.callAst
-                                    and siblingVariantPathCandidate.firstToken + siblingVariantPathCandidate.tokenCount <= callLeftParenToken
-                                    -> if {
-                                        siblingVariantPathCandidate.start + siblingVariantPathCandidate.length
-                                            => siblingVariantCandidateEnd
-                                        siblingVariantCandidateEnd >= siblingVariantPathEnd!
-                                            -> if {
-                                                siblingVariantAstIndex! => siblingVariantPathAst!
-                                                siblingVariantCandidateEnd => siblingVariantPathEnd!
-                                            }
-                                    }
-                                siblingVariantAstIndex! + 1 => siblingVariantAstIndex!
-                            }
-                        siblingVariantPathAst! >= 0 -> if {
-                            package.nodes[sourceRange.astStart + siblingVariantPathAst!]
+                        variantPaths[localIndex] => siblingVariantPathAst
+                        siblingVariantPathAst >= 0 -> if {
+                            package.nodes[sourceRange.astStart + siblingVariantPathAst]
                                 => siblingVariantPath
                             -1 => siblingVariantOwnerToken!
                             -1 => siblingVariantNameToken!
