@@ -76,8 +76,7 @@ internal sealed partial class LlvmEmitter
         var newBytes = NextTemp("array_new_bytes");
         EmitBinary(newBytes, "mul", "i64", newCapacity, "4");
         var newPointer = EmitHeapAllocate(newBytes);
-        EmitCopyIntBuffer(array.PointerName, newPointer, array.LengthName, "array_copy");
-        EmitCall(target: null, "void", "sollang_free", $"ptr {array.PointerName}");
+        EmitRelocateArrayStorage(array.PointerName, newPointer, array.LengthName, sizeof(int), "array_copy");
         StoreDynamicArrayElement(newPointer, array.LengthName, value);
         var growNextLen = NextTemp("array_next_len");
         EmitBinary(growNextLen, "add", "i64", array.LengthName, "1");
@@ -120,8 +119,7 @@ internal sealed partial class LlvmEmitter
         var bytes = NextTemp("array_reserve_bytes");
         EmitBinary(bytes, "mul", "i64", requested, "4");
         var pointer = EmitHeapAllocate(bytes);
-        EmitCopyIntBuffer(array.PointerName, pointer, array.LengthName, "array_reserve_copy");
-        EmitCall(null, "void", "sollang_free", $"ptr {array.PointerName}");
+        EmitRelocateArrayStorage(array.PointerName, pointer, array.LengthName, sizeof(int), "array_reserve_copy");
         EmitBranch(done);
         var allocateEnd = _currentBlockLabel; EmitFunctionLine();
 
@@ -431,8 +429,7 @@ internal sealed partial class LlvmEmitter
             newCapacity,
             definition.ElementSize.ToString(CultureInfo.InvariantCulture));
         var newPointer = EmitHeapAllocate(newBytes);
-        EmitCopyInlineBuffer(array.PointerName, newPointer, array.LengthName, definition, "generic_array_copy");
-        EmitCall(target: null, "void", "sollang_free", $"ptr {array.PointerName}");
+        EmitRelocateArrayStorage(array.PointerName, newPointer, array.LengthName, definition.ElementSize, "generic_array_copy");
         StoreDynamicInlineArrayElement(newPointer, definition, array.LengthName, value);
         var growNextLen = NextTemp("generic_array_next_len");
         EmitBinary(growNextLen, "add", "i64", array.LengthName, "1");
@@ -479,8 +476,7 @@ internal sealed partial class LlvmEmitter
         EmitBinary(bytes, "mul", "i64", requested,
             definition.ElementSize.ToString(CultureInfo.InvariantCulture));
         var pointer = EmitHeapAllocate(bytes);
-        EmitCopyInlineBuffer(array.PointerName, pointer, array.LengthName, definition, "generic_array_reserve_copy");
-        EmitCall(null, "void", "sollang_free", $"ptr {array.PointerName}");
+        EmitRelocateArrayStorage(array.PointerName, pointer, array.LengthName, definition.ElementSize, "generic_array_reserve_copy");
         EmitBranch(done);
         var allocateEnd = _currentBlockLabel; EmitFunctionLine();
 
@@ -898,34 +894,20 @@ internal sealed partial class LlvmEmitter
         EmitInstruction($"call void @llvm.memset.p0.i64(ptr {pointer}, i8 0, i64 {count}, i1 false)");
     }
 
-    private void EmitCopyIntBuffer(string sourcePointer, string targetPointer, string count, string prefix)
+    private void EmitRelocateArrayStorage(
+        string sourcePointer,
+        string targetPointer,
+        string length,
+        int elementSize,
+        string prefix)
     {
-        var entryLabel = _currentBlockLabel;
-        var loopLabel = NextLabel(prefix);
-        var bodyLabel = NextLabel(prefix + "_body");
-        var doneLabel = NextLabel(prefix + "_done");
-        var nextI = NextTemp(prefix + "_next_i");
-        EmitBranch(loopLabel);
-        EmitFunctionLine();
-        EmitLabel(loopLabel);
-        var i = NextTemp(prefix + "_i");
-        EmitPhi(i, "i64", ("0", entryLabel), (nextI, bodyLabel));
-        var active = NextTemp(prefix + "_active");
-        EmitCompare(active, "ult", "i64", i, count);
-        EmitConditionalBranch(active, bodyLabel, doneLabel);
-        EmitFunctionLine();
-        EmitLabel(bodyLabel);
-        var sourceSlot = NextTemp(prefix + "_src");
-        EmitAssign(sourceSlot, $"getelementptr i32, ptr {sourcePointer}, i64 {i}");
-        var targetSlot = NextTemp(prefix + "_dst");
-        EmitAssign(targetSlot, $"getelementptr i32, ptr {targetPointer}, i64 {i}");
-        var value = LoadInt(sourceSlot, prefix + "_value");
-        EmitStore("i32", value.ValueName, targetSlot, 4);
-        EmitBinary(nextI, "add", "i64", i, "1");
-        EmitBranch(loopLabel);
-        EmitFunctionLine();
-        EmitLabel(doneLabel);
-        _currentBlockLabel = doneLabel;
+        // The new allocation is disjoint from the still-live source. Move only
+        // initialized elements, including their layout padding, without dropping them.
+        var bytes = NextTemp(prefix + "_bytes");
+        EmitBinary(bytes, "mul", "i64", length, elementSize.ToString(CultureInfo.InvariantCulture));
+        EmitCall(target: null, "void", "llvm.memcpy.p0.p0.i64",
+            $"ptr {targetPointer}, ptr {sourcePointer}, i64 {bytes}, i1 false");
+        EmitCall(target: null, "void", "sollang_free", $"ptr {sourcePointer}");
     }
 
     private void EmitDictionaryRehashExcept(
@@ -969,43 +951,6 @@ internal sealed partial class LlvmEmitter
         EmitBranch(loop); EmitFunctionLine();
         EmitLabel(done);
         _currentBlockLabel = done;
-    }
-
-    private void EmitCopyInlineBuffer(
-        string sourcePointer,
-        string targetPointer,
-        string count,
-        BoundDynamicArrayDefinition definition,
-        string prefix)
-    {
-        var entryLabel = _currentBlockLabel;
-        var loopLabel = NextLabel(prefix);
-        var bodyLabel = NextLabel(prefix + "_body");
-        var doneLabel = NextLabel(prefix + "_done");
-        var nextI = NextTemp(prefix + "_next_i");
-        var llvmType = LlvmType(definition.ElementType);
-        EmitBranch(loopLabel);
-        EmitFunctionLine();
-        EmitLabel(loopLabel);
-        var i = NextTemp(prefix + "_i");
-        EmitPhi(i, "i64", ("0", entryLabel), (nextI, bodyLabel));
-        var active = NextTemp(prefix + "_active");
-        EmitCompare(active, "ult", "i64", i, count);
-        EmitConditionalBranch(active, bodyLabel, doneLabel);
-        EmitFunctionLine();
-        EmitLabel(bodyLabel);
-        var sourceSlot = NextTemp(prefix + "_src");
-        EmitAssign(sourceSlot, $"getelementptr {llvmType}, ptr {sourcePointer}, i64 {i}");
-        var targetSlot = NextTemp(prefix + "_dst");
-        EmitAssign(targetSlot, $"getelementptr {llvmType}, ptr {targetPointer}, i64 {i}");
-        var item = NextTemp(prefix + "_value");
-        EmitLoad(item, llvmType, sourceSlot, definition.ElementAlignment);
-        EmitStore(llvmType, item, targetSlot, definition.ElementAlignment);
-        EmitBinary(nextI, "add", "i64", i, "1");
-        EmitBranch(loopLabel);
-        EmitFunctionLine();
-        EmitLabel(doneLabel);
-        _currentBlockLabel = doneLabel;
     }
 
 }
