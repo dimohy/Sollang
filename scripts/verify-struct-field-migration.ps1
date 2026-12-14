@@ -11,13 +11,12 @@ $sourceRoots = @("stdlib", "selfhost", "examples", "tests") |
     ForEach-Object { Join-Path $root $_ } |
     Where-Object { Test-Path -LiteralPath $_ -PathType Container }
 
-function Get-PublicFieldInsertions {
+function Get-PrivateStructField {
     param([Parameter(Mandatory)][string]$Text)
 
-    $insertions = [System.Collections.Generic.SortedSet[int]]::new()
     $headers = [regex]::Matches(
         $Text,
-        '(?m)\bpublic\s+(?:opaque\s+)?struct\s+[A-Za-z_][A-Za-z0-9_.]*\s*\{')
+        '(?m)\bpublic\s+(?:opaque\s+)?struct\s+([A-Za-z_][A-Za-z0-9_.]*)\s*\{')
     foreach ($header in $headers) {
         $openBrace = $Text.IndexOf('{', $header.Index)
         if ($openBrace -lt 0) { continue }
@@ -81,11 +80,10 @@ function Get-PublicFieldInsertions {
                 $Text.Substring($beforeIdentifier + 1, $previousEnd - $beforeIdentifier - 1)
             } else { "" }
             if ($previous -cne 'public') {
-                [void]$insertions.Add($identifierStart)
+                $header.Groups[1].Value + '.' + $Text.Substring($identifierStart, $index - $identifierStart)
             }
         }
     }
-    @($insertions)
 }
 
 $expectedPrivateFields = [ordered]@{
@@ -94,11 +92,22 @@ $expectedPrivateFields = [ordered]@{
     'selfhost/cli_language_server.slg' = 4
     # Exact floating encodings are constructed, written and negated by this module.
     'selfhost/llvm/floating_literals.slg' = 2
-    # Method and call indexes are built and queried through their owning modules.
-    'selfhost/semantic/call_resolution_sources.slg' = 11
-    'selfhost/semantic/calls.slg' = 3
-    # The contextual record index exposes traversal while keeping records private.
-    'selfhost/semantic/expression_type_ids_resolution_phases.slg' = 1
+    # Check the identities of index fields as well as their counts. Swapping a
+    # private table and a public traversal field must fail even at equal counts.
+    'selfhost/semantic/call_resolution_sources.slg' = @(
+        'ownerTypes', 'primaryMatches', 'traitAsts', 'hasNamedTrait',
+        'methodSymbols', 'methodStarts', 'methodCounts',
+        'openFunctionSymbols', 'openFunctionStarts', 'openFunctionCounts',
+        'importReachability', 'sameSourceNamespace'
+    ) | ForEach-Object { "TypedMethodDeclarationFacts.$_" }
+    'selfhost/semantic/calls.slg' = @(
+        'ModuleCallFacts.declarations', 'ModuleCallFacts.references', 'ModuleCallFacts.intrinsicNames',
+        'SourceCallRows.offsets', 'SourceCallRows.nodes'
+    )
+    'selfhost/semantic/expression_type_ids_resolution_phases.slg' = @(
+        'ContextualRecordIndex.records', 'ContextualRecordIndex.unaryOperands'
+    )
+    'selfhost/syntax/parser.slg' = @('ParserTables.program', 'ParserTables.offsets', 'ParserTables.keywords')
     # Token fixtures expose representation through make/value instance methods;
     # making raw public would change the intended method-dispatch boundary.
     'examples/regression/2000-selfhost-pre-ir-interpolation-call-receiver.slg' = 1
@@ -222,24 +231,34 @@ $expectedPrivateFields = [ordered]@{
 $actualPrivateFields = [ordered]@{}
 foreach ($file in Get-ChildItem -LiteralPath $sourceRoots -Recurse -File -Filter "*.slg") {
     $text = [System.IO.File]::ReadAllText($file.FullName)
-    $insertions = @(Get-PublicFieldInsertions -Text $text)
-    if ($insertions.Count -eq 0) { continue }
+    $fields = @(Get-PrivateStructField -Text $text)
+    if ($fields.Count -eq 0) { continue }
     $relativePath = [System.IO.Path]::GetRelativePath($root, $file.FullName).Replace('\', '/')
-    $actualPrivateFields[$relativePath] = $insertions.Count
+    $actualPrivateFields[$relativePath] = $fields
 }
 
-foreach ($expected in $expectedPrivateFields.GetEnumerator()) {
-    if (-not $actualPrivateFields.Contains($expected.Key) -or
-        $actualPrivateFields[$expected.Key] -ne $expected.Value) {
-        throw "expected $($expected.Value) reviewed private field(s) in '$($expected.Key)'"
+$differences = foreach ($expected in $expectedPrivateFields.GetEnumerator()) {
+    $fields = $actualPrivateFields[$expected.Key] ?? @()
+    if ($expected.Value -is [int]) {
+        if ($fields.Count -ne $expected.Value) {
+            "$($expected.Key) expected $($expected.Value), found $($fields.Count) [$($fields -join ', ')]"
+        }
+    } else {
+        foreach ($change in Compare-Object $expected.Value $fields -CaseSensitive) {
+            "$($expected.Key) $($change.SideIndicator) $($change.InputObject)"
+        }
     }
 }
-$unreviewedPrivateFields = @($actualPrivateFields.GetEnumerator() |
-    Where-Object { -not $expectedPrivateFields.Contains($_.Key) } |
-    ForEach-Object { "$($_.Key) ($($_.Value))" })
-if ($unreviewedPrivateFields.Count -ne 0) {
-    throw "unreviewed private-by-default fields found in public structs: $($unreviewedPrivateFields -join ', ')"
+$differences = @($differences) + @(
+    foreach ($file in $actualPrivateFields.GetEnumerator()) {
+        if (-not $expectedPrivateFields.Contains($file.Key)) {
+            "$($file.Key) unreviewed [$($file.Value -join ', ')]"
+        }
+    }
+)
+if ($differences.Count -ne 0) {
+    throw "Private fields in public structs differ from the reviewed inventory (<= missing, => added):`n$($differences -join "`n")"
 }
 
-$privateFieldCount = ($actualPrivateFields.Values | Measure-Object -Sum).Sum
+$privateFieldCount = ($actualPrivateFields.Values | ForEach-Object { $_.Count } | Measure-Object -Sum).Sum
 Write-Host "[struct field migration] PASS $privateFieldCount reviewed private field(s), $($actualPrivateFields.Count) files, zero unreviewed compatibility changes."
