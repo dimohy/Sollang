@@ -4,6 +4,7 @@ This is a reader, never a compiler runner or a phase-completion authority.
 Fixture programs stay fixed except for the explicit labelled-call projection.
 Production dependencies can advance with a verified source and build record.
 """
+import hashlib
 import json
 from pathlib import Path
 import re
@@ -315,8 +316,97 @@ def _format_inputs(review, original_ref, original, old_contract, current_contrac
             and process.get('exit') == 0, 'ORIGINAL_PHASE_PROJECTION_FORMAT')
 
 
-def _windows_link_policy_expectation(review, old_contract, current_contract, reviewed, archive=None):
+def _socket_import_sources(managed, generated, authority):
+    """Prove the complete delta against the already verified process-entry revision."""
+    failure = 'ORIGINAL_PHASE_PROJECTION_WINDOWS_SOCKET_SOURCES'
+    before = b'WSAPoll,GetAddrInfoW'
+    after = b'WSAPoll,select,GetAddrInfoW'
+    require(managed.count(after) == generated.count(after) == 1, failure)
+    previous = managed.replace(after, before)
+
+    def digest(data):
+        return hashlib.sha256(data).hexdigest().upper()
+
+    def header(data):
+        return b'# source-sha256: ' + digest(data.replace(b'\r\n', b'\n')).encode('ascii')
+
+    require(generated.count(header(managed)) == 1, failure)
+    old_module = generated.replace(after, before).replace(header(managed), header(previous))
+    require(digest(previous) == authority['managedSource']['sha256'].upper()
+            and digest(old_module) == authority['generatedSlg']['sha256'].upper(), failure)
+
+
+def _socket_import_expectation(review, reference, authority, reviewed, current_contract, stdout):
+    """Check the one winsock addition, preserving the original link and entry oracles."""
+    failure = 'ORIGINAL_PHASE_PROJECTION_WINDOWS_SOCKET'
+    revision = review.linked(reference)
+    case_id = 'shared-WindowsLinkPolicy'
+    heading = 'WindowsLinkPolicy.ImportLibraries:0'
+    before, after = 'WSAPoll,GetAddrInfoW', 'WSAPoll,select,GetAddrInfoW'
+    require(revision.get('status') == 'verified-policy-inputs'
+            and revision.get('caseId') == case_id and revision.get('expectedLine') == heading
+            and revision.get('previousImports') == before and revision.get('currentImports') == after
+            and revision.get('compiler') == review.manifest['compilerBinaries']['managed'], failure)
+    check = review.linked(revision['managedCheck'])
+    require(check['status'] == 'passed' and check['inputsStable'] is True
+            and check['processesStopped'] is True and len(check['processes']) == 1, failure)
+    process = check['processes'][0]
+    require(process['exit'] == 0 and process['shutdownConfirmed'] is True
+            and process['command'][1:] == ['selfhost-sync', '--root', review.source_root.as_posix(), '--check'],
+            failure)
+    executable = review.local(process['command'][0])
+    review.compiler_reference({'path': str(executable), 'sha256': review.hashes.hash(executable)}, 'managed')
+    review.runtime_compiler_pin(check, 'managed')
+    view = review.linked(review.manifest['buildViews']['managed'])
+    require(view['actualBuildRecord'] == revision['managedBuild']
+            and check['inputHashes'].get(str(executable)) == review.hashes.hash(executable)
+            and check['inputHashes'].get(str(review.local(revision['managedBuild']['path'])))
+                == revision['managedBuild']['sha256'], failure)
+    sources = []
+    for key, name in (('managedSource', 'src/Sollang.Compiler/Shared/Policies/WindowsLinkPolicy.cs'),
+                      ('generatedSlg', 'selfhost/generated/windows_link_policy.slg')):
+        path = review.local(review.source_root / name)
+        digest = review.hashes.hash(path)
+        require(reviewed.get(review.local(name)) == (path, digest)
+                and review.local(revision[key]['path']) == path and revision[key]['sha256'] == digest
+                and check['inputHashes'].get(str(path)) == digest, failure)
+        sources.append(path.read_bytes())
+    _socket_import_sources(*sources, authority)
+    lines = stdout.split('\n')
+    require(lines.count(heading) == 1 and lines.index(heading) + 1 < len(lines), failure)
+    index = lines.index(heading) + 1
+    require(lines[index].count(before) == 1, failure)
+    lines[index] = lines[index].replace(before, after)
+    expected = '\n'.join(lines)
+    previous = review.linked(revision['previous'])
+    require([c['stdout'] for c in previous['cases'] if c['id'] == case_id] == [stdout]
+            and current_contract == {**previous, 'cases': [
+                {**case, 'stdout': expected} if case['id'] == case_id else case for case in previous['cases']]},
+            failure)
+    observed = review.linked(revision['observed'])
+    review.runtime_compiler_pin(observed, 'managed')
+    failed = [case for case in observed['cases'] if case['id'] == case_id]
+    raw = review.local(revision['actualOutput']['path'])
+    runs = [p for p in observed['processes'] if review.local(p['stdoutPath']) == raw]
+    require(observed['mode'] == 'managed' and observed['status'] == 'failed'
+            and observed['inputsStable'] is True and observed['processesStopped'] is True
+            and observed['inputHashes'].get(str(review.local(revision['previous']['path'])))
+                == revision['previous']['sha256']
+            and len(failed) == 1 and failed[0]['status'] == 'failed'
+            and failed[0]['buildExit'] == failed[0]['runExit'] == 0
+            and not failed[0]['buildStderr'] and not failed[0]['runStderr'] and failed[0]['runStdout'] == expected
+            and len(runs) == 1 and runs[0]['exit'] == 0 and runs[0]['shutdownConfirmed'] is True
+            and runs[0]['stdoutSha256'] == revision['actualOutput']['sha256']
+            and raw == review.local(revision['observed']['path']).parent / case_id / 'run.stdout'
+            and review.hashes.hash(raw) == revision['actualOutput']['sha256']
+            and raw.read_bytes() == (expected + '\n').encode('utf-8'), failure)
+    return expected
+
+
+def _windows_link_policy_expectation(review, old_contract, current_contract, reviewed, archive=None,
+                                     socket_review=None):
     failure = 'ORIGINAL_PHASE_PROJECTION_WINDOWS_LINK_POLICY'
+    require(socket_review is None or archive is not None, failure)
     if archive is None:
         corrected = current_contract
         linked = review.linked
@@ -343,7 +433,7 @@ def _windows_link_policy_expectation(review, old_contract, current_contract, rev
 
     correction = corrected.get('expectedPolicyCorrection')
     if correction is None:
-        require(archive is None, failure)
+        require(archive is None and socket_review is None, failure)
         return None
     expected_keys = {'previous', 'authority', 'observed', 'changedCase', 'old', 'new'}
     case_id = 'shared-WindowsLinkPolicy'
@@ -389,8 +479,9 @@ def _windows_link_policy_expectation(review, old_contract, current_contract, rev
                       ('generatedSlg', 'selfhost/generated/windows_link_policy.slg')):
         source = authority[key]
         selected = review.local(review.source_root / name)
-        require(reviewed.get(review.local(name)) == (selected, source['sha256'].upper())
-                and Path(source['path']) == historical_root / name, failure)
+        require(Path(source['path']) == historical_root / name, failure)
+        if socket_review is None:
+            require(reviewed.get(review.local(name)) == (selected, source['sha256'].upper()), failure)
     require(check['status'] == 'passed' and check['exit'] == 0 and check['processesStopped'] is True
             and check['command'][1:] == ['selfhost-sync', '--root', historical_root.as_posix(), '--check'], failure)
 
@@ -418,6 +509,8 @@ def _windows_link_policy_expectation(review, old_contract, current_contract, rev
                          for case in previous_contract['cases']]}
     require(updated == {key: value for key, value in corrected.items()
                         if key != 'expectedPolicyCorrection'}, failure)
+    if socket_review is not None:
+        stdout = _socket_import_expectation(review, socket_review, authority, reviewed, current_contract, stdout)
     require([case['stdout'] for case in current_contract['cases'] if case['id'] == case_id] == [stdout], failure)
     return case_id, stdout
 
@@ -1378,7 +1471,7 @@ def verify_original_record(review, row, seen):
         require(isinstance(projection, dict)
                 and set(projection) <= {'kind', 'terminalMarker', 'productionDependencies', 'metadataOnlyInputs',
                                         'productionSourceComparison', 'archivedWindowsLinkPolicyCorrection',
-                                        'originalMetadataSources'},
+                                        'originalMetadataSources', 'windowsSocketImportReview'},
                 'ORIGINAL_PHASE_PROJECTION_KIND')
         production = projection.get('productionDependencies', [])
         require(isinstance(production, list) and all(isinstance(x, str) for x in production)
@@ -1392,7 +1485,8 @@ def verify_original_record(review, row, seen):
         reviewed = _reviewed_production_inputs(review, original, old_contract_ref, item['contract'],
                                                current_contract['cases'], projection.get('productionSourceComparison'))
         link_expectation = _windows_link_policy_expectation(review, old_contract, current_contract, reviewed,
-                                                           projection.get('archivedWindowsLinkPolicyCorrection'))
+                                                           projection.get('archivedWindowsLinkPolicyCorrection'),
+                                                           projection.get('windowsSocketImportReview'))
         _format_inputs(review, original_ref, original, old_contract, current_contract, projection, reviewed)
         for cid in selected:
             oid = aliases.get(cid, cid)
