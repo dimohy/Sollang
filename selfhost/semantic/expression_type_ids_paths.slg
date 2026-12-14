@@ -962,6 +962,90 @@ struct InferenceSiteEnds {
 struct InferencePath {
     ast: Int
     operation: CollectionOperation
+    memberPass: Int
+    baseAst: Int
+    baseType: Int
+    memberResult: Int
+}
+
+inferencePath astIndex: Int, operation: CollectionOperation -> InferencePath {
+    InferencePath { ast: astIndex, operation: operation, memberPass: 0, baseAst: -1, baseType: -1, memberResult: -1 }
+}
+
+resolveMemberPath prepared: ref semanticContext.SemanticSnapshot, types: ref [typeIds.SemanticType; ~], fields: ref [typeIds.NominalField; ~], firstFieldByOwnerType: ref [Int; ~], nextFieldByField: ref [Int; ~], pathSource: Text, pathRange: analysis.SourceAnalysisRange, pathNode: ast.AstNode, baseExpression: ExpressionTypeId -> Int {
+    baseExpression.typeId => memberCurrentType!
+    false => memberReadonlyProjection!
+    types[memberCurrentType!].kind == 8 -> if { true => memberReadonlyProjection! }
+    true => memberPathValid!
+    false => memberResolvedField!
+    prepared.package.nodes[pathRange.astStart + baseExpression.astNode] => memberBaseNode
+    memberBaseNode.start + memberBaseNode.length => memberBaseEnd
+    pathNode.firstToken => memberTokenIndex!
+    memberTokenIndex! < pathNode.firstToken + pathNode.tokenCount
+        -> while {
+            prepared.package.tokens[pathRange.tokenStart + memberTokenIndex!] => memberToken
+            memberPathValid! and memberToken.kind == grammar.tokenIdIdentifier() and memberToken.span.start >= memberBaseEnd
+                -> if {
+                    memberCurrentType! => memberOwnerType!
+                    (memberReadonlyProjection! and types[memberOwnerType!].kind == 8) or types[memberOwnerType!].kind == 6
+                        -> if { types[memberOwnerType!].first => memberOwnerType! }
+                    -1 => matchedFieldType!
+                    memberOwnerType! >= 0 and (types[memberOwnerType!] -> typeIds.isBuiltinStruct)
+                        -> if {
+                            pathSource -> slice(memberToken.span.start, memberToken.span.length) -> typeIds.builtinStructFieldOrdinal => ordinal
+                            ordinal >= 0 -> if { types -> typeIds.builtinStructFieldTypeId(ordinal) => matchedFieldType! }
+                        }
+                    -1 => memberFieldIndex!
+                    memberOwnerType! >= 0 and memberOwnerType! < (firstFieldByOwnerType -> len)
+                        -> if {
+                            firstFieldByOwnerType[memberOwnerType!] => memberFieldIndex!
+                        }
+                    memberFieldIndex! >= 0 and matchedFieldType! < 0
+                        -> while {
+                            fields[memberFieldIndex!] => memberField
+                            prepared.package.ranges[memberField.sourceModule] => memberFieldRange
+                            prepared.package.sources[memberField.sourceModule] -> len => memberFieldSourceLength
+                            prepared.package.sources[memberField.sourceModule] -> slice(UIntSize(0), memberFieldSourceLength) => memberFieldSource
+                            -1 => memberFieldNameToken!
+                            memberField.labelToken >= 0 -> if {
+                                memberField.labelToken => memberFieldNameToken!
+                            } else {
+                                memberField.fieldSymbol >= 0 -> if {
+                                    prepared.package.symbols[memberFieldRange.symbolStart + memberField.fieldSymbol] => memberFieldSymbol
+                                    memberFieldSymbol.nameToken => memberFieldNameToken!
+                                }
+                            }
+                            memberFieldNameToken! >= 0 -> if {
+                                prepared.package.tokens[memberFieldRange.tokenStart + memberFieldNameToken!] => memberFieldName
+                                memberToken.span.length == memberFieldName.span.length => memberNameEqual!
+                                UIntSize(0) => memberNameByte!
+                                memberNameEqual! and memberNameByte! < memberToken.span.length
+                                    -> while {
+                                        pathSource -> byte(memberToken.span.start + memberNameByte!) => memberLeftByte
+                                        memberFieldSource -> byte(memberFieldName.span.start + memberNameByte!) => memberRightByte
+                                        memberLeftByte != memberRightByte -> if { false => memberNameEqual! }
+                                        memberNameByte! + 1 => memberNameByte!
+                                    }
+                                memberNameEqual! -> if { memberField.fieldType => matchedFieldType! }
+                            } else {
+                                pathSource -> typeIds.structuralFieldNameMatches(memberToken.span.start, memberToken.span.length, memberField.ordinal)
+                                    -> if { memberField.fieldType => matchedFieldType! }
+                            }
+                            nextFieldByField[memberFieldIndex!] => memberFieldIndex!
+                        }
+                    matchedFieldType! >= 0 -> if {
+                        # A field read through a readonly reference is still a value
+                        # expression. Reference-place lowering decides separately
+                        # whether a call needs the field's address.
+                        matchedFieldType! => memberCurrentType!
+                        true => memberResolvedField!
+                    } else {
+                        false => memberPathValid!
+                    }
+                }
+            memberTokenIndex! + 1 => memberTokenIndex!
+        }
+    memberPathValid! and memberResolvedField! -> if { memberCurrentType! } else { -1 }
 }
 
 collectionOperation name: Text, ordinary: Bool, declared: Bool -> CollectionOperation {
@@ -1399,7 +1483,7 @@ resolvePaths prepared: semanticContext.SemanticSnapshot, mutableOwners: ref [Int
                     inputAst >= 0 -> if {
                         prepared.package.nodes[semanticAncestorGlobal].kind => pathKind
                         pathKind == 36 or pathKind == 41 -> if {
-                            pathAsts! -> push(InferencePath { ast: semanticAncestorAst!, operation: CollectionOperation.Other })
+                            pathAsts! -> push(semanticAncestorAst! -> inferencePath(CollectionOperation.Other))
                             1000000 => pathBaseDistance![semanticAncestorGlobal]
                         } else {
                             flowTargetTokenByAst[semanticAncestorGlobal] => target
@@ -1412,7 +1496,7 @@ resolvePaths prepared: semanticContext.SemanticSnapshot, mutableOwners: ref [Int
                                 operation -> when {
                                     Other {}
                                     else {
-                                        pathAsts! -> push(InferencePath { ast: semanticAncestorAst!, operation: operation })
+                                        pathAsts! -> push(semanticAncestorAst! -> inferencePath(operation))
                                         1000000 => pathBaseDistance![semanticAncestorGlobal]
                                     }
                                 }
@@ -1523,6 +1607,7 @@ resolvePaths prepared: semanticContext.SemanticSnapshot, mutableOwners: ref [Int
     [Int; ~] => lastExpressionBySource!
     [Int; ~] => nextExpressionInSource!
     PathExpressionSites { indexed: 0, controls: [Int; ~], bindings: [BindingTypeSite; ~], bases: [PathBaseSite; ~] } => sites!
+    0 => memberPass!
     true => pathChanged!
     pathChanged! -> while {
         false => pathChanged!
@@ -3127,6 +3212,9 @@ resolvePaths prepared: semanticContext.SemanticSnapshot, mutableOwners: ref [Int
         resolveStructuralProductTypes(prepared, types, fields, expressions, expressionIndexByAst, productSources, productAsts, productIndex, contextualRecords) => productTypesChanged
         productTypesChanged -> if { true => pathChanged! }
         synchronizeFieldIndex(types, fields, firstFieldByOwnerType!, lastFieldByOwnerType!, nextFieldByField!, true)
+        # Fields and types are stable only inside this fixed point. Reselect
+        # the base on every round and discard all answers on the next pass.
+        memberPass! + 1 => memberPass!
         true => pathRoundChanged!
         pathRoundChanged! -> while {
             false => pathRoundChanged!
@@ -3190,80 +3278,17 @@ resolvePaths prepared: semanticContext.SemanticSnapshot, mutableOwners: ref [Int
                                     }
                             }
                             pathNode.kind == 36 -> if {
-                                baseExpression.typeId => memberCurrentType!
-                                false => memberReadonlyProjection!
-                                types[memberCurrentType!].kind == 8 -> if { true => memberReadonlyProjection! }
-                                true => memberPathValid!
-                                false => memberResolvedField!
-                                prepared.package.nodes[pathRange.astStart + baseExpression.astNode] => memberBaseNode
-                                memberBaseNode.start + memberBaseNode.length => memberBaseEnd
-                                pathNode.firstToken => memberTokenIndex!
-                                memberTokenIndex! < pathNode.firstToken + pathNode.tokenCount
-                                    -> while {
-                                        prepared.package.tokens[pathRange.tokenStart + memberTokenIndex!] => memberToken
-                                        memberPathValid! and memberToken.kind == grammar.tokenIdIdentifier() and memberToken.span.start >= memberBaseEnd
-                                            -> if {
-                                                memberCurrentType! => memberOwnerType!
-                                                (memberReadonlyProjection! and types[memberOwnerType!].kind == 8) or types[memberOwnerType!].kind == 6
-                                                    -> if { types[memberOwnerType!].first => memberOwnerType! }
-                                                -1 => matchedFieldType!
-                                                memberOwnerType! >= 0 and (types[memberOwnerType!] -> typeIds.isBuiltinStruct)
-                                                    -> if {
-                                                        pathSource -> slice(memberToken.span.start, memberToken.span.length) -> typeIds.builtinStructFieldOrdinal => ordinal
-                                                        ordinal >= 0 -> if { types -> typeIds.builtinStructFieldTypeId(ordinal) => matchedFieldType! }
-                                                    }
-                                                -1 => memberFieldIndex!
-                                                memberOwnerType! >= 0 and memberOwnerType! < (firstFieldByOwnerType! -> len)
-                                                    -> if {
-                                                        firstFieldByOwnerType![memberOwnerType!] => memberFieldIndex!
-                                                    }
-                                                memberFieldIndex! >= 0 and matchedFieldType! < 0
-                                                    -> while {
-                                                        fields[memberFieldIndex!] => memberField
-                                                        prepared.package.ranges[memberField.sourceModule] => memberFieldRange
-                                                        prepared.package.sources[memberField.sourceModule] -> len => memberFieldSourceLength
-                                                        prepared.package.sources[memberField.sourceModule] -> slice(UIntSize(0), memberFieldSourceLength) => memberFieldSource
-                                                        -1 => memberFieldNameToken!
-                                                        memberField.labelToken >= 0 -> if {
-                                                            memberField.labelToken => memberFieldNameToken!
-                                                        } else {
-                                                            memberField.fieldSymbol >= 0 -> if {
-                                                                prepared.package.symbols[memberFieldRange.symbolStart + memberField.fieldSymbol] => memberFieldSymbol
-                                                                memberFieldSymbol.nameToken => memberFieldNameToken!
-                                                            }
-                                                        }
-                                                        memberFieldNameToken! >= 0 -> if {
-                                                            prepared.package.tokens[memberFieldRange.tokenStart + memberFieldNameToken!] => memberFieldName
-                                                            memberToken.span.length == memberFieldName.span.length => memberNameEqual!
-                                                            UIntSize(0) => memberNameByte!
-                                                            memberNameEqual! and memberNameByte! < memberToken.span.length
-                                                                -> while {
-                                                                    pathSource -> byte(memberToken.span.start + memberNameByte!) => memberLeftByte
-                                                                    memberFieldSource -> byte(memberFieldName.span.start + memberNameByte!) => memberRightByte
-                                                                    memberLeftByte != memberRightByte -> if { false => memberNameEqual! }
-                                                                    memberNameByte! + 1 => memberNameByte!
-                                                                }
-                                                            memberNameEqual! -> if { memberField.fieldType => matchedFieldType! }
-                                                        } else {
-                                                            pathSource -> typeIds.structuralFieldNameMatches(memberToken.span.start, memberToken.span.length, memberField.ordinal)
-                                                                -> if { memberField.fieldType => matchedFieldType! }
-                                                        }
-                                                        nextFieldByField![memberFieldIndex!] => memberFieldIndex!
-                                                    }
-                                                matchedFieldType! >= 0 -> if {
-                                                    # A field read through a readonly reference is still a value
-                                                    # expression. Reference-place lowering decides separately
-                                                    # whether a call needs the field's address.
-                                                    matchedFieldType! => memberCurrentType!
-                                                    true => memberResolvedField!
-                                                } else {
-                                                    false => memberPathValid!
-                                                }
-                                            }
-                                        memberTokenIndex! + 1 => memberTokenIndex!
+                                pathSite.memberResult => memberType!
+                                pathSite.memberPass != memberPass! or pathSite.baseAst != baseExpression.astNode or pathSite.baseType != baseExpression.typeId
+                                    -> if {
+                                        prepared -> resolveMemberPath(types, fields, firstFieldByOwnerType!, nextFieldByField!, pathSource, pathRange, pathNode, baseExpression) => memberType!
+                                        InferencePath {
+                                            ast: pathSite.ast, operation: pathSite.operation, memberPass: memberPass!,
+                                            baseAst: baseExpression.astNode, baseType: baseExpression.typeId, memberResult: memberType!
+                                        } => pathAsts![pathCursor!]
                                     }
-                                memberPathValid! and memberResolvedField!
-                                    and setPathExpressionType(expressions, expressionIndexByAst, pathSourceIndex!, pathAstIndex, pathGlobalAst, memberCurrentType!)
+                                memberType! >= 0
+                                    and setPathExpressionType(expressions, expressionIndexByAst, pathSourceIndex!, pathAstIndex, pathGlobalAst, memberType!)
                                     -> if {
                                         true => pathChanged!
                                         true => pathRoundChanged!
