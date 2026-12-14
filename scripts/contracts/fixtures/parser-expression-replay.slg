@@ -1,0 +1,37 @@
+import sollang.compiler.parser as parser
+
+# Hash every retained event, including diagnostics from a failed parse.
+# Changing a token position, an expected token or the order changes the result.
+report source: Text -> Unit uses Console {
+    source -> parser.parseEvents => events
+    UInt64(1) => left!
+    UInt64(7) => right!
+    events -> each event {
+        UInt64(event.kind + 65536) => kind
+        UInt64(event.value + 65536) => value
+        UInt64(event.tokenIndex + 65536) => position
+        (((left! * 251 + kind) % 2147483647 * 251 + value) % 2147483647 * 251 + position) % 2147483647 => left!
+        (((right! * 317 + position) % 2147483629 * 317 + kind) % 2147483629 * 317 + value) % 2147483629 => right!
+    }
+    events -> len => length
+    events[length - 1].value => outcome
+    "$length $outcome $(left!) $(right!)" -> println
+}
+
+main {
+    "main {\n    (1 + 2 * 3) ..< 9\n}\n" -> report
+    "main {\n    (1 + 2 * 3) == 7 or false\n}\n" -> report
+    "main {\n    (1 + 2 * 3) and\n}\n" -> report
+    "main {\n    ((1 + 2 * 3)\n}\n" -> report
+    "main {\n    ((((((((((((((((1 + 2 * 3)))))))))))))))) == 7 or false\n}\n" -> report
+    "main {\n    ((((((((((((((((((((((((((((((((1 + 2 * 3))))))))))))))))))))))))))))))))\n}\n" -> report
+    "main {\n    ((((((((((((((((((((((((((((((((1 + 2 * 3)))))))))))))))))))))))))))))))\n}\n" -> report
+    "main {\r\n    foo(1, 2) -> println\r\n}\r\n" -> report
+    "main {\r\n    foo(1, 2) ->\r\n}\r\n" -> report
+    "main {\r\n    1 == 2 or 3 == 4 and false -> println\r\n}\r\n" -> report
+    "main {\r\n    1 == 2 or 3 == 4 and false ->\r\n}\r\n" -> report
+    "main {\r\n    1 ..< 2 -> println\r\n}\r\n" -> report
+    "main {\r\n    1 .. 3 -> println\r\n}\r\n" -> report
+    "main {\r\n    x -> if { 2 } else { 3 } -> println\r\n}\r\n" -> report
+    "main {\r\n    42 -> return\r\n}\r\n" -> report
+}
