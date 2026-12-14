@@ -1,0 +1,33 @@
+import sollang.compiler.lexer as lexer
+import sollang.compiler.parser as parser
+import sys.file as file
+import sys.process as process
+
+writeEvents events: ref [parser.ParseEvent; ~], verbose: Bool -> Unit uses Console {
+    events -> len -> println
+    verbose -> if {
+        events -> each event {
+            "$(event.kind),$(event.value),$(event.tokenIndex)" -> println
+        }
+    }
+}
+
+parserInput name: Text -> file.SourceText uses File {
+    name == "@empty" -> if { "" -> file.borrowText } else { name -> file.mapText }
+}
+
+main {
+    process.arguments() => arguments
+    arguments[1] == "events" => verbose
+    2..<Int(arguments -> len) -> each input {
+        arguments[UIntSize(input)] -> parserInput => source
+        source -> lexer.lexSource => tokens
+        tokens -> len -> println
+        source -> parser.parseSourceEvents => parsed
+        parsed -> writeEvents(verbose)
+        verbose -> if {
+            source -> parser.parseSourceExpressionEvents => expression
+            expression -> writeEvents(true)
+        }
+    }
+}
