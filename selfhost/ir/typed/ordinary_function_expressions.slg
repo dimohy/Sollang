@@ -705,22 +705,19 @@ lowerOrdinaryFunctionExpressions nodes: mut [TypedIrNode; ~], astToIr: mut [Int;
                     }
             }
         expression.kind == 22 -> if {
-            0 => unaryChildSearch!
-            unaryChildSearch! < sourceRange.astCount and not knownNumericExpression!
+            firstChildByAst[expressionAstIndex] => unaryChildSearch!
+            unaryChildSearch! >= 0 and not knownNumericExpression!
                 -> while {
-                    prepared.package.nodes[sourceRange.astStart + unaryChildSearch!] => unaryChild
-                    unaryChild.parent == expressionAstIndex -> if {
-                        frozenRecursiveSemanticTypes -> typeIds.materializedReadTypeId(frozenRecursiveTypeByAst[sourceRange.astStart + unaryChildSearch!]) => unaryChildTypeId
-                        unaryChildTypeId >= 0 -> if {
-                            unaryChildTypeId => recursiveExpressionTypeId!
-                            frozenRecursiveSemanticTypes[unaryChildTypeId] => unaryChildType
-                            unaryChildType.origin => expressionTypeOrigin!
-                            unaryChildType.module => expressionTypeModule!
-                            unaryChildType.symbol => expressionTypeSymbol!
-                            true => knownNumericExpression!
-                        }
+                    frozenRecursiveSemanticTypes -> typeIds.materializedReadTypeId(frozenRecursiveTypeByAst[sourceRange.astStart + unaryChildSearch!]) => unaryChildTypeId
+                    unaryChildTypeId >= 0 -> if {
+                        unaryChildTypeId => recursiveExpressionTypeId!
+                        frozenRecursiveSemanticTypes[unaryChildTypeId] => unaryChildType
+                        unaryChildType.origin => expressionTypeOrigin!
+                        unaryChildType.module => expressionTypeModule!
+                        unaryChildType.symbol => expressionTypeSymbol!
+                        true => knownNumericExpression!
                     }
-                    unaryChildSearch! + 1 => unaryChildSearch!
+                    nextSiblingByAst[unaryChildSearch!] => unaryChildSearch!
                 }
         }
         (expression.kind == 18 or expression.kind == 19 or expression.kind == 24 or expression.kind == 25 or expression.kind == 70 or (expression.kind == 22 and expression.operatorKind == -26)) => knownBooleanExpression
@@ -765,47 +762,14 @@ lowerOrdinaryFunctionExpressions nodes: mut [TypedIrNode; ~], astToIr: mut [Int;
                 flowOpcode == -255 -> if { true => insertIntrinsicSpelling! }
                 flowOpcode == -204 -> if { true => knownPushExpression! }
                 flowOpcode == -213 -> if {
-                    0 => takeReceiverSearch!
-                    takeReceiverSearch! < sourceRange.astCount -> while {
-                        prepared.package.nodes[sourceRange.astStart + takeReceiverSearch!] => takeReceiverCandidate
-                        frozenRecursiveTypeByAst[sourceRange.astStart + takeReceiverSearch!] => takeReceiverTypeId!
-                        takeReceiverCandidate.parent == expressionAstIndex and takeReceiverTypeId! >= 0
-                            -> if {
-                                frozenRecursiveSemanticTypes[takeReceiverTypeId!] => takeReceiverType!
-                                takeReceiverType!.kind == 8 -> if {
-                                    takeReceiverType!.first => takeReceiverTypeId!
-                                    frozenRecursiveSemanticTypes[takeReceiverTypeId!] => takeReceiverType!
-                                }
-                                takeReceiverType!.kind == 3 or takeReceiverType!.kind == 4 or takeReceiverType!.kind == 12
-                                    -> if {
-                                        takeReceiverType!.first => takeElementTypeId!
-                                        true => knownTakeExpression!
-                                    }
-                                takeReceiverType!.kind == 5 -> if {
-                                    takeReceiverType!.second => takeElementTypeId!
-                                    true => knownTakeExpression!
-                                }
-                            }
-                        takeReceiverSearch! + 1 => takeReceiverSearch!
-                    }
+                    firstChildByAst[expressionAstIndex] -> flowReceiverTypeId(nextSiblingByAst, sourceRange.astStart, prepared.package.nodes, frozenRecursiveTypeByAst, frozenRecursiveSemanticTypes) => takeReceiverTypeId
+                    frozenRecursiveSemanticTypes -> takenValueTypeId(takeReceiverTypeId) => takeElementTypeId!
+                    takeElementTypeId! >= 0 => knownTakeExpression!
                 }
                 flowOpcode == -310 -> if {
-                    0 => exchangeReceiverSearch!
-                    exchangeReceiverSearch! < sourceRange.astCount
-                        -> while {
-                            prepared.package.nodes[sourceRange.astStart + exchangeReceiverSearch!] => exchangeReceiverCandidate
-                            frozenRecursiveTypeByAst[sourceRange.astStart + exchangeReceiverSearch!] => exchangeReceiverTypeId!
-                            exchangeReceiverCandidate.parent == expressionAstIndex and exchangeReceiverTypeId! >= 0
-                                -> if {
-                                    frozenRecursiveSemanticTypes[exchangeReceiverTypeId!] => exchangeReceiverType!
-                                    exchangeReceiverType!.kind == 8 -> if {
-                                        exchangeReceiverType!.first => exchangeReceiverTypeId!
-                                        frozenRecursiveSemanticTypes[exchangeReceiverTypeId!] => exchangeReceiverType!
-                                    }
-                                    exchangeReceiverType!.kind == 3 -> if { true => knownExchangeExpression! }
-                                }
-                            exchangeReceiverSearch! + 1 => exchangeReceiverSearch!
-                        }
+                    firstChildByAst[expressionAstIndex] -> flowReceiverTypeId(nextSiblingByAst, sourceRange.astStart, prepared.package.nodes, frozenRecursiveTypeByAst, frozenRecursiveSemanticTypes) => exchangeReceiverTypeId
+                    exchangeReceiverTypeId >= 0 and frozenRecursiveSemanticTypes[exchangeReceiverTypeId].kind == 3
+                        -> if { true => knownExchangeExpression! }
                 }
                 flowOpcode == -223 or flowOpcode == -303 -> if {
                     true => knownPutExpression!
@@ -814,38 +778,15 @@ lowerOrdinaryFunctionExpressions nodes: mut [TypedIrNode; ~], astToIr: mut [Int;
                         1 => expressionTypeOrigin!
                         -1 => expressionTypeModule!
                         23 => expressionTypeSymbol!
-                        -1 => recursiveExpressionTypeId!
+                        frozenRecursiveSemanticTypes -> typeIds.builtinTypeId(23) => recursiveExpressionTypeId!
                     }
                 }
                 flowOpcode == -236 -> if { true => knownCapacityExpression! }
                 flowOpcode == -271 or flowOpcode == -419 -> if {
-                    -1 => reserveReceiverTypeId!
-                    UIntSize(0) => reserveReceiverStart!
-                    false => reserveReceiverFound!
-                    0 => reserveReceiverSearch!
-                    reserveReceiverSearch! < sourceRange.astCount
-                        -> while {
-                            prepared.package.nodes[sourceRange.astStart + reserveReceiverSearch!] => reserveReceiverCandidate
-                            frozenRecursiveTypeByAst[sourceRange.astStart + reserveReceiverSearch!] => reserveReceiverCandidateType
-                            reserveReceiverCandidate.parent == expressionAstIndex
-                                and reserveReceiverCandidateType >= 0
-                                and (not reserveReceiverFound!
-                                or reserveReceiverCandidate.start < reserveReceiverStart!)
-                                -> if {
-                                    reserveReceiverCandidateType => reserveReceiverTypeId!
-                                    reserveReceiverCandidate.start => reserveReceiverStart!
-                                    true => reserveReceiverFound!
-                                }
-                            reserveReceiverSearch! + 1 => reserveReceiverSearch!
-                        }
-                    reserveReceiverTypeId! >= 0
-                        and frozenRecursiveSemanticTypes[reserveReceiverTypeId!].kind == 8
-                        -> if {
-                            frozenRecursiveSemanticTypes[reserveReceiverTypeId!].first => reserveReceiverTypeId!
-                        }
-                    reserveReceiverTypeId! >= 0
-                        and (frozenRecursiveSemanticTypes[reserveReceiverTypeId!] -> typeIds.isHeapCollection)
-                        and (flowOpcode == -271 or frozenRecursiveSemanticTypes[reserveReceiverTypeId!].kind == 3)
+                    firstChildByAst[expressionAstIndex] -> flowReceiverTypeId(nextSiblingByAst, sourceRange.astStart, prepared.package.nodes, frozenRecursiveTypeByAst, frozenRecursiveSemanticTypes) => reserveReceiverTypeId
+                    reserveReceiverTypeId >= 0
+                        and (frozenRecursiveSemanticTypes[reserveReceiverTypeId] -> typeIds.isHeapCollection)
+                        and (flowOpcode == -271 or frozenRecursiveSemanticTypes[reserveReceiverTypeId].kind == 3)
                         -> if {
                             true => knownReserveExpression!
                             flowOpcode => collectionStorageOpcode!
@@ -853,79 +794,27 @@ lowerOrdinaryFunctionExpressions nodes: mut [TypedIrNode; ~], astToIr: mut [Int;
                 }
                 flowOpcode == -201 or (flowOpcode <= -241 and flowOpcode >= -244)
                     -> if {
-                        -1 => bitSetReceiverTypeId!
-                        UIntSize(0) => bitSetReceiverStart!
-                        false => bitSetReceiverFound!
-                        0 => bitSetReceiverSearch!
-                        bitSetReceiverSearch! < sourceRange.astCount
-                            -> while {
-                                prepared.package.nodes[sourceRange.astStart + bitSetReceiverSearch!] => bitSetReceiverCandidate
-                                frozenRecursiveTypeByAst[sourceRange.astStart + bitSetReceiverSearch!] => bitSetReceiverCandidateType
-                                bitSetReceiverCandidate.parent == expressionAstIndex and bitSetReceiverCandidateType >= 0 and (not bitSetReceiverFound! or bitSetReceiverCandidate.start < bitSetReceiverStart!)
-                                    -> if {
-                                        bitSetReceiverCandidateType => bitSetReceiverTypeId!
-                                        bitSetReceiverCandidate.start => bitSetReceiverStart!
-                                        true => bitSetReceiverFound!
-                                    }
-                                bitSetReceiverSearch! + 1 => bitSetReceiverSearch!
-                            }
-                        bitSetReceiverTypeId! >= 0 and frozenRecursiveSemanticTypes[bitSetReceiverTypeId!].kind == 8
-                            -> if {
-                                frozenRecursiveSemanticTypes[bitSetReceiverTypeId!].first => bitSetReceiverTypeId!
-                            }
-                        bitSetReceiverTypeId! >= 0 and frozenRecursiveSemanticTypes[bitSetReceiverTypeId!].kind == 14
+                        firstChildByAst[expressionAstIndex] -> flowReceiverTypeId(nextSiblingByAst, sourceRange.astStart, prepared.package.nodes, frozenRecursiveTypeByAst, frozenRecursiveSemanticTypes) => bitSetReceiverTypeId
+                        bitSetReceiverTypeId >= 0 and frozenRecursiveSemanticTypes[bitSetReceiverTypeId].kind == 14
                             -> if {
                                 true => knownBitSetExpression!
                                 flowOpcode == -201 -> if { -245 => bitSetOpcode! } else { flowOpcode => bitSetOpcode! }
                             }
                     }
                 flowOpcode <= -246 and flowOpcode >= -251 -> if {
-                    -1 => dequeReceiverTypeId!
-                    UIntSize(0) => dequeReceiverStart!
-                    false => dequeReceiverFound!
-                    0 => dequeReceiverSearch!
-                    dequeReceiverSearch! < sourceRange.astCount -> while {
-                        prepared.package.nodes[sourceRange.astStart + dequeReceiverSearch!] => dequeReceiverCandidate
-                        frozenRecursiveTypeByAst[sourceRange.astStart + dequeReceiverSearch!] => dequeReceiverCandidateType
-                        dequeReceiverCandidate.parent == expressionAstIndex and dequeReceiverCandidateType >= 0 and (not dequeReceiverFound! or dequeReceiverCandidate.start < dequeReceiverStart!)
-                            -> if {
-                                dequeReceiverCandidateType => dequeReceiverTypeId!
-                                dequeReceiverCandidate.start => dequeReceiverStart!
-                                true => dequeReceiverFound!
-                            }
-                        dequeReceiverSearch! + 1 => dequeReceiverSearch!
-                    }
-                    dequeReceiverTypeId! >= 0 and frozenRecursiveSemanticTypes[dequeReceiverTypeId!].kind == 8
-                        -> if { frozenRecursiveSemanticTypes[dequeReceiverTypeId!].first => dequeReceiverTypeId! }
-                    dequeReceiverTypeId! >= 0 and frozenRecursiveSemanticTypes[dequeReceiverTypeId!].kind == 7 and frozenRecursiveSemanticTypes[dequeReceiverTypeId!].origin == 4 and frozenRecursiveSemanticTypes[dequeReceiverTypeId!].symbol == 6
+                    firstChildByAst[expressionAstIndex] -> flowReceiverTypeId(nextSiblingByAst, sourceRange.astStart, prepared.package.nodes, frozenRecursiveTypeByAst, frozenRecursiveSemanticTypes) => dequeReceiverTypeId
+                    dequeReceiverTypeId >= 0 and frozenRecursiveSemanticTypes[dequeReceiverTypeId].kind == 7 and frozenRecursiveSemanticTypes[dequeReceiverTypeId].origin == 4 and frozenRecursiveSemanticTypes[dequeReceiverTypeId].symbol == 6
                         -> if {
                             true => knownDequeExpression!
                             flowOpcode => dequeOpcode!
-                            frozenRecursiveSemanticTypes[dequeReceiverTypeId!].first => dequeElementTypeId!
+                            frozenRecursiveSemanticTypes[dequeReceiverTypeId].first => dequeElementTypeId!
                         }
                 }
                 flowOpcode == -204 or flowOpcode == -253 or flowOpcode == -254 or flowOpcode == -255 or flowOpcode == -243 or flowOpcode == -257
                     -> if {
-                        -1 => collectionReceiverTypeId!
-                        UIntSize(0) => collectionReceiverStart!
-                        false => collectionReceiverFound!
-                        0 => collectionReceiverSearch!
-                        collectionReceiverSearch! < sourceRange.astCount
-                            -> while {
-                                prepared.package.nodes[sourceRange.astStart + collectionReceiverSearch!] => collectionReceiverCandidate
-                                frozenRecursiveTypeByAst[sourceRange.astStart + collectionReceiverSearch!] => collectionReceiverCandidateType
-                                collectionReceiverCandidate.parent == expressionAstIndex and collectionReceiverCandidateType >= 0 and (not collectionReceiverFound! or collectionReceiverCandidate.start < collectionReceiverStart!)
-                                    -> if {
-                                        collectionReceiverCandidateType => collectionReceiverTypeId!
-                                        collectionReceiverCandidate.start => collectionReceiverStart!
-                                        true => collectionReceiverFound!
-                                    }
-                                collectionReceiverSearch! + 1 => collectionReceiverSearch!
-                            }
-                        collectionReceiverTypeId! >= 0 and frozenRecursiveSemanticTypes[collectionReceiverTypeId!].kind == 8
-                            -> if { frozenRecursiveSemanticTypes[collectionReceiverTypeId!].first => collectionReceiverTypeId! }
-                        collectionReceiverTypeId! >= 0 -> if {
-                            frozenRecursiveSemanticTypes[collectionReceiverTypeId!] => collectionReceiverType
+                        firstChildByAst[expressionAstIndex] -> flowReceiverTypeId(nextSiblingByAst, sourceRange.astStart, prepared.package.nodes, frozenRecursiveTypeByAst, frozenRecursiveSemanticTypes) => collectionReceiverTypeId
+                        collectionReceiverTypeId >= 0 -> if {
+                            frozenRecursiveSemanticTypes[collectionReceiverTypeId] => collectionReceiverType
                             collectionReceiverType.kind == 7 and collectionReceiverType.origin == 4 and collectionReceiverType.symbol == 7 and (flowOpcode == -204 or flowOpcode == -253 or flowOpcode == -254)
                                 -> if {
                                     true => knownHeapExpression!

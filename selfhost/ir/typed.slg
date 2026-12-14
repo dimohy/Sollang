@@ -938,6 +938,37 @@ flowTargetIntrinsicOpcode request: IntrinsicNameRequest -> Int {
     request -> intrinsicOpcode
 }
 
+# SourceLowerFacts links direct children in AST order. A receiver is the
+# earliest typed operand in source order, not the last collection argument.
+flowReceiverTypeId firstChild: Int, nextSibling: ref [Int; ~], astStart: Int, nodes: ref [ast.AstNode; ~], typesByAst: ref [Int; ~], types: ref [typeIds.SemanticType; ~] -> Int {
+    firstChild => child!
+    -1 => receiver!
+    UIntSize(0) => start!
+    child! >= 0 -> while {
+        astStart + child! => global
+        typesByAst[global] => candidate
+        candidate >= 0 and (receiver! < 0 or nodes[global].start < start!)
+            -> if {
+                candidate => receiver!
+                nodes[global].start => start!
+            }
+        nextSibling[child!] => child!
+    }
+    types -> typeIds.materializedReadTypeId(receiver!)
+}
+
+# An indexed take transfers the element or dictionary value. The same
+# rule applies when the final operand links settle a provisional result.
+takenValueTypeId types: ref [typeIds.SemanticType; ~], receiverId: Int -> Int {
+    receiverId < 0 or receiverId >= (types -> len)
+        -> if { -1 -> return }
+    types[receiverId] => receiver
+    receiver.kind == 3 or receiver.kind == 4 or receiver.kind == 12
+        -> if { receiver.first -> return }
+    receiver.kind == 5 or receiver.kind == 13 -> if { receiver.second -> return }
+    -1
+}
+
 resolvedFlowIntrinsicOpcode source: Text, prepared: ref semanticContext.SemanticSnapshot, sourceIndex: Int, astIndex: Int -> Int {
     prepared.package.ranges[sourceIndex] => range
     range.astStart + astIndex => globalAst
