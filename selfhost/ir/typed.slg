@@ -1972,6 +1972,23 @@ public branchStageInput callIndex: Int, ir: [TypedIrNode; ~], ranges: ref [analy
 
 public movesFrom ir: [TypedIrNode; ~], prepared: ref semanticContext.SemanticSnapshot, types: ref [typeIds.SemanticType; ~] -> [MoveEvent; ~] {
     ir -> functionDeclarationIrs => functionIrs
+    # Keep every declaration with the same full source and symbol identity.
+    # Link backwards so move parameters are still visited in IR order.
+    {UInt64: Int; 16~} => firstFunctionByIdentity!
+    [Int; ~] => nextFunctionByIdentity!
+    functionIrs -> each index { nextFunctionByIdentity! -> push(-1) }
+    Int(functionIrs -> len) - 1 => declarationOrdinal!
+    declarationOrdinal! >= 0 -> while {
+        ir[functionIrs[declarationOrdinal!]] => declaration
+        declaration.operand1 >= 0 and declaration.symbol >= 0
+            -> if {
+                declaration.sourceModule -> sourceLocalIdentity(declaration.symbol) => identity
+                firstFunctionByIdentity! -> putIfAbsent(identity, -1) => seeded
+                firstFunctionByIdentity![identity] => nextFunctionByIdentity![declarationOrdinal!]
+                declarationOrdinal! => firstFunctionByIdentity![identity]
+            }
+        declarationOrdinal! - 1 => declarationOrdinal!
+    }
     [MoveEvent; ~] => events!
     0 => siteIndex!
     siteIndex! < (ir -> len) -> while {
@@ -2010,7 +2027,12 @@ public movesFrom ir: [TypedIrNode; ~], prepared: ref semanticContext.SemanticSna
         (branchInput >= 0 -> if { branchInput } else { site.operand0 }) => primaryInput
         site.kind == 6 and site.symbol >= 0 and primaryInput >= 0
             -> if {
-                functionIrs -> each functionIndex {
+                site.targetModule -> sourceLocalIdentity(site.symbol) => identity
+                firstFunctionByIdentity! -> putIfAbsent(identity, -1) => seeded
+                firstFunctionByIdentity![identity] => functionOrdinal!
+                functionOrdinal! >= 0 -> while {
+                    functionIrs[functionOrdinal!] => functionIndex
+                    nextFunctionByIdentity![functionOrdinal!] => functionOrdinal!
                     ir[functionIndex] => function
                     function.kind == 0 and function.sourceModule == site.targetModule and function.symbol == site.symbol and function.operand1 >= 0
                         -> if {
