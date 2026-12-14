@@ -382,31 +382,23 @@ regionValueScheduleIndex valueIndex: Int, regionIndex: Int, context: ref emitter
 }
 
 struct RegionStatementProjection {
-    known: [Bool; ~]
-    scopes: [Int; ~]
-    roots: [Int; ~]
-    previousKnown: [Bool; ~]
-    previousRoots: [Int; ~]
     firstChildren: [Int; ~]
     nextSiblings: [Int; ~]
 }
 
 prepareRegionStatementProjection localStart: Int, localEnd: Int, context: ref emitterContext.EmitContext -> RegionStatementProjection {
-    [Bool; ~] => known!
-    [Int; ~] => scopes!
-    [Int; ~] => roots!
-    [Bool; ~] => previousKnown!
-    [Int; ~] => previousRoots!
     [Int; ~] => firstChildren!
     [Int; ~] => lastChildren!
     [Int; ~] => nextSiblings!
+    localEnd - localStart => count
+    nextSiblings! -> reserve(count)
+    # The parent table also has a slot for the function itself.
+    firstChildren! -> reserve(count + 1)
+    lastChildren! -> reserve(count + 1)
+    firstChildren! -> push(-1)
+    lastChildren! -> push(-1)
     localStart => index!
     index! < localEnd -> while {
-        known! -> push(false)
-        scopes! -> push(-1)
-        roots! -> push(-1)
-        previousKnown! -> push(false)
-        previousRoots! -> push(-1)
         firstChildren! -> push(-1)
         lastChildren! -> push(-1)
         nextSiblings! -> push(-1)
@@ -415,19 +407,18 @@ prepareRegionStatementProjection localStart: Int, localEnd: Int, context: ref em
     localStart => child!
     child! < localEnd -> while {
         context.ir[child!].parent => parent
-        parent >= localStart and parent < localEnd -> if {
-            parent - localStart => parentSlot
-            lastChildren![parentSlot] => previousChild
-            previousChild < 0 -> if { child! => firstChildren![parentSlot] } else {
-                child! => nextSiblings![previousChild - localStart]
+        parent >= localStart - 1 and parent < localEnd
+            -> if {
+                parent - localStart + 1 => parentSlot
+                lastChildren![parentSlot] => previousChild
+                previousChild < 0 -> if { child! => firstChildren![parentSlot] } else {
+                    child! => nextSiblings![previousChild - localStart]
+                }
+                child! => lastChildren![parentSlot]
             }
-            child! => lastChildren![parentSlot]
-        }
         child! + 1 => child!
     }
     RegionStatementProjection {
-        known: known!, scopes: scopes!, roots: roots!,
-        previousKnown: previousKnown!, previousRoots: previousRoots!,
         firstChildren: firstChildren!, nextSiblings: nextSiblings!
     }
 }
@@ -508,7 +499,7 @@ regionStatementConsumes laterIndex: Int, earlierIndex: Int, context: ref emitter
     false
 }
 
-projectRegionStatement candidateIndex: Int, regionIndex: Int, localStart: Int, localEnd: Int, bindingViaOperand: Bool, known: mut [Bool; ~], scopes: mut [Int; ~], roots: mut [Int; ~], previousKnown: mut [Bool; ~], previousRoots: mut [Int; ~], context: ref emitterContext.EmitContext, state: ref CoreEmitterState -> Unit {
+projectRegionStatement candidateIndex: Int, regionIndex: Int, localStart: Int, localEnd: Int, bindingViaOperand: Bool, known: mut [Bool; ~], roots: mut [Int; ~], previousKnown: mut [Bool; ~], previousRoots: mut [Int; ~], projection: ref RegionStatementProjection, context: ref emitterContext.EmitContext, state: ref CoreEmitterState -> Unit {
     regionIndex => scope!
     candidateIndex => child!
     context.ir[candidateIndex].parent => ancestor!
@@ -531,17 +522,14 @@ projectRegionStatement candidateIndex: Int, regionIndex: Int, localStart: Int, l
         context.ir[rootParent!].parent => rootParent!
     }
     candidateIndex - localStart => candidateSlot
-    scope! => scopes[candidateSlot]
     root! => roots[candidateSlot]
     true => known[candidateSlot]
     root! - localStart => rootSlot
     not previousKnown[rootSlot] -> if {
         -1 => previousRoot!
-        localStart => search!
-        search! < localEnd -> while {
-            context.ir[search!] => rootCandidate
-            rootCandidate.parent == scope!
-                and (search! -> regionStatementPrecedes(root!, scope!, localStart, localEnd, context, state))
+        projection.firstChildren[scope! - localStart + 1] => search!
+        search! >= 0 -> while {
+            search! -> regionStatementPrecedes(root!, scope!, localStart, localEnd, context, state)
                 -> if {
                     previousRoot! < 0
                         or (previousRoot! -> regionStatementPrecedes(search!, scope!, localStart, localEnd, context, state))
@@ -551,7 +539,7 @@ projectRegionStatement candidateIndex: Int, regionIndex: Int, localStart: Int, l
                             search! => previousRoot!
                         }
                 }
-            search! + 1 => search!
+            projection.nextSiblings[search! - localStart] => search!
         }
         previousRoot! => previousRoots[rootSlot]
         true => previousKnown[rootSlot]
@@ -569,7 +557,7 @@ regionPreviousStatementPending rootIndex: Int, localStart: Int, scheduled: ref [
         context.ir[member!] => memberNode
         memberNode.kind != 19 and memberNode.kind != 20
             and not (memberNode.kind == 6 and (memberNode.opcode == -207 or memberNode.opcode == -209))
-            -> if { projection.firstChildren[member! - localStart] => child! }
+            -> if { projection.firstChildren[member! - localStart + 1] => child! }
         child! >= 0 -> if { child! => member! } else {
             true => seekingSibling!
             seekingSibling! -> while {
@@ -618,11 +606,39 @@ emitRegionState regionIndex: Int, emissionOrder: [Int], context: ref emitterCont
     [Bool; ~] => ifActive!
     [Bool; ~] => ifThenReachesMerge!
     [Bool; ~] => loopActive!
+    # Child and sibling links do not change when the scheduler enters a
+    # nested region. Reset task-specific readiness before each traversal.
+    regionLocalStart -> prepareRegionStatementProjection(regionLocalEnd, context) => statementProjection
+    regionLocalEnd - regionLocalStart => regionSize
+    [Bool; ~] => statementKnown!
+    [Int; ~] => statementRoots!
+    [Bool; ~] => previousKnown!
+    [Int; ~] => previousRoots!
+    statementKnown! -> reserve(regionSize)
+    statementRoots! -> reserve(regionSize)
+    previousKnown! -> reserve(regionSize)
+    previousRoots! -> reserve(regionSize)
+    [Bool; ~] => localScheduled!
+    [Bool; ~] => localIfConditionKnown!
+    [Bool; ~] => localIfConditions!
+    localScheduled! -> reserve(regionSize)
+    localIfConditionKnown! -> reserve(regionSize)
+    localIfConditions! -> reserve(regionSize)
+    ifActive! -> reserve(regionSize)
+    ifThenReachesMerge! -> reserve(regionSize)
+    loopActive! -> reserve(regionSize)
     regionLocalStart => regionStateIndex!
     regionStateIndex! < regionLocalEnd -> while {
         ifActive! -> push(false)
         ifThenReachesMerge! -> push(false)
         loopActive! -> push(false)
+        localScheduled! -> push(false)
+        localIfConditionKnown! -> push(false)
+        localIfConditions! -> push(false)
+        statementKnown! -> push(false)
+        statementRoots! -> push(-1)
+        previousKnown! -> push(false)
+        previousRoots! -> push(-1)
         regionStateIndex! + 1 => regionStateIndex!
     }
     false => regionTerminated
@@ -638,7 +654,6 @@ emitRegionState regionIndex: Int, emissionOrder: [Int], context: ref emitterCont
             context.ir[regionTaskNode] => regionTask
             regionTask.kind == 6 and (regionTask.opcode == -207 or regionTask.opcode == -209)
                 -> if { regionTaskNode => regionCallbackOwner! }
-            regionLocalStart -> prepareRegionStatementProjection(regionLocalEnd, context) => statementProjection!
             # Root eligibility is fixed for this region task. Nested regions
             # select their own roots; candidate ancestry remains independent.
             [Int; ~] => localLogicalIfRoots!
@@ -653,14 +668,13 @@ emitRegionState regionIndex: Int, emissionOrder: [Int], context: ref emitterCont
                         -> if { localLogicalIfRoots! -> push(localIfNode.operand0) }
                     localIfRootCursor! + 1 => localIfRootCursor!
                 }
-            [Bool; ~] => localScheduled!
-            [Bool; ~] => localIfConditionKnown!
-            [Bool; ~] => localIfConditions!
             regionLocalStart => localScheduleInit!
             localScheduleInit! < regionLocalEnd -> while {
-                localScheduled! -> push(false)
-                localIfConditionKnown! -> push(false)
-                localIfConditions! -> push(false)
+                localScheduleInit! - regionLocalStart => slot
+                false => localScheduled![slot]
+                false => localIfConditionKnown![slot]
+                false => statementKnown![slot]
+                false => previousKnown![slot]
                 localScheduleInit! + 1 => localScheduleInit!
             }
             [Int; ~] => localOrder!
@@ -763,12 +777,12 @@ emitRegionState regionIndex: Int, emissionOrder: [Int], context: ref emitterCont
                                 not localIfCondition! and (localCandidate.kind != 19 or (localCandidate -> isUserBlockScope))
                                     -> if {
                                         true => localReady!
-                                        not statementProjection!.known[localCandidateIndex! - regionLocalStart]
+                                        not statementKnown![localCandidateIndex! - regionLocalStart]
                                             -> if {
-                                                localCandidateIndex! -> projectRegionStatement(regionTaskNode, regionLocalStart, regionLocalEnd, bindingBelongsViaOperand!, statementProjection!.known, statementProjection!.scopes, statementProjection!.roots, statementProjection!.previousKnown, statementProjection!.previousRoots, context, state)
+                                                localCandidateIndex! -> projectRegionStatement(regionTaskNode, regionLocalStart, regionLocalEnd, bindingBelongsViaOperand!, statementKnown!, statementRoots!, previousKnown!, previousRoots!, statementProjection, context, state)
                                             }
-                                        statementProjection!.roots[localCandidateIndex! - regionLocalStart] => localStatementRoot
-                                        statementProjection!.previousRoots[localStatementRoot - regionLocalStart] => localPreviousRoot
+                                        statementRoots![localCandidateIndex! - regionLocalStart] => localStatementRoot
+                                        previousRoots![localStatementRoot - regionLocalStart] => localPreviousRoot
                                         # A role's body still waits for its current header state.
                                         # Its source does not acquire that dynamic edge.
                                         localCandidateIndex! => eachChild!
@@ -786,7 +800,7 @@ emitRegionState regionIndex: Int, emissionOrder: [Int], context: ref emitterCont
                                                 eachOwner.parent => eachAncestor!
                                             }
                                         localPreviousRoot >= 0
-                                            and (localPreviousRoot -> regionPreviousStatementPending(regionLocalStart, localScheduled!, statementProjection!, context))
+                                            and (localPreviousRoot -> regionPreviousStatementPending(regionLocalStart, localScheduled!, statementProjection, context))
                                             -> if { false => localReady! }
                                         localCandidate.kind != 20 and localCandidate.operand0 >= 0 and (localCandidate.kind != 5 or context.ir[localCandidate.operand0].flags % 2 == 0)
                                             and not (localCandidateIndex! -> scopeOwnsInputDependency(context))
