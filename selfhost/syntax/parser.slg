@@ -363,6 +363,14 @@ public parseWithTables request: ParseRequest, tokens: ref [syntax.SyntaxToken; ~
     0 => functionChoiceBarrier!
     [Bool; ~] => failedRules!
     [Bool; ~] => validatedStrings!
+    # The furthest failure position never decreases. Keep first-seen order
+    # separately from membership. Keywords occupy negative codes, followed
+    # by the non-negative token ids, including lookahead failures.
+    tables.keywords -> len => keywordCount
+    keywordCount + grammar.tokenCount() => expectedSlotCount
+    [Int; ~] => expectedPositions!
+    expectedPositions! -> reserve(expectedSlotCount)
+    0..<expectedSlotCount -> each slot { expectedPositions! -> push(-1) }
     [Int; ~] => expectedCodes!
     [ParseEvent; ~] => events!
     0 => callDepth!
@@ -643,26 +651,15 @@ public parseWithTables request: ParseRequest, tokens: ref [syntax.SyntaxToken; ~
                         tokenIndex! => expectedAtToken!
                         0 => expectedCount!
                     }
-                    tokenIndex! == expectedAtToken! -> if {
-                        false => tokenExpectedExists!
-                        0 => tokenExpectedIndex!
-                        tokenExpectedIndex! < expectedCount! -> while {
-                            expectedCodes![tokenExpectedIndex!] == expectedKind
-                                -> if {
-                                    true => tokenExpectedExists!
-                                }
-                            tokenExpectedIndex! + 1 => tokenExpectedIndex!
-                        }
-                        not tokenExpectedExists! -> if {
+                    keywordCount + expectedKind => expectedSlot
+                    tokenIndex! == expectedAtToken! and expectedPositions![expectedSlot] != tokenIndex!
+                        -> if {
+                            tokenIndex! => expectedPositions![expectedSlot]
                             expectedCount! < (expectedCodes! -> len) -> if {
                                 expectedKind => expectedCodes![expectedCount!]
-                            }
-                            expectedCount! >= (expectedCodes! -> len) -> if {
-                                expectedCodes! -> push(expectedKind)
-                            }
+                            } else { expectedCodes! -> push(expectedKind) }
                             expectedCount! + 1 => expectedCount!
                         }
-                    }
                     0 => failedFromDepth!
                     choiceDepth! > 0 -> if { choiceCallDepths![choiceDepth! - 1] + 1 => failedFromDepth! }
                     failedFromDepth! => failedDepth!
@@ -706,26 +703,15 @@ public parseWithTables request: ParseRequest, tokens: ref [syntax.SyntaxToken; ~
                                 tokenIndex! => expectedAtToken!
                                 0 => expectedCount!
                             }
-                            tokenIndex! == expectedAtToken! -> if {
-                                false => keywordExpectedExists!
-                                0 => keywordExpectedIndex!
-                                keywordExpectedIndex! < expectedCount! -> while {
-                                    expectedCodes![keywordExpectedIndex!] == expectedKeywordCode
-                                        -> if {
-                                            true => keywordExpectedExists!
-                                        }
-                                    keywordExpectedIndex! + 1 => keywordExpectedIndex!
-                                }
-                                not keywordExpectedExists! -> if {
+                            keywordCount + expectedKeywordCode => expectedSlot
+                            tokenIndex! == expectedAtToken! and expectedPositions![expectedSlot] != tokenIndex!
+                                -> if {
+                                    tokenIndex! => expectedPositions![expectedSlot]
                                     expectedCount! < (expectedCodes! -> len) -> if {
                                         expectedKeywordCode => expectedCodes![expectedCount!]
-                                    }
-                                    expectedCount! >= (expectedCodes! -> len) -> if {
-                                        expectedCodes! -> push(expectedKeywordCode)
-                                    }
+                                    } else { expectedCodes! -> push(expectedKeywordCode) }
                                     expectedCount! + 1 => expectedCount!
                                 }
-                            }
                             0 => keywordFailedFromDepth!
                             choiceDepth! > 0 -> if { choiceCallDepths![choiceDepth! - 1] + 1 => keywordFailedFromDepth! }
                             keywordFailedFromDepth! => keywordFailedDepth!
@@ -866,26 +852,15 @@ public parseWithTables request: ParseRequest, tokens: ref [syntax.SyntaxToken; ~
                                                 tokenIndex! => expectedAtToken!
                                                 0 => expectedCount!
                                             }
-                                            tokenIndex! == expectedAtToken! -> if {
-                                                false => lookaheadExpectedExists!
-                                                0 => lookaheadExpectedIndex!
-                                                lookaheadExpectedIndex! < expectedCount! -> while {
-                                                    expectedCodes![lookaheadExpectedIndex!] == expectedKind
-                                                        -> if {
-                                                            true => lookaheadExpectedExists!
-                                                        }
-                                                    lookaheadExpectedIndex! + 1 => lookaheadExpectedIndex!
-                                                }
-                                                not lookaheadExpectedExists! -> if {
+                                            keywordCount + expectedKind => expectedSlot
+                                            tokenIndex! == expectedAtToken! and expectedPositions![expectedSlot] != tokenIndex!
+                                                -> if {
+                                                    tokenIndex! => expectedPositions![expectedSlot]
                                                     expectedCount! < (expectedCodes! -> len) -> if {
                                                         expectedKind => expectedCodes![expectedCount!]
-                                                    }
-                                                    expectedCount! >= (expectedCodes! -> len) -> if {
-                                                        expectedCodes! -> push(expectedKind)
-                                                    }
+                                                    } else { expectedCodes! -> push(expectedKind) }
                                                     expectedCount! + 1 => expectedCount!
                                                 }
-                                            }
                                             0 => lookaheadFailedFromDepth!
                                             choiceDepth! > 0 -> if { choiceCallDepths![choiceDepth! - 1] + 1 => lookaheadFailedFromDepth! }
                                             lookaheadFailedFromDepth! => lookaheadFailedDepth!
