@@ -983,6 +983,15 @@ struct BorrowedTextCallFunctionIndex {
     irIndex: OwnershipIrIndex
 }
 
+# Fold each eligible parameter into at most one return contract. The slot
+# belongs to the function and ordinal, not just the parameter's source symbol.
+struct BorrowedReturnCandidate {
+    functionIr: Int
+    parameterIr: Int
+    parameterOrdinal: Int
+    contractIndex: Int
+}
+
 struct BorrowedTextReturn {
     functionIr: Int
     sourceModule: Int
@@ -1052,6 +1061,43 @@ borrowedTextCanonicalByteArrayType types: ref [typeIds.SemanticType; ~], typeId:
 
 # An implicit return's AST is the declared result type, not an evaluation site.
 # Explicit return statements retain their existing source/evaluation boundary.
+indexBorrowedReturnCandidates typed: ref [typedIr.TypedIrNode; ~], prepared: ref semanticContext.SemanticSnapshot, types: ref [typeIds.SemanticType; ~], viewTypes: ref [Bool; ~], firstReturn: ref [Int; ~] -> [BorrowedReturnCandidate; ~] {
+    [BorrowedReturnCandidate; ~] => candidates!
+    0..<(typed -> len) -> each functionIr {
+        typed[functionIr] => function
+        function.kind == 0 and function.operand1 >= 0 and firstReturn[functionIr] >= 0
+            -> if {
+                # A scalar return cannot carry a view. Keep unresolved generic
+                # results conservative until specialization.
+                function.typeId < 0 or function.typeId >= (viewTypes -> len)
+                    or types[function.typeId].containsParameter or viewTypes[function.typeId]
+                    -> if {
+                        function.operand1 => parameterIr!
+                        0 => ordinal!
+                        parameterIr! >= 0 -> while {
+                            typed[parameterIr!] => parameter
+                            parameter -> borrowedTextParameterCarriesOrigin(prepared, types, viewTypes)
+                                -> if {
+                                    candidates! -> push(BorrowedReturnCandidate {
+                                        functionIr: functionIr
+                                        parameterIr: parameterIr!
+                                        parameterOrdinal: ordinal!
+                                        contractIndex: -1
+                                    })
+                                }
+                            parameterIr! == function.operand1 -> if {
+                                function.nextOperand => parameterIr!
+                            } else {
+                                parameter.nextOperand => parameterIr!
+                            }
+                            ordinal! + 1 => ordinal!
+                        }
+                    }
+            }
+    }
+    candidates!
+}
+
 borrowedTextReturnQueryIr typed: ref [typedIr.TypedIrNode; ~], returnIr: Int -> Int {
     returnIr >= 0 and returnIr < (typed -> len) and typed[returnIr].kind == 1
         -> if { typed[returnIr].operand0 } else { returnIr }
@@ -7922,12 +7968,14 @@ analyzeResolvedLoweredContextWithReturnSites prepared: ref semanticContext.Seman
     # Return sites are immutable during inference. Keep their original order
     # within each function while avoiding a package-wide scan per parameter.
     [Int; ~] => firstBorrowedReturnByFunction!
+    firstBorrowedReturnByFunction! -> reserve(typed -> len)
     0 => borrowedReturnFunctionSlot!
     borrowedReturnFunctionSlot! < (typed -> len) -> while {
         firstBorrowedReturnByFunction! -> push(-1)
         borrowedReturnFunctionSlot! + 1 => borrowedReturnFunctionSlot!
     }
     [Int; ~] => nextBorrowedReturnSite!
+    nextBorrowedReturnSite! -> reserve(borrowedReturnSites -> len)
     0 => borrowedReturnSiteSlot!
     borrowedReturnSiteSlot! < (borrowedReturnSites -> len)
         -> while {
@@ -7955,103 +8003,67 @@ analyzeResolvedLoweredContextWithReturnSites prepared: ref semanticContext.Seman
         }
         borrowedReturnIndex! - 1 => borrowedReturnIndex!
     }
+    typed -> indexBorrowedReturnCandidates(prepared, types, borrowedTextViewTypes!, firstBorrowedReturnByFunction!) => returnCandidates!
     [BorrowedTextReturn; ~] => borrowedReturns!
     true => borrowedReturnChanged!
     borrowedReturnChanged! -> while {
         false => borrowedReturnChanged!
-        0 => borrowedFunctionIndex!
-        borrowedFunctionIndex! < (typed -> len) -> while {
-            typed[borrowedFunctionIndex!] => borrowedFunction
-            # Reading a Text-containing input does not make a scalar result a view.
-            # Keep unresolved generic results conservative until specialization.
-            true => borrowedResultCanCarryText!
-            borrowedFunction.typeId >= 0 and borrowedFunction.typeId < (borrowedTextViewTypes! -> len)
+        0..<(returnCandidates! -> len) -> each candidateIndex {
+            returnCandidates![candidateIndex] => candidate!
+            # Origins can appear on a later pass. An existing transfer can
+            # weaken to a loan, but that loan can never change again.
+            candidate!.contractIndex < 0 or borrowedReturns![candidate!.contractIndex].transfersOwner
                 -> if {
-                    types[borrowedFunction.typeId].containsParameter
-                        -> unless {
-                            borrowedTextViewTypes![borrowedFunction.typeId] => borrowedResultCanCarryText!
+                    false => returnsSlice!
+                    true => transfersBorrowedOwner!
+                    firstBorrowedReturnByFunction![candidate!.functionIr] => borrowedReturnSearch!
+                    borrowedReturnSearch! >= 0 and transfersBorrowedOwner!
+                        -> while {
+                            borrowedReturnSites[borrowedReturnSearch!] => borrowedReturnIr
+                            typed[borrowedReturnIr] => borrowedReturn
+                            typed -> borrowedTextReturnQueryIr(borrowedReturnIr) => borrowedReturnQueryIr
+                            borrowedReturn.operand0 >= 0
+                                and (typed -> borrowedTextValueUsesOrigin(prepared, types, borrowedReturnQueryIr, borrowedStoreSites, terminatingControls, borrowedReturns!, callFunctionIndex, borrowedTextViewTypes!, borrowedReturn.operand0, candidate!.parameterIr))
+                                -> if {
+                                    true => returnsSlice!
+                                    borrowedReturns! -> returnsRetainedWholeOwner(candidate!.functionIr, candidate!.parameterIr, borrowedReturnIr)
+                                        -> unless { false => transfersBorrowedOwner! }
+                                }
+                            nextBorrowedReturnSite![borrowedReturnSearch!] => borrowedReturnSearch!
                         }
-                }
-            borrowedFunction.kind == 0 and borrowedFunction.operand1 >= 0 and borrowedResultCanCarryText!
-                -> if {
-                    borrowedFunction.operand1 => borrowedParameterIr!
-                    0 => borrowedParameterOrdinal!
-                    borrowedParameterIr! >= 0 -> while {
-                        typed[borrowedParameterIr!] => borrowedParameter
-                        false => returnsSlice!
-                        true => transfersBorrowedOwner!
-                        false => borrowedParameterCarriesOrigin!
-                        borrowedParameter -> borrowedTextParameterCarriesOrigin(prepared, types, borrowedTextViewTypes!) => borrowedParameterCarriesOrigin!
-                        borrowedParameterCarriesOrigin! -> if {
-                            firstBorrowedReturnByFunction![borrowedFunctionIndex!] => borrowedReturnSearch!
-                            borrowedReturnSearch! >= 0
-                                -> while {
-                                    borrowedReturnSites[borrowedReturnSearch!] => borrowedReturnIr
-                                    typed[borrowedReturnIr] => borrowedReturn
-                                    (borrowedReturn.kind == 1 and borrowedReturn.parent == borrowedFunctionIndex!) or (borrowedReturn.kind == 23 and ((typed -> borrowedTextFunctionIr(borrowedReturnIr)) == borrowedFunctionIndex!))
-                                        -> if {
-                                            typed -> borrowedTextReturnQueryIr(borrowedReturnIr) => borrowedReturnQueryIr
-                                            borrowedReturn.operand0 >= 0
-                                                and (typed -> borrowedTextValueUsesOrigin(prepared, types, borrowedReturnQueryIr, borrowedStoreSites, terminatingControls, borrowedReturns!, callFunctionIndex, borrowedTextViewTypes!, borrowedReturn.operand0, borrowedParameterIr!))
-                                                -> if {
-                                                    true => returnsSlice!
-                                                    borrowedReturns! -> returnsRetainedWholeOwner(borrowedFunctionIndex!, borrowedParameterIr!, borrowedReturnIr)
-                                                        -> unless { false => transfersBorrowedOwner! }
-                                                }
-                                        }
-                                    nextBorrowedReturnSite![borrowedReturnSearch!] => borrowedReturnSearch!
-                                }
-                            returnsSlice! -> if {
-                                false => recordedOrigin!
-                                0 => recordedOriginIndex!
-                                recordedOriginIndex! < (borrowedReturns! -> len)
-                                    -> while {
-                                        borrowedReturns![recordedOriginIndex!] => recordedOrigin
-                                        recordedOrigin.functionIr == borrowedFunctionIndex!
-                                            and recordedOrigin.parameterOrdinal == borrowedParameterOrdinal!
-                                            -> if {
-                                                true => recordedOrigin!
-                                                recordedOrigin.transfersOwner and not transfersBorrowedOwner!
-                                                    -> if {
-                                                        recordedOrigin => weakenedTransfer!
-                                                        false => weakenedTransfer!.transfersOwner
-                                                        weakenedTransfer! => borrowedReturns![recordedOriginIndex!]
-                                                        true => borrowedReturnChanged!
-                                                    }
-                                            }
-                                        recordedOriginIndex! + 1 => recordedOriginIndex!
-                                    }
-                                not recordedOrigin! -> if {
-                                    types -> typeIds.materializedReadTypeId(borrowedParameter.typeId) => parameterValueTypeId
-                                    parameterValueTypeId < 0 or parameterValueTypeId >= (types -> len) => unavailableParameterType
-                                    borrowedReturns! -> push(BorrowedTextReturn {
-                                        functionIr: borrowedFunctionIndex!
-                                        sourceModule: borrowedFunction.sourceModule
-                                        functionSymbol: borrowedFunction.symbol
-                                        parameterOrdinal: borrowedParameterOrdinal!
-                                        transfersOwner: transfersBorrowedOwner!
-                                        concreteParameter: (prepared -> semanticTypeIsSourceText(types, parameterValueTypeId))
-                                            or (not unavailableParameterType and types[parameterValueTypeId].kind == 1
-                                            and types[parameterValueTypeId].origin == 1 and types[parameterValueTypeId].symbol == 15)
-                                            or (unavailableParameterType and borrowedParameter.typeOrigin == 1
-                                            and (borrowedParameter.typeSymbol == 15 or borrowedParameter.typeSymbol == 24))
-                                            or (types -> borrowedTextCanonicalByteArrayType(borrowedParameter.typeId))
-                                            or (borrowedParameter.flags % 2 != 1 and (prepared -> semanticTypeContainsByteStorage(types, borrowedParameter.typeId)))
-                                    })
-                                    true => borrowedReturnChanged!
-                                }
+                    returnsSlice! -> if {
+                        candidate!.contractIndex < 0 -> if {
+                            typed[candidate!.functionIr] => borrowedFunction
+                            typed[candidate!.parameterIr] => borrowedParameter
+                            borrowedReturns! -> len => candidate!.contractIndex
+                            candidate! => returnCandidates![candidateIndex]
+                            types -> typeIds.materializedReadTypeId(borrowedParameter.typeId) => parameterValueTypeId
+                            parameterValueTypeId < 0 or parameterValueTypeId >= (types -> len) => unavailableParameterType
+                            borrowedReturns! -> push(BorrowedTextReturn {
+                                functionIr: candidate!.functionIr
+                                sourceModule: borrowedFunction.sourceModule
+                                functionSymbol: borrowedFunction.symbol
+                                parameterOrdinal: candidate!.parameterOrdinal
+                                transfersOwner: transfersBorrowedOwner!
+                                concreteParameter: (prepared -> semanticTypeIsSourceText(types, parameterValueTypeId))
+                                    or (not unavailableParameterType and types[parameterValueTypeId].kind == 1
+                                    and types[parameterValueTypeId].origin == 1 and types[parameterValueTypeId].symbol == 15)
+                                    or (unavailableParameterType and borrowedParameter.typeOrigin == 1
+                                    and (borrowedParameter.typeSymbol == 15 or borrowedParameter.typeSymbol == 24))
+                                    or (types -> borrowedTextCanonicalByteArrayType(borrowedParameter.typeId))
+                                    or (borrowedParameter.flags % 2 != 1 and (prepared -> semanticTypeContainsByteStorage(types, borrowedParameter.typeId)))
+                            })
+                            true => borrowedReturnChanged!
+                        } else {
+                            not transfersBorrowedOwner! -> if {
+                                borrowedReturns![candidate!.contractIndex] => weakenedTransfer!
+                                false => weakenedTransfer!.transfersOwner
+                                weakenedTransfer! => borrowedReturns![candidate!.contractIndex]
+                                true => borrowedReturnChanged!
                             }
                         }
-                        borrowedParameterIr! == borrowedFunction.operand1
-                            -> if {
-                                borrowedFunction.nextOperand => borrowedParameterIr!
-                            } else {
-                                borrowedParameter.nextOperand => borrowedParameterIr!
-                            }
-                        borrowedParameterOrdinal! + 1 => borrowedParameterOrdinal!
                     }
                 }
-            borrowedFunctionIndex! + 1 => borrowedFunctionIndex!
         }
     }
 
@@ -8064,6 +8076,11 @@ analyzeResolvedLoweredContextWithReturnSites prepared: ref semanticContext.Seman
     [Int; ~] => nextLocalOwnerInSource!
     [Int; ~] => firstBlockOwnerByParent!
     [Int; ~] => nextBlockOwnerByParent!
+    firstLocalOwnerByFunction! -> reserve(typed -> len)
+    nextLocalOwnerInFunction! -> reserve(typed -> len)
+    nextLocalOwnerInSource! -> reserve(typed -> len)
+    firstBlockOwnerByParent! -> reserve(typed -> len)
+    nextBlockOwnerByParent! -> reserve(typed -> len)
     0 => localOwnerSlot!
     localOwnerSlot! < (typed -> len) -> while {
         firstLocalOwnerByFunction! -> push(-1)
@@ -8151,12 +8168,11 @@ analyzeResolvedLoweredContextWithReturnSites prepared: ref semanticContext.Seman
     [Int; ~] => localEscapeFunctionIrs!
     # Reject return views retaining a local Arena or mapped SourceText. Parameter
     # owners remain outside the function and are not local escape candidates.
-    0 => borrowedEscapeReturn!
-    borrowedEscapeReturn! < (typed -> len) -> while {
-        typed[borrowedEscapeReturn!] => escapedReturn
-        (escapedReturn.kind == 1 or escapedReturn.kind == 23) and escapedReturn.operand0 >= 0
+    borrowedReturnSites -> each borrowedEscapeReturn {
+        typed[borrowedEscapeReturn] => escapedReturn
+        escapedReturn.operand0 >= 0
             -> if {
-                typed -> borrowedTextFunctionIr(borrowedEscapeReturn!) => escapeFunction
+                typed -> borrowedTextFunctionIr(borrowedEscapeReturn) => escapeFunction
                 escapeFunction >= 0 and typed[escapeFunction].typeId >= 0
                     and typed[escapeFunction].typeId < (borrowedTextViewTypes! -> len)
                     and borrowedTextViewTypes![typed[escapeFunction].typeId]
@@ -8170,12 +8186,11 @@ analyzeResolvedLoweredContextWithReturnSites prepared: ref semanticContext.Seman
                                 outerParameter and localOwner.flags % 2 == 1 => movesOwner
                                 movesOwner and (prepared -> semanticTypeContainsOwnedStorageCached(types, fields, ownedStorageByType!, localOwner.typeId)) => ownsStorage
                                 (localOwner.kind == 17 or localOwner.kind == 29 or localOwner.kind == 10)
-                                    and ((typed -> borrowedTextFunctionIr(escapeOwner!)) == escapeFunction)
                                     and borrowedTextReturnPolicy.requiresOriginCheck(outerParameter, movesOwner, ownsStorage)
                                     and (localOwner.kind != 10 or (not (escapedReturn.operand0 -> retainedAggregateReturn(escapeOwner!))
-                                    and not (borrowedReturns! -> returnsRetainedWholeOwner(escapeFunction, escapeOwner!, borrowedEscapeReturn!))))
+                                    and not (borrowedReturns! -> returnsRetainedWholeOwner(escapeFunction, escapeOwner!, borrowedEscapeReturn))))
                                     -> if {
-                                        typed -> borrowedTextReturnQueryIr(borrowedEscapeReturn!) => escapeQueryIr
+                                        typed -> borrowedTextReturnQueryIr(borrowedEscapeReturn) => escapeQueryIr
                                         typed -> borrowedTextReturnOriginFact(prepared, types, escapeQueryIr, borrowedStoreSites, terminatingControls, borrowedReturns!, callFunctionIndex, borrowedTextViewTypes!, escapedReturn.operand0, escapeOwner!) => escapeOrigin
                                         escapeOrigin.status == 2 and escapeOrigin.usesOrigin
                                             -> if {
@@ -8183,7 +8198,7 @@ analyzeResolvedLoweredContextWithReturnSites prepared: ref semanticContext.Seman
                                                 prepared.package.ranges[escapedReturn.sourceModule] => escapeRange
                                                 prepared.package.nodes[escapeRange.astStart + escapedValue.astNode] => escapeAst
                                                 localEscapeFunctionIrs! -> push(escapeFunction)
-                                                diagnostics! -> appendBodyDiagnostic(borrowedEscapeReturn!, OwnershipDiagnostic {
+                                                diagnostics! -> appendBodyDiagnostic(borrowedEscapeReturn, OwnershipDiagnostic {
                                                     code: borrowedTextReturnEscapeCode()
                                                     sourceModule: escapedReturn.sourceModule
                                                     functionSymbol: typed[escapeFunction].symbol
@@ -8204,7 +8219,6 @@ analyzeResolvedLoweredContextWithReturnSites prepared: ref semanticContext.Seman
                             }
                     }
             }
-        borrowedEscapeReturn! + 1 => borrowedEscapeReturn!
     }
 
     # A missing contract is not a proven empty origin. C# checks this only
