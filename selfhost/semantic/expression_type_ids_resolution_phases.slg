@@ -199,9 +199,8 @@ specializeBlockContractTypeId prepared: ref semanticContext.SemanticSnapshot, ty
     -1
 }
 
-resolveUserBlockContracts prepared: ref semanticContext.SemanticSnapshot, types: mut [typeIds.SemanticType; ~], references: ref [typeIds.TypeReference; ~], referenceIndexByTypeAst: ref [Int; ~], expressions: ref [ExpressionTypeId; ~], expressionIndexByAst: ref [Int; ~], argumentBindings: ref [semanticContext.CallArgumentBinding; ~], callbackArgumentIndex: ref CallArgumentBindingIndex -> [ResolvedUserBlockContract; ~] {
+resolveUserBlockContracts prepared: ref semanticContext.SemanticSnapshot, types: mut [typeIds.SemanticType; ~], references: ref [typeIds.TypeReference; ~], referenceIndexByTypeAst: ref [Int; ~], expressions: ref [ExpressionTypeId; ~], expressionIndexByAst: ref [Int; ~], argumentBindings: ref [semanticContext.CallArgumentBinding; ~], callbackArgumentIndex: ref CallArgumentBindingIndex, roots: ref [Int; ~] -> [ResolvedUserBlockContract; ~] {
     [ResolvedUserBlockContract; ~] => contracts!
-    prepared.package -> indexUserBlockResultRoots => roots
     prepared.calls -> each call {
         call.status == 0 and call.targetSourceModule >= 0
             -> if {
@@ -2296,6 +2295,9 @@ public indexContextualRecords package: ref analysis.PackageAnalysis -> Contextua
     [Int; ~] => lastChild!
     [Int; ~] => nextChild!
     [ContextualRecordAst; ~] => records!
+    firstChild! -> reserve(package.nodes -> len)
+    lastChild! -> reserve(package.nodes -> len)
+    nextChild! -> reserve(package.nodes -> len)
     package.nodes -> each node {
         firstChild! -> push(-1)
         lastChild! -> push(-1)
@@ -2979,6 +2981,21 @@ registerArrayBackingFacts prepared: ref semanticContext.SemanticSnapshot, types:
 resolveCompositeLiteralTypes prepared: ref semanticContext.SemanticSnapshot, types: mut [typeIds.SemanticType; ~], expressions: mut [ExpressionTypeId; ~], expressionIndexByAst: mut [Int; ~] -> Unit {
     # Build recursive IDs for composite literals bottom-up. This makes literal
     # arguments available to the same generic unifier as annotated names.
+    # Only product, array and dictionary literals can consume child facts.
+    # Their slots are fixed, but each round must derive fresh facts in AST order.
+    [Int; ~] => literalSlotByAst!
+    literalSlotByAst! -> reserve(prepared.package.nodes -> len)
+    0 => literalCount!
+    prepared.package.nodes -> each node {
+        node.kind == 23 or node.kind == 37 or node.kind == 38
+            -> if {
+                literalSlotByAst! -> push(literalCount!)
+                literalCount! + 1 => literalCount!
+            } else {
+                literalSlotByAst! -> push(-1)
+            }
+    }
+    literalCount! == 0 -> if { return }
     true => compositeChanged!
     compositeChanged! -> while {
         false => compositeChanged!
@@ -2987,16 +3004,18 @@ resolveCompositeLiteralTypes prepared: ref semanticContext.SemanticSnapshot, typ
         [Int; ~] => compositeSecondChildType!
         [Int; ~] => compositeChildCount!
         [Bool; ~] => compositeHomogeneous!
-        0 => compositeSeed!
-        compositeSeed! < (prepared.package.nodes -> len)
-            -> while {
-                compositeChildDistance! -> push(1000000)
-                compositeFirstChildType! -> push(-1)
-                compositeSecondChildType! -> push(-1)
-                compositeChildCount! -> push(0)
-                compositeHomogeneous! -> push(true)
-                compositeSeed! + 1 => compositeSeed!
-            }
+        compositeChildDistance! -> reserve(literalCount!)
+        compositeFirstChildType! -> reserve(literalCount!)
+        compositeSecondChildType! -> reserve(literalCount!)
+        compositeChildCount! -> reserve(literalCount!)
+        compositeHomogeneous! -> reserve(literalCount!)
+        0..<literalCount! -> each slot {
+            compositeChildDistance! -> push(1000000)
+            compositeFirstChildType! -> push(-1)
+            compositeSecondChildType! -> push(-1)
+            compositeChildCount! -> push(0)
+            compositeHomogeneous! -> push(true)
+        }
         # Canonical AST order owns element order. Literal facts are inserted
         # before resolved names, so arena append order is not source order.
         0 => childCandidateAst!
@@ -3015,42 +3034,43 @@ resolveCompositeLiteralTypes prepared: ref semanticContext.SemanticSnapshot, typ
                         childAncestorNode.kind == 37 -> if {
                             types -> typeIds.materializedReadTypeId(childCandidate.typeId) => childValueTypeId!
                         }
-                        (childAncestorNode.kind == 23 or childAncestorNode.kind == 37 or childAncestorNode.kind == 38) and expressionIndexByAst[childAncestorGlobal] < 0
+                        literalSlotByAst![childAncestorGlobal] => childSlot
+                        childSlot >= 0 and expressionIndexByAst[childAncestorGlobal] < 0
                             -> if {
-                                childDistance! < compositeChildDistance![childAncestorGlobal]
+                                childDistance! < compositeChildDistance![childSlot]
                                     -> if {
-                                        childDistance! => compositeChildDistance![childAncestorGlobal]
-                                        -1 => compositeFirstChildType![childAncestorGlobal]
-                                        -1 => compositeSecondChildType![childAncestorGlobal]
-                                        0 => compositeChildCount![childAncestorGlobal]
-                                        true => compositeHomogeneous![childAncestorGlobal]
+                                        childDistance! => compositeChildDistance![childSlot]
+                                        -1 => compositeFirstChildType![childSlot]
+                                        -1 => compositeSecondChildType![childSlot]
+                                        0 => compositeChildCount![childSlot]
+                                        true => compositeHomogeneous![childSlot]
                                     }
-                                childDistance! == compositeChildDistance![childAncestorGlobal]
+                                childDistance! == compositeChildDistance![childSlot]
                                     -> if {
-                                        compositeChildCount![childAncestorGlobal] => childPosition
+                                        compositeChildCount![childSlot] => childPosition
                                         childAncestorNode.kind == 38 -> if {
                                             childPosition % 2 == 0 -> if {
-                                                compositeFirstChildType![childAncestorGlobal] < 0
-                                                    -> if { childValueTypeId! => compositeFirstChildType![childAncestorGlobal] } else {
-                                                        childValueTypeId! != compositeFirstChildType![childAncestorGlobal]
-                                                            -> if { false => compositeHomogeneous![childAncestorGlobal] }
+                                                compositeFirstChildType![childSlot] < 0
+                                                    -> if { childValueTypeId! => compositeFirstChildType![childSlot] } else {
+                                                        childValueTypeId! != compositeFirstChildType![childSlot]
+                                                            -> if { false => compositeHomogeneous![childSlot] }
                                                     }
                                             } else {
-                                                compositeSecondChildType![childAncestorGlobal] < 0
-                                                    -> if { childValueTypeId! => compositeSecondChildType![childAncestorGlobal] } else {
-                                                        childValueTypeId! != compositeSecondChildType![childAncestorGlobal]
-                                                            -> if { false => compositeHomogeneous![childAncestorGlobal] }
+                                                compositeSecondChildType![childSlot] < 0
+                                                    -> if { childValueTypeId! => compositeSecondChildType![childSlot] } else {
+                                                        childValueTypeId! != compositeSecondChildType![childSlot]
+                                                            -> if { false => compositeHomogeneous![childSlot] }
                                                     }
                                             }
                                         } else {
-                                            compositeFirstChildType![childAncestorGlobal] < 0
-                                                -> if { childValueTypeId! => compositeFirstChildType![childAncestorGlobal] } else {
-                                                    childValueTypeId! != compositeFirstChildType![childAncestorGlobal]
+                                            compositeFirstChildType![childSlot] < 0
+                                                -> if { childValueTypeId! => compositeFirstChildType![childSlot] } else {
+                                                    childValueTypeId! != compositeFirstChildType![childSlot]
                                                         -> if {
                                                             false => contextualNumericArrayElement!
                                                             false => deferredGenericArrayElement!
                                                             childAncestorNode.kind == 37 -> if {
-                                                                types[compositeFirstChildType![childAncestorGlobal]] => contextualArrayElementType
+                                                                types[compositeFirstChildType![childSlot]] => contextualArrayElementType
                                                                 # Retain a generic storage owner until specialization.
                                                                 # Every operand keeps its own type; concrete admission
                                                                 # must still validate the specialized element contract.
@@ -3070,17 +3090,17 @@ resolveCompositeLiteralTypes prepared: ref semanticContext.SemanticSnapshot, typ
                                                             }
                                                             contextualNumericArrayElement! -> if {
                                                                 expressions[childCandidateIndex] => contextualNumericCandidate!
-                                                                compositeFirstChildType![childAncestorGlobal] => contextualNumericCandidate!.typeId
+                                                                compositeFirstChildType![childSlot] => contextualNumericCandidate!.typeId
                                                                 contextualNumericCandidate! => expressions[childCandidateIndex]
                                                             } else {
                                                                 not deferredGenericArrayElement! -> if {
-                                                                    false => compositeHomogeneous![childAncestorGlobal]
+                                                                    false => compositeHomogeneous![childSlot]
                                                                 }
                                                             }
                                                         }
                                                 }
                                         }
-                                        childPosition + 1 => compositeChildCount![childAncestorGlobal]
+                                        childPosition + 1 => compositeChildCount![childSlot]
                                     }
                             }
                         childAncestorNode.parent => childAncestor!
@@ -3099,12 +3119,13 @@ resolveCompositeLiteralTypes prepared: ref semanticContext.SemanticSnapshot, typ
                         prepared.package.nodes[compositeRange.astStart + compositeAstIndex!] => compositeNode
                         compositeRange.astStart + compositeAstIndex! => compositeGlobalAst
                         expressionIndexByAst[compositeGlobalAst] >= 0 => alreadyTyped
-                        (compositeNode.kind == 23 or compositeNode.kind == 37 or compositeNode.kind == 38) and not alreadyTyped
+                        literalSlotByAst![compositeGlobalAst] => literalSlot
+                        literalSlot >= 0 and not alreadyTyped
                             -> if {
-                                compositeFirstChildType![compositeGlobalAst] => firstChildType!
-                                compositeSecondChildType![compositeGlobalAst] => secondChildType
-                                compositeChildCount![compositeGlobalAst] => childPosition
-                                compositeHomogeneous![compositeGlobalAst] => homogeneousComposite
+                                compositeFirstChildType![literalSlot] => firstChildType!
+                                compositeSecondChildType![literalSlot] => secondChildType
+                                compositeChildCount![literalSlot] => childPosition
+                                compositeHomogeneous![literalSlot] => homogeneousComposite
                                 false => dynamicArray!
                                 false => boundedComposite!
                                 -1 => boundedCompositeCapacity!
@@ -4200,13 +4221,12 @@ resolveFileMemberTypes prepared: ref semanticContext.SemanticSnapshot, types: mu
 
 }
 
-resolveParallelRoleTypes prepared: ref semanticContext.SemanticSnapshot, types: mut [typeIds.SemanticType; ~], expressions: mut [ExpressionTypeId; ~], expressionIndexByAst: mut [Int; ~] -> Bool {
+resolveParallelRoleTypes prepared: ref semanticContext.SemanticSnapshot, types: mut [typeIds.SemanticType; ~], expressions: mut [ExpressionTypeId; ~], expressionIndexByAst: mut [Int; ~], resultRoots: ref [Int; ~] -> Bool {
     # A result-producing parallel role returns one value per source element.
     # Its result generic is selected by the block value rather than by the
     # ordinary input argument, so specialize the canonical result to [R; ~]
     # before binding and subsequent each-role propagation.
     false => changed!
-    prepared.package -> indexUserBlockResultRoots => resultRoots
     0 => parallelSourceIndex!
     parallelSourceIndex! < (prepared.package.ranges -> len)
         -> while {
