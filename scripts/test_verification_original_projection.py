@@ -7,7 +7,8 @@ import unittest
 from unittest.mock import patch
 
 from phase_original_observations import MODEL, OriginalScopeReview
-from verification_original_projection import _verify_managed_epoch, verify_original_record
+from verification_original_projection import (_socket_import_sources, _verify_managed_epoch,
+                                              _windows_link_policy_expectation, verify_original_record)
 
 
 class OriginalRecordProjection(unittest.TestCase):
@@ -77,6 +78,26 @@ class OriginalRecordProjection(unittest.TestCase):
         result = verify_original_record(review, row, set())
         self.assertEqual(result['cases'], 1)
         self.assertEqual(row['record']['path'], 'old-record.json')
+
+    def test_windows_socket_import_requires_the_whole_original_policy(self):
+        old, new = b'WSAPoll,GetAddrInfoW', b'WSAPoll,select,GetAddrInfoW'
+        digest = lambda data: hashlib.sha256(data).hexdigest().upper()
+        managed = b'policy\r\n' + old + b'\r\n'
+        generated = b'# source-sha256: ' + digest(managed.replace(b'\r\n', b'\n')).encode() + b'\n' + old
+        authority = dict(managedSource=dict(sha256=digest(managed)), generatedSlg=dict(sha256=digest(generated)))
+        updated = managed.replace(old, new)
+        module = b'# source-sha256: ' + digest(updated.replace(b'\r\n', b'\n')).encode() + b'\n' + new
+        _socket_import_sources(updated, module, authority)
+        for pair in [(managed, module), (updated, generated), (updated + new, module),
+                     (updated, module + b',other'), (updated, generated.replace(old, new)),
+                     (updated.replace(new, b'select,' + old), module)]:
+            with self.subTest(pair=pair), self.assertRaisesRegex(ValueError, 'WINDOWS_SOCKET_SOURCES'):
+                _socket_import_sources(*pair, authority)
+
+    def test_socket_import_requires_prior_process_entry_evidence(self):
+        review, _ = self.setup_review()
+        with self.assertRaisesRegex(ValueError, 'WINDOWS_LINK_POLICY'):
+            _windows_link_policy_expectation(review, {}, {}, {}, socket_review={'status': 'passed'})
 
     def test_managed_epoch_change_requires_both_execution_pins_and_current_selection(self):
         old_dll = self.file('old-compiler.dll', 'old compiler')
