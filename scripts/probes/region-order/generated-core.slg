@@ -36,16 +36,17 @@ struct CoreEmitterState { frozenFunctionEnds: [Int; ~] }
 struct NodeAncestorRequest { nodeIndex: Int, ownerIndex: Int }
 
 # These probes have no aggregate-value lookup. Reject any unplanned use.
-aggregateValueIndex wrapperIndex: Int, context: ref EmitContext, state: ref CoreEmitterState -> Int {
+aggregateValueIndex wrapperIndex: Int, context: ref EmitContext, state: ref CoreEmitterState -> Int uses Process {
     87 -> process.exit
     wrapperIndex
 }
-emitRegionOrder regionIndex: Int, emissionOrder: [Int], regionEventKinds: ref [Int; ~], regionOrder: ref [Int; ~], ifActive: mut [Bool; ~], ifThenReachesMerge: mut [Bool; ~], loopActive: mut [Bool; ~], initialRegionTerminated: Bool, context: ref EmitContext, state: ref CoreEmitterState -> Unit uses Console {
+emitRegionOrderState regionIndex: Int, emissionOrder: [Int], regionEventKinds: ref [Int; ~], regionOrder: ref [Int; ~], ifActive: mut [Bool; ~], ifThenReachesMerge: mut [Bool; ~], loopActive: mut [Bool; ~], initialRegionTerminated: Bool, context: ref EmitContext, state: ref CoreEmitterState -> Bool uses Console {
     0 => index!
     index! < (regionOrder -> len) -> while {
         "$(regionEventKinds[index!]):$(regionOrder[index!])" -> println
         index! + 1 => index!
     }
+    initialRegionTerminated
 }
 
 struct RegionStatementProjection {
@@ -57,6 +58,21 @@ struct RegionStatementProjection {
     firstChildren: [Int; ~]
     nextSiblings: [Int; ~]
 }
+
+struct UserBlockStatementOrder {
+    phase: Int
+    position: UIntSize
+}
+
+repeatOpcode: -> Int => -330
+
+dictionaryEachKeyOpcode: -> Int => -356
+
+dictionaryEachValueOpcode: -> Int => -357
+
+isDictionaryIterationOpcode opcode: Int -> Bool => opcode == dictionaryEachKeyOpcode() or opcode == dictionaryEachValueOpcode()
+
+isDirectIterationOpcode opcode: Int -> Bool => opcode == -208 or opcode == repeatOpcode() or (opcode -> isDictionaryIterationOpcode)
 
 functionEnd functionIndex: Int, context: ref EmitContext, state: ref CoreEmitterState -> Int {
     state.frozenFunctionEnds[functionIndex]
@@ -71,6 +87,40 @@ irDescendsFrom request: NodeAncestorRequest, context: ref EmitContext, state: re
     descends!
 }
 
+isUserBlockScope node: TypedIrNode -> Bool {
+    node.kind == 19 and node.opcode == -227 and node.symbol != -2
+}
+
+scopeOwnsInputDependency nodeIndex: Int, context: ref EmitContext -> Bool {
+    context.ir[nodeIndex] => node
+    not (node -> isUserBlockScope) or node.operand0 < 0
+        -> if { false -> return }
+    node.operand0 => ancestor!
+    ancestor! >= 0 -> while {
+        ancestor! == nodeIndex -> if { true -> return }
+        context.ir[ancestor!].parent => ancestor!
+    }
+    false
+}
+
+parallelCallbackOwner nodeIndex: Int, context: ref EmitContext -> Int {
+    -1 => owner!
+    nodeIndex => callbackAncestor!
+    callbackAncestor! >= 0 and owner! < 0 -> while {
+        context.ir[callbackAncestor!].parent => callbackParent
+        callbackParent >= 0 -> if {
+            context.ir[callbackParent] => callbackParentNode
+            callbackParentNode.kind == 6
+                and (callbackParentNode.opcode == -207 or callbackParentNode.opcode == -209)
+                and callbackAncestor! != callbackParentNode.operand0
+                -> if { callbackParent => owner! } else { callbackParent => callbackAncestor! }
+        } else {
+            -1 => callbackAncestor!
+        }
+    }
+    owner!
+}
+
 sourceStart node: TypedIrNode, context: ref EmitContext, state: ref CoreEmitterState -> UIntSize {
     context.nodes[context.ranges[node.sourceModule].astStart + node.astNode].start
 }
@@ -79,6 +129,21 @@ localSchedulePending nodeIndex: Int, localStart: Int, localEnd: Int, scheduled: 
     nodeIndex >= localStart
         and nodeIndex < localEnd
         and not scheduled[nodeIndex - localStart]
+}
+
+regionValueScheduleIndex valueIndex: Int, regionIndex: Int, context: ref EmitContext -> Int {
+    valueIndex => dependency!
+    valueIndex => ancestor!
+    0 => depth!
+    ancestor! >= 0 and ancestor! < (context.ir -> len)
+        and ancestor! != regionIndex and depth! < (context.ir -> len)
+        -> while {
+            context.ir[ancestor!] => owner
+            owner -> isUserBlockScope -> if { ancestor! => dependency! }
+            owner.parent => ancestor!
+            depth! + 1 => depth!
+        }
+    ancestor! == regionIndex -> if { dependency! } else { valueIndex }
 }
 
 prepareRegionStatementProjection localStart: Int, localEnd: Int, context: ref EmitContext -> RegionStatementProjection {
@@ -122,6 +187,70 @@ prepareRegionStatementProjection localStart: Int, localEnd: Int, context: ref Em
     }
 }
 
+userBlockStatementOrder rootIndex: Int, scopeIndex: Int, localStart: Int, localEnd: Int, context: ref EmitContext, state: ref CoreEmitterState -> UserBlockStatementOrder {
+    context.ir[rootIndex] => root
+    root -> sourceStart(context, state) => position!
+    2 => phase!
+    context.ir[scopeIndex] => scope
+    # Stream frame construction records argument/state order in its IR copies.
+    # The source invocation is appended last and owns their remaining lifetime.
+    scope.kind == 19 and scope.opcode == -227 and scope.symbol == -6
+        -> if {
+            UserBlockStatementOrder { phase: 0, position: UIntSize(rootIndex) } -> return
+        }
+    scope.kind == 19 and scope.opcode == -227 and (scope.symbol >= -1 or scope.symbol == -5)
+        -> if {
+            root.kind == 17 and root.opcode == -227
+                -> if { 1 => phase! }
+            localStart => search!
+            search! < localEnd -> while {
+                context.ir[search!] => alias
+                alias.parent == scopeIndex and alias.kind == 17
+                    and alias.opcode == -227 and alias.operand0 == rootIndex
+                    -> if {
+                        0 => phase!
+                        alias -> sourceStart(context, state) => position!
+                    }
+                search! + 1 => search!
+            }
+        }
+    # A stream emission retains its input value dependency when it becomes
+    # a continuation scope. Evaluate that subtree before downstream effects.
+    scope.kind == 19 and scope.opcode == -227 and scope.symbol == -5
+        -> if {
+            scope.operand0 => input!
+            input! >= 0 and input! != scopeIndex -> while {
+                input! == rootIndex -> if { 0 => phase! }
+                context.ir[input!].parent => input!
+            }
+        }
+    UserBlockStatementOrder { phase: phase!, position: position! }
+}
+
+regionStatementPrecedes candidateIndex: Int, rootIndex: Int, scopeIndex: Int, localStart: Int, localEnd: Int, context: ref EmitContext, state: ref CoreEmitterState -> Bool {
+    context.ir[candidateIndex] => candidate
+    candidate.kind == 19 and candidate.opcode == -227 and candidate.symbol == -2
+        -> if { false -> return }
+    candidateIndex -> userBlockStatementOrder(scopeIndex, localStart, localEnd, context, state) => candidateOrder
+    rootIndex -> userBlockStatementOrder(scopeIndex, localStart, localEnd, context, state) => rootOrder
+    candidateOrder.phase < rootOrder.phase
+        or (candidateOrder.phase == rootOrder.phase and candidateOrder.position < rootOrder.position)
+}
+
+regionStatementConsumes laterIndex: Int, earlierIndex: Int, context: ref EmitContext -> Bool {
+    context.ir[laterIndex] => later
+    later.operand1 == earlierIndex -> if { true -> return }
+    later.operand0 => input!
+    0 => depth!
+    input! >= 0 and depth! < 4 -> while {
+        input! == earlierIndex -> if { true -> return }
+        context.ir[input!] => inputNode
+        inputNode.kind == 5 or inputNode.kind == 17 -> if { inputNode.operand0 => input! } else { -1 => input! }
+        depth! + 1 => depth!
+    }
+    false
+}
+
 projectRegionStatement candidateIndex: Int, regionIndex: Int, localStart: Int, localEnd: Int, bindingViaOperand: Bool, known: mut [Bool; ~], scopes: mut [Int; ~], roots: mut [Int; ~], previousKnown: mut [Bool; ~], previousRoots: mut [Int; ~], context: ref EmitContext, state: ref CoreEmitterState -> Unit {
     regionIndex => scope!
     candidateIndex => child!
@@ -129,7 +258,7 @@ projectRegionStatement candidateIndex: Int, regionIndex: Int, localStart: Int, l
     ancestor! >= localStart and ancestor! < localEnd and ancestor! != regionIndex
         -> while {
             context.ir[ancestor!] => owner
-            owner.kind == 6 and owner.opcode == -208 and child! != owner.operand0 and scope! == regionIndex
+            owner.kind == 6 and (owner.opcode -> isDirectIterationOpcode) and child! != owner.operand0 and scope! == regionIndex
                 -> if { ancestor! => scope! }
             ancestor! => child!
             owner.parent => ancestor!
@@ -151,18 +280,18 @@ projectRegionStatement candidateIndex: Int, regionIndex: Int, localStart: Int, l
     root! - localStart => rootSlot
     not previousKnown[rootSlot] -> if {
         -1 => previousRoot!
-        UIntSize(0) => previousStart!
-        context.ir[root!] -> sourceStart(context, state) => rootStart
         localStart => search!
         search! < localEnd -> while {
             context.ir[search!] => rootCandidate
-            rootCandidate.parent == scope! and (rootCandidate -> sourceStart(context, state)) < rootStart
+            rootCandidate.parent == scope!
+                and (search! -> regionStatementPrecedes(root!, scope!, localStart, localEnd, context, state))
                 -> if {
-                    rootCandidate -> sourceStart(context, state) => candidateStart
-                    previousRoot! < 0 or candidateStart > previousStart!
+                    previousRoot! < 0
+                        or (previousRoot! -> regionStatementPrecedes(search!, scope!, localStart, localEnd, context, state))
+                        or (not (search! -> regionStatementPrecedes(previousRoot!, scope!, localStart, localEnd, context, state))
+                        and (search! -> regionStatementConsumes(previousRoot!, context)))
                         -> if {
                             search! => previousRoot!
-                            candidateStart => previousStart!
                         }
                 }
             search! + 1 => search!
@@ -178,7 +307,9 @@ regionPreviousStatementPending rootIndex: Int, localStart: Int, scheduled: ref [
     searching! -> while {
         not scheduled[member! - localStart] -> if { true -> return }
         -1 => child!
-        context.ir[member!].kind != 19 and context.ir[member!].kind != 20
+        context.ir[member!] => memberNode
+        memberNode.kind != 19 and memberNode.kind != 20
+            and not (memberNode.kind == 6 and (memberNode.opcode == -207 or memberNode.opcode == -209))
             -> if { projection.firstChildren[member! - localStart] => child! }
         child! >= 0 -> if { child! => member! } else {
             true => seekingSibling!
@@ -199,14 +330,28 @@ regionPreviousStatementPending rootIndex: Int, localStart: Int, scheduled: ref [
     false
 }
 
-emitRegion regionIndex: Int, emissionOrder: [Int], context: ref EmitContext, state: ref CoreEmitterState -> Unit uses Console {
+emitRegion regionIndex: Int, emissionOrder: [Int], context: ref EmitContext, state: ref CoreEmitterState -> Unit uses Console, Process {
+    regionIndex -> emitRegionState(emissionOrder, context, state) => terminated
+}
+
+emitRegionState regionIndex: Int, emissionOrder: [Int], context: ref EmitContext, state: ref CoreEmitterState -> Bool uses Console, Process {
     context.pointerBitWidth / 8 => regionPointerAlignment
     context.ir[regionIndex] => region
     region.parent => ownerIndex!
+    region.kind == 0 or region.kind == 11 -> if { regionIndex => ownerIndex! }
     ownerIndex! >= 0 and context.ir[ownerIndex!].kind != 0 and context.ir[ownerIndex!].kind != 11
         -> while { context.ir[ownerIndex!].parent => ownerIndex! }
     ownerIndex! + 1 => regionLocalStart
     ownerIndex! -> functionEnd(context, state) => regionLocalEnd
+    # Region tasks share frozen IR. Select condition candidates once instead of
+    # scanning every function node for every expression's condition ownership.
+    [Int; ~] => regionIfIndices!
+    regionLocalStart => regionIfIndex!
+    regionIfIndex! < regionLocalEnd -> while {
+        context.ir[regionIfIndex!].kind == 18
+            -> if { regionIfIndices! -> push(regionIfIndex!) }
+        regionIfIndex! + 1 => regionIfIndex!
+    }
     [Int; ~] => regionEventKinds!
     [Int; ~] => regionOrder!
     [Int; ~] => regionTaskKinds!
@@ -230,7 +375,25 @@ emitRegion regionIndex: Int, emissionOrder: [Int], context: ref EmitContext, sta
         regionTaskKinds![regionTaskSize!] => regionTaskKind
         regionTaskNodes![regionTaskSize!] => regionTaskNode
         regionTaskKind == 0 -> if {
+            regionTaskNode -> parallelCallbackOwner(context) => regionCallbackOwner!
+            context.ir[regionTaskNode] => regionTask
+            regionTask.kind == 6 and (regionTask.opcode == -207 or regionTask.opcode == -209)
+                -> if { regionTaskNode => regionCallbackOwner! }
             regionLocalStart -> prepareRegionStatementProjection(regionLocalEnd, context) => statementProjection!
+            # Root eligibility is fixed for this region task. Nested regions
+            # select their own roots; candidate ancestry remains independent.
+            [Int; ~] => localLogicalIfRoots!
+            0 => localIfRootCursor!
+            localIfRootCursor! < (regionIfIndices! -> len)
+                -> while {
+                    regionIfIndices![localIfRootCursor!] => localIfIndex
+                    context.ir[localIfIndex] => localIfNode
+                    NodeAncestorRequest { nodeIndex: localIfIndex, ownerIndex: regionTaskNode } -> irDescendsFrom(context, state) => localIfBelongsToRegion
+                    context.ir[localIfNode.operand0] => localIfRoot
+                    localIfBelongsToRegion and (localIfRoot.kind == 8 and (localIfRoot.opcode == -25 or localIfRoot.opcode == -24) or (localIfRoot.kind == 7 and localIfRoot.opcode == -26))
+                        -> if { localLogicalIfRoots! -> push(localIfNode.operand0) }
+                    localIfRootCursor! + 1 => localIfRootCursor!
+                }
             [Bool; ~] => localScheduled!
             [Bool; ~] => localIfConditionKnown!
             [Bool; ~] => localIfConditions!
@@ -275,6 +438,27 @@ emitRegion regionIndex: Int, emissionOrder: [Int], context: ref EmitContext, sta
                                             }
                                         }
                                 }
+                            # Parallel evaluates its source before entering the callback.
+                            # A callback region rooted at the call owns only its body.
+                            belongsToLocalRegion! and context.ir[regionTaskNode].kind == 6
+                                and (context.ir[regionTaskNode].opcode == -207 or context.ir[regionTaskNode].opcode == -209)
+                                and context.ir[regionTaskNode].operand0 >= 0
+                                -> if {
+                                    context.ir[regionTaskNode].operand0 => parallelSourceRoot
+                                    NodeAncestorRequest { nodeIndex: localCandidateIndex!, ownerIndex: parallelSourceRoot } -> irDescendsFrom(context, state) => belongsToParallelSource
+                                    localCandidateIndex! == parallelSourceRoot or belongsToParallelSource
+                                        -> if {
+                                            false => belongsToLocalRegion!
+                                            true => localScheduled![localCandidateIndex! - regionLocalStart]
+                                            true => localProgress!
+                                        }
+                                }
+                            belongsToLocalRegion!
+                                and (localCandidateIndex! -> parallelCallbackOwner(context)) != regionCallbackOwner!
+                                -> if {
+                                    false => belongsToLocalRegion!
+                                    true => belongsToNestedRegion!
+                                }
                             belongsToLocalRegion! -> if {
                                 false => localIfCondition!
                                 # Condition ownership depends only on frozen IR and this
@@ -284,26 +468,15 @@ emitRegion regionIndex: Int, emissionOrder: [Int], context: ref EmitContext, sta
                                     -> if {
                                         localIfConditions![localCandidateIndex! - regionLocalStart] => localIfCondition!
                                     } else {
-                                        regionLocalStart => localIfSearch!
-                                        localIfSearch! < regionLocalEnd -> while {
-                                            context.ir[localIfSearch!] => localIfCandidate
-                                            localIfCandidate.kind == 18 -> if {
-                                                # A nested branch owns its own expression emission.
-                                                # Outer short-circuit conditions cannot suppress that region.
-                                                NodeAncestorRequest { nodeIndex: localIfSearch!, ownerIndex: regionTaskNode } -> irDescendsFrom(context, state) => localIfBelongsToRegion
-                                                context.ir[localIfCandidate.operand0] => localIfRoot
-                                                localIfBelongsToRegion and (localIfRoot.kind == 8 and (localIfRoot.opcode == -25 or localIfRoot.opcode == -24) or (localIfRoot.kind == 7 and localIfRoot.opcode == -26))
-                                                    -> if {
-                                                        NodeAncestorRequest { nodeIndex: localCandidateIndex!, ownerIndex: localIfCandidate.operand0 } => localIfAncestorRequest
-                                                        localIfAncestorRequest -> irDescendsFrom(context, state) => localIfDescends
-                                                        localCandidateIndex! == localIfCandidate.operand0 or localIfDescends
-                                                            -> if {
-                                                                true => localIfCondition!
-                                                            }
-                                                    }
+                                        0 => localIfCursor!
+                                        localIfCursor! < (localLogicalIfRoots! -> len)
+                                            -> while {
+                                                localLogicalIfRoots![localIfCursor!] => localIfRootIndex
+                                                NodeAncestorRequest { nodeIndex: localCandidateIndex!, ownerIndex: localIfRootIndex } -> irDescendsFrom(context, state) => localIfDescends
+                                                localCandidateIndex! == localIfRootIndex or localIfDescends
+                                                    -> if { true => localIfCondition! }
+                                                localIfCursor! + 1 => localIfCursor!
                                             }
-                                            localIfSearch! + 1 => localIfSearch!
-                                        }
                                         localIfCondition! => localIfConditions![localCandidateIndex! - regionLocalStart]
                                         true => localIfConditionKnown![localCandidateIndex! - regionLocalStart]
                                     }
@@ -323,12 +496,12 @@ emitRegion regionIndex: Int, emissionOrder: [Int], context: ref EmitContext, sta
                                     true => localScheduled![localCandidateIndex! - regionLocalStart]
                                     true => localProgress!
                                 }
-                                not localIfCondition! and localCandidate.kind == 19
+                                not localIfCondition! and localCandidate.kind == 19 and not (localCandidate -> isUserBlockScope)
                                     -> if {
                                         true => localScheduled![localCandidateIndex! - regionLocalStart]
                                         true => localProgress!
                                     }
-                                not localIfCondition! and localCandidate.kind != 19
+                                not localIfCondition! and (localCandidate.kind != 19 or (localCandidate -> isUserBlockScope))
                                     -> if {
                                         true => localReady!
                                         not statementProjection!.known[localCandidateIndex! - regionLocalStart]
@@ -346,7 +519,7 @@ emitRegion regionIndex: Int, emissionOrder: [Int], context: ref EmitContext, sta
                                             and eachAncestor! != regionTaskNode
                                             -> while {
                                                 context.ir[eachAncestor!] => eachOwner
-                                                eachOwner.kind == 6 and eachOwner.opcode == -208
+                                                eachOwner.kind == 6 and (eachOwner.opcode -> isDirectIterationOpcode)
                                                     and eachChild! != eachOwner.operand0
                                                     and not localScheduled![eachAncestor! - regionLocalStart]
                                                     -> if { false => localReady! }
@@ -357,6 +530,7 @@ emitRegion regionIndex: Int, emissionOrder: [Int], context: ref EmitContext, sta
                                             and (localPreviousRoot -> regionPreviousStatementPending(regionLocalStart, localScheduled!, statementProjection!, context))
                                             -> if { false => localReady! }
                                         localCandidate.kind != 20 and localCandidate.operand0 >= 0 and (localCandidate.kind != 5 or context.ir[localCandidate.operand0].flags % 2 == 0)
+                                            and not (localCandidateIndex! -> scopeOwnsInputDependency(context))
                                             -> if {
                                                 context.ir[localCandidate.operand0].parent => localOperandAncestor!
                                                 false => localOperandBelongs!
@@ -378,7 +552,7 @@ emitRegion regionIndex: Int, emissionOrder: [Int], context: ref EmitContext, sta
                                             and localCandidate.operand0 >= regionLocalStart
                                             and localCandidate.operand0 < regionLocalEnd
                                             -> if {
-                                                localCandidate.operand0 -> aggregateValueIndex(context, state) => localAssignmentValue
+                                                localCandidate.operand0 -> aggregateValueIndex(context, state) -> regionValueScheduleIndex(regionTaskNode, context) => localAssignmentValue
                                                 localAssignmentValue >= regionLocalStart
                                                     and localAssignmentValue < regionLocalEnd
                                                     and not localScheduled![localAssignmentValue - regionLocalStart]
@@ -387,12 +561,12 @@ emitRegion regionIndex: Int, emissionOrder: [Int], context: ref EmitContext, sta
                                                 localAssignmentChildSearch! < regionLocalEnd and localReady!
                                                     -> while {
                                                         context.ir[localAssignmentChildSearch!].parent == localCandidate.operand0
-                                                            and not localScheduled![localAssignmentChildSearch! - regionLocalStart]
+                                                            and ((localAssignmentChildSearch! -> regionValueScheduleIndex(regionTaskNode, context)) -> localSchedulePending(regionLocalStart, regionLocalEnd, localScheduled!))
                                                             -> if { false => localReady! }
                                                         localAssignmentChildSearch! + 1 => localAssignmentChildSearch!
                                                     }
                                             }
-                                        localCandidate.kind != 6 and localCandidate.kind != 18 and localCandidate.kind != 20 and localCandidate.operand1 >= 0
+                                        localCandidate.kind != 6 and localCandidate.kind != 18 and localCandidate.kind != 20 and not (localCandidate -> isUserBlockScope) and localCandidate.operand1 >= 0
                                             -> if {
                                                 context.ir[localCandidate.operand1].parent => localSecondAncestor!
                                                 false => localSecondBelongs!
@@ -404,9 +578,9 @@ emitRegion regionIndex: Int, emissionOrder: [Int], context: ref EmitContext, sta
                                                     and (localCandidate.operand1 -> localSchedulePending(regionLocalStart, regionLocalEnd, localScheduled!))
                                                     -> if { false => localReady! }
                                             }
-                                        localCandidate.kind == 6 and localCandidate.opcode != -207 and localCandidate.opcode != -208 and localCandidate.opcode != -209 and localCandidate.operand1 >= 0
+                                        localCandidate.kind == 6 and localCandidate.opcode != -207 and not (localCandidate.opcode -> isDirectIterationOpcode) and localCandidate.opcode != -209 and localCandidate.operand1 >= 0
                                             -> if {
-                                                localCandidate.operand1 -> aggregateValueIndex(context, state) => localAdditionalArgument
+                                                localCandidate.operand1 -> aggregateValueIndex(context, state) -> regionValueScheduleIndex(regionTaskNode, context) => localAdditionalArgument
                                                 localAdditionalArgument >= regionLocalStart and localAdditionalArgument < regionLocalEnd
                                                     -> if {
                                                         context.ir[localAdditionalArgument].parent => localAdditionalAncestor!
@@ -439,7 +613,7 @@ emitRegion regionIndex: Int, emissionOrder: [Int], context: ref EmitContext, sta
                                         (localCandidate.kind == 9 or localCandidate.kind == 6)
                                             and localCandidate.operand0 >= 0
                                             and localCandidate.opcode != -207
-                                            and localCandidate.opcode != -208
+                                            and not (localCandidate.opcode -> isDirectIterationOpcode)
                                             and localCandidate.opcode != -209
                                             -> if {
                                                 localCandidate.operand0 => localCallArgument!
@@ -447,7 +621,7 @@ emitRegion regionIndex: Int, emissionOrder: [Int], context: ref EmitContext, sta
                                                     -> while {
                                                         not localScheduled![localCallArgument! - regionLocalStart]
                                                             -> if { false => localReady! }
-                                                        localCallArgument! -> aggregateValueIndex(context, state) => localCallArgumentValue
+                                                        localCallArgument! -> aggregateValueIndex(context, state) -> regionValueScheduleIndex(regionTaskNode, context) => localCallArgumentValue
                                                         localCallArgumentValue >= regionLocalStart
                                                             and localCallArgumentValue < regionLocalEnd
                                                             and not localScheduled![localCallArgumentValue - regionLocalStart]
@@ -470,7 +644,7 @@ emitRegion regionIndex: Int, emissionOrder: [Int], context: ref EmitContext, sta
                                             }
                                         localCandidate.kind == 9 and (localCandidate.opcode == -204 or localCandidate.opcode == -213) and localCandidate.operand1 >= 0
                                             -> if {
-                                                localCandidate.operand1 -> aggregateValueIndex(context, state) => localPushValue
+                                                localCandidate.operand1 -> aggregateValueIndex(context, state) -> regionValueScheduleIndex(regionTaskNode, context) => localPushValue
                                                 localPushValue >= 0 and localPushValue != localCandidate.operand1
                                                     -> if {
                                                         context.ir[localPushValue].parent => localPushValueAncestor!
@@ -486,7 +660,7 @@ emitRegion regionIndex: Int, emissionOrder: [Int], context: ref EmitContext, sta
                                             }
                                         localCandidate.kind == 26 and localCandidate.operand0 >= 0
                                             -> if {
-                                                localCandidate.operand0 -> aggregateValueIndex(context, state) => localEnumPayloadValue
+                                                localCandidate.operand0 -> aggregateValueIndex(context, state) -> regionValueScheduleIndex(regionTaskNode, context) => localEnumPayloadValue
                                                 localEnumPayloadValue >= regionLocalStart and localEnumPayloadValue < regionLocalEnd and not localScheduled![localEnumPayloadValue - regionLocalStart]
                                                     -> if { false => localReady! }
                                             }
@@ -494,7 +668,7 @@ emitRegion regionIndex: Int, emissionOrder: [Int], context: ref EmitContext, sta
                                             -> if {
                                                 localCandidate.operand0 => localAggregateOperand!
                                                 localAggregateOperand! >= 0 -> while {
-                                                    localAggregateOperand! -> aggregateValueIndex(context, state) => localAggregateValue
+                                                    localAggregateOperand! -> aggregateValueIndex(context, state) -> regionValueScheduleIndex(regionTaskNode, context) => localAggregateValue
                                                     localAggregateValue -> localSchedulePending(regionLocalStart, regionLocalEnd, localScheduled!)
                                                         -> if { false => localReady! }
                                                     context.ir[localAggregateOperand!].nextOperand => localAggregateOperand!
@@ -524,65 +698,63 @@ emitRegion regionIndex: Int, emissionOrder: [Int], context: ref EmitContext, sta
                 localReverseIndex! - 1 => localReverseIndex!
                 localOrder![localReverseIndex!] => localNodeIndex
                 context.ir[localNodeIndex] => localNode
-                localNode.kind == 18 -> if {
-                    regionTaskSize! == (regionTaskKinds! -> len)
-                        -> if {
-                            regionTaskKinds! -> push(4)
+                localNode -> isUserBlockScope -> if {
+                    regionTaskSize! == (regionTaskKinds! -> len) -> if {
+                        regionTaskKinds! -> push(9)
+                        regionTaskNodes! -> push(localNodeIndex)
+                    } else {
+                        9 => regionTaskKinds![regionTaskSize!]
+                        localNodeIndex => regionTaskNodes![regionTaskSize!]
+                    }
+                    regionTaskSize! + 1 => regionTaskSize!
+                    regionTaskSize! == (regionTaskKinds! -> len) -> if {
+                        regionTaskKinds! -> push(0)
+                        regionTaskNodes! -> push(localNodeIndex)
+                    } else {
+                        0 => regionTaskKinds![regionTaskSize!]
+                        localNodeIndex => regionTaskNodes![regionTaskSize!]
+                    }
+                    regionTaskSize! + 1 => regionTaskSize!
+                    localNode.symbol == -4 -> if {
+                        regionTaskSize! == (regionTaskKinds! -> len) -> if {
+                            regionTaskKinds! -> push(10)
                             regionTaskNodes! -> push(localNodeIndex)
                         } else {
-                            4 => regionTaskKinds![regionTaskSize!]
+                            10 => regionTaskKinds![regionTaskSize!]
                             localNodeIndex => regionTaskNodes![regionTaskSize!]
                         }
-                    regionTaskSize! + 1 => regionTaskSize!
-                    localNode.nextOperand >= 0 -> if {
-                        regionTaskSize! == (regionTaskKinds! -> len)
-                            -> if {
-                                regionTaskKinds! -> push(0)
-                                regionTaskNodes! -> push(localNode.nextOperand)
-                            } else {
-                                0 => regionTaskKinds![regionTaskSize!]
-                                localNode.nextOperand => regionTaskNodes![regionTaskSize!]
-                            }
-                        regionTaskSize! + 1 => regionTaskSize!
-                        regionTaskSize! == (regionTaskKinds! -> len)
-                            -> if {
-                                regionTaskKinds! -> push(3)
-                                regionTaskNodes! -> push(localNodeIndex)
-                            } else {
-                                3 => regionTaskKinds![regionTaskSize!]
-                                localNodeIndex => regionTaskNodes![regionTaskSize!]
-                            }
                         regionTaskSize! + 1 => regionTaskSize!
                     }
-                    regionTaskSize! == (regionTaskKinds! -> len)
-                        -> if {
-                            regionTaskKinds! -> push(0)
-                            regionTaskNodes! -> push(localNode.operand1)
-                        } else {
-                            0 => regionTaskKinds![regionTaskSize!]
-                            localNode.operand1 => regionTaskNodes![regionTaskSize!]
-                        }
-                    regionTaskSize! + 1 => regionTaskSize!
-                    regionTaskSize! == (regionTaskKinds! -> len)
-                        -> if {
-                            regionTaskKinds! -> push(2)
-                            regionTaskNodes! -> push(localNodeIndex)
-                        } else {
-                            2 => regionTaskKinds![regionTaskSize!]
-                            localNodeIndex => regionTaskNodes![regionTaskSize!]
-                        }
-                    regionTaskSize! + 1 => regionTaskSize!
-                } else {
-                    localNode.kind == 20 -> if {
+                } else { localNode.kind == 18 -> if {
                         regionTaskSize! == (regionTaskKinds! -> len)
                             -> if {
-                                regionTaskKinds! -> push(8)
+                                regionTaskKinds! -> push(4)
                                 regionTaskNodes! -> push(localNodeIndex)
                             } else {
-                                8 => regionTaskKinds![regionTaskSize!]
+                                4 => regionTaskKinds![regionTaskSize!]
                                 localNodeIndex => regionTaskNodes![regionTaskSize!]
                             }
                         regionTaskSize! + 1 => regionTaskSize!
+                        localNode.nextOperand >= 0 -> if {
+                            regionTaskSize! == (regionTaskKinds! -> len)
+                                -> if {
+                                    regionTaskKinds! -> push(0)
+                                    regionTaskNodes! -> push(localNode.nextOperand)
+                                } else {
+                                    0 => regionTaskKinds![regionTaskSize!]
+                                    localNode.nextOperand => regionTaskNodes![regionTaskSize!]
+                                }
+                            regionTaskSize! + 1 => regionTaskSize!
+                            regionTaskSize! == (regionTaskKinds! -> len)
+                                -> if {
+                                    regionTaskKinds! -> push(3)
+                                    regionTaskNodes! -> push(localNodeIndex)
+                                } else {
+                                    3 => regionTaskKinds![regionTaskSize!]
+                                    localNodeIndex => regionTaskNodes![regionTaskSize!]
+                                }
+                            regionTaskSize! + 1 => regionTaskSize!
+                        }
                         regionTaskSize! == (regionTaskKinds! -> len)
                             -> if {
                                 regionTaskKinds! -> push(0)
@@ -594,32 +766,62 @@ emitRegion regionIndex: Int, emissionOrder: [Int], context: ref EmitContext, sta
                         regionTaskSize! + 1 => regionTaskSize!
                         regionTaskSize! == (regionTaskKinds! -> len)
                             -> if {
-                                regionTaskKinds! -> push(7)
+                                regionTaskKinds! -> push(2)
                                 regionTaskNodes! -> push(localNodeIndex)
                             } else {
-                                7 => regionTaskKinds![regionTaskSize!]
-                                localNodeIndex => regionTaskNodes![regionTaskSize!]
-                            }
-                        regionTaskSize! + 1 => regionTaskSize!
-                        regionTaskSize! == (regionTaskKinds! -> len)
-                            -> if {
-                                regionTaskKinds! -> push(6)
-                                regionTaskNodes! -> push(localNodeIndex)
-                            } else {
-                                6 => regionTaskKinds![regionTaskSize!]
+                                2 => regionTaskKinds![regionTaskSize!]
                                 localNodeIndex => regionTaskNodes![regionTaskSize!]
                             }
                         regionTaskSize! + 1 => regionTaskSize!
                     } else {
-                        regionTaskSize! == (regionTaskKinds! -> len)
-                            -> if {
-                                regionTaskKinds! -> push(1)
-                                regionTaskNodes! -> push(localNodeIndex)
-                            } else {
-                                1 => regionTaskKinds![regionTaskSize!]
-                                localNodeIndex => regionTaskNodes![regionTaskSize!]
-                            }
-                        regionTaskSize! + 1 => regionTaskSize!
+                        localNode.kind == 20 -> if {
+                            regionTaskSize! == (regionTaskKinds! -> len)
+                                -> if {
+                                    regionTaskKinds! -> push(8)
+                                    regionTaskNodes! -> push(localNodeIndex)
+                                } else {
+                                    8 => regionTaskKinds![regionTaskSize!]
+                                    localNodeIndex => regionTaskNodes![regionTaskSize!]
+                                }
+                            regionTaskSize! + 1 => regionTaskSize!
+                            regionTaskSize! == (regionTaskKinds! -> len)
+                                -> if {
+                                    regionTaskKinds! -> push(0)
+                                    regionTaskNodes! -> push(localNode.operand1)
+                                } else {
+                                    0 => regionTaskKinds![regionTaskSize!]
+                                    localNode.operand1 => regionTaskNodes![regionTaskSize!]
+                                }
+                            regionTaskSize! + 1 => regionTaskSize!
+                            regionTaskSize! == (regionTaskKinds! -> len)
+                                -> if {
+                                    regionTaskKinds! -> push(7)
+                                    regionTaskNodes! -> push(localNodeIndex)
+                                } else {
+                                    7 => regionTaskKinds![regionTaskSize!]
+                                    localNodeIndex => regionTaskNodes![regionTaskSize!]
+                                }
+                            regionTaskSize! + 1 => regionTaskSize!
+                            regionTaskSize! == (regionTaskKinds! -> len)
+                                -> if {
+                                    regionTaskKinds! -> push(6)
+                                    regionTaskNodes! -> push(localNodeIndex)
+                                } else {
+                                    6 => regionTaskKinds![regionTaskSize!]
+                                    localNodeIndex => regionTaskNodes![regionTaskSize!]
+                                }
+                            regionTaskSize! + 1 => regionTaskSize!
+                        } else {
+                            regionTaskSize! == (regionTaskKinds! -> len)
+                                -> if {
+                                    regionTaskKinds! -> push(1)
+                                    regionTaskNodes! -> push(localNodeIndex)
+                                } else {
+                                    1 => regionTaskKinds![regionTaskSize!]
+                                    localNodeIndex => regionTaskNodes![regionTaskSize!]
+                                }
+                            regionTaskSize! + 1 => regionTaskSize!
+                        }
                     }
                 }
             }
@@ -628,5 +830,5 @@ emitRegion regionIndex: Int, emissionOrder: [Int], context: ref EmitContext, sta
             regionOrder! -> push(regionTaskNode)
         }
     }
-    regionIndex -> emitRegionOrder(emissionOrder, regionEventKinds!, regionOrder!, ifActive!, ifThenReachesMerge!, loopActive!, regionTerminated, context, state)
+    regionIndex -> emitRegionOrderState(emissionOrder, regionEventKinds!, regionOrder!, ifActive!, ifThenReachesMerge!, loopActive!, regionTerminated, context, state)
 }
