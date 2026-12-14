@@ -2548,7 +2548,7 @@ emitIntegerTextRootAllocas textIndex: Int, prefix: Text, ownerIndex: Int, lexica
     textIndex < 0 -> if { return }
     context.ir[textIndex].kind != 2 -> if { return }
     context.ir[textIndex] => textNode
-    textNode -> sourceInterpolations(context, state) => interpolations
+    state.frozenSourceInterpolations[textNode.sourceModule] -> sourceInterpolations => interpolations
     textIndex -> interpolatedTextRoots(context, state) => roots
     0 => ordinal!
     ordinal! < (roots -> len) -> while {
@@ -2757,7 +2757,7 @@ emitHoistedReferenceArgumentAllocas ownerIndex: Int, startIndex: Int, endIndex: 
                         not interpolationTextSeen! -> if {
                             interpolationTextIndices! -> push(interpolationTextIndex!)
                             context.ir[interpolationTextIndex!] => interpolationText
-                            interpolationText -> sourceInterpolations(context, state) => interpolationNodes
+                            state.frozenSourceInterpolations[interpolationText.sourceModule] -> sourceInterpolations => interpolationNodes
                             0 => interpolationNodeIndex!
                             interpolationNodeIndex! < (interpolationNodes -> len)
                                 -> while {
@@ -3164,7 +3164,7 @@ emitCurrentMutableParameterValue valueIndex: Int, parameterOrdinal: Int, ownerIn
 interpolatedTextRoots textIndex: Int, context: ref emitterContext.EmitContext, state: ref CoreEmitterState -> [Int; ~] {
     [Int; ~] => roots!
     context.ir[textIndex] => textNode
-    textNode -> sourceInterpolations(context, state) => interpolations
+    state.frozenSourceInterpolations[textNode.sourceModule] -> sourceInterpolations => interpolations
     0 => search!
     search! < (interpolations -> len) -> while {
         interpolations[search!] => currentInterpolation
@@ -3209,7 +3209,7 @@ emitTransientTextOperand argumentIndex: Int, callIndex: Int, ownerIndex: Int, or
 emitTransientTextLiteral textIndex: Int, callIndex: Int, ownerIndex: Int, prefix: Text, captureIndex: Int, context: ref emitterContext.EmitContext, state: ref CoreEmitterState -> Unit uses Console, Process {
     textIndex >= 0 -> if {
         context.ir[textIndex] => textNode
-        textNode -> sourceInterpolations(context, state) => interpolations
+        state.frozenSourceInterpolations[textNode.sourceModule] -> sourceInterpolations => interpolations
         textIndex -> interpolatedTextRoots(context, state) => roots
         (captureIndex >= 0 -> if { textIndex } else { callIndex }) => lexicalIndex
         Int(roots -> len) => rootCount
@@ -4547,7 +4547,7 @@ usesDeferredScalarCapture context: ref emitterContext.EmitContext, state: ref Co
                     value.parent => owner!
                     owner! >= 0 and context.ir[owner!].kind != 0 and context.ir[owner!].kind != 11
                         -> while { context.ir[owner!].parent => owner! }
-                    value -> sourceInterpolations(context, state) => fragments
+                    state.frozenSourceInterpolations[value.sourceModule] -> sourceInterpolations => fragments
                     leaf! -> interpolatedTextRoots(context, state) => roots
                     roots -> each root {
                         root -> deferredTextCaptureType(fragments, value.sourceModule, owner!, leaf!, context, state) => typeId
@@ -4618,7 +4618,7 @@ emitCapturedDeferredTextConsoleLeafNamed prefix: Text, leafIndex: Int, ownerInde
         prefix -> emitCapturedTextConsoleValue(textType, errorOutput, newline, context, state)
         return
     }
-    leaf -> sourceInterpolations(context, state) => fragments
+    state.frozenSourceInterpolations[leaf.sourceModule] -> sourceInterpolations => fragments
     UIntSize(0) => suffixStart!
     roots -> each root {
         fragments[root] => fragment
@@ -4787,7 +4787,7 @@ emitDeferredTextCaptureAllocas valueIndex: Int, ownerIndex: Int, context: ref em
     value.kind == 2 -> if {
         valueIndex -> interpolatedTextRoots(context, state) => roots
         (roots -> len) > 0 -> if {
-            value -> sourceInterpolations(context, state) => fragments
+            state.frozenSourceInterpolations[value.sourceModule] -> sourceInterpolations => fragments
             0 => scratchNodeIndex!
             scratchNodeIndex! < (fragments -> len) -> while {
                 fragments[scratchNodeIndex!].sourceToken == value.payloadToken
@@ -4818,7 +4818,7 @@ deferredTextCaptureDiagnosticCount context: ref emitterContext.EmitContext, stat
                 value.parent => owner!
                 owner! >= 0 and context.ir[owner!].kind != 0 and context.ir[owner!].kind != 11
                     -> while { context.ir[owner!].parent => owner! }
-                value -> sourceInterpolations(context, state) => fragments
+                state.frozenSourceInterpolations[value.sourceModule] -> sourceInterpolations => fragments
                 leaf! -> interpolatedTextRoots(context, state) => roots
                 0 => ordinal!
                 ordinal! < (roots -> len) -> while {
@@ -4855,7 +4855,7 @@ emitDeferredTextCaptureStore valueIndex: Int, ownerIndex: Int, controlIndex: Int
     context.ir[produced] => value
     (value.kind == 2 -> if { produced -> interpolatedTextRoots(context, state) } else { [Int; ~] }) => roots
     (roots -> len) > 0 -> if {
-        value -> sourceInterpolations(context, state) => fragments
+        state.frozenSourceInterpolations[value.sourceModule] -> sourceInterpolations => fragments
         roots -> each root {
             fragments -> interpolationEmissionOrder(value.payloadToken, fragments[root].segment) => order
             order -> each node {
