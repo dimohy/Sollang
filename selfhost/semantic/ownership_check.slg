@@ -3288,6 +3288,165 @@ enum StorageContentQuery {
     TextValue
 }
 
+matchesStorageContent prepared: ref semanticContext.SemanticSnapshot, types: ref [typeIds.SemanticType; ~], currentTypeId: Int, query: StorageContentQuery -> Bool {
+    types[currentTypeId] => currentType
+    query -> when {
+        StorageKind(kind) { currentType.kind == kind }
+        CanonicalByteArray {
+            currentType.kind == 3 and (types -> borrowedTextCanonicalByteArrayType(currentTypeId))
+        }
+        SourceTextValue { prepared -> semanticTypeIsSourceText(types, currentTypeId) }
+        TextValue { currentType.kind == 1 and currentType.origin == 1 and currentType.symbol == 1 }
+    }
+}
+
+# Keep the same type edges for one-off queries and whole-package inference.
+appendStorageChildren prepared: ref semanticContext.SemanticSnapshot, types: ref [typeIds.SemanticType; ~], currentTypeId: Int, pending: mut [Int; ~] -> Unit {
+    types[currentTypeId] => currentType
+    # Builtins have no source fields or variant payloads.
+    # Their direct matches still apply inside aggregates.
+    currentType.kind == 1 and currentType.origin != 1 => sourceNominal
+    sourceNominal -> if {
+        currentType.module => ownerSourceModule!
+        currentType.origin == 2 -> if {
+            currentType.module >= 0 and currentType.module < (prepared.modules -> len)
+                -> if {
+                    prepared.modules[currentType.module].sourceIndex => ownerSourceModule!
+                }
+        }
+        -1 => ownerDeclarationAst!
+        ownerSourceModule! >= 0 and ownerSourceModule! < (prepared.package.ranges -> len)
+            -> if {
+                prepared.package.ranges[ownerSourceModule!] => ownerRange
+                currentType.symbol >= 0 and currentType.symbol < ownerRange.symbolCount
+                    -> if {
+                        prepared.package.symbols[ownerRange.symbolStart + currentType.symbol] => ownerSymbol
+                        ownerSymbol.astNode >= 0 -> if { ownerSymbol.astNode => ownerDeclarationAst! }
+                    }
+            }
+        false => ownerIsEnum!
+        ownerDeclarationAst! >= 0 -> if {
+            prepared.package.ranges[ownerSourceModule!] => ownerRange
+            prepared.package.nodes[ownerRange.astStart + ownerDeclarationAst!].kind == 4
+                -> if { true => ownerIsEnum! }
+        }
+        ownerIsEnum! -> if {
+            0 => payloadReferenceIndex!
+            payloadReferenceIndex! < (prepared.semantic.references -> len)
+                -> while {
+                    prepared.semantic.references[payloadReferenceIndex!] => payloadReference
+                    payloadReference.status == 0 and payloadReference.sourceModule == ownerSourceModule! and payloadReference.typeAst >= 0
+                        -> if {
+                            payloadReference.typeAst => payloadAncestor!
+                            false => payloadBelongs!
+                            prepared.package.ranges[ownerSourceModule!] => payloadRange
+                            payloadAncestor! >= 0 and payloadAncestor! < payloadRange.astCount and not payloadBelongs!
+                                -> while {
+                                    prepared.package.nodes[payloadRange.astStart + payloadAncestor!] => payloadNode
+                                    payloadNode.kind == 27 and payloadNode.parent == ownerDeclarationAst!
+                                        -> if {
+                                            true => payloadBelongs!
+                                        } else {
+                                            payloadNode.parent => payloadAncestor!
+                                        }
+                                }
+                            payloadBelongs! -> if { pending -> push(payloadReference.typeId) }
+                        }
+                    payloadReferenceIndex! + 1 => payloadReferenceIndex!
+                }
+        } else {
+            0 => fieldIndex!
+            fieldIndex! < (prepared.semantic.fields -> len)
+                -> while {
+                    prepared.semantic.fields[fieldIndex!] => field
+                    field.status == 0 and field.ownerType == currentTypeId
+                        -> if {
+                            pending -> push(field.fieldType)
+                        }
+                    fieldIndex! + 1 => fieldIndex!
+                }
+        }
+    } else {
+        # A structural product's first type is its field
+        # chain. Each field carries its value type in
+        # first and the remaining fields in second.
+        currentType.kind == 2 or currentType.kind == 3 or currentType.kind == 4 or currentType.kind == 6 or currentType.kind == 8 or currentType.kind == 10 or currentType.kind == 12
+            -> if {
+                pending -> push(currentType.first)
+            } else {
+                currentType.kind == 5 or currentType.kind == 11 or currentType.kind == 13
+                    or (currentType.kind == 7 and currentType.origin == 4
+                    and (currentType.symbol == 0 or currentType.symbol == 1))
+                    -> if {
+                        pending -> push(currentType.first)
+                        pending -> push(currentType.second)
+                    }
+            }
+    }
+}
+
+struct StorageParent {
+    typeId: Int
+    next: Int
+}
+
+struct StorageParentIndex {
+    firstByChild: [Int; ~]
+    parents: [StorageParent; ~]
+}
+
+# Reverse each valid edge once. Invalid type IDs never enter the forward
+# traversal's visited set and cannot contribute a match here either.
+indexStorageParents prepared: ref semanticContext.SemanticSnapshot, types: ref [typeIds.SemanticType; ~] -> StorageParentIndex {
+    [Int; ~] => first!
+    [StorageParent; ~] => parents!
+    [Int; ~] => children!
+    types -> each valueType { first! -> push(-1) }
+    0..<(types -> len) -> each parent {
+        children! -> len => cursor!
+        prepared -> appendStorageChildren(types, parent, children!)
+        cursor! < (children! -> len) -> while {
+            children![cursor!] => child
+            child >= 0 and child < (types -> len) -> if {
+                parents! -> push(StorageParent { typeId: parent, next: first![child] })
+                (parents! -> len) - 1 => first![child]
+            }
+            cursor! + 1 => cursor!
+        }
+    }
+    StorageParentIndex { firstByChild: first!, parents: parents! }
+}
+
+# Reachability is existential. Propagate only positive facts so a cycle can
+# receive a match discovered later and cycles without a match stay unmarked.
+storageContentByType prepared: ref semanticContext.SemanticSnapshot, types: ref [typeIds.SemanticType; ~], index: ref StorageParentIndex, query: StorageContentQuery -> [Bool; ~] {
+    [Bool; ~] => found!
+    [Int; ~] => pending!
+    0..<(types -> len) -> each typeId {
+        prepared -> matchesStorageContent(types, typeId, query) => matches
+        found! -> push(matches)
+        matches -> if { pending! -> push(typeId) }
+    }
+    0 => cursor!
+    cursor! < (pending! -> len) -> while {
+        index.firstByChild[pending![cursor!]] => site!
+        site! >= 0 -> while {
+            index.parents[site!] => parent
+            not found![parent.typeId] -> if {
+                true => found![parent.typeId]
+                pending! -> push(parent.typeId)
+            }
+            parent.next => site!
+        }
+        cursor! + 1 => cursor!
+    }
+    found!
+}
+
+containsStorageContent facts: ref [Bool; ~], typeId: Int -> Bool {
+    typeId >= 0 and typeId < (facts -> len) and facts[typeId]
+}
+
 semanticTypeContainsContent prepared: ref semanticContext.SemanticSnapshot, types: ref [typeIds.SemanticType; ~], typeId: Int, query: StorageContentQuery -> Bool {
     [Int; ~] => pending!
     [Int; ~] => visited!
@@ -3299,106 +3458,19 @@ semanticTypeContainsContent prepared: ref semanticContext.SemanticSnapshot, type
             pending![pendingIndex!] => currentTypeId
             false => seen!
             0 => seenIndex!
-            seenIndex! < (visited! -> len) -> while {
+            not seen! and seenIndex! < (visited! -> len) -> while {
                 visited![seenIndex!] == currentTypeId -> if { true => seen! }
                 seenIndex! + 1 => seenIndex!
             }
             not seen! and currentTypeId >= 0 and currentTypeId < (types -> len)
                 -> if {
                     visited! -> push(currentTypeId)
-                    types[currentTypeId] => currentType
-                    query -> when {
-                        StorageKind(kind) { currentType.kind == kind }
-                        CanonicalByteArray {
-                            currentType.kind == 3 and (types -> borrowedTextCanonicalByteArrayType(currentTypeId))
-                        }
-                        SourceTextValue { prepared -> semanticTypeIsSourceText(types, currentTypeId) }
-                        TextValue { currentType.kind == 1 and currentType.origin == 1 and currentType.symbol == 1 }
-                    } => matches
-                    matches -> if {
-                        true => contains!
-                    } else {
-                        # Builtins have no source fields or variant payloads.
-                        # Their direct matches above still apply inside aggregates.
-                        currentType.kind == 1 and currentType.origin != 1 => sourceNominal
-                        sourceNominal -> if {
-                            currentType.module => ownerSourceModule!
-                            currentType.origin == 2 -> if {
-                                currentType.module >= 0 and currentType.module < (prepared.modules -> len)
-                                    -> if {
-                                        prepared.modules[currentType.module].sourceIndex => ownerSourceModule!
-                                    }
-                            }
-                            -1 => ownerDeclarationAst!
-                            ownerSourceModule! >= 0 and ownerSourceModule! < (prepared.package.ranges -> len)
-                                -> if {
-                                    prepared.package.ranges[ownerSourceModule!] => ownerRange
-                                    currentType.symbol >= 0 and currentType.symbol < ownerRange.symbolCount
-                                        -> if {
-                                            prepared.package.symbols[ownerRange.symbolStart + currentType.symbol] => ownerSymbol
-                                            ownerSymbol.astNode >= 0 -> if { ownerSymbol.astNode => ownerDeclarationAst! }
-                                        }
-                                }
-                            false => ownerIsEnum!
-                            ownerDeclarationAst! >= 0 -> if {
-                                prepared.package.ranges[ownerSourceModule!] => ownerRange
-                                prepared.package.nodes[ownerRange.astStart + ownerDeclarationAst!].kind == 4
-                                    -> if { true => ownerIsEnum! }
-                            }
-                            ownerIsEnum! -> if {
-                                0 => payloadReferenceIndex!
-                                payloadReferenceIndex! < (prepared.semantic.references -> len)
-                                    -> while {
-                                        prepared.semantic.references[payloadReferenceIndex!] => payloadReference
-                                        payloadReference.status == 0 and payloadReference.sourceModule == ownerSourceModule! and payloadReference.typeAst >= 0
-                                            -> if {
-                                                payloadReference.typeAst => payloadAncestor!
-                                                false => payloadBelongs!
-                                                prepared.package.ranges[ownerSourceModule!] => payloadRange
-                                                payloadAncestor! >= 0 and payloadAncestor! < payloadRange.astCount and not payloadBelongs!
-                                                    -> while {
-                                                        prepared.package.nodes[payloadRange.astStart + payloadAncestor!] => payloadNode
-                                                        payloadNode.kind == 27 and payloadNode.parent == ownerDeclarationAst!
-                                                            -> if {
-                                                                true => payloadBelongs!
-                                                            } else {
-                                                                payloadNode.parent => payloadAncestor!
-                                                            }
-                                                    }
-                                                payloadBelongs! -> if { pending! -> push(payloadReference.typeId) }
-                                            }
-                                        payloadReferenceIndex! + 1 => payloadReferenceIndex!
-                                    }
-                            } else {
-                                0 => fieldIndex!
-                                fieldIndex! < (prepared.semantic.fields -> len)
-                                    -> while {
-                                        prepared.semantic.fields[fieldIndex!] => field
-                                        field.status == 0 and field.ownerType == currentTypeId
-                                            -> if {
-                                                pending! -> push(field.fieldType)
-                                            }
-                                        fieldIndex! + 1 => fieldIndex!
-                                    }
-                            }
+                    prepared -> matchesStorageContent(types, currentTypeId, query)
+                        -> if {
+                            true => contains!
                         } else {
-                            # A structural product's first type is its field
-                            # chain. Each field carries its value type in
-                            # first and the remaining fields in second.
-                            currentType.kind == 2 or currentType.kind == 3 or currentType.kind == 4 or currentType.kind == 6 or currentType.kind == 8 or currentType.kind == 10 or currentType.kind == 12
-                                -> if {
-                                    pending! -> push(currentType.first)
-                                } else {
-                                    currentType.kind == 5 or currentType.kind == 11 or currentType.kind == 13
-                                        or (currentType.kind == 7 and currentType.origin == 4
-                                        and (currentType.symbol == 0 or currentType.symbol == 1))
-                                        -> if {
-                                            pending! -> push(currentType.first)
-                                            pending! -> push(currentType.second)
-                                        }
-                                }
+                            prepared -> appendStorageChildren(types, currentTypeId, pending!)
                         }
-                    }
                 }
             pendingIndex! + 1 => pendingIndex!
         }
@@ -7453,6 +7525,8 @@ analyzeResolvedLoweredContextWithReturnSites prepared: ref semanticContext.Seman
     # A user readonly slice parameter is scoped to its call. Follow returned
     # value edges and local aliases, rather than treating a stable ref return
     # or merely reading an input to compute a scalar as an escaping view.
+    prepared -> indexStorageParents(types) => storageParents
+    prepared -> storageContentByType(types, storageParents, StorageContentQuery.StorageKind(2)) => sliceTypes
     0 => sliceReturnIndex!
     sliceReturnIndex! < (typed -> len) -> while {
         typed[sliceReturnIndex!] => sliceReturn
@@ -7466,7 +7540,7 @@ analyzeResolvedLoweredContextWithReturnSites prepared: ref semanticContext.Seman
         sliceFunction! >= 0
             and (sliceReturn.kind == 23 or (sliceReturn.kind == 1 and sliceReturn.parent == sliceFunction!))
             and sliceReturn.operand0 >= 0
-            and (prepared -> semanticTypeContainsBorrowKind(types, typed[sliceFunction!].typeId, 2))
+            and (sliceTypes -> containsStorageContent(typed[sliceFunction!].typeId))
             -> if {
                 [Int; ~] => sliceValues!
                 [Int; ~] => sliceVisited!
@@ -7488,7 +7562,7 @@ analyzeResolvedLoweredContextWithReturnSites prepared: ref semanticContext.Seman
                                 sliceVisited! -> push(sliceValueIndex)
                                 typed[sliceValueIndex] => sliceValue
                                 sliceValue.kind == 18 or sliceValue.kind == 19 or sliceValue.kind == 1
-                                    or (prepared -> semanticTypeContainsBorrowKind(types, sliceValue.typeId, 2))
+                                    or (sliceTypes -> containsStorageContent(sliceValue.typeId))
                                     -> if {
                                         sliceValue.kind == 5 -> if {
                                             typed[sliceFunction!].operand1 => sliceParameter!
@@ -7636,16 +7710,8 @@ analyzeResolvedLoweredContextWithReturnSites prepared: ref semanticContext.Seman
 
     # Resolve reference origins through exact callee parameter contracts until
     # the union stops growing, using the shared value-origin graph.
-    # Classify this immutable snapshot/type pair once. Thread the same facts
-    # through return, binding and projected-loan queries; retain unresolved
-    # nominal and aggregate-child decisions in their existing helper.
-    [Bool; ~] => referenceViewTypes!
-    0 => referenceTypeIndex!
-    referenceTypeIndex! < (types -> len) -> while {
-        referenceViewTypes! -> push(prepared -> semanticTypeContainsReadonlyReference(types, referenceTypeIndex!))
-        referenceTypeIndex! + 1 => referenceTypeIndex!
-    }
-    typed -> borrowedTextCanonicalArrayStoreSites(types, referenceViewTypes!) => referenceStoreSites
+    prepared -> storageContentByType(types, storageParents, StorageContentQuery.StorageKind(8)) => referenceViewTypes
+    typed -> borrowedTextCanonicalArrayStoreSites(types, referenceViewTypes) => referenceStoreSites
     [BorrowedTextReturn; ~] => referenceOriginContracts!
     [ReadonlyReferenceReturn; ~] => readonlyReferenceReturns!
     true => referenceReturnChanged!
@@ -7654,14 +7720,14 @@ analyzeResolvedLoweredContextWithReturnSites prepared: ref semanticContext.Seman
         callFunctionIndex.functionCandidates -> each referenceFunctionIndex {
             typed[referenceFunctionIndex] => referenceFunction
             referenceFunction.operand1 >= 0
-                and (prepared -> typedNodeContainsReadonlyReference(types, typed, referenceFunctionIndex, referenceViewTypes!, callFunctionIndex.irIndex))
+                and (prepared -> typedNodeContainsReadonlyReference(types, typed, referenceFunctionIndex, referenceViewTypes, callFunctionIndex.irIndex))
                 -> if {
                     referenceFunction.operand1 => originParameterIr!
                     0 => originParameterOrdinal!
                     originParameterIr! >= 0 -> while {
                         typed[originParameterIr!] => originParameter
                         false => parameterReturnsReference!
-                        originParameter.typeId >= 0 and originParameter.typeId < (types -> len) and referenceViewTypes![originParameter.typeId]
+                        originParameter.typeId >= 0 and originParameter.typeId < (types -> len) and referenceViewTypes[originParameter.typeId]
                             -> if {
                                 0 => originReturnSearch!
                                 originReturnSearch! < (borrowedReturnSites -> len)
@@ -7676,7 +7742,7 @@ analyzeResolvedLoweredContextWithReturnSites prepared: ref semanticContext.Seman
                                         belongsToReferenceFunction! and originReturn.operand0 >= 0
                                             -> if {
                                                 typed -> borrowedTextReturnQueryIr(originReturnIr) => originReturnQueryIr
-                                                typed -> borrowedTextValueUsesOrigin(prepared, types, originReturnQueryIr, referenceStoreSites, terminatingControls, referenceOriginContracts!, callFunctionIndex, referenceViewTypes!, originReturn.operand0, originParameterIr!)
+                                                typed -> borrowedTextValueUsesOrigin(prepared, types, originReturnQueryIr, referenceStoreSites, terminatingControls, referenceOriginContracts!, callFunctionIndex, referenceViewTypes, originReturn.operand0, originParameterIr!)
                                                     -> if { true => parameterReturnsReference! }
                                             }
                                         originReturnSearch! + 1 => originReturnSearch!
@@ -7733,7 +7799,7 @@ analyzeResolvedLoweredContextWithReturnSites prepared: ref semanticContext.Seman
                             typed[escapingReferenceReturn.operand0].typeId => escapingReferenceReturnTypeId!
                         }
                 }
-            escapingReferenceFunction.kind == 0 and escapingReferenceReturnTypeId! >= 0 and (prepared -> typedNodeContainsReadonlyReference(types, typed, escapingReferenceFunctionIndex!, referenceViewTypes!, callFunctionIndex.irIndex))
+            escapingReferenceFunction.kind == 0 and escapingReferenceReturnTypeId! >= 0 and (prepared -> typedNodeContainsReadonlyReference(types, typed, escapingReferenceFunctionIndex!, referenceViewTypes, callFunctionIndex.irIndex))
                 -> if {
                     false => hasInferredReferenceOrigin!
                     0 => inferredReferenceOriginIndex!
@@ -7815,7 +7881,7 @@ analyzeResolvedLoweredContextWithReturnSites prepared: ref semanticContext.Seman
                 typed[referenceBindingValueIr!] => referenceBindingValue
                 referenceBindingValue.typeId >= 0 and referenceBindingValue.typeId < (types -> len)
                     -> if { referenceBindingValue.typeId => referenceBindingCarrierType! }
-                prepared -> typedNodeContainsReadonlyReference(types, typed, referenceBindingValueIr!, referenceViewTypes!, callFunctionIndex.irIndex)
+                prepared -> typedNodeContainsReadonlyReference(types, typed, referenceBindingValueIr!, referenceViewTypes, callFunctionIndex.irIndex)
                     -> if { true => referenceBindingIsReadonlyReference! }
                 not referenceBindingIsReadonlyReference! and referenceBindingValue.kind == 26 and referenceBindingValue.operand0 >= 0 and referenceBindingValue.operand0 < (typed -> len)
                     -> if {
@@ -7943,7 +8009,7 @@ analyzeResolvedLoweredContextWithReturnSites prepared: ref semanticContext.Seman
                                                         mutatesReferenceOwner! and referenceBindingIndex! < referenceMutationIndex
                                                             and (prepared -> borrowedTextBindingStartedBeforeSite(typed, types, callFunctionIndex, terminatingControls, referenceBindingIndex!, referenceMutationIndex))
                                                             -> if {
-                                                                prepared -> liveBorrowedBindingAfterSite(typed, referenceBindingIndex!, referenceMutationIndex, referenceBindingCarrierType!, terminatingControls, referenceLoan.path, referenceViewTypes!, callFunctionIndex.irIndex) => liveReference!
+                                                                prepared -> liveBorrowedBindingAfterSite(typed, referenceBindingIndex!, referenceMutationIndex, referenceBindingCarrierType!, terminatingControls, referenceLoan.path, referenceViewTypes, callFunctionIndex.irIndex) => liveReference!
                                                                 liveReference! < 0 and (referenceMutation.kind == 6 or referenceMutation.kind == 24 or referenceTakeIr >= 0)
                                                                     and (referenceLoan.path -> len) == 0
                                                                     and (prepared -> referenceBindingUsedAfterIndexSite(typed, referenceBindingIndex!, referenceMutationIndex))
@@ -7993,19 +8059,13 @@ analyzeResolvedLoweredContextWithReturnSites prepared: ref semanticContext.Seman
         referenceBindingIndex! + 1 => referenceBindingIndex!
     }
 
-    # Cache complete graph queries. Nominal field dependencies may follow
-    # their owners; the shared traversal handles cycles and container shapes.
-    [Bool; ~] => borrowedTextTypes!
-    [Bool; ~] => borrowedTextViewTypes!
-    0 => borrowedTextTypeIndex!
-    borrowedTextTypeIndex! < (types -> len)
-        -> while {
-            prepared -> semanticTypeContainsContent(types, borrowedTextTypeIndex!, StorageContentQuery.TextValue) => containsText
-            containsText or (prepared -> semanticTypeContainsContent(types, borrowedTextTypeIndex!, StorageContentQuery.SourceTextValue)) => containsView
-            borrowedTextTypes! -> push(containsText)
-            borrowedTextViewTypes! -> push(containsView)
-            borrowedTextTypeIndex! + 1 => borrowedTextTypeIndex!
-        }
+    # Only Text participates in a borrowed return. Both Text and SourceText
+    # participate in view liveness and in store and call-site analysis.
+    prepared -> storageContentByType(types, storageParents, StorageContentQuery.TextValue) => borrowedTextTypes
+    prepared -> storageContentByType(types, storageParents, StorageContentQuery.SourceTextValue) => borrowedTextViewTypes!
+    0..<(types -> len) -> each typeId {
+        borrowedTextTypes[typeId] -> if { true => borrowedTextViewTypes![typeId] }
+    }
 
     # A Text returned from one or more default SourceText inputs inherits the
     # union of those symbolic origins. One contract row is recorded per source
@@ -8273,8 +8333,8 @@ analyzeResolvedLoweredContextWithReturnSites prepared: ref semanticContext.Seman
     0 => inferenceFunction!
     inferenceFunction! < (typed -> len) -> while {
         typed[inferenceFunction!] => function
-        function.kind == 0 and function.typeId >= 0 and function.typeId < (borrowedTextTypes! -> len)
-            and borrowedTextTypes![function.typeId] -> if {
+        function.kind == 0 and function.typeId >= 0 and function.typeId < (borrowedTextTypes -> len)
+            and borrowedTextTypes[function.typeId] -> if {
                 false => hasOriginInput!
                 function.operand1 => formal!
                 0 => formalEdges!
@@ -8364,18 +8424,19 @@ analyzeResolvedLoweredContextWithReturnSites prepared: ref semanticContext.Seman
     independentBorrowFieldSearch! < (typed -> len)
         -> while {
             typed[independentBorrowFieldSearch!] => field
-            field.kind == 13 -> if {
-                prepared -> borrowedTextOwnedFieldRoot(types, typed, independentBorrowFieldSearch!, 0) => owner
-                owner >= 0 and (prepared -> semanticTypeContainsOwnedStorageCached(types, fields, ownedStorageByType!, field.typeId))
-                    and (prepared -> borrowedTextIndependentFieldType(types, field.typeId, 0))
-                    -> if {
-                        independentBorrowFieldPlaces! -> push(BorrowedTextBinding {
-                            bindingIr: -1
-                            ownerBindingIr: owner
-                            ownerPlaceIr: independentBorrowFieldSearch!
-                        })
-                    }
-            }
+            field.kind == 13 and field.typeId >= 0 and field.typeId < (types -> len)
+                and (prepared -> semanticTypeContainsOwnedStorageCached(types, fields, ownedStorageByType!, field.typeId))
+                -> if {
+                    prepared -> borrowedTextOwnedFieldRoot(types, typed, independentBorrowFieldSearch!, 0) => owner
+                    owner >= 0 and (prepared -> borrowedTextIndependentFieldType(types, field.typeId, 0))
+                        -> if {
+                            independentBorrowFieldPlaces! -> push(BorrowedTextBinding {
+                                bindingIr: -1
+                                ownerBindingIr: owner
+                                ownerPlaceIr: independentBorrowFieldSearch!
+                            })
+                        }
+                }
             independentBorrowFieldSearch! + 1 => independentBorrowFieldSearch!
         }
 
@@ -8691,7 +8752,7 @@ analyzeResolvedLoweredContextWithReturnSites prepared: ref semanticContext.Seman
                             and not (borrowedMutableSite.siteIr -> nodeBelongsTo(activeMutableBorrow.bindingIr))
                             and (typed -> borrowedTextValueUsesConcreteOrigin(prepared, types, borrowedMutableSite.siteIr, borrowedStoreSites, terminatingControls, borrowedReturns!, callFunctionIndex, borrowedTextViewTypes!, activeMutableBorrow.bindingIr, activeMutableBorrow.ownerBindingIr))
                             and ((typed -> mutableCallUsesBorrowedBinding(borrowedMutableSite, activeMutableBorrow.bindingIr))
-                            or (prepared -> borrowedBindingUsedAfterSite(typed, activeMutableBorrow.bindingIr, borrowedMutableSite.siteIr, -1, terminatingControls, referenceViewTypes!, callFunctionIndex.irIndex)))
+                            or (prepared -> borrowedBindingUsedAfterSite(typed, activeMutableBorrow.bindingIr, borrowedMutableSite.siteIr, -1, terminatingControls, referenceViewTypes, callFunctionIndex.irIndex)))
                             -> if {
                                 typed[borrowedMutableSite.argumentIr] => borrowedMutableArgument
                                 prepared.package.ranges[borrowedMutableArgument.sourceModule] => borrowedMutableRange
@@ -8759,7 +8820,7 @@ analyzeResolvedLoweredContextWithReturnSites prepared: ref semanticContext.Seman
                                 or (prepared -> borrowedTextBindingStartedBeforeSite(typed, types, callFunctionIndex, terminatingControls, loan.bindingIr, borrowedAssignmentIr!)))
                                 and not (borrowedAssignmentIr! -> nodeBelongsTo(loan.bindingIr))
                                 and (typed -> borrowedTextValueUsesConcreteOrigin(prepared, types, borrowedAssignmentIr!, borrowedStoreSites, terminatingControls, borrowedReturns!, callFunctionIndex, borrowedTextViewTypes!, loan.bindingIr, loan.ownerBindingIr))
-                                and (prepared -> borrowedBindingUsedAfterSite(typed, loan.bindingIr, borrowedAssignmentIr!, -1, terminatingControls, referenceViewTypes!, callFunctionIndex.irIndex))
+                                and (prepared -> borrowedBindingUsedAfterSite(typed, loan.bindingIr, borrowedAssignmentIr!, -1, terminatingControls, referenceViewTypes, callFunctionIndex.irIndex))
                                 -> if {
                                     prepared.package.nodes[assignmentRange.astStart + assignment.astNode] => assignmentAst
                                     assignmentAst.start => assignmentStart!
@@ -8960,7 +9021,7 @@ analyzeResolvedLoweredContextWithReturnSites prepared: ref semanticContext.Seman
                                                     borrowedMoveInterpolationIndex! + 1 => borrowedMoveInterpolationIndex!
                                                 }
                                             (borrowedCarrierHasAppend! or borrowedCarrierHasInterpolation!)
-                                                and (prepared -> borrowedBindingUsedAfterSite(typed, activeBorrowBindingIr, borrowedMove.siteIr, -1, terminatingControls, referenceViewTypes!, callFunctionIndex.irIndex))
+                                                and (prepared -> borrowedBindingUsedAfterSite(typed, activeBorrowBindingIr, borrowedMove.siteIr, -1, terminatingControls, referenceViewTypes, callFunctionIndex.irIndex))
                                                 -> if { true => borrowedViewUsedAfterMove! }
                                         }
                                         borrowedViewUsedAfterMove! -> if {
