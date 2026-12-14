@@ -1909,16 +1909,15 @@ while16_body:
   %push18_data = extractvalue %sollang.array.i32 %v19, 0
   %push18_length = extractvalue %sollang.array.i32 %v19, 1
   %push18_capacity = extractvalue %sollang.array.i32 %v19, 2
-  %push18_full = icmp eq i64 %push18_length, %push18_capacity
-  %push18_empty = icmp eq i64 %push18_capacity, 0
-  %push18_doubled = mul i64 %push18_capacity, 2
-  %push18_grown_capacity = select i1 %push18_empty, i64 4, i64 %push18_doubled
-  %push18_append_capacity = select i1 %push18_full, i64 %push18_grown_capacity, i64 %push18_capacity
-  %push18_append_bytes = mul i64 %push18_append_capacity, 1
+  %push18_full = icmp uge i64 %push18_length, %push18_capacity
   br i1 %push18_full, label %push18_grow, label %push18_keep
 push18_keep:
   br label %push18_ready
 push18_grow:
+  %push18_empty = icmp eq i64 %push18_capacity, 0
+  %push18_doubled = mul i64 %push18_capacity, 2
+  %push18_append_capacity = select i1 %push18_empty, i64 4, i64 %push18_doubled
+  %push18_append_bytes = mul i64 %push18_append_capacity, 1
   %push18_grown_data = call ptr @sollang_alloc(i64 %push18_append_bytes)
   %push18_allocated = icmp ne ptr %push18_grown_data, null
   br i1 %push18_allocated, label %push18_copy, label %push18_allocation_failed
@@ -1934,13 +1933,14 @@ push18_copy:
   call void @sollang_free(ptr %push18_data)
   br label %push18_ready
 push18_ready:
+  %push18_final_capacity = phi i64 [ %push18_capacity, %push18_keep ], [ %push18_append_capacity, %push18_copy ]
   %push18_append_data = phi ptr [ %push18_data, %push18_keep ], [ %push18_grown_data, %push18_copy ]
   %push18_slot = getelementptr i8, ptr %push18_append_data, i64 %push18_length
   store i8 %v20, ptr %push18_slot, align 1
   %push18_new_length = add i64 %push18_length, 1
   %push18_array0 = insertvalue %sollang.array.i32 poison, ptr %push18_append_data, 0
   %push18_array1 = insertvalue %sollang.array.i32 %push18_array0, i64 %push18_new_length, 1
-  %push18_array2 = insertvalue %sollang.array.i32 %push18_array1, i64 %push18_append_capacity, 2
+  %push18_array2 = insertvalue %sollang.array.i32 %push18_array1, i64 %push18_final_capacity, 2
   store %sollang.array.i32 %push18_array2, ptr %slot4, align 8
   %v24 = load i64, ptr %slot5, align 8
   %v23 = add i64 %v24, 1

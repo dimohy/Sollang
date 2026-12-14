@@ -2291,30 +2291,28 @@ emitArrayPush request: WhileValueRequest, context: ref emitterContext.EmitContex
             pushReturnsOwner -> if { pushNode.operand0 -> writeFunctionValueName(request.ownerIndex, context, state) } else { "%v$(pushNode.operand0 -> valueNameId(state))" -> print }
             ", 2" -> println
         }
-    "  %push$(pushIndex -> valueNameId(state))_full = icmp eq i64 %push$(pushIndex -> valueNameId(state))_length, %push$(pushIndex -> valueNameId(state))_capacity" -> println
     pushSource.typeKind == 12 -> if {
+        "  %push$(pushIndex -> valueNameId(state))_full = icmp eq i64 %push$(pushIndex -> valueNameId(state))_length, %push$(pushIndex -> valueNameId(state))_capacity" -> println
         "  br i1 %push$(pushIndex -> valueNameId(state))_full, label %push$(pushIndex -> valueNameId(state))_bounded_full, label %push$(pushIndex -> valueNameId(state))_bounded_append" -> println
         "push$(pushIndex -> valueNameId(state))_bounded_full:" -> println
         "  call void @llvm.trap()" -> println
         "  unreachable" -> println
         "push$(pushIndex -> valueNameId(state))_bounded_append:" -> println
-    }
-    "  %push$(pushIndex -> valueNameId(state))_empty = icmp eq i64 %push$(pushIndex -> valueNameId(state))_capacity, 0" -> println
-    "  %push$(pushIndex -> valueNameId(state))_doubled = mul i64 %push$(pushIndex -> valueNameId(state))_capacity, 2" -> println
-    "  %push$(pushIndex -> valueNameId(state))_grown_capacity = select i1 %push$(pushIndex -> valueNameId(state))_empty, i64 4, i64 %push$(pushIndex -> valueNameId(state))_doubled" -> println
-    "  %push$(pushIndex -> valueNameId(state))_append_capacity = select i1 %push$(pushIndex -> valueNameId(state))_full, i64 %push$(pushIndex -> valueNameId(state))_grown_capacity, i64 %push$(pushIndex -> valueNameId(state))_capacity" -> println
-    pushSource -> arrayElementSize(context, state) => pushElementSize
-    "  %push$(pushIndex -> valueNameId(state))_append_bytes = mul i64 %push$(pushIndex -> valueNameId(state))_append_capacity, $pushElementSize" -> println
-    pushSource.typeKind == 12 -> if {
         "  %push$(pushIndex -> valueNameId(state))_append_data = getelementptr i8, ptr %push$(pushIndex -> valueNameId(state))_data, i64 0" -> println
     } else {
         # Match the managed capacity-growth contract. Appending within capacity
         # keeps the backing; growth transfers live elements to one new buffer
         # and releases the previous backing without dropping those elements.
+        "  %push$(pushIndex -> valueNameId(state))_full = icmp uge i64 %push$(pushIndex -> valueNameId(state))_length, %push$(pushIndex -> valueNameId(state))_capacity" -> println
         "  br i1 %push$(pushIndex -> valueNameId(state))_full, label %push$(pushIndex -> valueNameId(state))_grow, label %push$(pushIndex -> valueNameId(state))_keep" -> println
         "push$(pushIndex -> valueNameId(state))_keep:" -> println
         "  br label %push$(pushIndex -> valueNameId(state))_ready" -> println
         "push$(pushIndex -> valueNameId(state))_grow:" -> println
+        "  %push$(pushIndex -> valueNameId(state))_empty = icmp eq i64 %push$(pushIndex -> valueNameId(state))_capacity, 0" -> println
+        "  %push$(pushIndex -> valueNameId(state))_doubled = mul i64 %push$(pushIndex -> valueNameId(state))_capacity, 2" -> println
+        "  %push$(pushIndex -> valueNameId(state))_append_capacity = select i1 %push$(pushIndex -> valueNameId(state))_empty, i64 4, i64 %push$(pushIndex -> valueNameId(state))_doubled" -> println
+        pushSource -> arrayElementSize(context, state) => pushElementSize
+        "  %push$(pushIndex -> valueNameId(state))_append_bytes = mul i64 %push$(pushIndex -> valueNameId(state))_append_capacity, $pushElementSize" -> println
         "  %push$(pushIndex -> valueNameId(state))_grown_data = call ptr @sollang_alloc(i64 %push$(pushIndex -> valueNameId(state))_append_bytes)" -> println
         "  %push$(pushIndex -> valueNameId(state))_allocated = icmp ne ptr %push$(pushIndex -> valueNameId(state))_grown_data, null" -> println
         "  br i1 %push$(pushIndex -> valueNameId(state))_allocated, label %push$(pushIndex -> valueNameId(state))_copy, label %push$(pushIndex -> valueNameId(state))_allocation_failed" -> println
@@ -2328,6 +2326,7 @@ emitArrayPush request: WhileValueRequest, context: ref emitterContext.EmitContex
         "  call void @sollang_free(ptr %push$(pushIndex -> valueNameId(state))_data)" -> println
         "  br label %push$(pushIndex -> valueNameId(state))_ready" -> println
         "push$(pushIndex -> valueNameId(state))_ready:" -> println
+        "  %push$(pushIndex -> valueNameId(state))_final_capacity = phi i64 [ %push$(pushIndex -> valueNameId(state))_capacity, %push$(pushIndex -> valueNameId(state))_keep ], [ %push$(pushIndex -> valueNameId(state))_append_capacity, %push$(pushIndex -> valueNameId(state))_copy ]" -> println
         "  %push$(pushIndex -> valueNameId(state))_append_data = phi ptr [ %push$(pushIndex -> valueNameId(state))_data, %push$(pushIndex -> valueNameId(state))_keep ], [ %push$(pushIndex -> valueNameId(state))_grown_data, %push$(pushIndex -> valueNameId(state))_copy ]" -> println
     }
     "  %push$(pushIndex -> valueNameId(state))_slot = getelementptr " -> print
@@ -2397,9 +2396,10 @@ emitArrayPush request: WhileValueRequest, context: ref emitterContext.EmitContex
     "  %push$(pushIndex -> valueNameId(state))_new_length = add i64 %push$(pushIndex -> valueNameId(state))_length, 1" -> println
     "  %push$(pushIndex -> valueNameId(state))_array0 = insertvalue %sollang.array.i32 poison, ptr %push$(pushIndex -> valueNameId(state))_append_data, 0" -> println
     "  %push$(pushIndex -> valueNameId(state))_array1 = insertvalue %sollang.array.i32 %push$(pushIndex -> valueNameId(state))_array0, i64 %push$(pushIndex -> valueNameId(state))_new_length, 1" -> println
+    pushSource.typeKind == 12 -> if { "capacity" } else { "final_capacity" } => capacitySuffix
     "  " -> print
     pushReturnsOwner -> if { "%v$(pushIndex -> valueNameId(state))" -> print } else { "%push$(pushIndex -> valueNameId(state))_array2" -> print }
-    " = insertvalue %sollang.array.i32 %push$(pushIndex -> valueNameId(state))_array1, i64 %push$(pushIndex -> valueNameId(state))_append_capacity, 2" -> println
+    " = insertvalue %sollang.array.i32 %push$(pushIndex -> valueNameId(state))_array1, i64 %push$(pushIndex -> valueNameId(state))_$capacitySuffix, 2" -> println
     # The element now belongs to the appended array. Match-arm cleanup must
     # observe the same completed semantic transfer as ordinary calls.
     pushIndex -> emitCompletedPatternBindingTransferMarks(context, state)
@@ -2409,11 +2409,11 @@ emitArrayPush request: WhileValueRequest, context: ref emitterContext.EmitContex
             pushBorrowOrdinal == 0 -> if {
                 "  store ptr %push$(pushIndex -> valueNameId(state))_append_data, ptr %arg_mut_ptr_addr, align 8" -> println
                 "  store i64 %push$(pushIndex -> valueNameId(state))_new_length, ptr %arg_mut_len_addr, align 8" -> println
-                "  store i64 %push$(pushIndex -> valueNameId(state))_append_capacity, ptr %arg_mut_capacity_addr, align 8" -> println
+                "  store i64 %push$(pushIndex -> valueNameId(state))_$capacitySuffix, ptr %arg_mut_capacity_addr, align 8" -> println
             } else {
                 "  store ptr %push$(pushIndex -> valueNameId(state))_append_data, ptr %arg$(pushBorrowOrdinal)_mut_ptr_addr, align 8" -> println
                 "  store i64 %push$(pushIndex -> valueNameId(state))_new_length, ptr %arg$(pushBorrowOrdinal)_mut_len_addr, align 8" -> println
-                "  store i64 %push$(pushIndex -> valueNameId(state))_append_capacity, ptr %arg$(pushBorrowOrdinal)_mut_capacity_addr, align 8" -> println
+                "  store i64 %push$(pushIndex -> valueNameId(state))_$capacitySuffix, ptr %arg$(pushBorrowOrdinal)_mut_capacity_addr, align 8" -> println
             }
         } else {
             pushStructMember -> if {

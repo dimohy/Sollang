@@ -1976,16 +1976,15 @@ if8_then:
   %push10_data = load ptr, ptr %arg_mut_ptr_addr, align 8
   %push10_length = load i64, ptr %arg_mut_len_addr, align 8
   %push10_capacity = load i64, ptr %arg_mut_capacity_addr, align 8
-  %push10_full = icmp eq i64 %push10_length, %push10_capacity
-  %push10_empty = icmp eq i64 %push10_capacity, 0
-  %push10_doubled = mul i64 %push10_capacity, 2
-  %push10_grown_capacity = select i1 %push10_empty, i64 4, i64 %push10_doubled
-  %push10_append_capacity = select i1 %push10_full, i64 %push10_grown_capacity, i64 %push10_capacity
-  %push10_append_bytes = mul i64 %push10_append_capacity, 48
+  %push10_full = icmp uge i64 %push10_length, %push10_capacity
   br i1 %push10_full, label %push10_grow, label %push10_keep
 push10_keep:
   br label %push10_ready
 push10_grow:
+  %push10_empty = icmp eq i64 %push10_capacity, 0
+  %push10_doubled = mul i64 %push10_capacity, 2
+  %push10_append_capacity = select i1 %push10_empty, i64 4, i64 %push10_doubled
+  %push10_append_bytes = mul i64 %push10_append_capacity, 48
   %push10_grown_data = call ptr @sollang_alloc(i64 %push10_append_bytes)
   %push10_allocated = icmp ne ptr %push10_grown_data, null
   br i1 %push10_allocated, label %push10_copy, label %push10_allocation_failed
@@ -2001,16 +2000,17 @@ push10_copy:
   call void @sollang_free(ptr %push10_data)
   br label %push10_ready
 push10_ready:
+  %push10_final_capacity = phi i64 [ %push10_capacity, %push10_keep ], [ %push10_append_capacity, %push10_copy ]
   %push10_append_data = phi ptr [ %push10_data, %push10_keep ], [ %push10_grown_data, %push10_copy ]
   %push10_slot = getelementptr %sollang.struct.x00010301065061636B657400, ptr %push10_append_data, i64 %push10_length
   store %sollang.struct.x00010301065061636B657400 %v12, ptr %push10_slot, align 8
   %push10_new_length = add i64 %push10_length, 1
   %push10_array0 = insertvalue %sollang.array.i32 poison, ptr %push10_append_data, 0
   %push10_array1 = insertvalue %sollang.array.i32 %push10_array0, i64 %push10_new_length, 1
-  %push10_array2 = insertvalue %sollang.array.i32 %push10_array1, i64 %push10_append_capacity, 2
+  %push10_array2 = insertvalue %sollang.array.i32 %push10_array1, i64 %push10_final_capacity, 2
   store ptr %push10_append_data, ptr %arg_mut_ptr_addr, align 8
   store i64 %push10_new_length, ptr %arg_mut_len_addr, align 8
-  store i64 %push10_append_capacity, ptr %arg_mut_capacity_addr, align 8
+  store i64 %push10_final_capacity, ptr %arg_mut_capacity_addr, align 8
   br label %if8_merge
 if8_else:
   %v17_current_ptr = load ptr, ptr %arg_mut_ptr_addr, align 8
@@ -2028,16 +2028,15 @@ if8_else:
   %push16_data = load ptr, ptr %arg_mut_ptr_addr, align 8
   %push16_length = load i64, ptr %arg_mut_len_addr, align 8
   %push16_capacity = load i64, ptr %arg_mut_capacity_addr, align 8
-  %push16_full = icmp eq i64 %push16_length, %push16_capacity
-  %push16_empty = icmp eq i64 %push16_capacity, 0
-  %push16_doubled = mul i64 %push16_capacity, 2
-  %push16_grown_capacity = select i1 %push16_empty, i64 4, i64 %push16_doubled
-  %push16_append_capacity = select i1 %push16_full, i64 %push16_grown_capacity, i64 %push16_capacity
-  %push16_append_bytes = mul i64 %push16_append_capacity, 48
+  %push16_full = icmp uge i64 %push16_length, %push16_capacity
   br i1 %push16_full, label %push16_grow, label %push16_keep
 push16_keep:
   br label %push16_ready
 push16_grow:
+  %push16_empty = icmp eq i64 %push16_capacity, 0
+  %push16_doubled = mul i64 %push16_capacity, 2
+  %push16_append_capacity = select i1 %push16_empty, i64 4, i64 %push16_doubled
+  %push16_append_bytes = mul i64 %push16_append_capacity, 48
   %push16_grown_data = call ptr @sollang_alloc(i64 %push16_append_bytes)
   %push16_allocated = icmp ne ptr %push16_grown_data, null
   br i1 %push16_allocated, label %push16_copy, label %push16_allocation_failed
@@ -2053,16 +2052,17 @@ push16_copy:
   call void @sollang_free(ptr %push16_data)
   br label %push16_ready
 push16_ready:
+  %push16_final_capacity = phi i64 [ %push16_capacity, %push16_keep ], [ %push16_append_capacity, %push16_copy ]
   %push16_append_data = phi ptr [ %push16_data, %push16_keep ], [ %push16_grown_data, %push16_copy ]
   %push16_slot = getelementptr %sollang.struct.x00010301065061636B657400, ptr %push16_append_data, i64 %push16_length
   store %sollang.struct.x00010301065061636B657400 %v18, ptr %push16_slot, align 8
   %push16_new_length = add i64 %push16_length, 1
   %push16_array0 = insertvalue %sollang.array.i32 poison, ptr %push16_append_data, 0
   %push16_array1 = insertvalue %sollang.array.i32 %push16_array0, i64 %push16_new_length, 1
-  %push16_array2 = insertvalue %sollang.array.i32 %push16_array1, i64 %push16_append_capacity, 2
+  %push16_array2 = insertvalue %sollang.array.i32 %push16_array1, i64 %push16_final_capacity, 2
   store ptr %push16_append_data, ptr %arg_mut_ptr_addr, align 8
   store i64 %push16_new_length, ptr %arg_mut_len_addr, align 8
-  store i64 %push16_append_capacity, ptr %arg_mut_capacity_addr, align 8
+  store i64 %push16_final_capacity, ptr %arg_mut_capacity_addr, align 8
   br label %if8_merge
 if8_merge:
   ret void
@@ -2102,16 +2102,15 @@ while9_body:
   %push13_data = load ptr, ptr %arg_mut_ptr_addr, align 8
   %push13_length = load i64, ptr %arg_mut_len_addr, align 8
   %push13_capacity = load i64, ptr %arg_mut_capacity_addr, align 8
-  %push13_full = icmp eq i64 %push13_length, %push13_capacity
-  %push13_empty = icmp eq i64 %push13_capacity, 0
-  %push13_doubled = mul i64 %push13_capacity, 2
-  %push13_grown_capacity = select i1 %push13_empty, i64 4, i64 %push13_doubled
-  %push13_append_capacity = select i1 %push13_full, i64 %push13_grown_capacity, i64 %push13_capacity
-  %push13_append_bytes = mul i64 %push13_append_capacity, 48
+  %push13_full = icmp uge i64 %push13_length, %push13_capacity
   br i1 %push13_full, label %push13_grow, label %push13_keep
 push13_keep:
   br label %push13_ready
 push13_grow:
+  %push13_empty = icmp eq i64 %push13_capacity, 0
+  %push13_doubled = mul i64 %push13_capacity, 2
+  %push13_append_capacity = select i1 %push13_empty, i64 4, i64 %push13_doubled
+  %push13_append_bytes = mul i64 %push13_append_capacity, 48
   %push13_grown_data = call ptr @sollang_alloc(i64 %push13_append_bytes)
   %push13_allocated = icmp ne ptr %push13_grown_data, null
   br i1 %push13_allocated, label %push13_copy, label %push13_allocation_failed
@@ -2127,16 +2126,17 @@ push13_copy:
   call void @sollang_free(ptr %push13_data)
   br label %push13_ready
 push13_ready:
+  %push13_final_capacity = phi i64 [ %push13_capacity, %push13_keep ], [ %push13_append_capacity, %push13_copy ]
   %push13_append_data = phi ptr [ %push13_data, %push13_keep ], [ %push13_grown_data, %push13_copy ]
   %push13_slot = getelementptr %sollang.struct.x00010301065061636B657400, ptr %push13_append_data, i64 %push13_length
   store %sollang.struct.x00010301065061636B657400 %v15, ptr %push13_slot, align 8
   %push13_new_length = add i64 %push13_length, 1
   %push13_array0 = insertvalue %sollang.array.i32 poison, ptr %push13_append_data, 0
   %push13_array1 = insertvalue %sollang.array.i32 %push13_array0, i64 %push13_new_length, 1
-  %push13_array2 = insertvalue %sollang.array.i32 %push13_array1, i64 %push13_append_capacity, 2
+  %push13_array2 = insertvalue %sollang.array.i32 %push13_array1, i64 %push13_final_capacity, 2
   store ptr %push13_append_data, ptr %arg_mut_ptr_addr, align 8
   store i64 %push13_new_length, ptr %arg_mut_len_addr, align 8
-  store i64 %push13_append_capacity, ptr %arg_mut_capacity_addr, align 8
+  store i64 %push13_final_capacity, ptr %arg_mut_capacity_addr, align 8
   br label %when8_end
 while9_exit:
   %v20_current_ptr = load ptr, ptr %arg_mut_ptr_addr, align 8
@@ -2154,16 +2154,15 @@ while9_exit:
   %push19_data = load ptr, ptr %arg_mut_ptr_addr, align 8
   %push19_length = load i64, ptr %arg_mut_len_addr, align 8
   %push19_capacity = load i64, ptr %arg_mut_capacity_addr, align 8
-  %push19_full = icmp eq i64 %push19_length, %push19_capacity
-  %push19_empty = icmp eq i64 %push19_capacity, 0
-  %push19_doubled = mul i64 %push19_capacity, 2
-  %push19_grown_capacity = select i1 %push19_empty, i64 4, i64 %push19_doubled
-  %push19_append_capacity = select i1 %push19_full, i64 %push19_grown_capacity, i64 %push19_capacity
-  %push19_append_bytes = mul i64 %push19_append_capacity, 48
+  %push19_full = icmp uge i64 %push19_length, %push19_capacity
   br i1 %push19_full, label %push19_grow, label %push19_keep
 push19_keep:
   br label %push19_ready
 push19_grow:
+  %push19_empty = icmp eq i64 %push19_capacity, 0
+  %push19_doubled = mul i64 %push19_capacity, 2
+  %push19_append_capacity = select i1 %push19_empty, i64 4, i64 %push19_doubled
+  %push19_append_bytes = mul i64 %push19_append_capacity, 48
   %push19_grown_data = call ptr @sollang_alloc(i64 %push19_append_bytes)
   %push19_allocated = icmp ne ptr %push19_grown_data, null
   br i1 %push19_allocated, label %push19_copy, label %push19_allocation_failed
@@ -2179,16 +2178,17 @@ push19_copy:
   call void @sollang_free(ptr %push19_data)
   br label %push19_ready
 push19_ready:
+  %push19_final_capacity = phi i64 [ %push19_capacity, %push19_keep ], [ %push19_append_capacity, %push19_copy ]
   %push19_append_data = phi ptr [ %push19_data, %push19_keep ], [ %push19_grown_data, %push19_copy ]
   %push19_slot = getelementptr %sollang.struct.x00010301065061636B657400, ptr %push19_append_data, i64 %push19_length
   store %sollang.struct.x00010301065061636B657400 %v21, ptr %push19_slot, align 8
   %push19_new_length = add i64 %push19_length, 1
   %push19_array0 = insertvalue %sollang.array.i32 poison, ptr %push19_append_data, 0
   %push19_array1 = insertvalue %sollang.array.i32 %push19_array0, i64 %push19_new_length, 1
-  %push19_array2 = insertvalue %sollang.array.i32 %push19_array1, i64 %push19_append_capacity, 2
+  %push19_array2 = insertvalue %sollang.array.i32 %push19_array1, i64 %push19_final_capacity, 2
   store ptr %push19_append_data, ptr %arg_mut_ptr_addr, align 8
   store i64 %push19_new_length, ptr %arg_mut_len_addr, align 8
-  store i64 %push19_append_capacity, ptr %arg_mut_capacity_addr, align 8
+  store i64 %push19_final_capacity, ptr %arg_mut_capacity_addr, align 8
   br label %when8_end
 when8_end:
   ret void

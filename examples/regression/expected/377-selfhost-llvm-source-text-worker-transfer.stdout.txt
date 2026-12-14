@@ -2501,16 +2501,15 @@ while14_body:
   %push16_data = extractvalue %sollang.array.i32 %v17, 0
   %push16_length = extractvalue %sollang.array.i32 %v17, 1
   %push16_capacity = extractvalue %sollang.array.i32 %v17, 2
-  %push16_full = icmp eq i64 %push16_length, %push16_capacity
-  %push16_empty = icmp eq i64 %push16_capacity, 0
-  %push16_doubled = mul i64 %push16_capacity, 2
-  %push16_grown_capacity = select i1 %push16_empty, i64 4, i64 %push16_doubled
-  %push16_append_capacity = select i1 %push16_full, i64 %push16_grown_capacity, i64 %push16_capacity
-  %push16_append_bytes = mul i64 %push16_append_capacity, 1
+  %push16_full = icmp uge i64 %push16_length, %push16_capacity
   br i1 %push16_full, label %push16_grow, label %push16_keep
 push16_keep:
   br label %push16_ready
 push16_grow:
+  %push16_empty = icmp eq i64 %push16_capacity, 0
+  %push16_doubled = mul i64 %push16_capacity, 2
+  %push16_append_capacity = select i1 %push16_empty, i64 4, i64 %push16_doubled
+  %push16_append_bytes = mul i64 %push16_append_capacity, 1
   %push16_grown_data = call ptr @sollang_alloc(i64 %push16_append_bytes)
   %push16_allocated = icmp ne ptr %push16_grown_data, null
   br i1 %push16_allocated, label %push16_copy, label %push16_allocation_failed
@@ -2526,13 +2525,14 @@ push16_copy:
   call void @sollang_free(ptr %push16_data)
   br label %push16_ready
 push16_ready:
+  %push16_final_capacity = phi i64 [ %push16_capacity, %push16_keep ], [ %push16_append_capacity, %push16_copy ]
   %push16_append_data = phi ptr [ %push16_data, %push16_keep ], [ %push16_grown_data, %push16_copy ]
   %push16_slot = getelementptr i8, ptr %push16_append_data, i64 %push16_length
   store i8 %v18, ptr %push16_slot, align 1
   %push16_new_length = add i64 %push16_length, 1
   %push16_array0 = insertvalue %sollang.array.i32 poison, ptr %push16_append_data, 0
   %push16_array1 = insertvalue %sollang.array.i32 %push16_array0, i64 %push16_new_length, 1
-  %push16_array2 = insertvalue %sollang.array.i32 %push16_array1, i64 %push16_append_capacity, 2
+  %push16_array2 = insertvalue %sollang.array.i32 %push16_array1, i64 %push16_final_capacity, 2
   store %sollang.array.i32 %push16_array2, ptr %slot3, align 8
   %v22 = load i64, ptr %slot4, align 8
   %v21 = add i64 %v22, 1
@@ -2649,16 +2649,15 @@ while12_body:
   %push17_data = extractvalue %sollang.array.i32 %v18, 0
   %push17_length = extractvalue %sollang.array.i32 %v18, 1
   %push17_capacity = extractvalue %sollang.array.i32 %v18, 2
-  %push17_full = icmp eq i64 %push17_length, %push17_capacity
-  %push17_empty = icmp eq i64 %push17_capacity, 0
-  %push17_doubled = mul i64 %push17_capacity, 2
-  %push17_grown_capacity = select i1 %push17_empty, i64 4, i64 %push17_doubled
-  %push17_append_capacity = select i1 %push17_full, i64 %push17_grown_capacity, i64 %push17_capacity
-  %push17_append_bytes = mul i64 %push17_append_capacity, 32
+  %push17_full = icmp uge i64 %push17_length, %push17_capacity
   br i1 %push17_full, label %push17_grow, label %push17_keep
 push17_keep:
   br label %push17_ready
 push17_grow:
+  %push17_empty = icmp eq i64 %push17_capacity, 0
+  %push17_doubled = mul i64 %push17_capacity, 2
+  %push17_append_capacity = select i1 %push17_empty, i64 4, i64 %push17_doubled
+  %push17_append_bytes = mul i64 %push17_append_capacity, 32
   %push17_grown_data = call ptr @sollang_alloc(i64 %push17_append_bytes)
   %push17_allocated = icmp ne ptr %push17_grown_data, null
   br i1 %push17_allocated, label %push17_copy, label %push17_allocation_failed
@@ -2674,13 +2673,14 @@ push17_copy:
   call void @sollang_free(ptr %push17_data)
   br label %push17_ready
 push17_ready:
+  %push17_final_capacity = phi i64 [ %push17_capacity, %push17_keep ], [ %push17_append_capacity, %push17_copy ]
   %push17_append_data = phi ptr [ %push17_data, %push17_keep ], [ %push17_grown_data, %push17_copy ]
   %push17_slot = getelementptr %sollang.source_text, ptr %push17_append_data, i64 %push17_length
   store %sollang.source_text %v19, ptr %push17_slot, align 8
   %push17_new_length = add i64 %push17_length, 1
   %push17_array0 = insertvalue %sollang.array.i32 poison, ptr %push17_append_data, 0
   %push17_array1 = insertvalue %sollang.array.i32 %push17_array0, i64 %push17_new_length, 1
-  %push17_array2 = insertvalue %sollang.array.i32 %push17_array1, i64 %push17_append_capacity, 2
+  %push17_array2 = insertvalue %sollang.array.i32 %push17_array1, i64 %push17_final_capacity, 2
   store %sollang.array.i32 %push17_array2, ptr %slot2, align 8
   %v21_ptr = insertvalue %sollang.text poison, ptr @sollang_str_entry_01, 0
   %v21 = insertvalue %sollang.text %v21_ptr, i64 8, 1
@@ -2695,16 +2695,15 @@ push17_ready:
   %push22_data = extractvalue %sollang.array.i32 %v23, 0
   %push22_length = extractvalue %sollang.array.i32 %v23, 1
   %push22_capacity = extractvalue %sollang.array.i32 %v23, 2
-  %push22_full = icmp eq i64 %push22_length, %push22_capacity
-  %push22_empty = icmp eq i64 %push22_capacity, 0
-  %push22_doubled = mul i64 %push22_capacity, 2
-  %push22_grown_capacity = select i1 %push22_empty, i64 4, i64 %push22_doubled
-  %push22_append_capacity = select i1 %push22_full, i64 %push22_grown_capacity, i64 %push22_capacity
-  %push22_append_bytes = mul i64 %push22_append_capacity, 32
+  %push22_full = icmp uge i64 %push22_length, %push22_capacity
   br i1 %push22_full, label %push22_grow, label %push22_keep
 push22_keep:
   br label %push22_ready
 push22_grow:
+  %push22_empty = icmp eq i64 %push22_capacity, 0
+  %push22_doubled = mul i64 %push22_capacity, 2
+  %push22_append_capacity = select i1 %push22_empty, i64 4, i64 %push22_doubled
+  %push22_append_bytes = mul i64 %push22_append_capacity, 32
   %push22_grown_data = call ptr @sollang_alloc(i64 %push22_append_bytes)
   %push22_allocated = icmp ne ptr %push22_grown_data, null
   br i1 %push22_allocated, label %push22_copy, label %push22_allocation_failed
@@ -2720,13 +2719,14 @@ push22_copy:
   call void @sollang_free(ptr %push22_data)
   br label %push22_ready
 push22_ready:
+  %push22_final_capacity = phi i64 [ %push22_capacity, %push22_keep ], [ %push22_append_capacity, %push22_copy ]
   %push22_append_data = phi ptr [ %push22_data, %push22_keep ], [ %push22_grown_data, %push22_copy ]
   %push22_slot = getelementptr %sollang.source_text, ptr %push22_append_data, i64 %push22_length
   store %sollang.source_text %v24, ptr %push22_slot, align 8
   %push22_new_length = add i64 %push22_length, 1
   %push22_array0 = insertvalue %sollang.array.i32 poison, ptr %push22_append_data, 0
   %push22_array1 = insertvalue %sollang.array.i32 %push22_array0, i64 %push22_new_length, 1
-  %push22_array2 = insertvalue %sollang.array.i32 %push22_array1, i64 %push22_append_capacity, 2
+  %push22_array2 = insertvalue %sollang.array.i32 %push22_array1, i64 %push22_final_capacity, 2
   store %sollang.array.i32 %push22_array2, ptr %slot2, align 8
   %v26 = load %sollang.array.i32, ptr %slot2, align 8
   %v25 = call %sollang.array.i32 @sollang_fn_scanAll(ptr %stdin, ptr %stdout, ptr %written, ptr %read, ptr %ok_state, %sollang.array.i32 %v26)

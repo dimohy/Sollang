@@ -1994,16 +1994,15 @@ take20_done:
   %push23_data = extractvalue %sollang.array.i32 %v24, 0
   %push23_length = extractvalue %sollang.array.i32 %v24, 1
   %push23_capacity = extractvalue %sollang.array.i32 %v24, 2
-  %push23_full = icmp eq i64 %push23_length, %push23_capacity
-  %push23_empty = icmp eq i64 %push23_capacity, 0
-  %push23_doubled = mul i64 %push23_capacity, 2
-  %push23_grown_capacity = select i1 %push23_empty, i64 4, i64 %push23_doubled
-  %push23_append_capacity = select i1 %push23_full, i64 %push23_grown_capacity, i64 %push23_capacity
-  %push23_append_bytes = mul i64 %push23_append_capacity, 32
+  %push23_full = icmp uge i64 %push23_length, %push23_capacity
   br i1 %push23_full, label %push23_grow, label %push23_keep
 push23_keep:
   br label %push23_ready
 push23_grow:
+  %push23_empty = icmp eq i64 %push23_capacity, 0
+  %push23_doubled = mul i64 %push23_capacity, 2
+  %push23_append_capacity = select i1 %push23_empty, i64 4, i64 %push23_doubled
+  %push23_append_bytes = mul i64 %push23_append_capacity, 32
   %push23_grown_data = call ptr @sollang_alloc(i64 %push23_append_bytes)
   %push23_allocated = icmp ne ptr %push23_grown_data, null
   br i1 %push23_allocated, label %push23_copy, label %push23_allocation_failed
@@ -2019,13 +2018,14 @@ push23_copy:
   call void @sollang_free(ptr %push23_data)
   br label %push23_ready
 push23_ready:
+  %push23_final_capacity = phi i64 [ %push23_capacity, %push23_keep ], [ %push23_append_capacity, %push23_copy ]
   %push23_append_data = phi ptr [ %push23_data, %push23_keep ], [ %push23_grown_data, %push23_copy ]
   %push23_slot = getelementptr %sollang.source_text, ptr %push23_append_data, i64 %push23_length
   store %sollang.source_text %v25, ptr %push23_slot, align 8
   %push23_new_length = add i64 %push23_length, 1
   %push23_array0 = insertvalue %sollang.array.i32 poison, ptr %push23_append_data, 0
   %push23_array1 = insertvalue %sollang.array.i32 %push23_array0, i64 %push23_new_length, 1
-  %push23_array2 = insertvalue %sollang.array.i32 %push23_array1, i64 %push23_append_capacity, 2
+  %push23_array2 = insertvalue %sollang.array.i32 %push23_array1, i64 %push23_final_capacity, 2
   store %sollang.array.i32 %push23_array2, ptr %slot4, align 8
   br label %while18_header
 while18_exit:
