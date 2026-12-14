@@ -1676,22 +1676,32 @@ partialMoveActiveAtAssignment moveIndex: Int, assignmentIndex: Int, context: ref
     }
     active!
 }
-sourceInterpolations node: typedIr.TypedIrNode, context: ref emitterContext.EmitContext, state: ref CoreEmitterState -> [interpolation.InterpolationNode; ~] {
-    context.interpolationRanges[node.sourceModule] => interpolationRange
-    [interpolation.InterpolationNode; ~] => sourceNodes!
-    0 => interpolationIndex!
-    interpolationIndex! < interpolationRange.nodeCount
-        -> while {
-            context.interpolations[interpolationRange.nodeStart + interpolationIndex!] => interpolationNode!
-            interpolationNode!.parent >= 0 -> if { interpolationNode!.parent - interpolationRange.nodeStart => interpolationNode!.parent }
-            interpolationNode!.operand0 >= 0 -> if { interpolationNode!.operand0 - interpolationRange.nodeStart => interpolationNode!.operand0 }
-            interpolationNode!.operand1 >= 0 -> if { interpolationNode!.operand1 - interpolationRange.nodeStart => interpolationNode!.operand1 }
-            interpolationNode!.operand2 >= 0 -> if { interpolationNode!.operand2 - interpolationRange.nodeStart => interpolationNode!.operand2 }
-            sourceNodes! -> push(interpolationNode!)
-            interpolationIndex! + 1 => interpolationIndex!
-        }
-    sourceNodes!
+# The shared arena stores global node indices. Convert them once for each
+# source before parallel emission. Each reader borrows the source-local row.
+prepareSourceInterpolations context: ref emitterContext.EmitContext -> [SourceInterpolationNodes; ~] {
+    [SourceInterpolationNodes; ~] => rows!
+    rows! -> reserve(context.interpolationRanges -> len)
+    context.interpolationRanges -> each interpolationRange {
+        [interpolation.InterpolationNode; ~] => sourceNodes!
+        sourceNodes! -> reserve(interpolationRange.nodeCount)
+        0 => interpolationIndex!
+        interpolationIndex! < interpolationRange.nodeCount
+            -> while {
+                context.interpolations[interpolationRange.nodeStart + interpolationIndex!] => interpolationNode!
+                interpolationNode!.parent >= 0 -> if { interpolationNode!.parent - interpolationRange.nodeStart => interpolationNode!.parent }
+                interpolationNode!.operand0 >= 0 -> if { interpolationNode!.operand0 - interpolationRange.nodeStart => interpolationNode!.operand0 }
+                interpolationNode!.operand1 >= 0 -> if { interpolationNode!.operand1 - interpolationRange.nodeStart => interpolationNode!.operand1 }
+                interpolationNode!.operand2 >= 0 -> if { interpolationNode!.operand2 - interpolationRange.nodeStart => interpolationNode!.operand2 }
+                sourceNodes! -> push(interpolationNode!)
+                interpolationIndex! + 1 => interpolationIndex!
+            }
+        rows! -> push(SourceInterpolationNodes { nodes: sourceNodes! })
+    }
+    rows!
 }
+
+sourceInterpolations row: ref SourceInterpolationNodes -> ref [interpolation.InterpolationNode; ~] => row.nodes
+
 emitDropValueName request: DropGlueRequest, context: ref emitterContext.EmitContext, state: ref CoreEmitterState -> Unit uses Console {
     request.valueKind == 0 -> if {
         request.valueIndex -> writeCleanupValueName(-1, -1, context, state)
