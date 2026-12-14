@@ -1,8 +1,11 @@
-[CmdletBinding()]
+[CmdletBinding(DefaultParameterSetName = 'Abi')]
 param(
-    [Parameter(Mandatory)][string]$AbiResultPath,
-    [Parameter(Mandatory)][string]$AbiResultSha256,
-    [Parameter(Mandatory)][string]$OutputDirectory,
+    [Parameter(Mandatory, ParameterSetName = 'Abi')][string]$AbiResultPath,
+    [Parameter(Mandatory, ParameterSetName = 'Abi')][string]$AbiResultSha256,
+    [Parameter(Mandatory, ParameterSetName = 'Abi')][string]$OutputDirectory,
+    [Parameter(Mandatory, ParameterSetName = 'Scalar')][string]$ScalarLlvmPath,
+    [Parameter(Mandatory, ParameterSetName = 'Scalar')][string]$ScalarLlvmSha256,
+    [Parameter(Mandatory, ParameterSetName = 'Scalar')][ValidateSet('managed', 'selfhost')][string]$CompilerSide,
     [string]$RepositoryRoot = (Split-Path -Parent $PSScriptRoot)
 )
 
@@ -31,6 +34,26 @@ function Function-Body([string]$Llvm, [string]$HeaderPattern, [string]$FailureId
 }
 
 $root = (Resolve-Path -LiteralPath $RepositoryRoot).Path.TrimEnd('\', '/')
+if ($PSCmdlet.ParameterSetName -ceq 'Scalar') {
+    # Only for fixtures whose bounded dictionaries contain scalar keys and values.
+    # A by-value call to an empty helper still expands the entire inline buffer.
+    $path = Resolve-UnderRoot $ScalarLlvmPath
+    $bytes = [IO.File]::ReadAllBytes($path)
+    $digest = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes))
+    if ($digest -ine $ScalarLlvmSha256) { throw 'BOUNDED_SCALAR_LLVM_SHA_MISMATCH' }
+    $text = [Text.UTF8Encoding]::new($false, $true).GetString($bytes)
+    $storage = if ($CompilerSide -eq 'managed') {
+        '(?m)^\s*%bounded_dict_storage\d+ = alloca \[[1-9]\d* x i8\], align '
+    } else {
+        '(?m)^\s*%v\d+_owner = alloca %sollang\.bounded_dictionary\.t\d+, align '
+    }
+    $owners = [regex]::Matches($text, $storage).Count
+    if ($owners -eq 0) { throw 'BOUNDED_SCALAR_INLINE_STORAGE_MISSING' }
+    if ($text -cmatch '\bcall void @sollang_drop_\w+\(%sollang\.bounded_dictionary\.\w+\s') {
+        throw 'BOUNDED_SCALAR_REDUNDANT_DROP'
+    }
+    return [pscustomobject]@{ compiler = $CompilerSide; llvmSha256 = $digest; inlineOwners = $owners; scalarDrops = 0 }
+}
 $abiPath = Resolve-UnderRoot $AbiResultPath
 if ((Sha $abiPath) -cne $AbiResultSha256) { throw 'BOUNDED_OWNERSHIP_ABI_SHA_MISMATCH' }
 $abi = Get-Content -LiteralPath $abiPath -Raw | ConvertFrom-Json

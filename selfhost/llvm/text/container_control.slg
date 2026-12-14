@@ -529,7 +529,7 @@ emitIndexAssignment request: WhileValueRequest, context: ref emitterContext.Emit
                     assignmentBinding -> writeArrayElementType(context, state)
                     "" -> println
                 }
-                assignmentTargetElementTypeId >= 0 and (assignmentTargetElementTypeId -> semanticTypeOwns(context, state))
+                assignmentTargetElementTypeId >= 0 and (assignmentTargetElementTypeId -> requiresOwnedDropCall(context, state))
                     -> if {
                         "  %assign$(request.nodeIndex -> valueNameId(state))_previous = load " -> print
                         assignmentTargetElementTypeId -> writeSemanticTypeId(context, state)
@@ -702,7 +702,7 @@ emitMemberAssignment request: WhileValueRequest, context: ref emitterContext.Emi
                 assignmentRoot -> writeMutableStoragePointer(request.ownerIndex, context, state)
                 ", i32 0, i32 $(assignmentFieldOrdinal!)" -> println
                 not assignmentFieldWasMoved! and assignmentTargetFieldTypeId! >= 0
-                    and (materializeFixedAssignment! or (assignmentTargetFieldTypeId! -> semanticTypeOwns(context, state)))
+                    and (materializeFixedAssignment! or (assignmentTargetFieldTypeId! -> requiresOwnedDropCall(context, state)))
                     -> if {
                         "  %member_assign$(request.nodeIndex)_previous = load " -> print
                         materializeFixedAssignment! -> if { "%sollang.int_slice" -> print } else { assignmentTargetFieldTypeId! -> writeSemanticTypeId(context, state) }
@@ -2230,7 +2230,7 @@ emitOwnedDrops request: OwnedDropRequest, emissionOrder: [Int], context: ref emi
                 ownedDropIndex! -> emitScopedTaskDrop(ownedDropOwner!, request.regionIndex, request.beforeAst, request.edgeIndex, context, state)
                 true => ownedDropMoved!
             }
-        ownedDropIsRoot! and not ownedDropMoved! and not ownedDropHasPartialMoves! and ownedDropCandidate.typeId >= 0 and (ownedDropCandidate.typeId -> semanticTypeOwns(context, state)) and ownedDropCandidate.symbol != ownedTransferredSymbol! and not (ownedDropValueIndex! -> isPlannedContainerPayload(context, state))
+        ownedDropIsRoot! and not ownedDropMoved! and not ownedDropHasPartialMoves! and ownedDropCandidate.typeId >= 0 and (ownedDropCandidate.typeId -> requiresOwnedDropCall(context, state)) and ownedDropCandidate.symbol != ownedTransferredSymbol! and not (ownedDropValueIndex! -> isPlannedContainerPayload(context, state))
             -> if {
                 false => ownedDropNeedsInlineArrayReload!
                 context.types[ownedDropCandidate.typeId].kind == 4 => ownedDropHasInlineArrayAbi
