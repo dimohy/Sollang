@@ -301,6 +301,7 @@ public parsePreparedRuleEvents request: ParseRequest, tokens: ref [syntax.Syntax
     0..<failureCacheSize -> each slot { failedRules! -> push(false) }
     validatedStrings! -> reserve(failureTokenCount)
     0..<failureTokenCount -> each token { validatedStrings! -> push(false) }
+    events! -> reserve(failureTokenCount)
 
     ParseEvent { kind: 0, value: startRule, tokenIndex: tokenIndex! } => startEvent
     events! -> push(startEvent)
@@ -962,39 +963,26 @@ public parsePreparedRuleEvents request: ParseRequest, tokens: ref [syntax.Syntax
             }
         }
 
-    [ParseEvent; ~] => result!
-    true -> if {
-        0 => outcomeValue!
-        furthestToken! => outcomeTokenIndex!
-        firstInvalidToken! >= 0 -> if { firstInvalidToken! => outcomeTokenIndex! }
-        stringLiteralIssueToken! >= 0 -> if { stringLiteralIssueToken! => outcomeTokenIndex! }
-        functionIssueToken! >= 0 -> if { functionIssueToken! => outcomeTokenIndex! }
-        accepted! -> if {
-            1 => outcomeValue!
-            tokenIndex! => outcomeTokenIndex!
-        }
-        ParseEvent {
-            kind: 3
-            value: outcomeValue!
-            tokenIndex: outcomeTokenIndex!
-        } => outcome
-        eventDepth! < (events! -> len) -> if {
-            outcome => events![eventDepth!]
-        }
-        eventDepth! >= (events! -> len) -> if {
-            events! -> push(outcome)
-        }
-        eventDepth! + 1 => eventDepth!
-
-        eventDepth! == (events! -> len) -> if { events! -> return }
-        result! -> reserve(eventDepth!)
-        0 => copyIndex!
-        copyIndex! < eventDepth! -> while {
-            result! -> push(events![copyIndex!])
-            copyIndex! + 1 => copyIndex!
-        }
+    0 => outcomeValue!
+    furthestToken! => outcomeTokenIndex!
+    firstInvalidToken! >= 0 -> if { firstInvalidToken! => outcomeTokenIndex! }
+    stringLiteralIssueToken! >= 0 -> if { stringLiteralIssueToken! => outcomeTokenIndex! }
+    functionIssueToken! >= 0 -> if { functionIssueToken! => outcomeTokenIndex! }
+    accepted! -> if {
+        1 => outcomeValue!
+        tokenIndex! => outcomeTokenIndex!
     }
-    result!
+    # Backtracking leaves rejected events beyond the live prefix.
+    # Taking from the end preserves every retained index without a copy.
+    (events! -> len) > eventDepth! -> while {
+        events! -> take((events! -> len) - 1) => discarded
+    }
+    events! -> push(ParseEvent {
+        kind: 3
+        value: outcomeValue!
+        tokenIndex: outcomeTokenIndex!
+    })
+    events!
 }
 
 public parseSourceEvents source: file.SourceText -> [ParseEvent; ~] {
