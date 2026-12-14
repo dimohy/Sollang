@@ -60,7 +60,29 @@ emitBoxIntrinsic boxIndex: Int, ownerIndex: Int, context: ref emitterContext.Emi
     ", ptr %v$(boxIndex -> valueNameId(state)), align $(context.typeAligns[boxElementType])" -> println
 }
 
+# A mutable declaration's storage identity depends only on the source and
+# lexical IR. Keep reads of the contents and use-site lookups independent.
+prepareMutableBindingRoots context: ref emitterContext.EmitContext, state: ref CoreEmitterState -> [Int; ~] {
+    [Int; ~] => roots!
+    roots! -> reserve(context.ir -> len)
+    0..<(context.ir -> len) -> each index {
+        state.frozenNextMutableBinding[index] == index
+            -> if {
+                roots! -> push(index -> resolveMutableBindingRoot(context, state))
+            } else {
+                roots! -> push(-1)
+            }
+    }
+    roots!
+}
+
 mutableBindingRoot bindingIndex: Int, context: ref emitterContext.EmitContext, state: ref CoreEmitterState -> Int {
+    state.frozenMutableBindingRoots[bindingIndex] => declarationRoot
+    declarationRoot >= 0 -> if { declarationRoot -> return }
+    bindingIndex -> resolveMutableBindingRoot(context, state)
+}
+
+resolveMutableBindingRoot bindingIndex: Int, context: ref emitterContext.EmitContext, state: ref CoreEmitterState -> Int {
     context.ir[bindingIndex] => binding
     bindingIndex -> isAwaitSourceNode(context)
         -> if { bindingIndex -> return }
