@@ -26,6 +26,7 @@ public load path: Text, identity: generations.CompilationIdentity -> Loaded uses
             length < 64 or length > 2147483591 or length % 8 != 0
                 -> if { Loaded { units: Option<units.CodegenUnits>.None, status: 21 } -> return }
             [UInt64; ~] => words!
+            words! -> reserve(Int(length / 8))
             UIntSize(0) => offset!
             offset! < length -> while {
                 UInt64(0) => word!
@@ -121,9 +122,14 @@ public publish source: Text, temporary: Text, destination: Text, identity: gener
     [Int; ~] => fragmentLengths!
     [Int; ~] => fragmentBytes!
     [UInt64; ~] => fragmentWords!
-    0 => reused!
+    UInt64(0) => packedSize!
     parts -> each part {
         not part.hasKey -> if { Result<Publication, Int>.Err(53) -> return }
+        packedSize! + (UInt64(part.fragment -> len) + 7) / 8 => packedSize!
+    }
+    packedSize! <= 2147483647 -> if { fragmentWords! -> reserve(Int(packedSize!)) }
+    0 => reused!
+    parts -> each part {
         kinds! -> push(part.kind)
         interfaces! -> push(part.interfaceHash)
         implementations! -> push(part.implementationHash)
@@ -137,12 +143,11 @@ public publish source: Text, temporary: Text, destination: Text, identity: gener
         }
         part.kind == 1 -> if { identityWords! -> units.identityHash(start, Int(part.identity -> len)) } else { UInt64(0) } => moduleHash
         moduleHashes! -> push(moduleHash)
-        part.fragment -> units.pack => fragment
         fragmentWords! -> len => fragmentStart
+        fragmentWords! -> units.appendPacked(part.fragment)
         fragmentStarts! -> push(fragmentStart)
-        fragmentLengths! -> push(fragment.words -> len)
-        fragmentBytes! -> push(fragment.byteLength)
-        fragment.words -> each word { fragmentWords! -> push(word) }
+        fragmentLengths! -> push((fragmentWords! -> len) - fragmentStart)
+        fragmentBytes! -> push(Int(part.fragment -> len))
         part.reused -> if { reused! + 1 => reused! }
     }
     units.CodegenUnits { kinds: kinds!, moduleHashes: moduleHashes!, interfaceHashes: interfaces!, implementationHashes: implementations!, identityStarts: identityStarts!, identityLengths: identityLengths!, identityWords: identityWords!, fragmentStarts: fragmentStarts!, fragmentWordLengths: fragmentLengths!, fragmentByteLengths: fragmentBytes!, fragmentWords: fragmentWords! } => captured
@@ -151,6 +156,8 @@ public publish source: Text, temporary: Text, destination: Text, identity: gener
     validation.status != 0 -> if { Result<Publication, Int>.Err(100 + validation.status) -> return }
     (temporary -> file.createExclusive) != 1 -> if { Result<Publication, Int>.Err(36) -> return }
     [UInt8; ~] => bytes!
+    UInt64(words -> len) * 8 => byteCount
+    byteCount <= 2147483647 -> if { bytes! -> reserve(Int(byteCount)) }
     words -> each word {
         word => value!
         0..<8 -> each { bytes! -> push(UInt8(value! % 256))

@@ -301,8 +301,7 @@ public identityHash words: [UInt64; ~], start: Int, length: Int -> UInt64 {
     hash!
 }
 
-public pack text: Text -> PackedFragment {
-    [UInt64; ~] => words!
+public appendPacked words: mut [UInt64; ~], text: Text -> Unit {
     Int(text -> len) => byteLength
     0 => byteIndex!
     byteIndex! < byteLength -> while {
@@ -315,9 +314,16 @@ public pack text: Text -> PackedFragment {
             text -> byte(UIntSize(byteIndex! + offset!)) => currentByte
             word! * 256 + UInt64(currentByte) => word!
         }
-        words! -> push(word!)
+        words -> push(word!)
         byteIndex! + wordBytes => byteIndex!
     }
+}
+
+public pack text: Text -> PackedFragment {
+    [UInt64; ~] => words!
+    Int(text -> len) => byteLength
+    byteLength > 0 -> if { words! -> reserve(byteLength -> requiredWords) }
+    words! -> appendPacked(text)
     PackedFragment { words: words!, byteLength: byteLength } => result
     result
 }
@@ -367,6 +373,13 @@ unitLess units: CodegenUnits, left: Int, right: Int -> Bool {
 public encode units: CodegenUnits, compilerHash: UInt64, targetHash: UInt64, configurationHash: UInt64 -> [UInt64; ~] {
     [UInt64; ~] => words!
     units -> inputShapeValid -> if {
+        # Each record carries eight header words and its own two slices.
+        # Valid slices may overlap, so size the records rather than their backing arrays.
+        UInt64(8) => size!
+        0..<(units.kinds -> len) -> each index {
+            size! + 8 + UInt64(units.identityLengths[index]) + UInt64(units.fragmentWordLengths[index]) => size!
+        }
+        size! <= 2147483647 -> if { words! -> reserve(Int(size!)) }
         words! -> push(6002245291164258119)
         words! -> push(1)
         words! -> push(compilerHash)
@@ -579,6 +592,11 @@ public decode words: [UInt64; ~], compilerHash: UInt64, targetHash: UInt64, conf
     [Int; ~] => fragmentByteLengths!
     [UInt64; ~] => fragmentWords!
     validation.status => status
+    # Every unit can add at most one word of padding to the packed payload.
+    status == 0 and validation.fragmentByteCount >= 0
+        -> if {
+            fragmentWords! -> reserve(validation.fragmentByteCount / 8 + validation.unitCount)
+        }
     8 => index!
     0 => unitIndex!
     status == 0 and unitIndex! < validation.unitCount
