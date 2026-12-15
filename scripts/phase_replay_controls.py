@@ -162,6 +162,45 @@ def groups(plan, receipt):
     return by_name
 
 
+def managed_contract(reader, old, current, before, earlier, record, contract):
+    """A new DLL needs a fresh run against exactly the previous cases and options."""
+    if old['sha256'] == current['sha256']:
+        require(record['contract'] == earlier['contract'], 'REPLAY_MANAGED_CONTRACT')
+        return
+    original = reader.linked(earlier['contract'])
+    proof = reader.linked(before['managed'])
+    pins = proof['inputHashes']
+    require(before['contract'] == earlier['contract'] and before['managed'] == earlier['managedFirst']
+            and record['managed'] != before['managed'] and proof['status'] == 'passed' and proof['mode'] == 'managed'
+            and proof['inputsStable'] is True and proof['processesStopped'] is True
+            and proof['completed'] == proof['total'] == len(original['cases']) == len(proof['cases'])
+            and [c['id'] for c in proof['cases'] if c['passed'] is True] == [c['id'] for c in original['cases']]
+            and Path(proof['managedCompiler']).with_suffix('.dll') == reader.local(old['path'])
+            and original['expectedManagedDllSha256'] == proof['managedCompilerDllSha256'] == old['sha256']
+            and all(pins.get(str(reader.local(ref['path']))) == ref['sha256'] for ref in (old, before['contract'])),
+            'REPLAY_MANAGED_HISTORY')
+    expected = dict(original, expectedManagedDllSha256=current['sha256'])
+    # Python's equality treats True and 1 as equal. Preserve the JSON types as well.
+    require(json.dumps(contract, sort_keys=True) == json.dumps(expected, sort_keys=True),
+            'REPLAY_MANAGED_CONTRACT')
+
+
+def ownership_cases(reader, name, record, before, old, compilers, controls):
+    changed = old['sha256'] != compilers['managed']['sha256']
+    require((record['managed'] != before['managed']) == changed, 'REPLAY_OWNERSHIP_LINK')
+
+    def observe(ref, compiler, side):
+        if name == 'positive':
+            return positive_cases(reader, ref, compiler, side, controls['positiveContract'])
+        return direct_cases(reader, reader.linked(ref), compiler)
+
+    managed = observe(record['managed'], compilers['managed'], 'managed')
+    if changed:
+        require(managed == observe(before['managed'], old, 'managed'), 'REPLAY_OWNERSHIP_HISTORY')
+    require(managed == observe(record['native'], compilers['selfhost'], 'selfhost'), 'REPLAY_OWNERSHIP_CASES')
+    return managed
+
+
 def generic_cases(reader, name, group, unit, prior, review, compilers):
     record = unit['records'][name]
     before = prior['records'][name]
@@ -170,7 +209,7 @@ def generic_cases(reader, name, group, unit, prior, review, compilers):
     earlier = reader.linked(comparison['previousReview'])
     ids = [c['id'] for c in contract['cases']]
     require(comparison['status'] == 'compared-before-slg-edit' and comparison['noNewEdits'] is True
-            and comparison['contract'] == group['contract'] == record['contract'] == earlier['contract']
+            and comparison['contract'] == group['contract'] == record['contract']
             and comparison['caseIds'] == group['caseIds'] == earlier['caseIds'] == ids
             and comparison['managedFirst'] == record['managed'] == group['managed']
             and group['prior'] == before['managed'] and comparison['previousReview'] == before['comparison']
@@ -182,6 +221,7 @@ def generic_cases(reader, name, group, unit, prior, review, compilers):
                 and comparison['sourceHashes'] == earlier['sourceHashes']
                 == reader.linked(review['previousComparison'])['sourceHashes'], 'REPLAY_PRIOR_ASSOCIATION')
     dll = compilers['managed']
+    managed_contract(reader, prior['managed'], dll, before, earlier, record, contract)
     for role, mode, compiler in [('managed', 'managed', reader.reference(reader.local(dll['path']).with_suffix('.exe'))),
                                  ('native', 'paired', compilers['selfhost'])]:
         proof = reader.linked(record[role])
@@ -220,13 +260,8 @@ def verify_controls(reader, controls, history, review, compilers):
     for name, size in sizes.items():
         record = unit['records'][name]
         if name in ('positive', 'direct'):
-            require(record['managed'] == prior['records'][name]['managed']
-                    and record['comparison'] == unit['sourceReviews'][phase], 'REPLAY_OWNERSHIP_LINK')
-            for side, key in [('managed', 'managed'), ('selfhost', 'native')]:
-                if name == 'positive':
-                    ids = positive_cases(reader, record[key], compilers[side], side, controls['positiveContract'])
-                else:
-                    ids = direct_cases(reader, reader.linked(record[key]), compilers[side])
+            require(record['comparison'] == unit['sourceReviews'][phase], 'REPLAY_OWNERSHIP_LINK')
+            ids = ownership_cases(reader, name, record, prior['records'][name], prior['managed'], compilers, controls)
         else:
             ids = generic_cases(reader, name, qualified[name], unit, prior, review, compilers)
         require(len(ids) == len(set(ids)) == size, 'REPLAY_GROUP_COUNT')
