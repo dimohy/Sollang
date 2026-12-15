@@ -3875,6 +3875,15 @@ of:
 - `CoalesceMotion`: replace the newest pending motion event when possible;
   button and wheel transitions otherwise use oldest-drop behavior.
 
+Concurrent native mouse subscriptions share one reader for standard input.
+The reader dispatches each complete event to every live subscription. Each
+subscription applies its own capacity and overflow policy. Cancelling one
+subscription wakes its consumer and leaves the others active. The first
+subscription saves the original input mode. If startup fails after the mode
+changes, the runtime restores it before returning failure. Dropping the last
+subscription stops and joins the reader before restoring that mode. A later
+subscription starts a new reader and takes a fresh snapshot.
+
 Windows reads `MOUSE_EVENT_RECORD` values with `ReadConsoleInputW`. Linux
 enables SGR 1003/1006 reporting and parses terminal input. Browser WebAssembly
 rejects this blocking pull adapter with a target capability diagnostic. DOM

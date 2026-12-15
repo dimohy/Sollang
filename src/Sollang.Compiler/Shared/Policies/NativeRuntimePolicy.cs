@@ -1691,18 +1691,537 @@ internal static class NativeRuntimePolicy
         declare i32 @pthread_cond_wait(ptr, ptr)
         declare i32 @pthread_cond_broadcast(ptr)
         """;
+    // One reader owns the device from the first subscription to the last.
+    // Queue storage, overflow and cancellation belong to each subscriber.
+    public static string MouseSubscriptionFunctions() =>
+        """
+        ; Capacity, overflow policy, head, tail, count, cancellation, queue lock,
+        ; next subscription, ring buffer and one native wake handle (HANDLE or fd).
+        %sollang.mouse_subscription = type { i32, i32, i32, i32, i32, i32, i32, ptr, ptr, [8 x i8] }
+
+        @sollang_mouse_head = internal global ptr null, align 8
+        @sollang_mouse_guard = internal global i32 0, align 4
+        @sollang_mouse_stopping = internal global i32 0, align 4
+
+        ; Only the device worker can abandon acquisition. The last detach owns the
+        ; registry until the worker has joined and the original mode is restored.
+        define internal i1 @sollang_mouse_lock(i1 %worker) #0 {
+        entry:
+          br label %acquire
+
+        acquire:
+          %lock = cmpxchg ptr @sollang_mouse_guard, i32 0, i32 1 acquire monotonic, align 4
+          %ok = extractvalue { i32, i1 } %lock, 1
+          br i1 %ok, label %held, label %busy
+
+        busy:
+          %stopping = load atomic i32, ptr @sollang_mouse_stopping acquire, align 4
+          %stop = icmp ne i32 %stopping, 0
+          %abandon = and i1 %worker, %stop
+          br i1 %abandon, label %closed, label %pause
+
+        pause:
+          call void @sollang_mouse_pause()
+          br label %acquire
+
+        held:
+          ret i1 true
+
+        closed:
+          ret i1 false
+        }
+
+        define internal i1 @sollang_mouse_attach(ptr %context) #0 {
+        entry:
+          call i1 @sollang_mouse_lock(i1 false)
+          %head = load ptr, ptr @sollang_mouse_head, align 8
+          %first = icmp eq ptr %head, null
+          br i1 %first, label %start, label %existing
+
+        start:
+          store atomic i32 0, ptr @sollang_mouse_stopping release, align 4
+          %started = call i1 @sollang_mouse_start()
+          br i1 %started, label %insert, label %fail
+
+        existing:
+          %stopping = load atomic i32, ptr @sollang_mouse_stopping acquire, align 4
+          %live = icmp eq i32 %stopping, 0
+          br i1 %live, label %insert, label %fail
+
+        insert:
+          %link = getelementptr %sollang.mouse_subscription, ptr %context, i32 0, i32 7
+          store ptr %head, ptr %link, align 8
+          store ptr %context, ptr @sollang_mouse_head, align 8
+          store atomic i32 0, ptr @sollang_mouse_guard release, align 4
+          ret i1 true
+
+        fail:
+          store atomic i32 0, ptr @sollang_mouse_guard release, align 4
+          ret i1 false
+        }
+
+        define internal void @sollang_mouse_detach(ptr %context) #0 {
+        entry:
+          call i1 @sollang_mouse_lock(i1 false)
+          br label %find
+
+        find:
+          %cursor = phi ptr [ @sollang_mouse_head, %entry ], [ %link, %check ]
+          %current = load ptr, ptr %cursor, align 8
+          %missing = icmp eq ptr %current, null
+          br i1 %missing, label %invalid, label %check
+
+        check:
+          %link = getelementptr %sollang.mouse_subscription, ptr %current, i32 0, i32 7
+          %found = icmp eq ptr %current, %context
+          br i1 %found, label %unlink, label %find
+
+        unlink:
+          %next = load ptr, ptr %link, align 8
+          store ptr %next, ptr %cursor, align 8
+          %head = load ptr, ptr @sollang_mouse_head, align 8
+          %empty = icmp eq ptr %head, null
+          br i1 %empty, label %shutdown, label %done
+
+        shutdown:
+          store atomic i32 1, ptr @sollang_mouse_stopping release, align 4
+          call void @sollang_mouse_stop()
+          br label %done
+
+        done:
+          store atomic i32 0, ptr @sollang_mouse_guard release, align 4
+          ret void
+
+        invalid:
+          call void @llvm.trap()
+          unreachable
+        }
+
+        ; Each complete OS record reaches every live subscription. A negative kind
+        ; closes the input and wakes any reader waiting on an empty queue.
+        define internal void @sollang_mouse_publish(i32 %x, i32 %y, i32 %delta, i32 %button, i32 %kind) #0 {
+        entry:
+          %held = call i1 @sollang_mouse_lock(i1 true)
+          br i1 %held, label %begin, label %done
+
+        begin:
+          %head = load ptr, ptr @sollang_mouse_head, align 8
+          %closed = icmp slt i32 %kind, 0
+          br i1 %closed, label %mark, label %visit
+
+        mark:
+          store atomic i32 1, ptr @sollang_mouse_stopping release, align 4
+          br label %visit
+
+        visit:
+          %context = phi ptr [ %head, %mark ], [ %head, %begin ], [ %next, %advance ]
+          %finished = icmp eq ptr %context, null
+          br i1 %finished, label %release, label %dispatch
+
+        dispatch:
+          br i1 %closed, label %cancel, label %enqueue
+
+        cancel:
+          call void @sollang_mouse_cancel(ptr %context)
+          br label %advance
+
+        enqueue:
+          call void @sollang_mouse_enqueue(ptr %context, i32 %x, i32 %y, i32 %delta, i32 %button, i32 %kind)
+          br label %advance
+
+        advance:
+          %link = getelementptr %sollang.mouse_subscription, ptr %context, i32 0, i32 7
+          %next = load ptr, ptr %link, align 8
+          br label %visit
+
+        release:
+          store atomic i32 0, ptr @sollang_mouse_guard release, align 4
+          br label %done
+
+        done:
+          ret void
+        }
+
+        define internal void @sollang_mouse_cancel(ptr %context) #0 {
+        entry:
+          %cancel_address = getelementptr %sollang.mouse_subscription, ptr %context, i32 0, i32 5
+          store atomic i32 1, ptr %cancel_address release, align 4
+          %event_address = getelementptr %sollang.mouse_subscription, ptr %context, i32 0, i32 9
+          call void @sollang_mouse_signal(ptr %event_address)
+          ret void
+        }
+
+        define internal ptr @sollang_mouse_event_stream_create(i32 %requested_capacity, i32 %overflow) #0 {
+        entry:
+          %capacity_low = icmp slt i32 %requested_capacity, 2
+          %capacity_high = icmp sgt i32 %requested_capacity, 65536
+          %capacity_invalid = or i1 %capacity_low, %capacity_high
+          %overflow_invalid = icmp ugt i32 %overflow, 2
+          %invalid = or i1 %capacity_invalid, %overflow_invalid
+          br i1 %invalid, label %fail, label %allocate_context
+
+        allocate_context:
+          %size = ptrtoint ptr getelementptr (%sollang.mouse_subscription, ptr null, i32 1) to i64
+          %context = call ptr @sollang_alloc(i64 %size)
+          %context_ok = icmp ne ptr %context, null
+          br i1 %context_ok, label %allocate_buffer, label %fail
+
+        allocate_buffer:
+          %capacity64 = zext i32 %requested_capacity to i64
+          %buffer_bytes = mul i64 %capacity64, 20
+          %buffer = call ptr @sollang_alloc(i64 %buffer_bytes)
+          %buffer_ok = icmp ne ptr %buffer, null
+          br i1 %buffer_ok, label %create_event, label %free_context
+
+        create_event:
+          %event_address = getelementptr %sollang.mouse_subscription, ptr %context, i32 0, i32 9
+          %event_ok = call i1 @sollang_mouse_open_event(ptr %event_address)
+          br i1 %event_ok, label %initialize, label %free_buffer
+
+        initialize:
+          store i32 %requested_capacity, ptr %context, align 4
+          %policy_address = getelementptr %sollang.mouse_subscription, ptr %context, i32 0, i32 1
+          store i32 %overflow, ptr %policy_address, align 4
+          %head_address = getelementptr %sollang.mouse_subscription, ptr %context, i32 0, i32 2
+          store i32 0, ptr %head_address, align 4
+          %tail_address = getelementptr %sollang.mouse_subscription, ptr %context, i32 0, i32 3
+          store i32 0, ptr %tail_address, align 4
+          %count_address = getelementptr %sollang.mouse_subscription, ptr %context, i32 0, i32 4
+          store i32 0, ptr %count_address, align 4
+          %cancel_address = getelementptr %sollang.mouse_subscription, ptr %context, i32 0, i32 5
+          store atomic i32 0, ptr %cancel_address release, align 4
+          %lock_address = getelementptr %sollang.mouse_subscription, ptr %context, i32 0, i32 6
+          store atomic i32 0, ptr %lock_address release, align 4
+          %buffer_address = getelementptr %sollang.mouse_subscription, ptr %context, i32 0, i32 8
+          store ptr %buffer, ptr %buffer_address, align 8
+          %attached = call i1 @sollang_mouse_attach(ptr %context)
+          br i1 %attached, label %ready, label %close_event
+
+        ready:
+          ret ptr %context
+
+        close_event:
+          call void @sollang_mouse_close_event(ptr %event_address)
+          br label %free_buffer
+
+        free_buffer:
+          call void @sollang_free(ptr %buffer)
+          br label %free_context
+
+        free_context:
+          call void @sollang_free(ptr %context)
+          br label %fail
+
+        fail:
+          ret ptr null
+        }
+
+        define internal void @sollang_mouse_event_stream_drop(ptr %context, i1 %destroy) #0 {
+        entry:
+          call void @sollang_mouse_cancel(ptr %context)
+          br i1 %destroy, label %release, label %done
+
+        release:
+          call void @sollang_mouse_detach(ptr %context)
+          %event_address = getelementptr %sollang.mouse_subscription, ptr %context, i32 0, i32 9
+          call void @sollang_mouse_close_event(ptr %event_address)
+          %buffer_address = getelementptr %sollang.mouse_subscription, ptr %context, i32 0, i32 8
+          %buffer = load ptr, ptr %buffer_address, align 8
+          call void @sollang_free(ptr %buffer)
+          call void @sollang_free(ptr %context)
+          br label %done
+
+        done:
+          ret void
+        }
+        """;
+
+    public static string MouseQueueFunctions() =>
+        """
+        define internal void @sollang_mouse_enqueue(ptr %context, i32 %x, i32 %y, i32 %delta, i32 %button, i32 %kind) #0 {
+        entry:
+          %cancel_address = getelementptr %sollang.mouse_subscription, ptr %context, i32 0, i32 5
+          %cancelled = load atomic i32, ptr %cancel_address acquire, align 4
+          %active = icmp eq i32 %cancelled, 0
+          br i1 %active, label %queue_lock, label %inactive
+
+        inactive:
+          ret void
+
+        queue_lock:
+          %lock_address = getelementptr %sollang.mouse_subscription, ptr %context, i32 0, i32 6
+          %lock_result = cmpxchg ptr %lock_address, i32 0, i32 1 acquire monotonic, align 4
+          %lock_acquired = extractvalue { i32, i1 } %lock_result, 1
+          br i1 %lock_acquired, label %queue_state, label %queue_lock
+
+        queue_state:
+          %capacity = load i32, ptr %context, align 4
+          %policy_address = getelementptr %sollang.mouse_subscription, ptr %context, i32 0, i32 1
+          %policy = load i32, ptr %policy_address, align 4
+          %count_address = getelementptr %sollang.mouse_subscription, ptr %context, i32 0, i32 4
+          %count = load i32, ptr %count_address, align 4
+          %full = icmp uge i32 %count, %capacity
+          br i1 %full, label %overflow, label %write
+
+        overflow:
+          %drop_newest = icmp eq i32 %policy, 0
+          br i1 %drop_newest, label %unlock_drop, label %not_drop_newest
+
+        not_drop_newest:
+          %coalesce = icmp eq i32 %policy, 2
+          %is_move = icmp eq i32 %kind, 0
+          %coalesce_move = and i1 %coalesce, %is_move
+          br i1 %coalesce_move, label %replace_move_check, label %drop_oldest
+
+        replace_move_check:
+          %tail_address0 = getelementptr %sollang.mouse_subscription, ptr %context, i32 0, i32 3
+          %tail0 = load i32, ptr %tail_address0, align 4
+          %tail_plus_capacity = add i32 %tail0, %capacity
+          %last_unwrapped = sub i32 %tail_plus_capacity, 1
+          %last_index = urem i32 %last_unwrapped, %capacity
+          %last_index64 = zext i32 %last_index to i64
+          %last_offset = mul i64 %last_index64, 20
+          %buffer_address0 = getelementptr %sollang.mouse_subscription, ptr %context, i32 0, i32 8
+          %buffer0 = load ptr, ptr %buffer_address0, align 8
+          %last_record = getelementptr i8, ptr %buffer0, i64 %last_offset
+          %last_kind_address = getelementptr i8, ptr %last_record, i64 16
+          %last_kind = load i32, ptr %last_kind_address, align 4
+          %last_is_move = icmp eq i32 %last_kind, 0
+          br i1 %last_is_move, label %replace_move, label %unlock_drop
+
+        replace_move:
+          store i32 %x, ptr %last_record, align 4
+          %last_y = getelementptr i8, ptr %last_record, i64 4
+          store i32 %y, ptr %last_y, align 4
+          br label %unlock_signal
+
+        drop_oldest:
+          %head_address = getelementptr %sollang.mouse_subscription, ptr %context, i32 0, i32 2
+          %head = load i32, ptr %head_address, align 4
+          %next_head_unwrapped = add i32 %head, 1
+          %next_head = urem i32 %next_head_unwrapped, %capacity
+          store i32 %next_head, ptr %head_address, align 4
+          %reduced_count = sub i32 %count, 1
+          store i32 %reduced_count, ptr %count_address, align 4
+          br label %write
+
+        write:
+          %tail_address = getelementptr %sollang.mouse_subscription, ptr %context, i32 0, i32 3
+          %tail = load i32, ptr %tail_address, align 4
+          %tail64 = zext i32 %tail to i64
+          %offset = mul i64 %tail64, 20
+          %buffer_address = getelementptr %sollang.mouse_subscription, ptr %context, i32 0, i32 8
+          %buffer = load ptr, ptr %buffer_address, align 8
+          %slot = getelementptr i8, ptr %buffer, i64 %offset
+          store i32 %x, ptr %slot, align 4
+          %slot_y = getelementptr i8, ptr %slot, i64 4
+          store i32 %y, ptr %slot_y, align 4
+          %slot_delta = getelementptr i8, ptr %slot, i64 8
+          store i32 %delta, ptr %slot_delta, align 4
+          %slot_button = getelementptr i8, ptr %slot, i64 12
+          store i32 %button, ptr %slot_button, align 4
+          %slot_kind = getelementptr i8, ptr %slot, i64 16
+          store i32 %kind, ptr %slot_kind, align 4
+          %next_tail_unwrapped = add i32 %tail, 1
+          %next_tail = urem i32 %next_tail_unwrapped, %capacity
+          store i32 %next_tail, ptr %tail_address, align 4
+          %current_count = load i32, ptr %count_address, align 4
+          %next_count = add i32 %current_count, 1
+          store i32 %next_count, ptr %count_address, align 4
+          br label %unlock_signal
+
+        unlock_drop:
+          store atomic i32 0, ptr %lock_address release, align 4
+          ret void
+
+        unlock_signal:
+          store atomic i32 0, ptr %lock_address release, align 4
+          %event_address = getelementptr %sollang.mouse_subscription, ptr %context, i32 0, i32 9
+          call void @sollang_mouse_signal(ptr %event_address)
+          ret void
+        }
+
+        define internal i1 @sollang_mouse_event_next_raw(ptr %context, ptr %x, ptr %y, ptr %delta, ptr %button, ptr %kind) #0 {
+        entry:
+          br label %queue_lock
+
+        queue_lock:
+          %lock_address = getelementptr %sollang.mouse_subscription, ptr %context, i32 0, i32 6
+          %lock_result = cmpxchg ptr %lock_address, i32 0, i32 1 acquire monotonic, align 4
+          %lock_acquired = extractvalue { i32, i1 } %lock_result, 1
+          br i1 %lock_acquired, label %queue_state, label %queue_lock
+
+        queue_state:
+          %count_address = getelementptr %sollang.mouse_subscription, ptr %context, i32 0, i32 4
+          %count = load i32, ptr %count_address, align 4
+          %available = icmp ugt i32 %count, 0
+          br i1 %available, label %read, label %unlock_empty
+
+        unlock_empty:
+          store atomic i32 0, ptr %lock_address release, align 4
+          %cancel_address = getelementptr %sollang.mouse_subscription, ptr %context, i32 0, i32 5
+          %cancelled = load atomic i32, ptr %cancel_address acquire, align 4
+          %active = icmp eq i32 %cancelled, 0
+          br i1 %active, label %wait, label %closed
+
+        wait:
+          %event_address = getelementptr %sollang.mouse_subscription, ptr %context, i32 0, i32 9
+          call void @sollang_mouse_wait(ptr %event_address)
+          br label %queue_lock
+
+        read:
+          %capacity = load i32, ptr %context, align 4
+          %head_address = getelementptr %sollang.mouse_subscription, ptr %context, i32 0, i32 2
+          %head = load i32, ptr %head_address, align 4
+          %head64 = zext i32 %head to i64
+          %offset = mul i64 %head64, 20
+          %buffer_address = getelementptr %sollang.mouse_subscription, ptr %context, i32 0, i32 8
+          %buffer = load ptr, ptr %buffer_address, align 8
+          %slot = getelementptr i8, ptr %buffer, i64 %offset
+          %x_value = load i32, ptr %slot, align 4
+          store i32 %x_value, ptr %x, align 4
+          %slot_y = getelementptr i8, ptr %slot, i64 4
+          %y_value = load i32, ptr %slot_y, align 4
+          store i32 %y_value, ptr %y, align 4
+          %slot_delta = getelementptr i8, ptr %slot, i64 8
+          %delta_value = load i32, ptr %slot_delta, align 4
+          store i32 %delta_value, ptr %delta, align 4
+          %slot_button = getelementptr i8, ptr %slot, i64 12
+          %button_value = load i32, ptr %slot_button, align 4
+          store i32 %button_value, ptr %button, align 4
+          %slot_kind = getelementptr i8, ptr %slot, i64 16
+          %kind_value = load i32, ptr %slot_kind, align 4
+          store i32 %kind_value, ptr %kind, align 4
+          %next_head_unwrapped = add i32 %head, 1
+          %next_head = urem i32 %next_head_unwrapped, %capacity
+          store i32 %next_head, ptr %head_address, align 4
+          %next_count = sub i32 %count, 1
+          store i32 %next_count, ptr %count_address, align 4
+          store atomic i32 0, ptr %lock_address release, align 4
+          ret i1 true
+
+        closed:
+          ret i1 false
+        }
+        """;
+
     public static string MouseWindowsFunctions() =>
         """
-        define internal i32 @sollang_mouse_event_worker(ptr %context) #0 {
+        @sollang_mouse_input = internal global ptr null, align 8
+        @sollang_mouse_thread = internal global ptr null, align 8
+        @sollang_mouse_original_mode = internal global i32 0, align 4
+
+        define internal void @sollang_mouse_pause() #0 {
         entry:
-          %input = load ptr, ptr %context, align 8
+          call void @Sleep(i32 1)
+          ret void
+        }
+
+        define internal i1 @sollang_mouse_start() #0 {
+        entry:
+          %input = call ptr @GetStdHandle(i32 -10)
+          %got = call i32 @GetConsoleMode(ptr %input, ptr @sollang_mouse_original_mode)
+          %ok = icmp ne i32 %got, 0
+          br i1 %ok, label %configure, label %fail
+
+        configure:
+          %original = load i32, ptr @sollang_mouse_original_mode, align 4
+          %with_mouse = or i32 %original, 144
+          %interactive = and i32 %with_mouse, -65
+          %enabled = call i32 @SetConsoleMode(ptr %input, i32 %interactive)
+          %enabled_ok = icmp ne i32 %enabled, 0
+          br i1 %enabled_ok, label %start, label %fail
+
+        start:
+          %thread = call ptr @CreateThread(ptr null, i64 0, ptr @sollang_mouse_event_worker, ptr %input, i32 0, ptr null)
+          %started = icmp ne ptr %thread, null
+          br i1 %started, label %ready, label %restore
+
+        ready:
+          store ptr %input, ptr @sollang_mouse_input, align 8
+          store ptr %thread, ptr @sollang_mouse_thread, align 8
+          ret i1 true
+
+        restore:
+          %restored = call i32 @SetConsoleMode(ptr %input, i32 %original)
+          br label %fail
+
+        fail:
+          ret i1 false
+        }
+
+        define internal void @sollang_mouse_stop() #0 {
+        entry:
+          %thread = load ptr, ptr @sollang_mouse_thread, align 8
+          br label %join_worker
+
+        join_worker:
+          %cancel_pending = call i32 @CancelSynchronousIo(ptr %thread)
+          %joined = call i32 @WaitForSingleObject(ptr %thread, i32 1)
+          switch i32 %joined, label %join_failed [
+            i32 0, label %cleanup
+            i32 258, label %join_worker
+          ]
+
+        join_failed:
+          call void @llvm.trap()
+          unreachable
+
+        cleanup:
+          %thread_closed = call i32 @CloseHandle(ptr %thread)
+          %input = load ptr, ptr @sollang_mouse_input, align 8
+          %original = load i32, ptr @sollang_mouse_original_mode, align 4
+          %restored = call i32 @SetConsoleMode(ptr %input, i32 %original)
+          ret void
+        }
+
+        define internal i1 @sollang_mouse_open_event(ptr %slot) #0 {
+        entry:
+          %event = call ptr @CreateEventA(ptr null, i32 0, i32 0, ptr null)
+          store ptr %event, ptr %slot, align 8
+          %ok = icmp ne ptr %event, null
+          ret i1 %ok
+        }
+
+        define internal void @sollang_mouse_signal(ptr %slot) #0 {
+        entry:
+          %event = load ptr, ptr %slot, align 8
+          %signalled = call i32 @SetEvent(ptr %event)
+          ret void
+        }
+
+        define internal void @sollang_mouse_wait(ptr %slot) #0 {
+        entry:
+          %event = load ptr, ptr %slot, align 8
+          %waited = call i32 @WaitForSingleObject(ptr %event, i32 -1)
+          %ok = icmp eq i32 %waited, 0
+          br i1 %ok, label %ready, label %failed
+
+        failed:
+          call void @llvm.trap()
+          unreachable
+
+        ready:
+          ret void
+        }
+
+        define internal void @sollang_mouse_close_event(ptr %slot) #0 {
+        entry:
+          %event = load ptr, ptr %slot, align 8
+          %closed = call i32 @CloseHandle(ptr %event)
+          ret void
+        }
+
+        define internal i32 @sollang_mouse_event_worker(ptr %input) #0 {
+        entry:
+          %previous_address = alloca i32, align 4
+          store i32 0, ptr %previous_address, align 4
           %record = alloca [20 x i8], align 4
           %read = alloca i32, align 4
           br label %wait
 
         wait:
-          %cancel_address = getelementptr i8, ptr %context, i64 32
-          %cancelled = load atomic i32, ptr %cancel_address acquire, align 4
+          %cancelled = load atomic i32, ptr @sollang_mouse_stopping acquire, align 4
           %active = icmp eq i32 %cancelled, 0
           br i1 %active, label %read_input, label %done
 
@@ -1736,7 +2255,6 @@ internal static class NativeRuntimePolicy
           br label %enqueue
 
         non_wheel:
-          %previous_address = getelementptr i8, ptr %context, i64 64
           %previous = load i32, ptr %previous_address, align 4
           %changed = xor i32 %previous, %buttons
           store i32 %buttons, ptr %previous_address, align 4
@@ -1765,316 +2283,15 @@ internal static class NativeRuntimePolicy
           %delta = phi i32 [ %wheel_delta, %wheel ], [ 0, %button_change ], [ 0, %move ]
           %button = phi i32 [ -1, %wheel ], [ %button_index, %button_change ], [ -1, %move ]
           %kind = phi i32 [ 3, %wheel ], [ %button_kind, %button_change ], [ 0, %move ]
-          br label %queue_lock
-
-        queue_lock:
-          %lock_address = getelementptr i8, ptr %context, i64 68
-          %lock_result = cmpxchg ptr %lock_address, i32 0, i32 1 acquire monotonic, align 4
-          %lock_acquired = extractvalue { i32, i1 } %lock_result, 1
-          br i1 %lock_acquired, label %queue_state, label %queue_lock
-
-        queue_state:
-          %capacity_address = getelementptr i8, ptr %context, i64 12
-          %capacity = load i32, ptr %capacity_address, align 4
-          %head_address = getelementptr i8, ptr %context, i64 20
-          %head = load i32, ptr %head_address, align 4
-          %tail_address = getelementptr i8, ptr %context, i64 24
-          %tail = load i32, ptr %tail_address, align 4
-          %count_address = getelementptr i8, ptr %context, i64 28
-          %count = load i32, ptr %count_address, align 4
-          %full = icmp uge i32 %count, %capacity
-          br i1 %full, label %overflow, label %write
-
-        overflow:
-          %policy_address = getelementptr i8, ptr %context, i64 16
-          %policy = load i32, ptr %policy_address, align 4
-          %drop_newest = icmp eq i32 %policy, 0
-          br i1 %drop_newest, label %unlock_drop, label %not_drop_newest
-
-        not_drop_newest:
-          %coalesce = icmp eq i32 %policy, 2
-          %is_move = icmp eq i32 %kind, 0
-          %coalesce_move = and i1 %coalesce, %is_move
-          br i1 %coalesce_move, label %replace_move_check, label %drop_oldest
-
-        replace_move_check:
-          %last_tail_unwrapped = add i32 %tail, %capacity
-          %last_tail = sub i32 %last_tail_unwrapped, 1
-          %last_index = urem i32 %last_tail, %capacity
-          %last_index64 = zext i32 %last_index to i64
-          %last_offset = mul i64 %last_index64, 20
-          %buffer_address0 = getelementptr i8, ptr %context, i64 56
-          %buffer0 = load ptr, ptr %buffer_address0, align 8
-          %last_record = getelementptr i8, ptr %buffer0, i64 %last_offset
-          %last_kind_address = getelementptr i8, ptr %last_record, i64 16
-          %last_kind = load i32, ptr %last_kind_address, align 4
-          %last_is_move = icmp eq i32 %last_kind, 0
-          br i1 %last_is_move, label %replace_move, label %unlock_drop
-
-        replace_move:
-          store i32 %x, ptr %last_record, align 4
-          %last_y = getelementptr i8, ptr %last_record, i64 4
-          store i32 %y, ptr %last_y, align 4
-          br label %signal
-
-        drop_oldest:
-          %next_head_unwrapped = add i32 %head, 1
-          %next_head = urem i32 %next_head_unwrapped, %capacity
-          store i32 %next_head, ptr %head_address, align 4
-          %reduced_count = sub i32 %count, 1
-          store i32 %reduced_count, ptr %count_address, align 4
-          br label %write
-
-        write:
-          %index64 = zext i32 %tail to i64
-          %offset = mul i64 %index64, 20
-          %buffer_address = getelementptr i8, ptr %context, i64 56
-          %buffer = load ptr, ptr %buffer_address, align 8
-          %slot = getelementptr i8, ptr %buffer, i64 %offset
-          store i32 %x, ptr %slot, align 4
-          %slot_y = getelementptr i8, ptr %slot, i64 4
-          store i32 %y, ptr %slot_y, align 4
-          %slot_delta = getelementptr i8, ptr %slot, i64 8
-          store i32 %delta, ptr %slot_delta, align 4
-          %slot_button = getelementptr i8, ptr %slot, i64 12
-          store i32 %button, ptr %slot_button, align 4
-          %slot_kind = getelementptr i8, ptr %slot, i64 16
-          store i32 %kind, ptr %slot_kind, align 4
-          %next_tail_unwrapped = add i32 %tail, 1
-          %next_tail = urem i32 %next_tail_unwrapped, %capacity
-          store i32 %next_tail, ptr %tail_address, align 4
-          %current_count = load i32, ptr %count_address, align 4
-          %next_count = add i32 %current_count, 1
-          store i32 %next_count, ptr %count_address, align 4
-          br label %signal
-
-        unlock_drop:
-          store atomic i32 0, ptr %lock_address release, align 4
-          br label %wait
-
-        signal:
-          store atomic i32 0, ptr %lock_address release, align 4
-          %event_address = getelementptr i8, ptr %context, i64 48
-          %event = load ptr, ptr %event_address, align 8
-          %signalled = call i32 @SetEvent(ptr %event)
+          call void @sollang_mouse_publish(i32 %x, i32 %y, i32 %delta, i32 %button, i32 %kind)
           br label %wait
 
         closed:
-          store atomic i32 1, ptr %cancel_address release, align 4
-          %closed_event_address = getelementptr i8, ptr %context, i64 48
-          %closed_event = load ptr, ptr %closed_event_address, align 8
-          %closed_signalled = call i32 @SetEvent(ptr %closed_event)
+          call void @sollang_mouse_publish(i32 0, i32 0, i32 0, i32 0, i32 -1)
           br label %done
 
         done:
           ret i32 0
-        }
-
-        define internal ptr @sollang_mouse_event_stream_create(i32 %requested_capacity, i32 %overflow) #0 {
-        entry:
-          %capacity_low = icmp slt i32 %requested_capacity, 2
-          %capacity_high = icmp sgt i32 %requested_capacity, 65536
-          %capacity_invalid = or i1 %capacity_low, %capacity_high
-          %overflow_invalid = icmp ugt i32 %overflow, 2
-          %invalid = or i1 %capacity_invalid, %overflow_invalid
-          br i1 %invalid, label %fail, label %input_handle
-
-        input_handle:
-          %input = call ptr @GetStdHandle(i32 -10)
-          %valid = icmp ne ptr %input, inttoptr (i64 -1 to ptr)
-          br i1 %valid, label %mode, label %fail
-
-        mode:
-          %original_address = alloca i32, align 4
-          %got_mode = call i32 @GetConsoleMode(ptr %input, ptr %original_address)
-          %mode_ok = icmp ne i32 %got_mode, 0
-          br i1 %mode_ok, label %allocate_context, label %fail
-
-        allocate_context:
-          %context = call ptr @sollang_alloc(i64 80)
-          %allocated = icmp ne ptr %context, null
-          br i1 %allocated, label %allocate_buffer, label %fail
-
-        allocate_buffer:
-          %capacity64 = zext i32 %requested_capacity to i64
-          %buffer_bytes = mul i64 %capacity64, 20
-          %buffer = call ptr @sollang_alloc(i64 %buffer_bytes)
-          %buffer_allocated = icmp ne ptr %buffer, null
-          br i1 %buffer_allocated, label %create_event, label %free_context
-
-        create_event:
-          %event = call ptr @CreateEventA(ptr null, i32 0, i32 0, ptr null)
-          %event_ok = icmp ne ptr %event, null
-          br i1 %event_ok, label %initialize, label %free_buffer
-
-        initialize:
-          %original = load i32, ptr %original_address, align 4
-          %with_mouse = or i32 %original, 144
-          %interactive = and i32 %with_mouse, -65
-          %enabled = call i32 @SetConsoleMode(ptr %input, i32 %interactive)
-          %enabled_ok = icmp ne i32 %enabled, 0
-          br i1 %enabled_ok, label %initialize_context, label %close_event
-
-        initialize_context:
-          store ptr %input, ptr %context, align 8
-          %mode_slot = getelementptr i8, ptr %context, i64 8
-          store i32 %original, ptr %mode_slot, align 4
-          %capacity_slot = getelementptr i8, ptr %context, i64 12
-          store i32 %requested_capacity, ptr %capacity_slot, align 4
-          %overflow_slot = getelementptr i8, ptr %context, i64 16
-          store i32 %overflow, ptr %overflow_slot, align 4
-          %head_slot = getelementptr i8, ptr %context, i64 20
-          store i32 0, ptr %head_slot, align 4
-          %tail_slot = getelementptr i8, ptr %context, i64 24
-          store i32 0, ptr %tail_slot, align 4
-          %count_slot = getelementptr i8, ptr %context, i64 28
-          store i32 0, ptr %count_slot, align 4
-          %cancel_slot = getelementptr i8, ptr %context, i64 32
-          store atomic i32 0, ptr %cancel_slot release, align 4
-          %event_slot = getelementptr i8, ptr %context, i64 48
-          store ptr %event, ptr %event_slot, align 8
-          %buffer_slot = getelementptr i8, ptr %context, i64 56
-          store ptr %buffer, ptr %buffer_slot, align 8
-          %buttons_slot = getelementptr i8, ptr %context, i64 64
-          store i32 0, ptr %buttons_slot, align 4
-          %lock_slot = getelementptr i8, ptr %context, i64 68
-          store atomic i32 0, ptr %lock_slot release, align 4
-          %thread = call ptr @CreateThread(ptr null, i64 0, ptr @sollang_mouse_event_worker, ptr %context, i32 0, ptr null)
-          %thread_ok = icmp ne ptr %thread, null
-          br i1 %thread_ok, label %ready, label %restore
-
-        ready:
-          %thread_slot = getelementptr i8, ptr %context, i64 40
-          store ptr %thread, ptr %thread_slot, align 8
-          ret ptr %context
-
-        restore:
-          %restored_after_thread = call i32 @SetConsoleMode(ptr %input, i32 %original)
-          br label %close_event
-
-        close_event:
-          %event_closed = call i32 @CloseHandle(ptr %event)
-          br label %free_buffer
-
-        free_buffer:
-          call void @sollang_free(ptr %buffer)
-          br label %free_context
-
-        free_context:
-          call void @sollang_free(ptr %context)
-          br label %fail
-
-        fail:
-          ret ptr null
-        }
-
-        define internal i1 @sollang_mouse_event_next_raw(ptr %context, ptr %x, ptr %y, ptr %delta, ptr %button, ptr %kind) #0 {
-        entry:
-          br label %queue_lock
-
-        queue_lock:
-          %lock_address = getelementptr i8, ptr %context, i64 68
-          %lock_result = cmpxchg ptr %lock_address, i32 0, i32 1 acquire monotonic, align 4
-          %lock_acquired = extractvalue { i32, i1 } %lock_result, 1
-          br i1 %lock_acquired, label %poll, label %queue_lock
-
-        poll:
-          %count_address = getelementptr i8, ptr %context, i64 28
-          %count = load i32, ptr %count_address, align 4
-          %available = icmp ugt i32 %count, 0
-          br i1 %available, label %read, label %unlock_empty
-
-        unlock_empty:
-          store atomic i32 0, ptr %lock_address release, align 4
-          br label %empty
-
-        empty:
-          %cancel_address = getelementptr i8, ptr %context, i64 32
-          %cancelled = load atomic i32, ptr %cancel_address acquire, align 4
-          %active = icmp eq i32 %cancelled, 0
-          br i1 %active, label %wait, label %closed
-
-        wait:
-          %event_address = getelementptr i8, ptr %context, i64 48
-          %event = load ptr, ptr %event_address, align 8
-          %waited = call i32 @WaitForSingleObject(ptr %event, i32 -1)
-          br label %queue_lock
-
-        read:
-          %capacity_address = getelementptr i8, ptr %context, i64 12
-          %capacity = load i32, ptr %capacity_address, align 4
-          %head_address = getelementptr i8, ptr %context, i64 20
-          %head = load i32, ptr %head_address, align 4
-          %index64 = zext i32 %head to i64
-          %offset = mul i64 %index64, 20
-          %buffer_address = getelementptr i8, ptr %context, i64 56
-          %buffer = load ptr, ptr %buffer_address, align 8
-          %slot = getelementptr i8, ptr %buffer, i64 %offset
-          %x_value = load i32, ptr %slot, align 4
-          store i32 %x_value, ptr %x, align 4
-          %slot_y = getelementptr i8, ptr %slot, i64 4
-          %y_value = load i32, ptr %slot_y, align 4
-          store i32 %y_value, ptr %y, align 4
-          %slot_delta = getelementptr i8, ptr %slot, i64 8
-          %delta_value = load i32, ptr %slot_delta, align 4
-          store i32 %delta_value, ptr %delta, align 4
-          %slot_button = getelementptr i8, ptr %slot, i64 12
-          %button_value = load i32, ptr %slot_button, align 4
-          store i32 %button_value, ptr %button, align 4
-          %slot_kind = getelementptr i8, ptr %slot, i64 16
-          %kind_value = load i32, ptr %slot_kind, align 4
-          store i32 %kind_value, ptr %kind, align 4
-          %next_head_unwrapped = add i32 %head, 1
-          %next_head = urem i32 %next_head_unwrapped, %capacity
-          store i32 %next_head, ptr %head_address, align 4
-          %next_count = sub i32 %count, 1
-          store i32 %next_count, ptr %count_address, align 4
-          store atomic i32 0, ptr %lock_address release, align 4
-          ret i1 true
-
-        closed:
-          ret i1 false
-        }
-
-        define internal void @sollang_mouse_event_stream_drop(ptr %context, i1 %destroy) #0 {
-        entry:
-          %cancel_address = getelementptr i8, ptr %context, i64 32
-          store atomic i32 1, ptr %cancel_address release, align 4
-          %thread_address = getelementptr i8, ptr %context, i64 40
-          %thread = load ptr, ptr %thread_address, align 8
-          %cancelled = call i32 @CancelSynchronousIo(ptr %thread)
-          %event_address = getelementptr i8, ptr %context, i64 48
-          %event = load ptr, ptr %event_address, align 8
-          %signalled = call i32 @SetEvent(ptr %event)
-          br i1 %destroy, label %join_worker, label %cancelled_only
-
-        cancelled_only:
-          ret void
-
-        join_worker:
-          %cancel_pending = call i32 @CancelSynchronousIo(ptr %thread)
-          %joined = call i32 @WaitForSingleObject(ptr %thread, i32 1)
-          switch i32 %joined, label %join_failed [
-            i32 0, label %cleanup
-            i32 258, label %join_worker
-          ]
-
-        join_failed:
-          call void @llvm.trap()
-          unreachable
-
-        cleanup:
-          %thread_closed = call i32 @CloseHandle(ptr %thread)
-          %event_closed = call i32 @CloseHandle(ptr %event)
-          %input = load ptr, ptr %context, align 8
-          %mode_slot = getelementptr i8, ptr %context, i64 8
-          %original = load i32, ptr %mode_slot, align 4
-          %restored = call i32 @SetConsoleMode(ptr %input, i32 %original)
-          %buffer_address = getelementptr i8, ptr %context, i64 56
-          %buffer = load ptr, ptr %buffer_address, align 8
-          call void @sollang_free(ptr %buffer)
-          call void @sollang_free(ptr %context)
-          ret void
         }
         """;
 
@@ -2083,7 +2300,118 @@ internal static class NativeRuntimePolicy
         @sollang_mouse_enable = private constant [16 x i8] c"\1B[?1003h\1B[?1006h"
         @sollang_mouse_disable = private constant [16 x i8] c"\1B[?1003l\1B[?1006l"
 
-        define internal i32 @sollang_linux_mouse_read_byte(ptr %context) #0 {
+        @sollang_mouse_thread = internal global i64 0, align 8
+        @sollang_mouse_termios = internal global [64 x i8] zeroinitializer, align 8
+
+        define internal void @sollang_mouse_pause() #0 {
+        entry:
+          %delay = call i32 @poll(ptr null, i64 0, i32 1)
+          ret void
+        }
+
+        define internal i1 @sollang_mouse_start() #0 {
+        entry:
+          %interactive = call i32 @isatty(i32 0)
+          %is_tty = icmp ne i32 %interactive, 0
+          br i1 %is_tty, label %snapshot, label %fail
+
+        snapshot:
+          %got_termios = call i32 @tcgetattr(i32 0, ptr @sollang_mouse_termios)
+          %termios_ok = icmp eq i32 %got_termios, 0
+          br i1 %termios_ok, label %configure_termios, label %fail
+
+        configure_termios:
+          %current = alloca [64 x i8], align 8
+          call void @llvm.memcpy.p0.p0.i64(ptr %current, ptr @sollang_mouse_termios, i64 64, i1 false)
+          %lflag_address = getelementptr i8, ptr %current, i64 12
+          %lflag = load i32, ptr %lflag_address, align 4
+          %raw_lflag = and i32 %lflag, -11
+          store i32 %raw_lflag, ptr %lflag_address, align 4
+          %vtime = getelementptr i8, ptr %current, i64 22
+          store i8 0, ptr %vtime, align 1
+          %vmin = getelementptr i8, ptr %current, i64 23
+          store i8 1, ptr %vmin, align 1
+          %set_termios = call i32 @tcsetattr(i32 0, i32 0, ptr %current)
+          %termios_set = icmp eq i32 %set_termios, 0
+          br i1 %termios_set, label %enable, label %fail
+
+        enable:
+          %written = call i64 @write(i32 1, ptr @sollang_mouse_enable, i64 16)
+          %enabled = icmp eq i64 %written, 16
+          br i1 %enabled, label %start, label %restore
+
+        start:
+          %created = call i32 @pthread_create(ptr @sollang_mouse_thread, ptr null, ptr @sollang_linux_mouse_worker, ptr null)
+          %started = icmp eq i32 %created, 0
+          br i1 %started, label %ready, label %restore
+
+        ready:
+          ret i1 true
+
+        restore:
+          call void @sollang_mouse_restore()
+          br label %fail
+
+        fail:
+          ret i1 false
+        }
+
+        define internal void @sollang_mouse_restore() #0 {
+        entry:
+          %disabled = call i64 @write(i32 1, ptr @sollang_mouse_disable, i64 16)
+          %restored = call i32 @tcsetattr(i32 0, i32 0, ptr @sollang_mouse_termios)
+          ret void
+        }
+
+        define internal void @sollang_mouse_stop() #0 {
+        entry:
+          %thread = load i64, ptr @sollang_mouse_thread, align 8
+          %joined = call i32 @pthread_join(i64 %thread, ptr null)
+          %ok = icmp eq i32 %joined, 0
+          br i1 %ok, label %cleanup, label %join_failed
+
+        join_failed:
+          call void @llvm.trap()
+          unreachable
+
+        cleanup:
+          call void @sollang_mouse_restore()
+          ret void
+        }
+
+        define internal i1 @sollang_mouse_open_event(ptr %slot) #0 {
+        entry:
+          %fd = call i32 @eventfd(i32 0, i32 0)
+          store i32 %fd, ptr %slot, align 4
+          %ok = icmp sge i32 %fd, 0
+          ret i1 %ok
+        }
+
+        define internal void @sollang_mouse_signal(ptr %slot) #0 {
+        entry:
+          %one = alloca i64, align 8
+          store i64 1, ptr %one, align 8
+          %fd = load i32, ptr %slot, align 4
+          %written = call i64 @write(i32 %fd, ptr %one, i64 8)
+          ret void
+        }
+
+        define internal void @sollang_mouse_wait(ptr %slot) #0 {
+        entry:
+          %counter = alloca i64, align 8
+          %fd = load i32, ptr %slot, align 4
+          %read_signal = call i64 @read(i32 %fd, ptr %counter, i64 8)
+          ret void
+        }
+
+        define internal void @sollang_mouse_close_event(ptr %slot) #0 {
+        entry:
+          %fd = load i32, ptr %slot, align 4
+          %closed = call i32 @close(i32 %fd)
+          ret void
+        }
+
+        define internal i32 @sollang_linux_mouse_read_byte() #0 {
         entry:
           %poll_record = alloca [8 x i8], align 4
           %byte = alloca i8, align 1
@@ -2093,20 +2421,33 @@ internal static class NativeRuntimePolicy
           br label %wait
 
         wait:
-          %cancel_address = getelementptr i8, ptr %context, i64 20
-          %cancelled = load atomic i32, ptr %cancel_address acquire, align 4
+          %cancelled = load atomic i32, ptr @sollang_mouse_stopping acquire, align 4
           %active = icmp eq i32 %cancelled, 0
           br i1 %active, label %poll, label %closed
 
         poll:
           %ready = call i32 @poll(ptr %poll_record, i64 1, i32 50)
           %has_input = icmp sgt i32 %ready, 0
-          br i1 %has_input, label %read_byte, label %wait
+          br i1 %has_input, label %read_byte, label %idle
+
+        idle:
+          %retry = icmp eq i32 %ready, 0
+          br i1 %retry, label %wait, label %check_interrupt
 
         read_byte:
           %read_count = call i64 @read(i32 0, ptr %byte, i64 1)
           %read_ok = icmp eq i64 %read_count, 1
-          br i1 %read_ok, label %got_value, label %wait
+          br i1 %read_ok, label %got_value, label %no_byte
+
+        no_byte:
+          %eof = icmp eq i64 %read_count, 0
+          br i1 %eof, label %closed, label %check_interrupt
+
+        check_interrupt:
+          %errno_address = call ptr @__errno_location()
+          %error = load i32, ptr %errno_address, align 4
+          %interrupted = icmp eq i32 %error, 4
+          br i1 %interrupted, label %wait, label %closed
 
         got_value:
           %raw = load i8, ptr %byte, align 1
@@ -2117,112 +2458,6 @@ internal static class NativeRuntimePolicy
           ret i32 -1
         }
 
-        define internal void @sollang_linux_mouse_signal(ptr %context) #0 {
-        entry:
-          %one = alloca i64, align 8
-          store i64 1, ptr %one, align 8
-          %fd_address = getelementptr i8, ptr %context, i64 28
-          %fd = load i32, ptr %fd_address, align 4
-          %written = call i64 @write(i32 %fd, ptr %one, i64 8)
-          ret void
-        }
-
-        define internal void @sollang_linux_mouse_enqueue(ptr %context, i32 %x, i32 %y, i32 %delta, i32 %button, i32 %kind) #0 {
-        entry:
-          br label %queue_lock
-
-        queue_lock:
-          %lock_address = getelementptr i8, ptr %context, i64 24
-          %lock_result = cmpxchg ptr %lock_address, i32 0, i32 1 acquire monotonic, align 4
-          %lock_acquired = extractvalue { i32, i1 } %lock_result, 1
-          br i1 %lock_acquired, label %queue_state, label %queue_lock
-
-        queue_state:
-          %capacity = load i32, ptr %context, align 4
-          %policy_address = getelementptr i8, ptr %context, i64 4
-          %policy = load i32, ptr %policy_address, align 4
-          %count_address = getelementptr i8, ptr %context, i64 16
-          %count = load i32, ptr %count_address, align 4
-          %full = icmp uge i32 %count, %capacity
-          br i1 %full, label %overflow, label %write
-
-        overflow:
-          %drop_newest = icmp eq i32 %policy, 0
-          br i1 %drop_newest, label %unlock_drop, label %not_drop_newest
-
-        not_drop_newest:
-          %coalesce = icmp eq i32 %policy, 2
-          %is_move = icmp eq i32 %kind, 0
-          %coalesce_move = and i1 %coalesce, %is_move
-          br i1 %coalesce_move, label %replace_move_check, label %drop_oldest
-
-        replace_move_check:
-          %tail_address0 = getelementptr i8, ptr %context, i64 12
-          %tail0 = load i32, ptr %tail_address0, align 4
-          %tail_plus_capacity = add i32 %tail0, %capacity
-          %last_unwrapped = sub i32 %tail_plus_capacity, 1
-          %last_index = urem i32 %last_unwrapped, %capacity
-          %last_index64 = zext i32 %last_index to i64
-          %last_offset = mul i64 %last_index64, 20
-          %buffer_address0 = getelementptr i8, ptr %context, i64 40
-          %buffer0 = load ptr, ptr %buffer_address0, align 8
-          %last_record = getelementptr i8, ptr %buffer0, i64 %last_offset
-          %last_kind_address = getelementptr i8, ptr %last_record, i64 16
-          %last_kind = load i32, ptr %last_kind_address, align 4
-          %last_is_move = icmp eq i32 %last_kind, 0
-          br i1 %last_is_move, label %replace_move, label %unlock_drop
-
-        replace_move:
-          store i32 %x, ptr %last_record, align 4
-          %last_y = getelementptr i8, ptr %last_record, i64 4
-          store i32 %y, ptr %last_y, align 4
-          br label %unlock_signal
-
-        drop_oldest:
-          %head_address = getelementptr i8, ptr %context, i64 8
-          %head = load i32, ptr %head_address, align 4
-          %next_head_unwrapped = add i32 %head, 1
-          %next_head = urem i32 %next_head_unwrapped, %capacity
-          store i32 %next_head, ptr %head_address, align 4
-          %reduced_count = sub i32 %count, 1
-          store i32 %reduced_count, ptr %count_address, align 4
-          br label %write
-
-        write:
-          %tail_address = getelementptr i8, ptr %context, i64 12
-          %tail = load i32, ptr %tail_address, align 4
-          %tail64 = zext i32 %tail to i64
-          %offset = mul i64 %tail64, 20
-          %buffer_address = getelementptr i8, ptr %context, i64 40
-          %buffer = load ptr, ptr %buffer_address, align 8
-          %slot = getelementptr i8, ptr %buffer, i64 %offset
-          store i32 %x, ptr %slot, align 4
-          %slot_y = getelementptr i8, ptr %slot, i64 4
-          store i32 %y, ptr %slot_y, align 4
-          %slot_delta = getelementptr i8, ptr %slot, i64 8
-          store i32 %delta, ptr %slot_delta, align 4
-          %slot_button = getelementptr i8, ptr %slot, i64 12
-          store i32 %button, ptr %slot_button, align 4
-          %slot_kind = getelementptr i8, ptr %slot, i64 16
-          store i32 %kind, ptr %slot_kind, align 4
-          %next_tail_unwrapped = add i32 %tail, 1
-          %next_tail = urem i32 %next_tail_unwrapped, %capacity
-          store i32 %next_tail, ptr %tail_address, align 4
-          %current_count = load i32, ptr %count_address, align 4
-          %next_count = add i32 %current_count, 1
-          store i32 %next_count, ptr %count_address, align 4
-          br label %unlock_signal
-
-        unlock_drop:
-          store atomic i32 0, ptr %lock_address release, align 4
-          ret void
-
-        unlock_signal:
-          store atomic i32 0, ptr %lock_address release, align 4
-          call void @sollang_linux_mouse_signal(ptr %context)
-          ret void
-        }
-
         define internal ptr @sollang_linux_mouse_worker(ptr %context) #0 {
         entry:
           %button_value = alloca i32, align 4
@@ -2231,7 +2466,7 @@ internal static class NativeRuntimePolicy
           br label %seek_escape
 
         seek_escape:
-          %escape = call i32 @sollang_linux_mouse_read_byte(ptr %context)
+          %escape = call i32 @sollang_linux_mouse_read_byte()
           %escape_closed = icmp slt i32 %escape, 0
           br i1 %escape_closed, label %done, label %check_escape
 
@@ -2240,12 +2475,12 @@ internal static class NativeRuntimePolicy
           br i1 %is_escape, label %expect_bracket, label %seek_escape
 
         expect_bracket:
-          %bracket = call i32 @sollang_linux_mouse_read_byte(ptr %context)
+          %bracket = call i32 @sollang_linux_mouse_read_byte()
           %is_bracket = icmp eq i32 %bracket, 91
           br i1 %is_bracket, label %expect_less, label %seek_escape
 
         expect_less:
-          %less = call i32 @sollang_linux_mouse_read_byte(ptr %context)
+          %less = call i32 @sollang_linux_mouse_read_byte()
           %is_less = icmp eq i32 %less, 60
           br i1 %is_less, label %button_start, label %seek_escape
 
@@ -2254,7 +2489,7 @@ internal static class NativeRuntimePolicy
           br label %button_digit
 
         button_digit:
-          %button_char = call i32 @sollang_linux_mouse_read_byte(ptr %context)
+          %button_char = call i32 @sollang_linux_mouse_read_byte()
           %button_is_digit_low = icmp sge i32 %button_char, 48
           %button_is_digit_high = icmp sle i32 %button_char, 57
           %button_is_digit = and i1 %button_is_digit_low, %button_is_digit_high
@@ -2277,7 +2512,7 @@ internal static class NativeRuntimePolicy
           br label %x_digit
 
         x_digit:
-          %x_char = call i32 @sollang_linux_mouse_read_byte(ptr %context)
+          %x_char = call i32 @sollang_linux_mouse_read_byte()
           %x_is_digit_low = icmp sge i32 %x_char, 48
           %x_is_digit_high = icmp sle i32 %x_char, 57
           %x_is_digit = and i1 %x_is_digit_low, %x_is_digit_high
@@ -2300,7 +2535,7 @@ internal static class NativeRuntimePolicy
           br label %y_digit
 
         y_digit:
-          %y_char = call i32 @sollang_linux_mouse_read_byte(ptr %context)
+          %y_char = call i32 @sollang_linux_mouse_read_byte()
           %y_is_digit_low = icmp sge i32 %y_char, 48
           %y_is_digit_high = icmp sle i32 %y_char, 57
           %y_is_digit = and i1 %y_is_digit_low, %y_is_digit_high
@@ -2334,7 +2569,7 @@ internal static class NativeRuntimePolicy
           %wheel_direction = and i32 %raw_button, 1
           %wheel_down = icmp ne i32 %wheel_direction, 0
           %delta = select i1 %wheel_down, i32 -120, i32 120
-          call void @sollang_linux_mouse_enqueue(ptr %context, i32 %x, i32 %y, i32 %delta, i32 -1, i32 3)
+          call void @sollang_mouse_publish(i32 %x, i32 %y, i32 %delta, i32 -1, i32 3)
           br label %seek_escape
 
         non_wheel:
@@ -2343,227 +2578,18 @@ internal static class NativeRuntimePolicy
           br i1 %is_motion, label %move, label %button
 
         move:
-          call void @sollang_linux_mouse_enqueue(ptr %context, i32 %x, i32 %y, i32 0, i32 -1, i32 0)
+          call void @sollang_mouse_publish(i32 %x, i32 %y, i32 0, i32 -1, i32 0)
           br label %seek_escape
 
         button:
           %button_index = and i32 %raw_button, 3
           %kind = select i1 %is_release, i32 2, i32 1
-          call void @sollang_linux_mouse_enqueue(ptr %context, i32 %x, i32 %y, i32 0, i32 %button_index, i32 %kind)
+          call void @sollang_mouse_publish(i32 %x, i32 %y, i32 0, i32 %button_index, i32 %kind)
           br label %seek_escape
 
         done:
-          call void @sollang_linux_mouse_signal(ptr %context)
+          call void @sollang_mouse_publish(i32 0, i32 0, i32 0, i32 0, i32 -1)
           ret ptr null
-        }
-        """;
-
-    public static string MouseLinuxLifecycleFunctions() =>
-        """
-        define internal ptr @sollang_mouse_event_stream_create(i32 %requested_capacity, i32 %overflow) #0 {
-        entry:
-          %capacity_low = icmp slt i32 %requested_capacity, 2
-          %capacity_high = icmp sgt i32 %requested_capacity, 65536
-          %capacity_invalid = or i1 %capacity_low, %capacity_high
-          %overflow_invalid = icmp ugt i32 %overflow, 2
-          %invalid = or i1 %capacity_invalid, %overflow_invalid
-          br i1 %invalid, label %fail, label %tty
-
-        tty:
-          %interactive = call i32 @isatty(i32 0)
-          %is_tty = icmp ne i32 %interactive, 0
-          br i1 %is_tty, label %allocate_context, label %fail
-
-        allocate_context:
-          %context = call ptr @sollang_alloc(i64 64)
-          %context_ok = icmp ne ptr %context, null
-          br i1 %context_ok, label %allocate_buffer, label %fail
-
-        allocate_buffer:
-          %capacity64 = zext i32 %requested_capacity to i64
-          %buffer_bytes = mul i64 %capacity64, 20
-          %buffer = call ptr @sollang_alloc(i64 %buffer_bytes)
-          %buffer_ok = icmp ne ptr %buffer, null
-          br i1 %buffer_ok, label %allocate_termios, label %free_context
-
-        allocate_termios:
-          %original = call ptr @sollang_alloc(i64 64)
-          %original_ok = icmp ne ptr %original, null
-          br i1 %original_ok, label %read_termios, label %free_buffer
-
-        read_termios:
-          %got_termios = call i32 @tcgetattr(i32 0, ptr %original)
-          %termios_ok = icmp eq i32 %got_termios, 0
-          br i1 %termios_ok, label %configure_termios, label %free_termios
-
-        configure_termios:
-          %current = alloca [64 x i8], align 8
-          call void @llvm.memcpy.p0.p0.i64(ptr %current, ptr %original, i64 64, i1 false)
-          %lflag_address = getelementptr i8, ptr %current, i64 12
-          %lflag = load i32, ptr %lflag_address, align 4
-          %raw_lflag = and i32 %lflag, -11
-          store i32 %raw_lflag, ptr %lflag_address, align 4
-          %vtime = getelementptr i8, ptr %current, i64 22
-          store i8 0, ptr %vtime, align 1
-          %vmin = getelementptr i8, ptr %current, i64 23
-          store i8 1, ptr %vmin, align 1
-          %set_termios = call i32 @tcsetattr(i32 0, i32 0, ptr %current)
-          %termios_set = icmp eq i32 %set_termios, 0
-          br i1 %termios_set, label %create_event, label %free_termios
-
-        create_event:
-          %event_fd = call i32 @eventfd(i32 0, i32 0)
-          %event_ok = icmp sge i32 %event_fd, 0
-          br i1 %event_ok, label %initialize, label %restore
-
-        initialize:
-          store i32 %requested_capacity, ptr %context, align 4
-          %policy_address = getelementptr i8, ptr %context, i64 4
-          store i32 %overflow, ptr %policy_address, align 4
-          %head_address = getelementptr i8, ptr %context, i64 8
-          store i32 0, ptr %head_address, align 4
-          %tail_address = getelementptr i8, ptr %context, i64 12
-          store i32 0, ptr %tail_address, align 4
-          %count_address = getelementptr i8, ptr %context, i64 16
-          store i32 0, ptr %count_address, align 4
-          %cancel_address = getelementptr i8, ptr %context, i64 20
-          store atomic i32 0, ptr %cancel_address release, align 4
-          %lock_address = getelementptr i8, ptr %context, i64 24
-          store atomic i32 0, ptr %lock_address release, align 4
-          %event_address = getelementptr i8, ptr %context, i64 28
-          store i32 %event_fd, ptr %event_address, align 4
-          %buffer_address = getelementptr i8, ptr %context, i64 40
-          store ptr %buffer, ptr %buffer_address, align 8
-          %termios_address = getelementptr i8, ptr %context, i64 48
-          store ptr %original, ptr %termios_address, align 8
-          %enabled = call i64 @write(i32 1, ptr @sollang_mouse_enable, i64 16)
-          %thread_slot = alloca i64, align 8
-          %created = call i32 @pthread_create(ptr %thread_slot, ptr null, ptr @sollang_linux_mouse_worker, ptr %context)
-          %thread_ok = icmp eq i32 %created, 0
-          br i1 %thread_ok, label %ready, label %close_event
-
-        ready:
-          %thread = load i64, ptr %thread_slot, align 8
-          %thread_address = getelementptr i8, ptr %context, i64 32
-          store i64 %thread, ptr %thread_address, align 8
-          ret ptr %context
-
-        close_event:
-          %closed_event = call i32 @close(i32 %event_fd)
-          br label %restore
-
-        restore:
-          %restored = call i32 @tcsetattr(i32 0, i32 0, ptr %original)
-          br label %free_termios
-
-        free_termios:
-          call void @sollang_free(ptr %original)
-          br label %free_buffer
-
-        free_buffer:
-          call void @sollang_free(ptr %buffer)
-          br label %free_context
-
-        free_context:
-          call void @sollang_free(ptr %context)
-          br label %fail
-
-        fail:
-          ret ptr null
-        }
-
-        define internal i1 @sollang_mouse_event_next_raw(ptr %context, ptr %x, ptr %y, ptr %delta, ptr %button, ptr %kind) #0 {
-        entry:
-          br label %queue_lock
-
-        queue_lock:
-          %lock_address = getelementptr i8, ptr %context, i64 24
-          %lock_result = cmpxchg ptr %lock_address, i32 0, i32 1 acquire monotonic, align 4
-          %lock_acquired = extractvalue { i32, i1 } %lock_result, 1
-          br i1 %lock_acquired, label %queue_state, label %queue_lock
-
-        queue_state:
-          %count_address = getelementptr i8, ptr %context, i64 16
-          %count = load i32, ptr %count_address, align 4
-          %available = icmp ugt i32 %count, 0
-          br i1 %available, label %read, label %unlock_empty
-
-        unlock_empty:
-          store atomic i32 0, ptr %lock_address release, align 4
-          %cancel_address = getelementptr i8, ptr %context, i64 20
-          %cancelled = load atomic i32, ptr %cancel_address acquire, align 4
-          %active = icmp eq i32 %cancelled, 0
-          br i1 %active, label %wait, label %closed
-
-        wait:
-          %counter = alloca i64, align 8
-          %event_address = getelementptr i8, ptr %context, i64 28
-          %event_fd = load i32, ptr %event_address, align 4
-          %read_signal = call i64 @read(i32 %event_fd, ptr %counter, i64 8)
-          br label %queue_lock
-
-        read:
-          %capacity = load i32, ptr %context, align 4
-          %head_address = getelementptr i8, ptr %context, i64 8
-          %head = load i32, ptr %head_address, align 4
-          %head64 = zext i32 %head to i64
-          %offset = mul i64 %head64, 20
-          %buffer_address = getelementptr i8, ptr %context, i64 40
-          %buffer = load ptr, ptr %buffer_address, align 8
-          %slot = getelementptr i8, ptr %buffer, i64 %offset
-          %x_value = load i32, ptr %slot, align 4
-          store i32 %x_value, ptr %x, align 4
-          %slot_y = getelementptr i8, ptr %slot, i64 4
-          %y_value = load i32, ptr %slot_y, align 4
-          store i32 %y_value, ptr %y, align 4
-          %slot_delta = getelementptr i8, ptr %slot, i64 8
-          %delta_value = load i32, ptr %slot_delta, align 4
-          store i32 %delta_value, ptr %delta, align 4
-          %slot_button = getelementptr i8, ptr %slot, i64 12
-          %button_value = load i32, ptr %slot_button, align 4
-          store i32 %button_value, ptr %button, align 4
-          %slot_kind = getelementptr i8, ptr %slot, i64 16
-          %kind_value = load i32, ptr %slot_kind, align 4
-          store i32 %kind_value, ptr %kind, align 4
-          %next_head_unwrapped = add i32 %head, 1
-          %next_head = urem i32 %next_head_unwrapped, %capacity
-          store i32 %next_head, ptr %head_address, align 4
-          %next_count = sub i32 %count, 1
-          store i32 %next_count, ptr %count_address, align 4
-          store atomic i32 0, ptr %lock_address release, align 4
-          ret i1 true
-
-        closed:
-          ret i1 false
-        }
-
-        define internal void @sollang_mouse_event_stream_drop(ptr %context, i1 %destroy) #0 {
-        entry:
-          %cancel_address = getelementptr i8, ptr %context, i64 20
-          store atomic i32 1, ptr %cancel_address release, align 4
-          call void @sollang_linux_mouse_signal(ptr %context)
-          br i1 %destroy, label %join_worker, label %cancelled_only
-
-        cancelled_only:
-          ret void
-
-        join_worker:
-          %thread_address = getelementptr i8, ptr %context, i64 32
-          %thread = load i64, ptr %thread_address, align 8
-          %joined = call i32 @pthread_join(i64 %thread, ptr null)
-          %disabled = call i64 @write(i32 1, ptr @sollang_mouse_disable, i64 16)
-          %termios_address = getelementptr i8, ptr %context, i64 48
-          %original = load ptr, ptr %termios_address, align 8
-          %restored = call i32 @tcsetattr(i32 0, i32 0, ptr %original)
-          %event_address = getelementptr i8, ptr %context, i64 28
-          %event_fd = load i32, ptr %event_address, align 4
-          %closed_event = call i32 @close(i32 %event_fd)
-          %buffer_address = getelementptr i8, ptr %context, i64 40
-          %buffer = load ptr, ptr %buffer_address, align 8
-          call void @sollang_free(ptr %original)
-          call void @sollang_free(ptr %buffer)
-          call void @sollang_free(ptr %context)
-          ret void
         }
         """;
 
