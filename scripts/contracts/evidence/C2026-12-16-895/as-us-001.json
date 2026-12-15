@@ -1,0 +1,42 @@
+{
+  "ruleId": "AS-US-001",
+  "traceAuthority": "orchestrator",
+  "orchestratorEvidence": {
+    "runner": "agentic-shaping-orchestrator",
+    "runId": "C2026-12-16-895-signal-observed",
+    "targetRepository": "W:/MyWorks/Sollang",
+    "targetRevision": "74e86ce1d80a3848fa5e2bc790c101338627ee5c",
+    "inputFingerprint": "871029FFD279B53D1020D8CF0E65DB513A15BA835D43E6271EC312309620A235",
+    "executedCommands": [
+      {
+        "purpose": "baseline",
+        "command": "python -B -c import json,hashlib\nfrom pathlib import Path\ndef sha(f):return hashlib.sha256(Path(f).read_bytes()).hexdigest().upper()\ndef read(f):return json.loads(Path(f).read_bytes())\nd=Path('artifacts/scratch/f925-ownership')\nroot=Path('scripts/probes/sequence-iterator-transforms')\nfixtures={r['id']:r for r in read(d/'inputs.json')['cases']}\nfor name,expected in [('fresh-nested',[(6,4),(6,6)]),('fresh-direct',[(7,7),(7,7)]),('fresh-filter',[(7,6),None])]:\n source=root/(name+'.slg')\n row=fixtures[name]\n assert row['source']['sha256']==sha(source) and row['stdout']==source.with_suffix('.stdout.txt').read_text()\n print(name,sha(source))\n for side,pair in zip(('m','n'),expected):\n  for t in ('windows','linux'):\n   f=d/(side+'-'+t)/'result.json'\n   z=read(f)\n   assert z['inputsStable']and z['processesStopped']and all(sha(k)==v for k,v in z['inputHashes'].items())\n   steps=[p for p in z['processes']if Path(p['stdoutPath']).parent.name==name]\n   ps=steps[-1]\n   assert all(p['shutdownConfirmed']and sha(p['stdoutPath'])==p['stdoutSha256']and sha(p['stderrPath'])==p['stderrSha256'] for p in steps)\n   if pair is None:\n    assert ps['exit']==1 and 'owned binding diagnostic has no verified binding origin'in Path(ps['stderrPath']).read_text()\n   else:\n    assert len(steps)==4 and all(p['exit']==0 for p in steps)and Path(ps['stdoutPath']).read_text()==row['stdout']\n   print(f.as_posix(),sha(f),[p['exit']for p in steps])\n  if not pair:continue\n  f=d/('audit-'+side)/'result.json'\n  j=read(f)\n  assert j['inputsStable'] and j['processesStopped'] and all(sha(k)==v for k,v in j['inputHashes'].items())\n  a,=[v for v in j['processes']if Path(v['stdoutPath']).parent.name==name and Path(v['stdoutPath']).stem=='program']\n  alloc,release=pair\n  assert sha(a['stdoutPath'])==a['stdoutSha256'] and a['exit']==int(alloc!=release)\n  out=Path(a['stdoutPath']).read_text()\n  assert out==row['stdout']+f'allocations={alloc},releases={release},invalid=0\\n'\n  print(f.as_posix(),sha(f),repr(out))\nprint('confirmed fresh-nested: transformed and rejected stream item leaks')",
+        "exitCode": 0,
+        "expectedExitCode": 0,
+        "outputSha256": "510637A91AC29BBA667FF524DF40152746485C5C0C70985A7AFB398AF003904E"
+      }
+    ]
+  },
+  "signal": {
+    "id": "C2026-12-16-895",
+    "durable": true,
+    "machineDecidable": true,
+    "sourceEvidence": [
+      "scripts/probes/sequence-iterator-transforms/fresh-nested.slg",
+      "scripts/contracts/evidence/C2026-12-16-895/baseline.json",
+      "scripts/contracts/evidence/C2026-12-16-895/baseline.output.txt"
+    ]
+  },
+  "decision": {
+    "structured": false,
+    "claimLevel": "signal-observed",
+    "reason": "A newly constructed owned callback result leaks when a downstream stage transforms the item or rejects it. For nested projection C# releases 4 of 6 allocations and for filtering 6 of 7. Both direct sinks release 7 of 7. The SLG filter continuation additionally reports an unresolved binding origin.",
+    "plannedAsset": {
+      "kind": "invariant",
+      "authorityPath": "src/Sollang.Compiler/CodeGen/LlvmEmitter.Utilities.cs",
+      "nextGate": "Verify owner cleanup at consumed, filtered and cancelled paths. Keep each as sole owner when the item is forwarded. Check both compilers and live allocations including invalid releases, final paired sweep and normalized Stage2/Stage3."
+    }
+  },
+  "currentTaskComplete": false,
+  "forbiddenActions": []
+}
