@@ -148,3 +148,43 @@ function Get-NativeExactBatchAllocation {
         Items = @($items)
     }
 }
+
+function Get-NativeExactBatchWaves {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string[]]$Fixture,
+        [Parameter(Mandatory)][ValidateRange(1, 64)][int]$Jobs,
+        [ValidateRange(1, 64)][int]$MinimumCompilerJobs = 1,
+        [Parameter(Mandatory)][ValidateSet('windows', 'linux')][string]$Platform,
+        [switch]$UseWindowsLinkBridge
+    )
+
+    if ($UseWindowsLinkBridge -and $Platform -ne 'windows') {
+        throw 'Direct Windows LLVM requires a Windows batch.'
+    }
+    $all = Get-NativeExactBatchAllocation -Fixture $Fixture -Jobs $Jobs -MinimumCompilerJobs $MinimumCompilerJobs
+    $heavy = @($all.Items | Where-Object CostClass -eq 'heavy' | ForEach-Object Fixture)
+    if (-not $heavy.Count -or ($Platform -eq 'windows' -and -not $UseWindowsLinkBridge)) {
+        return [pscustomobject]@{ Allocation = $all; DirectWindowsLlvm = $false }
+    }
+
+    # Large WSL builds contend for output I/O. Keep the per-case timeout and
+    # spend the shared budget on one such compiler invocation at a time.
+    [pscustomobject]@{
+        Allocation = Get-NativeExactBatchAllocation -Fixture $heavy -Jobs $Jobs -MinimumCompilerJobs $Jobs
+        DirectWindowsLlvm = [bool]$UseWindowsLinkBridge
+    }
+    $regular = @($all.Items | Where-Object CostClass -eq 'regular')
+    if (-not $regular.Count) { return }
+    if ($UseWindowsLinkBridge) {
+        $rest = Get-NativeExactBatchAllocation -Fixture $regular.Fixture -Jobs $Jobs -MinimumCompilerJobs $MinimumCompilerJobs
+    } else {
+        # Do not raise Linux concurrency just because the heavy cases moved.
+        $rest = [pscustomobject]@{
+            WorkerJobBudget = $Jobs
+            Parallelism = [Math]::Min($regular.Count, $all.Parallelism)
+            Items = $regular
+        }
+    }
+    [pscustomobject]@{ Allocation = $rest; DirectWindowsLlvm = $false }
+}

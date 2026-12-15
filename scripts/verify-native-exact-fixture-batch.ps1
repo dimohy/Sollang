@@ -583,27 +583,9 @@ $commonInputFingerprint = if ($Platform -eq "windows") {
 } else {
     ""
 }
-$allocation = Get-NativeExactBatchAllocation `
-    -Fixture $Fixture `
-    -Jobs $Jobs `
-    -MinimumCompilerJobs $MinimumCompilerJobs
-$waves = @([pscustomobject]@{ Allocation = $allocation; DirectWindowsLlvm = $false })
-if (-not [string]::IsNullOrWhiteSpace($CompilerLinkBridgeProof)) {
-    $heavy = @($allocation.Items | Where-Object CostClass -eq "heavy" | ForEach-Object Fixture)
-    if ($heavy.Count -gt 0) {
-        $waves = @([pscustomobject]@{
-            Allocation = Get-NativeExactBatchAllocation -Fixture $heavy -Jobs $Jobs -MinimumCompilerJobs $Jobs
-            DirectWindowsLlvm = $true
-        })
-        $regular = @($allocation.Items | Where-Object CostClass -eq "regular" | ForEach-Object Fixture)
-        if ($regular.Count -gt 0) {
-            $waves += [pscustomobject]@{
-                Allocation = Get-NativeExactBatchAllocation -Fixture $regular -Jobs $Jobs -MinimumCompilerJobs $MinimumCompilerJobs
-                DirectWindowsLlvm = $false
-            }
-        }
-    }
-}
+$useBridge = -not [string]::IsNullOrWhiteSpace($CompilerLinkBridgeProof)
+$waves = @(Get-NativeExactBatchWaves -Fixture $Fixture -Jobs $Jobs -MinimumCompilerJobs $MinimumCompilerJobs `
+    -Platform $Platform -UseWindowsLinkBridge:$useBridge)
 # These two programs both listen on loopback port 43184. Their builds can
 # run with the existing job budgets, but their complete executions need
 # separate turns when both are selected.
