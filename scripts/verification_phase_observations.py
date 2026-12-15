@@ -100,6 +100,9 @@ def validate_canonical(root, inventory):
     if managed.get('executionEvidenceModel') == 'parsing-revalidated-managed-observations-v1':
         from phase_parsing_reuse import validate_canonical as validate_parsing_reuse
         return validate_parsing_reuse(root, inventory, managed, read(paired_path))
+    if managed.get('executionEvidenceModel') == 'replayed-original-phase-observations-v1':
+        from phase_replay_coverage import validate_canonical as validate_replay
+        return validate_replay(root, inventory)
     if managed.get('executionEvidenceModel') == MODEL:
         paired = verify_paired(root, paired_path)
         check = CoverageReview(root, paired['observationOrigin']['path'])
