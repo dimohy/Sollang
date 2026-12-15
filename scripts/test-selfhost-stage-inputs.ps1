@@ -43,7 +43,7 @@ function Assert-StageInputRejection([string]$Name, [scriptblock]$Action) {
     try { & $Action | Out-Null } catch { $rejected = $true }
     Assert-StageInput $Name $rejected
 }
-$result = @{schemaVersion=1;status='running';completed=0;total=$(if ($checkRuntime) { 15 } else { 12 });checks=@();claimsStagePassed=$false}
+$result = @{schemaVersion=1;status='running';completed=0;total=$(if ($checkRuntime) { 16 } else { 13 });checks=@();claimsStagePassed=$false}
 try {
     $graph = Get-SelfhostStageCompilationInputs -RepositoryRoot $fixture -Jobs 4
     Assert-StageInput 'explicit-standard-library-mode' ($graph.EmissionArguments[0] -ceq 'windows-stdlib' -and $graph.EmissionArguments[1] -ceq (Join-Path $fixture 'stdlib'))
@@ -87,6 +87,22 @@ try {
             $node.Expression.VariablePath.UserPath -ceq 'stageCompilationInputs'
         }, $true))
         Assert-StageInput ($name+'-consumes-resolved-command') ($errors.Count -eq 0 -and $mainInput.Count -eq 1 -and $resolver.Count -eq 1 -and $emission.Count -eq 1)
+        if ($name -ceq 'verify-selfhost-stage2.ps1') {
+            $commands = @($ast.FindAll({param($node)
+                $node -is [Management.Automation.Language.CommandAst]
+            }, $true))
+            $runner = @($commands | Where-Object {
+                $_.GetCommandName() -ceq 'dotnet' -and $_.CommandElements.Extent.Text -ccontains '$runnerProject'
+            })
+            $build = @($runner | Where-Object { $_.CommandElements[1].Extent.Text -ceq 'build' })
+            $runs = @($runner | Where-Object { $_.CommandElements[1].Extent.Text -ceq 'run' })
+            $preflight = @($commands | Where-Object { $_.CommandElements.Extent.Text -ccontains '-CompilerStagePreflight' })
+            Assert-StageInput 'release-runner-built-once-before-managed-probes' (
+                $build.Count -eq 1 -and $preflight.Count -eq 1 -and
+                $build[0].CommandElements.Extent.Text -ccontains 'Release' -and
+                $build[0].Extent.StartOffset -lt $preflight[0].Extent.StartOffset -and
+                $runs.Count -gt 0 -and @($runs | Where-Object { $_.CommandElements.Extent.Text -cnotcontains '--no-build' }).Count -eq 0)
+        }
     }
     $windowsInputs = Get-SelfhostStageCompilationInputs -RepositoryRoot $repo -HostPlatform windows
     $linuxInputs = Get-SelfhostStageCompilationInputs -RepositoryRoot $repo -HostPlatform linux
