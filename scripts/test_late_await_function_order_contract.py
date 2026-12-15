@@ -11,6 +11,16 @@ GUARD = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(GUARD)
 
 
+class GeneratedFixtureTests(unittest.TestCase):
+    def test_focused_fixture_matches_current_lowering(self):
+        path = PATH.with_name("generate-late-await-function-order-fixture.py")
+        spec = importlib.util.spec_from_file_location("await_order_fixture", path)
+        fixture = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(fixture)
+        expected, _ = fixture.generate()
+        self.assertEqual(fixture.OUTPUT.read_bytes(), expected)
+
+
 class RuntimeSourceContractTests(unittest.TestCase):
     def setUp(self):
         self.contract = {"observedSourceOrder": ["stdlib/a.slg", "stdlib/b.slg", "program.slg"]}
