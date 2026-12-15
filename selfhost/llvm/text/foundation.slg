@@ -272,10 +272,11 @@ emitHoistedControlAllocas ownerIndex: Int, startIndex: Int, endIndex: Int, inclu
             node -> writeIrType(context, state)
             ", align 8" -> println
         }
-        node -> isBoundedDictionaryLiteral(context) -> if {
-            node.typeId -> boundedDictionaryLayoutForType(context) => dictionaryLayout
-            "  %v$(nodeIndex! -> valueNameId(state))_owner = alloca %sollang.bounded_dictionary.t$(node.typeId), align $(dictionaryLayout.align)" -> println
-        }
+        (node -> isBoundedDictionaryLiteral(context)) and not (nodeIndex! -> bindsConstantEmptyDictionary(context))
+            -> if {
+                node.typeId -> boundedDictionaryLayoutForType(context) => dictionaryLayout
+                "  %v$(nodeIndex! -> valueNameId(state))_owner = alloca %sollang.bounded_dictionary.t$(node.typeId), align $(dictionaryLayout.align)" -> println
+            }
         nodeIndex! -> boundedDictionaryIndexScratchTypeId(context, state) => dictionaryScratchType
         dictionaryScratchType >= 0 -> if {
             dictionaryScratchType -> boundedDictionaryLayoutForType(context) => dictionaryLayout
@@ -908,9 +909,23 @@ emitBoundedDictionaryLiteralOwner nodeIndex: Int, context: ref emitterContext.Em
     "v$(nodeIndex -> valueNameId(state))" -> emitBoundedDictionaryStoragePointer("%v$(nodeIndex -> valueNameId(state))_owner", dictionaryTypeId)
 }
 
+# An empty literal bound directly to an immutable name has no storage writes.
+# Loading the whole byte buffer for a length read makes LLVM scalarize it.
+bindsConstantEmptyDictionary nodeIndex: Int, context: ref emitterContext.EmitContext -> Bool {
+    context.ir[nodeIndex] => literal
+    literal.operand0 >= 0 or literal.parent < 0 -> if { false -> return }
+    context.ir[literal.parent] => binding
+    binding.kind == 17 and binding.flags != 1 and binding.operand0 == nodeIndex
+}
+
 emitEmptyBoundedDictionaryLiteral nodeIndex: Int, context: ref emitterContext.EmitContext, state: ref CoreEmitterState -> Unit uses Console {
-    nodeIndex -> emitBoundedDictionaryLiteralOwner(context, state)
     context.ir[nodeIndex].typeId => dictionaryTypeId
+    nodeIndex -> bindsConstantEmptyDictionary(context)
+        -> if {
+            "  %v$(nodeIndex -> valueNameId(state)) = freeze %sollang.bounded_dictionary.t$(dictionaryTypeId) zeroinitializer" -> println
+            return
+        }
+    nodeIndex -> emitBoundedDictionaryLiteralOwner(context, state)
     dictionaryTypeId -> boundedDictionaryLayoutForType(context) => layout
     "  %v$(nodeIndex -> valueNameId(state)) = load %sollang.bounded_dictionary.t$(dictionaryTypeId), ptr %v$(nodeIndex -> valueNameId(state))_owner, align $(layout.align)" -> println
 }
