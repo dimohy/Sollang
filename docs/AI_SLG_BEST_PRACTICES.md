@@ -1640,7 +1640,9 @@ For exact standard-error text, use `sys.runtime.eprint(Text)` under
 ending is part of the intended output. Do not append or remove a line ending
 implicitly while relaying compiler diagnostics.
 The WebAssembly browser target delivers this output through its separate host
-error writer and uses a line feed for `eprintln`.
+error writer and uses a line feed for `eprintln`. Return a nonzero status
+from the host writer on success. A zero result for either the text or its
+line feed counts as an output failure even if later writes succeed.
 
 For an exclusive filesystem claim, use `sys.file.createExclusive` and release
 it with `sys.file.removePath`, both under `uses File`. Their `Int` status

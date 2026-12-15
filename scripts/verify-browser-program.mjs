@@ -5,16 +5,16 @@ const { values: options, positionals } = parseArgs({
   allowPositionals: true,
   options: {
     "write-status": { type: "string", default: "1" },
+    "eprint-statuses": { type: "string" },
     "expected-exit": { type: "string", default: "0" },
     "expected-stderr": { type: "string" }
   }
 });
 const [wasmPath, expectedPath, inputPath] = positionals;
 if (!wasmPath || !expectedPath || positionals.length > 3) {
-  throw new Error("usage: verify-browser-program.mjs <program.wasm> <expected.txt> [input.txt] [--write-status int32] [--expected-exit int32] [--expected-stderr path]");
+  throw new Error("usage: verify-browser-program.mjs <program.wasm> <expected.txt> [input.txt] [--write-status int32] [--eprint-statuses int32,...] [--expected-exit int32] [--expected-stderr path]");
 }
-function int32Option(name) {
-  const text = options[name];
+function int32Option(name, text = options[name]) {
   const value = Number(text);
   if (!/^-?(0|[1-9]\d*)$/.test(text) || !Number.isInteger(value) || value < -2147483648 || value > 2147483647) {
     throw new Error(`invalid --${name}: expected an Int32`);
@@ -22,6 +22,9 @@ function int32Option(name) {
   return value;
 }
 const writeStatus = int32Option("write-status");
+const errorStatuses = options["eprint-statuses"]?.split(",")
+  .map(value => int32Option("eprint-statuses", value));
+let errorWrites = 0;
 const expectedExit = int32Option("expected-exit");
 
 const decoder = new TextDecoder();
@@ -104,13 +107,19 @@ const { instance } = await WebAssembly.instantiate(fs.readFileSync(wasmPath), {
       return writeStatus;
     },
     sollang_browser_eprint(pointer, length) {
+      // Check every submitted byte even when the host returns a failure.
+      if (errorStatuses && errorWrites >= errorStatuses.length) {
+        throw new Error("unexpected standard error write");
+      }
+      const status = errorStatuses ? errorStatuses[errorWrites] : 1;
+      errorWrites++;
       const bytes = new Uint8Array(memory.buffer, pointer, length);
       if (expectedErrorPath) {
         errorChunks.push(Buffer.from(bytes));
       } else {
         process.stderr.write(decoder.decode(bytes));
       }
-      return 1;
+      return status;
     },
     sollang_browser_panic(pointer, length) {
       const message = decoder.decode(new Uint8Array(memory.buffer, pointer, length));
@@ -141,6 +150,9 @@ if (exitCode !== expectedExit || normalizedActual !== normalizedExpected) {
   );
 }
 
+if (errorStatuses && errorWrites !== errorStatuses.length) {
+  throw new Error("missing standard error write");
+}
 if (expectedErrorPath) {
   const expectedError = Buffer.from(fs.readFileSync(expectedErrorPath, "utf8").replaceAll("\r\n", "\n"));
   if (!Buffer.concat(errorChunks).equals(expectedError)) {

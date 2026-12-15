@@ -51,18 +51,22 @@ public emitBoolTextRuntime: -> Unit uses Console {
 }
 
 public emitIntStandardErrorRuntime: -> Unit uses Console {
+    "" -> emitIntStandardErrorRuntimeWithContext
+}
+
+public emitIntStandardErrorRuntimeWithContext runtimePrefix: Text -> Unit uses Console {
+    "define internal void @sollang_runtime_eprint_i32($(runtimePrefix)i32 %value, i1 %newline) {" -> println
     """
-    define internal void @sollang_runtime_eprint_i32(i32 %value, i1 %newline) {
     entry:
       %buffer = alloca [12 x i8], align 1
       %wide = sext i32 %value to i64
       %length = call i64 @sollang_format_i64(ptr %buffer, i64 %wide)
-      call void @sollang_runtime_eprint(ptr %buffer, i64 %length, i1 %newline)
-      ret void
-    }
     """ -> println
+    "  call void @sollang_runtime_eprint($(runtimePrefix)ptr %buffer, i64 %length, i1 %newline)" -> println
+    "  ret void" -> println
+    "}" -> println
+    "define internal void @sollang_runtime_eprint_i64($(runtimePrefix)i64 %value, i1 %signed, i1 %newline) {" -> println
     """
-    define internal void @sollang_runtime_eprint_i64(i64 %value, i1 %signed, i1 %newline) {
     entry:
       %buffer = alloca [21 x i8], align 1
       br i1 %signed, label %signed_value, label %unsigned_value
@@ -74,20 +78,24 @@ public emitIntStandardErrorRuntime: -> Unit uses Console {
       br label %emit
     emit:
       %length = phi i64 [ %signed_length, %signed_value ], [ %unsigned_length, %unsigned_value ]
-      call void @sollang_runtime_eprint(ptr %buffer, i64 %length, i1 %newline)
-      ret void
-    }
     """ -> println
+    "  call void @sollang_runtime_eprint($(runtimePrefix)ptr %buffer, i64 %length, i1 %newline)" -> println
+    "  ret void" -> println
+    "}" -> println
 }
 
 public emitBoolStandardErrorRuntime: -> Unit uses Console {
+    "" -> emitBoolStandardErrorRuntimeWithContext
+}
+
+public emitBoolStandardErrorRuntimeWithContext runtimePrefix: Text -> Unit uses Console {
+    "define internal void @sollang_runtime_eprint_i1($(runtimePrefix)i1 %value, i1 %newline) {" -> println
     """
-    define internal void @sollang_runtime_eprint_i1(i1 %value, i1 %newline) {
     entry:
       %data = select i1 %value, ptr @sollang_runtime_bool_true, ptr @sollang_runtime_bool_false
       %length = select i1 %value, i64 4, i64 5
-      call void @sollang_runtime_eprint(ptr %data, i64 %length, i1 %newline)
-      ret void
-    }
     """ -> println
+    "  call void @sollang_runtime_eprint($(runtimePrefix)ptr %data, i64 %length, i1 %newline)" -> println
+    "  ret void" -> println
+    "}" -> println
 }
