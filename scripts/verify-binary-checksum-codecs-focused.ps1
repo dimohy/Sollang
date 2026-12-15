@@ -219,8 +219,14 @@ function Assert-CompileTranscript {
 
 $contractText = [IO.File]::ReadAllText($contractPath)
 $contract = $contractText | ConvertFrom-Json
-if ($contract.schemaVersion -ne 1 -or $contract.contract -cne "Binary and checksum codecs" -or $contract.status -cne "in-progress") {
+if ($contract.schemaVersion -ne 1 -or $contract.contract -cne "Binary and checksum codecs" -or
+    $contract.statusSource -cne "scripts/contracts/stdlib-evolution-progress.json") {
     throw "Binary/checksum contract identity drifted"
+}
+$backlog = Get-Content -Raw -LiteralPath (Join-Path $root $contract.statusSource) | ConvertFrom-Json
+$entry = @($backlog.contracts | Where-Object contract -CEQ $contract.contract)
+if ($entry.Count -ne 1 -or $entry[0].status -cnotin $backlog.statuses) {
+    throw "Binary/checksum backlog entry is missing, duplicated or invalid"
 }
 $expectedModules = @("std.encoding.binary", "std.hash.crc32", "std.hash.xxhash64")
 if (@(Compare-Object $expectedModules @($contract.modules) -CaseSensitive).Count -ne 0 -or $contract.invariants.Count -ne 8) {
