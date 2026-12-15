@@ -21,29 +21,14 @@ if (-not $CompilerPath) {
     $CompilerPath = Join-Path $hostBin 'Sollang.Compiler.dll'
 }
 $compiler = [IO.Path]::GetFullPath($CompilerPath)
+$llvm = Join-Path $root '.tools/llvm-22.1.8'
+if (-not (Test-Path -LiteralPath (Join-Path $llvm 'bin/clang.exe') -PathType Leaf)) { throw "clang missing in $llvm" }
 if (-not (Test-Path -LiteralPath $compiler -PathType Leaf)) { throw "compiler missing: $compiler" }
 
+. (Join-Path $PSScriptRoot 'verification-process.ps1')
 function Invoke-Captured([string]$File, [string[]]$Arguments, [string]$Prefix) {
-    $stdoutPath = "$Prefix.stdout.txt"
-    $stderrPath = "$Prefix.stderr.txt"
-    $info = [Diagnostics.ProcessStartInfo]::new()
-    $info.FileName = $File
-    $info.WorkingDirectory = $root
-    $info.UseShellExecute = $false
-    $info.RedirectStandardOutput = $true
-    $info.RedirectStandardError = $true
-    foreach ($argument in $Arguments) { [void]$info.ArgumentList.Add($argument) }
-    $process = [Diagnostics.Process]::new()
-    $process.StartInfo = $info
-    if (-not $process.Start()) { throw "could not start $File" }
-    $stdout = $process.StandardOutput.ReadToEndAsync()
-    $stderr = $process.StandardError.ReadToEndAsync()
-    $process.WaitForExit()
-    $stdoutText = $stdout.GetAwaiter().GetResult()
-    $stderrText = $stderr.GetAwaiter().GetResult()
-    [IO.File]::WriteAllText($stdoutPath, $stdoutText, [Text.UTF8Encoding]::new($false))
-    [IO.File]::WriteAllText($stderrPath, $stderrText, [Text.UTF8Encoding]::new($false))
-    [pscustomobject]@{ ExitCode = $process.ExitCode; Stdout = $stdoutText; Stderr = $stderrText; StdoutPath = $stdoutPath; StderrPath = $stderrPath }
+    Invoke-VerificationProcessCapture -FilePath $File -ArgumentList $Arguments -WorkingDirectory $root `
+        -Description $Prefix -ExecutionRecordPath "$Prefix.json"
 }
 function Normalize([string]$Text) { $Text.Replace("`r`n", "`n") }
 function Resolve-Input([string]$Relative) {
@@ -69,7 +54,7 @@ foreach ($case in $contract.positiveCases) {
         $caseDir = Join-Path $scratch $id
         New-Item -ItemType Directory -Path $caseDir -Force | Out-Null
         $artifact = Join-Path $caseDir 'probe.exe'
-        $compile = Invoke-Captured 'dotnet' @($compiler, 'build', $source, '-o', $artifact, '--target', 'windows-x64', "-$optimization") (Join-Path $caseDir 'compile')
+        $compile = Invoke-Captured 'dotnet' @($compiler, 'build', $source, '-o', $artifact, '--target', 'windows-x64', '--llvm', $llvm, "-$optimization") (Join-Path $caseDir 'compile')
         if ($compile.ExitCode -ne 0 -or $compile.Stderr.Length -ne 0 -or -not (Test-Path -LiteralPath $artifact -PathType Leaf)) {
             $failures.Add("$id.compile")
             continue
@@ -100,11 +85,12 @@ foreach ($case in $contract.positiveCases) {
                 if ($null -ne $outputStream) { $outputStream.Dispose() }
             }
             if ($reference -cne $case.referenceText) { $failures.Add("$id.reference"); continue }
-            $hash = (Get-FileHash -LiteralPath $run.StdoutPath -Algorithm SHA256).Hash
+            $hash = (Get-FileHash -LiteralPath (Join-Path $caseDir 'run.json.stdout.log') -Algorithm SHA256).Hash
             if ($null -eq $dynamicBaseline) { $dynamicBaseline = $hash } elseif ($dynamicBaseline -cne $hash) { $failures.Add("$id.determinism"); continue }
         }
         $positivePassed++
-        $records.Add([ordered]@{ id = $id; status = 'pass'; stdoutSha256 = (Get-FileHash -LiteralPath $run.StdoutPath -Algorithm SHA256).Hash })
+        Write-Host "[GZIP focused] PASS $id"
+        $records.Add([ordered]@{ id = $id; status = 'pass'; stdoutSha256 = (Get-FileHash -LiteralPath (Join-Path $caseDir 'run.json.stdout.log') -Algorithm SHA256).Hash })
     }
 }
 
@@ -113,20 +99,23 @@ foreach ($case in $contract.negativeCases) {
     $caseDir = Join-Path $scratch $case.id
     New-Item -ItemType Directory -Path $caseDir -Force | Out-Null
     $artifact = Join-Path $caseDir 'probe.exe'
-    $compile = Invoke-Captured 'dotnet' @($compiler, 'build', $source, '-o', $artifact, '--target', 'windows-x64', '-O0') (Join-Path $caseDir 'compile')
+    $compile = Invoke-Captured 'dotnet' @($compiler, 'build', $source, '-o', $artifact, '--target', 'windows-x64', '--llvm', $llvm, '-O0') (Join-Path $caseDir 'compile')
     $expectedError = $case.diagnostic + "`n"
-    if ($compile.ExitCode -eq 0 -or $compile.Stdout.Length -ne 0 -or (Normalize $compile.Stderr) -cne $expectedError -or (Test-Path -LiteralPath $artifact)) {
+    if ($compile.ExitCode -ne 1 -or $compile.Stdout.Length -ne 0 -or (Normalize $compile.Stderr) -cne $expectedError -or (Test-Path -LiteralPath $artifact)) {
         $failures.Add("$($case.id).diagnostic")
         continue
     }
     $negativePassed++
+    Write-Host "[GZIP focused] PASS $($case.id)"
     $records.Add([ordered]@{ id = $case.id; status = 'pass'; diagnostic = $case.diagnostic })
 }
 
-$hashInputs = @($contract.sources) + @($contract.positiveCases.source) + @($contract.negativeCases.source) + @('scripts/contracts/gzip-stream-api.json','scripts/contracts/gzip-stream-api.schema.json','scripts/verify-gzip-stream-api-contract.ps1','scripts/verify-gzip-stream-api-focused.ps1')
+$expectedFiles = @($contract.positiveCases | Where-Object { $_.PSObject.Properties.Name -contains 'expected' } | ForEach-Object { $_.expected })
+$hashInputs = @('scripts/verification-process.ps1') + $expectedFiles + @($contract.sources) + @($contract.positiveCases.source) + @($contract.negativeCases.source) + @('scripts/contracts/gzip-stream-api.json','scripts/contracts/gzip-stream-api.schema.json','scripts/verify-gzip-stream-api-contract.ps1','scripts/verify-gzip-stream-api-focused.ps1')
 $hashes = @($hashInputs | Sort-Object -Unique | ForEach-Object { $path = Resolve-Input $_; [ordered]@{ path = $_; sha256 = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash } })
 $dotnetPath = (Get-Command dotnet -ErrorAction Stop).Source
 $toolHashes = @(
+    [ordered]@{ path = (Join-Path $llvm 'bin/clang.exe'); sha256 = (Get-FileHash -LiteralPath (Join-Path $llvm 'bin/clang.exe') -Algorithm SHA256).Hash },
     [ordered]@{ path = $compiler; sha256 = (Get-FileHash -LiteralPath $compiler -Algorithm SHA256).Hash },
     [ordered]@{ path = $dotnetPath; sha256 = (Get-FileHash -LiteralPath $dotnetPath -Algorithm SHA256).Hash }
 )
@@ -138,7 +127,7 @@ $result = [ordered]@{
     managed = [ordered]@{ compiler = $compiler; target = 'windows-x64'; optimizations = @($contract.managedOptimizations) }
     reference = [ordered]@{ reader = 'System.IO.Compression.GZipStream'; dynamicBType = 2; deterministicAcrossOptimizations = ($null -ne $dynamicBaseline) }
     allocationCopy = [ordered]@{ boundedFixedHashTable = $true; retainsCompleteInput = $false; callerOwnedOutput = $true }
-    pending = @($contract.pending)
+    separateGates = @($contract.separateGates)
     toolHashes = $toolHashes
     inputHashes = $hashes
     records = @($records)

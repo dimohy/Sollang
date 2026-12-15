@@ -1,4 +1,4 @@
-function Get-GzipSelfhostExpectedInputHashes {
+function Get-GzipSelfhostInputPaths {
     param(
         [Parameter(Mandatory)][string]$RepositoryRoot,
         [Parameter(Mandatory)][string]$CompilerPath,
@@ -13,36 +13,53 @@ function Get-GzipSelfhostExpectedInputHashes {
             -not (Test-Path -LiteralPath $path -PathType Leaf)) { throw "GZIP worker authority input is missing or outside repository: $Relative" }
         $path
     }
-    function Add-GzipInputHash([Collections.Specialized.OrderedDictionary]$Hashes, [string]$Key, [string]$Path) {
-        $Hashes[$Key] = (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash
-    }
-
     $focused = [IO.File]::ReadAllText($FocusedContractPath) | ConvertFrom-Json -ErrorAction Stop
     $authorityPath = Resolve-GzipAuthorityFile $focused.authorityContract
     $authority = [IO.File]::ReadAllText($authorityPath) | ConvertFrom-Json -ErrorAction Stop
-    $hashes = [ordered]@{}
-    Add-GzipInputHash $hashes 'compiler' $CompilerPath
-    Add-GzipInputHash $hashes 'focusedContract' $FocusedContractPath
-    Add-GzipInputHash $hashes 'focusedSchema' (Resolve-GzipAuthorityFile 'scripts/contracts/gzip-selfhost-focused.schema.json')
-    Add-GzipInputHash $hashes 'resultSchema' $ResultSchemaPath
-    Add-GzipInputHash $hashes 'authorityContract' $authorityPath
-    Add-GzipInputHash $hashes 'authoritySchema' (Resolve-GzipAuthorityFile 'scripts/contracts/gzip-stream-api.schema.json')
-    Add-GzipInputHash $hashes 'authorityVerifier' (Resolve-GzipAuthorityFile 'scripts/verify-gzip-stream-api-contract.ps1')
-    Add-GzipInputHash $hashes 'contractVerifier' (Resolve-GzipAuthorityFile 'scripts/verify-gzip-selfhost-focused-contract.ps1')
-    Add-GzipInputHash $hashes 'verifier' (Resolve-GzipAuthorityFile 'scripts/verify-gzip-selfhost-focused.ps1')
-    Add-GzipInputHash $hashes 'processHelper' (Resolve-GzipAuthorityFile 'scripts/verification-process.ps1')
-    Add-GzipInputHash $hashes 'closureVerifier' (Resolve-GzipAuthorityFile 'scripts/verify-llvm-direct-call-closure.ps1')
-    Add-GzipInputHash $hashes 'llvmAs' (Resolve-GzipAuthorityFile '.tools/llvm-22.1.8/bin/llvm-as.exe')
-    Add-GzipInputHash $hashes 'clang' (Resolve-GzipAuthorityFile '.tools/llvm-22.1.8/bin/clang.exe')
-    foreach ($relative in @($authority.sources)) { Add-GzipInputHash $hashes "source:$relative" (Resolve-GzipAuthorityFile $relative) }
-    foreach ($property in @($focused.additionalSourcesByCase.PSObject.Properties)) {
-        foreach ($relative in @($property.Value)) { Add-GzipInputHash $hashes "additional:$($property.Name):$relative" (Resolve-GzipAuthorityFile $relative) }
-    }
+    $paths = [ordered]@{}
+    $paths['compiler'] = $CompilerPath
+    $paths['focusedContract'] = $FocusedContractPath
+    $paths['focusedSchema'] = (Resolve-GzipAuthorityFile 'scripts/contracts/gzip-selfhost-focused.schema.json')
+    $paths['resultSchema'] = $ResultSchemaPath
+    $paths['authorityContract'] = $authorityPath
+    $paths['authoritySchema'] = (Resolve-GzipAuthorityFile 'scripts/contracts/gzip-stream-api.schema.json')
+    $paths['authorityVerifier'] = (Resolve-GzipAuthorityFile 'scripts/verify-gzip-stream-api-contract.ps1')
+    $paths['contractVerifier'] = (Resolve-GzipAuthorityFile 'scripts/verify-gzip-selfhost-focused-contract.ps1')
+    $paths['verifier'] = (Resolve-GzipAuthorityFile 'scripts/verify-gzip-selfhost-focused.ps1')
+    $paths['processHelper'] = (Resolve-GzipAuthorityFile 'scripts/verification-process.ps1')
+    $paths['closureVerifier'] = (Resolve-GzipAuthorityFile 'scripts/verify-llvm-direct-call-closure.ps1')
+    $paths['llvmAs'] = (Resolve-GzipAuthorityFile '.tools/llvm-22.1.8/bin/llvm-as.exe')
+    $paths['clang'] = (Resolve-GzipAuthorityFile '.tools/llvm-22.1.8/bin/clang.exe')
+    $paths['inputResolver'] = Resolve-GzipAuthorityFile 'scripts/detached-gzip-selfhost-result.ps1'
+    $paths['buildStdout'] = Resolve-GzipAuthorityFile 'scripts/verification_build_stdout.py'
+    $paths['linker'] = Resolve-GzipAuthorityFile '.tools/llvm-22.1.8/bin/lld-link.exe'
+    $paths['python'] = (Get-Command python -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
+    foreach ($relative in @($authority.sources)) { $paths["source:$relative"] = (Resolve-GzipAuthorityFile $relative) }
     foreach ($case in @($authority.positiveCases)) {
-        Add-GzipInputHash $hashes "positive:$($case.id):source" (Resolve-GzipAuthorityFile $case.source)
-        if ($case.PSObject.Properties.Name -contains 'expected') { Add-GzipInputHash $hashes "positive:$($case.id):expected" (Resolve-GzipAuthorityFile $case.expected) }
+        $paths["positive:$($case.id):source"] = (Resolve-GzipAuthorityFile $case.source)
+        if ($case.PSObject.Properties.Name -contains 'expected') { $paths["positive:$($case.id):expected"] = (Resolve-GzipAuthorityFile $case.expected) }
     }
-    foreach ($case in @($authority.negativeCases)) { Add-GzipInputHash $hashes "negative:$($case.id):source" (Resolve-GzipAuthorityFile $case.source) }
+    foreach ($case in @($authority.negativeCases)) { $paths["negative:$($case.id):source"] = (Resolve-GzipAuthorityFile $case.source) }
+    # The build CLI discovers modules from the complete standard library.
+    foreach ($file in Get-ChildItem -LiteralPath (Join-Path $root 'stdlib') -File -Recurse -Filter '*.slg') {
+        $relative = [IO.Path]::GetRelativePath($root, $file.FullName).Replace('\', '/')
+        $paths["source:$relative"] = $file.FullName
+    }
+    $paths
+}
+
+function Get-GzipSelfhostExpectedInputHashes {
+    param(
+        [Parameter(Mandatory)][string]$RepositoryRoot,
+        [Parameter(Mandatory)][string]$CompilerPath,
+        [Parameter(Mandatory)][string]$FocusedContractPath,
+        [Parameter(Mandatory)][string]$ResultSchemaPath
+    )
+    $paths = Get-GzipSelfhostInputPaths @PSBoundParameters
+    $hashes = [ordered]@{}
+    foreach ($entry in $paths.GetEnumerator()) {
+        $hashes[$entry.Key] = (Get-FileHash -LiteralPath $entry.Value -Algorithm SHA256).Hash
+    }
     $hashes
 }
 

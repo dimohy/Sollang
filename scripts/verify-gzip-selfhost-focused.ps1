@@ -26,6 +26,7 @@ if ([string]::IsNullOrWhiteSpace($Compiler) -or
 }
 
 . (Join-Path $PSScriptRoot 'verification-process.ps1')
+. (Join-Path $PSScriptRoot 'detached-gzip-selfhost-result.ps1')
 
 function Resolve-RepositoryFile([string]$Relative) {
     $path = [IO.Path]::GetFullPath((Join-Path $root $Relative))
@@ -91,16 +92,17 @@ try {
     }
 
 $focusedContractPath = Resolve-RepositoryFile 'scripts/contracts/gzip-selfhost-focused.json'
-$focusedSchemaPath = Resolve-RepositoryFile 'scripts/contracts/gzip-selfhost-focused.schema.json'
-$resultSchemaPath = Resolve-RepositoryFile 'scripts/contracts/gzip-selfhost-focused-result.schema.json'
-$authorityPath = Resolve-RepositoryFile 'scripts/contracts/gzip-stream-api.json'
-$authoritySchemaPath = Resolve-RepositoryFile 'scripts/contracts/gzip-stream-api.schema.json'
-$authorityVerifierPath = Resolve-RepositoryFile 'scripts/verify-gzip-stream-api-contract.ps1'
-$contractVerifierPath = Resolve-RepositoryFile 'scripts/verify-gzip-selfhost-focused-contract.ps1'
-$closurePath = Resolve-RepositoryFile 'scripts/verify-llvm-direct-call-closure.ps1'
-$processHelperPath = Resolve-RepositoryFile 'scripts/verification-process.ps1'
-$llvmAsPath = Resolve-RepositoryFile '.tools/llvm-22.1.8/bin/llvm-as.exe'
-$clangPath = Resolve-RepositoryFile '.tools/llvm-22.1.8/bin/clang.exe'
+$inputPaths = Get-GzipSelfhostInputPaths -RepositoryRoot $root -CompilerPath $compilerPath `
+    -FocusedContractPath $focusedContractPath -ResultSchemaPath $resultSchemaPath
+foreach ($entry in $inputPaths.GetEnumerator()) { $inputHashesStart[$entry.Key] = Hash $entry.Value }
+$focusedSchemaPath = $inputPaths.focusedSchema
+$authorityPath = $inputPaths.authorityContract
+$authoritySchemaPath = $inputPaths.authoritySchema
+$llvmAsPath = $inputPaths.llvmAs
+$clangPath = $inputPaths.clang
+$closurePath = $inputPaths.closureVerifier
+$llvmHome = Join-Path $root '.tools/llvm-22.1.8'
+$buildOptions = @('--target', 'windows-x64', '--llvm', $llvmHome, '--stdlib', (Join-Path $root 'stdlib'), '--keep-temps')
 
 $focusedText = [IO.File]::ReadAllText($focusedContractPath)
 if (-not ($focusedText | Test-Json -SchemaFile $focusedSchemaPath -ErrorAction Stop)) { throw 'GZIP selfhost focused contract schema failed' }
@@ -108,11 +110,6 @@ $focused = $focusedText | ConvertFrom-Json
 $authorityText = [IO.File]::ReadAllText($authorityPath)
 if (-not ($authorityText | Test-Json -SchemaFile $authoritySchemaPath -ErrorAction Stop)) { throw 'GZIP authority contract schema failed' }
 $authority = $authorityText | ConvertFrom-Json
-$moduleSourcePaths = @($authority.sources | ForEach-Object { Resolve-RepositoryFile $_ })
-if ($moduleSourcePaths.Count -ne @($authority.sources).Count -or $moduleSourcePaths.Count -eq 0) {
-    throw 'GZIP selfhost module source closure is empty or incomplete'
-}
-
 $positiveIds = @($authority.positiveCases.id)
 $negativeIds = @($authority.negativeCases.id)
 if (($positiveIds -join "`n") -cne (@($focused.positiveCaseIds) -join "`n") -or
@@ -120,113 +117,47 @@ if (($positiveIds -join "`n") -cne (@($focused.positiveCaseIds) -join "`n") -or
     throw 'GZIP selfhost case selection drifted from the stream API authority'
 }
 
-$inputPaths = [ordered]@{
-    compiler = $compilerPath
-    focusedContract = $focusedContractPath
-    focusedSchema = $focusedSchemaPath
-    resultSchema = $resultSchemaPath
-    authorityContract = $authorityPath
-    authoritySchema = $authoritySchemaPath
-    authorityVerifier = $authorityVerifierPath
-    contractVerifier = $contractVerifierPath
-    verifier = $PSCommandPath
-    processHelper = $processHelperPath
-    closureVerifier = $closurePath
-    llvmAs = $llvmAsPath
-    clang = $clangPath
-}
-foreach ($relative in @($authority.sources)) { $inputPaths["source:$relative"] = Resolve-RepositoryFile $relative }
-foreach ($property in @($focused.additionalSourcesByCase.PSObject.Properties)) {
-    foreach ($relative in @($property.Value)) {
-        $inputPaths["additional:$($property.Name):$relative"] = Resolve-RepositoryFile $relative
-    }
-}
-foreach ($case in @($authority.positiveCases)) {
-    $inputPaths["positive:$($case.id):source"] = Resolve-RepositoryFile $case.source
-    if ($case.PSObject.Properties.Name -contains 'expected') { $inputPaths["positive:$($case.id):expected"] = Resolve-RepositoryFile $case.expected }
-}
-foreach ($case in @($authority.negativeCases)) { $inputPaths["negative:$($case.id):source"] = Resolve-RepositoryFile $case.source }
-
-foreach ($entry in $inputPaths.GetEnumerator()) { $inputHashesStart[$entry.Key] = Hash $entry.Value }
 $phase = 'execution'
 
 foreach ($case in @($authority.positiveCases)) {
-    $caseRuns = [Collections.Generic.List[object]]::new()
     foreach ($optimization in @($focused.optimizations)) {
         $id = "$($case.id)-$($optimization.ToLowerInvariant())"
         $casePath = Join-Path $outputPath $id
         [IO.Directory]::CreateDirectory($casePath) | Out-Null
         $item = [ordered]@{ id = $id; kind = 'positive'; optimization = $optimization; passed = $false; compileExit = -1; diagnosticFree = $false; llvmProduced = $false; llvmAsExit = $null; closureExit = $null; linkExit = $null; nativeExit = $null; exact = $false; stdoutSha256 = $null; failure = $null }
-        $caseRuns.Add([pscustomobject]@{
-            optimization = $optimization
-            id = $id
-            path = $casePath
-            llPath = Join-Path $casePath 'probe.ll'
-            bcPath = Join-Path $casePath 'probe.bc'
-            exePath = Join-Path $casePath 'probe.exe'
-            item = $item
-        })
-    }
-
-    $sharedFailure = $null
-    try {
-        $additionalProperty = $focused.additionalSourcesByCase.PSObject.Properties[$case.id]
-        $additionalSourcePaths = if ($null -eq $additionalProperty) { @() } else { @($additionalProperty.Value | ForEach-Object { Resolve-RepositoryFile $_ }) }
-        $compileArguments = @('windows', '--jobs', '1') + $moduleSourcePaths + $additionalSourcePaths + @((Resolve-RepositoryFile $case.source))
-        $compile = Run $compilerPath $compileArguments "$($case.id) selfhost emit"
-        $diagnosticFree = $compile.Stderr.Length -eq 0 -and $compile.Stdout -notmatch '(?im)^(?:warning S\d+|note N\d+|sollang: (?:semantic )?error)'
-        $llvmProduced = $compile.Stdout -match '(?m)^target datalayout = ' -and $compile.Stdout -match '(?m)^define(?: [^{\r\n]+)? i32 @main\('
-        foreach ($caseRun in $caseRuns) {
-            $caseRun.item.compileExit = $compile.ExitCode
-            $caseRun.item.diagnosticFree = $diagnosticFree
-            $caseRun.item.llvmProduced = $llvmProduced
-            Write-ProcessLogs $caseRun.path 'compile' $compile
-        }
-        if ($compile.ExitCode -ne 0 -or -not $diagnosticFree -or -not $llvmProduced) { throw 'selfhost compiler did not emit diagnostic-free complete LLVM' }
-
-        $llvmText = $compile.Stdout + "`n"
-        foreach ($caseRun in $caseRuns) { Write-Utf8 $caseRun.llPath $llvmText }
-        $primaryRun = $caseRuns[0]
-        $assemble = Run $llvmAsPath @($primaryRun.llPath, '-o', $primaryRun.bcPath) "$($case.id) llvm-as"
-        foreach ($caseRun in $caseRuns) {
-            $caseRun.item.llvmAsExit = $assemble.ExitCode
-            Write-ProcessLogs $caseRun.path 'llvm-as' $assemble
-        }
-        if (Test-Path -LiteralPath $primaryRun.bcPath -PathType Leaf) {
-            foreach ($caseRun in @($caseRuns | Select-Object -Skip 1)) { Copy-Item -LiteralPath $primaryRun.bcPath -Destination $caseRun.bcPath -Force }
-        }
-        if ($assemble.ExitCode -ne 0 -or ($assemble.Stdout + $assemble.Stderr).Length -ne 0) { throw 'llvm-as failed or emitted diagnostics' }
-
-        $closure = Run 'pwsh' @('-NoProfile', '-File', $closurePath, '-LlvmPath', $primaryRun.llPath) "$($case.id) V004"
-        foreach ($caseRun in $caseRuns) {
-            $caseRun.item.closureExit = $closure.ExitCode
-            Write-ProcessLogs $caseRun.path 'v004' $closure
-        }
-        if ($closure.ExitCode -ne 0) { throw 'V004 direct-call closure failed' }
-    } catch {
-        $sharedFailure = $_.Exception.Message
-    }
-
-    if ($null -ne $sharedFailure) {
-        foreach ($caseRun in $caseRuns) {
-            $caseRun.item.failure = $sharedFailure
-            $failureIds.Add($caseRun.id)
-            $records.Add([pscustomobject]$caseRun.item)
-        }
-        continue
-    }
-
-    foreach ($caseRun in $caseRuns) {
-        $optimization = $caseRun.optimization
-        $id = $caseRun.id
-        $casePath = $caseRun.path
-        $item = $caseRun.item
         try {
-            $link = Run $clangPath @('-Wno-override-module', "-$optimization", $caseRun.llPath, '-o', $caseRun.exePath) "$id native link"
-            $item.linkExit = $link.ExitCode
-            Write-ProcessLogs $casePath 'link' $link
-            if ($link.ExitCode -ne 0 -or ($link.Stdout + $link.Stderr).Length -ne 0) { throw 'native link failed or emitted diagnostics' }
-            $run = Run $caseRun.exePath @() "$id native execute"
+            $exe = Join-Path $casePath 'probe.exe'
+            $ll = "$exe.ll"
+            $compileArguments = @('build', (Resolve-RepositoryFile $case.source), '-o', $exe, "-$optimization") + $buildOptions
+            $compile = Run $compilerPath $compileArguments "$id Windows build"
+            Write-ProcessLogs $casePath 'compile' $compile
+            $item.compileExit = $compile.ExitCode
+            if ($compile.ExitCode -ne 0 -or $compile.Stderr.Length -ne 0 -or -not (Test-Path -LiteralPath $exe -PathType Leaf)) {
+                throw 'Windows build failed or emitted diagnostics'
+            }
+            # The build command owns both compilation and linking for this optimization.
+            $item.linkExit = $compile.ExitCode
+            $telemetry = Run $inputPaths.python @('-B', $inputPaths.buildStdout, '--stdout-path', (Join-Path $casePath 'compile.stdout.txt'),
+                '--binary-path', $exe, '--compiler-side', 'selfhost') "$id build stdout"
+            Write-ProcessLogs $casePath 'telemetry' $telemetry
+            $item.diagnosticFree = $telemetry.ExitCode -eq 0 -and $telemetry.Stderr.Length -eq 0
+            if (-not $item.diagnosticFree) { throw 'unexpected Windows build stdout' }
+            $llvmText = [IO.File]::ReadAllText($ll)
+            $item.llvmProduced = $llvmText -match '(?m)^target datalayout = ' -and
+                $llvmText -match '(?m)^define (?:dso_local )?i32 @sollang_start\(\)' -and
+                $llvmText -match '(?m)^define (?:dso_local )?void @sollang_process_start\(\) noreturn'
+            if (-not $item.llvmProduced) { throw 'Windows LLVM entry or process wrapper missing' }
+            $assemble = Run $llvmAsPath @($ll, '-o', (Join-Path $casePath 'probe.bc')) "$id llvm-as"
+            $item.llvmAsExit = $assemble.ExitCode
+            Write-ProcessLogs $casePath 'llvm-as' $assemble
+            if ($assemble.ExitCode -ne 0 -or ($assemble.Stdout + $assemble.Stderr).Length -ne 0) { throw 'llvm-as failed or emitted diagnostics' }
+            $closure = Run 'pwsh' @('-NoProfile', '-File', $closurePath, '-LlvmPath', $ll) "$id V004"
+            $item.closureExit = $closure.ExitCode
+            Write-ProcessLogs $casePath 'v004' $closure
+            if ($closure.ExitCode -ne 0 -or $closure.Stderr.Length -ne 0 -or $closure.Stdout -notlike '*direct-call closure*PASS*') {
+                throw 'V004 direct-call closure failed'
+            }
+            $run = Run $exe @() "$id native execute"
             $item.nativeExit = $run.ExitCode
             Write-Utf8 (Join-Path $casePath 'run.stdout.txt') $run.Stdout
             Write-Utf8 (Join-Path $casePath 'run.stderr.txt') $run.Stderr
@@ -271,23 +202,19 @@ foreach ($case in @($authority.positiveCases)) {
 foreach ($case in @($authority.negativeCases)) {
     $item = [ordered]@{ id = $case.id; kind = 'negative'; optimization = $null; passed = $false; compileExit = -1; diagnosticFree = $false; llvmProduced = $false; llvmAsExit = $null; closureExit = $null; linkExit = $null; nativeExit = $null; exact = $false; stdoutSha256 = $null; failure = $null }
     try {
-        $compileArguments = @('windows', '--jobs', '1') + $moduleSourcePaths + @((Resolve-RepositoryFile $case.source))
-        $compile = Run $compilerPath $compileArguments "$($case.id) selfhost negative"
-        $item.compileExit = $compile.ExitCode
         $negativePath = Join-Path $outputPath $case.id
         [IO.Directory]::CreateDirectory($negativePath) | Out-Null
+        $exe = Join-Path $negativePath 'probe.exe'
+        $compileArguments = @('build', (Resolve-RepositoryFile $case.source), '-o', $exe, '-O0') + $buildOptions
+        $compile = Run $compilerPath $compileArguments "$($case.id) selfhost negative"
+        $item.compileExit = $compile.ExitCode
         Write-ProcessLogs $negativePath 'compile' $compile
-        $stdoutRaw = Normalize-Lf $compile.Stdout
-        $stdout = if ($stdoutRaw.EndsWith("`n", [StringComparison]::Ordinal)) { $stdoutRaw.Substring(0, $stdoutRaw.Length - 1) } else { $stdoutRaw }
-        $stdoutLines = @($stdout.Split("`n"))
-        $targetDiagnostic = $focused.selfhostDiagnosticsByCase.PSObject.Properties[$case.id].Value
-        $item.llvmProduced = $stdout -match '(?m)^target (?:datalayout|triple) = '
-        $item.exact = $compile.ExitCode -eq 1 -and -not $item.llvmProduced -and
-            $compile.Stderr.Length -eq 0 -and $stdoutLines.Count -eq 2 -and
-            $stdoutLines[0] -ceq '; sollang workers = 1' -and
-            $stdoutLines[1] -ceq $targetDiagnostic -and
-            $stdout -notmatch '(?im)^(?:warning S\d+|note N\d+|; sollang compiler error)'
-        if (-not $item.exact) { throw 'negative did not fail before LLVM with its exact selfhost diagnostic contract' }
+        $artifacts = @(Get-ChildItem -LiteralPath $negativePath -File -Recurse -Force |
+            Where-Object { $_.Name -match '\.(ll|bc|obj|o|exe)(\.|$)' })
+        $item.llvmProduced = $artifacts.Count -ne 0 -or $compile.Stdout -match '(?m)^target (?:datalayout|triple) = '
+        $item.exact = $compile.ExitCode -eq 1 -and -not $item.llvmProduced -and $compile.Stdout.Length -eq 0 -and
+            (Normalize-Lf $compile.Stderr) -ceq ($case.diagnostic + "`n")
+        if (-not $item.exact) { throw 'negative did not fail before LLVM with the exact shared diagnostic' }
         $item.passed = $true
         $negativeCompleted++
         Write-Host "[GZIP selfhost focused $($positiveCompleted + $negativeCompleted)/23] PASS $($case.id)"
