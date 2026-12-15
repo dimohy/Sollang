@@ -3,7 +3,8 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
-from phase_replay_controls import GROUPS, STEPS, direct_cases, groups, positive_cases
+from phase_replay_controls import (GROUPS, STEPS, direct_cases, groups, managed_contract,
+                                   ownership_cases, positive_cases)
 from phase_requalified_coverage import RequalifiedCoverage
 from verification_observations import InputSnapshot
 
@@ -49,6 +50,91 @@ class Fixture(RequalifiedCoverage):
         ref = self.reference(name)
         self.proof['inputHashes'][str(path)] = ref['sha256']
         return ref
+
+
+class ManagedTransitionTests(unittest.TestCase):
+    def setUp(self):
+        folder = TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        reader = self.reader = Fixture(folder.name)
+        self.old = reader.pin('before.dll')
+        self.new = reader.pin('after.dll')
+        self.ref = reader.pin('previous.json')
+        self.before = dict(contract=self.ref, managed=reader.pin('result.json'))
+        self.earlier = dict(contract=self.ref, managedFirst=self.before['managed'])
+        self.record = dict(contract=reader.pin('current.json'), managed=reader.pin('new-result.json'))
+        self.original = dict(expectedManagedDllSha256=self.old['sha256'], arguments=['-O1'],
+                             cases=[dict(id='example', stdout='ok', exit=1)])
+        self.current = dict(self.original, expectedManagedDllSha256=self.new['sha256'])
+        reader.proof.update(status='passed', mode='managed', managedCompilerDllSha256=self.old['sha256'],
+                            managedCompiler=str(reader.local('before.exe')), inputsStable=True,
+                            processesStopped=True, completed=1, total=1, cases=[dict(id='example', passed=True)])
+        reader.linked = lambda ref: {self.ref['path']: self.original,
+                                      self.before['managed']['path']: reader.proof}[ref['path']]
+
+    def check(self):
+        managed_contract(self.reader, self.old, self.new, self.before, self.earlier, self.record, self.current)
+
+    def test_only_compiler_identity_changes(self):
+        self.check()
+        self.reader.hashes.finish()
+
+    def test_same_dll_keeps_original_contract(self):
+        self.new = self.old
+        self.current = self.original
+        with self.assertRaisesRegex(ValueError, 'REPLAY_MANAGED_CONTRACT'):
+            self.check()
+        self.record['contract'] = self.ref
+        self.check()
+
+    def test_reject_changed_expectations_and_options(self):
+        for edit in [dict(exit=True), dict(stdout='other'), dict(id='another')]:
+            with self.subTest(edit=edit), self.assertRaisesRegex(ValueError, 'REPLAY_MANAGED_CONTRACT'):
+                self.current['cases'] = [dict(self.original['cases'][0], **edit)]
+                self.check()
+        self.current.update(cases=self.original['cases'], arguments=[])
+        with self.assertRaisesRegex(ValueError, 'REPLAY_MANAGED_CONTRACT'):
+            self.check()
+
+    def test_reject_stale_dll_and_receipt(self):
+        self.current['expectedManagedDllSha256'] = self.old['sha256']
+        with self.assertRaisesRegex(ValueError, 'REPLAY_MANAGED_CONTRACT'):
+            self.check()
+        self.current['expectedManagedDllSha256'] = self.new['sha256']
+        self.record['managed'] = self.before['managed']
+        with self.assertRaisesRegex(ValueError, 'REPLAY_MANAGED_HISTORY'):
+            self.check()
+
+    def test_reject_wrong_old_pins(self):
+        for ref in (self.ref, self.old):
+            key = str(self.reader.local(ref['path']))
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, 'REPLAY_MANAGED_HISTORY'):
+                self.reader.proof['inputHashes'][key] = self.new['sha256']
+                self.check()
+            self.reader.proof['inputHashes'][key] = ref['sha256']
+        self.earlier['managedFirst'] = self.record['managed']
+        with self.assertRaisesRegex(ValueError, 'REPLAY_MANAGED_HISTORY'):
+            self.check()
+
+    def test_reject_unfinished_or_unrelated_original_run(self):
+        for edit in [dict(inputsStable=False), dict(processesStopped=False), dict(completed=0),
+                     dict(managedCompiler='unrelated.exe'), dict(cases=[dict(id='other', passed=True)]),
+                     dict(cases=[dict(id='example', passed=False)])]:
+            saved = self.reader.proof
+            self.reader.proof = dict(saved, **edit)
+            with self.subTest(edit=edit), self.assertRaisesRegex(ValueError, 'REPLAY_MANAGED_HISTORY'):
+                self.check()
+            self.reader.proof = saved
+
+    def test_reject_unnecessary_ownership_replacement(self):
+        with self.assertRaisesRegex(ValueError, 'REPLAY_OWNERSHIP_LINK'):
+            ownership_cases(self.reader, 'positive', self.record, self.before, self.old,
+                            {'managed': self.old}, {})
+
+    def test_ownership_stale_receipt_not_reusable_across_compilers(self):
+        with self.assertRaisesRegex(ValueError, 'REPLAY_OWNERSHIP_LINK'):
+            ownership_cases(self.reader, 'direct', self.before, self.before, self.old,
+                            {'managed': self.new}, {})
 
 
 class StorageTests(unittest.TestCase):
