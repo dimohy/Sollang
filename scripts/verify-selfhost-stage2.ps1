@@ -329,6 +329,12 @@ if ($ValidateCheckpointInputsOnly) {
 if ($env:SOLLANG_WINDOWS_STAGE2_EXPECT_REUSE -eq '1' -and -not $reusePreNative) {
     throw 'Expected Windows Stage2 checkpoint reuse. Stopped before repeating the controls.'
 }
+# Preflight probes load the default Release compiler. A recovery build with
+# a custom output directory need not have refreshed it or the example runner.
+Assert-VerificationCancellationNotRequested
+& dotnet build $runnerProject -c Release --nologo --disable-build-servers -warnaserror
+if ($LASTEXITCODE -ne 0) { throw 'Failed to build the Stage2 managed reference and example runner.' }
+Assert-VerificationCancellationNotRequested
 if ($reusePreNative) {
     if ($SeedMode -eq 'Slg') {
         Assert-VerifiedStage3SeedProvenance -RepositoryRoot $repoRoot -SeedPath $checkpointSeed -Target windows | Out-Null
@@ -444,7 +450,7 @@ if ($SeedMode -eq "Slg") {
         $seedChecks += @('--skip-bootstrap', '--selfhost-driver-build', $buildDirectory,
             '--selfhost-production-root', $productionRoot, '--output-directory', $recoveryOutput)
     }
-    & dotnet run --project $runnerProject -c Release -- @seedChecks
+    & dotnet run --project $runnerProject -c Release --no-build -- @seedChecks
     if ($LASTEXITCODE -ne 0) {
         exit $LASTEXITCODE
     }
