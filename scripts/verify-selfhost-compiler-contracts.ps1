@@ -148,6 +148,44 @@ function Assert-MatchCount {
     }
 }
 
+function Assert-NativeExactTimeoutRouting([string]$Text, [string]$Description) {
+    # Each subprocess shares the case clock. Counted text can be a comment
+    # or belong to a different call, and workspace operations can disappear.
+    $errors = $null
+    $tree = [Management.Automation.Language.Parser]::ParseInput($Text, [ref]$null, [ref]$errors)
+    if ($errors.Count) {
+        Register-StaticAssertionFailure "$Description is missing: valid PowerShell ($($errors[0].Message))"
+        return
+    }
+    $required = @('Invoke-VerificationProcessCapture', 'Invoke-VerificationProcessToFile', 'Invoke-SelfhostWindowsLlvmLink')
+    $calls = $tree.FindAll({ param($node) $node -is [Management.Automation.Language.CommandAst] }, $true)
+    $seen = @{}
+    foreach ($call in $calls) {
+        $name = $call.GetCommandName()
+        if ($name -notin $required) {
+            $directCall = $call.InvocationOperator -eq 'Ampersand' -and
+                $call.CommandElements[0].Extent.Text -cne '(Join-Path $PSScriptRoot "verify-llvm-direct-call-closure.ps1")'
+            if ($directCall -or $name -match '\.exe$' -or $name -in @('Start-Process', 'Wait-VerificationProcess')) {
+                Register-StaticAssertionFailure "$Description is missing: bounded process helper at line $($call.Extent.StartLineNumber)"
+            }
+            continue
+        }
+        $seen[$name] = $true
+        $arguments = $call.CommandElements
+        $timeouts = @($arguments | Where-Object {
+            $_ -is [Management.Automation.Language.CommandParameterAst] -and $_.ParameterName -eq 'TimeoutMilliseconds'
+        })
+        if ($timeouts.Count -ne 1 -or $null -ne $timeouts[0].Argument -or
+            ($index = $arguments.IndexOf($timeouts[0]) + 1) -ge $arguments.Count -or
+            $arguments[$index].Extent.Text -cne '(Get-NativeExactRemainingCaseMilliseconds)') {
+            Register-StaticAssertionFailure "$Description is missing: remaining case time on $name at line $($call.Extent.StartLineNumber)"
+        }
+    }
+    foreach ($name in $required) {
+        if (-not $seen.ContainsKey($name)) { Register-StaticAssertionFailure "$Description is missing: $name" }
+    }
+}
+
 function Get-LlvmFunctionDefinitions {
     param([string]$Text, [string]$Name)
     $escapedName = [regex]::Escape($Name)
@@ -2402,7 +2440,7 @@ Assert-Contains $incrementalVerifier 'verify-llvm-direct-call-closure.ps1' "focu
 Assert-Contains $incrementalVerifier '. (Join-Path $PSScriptRoot "verification-process.ps1")' "shared bounded verification process helper"
 Assert-Contains $incrementalVerifier '[int]$CompilerTimeoutMilliseconds = 3600000' "measured bounded selfhost compiler emission default"
 Assert-Contains $nativeExactFixtureVerifier '[ValidateRange(1000, 180000)][int]$TimeoutMilliseconds = 180000' "native exact fixture measured timeout default"
-Assert-MatchCount $nativeExactFixtureVerifier '-TimeoutMilliseconds \(Get-NativeExactRemainingCaseMilliseconds\)' 12 "native exact fixture timeout routing"
+Assert-NativeExactTimeoutRouting $nativeExactFixtureVerifier "native exact fixture timeout routing"
 Assert-Contains $nativeExactFixtureBatchVerifier '[ValidateRange(1000, 180000)][int]$TimeoutMilliseconds = 180000' "native exact batch measured timeout default"
 Assert-Matches $nativeExactFixtureBatchVerifier '(?s)\$caseParameters = \[ordered\]@\{.*?TimeoutMilliseconds=\$using:TimeoutMilliseconds.*?\$transcript = Invoke-NativeExactBudgetedFixture -VerifierPath \$using:verifierPath -Parameters \$caseParameters' "native exact batch timeout routing"
 $sharedTimeoutDefaults = ([regex]::Matches($verificationProcess, '\[int\]\$TimeoutMilliseconds = 3600000')).Count
