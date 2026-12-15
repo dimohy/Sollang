@@ -182,6 +182,10 @@ $repairedLock = [IO.File]::ReadAllText($lockPath).Replace("`r`n", "`n").Replace(
 if ($repairedLock -ne $expectedLock) {
     throw "resolve did not restore the canonical lock file"
 }
+& (Join-Path $PSScriptRoot "verify-project-lock-selection.ps1") `
+    -CompilerCommand @("wsl.exe", "-d", $Distribution, "--", $compilerWsl) `
+    -GraphRoot $lockGraphRoot -TargetGraphRoot (Convert-ToWslPath $lockGraphRoot) `
+    -LlvmHome $llvmHomeWsl -StdlibRoot $stdlibWsl
 
 Write-Host "[linux native CLI 10/10] Complete standard-library linkage."
 $llvmPath = "$implicitOutput.ll"

@@ -343,11 +343,10 @@ resolvePathGraphCore option: Text, workspaceMembers: ref [path.Path; ~], workspa
                 manifestText -> directoryOf => manifestDirectoryText
                 manifestDirectoryText -> path.fromText(style) => manifestDirectory
                 status! == 0 and not skipCurrent! -> if {
-                    manifestText -> file.openRead -> when {
-                        Ok(_) {}
-                        Err(_) { 28 => status! }
-                    }
-                    status! == 0 -> if {
+                    not (manifestPath -> manifestFileExists) -> if {
+                        "project manifest not found: $manifestText" -> materialize(diagnosticStorage) => message
+                        PathGraphResult { status: 28, manifestStatus: 0, parserDiagnostic: manifestDiagnostics.none(), validationKind: 0, validationProductIndex: -1, validationDependencyIndex: -1, diagnostic: message, nativeFailure: DependencyPathFailure.None, normalizationError: "" } -> return
+                    } else {
                         manifestText -> file.mapText => source
                         source -> len => sourceLength
                         source -> slice(UIntSize(0), sourceLength) => sourceView
