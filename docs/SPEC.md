@@ -951,12 +951,15 @@ Notes:
   identity; deleting its disposable cache never changes source state.
 - A manifest build keeps `sollang.lock` beside its project manifest; a workspace
   build keeps it at the workspace root. Path-package source locations are
-  relative to that lock directory. With `--locked`, a missing lock is rejected
-  before dependency traversal; after traversal, its contents must match the
-  complete graph. Comparison normalizes CRLF to LF and leaves a matching file
-  unchanged. Workspace builds and `resolve` create a missing lock. Without
-  `--locked`, an outdated lock is replaced. Lock writes use UTF-8 without a BOM
-  and a sibling temporary file followed by atomic replacement.
+  relative to that lock directory. With `--locked`, every manifest name requires
+  a lock before dependency traversal. A missing dependency reports its resolved
+  manifest path. After traversal, the lock must match the complete graph.
+  Comparison normalizes CRLF to LF and leaves a matching file unchanged.
+  Without `--locked`, workspace builds and `resolve` create or refresh the lock.
+  A project build only refreshes an existing lock when the resolved manifest
+  filename is `sollang.project` (ordinal, case-insensitive). An alternate
+  manifest leaves the sibling lock untouched. Lock writes use UTF-8 without
+  a BOM and a sibling temporary file followed by atomic replacement.
 - Before claiming stages, the self-host native CLI checks that its final
   LLVM/executable paths and any derived semantic
   cache destination satisfy the file publication contract (1..259 UTF-8 bytes,

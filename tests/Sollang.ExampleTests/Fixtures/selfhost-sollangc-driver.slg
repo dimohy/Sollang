@@ -1672,15 +1672,22 @@ runNativePathCli sources: [path.Path; ~], defaultSource: Text, outputOption: Tex
     }
 }
 
-runNativeWorkspaceProduct workspace: ref cliWorkspace.WorkspaceInput, productOption: Text, locked: Bool, outputOption: Text, llvmHome: Text, stdlibRoot: Text, optimization: Text, target: Int, hostTarget: Int, jobs: Text, keepTemps: Bool, runAfterBuild: Bool, programArguments: [Text; ~], sharedLibrary: Bool -> Int uses Clock, Console, File, Process, Environment {
-    hostTarget == 0 -> if { path.Style.Windows } else { path.Style.Posix } => hostStyle
-    workspace.sourceDirectory -> cliLock.destinationAt(hostStyle) => destination
+checkNativeLockSnapshot directory: Text, locked: Bool, hostStyle: path.Style -> Bool uses Console, File {
+    locked -> unless { true -> return }
+    directory -> cliLock.destinationAt(hostStyle) => destination
     Arena(0) => snapshotStorage!
     destination -> cliLock.requireSnapshot(locked, snapshotStorage!) => snapshot
     snapshot.status != 0 -> if {
         "sollang: $(snapshot.diagnostic)" -> runtime.eprintln
-        1 -> return
+        false -> return
     }
+    true
+}
+
+runNativeWorkspaceProduct workspace: ref cliWorkspace.WorkspaceInput, productOption: Text, locked: Bool, outputOption: Text, llvmHome: Text, stdlibRoot: Text, optimization: Text, target: Int, hostTarget: Int, jobs: Text, keepTemps: Bool, runAfterBuild: Bool, programArguments: [Text; ~], sharedLibrary: Bool -> Int uses Clock, Console, File, Process, Environment {
+    hostTarget == 0 -> if { path.Style.Windows } else { path.Style.Posix } => hostStyle
+    workspace.sourceDirectory -> checkNativeLockSnapshot(locked, hostStyle)
+        -> unless { 1 -> return }
     Arena(0) => manifestStorage!
     Arena(0) => rootStorage!
     Arena(0) => nameStorage!
@@ -1743,6 +1750,8 @@ runNativeWorkspaceProduct workspace: ref cliWorkspace.WorkspaceInput, productOpt
 
 runNativeProjectSourceGraph projectOption: Text, projectInput: cliProject.ProjectInput, locked: Bool, outputOption: Text, llvmHome: Text, stdlibRoot: Text, optimization: Text, target: Int, hostTarget: Int, jobs: Text, keepTemps: Bool, runAfterBuild: Bool, programArguments: [Text; ~], sharedLibrary: Bool -> Int uses Clock, Console, File, Process, Environment {
     hostTarget == 0 -> if { path.Style.Windows } else { path.Style.Posix } => hostStyle
+    projectInput.projectDirectory -> checkNativeLockSnapshot(locked, hostStyle)
+        -> unless { 1 -> return }
     [path.Path; ~] => members
     [Int; ~] => order
     [path.Path; ~] => packageManifests!
@@ -1755,12 +1764,17 @@ runNativeProjectSourceGraph projectOption: Text, projectInput: cliProject.Projec
         "sollang: $(graph.diagnostic)" -> runtime.eprintln
         1 -> return
     }
-    Arena(0) => lockStorage!
-    projectInput.projectDirectory -> cliLock.ensureGraphAt(packageManifests!, packageNames!, packageVersions!, origins!, locked, false, hostStyle, lockStorage!) => dependencyLock
-    dependencyLock.status != 0 -> if {
-        "sollang: $(dependencyLock.diagnostic)" -> runtime.eprintln
-        1 -> return
-    }
+    # An alternate manifest can share its directory with the default project's lock.
+    packageManifests![0] -> pathText -> nativeOutputName => manifestName
+    locked or (manifestName -> asciiEqualsIgnoreCase("sollang.project"))
+        -> if {
+            Arena(0) => lockStorage!
+            projectInput.projectDirectory -> cliLock.ensureGraphAt(packageManifests!, packageNames!, packageVersions!, origins!, locked, false, hostStyle, lockStorage!) => dependencyLock
+            dependencyLock.status != 0 -> if {
+                "sollang: $(dependencyLock.diagnostic)" -> runtime.eprintln
+                1 -> return
+            }
+        }
     Arena(0) => sourceStorage!
     projectInput.source -> cliSources.loadForTarget(packageManifests!, packageNames!, target -> nativeTargetName, hostStyle, sourceStorage!) => sources
     sources.status != 0 -> if {

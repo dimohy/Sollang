@@ -173,6 +173,8 @@ $repairedLock = [IO.File]::ReadAllText($lockPath).Replace("`r`n", "`n").Replace(
 if ($repairedLock -ne $expectedLock) {
     throw "resolve did not restore the canonical lock file"
 }
+& (Join-Path $PSScriptRoot "verify-project-lock-selection.ps1") `
+    -CompilerCommand @($Compiler) -GraphRoot $lockGraphRoot -LlvmHome $LlvmHome -StdlibRoot $StdlibRoot
 
 Write-Host "[native CLI 10/11] Grammar compiler output, diagnostic, and exit-code parity."
 & (Join-Path $PSScriptRoot "verify-native-grammar-build.ps1") `
