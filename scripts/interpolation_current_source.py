@@ -131,10 +131,63 @@ def historical_compiler_hash(value: str, *, build_record: str | None = None,
     return identity['Hash']
 
 
+def validate_result_build(runtime_path: Path, runtime_hash: str, build_path: Path) -> None:
+    """Check all paired pins, including the build-only check inherited by a closed Result run."""
+    from phase_compiler_preflight import CompilerPreflight
+    from phase_replay_coverage import ReplayCoverage
+    from source_phase_context import authority
+    from verification_focused_proof import closed_processes
+    from verification_observations import read, require
+    from verification_source_proof import current_build_inputs
+
+    require(runtime_path.is_relative_to(ROOT) and build_path.is_relative_to(ROOT)
+            and sha(runtime_path) == runtime_hash, 'RESULT_RUNTIME_IDENTITY')
+    proof, birth = read(runtime_path), read(build_path)
+    pins = proof['inputHashes']
+    name = ROOT / authority.COMPILER_PREFLIGHT
+    if str(name) not in pins or pins[str(name)] == sha(name):
+        current_build_inputs(ROOT, birth)
+        require(all(sha(Path(key)) == digest for key, digest in pins.items()), 'RESULT_CURRENT_INPUT')
+        return
+    registry = read(ROOT / 'scripts/contracts/structural-parity-detail.json')
+    phase, = (item for item in registry['phaseProgress'] if item['phase'] == 'llvm-generation')
+    paired = read(ROOT / phase['decisionInventory']['pairedRecord'])
+    contract = paired['executionInputs']['contract']
+    reader = ReplayCoverage(ROOT, contract['path'])
+    require(reader.reference(reader.path) == contract and reader.phase == 'llvm-generation'
+            and reader.contract['preflightReader'] == reader.reference('scripts/phase_compiler_preflight.py'),
+            'RESULT_PHASE_PREFLIGHT')
+    sweep = reader.linked(reader.contract['windows'])
+    guard = CompilerPreflight(reader, reader.contract['compilerPreflight'], sweep['build'], sweep['native'])
+    guard.build_inputs(ROOT, birth)
+    require(reader.reference(build_path) == sweep['build'] and reader.hashes.hash(runtime_path) == runtime_hash
+            and proof['mode'] == 'paired' and proof['status'] == 'passed'
+            and proof['inputsStable'] is True and proof['processesStopped'] is True
+            and proof['completed'] == proof['total'] == 12
+            and all(pins.get(str(reader.local(sweep[key]['path']))) == sweep[key]['sha256']
+                    for key in ('build', 'native'))
+            and pins.get(str(guard.current)) == guard.previous, 'RESULT_BUILD_PREFLIGHT')
+    processes = closed_processes(proof, runtime_path, reader.hashes)
+    compiler = reader.local(sweep['native']['path'])
+    commands = [p['command'] for p in processes.values()]
+    require(sum(Path(cmd[0]) == compiler and cmd[1:2] == ['build'] for cmd in commands) == 12
+            and all(guard.current.name.casefold() not in ' '.join(cmd).casefold() for cmd in commands),
+            'RESULT_EXECUTED_PREFLIGHT')
+    require(all(reader.hashes.hash(guard.resolve(key, digest)) == digest for key, digest in pins.items()),
+            'RESULT_PAIRED_INPUT')
+    reader.hashes.finish()
+
+
 if __name__ == "__main__":
     import argparse
 
     parser = argparse.ArgumentParser()
-    parser.add_argument("--contract", type=Path, required=True)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--contract", type=Path)
+    mode.add_argument("--result-build", nargs=3, metavar=('RUNTIME', 'SHA256', 'BUILD'))
     args = parser.parse_args()
-    validate_sources([], contract_path=args.contract.resolve())
+    if args.result_build:
+        path, digest, build = args.result_build
+        validate_result_build(Path(path).resolve(), digest, Path(build).resolve())
+    else:
+        validate_sources([], contract_path=args.contract.resolve())

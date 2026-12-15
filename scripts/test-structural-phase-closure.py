@@ -1354,6 +1354,25 @@ class SealedProducerInputTests(unittest.TestCase):
         with self.assertRaisesRegex(MODULE.PhaseClosureError, 'original producer bytes changed'):
             MODULE.phase_input_file(self.root, self.name, self.expected)
 
+    def test_build_preflight_is_not_a_case_runner(self):
+        name = 'scripts/verify-selfhost-compiler-contracts.ps1'
+        current = self.root / name
+        current.write_bytes(b'new assertions')
+        original = self.original.with_name(current.name)
+        original.write_bytes(b'build assertions')
+        expected = MODULE.file_hash(original)
+        self.registry['tools'][name] = [{'sha256': expected, 'path': original.relative_to(self.root).as_posix()}]
+        self.save()
+        self.assertEqual(MODULE.phase_input_file(self.root, name, expected), original)
+        self.assertEqual(MODULE.phase_input_file(self.root, name, MODULE.file_hash(current)), current)
+        with self.assertRaisesRegex(MODULE.PhaseClosureError, 'case execution input changed'):
+            MODULE.phase_input_file(self.root, name, expected, phase='parsing')
+        with self.assertRaisesRegex(MODULE.PhaseClosureError, 'identity missing'):
+            MODULE.phase_input_file(self.root, name, 'A' * 64)
+        original.write_bytes(b'changed after build')
+        with self.assertRaisesRegex(MODULE.PhaseClosureError, 'original producer bytes changed'):
+            MODULE.phase_input_file(self.root, name, expected)
+
     def test_source_or_oracle_cannot_use_a_producer_snapshot(self):
         self.save()
         for name in ['source.slg', 'expected.txt', 'producer.py']:
@@ -1362,7 +1381,7 @@ class SealedProducerInputTests(unittest.TestCase):
                 with self.assertRaisesRegex(MODULE.PhaseClosureError, 'case execution input changed'):
                     MODULE.phase_input_file(self.root, name, self.expected)
 
-    def test_legacy_batch_runner_is_reusable_only_for_parsing(self):
+    def test_legacy_batch_runner_is_reusable_only_for_consumers_of_the_shared_batch(self):
         name = 'scripts/verify-native-exact-fixture-batch.ps1'
         current = self.root / name
         current.write_bytes(b'current batch runner')
@@ -1373,6 +1392,11 @@ class SealedProducerInputTests(unittest.TestCase):
             'path': original.relative_to(self.root).as_posix()}]
         self.save()
         self.assertEqual(MODULE.phase_input_file(self.root, name, expected, phase='parsing'), original)
+        self.assertEqual(MODULE.phase_input_file(self.root, name, expected, phase='control-flow'), original)
+        other = self.root / 'scripts/verify-native-exact-fixture.ps1'
+        other.write_bytes(b'current fixture runner')
+        with self.assertRaisesRegex(MODULE.PhaseClosureError, 'case execution input changed'):
+            MODULE.phase_input_file(self.root, other, expected, phase='control-flow')
         with self.assertRaisesRegex(MODULE.PhaseClosureError, 'case execution input changed'):
             MODULE.phase_input_file(self.root, name, expected, phase='ownership')
 

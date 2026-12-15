@@ -67,6 +67,11 @@ class OriginalCoverage:
         require({str(self.root/'scripts'/name) for name in ADMISSION_PRODUCERS}.issubset(run['inputHashes'])
                 and run['inputHashes'].get(str(self.manifest_path)) == self.contract['observationManifest']['sha256'],
                 'ORIGINAL_COVERAGE_ADMISSION_PRODUCER_PINS_MISSING')
+        if 'compilerPreflight' in self.manifest:
+            revision = self.manifest['compilerPreflight']
+            require(run['inputHashes'].get(str(self.local(revision['path']))) == revision['sha256']
+                    and str(self.root/'scripts/phase_compiler_preflight.py') in run['inputHashes'],
+                    'ORIGINAL_COVERAGE_PREFLIGHT_PINS_MISSING')
         for name, digest in run['inputHashes'].items():
             path = authority.phase_input_file(self.root, name, digest)
             require(self.hashes.hash(path) == digest.upper(), 'ORIGINAL_COVERAGE_ADMISSION_INPUT_CHANGED')

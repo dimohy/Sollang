@@ -262,7 +262,11 @@ class OriginalScopeReview:
             if status == 'verified-original-registry-read-only':
                 actual = registry_observations(qualification, root=proof_root)
             elif status == 'verified-original-library-abi-read-only':
-                actual = library_observations(qualification, root=proof_root)
+                resolver = None
+                if 'compilerPreflight' in self.manifest:
+                    from phase_compiler_preflight import projection_preflight
+                    resolver = projection_preflight(self, proof_root).resolve
+                actual = library_observations(qualification, root=proof_root, input_resolver=resolver)
             elif status == 'verified-original-cache-production-read-only':
                 from verification_cache_observations import cache_observations
                 actual = cache_observations(qualification, root=proof_root)

@@ -222,7 +222,11 @@ def library(reader, unit, compilers, role):
     require(item['qualification'] == report['qualification'] and inputs['sourceComparison'] == item['comparison']
             and inputs['nativeCompiler'] == compilers['selfhost'] and inputs['managedCompiler'] == managed,
             'REPLAY_ABI_PRODUCT')
-    observed = library_observations(reader.local(item['qualification']['path']), root=reader.root)
+    resolver = None
+    if 'compilerPreflight' in reader.contract:
+        resolver = reader.hashes.verified.resolve
+    observed = library_observations(reader.local(item['qualification']['path']), root=reader.root,
+                                    input_resolver=resolver)
     require(all(observed[k] == report[k] for k in ('originalDllCalls', 'reusedRejections', 'completed', 'total'))
             and observed['completed'] == 32, 'REPLAY_ABI_OBSERVATIONS')
     expected = [s['id'] for s in original_windows_run(reader, role['native'], 'library', 'native')['cases']]
