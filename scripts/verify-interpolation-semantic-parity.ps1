@@ -2191,7 +2191,7 @@ if ($characterConversion.status -cne 'passed-slice-unit-open' -or $characterConv
 }
 
 if ($contract.schemaVersion -ne 1 -or
-    $contract.status -cne 'focused-semantic-kinds-complete-final-source-sweep-pending') {
+    $contract.status -cne 'current-source-paired-verified') {
     throw 'interpolation semantic parity contract has an unsupported state'
 }
 $rows = @($contract.kinds)
@@ -2316,11 +2316,13 @@ for ($kindIndex = 0; $kindIndex -lt $sourceKindCatalog.Count; $kindIndex++) {
         throw 'interpolation source kind identity or description differs from the semantic parity contract'
     }
 }
-if ($contract.additionalSourceKindsQualification.status -cne 'pending-current-phase-exhaustive-proof' -or
+if ($contract.additionalSourceKindsQualification.status -cne 'current-pair-verified' -or
     ($contract.additionalSourceKindsQualification.ids -join ',') -cne '12,13,14,15,16,17' -or
     $sourceKindCatalog[13].role -cne 'field-metadata') {
     throw 'Additional interpolation source kind qualification must remain explicit and separate from original12 families'
 }
+& python -B -X utf8 (Join-Path $PSScriptRoot 'interpolation_source_kinds.py') --contract $resolvedContractPath
+if ($LASTEXITCODE -ne 0) { throw 'Additional interpolation source kinds lack verified paired observations' }
 $managedNames = @($expressionContract.mappings | ForEach-Object managedExpression)
 $evidenceCount = 0
 foreach ($row in $rows) {
@@ -2694,4 +2696,4 @@ if ([regex]::Matches($semanticAnalysis, '-> interpolation\.lowerPreparedWithType
     $emitterPreparation -notmatch 'prepared -> interpolationInference\.classifyIntrinsicFlowReceivers\(streamPlan, recursiveTypes!, ir!, recursiveTypes!\.types, recursiveTypes!\.fields\) => analysisInterpolations') {
     throw 'interpolation source nodes must be prepared once in the semantic snapshot and consumed downstream'
 }
-Write-Output "[interpolation semantic parity] PASS original mapped kinds 12/12; source kind inventory$($sourceKindCatalog.Count)/$($sourceKindCatalog.Count); recorded focused receipts $evidenceCount/12; original semantic decision owners $($semanticKinds.Count)/12; additional kinds and whole source ownership pending"
+Write-Output "[interpolation semantic parity] PASS original mapped kinds 12/12; source kind inventory$($sourceKindCatalog.Count)/$($sourceKindCatalog.Count); recorded focused receipts $evidenceCount/12; original semantic decision owners $($semanticKinds.Count)/12; additional roles 6/6"
