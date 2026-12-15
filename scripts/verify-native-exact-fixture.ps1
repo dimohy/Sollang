@@ -189,19 +189,6 @@ function Convert-ToExactFixtureWslPath {
     "/mnt/$drive/$tail"
 }
 
-function Invoke-ExactLinuxWorkspace {
-    param([string[]]$Arguments, [string]$Description)
-
-    $result = Invoke-VerificationProcessCapture -FilePath 'wsl.exe' `
-        -ArgumentList (@('-d', $Distribution, '--exec') + $Arguments) `
-        -Description "$Label exact $Fixture $Description" `
-        -TimeoutMilliseconds (Get-NativeExactRemainingCaseMilliseconds)
-    if ($result.ExitCode -ne 0) {
-        throw "$Label exact $Fixture ${Description} failed (exit $($result.ExitCode)): $($result.Stderr)"
-    }
-    $result.Stdout.Trim()
-}
-
 $artifactBase = Join-Path $outputRoot "$Label-exact-$Fixture"
 $executablePath = if ($Platform -eq "windows") { "$artifactBase.exe" } else { $artifactBase }
 $llvmPath = $executablePath + ".ll"
@@ -379,13 +366,13 @@ if (-not $reuseVerifiedArtifacts -and $windowsRawLlvm) {
         $workspaceInputSettings = [ordered]@{ distribution = $Distribution; jobs = $Jobs }
         $workspaceInputHash = Get-NativeExactFixtureInputFingerprint -RepositoryRoot $repoRoot `
             -InputPath $workspaceInputs -Settings $workspaceInputSettings
-        $linuxWorkspace = Invoke-ExactLinuxWorkspace -Description 'create local Linux build workspace' -Arguments @(
-            '/bin/sh', '-c', 'set -eu; umask 077; root="$HOME/.local/share/Sollang/verification"; mkdir -p -- "$root"; mktemp -d -- "$root/exact.XXXXXXXX"')
-        if ($linuxWorkspace -cnotmatch '^/.+/.local/share/Sollang/verification/exact\.[a-zA-Z0-9]{8}$') {
-            throw "$Label exact $Fixture received an invalid Linux build workspace path"
-        }
+        # Isolate multi-source caches on the same volume as the retained outputs.
+        $workspaceName = 'exact.' + [guid]::NewGuid().ToString('N')
+        $linuxWorkspace = Assert-NativeExactPhaseOutputPath $repoRoot (Join-Path $outputRoot $workspaceName)
+        [void](New-Item -ItemType Directory -Path $linuxWorkspace -ErrorAction Stop)
+        $workspaceExecutable = Join-Path $linuxWorkspace ([IO.Path]::GetFileName($executablePath))
+        $linuxExecutablePath = Convert-ToExactFixtureWslPath $workspaceExecutable
         Write-Host "[native exact] Linux build workspace $linuxWorkspace"
-        $linuxExecutablePath = "$linuxWorkspace/$([IO.Path]::GetFileName($executablePath))"
     }
     $wslCompilerArguments = if ($compilerIsManagedDll) {
         @('dotnet', (Convert-ToExactFixtureWslPath $compilerPath))
@@ -415,8 +402,7 @@ if (-not $reuseVerifiedArtifacts) {
         throw "$Label exact $Fixture build failed with exit code $($build.ExitCode).`n$buildDiagnostics"
     }
     if ($linuxWorkspace) {
-        [void](Invoke-ExactLinuxWorkspace -Description 'retain Linux build outputs' -Arguments @(
-            'cp', '--', $linuxExecutablePath, "$linuxExecutablePath.ll", (Convert-ToExactFixtureWslPath $outputRoot)))
+        Copy-Item -LiteralPath $workspaceExecutable, "$workspaceExecutable.ll" -Destination $outputRoot -Force
     }
     $diagnosticContract = if ($hasExactCompilerStderr) { $compilerStderrExactPath } else { '' }
     Assert-NativeExactCompilerDiagnostics -Stdout $build.Stdout -Stderr $build.Stderr -ExpectedExactPath $diagnosticContract
@@ -566,9 +552,12 @@ if ($linuxWorkspace) {
     if ($workspaceFinalHash -cne $workspaceInputHash) {
         throw "$Label exact $Fixture inputs changed during Linux verification"
     }
-    $cleanup = 'set -eu; root=$(realpath -e -- "$HOME/.local/share/Sollang/verification"); [ ! -L "$1" ]; directory=$(realpath -e -- "$1"); [ "$(dirname -- "$directory")" = "$root" ]; case "${directory##*/}" in exact.????????) rm -rf -- "$directory";; *) exit 1;; esac'
-    [void](Invoke-ExactLinuxWorkspace -Description 'clean verified Linux build workspace' -Arguments @(
-        '/bin/sh', '-c', $cleanup, 'sollang-exact-cleanup', $linuxWorkspace))
+    $owned = Assert-NativeExactPhaseOutputPath $repoRoot (Resolve-Path -LiteralPath $linuxWorkspace).ProviderPath
+    if ($owned -cne (Join-Path $outputRoot $workspaceName) -or
+        (Get-ChildItem -LiteralPath $owned -Recurse -Force -Attributes ReparsePoint)) {
+        throw "$Label exact $Fixture Linux build workspace changed during verification"
+    }
+    Remove-Item -LiteralPath $owned -Recurse -Force -ErrorAction Stop
 }
 if ($VerifySemanticCacheReuse) {
     Write-Host "[native exact] PASS $Label $Platform $Fixture verified semantic cache reuse."
