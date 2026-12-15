@@ -1,0 +1,21 @@
+import std.sequence
+
+struct OwnedEntry { key: Int, payload: [Int; ~] }
+
+consume entry: move OwnedEntry -> Int { entry.payload[0] }
+
+main {
+    [OwnedEntry; ~] => entries!
+    entries! -> push(OwnedEntry { key: 2, payload: [22; ~] })
+    entries! -> push(OwnedEntry { key: 1, payload: [11; ~] })
+    entries! -> push(OwnedEntry { key: 3, payload: [33; ~] })
+    entries! -> capacity => capacity
+    entries!
+        -> mapArray entry { OwnedEntry { key: entry.key, payload: [entry.payload[0] + 100; ~] } }
+        -> afterEach item { "post=$(item.payload[0])" -> println }
+        -> each item {
+            item -> consume -> println
+        }
+    "owner=$(entries! -> len),$((entries! -> capacity) == capacity)" -> println
+    "original=$(entries![0].payload[0]),$(entries![1].payload[0]),$(entries![2].payload[0])" -> println
+}

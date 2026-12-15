@@ -1,0 +1,11 @@
+{
+  "schemaVersion": 1,
+  "defectId": "C2026-12-16-897",
+  "phase": "baseline",
+  "inputFingerprint": "6D17D18BEC24B34D15CE4B96AD655A744807C93410578B8F97C8845122C6B3D1",
+  "command": "python -B -c import re,hashlib,json\nfrom pathlib import Path\nsha=lambda p:hashlib.sha256(Path(p).read_bytes()).hexdigest().upper()\nfor src in map(Path,[\"scripts/probes/sequence-iterator-transforms/forward-after-move.slg\"]):\n d=Path(\"artifacts/scratch/f956-lifetime\")/(\"m-\"+src.stem)\n proof=d/\"observed.json\";a=json.loads(proof.read_bytes());ir=d/\"probe.exe.ll\"\n assert a[\"inputsStable\"] and a[\"exit\"]==0 and not a[\"stderr\"] and a[\"product\"] and a[\"llvm\"] and ir.stat().st_size\n assert all(sha(z[\"path\"])==z[\"sha256\"] for z in a[\"inputs\"]) and a[\"inputs\"][0][\"sha256\"]==sha(src)\n t=ir.read_text();s=src.read_text()\n if src.stem==\"forward-after-move\":\n  assert \"-> afterEach\" in s and \"item -> consume\" in s\n  call=re.search(r\"call i32 @sollang_fn_consume\\([^\\n]*?%sollang.struct\\.(\\d+) (%[a-z_0-9]+)\\)\",t)\n  assert call and f\"call void @sollang_drop_{call[1]}(%sollang.struct.{call[1]} %it)\" in t[:call.start()]\n  assert f\"extractvalue %sollang.struct.{call[1]} {call[2]}, 1\" in t[call.end():]\n  print(\"consumer cleanup precedes post-emit read of\",call[2])\n else:\n  assert (\"mergeSorted(\" in s or \"stableSort(\" in s) and s.count(\"values!\")==3\n  print(\"same owner used by two parameters\",src.stem)\n print(\"confirmed\",src.stem,sha(src),sha(proof),sha(ir))\n",
+  "exitCode": 0,
+  "expectedExitCode": 0,
+  "outputPath": "scripts/contracts/evidence/C2026-12-16-897/baseline.output.txt",
+  "outputSha256": "1DF24E2CD070643209F2E48F0659320C79BEA4EA2BC6DD2B1CCFEEFDAC102C77"
+}
