@@ -105,7 +105,7 @@ $expectedPrivateFields = [ordered]@{
         'SourceCallRows.offsets', 'SourceCallRows.nodes'
     )
     'selfhost/semantic/expression_type_ids_resolution_phases.slg' = @(
-        'ContextualRecordIndex.records', 'ContextualRecordIndex.unaryOperands'
+        'ContextualRecordIndex.records', 'ContextualRecordIndex.propagations', 'ContextualRecordIndex.unaryOperands'
     )
     'selfhost/syntax/parser.slg' = @('ParserTables.program', 'ParserTables.offsets', 'ParserTables.keywords')
     # Token fixtures expose representation through make/value instance methods;

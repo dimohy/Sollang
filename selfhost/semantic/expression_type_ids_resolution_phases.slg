@@ -776,10 +776,10 @@ resolveContextualNumericLiteralTypesWithExpectedContext prepared: ref semanticCo
     changed!
 }
 
-# Qualified call and constructor syntax can wrap one value without adding a
-# member access. Commit the same-span direct value type for every consumer.
-resolveQualifiedValueWrapperTypes prepared: ref semanticContext.SemanticSnapshot, types: ref [typeIds.SemanticType; ~], expressions: mut [ExpressionTypeId; ~], expressionIndexByAst: mut [Int; ~], externalResults: ref [ExpressionTypeId; ~] -> Bool {
+# Call resolution and external validation are fixed for this semantic snapshot.
+indexResolvedValueCalls prepared: ref semanticContext.SemanticSnapshot, externalResults: ref [ExpressionTypeId; ~] -> [Bool; ~] {
     [Bool; ~] => resolvedCallByAst!
+    resolvedCallByAst! -> reserve(prepared.package.nodes -> len)
     prepared.package.nodes -> each nodeSlot { resolvedCallByAst! -> push(false) }
     prepared.calls -> each call {
         call.status == 0 and call.sourceModule >= 0
@@ -795,6 +795,12 @@ resolveQualifiedValueWrapperTypes prepared: ref semanticContext.SemanticSnapshot
     externalResults -> each value {
         true => resolvedCallByAst![prepared.package.ranges[value.sourceModule].astStart + value.astNode]
     }
+    resolvedCallByAst!
+}
+
+# Qualified call and constructor syntax can wrap one value without adding a
+# member access. Commit the same-span direct value type for every consumer.
+resolveQualifiedValueWrapperTypes prepared: ref semanticContext.SemanticSnapshot, types: ref [typeIds.SemanticType; ~], expressions: mut [ExpressionTypeId; ~], expressionIndexByAst: mut [Int; ~], resolvedCallByAst: ref [Bool; ~] -> Bool {
     false => changed!
     0 => valueIndex!
     valueIndex! < (expressions -> len) -> while {
@@ -803,7 +809,7 @@ resolveQualifiedValueWrapperTypes prepared: ref semanticContext.SemanticSnapshot
         range.astStart + value.astNode => valueGlobal
         prepared.package.nodes[valueGlobal] => node
         value.status == 0 and value.typeId >= 0 and value.typeId < (types -> len)
-            and (node.kind == 55 or (node.kind == 11 and resolvedCallByAst![valueGlobal]))
+            and (node.kind == 55 or (node.kind == 11 and resolvedCallByAst[valueGlobal]))
             and node.parent >= 0 and node.parent < range.astCount
             -> if {
                 range.astStart + node.parent => wrapperGlobal
@@ -841,68 +847,47 @@ resolveQualifiedValueWrapperTypes prepared: ref semanticContext.SemanticSnapshot
 # C# InferTryExpression returns Result<T,E>.Ok's T before the receiving binding
 # is inferred. Keep that decision in the semantic arena instead of waiting for
 # Typed IR's later propagation repair.
-resolveResultPropagationPayloadTypes prepared: ref semanticContext.SemanticSnapshot, types: ref [typeIds.SemanticType; ~], expressions: mut [ExpressionTypeId; ~], expressionIndexByAst: mut [Int; ~] -> Bool {
-    [Int; ~] => operandByPropagation!
-    prepared.package.nodes -> each nodeSlot { operandByPropagation! -> push(-1) }
-    prepared.package.ranges -> each range {
-        0 => childAst!
-        childAst! < range.astCount -> while {
-            range.astStart + childAst! => childGlobal
-            prepared.package.nodes[childGlobal] => child
-            child.parent >= 0 and child.parent < range.astCount
-                -> if {
-                    range.astStart + child.parent => parentGlobal
-                    prepared.package.nodes[parentGlobal].kind == 82
-                        and operandByPropagation![parentGlobal] < 0
-                        -> if { childGlobal => operandByPropagation![parentGlobal] }
-                }
-            childAst! + 1 => childAst!
-        }
-    }
+resolveResultPropagationPayloadTypes prepared: ref semanticContext.SemanticSnapshot, types: ref [typeIds.SemanticType; ~], expressions: mut [ExpressionTypeId; ~], expressionIndexByAst: mut [Int; ~], index: ref ContextualRecordIndex -> Bool {
+    # The operand is the first direct child. Revisit only the propagation
+    # sites in source order and read the live expression type on every pass.
     false => changed!
-    prepared.package.ranges -> each range {
-        0 => propagationAst!
-        propagationAst! < range.astCount -> while {
-            range.astStart + propagationAst! => propagationGlobal
-            prepared.package.nodes[propagationGlobal].kind == 82
-                -> if {
-                    operandByPropagation![propagationGlobal] => operandGlobal
-                    operandGlobal >= 0 -> if {
-                        expressionIndexByAst[operandGlobal] => operandIndex
-                        operandIndex >= 0 -> if {
-                            types -> typeIds.materializedReadTypeId(expressions[operandIndex].typeId) => operandTypeId
-                            operandTypeId >= 0 and operandTypeId < (types -> len)
-                                -> if {
-                                    types[operandTypeId] => operandType
-                                    operandType.kind == 7 and operandType.origin == 4
-                                        and operandType.symbol == 1 and operandType.first >= 0
-                                        and operandType.first < (types -> len) -> if {
-                                            expressionIndexByAst[propagationGlobal] => propagationIndex
-                                            propagationIndex < 0 -> if {
-                                                expressions -> len => nextIndex
-                                                expressions -> push(ExpressionTypeId {
-                                                    sourceModule: range.sourceModule
-                                                    astNode: propagationAst!
-                                                    typeId: operandType.first
-                                                    status: 0
-                                                })
-                                                nextIndex => expressionIndexByAst[propagationGlobal]
-                                                true => changed!
-                                            } else {
-                                                expressions[propagationIndex].typeId != operandType.first
-                                                    -> if {
-                                                        expressions[propagationIndex] => payloadExpression!
-                                                        operandType.first => payloadExpression!.typeId
-                                                        payloadExpression! => expressions[propagationIndex]
-                                                        true => changed!
-                                                    }
-                                            }
+    index.propagations -> each propagation {
+        prepared.package.ranges[propagation.sourceModule] => range
+        range.astStart + propagation.astNode => propagationGlobal
+        index.firstChild[propagationGlobal] => operandGlobal
+        operandGlobal >= 0 -> if {
+            expressionIndexByAst[operandGlobal] => operandIndex
+            operandIndex >= 0 -> if {
+                types -> typeIds.materializedReadTypeId(expressions[operandIndex].typeId) => operandTypeId
+                operandTypeId >= 0 and operandTypeId < (types -> len)
+                    -> if {
+                        types[operandTypeId] => operandType
+                        operandType.kind == 7 and operandType.origin == 4
+                            and operandType.symbol == 1 and operandType.first >= 0
+                            and operandType.first < (types -> len) -> if {
+                                expressionIndexByAst[propagationGlobal] => propagationIndex
+                                propagationIndex < 0 -> if {
+                                    expressions -> len => nextIndex
+                                    expressions -> push(ExpressionTypeId {
+                                        sourceModule: range.sourceModule
+                                        astNode: propagation.astNode
+                                        typeId: operandType.first
+                                        status: 0
+                                    })
+                                    nextIndex => expressionIndexByAst[propagationGlobal]
+                                    true => changed!
+                                } else {
+                                    expressions[propagationIndex].typeId != operandType.first
+                                        -> if {
+                                            expressions[propagationIndex] => payloadExpression!
+                                            operandType.first => payloadExpression!.typeId
+                                            payloadExpression! => expressions[propagationIndex]
+                                            true => changed!
                                         }
                                 }
-                        }
+                            }
                     }
-                }
-            propagationAst! + 1 => propagationAst!
+            }
         }
     }
     changed!
@@ -1052,9 +1037,8 @@ initialQualifiedArrayElementType prepared: ref semanticContext.SemanticSnapshot,
     elementType!
 }
 
-resolveInitialExpressionTypes prepared: ref semanticContext.SemanticSnapshot, types: mut [typeIds.SemanticType; ~], references: ref [typeIds.TypeReference; ~], sourceReferences: ref TypeReferenceIndex, expressions: mut [ExpressionTypeId; ~], expressionIndexByAst: mut [Int; ~], referenceIndexByTypeAst: ref [Int; ~], argumentBindings: ref [semanticContext.CallArgumentBinding; ~], controlOwnerByAst: ref [Bool; ~], sourceTextModule: Int, sourceTextSymbol: Int, seededOwners: ref [Bool; ~], callbackArgumentIndex: ref CallArgumentBindingIndex -> Unit {
+resolveInitialExpressionTypes prepared: ref semanticContext.SemanticSnapshot, types: mut [typeIds.SemanticType; ~], references: ref [typeIds.TypeReference; ~], sourceReferences: ref TypeReferenceIndex, expressions: mut [ExpressionTypeId; ~], expressionIndexByAst: mut [Int; ~], referenceIndexByTypeAst: ref [Int; ~], argumentBindings: ref [semanticContext.CallArgumentBinding; ~], controlOwnerByAst: ref [Bool; ~], sourceTextModule: Int, sourceTextSymbol: Int, seededOwners: ref [Bool; ~], callbackArgumentIndex: ref CallArgumentBindingIndex, syntaxChildren: ref ContextualRecordIndex -> Unit {
     prepared.package -> semanticContext.indexBindingValueAsts => bindingValueAsts
-    prepared.package -> indexContextualRecords => syntaxChildren
     prepared -> indexInitialQualifiedReferences => sourceQualified
     # Expression slots keep their AST identity while their type/status may change.
     # Index ancestry once, but read the current slot when resolving each binding.
@@ -2277,6 +2261,7 @@ public struct ContextualRecordIndex {
     public firstChild: [Int; ~]
     public nextChild: [Int; ~]
     records: [ContextualRecordAst; ~]
+    propagations: [ContextualRecordAst; ~]
     unaryOperands: [ArithmeticOperand; ~]
 }
 
@@ -2285,6 +2270,7 @@ public indexContextualRecords package: ref analysis.PackageAnalysis -> Contextua
     [Int; ~] => lastChild!
     [Int; ~] => nextChild!
     [ContextualRecordAst; ~] => records!
+    [ContextualRecordAst; ~] => propagations!
     [ArithmeticOperand; ~] => unaryOperands!
     firstChild! -> reserve(package.nodes -> len)
     lastChild! -> reserve(package.nodes -> len)
@@ -2302,30 +2288,34 @@ public indexContextualRecords package: ref analysis.PackageAnalysis -> Contextua
             node.kind == 38 or node.kind == 39 -> if {
                 records! -> push(ContextualRecordAst { sourceModule: range.sourceModule, astNode: local! })
             }
-            node.parent >= 0 -> if {
-                range.astStart + node.parent => parent
-                firstChild![parent] < 0 -> if { global => firstChild![parent] } else {
-                    global => nextChild![lastChild![parent]]
-                }
-                global => lastChild![parent]
-                # Keep all children in AST order, including numeric literals
-                # whose unary result waits for the contextual width.
-                node.parent < range.astCount and package.nodes[parent].kind == 22
-                    and package.nodes[parent].operatorKind == grammar.tokenIdMinus()
-                    -> if {
-                        unaryOperands! -> push(ArithmeticOperand {
-                            sourceModule: range.sourceModule
-                            astNode: node.parent
-                            globalAst: parent
-                            leftGlobal: global
-                            negated: true
-                        })
-                    }
+            node.kind == 82 -> if {
+                propagations! -> push(ContextualRecordAst { sourceModule: range.sourceModule, astNode: local! })
             }
+            node.parent >= 0 and node.parent < range.astCount
+                -> if {
+                    range.astStart + node.parent => parent
+                    firstChild![parent] < 0 -> if { global => firstChild![parent] } else {
+                        global => nextChild![lastChild![parent]]
+                    }
+                    global => lastChild![parent]
+                    # Keep all children in AST order, including numeric literals
+                    # whose unary result waits for the contextual width.
+                    package.nodes[parent].kind == 22
+                        and package.nodes[parent].operatorKind == grammar.tokenIdMinus()
+                        -> if {
+                            unaryOperands! -> push(ArithmeticOperand {
+                                sourceModule: range.sourceModule
+                                astNode: node.parent
+                                globalAst: parent
+                                leftGlobal: global
+                                negated: true
+                            })
+                        }
+                }
             local! + 1 => local!
         }
     }
-    ContextualRecordIndex { firstChild: firstChild!, nextChild: nextChild!, records: records!, unaryOperands: unaryOperands! }
+    ContextualRecordIndex { firstChild: firstChild!, nextChild: nextChild!, records: records!, propagations: propagations!, unaryOperands: unaryOperands! }
 }
 
 # Commit expected nominal identities in the existing type fixed point. A
@@ -2953,8 +2943,7 @@ public internArrayLiteralType types: mut [typeIds.SemanticType; ~], kind: Int, e
 
 # A contextual literal can produce a growable value after registering fixed
 # backing storage. Preserve the same allocation decision as C# inference.
-registerArrayBackingFacts prepared: ref semanticContext.SemanticSnapshot, types: mut [typeIds.SemanticType; ~], expressions: ref [ExpressionTypeId; ~], expressionIndexByAst: ref [Int; ~] -> [ExpressionTypeId; ~] {
-    prepared.package -> indexContextualRecords => index
+registerArrayBackingFacts prepared: ref semanticContext.SemanticSnapshot, types: mut [typeIds.SemanticType; ~], expressions: ref [ExpressionTypeId; ~], expressionIndexByAst: ref [Int; ~], index: ref ContextualRecordIndex -> [ExpressionTypeId; ~] {
     [ExpressionTypeId; ~] => facts!
     prepared.package.ranges -> each range {
         0 => astNode!
