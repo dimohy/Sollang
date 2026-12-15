@@ -96,12 +96,20 @@ $helperNames = foreach ($relativePath in $fragmentPaths) {
         $match.Groups[1].Value
     }
 }
-$helperNames = @($helperNames | Sort-Object -Unique)
-if ($helperNames.Count -ne 615) {
-    throw "Expected 615 stateful split declarations, found $($helperNames.Count). Update the ABI gate with the intentional split."
+$helperNames = @($helperNames | Sort-Object -CaseSensitive -Unique)
+if ($helperNames.Count -ne 621) {
+    throw "Expected 621 stateful split declarations, found $($helperNames.Count). Update the ABI gate with the intentional split."
 }
 $requiredStatefulHelpers = @(
     "asyncPointHasSlot"
+    "boundedDictionaryEntriesNeedDrop"
+    "emitIndexTemporaryDrop"
+    "emitStoredValueDrop"
+    "prepareMutableBindingRoots"
+    "projectRegionStatement"
+    "requiresOwnedDropCall"
+    "resolveMutableBindingRoot"
+    "storedValueNeedsDrop"
     "emitBorrowedFixedStructReturnCopy"
     "emitDirectNumericConversion"
     "emitFixedArrayStorageCopy"
@@ -137,7 +145,7 @@ $requiredStatefulHelpers = @(
     "emitExchange"
 )
 foreach ($requiredStatefulHelper in $requiredStatefulHelpers) {
-    if ($requiredStatefulHelper -notin $helperNames) {
+    if ($requiredStatefulHelper -cnotin $helperNames) {
         throw "Stateful split helper '$requiredStatefulHelper' is missing from the pointer-ABI gate."
     }
 }
@@ -159,9 +167,9 @@ $readonlyHelpers = foreach ($relativePath in $readonlyFragmentPaths) {
         }
     }
 }
-$readonlyHelpers = @($readonlyHelpers | Sort-Object LlvmName -Unique)
-if ($readonlyHelpers.Count -ne 233) {
-    throw "Expected 233 readonly-context helpers, found $($readonlyHelpers.Count). Update the ABI gate with the intentional split."
+$readonlyHelpers = @($readonlyHelpers | Sort-Object LlvmName -CaseSensitive -Unique)
+if ($readonlyHelpers.Count -ne 234) {
+    throw "Expected 234 readonly-context helpers, found $($readonlyHelpers.Count). Update the ABI gate with the intentional split."
 }
 $requiredDiagnosticReadonlyHelpers = @(
     "boundedDictionaryInitializerDiagnostics"
@@ -171,6 +179,7 @@ $requiredDiagnosticReadonlyHelpers = @(
     "dictionaryPutArgumentDiagnostics"
     "emitComparisonOperandDiagnostics"
     "emitExpressionOperandDiagnostics"
+    "emitMissingCallParentheses"
     "emitUnresolvedMutableNameDiagnostics"
     "emitConsumedBindingReadDiagnostics"
     "invalidInterpolationFlowTargetNode"
@@ -184,7 +193,7 @@ $requiredDiagnosticReadonlyHelpers = @(
     "emitOpenImportAmbiguity"
 )
 foreach ($requiredDiagnosticReadonlyHelper in $requiredDiagnosticReadonlyHelpers) {
-    if ($requiredDiagnosticReadonlyHelper -notin $readonlyHelpers.Name) {
+    if ($requiredDiagnosticReadonlyHelper -cnotin $readonlyHelpers.Name) {
         throw "Diagnostic helper '$requiredDiagnosticReadonlyHelper' is missing from the readonly pointer-ABI gate."
     }
 }
