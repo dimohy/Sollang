@@ -187,8 +187,10 @@ try {
     }
     $recordBytes = [int]([Math]::Ceiling($recordBytes / 8) * 8)
     if ($recordBytes -ne $contract.productionOffGate.taskControlStructBytes) { throw 'task-control record size differs from declared fields' }
-    Assert-Contains (Read-Text (Join-Path $root 'src/Sollang.Compiler/CodeGen/LlvmRuntimePlatform.cs')) "%control = call ptr @sollang_alloc(i64 $($contract.productionOffGate.taskControlBytes))" 'managed task-control reservation'
-    Assert-Contains $selfhostRuntime "%control = call ptr @malloc(i64 $($contract.productionOffGate.taskControlBytes))" 'selfhost task-control reservation'
+    $managedRuntime = Read-Text (Join-Path $root $contract.authority.managedAsyncRuntime)
+    $reservation = "%control = call ptr @sollang_alloc(i64 $($contract.productionOffGate.taskControlBytes))"
+    Assert-Contains $managedRuntime $reservation 'managed task-control reservation'
+    Assert-Contains $selfhostRuntime $reservation 'selfhost task-control reservation'
     foreach ($text in @($managedAsync, $selfhostRuntime)) {
         foreach ($needle in @('getelementptr %sollang.task_control, ptr %control, i32 0, i32 5', 'sollang_task_cancel')) {
             Assert-Contains $text $needle 'async state/cancel authority'
@@ -353,9 +355,18 @@ try {
         $contract.productionOffGate.required.Count -ne 4) {
         throw 'production-off exact overhead gate drifted'
     }
-    if (-not $managedLayout.Contains('@sollang_diagnostic_next_session_id = internal global i64 1', [StringComparison]::Ordinal) -or
+    $sessionId = '@sollang_diagnostic_next_session_id = internal global i64 1'
+    foreach ($source in @($managedLayout, $selfhostRuntime)) {
+        if ([regex]::Matches($source, [regex]::Escape($sessionId)).Count -ne 1) {
+            throw 'diagnostic session identity must have one definition in each compiler'
+        }
+    }
+    if ($managedLayout -cnotmatch ('if \(_usesAsyncDiagnostics\)\s*\{\s*EmitGlobalLine\("' + [regex]::Escape($sessionId) + '"\);') -or
+        $selfhostRuntime -cnotmatch ('emitDiagnosticSessionRuntime: -> Unit uses Console \{\s*"""\s*' + [regex]::Escape($sessionId)) -or
+        $selfhostLayout -cnotmatch 'context -> usesReachableAsyncDiagnostics\(state\)\s*-> if \{\s*asyncRuntime\.emitDiagnosticSessionRuntime\(\)' -or
+        [regex]::Matches($selfhostLayout, 'asyncRuntime\.emitDiagnosticSessionRuntime\(\)').Count -ne 1 -or
         $selfhostLayout.Contains('@sollang_diagnostic_', [StringComparison]::Ordinal)) {
-        throw 'managed-only diagnostics implementation boundary drifted'
+        throw 'diagnostic session globals must be emitted only for reachable diagnostics'
     }
     Complete 'production-off-layout-and-symbol-baseline'
 
@@ -367,7 +378,7 @@ try {
     if (-not ((Read-Text $resultPath) | Test-Json -SchemaFile $resultSchemaPath -ErrorAction SilentlyContinue)) {
         throw 'async observability result does not satisfy its schema'
     }
-    Write-Host "[async task observability contract] PASS 14/14; focused-initial 4/4 frozen; managed 0/13; selfhost 0/13; platform 0/17; $resultPath"
+    Write-Host "[async task observability contract] PASS 14/14 static checks. Compiler and platform executions are verified separately. $resultPath"
 } catch {
     $record.status = 'failed'
     $record.failureIds = @('ASYNC_TASK_OBSERVABILITY_STATIC_CONTRACT_FAILED')
