@@ -1,0 +1,42 @@
+{
+  "ruleId": "AS-US-001",
+  "traceAuthority": "orchestrator",
+  "orchestratorEvidence": {
+    "runner": "agentic-shaping-orchestrator",
+    "runId": "C2026-12-16-893-signal-observed",
+    "targetRepository": "W:/MyWorks/Sollang",
+    "targetRevision": "1155a66f7481735f52e0daebcc7d6d63deba5d54",
+    "inputFingerprint": "5BC38388E6CBF0751A4ED4698825B19BE86368FF2F8E2D6F04170E473DE47297",
+    "executedCommands": [
+      {
+        "purpose": "baseline",
+        "command": "python -B -c import json,sys,hashlib\nfrom pathlib import Path\ndef sha(f):return hashlib.sha256(Path(f).read_bytes()).hexdigest().upper()\ndef read(f):return json.loads(Path(f).read_bytes())\nroot=Path('artifacts/scratch/f918-owned')\ni=int(sys.argv[1])\nf=read(root/'inputs.json')['cases'][i]\nname=f['id']\nassert f['source']['sha256']==sha(f['source']['path'])\nprint('input',f['source'],f['expected'])\nfor side in ('m','n'):\n for os in ('windows','linux'):\n  folder=root if side=='m' or i==1 else root.parent/'f920-permutation'\n  result=folder/(side+'-'+os)/'result.json'\n  j=read(result)\n  assert j['inputsStable'] and j['processesStopped']\n  assert all(sha(k)==v for k,v in j['inputHashes'].items())\n  ps=[p for p in j['processes']if Path(p['stdoutPath']).parent.name==name]\n  assert ps and all(p['shutdownConfirmed'] and sha(p['stdoutPath'])==p['stdoutSha256'] and sha(p['stderrPath'])==p['stderrSha256']for p in ps)\n  p=ps[-1]\n  exits=[x['exit']for x in ps]\n  out,err=[Path(p[k+'Path']).read_text('utf8') for k in ('stdout','stderr')]\n  print(result.as_posix(),sha(result),exits,repr(out),repr(err),p['finishedAtUtc'])\n  if side=='m':\n   assert exits==[0]*4 and not err and out==f['stdout'] and j['cases'][i]['passed']\n  elif i==1:\n   ll,=Path(p['stdoutPath']).parent.glob('test.*.ll')\n   assert sha(ll)==j['generatedOutputHashes'][str(ll.resolve())]\n   ir=ll.read_text('utf8')\n   assert ir.index('%v194 = freeze')<ir.index('each211_exit:')<ir.index('call void @sollang_drop_t522(',ir.index('each211_exit:'))<ir.index('call void @sollang_drop_t1423(')\n   assert exits==[0,0,0,6 if os=='linux' else 3221226356] and out!=f['stdout']\n   if os=='linux':assert 'double free' in err\n   print('premature element drop then array drop',sha(ll))\n  else:\n   assert i==3 and exits==[1] and 'S051: collection mutation has no canonical writable owner' in err and 'opcode -310' in err\n   assert not any(Path(p['stdoutPath']).parent.glob('test.*.ll'))\nprint('confirmed',name,'managed 2/2; native 0/2') 1",
+        "exitCode": 0,
+        "expectedExitCode": 0,
+        "outputSha256": "31CDAC832E2977AD5E5724B03FC3D302B36D59DA708DA6A516AC6D43CC52A1CC"
+      }
+    ]
+  },
+  "signal": {
+    "id": "C2026-12-16-893",
+    "durable": true,
+    "machineDecidable": true,
+    "sourceEvidence": [
+      "scripts/probes/sequence-iterator-transforms/owned-pipeline.slg",
+      "scripts/contracts/evidence/C2026-12-16-893/baseline.json",
+      "scripts/contracts/evidence/C2026-12-16-893/baseline.output.txt"
+    ]
+  },
+  "decision": {
+    "structured": false,
+    "claimLevel": "signal-observed",
+    "reason": "A borrowed mapArray projection is scheduled for destruction at inner flatMap exit. Both native modules drop the entry before the source array is read and subsequently destroyed. Windows terminates with 0xC0000374 and Linux reports a double free.",
+    "plannedAsset": {
+      "kind": "invariant",
+      "authorityPath": "selfhost/ir/typed.slg",
+      "nextGate": "Test borrowed direct and nested projections, new owners and early termination on C# first. Compare lifetime and source decisions. Check SLG output, single-release accounting and owner reuse on both targets, then clean paired sweep and normalized Stage2/3."
+    }
+  },
+  "currentTaskComplete": false,
+  "forbiddenActions": []
+}
