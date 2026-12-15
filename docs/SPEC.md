@@ -3220,20 +3220,20 @@ and creates a mutable scalar `Hasher`. Its `writeByte(byte)` method advances
 the same state as `write(input)` on a one-byte slice. Calls may be mixed in
 any order. Reading `checksum` leaves the state unchanged. The `reset` method
 restores the selected polynomial's empty state. Only immutable lookup tables
-are shared across instances. The fixed-input
-instance path is allocation- and copy-free at O0. GZIP keeps its existing
-private CRC until shared-code throughput and all compression gates establish
-that consolidation does not regress performance.
+are shared across instances. The fixed-input instance path is allocation-
+and copy-free at O0. GZIP uses this IEEE implementation for the optional
+header checksum and payload CRC. The header and payload have independent
+state. Both reset at a verified member boundary.
 
 `std.compress.gzip` is a pure, instance-first GZIP codec. A `Limits` value
 constructs a `Codec` with mandatory maximum output bytes and maximum expansion
 ratio. `codec -> planCompress`, `compress`, `planCompressFixed`,
-`compressFixed`, `planDecompress`, and `decompress`
-validate complete bounds before producing a result. The current writer emits a
-deterministic RFC 1952 header and RFC 1951 stored blocks (compression level 0);
-`compressFixed` emits a fixed-Huffman block using a bounded 4,096-slot
-latest-match table after `planCompressFixed` proves its worst-case output bound;
-the reader accepts stored, fixed-Huffman, and dynamic-Huffman blocks, validates
+`compressFixed`, `planCompressDynamic`, `compressDynamic`, `planDecompress`,
+and `decompress` check bounds before producing a result. The writer emits a
+deterministic RFC 1952 header. The default compression method uses RFC 1951
+stored blocks (level 0). Fixed and dynamic Huffman writers share a bounded
+4,096-slot latest-match table and check the worst-case output size first.
+The reader accepts stored, fixed-Huffman, and dynamic-Huffman blocks, validates
 canonical code trees and LZ77 distances, supports overlapping back-reference
 copies across block history, and validates LEN/NLEN, optional header fields and
 header CRC when present, CRC32, ISIZE, exact stream termination, output size,
@@ -3243,7 +3243,9 @@ and expansion ratio. Reserved block types and malformed codes fail explicitly.
 caller-owned output while retaining only incremental CRC32, modulo ISIZE, and
 bounded output accounting. It reserves the final empty block and trailer in
 its limit check before mutating output; `finish: move self` emits that block,
-CRC32, and ISIZE. `codec -> decoder(DecoderLimits)` creates an affine,
+CRC32, and ISIZE. `codec -> dynamicEncoder()` emits dynamic Huffman blocks
+and keeps the partial byte across writes. Consuming `finish` flushes the
+last block and the trailer. `codec -> decoder(DecoderLimits)` creates an affine,
 chunk-fed transactional decoder. `write` advances the GZIP header, DEFLATE bit
 reservoir, active Huffman tables, LZ history, CRC32, ISIZE, and member state;
 consumed compressed bytes are not retained or reparsed. The decoder accepts at

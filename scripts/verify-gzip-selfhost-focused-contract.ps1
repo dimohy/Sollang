@@ -27,25 +27,25 @@ $contract = $contractText | ConvertFrom-Json
 $authority = [IO.File]::ReadAllText($authorityPath) | ConvertFrom-Json
 Require ((@($contract.positiveCaseIds) -join "`n") -ceq (@($authority.positiveCases.id) -join "`n")) 'GZIP selfhost positives must reuse all ten authority cases in order'
 Require ((@($contract.negativeCaseIds) -join "`n") -ceq (@($authority.negativeCases.id) -join "`n")) 'GZIP selfhost negatives must reuse all three authority cases in order'
-foreach ($case in @($authority.negativeCases)) {
-    $targetDiagnostic = $contract.selfhostDiagnosticsByCase.PSObject.Properties[$case.id].Value
-    $derivedDiagnostic = '; sollang semantic error: ' + ($case.diagnostic -replace '^sollang: semantic error at \d+:\d+: \[module ''<main>''\] ', '')
-    Require ($targetDiagnostic -ceq $derivedDiagnostic) "selfhost diagnostic mapping drifted from semantic authority: $($case.id)"
-}
 foreach ($required in @($contract.requiredFocusedCaseIds)) { Require (@($contract.positiveCaseIds) -ccontains $required) "required focused GZIP case missing: $required" }
-Require ((@($contract.additionalSourcesByCase.'crc-parity') -join "`n") -ceq 'stdlib/std/hash/crc32.slg') 'GZIP crc-parity selfhost closure must include the public CRC32 module exactly once'
+Require (@($authority.sources | Where-Object { $_ -ceq 'stdlib/std/hash/crc32.slg' }).Count -eq 1) 'All GZIP cases require the shared CRC32 module exactly once'
 
 $tokens = [IO.File]::ReadAllText($verifierPath)
 foreach ($token in @(
     "[switch]`$ValidateOnly",
     "ExpectedCompilerSha256",
     "OutputDirectory must be below artifacts/scratch",
-    "`$moduleSourcePaths = @(`$authority.sources",
-    "`$focused.additionalSourcesByCase.PSObject.Properties[`$case.id]",
-    "@('windows', '--jobs', '1') + `$moduleSourcePaths",
-    "verify-llvm-direct-call-closure.ps1",
-    "llvm-as.exe",
-    "clang.exe",
+    "Get-GzipSelfhostInputPaths",
+    "@('build', (Resolve-RepositoryFile `$case.source)",
+    "'--target', 'windows-x64'",
+    "'--keep-temps'",
+    "'--compiler-side', 'selfhost'",
+    "@sollang_process_start",
+    "Normalize-Lf `$compile.Stderr",
+    "`$case.diagnostic",
+    "`$inputPaths.closureVerifier",
+    "`$inputPaths.llvmAs",
+    "`$inputPaths.clang",
     "System.IO.Compression.GZipStream",
     "dynamic-writer-determinism",
     "GZIP_SELFHOST_INPUT_DRIFT",

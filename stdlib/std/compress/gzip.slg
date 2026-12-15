@@ -2,11 +2,11 @@ namespace std.compress.gzip
 
 import std.compress.gzip.error as errors
 import std.compress.gzip.decoder_phase as decoder_phases
+import std.hash.crc32 as crc32
 
 # RFC 1952 GZIP with bounded RFC 1951 stored, fixed-Huffman, and
-# dynamic-Huffman DEFLATE decoding. The deterministic writer currently emits
-# level-0 stored blocks. Validation runs before output allocation and enforces
-# output and expansion-ratio limits.
+# dynamic-Huffman DEFLATE. Stored and dynamic writers support incremental
+# input. Validate output and expansion limits before publishing bytes.
 public struct Error {
     public kind: errors.Kind
     public offset: UIntSize
@@ -29,7 +29,7 @@ public struct DecoderLimits {
 public struct Encoder {
     maxOutputBytes: Int
     produced: Int
-    checksum: UInt32
+    memberCrc: crc32.Hasher
     inputSize: UInt32
     started: Bool
     dynamic: Bool
@@ -49,7 +49,7 @@ public struct Decoder {
     headerFlags: Int
     headerRemaining: Int
     headerValue: Int
-    headerChecksum: UInt32
+    headerCrc: crc32.Hasher
     bitBuffer: Int
     bitCount: Int
     finalBlock: Bool
@@ -70,7 +70,7 @@ public struct Decoder {
     compressedPhase: Int
     matchLength: Int
     matchDistance: Int
-    checksum: UInt32
+    memberCrc: crc32.Hasher
     memberSize: UInt32
     memberOutput: [UInt8; ~]
     verifiedOutput: [UInt8; ~]
@@ -223,77 +223,6 @@ errorInflate kind: errors.Kind, offset: UIntSize -> Result<InflateState, Error> 
 
 errorSymbolRead kind: errors.Kind, offset: UIntSize -> Result<SymbolRead, Error> {
     Result<SymbolRead, Error>.Err(Error { kind: kind, offset: offset })
-}
-
-xor32 left: UInt32, right: UInt32 -> UInt32 {
-    UInt32(0) => result!
-    UInt32(1) => place!
-    UInt32(0) => index!
-    index! < 32 -> while {
-        (left / place!) % 2 != (right / place!) % 2
-            -> if { result! + place! => result! }
-        index! + 1 => index!
-        index! < 32 -> if { place! * 2 => place! }
-    }
-    result!
-}
-
-crc32Range input: [UInt8], start: Int, length: Int -> UInt32 {
-    UInt32(4_294_967_295) => crc!
-    0 => inputIndex!
-    inputIndex! < length -> while {
-        crc! -> xor32(UInt32(input[start + inputIndex!])) => next!
-        0 => bitIndex!
-        bitIndex! < 8 -> while {
-            next! % 2 == 1 -> if {
-                (next! / 2) -> xor32(3_988_292_384) => next!
-            } else {
-                next! / 2 => next!
-            }
-            bitIndex! + 1 => bitIndex!
-        }
-        next! => crc!
-        inputIndex! + 1 => inputIndex!
-    }
-    crc! -> xor32(4_294_967_295)
-}
-
-crc32Update checksum: UInt32, input: [UInt8] -> UInt32 {
-    checksum => crc!
-    0 => inputIndex!
-    inputIndex! < (input -> len) -> while {
-        crc! -> xor32(UInt32(input[inputIndex!])) => next!
-        0 => bitIndex!
-        bitIndex! < 8 -> while {
-            next! % 2 == 1 -> if {
-                (next! / 2) -> xor32(3_988_292_384) => next!
-            } else {
-                next! / 2 => next!
-            }
-            bitIndex! + 1 => bitIndex!
-        }
-        next! => crc!
-        inputIndex! + 1 => inputIndex!
-    }
-    crc!
-}
-
-crc32 input: [UInt8] -> UInt32 {
-    input -> crc32Range(0, input -> len)
-}
-
-crc32Byte checksum: UInt32, byte: UInt8 -> UInt32 {
-    checksum -> xor32(UInt32(byte)) => next!
-    0 => bitIndex!
-    bitIndex! < 8 -> while {
-        next! % 2 == 1 -> if {
-            (next! / 2) -> xor32(3_988_292_384) => next!
-        } else {
-            next! / 2 => next!
-        }
-        bitIndex! + 1 => bitIndex!
-    }
-    next!
 }
 
 emptyHuffman: -> Huffman => Huffman {
@@ -1108,7 +1037,13 @@ payloadOffsetAt input: [UInt8], start: Int, end: Int -> Result<Int, Error> {
         cursor! + 2 <= end -> unless {
             errorInt(errors.Kind.TruncatedInput, UIntSize(cursor!)) -> return
         }
-        input -> crc32Range(start, cursor! - start) => headerChecksum
+        crc32.Polynomial.Ieee -> hasher => header!
+        start => position!
+        position! < cursor! -> while {
+            header! -> writeByte(input[position!])
+            position! + 1 => position!
+        }
+        header! -> checksum => headerChecksum
         (input -> readLe16(cursor!)) == Int(headerChecksum % 65_536)
             -> unless {
                 errorInt(errors.Kind.InvalidHeaderChecksum, UIntSize(cursor!)) -> return
@@ -1142,7 +1077,7 @@ decodeMember codec: Codec, input: [UInt8], start: Int, end: Int, maxOutputBytes:
     trailerOffset + 8 <= end -> unless {
         errorMember(errors.Kind.TruncatedInput, UIntSize(trailerOffset)) -> return
     }
-    inflated.output -> crc32 => actualChecksum
+    crc32.Polynomial.Ieee -> checksum(inflated.output) => actualChecksum
     input -> readLe32(trailerOffset) => expectedChecksum
     actualChecksum == expectedChecksum -> unless {
         errorMember(errors.Kind.ChecksumMismatch, UIntSize(trailerOffset)) -> return
@@ -1242,7 +1177,7 @@ streamHeaderFixed decoder: mut Decoder, input: [UInt8], cursor: mut StreamCursor
         }
     streamReadByte(decoder, input, cursor) => read
     read.available -> unless { Result<Bool, Error>.Ok(false) -> return }
-    decoder.headerChecksum -> crc32Byte(UInt8(read.value)) => decoder.headerChecksum
+    decoder.headerCrc -> writeByte(UInt8(read.value))
     decoder.headerPosition == 0 and read.value != 31
         -> if {
             Result<Bool, Error>.Err(Error {
@@ -1281,7 +1216,7 @@ streamHeaderFixed decoder: mut Decoder, input: [UInt8], cursor: mut StreamCursor
 streamHeaderExtraLength decoder: mut Decoder, input: [UInt8], cursor: mut StreamCursor -> Result<Bool, Error> {
     streamReadByte(decoder, input, cursor) => read
     read.available -> unless { Result<Bool, Error>.Ok(false) -> return }
-    decoder.headerChecksum -> crc32Byte(UInt8(read.value)) => decoder.headerChecksum
+    decoder.headerCrc -> writeByte(UInt8(read.value))
     decoder.headerValue + read.value * (decoder.headerPosition * 8 -> powerOfTwo)
         => decoder.headerValue
     decoder.headerPosition + 1 => decoder.headerPosition
@@ -1299,7 +1234,7 @@ streamHeaderExtraLength decoder: mut Decoder, input: [UInt8], cursor: mut Stream
 streamHeaderExtra decoder: mut Decoder, input: [UInt8], cursor: mut StreamCursor -> Result<Bool, Error> {
     streamReadByte(decoder, input, cursor) => read
     read.available -> unless { Result<Bool, Error>.Ok(false) -> return }
-    decoder.headerChecksum -> crc32Byte(UInt8(read.value)) => decoder.headerChecksum
+    decoder.headerCrc -> writeByte(UInt8(read.value))
     decoder.headerRemaining - 1 => decoder.headerRemaining
     decoder.headerRemaining == 0 -> if { streamHeaderAdvance(decoder, 1) }
     Result<Bool, Error>.Ok(true)
@@ -1308,7 +1243,7 @@ streamHeaderExtra decoder: mut Decoder, input: [UInt8], cursor: mut StreamCursor
 streamHeaderZeroTerminated decoder: mut Decoder, input: [UInt8], cursor: mut StreamCursor, completedField: Int -> Result<Bool, Error> {
     streamReadByte(decoder, input, cursor) => read
     read.available -> unless { Result<Bool, Error>.Ok(false) -> return }
-    decoder.headerChecksum -> crc32Byte(UInt8(read.value)) => decoder.headerChecksum
+    decoder.headerCrc -> writeByte(UInt8(read.value))
     read.value == 0 -> if { streamHeaderAdvance(decoder, completedField) }
     Result<Bool, Error>.Ok(true)
 }
@@ -1320,7 +1255,7 @@ streamHeaderChecksum decoder: mut Decoder, input: [UInt8], cursor: mut StreamCur
         => decoder.headerValue
     decoder.headerPosition + 1 => decoder.headerPosition
     decoder.headerPosition == 2 -> if {
-        decoder.headerChecksum -> xor32(4_294_967_295) => verified
+        decoder.headerCrc -> checksum => verified
         decoder.headerValue == Int(verified % 65_536)
             -> unless {
                 Result<Bool, Error>.Err(Error {
@@ -1339,7 +1274,7 @@ streamAppendByte decoder: mut Decoder, byte: UInt8 -> Result<Int, Error> {
             errorInt(errors.Kind.OutputLimitExceeded, UIntSize(decoder.processedInputBytes)) -> return
         }
     decoder.memberOutput -> push(byte)
-    decoder.checksum -> crc32Byte(byte) => decoder.checksum
+    not decoder.rawMode -> if { decoder.memberCrc -> writeByte(byte) }
     decoder.memberSize + 1 => decoder.memberSize
     Result<Int, Error>.Ok(1)
 }
@@ -1647,7 +1582,7 @@ streamCompressed decoder: mut Decoder, input: [UInt8], cursor: mut StreamCursor 
 }
 
 streamCommitMember decoder: mut Decoder, expectedSize: UInt32 -> Result<Bool, Error> {
-    decoder.checksum -> xor32(4_294_967_295) => actualChecksum
+    decoder.memberCrc -> checksum => actualChecksum
     actualChecksum == decoder.trailerChecksum -> unless {
         Result<Bool, Error>.Err(Error {
             kind: errors.Kind.ChecksumMismatch
@@ -1677,7 +1612,7 @@ streamCommitMember decoder: mut Decoder, expectedSize: UInt32 -> Result<Bool, Er
     0 => decoder.headerFlags
     0 => decoder.headerRemaining
     0 => decoder.headerValue
-    4_294_967_295 => decoder.headerChecksum
+    decoder.headerCrc -> reset
     false => decoder.finalBlock
     0 => decoder.storedRemaining
     0 => decoder.bitBuffer
@@ -1685,7 +1620,7 @@ streamCommitMember decoder: mut Decoder, expectedSize: UInt32 -> Result<Bool, Er
     0 => decoder.symbolCode
     0 => decoder.symbolBits
     0 => decoder.compressedPhase
-    4_294_967_295 => decoder.checksum
+    decoder.memberCrc -> reset
     0 => decoder.memberSize
     [UInt8; ~] => decoder.memberOutput
     Result<Bool, Error>.Ok(true)
@@ -1800,7 +1735,7 @@ impl Codec {
         Result<Encoder, Error>.Ok(Encoder {
             maxOutputBytes: self.limits.maxOutputBytes
             produced: 0
-            checksum: 4_294_967_295
+            memberCrc: crc32.Polynomial.Ieee -> hasher
             inputSize: 0
             started: false
             dynamic: false
@@ -1815,7 +1750,7 @@ impl Codec {
         Result<Encoder, Error>.Ok(Encoder {
             maxOutputBytes: self.limits.maxOutputBytes
             produced: 0
-            checksum: 4_294_967_295
+            memberCrc: crc32.Polynomial.Ieee -> hasher
             inputSize: 0
             started: false
             dynamic: true
@@ -1841,7 +1776,7 @@ impl Codec {
             headerFlags: 0
             headerRemaining: 0
             headerValue: 0
-            headerChecksum: 4_294_967_295
+            headerCrc: crc32.Polynomial.Ieee -> hasher
             bitBuffer: 0
             bitCount: 0
             finalBlock: false
@@ -1862,7 +1797,7 @@ impl Codec {
             compressedPhase: 0
             matchLength: 0
             matchDistance: 0
-            checksum: 4_294_967_295
+            memberCrc: crc32.Polynomial.Ieee -> hasher
             memberSize: 0
             memberOutput: [UInt8; ~]
             verifiedOutput: [UInt8; ~]
@@ -1936,7 +1871,7 @@ impl Codec {
             inputOffset! + blockLength => inputOffset!
             blockIndex! + 1 => blockIndex!
         }
-        input -> crc32 => checksum
+        crc32.Polynomial.Ieee -> checksum(input) => checksum
         checksum -> appendLe32(output!)
         UInt32(plan.inputLength) -> appendLe32(output!)
         Result<[UInt8; ~], Error>.Ok(output!)
@@ -1983,7 +1918,7 @@ impl Codec {
         writeBits(writer!, output!, 3, 3, payloadMaximum)? => blockHeader
         writeLz77Payload(writer!, input, output!, payloadMaximum, false)? => payloadWritten
         flushBits(writer!, output!, payloadMaximum)? => flushed
-        input -> crc32 => checksum
+        crc32.Polynomial.Ieee -> checksum(input) => checksum
         checksum -> appendLe32(output!)
         UInt32(input -> len) -> appendLe32(output!)
         Result<[UInt8; ~], Error>.Ok(output!)
@@ -2023,7 +1958,7 @@ impl Codec {
         writeDynamicHeader(writer!, output!, true, payloadMaximum)? => dynamicHeader
         writeLz77Payload(writer!, input, output!, payloadMaximum, true)? => payloadWritten
         flushBits(writer!, output!, payloadMaximum)? => flushed
-        input -> crc32 => checksum
+        crc32.Polynomial.Ieee -> checksum(input) => checksum
         checksum -> appendLe32(output!)
         UInt32(input -> len) -> appendLe32(output!)
         Result<[UInt8; ~], Error>.Ok(output!)
@@ -2055,7 +1990,7 @@ impl Codec {
         inflated.outputLength,
         self.limits.maxExpansionRatio,
         trailerOffset)? => outputLength
-        inflated.output -> crc32 => actualChecksum
+        crc32.Polynomial.Ieee -> checksum(inflated.output) => actualChecksum
         input -> readLe32(trailerOffset) => expectedChecksum
         actualChecksum == expectedChecksum -> unless {
             errorBytes(errors.Kind.ChecksumMismatch, UIntSize(trailerOffset)) -> return
@@ -2090,11 +2025,10 @@ impl Encoder {
             self.bits => bits!
             writeDynamicHeader(bits!, output, false, self.maxOutputBytes - 8)? => dynamicHeader
             writeLz77Payload(bits!, input, output, self.maxOutputBytes - 8, true)? => payloadWritten
-            self.checksum -> crc32Update(input) => checksum
+            self.memberCrc -> write(input)
             self.inputSize + UInt32(input -> len) => inputSize
             (output -> len) - before => added
             self.produced + added => produced
-            checksum => self.checksum
             inputSize => self.inputSize
             produced => self.produced
             bits! => self.bits
@@ -2119,10 +2053,9 @@ impl Encoder {
             appendStoredBlock(input, inputOffset!, blockLength, false, output)
             inputOffset! + blockLength => inputOffset!
         }
-        self.checksum -> crc32Update(input) => checksum
+        self.memberCrc -> write(input)
         self.inputSize + UInt32(input -> len) => inputSize
         self.produced + added => produced
-        checksum => self.checksum
         inputSize => self.inputSize
         produced => self.produced
         Result<Int, Error>.Ok(added)
@@ -2144,7 +2077,7 @@ impl Encoder {
             writeDynamicHeader(bits!, output, true, self.maxOutputBytes - 8)? => dynamicHeader
             writeLz77Payload(bits!, empty, output, self.maxOutputBytes - 8, true)? => payloadWritten
             flushBits(bits!, output, self.maxOutputBytes - 8)? => flushed
-            self.checksum -> xor32(4_294_967_295) -> appendLe32(output)
+            self.memberCrc -> checksum -> appendLe32(output)
             self.inputSize -> appendLe32(output)
             Result<Int, Error>.Ok((output -> len) - before) -> return
         }
@@ -2158,7 +2091,7 @@ impl Encoder {
         not self.started -> if { output -> appendStoredHeader }
         [UInt8; ~] => empty
         appendStoredBlock(empty, 0, 0, true, output)
-        self.checksum -> xor32(4_294_967_295) -> appendLe32(output)
+        self.memberCrc -> checksum -> appendLe32(output)
         self.inputSize -> appendLe32(output)
         Result<Int, Error>.Ok(added)
     }

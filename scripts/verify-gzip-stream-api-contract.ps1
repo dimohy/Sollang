@@ -70,6 +70,11 @@ foreach ($required in @(
 if ($source.Contains('input: [UInt8; ~]', [StringComparison]::Ordinal)) { throw 'streaming owner must not retain complete input' }
 if (-not $source.Contains('[-1; 4_096] => heads!', [StringComparison]::Ordinal) -or $source.Contains('[Int; ~] => heads!', [StringComparison]::Ordinal)) { throw 'LZ77 writer must use its bounded fixed hash table without a growable table copy' }
 if (-not $source.Contains('output -> reserve(before + headerLength + blockMaximum)', [StringComparison]::Ordinal)) { throw 'dynamic streaming writer must reserve only its bounded caller-owned output extent' }
-if (-not $source.Contains('checksum -> crc32Update(input)', [StringComparison]::Ordinal)) { throw 'private streaming CRC path was removed without parity proof' }
+foreach ($token in @('import std.hash.crc32 as crc32', 'headerCrc: crc32.Hasher', 'memberCrc: crc32.Hasher',
+        'decoder.headerCrc -> reset', 'decoder.memberCrc -> reset', 'self.memberCrc -> write(input)',
+        'decoder.memberCrc -> writeByte(byte)', 'crc32.Polynomial.Ieee -> checksum(input)')) {
+    if (-not $source.Contains($token, [StringComparison]::Ordinal)) { throw "shared CRC path missing: $token" }
+}
+if ($source -cmatch '(?m)^(?:xor32|crc32\w*)\s') { throw 'GZIP must use std.hash.crc32 for all checksum calculations' }
 
 Write-Host "[GZIP stream API contract] PASS $($contract.surfaces.Count)/$($contract.surfaces.Count) surfaces, $($contract.invariants.Count)/$($contract.invariants.Count) invariants, $($contract.positiveCases.Count)+$($contract.negativeCases.Count) fixed cases."
