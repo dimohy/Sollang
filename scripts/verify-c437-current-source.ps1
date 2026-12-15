@@ -60,6 +60,26 @@ function Snapshot-Stdlib {
     [ordered]@{ entries = $entries; sha256 = Hash-Text $canonical }
 }
 
+function Get-C437AuditCounts {
+    param([string]$ProgramOutput, [string]$AuditOutput)
+
+    # The program can print its own counters. Only the wrapper's appended line
+    # describes the allocations tracked by c437_allocation_audit.c.
+    if (-not $AuditOutput.StartsWith($ProgramOutput, [StringComparison]::Ordinal)) {
+        throw [FormatException]::new('C437 instrumented program output changed')
+    }
+    $summary = $AuditOutput.Substring($ProgramOutput.Length)
+    $match = [regex]::Match($summary, '\Aallocations=(?<a>[0-9]+),releases=(?<r>[0-9]+),invalid=(?<i>[0-9]+)\r?\n\z')
+    if (-not $match.Success) {
+        throw [FormatException]::new('C437 expected one complete allocation audit summary')
+    }
+    [ordered]@{
+        allocationCount = [int]$match.Groups['a'].Value
+        releaseCount = [int]$match.Groups['r'].Value
+        invalidReleaseCount = [int]$match.Groups['i'].Value
+    }
+}
+
 function Snapshot-Inputs([System.Collections.IDictionary]$Paths, [object]$Manifest) {
     $snapshot = [ordered]@{}
     foreach ($entry in $Paths.GetEnumerator()) { $snapshot[$entry.Key] = Hash $entry.Value }
@@ -273,9 +293,15 @@ try {
                 $auditLink=Run-Tracked $clangPath @('-Wno-override-module',$auditLl,$allocationAuditPath,'-O1','-o',$auditExe,'-lws2_32','-lshell32','-lbcrypt') "C437 $($case.id) audit link" (Join-Path $caseDir 'audit-link')
                 if ($auditLink.exitCode -ne 0 -or $auditLink.stdout.byteCount -ne 0 -or $auditLink.stderr.byteCount -ne 0) { throw "C437 $($case.id) audit link diagnostics" }
                 $auditRun=Run-Tracked $auditExe @() "C437 $($case.id) allocation audit" (Join-Path $caseDir 'audit-run') $caseDir
-                $match=[regex]::Match($auditRun.stdout.text,'(?m)^allocations=(?<a>\d+),releases=(?<r>\d+),invalid=(?<i>\d+)\r?$')
-                $a=if($match.Success){[int]$match.Groups['a'].Value}else{-1};$r=if($match.Success){[int]$match.Groups['r'].Value}else{-1};$invalid=if($match.Success){[int]$match.Groups['i'].Value}else{-1}
-                $item.audit=[ordered]@{link=$auditLink;execute=$auditRun;allocationCount=$a;releaseCount=$r;invalidReleaseCount=$invalid;balanced=($auditRun.exitCode-eq0-and$a-eq$r-and$invalid-eq0)}
+                $counts = Get-C437AuditCounts -ProgramOutput $item.run.stdout.text -AuditOutput $auditRun.stdout.text
+                $item.audit = [ordered]@{
+                    link = $auditLink
+                    execute = $auditRun
+                    allocationCount = $counts.allocationCount
+                    releaseCount = $counts.releaseCount
+                    invalidReleaseCount = $counts.invalidReleaseCount
+                    balanced = ($auditRun.exitCode -eq 0 -and $counts.allocationCount -eq $counts.releaseCount -and $counts.invalidReleaseCount -eq 0)
+                }
                 if (-not $item.audit.balanced -or $auditRun.stderr.byteCount -ne 0) { throw "C437 $($case.id) allocation audit failed" }
             }
             if ($orphanProcessIds.Count -gt 0) {

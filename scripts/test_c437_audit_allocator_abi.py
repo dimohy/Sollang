@@ -4,6 +4,56 @@ import subprocess
 import unittest
 
 
+class AuditOutputTests(unittest.TestCase):
+    def test_audit_counts_follow_the_entire_program_output(self):
+        source = Path(__file__).with_name('verify-c437-current-source.ps1').resolve()
+        script = r'''
+$ErrorActionPreference = 'Stop'
+Set-StrictMode -Version Latest
+$tokens = $null
+$errors = $null
+$ast = [System.Management.Automation.Language.Parser]::ParseFile($args[0], [ref]$tokens, [ref]$errors)
+if ($errors.Count) { throw 'Invalid production source' }
+$reader = $ast.Find({
+    param($node)
+    $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
+        $node.Name -ceq 'Get-C437AuditCounts'
+}, $true)
+if ($null -eq $reader) { throw 'Missing allocation audit output reader' }
+. ([scriptblock]::Create($reader.Extent.Text))
+
+# C424_COPY_TAIL reports its own counters before the allocation wrapper writes its line.
+$program = "first=1,second=2,code=7`nallocations=2,releases=2,invalid=0`n"
+$summary = "allocations=0,releases=0,invalid=0`r`n"
+$counts = Get-C437AuditCounts $program ($program + $summary)
+if ($counts.allocationCount -ne 0 -or $counts.releaseCount -ne 0 -or $counts.invalidReleaseCount -ne 0) {
+    throw 'Program counters were attributed to the audit wrapper'
+}
+$unbalanced = Get-C437AuditCounts $program ($program + "allocations=12,releases=9,invalid=1`n")
+if ($unbalanced.allocationCount -ne 12 -or $unbalanced.releaseCount -ne 9 -or $unbalanced.invalidReleaseCount -ne 1) {
+    throw 'A valid program line masked the failing wrapper counters'
+}
+foreach ($prefix in @('', "ok`n", 'no final newline')) {
+    $ordinary = Get-C437AuditCounts $prefix ($prefix + "allocations=7,releases=7,invalid=0`n")
+    if ($ordinary.allocationCount -ne 7 -or $ordinary.releaseCount -ne 7) { throw 'Lost wrapper count' }
+}
+$rejected = 0
+foreach ($bad in @($program, $summary, ($program + $summary + $summary),
+                   ("FIRST" + $program.Substring(5) + $summary), ($program + $summary + "extra`n"),
+                   ($program + "allocations=x,releases=2,invalid=0`n"), ($program + $summary.TrimEnd()))) {
+    try { Get-C437AuditCounts $program $bad | Out-Null }
+    catch [FormatException] { $rejected++; continue }
+    throw 'Accepted missing, ambiguous or changed audit output'
+}
+Write-Output $rejected
+'''
+        script = script.replace('$args[0]', "'" + str(source).replace("'", "''") + "'")
+        result = subprocess.run(['pwsh', '-NoProfile', '-Command', script],
+                                capture_output=True, text=True, encoding='utf-8', timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), '7')
+
+
 class ProcessTrackingTests(unittest.TestCase):
     def test_pid_reuse_and_late_descendants(self):
         source = Path(__file__).with_name('verify-c437-current-source.ps1').resolve()
