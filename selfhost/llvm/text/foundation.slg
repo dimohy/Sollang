@@ -918,11 +918,17 @@ bindsConstantEmptyDictionary nodeIndex: Int, context: ref emitterContext.EmitCon
     binding.kind == 17 and binding.flags != 1 and binding.operand0 == nodeIndex
 }
 
+# An explicit zero length folds through extractvalue even when LLVM keeps
+# a freeze of the full aggregate. The storage is fully defined as well.
+emitConstantEmptyDictionary nodeIndex: Int, dictionaryTypeId: Int, state: ref CoreEmitterState -> Unit uses Console {
+    "  %v$(nodeIndex -> valueNameId(state)) = insertvalue %sollang.bounded_dictionary.t$(dictionaryTypeId) zeroinitializer, i64 0, 0" -> println
+}
+
 emitEmptyBoundedDictionaryLiteral nodeIndex: Int, context: ref emitterContext.EmitContext, state: ref CoreEmitterState -> Unit uses Console {
     context.ir[nodeIndex].typeId => dictionaryTypeId
     nodeIndex -> bindsConstantEmptyDictionary(context)
         -> if {
-            "  %v$(nodeIndex -> valueNameId(state)) = freeze %sollang.bounded_dictionary.t$(dictionaryTypeId) zeroinitializer" -> println
+            nodeIndex -> emitConstantEmptyDictionary(dictionaryTypeId, state)
             return
         }
     nodeIndex -> emitBoundedDictionaryLiteralOwner(context, state)
