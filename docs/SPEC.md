@@ -3216,8 +3216,11 @@ varints use at most ten bytes, reject overflow and longer-than-minimal forms,
 and report the exact failing byte offset.
 
 `std.hash.crc32.Polynomial` selects the reflected IEEE or Castagnoli polynomial
-and creates a mutable scalar `Hasher`. `write`, `checksum`, and `reset` are
-inherent methods; there is no process-global checksum state. The fixed-input
+and creates a mutable scalar `Hasher`. Its `writeByte(byte)` method advances
+the same state as `write(input)` on a one-byte slice. Calls may be mixed in
+any order. Reading `checksum` leaves the state unchanged. The `reset` method
+restores the selected polynomial's empty state. Only immutable lookup tables
+are shared across instances. The fixed-input
 instance path is allocation- and copy-free at O0. GZIP keeps its existing
 private CRC until shared-code throughput and all compression gates establish
 that consolidation does not regress performance.

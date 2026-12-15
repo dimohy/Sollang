@@ -1,0 +1,32 @@
+import std.hash.crc32 as crc32
+
+check policy: crc32.Polynomial, bytes: [UInt8] -> Unit uses Console {
+    policy -> hasher => hasher!
+    0 => index!
+    index! < (bytes -> len) -> while {
+        hasher! -> writeByte(bytes[index!])
+        index! + 1 => index!
+    }
+    hasher! -> checksum => singles
+    hasher! -> checksum => unchanged
+    hasher! -> reset
+    hasher! -> checksum => empty
+    hasher! -> write(bytes)
+    hasher! -> checksum => bulk
+    hasher! -> writeByte(255)
+    hasher! -> writeByte(0)
+    hasher! -> write(bytes)
+    hasher! -> checksum => mixed
+    "$singles,$unchanged,$empty,$bulk,$mixed" -> println
+}
+
+main {
+    [UInt8; ~] => bytes!
+    0 => index!
+    index! < 256 -> while {
+        bytes! -> push(UInt8(index!))
+        index! + 1 => index!
+    }
+    crc32.Polynomial.Ieee -> check(bytes!)
+    crc32.Polynomial.Castagnoli -> check(bytes!)
+}

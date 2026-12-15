@@ -87,6 +87,12 @@ $cases = @(
         RequireAllocationFreeStart = $false
     },
     [ordered]@{
+        Name = "crc32-byte-input"
+        Source = Join-Path $repoRoot "scripts\probes\binary-checksum-codecs\crc32-byte-input.slg"
+        Expected = Join-Path $repoRoot "scripts\probes\binary-checksum-codecs\crc32-byte-input.stdout.txt"
+        RequireAllocationFreeStart = $false
+    },
+    [ordered]@{
         Name = "crc32-fixed"
         Source = Join-Path $repoRoot "examples\regression\1087-crc32-fixed-input-instance-o0.slg"
         Expected = Join-Path $repoRoot "examples\regression\expected\1087-crc32-fixed-input-instance-o0.stdout.txt"

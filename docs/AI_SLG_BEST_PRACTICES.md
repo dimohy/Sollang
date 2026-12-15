@@ -2026,6 +2026,10 @@ the concrete sink ABI.
 
 ## 17. Design stdlib surfaces as contracts
 
+Keep one `std.hash.crc32.Hasher` per stream. Use `write` for a byte slice
+and `writeByte` for a single byte already in hand. Both update the same
+checksum. Read the checksum before calling `reset` at a member boundary.
+
 `std.net.tls.record` protects records after traffic secrets have been
 established. Use a separate `Protection` owner for each direction and treat
 record errors as fatal; this layer does not establish a TLS connection.

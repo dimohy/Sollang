@@ -1,0 +1,92 @@
+import std.compress.gzip as gzip
+import std.hash.crc32 as crc32
+import std.time as time
+
+# Time the same bytes with both compilers. Keep setup, process launch, and
+# printing outside the measured loops. Each result depends on every round.
+report label: Text, start: time.MonotonicInstant, end: time.MonotonicInstant, value: UInt32 -> Unit uses Console {
+    end -> durationSince(start) -> when {
+        Ok(elapsed) { "$label $value $(elapsed -> asMilliseconds)" -> println }
+        Err(_) { "clock-error" -> println }
+    }
+}
+
+trailer bytes: [UInt8] -> UInt32 {
+    (bytes -> len) - 8 => offset
+    UInt32(bytes[offset]) + UInt32(bytes[offset + 1]) * 256 => low
+    low + UInt32(bytes[offset + 2]) * 65_536 + UInt32(bytes[offset + 3]) * 16_777_216
+}
+
+measure input: [UInt8], rounds: Int -> Result<Unit, gzip.Error> uses Clock, Console {
+    gzip.Limits { maxOutputBytes: 65_536, maxExpansionRatio: 8 } -> codec()? => codec
+    time.monotonicClock() => clock
+    UInt32(0) => sum!
+    0 => index!
+    clock -> now => start
+    index! < rounds -> while {
+        sum! + (crc32.Polynomial.Ieee -> checksum(input)) => sum!
+        index! + 1 => index!
+    }
+    report("crc", start, clock -> now, sum!)
+
+    0 => index!
+    0 => sum!
+    clock -> now => bulkStart
+    index! < rounds -> while {
+        codec -> compress(input)? => member
+        sum! + (member -> trailer) => sum!
+        index! + 1 => index!
+    }
+    report("bulk", bulkStart, clock -> now, sum!)
+
+    0 => index!
+    0 => sum!
+    clock -> now => streamStart
+    index! < rounds -> while {
+        codec -> encoder()? => encoder!
+        [UInt8; ~] => bytes!
+        encoder! -> write(input, bytes!)? => written
+        encoder! -> finish(bytes!)? => finished
+        sum! + (bytes! -> trailer) => sum!
+        index! + 1 => index!
+    }
+    report("stream", streamStart, clock -> now, sum!)
+
+    codec -> compress(input)? => sample
+    0 => index!
+    0 => sum!
+    clock -> now => decodeStart
+    index! < rounds -> while {
+        codec -> decompress(sample)? => restored
+        sum! + UInt32(restored -> len) => sum!
+        index! + 1 => index!
+    }
+    report("decode", decodeStart, clock -> now, sum!)
+
+    0 => index!
+    0 => sum!
+    clock -> now => chunkStart
+    index! < rounds -> while {
+        codec -> decoder(gzip.DecoderLimits { maxInputBytes: sample -> len, maxMembers: 1 })? => decoder!
+        decoder! -> write(sample)? => accepted
+        [UInt8; ~] => output!
+        decoder! -> finish(output!)? => count
+        sum! + UInt32(output! -> len) => sum!
+        index! + 1 => index!
+    }
+    report("incremental", chunkStart, clock -> now, sum!)
+    Result<Unit, gzip.Error>.Ok
+}
+
+main {
+    [UInt8; ~] => input!
+    0 => index!
+    index! < 8_192 -> while {
+        input! -> push(UInt8((index! * 73 + index! / 256) % 256))
+        index! + 1 => index!
+    }
+    measure(input!, 512) -> when {
+        Ok(_) { }
+        Err(error) { "gzip-error $(error.offset)" -> println }
+    }
+}
