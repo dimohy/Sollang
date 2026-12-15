@@ -4817,6 +4817,25 @@ emitDirectEachEnd eachIndex: Int, bodyTerminated: Bool, ownerIndex: Int, context
     eachIndex -> emitIteratorTemporaryDrop(eachIndex, ownerIndex, context, state)
 }
 
+# A named borrow has already been read by emitNamedPlaceRead. The reference
+# type alone does not tell us whether its LLVM operand is still an address.
+emitEachDescriptor prefix: Text, sourceIndex: Int, ownerIndex: Int, valueTypeId: Int, context: ref emitterContext.EmitContext, state: ref CoreEmitterState -> Unit uses Console, Process {
+    "  %$(prefix)_source = " -> print
+    context.ir[sourceIndex].typeId == valueTypeId
+        or (sourceIndex -> referenceParameterValueIsMaterialized(ownerIndex, context, state))
+        -> if {
+            "freeze " -> print
+            sourceIndex -> writeReadOperand(ownerIndex, context, state)
+            "" -> println
+        } else {
+            "load " -> print
+            valueTypeId -> writeSemanticTypeId(context, state)
+            ", ptr " -> print
+            sourceIndex -> writeValue(ownerIndex, context, state)
+            ", align $(context.typeAligns[valueTypeId])" -> println
+        }
+}
+
 emitDirectDictionaryEachStorage prefix: Text, sourceIndex: Int, ownerIndex: Int, ownerTypeId: Int, context: ref emitterContext.EmitContext, state: ref CoreEmitterState -> Unit uses Console, Process {
     context.ir[sourceIndex] => source
     context.types[ownerTypeId] => dictionary
@@ -4827,8 +4846,9 @@ emitDirectDictionaryEachStorage prefix: Text, sourceIndex: Int, ownerIndex: Int,
             sourceIndex -> writeValue(ownerIndex, context, state)
             ", ptr %$(prefix)_owner, align $(layout.align)" -> println
         } else {
+            # Inline buckets live in the original owner, not in a descriptor.
             "  %$(prefix)_owner = freeze ptr " -> print
-            sourceIndex -> writeValue(ownerIndex, context, state)
+            ownerIndex -> writeForwardedReferenceValue(sourceIndex, context, state)
             "" -> println
         }
         prefix -> emitBoundedDictionaryStoragePointer("%$(prefix)_owner", ownerTypeId)
@@ -4836,11 +4856,7 @@ emitDirectDictionaryEachStorage prefix: Text, sourceIndex: Int, ownerIndex: Int,
         "  %$(prefix)_length = add i64 0, $(layout.bucketCapacity)" -> println
         return
     }
-    "  %$(prefix)_source = " -> print
-    source.typeId == ownerTypeId -> if { "freeze %sollang.int_dictionary " -> print } else { "load %sollang.int_dictionary, ptr " -> print }
-    sourceIndex -> writeValue(ownerIndex, context, state)
-    source.typeId != ownerTypeId -> if { ", align 8" -> print }
-    "" -> println
+    prefix -> emitEachDescriptor(sourceIndex, ownerIndex, ownerTypeId, context, state)
     "  %$(prefix)_storage = extractvalue %sollang.int_dictionary %$(prefix)_source, 0" -> println
     "  %$(prefix)_length = extractvalue %sollang.int_dictionary %$(prefix)_source, 2" -> println
     dictionary.first -> dictionaryEntryLayoutForTypeIds(dictionary.second, source.typeModule, source.typeSymbol, context, state) => layout
@@ -4938,11 +4954,7 @@ emitDirectEachStart eachIndex: Int, ownerIndex: Int, ownerStart: Int, ownerEnd: 
                 context.types[eachContainerTypeId!].kind == 3 or eachText or eachSet
                     -> if {
                         true => eachReadonlyReference!
-                        "  %each$(eachIndex -> valueNameId(state))_source = load " -> print
-                        eachContainerTypeId! -> writeSemanticTypeId(context, state)
-                        ", ptr " -> print
-                        eachNode.operand0 -> writeValue(ownerIndex, context, state)
-                        ", align 8" -> println
+                        prefix -> emitEachDescriptor(eachSourceIndex, ownerIndex, eachContainerTypeId!, context, state)
                     }
             }
         eachDictionary -> if {
