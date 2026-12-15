@@ -6,6 +6,16 @@ import sollang.compiler.llvm.emitter.context as emitterContext
 import sollang.compiler.syntax as syntax
 import syntax.generated.slg as grammar
 
+# Browser error writes participate in the caller's output status. Keep the
+# native runtime signatures and the separate host imports for both streams.
+standardErrorRuntimePrefix context: ref emitterContext.EmitContext -> Text {
+    context.pointerBitWidth == 32 -> if { "ptr %ok_state, " } else { "" }
+}
+
+consoleRuntimePrefix errorOutput: Bool, context: ref emitterContext.EmitContext -> Text {
+    errorOutput -> if { context -> standardErrorRuntimePrefix } else { "ptr %stdout, ptr %written, ptr %ok_state, " }
+}
+
 # Console reads of a lexical readonly reference materialize its value; the
 # binding and call ABI continue to carry the pointer. Both ordinary functions
 # and nested control regions use this boundary, as entry expressions do.
@@ -28,7 +38,7 @@ emitReadonlyReferenceConsoleOutput callIndex: Int, argumentIndex: Int, ownerInde
     ", align " -> print
     context.typeAligns[valueTypeId] -> writeDecimalLine
     call.symbol == -116 or call.symbol == -117 => errorOutput
-    (errorOutput -> if { "" } else { "ptr %stdout, ptr %written, ptr %ok_state, " }) => runtimePrefix
+    errorOutput -> consoleRuntimePrefix(context) => runtimePrefix
     call.symbol == -102 or call.symbol == -116 => newline
     valueType.symbol == 1 -> if {
         "  %v$(callIndex -> valueNameId(state))_runtime_ptr = extractvalue %sollang.text %v$(callIndex -> valueNameId(state))_runtime_reference_value, 0" -> println
@@ -142,7 +152,7 @@ emitFunctionCalls expressionIndex: Int, functionIndex: Int, expressionStart: Int
                     "  %v$(expressionIndex -> valueNameId(state))_console_len = extractvalue %sollang.text %v$(expressionIndex -> valueNameId(state)), 1" -> println
                     expression.symbol == -116 or expression.symbol == -117
                         -> if {
-                            "  call void @sollang_runtime_eprint(ptr %v$(expressionIndex -> valueNameId(state))_console_ptr, i64 %v$(expressionIndex -> valueNameId(state))_console_len, i1 " -> print
+                            "  call void @sollang_runtime_eprint($(context -> standardErrorRuntimePrefix)ptr %v$(expressionIndex -> valueNameId(state))_console_ptr, i64 %v$(expressionIndex -> valueNameId(state))_console_len, i1 " -> print
                             expression.symbol == -116 -> if { "true)" -> println } else { "false)" -> println }
                         } else {
                             "  call void @sollang_runtime_print(ptr %stdout, ptr %written, ptr %ok_state, ptr %v$(expressionIndex -> valueNameId(state))_console_ptr, i64 %v$(expressionIndex -> valueNameId(state))_console_len, i1 " -> print
@@ -182,7 +192,7 @@ emitFunctionCalls expressionIndex: Int, functionIndex: Int, expressionStart: Int
                                             "  %v$(expressionIndex -> valueNameId(state))_expression_literal$(functionExpressionSegment!) = getelementptr i8, ptr @sollang_str_$(runtimeArgumentIndex -> stringGlobalName(state)), i64 $(functionExpressionRoot.literalStart)" -> println
                                             expression.symbol == -116 or expression.symbol == -117
                                                 -> if {
-                                                    "  call void @sollang_runtime_eprint(ptr %v$(expressionIndex -> valueNameId(state))_expression_literal$(functionExpressionSegment!), i64 $(functionExpressionRoot.literalLength), i1 false)" -> println
+                                                    "  call void @sollang_runtime_eprint($(context -> standardErrorRuntimePrefix)ptr %v$(expressionIndex -> valueNameId(state))_expression_literal$(functionExpressionSegment!), i64 $(functionExpressionRoot.literalLength), i1 false)" -> println
                                                 } else {
                                                     "  call void @sollang_runtime_print(ptr %stdout, ptr %written, ptr %ok_state, ptr %v$(expressionIndex -> valueNameId(state))_expression_literal$(functionExpressionSegment!), i64 $(functionExpressionRoot.literalLength), i1 false)" -> println
                                                 }
@@ -407,23 +417,23 @@ emitFunctionCalls expressionIndex: Int, functionIndex: Int, expressionStart: Int
                                                 ", 1" -> println
                                                 expression.symbol == -116 or expression.symbol == -117
                                                     -> if {
-                                                        "  call void @sollang_runtime_eprint(ptr %v$(expressionIndex -> valueNameId(state))_expression$(functionExpressionRootIndex)_text_ptr, i64 %v$(expressionIndex -> valueNameId(state))_expression$(functionExpressionRootIndex)_text_len, i1 false)" -> println
+                                                        "  call void @sollang_runtime_eprint($(context -> standardErrorRuntimePrefix)ptr %v$(expressionIndex -> valueNameId(state))_expression$(functionExpressionRootIndex)_text_ptr, i64 %v$(expressionIndex -> valueNameId(state))_expression$(functionExpressionRootIndex)_text_len, i1 false)" -> println
                                                     } else {
                                                         "  call void @sollang_runtime_print(ptr %stdout, ptr %written, ptr %ok_state, ptr %v$(expressionIndex -> valueNameId(state))_expression$(functionExpressionRootIndex)_text_ptr, i64 %v$(expressionIndex -> valueNameId(state))_expression$(functionExpressionRootIndex)_text_len, i1 false)" -> println
                                                     }
                                             } else {
                                                 functionExpressionRootTypeSymbol! == 23 -> if {
                                                     expression.symbol == -116 or expression.symbol == -117
-                                                        -> if { "  call void @sollang_runtime_eprint_i1(i1 " -> print } else { "  call void @sollang_runtime_print_i1(ptr %stdout, ptr %written, ptr %ok_state, i1 " -> print }
+                                                        -> if { "  call void @sollang_runtime_eprint_i1($(context -> standardErrorRuntimePrefix)i1 " -> print } else { "  call void @sollang_runtime_print_i1(ptr %stdout, ptr %written, ptr %ok_state, i1 " -> print }
                                                 } else {
                                                     functionExpressionRootWidth! == 64
                                                         or (functionExpressionRootWidth! == 32 and not functionExpressionRootSigned)
                                                         -> if {
                                                             expression.symbol == -116 or expression.symbol == -117
-                                                                -> if { "  call void @sollang_runtime_eprint_i64(i64 " -> print } else { "  call void @sollang_runtime_print_i64(ptr %stdout, ptr %written, ptr %ok_state, i64 " -> print }
+                                                                -> if { "  call void @sollang_runtime_eprint_i64($(context -> standardErrorRuntimePrefix)i64 " -> print } else { "  call void @sollang_runtime_print_i64(ptr %stdout, ptr %written, ptr %ok_state, i64 " -> print }
                                                         } else {
                                                             expression.symbol == -116 or expression.symbol == -117
-                                                                -> if { "  call void @sollang_runtime_eprint_i32(i32 " -> print } else { "  call void @sollang_runtime_print_i32(ptr %stdout, ptr %written, ptr %ok_state, i32 " -> print }
+                                                                -> if { "  call void @sollang_runtime_eprint_i32($(context -> standardErrorRuntimePrefix)i32 " -> print } else { "  call void @sollang_runtime_print_i32(ptr %stdout, ptr %written, ptr %ok_state, i32 " -> print }
                                                         }
                                                 }
                                                 functionExpressionRootTypeSymbol! != 23
@@ -476,7 +486,7 @@ emitFunctionCalls expressionIndex: Int, functionIndex: Int, expressionStart: Int
                             UIntSize(runtimeArgumentLength) - functionExpressionSuffixStart! => functionExpressionSuffixLength
                             "  %v$(expressionIndex -> valueNameId(state))_expression_suffix = getelementptr i8, ptr @sollang_str_$(runtimeArgumentIndex -> stringGlobalName(state)), i64 $(functionExpressionSuffixStart!)" -> println
                             expression.symbol == -116 or expression.symbol == -117
-                                -> if { "  call void @sollang_runtime_eprint(ptr %v$(expressionIndex -> valueNameId(state))_expression_suffix, i64 $functionExpressionSuffixLength, i1 " -> print } else {
+                                -> if { "  call void @sollang_runtime_eprint($(context -> standardErrorRuntimePrefix)ptr %v$(expressionIndex -> valueNameId(state))_expression_suffix, i64 $functionExpressionSuffixLength, i1 " -> print } else {
                                     "  call void @sollang_runtime_print(ptr %stdout, ptr %written, ptr %ok_state, ptr %v$(expressionIndex -> valueNameId(state))_expression_suffix, i64 $functionExpressionSuffixLength, i1 " -> print
                                 }
                         } else {
@@ -585,8 +595,8 @@ emitFunctionCalls expressionIndex: Int, functionIndex: Int, expressionStart: Int
                                         "  %v$(expressionIndex -> valueNameId(state))_interpolation_part$(functionInterpolationPartIndex!) = getelementptr i8, ptr @sollang_str_$(runtimeArgumentIndex -> stringGlobalName(state)), i64 $functionInterpolationPartOffset" -> println
                                         expression.symbol == -116 or expression.symbol == -117
                                             -> if {
-                                                "  call void @sollang_runtime_eprint(ptr %v$(expressionIndex -> valueNameId(state))_interpolation_part$(functionInterpolationPartIndex!), i64 $functionInterpolationPartLength, i1 false)" -> println
-                                                "  call void @sollang_runtime_eprint_i32(i32 " -> print
+                                                "  call void @sollang_runtime_eprint($(context -> standardErrorRuntimePrefix)ptr %v$(expressionIndex -> valueNameId(state))_interpolation_part$(functionInterpolationPartIndex!), i64 $functionInterpolationPartLength, i1 false)" -> println
+                                                "  call void @sollang_runtime_eprint_i32($(context -> standardErrorRuntimePrefix)i32 " -> print
                                             } else {
                                                 "  call void @sollang_runtime_print(ptr %stdout, ptr %written, ptr %ok_state, ptr %v$(expressionIndex -> valueNameId(state))_interpolation_part$(functionInterpolationPartIndex!), i64 $functionInterpolationPartLength, i1 false)" -> println
                                                 "  call void @sollang_runtime_print_i32(ptr %stdout, ptr %written, ptr %ok_state, i32 " -> print
@@ -611,12 +621,12 @@ emitFunctionCalls expressionIndex: Int, functionIndex: Int, expressionStart: Int
                                 Int(functionInterpolationContentEnd - functionInterpolationSegmentStart!) => functionInterpolationSuffixLength
                                 "  %v$(expressionIndex -> valueNameId(state))_interpolation_suffix = getelementptr i8, ptr @sollang_str_$(runtimeArgumentIndex -> stringGlobalName(state)), i64 $functionInterpolationSuffixOffset" -> println
                                 expression.symbol == -116 or expression.symbol == -117
-                                    -> if { "  call void @sollang_runtime_eprint(ptr %v$(expressionIndex -> valueNameId(state))_interpolation_suffix, i64 $functionInterpolationSuffixLength, i1 " -> print } else {
+                                    -> if { "  call void @sollang_runtime_eprint($(context -> standardErrorRuntimePrefix)ptr %v$(expressionIndex -> valueNameId(state))_interpolation_suffix, i64 $functionInterpolationSuffixLength, i1 " -> print } else {
                                         "  call void @sollang_runtime_print(ptr %stdout, ptr %written, ptr %ok_state, ptr %v$(expressionIndex -> valueNameId(state))_interpolation_suffix, i64 $functionInterpolationSuffixLength, i1 " -> print
                                     }
                             } else {
                                 expression.symbol == -116 or expression.symbol == -117
-                                    -> if { "  call void @sollang_runtime_eprint(ptr @sollang_str_$(runtimeArgumentIndex -> stringGlobalName(state)), i64 $runtimeArgumentLength, i1 " -> print } else {
+                                    -> if { "  call void @sollang_runtime_eprint($(context -> standardErrorRuntimePrefix)ptr @sollang_str_$(runtimeArgumentIndex -> stringGlobalName(state)), i64 $runtimeArgumentLength, i1 " -> print } else {
                                         "  call void @sollang_runtime_print(ptr %stdout, ptr %written, ptr %ok_state, ptr @sollang_str_$(runtimeArgumentIndex -> stringGlobalName(state)), i64 $runtimeArgumentLength, i1 " -> print
                                     }
                             }
@@ -639,7 +649,7 @@ emitFunctionCalls expressionIndex: Int, functionIndex: Int, expressionStart: Int
                                     }
                                     ", 1" -> println
                                     expression.symbol == -116 or expression.symbol == -117
-                                        -> if { "  call void @sollang_runtime_eprint(ptr %v$(expressionIndex -> valueNameId(state))_runtime_ptr, i64 %v$(expressionIndex -> valueNameId(state))_runtime_len, i1 " -> print } else {
+                                        -> if { "  call void @sollang_runtime_eprint($(context -> standardErrorRuntimePrefix)ptr %v$(expressionIndex -> valueNameId(state))_runtime_ptr, i64 %v$(expressionIndex -> valueNameId(state))_runtime_len, i1 " -> print } else {
                                             "  call void @sollang_runtime_print(ptr %stdout, ptr %written, ptr %ok_state, ptr %v$(expressionIndex -> valueNameId(state))_runtime_ptr, i64 %v$(expressionIndex -> valueNameId(state))_runtime_len, i1 " -> print
                                         }
                                 } else {
@@ -652,7 +662,7 @@ emitFunctionCalls expressionIndex: Int, functionIndex: Int, expressionStart: Int
                                     runtimeArgumentWidth! -> integerConsoleWidth(runtimeArgument -> integerNodeSigned(context, state)) => runtimePrintWidth
                                     runtimeArgument.typeSymbol == 23 -> if {
                                         expression.symbol == -116 or expression.symbol == -117
-                                            -> if { "  call void @sollang_runtime_eprint_i1(i1 " -> print } else { "  call void @sollang_runtime_print_i1(ptr %stdout, ptr %written, ptr %ok_state, i1 " -> print }
+                                            -> if { "  call void @sollang_runtime_eprint_i1($(context -> standardErrorRuntimePrefix)i1 " -> print } else { "  call void @sollang_runtime_print_i1(ptr %stdout, ptr %written, ptr %ok_state, i1 " -> print }
                                     } else {
                                         runtimeArgumentWidth! > 0 and runtimeArgumentWidth! < runtimePrintWidth and runtimeArgument.kind != 3
                                             -> if {
@@ -665,10 +675,10 @@ emitFunctionCalls expressionIndex: Int, functionIndex: Int, expressionStart: Int
                                             }
                                         runtimePrintWidth == 64 -> if {
                                             expression.symbol == -116 or expression.symbol == -117
-                                                -> if { "  call void @sollang_runtime_eprint_i64(i64 " -> print } else { "  call void @sollang_runtime_print_i64(ptr %stdout, ptr %written, ptr %ok_state, i64 " -> print }
+                                                -> if { "  call void @sollang_runtime_eprint_i64($(context -> standardErrorRuntimePrefix)i64 " -> print } else { "  call void @sollang_runtime_print_i64(ptr %stdout, ptr %written, ptr %ok_state, i64 " -> print }
                                         } else {
                                             expression.symbol == -116 or expression.symbol == -117
-                                                -> if { "  call void @sollang_runtime_eprint_i32(i32 " -> print } else { "  call void @sollang_runtime_print_i32(ptr %stdout, ptr %written, ptr %ok_state, i32 " -> print }
+                                                -> if { "  call void @sollang_runtime_eprint_i32($(context -> standardErrorRuntimePrefix)i32 " -> print } else { "  call void @sollang_runtime_print_i32(ptr %stdout, ptr %written, ptr %ok_state, i32 " -> print }
                                         }
                                     }
                                     runtimeArgument.kind == 3 -> if {

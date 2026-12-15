@@ -303,6 +303,14 @@ foreach ($case in $regressionCases) {
         $verifyArguments += @("--expected-stderr", (Join-Path $repoRoot $case[5]))
     }
     Invoke-BrowserTool $nodePath $verifyArguments "browser program execution $($case[0])"
+    if ($case[1] -ceq "browser-stage2-standard-error.ll") {
+        # eprint("first"), eprintln("second") and its LF are separate writes.
+        foreach ($statuses in @("2,-1,1", "0,1,1", "1,0,1", "1,1,0", "0,0,0")) {
+            $expectedExit = if ($statuses.Split(',') -contains "0") { 1 } else { 0 }
+            $statusArguments = $verifyArguments + @("--eprint-statuses=$statuses", "--expected-exit=$expectedExit")
+            Invoke-BrowserTool $nodePath $statusArguments "browser standard error statuses $statuses"
+        }
+    }
 }
 
 if (-not $focusedMode) {

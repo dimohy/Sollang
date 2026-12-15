@@ -918,10 +918,13 @@ Notes:
   implementation.
   `wasm32-browser` compiles a WebAssembly object and links it with `wasm-ld`,
   exporting `sollang_start`, `sollang_alloc`, and memory without a native entry
-  point. The `sollang_browser_write(ptr, len)` host import returns a nonzero
-  success flag, including for zero-length writes, and zero on failure. The
-  runtime publishes the requested byte length only on success, rejects lengths
-  above `2147483647` before the import, and preserves any prior output failure.
+  point. The `sollang_browser_write(ptr, len)` and
+  `sollang_browser_eprint(ptr, len)` host imports return a nonzero success
+  flag, including for zero-length writes, and zero on failure. The runtime
+  publishes the requested byte length only on success and rejects lengths
+  above `2147483647` before the import. A failed write to either stream,
+  including the line feed of `eprintln`, makes `sollang_start` return 1 on
+  normal completion. Subsequent successful writes preserve that failure.
   All targets use common checked preparation and target-keyed
   semantic and codegen cache admission. A target-specific linker does not
   replace source, interface, type, diagnostic, or cache validation.

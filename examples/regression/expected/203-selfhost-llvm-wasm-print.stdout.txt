@@ -122,20 +122,36 @@ empty:
   ret i32 0
 }
 declare i32 @sollang_browser_eprint(ptr, i32)
-define internal void @sollang_runtime_eprint(ptr %data, i64 %len, i1 %newline) {
+define internal i1 @sollang_runtime_write_stderr(ptr %data, i64 %len) {
 entry:
+  %too_large = icmp ugt i64 %len, 2147483647
+  br i1 %too_large, label %fail, label %write
+write:
   %len32 = trunc i64 %len to i32
-  %written = call i32 @sollang_browser_eprint(ptr %data, i32 %len32)
+  %status = call i32 @sollang_browser_eprint(ptr %data, i32 %len32)
+  %ok = icmp ne i32 %status, 0
+  ret i1 %ok
+fail:
+  ret i1 false
+}
+define internal void @sollang_runtime_eprint(ptr %ok_state, ptr %data, i64 %len, i1 %newline) {
+entry:
+  %data_ok = call i1 @sollang_runtime_write_stderr(ptr %data, i64 %len)
   br i1 %newline, label %write_newline, label %done
 write_newline:
-  %newline_written = call i32 @sollang_browser_eprint(ptr @sollang_runtime_newline, i32 1)
+  %newline_ok = call i1 @sollang_runtime_write_stderr(ptr @sollang_runtime_newline, i64 1)
+  %combined = and i1 %data_ok, %newline_ok
   br label %done
 done:
+  %ok = phi i1 [ %data_ok, %entry ], [ %combined, %write_newline ]
+  %previous = load i1, ptr %ok_state, align 1
+  %next = and i1 %previous, %ok
+  store i1 %next, ptr %ok_state, align 1
   ret void
 }
-define internal void @sollang_runtime_eprintln(ptr %data, i64 %len) {
+define internal void @sollang_runtime_eprintln(ptr %ok_state, ptr %data, i64 %len) {
 entry:
-  call void @sollang_runtime_eprint(ptr %data, i64 %len, i1 true)
+  call void @sollang_runtime_eprint(ptr %ok_state, ptr %data, i64 %len, i1 true)
   ret void
 }
 define internal i64 @sollang_format_u64(ptr %dest, i64 %value) #0 {
@@ -1583,14 +1599,14 @@ define internal void @sollang_fn_sys_runtime_eprint(ptr %stdin, ptr %stdout, ptr
 entry:
   %data = extractvalue %sollang.text %arg, 0
   %length = extractvalue %sollang.text %arg, 1
-  call void @sollang_runtime_eprint(ptr %data, i64 %length, i1 false)
+  call void @sollang_runtime_eprint(ptr %ok_state, ptr %data, i64 %length, i1 false)
   ret void
 }
 define internal void @sollang_fn_sys_runtime_eprintln(ptr %stdin, ptr %stdout, ptr %written, ptr %read, ptr %ok_state, %sollang.text %arg) {
 entry:
   %data = extractvalue %sollang.text %arg, 0
   %length = extractvalue %sollang.text %arg, 1
-  call void @sollang_runtime_eprintln(ptr %data, i64 %length)
+  call void @sollang_runtime_eprintln(ptr %ok_state, ptr %data, i64 %length)
   ret void
 }
 define internal i32 @sollang_fn_sys_runtime_readInt(ptr %stdin, ptr %stdout, ptr %written, ptr %read, ptr %ok_state, %sollang.text %arg) {
