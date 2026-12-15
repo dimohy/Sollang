@@ -279,10 +279,10 @@ resolveUserBlockResultTypes prepared: ref semanticContext.SemanticSnapshot, type
     changed!
 }
 
-public continuationFlags package: ref analysis.PackageAnalysis -> [Bool; ~] {
+seedContinuationFlags package: ref analysis.PackageAnalysis, pending: mut [Int; ~], sourceByAst: mut [Int; ~] -> [Bool; ~] {
     [Bool; ~] => reaches!
-    [Int; ~] => pending!
-    [Int; ~] => sourceByAst!
+    reaches! -> reserve(package.nodes -> len)
+    sourceByAst -> reserve(package.nodes -> len)
     0 => sourceIndex!
     sourceIndex! < (package.ranges -> len) -> while {
         package.ranges[sourceIndex!] => range
@@ -291,25 +291,27 @@ public continuationFlags package: ref analysis.PackageAnalysis -> [Bool; ~] {
             package.nodes[range.astStart + astIndex!] => node
             node.kind != 47 => mayReach
             reaches! -> push(mayReach)
-            sourceByAst! -> push(sourceIndex!)
-            not mayReach -> if { pending! -> push(range.astStart + astIndex!) }
+            sourceByAst -> push(sourceIndex!)
+            not mayReach -> if { pending -> push(range.astStart + astIndex!) }
             astIndex! + 1 => astIndex!
         }
         sourceIndex! + 1 => sourceIndex!
     }
-    (pending! -> len) == 0 -> if { reaches! -> return }
-    # C# visits owned statements and arms directly. The work queue changes
-    # continuation facts, while these source-ordered AST edges stay immutable.
-    package -> indexContextualRecords => children
+    reaches!
+}
+
+# C# visits owned statements and arms directly. The work queue changes
+# continuation facts, while these source-ordered AST edges stay immutable.
+propagateContinuationFlags package: ref analysis.PackageAnalysis, children: ref ContextualRecordIndex, pending: mut [Int; ~], sourceByAst: ref [Int; ~], reaches: mut [Bool; ~] -> Unit {
     0 => nextPending!
-    nextPending! < (pending! -> len) -> while {
-        pending![nextPending!] => childGlobalAst
-        sourceByAst![childGlobalAst] => source
+    nextPending! < (pending -> len) -> while {
+        pending[nextPending!] => childGlobalAst
+        sourceByAst[childGlobalAst] => source
         package.ranges[source] => range
         package.nodes[childGlobalAst].parent => parentAst
         parentAst >= 0 -> if {
             range.astStart + parentAst => parentGlobalAst
-            reaches![parentGlobalAst] -> if {
+            reaches[parentGlobalAst] -> if {
                 package.nodes[parentGlobalAst] => parent
                 true => parentMayReach!
                 parent.kind == 42 -> if {
@@ -321,7 +323,7 @@ public continuationFlags package: ref analysis.PackageAnalysis -> [Bool; ~] {
                         branch.kind == 43
                             -> if {
                                 branchCount! + 1 => branchCount!
-                                reaches![branchGlobal!] -> if { true => parentMayReach! }
+                                reaches[branchGlobal!] -> if { true => parentMayReach! }
                             }
                         children.nextChild[branchGlobal!] => branchGlobal!
                     }
@@ -336,7 +338,7 @@ public continuationFlags package: ref analysis.PackageAnalysis -> [Bool; ~] {
                         arm.kind == 58 or arm.kind == 43
                             -> if {
                                 armCount! + 1 => armCount!
-                                reaches![armGlobal!] -> if { true => parentMayReach! }
+                                reaches[armGlobal!] -> if { true => parentMayReach! }
                             }
                         children.nextChild[armGlobal!] => armGlobal!
                     }
@@ -346,19 +348,36 @@ public continuationFlags package: ref analysis.PackageAnalysis -> [Bool; ~] {
                     -> if {
                         children.firstChild[parentGlobalAst] => siblingGlobal!
                         siblingGlobal! >= 0 -> while {
-                            not reaches![siblingGlobal!]
+                            not reaches[siblingGlobal!]
                                 -> if { false => parentMayReach! }
                             children.nextChild[siblingGlobal!] => siblingGlobal!
                         }
                     }
                 not parentMayReach! -> if {
-                    false => reaches![parentGlobalAst]
-                    pending! -> push(parentGlobalAst)
+                    false => reaches[parentGlobalAst]
+                    pending -> push(parentGlobalAst)
                 }
             }
         }
         nextPending! + 1 => nextPending!
     }
+}
+
+public continuationFlags package: ref analysis.PackageAnalysis -> [Bool; ~] {
+    [Int; ~] => pending!
+    [Int; ~] => sourceByAst!
+    package -> seedContinuationFlags(pending!, sourceByAst!) => reaches!
+    (pending! -> len) == 0 -> if { reaches! -> return }
+    package -> indexContextualRecords => children
+    package -> propagateContinuationFlags(children, pending!, sourceByAst!, reaches!)
+    reaches!
+}
+
+continuationFlagsIndexed package: ref analysis.PackageAnalysis, children: ref ContextualRecordIndex -> [Bool; ~] {
+    [Int; ~] => pending!
+    [Int; ~] => sourceByAst!
+    package -> seedContinuationFlags(pending!, sourceByAst!) => reaches!
+    package -> propagateContinuationFlags(children, pending!, sourceByAst!, reaches!)
     reaches!
 }
 
@@ -1241,7 +1260,43 @@ indexStreamSources prepared: ref semanticContext.SemanticSnapshot -> [StreamSour
     sources!
 }
 
-resolvePaths prepared: semanticContext.SemanticSnapshot, mutableOwners: ref [Int; ~], userBlockResultRoots: ref [Int; ~], types: mut [typeIds.SemanticType; ~], references: ref [typeIds.TypeReference; ~], sourceReferences: ref TypeReferenceIndex, referenceIndexByTypeAst: ref [Int; ~], argumentBindings: ref [semanticContext.CallArgumentBinding; ~], fields: mut [typeIds.NominalField; ~], expressions: mut [ExpressionTypeId; ~], expressionIndexByAst: mut [Int; ~], flowTargetTokenByAst: [Int], productSources: [Int], productAsts: [Int], productIndex: mut ProductExpressionIndex, arrayIndex: mut lateArrayTypes.LiteralIndex, arithmeticOperands: ref [ArithmeticOperand; ~], streamRoleTypeBySymbol: mut [Int; ~], patternBindingTypeBySymbol: mut [Int; ~], expectedContextByAst: mut [Int; ~], callbackArgumentIndex: ref CallArgumentBindingIndex, contextualRecords: ref ContextualRecordIndex, declaredReturns: ref [Int; ~] -> Unit {
+seedRecordArguments prepared: ref semanticContext.SemanticSnapshot, types: ref [typeIds.SemanticType; ~], references: ref [typeIds.TypeReference; ~], referenceIndexByTypeAst: ref [Int; ~], argumentBindings: ref [semanticContext.CallArgumentBinding; ~], contextualRecords: ref ContextualRecordIndex, expectedContextByAst: mut [Int; ~] -> Unit {
+    # A concrete nominal parameter owns an unqualified record argument's
+    # field labels before ordinary name lookup and IR lowering run.
+    argumentBindings -> each binding {
+        binding.sourceModule >= 0 and binding.sourceModule < (prepared.package.ranges -> len)
+            and binding.targetSourceModule >= 0 and binding.targetSourceModule < (prepared.package.ranges -> len)
+            -> if {
+                prepared.package.ranges[binding.sourceModule] => argumentRange
+                binding.argumentAst >= 0 and binding.argumentAst < argumentRange.astCount
+                    -> if {
+                        argumentRange.astStart + binding.argumentAst => argumentGlobal
+                        prepared.package.nodes[argumentGlobal].kind == 38
+                            and expectedContextByAst[argumentGlobal] < 0
+                            -> if {
+                                false => explicitlyTyped!
+                                contextualRecords.firstChild[argumentGlobal] => argumentChild!
+                                argumentChild! >= 0 -> while {
+                                    prepared.package.nodes[argumentChild!].kind == 12
+                                        or prepared.package.nodes[argumentChild!].kind == 16
+                                        -> if { true => explicitlyTyped! }
+                                    contextualRecords.nextChild[argumentChild!] => argumentChild!
+                                }
+                                not explicitlyTyped! -> if {
+                                    prepared.package -> typeIds.functionParameterTypeId(references, referenceIndexByTypeAst, binding.targetSourceModule, binding.parameterSymbol) => expectedRecord
+                                    prepared.package -> nominalStructType(types, expectedRecord)
+                                        -> if {
+                                            not types[expectedRecord].containsParameter
+                                                -> if { expectedRecord => expectedContextByAst[argumentGlobal] }
+                                        }
+                                }
+                            }
+                    }
+            }
+    }
+}
+
+resolvePaths prepared: semanticContext.SemanticSnapshot, mutableOwners: ref [Int; ~], userBlockResultRoots: ref [Int; ~], types: mut [typeIds.SemanticType; ~], references: ref [typeIds.TypeReference; ~], sourceReferences: ref TypeReferenceIndex, referenceIndexByTypeAst: ref [Int; ~], argumentBindings: ref [semanticContext.CallArgumentBinding; ~], fields: mut [typeIds.NominalField; ~], expressions: mut [ExpressionTypeId; ~], expressionIndexByAst: mut [Int; ~], flowTargetTokenByAst: [Int], productSources: [Int], productAsts: [Int], productIndex: mut ProductExpressionIndex, arrayIndex: mut lateArrayTypes.LiteralIndex, arithmeticOperands: ref [ArithmeticOperand; ~], streamRoleTypeBySymbol: mut [Int; ~], patternBindingTypeBySymbol: mut [Int; ~], expectedContextByAst: mut [Int; ~], callbackArgumentIndex: ref CallArgumentBindingIndex, contextualRecords: ref ContextualRecordIndex, declaredReturns: ref [Int; ~], resolvedCallByAst: ref [Bool; ~] -> Unit {
     prepared.package -> indexResolvedNameReferences => nameReferences
     prepared -> indexStreamSources => streamSources
     prepared.package -> semanticContext.indexBindingValueAsts => bindingValues
@@ -1546,39 +1601,7 @@ resolvePaths prepared: semanticContext.SemanticSnapshot, mutableOwners: ref [Int
     prepared.package -> semanticContext.indexFlowSourcesByAst => flowSourceByAst
     prepared -> indexArenaFlows(flowTargetTokenByAst, flowSourceByAst) => arenaFlows
     prepared -> indexContainerTransforms(flowSourceByAst) => containerTransforms
-    # A concrete nominal parameter owns an unqualified record argument's
-    # field labels before ordinary name lookup and IR lowering run.
-    argumentBindings -> each binding {
-        binding.sourceModule >= 0 and binding.sourceModule < (prepared.package.ranges -> len)
-            and binding.targetSourceModule >= 0 and binding.targetSourceModule < (prepared.package.ranges -> len)
-            -> if {
-                prepared.package.ranges[binding.sourceModule] => argumentRange
-                binding.argumentAst >= 0 and binding.argumentAst < argumentRange.astCount
-                    -> if {
-                        argumentRange.astStart + binding.argumentAst => argumentGlobal
-                        prepared.package.nodes[argumentGlobal].kind == 38
-                            and expectedContextByAst[argumentGlobal] < 0
-                            -> if {
-                                false => explicitlyTyped!
-                                contextualRecords.firstChild[argumentGlobal] => argumentChild!
-                                argumentChild! >= 0 -> while {
-                                    prepared.package.nodes[argumentChild!].kind == 12
-                                        or prepared.package.nodes[argumentChild!].kind == 16
-                                        -> if { true => explicitlyTyped! }
-                                    contextualRecords.nextChild[argumentChild!] => argumentChild!
-                                }
-                                not explicitlyTyped! -> if {
-                                    prepared.package -> typeIds.functionParameterTypeId(references, referenceIndexByTypeAst, binding.targetSourceModule, binding.parameterSymbol) => expectedRecord
-                                    prepared.package -> nominalStructType(types, expectedRecord)
-                                        -> if {
-                                            not types[expectedRecord].containsParameter
-                                                -> if { expectedRecord => expectedContextByAst[argumentGlobal] }
-                                        }
-                                }
-                            }
-                    }
-            }
-    }
+    seedRecordArguments(prepared, types, references, referenceIndexByTypeAst, argumentBindings, contextualRecords, expectedContextByAst)
     [Int; ~] => firstUserBlockArgumentByAst!
     firstUserBlockArgumentByAst! -> reserve(prepared.package.nodes -> len)
     prepared.package.nodes -> each node { firstUserBlockArgumentByAst! -> push(-1) }
@@ -1591,7 +1614,7 @@ resolvePaths prepared: semanticContext.SemanticSnapshot, mutableOwners: ref [Int
         bindingIndex! + 1 => bindingIndex!
     }
 
-    prepared.package -> continuationFlags => continuationByAst
+    prepared.package -> continuationFlagsIndexed(contextualRecords) => continuationByAst
     prepared -> indexInferredFunctionBodyValues => inferredFunctionBodyValues
     [Int; ~] => inferredReturnFirstByFunction!
     [Int; ~] => inferredReturnLastByFunction!
@@ -3535,8 +3558,17 @@ resolvePaths prepared: semanticContext.SemanticSnapshot, mutableOwners: ref [Int
                     }
                 lateDictionaryIndexSource! + 1 => lateDictionaryIndexSource!
             }
+        # Imported calls refine their wrappers and Result payloads only after
+        # paths settle. Resume with the same syntax and append-only indexes.
+        not pathChanged! -> if {
+            resolveQualifiedValueWrapperTypes(prepared, types, expressions, expressionIndexByAst, resolvedCallByAst) => wrapperChanged
+            resolveResultPropagationPayloadTypes(prepared, types, expressions, expressionIndexByAst, contextualRecords) => payloadChanged
+            wrapperChanged or payloadChanged -> if {
+                seedRecordArguments(prepared, types, references, referenceIndexByTypeAst, argumentBindings, contextualRecords, expectedContextByAst)
+                true => pathChanged!
+            }
+        }
     }
-
 }
 
 # Extend owner links in original field order. Member lookup admits only

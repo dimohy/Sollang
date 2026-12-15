@@ -2131,21 +2131,22 @@ resolveContextCoreWithCallArgumentBindings prepared: semanticContext.SemanticSna
         }
 
     prepared.package -> indexTypeReferences(references!) => sourceReferences
-    resolveInitialExpressionTypes(prepared, types!, references!, sourceReferences, expressions!, expressionIndexByAst!, referenceIndexByTypeAst!, blockAndFlowArgumentBindings, controlOwnerByAst!, sourceTextModule, sourceTextSymbol, seeds.ownerBySource, callbackArgumentIndex)
+    prepared.package -> indexContextualRecords => numericContextIndex
+    resolveInitialExpressionTypes(prepared, types!, references!, sourceReferences, expressions!, expressionIndexByAst!, referenceIndexByTypeAst!, blockAndFlowArgumentBindings, controlOwnerByAst!, sourceTextModule, sourceTextSymbol, seeds.ownerBySource, callbackArgumentIndex, numericContextIndex)
     resolveContextualDictionaryStructValues(prepared, types!, expressions!, expressionIndexByAst!)
     # Register literal backing storage with the declared element contract.
     # Readonly array returns keep their own extent and independent values.
     # Child order and declared return types belong to this snapshot. Only
     # inferred values and their enclosing contexts change across path rounds.
-    prepared.package -> indexContextualRecords => numericContextIndex
     prepared.package -> indexedNumericReturnContexts(types!, references!, numericContextIndex.firstChild, numericContextIndex.nextChild) => declaredReturns
     resolveDeclaredNumericReturnLiterals(prepared, types!, declaredReturns, expressions!, expressionIndexByAst!) => initialReturnLiteralsChanged
     resolveCompositeLiteralTypes(prepared, types!, expressions!, expressionIndexByAst!)
     prepared.package -> newProductExpressionIndex((productAsts! -> len) > 0) => productIndex!
     resolveStructuralProductTypes(prepared, types!, fields!, expressions!, expressionIndexByAst!, productSources!, productAsts!, productIndex!, numericContextIndex) => initialProductTypesChanged
     resolveFlowCallTypes(prepared, types!, references!, expressions!, expressionIndexByAst!, referenceIndexByTypeAst!, blockAndFlowArgumentBindings, seeds.ownerBySource, numericContextIndex) => flowTargetTokenByAst
-    resolveQualifiedValueWrapperTypes(prepared, types!, expressions!, expressionIndexByAst!, externalResults) => initialWrapperChanged
-    resolveResultPropagationPayloadTypes(prepared, types!, expressions!, expressionIndexByAst!) => initialPropagationChanged
+    prepared -> indexResolvedValueCalls(externalResults) => resolvedCallByAst
+    resolveQualifiedValueWrapperTypes(prepared, types!, expressions!, expressionIndexByAst!, resolvedCallByAst) => initialWrapperChanged
+    resolveResultPropagationPayloadTypes(prepared, types!, expressions!, expressionIndexByAst!, numericContextIndex) => initialPropagationChanged
     resolveFileMemberTypes(prepared, types!, expressions!, expressionIndexByAst!, flowTargetTokenByAst)
     # Syntax fixes the terminal expression, even as later rounds refine its type.
     prepared.package -> indexUserBlockResultRoots => userBlockResultRoots
@@ -2164,19 +2165,7 @@ resolveContextCoreWithCallArgumentBindings prepared: semanticContext.SemanticSna
     # Path retries can refine types, but declaration identity depends only on the package.
     prepared.package -> semanticContext.indexMutableBindingOwners => mutableBindingOwners
     prepared -> lateArrayTypes.indexLiterals(numericContextIndex.firstChild, numericContextIndex.nextChild) => arrayIndex!
-    resolvePaths(prepared, mutableBindingOwners, userBlockResultRoots, types!, references!, sourceReferences, referenceIndexByTypeAst!, blockAndFlowArgumentBindings, fields!, expressions!, expressionIndexByAst!, flowTargetTokenByAst, productSources!, productAsts!, productIndex!, arrayIndex!, arithmeticOperands, streamRoleTypeBySymbol!, patternBindingTypeBySymbol!, expectedContextByAst!, callbackArgumentIndex, numericContextIndex, declaredReturns)
-
-    # Imported calls become typed during path resolution. Commit their Result
-    # payloads before inferred bindings, members and arithmetic consume them.
-    true => propagationPathsChanged!
-    propagationPathsChanged! -> while {
-        resolveQualifiedValueWrapperTypes(prepared, types!, expressions!, expressionIndexByAst!, externalResults) => wrapperChanged
-        resolveResultPropagationPayloadTypes(prepared, types!, expressions!, expressionIndexByAst!) => payloadChanged
-        wrapperChanged or payloadChanged => propagationPathsChanged!
-        propagationPathsChanged! -> if {
-            resolvePaths(prepared, mutableBindingOwners, userBlockResultRoots, types!, references!, sourceReferences, referenceIndexByTypeAst!, blockAndFlowArgumentBindings, fields!, expressions!, expressionIndexByAst!, flowTargetTokenByAst, productSources!, productAsts!, productIndex!, arrayIndex!, arithmeticOperands, streamRoleTypeBySymbol!, patternBindingTypeBySymbol!, expectedContextByAst!, callbackArgumentIndex, numericContextIndex, declaredReturns)
-        }
-    }
+    resolvePaths(prepared, mutableBindingOwners, userBlockResultRoots, types!, references!, sourceReferences, referenceIndexByTypeAst!, blockAndFlowArgumentBindings, fields!, expressions!, expressionIndexByAst!, flowTargetTokenByAst, productSources!, productAsts!, productIndex!, arrayIndex!, arithmeticOperands, streamRoleTypeBySymbol!, patternBindingTypeBySymbol!, expectedContextByAst!, callbackArgumentIndex, numericContextIndex, declaredReturns, resolvedCallByAst)
 
     resolveFileScalarArgumentTypes(prepared, types!, references!, expressions!, expressionIndexByAst!, referenceIndexByTypeAst!, flowTargetTokenByAst, numericContextIndex)
     resolveArrayPushArgumentTypes(prepared, types!, expressions!, expressionIndexByAst!, numericContextIndex)
@@ -3412,7 +3401,7 @@ completeArrayBackingFacts prepared: ref semanticContext.SemanticSnapshot, resolv
     prepared.package -> indexContextualRecords => context
     [Int; ~] => expectedByAst!
     prepared.package.nodes -> each _ { expectedByAst! -> push(-1) }
-    prepared.package -> declaredNumericReturnContextByAst(resolved.types, resolved.references) => returns
+    prepared.package -> indexedNumericReturnContexts(resolved.types, resolved.references, context.firstChild, context.nextChild) => returns
     prepared.package.ranges -> each range {
         0 => astNode!
         astNode! < range.astCount -> while {
@@ -3433,7 +3422,7 @@ completeArrayBackingFacts prepared: ref semanticContext.SemanticSnapshot, resolv
                 }
             argumentIndex! + 1 => argumentIndex!
         }
-    prepared -> registerArrayBackingFacts(resolved.types, resolved.expressions, expressionByAst!) => facts
+    prepared -> registerArrayBackingFacts(resolved.types, resolved.expressions, expressionByAst!, context) => facts
     facts => resolved.arrayBackingFacts
 }
 
