@@ -9,10 +9,29 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 CONTRACT = ROOT / "scripts/contracts/interpolation-semantic-parity.json"
+DOCUMENTS = frozenset(("docs/SPEC.md", "docs/AI_SLG_BEST_PRACTICES.md"))
 
 
 def sha(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest().upper()
+
+
+def source_identity(relative: str, managed: dict, paired: dict) -> dict:
+    """Pin documentation independently. Both runs must cover every compiler or fixture source."""
+    path = (ROOT / relative).resolve()
+    if not path.is_relative_to(ROOT) or not path.is_file() or path.relative_to(ROOT).as_posix() != relative:
+        raise ValueError(f"CURRENT_SOURCE_PATH_INVALID:{relative}")
+    document = relative in DOCUMENTS
+    if not document and path.suffix not in (".cs", ".slg"):
+        raise ValueError(f"CURRENT_SOURCE_KIND_INVALID:{relative}")
+    digest = sha(path)
+    key = str(path)
+    for role, inputs in (("managed", managed), ("paired", paired)):
+        if document and key not in inputs:
+            continue
+        if inputs.get(key) != digest:
+            raise ValueError(f"CURRENT_SOURCE_NOT_BOUND_TO_PAIR:{relative}:{role}")
+    return {"path": relative, "sha256": digest, "kind": "document" if document else "paired-source"}
 
 
 def validate_sources(paths: list[str] | tuple[str, ...], *, contract_path: Path = CONTRACT) -> None:
@@ -50,16 +69,9 @@ def validate_sources(paths: list[str] | tuple[str, ...], *, contract_path: Path 
     assert set(entries) == set(proof['historicalDriftPaths'])
     assert set(paths).issubset(entries)
     for relative, entry in entries.items():
-        source = (ROOT / relative).resolve()
-        assert source.is_relative_to(ROOT)
-        digest = sha(source)
-        assert digest == entry["sha256"], relative
-        if entry["kind"] == "paired-source":
-            key = str(source)
-            assert source.suffix in ('.slg', '.cs')
-            assert pair_input_hashes[key] == managed_input_hashes[key] == digest, relative
-        else:
-            assert entry["kind"] == "document" and relative in ('docs/SPEC.md', 'docs/AI_SLG_BEST_PRACTICES.md'), relative
+        current = source_identity(relative, managed_input_hashes, pair_input_hashes)
+        if any(entry.get(key) != value for key, value in current.items()):
+            raise ValueError(f"CURRENT_SOURCE_IDENTITY_MISMATCH:{relative}")
 
 
 def validate_suite_pair(proof: dict, fixture: dict) -> tuple[dict, dict]:

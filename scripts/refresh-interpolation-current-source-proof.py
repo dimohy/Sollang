@@ -1,12 +1,12 @@
 """Freeze changed interpolation source hashes against a completed current pair."""
 
 import argparse
-import hashlib
 import json
 from pathlib import Path
 from datetime import datetime, timezone
 
 from context_suite_evidence import suite_required_inputs, validate_focused_suite
+from interpolation_current_source import sha, source_identity
 
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -28,10 +28,6 @@ SOURCES = (
     "examples/regression/1290-selfhost-provisional-unit-match-invariant.slg",
 )
 EXTRA_SOURCES = ("syntax/generated/sollang_grammar.slg",)
-
-
-def sha(path: Path) -> str:
-    return hashlib.sha256(path.read_bytes()).hexdigest().upper()
 
 
 def refresh_focused(args) -> None:
@@ -57,23 +53,13 @@ def refresh_focused(args) -> None:
         ROOT, references, paths["build"].parent / "compiler.exe",
         suite_required_inputs(ROOT, fixture["currentSourceHashes"],
                               fixture["currentManifestHashes"]))
-    records = {role: json.loads(path.read_text(encoding="utf-8-sig"))
-               for role, path in paths.items()}
+    inputs = {role: json.loads(paths[role].read_text(encoding="utf-8-sig"))["inputHashes"]
+              for role in ("managed", "paired")}
     drift = baseline["historicalDriftPaths"]
-    if (not drift or len(drift) != len(set(drift))
+    if (not drift or len(drift) != len(set(drift)) or len(drift) != len(baseline["sources"])
             or {row["path"] for row in baseline["sources"]} != set(drift)):
         raise ValueError("CURRENT_SOURCE_HISTORICAL_DRIFT_INVALID")
-    rows = []
-    for relative in drift:
-        path = (ROOT / relative).resolve()
-        if not path.is_relative_to(ROOT) or not path.is_file():
-            raise ValueError("CURRENT_SOURCE_PATH_INVALID")
-        digest = sha(path)
-        for role in ("managed", "paired"):
-            if records[role]["inputHashes"].get(str(path)) != digest:
-                raise ValueError(f"CURRENT_SOURCE_NOT_BOUND_TO_PAIR:{relative}:{role}")
-        rows.append({"path": relative, "sha256": digest,
-                     "kind": "document" if relative.startswith("docs/") else "paired-source"})
+    rows = [source_identity(relative, inputs["managed"], inputs["paired"]) for relative in drift]
     output = (ROOT / args.output).resolve()
     if not output.is_relative_to(ROOT) or output.exists():
         raise ValueError("source proof output must be a new repository file")
@@ -118,16 +104,8 @@ def main() -> None:
             or fixture_proof["status"] != "passed"
             or str(pair_path) not in fixture_proof["suitePairedProofs"]):
         raise ValueError("current interpolation source proof requires the completed suite pair")
-    rows = []
-    for relative in (*SOURCES, *EXTRA_SOURCES):
-        path = (ROOT / relative).resolve()
-        digest = sha(path)
-        kind = "document" if relative.startswith("docs/") else "paired-source"
-        if kind == "paired-source":
-            key = str(path)
-            if pair["inputHashesStart"].get(key) != digest or pair["inputHashesEnd"].get(key) != digest:
-                raise ValueError(f"source not bound to exact pair input: {relative}")
-        rows.append({"path": relative, "sha256": digest, "kind": kind})
+    rows = [source_identity(relative, pair["inputHashesStart"], pair["inputHashesEnd"])
+            for relative in (*SOURCES, *EXTRA_SOURCES)]
     output = (ROOT / args.output).resolve()
     if not output.is_relative_to(ROOT.resolve()) or output.exists():
         raise ValueError("source proof output must be a new repository file")
