@@ -194,6 +194,44 @@ if (($realClosureAllocation.Items.Fixture -join ",") -cne
 }
 Assert-DynamicScheduleBudget -Allocation $realClosureAllocation -Jobs 5
 
+# Multiple large WSL builds used to exhaust their whole-case budget before
+# any program ran. Split the work without changing the native compiler route.
+$mixed = @('1443-selfhost-generic-method-call-type-isolation',
+    '487-selfhost-borrowed-container-return-analysis',
+    '1094-io-memory-reader-writer', '1379-selfhost-nested-control-implicit-return')
+$linux = @(Get-NativeExactBatchWaves -Fixture $mixed -Jobs 8 -Platform linux)
+if ($linux.Count -ne 2 -or $linux[0].Allocation.Parallelism -ne 1 -or
+    $linux[1].Allocation.Parallelism -ne 2 -or
+    ($linux[0].Allocation.Items.CompilerWorkerJobs -join ',') -cne '8,8' -or
+    @($linux | Where-Object DirectWindowsLlvm).Count -or
+    @($linux[0].Allocation.Items | Where-Object CostClass -ne 'heavy').Count -or
+    @($linux[1].Allocation.Items | Where-Object CostClass -ne 'regular').Count -or
+    (($linux.Allocation.Items.Fixture | Sort-Object) -join ',') -cne (($mixed | Sort-Object) -join ',')) {
+    throw 'Linux heavy fixtures must run in isolation; keep all ordinary programs in the native batch.'
+}
+foreach ($wave in $linux) { Assert-DynamicScheduleBudget -Allocation $wave.Allocation -Jobs 8 }
+$bridge = @(Get-NativeExactBatchWaves -Fixture $mixed -Jobs 8 -Platform windows -UseWindowsLinkBridge)
+$plain = @(Get-NativeExactBatchWaves -Fixture $mixed -Jobs 8 -Platform windows)
+if ($bridge.Count -ne 2 -or -not $bridge[0].DirectWindowsLlvm -or $bridge[1].DirectWindowsLlvm -or
+    $bridge[0].Allocation.Parallelism -ne 1 -or $plain.Count -ne 1 -or $plain[0].DirectWindowsLlvm -or
+    $plain[0].Allocation.Items.Count -ne $mixed.Count) {
+    throw 'Windows native and direct LLVM routes changed.'
+}
+foreach ($selection in @($mixed[0..1], $mixed[2..3])) {
+    $only = @(Get-NativeExactBatchWaves -Fixture $selection -Jobs 1 -Platform linux)
+    if ($only.Count -ne 1 -or $only[0].Allocation.Items.Count -ne 2 -or $only[0].Allocation.Parallelism -ne 1) {
+        throw 'A single-class Linux batch lost fixtures or emitted an empty wave.'
+    }
+}
+$rejected = $false
+try {
+    Get-NativeExactBatchWaves -Fixture $mixed -Jobs 8 -Platform linux -UseWindowsLinkBridge | Out-Null
+} catch {
+    $rejected = $_.Exception.Message -ceq 'Direct Windows LLVM requires a Windows batch.'
+}
+if (-not $rejected) { throw 'An incompatible Linux link route was accepted.' }
+Write-Host "[native exact batch allocation] PASS isolated Linux builds, ordinary jobs, and both Windows routes."
+
 $missingCostRejected = $false
 try {
     Get-NativeExactBatchAllocation -Fixture @("a", "b") -Jobs 2 -EstimatedCostByFixture @{ a = 1 } | Out-Null
