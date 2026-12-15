@@ -7,7 +7,7 @@ $tokens = $null
 $parseErrors = $null
 $tree = [Management.Automation.Language.Parser]::ParseFile($verifier, [ref]$tokens, [ref]$parseErrors)
 if ($parseErrors.Count -ne 0) { throw 'Static assertion verifier has syntax errors' }
-$names = @('Register-StaticAssertionFailure', 'Assert-Contains', 'Assert-NotContains', 'Assert-Matches', 'Assert-NotMatches', 'Assert-MatchCount')
+$names = @('Register-StaticAssertionFailure', 'Assert-Contains', 'Assert-NotContains', 'Assert-Matches', 'Assert-NotMatches', 'Assert-MatchCount', 'Assert-NativeExactTimeoutRouting')
 $functions = @($tree.FindAll({ param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -in $names }, $false))
 if ($functions.Count -ne $names.Count) { throw 'Static assertion helper inventory differs' }
 . ([scriptblock]::Create(($functions.Extent.Text -join "`n")))
@@ -203,7 +203,7 @@ $budgetDescriptions = @('native exact fixture measured timeout default', 'native
     'native exact batch forwards shared input identity')
 $budgetAssertions = @($tree.FindAll({ param($node)
     $node -is [Management.Automation.Language.CommandAst] -and
-    $node.GetCommandName() -in @('Assert-Contains','Assert-Matches','Assert-MatchCount') -and
+    $node.GetCommandName() -in @('Assert-Contains','Assert-Matches','Assert-NativeExactTimeoutRouting') -and
     $node.CommandElements[-1] -is [Management.Automation.Language.StringConstantExpressionAst] -and
     $node.CommandElements[-1].Value -cin $budgetDescriptions
 }, $true))
@@ -218,7 +218,23 @@ function Invoke-BudgetAssertions([string]$Fixture, [string]$Batch) {
 }
 Invoke-BudgetAssertions $originalFixture $originalBatch
 $completed++
+$remaining = '-TimeoutMilliseconds (Get-NativeExactRemainingCaseMilliseconds)'
+$addedCall = "`nInvoke-VerificationProcessCapture -FilePath 'tool' $remaining"
+Invoke-BudgetAssertions ($originalFixture + $addedCall) $originalBatch
+$completed++
+$first = $originalFixture.IndexOf($remaining, [StringComparison]::Ordinal)
+if ($first -lt 0) { throw 'Missing timeout argument in fixture' }
+$missing = $originalFixture.Remove($first, $remaining.Length)
+$extra = "`nInvoke-VerificationProcessCapture -FilePath 'tool'"
 $budgetMutations = @(
+    @{Fixture=$missing + "`n# $remaining";Batch=$originalBatch;Expected='native exact fixture timeout routing'},
+    @{Fixture=$originalFixture + $extra;Batch=$originalBatch;Expected='native exact fixture timeout routing'},
+    @{Fixture=$originalFixture + "$addedCall $remaining";Batch=$originalBatch;Expected='native exact fixture timeout routing'},
+    @{Fixture=$originalFixture + "`nStart-Process tool";Batch=$originalBatch;Expected='native exact fixture timeout routing'},
+    @{Fixture=$originalFixture + "`n& `$compilerPath build";Batch=$originalBatch;Expected='native exact fixture timeout routing'},
+    @{Fixture=$originalFixture + "`nwsl.exe --exec tool";Batch=$originalBatch;Expected='native exact fixture timeout routing'},
+    @{Fixture=$originalFixture + "`nif (";Batch=$originalBatch;Expected='native exact fixture timeout routing'},
+    @{Fixture=$originalFixture.Replace('Invoke-SelfhostWindowsLlvmLink', 'Invoke-UnboundedLink');Batch=$originalBatch;Expected='native exact fixture timeout routing'},
     @{Fixture=$originalFixture.Replace('180000','3600000');Batch=$originalBatch;Expected='native exact fixture measured timeout default'},
     @{Fixture=$originalFixture.Replace('-TimeoutMilliseconds (Get-NativeExactRemainingCaseMilliseconds)', '-TimeoutMilliseconds $TimeoutMilliseconds');Batch=$originalBatch;Expected='native exact fixture timeout routing'},
     @{Fixture=$originalFixture;Batch=$originalBatch.Replace('180000','3600000');Expected='native exact batch measured timeout default'},
@@ -557,4 +573,4 @@ foreach($probe in $cryptoDispatchMutations){
     if(-not $rejected){throw ('Broken CPU crypto dispatch was not rejected: '+$probe.Expected)}
     $completed++
 }
-@{ status = 'passed'; completed = $completed; total = 126; defaultFailuresRejected = 5; collectedFailures = 5; fullModeRejected = $true; executionOrderControls = 4; declaredLayoutControls = 7; continuationControls = 4; lateArrayControls = 6; budgetControls = 7; cleanupControls = 8; ssaControls = 21; sharedHandleControls = 10; parallelArgumentControls = 9; wasmWriteControls = 8; captureAbiControls = 5; ownerCallControls = 11; cryptoDispatchControls = 10 } | ConvertTo-Json
+@{ status = 'passed'; completed = $completed; total = 135; defaultFailuresRejected = 5; collectedFailures = 5; fullModeRejected = $true; executionOrderControls = 4; declaredLayoutControls = 7; continuationControls = 4; lateArrayControls = 6; budgetControls = 16; cleanupControls = 8; ssaControls = 21; sharedHandleControls = 10; parallelArgumentControls = 9; wasmWriteControls = 8; captureAbiControls = 5; ownerCallControls = 11; cryptoDispatchControls = 10 } | ConvertTo-Json
