@@ -13,13 +13,13 @@ matches left: [UInt8], right: [UInt8] -> Bool {
 
 sourceBytes: -> [UInt8] => [97, 98, 99, 97, 98, 99]
 externalBytes: -> [UInt8] => [
-    31, 139, 8, 0, 0, 0, 0, 0, 0, 255,
-    1, 3, 0, 252, 255, 97, 98, 99,
-    194, 65, 36, 53, 3, 0, 0, 0]
+31, 139, 8, 0, 0, 0, 0, 0, 0, 255,
+1, 3, 0, 252, 255, 97, 98, 99,
+194, 65, 36, 53, 3, 0, 0, 0]
 huffmanBytes: -> [UInt8] => [
-    31, 139, 8, 0, 0, 0, 0, 0, 0, 255,
-    3, 0, 0, 0, 0,
-    0, 0, 0, 0, 0, 0, 0, 0]
+31, 139, 8, 0, 0, 0, 0, 0, 0, 255,
+3, 0, 0, 0, 0,
+0, 0, 0, 0, 0, 0, 0, 0]
 
 run: -> Result<Unit, gzip.Error> uses Console {
     gzip.Limits {
@@ -51,10 +51,14 @@ run: -> Result<Unit, gzip.Error> uses Console {
         Err(error) { "limit=$(error.offset)" -> println }
     }
 
+    # The empty member ends at byte 20 after CRC32 and ISIZE. Three bytes follow.
     huffmanBytes() => huffman
     codec -> decompress(huffman) -> when {
         Ok(_) { "block=unexpected" -> println }
-        Err(error) { "block=$(error.offset)" -> println }
+        Err(error) => error.kind -> when {
+            TrailingData { "block=$(error.offset)" -> println }
+            else { "block=wrong-kind" -> println }
+        }
     }
 
     source -> matches(restored) => roundtrip

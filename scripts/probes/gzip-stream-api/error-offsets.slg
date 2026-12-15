@@ -58,7 +58,125 @@ truncatedOffset: -> Bool {
     }
 }
 
+# RFC 1952 members with FEXTRA, FNAME, FCOMMENT and a verified FHCRC.
+# Each stored block has a different header and payload checksum.
+headerMember: -> [UInt8] => [
+31, 139, 8, 30, 0, 0, 0, 0, 0, 255, 6, 0, 83, 76, 2,
+0, 9, 0, 97, 0, 111, 107, 0, 101, 60, 1, 3, 0, 252, 255,
+65, 66, 67, 72, 3, 131, 163, 3, 0, 0, 0]
+
+nextMember: -> [UInt8] => [
+31, 139, 8, 30, 0, 0, 0, 0, 0, 255, 6, 0, 83, 76, 2,
+0, 9, 0, 102, 105, 108, 101, 0, 111, 107, 0, 167, 169, 1, 2,
+0, 253, 255, 68, 69, 225, 45, 122, 211, 2, 0, 0, 0]
+
+truncated error: gzip.Error, size: Int -> Bool {
+    error.kind -> when {
+        TruncatedInput { error.offset == UIntSize(size) }
+        else { false }
+    }
+}
+
+rejectsPrefix codec: gzip.Codec, prefix: [UInt8] -> Result<Bool, gzip.Error> {
+    prefix -> len => size
+    codec -> planDecompress(prefix) -> when {
+        Ok(_) { false }
+        Err(error) { error -> truncated(size) }
+    } => plan
+    codec -> decompress(prefix) -> when {
+        Ok(_) { false }
+        Err(error) { error -> truncated(size) }
+    } => single
+    codec -> decompressMembers(prefix, 2) -> when {
+        Ok(_) { false }
+        Err(error) { error -> truncated(size) }
+    } => members
+    codec -> decoder(gzip.DecoderLimits { maxInputBytes: 128, maxMembers: 2 })? => decoder!
+    decoder! -> write(prefix)? => accepted
+    [UInt8(250); ~] => output!
+    decoder! -> finish(output!) -> when {
+        Ok(_) { false }
+        Err(error) { error -> truncated(size) }
+    } => streaming
+    Result<Bool, gzip.Error>.Ok(plan and single and members and streaming and accepted == size
+        and (output! -> len) == 1 and output![0] == 250)
+}
+
+headerError error: gzip.Error, offset: Int -> Bool {
+    error.kind -> when {
+        InvalidHeaderChecksum { error.offset == UIntSize(offset) }
+        else { false }
+    }
+}
+
+headerChecks codec: gzip.Codec -> Result<Unit, gzip.Error> uses Console {
+    headerMember() => first
+    [UInt8; ~] => bytes!
+    0 => rejected!
+    first -> each byte {
+        codec -> rejectsPrefix(bytes!)? => valid
+        valid -> if { rejected! + 1 => rejected! }
+        bytes! -> push(byte)
+    }
+    codec -> decompress(first)? => single
+    nextMember() -> each byte { bytes! -> push(byte) }
+    codec -> decompressMembers(bytes!, 2)? => both
+    codec -> decoder(gzip.DecoderLimits { maxInputBytes: 128, maxMembers: 2 })? => reader!
+    bytes! -> each byte {
+        [byte] => chunk
+        reader! -> write(chunk)? => accepted
+    }
+    [UInt8; ~] => decoded!
+    reader! -> finish(decoded!)? => written
+    written == 5 and (single -> len) == 3 and (both -> len) == 5
+        and single[0] == 65 and single[2] == 67 => exact!
+    0 => index!
+    index! < 5 and exact! -> while {
+        both[index!] == decoded![index!] and Int(decoded![index!]) == 65 + index! => exact!
+        index! + 1 => index!
+    }
+    codec -> decompress(bytes!) -> when {
+        Ok(_) { false }
+        Err(error) => error.kind -> when {
+            TrailingData { error.offset == UIntSize(first -> len) }
+            else { false }
+        }
+    } => trailing
+    (first -> len) + 26 => checksum
+    (first -> len) + 18 => name
+    90 => bytes![name]
+    codec -> decompressMembers(bytes!, 2) -> when {
+        Ok(_) { false }
+        Err(error) { error -> headerError(checksum) }
+    } => corrupt
+    codec -> decoder(gzip.DecoderLimits { maxInputBytes: 128, maxMembers: 2 })? => broken!
+    broken! -> write(bytes!)? => consumed
+    [UInt8(250); ~] => output!
+    broken! -> finish(output!) -> when {
+        Ok(_) { false }
+        Err(error) { error -> headerError(checksum) }
+    } => failed
+    failed and (output! -> len) == 1 and output![0] == 250 => atomic
+    "headers=$(exact!),$(rejected!),$trailing,$corrupt,$atomic" -> println
+    Result<Unit, gzip.Error>.Ok
+}
+
+rawBoundary codec: gzip.Codec -> Bool {
+    [UInt8(3), 0, 0] => padded
+    [UInt8(250); ~] => output!
+    codec -> decompressDeflateInto(padded, 0, output!) -> when {
+        Ok(_) { false }
+        Err(error) => error.kind -> when {
+            TrailingData { error.offset == 2 and (output! -> len) == 1 and output![0] == 250 }
+            else { false }
+        }
+    }
+}
+
 run: -> Result<Unit, gzip.Error> uses Console {
+    gzip.Limits { maxOutputBytes: 128, maxExpansionRatio: 64 } -> codec()? => codec
+    codec -> headerChecks?
+    "raw=$(codec -> rawBoundary)" -> println
     transactionalWrite()? => transactional
     "errors=$(invalidLimit()),$(plannedLimit()),$transactional,$(truncatedOffset())" -> println
     Result<Unit, gzip.Error>.Ok
