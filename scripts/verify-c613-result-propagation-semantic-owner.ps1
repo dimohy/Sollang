@@ -43,6 +43,39 @@ function Read-C613OwnedRecord([string]$CurrentRoot, [string]$Name) {
     $path = Resolve-C613OwnedPath $CurrentRoot $Name
     return [IO.File]::ReadAllText($path, [Text.Encoding]::UTF8) | ConvertFrom-Json
 }
+function Assert-C613SupervisedBuild($RootPath, $Build, $ProductPath, $Seed, $SeedDll) {
+    # The supervisor owns process completion. The canonical producer owns the seed identity.
+    $reference = $Build.originalCanonical
+    $path = Resolve-C613OwnedPath $RootPath $reference.path
+    $bytes = [IO.File]::ReadAllBytes($path)
+    $digest = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes))
+    if ($digest -cne $reference.sha256 -or $Build.inputHashes.PSObject.Properties[$path].Value -cne $digest) {
+        throw 'C613 canonical producer record changed'
+    }
+    $producer = [Text.Encoding]::UTF8.GetString($bytes) | ConvertFrom-Json
+    if ($Build.completed -ne 1 -or $Build.total -ne 1 -or $Build.exit -ne 0 -or
+        @($Build.processes).Count -ne 1 -or $Build.processes[0].exit -ne 0 -or
+        $Build.processes[0].shutdownConfirmed -ne $true -or $Build.managedSeed -ne $true -or
+        $Build.generatedOutputHashes.PSObject.Properties[$ProductPath].Value -cne $Build.compilerSha256 -or
+        $producer.status -cne 'passed' -or $producer.inputsStable -ne $true -or $producer.managedSeed -ne $true -or
+        $producer.compilerSha256 -cne $Build.compilerSha256 -or
+        $producer.inputFingerprint -cne $producer.finalInputFingerprint -or
+        @($producer.inputHashesStart.PSObject.Properties).Count -ne @($producer.inputHashesEnd.PSObject.Properties).Count -or
+        $producer.seedCompilerSha256 -cne (Get-FileHash -LiteralPath $Seed).Hash -or
+        $producer.inputHashesStart.PSObject.Properties[$Seed].Value -cne $producer.seedCompilerSha256 -or
+        $producer.inputHashesStart.PSObject.Properties[$SeedDll].Value -cne (Get-FileHash -LiteralPath $SeedDll).Hash) {
+        throw 'C613 supervised build or managed seed identity differs'
+    }
+    foreach ($step in 'semanticPreflight', 'build', 'llvmAs', 'v004', 'parallelCallbacks') {
+        if ($producer.steps.$step -ne 0 -or $Build.steps.$step -ne 0) { throw "C613 producer step failed: $step" }
+    }
+    foreach ($pin in $producer.inputHashesStart.PSObject.Properties) {
+        if ($producer.inputHashesEnd.PSObject.Properties[$pin.Name].Value -cne $pin.Value -or
+            $Build.inputHashes.PSObject.Properties[$pin.Name].Value -cne $pin.Value) {
+            throw "C613 canonical producer input differs: $($pin.Name)"
+        }
+    }
+}
 function Assert-C613CurrentOriginalControls([string]$CurrentRoot, $Owner, $Paired) {
     $requiredSources = @(
         'selfhost/semantic/interpolation_inference.slg',
@@ -73,7 +106,10 @@ function Assert-C613CurrentOriginalControls([string]$CurrentRoot, $Owner, $Paire
     $managedHash = (Get-FileHash -LiteralPath $managedCompiler -Algorithm SHA256).Hash
     $managedDllHash = (Get-FileHash -LiteralPath $managedDll -Algorithm SHA256).Hash
     $seedMatches = $false
-    if ($null -ne $birth.PSObject.Properties['seedCompilerSha256']) {
+    if ($null -ne $birth.PSObject.Properties['originalCanonical']) {
+        Assert-C613SupervisedBuild $CurrentRoot $birth $compilerPath $managedCompiler $managedDll
+        $seedMatches = $true
+    } elseif ($null -ne $birth.PSObject.Properties['seedCompilerSha256']) {
         $seedMatches = $birth.seedCompilerSha256 -ceq $managedHash
     } elseif ($birth.phaseMode -ceq 'explicit-separated-emission-and-production-link') {
         $manifest = Join-Path $CurrentRoot 'tests/Sollang.ExampleTests/Fixtures/selfhost-sollangc-driver.sources.txt'
@@ -258,7 +294,11 @@ if (-not $managed.Contains('private BoundType InferTryExpression(', [StringCompa
     -not $context.Contains('public interpolationResultPropagationByNode:', [StringComparison]::Ordinal) -or
     -not $diagnostics.Contains('context.interpolationResultPropagationByNode[interpolationIndex!].status > 0', [StringComparison]::Ordinal) -or
     -not $emitter.Contains('decision.operandTypeId => resultTypeId', [StringComparison]::Ordinal) -or
-    -not $interpolation.Contains('(loweredKind! == 3 or loweredKind! == 11)', [StringComparison]::Ordinal) -or
+    -not $interpolation.Contains('fragmentNode.kind == 41 -> if { 7 => loweredKind! }', [StringComparison]::Ordinal) -or
+    -not $interpolation.Contains('fragmentNode.kind == 82 -> if { 11 => loweredKind! }', [StringComparison]::Ordinal) -or
+    $interpolation -cnotmatch ('\(loweredKind! == 3 or loweredKind! == 7 or loweredKind! == 11\)\s+' +
+        'and fragmentNode\.payloadToken >= 0\s+and fragmentNode\.payloadToken < \(fragmentTokens -> len\)\s+' +
+        '-> if \{\s+fragmentStart! \+ fragmentTokens\[fragmentNode\.payloadToken\]\.span\.start => loweredDiagnosticStart!') -or
     $diagnostics.Contains('C613_PROBE', [StringComparison]::Ordinal)) {
     throw 'C613 Result propagation semantic ownership, source structure, or positive proof failed'
 }
