@@ -150,9 +150,9 @@ internal sealed partial class LinuxLlvmRuntimePlatform(TargetArchitecture archit
 
     public override void EmitEventPrimitives(StringBuilder functions)
     {
-        functions.Append(NativeRuntimePolicy.MouseLinuxWorkerFunctions());
-        functions.Append("\n\n");
-        functions.AppendLine(NativeRuntimePolicy.MouseLinuxLifecycleFunctions());
+        functions.AppendLine(NativeRuntimePolicy.MouseSubscriptionFunctions());
+        functions.AppendLine(NativeRuntimePolicy.MouseQueueFunctions());
+        functions.AppendLine(NativeRuntimePolicy.MouseLinuxWorkerFunctions());
     }
 
     public override void EmitAsyncPrimitives(StringBuilder functions)

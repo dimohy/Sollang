@@ -540,6 +540,8 @@ internal sealed partial class WindowsLlvmRuntimePlatform : LlvmRuntimePlatform
 
     public override void EmitEventPrimitives(StringBuilder functions)
     {
+        functions.AppendLine(NativeRuntimePolicy.MouseSubscriptionFunctions());
+        functions.AppendLine(NativeRuntimePolicy.MouseQueueFunctions());
         functions.AppendLine(NativeRuntimePolicy.MouseWindowsFunctions());
     }
 

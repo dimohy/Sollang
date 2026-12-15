@@ -58,7 +58,57 @@ declare void @llvm.trap()
 '''
 
 
+def subscription_module(module, platform, closed, retirement):
+    """Use actual per-subscriber queues and lifecycle, replacing only the host."""
+    windows = platform == 'windows'
+    names = ['lock', 'pause', 'attach', 'detach', 'start', 'stop', 'cancel',
+             'enqueue', 'publish', 'open_event', 'close_event', 'wait', 'signal',
+             'event_stream_create', 'event_next_raw', 'event_stream_drop']
+    if not windows:
+        names.append('restore')
+    bodies = {name: function(module, 'sollang_mouse_' + name) for name in names}
+    if retirement:
+        # Inject cancellation precisely as the callback retires its borrow.
+        edge = '  ret i1 ' + ('false' if closed else 'true')
+        if bodies['event_next_raw'].splitlines().count(edge) != 1:
+            raise ValueError('RETIREMENT_BOUNDARY_NOT_UNIQUE')
+        bodies['event_next_raw'] = bodies['event_next_raw'].replace(
+            edge, '  call void @sollang_mouse_event_stream_drop(ptr %context, i1 false)\n' + edge)
+    for exported in ['event_stream_create', 'event_stream_drop', 'event_next_raw', 'publish']:
+        bodies[exported] = bodies[exported].replace('define internal ', 'define ', 1)
+    state = re.findall(r'^(?:@sollang_mouse_\w+|%sollang\.mouse_subscription) = .*$', module, re.M)
+    hosts = (['GetStdHandle', 'GetConsoleMode', 'SetConsoleMode', 'SetEvent', 'Sleep',
+              'CloseHandle', 'CreateThread', 'CreateEventA', 'WaitForSingleObject', 'CancelSynchronousIo']
+             if windows else ['isatty', 'tcgetattr', 'tcsetattr', 'pthread_create', 'pthread_join',
+                              'write', 'read', 'poll', 'eventfd', 'close'])
+    declarations = ['declare ptr @sollang_alloc(i64)', 'declare void @sollang_free(ptr)',
+                    'declare void @llvm.trap()']
+    if not windows:
+        declarations.append('declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1 immarg)')
+    for host in hosts:
+        decl = re.findall(r'^declare [^\n]*@' + host + r'\([^\n]*$', module, re.M)
+        if len(decl) != 1:
+            raise ValueError('MOUSE_HOST_DECLARATION_REQUIRED: ' + host)
+        declarations.append(decl[0].replace('dllimport ', ''))
+    worker = ('define internal i32 @sollang_mouse_event_worker(ptr %input) { ret i32 0 }' if windows
+              else 'define internal ptr @sollang_linux_mouse_worker(ptr %context) { ret ptr null }')
+    ir = '\n'.join([*state, *declarations, worker, *bodies.values()])
+    # Keep the mock names distinct from CRT symbols on the test host.
+    return re.sub(r'@(' + '|'.join(hosts) + r')\(', r'@mock_\1(', ir)
+
+
+def subscription_flags(name, shim):
+    windows = name.startswith('windows-')
+    closed = '-closed-' in name
+    retirement = name.endswith('-cancel-at-return')
+    return [str(shim), *(['-DMOUSE_WINDOWS'] if windows else []),
+            '-DINPUT_CLOSED=' + str(int(closed)), '-DRETIRE_AT_RETURN=' + str(int(retirement)),
+            '-DREVERSE_DROP=' + str(int(closed != retirement))]
+
+
 def mouse_module(module, platform, closed, retirement):
+    if '@sollang_mouse_attach(' in module:
+        return subscription_module(module, platform, closed, retirement)
     next_body = function(module, 'sollang_mouse_event_next_raw')
     drop_body = function(module, 'sollang_mouse_event_stream_drop')
     two_phase = ', i1 ' in drop_body.splitlines()[0]
@@ -357,12 +407,15 @@ def main():
         if proof['generatedOutputHashes'].get(str(path)) != sha(path):
             raise ValueError('PUBLIC_MODULE_HASH_MISMATCH: ' + str(path))
     clang = repo / '.tools/llvm-22.1.8/bin/clang.exe'
-    inputs = [args.proof.resolve(), *modules.values(), Path(__file__).resolve(), clang]
+    shim = repo / 'tests/native-interop/mouse_subscription_lifecycle.c'
+    inputs = [args.proof.resolve(), *modules.values(), Path(__file__).resolve(), clang, shim]
     pins = {str(path): sha(path) for path in inputs}
     # Construct every case before any process starts: unsupported emitted shapes
     # fail before compilation or runtime cost.
-    cases = lifecycle_cases({platform: path.read_text(encoding='utf-8-sig')
-                             for platform, path in modules.items()})
+    contents = {platform: path.read_text(encoding='utf-8-sig') for platform, path in modules.items()}
+    if args.expect == 'pass' and any('@sollang_mouse_attach(' not in body for body in contents.values()):
+        raise ValueError('SHARED_MOUSE_SUBSCRIPTIONS_REQUIRED')
+    cases = lifecycle_cases(contents)
     initialize_output(repo, args.output, reusable_directories=args.reusable_directory)
     args.output.mkdir(exist_ok=False)
     result = dict(schemaVersion=1, status='running', inputHashes=pins, completed=0, total=len(cases), cases=[],
@@ -374,7 +427,9 @@ def main():
             source = args.output / (name + '.ll')
             source.write_text(llvm, encoding='utf-8', newline='\n')
             exe = args.output / (name + '.exe')
-            linked = execution.run([str(clang), '-Werror', '-Wno-override-module', str(source), '-O1', '-o', str(exe)], args.output / (name + '-link'), timeout=30)
+            extra = subscription_flags(name, shim) if '@sollang_mouse_attach(' in llvm else []
+            linked = execution.run([str(clang), '-Werror', '-Wno-override-module', str(source),
+                                    *extra, '-O1', '-o', str(exe)], args.output / (name + '-link'), timeout=30)
             row = dict(id=name, buildExit=linked.returncode)
             result['cases'].append(row)
             if linked.returncode != 0 or linked.stderr.strip():

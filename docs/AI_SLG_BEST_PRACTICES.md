@@ -1885,6 +1885,10 @@ return its affine producer through the normal function ABI; retain its move
 input and structured cancellation rather than imposing a `main`-only rule.
 Declare `uses Console` on a function that subscribes to the source, matching
 the intrinsic's declared effect requirement.
+When joining mouse streams, use one device reader and a separate bounded
+queue per subscription. One mouse event can initialize both inputs of
+`latest`. Cancelling one subscription must leave the others running. Join the
+reader and restore the original terminal mode when the last subscription ends.
 Browser targets require a host event-loop capability
 rather than a synchronous native fallback.
 
