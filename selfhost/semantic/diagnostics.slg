@@ -1177,10 +1177,99 @@ firstArrayLiteralOperandDiagnostic prepared: ref semanticContext.SemanticSnapsho
     selected!
 }
 
+# Keep source-order ties and make the full name comparison authoritative.
+# Contextual roles can carry a token whose spelling differs from their name.
+struct BindingNameIndex {
+    first: [Int; ~]
+    next: [Int; ~]
+}
+
+bindingNameBucket name: Text, count: Int -> Int {
+    UInt64(0) => hash!
+    UIntSize(0) => index!
+    index! < (name -> len) -> while {
+        (hash! * 257 + UInt64(name -> byte(index!))) % 4294967291 => hash!
+        index! + 1 => index!
+    }
+    Int(hash! % UInt64(count))
+}
+
+indexBindingNames package: ref analysis.PackageAnalysis, sourceModule: Int -> BindingNameIndex {
+    package.ranges[sourceModule] => range
+    [Int; ~] => first!
+    [Int; ~] => next!
+    first! -> reserve(range.symbolCount + 1)
+    next! -> reserve(range.symbolCount)
+    first! -> push(-1)
+    0 => index!
+    index! < range.symbolCount -> while {
+        first! -> push(-1)
+        next! -> push(-1)
+        index! + 1 => index!
+    }
+    # Prepending in reverse keeps the original declaration order, including
+    # multiple symbols introduced by the same pattern.
+    index! > 0 -> while {
+        index! - 1 => index!
+        package.symbols[range.symbolStart + index!] => candidate
+        candidate.kind == 35 or candidate.kind == 9 or candidate.kind == 61
+            -> if {
+                candidate -> symbols.contextualName => role
+                candidate.kind == 35 or candidate.flags % 2 == 0 or (role -> len) > 0
+                    -> if {
+                        0 => bucket!
+                        (role -> len) > 0 -> if {
+                            role -> bindingNameBucket(first! -> len) => bucket!
+                        } else {
+                            package.tokens[range.tokenStart + candidate.nameToken].span => span
+                            package.sources[sourceModule] -> slice(span.start, span.length) -> bindingNameBucket(first! -> len) => bucket!
+                        }
+                        first![bucket!] => next![index!]
+                        index! => first![bucket!]
+                    }
+            }
+    }
+    BindingNameIndex { first: first!, next: next! }
+}
+
+previousBinding package: ref analysis.PackageAnalysis, sourceModule: Int, names: ref BindingNameIndex, bindingAst: Int, bindingSymbol: Int, name: Text -> Int {
+    package.ranges[sourceModule] => range
+    package.nodes[range.astStart + bindingAst] => binding
+    -1 => previous!
+    name -> bindingNameBucket(names.first -> len) => bucket
+    names.first[bucket] => index!
+    index! >= 0 -> while {
+        package.symbols[range.symbolStart + index!] => candidate
+        index! != bindingSymbol and package.nodes[range.astStart + candidate.astNode].start < binding.start
+            -> if {
+                candidate -> symbols.contextualName => role
+                name == role => matches!
+                (role -> len) == 0 -> if {
+                    package.tokens[range.tokenStart + candidate.nameToken].span => span
+                    (package.sources[sourceModule] -> slice(span.start, span.length)) == name => matches!
+                }
+                matches! and (candidate.kind == 35 or not (package -> declarationAncestor(sourceModule, candidate.astNode, bindingAst)))
+                    -> if {
+                        package -> declarationScope(sourceModule, candidate.astNode) => scope!
+                        candidate.kind == 35 and candidate.parent >= 0
+                            -> if { package.symbols[range.symbolStart + candidate.parent].astNode => scope! }
+                        (package -> declarationAncestor(sourceModule, scope!, bindingAst))
+                            and (previous! < 0 or package.nodes[range.astStart + candidate.astNode].start >= package.nodes[range.astStart + package.symbols[range.symbolStart + previous!].astNode].start)
+                            -> if { index! => previous! }
+                    }
+            }
+        names.next[index!] => index!
+    }
+    previous!
+}
+
+
 public firstBindingDeclarationDiagnostic prepared: ref semanticContext.SemanticSnapshot, resolved: ref expressionTypeIds.ExpressionTypeIdSet, traits: ref [Int; ~], libraryCalls: ref [libraryImports.LibraryFunctionResolution; ~] -> BindingDeclarationDiagnostic {
     BindingDeclarationDiagnostic { code: 0, sourceModule: -1, bindingAst: -1, valueAst: -1, nameToken: -1, expectedTypeId: -1, actualTypeId: -1 } => selected!
     [Int; ~] => typeByAst!
     [Int; ~] => symbolByAst!
+    typeByAst! -> reserve(prepared.package.nodes -> len)
+    symbolByAst! -> reserve(prepared.package.nodes -> len)
     prepared.package.nodes -> each node {
         typeByAst! -> push(-1)
         symbolByAst! -> push(-1)
@@ -1198,6 +1287,7 @@ public firstBindingDeclarationDiagnostic prepared: ref semanticContext.SemanticS
     prepared.package -> expressionTypeIds.continuationFlags => signatureContinuationByAst
     prepared.package -> expressionTypeIds.indexContextualRecords => signatureChildren
     [Int; ~] => signatureExpressionIndexByAst!
+    signatureExpressionIndexByAst! -> reserve(prepared.package.nodes -> len)
     prepared.package.nodes -> each node { signatureExpressionIndexByAst! -> push(-1) }
     0 => signatureExpression!
     signatureExpression! < (resolved.expressions -> len)
@@ -1307,6 +1397,7 @@ public firstBindingDeclarationDiagnostic prepared: ref semanticContext.SemanticS
             }
     }
     prepared.package.ranges -> each range {
+        prepared.package -> indexBindingNames(range.sourceModule) => names
         0 => bindingAst!
         bindingAst! < range.astCount -> while {
             prepared.package.nodes[range.astStart + bindingAst!] => binding
@@ -1321,45 +1412,9 @@ public firstBindingDeclarationDiagnostic prepared: ref semanticContext.SemanticS
                         and (prepared.package -> diagnosticOriginBefore(range.sourceModule, bindingAst!, selected!.sourceModule, selected!.valueAst))
                         -> if { BindingDeclarationDiagnostic { code: 10, sourceModule: range.sourceModule, bindingAst: bindingAst!, valueAst: bindingAst!, nameToken: current.nameToken, expectedTypeId: -1, actualTypeId: -1 } => selected! }
                     -1 => previous!
-                    0 => candidateIndex!
-                    candidateIndex! < range.symbolCount -> while {
-                        prepared.package.symbols[range.symbolStart + candidateIndex!] => candidate
-                        (candidate.kind == 9 or candidate.kind == 61 or candidate.kind == 35)
-                            and candidateIndex! != bindingSymbol
-                            and prepared.package.nodes[range.astStart + candidate.astNode].start < binding.start
-                            and (candidate.kind == 35 or not (prepared.package -> declarationAncestor(range.sourceModule, candidate.astNode, bindingAst!)))
-                            -> if {
-                                prepared.package -> declarationScope(range.sourceModule, candidate.astNode) => candidateScope!
-                                candidate.kind == 35 and candidate.parent >= 0
-                                    -> if { prepared.package.symbols[range.symbolStart + candidate.parent].astNode => candidateScope! }
-                                prepared.package -> declarationAncestor(range.sourceModule, candidateScope!, bindingAst!)
-                                    -> if {
-                                        (candidate.kind == 9 or candidate.kind == 61) and candidate.flags % 2 == 1 => candidateMutable
-                                        current.flags % 2 == 1 => currentMutable
-                                        prepared.package.tokens[range.tokenStart + candidate.nameToken] => candidateName
-                                        ((candidateMutable and currentMutable) or (not candidateMutable and not currentMutable)) and candidateName.span.length == currentName.span.length => sameName!
-                                        UIntSize(0) => byteIndex!
-                                        sameName! and byteIndex! < currentName.span.length
-                                            -> while {
-                                                (prepared.package.sources[range.sourceModule] -> byte(currentName.span.start + byteIndex!)) != (prepared.package.sources[range.sourceModule] -> byte(candidateName.span.start + byteIndex!))
-                                                    -> if { false => sameName! }
-                                                byteIndex! + 1 => byteIndex!
-                                            }
-                                        candidate -> symbols.contextualName => contextualName
-                                        (contextualName -> len) > 0 -> if {
-                                            not currentMutable and (prepared.package.sources[range.sourceModule] -> slice(currentName.span.start, currentName.span.length)) == contextualName => sameName!
-                                        }
-                                        sameName! -> if {
-                                            previous! < 0 -> if { candidateIndex! => previous! } else {
-                                                prepared.package.nodes[range.astStart + candidate.astNode].start >= prepared.package.nodes[range.astStart + prepared.package.symbols[range.symbolStart + previous!].astNode].start
-                                                    -> if { candidateIndex! => previous! }
-                                            }
-                                        }
-                                    }
-                            }
-                        candidateIndex! + 1 => candidateIndex!
-                    }
-                    previous! >= 0 and current.flags % 2 == 0
+                    current.flags % 2 == 0
+                        -> if { prepared.package -> previousBinding(range.sourceModule, names, bindingAst!, bindingSymbol, declarationName) => previous! }
+                    previous! >= 0
                         and not (prepared -> declarationOwnerConsumed(resolved, traits, range.sourceModule, previous!, bindingAst!, typeByAst!))
                         and (prepared.package -> diagnosticOriginBefore(range.sourceModule, bindingAst!, selected!.sourceModule, selected!.valueAst))
                         -> if { BindingDeclarationDiagnostic { code: 1, sourceModule: range.sourceModule, bindingAst: bindingAst!, valueAst: bindingAst!, nameToken: current.nameToken, expectedTypeId: -1, actualTypeId: -1 } => selected! }
