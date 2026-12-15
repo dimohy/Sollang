@@ -114,8 +114,9 @@
 $ErrorActionPreference = "Stop"
 $repositoryRoot = Split-Path -Parent $PSScriptRoot
 $scratchRoot = Join-Path $repositoryRoot "artifacts\scratch"
-if ($Verification -notin @('Stage2','Stage3') -and -not [string]::IsNullOrWhiteSpace($CompilerLinkBridgeProof)) {
-    throw 'CompilerLinkBridgeProof is valid only for Windows Stage2 or Stage3'
+$usesWindowsLink = $Verification -in @('Stage2','Stage3','Incremental')
+if (-not $usesWindowsLink -and -not [string]::IsNullOrWhiteSpace($CompilerLinkBridgeProof)) {
+    throw 'CompilerLinkBridgeProof is valid only for Windows Stage2, Stage3 or Incremental'
 }
 if ($ManagedLinkCompiler -and $Verification -notin @('Stage2','Stage3')) {
     throw 'ManagedLinkCompiler is valid only for Windows Stage2 or Stage3'
@@ -167,7 +168,7 @@ if (($Verification -eq "ExpressionBatch") -ne (-not [string]::IsNullOrWhiteSpace
 if ($Verification -ne "ExpressionBatch" -and
     ($ExpressionBatchFixture.Count -gt 0 -or $ExpressionBatchManifest -ne "" -or
         $ExpressionBatchManifestSha256 -ne "" -or
-        ($ValidateInputsOnly -and $Verification -notin @("PortableMemoryIo", "PortableAsyncSocketCurrent", "SocketCompletionFocused", "C437CurrentSource", "AsyncObservabilityManagedMatrix", "ZipDeflateMethod8", "Quic1291And1297", "TypedBlockMutableBorrow", "BinaryChecksum", "GzipSelfhost", "AdditionalMoveOwnership", "GenericTypeContexts", "SelfhostDeferredTextStorage", "SelfhostC424NestedWholeOwner", "LinuxOwnershipStorage", "C341FinalSelfhost", "C394FinalCandidate", "Stage2", "Stage3")))) {
+        ($ValidateInputsOnly -and $Verification -notin @("PortableMemoryIo", "PortableAsyncSocketCurrent", "SocketCompletionFocused", "C437CurrentSource", "AsyncObservabilityManagedMatrix", "ZipDeflateMethod8", "Quic1291And1297", "TypedBlockMutableBorrow", "BinaryChecksum", "GzipSelfhost", "AdditionalMoveOwnership", "GenericTypeContexts", "SelfhostDeferredTextStorage", "SelfhostC424NestedWholeOwner", "LinuxOwnershipStorage", "C341FinalSelfhost", "C394FinalCandidate", "Stage2", "Stage3", "Incremental")))) {
     throw "Expression batch selection and input validation require Verification ExpressionBatch"
 }
 $portableMemoryIoInputsPresent = -not [string]::IsNullOrWhiteSpace($PortableMemoryIoCompiler) -or
@@ -962,7 +963,7 @@ if (-not $Supervisor -and -not $ValidateInputsOnly) {
     }
 }
 
-if ($Verification -in @('Stage2','Stage3')) {
+if ($usesWindowsLink) {
     if ([string]::IsNullOrWhiteSpace($CompilerLinkBridgeProof)) { throw 'CPU_AES_LINK_BRIDGE_PROOF_REQUIRED' }
     $CompilerLinkBridgeProof = [IO.Path]::GetFullPath($(if ([IO.Path]::IsPathRooted($CompilerLinkBridgeProof)) {
         $CompilerLinkBridgeProof
@@ -1032,7 +1033,7 @@ if (-not $Supervisor) {
         "-ProbeOutcome", $ProbeOutcome,
         "-IncrementalStage1Optimization", $IncrementalStage1Optimization
     )
-    if ($Verification -in @('Stage2','Stage3')) { $argumentList += @(Get-WindowsStageLinkArguments $CompilerLinkBridgeProof) }
+    if ($usesWindowsLink) { $argumentList += @(Get-WindowsStageLinkArguments $CompilerLinkBridgeProof) }
     if ($BrowserCandidateCompiler -ne "") {
         $argumentList += @(
             "-BrowserCandidateCompiler", (ConvertTo-ProcessArgument $BrowserCandidateCompiler),
@@ -1219,6 +1220,9 @@ if (-not $Supervisor) {
         observerPid = $PID
         survivesObserverDisconnect = $true
         selectedFixtures = $selectedFixtures
+        seedMode = $SeedMode
+        jobs = $Jobs
+        compilerLinkBridgeProof = $CompilerLinkBridgeProof
         incrementalFixture = $IncrementalFixture
         incrementalTarget = $IncrementalTarget
         incrementalStage1Optimization = $IncrementalStage1Optimization
@@ -1558,7 +1562,9 @@ try {
             }
         }
         "Incremental" {
+            $targetArguments += @(Get-WindowsStageLinkArguments $CompilerLinkBridgeProof)
             $targetArguments += @(
+                "-FixtureBuildJobs", $Jobs.ToString(),
                 "-Fixture", (ConvertTo-ProcessArgument $IncrementalFixture),
                 "-Target", $IncrementalTarget,
                 "-SeedMode", $SeedMode,
