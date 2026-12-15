@@ -1040,8 +1040,9 @@ initialQualifiedArrayElementType prepared: ref semanticContext.SemanticSnapshot,
 resolveInitialExpressionTypes prepared: ref semanticContext.SemanticSnapshot, types: mut [typeIds.SemanticType; ~], references: ref [typeIds.TypeReference; ~], sourceReferences: ref TypeReferenceIndex, expressions: mut [ExpressionTypeId; ~], expressionIndexByAst: mut [Int; ~], referenceIndexByTypeAst: ref [Int; ~], argumentBindings: ref [semanticContext.CallArgumentBinding; ~], controlOwnerByAst: ref [Bool; ~], sourceTextModule: Int, sourceTextSymbol: Int, seededOwners: ref [Bool; ~], callbackArgumentIndex: ref CallArgumentBindingIndex, syntaxChildren: ref ContextualRecordIndex -> Unit {
     prepared.package -> semanticContext.indexBindingValueAsts => bindingValueAsts
     prepared -> indexInitialQualifiedReferences => sourceQualified
-    # Expression slots keep their AST identity while their type/status may change.
-    # Index ancestry once, but read the current slot when resolving each binding.
+    # Only an expression spanning the initializer can supply a binding type.
+    # Index that fixed relation, but read the slot's current type and status.
+    [Int; ~] => initializerByBindingAst!
     [Int; ~] => inferredBindingHeads!
     [Int; ~] => inferredBindingExpressions!
     [Int; ~] => inferredBindingDistances!
@@ -2051,23 +2052,48 @@ resolveInitialExpressionTypes prepared: ref semanticContext.SemanticSnapshot, ty
                             prepared.package.tokens[sourceRange.tokenStart + valueSymbol.nameToken] => inferredBindingName
                             bindingValueAsts[sourceRange.symbolStart + resolvedName.symbol] => inferredInitializerAst
                             (inferredBindingHeads! -> len) == 0 -> if {
+                                prepared.package.nodes -> len => nodeCount
+                                inferredBindingHeads! -> reserve(nodeCount)
+                                initializerByBindingAst! -> reserve(nodeCount)
                                 prepared.package.nodes -> each node {
                                     inferredBindingHeads! -> push(-1)
+                                    initializerByBindingAst! -> push(-1)
+                                }
+                                prepared.package.ranges -> each bindingRange {
+                                    0 => localSymbol!
+                                    localSymbol! < bindingRange.symbolCount -> while {
+                                        bindingRange.symbolStart + localSymbol! => slot
+                                        bindingValueAsts[slot] => initializer
+                                        initializer >= 0 -> if {
+                                            prepared.package.symbols[slot] => binding
+                                            bindingRange.astStart + binding.astNode => bindingAst
+                                            binding.kind == 9 and binding.typeNode < 0 and prepared.package.nodes[bindingAst].kind != 48
+                                                -> if { initializer => initializerByBindingAst![bindingAst] }
+                                        }
+                                        localSymbol! + 1 => localSymbol!
+                                    }
                                 }
                             }
                             indexedBindingExpressions! < (expressions -> len)
                                 -> while {
                                     expressions[indexedBindingExpressions!] => indexedExpression
                                     prepared.package.ranges[indexedExpression.sourceModule] => indexedRange
-                                    prepared.package.nodes[indexedRange.astStart + indexedExpression.astNode].parent => indexedAncestor!
+                                    prepared.package.nodes[indexedRange.astStart + indexedExpression.astNode] => indexedNode
+                                    indexedNode.parent => indexedAncestor!
                                     1 => indexedDistance!
                                     indexedAncestor! >= 0 -> while {
                                         indexedRange.astStart + indexedAncestor! => indexedGlobalAncestor
-                                        inferredBindingExpressions! -> len => indexedCandidate
-                                        inferredBindingExpressions! -> push(indexedBindingExpressions!)
-                                        inferredBindingDistances! -> push(indexedDistance!)
-                                        inferredBindingNext! -> push(inferredBindingHeads![indexedGlobalAncestor])
-                                        indexedCandidate => inferredBindingHeads![indexedGlobalAncestor]
+                                        initializerByBindingAst![indexedGlobalAncestor] => initializer
+                                        initializer >= 0
+                                            and indexedNode.start == prepared.package.nodes[initializer].start
+                                            and indexedNode.length == prepared.package.nodes[initializer].length
+                                            -> if {
+                                                inferredBindingExpressions! -> len => indexedCandidate
+                                                inferredBindingExpressions! -> push(indexedBindingExpressions!)
+                                                inferredBindingDistances! -> push(indexedDistance!)
+                                                inferredBindingNext! -> push(inferredBindingHeads![indexedGlobalAncestor])
+                                                indexedCandidate => inferredBindingHeads![indexedGlobalAncestor]
+                                            }
                                         prepared.package.nodes[indexedGlobalAncestor].parent => indexedAncestor!
                                         indexedDistance! + 1 => indexedDistance!
                                     }
