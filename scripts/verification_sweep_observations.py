@@ -2,6 +2,7 @@
 from collections import Counter
 from pathlib import Path
 
+from verification_compiler_closure import verify_frozen_inputs
 from verification_observations import read, require
 
 
@@ -122,8 +123,7 @@ def verify_plan_inputs(reader, unit, plan, config):
             and Path(plan['driverQualification']) == directory / 'result.json'
             and required | {plan['driverQualification'], str(directory / 'compiler.exe')} <= protected.keys(),
             'SWEEP_REQUIRED_INPUTS')
-    require(all(reader.hashes.hash(path) == digest for path, digest in plan['inputHashes'].items()),
-            'SWEEP_PLAN_INPUTS')
+    verify_frozen_inputs(reader, unit, plan['inputHashes'])
 
 
 def verify_sweep(reader, ref, compilers):
