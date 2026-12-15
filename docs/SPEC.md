@@ -3252,12 +3252,14 @@ consumed compressed bytes are not retained or reparsed. The decoder accepts at
 most `maxMembers`, keeps unverified member output private, and `finish: move
 self` appends the verified aggregate only when every final block, CRC32, ISIZE,
 output limit, and expansion ratio is valid. Any failure leaves caller output
-unchanged. `decompressMembers` retains a complete-input bulk decoder while
-fixture 1214 requires semantic parity with the incremental path. A direct route
-through the byte-resumable decoder was rejected after the same-input runtime
-median regressed by 24.7%; future consolidation must use a measured shared core
-without that abstraction cost. Dynamic-Huffman writing, ZIP, and Brotli are
-separate follow-up gates.
+unchanged. `decompressMembers` uses a complete-input bulk decoder with the
+same member and checksum rules as the incremental decoder. The optional
+header checksum covers every header byte before the checksum itself, including
+the extra field, name and comment. It starts fresh for each member.
+`InvalidHeaderChecksum` points to the first checksum byte. `TruncatedInput`
+points one byte past the supplied input, even when the decoder reserves space
+for a trailer. For a single member, `TrailingData` points just past its eight-byte
+trailer. A raw DEFLATE stream has no trailer.
 
 `std.compress.zstd` is the pure Sollang RFC 8878 foundation. Its `Limits` value
 independently bounds encoded bytes, decoded bytes, frame window bytes, data

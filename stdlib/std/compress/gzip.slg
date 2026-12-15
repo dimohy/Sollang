@@ -532,9 +532,11 @@ powerOfTwo exponent: Int -> Int {
     value!
 }
 
+# The bounded DEFLATE region can end before a reserved GZIP trailer.
+# Truncation always reports the end of the supplied input.
 readBit input: [UInt8], end: Int, cursor: mut BitCursor -> Result<Int, Error> {
     cursor.byteOffset < end -> unless {
-        errorInt(errors.Kind.TruncatedInput, UIntSize(cursor.byteOffset)) -> return
+        errorInt(errors.Kind.TruncatedInput, UIntSize(input -> len)) -> return
     }
     Int(input[cursor.byteOffset]) / (cursor.bitOffset -> powerOfTwo) % 2 => bit
     cursor.bitOffset + 1 => cursor.bitOffset
@@ -932,7 +934,7 @@ inflatePayload input: [UInt8], start: Int, end: Int, maxOutputBytes: Int, emit: 
         blockType == 0 -> if {
             cursor! -> alignByte
             cursor!.byteOffset + 4 <= end -> unless {
-                errorInflate(errors.Kind.TruncatedInput, UIntSize(cursor!.byteOffset)) -> return
+                errorInflate(errors.Kind.TruncatedInput, UIntSize(input -> len)) -> return
             }
             input -> readLe16(cursor!.byteOffset) => blockLength
             input -> readLe16(cursor!.byteOffset + 2) => inverseLength
@@ -941,7 +943,7 @@ inflatePayload input: [UInt8], start: Int, end: Int, maxOutputBytes: Int, emit: 
             }
             cursor! -> advanceBytes(4)
             cursor!.byteOffset + blockLength <= end -> unless {
-                errorInflate(errors.Kind.TruncatedInput, UIntSize(cursor!.byteOffset)) -> return
+                errorInflate(errors.Kind.TruncatedInput, UIntSize(input -> len)) -> return
             }
             blockLength <= maxOutputBytes - count!.value
                 -> unless {
@@ -977,10 +979,11 @@ inflatePayload input: [UInt8], start: Int, end: Int, maxOutputBytes: Int, emit: 
     })
 }
 
-inflateRange input: [UInt8], start: Int, end: Int, maxOutputBytes: Int, emit: Bool -> Result<InflateState, Error> {
+inflateRange input: [UInt8], start: Int, trailerBytes: Int, maxOutputBytes: Int, emit: Bool -> Result<InflateState, Error> {
+    (input -> len) - trailerBytes => end
     inflatePayload(input, start, end, maxOutputBytes, emit)? => inflated
     inflated.cursor.byteOffset == end -> unless {
-        errorInflate(errors.Kind.TrailingData, UIntSize(inflated.cursor.byteOffset)) -> return
+        errorInflate(errors.Kind.TrailingData, UIntSize(inflated.cursor.byteOffset + trailerBytes)) -> return
     }
     Result<InflateState, Error>.Ok(inflated)
 }
@@ -993,7 +996,7 @@ skipZeroTerminated input: [UInt8], offset: Int, end: Int -> Result<Int, Error> {
     }
     Result<Int, Error>.Err(Error {
         kind: errors.Kind.TruncatedInput
-        offset: UIntSize(cursor!)
+        offset: UIntSize(input -> len)
     })
 }
 
@@ -1003,7 +1006,7 @@ payloadOffsetAt input: [UInt8], start: Int, end: Int -> Result<Int, Error> {
             errorInt(errors.Kind.InvalidLimit, UIntSize(start)) -> return
         }
     end - start >= 10 -> unless {
-        errorInt(errors.Kind.TruncatedInput, UIntSize(end)) -> return
+        errorInt(errors.Kind.TruncatedInput, UIntSize(input -> len)) -> return
     }
     input[start] == 31 and input[start + 1] == 139
         -> unless {
@@ -1019,12 +1022,12 @@ payloadOffsetAt input: [UInt8], start: Int, end: Int -> Result<Int, Error> {
     start + 10 => cursor!
     flags -> hasFlag(4) -> if {
         cursor! + 2 <= end -> unless {
-            errorInt(errors.Kind.TruncatedInput, UIntSize(cursor!)) -> return
+            errorInt(errors.Kind.TruncatedInput, UIntSize(input -> len)) -> return
         }
         input -> readLe16(cursor!) => extraLength
         cursor! + 2 + extraLength => cursor!
         cursor! <= end -> unless {
-            errorInt(errors.Kind.TruncatedInput, UIntSize(end)) -> return
+            errorInt(errors.Kind.TruncatedInput, UIntSize(input -> len)) -> return
         }
     }
     flags -> hasFlag(8) -> if {
@@ -1035,7 +1038,7 @@ payloadOffsetAt input: [UInt8], start: Int, end: Int -> Result<Int, Error> {
     }
     flags -> hasFlag(2) -> if {
         cursor! + 2 <= end -> unless {
-            errorInt(errors.Kind.TruncatedInput, UIntSize(cursor!)) -> return
+            errorInt(errors.Kind.TruncatedInput, UIntSize(input -> len)) -> return
         }
         crc32.Polynomial.Ieee -> hasher => header!
         start => position!
@@ -1075,7 +1078,7 @@ decodeMember codec: Codec, input: [UInt8], start: Int, end: Int, maxOutputBytes:
     inflatePayload(input, payloadStart, end, maxOutputBytes, true)? => inflated
     inflated.cursor.byteOffset => trailerOffset
     trailerOffset + 8 <= end -> unless {
-        errorMember(errors.Kind.TruncatedInput, UIntSize(trailerOffset)) -> return
+        errorMember(errors.Kind.TruncatedInput, UIntSize(input -> len)) -> return
     }
     crc32.Polynomial.Ieee -> checksum(inflated.output) => actualChecksum
     input -> readLe32(trailerOffset) => expectedChecksum
@@ -1713,7 +1716,7 @@ impl Codec {
 
     public decompressDeflateInto: self, input: [UInt8], expectedOutputBytes: Int, output: mut [UInt8; ~] -> Result<Int, Error> {
         expectedOutputBytes >= 0 -> unless { errorInt(errors.Kind.InvalidLimit, 0) -> return }
-        inflateRange(input, 0, input -> len, self.limits.maxOutputBytes, true)? => inflated
+        inflateRange(input, 0, 0, self.limits.maxOutputBytes, true)? => inflated
         validateExpansion(input -> len, inflated.outputLength, self.limits.maxExpansionRatio, input -> len)? => outputLength
         outputLength == expectedOutputBytes
             -> unless { errorInt(errors.Kind.SizeMismatch, UIntSize(input -> len)) -> return }
@@ -1967,7 +1970,7 @@ impl Codec {
     public planDecompress: self, input: [UInt8] -> Result<DecodePlan, Error> {
         input -> payloadOffset? => payloadStart
         (input -> len) - 8 => payloadEnd
-        inflateRange(input, payloadStart, payloadEnd, self.limits.maxOutputBytes, false)? => inflated
+        inflateRange(input, payloadStart, 8, self.limits.maxOutputBytes, false)? => inflated
         validateExpansion(
         input -> len,
         inflated.outputLength,
@@ -1984,7 +1987,7 @@ impl Codec {
     public decompress: self, input: [UInt8] -> Result<[UInt8; ~], Error> {
         input -> payloadOffset? => payloadStart
         (input -> len) - 8 => trailerOffset
-        inflateRange(input, payloadStart, trailerOffset, self.limits.maxOutputBytes, true)? => inflated
+        inflateRange(input, payloadStart, 8, self.limits.maxOutputBytes, true)? => inflated
         validateExpansion(
         input -> len,
         inflated.outputLength,
