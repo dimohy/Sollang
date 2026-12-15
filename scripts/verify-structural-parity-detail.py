@@ -312,6 +312,9 @@ def phase_local_file(root, relative):
     return located
 
 
+COMPILER_PREFLIGHT = 'scripts/verify-selfhost-compiler-contracts.ps1'
+
+
 def phase_input_file(root, relative, expected_hash, *, phase=None):
     """Verify runtime input identity, including the already sealed producer set."""
     path = phase_local_file(root, relative)
@@ -342,20 +345,25 @@ def phase_input_file(root, relative, expected_hash, *, phase=None):
                 'original read-only consumer bytes changed')
         return original
     # The parsing batch used these exact execution tools before adopting the
-    # source-phase runner. Preserve their byte identity for that phase only.
+    # source-phase runner. Control flow consumes the same paired whole-fixture
+    # batches, but only pins the older batch dispatcher in its inputs.
     parsing_batch_tools = {
         'scripts/native-exact-fixture-receipt.ps1',
         'scripts/verify-native-exact-fixture-batch.ps1',
         'scripts/verify-native-exact-fixture.ps1',
     }
-    require(name in PRODUCER_TOOLS or (phase == 'parsing' and name in parsing_batch_tools),
+    # The native build pins its static preflight. Retain the exact checker
+    # with that build, never as the executable or runner for a phase case.
+    require(name in PRODUCER_TOOLS or (phase == 'parsing' and name in parsing_batch_tools)
+            or (phase == 'control-flow' and name == 'scripts/verify-native-exact-fixture-batch.ps1')
+            or (phase is None and name == COMPILER_PREFLIGHT),
             "case execution input changed")
     registry_path = root / "artifacts/verification/snapshots/producer-origins.json"
     require(registry_path.is_file(), "producer origin registry missing")
     registry = json.loads(registry_path.read_text(encoding="utf-8-sig"))
     tools = registry.get("tools", {})
     require(registry.get("schemaVersion") == 1 and isinstance(tools, dict)
-            and PRODUCER_TOOLS <= tools.keys() <= (PRODUCER_TOOLS | parsing_batch_tools),
+            and PRODUCER_TOOLS <= tools.keys() <= (PRODUCER_TOOLS | parsing_batch_tools | {COMPILER_PREFLIGHT}),
             "producer origin scope differs")
     matches = [item for item in tools.get(name, ())
                if item["sha256"].lower() == expected_hash.lower()]

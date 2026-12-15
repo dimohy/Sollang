@@ -86,7 +86,7 @@ def _text(path):
 def _reviewed_production_inputs(review, original, old_contract_ref, current_contract_ref, cases, reference):
     if reference is None:
         return {}
-    from verification_source_proof import current_build_inputs
+    from phase_compiler_preflight import projection_build_inputs
 
     comparison = review.linked(reference)
     require(comparison.get('status') == 'compared-before-slg-edit'
@@ -120,7 +120,7 @@ def _reviewed_production_inputs(review, original, old_contract_ref, current_cont
             and birth.get('processesStopped') is True
             and review.hashes.hash(review.local(review.source_root / primary['path'])) == primary['sha256'].upper(),
             'ORIGINAL_PHASE_PROJECTION_PRODUCTION_BUILD')
-    canonical = set(current_build_inputs(review.source_root, birth))
+    canonical = set(projection_build_inputs(review, review.source_root, birth))
     managed_build_ref = review.linked(view['managed'])['actualBuildRecord']
     managed_build = review.linked({**managed_build_ref, 'path': str(review.source_root / managed_build_ref['path'])})
     primary_managed = review.manifest['compilerBinaries']['managed']
@@ -190,7 +190,7 @@ def _additional_file(review, original, name, projection, reviewed=None):
             'ORIGINAL_PHASE_PROJECTION_SOURCE_CHANGED')
     context = getattr(review, '_original_projection_production', None)
     if context is None:
-        from verification_source_proof import current_build_inputs
+        from phase_compiler_preflight import projection_build_inputs
         comparison = review.linked(review.manifest['productionSourceComparison'])
         birth = review.linked(review.manifest['selfhostActualBuild'])
         primary = review.manifest['compilerBinaries']['selfhost']
@@ -199,7 +199,7 @@ def _additional_file(review, original, name, projection, reviewed=None):
                 and birth.get('compilerSha256', '').upper() == primary['sha256'].upper()
                 and review.hashes.hash(review.local(primary['path'])) == primary['sha256'].upper(),
                 'ORIGINAL_PHASE_PROJECTION_PRODUCTION_BUILD')
-        for source in current_build_inputs(review.root, birth):
+        for source in projection_build_inputs(review, review.root, birth):
             review.hashes.hash(source)
         def reviewed_text(value):
             return ((isinstance(value, str) and bool(value.strip()))

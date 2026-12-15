@@ -43,6 +43,14 @@ function Read-C613OwnedRecord([string]$CurrentRoot, [string]$Name) {
     $path = Resolve-C613OwnedPath $CurrentRoot $Name
     return [IO.File]::ReadAllText($path, [Text.Encoding]::UTF8) | ConvertFrom-Json
 }
+function Assert-C613ExecutionInputs($Proof) {
+    foreach ($pin in $Proof.inputHashes.PSObject.Properties) {
+        if (-not (Test-Path -LiteralPath $pin.Name -PathType Leaf) -or
+            (Get-FileHash -LiteralPath $pin.Name -Algorithm SHA256).Hash -cne $pin.Value) {
+            throw "C613 current execution input changed: $($pin.Name)"
+        }
+    }
+}
 function Assert-C613SupervisedBuild($RootPath, $Build, $ProductPath, $Seed, $SeedDll) {
     # The supervisor owns process completion. The canonical producer owns the seed identity.
     $reference = $Build.originalCanonical
@@ -76,7 +84,7 @@ function Assert-C613SupervisedBuild($RootPath, $Build, $ProductPath, $Seed, $See
         }
     }
 }
-function Assert-C613CurrentOriginalControls([string]$CurrentRoot, $Owner, $Paired) {
+function Assert-C613CurrentOriginalControls([string]$CurrentRoot, $Owner, $Paired, $RuntimePath, $RuntimeHash) {
     $requiredSources = @(
         'selfhost/semantic/interpolation_inference.slg',
         'selfhost/llvm/text/context_prepare.slg',
@@ -132,8 +140,8 @@ function Assert-C613CurrentOriginalControls([string]$CurrentRoot, $Owner, $Paire
         $managedProof.inputHashes.PSObject.Properties[$managedDll].Value -cne $managedDllHash) {
         throw 'C613 current compiler producer or managed-first identity differs'
     }
-    # Reuse the same canonical source-closure admission as the paired runner.
-    & python -c 'import sys,json; from pathlib import Path; sys.path.insert(0,sys.argv[1]); from verification_source_proof import current_build_inputs; current_build_inputs(Path(sys.argv[2]),json.loads(Path(sys.argv[3]).read_bytes()))' (Join-Path $CurrentRoot 'scripts') $CurrentRoot $buildPath
+    # Check every paired pin against the exact build, including its authenticated static preflight.
+    & python -B -X utf8 (Join-Path $PSScriptRoot 'interpolation_current_source.py') --result-build $RuntimePath $RuntimeHash $buildPath
     if ($LASTEXITCODE -ne 0) {
         throw 'C613 current compiler source proof is incomplete or changed'
     }
@@ -161,12 +169,7 @@ function Assert-C613CurrentOriginalControls([string]$CurrentRoot, $Owner, $Paire
             @($proof.generatedOutputHashes.PSObject.Properties).Count -eq 0) {
             throw 'C613 current twelve-case execution or output inventory is incomplete'
         }
-        foreach ($pin in $proof.inputHashes.PSObject.Properties) {
-            if (-not (Test-Path -LiteralPath $pin.Name -PathType Leaf) -or
-                (Get-FileHash -LiteralPath $pin.Name -Algorithm SHA256).Hash -cne $pin.Value) {
-                throw "C613 current execution input changed: $($pin.Name)"
-            }
-        }
+        if ($role.mode -ceq 'managed') { Assert-C613ExecutionInputs $proof }
         for ($index = 0; $index -lt 12; $index++) {
             $expectedCase = $contract.cases[$index]
             $observed = $proof.cases[$index]
@@ -249,18 +252,16 @@ if (-not $currentScope) {
 if ($owner.status -cne 'canonical-single-result-owner-focused-verified') {
     throw 'Current pre-IR Result owner has not completed its focused runtime verification'
 }
-$currentProof = Get-Content -LiteralPath (Join-Path $root $owner.runtimeProof) -Raw | ConvertFrom-Json
+$runtimePath = Resolve-C613OwnedPath $root $owner.runtimeProof
+$runtimeBytes = [IO.File]::ReadAllBytes($runtimePath)
+$runtimeHash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($runtimeBytes))
+$currentProof = [Text.Encoding]::UTF8.GetString($runtimeBytes).TrimStart([char]0xFEFF) | ConvertFrom-Json
 if ($currentProof.status -cne 'passed' -or -not $currentProof.inputsStable -or
     -not $currentProof.processesStopped -or $currentProof.completed -ne $currentProof.total -or
     $currentProof.total -ne 12) {
     throw 'Current Result owner production proof is incomplete'
 }
-foreach ($inputHash in $currentProof.inputHashes.PSObject.Properties) {
-    if (-not (Test-Path -LiteralPath $inputHash.Name -PathType Leaf) -or
-        (Get-FileHash -LiteralPath $inputHash.Name -Algorithm SHA256).Hash -cne $inputHash.Value) {
-        throw "Current Result owner production input changed: $($inputHash.Name)"
-    }
-}
+if (-not $currentScope) { Assert-C613ExecutionInputs $currentProof }
 foreach ($mapping in $owner.sourceMapping) {
     $canonicalPath = [IO.Path]::GetFullPath((Join-Path $root $mapping.canonical))
     $candidatePath = [IO.Path]::GetFullPath((Join-Path $root $mapping.source))
@@ -304,7 +305,10 @@ if (-not $managed.Contains('private BoundType InferTryExpression(', [StringCompa
 }
 
 if ($currentScope) {
-    Assert-C613CurrentOriginalControls $root $owner $currentProof
+    Assert-C613CurrentOriginalControls $root $owner $currentProof $runtimePath $runtimeHash
+    if ((Get-FileHash -LiteralPath $runtimePath -Algorithm SHA256).Hash -cne $runtimeHash) {
+        throw 'C613 paired execution changed during verification'
+    }
     Write-Host '[C613 Result propagation semantic owner] PASS current original12 on both compilers, original negative4 before LLVM, and current single pre-IR owner. Historical user-profile receipts are not relabeled as replayed; whole source/Stage gates remain separate.'
     return
 }

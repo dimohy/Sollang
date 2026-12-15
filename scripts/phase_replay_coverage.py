@@ -154,13 +154,23 @@ class ReplayCoverage(RequalifiedCoverage):
                     and all(self.reference(r['path']) == r for r in unit['sources']), 'REPLAY_HISTORY_LINKS')
         old = verify_archive(self, inventory, history, sources, coverage)
         review = compare_revisions(self, history, old, combined, inventory, sources)
-        results = verify_controls(self, controls['controls'][self.phase], history, review, products)
+        observer = self
+        if 'compilerPreflight' in self.contract:
+            from phase_compiler_preflight import CompilerPreflight
+            require(self.contract['preflightReader'] == self.reference('scripts/phase_compiler_preflight.py'),
+                    'REPLAY_PREFLIGHT_READER')
+            revision = CompilerPreflight(self, self.contract['compilerPreflight'],
+                                         births['selfhost'], products['selfhost'])
+            revision.build_inputs(self.root, revision.build)
+            observer = revision.sweep_reader(self)
+            self.closed_observer = observer
+        results = verify_controls(observer, controls['controls'][self.phase], history, review, products)
         if self.phase == 'llvm-generation':
             targets = self.linked(self.contract['targets'])
             require(targets['status'] == 'passed' and targets['completed'] == targets['total'] == 23
                     and targets['build'] == births['selfhost'] and targets['managedBuild'] == births['managed']
                     and targets['controls'] == self.contract['controls']
-                    and targets['roles'] == verify_targets(self, targets['evidence'], history, products, results)
+                    and targets['roles'] == verify_targets(observer, targets['evidence'], history, products, results)
                     and all(self.reference(r['path']) == r for r in targets['sources']), 'REPLAY_PLATFORM_ROLES')
         return inventory, binaries, products, coverage, history, results
 
@@ -210,7 +220,8 @@ class ReplayCoverage(RequalifiedCoverage):
         if self.phase in ('type-commit', 'llvm-generation'):
             require(self.contract.get('linux'), 'REPLAY_LINUX_EVIDENCE_REQUIRED')
         inventory, binaries, products, sources, history, controls = self.reviewed_inputs()
-        sweep = verify_sweep(self, self.contract['windows'], products)
+        observer = self.closed_observer if 'compilerPreflight' in self.contract else self
+        sweep = verify_sweep(observer, self.contract['windows'], products)
         platform = {}
         if self.phase in ('type-commit', 'llvm-generation'):
             platform = self.current_linux(products)

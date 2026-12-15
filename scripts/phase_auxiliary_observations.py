@@ -5,6 +5,20 @@ from verification_observations import require
 from source_phase_context import authority
 
 
+def _retired_llvm_inputs(review, root, producer):
+    """A paired producer pins the compiler check through its exact native build."""
+    from phase_compiler_preflight import projection_preflight
+    guard = projection_preflight(review, root)
+    build = review.linked(review.manifest['buildViews']['selfhost'])['actualBuildRecord']
+    binary = review.manifest['compilerBinaries']['selfhost']
+    pins = producer['inputHashes']
+    require(all(pins.get(str(review.local(ref['path']))) == ref['sha256'] for ref in (build, binary)),
+            'ORIGINAL_PHASE_LLVM_BUILD_BINDING')
+    name = str(guard.current)
+    require(pins.get(name) == guard.previous, 'ORIGINAL_PHASE_LLVM_PREFLIGHT_PIN')
+    return {name: {'path': str(guard.original), 'sha256': guard.previous}}
+
+
 def current_llvm_product(review, binding, runtime, record, original_reference):
     """Bind existing assertion facts to a selected producer's exact LLVM bytes."""
     require(binding['originalProof'] == original_reference, 'ORIGINAL_PHASE_LLVM_ORIGINAL_BINDING')
@@ -35,7 +49,12 @@ def current_llvm_product(review, binding, runtime, record, original_reference):
         for reference in cleanup.values():
             review.linked(reference)
     product_root = review.source_root if path.is_relative_to(review.source_root) else review.root
-    authority.validate_fixture_binary(product_root, {'path': str(path), 'sha256': llvm[0][1]}, cleanup)
+    archive = None
+    if (cleanup is not None and not path.exists() and binding['side'] == 'paired'
+            and 'compilerPreflight' in review.manifest):
+        archive = _retired_llvm_inputs(review, product_root, producer)
+    authority.validate_fixture_binary(product_root, {'path': str(path), 'sha256': llvm[0][1]}, cleanup,
+                                      archived_inputs=archive)
     if path.exists():
         require(review.hashes.hash(path) == llvm[0][1], 'ORIGINAL_PHASE_LLVM_CURRENT_PRODUCT_CHANGED')
 

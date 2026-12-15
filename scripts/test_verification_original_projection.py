@@ -973,7 +973,7 @@ class OriginalRecordProjection(unittest.TestCase):
 
     def test_changed_production_dependency_requires_build_and_review(self):
         (review, row), source = self.production_review()
-        with patch('verification_source_proof.current_build_inputs', return_value=[source]):
+        with patch('phase_compiler_preflight.current_build_inputs', return_value=[source]):
             self.assertEqual(verify_original_record(review, row, set())['cases'], 1)
 
     def test_production_change_without_explicit_role_is_rejected(self):
@@ -983,12 +983,12 @@ class OriginalRecordProjection(unittest.TestCase):
 
     def test_production_review_preserves_structured_branch_text(self):
         (review, row), source = self.production_review(branches=['normal branch', 'failure branch'])
-        with patch('verification_source_proof.current_build_inputs', return_value=[source]):
+        with patch('phase_compiler_preflight.current_build_inputs', return_value=[source]):
             self.assertEqual(verify_original_record(review, row, set())['cases'], 1)
 
     def test_production_review_boolean_is_not_review_text(self):
         (review, row), source = self.production_review(branches=[True])
-        with patch('verification_source_proof.current_build_inputs', return_value=[source]):
+        with patch('phase_compiler_preflight.current_build_inputs', return_value=[source]):
             with self.assertRaisesRegex(ValueError, 'PRODUCTION_REVIEW'):
                 verify_original_record(review, row, set())
 
@@ -999,13 +999,13 @@ class OriginalRecordProjection(unittest.TestCase):
 
     def test_production_review_must_cover_current_bytes(self):
         (review, row), source = self.production_review(reviewed=False)
-        with patch('verification_source_proof.current_build_inputs', return_value=[source]):
+        with patch('phase_compiler_preflight.current_build_inputs', return_value=[source]):
             with self.assertRaisesRegex(ValueError, 'PRODUCTION_REVIEW'):
                 verify_original_record(review, row, set())
 
     def test_production_build_must_pin_current_bytes(self):
         (review, row), source = self.production_review(pinned=False)
-        with patch('verification_source_proof.current_build_inputs', return_value=[source]):
+        with patch('phase_compiler_preflight.current_build_inputs', return_value=[source]):
             with self.assertRaisesRegex(ValueError, 'PRODUCTION_REVIEW'):
                 verify_original_record(review, row, set())
 
