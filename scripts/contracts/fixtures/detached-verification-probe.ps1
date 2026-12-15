@@ -33,8 +33,15 @@ function Test-CooperativeCancellation {
 }
 
 if ($Outcome -eq 'ChildWorker') {
+    # Readiness belongs to the running child, not to Start-Process in its parent.
+    if ($EvidencePath) {
+        $ready = "$EvidencePath.tmp-$PID"
+        [ordered]@{ processId = $PID } | ConvertTo-Json | Set-Content -LiteralPath $ready -Encoding utf8
+        Move-Item -LiteralPath $ready -Destination $EvidencePath
+    }
     $deadline = [DateTimeOffset]::UtcNow.AddMilliseconds($ChildMilliseconds)
-    while ([DateTimeOffset]::UtcNow -lt $deadline -and -not (Test-Path -LiteralPath $ReleasePath)) {
+    while ([DateTimeOffset]::UtcNow -lt $deadline -and
+        (-not $ReleasePath -or -not (Test-Path -LiteralPath $ReleasePath))) {
         if (Test-CooperativeCancellation) { exit 130 }
         Start-Sleep -Milliseconds 100
     }
@@ -52,12 +59,11 @@ if ($Outcome -eq 'CooperativeChild') {
         '-NoProfile', '-File', ('"' + $PSCommandPath + '"'),
         '-Outcome', 'ChildWorker',
         '-ChildMilliseconds', '30000',
+        '-EvidencePath', ('"' + $EvidencePath + '"'),
         '-CancellationRequestPath', ('"' + $CancellationRequestPath + '"'),
         '-CancellationRunId', ('"' + $CancellationRunId + '"'),
         '-CancellationAcknowledgementPath', ('"' + $CancellationAcknowledgementPath + '"')
     ) -WindowStyle Hidden -PassThru
-    [ordered]@{ processId = $child.Id } | ConvertTo-Json |
-        Set-Content -LiteralPath $EvidencePath -Encoding utf8
     while (-not (Test-CooperativeCancellation -Acknowledge)) { Start-Sleep -Milliseconds 50 }
     if (-not $child.WaitForExit(5000)) { throw 'cooperative child did not stop after cancellation' }
     exit 130

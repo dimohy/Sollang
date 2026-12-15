@@ -79,6 +79,16 @@ if ($fixtureEntrypointRoots.Count -gt 1) {
     }
     throw "-Fixture accepts one executable root plus its support sources; independent roots must be verified separately: $($relativeEntrypoints -join ', ')"
 }
+$stageJobs = if ($FixtureBuildJobs -gt 0) { [Math]::Min(64, $FixtureBuildJobs) } else { 8 }
+$stageInputs = & {
+    . (Join-Path $PSScriptRoot 'selfhost-stage-inputs.ps1')
+    Get-SelfhostStageCompilationInputs -RepositoryRoot $repoRoot -Jobs $stageJobs
+}
+$stdlibRoot = $stageInputs.StandardLibraryRoot
+$stdlibSources = $stageInputs.StandardLibrarySources
+$manifestPath = Join-Path $repoRoot 'tests/Sollang.ExampleTests/Fixtures/selfhost-sollangc-driver.sources.txt'
+& (Join-Path $PSScriptRoot 'verify-source-manifest-closure.ps1') `
+    -Manifest $manifestPath -SourcePath $stdlibSources -RepositoryRoot $repoRoot
 $explicitFixturePaths = @()
 if (-not [string]::IsNullOrWhiteSpace($FixtureSourceManifest)) {
     if ($fixtureRoots.Count -ne 1) { throw '-FixtureSourceManifest requires one -Fixture root' }
@@ -89,13 +99,8 @@ if (-not [string]::IsNullOrWhiteSpace($FixtureSourceManifest)) {
     if ($explicitFixturePaths.Count -eq 0 -or $explicitFixturePaths[0] -cne $fixtureRoots[0]) {
         throw '-FixtureSourceManifest must start with the -Fixture root'
     }
-    $explicitStdlibRoot = Join-Path $repoRoot 'stdlib'
-    $explicitStdlibSources = @(& {
-        . (Join-Path $PSScriptRoot 'selfhost-stage-inputs.ps1')
-        Get-SelfhostStandardLibrarySources -RepositoryRoot $repoRoot
-    })
     & (Join-Path $PSScriptRoot 'verify-source-manifest-closure.ps1') `
-        -Manifest $explicitManifest -SourcePath $explicitStdlibSources -RepositoryRoot $repoRoot `
+        -Manifest $explicitManifest -SourcePath $stdlibSources -RepositoryRoot $repoRoot `
         -CanonicalManifest 'tests/Sollang.ExampleTests/Fixtures/selfhost-sollangc-driver.sources.txt'
 }
 if ($FocusedStage1 -and ($explicitFixturePaths.Count -eq 0 -or $BootstrapStage2 -or $CompareStage2 -or
@@ -137,17 +142,25 @@ if (-not [string]::IsNullOrWhiteSpace($ExpectedManagedCompilerSha256) -and
 }
 $llvmRoot = Join-Path $repoRoot '.tools/llvm-22.1.8'
 $focusedWindowsLink = $null
-if ($FocusedStage1) {
+if ($Stage1AddressSanitizer -and $CompilerLinkBridgeProof) {
+    throw 'The production Windows link does not support Stage1AddressSanitizer'
+}
+if (-not $ManagedOracleOnly -and -not $Stage1AddressSanitizer -and
+    ($SeedMode -eq 'Slg' -or $Target -eq 'windows' -or $BootstrapStage2) -and
+    [string]::IsNullOrWhiteSpace($CompilerLinkBridgeProof)) {
+    throw 'CPU_AES_LINK_BRIDGE_PROOF_REQUIRED'
+}
+if ($CompilerLinkBridgeProof) {
     . (Join-Path $PSScriptRoot 'selfhost-windows-llvm-link.ps1')
     $bridgeProofPath = [IO.Path]::GetFullPath($CompilerLinkBridgeProof, $repoRoot)
     $bridgeJson = & python (Join-Path $PSScriptRoot 'verify-cpu-aes-dispatch.py') `
         --bridge-proof $bridgeProofPath --validate-bridge-only
-    if ($LASTEXITCODE -ne 0) { throw 'Focused Stage1 linker bridge verification failed' }
+    if ($LASTEXITCODE -ne 0) { throw 'Incremental linker bridge verification failed' }
     $bridgeProof = $bridgeJson | ConvertFrom-Json
     $focusedWindowsLink = New-SelfhostWindowsLlvmLinkPlan -RepositoryRoot $repoRoot `
         -BridgePath $bridgeProof.bridge -LlvmRoot $llvmRoot -ManagedCompilerPath $managedFormatterCompiler
     $focusedLinkInputs = @($bridgeProof.inputPaths) + $focusedWindowsLink.Inputs
-    $focusedLinkJobs = [Math]::Max(1, $FixtureBuildJobs)
+    $focusedLinkJobs = $stageJobs
 }
 if ($FocusedStage1) {
     Write-Host '[preflight] Focused Stage1 generation validates compiler source contracts and the specified executable fixture. Run the full Stage2 and Stage3 verifiers for promotion.'
@@ -159,18 +172,7 @@ Assert-VerificationCancellationNotRequested
 Assert-VerificationCancellationNotRequested
 if (-not $FocusedStage1) {
     & (Join-Path $PSScriptRoot "verify-each-call-result-source-selection.ps1") `
-        -RepositoryRoot $repoRoot
-    Assert-VerificationCancellationNotRequested
-}
-$manifestPath = Join-Path $repoRoot "tests\Sollang.ExampleTests\Fixtures\selfhost-sollangc-driver.sources.txt"
-$runtimeManifestPath = Join-Path $repoRoot "tests\Sollang.ExampleTests\Fixtures\selfhost-compiler-runtime.sources.txt"
-if ($FocusedStage1) {
-    & (Join-Path $PSScriptRoot 'verify-source-manifest-closure.ps1') `
-        -Manifest $manifestPath -SourcePath $explicitStdlibSources -RepositoryRoot $repoRoot
-} else {
-    & (Join-Path $PSScriptRoot "verify-source-manifest-closure.ps1") `
-        -Manifest @($manifestPath, $runtimeManifestPath) `
-        -RepositoryRoot $repoRoot
+        -RepositoryRoot $repoRoot -ManagedCompiler $managedFormatterCompiler
 }
 Assert-VerificationCancellationNotRequested
 $llvmAs = Join-Path $llvmRoot "bin\llvm-as.exe"
@@ -227,13 +229,6 @@ if ($SeedMode -eq "Slg" -and -not $ManagedOracleOnly) {
 }
 
 New-Item -ItemType Directory -Force -Path $cacheRoot | Out-Null
-
-function Resolve-Manifest {
-    param([string]$Path)
-    Get-Content -LiteralPath $Path |
-        Where-Object { -not [string]::IsNullOrWhiteSpace($_) } |
-        ForEach-Object { (Resolve-Path (Join-Path $repoRoot $_.Trim())).Path }
-}
 
 function Get-ContentFingerprint {
     param([string[]]$Paths)
@@ -468,11 +463,7 @@ function Assert-SlgSeedBootstrapCapabilities {
     $mutableSuffixFixture = Join-Path $repoRoot "examples\regression\1267-mutable-name-suffix-resolution.slg"
     $probeLlvm = Join-Path $cacheRoot "seed-capability-1267.ll"
     $probeError = Join-Path $cacheRoot "seed-capability-1267.err"
-    $probeArguments = if ($FocusedStage1) {
-        @('windows-stdlib', $explicitStdlibRoot, $mutableSuffixFixture)
-    } else {
-        @('windows', $mutableSuffixFixture)
-    }
+    $probeArguments = @('windows-stdlib', $stdlibRoot, '--jobs', [string]$stageJobs, $mutableSuffixFixture)
     Invoke-ToFile $Compiler $probeArguments $probeLlvm $probeError
     $probeText = if (Test-Path -LiteralPath $probeLlvm) {
         [System.IO.File]::ReadAllText($probeLlvm)
@@ -531,10 +522,18 @@ function Link-FocusedExecutable {
 function Invoke-FocusedExecutable {
     param([string]$ExecutablePath)
 
-    if ($Target -eq "windows") {
-        return (& $ExecutablePath | Out-String)
+    # Capture program output as UTF-8 even in a detached host with an OEM
+    # code page. The process result owns its exit status and diagnostics.
+    $command = @{ FilePath = $ExecutablePath }
+    if ($Target -eq 'linux') {
+        $command = @{ FilePath = 'wsl.exe'; ArgumentList = @('-d', $WslDistribution, '--', (Convert-ToWslPath $ExecutablePath)) }
     }
-    return (& wsl.exe -d $WslDistribution -- (Convert-ToWslPath $ExecutablePath) | Out-String)
+    $result = Invoke-VerificationProcessCapture @command -Description "Focused example $ExecutablePath" `
+        -TimeoutMilliseconds $CompilerTimeoutMilliseconds
+    if ($result.ExitCode -ne 0 -or $result.Stderr.Length -ne 0) {
+        throw "focused example failed or wrote diagnostics (exit $($result.ExitCode)): $($result.Stderr)"
+    }
+    return $result.Stdout
 }
 
 function Assert-FocusedLlvmContract {
@@ -653,25 +652,17 @@ function Invoke-ManagedOracle {
     }
     if (-not $NoExecute -and (Test-Path -LiteralPath $ExpectedPath)) {
         $managedActual = (Invoke-FocusedExecutable $managedExecutable).Replace("`r`n", "`n").TrimEnd("`n")
-        if ($LASTEXITCODE -ne 0 -or $managedActual -ne $Expected) {
+        if ($managedActual -cne $Expected) {
             throw "managed differential execution differs from $ExpectedPath`nexpected: $Expected`nactual: $managedActual"
         }
         Write-Host "[managed differential] C# oracle execution PASS."
     }
 }
 
-$compilerSources = @(Resolve-Manifest $manifestPath)
-$runtimeSources = @(Resolve-Manifest $runtimeManifestPath)
-$compilerInputSources = @($compilerSources + $runtimeSources | Select-Object -Unique)
-$compilerSourceMode = 'explicit-runtime'
-$slgHostArguments = @('windows') + $compilerInputSources
-if ($FocusedStage1) {
-    $compilerSourceMode = 'stdlib-root'
-    $compilerInputSources = @($compilerSources + $explicitStdlibSources | Select-Object -Unique)
-    $slgHostArguments = @('windows-stdlib', $explicitStdlibRoot)
-    if ($FixtureBuildJobs -gt 0) { $slgHostArguments += @('--jobs', [string]$FixtureBuildJobs) }
-    $slgHostArguments += $compilerSources
-}
+$compilerSources = $stageInputs.CompilerSources
+$compilerInputSources = @($compilerSources + $stdlibSources | Select-Object -Unique)
+$compilerSourceMode = 'stdlib-root'
+$slgHostArguments = $stageInputs.EmissionArguments
 $compilerEmissionSourceFingerprint = Get-CompilerEmissionInputFingerprint `
     -RepositoryRoot $repoRoot `
     -Path $compilerInputSources
@@ -692,7 +683,7 @@ $seedIdentity = if ($ManagedOracleOnly) {
 } elseif ($SeedMode -eq "Slg") {
     "slg|$((Get-FileHash -LiteralPath $SlgSeedCompiler -Algorithm SHA256).Hash)"
 } else {
-    "managed-recovery|$managedCompilerHash"
+    "managed-recovery|$managedCompilerHash|$managedCompilerBinaryHash"
 }
 $bootstrapInputHash = [Convert]::ToHexString(
     [System.Security.Cryptography.SHA256]::HashData(
@@ -706,7 +697,7 @@ if ($focusedWindowsLink) {
 $stage1BuildHash = [Convert]::ToHexString(
     [System.Security.Cryptography.SHA256]::HashData(
         [System.Text.Encoding]::UTF8.GetBytes("$bootstrapInputHash|$stage1Profile")))
-$stage2Profile = "$Target|incremental-final-v1"
+$stage2Profile = "$Target|$stage1BuildHash|incremental-final-v2"
 $stage2BuildHash = [Convert]::ToHexString(
     [System.Security.Cryptography.SHA256]::HashData(
         [System.Text.Encoding]::UTF8.GetBytes("$bootstrapInputHash|$stage2Profile")))
@@ -788,11 +779,11 @@ if (-not $ManagedOracleOnly -and
         Assert-VerificationCancellationNotRequested
     } else {
         Write-Warning "ManagedRecovery is an explicit bootstrap bridge; complete the SLG implementation and return to -SeedMode Slg."
-        $arguments = @(
-            "run", "--project", $compilerProject, "-c", "Release", "--",
-            "build"
-        ) + $compilerSources + @(
-            "-o", $stage1Compiler, "--target", "windows-x64", "-$Stage1Optimization", "--keep-temps"
+        $launcher = if ($ManagedCompiler) { $managedFormatterCompiler } else {
+            @('run', '--project', $compilerProject, '-c', 'Release', '--')
+        }
+        $arguments = @($launcher) + @('build') + $compilerSources + @(
+            "-o", $stage1Compiler, "--target", "windows-x64", "-$Stage1Optimization", "--keep-temps", "--llvm", $llvmRoot
         )
         & dotnet @arguments
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -807,7 +798,7 @@ if (-not $ManagedOracleOnly -and
 
 if (-not $ManagedOracleOnly -and -not $FocusedStage1) {
     & (Join-Path $PSScriptRoot "verify-each-call-result-source-selection.ps1") `
-        -RepositoryRoot $repoRoot `
+        -RepositoryRoot $repoRoot -ManagedCompiler $managedFormatterCompiler `
         -CandidateCompiler $stage1Compiler
     Assert-VerificationCancellationNotRequested
 }
@@ -836,30 +827,22 @@ if ($Stage1AddressSanitizer -and -not $ManagedOracleOnly) {
     Copy-Item -LiteralPath $asanRuntime -Destination $cacheRoot -Force
 }
 
-$standardLibrarySources = @(Get-ChildItem -LiteralPath (Join-Path $repoRoot "stdlib") `
-    -Filter "*.slg" -File -Recurse | ForEach-Object { $_.FullName })
 $regressionFixtureSources = @(Get-ChildItem -LiteralPath (Join-Path $repoRoot "examples\regression\fixtures") `
     -Filter "*.slg" -File -Recurse | ForEach-Object { $_.FullName })
-$importCandidates = @($compilerInputSources + $standardLibrarySources + $regressionFixtureSources | Select-Object -Unique)
-$fixturePaths = @(if ($explicitFixturePaths.Count -gt 0) {
-    $explicitFixturePaths + $explicitStdlibSources | Select-Object -Unique
+# The compiler imports the standard library through its root. Include the same
+# files in both cache keys without passing them again as explicit source modules.
+$fixtureSources = @(if ($explicitFixturePaths.Count -gt 0) {
+    $explicitFixturePaths
 } else {
-    Expand-ImportedSources $fixtureRoots $importCandidates
+    Expand-ImportedSources $fixtureRoots ($compilerSources + $regressionFixtureSources)
 })
+$fixturePaths = @($fixtureSources + $stdlibSources | Select-Object -Unique)
 $fixtureHash = Get-ContentFingerprint $fixturePaths
-$fixtureCompilerArguments = @(if ($explicitFixturePaths.Count -gt 0) {
-    @("$Target-stdlib", $explicitStdlibRoot)
-} else {
-    $Target
-})
+$fixtureCompilerArguments = @("$Target-stdlib", $stdlibRoot)
 if ($FixtureBuildJobs -gt 0) {
     $fixtureCompilerArguments += @("--jobs", [string]$FixtureBuildJobs)
 }
-$fixtureCompilerArguments += if ($explicitFixturePaths.Count -gt 0) {
-    $explicitFixturePaths
-} else {
-    $fixturePaths
-}
+$fixtureCompilerArguments += $fixtureSources
 $fixtureName = [System.IO.Path]::GetFileNameWithoutExtension($fixturePaths[0])
 $expectedDir = Join-Path $repoRoot "examples\regression\expected"
 $expectedTargetName = if ($Target -eq "windows") { "windows-x64" } else { "linux-x64" }
@@ -1095,7 +1078,7 @@ if (-not $NoExecute) {
         }
         $actual = (Invoke-FocusedExecutable $stage1Executable).Replace("`r`n", "`n").TrimEnd("`n")
         Assert-VerificationCancellationNotRequested
-        if ($LASTEXITCODE -ne 0 -or $actual -ne $expected) {
+        if ($actual -cne $expected) {
             throw "focused execution differs from $expectedPath`nexpected: $expected`nactual: $actual"
         }
         $executionMs = [int]((Get-Date) - $executionStarted).TotalMilliseconds
@@ -1128,7 +1111,7 @@ if ($BootstrapStage2 -and $Stage1Optimization -eq "O1") {
         Write-Host "[final gate] Stage2 bootstrap cache MISS; full self-build starts once."
         $stage2Error = Join-Path $cacheRoot "selfhost-stage2.err"
         $stage2EmitStarted = Get-Date
-        Invoke-ToFile $stage1Compiler (@($Target) + $compilerSources + $runtimeSources) $stage2Llvm $stage2Error
+        Invoke-ToFile $stage1Compiler $slgHostArguments $stage2Llvm $stage2Error
         $stage2EmitMs = [int]((Get-Date) - $stage2EmitStarted).TotalMilliseconds
         Write-Host "[final gate] Stage2 LLVM emission ${stage2EmitMs}ms."
         & (Join-Path $PSScriptRoot "verify-selfhost-parallel-callback-llvm.ps1") `
@@ -1141,8 +1124,7 @@ if ($BootstrapStage2 -and $Stage1Optimization -eq "O1") {
         $stage2VerifyMs = [int]((Get-Date) - $stage2VerifyStarted).TotalMilliseconds
         Write-Host "[final gate] Stage2 LLVM verification ${stage2VerifyMs}ms."
         $stage2LinkStarted = Get-Date
-        & $clang -Wno-override-module $stage2Llvm -O1 -o $stage2Compiler @platformLibraries
-        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        Link-FocusedExecutable $stage2Llvm $stage2Compiler
         $stage2LinkMs = [int]((Get-Date) - $stage2LinkStarted).TotalMilliseconds
         Write-Host "[final gate] Stage2 native link ${stage2LinkMs}ms."
         [System.IO.File]::WriteAllText($stage2Fingerprint, $stage2BuildHash)
@@ -1257,6 +1239,11 @@ if (-not $ManagedOracleOnly -and
     if ((Get-FileHash -LiteralPath $managedFormatterCompiler -Algorithm SHA256).Hash -cne $managedCompilerBinaryHash) {
         throw 'managed compiler changed during verification; discard the candidate and rerun'
     }
+    $verifiedInputs = & {
+        . (Join-Path $PSScriptRoot 'selfhost-stage-inputs.ps1')
+        Get-SelfhostStageCompilationInputs -RepositoryRoot $repoRoot -Jobs $stageJobs
+    }
+    $compilerInputSources = @($verifiedInputs.CompilerSources + $verifiedInputs.StandardLibrarySources | Select-Object -Unique)
     $verifiedSourceFingerprint = Get-CompilerEmissionInputFingerprint `
         -RepositoryRoot $repoRoot `
         -Path $compilerInputSources

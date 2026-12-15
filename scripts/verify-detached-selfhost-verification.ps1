@@ -54,6 +54,9 @@ if (-not $launcherText.Contains('[ValidateSet("O0", "O1")]', [StringComparison]:
     throw 'detached incremental Stage1 optimization is not constrained to O0/O1'
 }
 foreach ($launchAuthority in @(
+    'seedMode = $SeedMode',
+    'jobs = $Jobs',
+    'compilerLinkBridgeProof = $CompilerLinkBridgeProof',
     'incrementalFixture = $IncrementalFixture',
     'incrementalTarget = $IncrementalTarget')) {
     if (-not $launcherText.Contains($launchAuthority, [StringComparison]::Ordinal)) {
@@ -166,6 +169,15 @@ try {
 }
 catch {
     if ($_.Exception.Message -notlike '*ManagedCompiler hash mismatch*') { throw }
+}
+
+try {
+    & $launcherPath -Verification Incremental -IncrementalFixture $incrementalFixture `
+        -ValidateInputsOnly -RunId "$runId-incremental-without-bridge" | Out-Null
+    throw 'missing incremental link bridge unexpectedly accepted'
+}
+catch {
+    if ($_.Exception.Message -cne 'CPU_AES_LINK_BRIDGE_PROOF_REQUIRED') { throw }
 }
 
 $binaryCompilerFixture = Join-Path $RepositoryRoot 'src/Sollang.Compiler/bin/Release/net11.0/Sollang.Compiler.dll'
@@ -813,20 +825,32 @@ $cancelLaunch = & $launcherPath `
     -RunId $cancelRunId `
     -LogPath $cancelLogPath `
     -CompletionRecordPath $cancelCompletionRecordPath | ConvertFrom-Json
+# A supervisor child may only be a console host. Wait for the probe worker
+# itself, then bind it to both generations before requesting cancellation.
+$workerPath = "$cancelCompletionRecordPath.probe-child.json"
 $targetDeadline = [DateTimeOffset]::UtcNow.AddSeconds(10)
+$targetPid = $null
 do {
-    $targetPid = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue |
-        Where-Object { $_.ParentProcessId -eq $cancelLaunch.supervisorPid } |
-        Select-Object -First 1 -ExpandProperty ProcessId
-    if ($null -ne $targetPid) { break }
-    if ([DateTimeOffset]::UtcNow -ge $targetDeadline) {
-        throw "cancellation probe did not start its supervised target"
+    if (Test-Path -LiteralPath $workerPath -PathType Leaf) {
+        $worker = Get-Content -LiteralPath $workerPath -Raw | ConvertFrom-Json
+        $processes = @(Get-CimInstance Win32_Process -ErrorAction Stop)
+        $child = $processes | Where-Object { $_.ProcessId -eq $worker.processId }
+        $target = $processes | Where-Object {
+            $_.ProcessId -eq $child.ParentProcessId -and $_.ParentProcessId -eq $cancelLaunch.supervisorPid
+        }
+        if ($null -ne $target) {
+            $targetPid = $target.ProcessId
+            break
+        }
     }
     Start-Sleep -Milliseconds 100
-} while ($true)
+} while ([DateTimeOffset]::UtcNow -lt $targetDeadline)
 $cancelResult = & $cancellationRequesterPath `
     -CompletionRecordPath $cancelCompletionRecordPath `
     -TimeoutSeconds 20 | ConvertFrom-Json
+if ($null -eq $targetPid -or $targetPid -ne $cancelResult.targetProcessId) {
+    throw 'cancellation probe did not observe the worker under the supervised target'
+}
 $cancelResultJson = Get-Content -LiteralPath $cancelCompletionRecordPath -Raw
 if (-not ($cancelResultJson | Test-Json -SchemaFile $resultSchemaPath)) {
     throw "cancelled result does not match its schema"

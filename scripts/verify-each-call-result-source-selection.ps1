@@ -1,7 +1,8 @@
 [CmdletBinding()]
 param(
     [string]$RepositoryRoot = (Split-Path -Parent $PSScriptRoot),
-    [string]$CandidateCompiler
+    [string]$CandidateCompiler,
+    [string]$ManagedCompiler = 'src/Sollang.Compiler/bin/Release/net11.0/Sollang.Compiler.dll'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -13,7 +14,8 @@ $typeIdsPath = Join-Path $root 'selfhost/semantic/expression_type_ids_paths.slg'
 $typesPath = Join-Path $root 'selfhost/semantic/expression_types.slg'
 $astPath = Join-Path $root 'selfhost/syntax/ast.slg'
 $functionExpressionsPath = Join-Path $root 'selfhost/llvm/text/function_expressions.slg'
-$managed = Join-Path $root 'src/Sollang.Compiler/bin/Release/net11.0/Sollang.Compiler.dll'
+$elementStorePath = Join-Path $root 'selfhost/llvm/text/platform_io.slg'
+$managed = [IO.Path]::GetFullPath($ManagedCompiler, $root)
 $baseline = Join-Path $root 'artifacts/incremental-selfhost/selfhost-slg-seed.exe'
 $llvm = Join-Path $root '.tools/llvm-22.1.8'
 $stdlibRoot = Join-Path $root 'stdlib'
@@ -32,6 +34,8 @@ if ($stdlibSources.Count -eq 0) {
     throw "candidate fixture requires a non-empty authoritative stdlib root: $stdlibRoot"
 }
 $required = @($fixture, $expectedPath, $typeIdsPath, $typesPath, $astPath, $functionExpressionsPath, $managed, $baseline) + $stdlibSources
+$required += @($elementStorePath, (Join-Path $llvm 'bin/llvm-as.exe'), (Join-Path $llvm 'bin/clang.exe'),
+    (Join-Path $root 'scripts/format-authoritative-slg.ps1'), (Join-Path $root 'scripts/verify-llvm-direct-call-closure.ps1'))
 if (-not [string]::IsNullOrWhiteSpace($CandidateCompiler)) {
     $required += [IO.Path]::GetFullPath($CandidateCompiler)
 }
@@ -76,52 +80,70 @@ function Assert-SelectionStructure(
     $requiredFragments = @(
         "UIntSize(0) => $SourceEndName!",
         "$NodeName.start + $NodeName.length => $CandidateEndName",
-        "$IndexName! < 0 or $CandidateEndName > $SourceEndName! or ($CandidateEndName == $SourceEndName! and $DistanceName! < $SourceDistanceName!)",
-        "$CandidateEndName => $SourceEndName!"
+        "$IndexName! < 0 or $CandidateEndName > $SourceEndName! or ($CandidateEndName == $SourceEndName! and $DistanceName < $SourceDistanceName!)",
+        "$CandidateEndName => $SourceEndName!",
+        "$DistanceName => $SourceDistanceName!"
     )
     foreach ($fragment in $requiredFragments) {
         if (-not $source.Contains($fragment)) { throw "selection structure drifted in ${Path}: $fragment" }
     }
-    if ($source.Contains("$DistanceName! < $SourceDistanceName!`n")) {
+    if ($source.Contains("$DistanceName < $SourceDistanceName!`n")) {
         throw "distance-only each-source selection returned in $Path"
     }
 }
 
+function Assert-FixtureLlvm([string]$Path, [string]$Name) {
+    $text = [IO.File]::ReadAllText($Path)
+    # Require both values in the same Bool array, in order, independent of SSA numbering.
+    $stores = '(?m)^\s*store i1 1, ptr (?<array>%v\d+)_ptr0, align 1\s+' +
+        '\k<array>_ptr1 = getelementptr i1, ptr \k<array>_data, i64 1\s+' +
+        'store i1 0, ptr \k<array>_ptr1, align 1\s*$'
+    if ([regex]::Matches($text, $stores).Count -ne 1) {
+        throw "$Name did not store the two Bool literals in order"
+    }
+    & (Join-Path $llvm 'bin/llvm-as.exe') $Path -o (Join-Path $output "$Name.bc")
+    if ($LASTEXITCODE -ne 0) { throw "$Name LLVM assembly failed" }
+    & (Join-Path $root 'scripts/verify-llvm-direct-call-closure.ps1') -LlvmPath $Path
+}
+
 try {
     Save-Result
-    & (Join-Path $root 'scripts/format-authoritative-slg.ps1') -Check -Source $fixture
+    & (Join-Path $root 'scripts/format-authoritative-slg.ps1') -Check -Compiler $managed -Source $fixture
     if ($LASTEXITCODE -ne 0) { throw 'fixture authoritative format failed' }
     Complete-Check 'fixture-authoritative-format'
 
     Assert-SelectionStructure $typeIdsPath 'eachSourceExpression' 'eachSourceNode' 'eachCandidateEnd' 'eachSourceEnd' 'eachDistance' 'eachSourceDistance'
     Complete-Check 'expression-type-id-rightmost-end-then-distance'
-    Assert-SelectionStructure $typesPath 'intrinsicRoleSourceTypeIndex' 'intrinsicRoleSourceNode' 'intrinsicRoleCandidateEnd' 'intrinsicRoleSourceEnd' 'intrinsicRoleDistance' 'intrinsicRoleSourceDistance'
+    Assert-SelectionStructure $typesPath 'intrinsicRoleSourceTypeIndex' 'intrinsicRoleSourceNode' 'intrinsicRoleCandidateEnd' 'intrinsicRoleSourceEnd' 'intrinsicRoleDistance!' 'intrinsicRoleSourceDistance'
     Complete-Check 'expression-type-rightmost-end-then-distance'
 
     $astSource = [IO.File]::ReadAllText($astPath).Replace("`r`n", "`n")
-    $explicitStageContract = '(arrows! -> len) > 1 and stageBodyCount! > 0'
+    $explicitStageContract = '(arrows! -> len) > 0 and stageBodyCount! > 0'
     if (-not $astSource.Contains($explicitStageContract)) {
         throw "single-callback pipeline stage expansion drifted: $explicitStageContract"
     }
     if ($astSource.Contains('(arrows! -> len) > 1 and stageBodyCount! > 1')) {
         throw 'single-callback pipeline returned to unsplit argument-based source inference'
     }
-    if (-not $astSource.Contains('not roleBodyReached! -> if { 10 => stage!.kind }')) {
+    if ($astSource -cnotmatch 'not roleBodyReached! -> if \{\s+10 => stage!\.kind\s+grammar\.ruleIdFlowExpression\(\) => stage!\.cstRuleId\s+\}') {
         throw 'ordinary source-call stage is no longer distinguished from a block-function stage'
     }
     Complete-Check 'single-callback-preceding-call-stage-expansion'
 
     $functionExpressionsSource = [IO.File]::ReadAllText($functionExpressionsPath).Replace("`r`n", "`n")
-    foreach ($fragment in @(
-        'arrayElement.kind == 3 or arrayElement.kind == 4',
-        'arrayElement -> sourceToken(context, state) => arrayElementToken',
-        '(context.sources[arrayElement.sourceModule] -> byte(arrayElementToken.span.start)) == 116'
-    )) {
-        if (-not $functionExpressionsSource.Contains($fragment)) {
-            throw "function-local array literal emission lost inline Bool support: $fragment"
-        }
+    $elementStore = [regex]::Match([IO.File]::ReadAllText($elementStorePath),
+        '(?ms)^emitArrayValueElementStore .*?^\}').Value
+    if (-not $functionExpressionsSource.Contains('-> emitArrayValueElementStore(arrayElementPosition!, expression -> arrayElementTypeId(context, state), expression.typeSymbol, arrayElementIndex!, functionIndex, context, state)')) {
+        throw 'function-local array elements no longer use the typed element store'
     }
-    Complete-Check 'function-local-array-inline-bool-emission'
+    $offset = 0
+    foreach ($fragment in @('identity -> emitArrayElementStorePrefix(', 'valueIndex -> writeValue(ownerIndex, context, state)',
+            'identity -> emitArrayElementStoreSuffix(')) {
+        $index = $elementStore.IndexOf($fragment, $offset, [StringComparison]::Ordinal)
+        if ($index -lt 0) { throw "array element store missing or out of order: $fragment" }
+        $offset = $index + $fragment.Length
+    }
+    Complete-Check 'function-local-array-typed-element-store'
 
     # The call expression ends after both its receiver and argument. The same-end
     # control keeps the nearest ancestor; input enumeration order is irrelevant.
@@ -143,7 +165,7 @@ try {
     Complete-Check 'rightmost-call-and-same-end-distance-model'
 
     $managedExe = Join-Path $output 'managed.exe'
-    $managedLog = (& dotnet $managed build $fixture -o $managedExe --target windows-x64 -O0 2>&1) -join "`n"
+    $managedLog = (& dotnet $managed build $fixture -o $managedExe --target windows-x64 --llvm $llvm -O0 2>&1) -join "`n"
     $managedExit = $LASTEXITCODE
     [IO.File]::WriteAllText((Join-Path $output 'managed.log'), $managedLog + "`n")
     if ($managedExit -ne 0 -or -not (Test-Path -LiteralPath $managedExe) -or $managedLog -match '(?m)^warning ') {
@@ -157,15 +179,15 @@ try {
     Complete-Check 'managed-warning-zero-native-exact'
 
     $baselineLlvm = Join-Path $output 'baseline.ll'
-    $baselineText = (& $baseline windows $fixture 2>&1) -join "`n"
+    $baselineText = (& $baseline windows-stdlib $stdlibRoot --jobs 4 $fixture 2>&1) -join "`n"
     $baselineExit = $LASTEXITCODE
     [IO.File]::WriteAllText($baselineLlvm, $baselineText + "`n")
-    $expectedFailure = 'struct initializer field type mismatch (source 0, field 0)'
-    if ($baselineExit -eq 0 -or -not $baselineText.Contains($expectedFailure) -or $baselineText -match '(?m)^define ') {
-        throw "stable seed baseline no longer reproduces the exact pre-LLVM failure: $baselineText"
+    if ($baselineExit -ne 0 -or $baselineText -match '(?m)^warning ') {
+        throw "stable seed failed or warned on the call-result fixture, see $baselineLlvm"
     }
-    $record.baseline = [ordered]@{ compilerSha256=$hashes[$baseline]; exitCode=$baselineExit; expectedFailure=$expectedFailure; validLlvmProduced=$false }
-    Complete-Check 'stable-seed-exact-pre-llvm-baseline'
+    Assert-FixtureLlvm $baselineLlvm 'baseline'
+    $record.baseline = [ordered]@{ compilerSha256=$hashes[$baseline]; exitCode=$baselineExit; llvmSha256=(Get-FileHash -LiteralPath $baselineLlvm).Hash; validLlvmProduced=$true }
+    Complete-Check 'stable-seed-bool-array-assembly-and-call-closure'
 
     if ($candidateRequired) {
         $candidatePath = [IO.Path]::GetFullPath($CandidateCompiler)
@@ -231,9 +253,7 @@ try {
         }
         Complete-Check 'candidate-warning-zero-native-exact'
         $candidateLlvm = $candidateExe + '.ll'
-        & (Join-Path $llvm 'bin/llvm-as.exe') $candidateLlvm -o (Join-Path $output 'candidate.bc')
-        if ($LASTEXITCODE -ne 0) { throw 'candidate LLVM assembly failed' }
-        & (Join-Path $root 'scripts/verify-llvm-direct-call-closure.ps1') -LlvmPath $candidateLlvm
+        Assert-FixtureLlvm $candidateLlvm 'candidate'
         Complete-Check 'candidate-llvm-assembly-and-call-closure'
         $record.candidate = [ordered]@{ compilerSha256=$hashes[$candidatePath]; executableSha256=(Get-FileHash -Algorithm SHA256 -LiteralPath $candidateExe).Hash; llvmSha256=(Get-FileHash -Algorithm SHA256 -LiteralPath $candidateLlvm).Hash }
     }
@@ -244,6 +264,8 @@ try {
     Complete-Check 'input-hash-stability'
     if ($record.completed -ne $record.total) { throw "denominator mismatch: $($record.completed)/$($record.total)" }
     $record.status = 'passed'
+    $record.inputsStable = $true
+    $record.processesStopped = $true
     Save-Result
     Write-Output "PASS $($record.completed)/$($record.total); $resultPath"
 } catch {
