@@ -1,0 +1,42 @@
+{
+  "ruleId": "AS-US-001",
+  "traceAuthority": "orchestrator",
+  "orchestratorEvidence": {
+    "runner": "agentic-shaping-orchestrator",
+    "runId": "C2026-12-16-898-signal-observed",
+    "targetRepository": "W:/MyWorks/Sollang",
+    "targetRevision": "a13990d61b9aeb08bdc427a501af177092e9e654",
+    "inputFingerprint": "C895844052873F97B7330B79D90036EF549523C5E2FA0CF5E070EC09E1A68B66",
+    "executedCommands": [
+      {
+        "purpose": "baseline",
+        "command": "python -B -c import re,hashlib,json\nfrom pathlib import Path\nsha=lambda p:hashlib.sha256(Path(p).read_bytes()).hexdigest().upper()\nfor src in map(Path,[\"scripts/probes/general-algorithms/merge-left.slg\",\"scripts/probes/general-algorithms/merge-right.slg\",\"scripts/probes/general-algorithms/sort-scratch.slg\"]):\n d=Path(\"artifacts/scratch/f956-lifetime\")/(\"m-\"+src.stem)\n proof=d/\"observed.json\";a=json.loads(proof.read_bytes());ir=d/\"probe.exe.ll\"\n assert a[\"inputsStable\"] and a[\"exit\"]==0 and not a[\"stderr\"] and a[\"product\"] and a[\"llvm\"] and ir.stat().st_size\n assert all(sha(z[\"path\"])==z[\"sha256\"] for z in a[\"inputs\"]) and a[\"inputs\"][0][\"sha256\"]==sha(src)\n t=ir.read_text();s=src.read_text()\n if src.stem==\"forward-after-move\":\n  assert \"-> afterEach\" in s and \"item -> consume\" in s\n  call=re.search(r\"call i32 @sollang_fn_consume\\([^\\n]*?%sollang.struct\\.(\\d+) (%[a-z_0-9]+)\\)\",t)\n  assert call and f\"call void @sollang_drop_{call[1]}(%sollang.struct.{call[1]} %it)\" in t[:call.start()]\n  assert f\"extractvalue %sollang.struct.{call[1]} {call[2]}, 1\" in t[call.end():]\n  print(\"consumer cleanup precedes post-emit read of\",call[2])\n else:\n  assert (\"mergeSorted(\" in s or \"stableSort(\" in s) and s.count(\"values!\")==3\n  print(\"same owner used by two parameters\",src.stem)\n print(\"confirmed\",src.stem,sha(src),sha(proof),sha(ir))\n",
+        "exitCode": 0,
+        "expectedExitCode": 0,
+        "outputSha256": "436077088A6539FBBC6AF5045DF630D09C20828177A99EF1DEE7701D8372B93A"
+      }
+    ]
+  },
+  "signal": {
+    "id": "C2026-12-16-898",
+    "durable": true,
+    "machineDecidable": true,
+    "sourceEvidence": [
+      "scripts/probes/general-algorithms/merge-left.slg",
+      "scripts/contracts/evidence/C2026-12-16-898/baseline.json",
+      "scripts/contracts/evidence/C2026-12-16-898/baseline.output.txt"
+    ]
+  },
+  "decision": {
+    "structured": false,
+    "claimLevel": "signal-observed",
+    "reason": "Managed validation checks parameter mutability independently and admits the same growable array as both a readonly merge source and writable output or as both stable sort buffers. The overlap invalidates the algorithms before their first write.",
+    "plannedAsset": {
+      "kind": "invariant",
+      "authorityPath": "src/Sollang.Compiler/Semantics/SemanticCompiler.cs",
+      "nextGate": "Reject overlap on either input side and between mutating array parameters. Preserve separate fields, owners and readonly aliasing. Require paired execution and negative diagnostics on both platforms followed by a clean comparison and normalized stages."
+    }
+  },
+  "currentTaskComplete": false,
+  "forbiddenActions": []
+}
