@@ -1,0 +1,158 @@
+"""Read a sealed exhaustive comparison and bind its actual processes to the two products."""
+from collections import Counter
+from pathlib import Path
+
+from verification_observations import read, require
+
+
+PROCESS_FIELDS = ('index', 'pid', 'case', 'role', 'exit', 'actualExit', 'shutdownConfirmed',
+                  'stdoutPath', 'stderrPath', 'stdoutSha256', 'stderrSha256', 'command', 'commandInputHashes')
+
+
+def case_targets(case, processes, compiler, driver, generated=None):
+    builds = []
+    outputs = set()
+    shared = []
+    for process in processes:
+        role, cmd = process['role'], process['command']
+        require(process['case'] == case['id'], 'SWEEP_WRONG_CASE')
+        if role == 'compile':
+            actual = cmd[1] if Path(cmd[0]).stem.lower() == 'dotnet' else cmd[0]
+            require(Path(actual) == compiler and cmd.count('--target') == 1, 'SWEEP_WRONG_COMPILER')
+            builds.append(cmd[cmd.index('--target') + 1])
+            if cmd.count('-o') == 1 and process.get('exit') == 0:
+                outputs.add(cmd[cmd.index('-o') + 1])
+        elif role == 'emit' and not case['requiresSelfHostCompiler']:
+            # Some fixtures build their own emitter. It must be the output of this
+            # case's earlier compile and match the binary hashed before retirement.
+            require(cmd[0] in outputs and generated and cmd[0] in generated
+                    and process['commandInputHashes'].get(cmd[0]) == generated[cmd[0]],
+                    'SWEEP_WRONG_LOCAL_EMITTER')
+        elif role == 'emit' or (role == 'run' and Path(cmd[0]) == driver):
+            require(Path(cmd[0]) == driver, 'SWEEP_WRONG_DRIVER')
+            shared.append(role)
+    if case['requiresSelfHostCompiler']:
+        require(shared in (['emit'], ['run']) and not builds, 'SWEEP_SHARED_PROGRAM')
+        return 'shared', shared
+    require(not shared and builds and len(builds) == len(set(builds)), 'SWEEP_DIRECT_PROGRAM')
+    return 'direct', sorted(builds)
+
+
+def side_results(reader, folder, digest, reference, driver, names, frozen):
+    path = folder / 'result.json'
+    require(reader.hashes.hash(path) == digest, 'SWEEP_CHANGED_RESULT')
+    record = read(path)
+    compiler = reader.local(reference['path'])
+    require(record['inputsStable'] is True and record['processesStopped'] is True
+            and record['status'] == 'passed' and record['completed'] == record['total'] == len(names)
+            and record['compilerSha256'] == reference['sha256'] and Path(record['compiler']) == compiler
+            and sorted(record['selectedCatalog']) == sorted(names)
+            and sorted(t['id'] for t in record['cases']) == sorted(names), 'SWEEP_SIDE_SCOPE')
+    require(all(frozen[name] == digest for name, digest in record['fixtureInputHashes'].items())
+            and all(reader.hashes.hash(name) == expected for name, expected in record['inputHashes'].items()),
+            'SWEEP_CHANGED_INPUT')
+    all_processes = record['processes']
+    for i, proc in enumerate(all_processes):
+        require(proc['index'] == i and proc['shutdownConfirmed'] is True and not proc.get('orphanProcessIds')
+                and proc['actualExit'] == proc['exit'] and not proc['error'], 'SWEEP_PROCESS_STATUS')
+        for key in ('stdout', 'stderr'):
+            stream = Path(proc[key + 'Path'])
+            require(stream.is_relative_to(folder) and reader.hashes.hash(stream) == proc[key + 'Sha256'],
+                    'SWEEP_CHANGED_STREAM')
+    consumed, targets = set(), {}
+    generated = {}
+    if any(p['role'] == 'emit' and Path(p['command'][0]) != driver for p in all_processes):
+        plan = reader.linked(reader.reference(folder / 'artifact-cleanup-plan.json'))
+        completion, = plan['completionRecords']
+        require(Path(completion['path']) == path and completion['sha256'].upper() == digest
+                and completion['disposition'] == 'verified-complete', 'SWEEP_EMITTER_LIFECYCLE')
+        generated = {item['path']: item['sha256'].upper() for item in plan['targets']
+                     if Path(item['output']) == folder and Path(item['path']).parent == folder / 'compiler-artifacts'}
+    for case in record['cases']:
+        detail = Path(case['resultPath'])
+        require(detail.is_relative_to(folder) and reader.hashes.hash(detail) == case['resultSha256'],
+                'SWEEP_CASE_CHANGED')
+        local = read(detail)
+        require(case['status'] == 'passed' and all(local[k] == case[k] for k in
+                ('id', 'status', 'oracle', 'requiresSelfHostCompiler')), 'SWEEP_CASE_BINDING')
+        for i, proc in zip(case['processes'], local['processes'], strict=True):
+            require(i not in consumed and 0 <= i < len(all_processes) and
+                    all(proc[k] == all_processes[i][k] for k in PROCESS_FIELDS), 'SWEEP_PROCESS_BINDING')
+            consumed.add(i)
+        targets[case['id']] = case_targets(case, local['processes'], compiler, driver, generated)
+    require(consumed == {p['index'] for p in all_processes if p['case'] is not None},
+            'SWEEP_UNUSED_PROCESS')
+    return targets, len(all_processes)
+
+
+def batch(reader, plan, ref, folder, compilers, driver, frozen):
+    comparison = reader.linked(ref)
+    names = plan['selectedCatalog']
+    require(reader.local(ref['path']) == folder / 'comparison.json'
+            and not comparison['failed'] and not comparison['unverified']
+            and sorted(comparison['accepted']) == sorted(names) and len(names) == len(set(names)),
+            'SWEEP_BATCH_SCOPE')
+    actual = comparison['results']
+    require(set(actual) == {str(folder / s / 'result.json') for s in ('m', 'n')}, 'SWEEP_SIDES')
+    pair, counts = [], {}
+    for side, suffix in [('managed', 'm'), ('selfhost', 'n')]:
+        digest = actual[str(folder / suffix / 'result.json')]
+        targets, count = side_results(reader, folder / suffix, digest, compilers[side], driver, names, frozen)
+        pair.append(targets)
+        counts[side] = count
+    require(pair[0] == pair[1], 'SWEEP_TARGET_MISMATCH')
+    return pair[0], counts
+
+
+def verify_sweep(reader, ref, compilers):
+    unit = reader.linked(ref)
+    progress = reader.linked(unit['result'])
+    plan = reader.linked(unit['plan'])
+    observation = reader.linked(unit['observations'])
+    pins = {'managed': compilers['managed']['sha256'], 'native': compilers['selfhost']['sha256']}
+    require(unit['status'] == progress['status'] == observation['status'] == 'passed'
+            and compilers == {'managed': unit['managed'], 'selfhost': unit['native']}
+            and observation['plan'] == unit['plan'] and observation['progress'] == unit['result']
+            and progress['compilerPair'] == plan['compilerPair'] == pins
+            and not progress['failed'] and not progress['unverified'] and progress['inputsStable'] is True
+            and progress['processesStopped'] is True and len(progress['batches']) == len(plan['batches']) == 216
+            and progress['checked'] == progress['passed'] == progress['total'] == plan['total'] == 2708,
+            'SWEEP_TERMINAL_STATUS')
+    inputs = reader.linked(unit['configuration'])
+    root = reader.local(unit['result']['path']).parent
+    admission = reader.local(plan['fixtureAdmission'])
+    driver_receipt = reader.local(plan['driverQualification'])
+    driver = driver_receipt.with_name('compiler.exe')
+    origin, = [s for s in unit['steps'] if s['id'] == 'compare-actual-producers']
+    require(reader.hashes.hash(driver) == read(driver_receipt)['compilerSha256'] == pins['native']
+            and reader.reference(driver_receipt) == origin['driver']
+            and origin['linked'] == observation['references']
+            and all(str(p) in plan['inputHashes'] for p in (driver_receipt, admission, reader.local(inputs['support']))),
+            'SWEEP_DRIVER_IDENTITY')
+    frozen = read(admission)['fixtureInputHashes']
+    support = read(reader.local(inputs['support']))
+    for files, size in [(frozen, 8672), (support, 80), (plan['inputHashes'], 687)]:
+        require(len(files) == size and all(reader.hashes.hash(k) == v for k, v in files.items()),
+                'SWEEP_PLAN_INPUTS')
+    targets, totals = {}, Counter()
+    for group, stamp in zip(plan['batches'], progress['batches'], strict=True):
+        found, counts = batch(reader, group, stamp, root / group['name'], compilers, driver, frozen)
+        require(not targets.keys() & found.keys(), 'SWEEP_DUPLICATE_PROGRAM')
+        targets.update(found)
+        totals.update(counts)
+    shared = {name for name, (kind, _) in targets.items() if kind == 'shared'}
+    independent = reader.linked(observation['references'])
+    source = reader.linked(independent['reference'])
+    review = reader.linked(unit['review'])
+    verified = {r['id'] for r in independent['details'] if r['status'] == 'passed'}
+    require(independent['reference'] == review['linkedManagedReferences'] and source['managed'] == unit['managed']
+            and verified == {r['id'] for r in source['actual']} and len(source['actual']) == 185
+            and shared - verified == set(source['emissionOnlyOrDriver'])
+            and len(targets) == 2708 and len(shared) == 250 and verified <= shared
+            and independent['status'] == 'passed' and independent['plan'] == unit['plan']
+            and independent['managed'] == unit['managed'] and independent['native'] == unit['native']
+            and len(verified) == len(independent['details']) == independent['total'] == independent['completed'] == 185
+            and totals['managed'] == unit['summary']['confirmedProcesses']['managed']
+            and totals['selfhost'] == unit['summary']['confirmedProcesses']['native'], 'SWEEP_ORIGIN_COUNTS')
+    return {'checked': len(targets), 'shared': len(shared), 'independentShared': len(verified),
+            'childProcesses': sum(totals.values())}
