@@ -1,7 +1,8 @@
 [CmdletBinding()]
 param(
     [string]$Compiler,
-    [string]$LlvmHome
+    [string]$LlvmHome,
+    [string]$OutputDirectory
 )
 
 $ErrorActionPreference = "Stop"
@@ -25,7 +26,15 @@ foreach ($required in @($Compiler, $llvmAs)) {
     }
 }
 
-$artifacts = Join-Path $repoRoot "artifacts\native-binary-codecs"
+if ([string]::IsNullOrWhiteSpace($OutputDirectory)) {
+    $artifacts = Join-Path $repoRoot "artifacts\native-binary-codecs"
+} else {
+    $artifacts = [IO.Path]::GetFullPath($OutputDirectory, $repoRoot)
+    $scratch = (Join-Path $repoRoot 'artifacts\scratch') + [IO.Path]::DirectorySeparatorChar
+    if (-not $artifacts.StartsWith($scratch, [StringComparison]::OrdinalIgnoreCase) -or (Test-Path -LiteralPath $artifacts)) {
+        throw 'OutputDirectory must be a fresh directory under artifacts/scratch'
+    }
+}
 New-Item -ItemType Directory -Path $artifacts -Force | Out-Null
 
 function Invoke-CodecBuild {
@@ -44,8 +53,17 @@ function Invoke-CodecBuild {
     if ($process.ExitCode -ne 0) {
         throw "native compiler exited with $($process.ExitCode).`n$($process.Stdout)$($process.Stderr)"
     }
-    if (-not [string]::IsNullOrWhiteSpace($process.Stderr)) {
+    if ($process.Stderr.Length -ne 0) {
         throw "native compiler emitted diagnostics for a passing binary-codec fixture.`n$($process.Stderr)"
+    }
+    $stdout = "$Executable.build.stdout.txt"
+    [IO.File]::WriteAllText($stdout, $process.Stdout, [Text.UTF8Encoding]::new($false))
+    $telemetry = Invoke-VerificationProcessCapture -FilePath 'python' `
+        -ArgumentList @('-B', (Join-Path $PSScriptRoot 'verification_build_stdout.py'), '--stdout-path', $stdout,
+            '--binary-path', $Executable, '--compiler-side', 'selfhost') `
+        -Description "native binary codec $Optimization build output"
+    if ($telemetry.ExitCode -ne 0 -or $telemetry.Stderr.Length -ne 0) {
+        throw "unexpected build output for $Executable. $($telemetry.Stderr)"
     }
     $llvmPath = "$Executable.ll"
     & (Join-Path $PSScriptRoot 'verify-llvm-direct-call-closure.ps1') -LlvmPath $llvmPath
@@ -63,12 +81,12 @@ function Assert-NormalizedOutput {
     $run = Invoke-VerificationProcessCapture `
         -FilePath $Executable `
         -Description "$Label executable"
-    $actual = $run.Stdout.Replace("`r`n", "`n").TrimEnd("`n")
-    if ($run.ExitCode -ne 0) {
+    $actual = $run.Stdout.Replace("`r`n", "`n")
+    if ($run.ExitCode -ne 0 -or $run.Stderr.Length -ne 0) {
         throw "$Label exited with $($run.ExitCode).`n$($run.Stderr)"
     }
-    $expected = [System.IO.File]::ReadAllText($ExpectedPath).Replace("`r`n", "`n").TrimEnd("`n")
-    if ($actual -ne $expected) {
+    $expected = [System.IO.File]::ReadAllText($ExpectedPath).Replace("`r`n", "`n")
+    if ($actual -cne $expected) {
         throw "$Label output mismatch.`nExpected:`n$expected`nActual:`n$actual"
     }
 }
@@ -98,6 +116,12 @@ $cases = @(
         Expected = Join-Path $repoRoot "examples\regression\expected\1087-crc32-fixed-input-instance-o0.stdout.txt"
         RequireAllocationFreeStart = $true
         FixedPayloadBytes = 9
+    },
+    [ordered]@{
+        Name = "xxhash64"
+        Source = Join-Path $repoRoot "examples\regression\1228-xxhash64-streaming.slg"
+        Expected = Join-Path $repoRoot "examples\regression\expected\1228-xxhash64-streaming.stdout.txt"
+        RequireAllocationFreeStart = $false
     },
     [ordered]@{
         Name = "uint32-interpolation"
@@ -168,7 +192,7 @@ foreach ($case in $cases) {
             $reachableName = $pendingFunctions.Pop()
             if (-not $visitedFunctions.Add($reachableName)) { continue }
             $reachableBody = $functionBodies[$reachableName]
-            if ($reachableBody -match '\b(?:call|invoke) [^\r\n]*@(?:sollang_alloc|sollang_free|malloc|free)\(') {
+            if ($reachableBody -match '\b(?:call|invoke) [^\r\n]*@(?:sollang_alloc|sollang_free|malloc|realloc|free)\(') {
                 throw "$($case.Name) reachable instance path allocates or frees heap memory at O0 in '$reachableName'"
             }
             if ($reachableBody -match '\b(?:call|invoke) [^\r\n]*%[A-Za-z0-9_.$]+\(') {
@@ -211,4 +235,23 @@ foreach ($case in $cases) {
     Assert-NormalizedOutput $optimizedExecutable $case.Expected "$($case.Name) O2"
 }
 
-Write-Host "[native binary] PASS binary, CRC32, GZIP checksum parity, UInt32 interpolation, and chained enum-method interpolation at O0/O2; fixed-input Hasher path is heap-allocation-free, direct-dispatch, and function-entry-hoisted at O0."
+$contract = Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot 'contracts/binary-checksum-codecs.json') | ConvertFrom-Json
+if (@($contract.negativeProbes).Count -ne $contract.executionMatrix.negativeTotal) { throw 'negative probe count mismatch' }
+foreach ($probe in $contract.negativeProbes) {
+    $negative = Join-Path $artifacts $probe.id
+    New-Item -ItemType Directory -Path $negative -Force | Out-Null
+    $exitPath = Join-Path $negative 'probe.exe'
+    $compile = Invoke-VerificationProcessCapture -FilePath $Compiler `
+        -ArgumentList @('build', (Join-Path $repoRoot $probe.source), '-o', $exitPath, '--target', 'windows-x64',
+            '--llvm', $LlvmHome, '--stdlib', $stdlibRoot, '-O0', '--keep-temps') `
+        -WorkingDirectory $repoRoot -Description "native binary $($probe.id) private state"
+    $unexpected = @(Get-ChildItem -LiteralPath $negative -File -Recurse -Force |
+        Where-Object { $_.Name -match '\.(ll|bc|obj|o|exe)(\.|$)' })
+    if ($compile.ExitCode -ne 1 -or $compile.Stdout.Length -ne 0 -or $unexpected.Count -ne 0 -or
+        $compile.Stderr.Replace("`r`n", "`n") -cne ($probe.diagnostic + "`n")) {
+        throw "private state diagnostic mismatch for $($probe.id). $($compile.Stdout)$($compile.Stderr)"
+    }
+    Write-Host "[native binary] PASS $($probe.id)"
+}
+
+Write-Host "[native binary] PASS binary, CRC32, XXH64, GZIP checksum parity, UInt32 interpolation, and chained enum-method interpolation at O0/O2; fixed-input Hasher path is heap-allocation-free, direct-dispatch, and function-entry-hoisted at O0."
