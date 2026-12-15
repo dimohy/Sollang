@@ -1,8 +1,9 @@
 """Cases that must keep the catalog side separate from the emitting product."""
 from pathlib import Path
+from types import SimpleNamespace
 import unittest
 
-from verification_sweep_observations import case_targets
+from verification_sweep_observations import case_targets, verify_plan_inputs
 
 
 DLL = Path('current/compiler.dll')
@@ -24,6 +25,66 @@ def local_emitter():
     build['command'].extend(['-o', 'probe.exe'])
     emit = dict(case='example', role='emit', command=['probe.exe'], commandInputHashes={'probe.exe': 'A'})
     return build, emit
+
+
+class PlanInputsTests(unittest.TestCase):
+    def setUp(self):
+        self.unit = {key: {'path': key, 'sha256': 'digest-' + key}
+                     for key in ('configuration', 'runner', 'managed', 'native', 'review')}
+        self.config = {key: 'file-' + key for key in (
+            'host', 'runner', 'managedInput', 'nativeInput', 'nativeBuild', 'managedBuild',
+            'history', 'catalog', 'support', 'format', 'oracleAdjustments')}
+        protected = {path: 'digest-' + path for path in self.config.values()}
+        self.config.update(managed='managed', native='native', review='review', nativeProof='driver')
+        proof = str(Path('driver') / 'result.json')
+        protected[proof] = 'driver-proof'
+        protected[str(Path('driver') / 'compiler.exe')] = 'digest-native'
+        protected['review'] = 'digest-review'
+        self.config['protected'] = protected
+        self.files = protected | {v['path']: v['sha256'] for v in self.unit.values()}
+        self.plan = {'fixtureAdmission': self.config['nativeInput'], 'driverQualification': proof,
+                     'inputHashes': self.files.copy()}
+        self.reader = SimpleNamespace(local=Path, hashes=SimpleNamespace(hash=self.files.get))
+
+    def check(self):
+        verify_plan_inputs(self.reader, self.unit, self.plan, self.config)
+
+    def test_growth_bound_to_configuration(self):
+        self.check()
+        self.config['protected']['extra'] = self.files['extra'] = self.plan['inputHashes']['extra'] = 'new'
+        self.check()
+
+    def test_unlisted_extra_input(self):
+        self.plan['inputHashes']['extra'] = 'new'
+        with self.assertRaisesRegex(ValueError, 'SWEEP_PLAN_SCOPE'):
+            self.check()
+
+    def test_same_size_replacement(self):
+        pins = self.plan['inputHashes']
+        pins['different'] = pins.pop(self.config['catalog'])
+        with self.assertRaisesRegex(ValueError, 'SWEEP_PLAN_SCOPE'):
+            self.check()
+
+    def test_missing_from_both_manifests(self):
+        for pins in (self.config['protected'], self.plan['inputHashes']):
+            del pins[self.config['format']]
+        with self.assertRaisesRegex(ValueError, 'SWEEP_REQUIRED_INPUTS'):
+            self.check()
+
+    def test_changed_file(self):
+        self.files[self.config['support']] = 'changed'
+        with self.assertRaisesRegex(ValueError, 'SWEEP_PLAN_INPUTS'):
+            self.check()
+
+    def test_substituted_native(self):
+        self.config['native'] = 'managed'
+        with self.assertRaisesRegex(ValueError, 'SWEEP_PLAN_PRODUCT'):
+            self.check()
+
+    def test_wrong_admission(self):
+        self.plan['fixtureAdmission'] = self.config['managedInput']
+        with self.assertRaisesRegex(ValueError, 'SWEEP_REQUIRED_INPUTS'):
+            self.check()
 
 
 class SweepTests(unittest.TestCase):

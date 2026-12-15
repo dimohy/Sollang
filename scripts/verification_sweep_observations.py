@@ -104,6 +104,28 @@ def batch(reader, plan, ref, folder, compilers, driver, frozen):
     return pair[0], counts
 
 
+def verify_plan_inputs(reader, unit, plan, config):
+    """Bind the frozen input set to the signed-off configuration and actual producers."""
+    fixed = {str(reader.local(unit[key]['path'])): unit[key]['sha256']
+             for key in ('configuration', 'runner', 'managed', 'native')}
+    protected = config['protected']
+    require(len(fixed) == 4 and not fixed.keys() & protected.keys()
+            and plan['inputHashes'] == protected | fixed, 'SWEEP_PLAN_SCOPE')
+    for key in ('managed', 'native', 'review'):
+        require(config[key] == str(reader.local(unit[key]['path']))
+                and plan['inputHashes'].get(config[key]) == unit[key]['sha256'],
+                'SWEEP_PLAN_PRODUCT')
+    required = {config[k] for k in ('host', 'runner', 'managedInput', 'nativeInput', 'nativeBuild',
+                                    'managedBuild', 'history', 'catalog', 'support', 'format', 'oracleAdjustments')}
+    directory = Path(config['nativeProof'])
+    require(plan['fixtureAdmission'] == config['nativeInput']
+            and Path(plan['driverQualification']) == directory / 'result.json'
+            and required | {plan['driverQualification'], str(directory / 'compiler.exe')} <= protected.keys(),
+            'SWEEP_REQUIRED_INPUTS')
+    require(all(reader.hashes.hash(path) == digest for path, digest in plan['inputHashes'].items()),
+            'SWEEP_PLAN_INPUTS')
+
+
 def verify_sweep(reader, ref, compilers):
     unit = reader.linked(ref)
     progress = reader.linked(unit['result'])
@@ -119,6 +141,7 @@ def verify_sweep(reader, ref, compilers):
             and progress['checked'] == progress['passed'] == progress['total'] == plan['total'] == 2708,
             'SWEEP_TERMINAL_STATUS')
     inputs = reader.linked(unit['configuration'])
+    verify_plan_inputs(reader, unit, plan, inputs)
     root = reader.local(unit['result']['path']).parent
     admission = reader.local(plan['fixtureAdmission'])
     driver_receipt = reader.local(plan['driverQualification'])
@@ -131,7 +154,7 @@ def verify_sweep(reader, ref, compilers):
             'SWEEP_DRIVER_IDENTITY')
     frozen = read(admission)['fixtureInputHashes']
     support = read(reader.local(inputs['support']))
-    for files, size in [(frozen, 8672), (support, 80), (plan['inputHashes'], 687)]:
+    for files, size in [(frozen, 8672), (support, 80)]:
         require(len(files) == size and all(reader.hashes.hash(k) == v for k, v in files.items()),
                 'SWEEP_PLAN_INPUTS')
     targets, totals = {}, Counter()
