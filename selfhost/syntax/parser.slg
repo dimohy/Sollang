@@ -488,7 +488,26 @@ public parseWithTables request: ParseRequest, tokens: ref [syntax.SyntaxToken; ~
         tokenIndex! > furthestToken! -> if {
             tokenIndex! => furthestToken!
         }
-        tables.program[pc!] => opcode
+        # Saving a choice does not consume a token. Consecutive choices
+        # all see this same position, call stack and event prefix.
+        tables.program[pc!] => instruction!
+        instruction! == 4 -> while {
+            ParserChoice {
+                targetPc: tables.program[pc! + 1]
+                tokenIndex: tokenIndex!
+                callDepth: callDepth!
+                eventDepth: eventDepth!
+            } => choice
+            choiceDepth! < (choices! -> len) -> if {
+                choice => choices![choiceDepth!]
+            } else {
+                choices! -> push(choice)
+            }
+            choiceDepth! + 1 => choiceDepth!
+            pc! + 2 => pc!
+            tables.program[pc!] => instruction!
+        }
+        instruction! => opcode
         opcode == 0 -> if {
             functionCommitCount! > 0 and functionCommitCallDepths![functionCommitCount! - 1] == callDepth!
                 -> if {
@@ -839,85 +858,116 @@ public parseWithTables request: ParseRequest, tokens: ref [syntax.SyntaxToken; ~
                                 tables.offsets[rule] => pc!
                             }
                     } else {
-                        opcode == 4 -> if {
-                            ParserChoice {
-                                targetPc: tables.program[pc! + 1]
-                                tokenIndex: tokenIndex!
-                                callDepth: callDepth!
-                                eventDepth: eventDepth!
-                            } => choice
-                            choiceDepth! < (choices! -> len) -> if {
-                                choice => choices![choiceDepth!]
-                            } else {
-                                choices! -> push(choice)
-                            }
-                            choiceDepth! + 1 => choiceDepth!
-                            pc! + 2 => pc!
+                        opcode == 5 -> if {
+                            choiceDepth! - 1 => choiceDepth!
+                            tables.program[pc! + 1] => pc!
                         } else {
-                            opcode == 5 -> if {
-                                choiceDepth! - 1 => choiceDepth!
+                            opcode == 6 -> if {
                                 tables.program[pc! + 1] => pc!
                             } else {
-                                opcode == 6 -> if {
-                                    tables.program[pc! + 1] => pc!
-                                } else {
-                                    opcode == 7 -> if {
-                                        tables.program[pc! + 1] => expectedKind
-                                        tokens[tokenIndex!].kind == expectedKind -> if {
-                                            pc! + 2 => pc!
-                                        } else {
-                                            tokenIndex! > expectedAtToken! -> if {
-                                                tokenIndex! => expectedAtToken!
-                                                0 => expectedCount!
-                                            }
-                                            keywordCount + expectedKind => expectedSlot
-                                            tokenIndex! == expectedAtToken! and expectedPositions![expectedSlot] != tokenIndex!
-                                                -> if {
-                                                    tokenIndex! => expectedPositions![expectedSlot]
-                                                    expectedCount! < (expectedCodes! -> len) -> if {
-                                                        expectedKind => expectedCodes![expectedCount!]
-                                                    } else { expectedCodes! -> push(expectedKind) }
-                                                    expectedCount! + 1 => expectedCount!
-                                                }
-                                            0 => lookaheadFailedFromDepth!
-                                            choiceDepth! > 0 -> if { choices![choiceDepth! - 1].callDepth + 1 => lookaheadFailedFromDepth! }
-                                            lookaheadFailedFromDepth! => lookaheadFailedDepth!
-                                            lookaheadFailedDepth! <= callDepth! -> while {
-                                                calls![lookaheadFailedDepth!].rule => lookaheadFailedRule
-                                                calls![lookaheadFailedDepth!].startToken => lookaheadFailedToken
-                                                lookaheadFailedToken * failureRuleCount + lookaheadFailedRule => lookaheadFailedSlot
-                                                failedRules! -> markFailed(lookaheadFailedSlot)
-                                                lookaheadFailedDepth! + 1 => lookaheadFailedDepth!
-                                            }
-                                            choiceDepth! > functionChoiceBarrier! -> if {
-                                                choiceDepth! - 1 => choiceDepth!
-                                                choices![choiceDepth!] => retry
-                                                retry.targetPc => pc!
-                                                retry.tokenIndex => tokenIndex!
-                                                retry.callDepth => callDepth!
-                                                retry.eventDepth => eventDepth!
-                                            } else {
-                                                false => running!
-                                            }
-                                        }
+                                opcode == 7 -> if {
+                                    tables.program[pc! + 1] => expectedKind
+                                    tokens[tokenIndex!].kind == expectedKind -> if {
+                                        pc! + 2 => pc!
                                     } else {
-                                        opcode == 8 -> if {
-                                            tables.program[pc! + 1] => rejectedKeywordIndex
-                                            tokens[tokenIndex!] => rejectedToken
-                                            not (source -> matchesKeyword(rejectedToken, tables.keywords[rejectedKeywordIndex]))
-                                                -> if {
-                                                    pc! + 2 => pc!
+                                        tokenIndex! > expectedAtToken! -> if {
+                                            tokenIndex! => expectedAtToken!
+                                            0 => expectedCount!
+                                        }
+                                        keywordCount + expectedKind => expectedSlot
+                                        tokenIndex! == expectedAtToken! and expectedPositions![expectedSlot] != tokenIndex!
+                                            -> if {
+                                                tokenIndex! => expectedPositions![expectedSlot]
+                                                expectedCount! < (expectedCodes! -> len) -> if {
+                                                    expectedKind => expectedCodes![expectedCount!]
+                                                } else { expectedCodes! -> push(expectedKind) }
+                                                expectedCount! + 1 => expectedCount!
+                                            }
+                                        0 => lookaheadFailedFromDepth!
+                                        choiceDepth! > 0 -> if { choices![choiceDepth! - 1].callDepth + 1 => lookaheadFailedFromDepth! }
+                                        lookaheadFailedFromDepth! => lookaheadFailedDepth!
+                                        lookaheadFailedDepth! <= callDepth! -> while {
+                                            calls![lookaheadFailedDepth!].rule => lookaheadFailedRule
+                                            calls![lookaheadFailedDepth!].startToken => lookaheadFailedToken
+                                            lookaheadFailedToken * failureRuleCount + lookaheadFailedRule => lookaheadFailedSlot
+                                            failedRules! -> markFailed(lookaheadFailedSlot)
+                                            lookaheadFailedDepth! + 1 => lookaheadFailedDepth!
+                                        }
+                                        choiceDepth! > functionChoiceBarrier! -> if {
+                                            choiceDepth! - 1 => choiceDepth!
+                                            choices![choiceDepth!] => retry
+                                            retry.targetPc => pc!
+                                            retry.tokenIndex => tokenIndex!
+                                            retry.callDepth => callDepth!
+                                            retry.eventDepth => eventDepth!
+                                        } else {
+                                            false => running!
+                                        }
+                                    }
+                                } else {
+                                    opcode == 8 -> if {
+                                        tables.program[pc! + 1] => rejectedKeywordIndex
+                                        tokens[tokenIndex!] => rejectedToken
+                                        not (source -> matchesKeyword(rejectedToken, tables.keywords[rejectedKeywordIndex]))
+                                            -> if {
+                                                pc! + 2 => pc!
+                                            } else {
+                                                0 => rejectedFailedFromDepth!
+                                                choiceDepth! > 0 -> if { choices![choiceDepth! - 1].callDepth + 1 => rejectedFailedFromDepth! }
+                                                rejectedFailedFromDepth! => rejectedFailedDepth!
+                                                rejectedFailedDepth! <= callDepth! -> while {
+                                                    calls![rejectedFailedDepth!].rule => rejectedFailedRule
+                                                    calls![rejectedFailedDepth!].startToken => rejectedFailedToken
+                                                    rejectedFailedToken * failureRuleCount + rejectedFailedRule => rejectedFailedSlot
+                                                    failedRules! -> markFailed(rejectedFailedSlot)
+                                                    rejectedFailedDepth! + 1 => rejectedFailedDepth!
+                                                }
+                                                choiceDepth! > functionChoiceBarrier! -> if {
+                                                    choiceDepth! - 1 => choiceDepth!
+                                                    choices![choiceDepth!] => retry
+                                                    retry.targetPc => pc!
+                                                    retry.tokenIndex => tokenIndex!
+                                                    retry.callDepth => callDepth!
+                                                    retry.eventDepth => eventDepth!
                                                 } else {
-                                                    0 => rejectedFailedFromDepth!
-                                                    choiceDepth! > 0 -> if { choices![choiceDepth! - 1].callDepth + 1 => rejectedFailedFromDepth! }
-                                                    rejectedFailedFromDepth! => rejectedFailedDepth!
-                                                    rejectedFailedDepth! <= callDepth! -> while {
-                                                        calls![rejectedFailedDepth!].rule => rejectedFailedRule
-                                                        calls![rejectedFailedDepth!].startToken => rejectedFailedToken
-                                                        rejectedFailedToken * failureRuleCount + rejectedFailedRule => rejectedFailedSlot
-                                                        failedRules! -> markFailed(rejectedFailedSlot)
-                                                        rejectedFailedDepth! + 1 => rejectedFailedDepth!
+                                                    false => running!
+                                                }
+                                            }
+                                    } else {
+                                        opcode == 9 -> if {
+                                            source -> functionDeclarationStart(tokens, tokenIndex!)
+                                                -> if {
+                                                    tokens[tokenIndex!] => declarationToken
+                                                    source -> slice(declarationToken.span.start, declarationToken.span.length) => declarationText
+                                                    false => localFunction!
+                                                    declarationText == "public" and not invalidSeen!
+                                                        -> if {
+                                                            ancestorChecks! + 1 => ancestorChecks!
+                                                            0 => parentRuleIndex!
+                                                            not localFunction! and parentRuleIndex! < callDepth!
+                                                                -> while {
+                                                                    calls![parentRuleIndex!].rule == grammar.ruleIdFunctionBody()
+                                                                        -> if { true => localFunction! }
+                                                                    parentRuleIndex! + 1 => parentRuleIndex!
+                                                                }
+                                                        }
+                                                    localFunction! -> if {
+                                                        tokenIndex! => functionIssueToken!
+                                                        false => running!
+                                                    } else {
+                                                        functionCommitCount! < (functionCommitCallDepths! -> len)
+                                                            -> if {
+                                                                callDepth! => functionCommitCallDepths![functionCommitCount!]
+                                                                choiceDepth! => functionCommitChoiceDepths![functionCommitCount!]
+                                                            } else {
+                                                                functionCommitCallDepths! -> push(callDepth!)
+                                                                functionCommitChoiceDepths! -> push(choiceDepth!)
+                                                            }
+                                                        functionCommitCount! + 1 => functionCommitCount!
+                                                        choiceDepth! => functionChoiceBarrier!
+                                                        pc! + 1 => pc!
                                                     }
+                                                } else {
                                                     choiceDepth! > functionChoiceBarrier! -> if {
                                                         choiceDepth! - 1 => choiceDepth!
                                                         choices![choiceDepth!] => retry
@@ -930,54 +980,7 @@ public parseWithTables request: ParseRequest, tokens: ref [syntax.SyntaxToken; ~
                                                     }
                                                 }
                                         } else {
-                                            opcode == 9 -> if {
-                                                source -> functionDeclarationStart(tokens, tokenIndex!)
-                                                    -> if {
-                                                        tokens[tokenIndex!] => declarationToken
-                                                        source -> slice(declarationToken.span.start, declarationToken.span.length) => declarationText
-                                                        false => localFunction!
-                                                        declarationText == "public" and not invalidSeen!
-                                                            -> if {
-                                                                ancestorChecks! + 1 => ancestorChecks!
-                                                                0 => parentRuleIndex!
-                                                                not localFunction! and parentRuleIndex! < callDepth!
-                                                                    -> while {
-                                                                        calls![parentRuleIndex!].rule == grammar.ruleIdFunctionBody()
-                                                                            -> if { true => localFunction! }
-                                                                        parentRuleIndex! + 1 => parentRuleIndex!
-                                                                    }
-                                                            }
-                                                        localFunction! -> if {
-                                                            tokenIndex! => functionIssueToken!
-                                                            false => running!
-                                                        } else {
-                                                            functionCommitCount! < (functionCommitCallDepths! -> len)
-                                                                -> if {
-                                                                    callDepth! => functionCommitCallDepths![functionCommitCount!]
-                                                                    choiceDepth! => functionCommitChoiceDepths![functionCommitCount!]
-                                                                } else {
-                                                                    functionCommitCallDepths! -> push(callDepth!)
-                                                                    functionCommitChoiceDepths! -> push(choiceDepth!)
-                                                                }
-                                                            functionCommitCount! + 1 => functionCommitCount!
-                                                            choiceDepth! => functionChoiceBarrier!
-                                                            pc! + 1 => pc!
-                                                        }
-                                                    } else {
-                                                        choiceDepth! > functionChoiceBarrier! -> if {
-                                                            choiceDepth! - 1 => choiceDepth!
-                                                            choices![choiceDepth!] => retry
-                                                            retry.targetPc => pc!
-                                                            retry.tokenIndex => tokenIndex!
-                                                            retry.callDepth => callDepth!
-                                                            retry.eventDepth => eventDepth!
-                                                        } else {
-                                                            false => running!
-                                                        }
-                                                    }
-                                            } else {
-                                                false => running!
-                                            }
+                                            false => running!
                                         }
                                     }
                                 }
