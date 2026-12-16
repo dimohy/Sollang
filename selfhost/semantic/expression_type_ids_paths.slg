@@ -153,24 +153,37 @@ publishInferredFunctionReturnTypes prepared: ref semanticContext.SemanticSnapsho
 # this phase adds no heap state wrapper or generated-program runtime work.
 # A block result belongs to its final outer expression, never to an argument
 # nested inside that expression. Index source roots before type fixed points.
-indexUserBlockResultRoots package: ref analysis.PackageAnalysis -> [Int; ~] {
+indexPathInferenceSites prepared: ref semanticContext.SemanticSnapshot, children: ref ContextualRecordIndex, roles: mut [ParallelResultSite; ~], numericSites: mut [NumericContextSite; ~] -> [Int; ~] {
     [Int; ~] => roots!
-    roots! -> reserve(package.nodes -> len)
-    package.nodes -> each nodeSlot { roots! -> push(-1) }
-    package.ranges -> each range {
+    roots! -> reserve(prepared.package.nodes -> len)
+    prepared.package.nodes -> each nodeSlot { roots! -> push(-1) }
+    prepared.package.ranges -> each range {
         0 => index!
         index! < range.astCount -> while {
-            package.nodes[range.astStart + index!] => node
+            prepared.package.nodes[range.astStart + index!] => node
+            node.kind >= 18 and node.kind <= 21 -> if {
+                prepared.package -> indexNumericOperand(children, range.sourceModule, range.astStart + index!, numericSites)
+            }
+            node.kind == 48 and node.payloadToken >= 0 -> if {
+                prepared -> intrinsicCollectionRoleKind(range.sourceModule, index!) => roleKind
+                roleKind == 2 or roleKind == 3 -> if {
+                    prepared.package.tokens[range.tokenStart + node.payloadToken] => name
+                    roles -> push(ParallelResultSite {
+                        sourceModule: range.sourceModule, astNode: index!, nameEnd: name.span.start + name.span.length,
+                        fallible: roleKind == 3, indexed: 0, winner: -1
+                    })
+                }
+            }
             node.parent >= 0 and node.kind != 16 and node.kind != 12
                 -> if {
-                    package.nodes[range.astStart + node.parent] => parent
+                    prepared.package.nodes[range.astStart + node.parent] => parent
                     parent.kind == 48 -> if {
-                        parent -> ast.blockBodyToken(package.tokens, range.tokenStart) => bodyToken
-                        bodyToken >= 0 and node.start > package.tokens[range.tokenStart + bodyToken].span.start
+                        parent -> ast.blockBodyToken(prepared.package.tokens, range.tokenStart) => bodyToken
+                        bodyToken >= 0 and node.start > prepared.package.tokens[range.tokenStart + bodyToken].span.start
                             -> if {
                                 range.astStart + node.parent => owner
                                 roots![owner] => previous
-                                previous < 0 or node.start > package.nodes[previous].start
+                                previous < 0 or node.start > prepared.package.nodes[previous].start
                                     -> if {
                                         range.astStart + index! => roots![owner]
                                     }
@@ -185,7 +198,8 @@ indexUserBlockResultRoots package: ref analysis.PackageAnalysis -> [Int; ~] {
         roots![owner!] => root
         # A binding at the end of a callback is a statement, even when its
         # initializer has the declared callback result type.
-        root >= 0 and package.nodes[root].kind == 9 -> if { -1 => roots![owner!] }
+        root >= 0 and prepared.package.nodes[root].kind == 9
+            -> if { -1 => roots![owner!] }
         owner! + 1 => owner!
     }
     roots!
@@ -1319,7 +1333,7 @@ seedRecordArguments prepared: ref semanticContext.SemanticSnapshot, types: ref [
     }
 }
 
-resolvePaths prepared: semanticContext.SemanticSnapshot, mutableOwners: ref [Int; ~], userBlockResultRoots: ref [Int; ~], types: mut [typeIds.SemanticType; ~], references: ref [typeIds.TypeReference; ~], sourceReferences: ref TypeReferenceIndex, referenceIndexByTypeAst: ref [Int; ~], argumentBindings: ref [semanticContext.CallArgumentBinding; ~], fields: mut [typeIds.NominalField; ~], expressions: mut [ExpressionTypeId; ~], expressionIndexByAst: mut [Int; ~], flowTargetTokenByAst: [Int], productSources: [Int], productAsts: [Int], productIndex: mut ProductExpressionIndex, arrayIndex: mut lateArrayTypes.LiteralIndex, arithmeticOperands: ref [ArithmeticOperand; ~], streamRoleTypeBySymbol: mut [Int; ~], patternBindingTypeBySymbol: mut [Int; ~], expectedContextByAst: mut [Int; ~], callbackArgumentIndex: ref CallArgumentBindingIndex, contextualRecords: ref ContextualRecordIndex, declaredReturns: ref [Int; ~], resolvedCallByAst: ref [Bool; ~] -> Unit {
+resolvePaths prepared: semanticContext.SemanticSnapshot, mutableOwners: ref [Int; ~], userBlockResultRoots: ref [Int; ~], parallelRoles: mut [ParallelResultSite; ~], numericSites: ref [NumericContextSite; ~], types: mut [typeIds.SemanticType; ~], references: ref [typeIds.TypeReference; ~], sourceReferences: ref TypeReferenceIndex, referenceIndexByTypeAst: ref [Int; ~], argumentBindings: ref [semanticContext.CallArgumentBinding; ~], fields: mut [typeIds.NominalField; ~], expressions: mut [ExpressionTypeId; ~], expressionIndexByAst: mut [Int; ~], flowTargetTokenByAst: [Int], productSources: [Int], productAsts: [Int], productIndex: mut ProductExpressionIndex, arrayIndex: mut lateArrayTypes.LiteralIndex, arithmeticOperands: ref [ArithmeticOperand; ~], streamRoleTypeBySymbol: mut [Int; ~], patternBindingTypeBySymbol: mut [Int; ~], expectedContextByAst: mut [Int; ~], callbackArgumentIndex: ref CallArgumentBindingIndex, contextualRecords: ref ContextualRecordIndex, declaredReturns: ref [Int; ~], resolvedCallByAst: ref [Bool; ~] -> Unit {
     prepared.package -> indexResolvedNameReferences => nameReferences
     prepared -> indexStreamSources => streamSources
     prepared.package -> semanticContext.indexBindingValueAsts => bindingValues
@@ -1677,7 +1691,7 @@ resolvePaths prepared: semanticContext.SemanticSnapshot, mutableOwners: ref [Int
             -> if { true => pathChanged! }
         # Callback locals and member paths become concrete in these rounds.
         # Publish the completed terminal type before consumers inherit it.
-        resolveParallelRoleTypes(prepared, types, expressions, expressionIndexByAst, userBlockResultRoots)
+        resolveParallelRoleTypes(prepared, types, expressions, expressionIndexByAst, userBlockResultRoots, parallelRoles)
             -> if { true => pathChanged! }
         containerTransforms -> resolveContainerTransformTypes(types, expressions, expressionIndexByAst)
             -> if { true => pathChanged! }
@@ -2836,7 +2850,7 @@ resolvePaths prepared: semanticContext.SemanticSnapshot, mutableOwners: ref [Int
         whenResultsChanged -> if { true => pathChanged! }
         resolveMutableRebindNumericTypes(prepared, types, mutableOwners, bindingValues, expressions, expressionIndexByAst, contextualRecords, expectedContextByAst) => mutableRebindChanged
         resolveArrayNumericValueContexts(prepared, types, references, expressions, expressionIndexByAst, contextualRecords, arrayIndex.sites, expectedContextByAst, declaredReturns) => arrayNumericChanged
-        resolveContextualNumericLiteralTypesWithExpectedContext(prepared, types, expressions, expressionIndexByAst, expectedContextByAst, contextualRecords) => contextualNumericChanged
+        resolveContextualNumericLiteralTypes(prepared, types, expressions, expressionIndexByAst, expectedContextByAst, contextualRecords, numericSites) => contextualNumericChanged
         resolveMissingUnaryExpressionTypes(contextualRecords.unaryOperands, types, expressions, expressionIndexByAst) => unaryResultChanged
         resolveArithmeticExpressionTypes(arithmeticOperands, types, expressions, expressionIndexByAst) => arithmeticResultChanged
         mutableRebindChanged or arrayNumericChanged or contextualNumericChanged or unaryResultChanged or arithmeticResultChanged
