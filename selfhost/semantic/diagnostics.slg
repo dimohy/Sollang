@@ -6739,6 +6739,25 @@ borrowedCallbackResultRole prepared: ref semanticContext.SemanticSnapshot, resol
     -1
 }
 
+# Parent and child can cover the same source span. Follow only the first
+# matching child in source order while the outer node has no known type.
+typedOperandAtSpan package: ref analysis.PackageAnalysis, root: Int, firstChild: ref [Int; ~], nextChild: ref [Int; ~], typeByAst: ref [Int; ~] -> Int {
+    package.nodes[root] => operand
+    root => current!
+    firstChild[root] => child!
+    typeByAst[current!] < 0 and child! >= 0 -> while {
+        package.nodes[child!] => candidate
+        candidate.start == operand.start and candidate.length == operand.length
+            -> if {
+                child! => current!
+                firstChild[current!] => child!
+            } else {
+                nextChild[child!] => child!
+            }
+    }
+    current!
+}
+
 public firstExpressionOperandDiagnostic package: ref analysis.PackageAnalysis, prepared: ref semanticContext.SemanticSnapshot, resolved: ref expressionTypeIds.ExpressionTypeIdSet, ir: ref [typedIr.TypedIrNode; ~], mutableNames: ref [UnresolvedMutableNameDiagnostic; ~], pointerBitWidth: Int -> ExpressionOperandDiagnostic {
     # C# binds every declaration (including local declarations) before bodies.
     prepared -> effects.indexDeclaredEffects => declaredEffects
@@ -8168,145 +8187,121 @@ public firstExpressionOperandDiagnostic package: ref analysis.PackageAnalysis, p
             }
             logical.kind == 22 and (logical.operatorKind == -26 or logical.operatorKind == 16)
                 -> if {
-                    0 => unaryChildIndex!
-                    unaryChildIndex! < range.astCount -> while {
-                        package.nodes[range.astStart + unaryChildIndex!] => unaryOperand
-                        unaryOperand.parent == astIndex! -> if {
-                            resolved.types -> typeIds.materializedReadTypeId(typeIdByAst![range.astStart + unaryChildIndex!]) => operandTypeId
-                            operandTypeId >= 0 -> if {
-                                resolved.types[operandTypeId] => operandType
-                                false => operandValid!
-                                operandType.kind == 1 and operandType.origin == 1
-                                    -> if {
-                                        logical.operatorKind == -26 and operandType.symbol == 23
-                                            -> if { true => operandValid! }
-                                        logical.operatorKind == 16
-                                            and (operandType.symbol -> typeIds.isSignedNumericBuiltinSymbol)
-                                            -> if { true => operandValid! }
-                                        logical.operatorKind == 16 and unaryOperand.kind == 14
-                                            and not operandValid! -> if {
-                                                (sourceText -> byte(unaryOperand.start)) == 39
-                                                    -> if {
-                                                        syntax.SourceSpan { fileId: sourceIndex!, start: unaryOperand.start, length: unaryOperand.length } => characterSpan
-                                                        sourceText -> syntax.decodeCharacterLiteral(characterSpan) -> when {
-                                                            Some(value) {
-                                                                value -> numericLiteralRange.characterLiteralStatus(operandType.symbol, true) => characterStatus
-                                                                characterStatus == 1 -> if { true => operandValid! }
-                                                            }
-                                                            None { }
+                    firstChildByAst![range.astStart + astIndex!] => unaryGlobal!
+                    unaryGlobal! >= 0 -> while {
+                        package.nodes[unaryGlobal!] => unaryOperand
+                        resolved.types -> typeIds.materializedReadTypeId(typeIdByAst![unaryGlobal!]) => operandTypeId
+                        operandTypeId >= 0 -> if {
+                            resolved.types[operandTypeId] => operandType
+                            false => operandValid!
+                            operandType.kind == 1 and operandType.origin == 1
+                                -> if {
+                                    logical.operatorKind == -26 and operandType.symbol == 23
+                                        -> if { true => operandValid! }
+                                    logical.operatorKind == 16
+                                        and (operandType.symbol -> typeIds.isSignedNumericBuiltinSymbol)
+                                        -> if { true => operandValid! }
+                                    logical.operatorKind == 16 and unaryOperand.kind == 14
+                                        and not operandValid! -> if {
+                                            (sourceText -> byte(unaryOperand.start)) == 39
+                                                -> if {
+                                                    syntax.SourceSpan { fileId: sourceIndex!, start: unaryOperand.start, length: unaryOperand.length } => characterSpan
+                                                    sourceText -> syntax.decodeCharacterLiteral(characterSpan) -> when {
+                                                        Some(value) {
+                                                            value -> numericLiteralRange.characterLiteralStatus(operandType.symbol, true) => characterStatus
+                                                            characterStatus == 1 -> if { true => operandValid! }
                                                         }
-                                                    } else {
-                                                        sourceText -> numericLiteralRange.integerLiteralStatus(unaryOperand.start, unaryOperand.start + unaryOperand.length, operandType.symbol, 64, true, false, 0, 1) => literalStatus
-                                                        literalStatus == 1 -> if { true => operandValid! }
+                                                        None { }
                                                     }
-                                            }
-                                    }
-                                not operandValid! -> if {
-                                    logical.operatorKind == -26 -> if { 3 } else { 4 } => unaryCode
-                                    ExpressionOperandDiagnostic {
-                                        code: unaryCode
-                                        sourceModule: sourceIndex!
-                                        astNode: astIndex!
-                                        operandAst: unaryChildIndex!
-                                        operatorKind: logical.operatorKind
-                                        locationOffset: unaryOperand.start
-                                        operandTypeSymbol: operandType.symbol
-                                        operandTypeId: operandTypeId
-                                        firstTypeId: -1
-                                    } => candidate
-                                    package -> expressionDiagnosticPrecedes(resolved.fields, candidate, selected!)
-                                        -> if { candidate => selected! }
+                                                } else {
+                                                    sourceText -> numericLiteralRange.integerLiteralStatus(unaryOperand.start, unaryOperand.start + unaryOperand.length, operandType.symbol, 64, true, false, 0, 1) => literalStatus
+                                                    literalStatus == 1 -> if { true => operandValid! }
+                                                }
+                                        }
                                 }
+                            not operandValid! -> if {
+                                logical.operatorKind == -26 -> if { 3 } else { 4 } => unaryCode
+                                ExpressionOperandDiagnostic {
+                                    code: unaryCode
+                                    sourceModule: sourceIndex!
+                                    astNode: astIndex!
+                                    operandAst: unaryGlobal! - range.astStart
+                                    operatorKind: logical.operatorKind
+                                    locationOffset: unaryOperand.start
+                                    operandTypeSymbol: operandType.symbol
+                                    operandTypeId: operandTypeId
+                                    firstTypeId: -1
+                                } => candidate
+                                package -> expressionDiagnosticPrecedes(resolved.fields, candidate, selected!)
+                                    -> if { candidate => selected! }
                             }
                         }
-                        unaryChildIndex! + 1 => unaryChildIndex!
+                        nextChildByAst![unaryGlobal!] => unaryGlobal!
                     }
                 }
             logical.kind == 23 -> if {
-                0 => boxChildIndex!
-                boxChildIndex! < range.astCount -> while {
-                    package.nodes[range.astStart + boxChildIndex!] => boxOperand
-                    boxOperand.parent == astIndex! -> if {
-                        boxChildIndex! => typedBoxOperandAst!
-                        typeIdByAst![range.astStart + typedBoxOperandAst!] => boxOperandTypeId!
-                        true => sameSpanChildAvailable!
-                        boxOperandTypeId! < 0 and sameSpanChildAvailable!
-                            -> while {
-                                false => sameSpanChildAvailable!
-                                0 => boxTypeChildSearch!
-                                boxTypeChildSearch! < range.astCount and not sameSpanChildAvailable!
-                                    -> while {
-                                        package.nodes[range.astStart + boxTypeChildSearch!] => boxTypeChild
-                                        boxTypeChild.parent == typedBoxOperandAst!
-                                            and boxTypeChild.start == boxOperand.start
-                                            and boxTypeChild.length == boxOperand.length -> if {
-                                                boxTypeChildSearch! => typedBoxOperandAst!
-                                                typeIdByAst![range.astStart + typedBoxOperandAst!] => boxOperandTypeId!
-                                                true => sameSpanChildAvailable!
-                                            }
-                                        boxTypeChildSearch! + 1 => boxTypeChildSearch!
-                                    }
+                firstChildByAst![range.astStart + astIndex!] => boxGlobal!
+                boxGlobal! >= 0 -> while {
+                    package -> typedOperandAtSpan(boxGlobal!, firstChildByAst!, nextChildByAst!, typeIdByAst!) => typedBoxGlobal
+                    resolved.types -> typeIds.materializedReadTypeId(typeIdByAst![typedBoxGlobal]) => boxOperandTypeId
+                    boxOperandTypeId >= 0 -> if {
+                        resolved.types[boxOperandTypeId] => boxOperandType
+                        boxOperandType.kind == 1 and boxOperandType.origin == 1
+                            and not (boxOperandType.symbol -> typeIds.isBoxableBuiltinSymbol)
+                            -> if {
+                                ExpressionOperandDiagnostic {
+                                    code: 5
+                                    sourceModule: sourceIndex!
+                                    astNode: astIndex!
+                                    operandAst: boxGlobal! - range.astStart
+                                    operatorKind: logical.operatorKind
+                                    locationOffset: logical.start
+                                    operandTypeSymbol: boxOperandType.symbol
+                                    operandTypeId: boxOperandTypeId
+                                    firstTypeId: -1
+                                } => candidate
+                                package -> expressionDiagnosticPrecedes(resolved.fields, candidate, selected!)
+                                    -> if { candidate => selected! }
                             }
-                        resolved.types -> typeIds.materializedReadTypeId(boxOperandTypeId!) => boxOperandTypeId!
-                        boxOperandTypeId! >= 0 -> if {
-                            resolved.types[boxOperandTypeId!] => boxOperandType
-                            boxOperandType.kind == 1 and boxOperandType.origin == 1
-                                and not (boxOperandType.symbol -> typeIds.isBoxableBuiltinSymbol)
-                                -> if {
-                                    ExpressionOperandDiagnostic {
-                                        code: 5
-                                        sourceModule: sourceIndex!
-                                        astNode: astIndex!
-                                        operandAst: boxChildIndex!
-                                        operatorKind: logical.operatorKind
-                                        locationOffset: logical.start
-                                        operandTypeSymbol: boxOperandType.symbol
-                                        operandTypeId: boxOperandTypeId!
-                                        firstTypeId: -1
-                                    } => candidate
-                                    package -> expressionDiagnosticPrecedes(resolved.fields, candidate, selected!)
-                                        -> if { candidate => selected! }
-                                }
-                            package -> excludedBoxNominal(identities, boxOperandType)
-                                -> if {
-                                    ExpressionOperandDiagnostic {
-                                        code: 6
-                                        sourceModule: sourceIndex!
-                                        astNode: astIndex!
-                                        operandAst: boxChildIndex!
-                                        operatorKind: logical.operatorKind
-                                        locationOffset: logical.start
-                                        operandTypeSymbol: -1
-                                        operandTypeId: boxOperandTypeId!
-                                        firstTypeId: -1
-                                    } => candidate
-                                    package -> expressionDiagnosticPrecedes(resolved.fields, candidate, selected!)
-                                        -> if { candidate => selected! }
-                                }
-                            boxOperandType.kind == 2 or boxOperandType.kind == 3
-                                or boxOperandType.kind == 4 or boxOperandType.kind == 5
-                                or boxOperandType.kind == 6 or boxOperandType.kind == 8
-                                or boxOperandType.kind == 12 or boxOperandType.kind == 13
-                                or boxOperandType.kind == 14
-                                or (boxOperandType.kind == 7 and boxOperandType.origin == 4)
-                                -> if {
-                                    ExpressionOperandDiagnostic {
-                                        code: 6
-                                        sourceModule: sourceIndex!
-                                        astNode: astIndex!
-                                        operandAst: boxChildIndex!
-                                        operatorKind: logical.operatorKind
-                                        locationOffset: logical.start
-                                        operandTypeSymbol: -1
-                                        operandTypeId: boxOperandTypeId!
-                                        firstTypeId: -1
-                                    } => candidate
-                                    package -> expressionDiagnosticPrecedes(resolved.fields, candidate, selected!)
-                                        -> if { candidate => selected! }
-                                }
-                        }
+                        package -> excludedBoxNominal(identities, boxOperandType)
+                            -> if {
+                                ExpressionOperandDiagnostic {
+                                    code: 6
+                                    sourceModule: sourceIndex!
+                                    astNode: astIndex!
+                                    operandAst: boxGlobal! - range.astStart
+                                    operatorKind: logical.operatorKind
+                                    locationOffset: logical.start
+                                    operandTypeSymbol: -1
+                                    operandTypeId: boxOperandTypeId
+                                    firstTypeId: -1
+                                } => candidate
+                                package -> expressionDiagnosticPrecedes(resolved.fields, candidate, selected!)
+                                    -> if { candidate => selected! }
+                            }
+                        boxOperandType.kind == 2 or boxOperandType.kind == 3
+                            or boxOperandType.kind == 4 or boxOperandType.kind == 5
+                            or boxOperandType.kind == 6 or boxOperandType.kind == 8
+                            or boxOperandType.kind == 12 or boxOperandType.kind == 13
+                            or boxOperandType.kind == 14
+                            or (boxOperandType.kind == 7 and boxOperandType.origin == 4)
+                            -> if {
+                                ExpressionOperandDiagnostic {
+                                    code: 6
+                                    sourceModule: sourceIndex!
+                                    astNode: astIndex!
+                                    operandAst: boxGlobal! - range.astStart
+                                    operatorKind: logical.operatorKind
+                                    locationOffset: logical.start
+                                    operandTypeSymbol: -1
+                                    operandTypeId: boxOperandTypeId
+                                    firstTypeId: -1
+                                } => candidate
+                                package -> expressionDiagnosticPrecedes(resolved.fields, candidate, selected!)
+                                    -> if { candidate => selected! }
+                            }
                     }
-                    boxChildIndex! + 1 => boxChildIndex!
+                    nextChildByAst![boxGlobal!] => boxGlobal!
                 }
             }
             logical.kind == 37 -> if {
@@ -8453,43 +8448,23 @@ public firstExpressionOperandDiagnostic package: ref analysis.PackageAnalysis, p
                                 -> if { candidate => selected! }
                         }
                 }
-                -1 => mapPathAst!
-                0 => mapPathSearch!
-                mapPathSearch! < range.astCount and mapPathAst! < 0
-                    -> while {
-                        package.nodes[range.astStart + mapPathSearch!].parent == astIndex!
-                            -> if { mapPathSearch! => mapPathAst! }
-                        mapPathSearch! + 1 => mapPathSearch!
-                    }
-                mapPathAst! >= 0 -> if {
-                    package.nodes[range.astStart + mapPathAst!] => mapPathNode
-                    typeIdByAst![range.astStart + mapPathAst!] => mapPathTypeId!
-                    0 => mapPathChildSearch!
-                    mapPathTypeId! < 0 and mapPathChildSearch! < range.astCount
-                        -> while {
-                            package.nodes[range.astStart + mapPathChildSearch!] => mapPathChild
-                            mapPathChild.parent == mapPathAst!
-                                and mapPathChild.start == mapPathNode.start
-                                and mapPathChild.length == mapPathNode.length
-                                -> if {
-                                    mapPathChildSearch! => mapPathAst!
-                                    typeIdByAst![range.astStart + mapPathAst!] => mapPathTypeId!
-                                    0 => mapPathChildSearch!
-                                } else { mapPathChildSearch! + 1 => mapPathChildSearch! }
-                        }
-                    mapPathTypeId! >= 0 -> if {
-                        resolved.types[mapPathTypeId!] => mapPathType
+                firstChildByAst![range.astStart + astIndex!] => mapPathGlobal
+                mapPathGlobal >= 0 -> if {
+                    package -> typedOperandAtSpan(mapPathGlobal, firstChildByAst!, nextChildByAst!, typeIdByAst!) => typedPathGlobal
+                    typeIdByAst![typedPathGlobal] => mapPathTypeId
+                    mapPathTypeId >= 0 -> if {
+                        resolved.types[mapPathTypeId] => mapPathType
                         not (mapPathType.kind == 1 and mapPathType.origin == 1 and mapPathType.symbol == 1)
                             -> if {
                                 ExpressionOperandDiagnostic {
                                     code: 7
                                     sourceModule: sourceIndex!
                                     astNode: astIndex!
-                                    operandAst: mapPathAst!
+                                    operandAst: typedPathGlobal - range.astStart
                                     operatorKind: -1
-                                    locationOffset: mapPathNode.start
+                                    locationOffset: package.nodes[mapPathGlobal].start
                                     operandTypeSymbol: -1
-                                    operandTypeId: mapPathTypeId!
+                                    operandTypeId: mapPathTypeId
                                     firstTypeId: -1
                                 } => candidate
                                 package -> expressionDiagnosticPrecedes(resolved.fields, candidate, selected!)
@@ -8501,87 +8476,81 @@ public firstExpressionOperandDiagnostic package: ref analysis.PackageAnalysis, p
                 package.sources[sourceIndex!] -> slice(UIntSize(0), mapSourceLength) => mapSource
                 mapSource -> expressionTypeIds.mapExpressionOpcode(package.tokens, range.tokenStart, logical) => mapOpcode
                 0 => mapDirectChildCount!
-                0 => mapCountSearch!
-                mapCountSearch! < range.astCount -> while {
-                    package.nodes[range.astStart + mapCountSearch!].parent == astIndex!
-                        -> if { mapDirectChildCount! + 1 => mapDirectChildCount! }
-                    mapCountSearch! + 1 => mapCountSearch!
+                mapPathGlobal => countGlobal!
+                countGlobal! >= 0 -> while {
+                    mapDirectChildCount! + 1 => mapDirectChildCount!
+                    nextChildByAst![countGlobal!] => countGlobal!
                 }
                 0 => mapChildOrdinal!
-                0 => mapClauseSearch!
-                mapClauseSearch! < range.astCount -> while {
-                    package.nodes[range.astStart + mapClauseSearch!] => mapClauseNode
-                    mapClauseNode.parent == astIndex! -> if {
-                        mapChildOrdinal! > 0 -> if {
-                            0 => mapClauseCode!
-                            mapChildOrdinal! == 1 and mapDirectChildCount! == 2 and mapOpcode == -307
-                                -> if { 10 => mapClauseCode! }
-                            mapChildOrdinal! == 1 and mapDirectChildCount! >= 3
-                                -> if { 8 => mapClauseCode! }
-                            mapChildOrdinal! == 2 and mapDirectChildCount! >= 3
-                                -> if { 9 => mapClauseCode! }
-                            mapChildOrdinal! == 3 and mapDirectChildCount! == 4
-                                -> if { 10 => mapClauseCode! }
-                            mapClauseCode! > 0 and mapClauseNode.kind != 14
-                                -> if {
-                                    typeIdByAst![range.astStart + mapClauseSearch!] => mapClauseTypeId
-                                    mapClauseTypeId >= 0 -> if {
-                                        resolved.types[mapClauseTypeId] => mapClauseType
-                                        mapClauseCode! == 9 -> if { 13 } else { 11 } => expectedClauseSymbol
-                                        not (mapClauseType.kind == 1 and mapClauseType.origin == 1
-                                            and mapClauseType.symbol == expectedClauseSymbol)
-                                            -> if {
-                                                ExpressionOperandDiagnostic {
-                                                    code: mapClauseCode!
-                                                    sourceModule: sourceIndex!
-                                                    astNode: astIndex!
-                                                    operandAst: mapClauseSearch!
-                                                    operatorKind: -1
-                                                    locationOffset: mapClauseNode.start
-                                                    operandTypeSymbol: -1
-                                                    operandTypeId: mapClauseTypeId
-                                                    firstTypeId: -1
-                                                } => candidate
-                                                package -> expressionDiagnosticPrecedes(resolved.fields, candidate, selected!)
-                                                    -> if { candidate => selected! }
-                                            }
-                                    }
+                mapPathGlobal => clauseGlobal!
+                clauseGlobal! >= 0 -> while {
+                    package.nodes[clauseGlobal!] => mapClauseNode
+                    mapChildOrdinal! > 0 -> if {
+                        0 => mapClauseCode!
+                        mapChildOrdinal! == 1 and mapDirectChildCount! == 2 and mapOpcode == -307
+                            -> if { 10 => mapClauseCode! }
+                        mapChildOrdinal! == 1 and mapDirectChildCount! >= 3
+                            -> if { 8 => mapClauseCode! }
+                        mapChildOrdinal! == 2 and mapDirectChildCount! >= 3
+                            -> if { 9 => mapClauseCode! }
+                        mapChildOrdinal! == 3 and mapDirectChildCount! == 4
+                            -> if { 10 => mapClauseCode! }
+                        mapClauseCode! > 0 and mapClauseNode.kind != 14
+                            -> if {
+                                typeIdByAst![clauseGlobal!] => mapClauseTypeId
+                                mapClauseTypeId >= 0 -> if {
+                                    resolved.types[mapClauseTypeId] => mapClauseType
+                                    mapClauseCode! == 9 -> if { 13 } else { 11 } => expectedClauseSymbol
+                                    not (mapClauseType.kind == 1 and mapClauseType.origin == 1
+                                        and mapClauseType.symbol == expectedClauseSymbol)
+                                        -> if {
+                                            ExpressionOperandDiagnostic {
+                                                code: mapClauseCode!
+                                                sourceModule: sourceIndex!
+                                                astNode: astIndex!
+                                                operandAst: clauseGlobal! - range.astStart
+                                                operatorKind: -1
+                                                locationOffset: mapClauseNode.start
+                                                operandTypeSymbol: -1
+                                                operandTypeId: mapClauseTypeId
+                                                firstTypeId: -1
+                                            } => candidate
+                                            package -> expressionDiagnosticPrecedes(resolved.fields, candidate, selected!)
+                                                -> if { candidate => selected! }
+                                        }
                                 }
-                        }
-                        mapChildOrdinal! + 1 => mapChildOrdinal!
+                            }
                     }
-                    mapClauseSearch! + 1 => mapClauseSearch!
+                    mapChildOrdinal! + 1 => mapChildOrdinal!
+                    nextChildByAst![clauseGlobal!] => clauseGlobal!
                 }
             }
             logical.kind == 9 and logical.flags % 2 == 0
                 and logical.payloadToken >= 0 and logical.payloadToken < range.tokenCount
                 -> if {
-                    0 => mappedBindingChild!
-                    mappedBindingChild! < range.astCount -> while {
-                        package.nodes[range.astStart + mappedBindingChild!] => bindingValue
-                        bindingValue.parent == astIndex! -> if {
-                            typeIdByAst![range.astStart + mappedBindingChild!] => bindingValueTypeId
-                            bindingValueTypeId >= 0 -> if {
-                                resolved.types[bindingValueTypeId] => bindingValueType
-                                bindingValueType.kind == 1 and bindingValueType.origin == 1
-                                    and bindingValueType.symbol == 18 -> if {
-                                        ExpressionOperandDiagnostic {
-                                            code: 11
-                                            sourceModule: sourceIndex!
-                                            astNode: astIndex!
-                                            operandAst: mappedBindingChild!
-                                            operatorKind: -1
-                                            locationOffset: package.tokens[range.tokenStart + logical.payloadToken].span.start
-                                            operandTypeSymbol: -1
-                                            operandTypeId: bindingValueTypeId
-                                            firstTypeId: -1
-                                        } => candidate
-                                        package -> expressionDiagnosticPrecedes(resolved.fields, candidate, selected!)
-                                            -> if { candidate => selected! }
-                                    }
-                            }
+                    firstChildByAst![range.astStart + astIndex!] => bindingGlobal!
+                    bindingGlobal! >= 0 -> while {
+                        typeIdByAst![bindingGlobal!] => bindingValueTypeId
+                        bindingValueTypeId >= 0 -> if {
+                            resolved.types[bindingValueTypeId] => bindingValueType
+                            bindingValueType.kind == 1 and bindingValueType.origin == 1
+                                and bindingValueType.symbol == 18 -> if {
+                                    ExpressionOperandDiagnostic {
+                                        code: 11
+                                        sourceModule: sourceIndex!
+                                        astNode: astIndex!
+                                        operandAst: bindingGlobal! - range.astStart
+                                        operatorKind: -1
+                                        locationOffset: package.tokens[range.tokenStart + logical.payloadToken].span.start
+                                        operandTypeSymbol: -1
+                                        operandTypeId: bindingValueTypeId
+                                        firstTypeId: -1
+                                    } => candidate
+                                    package -> expressionDiagnosticPrecedes(resolved.fields, candidate, selected!)
+                                        -> if { candidate => selected! }
+                                }
                         }
-                        mappedBindingChild! + 1 => mappedBindingChild!
+                        nextChildByAst![bindingGlobal!] => bindingGlobal!
                     }
                 }
             logical.kind == 44 and logical.parent >= 0
@@ -8777,16 +8746,16 @@ public firstExpressionOperandDiagnostic package: ref analysis.PackageAnalysis, p
                     package.tokens[range.tokenStart + logical.payloadToken].span.start => operatorStart
                     -1 => leftAst!
                     -1 => rightAst!
-                    0 => childIndex!
-                    childIndex! < range.astCount -> while {
-                        package.nodes[range.astStart + childIndex!] => child
-                        child.parent == astIndex! -> if {
-                            child.start < operatorStart and leftAst! < 0 -> if { childIndex! => leftAst! }
-                            child.start > operatorStart and rightAst! < 0
-                                -> if { childIndex! => rightAst! }
+                    firstChildByAst![range.astStart + astIndex!] => operandGlobal!
+                    operandGlobal! >= 0 and (leftAst! < 0 or rightAst! < 0)
+                        -> while {
+                            package.nodes[operandGlobal!].start => operandStart
+                            operandStart < operatorStart and leftAst! < 0
+                                -> if { operandGlobal! - range.astStart => leftAst! }
+                            operandStart > operatorStart and rightAst! < 0
+                                -> if { operandGlobal! - range.astStart => rightAst! }
+                            nextChildByAst![operandGlobal!] => operandGlobal!
                         }
-                        childIndex! + 1 => childIndex!
-                    }
                     leftAst! >= 0 and rightAst! >= 0 -> if {
                         typeIdByAst![range.astStart + leftAst!] => leftTypeId
                         typeIdByAst![range.astStart + rightAst!] => rightTypeId
