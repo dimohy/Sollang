@@ -9307,10 +9307,11 @@ collectionFlowContract prepared: ref semanticContext.SemanticSnapshot, resolved:
     receiverType.kind == 3 or receiverType.kind == 12 => arrayTarget
     not reserving and not arrayTarget and not dictionaryTarget and receiverType.symbol != 7
         -> if { previous -> return }
-    # Both builtins and declared calls need a place for an anonymous owner
-    # unless the first target borrows or consumes it. Indexed projections and
-    # block yields have separate contracts.
-    (receiverType -> typeIds.hasDirectOwnedStorage)
+    # InferFlow checks the original source only. A normalized prefix of
+    # the same chain keeps the enclosing flow's first token, unlike a
+    # parenthesized source. Per-target checks below still apply to both.
+    receiver.kind == 10 and receiver.firstToken == prepared.package.nodes[globalFlow].firstToken => sameFlowPrefix
+    not sameFlowPrefix and (receiverType -> typeIds.hasDirectOwnedStorage)
         and not readonlyTarget! and not consumingTarget!
         and (declaredTarget! or name != "yield")
         and prepared.package.nodes[ownerRoot!].kind != 41
