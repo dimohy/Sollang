@@ -193,8 +193,11 @@ public capturePreparedWithDigests prepared: ref context.SemanticSnapshot, finalT
         moduleDigests.entries[index] -> appendModuleDigest(words!)
             -> unless { invalid -> return }
     }
+    UInt64(words! -> len) + UInt64(payload.words -> len) + 32 => totalWords
+    totalWords > 2147483647 -> if { invalid -> return }
+    words! -> reserve(Int(totalWords))
     payload.words -> each word { words! -> push(word) }
-    UInt64((words! -> len) + 32) => words![2]
+    totalWords => words![2]
     words! -> checksum(words! -> len) => digest
     digest -> each byte { words! -> push(UInt64(byte)) }
     owners.EncodedOwnerCalls { words: words!, status: 0 }

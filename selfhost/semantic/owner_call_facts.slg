@@ -40,7 +40,7 @@ public failedRestoration status: Int -> RestoredOwnerCalls {
 
 # Declaration references carry full keys. Negative intrinsic codes are stable
 # only under the enclosing generation's compiler/target/config admission.
-appendReference prepared: ref context.SemanticSnapshot, sourceModule: Int, symbol: Int, words: mut [UInt64; ~] -> Bool {
+appendReference prepared: ref context.SemanticSnapshot, declarations: ref interfaces.DeclarationIdentityIndex, sourceModule: Int, symbol: Int, words: mut [UInt64; ~] -> Bool {
     symbol == -1 -> if {
         words -> push(0)
         words -> push(0)
@@ -53,6 +53,23 @@ appendReference prepared: ref context.SemanticSnapshot, sourceModule: Int, symbo
     }
     sourceModule < 0 or sourceModule >= (prepared.package.ranges -> len)
         -> if { false -> return }
+    prepared.package.ranges[sourceModule] => range
+    symbol >= range.symbolCount or declarations.status != 0
+        -> if { false -> return }
+    # Capture metadata belongs to this snapshot. Write the full key already
+    # used by type recipes, never its temporary table index or its hash.
+    declarations.keyIndexBySymbol[range.symbolStart + symbol] => index
+    index >= 0 -> if {
+        declarations.sourceModules[index] != sourceModule or declarations.symbols[index] != symbol
+            -> if { false -> return }
+        declarations.starts[index] => start
+        declarations.lengths[index] => length
+        words -> push(1)
+        words -> push(UInt64(length))
+        0..<length -> each offset { words -> push(declarations.words[start + offset]) }
+        true -> return
+    }
+    # Symbols outside the declaration index still need their lexical key.
     prepared.package -> interfaces.declarationIdentityAnalyzed(prepared.modules, sourceModule, symbol) => key
     key.status != 0 -> if { false -> return }
     words -> push(1)
@@ -153,6 +170,10 @@ public capturePrepared prepared: ref context.SemanticSnapshot, finalTypes: ref e
     prepared -> ownerTypes.capturePreparedWithRoots(finalTypes, sourceModule, roots!, metadata) => owner
     owner.status != 0 -> if { owner.status -> failedEncoding -> return }
     [UInt64(6002245308495514451), 2, 6, UInt64(owner.words -> len), UInt64(targets! -> len), UInt64(arguments! -> len); ~] => words!
+    # Header, owner and fixed fields. Variable declaration keys follow.
+    UInt64(owner.words -> len) + 6 + UInt64(targets! -> len) * 5 + UInt64(arguments! -> len) * 17 => minimumLength
+    minimumLength > 2147483647 -> if { 1 -> failedEncoding -> return }
+    words! -> reserve(Int(minimumLength))
     owner.words -> each word { words! -> push(word) }
     targets! -> each target {
         prepared.package -> callable(target.targetSourceModule, target.functionSymbol)
@@ -162,7 +183,7 @@ public capturePrepared prepared: ref context.SemanticSnapshot, finalTypes: ref e
         words! -> push(UInt64(target.callAst))
         words! -> push(UInt64(target.origin))
         words! -> push(UInt64(target.status))
-        prepared -> appendReference(target.targetSourceModule, target.functionSymbol, words!)
+        prepared -> appendReference(metadata.declarations, target.targetSourceModule, target.functionSymbol, words!)
             -> unless { 1 -> failedEncoding -> return }
     }
     arguments! -> each argument {
@@ -182,11 +203,11 @@ public capturePrepared prepared: ref context.SemanticSnapshot, finalTypes: ref e
             typeId -> appendType(owner.recipeBySourceType, words!)
                 -> unless { 1 -> failedEncoding -> return }
         }
-        prepared -> appendReference(argument.targetSourceModule, argument.functionSymbol, words!)
+        prepared -> appendReference(metadata.declarations, argument.targetSourceModule, argument.functionSymbol, words!)
             -> unless { 1 -> failedEncoding -> return }
-        prepared -> appendReference(argument.targetSourceModule, argument.parameterSymbol, words!)
+        prepared -> appendReference(metadata.declarations, argument.targetSourceModule, argument.parameterSymbol, words!)
             -> unless { 1 -> failedEncoding -> return }
-        prepared -> appendReference(argument.targetSourceModule, argument.genericParameterSymbol, words!)
+        prepared -> appendReference(metadata.declarations, argument.targetSourceModule, argument.genericParameterSymbol, words!)
             -> unless { 1 -> failedEncoding -> return }
     }
     UInt64(words! -> len) => words![2]
