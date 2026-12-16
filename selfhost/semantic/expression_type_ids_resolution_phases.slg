@@ -637,12 +637,13 @@ resolveDeclaredNumericReturnLiterals prepared: ref semanticContext.SemanticSnaps
     changed!
 }
 
-# Match InferNumericOperands: an independently typed numeric operand supplies
-# the type for a bare numeric literal before binary validation and IR lowering.
-resolveContextualNumericLiteralTypes prepared: ref semanticContext.SemanticSnapshot, types: ref [typeIds.SemanticType; ~], expressions: mut [ExpressionTypeId; ~], expressionIndexByAst: mut [Int; ~], index: ref ContextualRecordIndex -> Bool {
-    [Int; ~] => expectedContextByAst!
-    prepared.package.nodes -> each node { expectedContextByAst! -> push(-1) }
-    resolveContextualNumericLiteralTypesWithExpectedContext(prepared, types, expressions, expressionIndexByAst, expectedContextByAst!, index)
+# Exactly one side of a binary expression can inherit a peer type.
+# A negative leaf marks a control result whose values need a separate walk.
+struct NumericContextSite {
+    sourceModule: Int
+    operand: Int
+    anchor: Int
+    leaf: Int
 }
 
 numericLiteralLeaf package: ref analysis.PackageAnalysis, globalAst: Int, firstChildByAst: ref [Int; ~] -> Int {
@@ -676,101 +677,74 @@ public contextualNumericOperand package: ref analysis.PackageAnalysis, globalAst
     false
 }
 
-resolveContextualNumericLiteralTypesWithExpectedContext prepared: ref semanticContext.SemanticSnapshot, types: ref [typeIds.SemanticType; ~], expressions: mut [ExpressionTypeId; ~], expressionIndexByAst: mut [Int; ~], expectedContextByAst: ref [Int; ~], index: ref ContextualRecordIndex -> Bool {
+indexNumericOperand package: ref analysis.PackageAnalysis, index: ref ContextualRecordIndex, sourceModule: Int, global: Int, sites: mut [NumericContextSite; ~] -> Unit {
+    index.firstChild[global] => left
+    left < 0 -> if { return }
+    index.nextChild[left] => right
+    right < 0 or index.nextChild[right] >= 0 -> if { return }
+    package -> contextualNumericOperand(left, index.firstChild, index.nextChild) => leftContextual
+    package -> contextualNumericOperand(right, index.firstChild, index.nextChild) => rightContextual
+    (leftContextual and rightContextual) or (not leftContextual and not rightContextual)
+        -> if { return }
+    leftContextual -> if { left } else { right } => operand
+    leftContextual -> if { right } else { left } => anchor
+    sites -> push(NumericContextSite {
+        sourceModule: sourceModule, operand: operand, anchor: anchor,
+        leaf: package -> numericLiteralLeaf(operand, index.firstChild)
+    })
+}
+
+# Only syntax is fixed. Read the current anchor and explicit context on
+# every inference round, including newly published expression rows.
+resolveContextualNumericLiteralTypes prepared: ref semanticContext.SemanticSnapshot, types: ref [typeIds.SemanticType; ~], expressions: mut [ExpressionTypeId; ~], expressionIndexByAst: mut [Int; ~], expectedContextByAst: ref [Int; ~], index: ref ContextualRecordIndex, sites: ref [NumericContextSite; ~] -> Bool {
     false => changed!
-    prepared.package.ranges -> each range {
-        prepared.package.sources[range.sourceModule] -> len => sourceLength
-        prepared.package.sources[range.sourceModule] -> slice(UIntSize(0), sourceLength) => source
-        0 => astIndex!
-        astIndex! < range.astCount -> while {
-            range.astStart + astIndex! => binaryGlobal
-            prepared.package.nodes[binaryGlobal] => binary
-            binary.kind == 18 or binary.kind == 19 or binary.kind == 20 or binary.kind == 21
+    sites -> each site {
+        site.leaf >= 0 and expectedContextByAst[site.operand] >= 0
+            -> if { continue }
+        expressionIndexByAst[site.anchor] => anchorIndex
+        anchorIndex < 0 -> if { continue }
+        types -> typeIds.materializedReadTypeId(expressions[anchorIndex].typeId) => anchorTypeId
+        anchorTypeId < 0 or anchorTypeId >= (types -> len)
+            -> if { continue }
+        types[anchorTypeId] => anchorType
+        anchorType.kind != 1 or anchorType.origin != 1
+            -> if { continue }
+        prepared.package.ranges[site.sourceModule] => range
+        site.leaf >= 0 -> if {
+            (anchorType.symbol >= 2 and anchorType.symbol <= 13)
+                or (anchorType.symbol >= 19 and anchorType.symbol <= 22)
                 -> if {
-                    index.firstChild[binaryGlobal] => leftGlobal
-                    leftGlobal >= 0 -> if {
-                        index.nextChild[leftGlobal] => rightGlobal
-                        rightGlobal >= 0 and index.nextChild[rightGlobal] < 0
-                            -> if {
-                                prepared.package -> numericLiteralLeaf(leftGlobal, index.firstChild) => leftLeaf
-                                prepared.package -> numericLiteralLeaf(rightGlobal, index.firstChild) => rightLeaf
-                                prepared.package -> contextualNumericOperand(leftGlobal, index.firstChild, index.nextChild) => leftContextual
-                                prepared.package -> contextualNumericOperand(rightGlobal, index.firstChild, index.nextChild) => rightContextual
-                                leftLeaf >= 0 and not rightContextual
-                                    -> if { leftGlobal } else {
-                                        rightLeaf >= 0 and not leftContextual
-                                            -> if { rightGlobal } else { -1 }
-                                    } => literalGlobal
-                                literalGlobal >= 0 and expectedContextByAst[literalGlobal] < 0
-                                    -> if {
-                                        literalGlobal == leftGlobal -> if { rightGlobal } else { leftGlobal } => anchorGlobal
-                                        expressionIndexByAst[anchorGlobal] => anchorIndex
-                                        anchorIndex >= 0 -> if {
-                                            types -> typeIds.materializedReadTypeId(expressions[anchorIndex].typeId) => anchorTypeId
-                                            anchorTypeId >= 0 and anchorTypeId < (types -> len)
-                                                -> if {
-                                                    types[anchorTypeId] => anchorType
-                                                    anchorType.kind == 1 and anchorType.origin == 1
-                                                        and ((anchorType.symbol >= 2 and anchorType.symbol <= 13)
-                                                        or (anchorType.symbol >= 19 and anchorType.symbol <= 22))
-                                                        -> if {
-                                                            literalGlobal == leftGlobal -> if { leftLeaf } else { rightLeaf } => leafGlobal
-                                                            expressionIndexByAst[literalGlobal] => literalIndex
-                                                            -1 => previousType!
-                                                            literalIndex >= 0 -> if { expressions[literalIndex].typeId => previousType! }
-                                                            expressionIndexByAst[leafGlobal] => leafIndex
-                                                            -1 => previousLeafType!
-                                                            leafIndex >= 0 -> if { expressions[leafIndex].typeId => previousLeafType! }
-                                                            contextualizeNumericCallArgumentArena(prepared, types, expressions, expressionIndexByAst, index.firstChild, index.nextChild, range.sourceModule, literalGlobal - range.astStart, anchorTypeId) => contextual
-                                                            contextual and (previousType! != anchorTypeId or previousLeafType! != anchorTypeId)
-                                                                -> if { true => changed! }
-                                                        }
-                                                }
-                                        }
-                                    }
-                                # Use the canonical value walk for both if and when.
-                                # Conditions, subjects and independent typed values keep their types.
-                                leftContextual and not rightContextual and leftLeaf < 0
-                                    -> if { leftGlobal } else {
-                                        rightContextual and not leftContextual and rightLeaf < 0
-                                            -> if { rightGlobal } else { -1 }
-                                    } => controlGlobal
-                                controlGlobal >= 0 -> if {
-                                    controlGlobal == leftGlobal -> if { rightGlobal } else { leftGlobal } => anchorGlobal
-                                    expressionIndexByAst[anchorGlobal] => anchorIndex
-                                    anchorIndex >= 0 -> if {
-                                        types -> typeIds.materializedReadTypeId(expressions[anchorIndex].typeId) => anchorTypeId
-                                        anchorTypeId >= 0 and anchorTypeId < (types -> len)
-                                            -> if {
-                                                types[anchorTypeId] => anchorType
-                                                anchorType.symbol -> typeIds.canonicalBuiltinSymbol => symbol
-                                                anchorType.kind == 1 and anchorType.origin == 1
-                                                    and symbol >= 2 and symbol <= 14
-                                                    -> if {
-                                                        prepared.package -> contextualNumericValueAsts(index.firstChild, index.nextChild, controlGlobal, true) => values
-                                                        values -> each valueGlobal {
-                                                            prepared.package -> numericLiteralLeaf(valueGlobal, index.firstChild) => number
-                                                            number >= 0 -> if {
-                                                                prepared.package.nodes[number] => literal
-                                                                source -> numericLiteralRange.literalUsesFloatingSyntax(literal.start, literal.start + literal.length) => floating
-                                                                not floating -> if {
-                                                                    setContextualRecordExpressionType(expressions, expressionIndexByAst, range.sourceModule, valueGlobal - range.astStart, valueGlobal, anchorTypeId)
-                                                                        -> if { true => changed! }
-                                                                    number != valueGlobal -> if {
-                                                                        setContextualRecordExpressionType(expressions, expressionIndexByAst, range.sourceModule, number - range.astStart, number, anchorTypeId)
-                                                                            -> if { true => changed! }
-                                                                    }
-                                                                }
-                                                            }
-                                                        }
-                                                    }
-                                            }
-                                    }
-                                }
-                            }
-                    }
+                    expressionIndexByAst[site.operand] => literalIndex
+                    -1 => previousType!
+                    literalIndex >= 0 -> if { expressions[literalIndex].typeId => previousType! }
+                    expressionIndexByAst[site.leaf] => leafIndex
+                    -1 => previousLeafType!
+                    leafIndex >= 0 -> if { expressions[leafIndex].typeId => previousLeafType! }
+                    contextualizeNumericCallArgumentArena(prepared, types, expressions, expressionIndexByAst, index.firstChild, index.nextChild, site.sourceModule, site.operand - range.astStart, anchorTypeId) => contextual
+                    contextual and (previousType! != anchorTypeId or previousLeafType! != anchorTypeId)
+                        -> if { true => changed! }
                 }
-            astIndex! + 1 => astIndex!
+        } else {
+            # Only literal values of if and when inherit the anchor.
+            # Conditions, subjects and independently typed values retain their types.
+            anchorType.symbol -> typeIds.canonicalBuiltinSymbol => symbol
+            symbol < 2 or symbol > 14 -> if { continue }
+            prepared.package.sources[site.sourceModule] -> len => sourceLength
+            prepared.package.sources[site.sourceModule] -> slice(UIntSize(0), sourceLength) => source
+            prepared.package -> contextualNumericValueAsts(index.firstChild, index.nextChild, site.operand, true) => values
+            values -> each valueGlobal {
+                prepared.package -> numericLiteralLeaf(valueGlobal, index.firstChild) => number
+                number < 0 -> if { continue }
+                prepared.package.nodes[number] => literal
+                source -> numericLiteralRange.literalUsesFloatingSyntax(literal.start, literal.start + literal.length)
+                    -> if { continue }
+                setContextualRecordExpressionType(expressions, expressionIndexByAst, site.sourceModule, valueGlobal - range.astStart, valueGlobal, anchorTypeId)
+                    -> if { true => changed! }
+                number != valueGlobal -> if {
+                    setContextualRecordExpressionType(expressions, expressionIndexByAst, site.sourceModule, number - range.astStart, number, anchorTypeId)
+                        -> if { true => changed! }
+                }
+            }
         }
     }
     changed!
@@ -4279,161 +4253,160 @@ resolveFileMemberTypes prepared: ref semanticContext.SemanticSnapshot, types: mu
 
 }
 
-resolveParallelRoleTypes prepared: ref semanticContext.SemanticSnapshot, types: mut [typeIds.SemanticType; ~], expressions: mut [ExpressionTypeId; ~], expressionIndexByAst: mut [Int; ~], resultRoots: ref [Int; ~] -> Bool {
-    # A result-producing parallel role returns one value per source element.
-    # Its result generic is selected by the block value rather than by the
-    # ordinary input argument, so specialize the canonical result to [R; ~]
-    # before binding and subsequent each-role propagation.
+struct ParallelResultSite {
+    sourceModule: Int
+    astNode: Int
+    nameEnd: UIntSize
+    fallible: Bool
+    indexed: Int
+    winner: Int
+}
+
+resolveParallelRoleTypes prepared: ref semanticContext.SemanticSnapshot, types: mut [typeIds.SemanticType; ~], expressions: mut [ExpressionTypeId; ~], expressionIndexByAst: mut [Int; ~], resultRoots: ref [Int; ~], roles: mut [ParallelResultSite; ~] -> Bool {
+    # Source coordinates are append-only. Keep the winning ordinal and scan
+    # new producers in order, but reread the result type on every visit.
     false => changed!
-    0 => parallelSourceIndex!
-    parallelSourceIndex! < (prepared.package.ranges -> len)
-        -> while {
-            prepared.package.ranges[parallelSourceIndex!] => parallelRange
-            prepared.package.sources[parallelSourceIndex!] -> len => parallelSourceLength
-            prepared.package.sources[parallelSourceIndex!] -> slice(UIntSize(0), parallelSourceLength) => parallelSource
-            0 => parallelAstIndex!
-            parallelAstIndex! < parallelRange.astCount -> while {
-                prepared.package.nodes[parallelRange.astStart + parallelAstIndex!] => parallelAst
-                parallelAst.kind == 48 and parallelAst.payloadToken >= 0
+    0..<(roles -> len) -> each roleIndex {
+        roles[roleIndex] => role!
+        prepared.package.ranges[role!.sourceModule] => parallelRange
+        resultRoots[parallelRange.astStart + role!.astNode] => resultRoot
+        resultRoot < 0 -> if { continue }
+        role!.winner => parallelBlockExpression!
+        UIntSize(0) => parallelBlockEnd!
+        UIntSize(0) => parallelBlockLength!
+        parallelBlockExpression! >= 0 -> if {
+            expressions[parallelBlockExpression!] => winner
+            prepared.package.nodes[parallelRange.astStart + winner.astNode] => producer
+            producer.start + producer.length => parallelBlockEnd!
+            producer.length => parallelBlockLength!
+        }
+        role!.indexed => parallelExpressionSearch!
+        parallelExpressionSearch! < (expressions -> len)
+            -> while {
+                expressions[parallelExpressionSearch!] => parallelCandidate
+                parallelCandidate.sourceModule == role!.sourceModule
                     -> if {
-                        prepared.package.tokens[parallelRange.tokenStart + parallelAst.payloadToken] => parallelName
-                        prepared -> intrinsicCollectionRoleKind(parallelSourceIndex!, parallelAstIndex!) => collectionRoleKind
-                        collectionRoleKind == 3 => intrinsicTryParallel
-                        collectionRoleKind == 2 or intrinsicTryParallel
+                        prepared.package.nodes[parallelRange.astStart + parallelCandidate.astNode] => parallelCandidateNode
+                        parallelCandidate.astNode => parallelAncestor!
+                        false => parallelBelongs!
+                        parallelAncestor! >= 0 and not parallelBelongs!
+                            -> while {
+                                parallelRange.astStart + parallelAncestor! == resultRoot
+                                    -> if { true => parallelBelongs! } else { prepared.package.nodes[parallelRange.astStart + parallelAncestor!].parent => parallelAncestor! }
+                            }
+                        parallelCandidateNode.start + parallelCandidateNode.length => parallelCandidateEnd
+                        # The direct block body and a value-control owner are
+                        # transparent result regions. Their provisional types can
+                        # still be Unit before path resolution; specialize from the
+                        # concrete terminal producer inside the region instead.
+                        not ((parallelCandidateNode.parent == role!.astNode
+                            and prepared.callIndexByAst[parallelRange.astStart + parallelCandidate.astNode] < 0
+                            and parallelCandidateNode.flags / 524288 % 2 == 0)
+                            or parallelCandidateNode.kind == 42)
+                            and parallelBelongs!
+                            and parallelCandidate.astNode != role!.astNode
+                            and parallelCandidateNode.start >= role!.nameEnd
+                            and (parallelBlockExpression! < 0
+                            or parallelCandidateEnd > parallelBlockEnd!
+                            or (parallelCandidateEnd == parallelBlockEnd!
+                            and parallelCandidateNode.length > parallelBlockLength!))
                             -> if {
-                                resultRoots[parallelRange.astStart + parallelAstIndex!] => resultRoot
-                                -1 => parallelBlockExpression!
-                                UIntSize(0) => parallelBlockEnd!
-                                UIntSize(0) => parallelBlockLength!
-                                0 => parallelExpressionSearch!
-                                parallelExpressionSearch! < (expressions -> len)
-                                    -> while {
-                                        expressions[parallelExpressionSearch!] => parallelCandidate
-                                        parallelCandidate.sourceModule == parallelSourceIndex!
-                                            -> if {
-                                                prepared.package.nodes[parallelRange.astStart + parallelCandidate.astNode] => parallelCandidateNode
-                                                parallelCandidate.astNode => parallelAncestor!
-                                                false => parallelBelongs!
-                                                parallelAncestor! >= 0 and not parallelBelongs!
-                                                    -> while {
-                                                        parallelRange.astStart + parallelAncestor! == resultRoot
-                                                            -> if { true => parallelBelongs! } else { prepared.package.nodes[parallelRange.astStart + parallelAncestor!].parent => parallelAncestor! }
-                                                    }
-                                                parallelCandidateNode.start + parallelCandidateNode.length => parallelCandidateEnd
-                                                # The direct block body and a value-control owner are
-                                                # transparent result regions. Their provisional types can
-                                                # still be Unit before path resolution; specialize from the
-                                                # concrete terminal producer inside the region instead.
-                                                not ((parallelCandidateNode.parent == parallelAstIndex!
-                                                    and prepared.callIndexByAst[parallelRange.astStart + parallelCandidate.astNode] < 0
-                                                    and parallelCandidateNode.flags / 524288 % 2 == 0)
-                                                    or parallelCandidateNode.kind == 42)
-                                                    and parallelBelongs!
-                                                    and parallelCandidate.astNode != parallelAstIndex!
-                                                    and parallelCandidateNode.start >= parallelName.span.start + parallelName.span.length
-                                                    and (parallelBlockExpression! < 0
-                                                    or parallelCandidateEnd > parallelBlockEnd!
-                                                    or (parallelCandidateEnd == parallelBlockEnd!
-                                                    and parallelCandidateNode.length > parallelBlockLength!))
-                                                    -> if {
-                                                        parallelExpressionSearch! => parallelBlockExpression!
-                                                        parallelCandidateEnd => parallelBlockEnd!
-                                                        parallelCandidateNode.length => parallelBlockLength!
-                                                    }
-                                            }
-                                        parallelExpressionSearch! + 1 => parallelExpressionSearch!
-                                    }
-                                parallelBlockExpression! >= 0 -> if {
-                                    expressions[parallelBlockExpression!].typeId => parallelElementType!
-                                    -1 => parallelErrorType!
-                                    -1 => parallelResultConstructor!
-                                    intrinsicTryParallel -> if {
-                                        types[parallelElementType!] => parallelCallbackResult
-                                        parallelCallbackResult.kind == 7 and parallelCallbackResult.first >= 0 and parallelCallbackResult.second >= 0
-                                            -> if {
-                                                parallelElementType! => parallelResultConstructor!
-                                                parallelCallbackResult.first => parallelElementType!
-                                                parallelCallbackResult.second => parallelErrorType!
-                                            } else {
-                                                -1 => parallelElementType!
-                                            }
-                                    }
-                                    -1 => parallelArrayType!
-                                    0 => parallelArraySearch!
-                                    parallelElementType! >= 0 and parallelArraySearch! < (types -> len)
-                                        -> while {
-                                            types[parallelArraySearch!] => parallelArrayCandidate
-                                            parallelArrayCandidate.kind == 3 and parallelArrayCandidate.first == parallelElementType! and parallelArrayCandidate.status == 0
-                                                -> if { parallelArraySearch! => parallelArrayType! }
-                                            parallelArraySearch! + 1 => parallelArraySearch!
-                                        }
-                                    parallelElementType! >= 0 and parallelArrayType! < 0
-                                        -> if {
-                                            types -> typeIds.allocateSemanticTypeSlot => parallelArrayType!
-                                            typeIds.SemanticType {
-                                                kind: 3
-                                                origin: -1
-                                                module: -1
-                                                symbol: -1
-                                                first: parallelElementType!
-                                                second: -1
-                                                length: -1
-                                                lengthHash: 0
-                                                containsParameter: false
-                                                status: 0
-                                            } => types[parallelArrayType!]
-                                        }
-                                    parallelArrayType! => parallelResultType!
-                                    intrinsicTryParallel and parallelArrayType! >= 0 and parallelResultConstructor! >= 0
-                                        -> if {
-                                            types[parallelResultConstructor!] => parallelCallbackResult
-                                            -1 => parallelWrappedResult!
-                                            0 => parallelWrappedSearch!
-                                            parallelWrappedSearch! < (types -> len) -> while {
-                                                types[parallelWrappedSearch!] => parallelWrappedCandidate
-                                                parallelWrappedCandidate.kind == 7 and parallelWrappedCandidate.origin == parallelCallbackResult.origin and parallelWrappedCandidate.module == parallelCallbackResult.module and parallelWrappedCandidate.symbol == parallelCallbackResult.symbol and parallelWrappedCandidate.first == parallelArrayType! and parallelWrappedCandidate.second == parallelErrorType! and parallelWrappedCandidate.status == 0
-                                                    -> if { parallelWrappedSearch! => parallelWrappedResult! }
-                                                parallelWrappedSearch! + 1 => parallelWrappedSearch!
-                                            }
-                                            parallelWrappedResult! < 0 -> if {
-                                                types -> typeIds.allocateSemanticTypeSlot => parallelWrappedResult!
-                                                typeIds.SemanticType {
-                                                    kind: 7
-                                                    origin: parallelCallbackResult.origin
-                                                    module: parallelCallbackResult.module
-                                                    symbol: parallelCallbackResult.symbol
-                                                    first: parallelArrayType!
-                                                    second: parallelErrorType!
-                                                    length: -1
-                                                    lengthHash: 0
-                                                    containsParameter: false
-                                                    status: 0
-                                                } => types[parallelWrappedResult!]
-                                            }
-                                            parallelWrappedResult! => parallelResultType!
-                                        }
-                                    parallelRange.astStart + parallelAstIndex! => parallelGlobalAst
-                                    expressionIndexByAst[parallelGlobalAst] => parallelExistingExpression
-                                    parallelExistingExpression < 0 -> if {
-                                        expressions -> len => parallelExpressionIndex
-                                        expressions -> push(ExpressionTypeId { sourceModule: parallelSourceIndex!, astNode: parallelAstIndex!, typeId: parallelResultType!, status: 0 })
-                                        parallelExpressionIndex => expressionIndexByAst[parallelGlobalAst]
-                                        true => changed!
-                                    } else {
-                                        expressions[parallelExistingExpression] => parallelExisting!
-                                        parallelExisting!.typeId != parallelResultType! or parallelExisting!.status != 0
-                                            -> if { true => changed! }
-                                        parallelResultType! => parallelExisting!.typeId
-                                        0 => parallelExisting!.status
-                                        parallelExisting! => expressions[parallelExistingExpression]
-                                    }
-                                }
+                                parallelExpressionSearch! => parallelBlockExpression!
+                                parallelCandidateEnd => parallelBlockEnd!
+                                parallelCandidateNode.length => parallelBlockLength!
                             }
                     }
-                parallelAstIndex! + 1 => parallelAstIndex!
+                parallelExpressionSearch! + 1 => parallelExpressionSearch!
             }
-            parallelSourceIndex! + 1 => parallelSourceIndex!
+        parallelExpressionSearch! => role!.indexed
+        parallelBlockExpression! => role!.winner
+        role! => roles[roleIndex]
+        parallelBlockExpression! >= 0 -> if {
+            expressions[parallelBlockExpression!].typeId => parallelElementType!
+            -1 => parallelErrorType!
+            -1 => parallelResultConstructor!
+            role!.fallible -> if {
+                types[parallelElementType!] => parallelCallbackResult
+                parallelCallbackResult.kind == 7 and parallelCallbackResult.first >= 0 and parallelCallbackResult.second >= 0
+                    -> if {
+                        parallelElementType! => parallelResultConstructor!
+                        parallelCallbackResult.first => parallelElementType!
+                        parallelCallbackResult.second => parallelErrorType!
+                    } else {
+                        -1 => parallelElementType!
+                    }
+            }
+            -1 => parallelArrayType!
+            0 => parallelArraySearch!
+            parallelElementType! >= 0 and parallelArraySearch! < (types -> len)
+                -> while {
+                    types[parallelArraySearch!] => parallelArrayCandidate
+                    parallelArrayCandidate.kind == 3 and parallelArrayCandidate.first == parallelElementType! and parallelArrayCandidate.status == 0
+                        -> if { parallelArraySearch! => parallelArrayType! }
+                    parallelArraySearch! + 1 => parallelArraySearch!
+                }
+            parallelElementType! >= 0 and parallelArrayType! < 0
+                -> if {
+                    types -> typeIds.allocateSemanticTypeSlot => parallelArrayType!
+                    typeIds.SemanticType {
+                        kind: 3
+                        origin: -1
+                        module: -1
+                        symbol: -1
+                        first: parallelElementType!
+                        second: -1
+                        length: -1
+                        lengthHash: 0
+                        containsParameter: false
+                        status: 0
+                    } => types[parallelArrayType!]
+                }
+            parallelArrayType! => parallelResultType!
+            role!.fallible and parallelArrayType! >= 0 and parallelResultConstructor! >= 0
+                -> if {
+                    types[parallelResultConstructor!] => parallelCallbackResult
+                    -1 => parallelWrappedResult!
+                    0 => parallelWrappedSearch!
+                    parallelWrappedSearch! < (types -> len) -> while {
+                        types[parallelWrappedSearch!] => parallelWrappedCandidate
+                        parallelWrappedCandidate.kind == 7 and parallelWrappedCandidate.origin == parallelCallbackResult.origin and parallelWrappedCandidate.module == parallelCallbackResult.module and parallelWrappedCandidate.symbol == parallelCallbackResult.symbol and parallelWrappedCandidate.first == parallelArrayType! and parallelWrappedCandidate.second == parallelErrorType! and parallelWrappedCandidate.status == 0
+                            -> if { parallelWrappedSearch! => parallelWrappedResult! }
+                        parallelWrappedSearch! + 1 => parallelWrappedSearch!
+                    }
+                    parallelWrappedResult! < 0 -> if {
+                        types -> typeIds.allocateSemanticTypeSlot => parallelWrappedResult!
+                        typeIds.SemanticType {
+                            kind: 7
+                            origin: parallelCallbackResult.origin
+                            module: parallelCallbackResult.module
+                            symbol: parallelCallbackResult.symbol
+                            first: parallelArrayType!
+                            second: parallelErrorType!
+                            length: -1
+                            lengthHash: 0
+                            containsParameter: false
+                            status: 0
+                        } => types[parallelWrappedResult!]
+                    }
+                    parallelWrappedResult! => parallelResultType!
+                }
+            parallelRange.astStart + role!.astNode => parallelGlobalAst
+            expressionIndexByAst[parallelGlobalAst] => parallelExistingExpression
+            parallelExistingExpression < 0 -> if {
+                expressions -> len => parallelExpressionIndex
+                expressions -> push(ExpressionTypeId { sourceModule: role!.sourceModule, astNode: role!.astNode, typeId: parallelResultType!, status: 0 })
+                parallelExpressionIndex => expressionIndexByAst[parallelGlobalAst]
+                true => changed!
+            } else {
+                expressions[parallelExistingExpression] => parallelExisting!
+                parallelExisting!.typeId != parallelResultType! or parallelExisting!.status != 0
+                    -> if { true => changed! }
+                parallelResultType! => parallelExisting!.typeId
+                0 => parallelExisting!.status
+                parallelExisting! => expressions[parallelExistingExpression]
+            }
         }
+    }
     changed!
 }
 

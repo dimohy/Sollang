@@ -2153,9 +2153,14 @@ resolveContextCoreWithCallArgumentBindings prepared: semanticContext.SemanticSna
     resolveResultPropagationPayloadTypes(prepared, types!, expressions!, expressionIndexByAst!, numericContextIndex) => initialPropagationChanged
     resolveFileMemberTypes(prepared, types!, expressions!, expressionIndexByAst!, flowTargetTokenByAst)
     # Syntax fixes the terminal expression, even as later rounds refine its type.
-    prepared.package -> indexUserBlockResultRoots => userBlockResultRoots
-    resolveParallelRoleTypes(prepared, types!, expressions!, expressionIndexByAst!, userBlockResultRoots) => initialParallelChanged
-    resolveContextualNumericLiteralTypes(prepared, types!, expressions!, expressionIndexByAst!, numericContextIndex) => initialContextualChanged
+    [Int; ~] => expectedContextByAst!
+    expectedContextByAst! -> reserve(prepared.package.nodes -> len)
+    prepared.package.nodes -> each node { expectedContextByAst! -> push(-1) }
+    [ParallelResultSite; ~] => parallelRoles!
+    [NumericContextSite; ~] => numericSites!
+    prepared -> indexPathInferenceSites(numericContextIndex, parallelRoles!, numericSites!) => userBlockResultRoots
+    resolveParallelRoleTypes(prepared, types!, expressions!, expressionIndexByAst!, userBlockResultRoots, parallelRoles!) => initialParallelChanged
+    resolveContextualNumericLiteralTypes(prepared, types!, expressions!, expressionIndexByAst!, expectedContextByAst!, numericContextIndex, numericSites!) => initialContextualChanged
     prepared.package -> indexArithmeticOperands(numericContextIndex) => arithmeticOperands
     resolveArithmeticExpressionTypes(arithmeticOperands, types!, expressions!, expressionIndexByAst!) => initialArithmeticChanged
 
@@ -2163,13 +2168,10 @@ resolveContextCoreWithCallArgumentBindings prepared: semanticContext.SemanticSna
     prepared.package.symbols -> each roleSymbol { streamRoleTypeBySymbol! -> push(-1) }
     [Int; ~] => patternBindingTypeBySymbol!
     prepared.package.symbols -> each patternSymbol { patternBindingTypeBySymbol! -> push(-1) }
-    [Int; ~] => expectedContextByAst!
-    expectedContextByAst! -> reserve(prepared.package.nodes -> len)
-    prepared.package.nodes -> each node { expectedContextByAst! -> push(-1) }
     # Path retries can refine types, but declaration identity depends only on the package.
     prepared.package -> semanticContext.indexMutableBindingOwners => mutableBindingOwners
     prepared -> lateArrayTypes.indexLiterals(numericContextIndex.firstChild, numericContextIndex.nextChild) => arrayIndex!
-    resolvePaths(prepared, mutableBindingOwners, userBlockResultRoots, types!, references!, sourceReferences, referenceIndexByTypeAst!, blockAndFlowArgumentBindings, fields!, expressions!, expressionIndexByAst!, flowTargetTokenByAst, productSources!, productAsts!, productIndex!, arrayIndex!, arithmeticOperands, streamRoleTypeBySymbol!, patternBindingTypeBySymbol!, expectedContextByAst!, callbackArgumentIndex, numericContextIndex, declaredReturns, resolvedCallByAst)
+    resolvePaths(prepared, mutableBindingOwners, userBlockResultRoots, parallelRoles!, numericSites!, types!, references!, sourceReferences, referenceIndexByTypeAst!, blockAndFlowArgumentBindings, fields!, expressions!, expressionIndexByAst!, flowTargetTokenByAst, productSources!, productAsts!, productIndex!, arrayIndex!, arithmeticOperands, streamRoleTypeBySymbol!, patternBindingTypeBySymbol!, expectedContextByAst!, callbackArgumentIndex, numericContextIndex, declaredReturns, resolvedCallByAst)
 
     resolveFileScalarArgumentTypes(prepared, types!, references!, expressions!, expressionIndexByAst!, referenceIndexByTypeAst!, flowTargetTokenByAst, numericContextIndex)
     resolveArrayPushArgumentTypes(prepared, types!, expressions!, expressionIndexByAst!, numericContextIndex)
