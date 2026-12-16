@@ -3803,7 +3803,11 @@ source scope and does not target an enclosing loop in the caller. Abandoning
 that source scope releases producer-owned values while retaining caller values
 that survived argument evaluation. `beforeEach` runs immediately before an outer range item enters
 the downstream chain. `afterEach` first emits the item and runs its callback
-only after downstream processing returns. This expresses scoped preprocessing
+only after downstream processing returns. If a producer will read the forwarded input after `emit`, that input
+remains borrowed through the downstream stages. This includes a read by an
+`afterEach` callback. A terminal consumer may inspect the input. A consuming
+move requires an independent owner.
+This expresses scoped preprocessing
 and postprocessing without testing the first or last inner index:
 
 ```sollang

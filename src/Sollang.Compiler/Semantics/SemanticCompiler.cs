@@ -6604,6 +6604,65 @@ internal sealed partial class SemanticCompiler
         return true;
     }
 
+    // An emit resumes in the producer when the consumer returns. A later
+    // read of the same input therefore keeps the terminal item borrowed.
+    // A mapping that produces a fresh result starts a new lifetime.
+    private static bool StreamRetainsInput(BoundFunction stage, bool retainedUpstream)
+    {
+        var input = stage.InputName ?? "it";
+        var retained = false;
+
+        void CheckStatements(IReadOnlyList<Statement> statements, bool usedLater)
+        {
+            for (var i = statements.Count - 1; i >= 0 && !retained; i--)
+            {
+                var statement = statements[i];
+                if (statement is ExpressionStatement expression)
+                    CheckExpression(expression.Expression, usedLater);
+                else if (statement is BlockFunctionCallStatement block)
+                    CheckStatements(block.Body, usedLater || block.Body.Any(s =>
+                        StoragePlacementAnalyzer.ReferencesName(s, input)));
+                usedLater |= StoragePlacementAnalyzer.ReferencesName(statement, input);
+            }
+        }
+
+        void CheckBody(BlockBody body, bool usedLater)
+        {
+            if (body.Value is { } value)
+            {
+                CheckExpression(value, usedLater);
+                usedLater |= StoragePlacementAnalyzer.ReferencesName(value, input);
+            }
+            CheckStatements(body.Statements, usedLater);
+        }
+
+        void CheckExpression(Expression expression, bool usedLater)
+        {
+            switch (expression)
+            {
+                case FlowExpression { Source: NameExpression source, Targets: [{ Path: ["emit"] }] }
+                    when source.Name == input:
+                    retained |= retainedUpstream || usedLater;
+                    break;
+                case IfExpression condition:
+                    CheckBody(condition.Then, usedLater);
+                    if (condition.Else is { } alternative)
+                        CheckBody(alternative, usedLater);
+                    break;
+                case WhenExpression selection:
+                    foreach (var arm in selection.Arms)
+                        CheckBody(arm.Body, usedLater);
+                    CheckBody(selection.Else, usedLater);
+                    break;
+            }
+        }
+
+        if (stage.Body is { } value)
+            CheckExpression(value, false);
+        CheckStatements(stage.BlockBody, false);
+        return retained;
+    }
+
     private bool TryBindStreamingPipeline(
         BlockFunctionPipelineStatement pipeline,
         IReadOnlyDictionary<string, BoundFunction> functions,
@@ -6650,6 +6709,7 @@ internal sealed partial class SemanticCompiler
         }
 
         BoundType? streamedInputType = null;
+        var retainedByProducer = false;
         for (var index = 0; index < pipeline.Calls.Count; index++)
         {
             var call = pipeline.Calls[index];
@@ -6659,7 +6719,8 @@ internal sealed partial class SemanticCompiler
                 {
                     throw Error(call.Line, call.Column, "each must terminate a streaming pipeline");
                 }
-                BindEachBlockBody(call, streamedInputType.Value, functions, bindings, mutableBindings);
+                BindEachBlockBody(call, streamedInputType.Value, functions, bindings, mutableBindings,
+                    borrowedItem: retainedByProducer);
                 if (expandedFromBinding)
                 {
                     _deferredStreamConsumers.Add(originalStatement, pipeline);
@@ -6728,6 +6789,9 @@ internal sealed partial class SemanticCompiler
                 : streamFunction;
             streamedInputType = streamFunction.StreamElementType
                 ?? throw Error(call.Line, call.Column, "stream element type was not specialized");
+            retainedByProducer = _types.ContainsOwnedStorage(streamedInputType.Value)
+                && StreamRetainsInput(streamFunction, retainedByProducer
+                    || (index == 0 && streamFunction.InputOwnership != BoundFunctionInputOwnership.Move));
             if (streamedInputType == BoundType.Unit)
             {
                 throw Error(call.Line, call.Column, "stream functions must emit a non-Unit value");
@@ -7127,7 +7191,8 @@ internal sealed partial class SemanticCompiler
         Dictionary<string, BoundType> bindings,
         HashSet<string> mutableBindings,
         BoundType? yieldInputType = null,
-        bool allowStreamStop = false)
+        bool allowStreamStop = false,
+        bool borrowedItem = false)
     {
         RejectBuiltInBlockResult(call, "each");
         if (!call.UsesDefaultItemName)
@@ -7143,6 +7208,7 @@ internal sealed partial class SemanticCompiler
         {
             [call.ItemName] = itemType
         };
+        var addedLoan = borrowedItem && _activeReadonlyReferenceBindings.Add(call.ItemName);
         var previousAllowStreamStop = _allowStreamStop;
         _allowStreamStop = previousAllowStreamStop || allowStreamStop;
         if (TypeCanCarryBorrowedTextOrigin(itemType))
@@ -7166,6 +7232,8 @@ internal sealed partial class SemanticCompiler
         finally
         {
             _allowStreamStop = previousAllowStreamStop;
+            if (addedLoan)
+                _activeReadonlyReferenceBindings.Remove(call.ItemName);
             if (hadItemOrigins)
                 _activeBorrowedTextOrigins[call.ItemName] = previousItemOrigins!;
             else

@@ -5013,6 +5013,37 @@ analyzeResolvedLoweredContextWithReturnSites prepared: ref semanticContext.Seman
     materializedBlockInputIsBorrowed valueIr: Int -> Bool {
         valueIr -> typedIr.isBorrowedBlockInputBinding(typed, prepared.package.ranges, prepared.package.symbols)
     }
+    # A forwarded input can still be read when the producer resumes after
+    # emit. Check each materialized parameter in its own stage, without
+    # walking unrelated functions or comparing offsets across modules.
+    producerRetainsStreamInput terminal: Int, owner: Int -> Bool {
+        typed[terminal].operand0 => input!
+        input! >= 0 -> while {
+            typed[input!] => read
+            read.operand0 => parameter
+            typed[parameter].parent => stage
+            stage < 0 or stage >= (typed -> len)
+                or read.sourceModule < 0 or read.sourceModule >= (prepared.package.ranges -> len)
+                -> if { true -> return }
+            prepared.package.ranges[read.sourceModule] => range
+            read.astNode < 0 or read.astNode >= range.astCount
+                -> if { true -> return }
+            prepared.package.nodes[range.astStart + read.astNode].start => emitStart
+            callFunctionIndex.irIndex.firstChild[stage] => use!
+            use! >= 0 -> while {
+                typed[use!] => candidate
+                candidate.kind == 5 and candidate.operand0 == parameter
+                    and candidate.sourceModule == read.sourceModule and candidate.astNode >= 0
+                    and candidate.astNode < range.astCount
+                    and prepared.package.nodes[range.astStart + candidate.astNode].start > emitStart
+                    -> if { true -> return }
+                typed -> nextRetentionNode(callFunctionIndex.irIndex, stage, use!) => use!
+            }
+            parameter == owner -> if { false -> return }
+            typed[parameter].operand0 => input!
+        }
+        true
+    }
     borrowedMoveSourceBinding valueIr: Int, parametersBySymbol: ref [Int; ~], preparedStorage: mut [Int; ~] -> Int {
         typed -> placeProjectionRoot(valueIr) => rootIr
         rootIr < 0 or rootIr >= (typed -> len) -> if { -1 -> return }
@@ -5040,7 +5071,8 @@ analyzeResolvedLoweredContextWithReturnSites prepared: ref semanticContext.Seman
                 typed[subjectIr!] => subject
                 subjectIr! -> materializedBlockInputIsBorrowed
                     -> if {
-                        (subjectIr! -> typedIr.forwardedStreamOwner(typed)) >= 0
+                        subjectIr! -> typedIr.forwardedStreamOwner(typed) => owner
+                        owner >= 0 and not (subjectIr! -> producerRetainsStreamInput(owner))
                             -> if { -1 -> return }
                         bindingIr! -> return
                     }
