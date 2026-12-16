@@ -5921,7 +5921,19 @@ public materializeUserBlockScopes nodes: mut [TypedIrNode; ~], instances: ref [G
                             nodes[bindingIndex] => binding
                             node!.sourceModule == binding.sourceModule
                                 and node!.symbol == binding.symbol
-                                -> if { bindingIndex => node!.operand0 }
+                                -> if {
+                                    bindingIndex => node!.operand0
+                                    # A mutable parameter refers to the caller's place.
+                                    # Keep its storage identity on every copied read so
+                                    # writes and subsequent loads observe the same slot.
+                                    binding.flags / 2 % 2 == 1 and binding.operand0 >= 0
+                                        -> if {
+                                            nodes[binding.operand0] => argument
+                                            argument.kind == 5 and argument.opcode == -1
+                                                and argument.operand0 >= 0
+                                                -> if { argument.operand0 => node!.operand0 }
+                                        }
+                                }
                         }
                     }
                 # The copied producer body remains an owned lexical region.

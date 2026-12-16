@@ -1919,12 +1919,22 @@ public isPrimaryStreamInputBinding binding: TypedIrNode, sourceRanges: ref [anal
 public isBorrowedBlockInputBinding valueIr: Int, typed: ref [TypedIrNode; ~], sourceRanges: ref [analysis.SourceAnalysisRange; ~], declarations: ref [symbols.Symbol; ~] -> Bool {
     valueIr < 0 or valueIr >= (typed -> len) -> if { false -> return }
     typed[valueIr] => binding
-    binding.kind != 17 or not (binding.flags -> ast.readonlyInputFlags) or binding.symbol < 0
+    binding.kind != 17 or binding.symbol < 0
         or binding.parent < 0 or binding.parent >= (typed -> len)
         or binding.operand0 < 0 or binding.operand0 >= (typed -> len)
         -> if { false -> return }
     typed[binding.parent] => scope
     scope.opcode != -227 or (scope.kind != 9 and scope.kind != 5 and scope.kind != 19)
+        -> if { false -> return }
+    # A copied producer parameter aliases the caller's argument. A forwarded
+    # stream item can cross several frames, but its original projection owns
+    # the temporary until the continuation finishes. A new yield result has
+    # its own lifetime and must not be mistaken for an identifier read.
+    typed[binding.operand0] => supplied
+    binding.opcode == -227 and scope.kind == 19 and supplied.kind == 5 and supplied.opcode == -1
+        and (binding.flags % 2 == 0 or scope.symbol == -5)
+        -> if { true -> return }
+    not (binding.flags -> ast.readonlyInputFlags)
         -> if { false -> return }
     # A materialized input argument is beside its alias in the same scope.
     # A real local binding owns its value child and cannot match this shape.

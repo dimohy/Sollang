@@ -82,7 +82,7 @@ impl Algorithms {
 }
 
 impl Ordering {
-    # Equivalent values retain the first input. Like sort, these value-returning
+    # Equivalent values retain the first input. These value-returning
     # operations require values that permit inline copying from readonly inputs.
     public min<T, C>: self, left: T, right: T, comparison: C -> T where C: Comparison, C.Item == T {
         self -> before(right, left, comparison) -> if { right } else { left }
@@ -110,12 +110,6 @@ impl Ordering {
         }
     }
 
-    exchange<T>: self, values: mut [T; ~], left: Int, right: Int -> Unit {
-        values[left] => previous
-        values[right] => values[left]
-        previous => values[right]
-    }
-
     siftDown<T, C>: self, values: mut [T; ~], start: Int, count: Int, comparison: C -> Unit where C: Comparison, C.Item == T {
         start => root!
         root! < count / 2 -> while {
@@ -125,14 +119,14 @@ impl Ordering {
                 -> if { child! + 1 => child! }
             self -> before(values[root!], values[child!], comparison)
                 -> unless { return }
-            self -> exchange(values, root!, child!)
+            values -> exchange(root!, child!)
             child! => root!
         }
     }
 
     # Unstable heapsort: worst-case O(n log n) comparisons, O(1) extra storage.
-    # The caller retains its array, length, and capacity. Elements must permit
-    # inline copying; owned elements are rejected by the ordinary ownership rules.
+    # Atomic exchange keeps ownership with the original array. Both owned
+    # and copyable elements are compared by reference and never cloned.
     public sort<T, C>: self, values: mut [T; ~], comparison: C -> Unit where C: Comparison, C.Item == T {
         values -> len => count
         count / 2 => parent!
@@ -143,7 +137,7 @@ impl Ordering {
         count => remaining!
         remaining! > 1 -> while {
             remaining! - 1 => remaining!
-            self -> exchange(values, 0, remaining!)
+            values -> exchange(0, remaining!)
             self -> siftDown(values, 0, remaining!, comparison)
         }
     }

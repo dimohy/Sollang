@@ -845,7 +845,11 @@ The `!` suffix belongs to a local mutable owner binding; it is not added to a
 function input merely because that input has the `mut` ownership mode. Inside a
 function or block function, write a parameter declared `name: mut Type` as bare
 `name`, and write `mut self` as bare `self`. The caller supplies the writable
-local owner, such as `values!`:
+local owner, such as `values!`.
+
+To permute elements that own storage, use `values -> exchange(left, right)`
+inside the block function. Keep the parameter name bare there. Pass the
+original mutable owner from the caller as shown below.
 
 ```sollang
 partitionInPlace<T>: self, values: mut [T; ~] -> Int block item: ref T -> Bool {
