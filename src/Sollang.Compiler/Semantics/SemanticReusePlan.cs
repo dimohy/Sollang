@@ -41,6 +41,7 @@ internal sealed record SemanticReusePlan(
     IReadOnlyDictionary<string, SemanticFunctionReuse> Functions,
     IReadOnlyDictionary<string, string> ResolvedCalls,
     IReadOnlyDictionary<string, string> ContextualNumericTypes,
+    ILookup<string, KeyValuePair<string, ContainerIntrinsicKind>> ContainerIntrinsicsByOwner,
     IReadOnlyDictionary<string, SemanticSpecializationReuse> Specializations,
     string? MainModuleName,
     IReadOnlyDictionary<string, string>? MainBindings,

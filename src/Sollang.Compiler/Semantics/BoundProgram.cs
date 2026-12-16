@@ -11,6 +11,7 @@ internal sealed record BoundProgram(
     IReadOnlyDictionary<Expression, BoundType> ContextualNumericTypes,
     IReadOnlyDictionary<string, BoundType> StableContextualNumericTypes,
     IReadOnlyDictionary<object, ContainerIntrinsicKind> ContainerIntrinsics,
+    IReadOnlyDictionary<string, ContainerIntrinsicKind> StableContainerIntrinsics,
     IReadOnlyDictionary<object, BoundDynTraitConversion> DynTraitConversions,
     IReadOnlyDictionary<object, BoundDynTraitDispatch> DynTraitDispatches,
     IReadOnlyList<Statement> MainStatements,
