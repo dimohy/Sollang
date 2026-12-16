@@ -135,6 +135,7 @@ public isBinaryValueAstKind kind: Int -> Bool {
 interpolationTokenMembership prepared: ref semanticContext.SemanticSnapshot, sourceIndex: Int -> [Bool; ~] {
     prepared.package.ranges[sourceIndex] => sourceRange
     [Bool; ~] => membership!
+    membership! -> reserve(sourceRange.tokenCount)
     0 => tokenIndex!
     tokenIndex! < sourceRange.tokenCount -> while {
         membership! -> push(false)
@@ -158,6 +159,7 @@ interpolationTokenMembership prepared: ref semanticContext.SemanticSnapshot, sou
 canonicalInterpolationAstMembership prepared: ref semanticContext.SemanticSnapshot, sourceIndex: Int -> [Bool; ~] {
     prepared.package.ranges[sourceIndex] => sourceRange
     [Bool; ~] => membership!
+    membership! -> reserve(sourceRange.astCount)
     0 => astIndex!
     astIndex! < sourceRange.astCount -> while {
         membership! -> push(false)
@@ -178,22 +180,69 @@ canonicalInterpolationAstMembership prepared: ref semanticContext.SemanticSnapsh
     membership!
 }
 
-isInterpolationOwnedAst prepared: ref semanticContext.SemanticSnapshot, sourceIndex: Int, localAst: Int, interpolatedTokenBySource: ref [Bool; ~], canonicalRootByAst: ref [Bool; ~] -> Bool {
-    canonicalRootByAst[localAst] -> if { false -> return }
-    prepared.package.ranges[sourceIndex] => sourceRange
-    prepared.package.nodes[sourceRange.astStart + localAst].parent => ownerAst!
-    ownerAst! >= 0 and ownerAst! < sourceRange.astCount
-        -> while {
-            canonicalRootByAst[ownerAst!] -> if { false -> return }
-            prepared.package.nodes[sourceRange.astStart + ownerAst!] => owner
-            owner.kind == 13 and owner.payloadToken >= 0 and owner.payloadToken < sourceRange.tokenCount
-                -> if {
-                    interpolatedTokenBySource[owner.payloadToken]
-                        -> if { true -> return }
+# A node can precede its parent after infix reparenting. Resolve each
+# unfinished chain from the top down and reuse its enclosing function,
+# direct result child and interpolation boundary for all descendants.
+struct FunctionAncestry {
+    owner: Int
+    root: Int
+    distance: Int
+    interpolated: Bool
+}
+
+functionAncestry prepared: ref semanticContext.SemanticSnapshot -> [FunctionAncestry; ~] {
+    [FunctionAncestry; ~] => ancestry!
+    ancestry! -> reserve(prepared.package.nodes -> len)
+    FunctionAncestry { owner: -1, root: -1, distance: -1, interpolated: false } => pending
+    0..<(prepared.package.nodes -> len) -> each { ancestry! -> push(pending) }
+    [Int; ~] => chain!
+    0..<(prepared.package.ranges -> len) -> each source {
+        prepared.package.ranges[source] => range
+        prepared -> interpolationTokenMembership(source) => tokens
+        prepared -> canonicalInterpolationAstMembership(source) => canonical
+        0..<range.astCount -> each local {
+            local => cursor!
+            0 => depth!
+            cursor! >= 0 and ancestry![range.astStart + cursor!].distance < 0
+                -> while {
+                    depth! < (chain! -> len) -> if { cursor! => chain![depth!] } else { chain! -> push(cursor!) }
+                    depth! + 1 => depth!
+                    prepared.package.nodes[range.astStart + cursor!].parent => cursor!
                 }
-            owner.parent => ownerAst!
+            depth! > 0 -> while {
+                depth! - 1 => depth!
+                chain![depth!] => current
+                range.astStart + current => global
+                prepared.package.nodes[global].parent => parent
+                -1 => owner!
+                -1 => root!
+                0 => distance!
+                false => interpolated!
+                parent >= 0 -> if {
+                    range.astStart + parent => parentGlobal
+                    prepared.package.nodes[parentGlobal] => node
+                    ancestry![parentGlobal] => enclosing
+                    node.kind == 7 or node.kind == 29 or node.kind == 31
+                        -> if {
+                            parentGlobal => owner!
+                            current => root!
+                            1 => distance!
+                        } else {
+                            enclosing.owner => owner!
+                            enclosing.root => root!
+                            enclosing.distance + 1 => distance!
+                        }
+                    not canonical[current] and not canonical[parent]
+                        -> if {
+                            enclosing.interpolated or (node.kind == 13 and node.payloadToken >= 0
+                                and node.payloadToken < range.tokenCount and tokens[node.payloadToken]) => interpolated!
+                        }
+                }
+                FunctionAncestry { owner: owner!, root: root!, distance: distance!, interpolated: interpolated! } => ancestry![global]
+            }
         }
-    false
+    }
+    ancestry!
 }
 
 # AST identity selects the stable Typed IR shape before any contextual type or
@@ -1174,9 +1223,6 @@ lowerResolvedContextWithMode prepared: semanticContext.SemanticSnapshot, recursi
     freezeSemanticTypes values: move [typeIds.SemanticType; ~] -> [typeIds.SemanticType; ~] {
         values
     }
-    freezeExpressionTypes values: move [expressionTypeIds.ExpressionTypeId; ~] -> [expressionTypeIds.ExpressionTypeId; ~] {
-        values
-    }
     freezeLegacyExpressionTypes values: move [expressionTypes.ExpressionType; ~] -> [expressionTypes.ExpressionType; ~] {
         values
     }
@@ -1185,6 +1231,7 @@ lowerResolvedContextWithMode prepared: semanticContext.SemanticSnapshot, recursi
     }
 
     [typeIds.SemanticType; ~] => recursiveSemanticTypes!
+    recursiveSemanticTypes! -> reserve(recursiveTypes.types -> len)
     0 => recursiveSemanticTypeCopyIndex!
     recursiveSemanticTypeCopyIndex! < (recursiveTypes.types -> len)
         -> while {
@@ -1196,22 +1243,18 @@ lowerResolvedContextWithMode prepared: semanticContext.SemanticSnapshot, recursi
     prepared -> semanticContext.ownedResourceSeeds(recursiveTypes.types) => recursiveResourceSeeds
     typeIds.classifyWithResources(recursiveTypes.types, recursiveTypes.fields, recursivePayloadEdges, recursiveResourceSeeds) => recursiveTypeFlags
     [typeIds.TypeReference; ~] => recursiveReferences!
+    recursiveTypes.references -> len => recursiveReferenceCount
+    recursiveReferences! -> reserve(recursiveReferenceCount)
     0 => recursiveReferenceCopyIndex!
-    recursiveReferenceCopyIndex! < (recursiveTypes.references -> len)
+    recursiveReferenceCopyIndex! < recursiveReferenceCount
         -> while {
             recursiveTypes.references[recursiveReferenceCopyIndex!] => recursiveReference
             recursiveReferences! -> push(recursiveReference)
             recursiveReferenceCopyIndex! + 1 => recursiveReferenceCopyIndex!
         }
-    [expressionTypeIds.ExpressionTypeId; ~] => recursiveExpressions!
-    0 => recursiveExpressionCopyIndex!
-    recursiveExpressionCopyIndex! < (recursiveTypes.expressions -> len)
-        -> while {
-            recursiveTypes.expressions[recursiveExpressionCopyIndex!] => recursiveExpression
-            recursiveExpressions! -> push(recursiveExpression)
-            recursiveExpressionCopyIndex! + 1 => recursiveExpressionCopyIndex!
-        }
     [Int; ~] => recursiveTypeByAst!
+    Int(prepared.package.nodes -> len) => nodeCount
+    recursiveTypeByAst! -> reserve(nodeCount)
     0 => recursiveTypeSeed!
     recursiveTypeSeed! < (prepared.package.nodes -> len)
         -> while {
@@ -1219,9 +1262,9 @@ lowerResolvedContextWithMode prepared: semanticContext.SemanticSnapshot, recursi
             recursiveTypeSeed! + 1 => recursiveTypeSeed!
         }
     0 => recursiveTypeMapIndex!
-    recursiveTypeMapIndex! < (recursiveExpressions! -> len)
+    recursiveTypeMapIndex! < (recursiveTypes.expressions -> len)
         -> while {
-            recursiveExpressions![recursiveTypeMapIndex!] => mappedExpression
+            recursiveTypes.expressions[recursiveTypeMapIndex!] => mappedExpression
             mappedExpression.status == 0 and mappedExpression.sourceModule >= 0 and mappedExpression.sourceModule < (prepared.package.ranges -> len)
                 -> if {
                     prepared.package.ranges[mappedExpression.sourceModule] => mappedRange
@@ -1234,6 +1277,7 @@ lowerResolvedContextWithMode prepared: semanticContext.SemanticSnapshot, recursi
         }
     recursiveTypes -> legacyTypes => legacyInferred
     [Int; ~] => inferredIndexByAst!
+    inferredIndexByAst! -> reserve(nodeCount)
     0 => inferredIndexSeed!
     inferredIndexSeed! < (prepared.package.nodes -> len)
         -> while {
@@ -1264,6 +1308,14 @@ lowerResolvedContextWithMode prepared: semanticContext.SemanticSnapshot, recursi
     [Int; ~] => functionResultRootAstByAst!
     [Int; ~] => functionResultDistanceByAst!
     [Int; ~] => functionResultTopStartByAst!
+    nearestLegacyIndexByAst! -> reserve(nodeCount)
+    nearestLegacyDistanceByAst! -> reserve(nodeCount)
+    nearestCanonicalTypeByAst! -> reserve(nodeCount)
+    nearestCanonicalDistanceByAst! -> reserve(nodeCount)
+    functionResultLegacyIndexByAst! -> reserve(nodeCount)
+    functionResultRootAstByAst! -> reserve(nodeCount)
+    functionResultDistanceByAst! -> reserve(nodeCount)
+    functionResultTopStartByAst! -> reserve(nodeCount)
     0 => nearestTypeSeed!
     nearestTypeSeed! < (prepared.package.nodes -> len)
         -> while {
@@ -1277,6 +1329,10 @@ lowerResolvedContextWithMode prepared: semanticContext.SemanticSnapshot, recursi
             functionResultTopStartByAst! -> push(-1)
             nearestTypeSeed! + 1 => nearestTypeSeed!
         }
+    prepared -> functionAncestry => ancestry
+    # An earlier equal or shorter path already reached every remaining
+    # ancestor. Stop only this search, preserving the first tie and the
+    # independent selection of each function's last result.
     0 => nearestLegacyCandidateIndex!
     nearestLegacyCandidateIndex! < (legacyInferred -> len)
         -> while {
@@ -1289,46 +1345,32 @@ lowerResolvedContextWithMode prepared: semanticContext.SemanticSnapshot, recursi
                     nearestLegacyAncestor! >= 0 and nearestLegacyAncestor! < nearestLegacyRange.astCount
                         -> while {
                             nearestLegacyRange.astStart + nearestLegacyAncestor! => nearestLegacyGlobalAst
-                            nearestLegacyDistance! < nearestLegacyDistanceByAst![nearestLegacyGlobalAst]
-                                -> if {
-                                    nearestLegacyCandidateIndex! => nearestLegacyIndexByAst![nearestLegacyGlobalAst]
-                                    nearestLegacyDistance! => nearestLegacyDistanceByAst![nearestLegacyGlobalAst]
-                                }
-                            prepared.package.nodes[nearestLegacyRange.astStart + nearestLegacyAncestor!].parent => nearestLegacyAncestor!
+                            nearestLegacyDistance! >= nearestLegacyDistanceByAst![nearestLegacyGlobalAst]
+                                -> if { break }
+                            nearestLegacyCandidateIndex! => nearestLegacyIndexByAst![nearestLegacyGlobalAst]
+                            nearestLegacyDistance! => nearestLegacyDistanceByAst![nearestLegacyGlobalAst]
+                            prepared.package.nodes[nearestLegacyGlobalAst].parent => nearestLegacyAncestor!
                             nearestLegacyDistance! + 1 => nearestLegacyDistance!
                         }
-                    nearestLegacyCandidate.astNode => resultRootAst!
-                    prepared.package.nodes[nearestLegacyRange.astStart + nearestLegacyCandidate.astNode].parent => resultOwnerAst!
-                    1 => resultCandidateDistance!
-                    false => resultOwnerFound!
-                    resultOwnerAst! >= 0 and not resultOwnerFound!
-                        -> while {
-                            prepared.package.nodes[nearestLegacyRange.astStart + resultOwnerAst!] => resultOwnerNode
-                            resultOwnerNode.kind == 7 or resultOwnerNode.kind == 29 or resultOwnerNode.kind == 31
-                                -> if {
-                                    true => resultOwnerFound!
-                                    nearestLegacyRange.astStart + resultOwnerAst! => resultOwnerGlobalAst
-                                    Int(prepared.package.nodes[nearestLegacyRange.astStart + resultRootAst!].start) => resultCandidateTopStart
-                                    functionResultLegacyIndexByAst![resultOwnerGlobalAst] < 0 or resultCandidateTopStart > functionResultTopStartByAst![resultOwnerGlobalAst] or (resultCandidateTopStart == functionResultTopStartByAst![resultOwnerGlobalAst] and resultCandidateDistance! < functionResultDistanceByAst![resultOwnerGlobalAst])
-                                        -> if {
-                                            nearestLegacyCandidateIndex! => functionResultLegacyIndexByAst![resultOwnerGlobalAst]
-                                            resultRootAst! => functionResultRootAstByAst![resultOwnerGlobalAst]
-                                            resultCandidateDistance! => functionResultDistanceByAst![resultOwnerGlobalAst]
-                                            resultCandidateTopStart => functionResultTopStartByAst![resultOwnerGlobalAst]
-                                        }
-                                } else {
-                                    resultOwnerAst! => resultRootAst!
-                                    resultOwnerNode.parent => resultOwnerAst!
-                                    resultCandidateDistance! + 1 => resultCandidateDistance!
-                                }
-                        }
+                    ancestry[nearestLegacyRange.astStart + nearestLegacyCandidate.astNode] => result
+                    result.owner >= 0 -> if {
+                        Int(prepared.package.nodes[nearestLegacyRange.astStart + result.root].start) => topStart
+                        functionResultLegacyIndexByAst![result.owner] < 0 or topStart > functionResultTopStartByAst![result.owner]
+                            or (topStart == functionResultTopStartByAst![result.owner] and result.distance < functionResultDistanceByAst![result.owner])
+                            -> if {
+                                nearestLegacyCandidateIndex! => functionResultLegacyIndexByAst![result.owner]
+                                result.root => functionResultRootAstByAst![result.owner]
+                                result.distance => functionResultDistanceByAst![result.owner]
+                                topStart => functionResultTopStartByAst![result.owner]
+                            }
+                    }
                 }
             nearestLegacyCandidateIndex! + 1 => nearestLegacyCandidateIndex!
         }
     0 => nearestCanonicalCandidateIndex!
-    nearestCanonicalCandidateIndex! < (recursiveExpressions! -> len)
+    nearestCanonicalCandidateIndex! < (recursiveTypes.expressions -> len)
         -> while {
-            recursiveExpressions![nearestCanonicalCandidateIndex!] => nearestCanonicalCandidate
+            recursiveTypes.expressions[nearestCanonicalCandidateIndex!] => nearestCanonicalCandidate
             nearestCanonicalCandidate.status == 0 and nearestCanonicalCandidate.typeId >= 0 and nearestCanonicalCandidate.sourceModule >= 0 and nearestCanonicalCandidate.sourceModule < (prepared.package.ranges -> len)
                 -> if {
                     prepared.package.ranges[nearestCanonicalCandidate.sourceModule] => nearestCanonicalRange
@@ -1337,12 +1379,11 @@ lowerResolvedContextWithMode prepared: semanticContext.SemanticSnapshot, recursi
                     nearestCanonicalAncestor! >= 0 and nearestCanonicalAncestor! < nearestCanonicalRange.astCount
                         -> while {
                             nearestCanonicalRange.astStart + nearestCanonicalAncestor! => nearestCanonicalGlobalAst
-                            nearestCanonicalDistance! < nearestCanonicalDistanceByAst![nearestCanonicalGlobalAst]
-                                -> if {
-                                    nearestCanonicalCandidate.typeId => nearestCanonicalTypeByAst![nearestCanonicalGlobalAst]
-                                    nearestCanonicalDistance! => nearestCanonicalDistanceByAst![nearestCanonicalGlobalAst]
-                                }
-                            prepared.package.nodes[nearestCanonicalRange.astStart + nearestCanonicalAncestor!].parent => nearestCanonicalAncestor!
+                            nearestCanonicalDistance! >= nearestCanonicalDistanceByAst![nearestCanonicalGlobalAst]
+                                -> if { break }
+                            nearestCanonicalCandidate.typeId => nearestCanonicalTypeByAst![nearestCanonicalGlobalAst]
+                            nearestCanonicalDistance! => nearestCanonicalDistanceByAst![nearestCanonicalGlobalAst]
+                            prepared.package.nodes[nearestCanonicalGlobalAst].parent => nearestCanonicalAncestor!
                             nearestCanonicalDistance! + 1 => nearestCanonicalDistance!
                         }
                 }
@@ -1356,6 +1397,11 @@ lowerResolvedContextWithMode prepared: semanticContext.SemanticSnapshot, recursi
     [Int; ~] => functionNodeStartsByAst!
     [Int; ~] => functionNodeCursorsByAst!
     [Int; ~] => functionNodeIndices!
+    functionOwnerByAst! -> reserve(nodeCount)
+    functionNodeCountsByAst! -> reserve(nodeCount)
+    functionNodeStartsByAst! -> reserve(nodeCount)
+    functionNodeCursorsByAst! -> reserve(nodeCount)
+    functionNodeIndices! -> reserve(nodeCount)
     0 => functionNodeSeed!
     functionNodeSeed! < (prepared.package.nodes -> len)
         -> while {
@@ -1366,38 +1412,14 @@ lowerResolvedContextWithMode prepared: semanticContext.SemanticSnapshot, recursi
             functionNodeIndices! -> push(-1)
             functionNodeSeed! + 1 => functionNodeSeed!
         }
-    0 => functionOwnerSource!
-    functionOwnerSource! < (prepared.package.ranges -> len)
-        -> while {
-            prepared.package.ranges[functionOwnerSource!] => functionOwnerRange
-            prepared -> interpolationTokenMembership(functionOwnerSource!) => interpolatedTokenBySource
-            prepared -> canonicalInterpolationAstMembership(functionOwnerSource!) => canonicalRootByAst
-            0 => functionOwnerLocalAst!
-            functionOwnerLocalAst! < functionOwnerRange.astCount
-                -> while {
-                    prepared.package.nodes[functionOwnerRange.astStart + functionOwnerLocalAst!].parent => functionOwnerAncestor!
-                    -1 => functionOwnerGlobalAst!
-                    functionOwnerAncestor! >= 0 and functionOwnerGlobalAst! < 0
-                        -> while {
-                            prepared.package.nodes[functionOwnerRange.astStart + functionOwnerAncestor!] => functionOwnerCandidate
-                            functionOwnerCandidate.kind == 7 or functionOwnerCandidate.kind == 29 or functionOwnerCandidate.kind == 31
-                                -> if {
-                                    functionOwnerRange.astStart + functionOwnerAncestor! => functionOwnerGlobalAst!
-                                } else {
-                                    functionOwnerCandidate.parent => functionOwnerAncestor!
-                                }
-                        }
-                    prepared -> isInterpolationOwnedAst(functionOwnerSource!, functionOwnerLocalAst!, interpolatedTokenBySource, canonicalRootByAst)
-                        -> if { -1 => functionOwnerGlobalAst! }
-                    functionOwnerRange.astStart + functionOwnerLocalAst! => functionOwnedGlobalAst
-                    functionOwnerGlobalAst! => functionOwnerByAst![functionOwnedGlobalAst]
-                    functionOwnerGlobalAst! >= 0 -> if {
-                        functionNodeCountsByAst![functionOwnerGlobalAst!] + 1 => functionNodeCountsByAst![functionOwnerGlobalAst!]
-                    }
-                    functionOwnerLocalAst! + 1 => functionOwnerLocalAst!
-                }
-            functionOwnerSource! + 1 => functionOwnerSource!
-        }
+    0..<nodeCount -> each global {
+        ancestry[global] => enclosing
+        enclosing.owner >= 0 and not enclosing.interpolated
+            -> if {
+                enclosing.owner => functionOwnerByAst![global]
+                functionNodeCountsByAst![enclosing.owner] + 1 => functionNodeCountsByAst![enclosing.owner]
+            }
+    }
     0 => functionNodePrefix!
     0 => functionNodeOwnerIndex!
     functionNodeOwnerIndex! < (functionNodeCountsByAst! -> len)
@@ -1430,9 +1452,9 @@ lowerResolvedContextWithMode prepared: semanticContext.SemanticSnapshot, recursi
     # every canonical expression to its top-level child under that function
     # and let the latest such child own the structural result root.
     0 => canonicalFunctionResultIndex!
-    canonicalFunctionResultIndex! < (recursiveExpressions! -> len)
+    canonicalFunctionResultIndex! < (recursiveTypes.expressions -> len)
         -> while {
-            recursiveExpressions![canonicalFunctionResultIndex!] => canonicalFunctionResult
+            recursiveTypes.expressions[canonicalFunctionResultIndex!] => canonicalFunctionResult
             canonicalFunctionResult.status == 0
                 and canonicalFunctionResult.sourceModule >= 0
                 and canonicalFunctionResult.sourceModule < (prepared.package.ranges -> len)
@@ -1441,28 +1463,16 @@ lowerResolvedContextWithMode prepared: semanticContext.SemanticSnapshot, recursi
                     canonicalFunctionResultRange.astStart + canonicalFunctionResult.astNode => canonicalFunctionResultGlobalAst
                     functionOwnerByAst![canonicalFunctionResultGlobalAst] => canonicalFunctionOwnerGlobalAst
                     canonicalFunctionOwnerGlobalAst >= 0 -> if {
-                        canonicalFunctionResult.astNode => canonicalFunctionRootAst!
-                        prepared.package.nodes[canonicalFunctionResultGlobalAst].parent => canonicalFunctionParentAst!
-                        1 => canonicalFunctionDistance!
-                        canonicalFunctionParentAst! >= 0
-                            and canonicalFunctionResultRange.astStart + canonicalFunctionParentAst! != canonicalFunctionOwnerGlobalAst
-                            -> while {
-                                canonicalFunctionParentAst! => canonicalFunctionRootAst!
-                                prepared.package.nodes[canonicalFunctionResultRange.astStart + canonicalFunctionParentAst!].parent => canonicalFunctionParentAst!
-                                canonicalFunctionDistance! + 1 => canonicalFunctionDistance!
-                            }
-                        canonicalFunctionResultRange.astStart + canonicalFunctionParentAst! == canonicalFunctionOwnerGlobalAst
+                        ancestry[canonicalFunctionResultGlobalAst] => result
+                        Int(prepared.package.nodes[canonicalFunctionResultRange.astStart + result.root].start) => topStart
+                        functionResultRootAstByAst![canonicalFunctionOwnerGlobalAst] < 0
+                            or topStart > functionResultTopStartByAst![canonicalFunctionOwnerGlobalAst]
+                            or (topStart == functionResultTopStartByAst![canonicalFunctionOwnerGlobalAst]
+                            and result.distance < functionResultDistanceByAst![canonicalFunctionOwnerGlobalAst])
                             -> if {
-                                Int(prepared.package.nodes[canonicalFunctionResultRange.astStart + canonicalFunctionRootAst!].start) => canonicalFunctionTopStart
-                                functionResultRootAstByAst![canonicalFunctionOwnerGlobalAst] < 0
-                                    or canonicalFunctionTopStart > functionResultTopStartByAst![canonicalFunctionOwnerGlobalAst]
-                                    or (canonicalFunctionTopStart == functionResultTopStartByAst![canonicalFunctionOwnerGlobalAst]
-                                    and canonicalFunctionDistance! < functionResultDistanceByAst![canonicalFunctionOwnerGlobalAst])
-                                    -> if {
-                                        canonicalFunctionRootAst! => functionResultRootAstByAst![canonicalFunctionOwnerGlobalAst]
-                                        canonicalFunctionDistance! => functionResultDistanceByAst![canonicalFunctionOwnerGlobalAst]
-                                        canonicalFunctionTopStart => functionResultTopStartByAst![canonicalFunctionOwnerGlobalAst]
-                                    }
+                                result.root => functionResultRootAstByAst![canonicalFunctionOwnerGlobalAst]
+                                result.distance => functionResultDistanceByAst![canonicalFunctionOwnerGlobalAst]
+                                topStart => functionResultTopStartByAst![canonicalFunctionOwnerGlobalAst]
                             }
                     }
                 }
@@ -1471,7 +1481,6 @@ lowerResolvedContextWithMode prepared: semanticContext.SemanticSnapshot, recursi
     legacyInferred -> freezeLegacyExpressionTypes => inferred
     # Freeze construction tables once; native workers borrow them without copies.
     recursiveSemanticTypes! -> freezeSemanticTypes => frozenRecursiveSemanticTypes
-    recursiveExpressions! -> freezeExpressionTypes => frozenRecursiveExpressions
     recursiveTypeByAst! -> freezeInts => frozenRecursiveTypeByAst
     inferredIndexByAst! -> freezeInts => frozenInferredIndexByAst
     nearestLegacyIndexByAst! -> freezeInts => frozenNearestLegacyIndexByAst
@@ -1489,7 +1498,7 @@ lowerResolvedContextWithMode prepared: semanticContext.SemanticSnapshot, recursi
     0 => sourceLowerIndex!
     sourceLowerIndex! < sourceCount and (profileSourceLimit < 0 or sourceLowerIndex! < profileSourceLimit)
         -> while {
-            sourceLowerIndex! -> lowerSource(declarationIndex, parallelFunctions, profileFunctionLimit, prepared, recursiveTypes, inferred, frozenRecursiveSemanticTypes, recursiveTypeFlags, frozenFunctionResultLegacyIndexByAst, frozenFunctionResultRootAstByAst, frozenFunctionNodeStartsByAst, frozenFunctionNodeCountsByAst, frozenFunctionNodeIndices, frozenInferredIndexByAst, frozenNearestLegacyIndexByAst, frozenNearestCanonicalTypeByAst, frozenRecursiveTypeByAst, functionOwnerByAst!, ownedStorageByType) => sourceResult
+            sourceLowerIndex! -> lowerSource(declarationIndex, parallelFunctions, profileFunctionLimit, prepared, recursiveTypes, inferred, frozenRecursiveSemanticTypes, recursiveTypeFlags, frozenFunctionResultLegacyIndexByAst, frozenFunctionResultRootAstByAst, frozenFunctionNodeStartsByAst, frozenFunctionNodeCountsByAst, frozenFunctionNodeIndices, frozenInferredIndexByAst, frozenNearestLegacyIndexByAst, frozenNearestCanonicalTypeByAst, frozenRecursiveTypeByAst, functionOwnerByAst!, ancestry, ownedStorageByType) => sourceResult
             results! -> len => sourceIrOffset
             0 => sourceNodeIndex!
             sourceNodeIndex! < (sourceResult.nodes -> len)
