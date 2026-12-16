@@ -7529,21 +7529,12 @@ internal sealed partial class SemanticCompiler
                         secondaryType,
                         tertiaryType);
                 }
-                var provisionalMutableBindings = new HashSet<string>(mutableBindings, StringComparer.Ordinal);
-                BindStatements(
-                    call.Body.Take(call.Body.Count - 1).ToArray(),
+                alreadyBoundCallbackResultType = InferBlockCallbackResult(
+                    call,
+                    callbackResult,
                     functions,
                     provisionalBindings,
-                    provisionalMutableBindings,
-                    allowContainerBindings: true);
-                alreadyBoundCallbackResultType = InferExpression(
-                    callbackResult.Expression,
-                    functions,
-                    provisionalBindings,
-                    allowPrintCall: false,
-                    allowReadIntCall: true,
-                    allowFlowBindingTarget: false,
-                    mutableBindings: provisionalMutableBindings);
+                    new HashSet<string>(mutableBindings, StringComparer.Ordinal));
                 if (function.BlockResultTypeTemplate is null)
                 {
                     throw Error(call.Line, call.Column, $"generic block function '{target}' cannot infer callback type parameters");
@@ -7737,14 +7728,31 @@ internal sealed partial class SemanticCompiler
             bodyBindings,
             callbackMutableBindings,
             allowContainerBindings: true);
-        return InferExpression(
-            callbackResult.Expression,
+        var expression = callbackResult.Expression;
+        var resultType = InferExpression(
+            expression,
             functions,
             bodyBindings,
             allowPrintCall: false,
             allowReadIntCall: true,
             allowFlowBindingTarget: false,
             mutableBindings: callbackMutableBindings);
+
+        // A yield lends its roles to the callback. The producer still owns
+        // their storage when the result reaches a consuming continuation.
+        if (_types.ContainsOwnedStorage(resultType))
+        {
+            foreach (var owner in GetOwnedStorageTransferSourceNames(expression, bodyBindings, resultType))
+            {
+                if (_activeReadonlyReferenceBindings.Contains(owner))
+                {
+                    throw Error(expression.Line, expression.Column,
+                        $"owned value '{owner}' is borrowed and cannot be returned by a block callback; "
+                        + "return a new owner or a copyable value");
+                }
+            }
+        }
+        return resultType;
     }
 
     private void InferGenericArgumentsFromTypeTemplate(

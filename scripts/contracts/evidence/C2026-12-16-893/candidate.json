@@ -1,0 +1,11 @@
+{
+  "schemaVersion": 1,
+  "defectId": "C2026-12-16-893",
+  "phase": "candidate",
+  "inputFingerprint": "5BC38388E6CBF0751A4ED4698825B19BE86368FF2F8E2D6F04170E473DE47297",
+  "command": "python -B -c import json,hashlib\nfrom pathlib import Path\nload=lambda p:json.loads(Path(p).read_bytes())\nsha=lambda p:hashlib.sha256(Path(p).read_bytes()).hexdigest().upper()\ndef read(v):\n assert sha(v['path'])==v['sha256']\n return load(v['path'])\nverified='artifacts/scratch/f970-checks.json'\nz=load(verified)\nq,=[g for g in z['groups'] if g['id']=='C2026-12-16-893']\nassert sha(q['fixture']['path'])==q['fixture']['sha256']and Path(q['fixture']['path']).stem in q['names']\ncount=0\nfor ref in z['checked']:\n a=read(ref);cases=read(a['inputs'])['cases'];rows=[c for c in cases if c['id'] in q['names']]\n if not rows:continue\n assert read(a['review'])['status']=='compared'\n assert len(a['results'])==4 and len(a['heap'])==2\n for r in a['results']+a['heap']:\n  y=read(r)\n  assert y['status']=='passed'and y['inputsStable']and y['processesStopped']and y['completed']==y['total']\n  assert all(p['shutdownConfirmed']and not p.get('error') for p in y['processes'])\n  location=Path(r['path']).parent.name\n  heap=r in a['heap']\n  for t in rows:\n   if heap and not t['positive']:continue\n   name=(location[-1]+'-' if heap else '')+t['id']\n   o,=[e for e in y['cases'] if e['id']==name]\n   assert o['passed']and sha(t['source']['path'])==t['source']['sha256']\n   if heap:\n    assert o['allocations']==o['releases'] and o['invalid']==o['runExit']==0\n   else:\n    assert o['source']==t['source'] and o['buildExit']==t['exit'] and o['buildStderr']==t['stderr'] and o['stdout']==t['stdout']\n    if t['positive']:assert o['assemblyExit']==o['closureExit']==o['runExit']==0\n    else:assert o['rejectedBeforeLlvm']and not o['unexpectedLlvmOutputs']\n   count+=1\n  print(location,r['sha256'])\nassert count==q['count']and count>0\nprint(q['id'],count,','.join(q['names']),sha(verified))",
+  "exitCode": 0,
+  "expectedExitCode": 0,
+  "outputPath": "scripts/contracts/evidence/C2026-12-16-893/candidate.output.txt",
+  "outputSha256": "FEEB074E069F8FDA01623E0128CBBF3881545F9CBDEDEB01A4A068ADE1532E3F"
+}

@@ -3942,6 +3942,9 @@ User-block callback inputs borrow the values supplied by the producer's
 owned storage through that role, but cannot pass the role to a `move` input.
 The producer retains ownership and cleanup responsibility. This rule applies
 to every callback input and while inferring generic callback result types.
+A callback result cannot transfer storage from a borrowed role. This
+includes the role itself, an owned field, and an aggregate containing either.
+The callback may return a copyable field or a separately constructed owner.
 
 Self-host lowering preserves callback input names in declaration order for
 single-stage calls and longer pipelines alike. Each input resolves its own
