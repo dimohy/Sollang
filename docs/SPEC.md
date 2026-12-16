@@ -6075,6 +6075,12 @@ path buffer holds at most 259 UTF-16 code units plus the terminator; conversion
 or length failure occurs before any file effect. This limit is separate from
 the owned-file Text path limit of 259 UTF-8 bytes.
 
+On Windows and Linux, opening an existing empty file with `mapText` or
+`mapPath` returns a `SourceText` of length zero. Its empty slice is valid.
+The runtime closes the file without creating a mapped region, so dropping
+the source requires no unmap. An open or size query failure still traps.
+An ordinary `map read` or `map write` requires a nonempty byte region.
+
 ## Deterministic Directory Snapshots
 
 Directory enumeration and creation require the `File` effect. This includes
