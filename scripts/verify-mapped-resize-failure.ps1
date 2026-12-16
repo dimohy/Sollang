@@ -64,7 +64,10 @@ foreach ($authority in $runtimeSources.Keys) {
     $widePathFunctions = [regex]::Matches($source, '(?ms)^\s*define internal i32 @sollang_windows_utf8_path\([^\n]+\) (?:#0 )?\{.*?^\s*\}')
     if ($widePathFunctions.Count -ne 1) { throw "Expected one Windows UTF-8 path conversion function for $authority" }
     $body += "`n" + $widePathFunctions[0].Value.Replace(' #0 {', ' {')
-    $result = Invoke-RuntimeLlvmProbe -Probe $probe -Authority $authority -Llvm "$declarations`n$body`n$wrapper" -Arguments @($Expectation) -ExpectedOutput "mapped resize ${Expectation}: 3/3"
+    # The managed mapper also accepts a pointer for successful empty SourceText.
+    # An ordinary writable byte mapping never supplies one.
+    $call = if ($authority -eq 'managed') { $wrapper.Replace('i1 true)', 'i1 true, ptr null)') } else { $wrapper }
+    $result = Invoke-RuntimeLlvmProbe -Probe $probe -Authority $authority -Llvm "$declarations`n$body`n$call" -Arguments @($Expectation) -ExpectedOutput "mapped resize ${Expectation}: 3/3"
     $results += [ordered]@{
         authority = $authority
         sourcePath = $runtimeSources[$authority]

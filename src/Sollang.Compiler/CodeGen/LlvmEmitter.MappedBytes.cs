@@ -36,9 +36,12 @@ internal sealed partial class LlvmEmitter
         }
         var path = value as RuntimeText
             ?? throw new SollangException("mapText path must be Text");
+        // Only a successfully opened empty source may return this non-null
+        // zero-length view. A byte mapping must own a nonempty region.
+        var empty = AddGlobalString(string.Empty);
         var aggregate = NextTemp("source_text_mapped");
         EmitCall(aggregate, "%sollang.mapped_bytes", "sollang_map_file",
-            $"ptr {path.PointerName}, i64 {path.LengthName}, i64 0, i64 0, i64 0, i1 false");
+            $"ptr {path.PointerName}, i64 {path.LengthName}, i64 0, i64 0, i64 0, i1 false, ptr {empty.Name}");
         var data = NextTemp("source_text_data");
         EmitAssign(data, $"extractvalue %sollang.mapped_bytes {aggregate}, 0");
         var valid = NextTemp("source_text_valid");
@@ -292,7 +295,7 @@ internal sealed partial class LlvmEmitter
         var fileSize = EmitMapInteger(expression.FileSize, BoundType.UInt64, "map_file_size");
         var aggregate = NextTemp("mapped");
         EmitCall(aggregate, "%sollang.mapped_bytes", "sollang_map_file",
-            $"ptr {path.PointerName}, i64 {path.LengthName}, i64 {offset}, i64 {length}, i64 {fileSize}, i1 {(expression.Mode == MapAccessMode.Write ? "true" : "false")}");
+            $"ptr {path.PointerName}, i64 {path.LengthName}, i64 {offset}, i64 {length}, i64 {fileSize}, i1 {(expression.Mode == MapAccessMode.Write ? "true" : "false")}, ptr null");
         var data = NextTemp("mapped_data");
         EmitAssign(data, $"extractvalue %sollang.mapped_bytes {aggregate}, 0");
         var valid = NextTemp("mapped_valid");

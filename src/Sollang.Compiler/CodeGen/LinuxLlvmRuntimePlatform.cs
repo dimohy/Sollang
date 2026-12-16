@@ -2117,7 +2117,7 @@ internal sealed partial class LinuxLlvmRuntimePlatform(TargetArchitecture archit
     public override void EmitMappedFilePrimitives(StringBuilder functions)
     {
         functions.AppendLine("""
-            define internal %sollang.mapped_bytes @sollang_map_file(ptr %path, i64 %path_len, i64 %offset, i64 %requested_len, i64 %requested_size, i1 %writable) #0 {
+            define internal %sollang.mapped_bytes @sollang_map_file(ptr %path, i64 %path_len, i64 %offset, i64 %requested_len, i64 %requested_size, i1 %writable, ptr %empty_source) #0 {
             entry:
               %buf = alloca [260 x i8], align 1
               %buf_ptr = getelementptr inbounds [260 x i8], ptr %buf, i64 0, i64 0
@@ -2153,9 +2153,16 @@ internal sealed partial class LinuxLlvmRuntimePlatform(TargetArchitecture archit
               %view_len = select i1 %whole, i64 %remaining, i64 %requested_len
               %len_nonzero = icmp ne i64 %view_len, 0
               %len_ok = icmp ule i64 %view_len, %remaining
-              %bounds1 = and i1 %offset_ok, %len_nonzero
-              %bounds_ok = and i1 %bounds1, %len_ok
-              br i1 %bounds_ok, label %view, label %close_fail
+              %bounds_ok = and i1 %offset_ok, %len_ok
+              br i1 %bounds_ok, label %view_size, label %close_fail
+
+            view_size:
+              br i1 %len_nonzero, label %view, label %empty
+
+            empty:
+              %empty_closed = call i32 @close(i32 %fd)
+              %empty_result = insertvalue %sollang.mapped_bytes zeroinitializer, ptr %empty_source, 0
+              ret %sollang.mapped_bytes %empty_result
 
             view:
               %aligned = and i64 %offset, -4096

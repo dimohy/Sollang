@@ -2920,7 +2920,7 @@ internal sealed partial class WindowsLlvmRuntimePlatform : LlvmRuntimePlatform
     public override void EmitMappedFilePrimitives(StringBuilder functions)
     {
         functions.AppendLine("""
-            define internal %sollang.mapped_bytes @sollang_map_file(ptr %path, i64 %path_len, i64 %offset, i64 %requested_len, i64 %requested_size, i1 %writable) #0 {
+            define internal %sollang.mapped_bytes @sollang_map_file(ptr %path, i64 %path_len, i64 %offset, i64 %requested_len, i64 %requested_size, i1 %writable, ptr %empty_source) #0 {
             entry:
               %buf = alloca [260 x i16], align 2
               %buf_ptr = getelementptr inbounds [260 x i16], ptr %buf, i64 0, i64 0
@@ -2965,9 +2965,16 @@ internal sealed partial class WindowsLlvmRuntimePlatform : LlvmRuntimePlatform
               %view_len = select i1 %whole, i64 %remaining, i64 %requested_len
               %len_nonzero = icmp ne i64 %view_len, 0
               %len_ok = icmp ule i64 %view_len, %remaining
-              %bounds1 = and i1 %offset_ok, %len_nonzero
-              %bounds_ok = and i1 %bounds1, %len_ok
-              br i1 %bounds_ok, label %mapping, label %close_fail
+              %bounds_ok = and i1 %offset_ok, %len_ok
+              br i1 %bounds_ok, label %view_size, label %close_fail
+
+            view_size:
+              br i1 %len_nonzero, label %mapping, label %empty
+
+            empty:
+              %empty_closed = call i32 @CloseHandle(ptr %file)
+              %empty_result = insertvalue %sollang.mapped_bytes zeroinitializer, ptr %empty_source, 0
+              ret %sollang.mapped_bytes %empty_result
 
             mapping:
               %protect = select i1 %writable, i32 4, i32 2

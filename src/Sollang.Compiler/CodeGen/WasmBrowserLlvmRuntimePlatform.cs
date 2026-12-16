@@ -77,7 +77,7 @@ internal sealed class WasmBrowserLlvmRuntimePlatform : LlvmRuntimePlatform
     public override void EmitMappedFilePrimitives(StringBuilder functions)
     {
         functions.AppendLine("""
-            define internal %sollang.mapped_bytes @sollang_map_file(ptr %path, i64 %path_len, i64 %offset, i64 %requested_len, i64 %requested_size, i1 %writable) #0 {
+            define internal %sollang.mapped_bytes @sollang_map_file(ptr %path, i64 %path_len, i64 %offset, i64 %requested_len, i64 %requested_size, i1 %writable, ptr %empty_source) #0 {
             entry:
               ret %sollang.mapped_bytes zeroinitializer
             }
