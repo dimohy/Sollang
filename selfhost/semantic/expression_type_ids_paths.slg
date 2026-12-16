@@ -984,6 +984,8 @@ enum CollectionOperation {
     HeapRead
     SetMutation
     Take
+    Reserve
+    PushAll
 }
 
 # Exclusive ends in source order. All candidate positions are local AST ids.
@@ -1095,6 +1097,8 @@ collectionOperation name: Text, ordinary: Bool, declared: Bool -> CollectionOper
     name == "front" or name == "back" or name == "popFront" or name == "popBack"
         -> if { CollectionOperation.DequeRead -> return }
     name == "push" -> if { CollectionOperation.Push -> return }
+    name == "reserve" -> if { CollectionOperation.Reserve -> return }
+    name == "pushAll" -> if { CollectionOperation.PushAll -> return }
     name == "peek" or name == "pop" -> if { CollectionOperation.HeapRead -> return }
     name == "insert" or name == "remove" -> if { CollectionOperation.SetMutation -> return }
     CollectionOperation.Other
@@ -1135,6 +1139,9 @@ collectionResultType operation: CollectionOperation, typeId: Int, types: ref [ty
                 builtin and receiver.symbol == 7 -> if { 0 } else { -1 }
             }
         }
+        # Keep the capacity or batch argument out of the enclosing branch result.
+        Reserve { receiver -> typeIds.isHeapCollection -> if { types -> typeIds.builtinTypeId(0) } else { -1 } }
+        PushAll { receiver.kind == 3 -> if { types -> typeIds.builtinTypeId(0) } else { -1 } }
         HeapRead { builtin and receiver.symbol == 7 -> if { receiver.first } else { -1 } }
         SetMutation { builtin and receiver.symbol == 5 -> if { 23 } else { -1 } }
         Take {
