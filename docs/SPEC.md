@@ -5516,6 +5516,11 @@ already borrows external bytes retains those external origins.
   An inlined block function preserves this address across calls to its
   callback. An indexed exchange through its mutable parameter updates
   the caller's array in place, including when elements own storage.
+  A growable array passed to a mutable parameter must have disjoint
+  storage from other growable array or slice arguments to that call. This
+  includes a flowed primary argument. The diagnostic points at the later
+  conflicting argument. Readonly arguments may share storage. Distinct
+  fields of the same owner are disjoint.
   Declaration admission uses the outer storage shape for both the primary and
   additional inputs of a generic function. A generic element type does not
   make a slice or enum mutable storage: `mut [T]` and `mut Option<T>` are

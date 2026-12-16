@@ -668,6 +668,10 @@ Generic element types preserve the declared storage shape. Use `mut [T; ~]`
 for a caller-owned growable buffer; `mut [T]` remains a slice and is rejected.
 The same admission rule applies to the primary and additional inputs. A bare
 `mut T` defers the storage check until specialization.
+Pass separate buffers when one array argument is writable. In particular,
+use distinct values and scratch arrays for `stableSort`, and keep the output
+of `mergeSorted` separate from both input arrays. Two readonly inputs may
+share an array.
 
 ```sollang
 trait Reader {

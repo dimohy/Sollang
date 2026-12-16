@@ -190,6 +190,7 @@ public moveInputReturnCoverageCode: -> Int { 53 }
 public asyncLoopContinueOwnershipCode: -> Int { 54 }
 public nestedOwnedParameterCallCode: -> Int { 55 }
 public ownedProjectionResultCode: -> Int { 56 }
+public arrayArgumentOverlapCode: -> Int { 57 }
 public borrowedTextBlockEscapeCode: -> Int { 50 }
 
 public struct ReadonlyReferencePathStep {
@@ -634,6 +635,7 @@ public isBlockingDiagnostic diagnosticIndex: Int, diagnostics: ref [OwnershipDia
                     or diagnostic.code == asyncLoopContinueOwnershipCode()
                     or diagnostic.code == nestedOwnedParameterCallCode()
                     or diagnostic.code == ownedProjectionResultCode()
+                    or diagnostic.code == arrayArgumentOverlapCode()
             }
         }
 }
@@ -5479,6 +5481,43 @@ analyzeResolvedLoweredContextWithReturnSites prepared: ref semanticContext.Seman
         }
         overlap!
     }
+    # Compare arguments of a single call, in parameter order. Only a
+    # mutable array needs disjoint storage. Shared readonly views are valid.
+    arrayArgumentPlace value: Int -> Int {
+        value < 0 or value >= (typed -> len) -> if { -1 -> return }
+        typed[value].typeId => typeId
+        typeId < 0 or typeId >= (types -> len) or (types[typeId].kind != 2 and types[typeId].kind != 3)
+            -> if { -1 -> return }
+        typed -> placeProjectionRoot(value) => root
+        root >= 0 and root < (typed -> len) and typed[root].kind == 5 and typed[root].symbol >= 0
+            -> if { root } else { -1 }
+    }
+    arrayArgumentsOverlap left: Int, leftParameter: Int, right: Int, rightParameter: Int -> Bool {
+        leftParameter < 0 or leftParameter >= (typed -> len)
+            or (typed[leftParameter].flags / 2 % 2 == 0 and typed[rightParameter].flags / 2 % 2 == 0)
+            -> if { false -> return }
+        right -> arrayArgumentPlace => rightRoot
+        rightRoot < 0 -> if { false -> return }
+        left -> arrayArgumentPlace => leftRoot
+        leftRoot >= 0 and typed[leftRoot].sourceModule == typed[rightRoot].sourceModule
+            and typed[leftRoot].symbol == typed[rightRoot].symbol and (left -> placesOverlap(right))
+    }
+    earlierArrayArgumentOverlaps callIr: Int, targetIr: Int, argument: Int, parameter: Int -> Bool {
+        typed[callIr] => call
+        typed[targetIr] => target
+        call.operand0 -> arrayArgumentsOverlap(target.operand1, argument, parameter)
+            -> if { true -> return }
+        call.operand1 => prior!
+        target.nextOperand => formal!
+        prior! >= 0 and prior! < (typed -> len) and prior! != argument and formal! >= 0 and formal! < (typed -> len)
+            -> while {
+                prior! -> arrayArgumentsOverlap(formal!, argument, parameter)
+                    -> if { true -> return }
+                typed[prior!].nextOperand => prior!
+                typed[formal!].nextOperand => formal!
+            }
+        false
+    }
     # C# recursively collects direct owned transfers through literal fields.
     # Calls, control regions and non-literal expressions end that collection.
     aggregateForTransfer placeIr: Int, ownedStorage: mut [Int; ~] -> Int {
@@ -6564,6 +6603,23 @@ analyzeResolvedLoweredContextWithReturnSites prepared: ref semanticContext.Seman
                                 -> while {
                                     typed[additionalParameterIr!] => parameter
                                     typed[additionalArgumentIr!] => argument
+                                    activeBodies[ownedCallIndex!] and argument.astNode >= 0
+                                        and (ownedCallIndex! -> earlierArrayArgumentOverlaps(targetIr, additionalArgumentIr!, additionalParameterIr!))
+                                        -> if {
+                                            prepared.package.ranges[argument.sourceModule] => range
+                                            prepared.package.nodes[range.astStart + argument.astNode] => node
+                                            node.start => offset!
+                                            node.kind == 36 and node.payloadToken >= 0 -> if {
+                                                prepared.package.tokens[range.tokenStart + node.payloadToken].span.start => offset!
+                                            }
+                                            diagnostics! -> push(OwnershipDiagnostic {
+                                                code: arrayArgumentOverlapCode(), sourceModule: argument.sourceModule, functionSymbol: ownedCall.symbol
+                                                expectedOrigin: ownedCall.targetModule, expectedModule: -1, expectedSymbol: additionalOrdinal!
+                                                actualOrigin: argument.astNode, actualModule: -1, actualSymbol: additionalArgumentIr!, actualBuiltin: ownedCallIndex!
+                                                readonlyReferencePath: -1, span: syntax.SourceSpan { fileId: argument.sourceModule, start: offset!, length: node.start + node.length - offset! }
+                                            })
+                                            break
+                                        }
                                     parameter.flags % 2 == 1
                                         -> if { additionalArgumentIr! -> appendOwnedMoveCallDiagnostic(ownedCallIndex!, additionalOrdinal!, parameterIrBySymbol!, preparedStorageByType!, diagnostics!) }
                                     parameter.nextOperand => additionalParameterIr!
