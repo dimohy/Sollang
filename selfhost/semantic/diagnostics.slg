@@ -6705,6 +6705,40 @@ foldOperandContract package: ref analysis.PackageAnalysis, resolved: ref express
     previous
 }
 
+# Only owning value paths transfer storage out of the callback. Scalar
+# projections and calls may observe the same role without transferring it.
+borrowedCallbackResultRole prepared: ref semanticContext.SemanticSnapshot, resolved: ref expressionTypeIds.ExpressionTypeIdSet, contract: expressionTypeIds.ResolvedUserBlockContract, current: Int, typeByAst: ref [Int; ~], roleByAst: ref [Int; ~], firstChild: ref [Int; ~], nextChild: ref [Int; ~] -> Int {
+    prepared.package.nodes[current] => node
+    node.kind == 15 or node.kind == 36 -> if {
+        typeByAst[current] => valueType
+        valueType < 0 or not (prepared -> semanticContext.typeContainsOwnedStorageWithFields(resolved.types, resolved.fields, valueType))
+            or (prepared -> semanticContext.typeRequiresFixedStorageCopy(resolved.types, valueType))
+            -> if { -1 -> return }
+        node.kind == 15 -> if {
+            roleByAst[current] => roleIndex
+            roleIndex < 0 -> if { -1 -> return }
+            prepared.package.symbols[roleIndex] => role
+            prepared.package.ranges[contract.sourceModule] => range
+            role.kind == 35 and role.parent >= 0 and role.parent < range.symbolCount
+                and prepared.package.symbols[range.symbolStart + role.parent].kind == 48
+                and prepared.package.symbols[range.symbolStart + role.parent].astNode == contract.callAst
+                -> if { roleIndex -> return }
+            -1 -> return
+        }
+    } else {
+        node.kind != 39 and node.kind != 40 and node.kind != 37 and node.kind != 38
+            and node.kind != 71 and node.kind != 72
+            -> if { -1 -> return }
+    }
+    firstChild[current] => child!
+    child! >= 0 -> while {
+        prepared -> borrowedCallbackResultRole(resolved, contract, child!, typeByAst, roleByAst, firstChild, nextChild) => source
+        source >= 0 -> if { source -> return }
+        nextChild[child!] => child!
+    }
+    -1
+}
+
 public firstExpressionOperandDiagnostic package: ref analysis.PackageAnalysis, prepared: ref semanticContext.SemanticSnapshot, resolved: ref expressionTypeIds.ExpressionTypeIdSet, ir: ref [typedIr.TypedIrNode; ~], mutableNames: ref [UnresolvedMutableNameDiagnostic; ~], pointerBitWidth: Int -> ExpressionOperandDiagnostic {
     # C# binds every declaration (including local declarations) before bodies.
     prepared -> effects.indexDeclaredEffects => declaredEffects
@@ -8869,6 +8903,19 @@ public firstExpressionOperandDiagnostic package: ref analysis.PackageAnalysis, p
             -> if {
                 package.ranges[contract.sourceModule] => caller
                 package.nodes[caller.astStart + contract.callAst] => call
+                contract.resultAst >= 0 and contract.resultAst < caller.astCount
+                    and contract.actualResultTypeId >= 0 and contract.actualResultTypeId < (resolved.types -> len)
+                    and (prepared -> semanticContext.typeContainsOwnedStorageWithFields(resolved.types, resolved.fields, contract.actualResultTypeId))
+                    and not (prepared -> semanticContext.typeRequiresFixedStorageCopy(resolved.types, contract.actualResultTypeId))
+                    -> if {
+                        prepared -> borrowedCallbackResultRole(resolved, contract, caller.astStart + contract.resultAst, typeIdByAst!, resolvedSymbolByAst!, firstChildByAst!, nextChildByAst!) => role
+                        role >= 0 -> if {
+                            package -> expressionDiagnosticOffset(sourceAstByExpression, contract.sourceModule, contract.resultAst) => offset
+                            ExpressionOperandDiagnostic { code: 112, sourceModule: contract.sourceModule, astNode: contract.callAst, operandAst: contract.resultAst, operatorKind: -1, locationOffset: offset, operandTypeSymbol: role - caller.symbolStart, operandTypeId: contract.actualResultTypeId, firstTypeId: -1 } => escape
+                            package -> expressionDiagnosticPrecedes(resolved.fields, escape, selected!)
+                                -> if { escape => selected! }
+                        }
+                    }
                 call.secondaryToken >= 0 or (package -> semanticContext.isBlockPipelineStage(contract.sourceModule, contract.callAst))
                     -> if {
                         package.ranges[contract.targetSourceModule] => callee

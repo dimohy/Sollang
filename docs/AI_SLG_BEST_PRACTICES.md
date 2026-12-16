@@ -781,6 +781,9 @@ A user-block role borrows the producer's yielded storage. Read it through the
 role; do not pass that role to a `move` input or bind it as a second owner.
 Create a separate owner in the callback only when the algorithm requires one.
 The same rule applies to additional roles and generic callback inference.
+For example, choose `mapArray entry { entry.key }` for an integer key.
+Returning `entry`, its owned buffer, or a wrapper around that buffer would
+transfer borrowed storage. Allocate a new buffer when the result must own it.
 
 Runtime `each` completes as `Unit`, including at a function or branch tail.
 Preserve its completed statement result when composing control flow; its array

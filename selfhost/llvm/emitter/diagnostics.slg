@@ -6105,6 +6105,16 @@ semanticSourceOffsetLocation context: ref emitterContext.EmitContext, sourceModu
 emitExpressionOperandDiagnostics context: ref emitterContext.EmitContext -> Unit uses Console {
     context -> numericCallLiteralOverridesUnary -> if { return }
     context.expressionOperandDiagnostic => diagnostic
+    diagnostic.code == 112 -> if {
+        context -> semanticSourceOffsetLocation(diagnostic.sourceModule, diagnostic.locationOffset) => location
+        context -> emitExpressionSemanticPrefix(diagnostic, location)
+        context.ranges[diagnostic.sourceModule] => range
+        context.symbols[range.symbolStart + diagnostic.operandTypeSymbol] => role
+        context.tokens[range.tokenStart + role.nameToken] => token
+        context.sources[diagnostic.sourceModule] -> slice(token.span.start, token.span.length) => name
+        "owned value '$name' is borrowed and cannot be returned by a block callback; return a new owner or a copyable value" -> println
+        return
+    }
     diagnostic.code == 111 -> if {
         context.ranges[diagnostic.operatorKind] => range
         context.symbols[range.symbolStart + diagnostic.operandTypeSymbol] => function
@@ -9939,6 +9949,7 @@ public blockingDiagnosticCount context: ref emitterContext.EmitContext -> Int us
     context.expressionOperandDiagnostic.code == 24 or context.expressionOperandDiagnostic.code == 26 or context.expressionOperandDiagnostic.code == 27 or context.expressionOperandDiagnostic.code == 28 or context.expressionOperandDiagnostic.code == 29 or context.expressionOperandDiagnostic.code == 30 or context.expressionOperandDiagnostic.code == 75 or context.expressionOperandDiagnostic.code == 76
         -> if { 1 -> return }
     context.expressionOperandDiagnostic.code >= 92 and context.expressionOperandDiagnostic.code <= 94
+        or context.expressionOperandDiagnostic.code == 112
         -> if { 1 -> return }
     context -> partitionRouteDiagnostic(false) -> if { 1 -> return }
     context -> unusedStreamJoinDiagnostic(false) -> if { 1 -> return }
@@ -10291,6 +10302,7 @@ public emitBlockingDiagnostics context: ref emitterContext.EmitContext -> Unit u
             return
         }
     context.expressionOperandDiagnostic.code >= 92 and context.expressionOperandDiagnostic.code <= 94
+        or context.expressionOperandDiagnostic.code == 112
         -> if {
             context -> emitExpressionOperandDiagnostics
             return

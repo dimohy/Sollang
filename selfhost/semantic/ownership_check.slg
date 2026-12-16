@@ -9453,7 +9453,10 @@ analyzeResolvedLoweredContextWithReturnSites prepared: ref semanticContext.Seman
         false => partialMoveHasBranchRegion!
         partialMoveIsOwnedTransfer! and partialMove.regionIr >= 0 and partialMove.regionIr < (typed -> len)
             -> if {
-                typed[partialMove.regionIr].kind == 19 or typed[partialMove.regionIr].kind == 20
+                # Inlined block scopes are not branch joins. Their AST belongs
+                # to the producer even when the value comes from the caller.
+                typed[partialMove.regionIr] => region
+                (region.kind == 19 and region.opcode != -227) or region.kind == 20
                     -> if { true => partialMoveHasBranchRegion! }
             }
         partialMoveHasBranchRegion! -> if {

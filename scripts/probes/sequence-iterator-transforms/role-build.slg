@@ -1,0 +1,14 @@
+struct OwnedEntry { key: Int, payload: [Int; ~] }
+
+project left: OwnedEntry, right: OwnedEntry -> stream OwnedEntry block a: OwnedEntry, b: OwnedEntry -> OwnedEntry {
+    left -> yield(right) -> emit
+}
+
+main {
+    OwnedEntry { key: 1, payload: [11; ~] } => first
+    OwnedEntry { key: 2, payload: [22; ~] } => second
+    first
+        -> project(second) primary, secondary { OwnedEntry { key: primary.key, payload: [secondary.key,; ~] } }
+        -> each item { "read=$(item.payload[0])" -> println }
+    "owners=$(first.payload[0]),$(second.payload[0])" -> println
+}
