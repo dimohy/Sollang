@@ -53,13 +53,22 @@ def generic_closure_inputs():
             FIXTURES / "generic-unrelated-a.slg", FIXTURES / "generic-unrelated-b.slg"]
 
 
-def verify_generic_closure(compiler, output, inputs, parent_result, compiler_kind, reusable_directories=None):
+def container_intrinsic_inputs():
+    return [FIXTURES / "container-intrinsics.slg", FIXTURES / "container-intrinsics.stdout.txt"]
+
+
+def verify_generic_closure(compiler, output, inputs, parent_result, compiler_kind, reusable_directories=None,
+                           *, containers=False):
     main_source, expected_path, *versions = generic_closure_inputs()
+    if containers:
+        main_source, expected_path = container_intrinsic_inputs()
     expected = expected_path.read_text(encoding="utf-8-sig").strip()
-    control_output = output / "generic-closure"
+    control = "containerIntrinsicControl" if containers else "genericClosureControl"
+    control_output = output / ("container-intrinsics" if containers else "generic-closure")
+    original_operations = None
     result = {"schemaVersion": 1, "scope": "Nested generic call closure across private declaration changes",
               "total": 2, "cases": [], "claimsGoalComplete": False}
-    parent_result["genericClosureControl"] = {"status": "running", "result": str(control_output / "result.json")}
+    parent_result[control] = {"status": "running", "result": str(control_output / "result.json")}
     try:
         with VerificationOutput(ROOT, control_output, inputs, result, timeout_seconds=180,
                                 reusable_directories=reusable_directories) as execution:
@@ -93,26 +102,47 @@ def verify_generic_closure(compiler, output, inputs, parent_result, compiler_kin
                     words = native_cache_words(control_output)
                     row["nativeAdmission"] = {"reused": words[5], "rejected": words[6], "uncached": words[7],
                                               "restorationExercised": words[5] > 0}
+                if containers and compiler_kind == "managed":
+                    cache, = (control_output / ".sollang-cache").glob("*.semantic")
+                    _, operations, _, _ = managed_semantic_prefix(cache)
+                    main = {key: kind for key, kind in operations.items() if key.startswith("main/call:")}
+                    exchanges = [key for key, kind in operations.items() if kind == "ArrayExchange"]
+                    if (list(main.values()) != ["OwnedArrayPush"] or not exchanges
+                            or not all(":flow:exchange<" in site for site in exchanges)
+                            or ":flow:push<" not in next(iter(main))):
+                        raise ValueError("CACHE_CONTAINER_OPERATIONS_MISSING")
+                    if label == "cold":
+                        original_operations = operations
+                    elif operations != original_operations or "; main reused;" not in stdout:
+                        raise ValueError("CACHE_CONTAINER_OPERATIONS_CHANGED")
+                    row["mainOperations"] = main
+                    row["exchangeSites"] = exchanges
+                if containers and compiler_kind == "native" and label == "warm":
+                    passed = passed and row["nativeAdmission"]["restorationExercised"]
                 budget.finish()
                 row.update(status="passed" if passed else "failed", passed=passed,
                            runExit=code, stdoutMatchesExpected=actual == expected)
                 execution.save()
                 if not passed:
                     raise ValueError(f"GENERIC_CACHE_CLOSURE_RESTORATION_CHANGED: {label}")
-                print(f"generic-closure/{label}: PASS", flush=True)
+                print(f"{control_output.name}/{label}: PASS", flush=True)
     finally:
-        parent_result["genericClosureControl"]["status"] = result.get("status", "unresolved")
+        parent_result[control]["status"] = result.get("status", "unresolved")
 
 
 def semantic_facts(path):
+    numeric, _, module, bindings = managed_semantic_prefix(path)
+    return numeric, module, bindings
+
+
+def managed_semantic_prefix(path):
     data = path.read_bytes()
     if hashlib.sha256(data[:-32]).digest() != data[-32:]:
         raise ValueError("CONTEXTUAL_NUMERIC_CACHE_CHECKSUM_CHANGED")
-    # Schemas10/11 extend later function/specialization records. The thirteen
-    # header words, declaration digest, numeric facts and main bindings inspected
-    # here are unchanged in IncrementalSemanticCache.Write/Read. This is a facts
-    # reader, not a validator for the rest of the semantic generation.
-    if struct.unpack_from("<Q", data, 8)[0] not in (9, 10, 11):
+    # Schema 12 stores typed container operations between numeric facts and
+    # main bindings. Older generations have no operation table.
+    schema = struct.unpack_from("<Q", data, 8)[0]
+    if schema not in (9, 10, 11, 12):
         raise ValueError("CONTEXTUAL_NUMERIC_CACHE_SCHEMA_CHANGED")
     position = 13 * 8 + 32
 
@@ -135,9 +165,16 @@ def semantic_facts(path):
         if key in result:
             raise ValueError("CONTEXTUAL_NUMERIC_CACHE_DUPLICATE")
         result[key] = value
+    intrinsics = {}
+    if schema == 12:
+        for _ in range(word()):
+            site, kind = string(), string()
+            if site in intrinsics or "/call:" not in site or kind not in ("ArrayExchange", "OwnedArrayPush"):
+                raise ValueError("CONTEXTUAL_NUMERIC_CACHE_INVALID_CONTAINER_INTRINSIC")
+            intrinsics[site] = kind
     main_module = string()
     bindings = {string(): string() for _ in range(word())}
-    return result, main_module, bindings
+    return result, intrinsics, main_module, bindings
 
 
 def native_cache_words(output):
@@ -346,6 +383,8 @@ def main():
     parser.add_argument("--compiler", type=Path, required=True)
     parser.add_argument("--compiler-kind", choices=("managed", "native"), default="managed")
     parser.add_argument("--verify-link-failure", action="store_true")
+    parser.add_argument("--verify-container-intrinsics", action="store_true",
+                        help="Check cached generic exchange, owned push, and same-named user methods.")
     parser.add_argument("--reusable-compiler-directory", type=Path, action="append", default=None)
     parser.add_argument("--fixtures", type=Path, default=FIXTURES)
     parser.add_argument("--expected-binding", action="append", default=[], metavar="NAME=IDENTITY")
@@ -366,9 +405,12 @@ def main():
         parser.error("fixture directory must contain main.slg, provider-a.slg and provider-b.slg")
     if not all(path.is_file() for path in generic_closure_inputs()):
         parser.error("generic closure control inputs are missing")
+    container_inputs = container_intrinsic_inputs() if args.verify_container_intrinsics else []
+    if not all(path.is_file() for path in container_inputs):
+        parser.error("container intrinsic control inputs are missing")
     compiler_inputs = managed_runtime_inputs(compiler) if args.compiler_kind == "managed" else [compiler]
     failure_tools = link_failure_tool_inputs() if args.verify_link_failure else []
-    inputs = [*compiler_inputs, *versions, *generic_closure_inputs(), *failure_tools, Path(__file__),
+    inputs = [*compiler_inputs, *versions, *generic_closure_inputs(), *container_inputs, *failure_tools, Path(__file__),
               *sorted((ROOT / "stdlib").rglob("*.slg")), *lifecycle_inputs(ROOT)]
     result = {"schemaVersion": 1, "scope": "C543 cold/warm semantic numeric type restoration",
               "compilerKind": args.compiler_kind, "total": 2, "cases": [], "claimsGoalComplete": False}
@@ -429,6 +471,9 @@ def main():
                                 args.reusable_compiler_directory)
         verify_generic_closure(compiler, output, inputs, result, args.compiler_kind,
                                args.reusable_compiler_directory)
+        if args.verify_container_intrinsics:
+            verify_generic_closure(compiler, output, inputs, result, args.compiler_kind,
+                                   args.reusable_compiler_directory, containers=True)
         execution.save()
 
 

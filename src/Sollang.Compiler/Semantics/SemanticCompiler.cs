@@ -293,6 +293,10 @@ internal sealed partial class SemanticCompiler
             pair => syntaxCallSiteIdentities[pair.Key],
             static pair => pair.Value,
             StringComparer.Ordinal);
+        var stableContainerIntrinsics = _containerIntrinsics.ToDictionary(
+            pair => syntaxCallSiteIdentities[pair.Key],
+            static pair => pair.Value,
+            StringComparer.Ordinal);
         CompleteSiblingFunctionCaptures(stableFunctionIdentities, syntaxCallSiteIdentities);
         foreach (var callSite in _resolvedGenericCalls.Keys)
         {
@@ -319,6 +323,7 @@ internal sealed partial class SemanticCompiler
             _contextualNumericTypes,
             stableContextualNumericTypes,
             _containerIntrinsics,
+            stableContainerIntrinsics,
             _dynTraitConversions,
             _dynTraitDispatches,
             _program.Statements,
@@ -764,6 +769,21 @@ internal sealed partial class SemanticCompiler
                         RestoreBindings(pair.Value.TypeNames)));
             }
             restoredOwners.UnionWith(restoredBindings.Values.Select(static binding => binding.Identity));
+            // A generic specialization owns fresh syntax. Stage the checked
+            // operations on that syntax until all owner facts validate.
+            var intrinsics = new List<(FlowTarget Target, ContainerIntrinsicKind Kind)>();
+            foreach (var owner in restoredOwners)
+            {
+                foreach (var (identity, kind) in reusePlan.ContainerIntrinsicsByOwner[owner])
+                {
+                    if (!(reconstructedSyntax.TryGetValue(identity, out var syntax)
+                            || syntaxCallsByIdentity.TryGetValue(identity, out syntax))
+                        || syntax is not FlowTarget target
+                        || !MatchesContainerIntrinsic(target, kind))
+                        throw new InvalidDataException("cached container operation does not match its flow target");
+                    intrinsics.Add((target, kind));
+                }
+            }
             var numericAnnotations = reusePlan.ContextualNumericTypes.Where(pair =>
             {
                 var separator = pair.Key.LastIndexOf("/call:", StringComparison.Ordinal);
@@ -790,6 +810,11 @@ internal sealed partial class SemanticCompiler
                     numericTypes.Add((Expression)node, type);
                 }
             }
+            foreach (var (target, kind) in intrinsics)
+            {
+                _containerIntrinsics[target] = kind;
+                _resolvedContainerFlowTargets.Add(target);
+            }
             foreach (var (expression, type) in numericTypes)
                 _contextualNumericTypes[expression] = type;
             foreach (var (function, bindings) in materializedBindings)
@@ -809,6 +834,14 @@ internal sealed partial class SemanticCompiler
             return false;
         }
     }
+
+    private static bool MatchesContainerIntrinsic(FlowTarget target, ContainerIntrinsicKind kind) =>
+        kind switch
+        {
+            ContainerIntrinsicKind.ArrayExchange => target.Path is ["exchange"] && target.Arguments.Count == 2,
+            ContainerIntrinsicKind.OwnedArrayPush => target.Path is ["push"] && target.Arguments.Count == 1,
+            _ => false
+        };
 
     private bool TryResolveReusableCallTarget(
         string identity,

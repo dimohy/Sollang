@@ -16,7 +16,7 @@ internal sealed record IncrementalSemanticCacheProbe(
 internal sealed class IncrementalSemanticCache
 {
     private const ulong Magic = 6002245291165495635;
-    private const ulong Schema = 11;
+    private const ulong Schema = 12;
     private const int DigestLength = 32;
     private const int HeaderWords = 13;
     private const int MaximumRecords = 1_000_000;
@@ -29,6 +29,7 @@ internal sealed class IncrementalSemanticCache
     private readonly string[] _functions;
     private readonly KeyValuePair<string, string>[] _calls;
     private readonly IReadOnlyDictionary<string, string> _contextualNumericTypes;
+    private readonly IReadOnlyDictionary<string, ContainerIntrinsicKind> _containerIntrinsics;
     private readonly KeyValuePair<string, byte[]>[] _modules;
     private readonly SemanticFunctionReuse[] _reusableFunctions;
     private readonly SemanticSpecializationReuse[] _specializations;
@@ -43,6 +44,7 @@ internal sealed class IncrementalSemanticCache
         string[] functions,
         KeyValuePair<string, string>[] calls,
         IReadOnlyDictionary<string, string> contextualNumericTypes,
+        IReadOnlyDictionary<string, ContainerIntrinsicKind> containerIntrinsics,
         KeyValuePair<string, byte[]>[] modules,
         SemanticFunctionReuse[] reusableFunctions,
         SemanticSpecializationReuse[] specializations,
@@ -62,6 +64,7 @@ internal sealed class IncrementalSemanticCache
         _functions = functions;
         _calls = calls;
         _contextualNumericTypes = contextualNumericTypes;
+        _containerIntrinsics = containerIntrinsics;
         _modules = modules;
         _reusableFunctions = reusableFunctions;
         _specializations = specializations;
@@ -127,6 +130,8 @@ internal sealed class IncrementalSemanticCache
                     reusable,
                     old.Calls.ToDictionary(static pair => pair.Key, static pair => pair.Value, StringComparer.Ordinal),
                     old.ContextualNumericTypes,
+                    old.ContainerIntrinsics.ToLookup(
+                        static pair => CallSiteOwner(pair.Key), StringComparer.Ordinal),
                     specializations,
                     mainBindings is null ? null : old.MainModuleName,
                     mainBindings,
@@ -192,6 +197,7 @@ internal sealed class IncrementalSemanticCache
             functions,
             calls,
             StableBindings(program.Types, program.StableContextualNumericTypes),
+            program.StableContainerIntrinsics,
             modules,
             reusableFunctions,
             specializations,
@@ -243,6 +249,12 @@ internal sealed class IncrementalSemanticCache
                 WriteUInt64(stream, checksum, checked((ulong)_staticArrays.Length));
                 WriteDigest(stream, checksum, _declarationFingerprint);
                 WriteBindings(stream, checksum, _contextualNumericTypes);
+                WriteUInt64(stream, checksum, checked((ulong)_containerIntrinsics.Count));
+                foreach (var (site, kind) in _containerIntrinsics.OrderBy(static pair => pair.Key, StringComparer.Ordinal))
+                {
+                    WriteString(stream, checksum, site);
+                    WriteString(stream, checksum, kind.ToString());
+                }
                 if (_mainBindings is not null)
                 {
                     WriteString(stream, checksum, _mainModuleName!);
@@ -489,6 +501,14 @@ internal sealed class IncrementalSemanticCache
         var fixedArrayCount = CheckedCount(ReadUInt64(stream, checksum));
         var declarationFingerprint = ReadDigest(stream, checksum);
         var contextualNumericTypes = ReadBindings(stream, checksum);
+        var containerIntrinsics = ReadCanonicalPairs(
+            stream, checksum, CheckedCount(ReadUInt64(stream, checksum)), "container intrinsic sites")
+            .ToDictionary(static pair => pair.Key, static pair => pair.Value switch
+            {
+                nameof(ContainerIntrinsicKind.ArrayExchange) => ContainerIntrinsicKind.ArrayExchange,
+                nameof(ContainerIntrinsicKind.OwnedArrayPush) => ContainerIntrinsicKind.OwnedArrayPush,
+                _ => throw new InvalidDataException("unknown cached container intrinsic")
+            }, StringComparer.Ordinal);
         var mainModuleName = hasMain ? ReadString(stream, checksum) : null;
         var mainBindings = hasMain ? ReadBindings(stream, checksum) : null;
         var staticArrays = new SemanticStaticArrayReuse[fixedArrayCount];
@@ -559,6 +579,7 @@ internal sealed class IncrementalSemanticCache
             functions,
             calls,
             contextualNumericTypes,
+            containerIntrinsics,
             modules,
             reusable,
             specializations,
@@ -601,6 +622,14 @@ internal sealed class IncrementalSemanticCache
             previous = key;
         }
         return result;
+    }
+
+    private static string CallSiteOwner(string identity)
+    {
+        var delimiter = identity.LastIndexOf("/call:", StringComparison.Ordinal);
+        if (delimiter <= 0)
+            throw new InvalidDataException("cached container intrinsic has no syntax owner");
+        return identity[..delimiter];
     }
 
     private static IReadOnlyDictionary<string, string> ReadBindings(
@@ -828,6 +857,7 @@ internal sealed class IncrementalSemanticCache
         IReadOnlyList<string> Functions,
         IReadOnlyList<KeyValuePair<string, string>> Calls,
         IReadOnlyDictionary<string, string> ContextualNumericTypes,
+        IReadOnlyDictionary<string, ContainerIntrinsicKind> ContainerIntrinsics,
         IReadOnlyList<KeyValuePair<string, byte[]>> Modules,
         IReadOnlyList<SemanticFunctionReuse> ReusableFunctions,
         IReadOnlyList<SemanticSpecializationReuse> Specializations,

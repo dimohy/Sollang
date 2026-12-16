@@ -3,9 +3,9 @@
   "traceAuthority": "orchestrator",
   "orchestratorEvidence": {
     "runner": "agentic-shaping-orchestrator",
-    "runId": "C2026-12-16-899-signal-observed",
+    "runId": "C2026-12-16-899-structured-and-applied",
     "targetRepository": "W:/MyWorks/Sollang",
-    "targetRevision": "408387301fa6340077451ec3b35ffca356b48816",
+    "targetRevision": "dcdef849b8d43892182b2a33662c18ec21f2f26a",
     "inputFingerprint": "47C0B1867F4573B00DD78AA3D9E542018A3932285ABB3F1B1DD769ED0E67E0EE",
     "executedCommands": [
       {
@@ -14,6 +14,27 @@
         "exitCode": 0,
         "expectedExitCode": 0,
         "outputSha256": "09FC9E0CA53C2B52AC76E065DC7632B0C98F9CAE6D29AADE891AB076511DC522"
+      },
+      {
+        "purpose": "validator",
+        "command": "python -B -c from pathlib import Path\nimport hashlib,json\nsha=lambda p:hashlib.sha256(Path(p).read_bytes()).hexdigest().upper()\nsrc=Path(\"examples/regression/1712-algorithm-in-place-ordering.slg\")\nmixed=Path(\"scripts/probes/numeric-context-cache/container-intrinsics.slg\")\ns=Path(\"artifacts/scratch\")\nread=lambda p:json.loads(p.read_bytes())\nfor mode in [\"m\",\"pre\"]:\n for name in [\"\",\"generic-closure\",\"container-intrinsics\"]+([\"link-failure\"] if mode==\"pre\"else []):\n  p=s/(\"f1064-cache-\"+mode)/name/\"result.json\"\n  t=read(p)\n  assert t[\"status\"]==\"passed\" and t[\"inputsStable\"] and t[\"processesStopped\"]\n  assert t[\"completed\"]==len(t[\"cases\"]) and all(c[\"passed\"] for c in t[\"cases\"])\n  if name in (\"generic-closure\",\"container-intrinsics\"):\n   path=src if name==\"generic-closure\"else mixed\n   assert sha(path)==t[\"inputHashes\"][str(path.resolve())]\n   a,b=t[\"cases\"]\n   assert a[\"helperSha256\"]!=b[\"helperSha256\"] and all(c[\"stdoutMatchesExpected\"] and c[\"buildExit\"]==c[\"runExit\"]==0 for c in [a,b])\n   if mode==\"m\":\n    assert \"; main reused;\" in b[\"cacheStatus\"]\n    if path==mixed:\n     assert a[\"mainOperations\"]==b[\"mainOperations\"] and list(b[\"mainOperations\"].values())==[\"OwnedArrayPush\"]\n     assert a[\"exchangeSites\"]==b[\"exchangeSites\"] and len(b[\"exchangeSites\"])==1 and \"swap\" in b[\"exchangeSites\"][0]\n   else:\n    assert b[\"nativeAdmission\"][\"restorationExercised\"] and b[\"nativeAdmission\"][\"reused\"]>0\n  print(mode,name or \"numeric\",t[\"completed\"],sha(p))\np=s/\"f1063-intrinsics/checked.json\"\nt=read(p)\nassert len(t[\"steps\"])==8 and all(q[\"status\"]==\"complete\"for q in t[\"steps\"])\nassert len(t[\"results\"])==4\nfor z in t[\"results\"]:\n assert z[\"sha256\"]==sha(z[\"path\"])\n a=read(Path(z[\"path\"]))\n assert a[\"status\"]==\"passed\" and a[\"inputsStable\"] and a[\"processesStopped\"] and len(a[\"cases\"])==a[\"completed\"]==2\nprint(\"confirmed\",src.stem,\"reused checked array exchange, owned push, declared methods and Windows/Linux execution\",sha(p))",
+        "exitCode": 0,
+        "expectedExitCode": 0,
+        "outputSha256": "DBC98F03A004642BD60EC9594A91D1263049B4CE14F3494E21DB3846C19AB5E5"
+      },
+      {
+        "purpose": "consumer",
+        "command": "python -B -c from pathlib import Path\nimport hashlib,json\nsha=lambda p:hashlib.sha256(Path(p).read_bytes()).hexdigest().upper()\nsrc=Path(\"examples/regression/1712-algorithm-in-place-ordering.slg\")\nmixed=Path(\"scripts/probes/numeric-context-cache/container-intrinsics.slg\")\ns=Path(\"artifacts/scratch\")\nread=lambda p:json.loads(p.read_bytes())\nfor mode in [\"m\",\"pre\"]:\n for name in [\"\",\"generic-closure\",\"container-intrinsics\"]+([\"link-failure\"] if mode==\"pre\"else []):\n  p=s/(\"f1064-cache-\"+mode)/name/\"result.json\"\n  t=read(p)\n  assert t[\"status\"]==\"passed\" and t[\"inputsStable\"] and t[\"processesStopped\"]\n  assert t[\"completed\"]==len(t[\"cases\"]) and all(c[\"passed\"] for c in t[\"cases\"])\n  if name in (\"generic-closure\",\"container-intrinsics\"):\n   path=src if name==\"generic-closure\"else mixed\n   assert sha(path)==t[\"inputHashes\"][str(path.resolve())]\n   a,b=t[\"cases\"]\n   assert a[\"helperSha256\"]!=b[\"helperSha256\"] and all(c[\"stdoutMatchesExpected\"] and c[\"buildExit\"]==c[\"runExit\"]==0 for c in [a,b])\n   if mode==\"m\":\n    assert \"; main reused;\" in b[\"cacheStatus\"]\n    if path==mixed:\n     assert a[\"mainOperations\"]==b[\"mainOperations\"] and list(b[\"mainOperations\"].values())==[\"OwnedArrayPush\"]\n     assert a[\"exchangeSites\"]==b[\"exchangeSites\"] and len(b[\"exchangeSites\"])==1 and \"swap\" in b[\"exchangeSites\"][0]\n   else:\n    assert b[\"nativeAdmission\"][\"restorationExercised\"] and b[\"nativeAdmission\"][\"reused\"]>0\n  print(mode,name or \"numeric\",t[\"completed\"],sha(p))\np=s/\"f1063-intrinsics/checked.json\"\nt=read(p)\nassert len(t[\"steps\"])==8 and all(q[\"status\"]==\"complete\"for q in t[\"steps\"])\nassert len(t[\"results\"])==4\nfor z in t[\"results\"]:\n assert z[\"sha256\"]==sha(z[\"path\"])\n a=read(Path(z[\"path\"]))\n assert a[\"status\"]==\"passed\" and a[\"inputsStable\"] and a[\"processesStopped\"] and len(a[\"cases\"])==a[\"completed\"]==2\nprint(\"confirmed\",src.stem,\"reused checked array exchange, owned push, declared methods and Windows/Linux execution\",sha(p))",
+        "exitCode": 0,
+        "expectedExitCode": 0,
+        "outputSha256": "DBC98F03A004642BD60EC9594A91D1263049B4CE14F3494E21DB3846C19AB5E5"
+      },
+      {
+        "purpose": "candidate",
+        "command": "python -B -c from pathlib import Path\nimport hashlib,json\nsha=lambda p:hashlib.sha256(Path(p).read_bytes()).hexdigest().upper()\nsrc=Path(\"examples/regression/1712-algorithm-in-place-ordering.slg\")\nmixed=Path(\"scripts/probes/numeric-context-cache/container-intrinsics.slg\")\ns=Path(\"artifacts/scratch\")\nread=lambda p:json.loads(p.read_bytes())\nfor mode in [\"m\",\"pre\"]:\n for name in [\"\",\"generic-closure\",\"container-intrinsics\"]+([\"link-failure\"] if mode==\"pre\"else []):\n  p=s/(\"f1064-cache-\"+mode)/name/\"result.json\"\n  t=read(p)\n  assert t[\"status\"]==\"passed\" and t[\"inputsStable\"] and t[\"processesStopped\"]\n  assert t[\"completed\"]==len(t[\"cases\"]) and all(c[\"passed\"] for c in t[\"cases\"])\n  if name in (\"generic-closure\",\"container-intrinsics\"):\n   path=src if name==\"generic-closure\"else mixed\n   assert sha(path)==t[\"inputHashes\"][str(path.resolve())]\n   a,b=t[\"cases\"]\n   assert a[\"helperSha256\"]!=b[\"helperSha256\"] and all(c[\"stdoutMatchesExpected\"] and c[\"buildExit\"]==c[\"runExit\"]==0 for c in [a,b])\n   if mode==\"m\":\n    assert \"; main reused;\" in b[\"cacheStatus\"]\n    if path==mixed:\n     assert a[\"mainOperations\"]==b[\"mainOperations\"] and list(b[\"mainOperations\"].values())==[\"OwnedArrayPush\"]\n     assert a[\"exchangeSites\"]==b[\"exchangeSites\"] and len(b[\"exchangeSites\"])==1 and \"swap\" in b[\"exchangeSites\"][0]\n   else:\n    assert b[\"nativeAdmission\"][\"restorationExercised\"] and b[\"nativeAdmission\"][\"reused\"]>0\n  print(mode,name or \"numeric\",t[\"completed\"],sha(p))\np=s/\"f1063-intrinsics/checked.json\"\nt=read(p)\nassert len(t[\"steps\"])==8 and all(q[\"status\"]==\"complete\"for q in t[\"steps\"])\nassert len(t[\"results\"])==4\nfor z in t[\"results\"]:\n assert z[\"sha256\"]==sha(z[\"path\"])\n a=read(Path(z[\"path\"]))\n assert a[\"status\"]==\"passed\" and a[\"inputsStable\"] and a[\"processesStopped\"] and len(a[\"cases\"])==a[\"completed\"]==2\nprint(\"confirmed\",src.stem,\"reused checked array exchange, owned push, declared methods and Windows/Linux execution\",sha(p))",
+        "exitCode": 0,
+        "expectedExitCode": 0,
+        "outputSha256": "DBC98F03A004642BD60EC9594A91D1263049B4CE14F3494E21DB3846C19AB5E5"
       }
     ]
   },
@@ -28,15 +49,35 @@
     ]
   },
   "decision": {
-    "structured": false,
-    "claimLevel": "signal-observed",
-    "reason": "The managed semantic cache retains ordinary call targets and numeric annotations but drops the checked container intrinsic associated with the FlowTarget. Restored generic sort specializations therefore lose ArrayExchange when a neighboring file changes. OwnedArrayPush uses the same missing table.",
-    "plannedAsset": {
+    "structured": true,
+    "claimLevel": "structured-and-applied",
+    "reason": "Persist the checked container operation for each stable syntax owner and restore it at the corresponding validated call site, including cloned generic bodies. Never infer the operation from the spelling alone.",
+    "asset": {
       "kind": "invariant",
       "authorityPath": "src/Sollang.Compiler/Cli/IncrementalSemanticCache.cs",
-      "nextGate": "Restore verified exchange and owned push associations for reused owners and cloned generic syntax. Require real cold and warm compilation with a separate module change, the original 1712 output, owned-element and ordinary user-call controls, native source comparison, paired cache checks and complete downstream validation."
+      "inputFingerprint": "47C0B1867F4573B00DD78AA3D9E542018A3932285ABB3F1B1DD769ED0E67E0EE",
+      "validatorEvidence": [
+        "scripts/contracts/evidence/C2026-12-16-899/candidate.json"
+      ]
+    },
+    "application": {
+      "productionPathChanged": true,
+      "consumerEvidence": [
+        "scripts/contracts/evidence/C2026-12-16-899/candidate.output.txt"
+      ]
+    },
+    "measurementPlan": {
+      "metric": "lateFailures",
+      "measurementCommand": "pwsh -NoProfile -File scripts/measure-compiler-defect-late-failures.ps1 -DefectId C2026-12-16-899",
+      "baselineEvidence": [
+        "scripts/contracts/evidence/C2026-12-16-899/baseline.json"
+      ],
+      "candidateEvidence": [
+        "scripts/contracts/evidence/C2026-12-16-899/candidate.json"
+      ],
+      "measuredInputFingerprint": "47C0B1867F4573B00DD78AA3D9E542018A3932285ABB3F1B1DD769ED0E67E0EE"
     }
   },
-  "currentTaskComplete": false,
+  "currentTaskComplete": true,
   "forbiddenActions": []
 }

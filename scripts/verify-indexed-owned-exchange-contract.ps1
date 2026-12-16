@@ -98,6 +98,7 @@ Require ([regex]::IsMatch($spec, 'Equal valid\s+indices are a no-op')) 'SPEC mus
 
 $managedBoundProgram = Read-Authority 'src/Sollang.Compiler/Semantics/BoundProgram.cs'
 $managedSemantic = Read-Authority 'src/Sollang.Compiler/Semantics/SemanticCompiler.cs'
+$managedCache = Read-Authority 'src/Sollang.Compiler/Cli/IncrementalSemanticCache.cs'
 $managedEmitter = Read-Authority 'src/Sollang.Compiler/CodeGen/LlvmEmitter.Flow.cs'
 $managedExchangeEmitter = Read-Authority 'src/Sollang.Compiler/CodeGen/LlvmEmitter.ArrayExchange.cs'
 $selfhostTyped = Read-Authority 'selfhost/ir/typed.slg'
@@ -126,7 +127,15 @@ $managedKindDefinitionCount = [regex]::Matches(
 Require-Integration ($managedKindDefinitionCount -eq 1) 'managed ArrayExchange enum identity must be defined exactly once in BoundProgram.cs'
 Require-Integration ([regex]::Matches($managedBoundProgram, 'IReadOnlyDictionary<object, ContainerIntrinsicKind>\s+ContainerIntrinsics').Count -eq 1) 'BoundProgram must preserve one authoritative typed container-intrinsic map'
 Require-Integration ([regex]::Matches($managedSemantic, '_containerIntrinsics\[target\]\s*=\s*ContainerIntrinsicKind\.ArrayExchange;').Count -eq 1) 'SemanticCompiler must bind exchange to the managed identity exactly once'
-Require-Integration ([regex]::Matches($managedEmitter, 'ContainerIntrinsicKind\.ArrayExchange\s*=>\s*EmitArrayExchange').Count -eq 1) 'LLVM flow emission must dispatch the managed identity exactly once instead of spelling'
+$exchangeDispatch = 'if\s*\(_program\.ContainerIntrinsics\.TryGetValue\(target, out var intrinsic\)\s*&& intrinsic == ContainerIntrinsicKind\.ArrayExchange\)\s*\{\s*result = EmitArrayExchange\(source, target, current\);\s*return true;\s*\}'
+Require-Integration ([regex]::Matches($managedEmitter, $exchangeDispatch).Count -eq 1 -and
+    [regex]::Matches($managedEmitter, '\bEmitArrayExchange\s*\(').Count -eq 1 -and
+    -not $managedEmitter.Contains('"exchange"')) 'LLVM flow emission must dispatch the managed identity exactly once instead of spelling'
+Require-Integration ($managedCache.Contains('program.StableContainerIntrinsics') -and
+    $managedCache.Contains('nameof(ContainerIntrinsicKind.ArrayExchange) => ContainerIntrinsicKind.ArrayExchange') -and
+    $managedSemantic.Contains('reusePlan.ContainerIntrinsicsByOwner[owner]') -and
+    $managedSemantic.Contains('!MatchesContainerIntrinsic(target, kind)') -and
+    $managedSemantic.Contains('_containerIntrinsics[target] = kind;')) 'semantic reuse must preserve and validate exchange at the restored call site'
 Require-Integration ($managedExchangeEmitter.Contains('EmitCompare(leftInBounds, "ult", "i64", left, length)')) 'managed exchange must check the left bound'
 Require-Integration ($managedExchangeEmitter.Contains('EmitCompare(rightInBounds, "ult", "i64", right, length)')) 'managed exchange must check the right bound'
 Require-Integration ($managedExchangeEmitter.Contains('EmitBinary(inBounds, "and", "i1", leftInBounds, rightInBounds)')) 'managed exchange must combine both bounds before mutation'
@@ -156,16 +165,18 @@ Require-Integration ($selfhostRegionEmitter.Contains('emitExchange(context, stat
 Require-Integration ($selfhostScheduling.Contains('isArrayExchangeIntrinsicCall') -or $selfhostScheduling.Contains('opcode == -310')) 'scheduler must classify exchange as a mutation barrier'
 Require-Integration ($selfhostInvariants.Contains('isArrayExchangeIntrinsicCall') -or $selfhostInvariants.Contains('opcode == -310')) 'LLVM invariants must require one writable exchange owner'
 
-$exchangeBodyMatch = [regex]::Match($selfhostContainers, '(?s)emitExchange .*?(?=\r?\nemitTake )')
-Require-Integration $exchangeBodyMatch.Success 'emitExchange body must have a stable isolated lowering boundary'
-if ($exchangeBodyMatch.Success) {
-    $exchangeBody = $exchangeBodyMatch.Value
+$exchangeBodies = [regex]::Matches($selfhostContainers, '(?ms)^emitExchange request: .*?^}\r?$')
+Require-Integration ($exchangeBodies.Count -eq 1) 'emitExchange must have exactly one isolated lowering body'
+if ($exchangeBodies.Count -eq 1) {
+    $exchangeBody = $exchangeBodies[0].Value
     $orderedMarkers = @(
         '_left_in_bounds = icmp ult',
         '_right_in_bounds = icmp ult',
         '_in_bounds = and i1',
         '_validated, label',
         '_same = icmp eq',
+        '  br i1 %exchange$(exchangeIndex -> valueNameId(state))_same, label %exchange$(exchangeIndex -> valueNameId(state))_done, label %exchange$(exchangeIndex -> valueNameId(state))_swap',
+        '"exchange$(exchangeIndex -> valueNameId(state))_swap:"',
         '_left_ptr = getelementptr',
         '_right_ptr = getelementptr',
         '_left_value = load',
@@ -179,7 +190,6 @@ if ($exchangeBodyMatch.Success) {
         $previous = $next
     }
     Require-Integration ($exchangeBody.Contains('context.ir[exchangeNode.operand1].nextOperand')) 'emitExchange must consume the canonical right-index sibling'
-    Require-Integration ($exchangeBody.Contains('_same, label %exchange$(exchangeIndex)_done, label %exchange$(exchangeIndex)_swap')) 'same-index exchange must bypass every memory operation'
     foreach ($forbidden in @('@malloc', '@free', 'memcpy', 'memmove', 'sollang_drop')) {
         Require-Integration (-not $exchangeBody.Contains($forbidden)) "emitExchange must not contain $forbidden"
     }

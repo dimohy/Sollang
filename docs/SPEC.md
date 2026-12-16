@@ -788,6 +788,10 @@ Notes:
   function. Commit the selected declaration before result and argument type
   inference, ownership checking, and emission; all consumers retain that same
   declaration and canonical receiver identity.
+  Reusing a checked body must preserve the selected operation at each call
+  site, including array exchange and ownership transfer on array push.
+  Each specialized body has its own call sites. A declared method with the
+  same name must keep its original binding when the body is reused.
 - Imports use the path's final segment as their default alias, so
   `import sollang.compiler.lexer` is equivalent to
   `import sollang.compiler.lexer as lexer`. An explicit `as` may select a
