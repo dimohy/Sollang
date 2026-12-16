@@ -279,6 +279,21 @@ matchesKeyword source: Text, token: syntax.SyntaxToken, expected: Text -> Bool {
     true
 }
 
+# Rule returns and speculative choices unwind independently. Keep the
+# values restored together in the same stack slot.
+struct ParserCall {
+    rule: Int
+    startToken: Int
+    returnPc: Int
+}
+
+struct ParserChoice {
+    targetPc: Int
+    tokenIndex: Int
+    callDepth: Int
+    eventDepth: Int
+}
+
 struct ExpressionMark {
     eventDepth: Int
     choiceDepth: Int
@@ -363,13 +378,8 @@ ruleFailed words: ref [FailedRuleWord; ~], slot: Int -> Bool {
 public parseWithTables request: ParseRequest, tokens: ref [syntax.SyntaxToken; ~], tables: ref ParserTables -> [ParseEvent; ~] {
     request.source => source
 
-    [Int; ~] => returnPcs!
-    [Int; ~] => choicePcs!
-    [Int; ~] => choiceTokens!
-    [Int; ~] => choiceCallDepths!
-    [Int; ~] => choiceEventDepths!
-    [Int; ~] => activeRules!
-    [Int; ~] => activeRuleStarts!
+    [ParserCall; ~] => calls!
+    [ParserChoice; ~] => choices!
     # A managed declaration dispatch commits to that function. Retain outer
     # grammar choices for successful return, but never recover a failed function
     # by reinterpreting its prefix as a statement.
@@ -450,8 +460,7 @@ public parseWithTables request: ParseRequest, tokens: ref [syntax.SyntaxToken; ~
 
     ParseEvent { kind: 0, value: startRule, tokenIndex: tokenIndex! } => startEvent
     events! -> push(startEvent)
-    activeRules! -> push(startRule)
-    activeRuleStarts! -> push(0)
+    calls! -> push(ParserCall { rule: startRule, startToken: 0, returnPc: -1 })
     1 => eventDepth!
 
     running! -> while {
@@ -489,7 +498,7 @@ public parseWithTables request: ParseRequest, tokens: ref [syntax.SyntaxToken; ~
                         functionCommitChoiceDepths![functionCommitCount! - 1] => functionChoiceBarrier!
                     }
                 }
-            activeRules![callDepth!] == grammar.ruleIdArrayExpression() and not invalidSeen!
+            calls![callDepth!].rule == grammar.ruleIdArrayExpression() and not invalidSeen!
                 -> if {
                     source -> arrayRepeatSyntaxIssue(tokens, tokenIndex!) => repeatIssue
                     repeatIssue.code != 0 -> if {
@@ -500,7 +509,7 @@ public parseWithTables request: ParseRequest, tokens: ref [syntax.SyntaxToken; ~
                 }
             ParseEvent {
                 kind: 1
-                value: activeRules![callDepth!]
+                value: calls![callDepth!].rule
                 tokenIndex: tokenIndex!
             } => exitEvent
             eventDepth! < (events! -> len) -> if {
@@ -515,7 +524,7 @@ public parseWithTables request: ParseRequest, tokens: ref [syntax.SyntaxToken; ~
                     expressionMarks![callDepth! - 1] => mark
                     mark.choiceDepth == choiceDepth! and mark.ancestorChecks == ancestorChecks!
                         -> if {
-                            activeRuleStarts![callDepth!] => start
+                            calls![callDepth!].startToken => start
                             events! -> rememberExpression(mark.eventDepth, eventDepth!, start, tokenIndex!,
                             replayWindow!, replayEntries!, replayEvents!) => replayWindow!
                         }
@@ -534,8 +543,8 @@ public parseWithTables request: ParseRequest, tokens: ref [syntax.SyntaxToken; ~
                     }
                 false => running!
             } else {
+                calls![callDepth!].returnPc => pc!
                 callDepth! - 1 => callDepth!
-                returnPcs![callDepth!] => pc!
             }
         } else {
             opcode == 1 -> if {
@@ -544,22 +553,22 @@ public parseWithTables request: ParseRequest, tokens: ref [syntax.SyntaxToken; ~
                     false => speculativeCollectionConstructor!
                     0 => ancestorDepth!
                     expectedKind == grammar.tokenIdNumber()
-                        and activeRules![callDepth!] == grammar.ruleIdTypeAnnotation()
+                        and calls![callDepth!].rule == grammar.ruleIdTypeAnnotation()
                         and ancestorDepth! <= callDepth!
                         -> while {
                             ancestorDepth! == 0 -> if { ancestorChecks! + 1 => ancestorChecks! }
-                            activeRules![ancestorDepth!] == grammar.ruleIdEnumConstructorExpression()
-                                and (tokens[activeRuleStarts![ancestorDepth!]].kind == grammar.tokenIdLeftBracket()
-                                or tokens[activeRuleStarts![ancestorDepth!]].kind == grammar.tokenIdLeftBrace())
+                            calls![ancestorDepth!].rule == grammar.ruleIdEnumConstructorExpression()
+                                and (tokens[calls![ancestorDepth!].startToken].kind == grammar.tokenIdLeftBracket()
+                                or tokens[calls![ancestorDepth!].startToken].kind == grammar.tokenIdLeftBrace())
                                 -> if { true => speculativeCollectionConstructor! }
                             ancestorDepth! + 1 => ancestorDepth!
                         }
                     expectedKind == grammar.tokenIdNumber()
-                        and activeRules![callDepth!] == grammar.ruleIdTypeAnnotation()
+                        and calls![callDepth!].rule == grammar.ruleIdTypeAnnotation()
                         and not speculativeCollectionConstructor!
                         and not invalidSeen!
                         -> if {
-                            source -> numericTypeSyntaxIssue(tokens, activeRuleStarts![callDepth!], tokenIndex!) => extentIssue
+                            source -> numericTypeSyntaxIssue(tokens, calls![callDepth!].startToken, tokenIndex!) => extentIssue
                             false => bitSetConstruction!
                             extentIssue.code == 27 -> if {
                                 tokens -> nextSignificantToken(tokenIndex!) => closing
@@ -578,15 +587,15 @@ public parseWithTables request: ParseRequest, tokens: ref [syntax.SyntaxToken; ~
                                 }
                         }
                     expectedKind == grammar.tokenIdNumber() and not invalidSeen!
-                        and (activeRules![callDepth!] == grammar.ruleIdTypedEmptyArray()
-                        or activeRules![callDepth!] == grammar.ruleIdArrayItems()
-                        or activeRules![callDepth!] == grammar.ruleIdTypedRecordArray())
+                        and (calls![callDepth!].rule == grammar.ruleIdTypedEmptyArray()
+                        or calls![callDepth!].rule == grammar.ruleIdArrayItems()
+                        or calls![callDepth!].rule == grammar.ruleIdTypedRecordArray())
                         -> if {
                             tokens -> previousArrayToken(tokenIndex!) => previous
                             previous >= 0 -> if {
                                 tokens[previous].kind == grammar.tokenIdLessEqual() => bounded
                                 tokens -> nextSignificantToken(tokenIndex!) => following
-                                activeRules![callDepth!] == grammar.ruleIdTypedEmptyArray() and not bounded
+                                calls![callDepth!].rule == grammar.ruleIdTypedEmptyArray() and not bounded
                                     and following < (tokens -> len) and tokens[following].kind == grammar.tokenIdTilde() => hint
                                 (bounded or hint) and not (source -> numericExtentTokenValid(tokens[tokenIndex!], bounded))
                                     -> if {
@@ -594,11 +603,11 @@ public parseWithTables request: ParseRequest, tokens: ref [syntax.SyntaxToken; ~
                                         bounded -> if { 23 } else { 24 } => committedIssueCode!
                                         false => running!
                                     } else {
-                                        bounded and activeRules![callDepth!] != grammar.ruleIdTypedEmptyArray()
+                                        bounded and calls![callDepth!].rule != grammar.ruleIdTypedEmptyArray()
                                             -> if {
-                                                activeRules![callDepth!] == grammar.ruleIdTypedRecordArray()
+                                                calls![callDepth!].rule == grammar.ruleIdTypedRecordArray()
                                                     -> if { grammar.ruleIdContextualStructLiteral() } else { grammar.ruleIdCollectionElement() } => entryRule
-                                                events! -> initializerCount(eventDepth!, activeRules![callDepth!], activeRuleStarts![callDepth!], entryRule) => elements
+                                                events! -> initializerCount(eventDepth!, calls![callDepth!].rule, calls![callDepth!].startToken, entryRule) => elements
                                                 source -> syntax.numericExtentTokenValue(tokens[tokenIndex!]) => capacity
                                                 elements > capacity -> if {
                                                     tokenIndex! => committedIssueToken!
@@ -610,8 +619,8 @@ public parseWithTables request: ParseRequest, tokens: ref [syntax.SyntaxToken; ~
                             }
                         }
                     expectedKind == grammar.tokenIdNumber() and not invalidSeen!
-                        and (activeRules![callDepth!] == grammar.ruleIdTypedEmptyDictionary()
-                        or activeRules![callDepth!] == grammar.ruleIdDictionaryExpression())
+                        and (calls![callDepth!].rule == grammar.ruleIdTypedEmptyDictionary()
+                        or calls![callDepth!].rule == grammar.ruleIdDictionaryExpression())
                         -> if {
                             tokens -> previousArrayToken(tokenIndex!) => previous
                             tokens -> nextSignificantToken(tokenIndex!) => following
@@ -621,7 +630,7 @@ public parseWithTables request: ParseRequest, tokens: ref [syntax.SyntaxToken; ~
                                     and tokens[following].kind == grammar.tokenIdTilde() => hint
                                 bounded or hint -> if {
                                     source -> syntax.numericExtentTokenValue(tokens[tokenIndex!]) => extent
-                                    events! -> initializerCount(eventDepth!, activeRules![callDepth!], activeRuleStarts![callDepth!], grammar.ruleIdDictionaryEntry()) => entries
+                                    events! -> initializerCount(eventDepth!, calls![callDepth!].rule, calls![callDepth!].startToken, grammar.ruleIdDictionaryEntry()) => entries
                                     extent < 0 or (bounded and (extent == 0 or entries > extent))
                                         -> if {
                                             tokenIndex! => committedIssueToken!
@@ -636,7 +645,7 @@ public parseWithTables request: ParseRequest, tokens: ref [syntax.SyntaxToken; ~
                     # Revisited alternatives see the same source and token. Only a
                     # successful layout and interpolation check can be reused.
                     expectedKind == grammar.tokenIdString()
-                        and activeRules![callDepth!] == grammar.ruleIdStringExpression()
+                        and calls![callDepth!].rule == grammar.ruleIdStringExpression()
                         and not invalidSeen!
                         and not validatedStrings![tokenIndex!]
                         -> if {
@@ -679,21 +688,22 @@ public parseWithTables request: ParseRequest, tokens: ref [syntax.SyntaxToken; ~
                             expectedCount! + 1 => expectedCount!
                         }
                     0 => failedFromDepth!
-                    choiceDepth! > 0 -> if { choiceCallDepths![choiceDepth! - 1] + 1 => failedFromDepth! }
+                    choiceDepth! > 0 -> if { choices![choiceDepth! - 1].callDepth + 1 => failedFromDepth! }
                     failedFromDepth! => failedDepth!
                     failedDepth! <= callDepth! -> while {
-                        activeRules![failedDepth!] => failedRule
-                        activeRuleStarts![failedDepth!] => failedToken
+                        calls![failedDepth!].rule => failedRule
+                        calls![failedDepth!].startToken => failedToken
                         failedToken * failureRuleCount + failedRule => failedSlot
                         failedRules! -> markFailed(failedSlot)
                         failedDepth! + 1 => failedDepth!
                     }
                     choiceDepth! > functionChoiceBarrier! -> if {
                         choiceDepth! - 1 => choiceDepth!
-                        choicePcs![choiceDepth!] => pc!
-                        choiceTokens![choiceDepth!] => tokenIndex!
-                        choiceCallDepths![choiceDepth!] => callDepth!
-                        choiceEventDepths![choiceDepth!] => eventDepth!
+                        choices![choiceDepth!] => retry
+                        retry.targetPc => pc!
+                        retry.tokenIndex => tokenIndex!
+                        retry.callDepth => callDepth!
+                        retry.eventDepth => eventDepth!
                     } else {
                         false => running!
                     }
@@ -731,21 +741,22 @@ public parseWithTables request: ParseRequest, tokens: ref [syntax.SyntaxToken; ~
                                     expectedCount! + 1 => expectedCount!
                                 }
                             0 => keywordFailedFromDepth!
-                            choiceDepth! > 0 -> if { choiceCallDepths![choiceDepth! - 1] + 1 => keywordFailedFromDepth! }
+                            choiceDepth! > 0 -> if { choices![choiceDepth! - 1].callDepth + 1 => keywordFailedFromDepth! }
                             keywordFailedFromDepth! => keywordFailedDepth!
                             keywordFailedDepth! <= callDepth! -> while {
-                                activeRules![keywordFailedDepth!] => keywordFailedRule
-                                activeRuleStarts![keywordFailedDepth!] => keywordFailedToken
+                                calls![keywordFailedDepth!].rule => keywordFailedRule
+                                calls![keywordFailedDepth!].startToken => keywordFailedToken
                                 keywordFailedToken * failureRuleCount + keywordFailedRule => keywordFailedSlot
                                 failedRules! -> markFailed(keywordFailedSlot)
                                 keywordFailedDepth! + 1 => keywordFailedDepth!
                             }
                             choiceDepth! > functionChoiceBarrier! -> if {
                                 choiceDepth! - 1 => choiceDepth!
-                                choicePcs![choiceDepth!] => pc!
-                                choiceTokens![choiceDepth!] => tokenIndex!
-                                choiceCallDepths![choiceDepth!] => callDepth!
-                                choiceEventDepths![choiceDepth!] => eventDepth!
+                                choices![choiceDepth!] => retry
+                                retry.targetPc => pc!
+                                retry.tokenIndex => tokenIndex!
+                                retry.callDepth => callDepth!
+                                retry.eventDepth => eventDepth!
                             } else {
                                 false => running!
                             }
@@ -759,7 +770,7 @@ public parseWithTables request: ParseRequest, tokens: ref [syntax.SyntaxToken; ~
                             or rule == grammar.ruleIdAtomExpression()
                             or rule == grammar.ruleIdCollectionElement())
                             -> if {
-                                source -> legacySyntaxIssue(tokens, rule, activeRules![callDepth!], tokenIndex!) => issue
+                                source -> legacySyntaxIssue(tokens, rule, calls![callDepth!].rule, tokenIndex!) => issue
                                 issue.code != 0 -> if {
                                     issue.tokenIndex => committedIssueToken!
                                     issue.code => committedIssueCode!
@@ -772,15 +783,16 @@ public parseWithTables request: ParseRequest, tokens: ref [syntax.SyntaxToken; ~
                             -> if {
                                 choiceDepth! > functionChoiceBarrier! -> if {
                                     choiceDepth! - 1 => choiceDepth!
-                                    choicePcs![choiceDepth!] => pc!
-                                    choiceTokens![choiceDepth!] => tokenIndex!
-                                    choiceCallDepths![choiceDepth!] => callDepth!
-                                    choiceEventDepths![choiceDepth!] => eventDepth!
+                                    choices![choiceDepth!] => retry
+                                    retry.targetPc => pc!
+                                    retry.tokenIndex => tokenIndex!
+                                    retry.callDepth => callDepth!
+                                    retry.eventDepth => eventDepth!
                                 } else {
                                     0 => failedDepth!
                                     failedDepth! <= callDepth! -> while {
-                                        activeRules![failedDepth!] => failedRule
-                                        activeRuleStarts![failedDepth!] => failedToken
+                                        calls![failedDepth!].rule => failedRule
+                                        calls![failedDepth!].startToken => failedToken
                                         failedToken * failureRuleCount + failedRule => failedSlot
                                         failedRules! -> markFailed(failedSlot)
                                         failedDepth! + 1 => failedDepth!
@@ -809,22 +821,12 @@ public parseWithTables request: ParseRequest, tokens: ref [syntax.SyntaxToken; ~
                                         -> while { expressionMarks! -> push(mark) }
                                     mark => expressionMarks![callDepth!]
                                 }
-                                returnPcs! -> len => returnCount
-                                callDepth! < returnCount -> if {
-                                    pc! + 2 => returnPcs![callDepth!]
-                                }
-                                callDepth! >= returnCount -> if {
-                                    returnPcs! -> push(pc! + 2)
-                                }
+                                ParserCall { rule: rule, startToken: tokenIndex!, returnPc: pc! + 2 } => frame
                                 callDepth! + 1 => callDepth!
-                                activeRules! -> len => activeRuleCount
-                                callDepth! < activeRuleCount -> if {
-                                    rule => activeRules![callDepth!]
-                                    tokenIndex! => activeRuleStarts![callDepth!]
-                                }
-                                callDepth! >= activeRuleCount -> if {
-                                    activeRules! -> push(rule)
-                                    activeRuleStarts! -> push(tokenIndex!)
+                                callDepth! < (calls! -> len) -> if {
+                                    frame => calls![callDepth!]
+                                } else {
+                                    calls! -> push(frame)
                                 }
                                 ParseEvent { kind: 0, value: rule, tokenIndex: tokenIndex! } => enterEvent
                                 eventDepth! < (events! -> len) -> if {
@@ -838,18 +840,16 @@ public parseWithTables request: ParseRequest, tokens: ref [syntax.SyntaxToken; ~
                             }
                     } else {
                         opcode == 4 -> if {
-                            choicePcs! -> len => choiceCount
-                            choiceDepth! < choiceCount -> if {
-                                tables.program[pc! + 1] => choicePcs![choiceDepth!]
-                                tokenIndex! => choiceTokens![choiceDepth!]
-                                callDepth! => choiceCallDepths![choiceDepth!]
-                                eventDepth! => choiceEventDepths![choiceDepth!]
-                            }
-                            choiceDepth! >= choiceCount -> if {
-                                choicePcs! -> push(tables.program[pc! + 1])
-                                choiceTokens! -> push(tokenIndex!)
-                                choiceCallDepths! -> push(callDepth!)
-                                choiceEventDepths! -> push(eventDepth!)
+                            ParserChoice {
+                                targetPc: tables.program[pc! + 1]
+                                tokenIndex: tokenIndex!
+                                callDepth: callDepth!
+                                eventDepth: eventDepth!
+                            } => choice
+                            choiceDepth! < (choices! -> len) -> if {
+                                choice => choices![choiceDepth!]
+                            } else {
+                                choices! -> push(choice)
                             }
                             choiceDepth! + 1 => choiceDepth!
                             pc! + 2 => pc!
@@ -880,21 +880,22 @@ public parseWithTables request: ParseRequest, tokens: ref [syntax.SyntaxToken; ~
                                                     expectedCount! + 1 => expectedCount!
                                                 }
                                             0 => lookaheadFailedFromDepth!
-                                            choiceDepth! > 0 -> if { choiceCallDepths![choiceDepth! - 1] + 1 => lookaheadFailedFromDepth! }
+                                            choiceDepth! > 0 -> if { choices![choiceDepth! - 1].callDepth + 1 => lookaheadFailedFromDepth! }
                                             lookaheadFailedFromDepth! => lookaheadFailedDepth!
                                             lookaheadFailedDepth! <= callDepth! -> while {
-                                                activeRules![lookaheadFailedDepth!] => lookaheadFailedRule
-                                                activeRuleStarts![lookaheadFailedDepth!] => lookaheadFailedToken
+                                                calls![lookaheadFailedDepth!].rule => lookaheadFailedRule
+                                                calls![lookaheadFailedDepth!].startToken => lookaheadFailedToken
                                                 lookaheadFailedToken * failureRuleCount + lookaheadFailedRule => lookaheadFailedSlot
                                                 failedRules! -> markFailed(lookaheadFailedSlot)
                                                 lookaheadFailedDepth! + 1 => lookaheadFailedDepth!
                                             }
                                             choiceDepth! > functionChoiceBarrier! -> if {
                                                 choiceDepth! - 1 => choiceDepth!
-                                                choicePcs![choiceDepth!] => pc!
-                                                choiceTokens![choiceDepth!] => tokenIndex!
-                                                choiceCallDepths![choiceDepth!] => callDepth!
-                                                choiceEventDepths![choiceDepth!] => eventDepth!
+                                                choices![choiceDepth!] => retry
+                                                retry.targetPc => pc!
+                                                retry.tokenIndex => tokenIndex!
+                                                retry.callDepth => callDepth!
+                                                retry.eventDepth => eventDepth!
                                             } else {
                                                 false => running!
                                             }
@@ -908,21 +909,22 @@ public parseWithTables request: ParseRequest, tokens: ref [syntax.SyntaxToken; ~
                                                     pc! + 2 => pc!
                                                 } else {
                                                     0 => rejectedFailedFromDepth!
-                                                    choiceDepth! > 0 -> if { choiceCallDepths![choiceDepth! - 1] + 1 => rejectedFailedFromDepth! }
+                                                    choiceDepth! > 0 -> if { choices![choiceDepth! - 1].callDepth + 1 => rejectedFailedFromDepth! }
                                                     rejectedFailedFromDepth! => rejectedFailedDepth!
                                                     rejectedFailedDepth! <= callDepth! -> while {
-                                                        activeRules![rejectedFailedDepth!] => rejectedFailedRule
-                                                        activeRuleStarts![rejectedFailedDepth!] => rejectedFailedToken
+                                                        calls![rejectedFailedDepth!].rule => rejectedFailedRule
+                                                        calls![rejectedFailedDepth!].startToken => rejectedFailedToken
                                                         rejectedFailedToken * failureRuleCount + rejectedFailedRule => rejectedFailedSlot
                                                         failedRules! -> markFailed(rejectedFailedSlot)
                                                         rejectedFailedDepth! + 1 => rejectedFailedDepth!
                                                     }
                                                     choiceDepth! > functionChoiceBarrier! -> if {
                                                         choiceDepth! - 1 => choiceDepth!
-                                                        choicePcs![choiceDepth!] => pc!
-                                                        choiceTokens![choiceDepth!] => tokenIndex!
-                                                        choiceCallDepths![choiceDepth!] => callDepth!
-                                                        choiceEventDepths![choiceDepth!] => eventDepth!
+                                                        choices![choiceDepth!] => retry
+                                                        retry.targetPc => pc!
+                                                        retry.tokenIndex => tokenIndex!
+                                                        retry.callDepth => callDepth!
+                                                        retry.eventDepth => eventDepth!
                                                     } else {
                                                         false => running!
                                                     }
@@ -940,7 +942,7 @@ public parseWithTables request: ParseRequest, tokens: ref [syntax.SyntaxToken; ~
                                                                 0 => parentRuleIndex!
                                                                 not localFunction! and parentRuleIndex! < callDepth!
                                                                     -> while {
-                                                                        activeRules![parentRuleIndex!] == grammar.ruleIdFunctionBody()
+                                                                        calls![parentRuleIndex!].rule == grammar.ruleIdFunctionBody()
                                                                             -> if { true => localFunction! }
                                                                         parentRuleIndex! + 1 => parentRuleIndex!
                                                                     }
@@ -964,10 +966,11 @@ public parseWithTables request: ParseRequest, tokens: ref [syntax.SyntaxToken; ~
                                                     } else {
                                                         choiceDepth! > functionChoiceBarrier! -> if {
                                                             choiceDepth! - 1 => choiceDepth!
-                                                            choicePcs![choiceDepth!] => pc!
-                                                            choiceTokens![choiceDepth!] => tokenIndex!
-                                                            choiceCallDepths![choiceDepth!] => callDepth!
-                                                            choiceEventDepths![choiceDepth!] => eventDepth!
+                                                            choices![choiceDepth!] => retry
+                                                            retry.targetPc => pc!
+                                                            retry.tokenIndex => tokenIndex!
+                                                            retry.callDepth => callDepth!
+                                                            retry.eventDepth => eventDepth!
                                                         } else {
                                                             false => running!
                                                         }
