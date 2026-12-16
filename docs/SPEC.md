@@ -3664,9 +3664,10 @@ itself, so an `Int.min` comparison result remains valid.
 `Ordering.sort` mutably borrows a caller-owned growable array and performs
 unstable heapsort with worst-case O(n log n) comparisons and O(1) additional
 storage. It preserves the owner, length, capacity, and element multiset without
-allocating a collection or copying the whole storage. The current permutation
-operations require inline-copyable elements; ordinary ownership checking rejects
-owned element types instead of cloning or silently materializing them.
+allocating a collection or copying the whole storage. The heap exchanges elements directly in the
+array. Elements may own storage. The comparator receives readonly references.
+The separate stable merge operations `stableSort` and `mergeSorted` copy
+elements into initialized caller buffers and require copyable elements.
 `binarySearch` borrows an existing growable array already sorted by the same
 direction and comparator. In O(log n) comparisons it returns a `SearchResult`
 containing the first equal index and `found: true`, or the insertion index and
@@ -5504,6 +5505,9 @@ already borrows external bytes retains those external origins.
   original field storage rather than a copied aggregate. The callee can use
   existing mutable operations such as `push`, `put`, and indexed assignment,
   and the caller keeps ownership after the call.
+  An inlined block function preserves this address across calls to its
+  callback. An indexed exchange through its mutable parameter updates
+  the caller's array in place, including when elements own storage.
   Declaration admission uses the outer storage shape for both the primary and
   additional inputs of a generic function. A generic element type does not
   make a slice or enum mutable storage: `mut [T]` and `mut Option<T>` are
