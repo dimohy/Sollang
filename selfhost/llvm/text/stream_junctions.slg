@@ -170,17 +170,18 @@ emitZipJunctionRuntime junctionIndex: Int, context: ref emitterContext.EmitConte
                 partialInput! - 1 => partialInput!
                 context.streamPlan.junctionInputs[junction.inputStart + partialInput!] => partial
                 context.types[partial.typeId].first => partialType
-                context.typeTraits[partialType] % 2 == 1 -> if {
-                    "  %partial$(nextInput!)_field$(partialInput!) = getelementptr " -> print
-                    outputElementType -> writeSemanticTypeId(context, state)
-                    ", ptr %output, i32 0, i32 $(partialInput!)" -> println
-                    "  %partial$(nextInput!)_value$(partialInput!) = load " -> print
-                    partialType -> writeSemanticTypeId(context, state)
-                    ", ptr %partial$(nextInput!)_field$(partialInput!), align $(context.typeAligns[partialType])" -> println
-                    "  call void @sollang_drop_t$(partialType)(" -> print
-                    partialType -> writeSemanticTypeId(context, state)
-                    " %partial$(nextInput!)_value$(partialInput!))" -> println
-                }
+                partialType -> requiresOwnedDropCall(context, state)
+                    -> if {
+                        "  %partial$(nextInput!)_field$(partialInput!) = getelementptr " -> print
+                        outputElementType -> writeSemanticTypeId(context, state)
+                        ", ptr %output, i32 0, i32 $(partialInput!)" -> println
+                        "  %partial$(nextInput!)_value$(partialInput!) = load " -> print
+                        partialType -> writeSemanticTypeId(context, state)
+                        ", ptr %partial$(nextInput!)_field$(partialInput!), align $(context.typeAligns[partialType])" -> println
+                        "  call void @sollang_drop_t$(partialType)(" -> print
+                        partialType -> writeSemanticTypeId(context, state)
+                        " %partial$(nextInput!)_value$(partialInput!))" -> println
+                    }
             }
         }
         "  store i1 true, ptr %done_address, align 1" -> println
@@ -437,41 +438,31 @@ emitConcurrentJunctionInputCallbacks junctionIndex: Int, context: ref emitterCon
 
     "define internal void @sollang_join_$(junction.junctionIr -> globalValueNameId(state))_drop_item(ptr %context, i32 %index, ptr %slot) {" -> println
     "entry:" -> println
-    false => hasOwnedInput!
-    0 => ownedSearch!
-    ownedSearch! < junction.inputCount -> while {
-        context.streamPlan.junctionInputs[junction.inputStart + ownedSearch!] => ownedInput
-        context.types[ownedInput.typeId].first => ownedElementType
-        context.typeTraits[ownedElementType] % 2 == 1
-            -> if { true => hasOwnedInput! }
-        ownedSearch! + 1 => ownedSearch!
+    [Int; ~] => ownedInputs!
+    0 => inputIndex!
+    inputIndex! < junction.inputCount -> while {
+        context.streamPlan.junctionInputs[junction.inputStart + inputIndex!] => input
+        context.types[input.typeId].first -> requiresOwnedDropCall(context, state)
+            -> if { ownedInputs! -> push(inputIndex!) }
+        inputIndex! + 1 => inputIndex!
     }
-    hasOwnedInput! -> if {
+    (ownedInputs! -> len) > 0 -> if {
         "  switch i32 %index, label %done [" -> println
-        0 => ownedSwitch!
-        ownedSwitch! < junction.inputCount -> while {
-            context.streamPlan.junctionInputs[junction.inputStart + ownedSwitch!] => ownedSwitchInput
-            context.types[ownedSwitchInput.typeId].first => ownedSwitchType
-            context.typeTraits[ownedSwitchType] % 2 == 1
-                -> if { "    i32 $(ownedSwitch!), label %drop$(ownedSwitch!)" -> println }
-            ownedSwitch! + 1 => ownedSwitch!
+        ownedInputs! -> each index {
+            "    i32 $(index), label %drop$(index)" -> println
         }
         "  ]" -> println
-        0 => ownedDrop!
-        ownedDrop! < junction.inputCount -> while {
-            context.streamPlan.junctionInputs[junction.inputStart + ownedDrop!] => ownedDropInput
-            context.types[ownedDropInput.typeId].first => ownedDropType
-            context.typeTraits[ownedDropType] % 2 == 1 -> if {
-                "drop$(ownedDrop!):" -> println
-                "  %pending$(ownedDrop!) = load " -> print
-                ownedDropType -> writeSemanticTypeId(context, state)
-                ", ptr %slot, align $(context.typeAligns[ownedDropType])" -> println
-                "  call void @sollang_drop_t$(ownedDropType)(" -> print
-                ownedDropType -> writeSemanticTypeId(context, state)
-                " %pending$(ownedDrop!))" -> println
-                "  br label %done" -> println
-            }
-            ownedDrop! + 1 => ownedDrop!
+        ownedInputs! -> each index {
+            context.streamPlan.junctionInputs[junction.inputStart + index] => ownedInput
+            context.types[ownedInput.typeId].first => ownedDropType
+            "drop$(index):" -> println
+            "  %pending$(index) = load " -> print
+            ownedDropType -> writeSemanticTypeId(context, state)
+            ", ptr %slot, align $(context.typeAligns[ownedDropType])" -> println
+            "  call void @sollang_drop_t$(ownedDropType)(" -> print
+            ownedDropType -> writeSemanticTypeId(context, state)
+            " %pending$(index))" -> println
+            "  br label %done" -> println
         }
         "done:" -> println
     }

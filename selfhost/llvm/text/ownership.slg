@@ -2810,6 +2810,8 @@ patternBindingNeedsOwnershipFlag bindingIndex: Int, context: ref emitterContext.
 # their elements need a drop. Borrowed subjects are excluded by the caller.
 emitPatternBindingDrop bindingIndex: Int, regionIndex: Int, context: ref emitterContext.EmitContext, state: ref CoreEmitterState -> Unit uses Console, Process {
     context.ir[bindingIndex].typeId => typeId
+    not (typeId -> storedValueNeedsDrop(context, state))
+        -> if { return }
     bindingIndex => functionOwner!
     functionOwner! >= 0 and context.ir[functionOwner!].kind != 0 and context.ir[functionOwner!].kind != 11
         -> while { context.ir[functionOwner!].parent => functionOwner! }
@@ -2959,7 +2961,7 @@ emitSemanticDropHelpers active: [Int; ~], context: ref emitterContext.EmitContex
             -> if { true => supported! }
         dropType.kind == 7 and dropType.origin == 4 and (dropType.symbol == 5 or dropType.symbol == 6 or dropType.symbol == 7)
             -> if { true => supported! }
-        active[dropTypeIndex!] == 1 and context.typeTraits[dropTypeIndex!] % 2 == 1 and supported!
+        active[dropTypeIndex!] == 1 and supported! and (dropTypeIndex! -> requiresOwnedDropCall(context, state))
             -> if {
                 "define internal void @sollang_drop_t$(dropTypeIndex!)(" -> print
                 dropTypeIndex! -> writeSemanticTypeId(context, state)
@@ -2983,7 +2985,7 @@ emitSemanticDropHelpers active: [Int; ~], context: ref emitterContext.EmitContex
                         "drop" -> emitJoinedTaskResultCompletion
                         "  %result_address_slot = getelementptr %sollang.task_control, ptr %handle, i32 0, i32 21" -> println
                         "  %result_address = load ptr, ptr %result_address_slot, align 8" -> println
-                        dropType.first >= 0 and context.typeTraits[dropType.first] % 2 == 1
+                        dropType.first -> requiresOwnedDropCall(context, state)
                             -> if {
                                 "  %result = load " -> print
                                 dropType.first -> writeSemanticTypeId(context, state)
@@ -3019,7 +3021,7 @@ emitSemanticDropHelpers active: [Int; ~], context: ref emitterContext.EmitContex
                             "  %data = extractvalue %sollang.array.i32 %value, 0" -> println
                             "  %length = extractvalue %sollang.array.i32 %value, 1" -> println
                         }
-                        dropType.first >= 0 and context.typeTraits[dropType.first] % 2 == 1
+                        dropType.first -> requiresOwnedDropCall(context, state)
                             -> if {
                                 "  br label %loop" -> println
                                 "loop:" -> println
@@ -3052,7 +3054,7 @@ emitSemanticDropHelpers active: [Int; ~], context: ref emitterContext.EmitContex
                         "  %data = extractvalue %sollang.array.i32 %value, 0" -> println
                         "  %length = extractvalue %sollang.array.i32 %value, 1" -> println
                         "  %capacity = extractvalue %sollang.array.i32 %value, 2" -> println
-                        dropType.first >= 0 and context.typeTraits[dropType.first] % 2 == 1
+                        dropType.first -> requiresOwnedDropCall(context, state)
                             -> if {
                                 "  %head = load i64, ptr %data, align 8" -> println
                                 "  %payload = getelementptr i8, ptr %data, i64 8" -> println
@@ -3090,7 +3092,7 @@ emitSemanticDropHelpers active: [Int; ~], context: ref emitterContext.EmitContex
                         "  %capacity = extractvalue %sollang.int_dictionary %value, 2" -> println
                         context.typeSizes[dropType.first] -> dictionaryEntryLayout(context.typeAligns[dropType.first], 0, 1) => setDropEntryLayout
                         "set" -> emitGrowableDictionaryPointers("%set_storage", "%capacity", setDropEntryLayout)
-                        dropType.first >= 0 and context.typeTraits[dropType.first] % 2 == 1
+                        dropType.first -> requiresOwnedDropCall(context, state)
                             -> if {
                                 "  br label %loop" -> println
                                 "loop:" -> println
@@ -3123,7 +3125,7 @@ emitSemanticDropHelpers active: [Int; ~], context: ref emitterContext.EmitContex
                         "  ret void" -> println
                     }
                 dropType.kind == 4 -> if {
-                    dropType.first >= 0 and context.typeTraits[dropType.first] % 2 == 1
+                    dropType.first -> requiresOwnedDropCall(context, state)
                         -> if {
                             "  %storage = alloca " -> print
                             dropTypeIndex! -> writeSemanticTypeId(context, state)
@@ -3164,7 +3166,7 @@ emitSemanticDropHelpers active: [Int; ~], context: ref emitterContext.EmitContex
                     "  %capacity = extractvalue %sollang.int_dictionary %value, 2" -> println
                     dropType.first -> dictionaryEntryLayoutForTypeIds(dropType.second, 0, 0, context, state) => dropEntryLayout
                     "dict" -> emitGrowableDictionaryPointers("%dict_storage", "%capacity", dropEntryLayout)
-                    (dropType.first >= 0 and context.typeTraits[dropType.first] % 2 == 1) or (dropType.second -> storedValueNeedsDrop(context, state))
+                    (dropType.first -> requiresOwnedDropCall(context, state)) or (dropType.second -> storedValueNeedsDrop(context, state))
                         -> if {
                             "  br label %loop" -> println
                             "loop:" -> println
@@ -3177,7 +3179,7 @@ emitSemanticDropHelpers active: [Int; ~], context: ref emitterContext.EmitContex
                             "  %occupied = icmp sgt i8 %control, 0" -> println
                             "  br i1 %occupied, label %item, label %continue" -> println
                             "item:" -> println
-                            dropType.first >= 0 and context.typeTraits[dropType.first] % 2 == 1
+                            dropType.first -> requiresOwnedDropCall(context, state)
                                 -> if {
                                     "  %key_slot = getelementptr " -> print
                                     dropEntryLayout -> writeDictionaryEntryStorageType
@@ -3234,7 +3236,7 @@ emitSemanticDropHelpers active: [Int; ~], context: ref emitterContext.EmitContex
                             "  %occupied = icmp sgt i8 %control, 0" -> println
                             "  br i1 %occupied, label %item, label %continue" -> println
                             "item:" -> println
-                            dropType.first >= 0 and context.typeTraits[dropType.first] % 2 == 1
+                            dropType.first -> requiresOwnedDropCall(context, state)
                                 -> if {
                                     emitBoundedDictionaryEntryPointer("bounded_drop_key", "%bounded_drop_storage", "%index", 0, boundedLayout)
                                     "  %key = load " -> print
@@ -3266,7 +3268,7 @@ emitSemanticDropHelpers active: [Int; ~], context: ref emitterContext.EmitContex
                     "  %present = icmp ne ptr %value, null" -> println
                     "  br i1 %present, label %drop, label %done" -> println
                     "drop:" -> println
-                    dropType.first >= 0 and context.typeTraits[dropType.first] % 2 == 1
+                    dropType.first -> requiresOwnedDropCall(context, state)
                         -> if {
                             "  %element = load " -> print
                             dropType.first -> writeSemanticTypeId(context, state)
@@ -3340,7 +3342,7 @@ emitSemanticDropHelpers active: [Int; ~], context: ref emitterContext.EmitContex
                                                 dropFieldIndex! < (context.fields -> len) -> while {
                                                     context.fields[dropFieldIndex!] => dropField
                                                     dropField.status == 0 and dropField.ownerType == dropTypeIndex! and dropField.fieldType >= 0
-                                                        and (context.typeTraits[dropField.fieldType] % 2 == 1 or context.types[dropField.fieldType].kind == 4)
+                                                        and (dropField.fieldType -> storedValueNeedsDrop(context, state))
                                                         -> if {
                                                             "  %field$(dropField.ordinal) = extractvalue " -> print
                                                             dropTypeIndex! -> writeSemanticTypeId(context, state)
@@ -3429,7 +3431,7 @@ emitSemanticDropHelpers active: [Int; ~], context: ref emitterContext.EmitContex
                             -> while {
                                 nominalDropPayloads[variantDropOrdinal!] => payloadType
                                 "tag$(variantDropOrdinal!):" -> println
-                                payloadType >= 0 and context.typeTraits[payloadType] % 2 == 1
+                                payloadType -> requiresOwnedDropCall(context, state)
                                     -> if {
                                         "  %payload$(variantDropOrdinal!) = load " -> print
                                         payloadType -> writeSemanticTypeId(context, state)
@@ -3454,23 +3456,28 @@ emitSemanticDropHelpers active: [Int; ~], context: ref emitterContext.EmitContex
     }
 }
 
-# Scalar bounded dictionaries remain affine. Passing their entire inline
-# storage to an empty drop helper would still force a by-value copy.
+# A nominal type can be affine without owning any storage. Calling an empty
+# helper still copies the whole argument across LLVM partition boundaries.
+# Use the committed field, payload and resource graph for physical cleanup.
+# Types added during lowering have no such proof and retain their drop policy.
 requiresOwnedDropCall typeId: Int, context: ref emitterContext.EmitContext, state: ref CoreEmitterState -> Bool {
-    (typeId -> semanticTypeOwns(context, state))
-        and (context.types[typeId].kind != 13 or (typeId -> boundedDictionaryEntriesNeedDrop(context, state)))
+    not (typeId -> semanticTypeOwns(context, state))
+        -> if { false -> return }
+    typeId < (context.ownedStorageByType -> len)
+        -> if { context.ownedStorageByType[typeId] -> return }
+    context.types[typeId].kind != 13 or (typeId -> boundedDictionaryEntriesNeedDrop(context, state))
 }
 
 boundedDictionaryEntriesNeedDrop typeId: Int, context: ref emitterContext.EmitContext, state: ref CoreEmitterState -> Bool {
     context.types[typeId] => dictionary
-    (dictionary.first >= 0 and context.typeTraits[dictionary.first] % 2 == 1)
+    (dictionary.first -> requiresOwnedDropCall(context, state))
         or (dictionary.second -> storedValueNeedsDrop(context, state))
 }
 
 # Stored fixed arrays own a slice backing allocation even for scalar elements.
 # The inline array helper only destroys elements, so release the backing last.
 storedValueNeedsDrop typeId: Int, context: ref emitterContext.EmitContext, state: ref CoreEmitterState -> Bool {
-    typeId >= 0 and (context.types[typeId].kind == 4 or (typeId -> semanticTypeOwns(context, state)))
+    typeId >= 0 and (context.types[typeId].kind == 4 or (typeId -> requiresOwnedDropCall(context, state)))
 }
 
 emitStoredValueDrop typeId: Int, name: Text, context: ref emitterContext.EmitContext, state: ref CoreEmitterState -> Unit uses Console {
@@ -3518,7 +3525,7 @@ emitEnumPayloadDrop request: EnumPayloadDropRequest, context: ref emitterContext
             request.payloadTypeId -> writeSemanticTypeId(context, state)
             " %enumdrop$(request.nameRoot)_payload)" -> println
         }
-    payloadType.kind == 13 and context.typeTraits[request.payloadTypeId] % 2 == 1
+    payloadType.kind == 13 and (request.payloadTypeId -> requiresOwnedDropCall(context, state))
         -> if {
             "  %enumdrop$(request.nameRoot)_payload = load " -> print
             request.payloadTypeId -> writeSemanticTypeId(context, state)
@@ -3564,6 +3571,8 @@ emitEnumPayloadDrop request: EnumPayloadDropRequest, context: ref emitterContext
         }
 }
 emitEnumDrop request: EnumDropRequest, context: ref emitterContext.EmitContext, state: ref CoreEmitterState -> Unit uses Console {
+    not (request.typeId -> requiresOwnedDropCall(context, state))
+        -> if { return }
     request.valueKind == 2 -> if {
         "  %enumdrop$(request.nameRoot)_value = load %sollang.enum.t$(request.typeId), ptr %slot$(request.valueIndex -> valueNameId(state)), align " -> print
         context.typeAligns[request.typeId] -> writeDecimalLine

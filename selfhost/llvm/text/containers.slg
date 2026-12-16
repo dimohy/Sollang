@@ -1545,7 +1545,7 @@ emitSetIntrinsic callIndex: Int, ownerIndex: Int, context: ref emitterContext.Em
         ", align 8" -> println
         "  br label %set$(callIndex -> valueNameId(state))_inserted" -> println
         "set$(callIndex -> valueNameId(state))_found:" -> println
-        keyTypeId -> semanticTypeOwns(context, state)
+        keyTypeId -> requiresOwnedDropCall(context, state)
             -> if {
                 "  call void @sollang_drop_t$(keyTypeId)(" -> print
                 keyTypeId -> writeSemanticTypeId(context, state)
@@ -1563,7 +1563,7 @@ emitSetIntrinsic callIndex: Int, ownerIndex: Int, context: ref emitterContext.Em
         "  br label %set$(callIndex -> valueNameId(state))_not_found" -> println
         "set$(callIndex -> valueNameId(state))_found:" -> println
         call.opcode == -257 -> if {
-            keyTypeId -> semanticTypeOwns(context, state)
+            keyTypeId -> requiresOwnedDropCall(context, state)
                 -> if {
                     "  %set$(callIndex -> valueNameId(state))_stored_ptr = getelementptr " -> print
                     keyTypeId -> writeSemanticTypeId(context, state)
@@ -2726,7 +2726,7 @@ emitDictionaryPut request: WhileValueRequest, context: ref emitterContext.EmitCo
             "  %put$(putIndex -> valueNameId(state))_lookup_slot = add i64 %put$(putIndex -> valueNameId(state))_probe_slot, 0" -> println
             "  br i1 %put$(putIndex -> valueNameId(state))_probe_found, label %put$(putIndex -> valueNameId(state))_update_in_place, label %put$(putIndex -> valueNameId(state))_new_key" -> println
             "put$(putIndex -> valueNameId(state))_update_in_place:" -> println
-            putKeyTypeId! >= 0 and (putKeyTypeId! -> semanticTypeOwns(context, state))
+            putKeyTypeId! >= 0 and (putKeyTypeId! -> requiresOwnedDropCall(context, state))
                 -> if {
                     "  call void @sollang_drop_t$(putKeyTypeId!)(" -> print
                     putKeyTypeId! -> writeSemanticTypeId(context, state)
@@ -2987,7 +2987,7 @@ emitBoundedDictionaryPut request: WhileValueRequest, context: ref emitterContext
     "  call void @llvm.trap()" -> println
     "  unreachable" -> println
     "$(prefix)_update:" -> println
-    keyTypeId -> semanticTypeOwns(context, state)
+    keyTypeId -> requiresOwnedDropCall(context, state)
         -> if {
             "  call void @sollang_drop_t$(keyTypeId)(" -> print
             keyTypeId -> writeSemanticTypeId(context, state)
@@ -3189,7 +3189,7 @@ emitBoundedDictionaryTake request: WhileValueRequest, context: ref emitterContex
     Arena(0) => takenPrefixStorage!
     "v$(takeIndex -> valueNameId(state))" -> materialize(takenPrefixStorage!) => takenPrefix
     takenPrefix -> emitStoredBoundedValueHandle(valueTypeId, context, state)
-    keyTypeId -> semanticTypeOwns(context, state)
+    keyTypeId -> requiresOwnedDropCall(context, state)
         -> if {
             "$(prefix)_key" -> emitBoundedDictionaryEntryPointer("%$(prefix)_storage", "%$(prefix)_find_slot", 0, layout)
             "  %$(prefix)_stored_key = load " -> print
@@ -3359,7 +3359,7 @@ emitTake request: WhileValueRequest, context: ref emitterContext.EmitContext, st
                 "v$(takeIndex -> valueNameId(state))" -> materialize(takenPrefixStorage!) => takenPrefix
                 takenPrefix -> emitStoredBoundedValueHandle(takeValueTypeId!, context, state)
             }
-        takeKeyTypeId! >= 0 and (takeKeyTypeId! -> semanticTypeOwns(context, state))
+        takeKeyTypeId! >= 0 and (takeKeyTypeId! -> requiresOwnedDropCall(context, state))
             -> if {
                 "  call void @sollang_drop_t$(takeKeyTypeId!)(" -> print
                 takeKeyTypeId! -> writeSemanticTypeId(context, state)
