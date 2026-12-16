@@ -158,11 +158,13 @@ returnedArmGenericFlowTypeId expressionAstIndex: Int, resultRootAst: Int, functi
     -1
 }
 
-lowerOrdinaryFunctionExpressions nodes: mut [TypedIrNode; ~], astToIr: mut [Int; ~], bindingIrBySymbol: ref [Int; ~], resolvedNames: ref [resolution.ResolvedName; ~], resolvedSymbolByAst: ref [Int; ~], resolvedQualifiedByAst: ref [Bool; ~], qualifiedFunctionPathByAst: ref [Bool; ~], qualifiedValueVariantIndexByAst: ref [Int; ~], localMemberByParentAst: ref [Bool; ~], transparentFunctionByAst: ref [Bool; ~], firstChildByAst: ref [Int; ~], nextSiblingByAst: ref [Int; ~], declarationIndex: ref LoweringDeclarations, prepared: ref semanticContext.SemanticSnapshot, recursiveTypes: ref expressionTypeIds.ExpressionTypeIdSet, inferred: ref [expressionTypes.ExpressionType; ~], frozenRecursiveSemanticTypes: ref [typeIds.SemanticType; ~], recursiveTypeFlags: ref [Int; ~], frozenFunctionNodeIndices: ref [Int; ~], frozenInferredIndexByAst: ref [Int; ~], frozenNearestLegacyIndexByAst: ref [Int; ~], frozenRecursiveTypeByAst: ref [Int; ~], sourceIndex: Int, symbolIndex: Int, functionIr: Int, resultRootAst: Int, returnIr: Int, functionResultTypeId: Int, functionNodeStart: Int, functionNodeEnd: Int, parameterSymbol: Int, parameterTypeId: Int -> Unit {
+lowerOrdinaryFunctionExpressions nodes: mut [TypedIrNode; ~], astToIr: mut [Int; ~], bindingIrBySymbol: ref [Int; ~], resolvedNames: ref [resolution.ResolvedName; ~], resolvedSymbolByAst: ref [Int; ~], resolvedQualifiedByAst: ref [Bool; ~], qualifiedFunctionPathByAst: ref [Bool; ~], qualifiedValueVariantIndexByAst: ref [Int; ~], localMemberByParentAst: ref [Bool; ~], transparentFunctionByAst: ref [Bool; ~], firstChildByAst: ref [Int; ~], nextSiblingByAst: ref [Int; ~], declarationIndex: ref LoweringDeclarations, prepared: ref semanticContext.SemanticSnapshot, recursiveTypes: ref expressionTypeIds.ExpressionTypeIdSet, inferred: ref [expressionTypes.ExpressionType; ~], frozenRecursiveSemanticTypes: ref [typeIds.SemanticType; ~], recursiveTypeFlags: ref [Int; ~], frozenFunctionNodeIndices: ref [Int; ~], functionOwnerByAst: ref [Int; ~], frozenInferredIndexByAst: ref [Int; ~], frozenNearestLegacyIndexByAst: ref [Int; ~], frozenRecursiveTypeByAst: ref [Int; ~], sourceIndex: Int, symbolIndex: Int, functionIr: Int, resultRootAst: Int, returnIr: Int, functionResultTypeId: Int, functionNodeStart: Int, functionNodeEnd: Int, parameterSymbol: Int, parameterTypeId: Int -> Unit {
     prepared.package.ranges[sourceIndex] => sourceRange
     prepared.package.sources[sourceIndex] -> len => sourceLength
     prepared.package.sources[sourceIndex] -> slice(UIntSize(0), sourceLength) => source
     prepared.package.symbols[sourceRange.symbolStart + symbolIndex] => function
+    # The source child index also contains nodes outside this function.
+    # Match the frozen owner so nested and interpolated nodes stay excluded.
     functionNodeStart => expressionNodePosition!
     expressionNodePosition! < functionNodeEnd -> while {
         frozenFunctionNodeIndices[expressionNodePosition!] => expressionAstIndex
@@ -1047,11 +1049,12 @@ lowerOrdinaryFunctionExpressions nodes: mut [TypedIrNode; ~], astToIr: mut [Int;
                     }
                     expression.kind == 46 -> if { expression.operatorKind => controlOpcode! }
                     expression.kind == 58 -> if {
-                        functionNodeStart => patternNodePosition!
-                        patternNodePosition! < functionNodeEnd -> while {
-                            frozenFunctionNodeIndices[patternNodePosition!] => patternSearch
-                            prepared.package.nodes[sourceRange.astStart + patternSearch] => patternCandidate
-                            patternCandidate.kind == 59 and patternCandidate.parent == expressionAstIndex
+                        firstChildByAst[expressionAstIndex] => patternSearch!
+                        patternSearch! >= 0 -> while {
+                            sourceRange.astStart + patternSearch! => patternCandidateGlobal
+                            prepared.package.nodes[patternCandidateGlobal] => patternCandidate
+                            patternCandidate.kind == 59
+                                and functionOwnerByAst[patternCandidateGlobal] == functionOwnerByAst[sourceRange.astStart + expressionAstIndex]
                                 -> if {
                                     prepared.package.tokens[sourceRange.tokenStart + patternCandidate.payloadToken] => patternVariant
                                     source -> byte(patternVariant.span.start) => patternVariantInitial
@@ -1060,7 +1063,7 @@ lowerOrdinaryFunctionExpressions nodes: mut [TypedIrNode; ~], astToIr: mut [Int;
                                     sourceIndex -> nominalVariantTag(patternVariant, prepared, declarationIndex.variants) => nominalTag
                                     nominalTag >= 0 -> if { nominalTag => controlOpcode! }
                                 }
-                            patternNodePosition! + 1 => patternNodePosition!
+                            nextSiblingByAst[patternSearch!] => patternSearch!
                         }
                     }
                     expressionTypeOrigin! => controlTypeOrigin
@@ -1192,17 +1195,18 @@ lowerOrdinaryFunctionExpressions nodes: mut [TypedIrNode; ~], astToIr: mut [Int;
                                         -> if { true => memberPathIsResolvedCallee! }
                                 }
                             }
-                        functionNodeStart => indexedMemberBasePosition!
-                        indexedMemberBasePosition! < functionNodeEnd
-                            -> while {
-                                frozenFunctionNodeIndices[indexedMemberBasePosition!] => indexedMemberBaseSearch
-                                prepared.package.nodes[sourceRange.astStart + indexedMemberBaseSearch] => indexedMemberBase
-                                indexedMemberBase.parent == expressionAstIndex and indexedMemberBase.kind == 41
-                                    -> if {
-                                        true => knownIndexedMemberExpression!
-                                    }
-                                indexedMemberBasePosition! + 1 => indexedMemberBasePosition!
-                            }
+                        firstChildByAst[expressionAstIndex] => indexedMemberBaseSearch!
+                        indexedMemberBaseSearch! >= 0 -> while {
+                            sourceRange.astStart + indexedMemberBaseSearch! => indexedMemberBaseGlobal
+                            prepared.package.nodes[indexedMemberBaseGlobal] => indexedMemberBase
+                            indexedMemberBase.kind == 41
+                                and functionOwnerByAst[indexedMemberBaseGlobal] == functionOwnerByAst[sourceRange.astStart + expressionAstIndex]
+                                -> if {
+                                    true => knownIndexedMemberExpression!
+                                    break
+                                }
+                            nextSiblingByAst[indexedMemberBaseSearch!] => indexedMemberBaseSearch!
+                        }
                         prepared.callResultMemberByAst[sourceRange.astStart + expressionAstIndex]
                             and not memberPathIsResolvedCallee!
                             -> if { true => knownCallResultMemberExpression! }
@@ -1366,28 +1370,28 @@ lowerOrdinaryFunctionExpressions nodes: mut [TypedIrNode; ~], astToIr: mut [Int;
                                             flowEmissionOpcode! => expressionOpcode!
                                             (expressionFlags! / 8) % 2 == 0 -> if { expressionFlags! + 8 => expressionFlags! }
                                         }
-                                        functionNodeStart => intrinsicChildPosition!
-                                        intrinsicChildPosition! < functionNodeEnd
-                                            -> while {
-                                                frozenFunctionNodeIndices[intrinsicChildPosition!] => intrinsicChildSearch
-                                                prepared.package.nodes[sourceRange.astStart + intrinsicChildSearch] => intrinsicChild
-                                                intrinsicChild.parent == expressionAstIndex and intrinsicChild.kind == 16
-                                                    -> if {
-                                                        IntrinsicNameRequest { source: source, token: prepared.package.tokens[sourceRange.tokenStart + intrinsicChild.payloadToken] } -> intrinsicOpcode => expressionIntrinsicOpcode
-                                                        expressionIntrinsicOpcode <= -201
-                                                            and expressionIntrinsicOpcode >= -240
-                                                            and expressionIntrinsicOpcode == flowEmissionOpcode!
-                                                            -> if { expressionIntrinsicOpcode => expressionOpcode! }
-                                                        expressionIntrinsicOpcode -> isAsyncFileOpcode
-                                                            and expressionIntrinsicOpcode == flowEmissionOpcode!
-                                                            -> if {
-                                                                expressionIntrinsicOpcode => expressionOpcode!
-                                                                (expressionFlags! / 8) % 2 == 0
-                                                                    -> if { expressionFlags! + 8 => expressionFlags! }
-                                                            }
-                                                    }
-                                                intrinsicChildPosition! + 1 => intrinsicChildPosition!
-                                            }
+                                        firstChildByAst[expressionAstIndex] => intrinsicChildSearch!
+                                        intrinsicChildSearch! >= 0 -> while {
+                                            sourceRange.astStart + intrinsicChildSearch! => intrinsicChildGlobal
+                                            prepared.package.nodes[intrinsicChildGlobal] => intrinsicChild
+                                            intrinsicChild.kind == 16
+                                                and functionOwnerByAst[intrinsicChildGlobal] == functionOwnerByAst[sourceRange.astStart + expressionAstIndex]
+                                                -> if {
+                                                    IntrinsicNameRequest { source: source, token: prepared.package.tokens[sourceRange.tokenStart + intrinsicChild.payloadToken] } -> intrinsicOpcode => expressionIntrinsicOpcode
+                                                    expressionIntrinsicOpcode <= -201
+                                                        and expressionIntrinsicOpcode >= -240
+                                                        and expressionIntrinsicOpcode == flowEmissionOpcode!
+                                                        -> if { expressionIntrinsicOpcode => expressionOpcode! }
+                                                    expressionIntrinsicOpcode -> isAsyncFileOpcode
+                                                        and expressionIntrinsicOpcode == flowEmissionOpcode!
+                                                        -> if {
+                                                            expressionIntrinsicOpcode => expressionOpcode!
+                                                            (expressionFlags! / 8) % 2 == 0
+                                                                -> if { expressionFlags! + 8 => expressionFlags! }
+                                                        }
+                                                }
+                                            nextSiblingByAst[intrinsicChildSearch!] => intrinsicChildSearch!
+                                        }
                                         expressionOpcode! == -224 -> if {
                                             -1 => dynTraitToken!
                                             false => afterDynKeyword!
