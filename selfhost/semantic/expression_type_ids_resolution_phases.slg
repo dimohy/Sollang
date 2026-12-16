@@ -2362,71 +2362,97 @@ setContextualRecordExpressionType expressions: mut [ExpressionTypeId; ~], expres
 # Integer context visits each operand subtree before validating its parent.
 # Independent names and typed values remain leaves and retain their own types.
 # Control context visits final arm values only; subjects, conditions and earlier statements remain independent.
+numericResultContainer kind: Int -> Bool {
+    (kind >= 18 and kind <= 21) or kind == 10 or kind == 43 or kind == 58
+        or kind == 42 or kind == 56 or kind == 57
+}
+
+numericResultArm package: ref analysis.PackageAnalysis, nextChild: ref [Int; ~], start: Int -> Int {
+    start => arm!
+    arm! >= 0 -> while {
+        package.nodes[arm!].kind => kind
+        kind == 43 or kind == 58 -> if { arm! -> return }
+        nextChild[arm!] => arm!
+    }
+    -1
+}
+
+firstNumericResultChild package: ref analysis.PackageAnalysis, firstChild: ref [Int; ~], nextChild: ref [Int; ~], selected: Int -> Int {
+    package.nodes[selected] => node
+    node.kind >= 18 and node.kind <= 21 -> if {
+        firstChild[selected] => left
+        left >= 0 -> if { nextChild[left] } else { -1 } => right
+        left >= 0 and right >= 0 and nextChild[right] < 0
+            -> if { left -> return }
+        -1 -> return
+    }
+    node.kind == 42 or node.kind == 56 or node.kind == 57
+        -> if {
+            package -> numericResultArm(nextChild, firstChild[selected]) -> return
+        }
+    node.kind != 10 and node.kind != 43 and node.kind != 58
+        -> if { -1 -> return }
+    -1 => terminal!
+    firstChild[selected] => child!
+    child! >= 0 -> while {
+        (node.kind == 58 and package.nodes[child!].kind == 43)
+            or node.kind == 43
+            or (node.kind == 10 and package.nodes[child!].start + package.nodes[child!].length == node.start + node.length)
+            -> if { child! => terminal! }
+        nextChild[child!] => child!
+    }
+    terminal! < 0 -> if { -1 -> return }
+    package.nodes[terminal!].kind => kind
+    node.kind == 10 -> if {
+        kind == 42 or kind == 56 or kind == 57 -> if { terminal! -> return }
+    } else {
+        kind == 14 or kind == 22 or kind == 10 or kind == 43
+            or kind == 56 or kind == 57 or (kind >= 18 and kind <= 21)
+            -> if { terminal! -> return }
+    }
+    -1
+}
+
+# Emit operands and arms in source order, then their enclosing expression.
+# Only active ancestors need stack slots. A leaf never allocates a stack.
 public contextualNumericValueAsts package: ref analysis.PackageAnalysis, firstChild: ref [Int; ~], nextChild: ref [Int; ~], globalAst: Int, integerContext: Bool -> [Int; ~] {
-    [Int; ~] => pending!
+    not integerContext or not (package.nodes[globalAst].kind -> numericResultContainer)
+        -> if { [globalAst,; ~] -> return }
     [Int; ~] => values!
-    pending! -> push(globalAst)
-    1 => pendingCount!
-    pendingCount! > 0 -> while {
-        pendingCount! - 1 => pendingCount!
-        pending![pendingCount!] => selected
-        selected < 0 -> if { values! -> push(-selected - 1) } else {
-            package.nodes[selected] => node
-            [Int; ~] => results!
-            integerContext -> if {
-                node.kind >= 18 and node.kind <= 21 -> if {
-                    firstChild[selected] => left
-                    left >= 0 -> if { nextChild[left] } else { -1 } => right
-                    left >= 0 and right >= 0 and nextChild[right] < 0
-                        -> if {
-                            results! -> push(left)
-                            results! -> push(right)
-                        }
+    [Int; ~] => ancestors!
+    0 => depth!
+    globalAst => current!
+    true => descending!
+    current! >= 0 -> while {
+        -1 => child!
+        descending! -> if {
+            package -> firstNumericResultChild(firstChild, nextChild, current!) => child!
+        }
+        child! >= 0 -> if {
+            depth! < (ancestors! -> len) -> if {
+                current! => ancestors![depth!]
+            } else { ancestors! -> push(current!) }
+            depth! + 1 => depth!
+            child! => current!
+        } else {
+            values! -> push(current!)
+            depth! == 0 -> if { -1 => current! } else {
+                ancestors![depth! - 1] => parent
+                package.nodes[parent].kind => kind
+                -1 => sibling!
+                kind >= 18 and kind <= 21 -> if { nextChild[current!] => sibling! }
+                kind == 42 or kind == 56 or kind == 57 -> if {
+                    package -> numericResultArm(nextChild, nextChild[current!]) => sibling!
                 }
-                node.kind == 10 or node.kind == 43 or node.kind == 58
-                    -> if {
-                        -1 => terminal!
-                        firstChild[selected] => child!
-                        child! >= 0 -> while {
-                            (node.kind == 58 and package.nodes[child!].kind == 43)
-                                or node.kind == 43
-                                or (node.kind == 10 and package.nodes[child!].start + package.nodes[child!].length == node.start + node.length)
-                                -> if { child! => terminal! }
-                            nextChild[child!] => child!
-                        }
-                        terminal! >= 0 -> if {
-                            package.nodes[terminal!] => value
-                            node.kind == 10 -> if {
-                                value.kind == 42 or value.kind == 56 or value.kind == 57
-                                    -> if { results! -> push(terminal!) }
-                            } else {
-                                value.kind == 14 or value.kind == 22 or value.kind == 10 or value.kind == 43
-                                    or value.kind == 56 or value.kind == 57 or (value.kind >= 18 and value.kind <= 21)
-                                    -> if { results! -> push(terminal!) }
-                            }
-                        }
-                    }
-                node.kind == 42 or node.kind == 56 or node.kind == 57
-                    -> if {
-                        firstChild[selected] => arm!
-                        arm! >= 0 -> while {
-                            package.nodes[arm!].kind == 43 or package.nodes[arm!].kind == 58
-                                -> if { results! -> push(arm!) }
-                            nextChild[arm!] => arm!
-                        }
-                    }
+                sibling! >= 0 -> if {
+                    sibling! => current!
+                    true => descending!
+                } else {
+                    depth! - 1 => depth!
+                    parent => current!
+                    false => descending!
+                }
             }
-            results! -> len => resultCount!
-            resultCount! > 0 -> if {
-                pendingCount! < (pending! -> len) -> if { -selected - 1 => pending![pendingCount!] } else { pending! -> push(-selected - 1) }
-                pendingCount! + 1 => pendingCount!
-                resultCount! > 0 -> while {
-                    resultCount! - 1 => resultCount!
-                    results![resultCount!] => queued
-                    pendingCount! < (pending! -> len) -> if { queued => pending![pendingCount!] } else { pending! -> push(queued) }
-                    pendingCount! + 1 => pendingCount!
-                }
-            } else { values! -> push(selected) }
         }
     }
     values!
@@ -2593,11 +2619,12 @@ resolveNumericValueContext package: ref analysis.PackageAnalysis, source: ref Te
     package.ranges[sourceModule].astStart => start
     package.nodes[root].kind => kind
     symbol == 20 or symbol == 21 => floating
-    floating or kind == 14 or kind == 22 -> if {
-        withinArgument and not (package -> integerValueContextContains(sourceModule, root - start, root - start))
-            -> if { false -> return }
-        package -> resolveContextualNumericValueType(source, expressions, expressionIndexByAst, index, sourceModule, root, expected, symbol, expectedContextByAst) -> return
-    }
+    floating or not (kind -> numericResultContainer)
+        -> if {
+            withinArgument and not (package -> integerValueContextContains(sourceModule, root - start, root - start))
+                -> if { false -> return }
+            package -> resolveContextualNumericValueType(source, expressions, expressionIndexByAst, index, sourceModule, root, expected, symbol, expectedContextByAst) -> return
+        }
     package -> contextualNumericValueAsts(index.firstChild, index.nextChild, root, true) => values
     false => changed!
     values -> each value {
