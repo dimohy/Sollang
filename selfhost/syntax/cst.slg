@@ -32,6 +32,23 @@ public buildRule request: BuildRequest -> [GreenNode; ~] {
     request -> buildPreparedRule(tokens, events)
 }
 
+includeRange nodes: mut [GreenNode; ~], index: Int, first: Int, count: Int, end: UIntSize -> Unit {
+    nodes[index] => current!
+    current!.firstToken < 0 -> if { first => current!.firstToken }
+    current!.tokenCount + count => current!.tokenCount
+    end - current!.start => current!.length
+    current! => nodes[index]
+}
+
+# A rule covers consecutive events. Fold its completed span into the
+# immediate parent once, instead of updating every ancestor on each token.
+finishRule nodes: mut [GreenNode; ~], index: Int -> Int {
+    nodes[index] => child
+    child.parent >= 0 and child.tokenCount > 0
+        -> if { nodes -> includeRange(child.parent, child.firstToken, child.tokenCount, child.start + child.length) }
+    child.parent
+}
+
 public buildPreparedRule request: BuildRequest, tokens: ref [syntax.SyntaxToken; ~], events: ref [parser.ParseEvent; ~] -> [GreenNode; ~] {
     request.source => source
     # Only rule entries and recovery ranges become green nodes.
@@ -41,55 +58,34 @@ public buildPreparedRule request: BuildRequest, tokens: ref [syntax.SyntaxToken;
     }
     [GreenNode; ~] => nodes!
     nodes! -> reserve(nodeCount!)
-    [Int; ~] => nodeStack!
-    0 => stackDepth!
+    -1 => active!
 
     0 => eventIndex!
     eventIndex! < (events -> len) -> while {
         events[eventIndex!] => event
         event.kind == 0 -> if {
-            -1 => parent!
-            stackDepth! > 0 -> if {
-                nodeStack![stackDepth! - 1] => parent!
-            }
             source -> len => nodeStart!
             event.tokenIndex < (tokens -> len) -> if {
                 tokens[event.tokenIndex].span.start => nodeStart!
             }
             GreenNode {
                 ruleId: event.value
-                parent: parent!
+                parent: active!
                 firstToken: -1
                 tokenCount: 0
                 start: nodeStart!
                 length: 0
             } => node
-            nodes! -> len => nodeIndex
+            nodes! -> len => active!
             nodes! -> push(node)
-            nodeStack! -> len => stackCapacity
-            stackDepth! < stackCapacity -> if {
-                nodeIndex => nodeStack![stackDepth!]
-            } else {
-                nodeStack! -> push(nodeIndex)
-            }
-            stackDepth! + 1 => stackDepth!
         } else {
             event.kind == 1 -> if {
-                stackDepth! - 1 => stackDepth!
+                active! >= 0 -> if { nodes! -> finishRule(active!) => active! }
             } else {
                 event.kind == 2 -> if {
-                    tokens[event.tokenIndex] => token
-                    0 => ancestor!
-                    ancestor! < stackDepth! -> while {
-                        nodeStack![ancestor!] => nodeIndex
-                        nodes![nodeIndex] => current!
-                        current!.firstToken < 0 -> if {
-                            event.tokenIndex => current!.firstToken
-                        }
-                        current!.tokenCount + 1 => current!.tokenCount
-                        token.span.start + token.span.length - current!.start => current!.length
-                        current! => nodes![nodeIndex]
-                        ancestor! + 1 => ancestor!
+                    active! >= 0 -> if {
+                        tokens[event.tokenIndex] => token
+                        nodes! -> includeRange(active!, event.tokenIndex, 1, token.span.start + token.span.length)
                     }
                 } else {
                     event.kind == 5 -> if {
@@ -103,14 +99,8 @@ public buildPreparedRule request: BuildRequest, tokens: ref [syntax.SyntaxToken;
                             tokens[event.value - 1] => lastErrorToken
                             lastErrorToken.span.start + lastErrorToken.span.length - errorStart! => errorLength!
                         }
-                        -1 => errorParent!
-                        stackDepth! > 0 -> if {
-                            nodeStack![stackDepth! - 1] => errorParent!
-                        } else {
-                            (nodes! -> len) > 0 -> if {
-                                0 => errorParent!
-                            }
-                        }
+                        active! => errorParent!
+                        errorParent! < 0 and (nodes! -> len) > 0 -> if { 0 => errorParent! }
                         GreenNode {
                             ruleId: -1
                             parent: errorParent!
@@ -121,35 +111,32 @@ public buildPreparedRule request: BuildRequest, tokens: ref [syntax.SyntaxToken;
                         } => errorNode
                         nodes! -> push(errorNode)
 
-                        false => rangeAlreadyCounted!
-                        errorTokenCount > 0 -> if {
-                            tokens[event.tokenIndex].kind == grammar.tokenIdInvalid()
-                                -> if {
-                                    true => rangeAlreadyCounted!
-                                }
-                        }
-                        not rangeAlreadyCounted! and errorParent! >= 0
-                            -> if {
-                                errorParent! => affectedNode!
-                                affectedNode! >= 0 -> while {
-                                    affectedNode! => currentAffectedNode
-                                    nodes![affectedNode!] => affected!
-                                    affected!.firstToken < 0 and errorTokenCount > 0
-                                        -> if {
-                                            event.tokenIndex => affected!.firstToken
-                                        }
-                                    affected!.tokenCount + errorTokenCount => affected!.tokenCount
-                                    errorStart! + errorLength! - affected!.start => affected!.length
-                                    affected!.parent => affectedNode!
-                                    affected! => nodes![currentAffectedNode]
+                        errorParent! >= 0 -> if {
+                            errorTokenCount > 0 -> if {
+                                # An invalid token already contributed a regular token event.
+                                tokens[event.tokenIndex].kind != grammar.tokenIdInvalid()
+                                    -> if { nodes! -> includeRange(errorParent!, event.tokenIndex, errorTokenCount, errorStart! + errorLength!) }
+                            } else {
+                                # An empty recovery range may move the end even for
+                                # ancestors with no first token to fold on exit.
+                                errorParent! => affected!
+                                affected! >= 0 -> while {
+                                    nodes![affected!] => enclosing!
+                                    errorStart! - enclosing!.start => enclosing!.length
+                                    enclosing! => nodes![affected!]
+                                    enclosing!.parent => affected!
                                 }
                             }
+                        }
                     }
                 }
             }
         }
         eventIndex! + 1 => eventIndex!
     }
+
+    # Recovery can stop the event stream before the open rules exit.
+    active! >= 0 -> while { nodes! -> finishRule(active!) => active! }
 
     # The root is the lossless file envelope even when parser recovery had to
     # abandon nested rule events.

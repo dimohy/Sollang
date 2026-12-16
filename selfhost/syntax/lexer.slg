@@ -35,6 +35,26 @@ lexText source: Text -> [syntax.SyntaxToken; ~] {
     grammar.lexerLiteralIndexes() => literalIndexes
     grammar.lexerRuleTokens() => ruleTokens
 
+    # Link only rules with the same first byte. Build backwards so equal
+    # length literals still use the first rule in the generated grammar.
+    [Int; ~] => firstRule!
+    firstRule! -> reserve(256)
+    0..<256 -> each _ { firstRule! -> push(-1) }
+    [Int; ~] => nextRule!
+    nextRule! -> reserve(literalIndexes -> len)
+    literalIndexes -> each _ { nextRule! -> push(-1) }
+    (literalIndexes -> len) - 1 => rule!
+    rule! >= 0 -> while {
+        literalIndexes[rule!] => literal
+        literal >= 0 and (literalTexts[literal] -> len) > 0
+            -> if {
+                Int(literalTexts[literal] -> byte(0)) => first
+                firstRule![first] => nextRule![rule!]
+                rule! => firstRule![first]
+            }
+        rule! - 1 => rule!
+    }
+
     position! < sourceLength -> while {
         source -> byte(position!) => current
         current -> isHorizontalWhitespace -> if {
@@ -208,29 +228,27 @@ lexText source: Text -> [syntax.SyntaxToken; ~] {
                                 } else {
                                     Int(-1) => kind!
                                     UIntSize(0) => width!
-                                    0 => ruleIndex!
-                                    ruleIndex! < (literalIndexes -> len) -> while {
+                                    firstRule![Int(current)] => ruleIndex!
+                                    ruleIndex! >= 0 -> while {
                                         literalIndexes[ruleIndex!] => literalIndex
-                                        literalIndex >= 0 -> if {
-                                            literalTexts[literalIndex] => spelling
-                                            spelling -> len => spellingLength
-                                            spellingLength > width! and position! + spellingLength <= sourceLength
-                                                -> if {
-                                                    true => matches!
-                                                    UIntSize(0) => characterIndex!
-                                                    characterIndex! < spellingLength and matches!
-                                                        -> while {
-                                                            (source -> byte(position! + characterIndex!)) != (spelling -> byte(characterIndex!))
-                                                                -> if { false => matches! }
-                                                            characterIndex! + 1 => characterIndex!
-                                                        }
-                                                    matches! -> if {
-                                                        ruleTokens[ruleIndex!] => kind!
-                                                        spellingLength => width!
+                                        literalTexts[literalIndex] => spelling
+                                        spelling -> len => spellingLength
+                                        spellingLength > width! and position! + spellingLength <= sourceLength
+                                            -> if {
+                                                true => matches!
+                                                UIntSize(1) => characterIndex!
+                                                characterIndex! < spellingLength and matches!
+                                                    -> while {
+                                                        (source -> byte(position! + characterIndex!)) != (spelling -> byte(characterIndex!))
+                                                            -> if { false => matches! }
+                                                        characterIndex! + 1 => characterIndex!
                                                     }
+                                                matches! -> if {
+                                                    ruleTokens[ruleIndex!] => kind!
+                                                    spellingLength => width!
                                                 }
-                                        }
-                                        ruleIndex! + 1 => ruleIndex!
+                                            }
+                                        nextRule![ruleIndex!] => ruleIndex!
                                     }
                                     kind! < 0 -> if {
                                         1 => width!
