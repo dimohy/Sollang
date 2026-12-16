@@ -821,6 +821,12 @@ sealResolvedContext nodes: mut [TypedIrNode; ~], prepared: ref semanticContext.S
     # primary member pass. Re-run nominal field projection for members whose
     # base is now known; otherwise a valid `payload.field` keeps typeId -1 and
     # later struct construction cannot select the field ABI.
+    # The field table is immutable during sealing. Share its declaration
+    # order across the late and final nominal projection passes.
+    [Int; ~] => firstResolvedField!
+    [Int; ~] => lastResolvedField!
+    [Int; ~] => nextResolvedField!
+    expressionTypeIds.synchronizeFieldIndex(frozenRecursiveSemanticTypes, recursiveTypes.fields, firstResolvedField!, lastResolvedField!, nextResolvedField!, true)
     0 => lateNominalMemberIndex!
     lateNominalMemberIndex! < (nodes -> len) -> while {
         nodes[lateNominalMemberIndex!] => lateNominalMember!
@@ -846,8 +852,8 @@ sealResolvedContext nodes: mut [TypedIrNode; ~], prepared: ref semanticContext.S
                                 prepared.package.tokens[lateNominalMemberRange.tokenStart + lateNominalMemberTokenIndex!] => lateNominalMemberToken
                                 lateNominalMemberToken.kind == grammar.tokenIdIdentifier()
                                     -> if {
-                                        0 => lateNominalFieldSearch!
-                                        lateNominalFieldSearch! < (recursiveTypes.fields -> len) and not lateNominalMemberMatched!
+                                        firstResolvedField![lateNominalOwnerType!] => lateNominalFieldSearch!
+                                        lateNominalFieldSearch! >= 0 and not lateNominalMemberMatched!
                                             -> while {
                                                 recursiveTypes.fields[lateNominalFieldSearch!] => lateNominalField
                                                 lateNominalField.status == 0
@@ -885,7 +891,7 @@ sealResolvedContext nodes: mut [TypedIrNode; ~], prepared: ref semanticContext.S
                                                             }
                                                         }
                                                     }
-                                                lateNominalFieldSearch! + 1 => lateNominalFieldSearch!
+                                                nextResolvedField![lateNominalFieldSearch!] => lateNominalFieldSearch!
                                             }
                                     }
                                 lateNominalMemberTokenIndex! + 1 => lateNominalMemberTokenIndex!
@@ -1753,9 +1759,11 @@ sealResolvedContext nodes: mut [TypedIrNode; ~], prepared: ref semanticContext.S
                                 -> if { finalNominalMemberTokenSearch! => finalNominalMemberNameToken! }
                             finalNominalMemberTokenSearch! + 1 => finalNominalMemberTokenSearch!
                         }
-                    0 => finalNominalFieldSearch!
+                    -1 => finalNominalFieldSearch!
+                    finalNominalOwnerType! >= 0
+                        -> if { firstResolvedField![finalNominalOwnerType!] => finalNominalFieldSearch! }
                     false => finalNominalMemberResolved!
-                    finalNominalFieldSearch! < (recursiveTypes.fields -> len) and not finalNominalMemberResolved!
+                    finalNominalFieldSearch! >= 0 and not finalNominalMemberResolved!
                         -> while {
                             recursiveTypes.fields[finalNominalFieldSearch!] => finalNominalField
                             false => finalNominalFieldMatches!
@@ -1798,7 +1806,7 @@ sealResolvedContext nodes: mut [TypedIrNode; ~], prepared: ref semanticContext.S
                                 finalNominalMember! => nodes[finalNominalMemberIndex!]
                                 true => finalNominalMemberResolved!
                             }
-                            finalNominalFieldSearch! + 1 => finalNominalFieldSearch!
+                            nextResolvedField![finalNominalFieldSearch!] => finalNominalFieldSearch!
                         }
                 }
             finalNominalMemberIndex! + 1 => finalNominalMemberIndex!
