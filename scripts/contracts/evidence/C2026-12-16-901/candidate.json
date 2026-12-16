@@ -1,0 +1,11 @@
+{
+  "schemaVersion": 1,
+  "defectId": "C2026-12-16-901",
+  "phase": "candidate",
+  "inputFingerprint": "3E9E7FB3803FA9EC6D08973203278D0BE2DAC9019326AE789DEB8E06457D367A",
+  "command": "python -B -c from pathlib import Path\nimport hashlib,json\nsha=lambda f:hashlib.sha256(Path(f).read_bytes()).hexdigest().upper()\ndef read(f):return json.loads(Path(f).read_bytes())\nsrc=Path(\"scripts/contracts/fixtures/c901-conditional-storage-unit.slg\")\nf=Path(\"artifacts/scratch/f1219-proof/verified.json\")\np=read(f)\nassert p[\"status\"]==\"passed\" and p[\"completed\"]==p[\"total\"]==sum(p[\"counts\"].values())\nassert all(sha(x[\"path\"])==x[\"sha256\"] for x in [p[\"managed\"],p[\"native\"],p[\"review\"],*p[\"sources\"],*p[\"additional\"],*p[\"controls\"],*p[\"paired\"]])\nfor note in p[\"additional\"]:\n    d=read(note[\"path\"])\n    assert len(d[\"steps\"]) in (20,40) and len(d[\"results\"])==4\n    for ref in d[\"results\"]:\n        assert sha(ref[\"path\"])==ref[\"sha256\"]\n        v=read(ref[\"path\"])\n        assert v[\"status\"]==\"passed\" and v[\"inputsStable\"] and v[\"processesStopped\"]\n        assert all(c[\"passed\"] for c in v[\"cases\"])\n        if len(d[\"steps\"])==20:\n            c=v[\"cases\"][0]\n            assert c[\"source\"][\"sha256\"]==sha(src) and c[\"stdout\"]==\"3\\n3\\n1\\n\" and c[\"runExit\"]==c[\"buildExit\"]==0\nfor group in [p[\"controls\"],p[\"paired\"]]:\n    for ref in group:\n        d=read(ref[\"path\"])\n        assert d[\"status\"]==\"passed\" and d[\"inputsStable\"] and d[\"processesStopped\"]\nassert sum(read(r[\"path\"])[\"cases\"][0][\"compared\"]for r in p[\"controls\"])==26\nassert sum(read(r[\"path\"])[\"cases\"][0][\"compared\"]for r in p[\"paired\"][:2])==9\nprint(\"confirmed\",src.stem,\"30 paired storage and branch cases, 26 controls and all 9 original consumer failures now pass\")\nprint(\"focused record\",sha(f),\"native\",p[\"native\"][\"sha256\"],\"managed\",p[\"managed\"][\"sha256\"])",
+  "exitCode": 0,
+  "expectedExitCode": 0,
+  "outputPath": "scripts/contracts/evidence/C2026-12-16-901/candidate.output.txt",
+  "outputSha256": "3C7B6D1EA84C96E2862D93B822AA259719B2C6A221ACBC693E9179C844532AFE"
+}
