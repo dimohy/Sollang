@@ -7672,6 +7672,9 @@ analyzeResolvedLoweredContextWithReturnSites prepared: ref semanticContext.Seman
     # or merely reading an input to compute a scalar as an escaping view.
     prepared -> indexStorageParents(types) => storageParents
     prepared -> storageContentByType(types, storageParents, StorageContentQuery.StorageKind(2)) => sliceTypes
+    # A return may reach the same value along many operand paths. Tag each
+    # visited node with this return's index so searches remain independent.
+    [Int; ~] => lastSliceReturnByValue!
     0 => sliceReturnIndex!
     sliceReturnIndex! < (typed -> len) -> while {
         typed[sliceReturnIndex!] => sliceReturn
@@ -7688,23 +7691,20 @@ analyzeResolvedLoweredContextWithReturnSites prepared: ref semanticContext.Seman
             and (sliceTypes -> containsStorageContent(typed[sliceFunction!].typeId))
             -> if {
                 [Int; ~] => sliceValues!
-                [Int; ~] => sliceVisited!
                 sliceValues! -> push(sliceReturn.operand0)
                 0 => sliceValueCursor!
                 -1 => escapedSliceParameter!
                 sliceValueCursor! < (sliceValues! -> len) and escapedSliceParameter! < 0
                     -> while {
                         sliceValues![sliceValueCursor!] => sliceValueIndex
-                        false => sliceSeen!
-                        0 => sliceSeenIndex!
-                        sliceSeenIndex! < (sliceVisited! -> len) -> while {
-                            sliceVisited![sliceSeenIndex!] == sliceValueIndex
-                                -> if { true => sliceSeen! }
-                            sliceSeenIndex! + 1 => sliceSeenIndex!
-                        }
-                        not sliceSeen! and sliceValueIndex >= 0 and sliceValueIndex < (typed -> len)
+                        sliceValueCursor! + 1 => sliceValueCursor!
+                        sliceValueIndex >= 0 and sliceValueIndex < (typed -> len)
                             -> if {
-                                sliceVisited! -> push(sliceValueIndex)
+                                sliceValueIndex >= (lastSliceReturnByValue! -> len)
+                                    -> while { lastSliceReturnByValue! -> push(-1) }
+                                lastSliceReturnByValue![sliceValueIndex] == sliceReturnIndex!
+                                    -> if { continue }
+                                sliceReturnIndex! => lastSliceReturnByValue![sliceValueIndex]
                                 typed[sliceValueIndex] => sliceValue
                                 sliceValue.kind == 18 or sliceValue.kind == 19 or sliceValue.kind == 1
                                     or (sliceTypes -> containsStorageContent(sliceValue.typeId))
@@ -7736,7 +7736,6 @@ analyzeResolvedLoweredContextWithReturnSites prepared: ref semanticContext.Seman
                                             }
                                     }
                             }
-                        sliceValueCursor! + 1 => sliceValueCursor!
                     }
                 escapedSliceParameter! >= 0 -> if {
                     prepared.package.ranges[sliceReturn.sourceModule] => sliceReturnRange
