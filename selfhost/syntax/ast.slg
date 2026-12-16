@@ -630,6 +630,31 @@ nextSignatureNode nodes: ref [AstNode; ~], links: ref AstChildLinks, declaration
     -1
 }
 
+struct PostfixPart {
+    kind: Int
+    operatorToken: Int
+    boundary: Int
+}
+
+# A single scratch array serves all postfix chains in this source.
+# Only entries below the current chain length are live.
+recordPostfix parts: mut [PostfixPart; ~], index: Int, kind: Int, operatorToken: Int, boundary: Int -> Unit {
+    PostfixPart { kind: kind, operatorToken: operatorToken, boundary: boundary } => part
+    index < (parts -> len) -> if { part => parts[index] } else { parts -> push(part) }
+}
+
+# Only these productions inspect top-level tokens for an operator.
+# Wrappers such as the file and block rules can span the entire source.
+scansOperators kind: Int, rule: Int -> Bool {
+    (kind >= 18 and kind <= 22) or kind == 24 or kind == 25
+        or kind == 42 or kind == 46 or kind == 63 or kind == 70
+        or rule == grammar.ruleIdPostfixExpression()
+        or rule == grammar.ruleIdFlowExpression()
+        or rule == grammar.ruleIdValueFlowExpression()
+        or rule == grammar.ruleIdControlFlowExpression()
+        or rule == grammar.ruleIdValueFlowComparisonExpression()
+}
+
 public lowerPreparedRule source: Text, startRule: Int, tokens: ref [syntax.SyntaxToken; ~], events: ref [parser.ParseEvent; ~] -> [AstNode; ~] {
     cst.BuildRequest {
         source: source
@@ -637,6 +662,8 @@ public lowerPreparedRule source: Text, startRule: Int, tokens: ref [syntax.Synta
     } -> cst.buildPreparedRule(tokens, events) => green
     [AstNode; ~] => ast!
     [Int; ~] => cstToAst!
+    cstToAst! -> reserve(green -> len)
+    [PostfixPart; ~] => postfixParts!
     [Int; ~] => postfixFixupParents!
     [Int; ~] => postfixFixupNodes!
     [UIntSize; ~] => postfixFixupStarts!
@@ -648,6 +675,7 @@ public lowerPreparedRule source: Text, startRule: Int, tokens: ref [syntax.Synta
     # of a TypeApplicationExpression or FlowGenericArgument. Call arguments can
     # share the enclosing expression span but retain their own comparisons.
     [Int; ~] => typeSyntaxDelimiterToken!
+    typeSyntaxDelimiterToken! -> reserve(tokens -> len)
     0 => tokenIndex!
     tokenIndex! < (tokens -> len) -> while {
         typeSyntaxDelimiterToken! -> push(0)
@@ -745,32 +773,34 @@ public lowerPreparedRule source: Text, startRule: Int, tokens: ref [syntax.Synta
                     -> while { contextualTypeToken! + 1 => contextualTypeToken! }
                 contextualTypeToken! => operatorPayloadToken!
             }
-        [Int; ~] => postfixKinds!
-        [Int; ~] => postfixOperatorTokens!
-        [Int; ~] => postfixBoundaryTokens!
+        0 => postfixCount!
         false => flowHasTry!
         -1 => flowTryToken!
-        node.firstToken => operatorTokenIndex!
         node.firstToken + node.tokenCount => operatorTokenEnd
+        operatorTokenEnd => operatorTokenIndex!
+        astKind! -> scansOperators(node.ruleId) -> if { node.firstToken => operatorTokenIndex! }
         0 => operatorGroupDepth!
         operatorTokenIndex! < operatorTokenEnd -> while {
             tokens[operatorTokenIndex!].kind => candidateOperator
             tokens[operatorTokenIndex!] => candidateToken
             false => operatorFollowsDot!
-            operatorTokenIndex! > node.firstToken -> if {
-                operatorTokenIndex! - 1 => operatorPreviousToken!
-                operatorPreviousToken! >= node.firstToken
-                    and (tokens[operatorPreviousToken!].kind == grammar.triviaIdWhitespace()
-                    or tokens[operatorPreviousToken!].kind == grammar.triviaIdComment())
-                    -> while {
-                        operatorPreviousToken! - 1 => operatorPreviousToken!
-                    }
-                operatorPreviousToken! >= node.firstToken
-                    and tokens[operatorPreviousToken!].kind == grammar.tokenIdDot()
-                    -> if {
-                        true => operatorFollowsDot!
-                    }
-            }
+            (astKind! == 22 or astKind! == 24 or astKind! == 25)
+                and candidateOperator == grammar.tokenIdIdentifier()
+                and operatorGroupDepth! == 0 and operatorTokenIndex! > node.firstToken
+                -> if {
+                    operatorTokenIndex! - 1 => operatorPreviousToken!
+                    operatorPreviousToken! >= node.firstToken
+                        and (tokens[operatorPreviousToken!].kind == grammar.triviaIdWhitespace()
+                        or tokens[operatorPreviousToken!].kind == grammar.triviaIdComment())
+                        -> while {
+                            operatorPreviousToken! - 1 => operatorPreviousToken!
+                        }
+                    operatorPreviousToken! >= node.firstToken
+                        and tokens[operatorPreviousToken!].kind == grammar.tokenIdDot()
+                        -> if {
+                            true => operatorFollowsDot!
+                        }
+                }
             operatorPayloadToken! < 0 and operatorGroupDepth! == 0 and astKind! == 18 and (candidateOperator == grammar.tokenIdEqualEqual() or candidateOperator == grammar.tokenIdBangEqual())
                 -> if {
                     candidateOperator => operatorKind!
@@ -854,9 +884,8 @@ public lowerPreparedRule source: Text, startRule: Int, tokens: ref [syntax.Synta
                 and candidateOperator == grammar.tokenIdDot()
                 and typeSyntaxDelimiterToken![operatorTokenIndex!] == 0
                 -> if {
-                    postfixKinds! -> push(36)
-                    postfixOperatorTokens! -> push(operatorTokenIndex!)
-                    postfixBoundaryTokens! -> push(operatorTokenIndex!)
+                    postfixParts! -> recordPostfix(postfixCount!, 36, operatorTokenIndex!, operatorTokenIndex!)
+                    postfixCount! + 1 => postfixCount!
                     36 => astKind!
                     candidateOperator => operatorKind!
                     operatorTokenIndex! => operatorPayloadToken!
@@ -872,18 +901,16 @@ public lowerPreparedRule source: Text, startRule: Int, tokens: ref [syntax.Synta
                         }
                     postfixPreviousToken! >= node.firstToken and tokens[postfixPreviousToken!].kind == grammar.tokenIdBang()
                         -> if { postfixPreviousToken! => postfixBoundaryToken! }
-                    postfixKinds! -> push(41)
-                    postfixOperatorTokens! -> push(operatorTokenIndex!)
-                    postfixBoundaryTokens! -> push(postfixBoundaryToken!)
+                    postfixParts! -> recordPostfix(postfixCount!, 41, operatorTokenIndex!, postfixBoundaryToken!)
+                    postfixCount! + 1 => postfixCount!
                     41 => astKind!
                     candidateOperator => operatorKind!
                     operatorTokenIndex! => operatorPayloadToken!
                 }
             operatorGroupDepth! == 0 and node.ruleId == grammar.ruleIdPostfixExpression() and candidateOperator == grammar.tokenIdQuestion()
                 -> if {
-                    postfixKinds! -> push(82)
-                    postfixOperatorTokens! -> push(operatorTokenIndex!)
-                    postfixBoundaryTokens! -> push(operatorTokenIndex!)
+                    postfixParts! -> recordPostfix(postfixCount!, 82, operatorTokenIndex!, operatorTokenIndex!)
+                    postfixCount! + 1 => postfixCount!
                     82 => astKind!
                     candidateOperator => operatorKind!
                     operatorTokenIndex! => operatorPayloadToken!
@@ -918,17 +945,17 @@ public lowerPreparedRule source: Text, startRule: Int, tokens: ref [syntax.Synta
                         operatorTokenIndex! => flowTryToken!
                     }
                 }
-            operatorGroupDepth! == 0 and candidateOperator == grammar.tokenIdIdentifier() and candidateToken.span.length == 2
+            astKind! == 24 and operatorGroupDepth! == 0 and candidateOperator == grammar.tokenIdIdentifier() and candidateToken.span.length == 2
                 -> if {
                     source -> byte(candidateToken.span.start) => shortKeywordByte0
                     source -> byte(candidateToken.span.start + 1) => shortKeywordByte1
-                    operatorPayloadToken! < 0 and astKind! == 24 and not operatorFollowsDot! and shortKeywordByte0 == 111 and shortKeywordByte1 == 114
+                    operatorPayloadToken! < 0 and not operatorFollowsDot! and shortKeywordByte0 == 111 and shortKeywordByte1 == 114
                         -> if {
                             -24 => operatorKind!
                             operatorTokenIndex! => operatorPayloadToken!
                         }
                 }
-            operatorGroupDepth! == 0 and candidateOperator == grammar.tokenIdIdentifier() and candidateToken.span.length == 3
+            (astKind! == 22 or astKind! == 25) and operatorGroupDepth! == 0 and candidateOperator == grammar.tokenIdIdentifier() and candidateToken.span.length == 3
                 -> if {
                     source -> byte(candidateToken.span.start) => longKeywordByte0
                     source -> byte(candidateToken.span.start + 1) => longKeywordByte1
@@ -1158,27 +1185,31 @@ public lowerPreparedRule source: Text, startRule: Int, tokens: ref [syntax.Synta
             # Pure member/member paths need the same base -> field -> field
             # topology as member/index paths; qualified callees remain
             # distinguished later by their exact resolved path identity.
-            (postfixKinds! -> len) > 1
+            postfixCount! > 1
                 -> if {
-                    [Int; ~] => postfixPrefixNodes!
                     missingNode => postfixLastPrefixNode!
                     0 => postfixPrefixIndex!
-                    postfixPrefixIndex! < (postfixKinds! -> len) - 1
+                    postfixPrefixIndex! < postfixCount! - 1
                         -> while {
-                            postfixBoundaryTokens![postfixPrefixIndex! + 1] => postfixPrefixEndToken!
+                            postfixParts![postfixPrefixIndex! + 1].boundary => postfixPrefixEndToken!
                             postfixPrefixEndToken! > astFirstToken! and (tokens[postfixPrefixEndToken! - 1].kind == grammar.triviaIdWhitespace() or tokens[postfixPrefixEndToken! - 1].kind == grammar.triviaIdComment())
                                 -> while {
                                     postfixPrefixEndToken! - 1 => postfixPrefixEndToken!
                                 }
                             tokens[postfixPrefixEndToken! - 1] => postfixPrefixLastToken
                             ast! -> len => postfixPrefixNode
+                            # Prefixes are contiguous. The last prefix remains detached
+                            # until the existing child reparenting pass has finished.
+                            postfixPrefixIndex! + 2 < postfixCount!
+                                -> if { postfixPrefixNode + 1 } else { -1 } => prefixParent
+                            postfixParts![postfixPrefixIndex!] => prefix
                             ast! -> push(AstNode {
-                                kind: postfixKinds![postfixPrefixIndex!]
-                                parent: -1
+                                kind: prefix.kind
+                                parent: prefixParent
                                 cstRuleId: node.ruleId
-                                operatorKind: postfixKinds![postfixPrefixIndex!] == 36
+                                operatorKind: prefix.kind == 36
                                     -> if { grammar.tokenIdDot() } else { grammar.tokenIdLeftBracket() }
-                                payloadToken: postfixOperatorTokens![postfixPrefixIndex!]
+                                payloadToken: prefix.operatorToken
                                 secondaryToken: -1
                                 tertiaryToken: -1
                                 flags: 0
@@ -1187,22 +1218,12 @@ public lowerPreparedRule source: Text, startRule: Int, tokens: ref [syntax.Synta
                                 start: astStart!
                                 length: postfixPrefixLastToken.span.start + postfixPrefixLastToken.span.length - astStart!
                             })
-                            postfixPrefixNodes! -> push(postfixPrefixNode)
                             postfixPrefixNode => postfixLastPrefixNode!
                             postfixFixupParents! -> push(astIndex)
                             postfixFixupNodes! -> push(postfixPrefixNode)
-                            postfixPrefixIndex! == 0 -> if { postfixFixupStarts! -> push(astStart!) } else { postfixFixupStarts! -> push(tokens[postfixBoundaryTokens![postfixPrefixIndex!]].span.start) }
-                            postfixFixupEnds! -> push(tokens[postfixBoundaryTokens![postfixPrefixIndex! + 1]].span.start)
+                            postfixPrefixIndex! == 0 -> if { postfixFixupStarts! -> push(astStart!) } else { postfixFixupStarts! -> push(tokens[prefix.boundary].span.start) }
+                            postfixFixupEnds! -> push(tokens[postfixParts![postfixPrefixIndex! + 1].boundary].span.start)
                             postfixPrefixIndex! + 1 => postfixPrefixIndex!
-                        }
-                    0 => postfixParentIndex!
-                    postfixParentIndex! < (postfixPrefixNodes! -> len)
-                        -> while {
-                            ast![postfixPrefixNodes![postfixParentIndex!]] => postfixPrefixAst!
-                            postfixParentIndex! + 1 < (postfixPrefixNodes! -> len)
-                                -> if { postfixPrefixNodes![postfixParentIndex! + 1] => postfixPrefixAst!.parent }
-                            postfixPrefixAst! => ast![postfixPrefixNodes![postfixParentIndex!]]
-                            postfixParentIndex! + 1 => postfixParentIndex!
                         }
                     postfixOuterParents! -> push(astIndex)
                     postfixOuterNodes! -> push(postfixLastPrefixNode!)
@@ -1362,6 +1383,7 @@ public lowerPreparedRule source: Text, startRule: Int, tokens: ref [syntax.Synta
     # A logical source can contain its own value-flow arrows. Freeze its
     # direct prefix boundary before any enclosing flow chain is rewritten.
     [Int; ~] => flowSourceEndByAst!
+    flowSourceEndByAst! -> reserve(flowAstCount)
     0 => flowSourceSeed!
     flowSourceSeed! < flowAstCount -> while {
         flowSourceEndByAst! -> push(ast![flowSourceSeed!].firstToken)
@@ -1382,12 +1404,13 @@ public lowerPreparedRule source: Text, startRule: Int, tokens: ref [syntax.Synta
             }
         flowSourceChild! + 1 => flowSourceChild!
     }
+    [Int; ~] => flowArrows!
     0 => appendedFlowCount!
     0 => flowIndex!
     flowIndex! < flowAstCount -> while {
         ast![flowIndex!] => flowNode
         flowNode.kind == 10 -> if {
-            [Int; ~] => flowArrows!
+            0 => arrowCount!
             flowNode.firstToken => flowTokenIndex!
             flowNode.firstToken + flowNode.tokenCount => flowTokenEnd
             0 => flowGroupDepth!
@@ -1396,7 +1419,9 @@ public lowerPreparedRule source: Text, startRule: Int, tokens: ref [syntax.Synta
                 flowGroupDepth! == 0 and flowTokenKind == grammar.tokenIdArrow()
                     and flowTokenIndex! >= flowSourceEndByAst![flowIndex!]
                     -> if {
-                        flowArrows! -> push(flowTokenIndex!)
+                        arrowCount! < (flowArrows! -> len)
+                            -> if { flowTokenIndex! => flowArrows![arrowCount!] } else { flowArrows! -> push(flowTokenIndex!) }
+                        arrowCount! + 1 => arrowCount!
                     }
                 flowTokenKind == grammar.tokenIdLeftParen() or flowTokenKind == grammar.tokenIdLeftBracket() or flowTokenKind == grammar.tokenIdLeftBrace()
                     -> if {
@@ -1408,10 +1433,10 @@ public lowerPreparedRule source: Text, startRule: Int, tokens: ref [syntax.Synta
                     }
                 flowTokenIndex! + 1 => flowTokenIndex!
             }
-            (flowArrows! -> len) > 1 -> if {
+            arrowCount! > 1 -> if {
                 flowAstCount + appendedFlowCount! => nestedFlowStart
                 0 => nestedFlowIndex!
-                nestedFlowIndex! < (flowArrows! -> len) - 1 -> while {
+                nestedFlowIndex! < arrowCount! - 1 -> while {
                     flowArrows![nestedFlowIndex! + 1] => nestedFlowNextArrow
                     nestedFlowNextArrow => nestedFlowEndToken!
                     nestedFlowEndToken! > flowNode.firstToken and (tokens[nestedFlowEndToken! - 1].kind == grammar.triviaIdWhitespace() or tokens[nestedFlowEndToken! - 1].kind == grammar.triviaIdComment())
@@ -1419,7 +1444,7 @@ public lowerPreparedRule source: Text, startRule: Int, tokens: ref [syntax.Synta
                             nestedFlowEndToken! - 1 => nestedFlowEndToken!
                         }
                     flowIndex! => nestedFlowParent!
-                    nestedFlowIndex! + 1 < (flowArrows! -> len) - 1
+                    nestedFlowIndex! + 1 < arrowCount! - 1
                         -> if {
                             nestedFlowStart + nestedFlowIndex! + 1 => nestedFlowParent!
                         }
@@ -1447,14 +1472,14 @@ public lowerPreparedRule source: Text, startRule: Int, tokens: ref [syntax.Synta
                     flowChild!.parent == flowIndex! -> if {
                         0 => flowChildSegment!
                         0 => flowArrowSearch!
-                        flowArrowSearch! < (flowArrows! -> len) -> while {
+                        flowArrowSearch! < arrowCount! -> while {
                             flowArrows![flowArrowSearch!] < flowChild!.firstToken
                                 -> if {
                                     flowChildSegment! + 1 => flowChildSegment!
                                 }
                             flowArrowSearch! + 1 => flowArrowSearch!
                         }
-                        flowChildSegment! < (flowArrows! -> len) -> if {
+                        flowChildSegment! < arrowCount! -> if {
                             0 => flowChildNestedOffset!
                             flowChildSegment! > 0 -> if { flowChildSegment! - 1 => flowChildNestedOffset! }
                             nestedFlowStart + flowChildNestedOffset! => flowChild!.parent
