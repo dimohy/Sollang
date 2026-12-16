@@ -1,0 +1,42 @@
+{
+  "ruleId": "AS-US-001",
+  "traceAuthority": "orchestrator",
+  "orchestratorEvidence": {
+    "runner": "agentic-shaping-orchestrator",
+    "runId": "C2026-12-16-901-signal-observed",
+    "targetRepository": "W:/MyWorks/Sollang",
+    "targetRevision": "24258de31b764cd37c9561be06b39f2666df2d6b",
+    "inputFingerprint": "3E9E7FB3803FA9EC6D08973203278D0BE2DAC9019326AE789DEB8E06457D367A",
+    "executedCommands": [
+      {
+        "purpose": "baseline",
+        "command": "python -B -c from pathlib import Path\nimport hashlib, json\nsha=lambda f:hashlib.sha256(Path(f).read_bytes()).hexdigest().upper()\nsrc=Path(\"scripts/contracts/fixtures/c901-conditional-storage-unit.slg\")\nroot=Path(\"artifacts/scratch/f1213-storage\")\nplan=json.loads((root/\"inputs.json\").read_bytes())\nassert plan[\"cases\"][0][\"source\"][\"sha256\"]==sha(src)\nfor target in (\"windows\",\"linux\"):\n    for product in (\"m\",\"1202\"):\n        f=root/(product+\"-\"+target)/\"result.json\"\n        r=json.loads(f.read_bytes())\n        assert r[\"status\"]==\"passed\" and r[\"inputsStable\"] and r[\"processesStopped\"] and r[\"total\"]==r[\"completed\"]==5\n        assert all(sha(k)==v for k,v in r[\"inputHashes\"].items())\n        a=r[\"cases\"][0]\n        assert a[\"id\"]==src.stem\n        if product==\"m\":\n            assert a[\"buildExit\"]==a[\"runExit\"]==a[\"assemblyExit\"]==a[\"closureExit\"]==0 and a[\"stdout\"]==\"3\\n3\\n1\\n\"\n        else:\n            assert r[\"mismatches\"]==[src.stem,\"bulk-only\",\"main-reserve\"]\n            for c in r[\"cases\"]:\n                if c[\"id\"] in r[\"mismatches\"]:\n                    assert c[\"buildExit\"]==1 and \"value-flow expression statements must end in a unit-producing call\" in c[\"stderr\"]\n                else:\n                    assert c[\"buildExit\"]==0 and c[\"resultMatches\"]\n        print(target,product,\"fixture build\",a[\"buildExit\"],sha(f))\nprint(\"confirmed\",src.stem,\"C# returns Unit for reserve and pushAll. SLG rejects valid conditionals on both targets.\")",
+        "exitCode": 0,
+        "expectedExitCode": 0,
+        "outputSha256": "BB6FB9D90E284E1A20D888DB725F6330AD2DD2A0A718E9F2C4BA4D221397B76F"
+      }
+    ]
+  },
+  "signal": {
+    "id": "C2026-12-16-901",
+    "durable": true,
+    "machineDecidable": true,
+    "sourceEvidence": [
+      "scripts/contracts/fixtures/c901-conditional-storage-unit.slg",
+      "scripts/contracts/evidence/C2026-12-16-901/baseline.json",
+      "scripts/contracts/evidence/C2026-12-16-901/baseline.output.txt"
+    ]
+  },
+  "decision": {
+    "structured": false,
+    "claimLevel": "signal-observed",
+    "reason": "SLG identifies both operations during lowering but omits their Unit results from collection path inference. The enclosing if can inherit a non-Unit operand type and a valid statement is rejected. The C# flow result is Unit.",
+    "plannedAsset": {
+      "kind": "invariant",
+      "authorityPath": "selfhost/semantic/expression_type_ids_paths.slg",
+      "nextGate": "Preserve named callable returns and invalid storage diagnostics. Require both targets, nested and mixed branches, main and ordinary functions, direct reserve, bulk copy, unused-value rejection, original lexer and parser consumers and downstream parity."
+    }
+  },
+  "currentTaskComplete": false,
+  "forbiddenActions": []
+}
