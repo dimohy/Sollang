@@ -815,6 +815,8 @@ resolvePatternPayloadTypes prepared: ref semanticContext.SemanticSnapshot, types
 # become candidates next round while existing type/status facts stay live.
 synchronizeCollectionSourceExpressions package: ref analysis.PackageAnalysis, expressions: ref [ExpressionTypeId; ~], limit: Int, indexed: Int, first: mut [Int; ~], last: mut [Int; ~], expressionIndices: mut [Int; ~], distances: mut [Int; ~], next: mut [Int; ~] -> Int {
     (first -> len) == 0 -> if {
+        first -> reserve(package.nodes -> len)
+        last -> reserve(package.nodes -> len)
         package.nodes -> each node { first -> push(-1)
             last -> push(-1) }
     }
@@ -1159,17 +1161,26 @@ setPathExpressionType expressions: mut [ExpressionTypeId; ~], expressionIndexByA
     true
 }
 
+struct ControlExpressionSite {
+    expression: Int
+    branch: Int
+    root: Int
+    distance: Int
+    start: UIntSize
+    unitTail: Bool
+}
+
 # AST positions do not change as types converge. Append each ordinal to the
 # applicable lists once, in publication order. The consumers still read the
 # current type, status, canonical row and winning distance on every pass.
 struct PathExpressionSites {
     indexed: Int
-    controls: [Int; ~]
+    controls: [ControlExpressionSite; ~]
     bindings: [BindingTypeSite; ~]
     bases: [PathBaseSite; ~]
 }
 
-synchronizePathExpressionSites sites: mut PathExpressionSites, package: ref analysis.PackageAnalysis, expressions: ref [ExpressionTypeId; ~], controlBranches: ref [Int; ~], bindingSymbols: ref [Int; ~], bindingAncestors: ref [Int; ~], bindingDistances: ref [Int; ~], bindingValues: ref [Int; ~], pathAncestors: ref [Int; ~], pathDistances: ref [Int; ~], activePaths: ref [Int; ~] -> Unit {
+synchronizePathExpressionSites sites: mut PathExpressionSites, package: ref analysis.PackageAnalysis, expressions: ref [ExpressionTypeId; ~], controlBranches: ref [Int; ~], controlRoots: ref [Int; ~], controlDistances: ref [Int; ~], bindingSymbols: ref [Int; ~], bindingAncestors: ref [Int; ~], bindingDistances: ref [Int; ~], bindingValues: ref [Int; ~], pathAncestors: ref [Int; ~], pathDistances: ref [Int; ~], activePaths: ref [Int; ~] -> Unit {
     sites.indexed => index!
     index! < (expressions -> len) -> while {
         expressions[index!] => expression
@@ -1179,7 +1190,19 @@ synchronizePathExpressionSites sites: mut PathExpressionSites, package: ref anal
                 expression.astNode >= 0 and expression.astNode < range.astCount
                     -> if {
                         range.astStart + expression.astNode => globalAst
-                        controlBranches[globalAst] >= 0 -> if { sites.controls -> push(index!) }
+                        controlBranches[globalAst] >= 0 -> if {
+                            range.astStart + controlRoots[globalAst] => root
+                            package.nodes[root] => rootNode
+                            rootNode.start => start!
+                            rootNode.kind == 10 -> if { package.nodes[globalAst].start => start! }
+                            # Declarations and assignments consume their initializer.
+                            # The tail is Unit, but the binding keeps its value type.
+                            rootNode.kind == 9 or rootNode.kind == 53 or rootNode.kind == 54 or rootNode.kind == 61 => unitTail
+                            sites.controls -> push(ControlExpressionSite {
+                                expression: index!, branch: controlBranches[globalAst], root: root
+                                distance: controlDistances[globalAst], start: start!, unitTail: unitTail
+                            })
+                        }
                         bindingSymbols[globalAst] >= 0 -> if {
                             sites.bindings -> push(BindingTypeSite { expression: index!, globalAst: globalAst, symbol: bindingSymbols[globalAst], distance: 0 })
                         }
@@ -1629,7 +1652,23 @@ resolvePaths prepared: semanticContext.SemanticSnapshot, mutableOwners: ref [Int
     [Int; ~] => firstExpressionBySource!
     [Int; ~] => lastExpressionBySource!
     [Int; ~] => nextExpressionInSource!
-    PathExpressionSites { indexed: 0, controls: [Int; ~], bindings: [BindingTypeSite; ~], bases: [PathBaseSite; ~] } => sites!
+    PathExpressionSites { indexed: 0, controls: [ControlExpressionSite; ~], bindings: [BindingTypeSite; ~], bases: [PathBaseSite; ~] } => sites!
+    # Symbol ordinals stay fixed. Only indexed binding sites can write a
+    # winner, and sites are never removed during this inference.
+    [Int; ~] => bindingValueType!
+    [Int; ~] => bindingValueDistance!
+    [UIntSize; ~] => bindingValueStart!
+    bindingValueType! -> reserve(prepared.package.symbols -> len)
+    bindingValueDistance! -> reserve(prepared.package.symbols -> len)
+    bindingValueStart! -> reserve(prepared.package.symbols -> len)
+    0 => bindingValueSeed!
+    bindingValueSeed! < (prepared.package.symbols -> len)
+        -> while {
+            bindingValueType! -> push(-1)
+            bindingValueDistance! -> push(1000000)
+            bindingValueStart! -> push(0)
+            bindingValueSeed! + 1 => bindingValueSeed!
+        }
     0 => memberPass!
     true => pathChanged!
     pathChanged! -> while {
@@ -1659,61 +1698,33 @@ resolvePaths prepared: semanticContext.SemanticSnapshot, mutableOwners: ref [Int
             0 => controlBranchRootStartByAst![branch]
             1000000 => controlBranchDistanceByAst![branch]
         }
-        sites! -> synchronizePathExpressionSites(prepared.package, expressions, controlBranchByAst!, bindingSymbolByAst!, nearestBindingAncestorByAst!, nearestBindingDistanceByAst!, bindingValues, nearestPathAncestorByAst!, nearestPathDistanceByAst!, pathBaseDistance!)
-        sites!.controls -> each controlExpressionSearch {
-            expressions[controlExpressionSearch] => controlExpression
-            controlExpression.status == 0 and controlExpression.sourceModule >= 0 and controlExpression.sourceModule < (prepared.package.ranges -> len)
-                -> if {
-                    prepared.package.ranges[controlExpression.sourceModule] => controlExpressionRange
-                    controlExpressionRange.astStart + controlExpression.astNode => controlExpressionGlobal
-                    controlRootByAst![controlExpressionGlobal] => controlExpressionRoot
-                    controlBranchByAst![controlExpressionGlobal] => controlExpressionBranch
-                    controlDistanceByAst![controlExpressionGlobal] => controlExpressionDistance!
-                    controlExpressionBranch >= 0 -> if {
-                        prepared.package.nodes[controlExpressionRange.astStart + controlExpression.astNode] => controlExpressionNode
-                        prepared.package.nodes[controlExpressionRange.astStart + controlExpressionRoot] => controlExpressionRootNode
-                        controlExpression.typeId => controlExpressionResultType!
-                        controlExpressionRootNode.start => controlExpressionResultStart!
-                        controlExpressionRootNode.kind == 10 -> if {
-                            controlExpressionNode.start => controlExpressionResultStart!
-                            expressionIndexByAst[controlExpressionRange.astStart + controlExpressionRoot] => flowRootTypeIndex
-                            flowRootTypeIndex >= 0 -> if {
-                                expressions[flowRootTypeIndex] => flowRootType
-                                flowRootType.status == 0 -> if {
-                                    flowRootType.typeId => controlExpressionResultType!
-                                    0 => controlExpressionDistance!
-                                }
-                            }
-                        } else {
-                            expressionIndexByAst[controlExpressionRange.astStart + controlExpressionRoot] => controlExpressionRootTypeIndex
-                            controlExpressionRootTypeIndex >= 0 -> if {
-                                expressions[controlExpressionRootTypeIndex] => controlExpressionRootType
-                                controlExpressionRootType.status == 0 -> if {
-                                    controlExpressionRootType.typeId => controlExpressionResultType!
-                                    0 => controlExpressionDistance!
-                                }
-                            }
+        sites! -> synchronizePathExpressionSites(prepared.package, expressions, controlBranchByAst!, controlRootByAst!, controlDistanceByAst!, bindingSymbolByAst!, nearestBindingAncestorByAst!, nearestBindingDistanceByAst!, bindingValues, nearestPathAncestorByAst!, nearestPathDistanceByAst!, pathBaseDistance!)
+        types -> typeIds.builtinTypeId(0) => controlUnitType
+        sites!.controls -> each site {
+            expressions[site.expression] => candidate
+            candidate.status == 0 -> if {
+                candidate.typeId => resultType!
+                site.distance => distance!
+                site.unitTail -> if {
+                    controlUnitType => resultType!
+                    0 => distance!
+                } else {
+                    expressionIndexByAst[site.root] => rootIndex
+                    rootIndex >= 0 and expressions[rootIndex].status == 0
+                        -> if {
+                            expressions[rootIndex].typeId => resultType!
+                            0 => distance!
                         }
-                        # A declaration or assignment consumes its initializer.
-                        # InferBlockBody in C# returns Unit for these statement
-                        # tails, while the binding keeps its own value type.
-                        controlExpressionRootNode.kind == 9 or controlExpressionRootNode.kind == 53
-                            or controlExpressionRootNode.kind == 54 or controlExpressionRootNode.kind == 61
-                            -> if {
-                                types -> typeIds.builtinTypeId(0) => controlExpressionResultType!
-                                controlExpressionRootNode.start => controlExpressionResultStart!
-                                0 => controlExpressionDistance!
-                            }
-                        controlBranchTypeByAst![controlExpressionBranch] < 0
-                            or controlExpressionResultStart! > controlBranchRootStartByAst![controlExpressionBranch]
-                            or (controlExpressionResultStart! == controlBranchRootStartByAst![controlExpressionBranch] and controlExpressionDistance! < controlBranchDistanceByAst![controlExpressionBranch])
-                            -> if {
-                                controlExpressionResultType! => controlBranchTypeByAst![controlExpressionBranch]
-                                controlExpressionResultStart! => controlBranchRootStartByAst![controlExpressionBranch]
-                                controlExpressionDistance! => controlBranchDistanceByAst![controlExpressionBranch]
-                            }
-                    }
                 }
+                controlBranchTypeByAst![site.branch] < 0
+                    or site.start > controlBranchRootStartByAst![site.branch]
+                    or (site.start == controlBranchRootStartByAst![site.branch] and distance! < controlBranchDistanceByAst![site.branch])
+                    -> if {
+                        resultType! => controlBranchTypeByAst![site.branch]
+                        site.start => controlBranchRootStartByAst![site.branch]
+                        distance! => controlBranchDistanceByAst![site.branch]
+                    }
+            }
         }
         controlResults! -> each site {
             prepared.package.ranges[site.sourceModule] => controlResultRange
@@ -1723,7 +1734,6 @@ resolvePaths prepared: semanticContext.SemanticSnapshot, mutableOwners: ref [Int
             controlElseBranchByAst![controlResultGlobalAst] => controlElseBranch
             -1 => controlResultType!
             controlElseBranch < 0 -> if {
-                types -> typeIds.builtinTypeId(0) => controlUnitType
                 # A while statement and statement-only if return Unit. Keep
                 # value-producing bodies unresolved so the
                 # existing missing-else diagnostic rejects them.
@@ -2831,21 +2841,14 @@ resolvePaths prepared: semanticContext.SemanticSnapshot, mutableOwners: ref [Int
         resolveArithmeticExpressionTypes(arithmeticOperands, types, expressions, expressionIndexByAst) => arithmeticResultChanged
         mutableRebindChanged or arrayNumericChanged or contextualNumericChanged or unaryResultChanged or arithmeticResultChanged
             -> if { true => pathChanged! }
-        [Int; ~] => bindingValueType!
-        [Int; ~] => bindingValueDistance!
-        [UIntSize; ~] => bindingValueStart!
-        bindingValueType! -> reserve(prepared.package.symbols -> len)
-        bindingValueDistance! -> reserve(prepared.package.symbols -> len)
-        bindingValueStart! -> reserve(prepared.package.symbols -> len)
-        0 => bindingValueSeed!
-        bindingValueSeed! < (prepared.package.symbols -> len)
-            -> while {
-                bindingValueType! -> push(-1)
-                bindingValueDistance! -> push(1000000)
-                bindingValueStart! -> push(0)
-                bindingValueSeed! + 1 => bindingValueSeed!
-            }
-        sites! -> synchronizePathExpressionSites(prepared.package, expressions, controlBranchByAst!, bindingSymbolByAst!, nearestBindingAncestorByAst!, nearestBindingDistanceByAst!, bindingValues, nearestPathAncestorByAst!, nearestPathDistanceByAst!, pathBaseDistance!)
+        # Clear all previous candidates, even those no longer canonical or
+        # resolved. Newly appended sites still have the initial empty slots.
+        sites!.bindings -> each previous {
+            -1 => bindingValueType![previous.symbol]
+            1000000 => bindingValueDistance![previous.symbol]
+            0 => bindingValueStart![previous.symbol]
+        }
+        sites! -> synchronizePathExpressionSites(prepared.package, expressions, controlBranchByAst!, controlRootByAst!, controlDistanceByAst!, bindingSymbolByAst!, nearestBindingAncestorByAst!, nearestBindingDistanceByAst!, bindingValues, nearestPathAncestorByAst!, nearestPathDistanceByAst!, pathBaseDistance!)
         sites!.bindings -> each bindingSite {
             expressions[bindingSite.expression] => bindingCandidate
             bindingCandidate.status == 0 and bindingCandidate.typeId >= 0
@@ -3235,13 +3238,14 @@ resolvePaths prepared: semanticContext.SemanticSnapshot, mutableOwners: ref [Int
         resolveStructuralProductTypes(prepared, types, fields, expressions, expressionIndexByAst, productSources, productAsts, productIndex, contextualRecords) => productTypesChanged
         productTypesChanged -> if { true => pathChanged! }
         synchronizeFieldIndex(types, fields, firstFieldByOwnerType!, lastFieldByOwnerType!, nextFieldByField!, true)
-        # Fields and types are stable only inside this fixed point. Reselect
-        # the base on every round and discard all answers on the next pass.
+        # Recompute the base every round. A successful field chain is stable
+        # for the same receiver: resolved fields are appended in lookup order.
+        # Retry misses each pass, after any new fields have been indexed.
         memberPass! + 1 => memberPass!
         true => pathRoundChanged!
         pathRoundChanged! -> while {
             false => pathRoundChanged!
-            sites! -> synchronizePathExpressionSites(prepared.package, expressions, controlBranchByAst!, bindingSymbolByAst!, nearestBindingAncestorByAst!, nearestBindingDistanceByAst!, bindingValues, nearestPathAncestorByAst!, nearestPathDistanceByAst!, pathBaseDistance!)
+            sites! -> synchronizePathExpressionSites(prepared.package, expressions, controlBranchByAst!, controlRootByAst!, controlDistanceByAst!, bindingSymbolByAst!, nearestBindingAncestorByAst!, nearestBindingDistanceByAst!, bindingValues, nearestPathAncestorByAst!, nearestPathDistanceByAst!, pathBaseDistance!)
             sites!.bases -> each baseSite {
                 expressions[baseSite.expression] => pathCandidate
                 pathCandidate.status == 0 and pathCandidate.typeId >= 0 and pathCandidate.typeId < (types -> len)
@@ -3302,7 +3306,8 @@ resolvePaths prepared: semanticContext.SemanticSnapshot, mutableOwners: ref [Int
                             }
                             pathNode.kind == 36 -> if {
                                 pathSite.memberResult => memberType!
-                                pathSite.memberPass != memberPass! or pathSite.baseAst != baseExpression.astNode or pathSite.baseType != baseExpression.typeId
+                                pathSite.baseAst != baseExpression.astNode or pathSite.baseType != baseExpression.typeId
+                                    or (memberType! < 0 and pathSite.memberPass != memberPass!)
                                     -> if {
                                         prepared -> resolveMemberPath(types, fields, firstFieldByOwnerType!, nextFieldByField!, pathSource, pathRange, pathNode, baseExpression) => memberType!
                                         InferencePath {
