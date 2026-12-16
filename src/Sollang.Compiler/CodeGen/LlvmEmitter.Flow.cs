@@ -138,7 +138,14 @@ internal sealed partial class LlvmEmitter
                 {
                     throw new SollangException("emit must be the final argument-free value-flow target");
                 }
-                EmitStreamValue(current, _currentStreamContinuation);
+                // The callback's new value has no local owner. Keep it live
+                // through all stages, including filters which emit nothing.
+                if (i > 0 && expression.Targets[i - 1].Path is ["yield"]
+                    && _currentStreamContinuation is not RuntimeStreamConsumer
+                    && IsOwnedContainerRuntimeValue(current))
+                    EmitOwnedStreamResult(current, _currentStreamContinuation);
+                else
+                    EmitStreamValue(current, _currentStreamContinuation);
                 return new RuntimeFlowResult(Value: null, Binding: null, Ok: ok);
             }
 

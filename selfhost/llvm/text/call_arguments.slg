@@ -2108,10 +2108,12 @@ emitCompletedPatternBindingTransferMarks transferIndex: Int, context: ref emitte
             and moveEvent.bindingIr >= 0
             and moveEvent.memberIr < 0
             and moveEvent.bindingIr < (context.ir -> len)
-            and (context.ir[moveEvent.bindingIr].kind == 29
-            or (moveEvent.bindingIr -> namedBindingNeedsOwnershipFlag(state)))
             -> if {
-                "  store i1 false, ptr %v$(moveEvent.bindingIr -> valueNameId(state))_owned, align 1" -> println
+                moveEvent.bindingIr -> cleanupTransferBinding(context) => owner
+                context.ir[owner].kind == 29 or (owner -> namedBindingNeedsOwnershipFlag(state))
+                    -> if {
+                        "  store i1 false, ptr %v$(owner -> valueNameId(state))_owned, align 1" -> println
+                    }
             }
         # Aggregate cleanup already owns both complete and partial parameter
         # transfers at this boundary. Calls, enums and member stores use this

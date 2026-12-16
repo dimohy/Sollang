@@ -1916,6 +1916,38 @@ public isPrimaryStreamInputBinding binding: TypedIrNode, sourceRanges: ref [anal
         and binding.astNode == declaration.astNode and parameter.astNode == declaration.astNode
 }
 
+# A move in terminal each transfers the original mapped item's lifetime.
+# Follow the inlined parameters back through filters and taps, stopping at
+# any real local, borrowed input, projection or unrelated producer.
+public forwardedStreamOwner index: Int, nodes: ref [TypedIrNode; ~] -> Int {
+    index < 0 or index >= (nodes -> len) -> if { -1 -> return }
+    nodes[index] => terminal
+    terminal.kind != 17 or terminal.opcode != -227 or terminal.flags != 1
+        or terminal.parent < 0 or terminal.parent >= (nodes -> len)
+        -> if { -1 -> return }
+    nodes[terminal.parent] => scope
+    scope.kind != 19 or scope.opcode != -227 or scope.symbol != -5
+        -> if { -1 -> return }
+    terminal.operand0 => input!
+    0 => hops!
+    input! >= 0 and input! < (nodes -> len) and hops! < (nodes -> len)
+        -> while {
+            nodes[input!] => read
+            read.kind != 5 or read.opcode != -1 or read.operand0 < 0 or read.operand0 >= (nodes -> len)
+                -> if { -1 -> return }
+            nodes[read.operand0] => binding
+            binding.kind != 17 or binding.opcode != -227 or binding.operand0 < 0
+                or binding.operand0 >= (nodes -> len)
+                -> if { -1 -> return }
+            nodes[binding.operand0] => supplied
+            supplied.kind == 19 and supplied.opcode == -227 and supplied.symbol == -1
+                -> if { read.operand0 -> return }
+            binding.operand0 => input!
+            hops! + 1 => hops!
+        }
+    -1
+}
+
 public isBorrowedBlockInputBinding valueIr: Int, typed: ref [TypedIrNode; ~], sourceRanges: ref [analysis.SourceAnalysisRange; ~], declarations: ref [symbols.Symbol; ~] -> Bool {
     valueIr < 0 or valueIr >= (typed -> len) -> if { false -> return }
     typed[valueIr] => binding

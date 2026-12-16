@@ -2755,6 +2755,13 @@ semanticTypeOwns typeId: Int, context: ref emitterContext.EmitContext, state: re
         } else { false }
 }
 
+# Synchronous stages can use a forwarded item after the terminal returns.
+# Only a consuming transfer clears the original mapped result's flag.
+cleanupTransferBinding index: Int, context: ref emitterContext.EmitContext -> Int {
+    index -> typedIr.forwardedStreamOwner(context.ir) => owner
+    owner >= 0 -> if { owner } else { index }
+}
+
 # Runtime pattern liveness also tracks fixed backing with scalar elements,
 # even when semantic move analysis has no affine element event to report.
 namedBindingPathOwnershipFlags context: ref emitterContext.EmitContext -> [Bool; ~] {
@@ -2763,10 +2770,11 @@ namedBindingPathOwnershipFlags context: ref emitterContext.EmitContext -> [Bool;
     context.moves -> each transfer {
         transfer.bindingIr >= 0 and transfer.bindingIr < (context.ir -> len)
             and transfer.memberIr < 0 -> if {
-                context.ir[transfer.bindingIr] => binding
+                transfer.bindingIr -> cleanupTransferBinding(context) => owner
+                context.ir[owner] => binding
                 binding.kind == 17 and binding.flags != 1
                     and transfer.regionIr != binding.parent
-                    -> if { true => flags![transfer.bindingIr] }
+                    -> if { true => flags![owner] }
             }
     }
     flags!
