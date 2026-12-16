@@ -7052,7 +7052,8 @@ internal sealed partial class SemanticCompiler
             bindings,
             allowReadIntCall: true,
             mutableBindings,
-            function.Name);
+            function.Name,
+            primaryArgument: call.Source);
     }
 
     private void RejectBuiltInBlockResult(BlockFunctionCallStatement call, string target)
@@ -7669,7 +7670,8 @@ internal sealed partial class SemanticCompiler
             bindings,
             allowReadIntCall: true,
             mutableBindings,
-            target);
+            target,
+            primaryArgument: call.Source);
 
         var additionalBlockParameters = function.AdditionalBlockParameters ?? [];
         var additionalItemNames = call.AdditionalItemNames ?? [];
@@ -11755,7 +11757,8 @@ internal sealed partial class SemanticCompiler
                             mutableBindings,
                             path,
                             target.Line,
-                            target.Column);
+                            target.Column,
+                            primaryArgument: i == 0 ? expression.Source : null);
                         _resolvedGenericCalls[target] = function;
                         currentType = function.ReturnType;
                         continue;
@@ -11768,7 +11771,8 @@ internal sealed partial class SemanticCompiler
                             bindings,
                             allowReadIntCall,
                             mutableBindings,
-                            path);
+                            path,
+                            primaryArgument: i == 0 ? expression.Source : null);
                         _resolvedGenericCalls[target] = function;
                         currentType = function.ReturnType;
                         continue;
@@ -11783,7 +11787,8 @@ internal sealed partial class SemanticCompiler
                             bindings,
                             allowReadIntCall,
                             mutableBindings,
-                            path);
+                            path,
+                            primaryArgument: i == 0 ? expression.Source : null);
                         _resolvedGenericCalls[target] = function;
                         currentType = AsyncCallType(function);
                         continue;
@@ -11840,7 +11845,8 @@ internal sealed partial class SemanticCompiler
                             bindings,
                             allowReadIntCall,
                             mutableBindings,
-                            path);
+                            path,
+                            primaryArgument: i == 0 ? expression.Source : null);
                         _resolvedGenericCalls[target] = function;
                         currentType = function.ReturnType;
                         continue;
@@ -11858,7 +11864,8 @@ internal sealed partial class SemanticCompiler
                             bindings,
                             allowReadIntCall,
                             mutableBindings,
-                            path);
+                            path,
+                            primaryArgument: i == 0 ? expression.Source : null);
                         _resolvedGenericCalls[target] = function;
                         currentType = function.ReturnType;
                         continue;
@@ -11878,7 +11885,8 @@ internal sealed partial class SemanticCompiler
                             bindings,
                             allowReadIntCall,
                             mutableBindings,
-                            path);
+                            path,
+                            primaryArgument: i == 0 ? expression.Source : null);
                         _resolvedGenericCalls[target] = function;
                         currentType = function.ReturnType;
                         continue;
@@ -11929,7 +11937,8 @@ internal sealed partial class SemanticCompiler
                             bindings,
                             allowReadIntCall,
                             mutableBindings,
-                            path);
+                            path,
+                            primaryArgument: i == 0 ? expression.Source : null);
 
                         if (currentType != function.InputType)
                         {
@@ -13424,7 +13433,8 @@ internal sealed partial class SemanticCompiler
                     mutableBindings,
                     path,
                     expression.Line,
-                    expression.Column);
+                    expression.Column,
+                    primaryArgument: expression.Arguments[0]);
                 _resolvedGenericCalls[expression] = function;
                 return function.ReturnType;
             case BoundFunctionKind.RuntimeReadDirectory:
@@ -13597,7 +13607,8 @@ internal sealed partial class SemanticCompiler
                     bindings,
                     allowReadIntCall,
                     mutableBindings,
-                    path);
+                    path,
+                    primaryArgument: expression.Arguments[0]);
                 _resolvedGenericCalls[expression] = function;
                 return AsyncCallType(function);
             case BoundFunctionKind.RuntimeSocketListen:
@@ -13686,7 +13697,8 @@ internal sealed partial class SemanticCompiler
                     bindings,
                     allowReadIntCall,
                     mutableBindings,
-                    path);
+                    path,
+                    primaryArgument: expression.Arguments[0]);
                 _resolvedGenericCalls[expression] = function;
                 return function.ReturnType;
             case BoundFunctionKind.User:
@@ -13748,7 +13760,8 @@ internal sealed partial class SemanticCompiler
                         bindings,
                         allowReadIntCall,
                         mutableBindings,
-                        path);
+                        path,
+                        primaryArgument: new NameExpression(receiverName, expression.Line, expression.Column));
                     // Instance-method syntax is resolved from the receiver's
                     // static type rather than from its textual path. Preserve
                     // that semantic result for code generation and reachability
@@ -15264,7 +15277,8 @@ internal sealed partial class SemanticCompiler
             bindings,
             allowReadIntCall,
             mutableBindings,
-            path);
+            path,
+            primaryArgument: expression.Arguments[0]);
 
         if (function.IsLocal)
             _resolvedCaptureCalls[expression] = function;
@@ -15299,6 +15313,10 @@ internal sealed partial class SemanticCompiler
         }
     }
 
+    private bool IsArrayBorrow(BoundType type) =>
+        type is BoundType.IntSlice or BoundType.DynamicIntArray
+        || _types.IsSlice(type) || _types.IsDynamicArray(type);
+
     private void ValidateAdditionalFunctionArguments(
         BoundFunction function,
         IReadOnlyList<Expression> arguments,
@@ -15308,7 +15326,8 @@ internal sealed partial class SemanticCompiler
         IReadOnlySet<string>? mutableBindings,
         string path,
         int? callLine = null,
-        int? callColumn = null)
+        int? callColumn = null,
+        Expression? primaryArgument = null)
     {
         var parameters = function.AdditionalParameters ?? [];
         if (arguments.Count != parameters.Count)
@@ -15379,6 +15398,25 @@ internal sealed partial class SemanticCompiler
             {
                 EnsureReadonlyBorrowCallArgument(argument, path);
             }
+
+            if (!IsArrayBorrow(parameter.Type) || !TryGetBorrowPlace(argument, out var place))
+                continue;
+
+            // A mutable array and a view of the same storage cannot coexist
+            // for a call. Compare whole places, preserving disjoint fields.
+            var writable = parameter.Ownership == BoundFunctionInputOwnership.MutableBorrow;
+            bool Conflicts(Expression? other, BoundType type, BoundFunctionInputOwnership ownership) =>
+                other is not null && (writable || ownership == BoundFunctionInputOwnership.MutableBorrow)
+                && IsArrayBorrow(type) && TryGetBorrowPlace(other, out var prior)
+                && BorrowPlacesConflict(prior, place);
+
+            var overlap = function.InputType is { } inputType
+                && Conflicts(primaryArgument, inputType, function.InputOwnership);
+            for (var prior = 0; prior < index && !overlap; prior++)
+                overlap = Conflicts(arguments[prior], parameters[prior].Type, parameters[prior].Ownership);
+            if (overlap)
+                throw Error(argument.Line, argument.Column,
+                    "array arguments overlap a mutable borrow in the same call; use disjoint storage");
         }
     }
 
