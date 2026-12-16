@@ -432,7 +432,11 @@ internal sealed partial class LlvmEmitter
             outerScope,
             continueEdges,
             breakEdges,
-            captureContinuationEdge));
+            captureContinuationEdge,
+            // A downstream break or continue can abandon inlined stages.
+            // Only the producer's pre-iteration locals survive that edge.
+            StreamSourceCallerDepth: _currentStreamContinuation is null ? -1 : _streamProducerCallers.Count,
+            StreamSourceSurvivor: _currentStreamContinuation is null ? null : outerScope));
         try
         {
             if (emitBody is null)
@@ -1951,6 +1955,7 @@ internal sealed partial class LlvmEmitter
             // Arguments have now transferred ownership. An abandoned source
             // must preserve this caller scope, not its pre-argument snapshot.
             if (_loopContexts.TryPeek(out var sourceLoop)
+                && sourceLoop.StreamSourceSurvivor is null
                 && sourceLoop.StreamSourceCallerDepth == _streamProducerCallers.Count)
             {
                 _loopContexts.Pop();

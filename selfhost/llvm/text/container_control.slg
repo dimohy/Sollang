@@ -1906,6 +1906,19 @@ ownershipRegionContainsEdge regionIndex: Int, edgeNodeIndex: Int, context: ref e
     }
     contains!
 }
+# The producer and its continuation are siblings under the emission
+# scope. The input has finished evaluating before the continuation runs.
+completedStreamInput binding: typedIr.TypedIrNode, context: ref emitterContext.EmitContext -> Bool {
+    binding.kind != 17 or binding.opcode != -227 or binding.operand0 < 0 or binding.parent < 0
+        -> if { false -> return }
+    context.ir[binding.parent] => stage
+    stage.kind != 19 or stage.opcode != -227 or stage.parent < 0
+        -> if { false -> return }
+    context.ir[stage.parent] => emission
+    emission.kind == 19 and emission.opcode == -227 and emission.symbol == -5
+        and emission.operand0 == binding.operand0 and context.ir[binding.operand0].parent == stage.parent
+}
+
 bindingValueDominatesEdge valueIndex: Int, bindingRegion: Int, edgeNodeIndex: Int, emissionOrder: [Int], context: ref emitterContext.EmitContext, state: ref CoreEmitterState -> Bool {
     true => dominates!
     false => whenRegionExit!
@@ -1973,10 +1986,11 @@ emitCompletedParallelCallbackDrops expressionIndex: Int, context: ref emitterCon
 
 emitOwnedDrops request: OwnedDropRequest, emissionOrder: [Int], context: ref emitterContext.EmitContext, state: ref CoreEmitterState -> Unit uses Console, Process {
     context.pointerBitWidth / 8 => ownedPointerAlignment
-    context.ir[request.regionIndex] => dropRegion
+    request.edgeIndex / 10 => ownedDropEdgeNode
     UIntSize(0) => dropBeforeEnd!
     request.beforeAst >= 0 -> if {
-        context.nodes[context.ranges[dropRegion.sourceModule].astStart + request.beforeAst] => dropEdgeAst
+        context.ir[ownedDropEdgeNode].sourceModule => edgeModule
+        context.nodes[context.ranges[edgeModule].astStart + request.beforeAst] => dropEdgeAst
         dropEdgeAst.start + dropEdgeAst.length => dropBeforeEnd!
     }
     request.regionIndex => ownedDropOwner!
@@ -1984,7 +1998,6 @@ emitOwnedDrops request: OwnedDropRequest, emissionOrder: [Int], context: ref emi
         -> while {
             context.ir[ownedDropOwner!].parent => ownedDropOwner!
         }
-    request.edgeIndex / 10 => ownedDropEdgeNode
     request.transferredSymbol => ownedTransferredSymbol!
     -1 => ownedTransferredValue!
     ownedDropEdgeNode >= 0 and ownedDropEdgeNode < (context.ir -> len)
@@ -2076,11 +2089,15 @@ emitOwnedDrops request: OwnedDropRequest, emissionOrder: [Int], context: ref emi
             and (ownedDropIndex! -> patternBindingOwnsPayload(context, state))) => ownedDropIsPattern
         ownedDropCandidate.kind != 17 and not ownedDropIsPattern
             -> if { continue }
-        request.beforeAst >= 0 and (ownedDropCandidate -> sourceStart(context, state)) >= dropBeforeEnd!
-            -> if { continue }
-        ownedDropCandidate.kind == 17 and ownedDropCandidate.operand0 >= 0
-            and not (ownedDropCandidate.operand0 -> bindingValueDominatesEdge(request.regionIndex, ownedDropEdgeNode, emissionOrder, context, state))
-            -> if { continue }
+        not (ownedDropCandidate -> completedStreamInput(context))
+            -> if {
+                request.beforeAst >= 0 and ownedDropCandidate.sourceModule == context.ir[ownedDropEdgeNode].sourceModule
+                    and (ownedDropCandidate -> sourceStart(context, state)) >= dropBeforeEnd!
+                    -> if { continue }
+                ownedDropCandidate.kind == 17 and ownedDropCandidate.operand0 >= 0
+                    and not (ownedDropCandidate.operand0 -> bindingValueDominatesEdge(request.regionIndex, ownedDropEdgeNode, emissionOrder, context, state))
+                    -> if { continue }
+            }
         false => ownedDropMoved!
         ownedDropIndex! -> isUserBlockBorrowedRoleBinding(context)
             -> if { true => ownedDropMoved! }

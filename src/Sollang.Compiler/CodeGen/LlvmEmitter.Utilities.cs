@@ -151,6 +151,13 @@ internal sealed partial class LlvmEmitter
         RestoreLocals(invocation.CallerLocals);
         var callbackOuterLocals = CaptureLocals();
         _locals[invocation.ItemName] = value;
+        if (invocation.OwnsItem && _streamResultTransfers.TryGetValue(value, out var transferFlag))
+        {
+            // A forwarded item shares the original cleanup obligation. A
+            // consuming move clears the flag via RemoveLocal.
+            _borrowedOwnedLocals.Add(invocation.ItemName);
+            _borrowedOwnedTransferFlags[invocation.ItemName] = transferFlag;
+        }
         if (additionalValues.Count != invocation.AdditionalItems.Count)
         {
             throw new SollangException(
@@ -269,6 +276,33 @@ internal sealed partial class LlvmEmitter
         return result;
     }
 
+    // Stream stages execute synchronously. Forwarding a value retains its
+    // identity, whereas an independently constructed result gets a new owner.
+    private readonly Dictionary<RuntimeValue, string> _streamResultTransfers =
+        new(ReferenceEqualityComparer.Instance);
+
+    private void EmitOwnedStreamResult(RuntimeValue value, RuntimeStreamSink sink)
+    {
+        var retained = NextTemp("stream_result_owned");
+        EmitAlloca(retained, "i1", 1);
+        EmitStore("i1", "true", retained, 1);
+        var cleanup = new TerminatingOwnedCleanupObligation(
+            ++_nextOwnedCleanupBindingId, null, value, retained, null);
+        _terminatingOwnedCleanupObligations.Add(cleanup);
+        _streamResultTransfers.Add(value, retained);
+        try
+        {
+            EmitStreamValue(value, sink);
+            if (!_currentBlockTerminated)
+                DropTerminatingOwnedCleanupObligation(cleanup);
+        }
+        finally
+        {
+            _streamResultTransfers.Remove(value);
+            _terminatingOwnedCleanupObligations.Remove(cleanup);
+        }
+    }
+
     private void EmitStreamValue(RuntimeValue value, RuntimeStreamSink sink)
     {
         switch (sink)
@@ -363,7 +397,10 @@ internal sealed partial class LlvmEmitter
         try
         {
             RestoreLocals(stage.StateLocals);
-            _locals[stage.Function.InputName ?? "it"] = value;
+            var inputName = stage.Function.InputName ?? "it";
+            _locals[inputName] = value;
+            if (_streamResultTransfers.ContainsKey(value))
+                _borrowedOwnedLocals.Add(inputName);
             if (stage.Function.BlockInputType is not null)
             {
                 var additionalBlockParameters = stage.Function.AdditionalBlockParameters ?? [];

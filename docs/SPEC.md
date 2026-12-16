@@ -3793,7 +3793,11 @@ values
 
 The downstream `each` owns the mapped value for one iteration. Its `break` and
 `continue` control the original source loop, so mapping stops as soon as the
-consumer stops. A producer that emits directly from its first receiver has a
+consumer stops. A newly created owner moves through a chain of forwarding stages.
+A rejected item is released by the rejecting stage. When a consumer moves
+the item into a call, the callee takes over cleanup. Normal exit, early exit
+and a skipped iteration each release any owner still live in that iteration.
+A producer that emits directly from its first receiver has a
 single-iteration source scope. Its downstream `break` or `continue` leaves that
 source scope and does not target an enclosing loop in the caller. Abandoning
 that source scope releases producer-owned values while retaining caller values
