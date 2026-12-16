@@ -788,6 +788,9 @@ transfer borrowed storage. Allocate a new buffer when the result must own it.
 A fresh owner created by a mapper can pass through a filter and move
 into a consuming call in `each`. Let the pipeline release rejected items
 and values left live at `break` or `continue`.
+Check whether a producer reads the item after `emit`. For example, when
+`afterEach` still needs the item, use a readonly consumer or construct a
+separate owner before moving it. An intervening filter preserves this loan.
 
 Runtime `each` completes as `Unit`, including at a function or branch tail.
 Preserve its completed statement result when composing control flow; its array
