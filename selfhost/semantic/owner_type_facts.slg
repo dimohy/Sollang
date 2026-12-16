@@ -89,6 +89,7 @@ public capturePreparedWithRoots prepared: ref context.SemanticSnapshot, finalTyp
         symbol! + 1 => symbol!
     }
     [Bool; ~] => seenValues!
+    seenValues! -> reserve(range.astCount)
     0..<range.astCount -> each { seenValues! -> push(false) }
     finalTypes.expressions -> each value {
         value.sourceModule == sourceModule and value.status == 0
@@ -105,6 +106,10 @@ public capturePreparedWithRoots prepared: ref context.SemanticSnapshot, finalTyp
     recipes.status != 0 -> if { recipes.status -> failedEncoding -> return }
     prepared.package.sources[sourceModule] -> len => sourceLength
     [UInt64(6002245308478540870), 1, 7, UInt64(sourceLength), UInt64(recipes.words -> len), UInt64(bindings! -> len), UInt64(values! -> len); ~] => words!
+    UInt64(sourceLength) + UInt64(recipes.words -> len) + 7 => prefixLength
+    prefixLength + (UInt64(bindings! -> len) + UInt64(values! -> len)) * 2 => wordCount
+    wordCount > 2147483647 -> if { 1 -> failedEncoding -> return }
+    words! -> reserve(Int(wordCount))
     UIntSize(0) => sourceByte!
     sourceByte! < sourceLength -> while {
         words! -> push(UInt64(prepared.package.sources[sourceModule] -> byte(sourceByte!)))
@@ -174,6 +179,7 @@ public restoreWithDeclarations words: ref [UInt64; ~], package: ref analysis.Pac
     [Bool; ~] => seenSymbols!
     [Bool; ~] => seenValues!
     0..<range.symbolCount -> each { seenSymbols! -> push(false) }
+    seenValues! -> reserve(range.astCount)
     0..<range.astCount -> each { seenValues! -> push(false) }
     0 => index!
     index! < bindingCount -> while {
