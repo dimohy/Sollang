@@ -309,6 +309,19 @@ struct TraitNameLocation {
 struct LoweringDeclarations {
     variants: [NominalVariantLocation; ~]
     traits: [TraitNameLocation; ~]
+    firstNominalBySource: [Int; ~]
+    nextNominal: [Int; ~]
+    firstCompositeBySource: [Int; ~]
+    nextComposite: [Int; ~]
+}
+
+# Prepend from the end so each worker sees the original declaration order.
+# The first parameter and the result use different tie-breaking rules.
+linkAnnotation source: Int, ordinal: Int, heads: mut [Int; ~], links: mut [Int; ~] -> Unit {
+    source >= 0 and source < (heads -> len) -> if {
+        heads[source] => links[ordinal]
+        ordinal => heads[source]
+    }
 }
 
 indexLoweringDeclarations prepared: ref semanticContext.SemanticSnapshot -> LoweringDeclarations {
@@ -343,7 +356,38 @@ indexLoweringDeclarations prepared: ref semanticContext.SemanticSnapshot -> Lowe
         }
         sourceIndex! + 1 => sourceIndex!
     }
-    LoweringDeclarations { variants: variants!, traits: traits! }
+    [Int; ~] => nominalHeads!
+    [Int; ~] => compositeHeads!
+    [Int; ~] => nominalLinks!
+    [Int; ~] => compositeLinks!
+    nominalHeads! -> reserve(prepared.package.ranges -> len)
+    compositeHeads! -> reserve(prepared.package.ranges -> len)
+    prepared.package.ranges -> each {
+        nominalHeads! -> push(-1)
+        compositeHeads! -> push(-1)
+    }
+    nominalLinks! -> reserve(prepared.nominal -> len)
+    compositeLinks! -> reserve(prepared.composite -> len)
+    prepared.nominal -> each { nominalLinks! -> push(-1) }
+    prepared.composite -> each { compositeLinks! -> push(-1) }
+    Int(prepared.nominal -> len) - 1 => nominal!
+    nominal! >= 0 -> while {
+        prepared.nominal[nominal!].sourceModule -> linkAnnotation(nominal!, nominalHeads!, nominalLinks!)
+        nominal! - 1 => nominal!
+    }
+    Int(prepared.composite -> len) - 1 => composite!
+    composite! >= 0 -> while {
+        prepared.composite[composite!].sourceModule -> linkAnnotation(composite!, compositeHeads!, compositeLinks!)
+        composite! - 1 => composite!
+    }
+    LoweringDeclarations {
+        variants: variants!
+        traits: traits!
+        firstNominalBySource: nominalHeads!
+        nextNominal: nominalLinks!
+        firstCompositeBySource: compositeHeads!
+        nextComposite: compositeLinks!
+    }
 }
 
 # The last matching declaration determines local or imported dispatch.
