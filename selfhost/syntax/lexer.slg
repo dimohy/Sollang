@@ -31,6 +31,14 @@ lexText source: Text -> [syntax.SyntaxToken; ~] {
     [syntax.SyntaxToken; ~] => tokens!
     UIntSize(0) => position!
     source -> len => sourceLength
+    # Include trivia in the estimate. Bound speculative storage for a
+    # single large comment or literal before narrowing the byte count.
+    sourceLength / 3 => tokenHint
+    tokenHint > 32768 -> if {
+        tokens! -> reserve(32768)
+    } else {
+        tokens! -> reserve(Int(tokenHint))
+    }
     grammar.lexerLiteralTexts() => literalTexts
     grammar.lexerLiteralIndexes() => literalIndexes
     grammar.lexerRuleTokens() => ruleTokens

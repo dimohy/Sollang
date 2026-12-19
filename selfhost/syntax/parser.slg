@@ -438,7 +438,13 @@ public parseWithTables request: ParseRequest, tokens: ref [syntax.SyntaxToken; ~
     0..<wordCount -> each { failedRules! -> push(FailedRuleWord { flags: BitSet<64>() }) }
     validatedStrings! -> reserve(failureTokenCount)
     0..<failureTokenCount -> each token { validatedStrings! -> push(false) }
-    events! -> reserve(failureTokenCount)
+    # Successful parses record token events and nested rule pairs.
+    # Bound the extra headroom on very large or early-rejected inputs.
+    failureTokenCount <= 262144 -> if {
+        events! -> reserve(failureTokenCount * 6)
+    } else {
+        events! -> reserve(failureTokenCount)
+    }
 
     # Only whole files need repeated range/logical alternatives. Never
     # share state with another parse, including string interpolation.
@@ -803,6 +809,20 @@ public parseWithTables request: ParseRequest, tokens: ref [syntax.SyntaxToken; ~
                                 choiceDepth! > functionChoiceBarrier! -> if {
                                     choiceDepth! - 1 => choiceDepth!
                                     choices![choiceDepth!] => retry
+                                    # The failed call may itself be the first instruction of
+                                    # a required prefix. Cache only untouched callers above
+                                    # the retry point. Each call occupies two program words.
+                                    callDepth! => prefixDepth!
+                                    pc! => prefixPc!
+                                    prefixDepth! > retry.callDepth
+                                        and calls![prefixDepth!].startToken == tokenIndex!
+                                        and tables.offsets[calls![prefixDepth!].rule] == prefixPc!
+                                        -> while {
+                                            calls![prefixDepth!] => prefix
+                                            failedRules! -> markFailed(tokenIndex! * failureRuleCount + prefix.rule)
+                                            prefix.returnPc - 2 => prefixPc!
+                                            prefixDepth! - 1 => prefixDepth!
+                                        }
                                     retry.targetPc => pc!
                                     retry.tokenIndex => tokenIndex!
                                     retry.callDepth => callDepth!

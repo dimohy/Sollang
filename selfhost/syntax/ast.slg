@@ -128,10 +128,9 @@ struct LowerRequest {
 # No source text is copied.  Synthetic nodes retain token/span indexes into the
 # original source and only the small flat AST arena grows.
 expandStreamPipelines tokens: [syntax.SyntaxToken; ~], nodes: move [AstNode; ~] -> [AstNode; ~] {
-    [AstNode; ~] => expanded!
-    nodes -> each node {
-        expanded! -> push(node)
-    }
+    # The caller transfers the arena. Appended stages use indexes, so
+    # growing the same buffer leaves every original reference valid.
+    nodes => expanded!
     0 => pipelineIndex!
     expanded! -> len => originalNodeCount
     pipelineIndex! < originalNodeCount -> while {
@@ -661,6 +660,8 @@ public lowerPreparedRule source: Text, startRule: Int, tokens: ref [syntax.Synta
         startRule: startRule
     } -> cst.buildPreparedRule(tokens, events) => green
     [AstNode; ~] => ast!
+    # Most syntax nodes span several tokens. Synthetic nodes can still grow the arena.
+    ast! -> reserve((tokens -> len) / 2)
     [Int; ~] => cstToAst!
     cstToAst! -> reserve(green -> len)
     [PostfixPart; ~] => postfixParts!
