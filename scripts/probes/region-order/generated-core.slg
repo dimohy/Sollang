@@ -52,6 +52,15 @@ emitRegionOrderState regionIndex: Int, emissionOrder: [Int], regionEventKinds: r
 struct RegionStatementProjection {
     firstChildren: [Int; ~]
     nextSiblings: [Int; ~]
+    firstMembers: [Int; ~]
+    nextMembers: [Int; ~]
+}
+
+struct RegionCandidate {
+    nodeIndex: Int
+    previousRoot: Int
+    immediate: Bool
+    emit: Bool
 }
 
 struct UserBlockStatementOrder {
@@ -141,12 +150,35 @@ regionValueScheduleIndex valueIndex: Int, regionIndex: Int, context: ref EmitCon
     ancestor! == regionIndex -> if { dependency! } else { valueIndex }
 }
 
+nearestRegion ancestor: Int, requested: Int, context: ref EmitContext -> Int {
+    ancestor => current!
+    current! >= 0 -> while {
+        context.ir[current!] => owner
+        current! == requested or owner.kind == 19 or owner.kind == 20
+            -> if { current! -> return }
+        owner.parent => current!
+    }
+    -1
+}
+
+candidateRegion index: Int, requested: Int, context: ref EmitContext -> Int {
+    context.ir[index] => node
+    node.parent -> nearestRegion(requested, context) => scope
+    scope < 0 and node.kind == 17 and node.operand0 >= 0
+        -> if { context.ir[node.operand0].parent -> nearestRegion(requested, context) -> return }
+    scope
+}
+
 prepareRegionStatementProjection localStart: Int, localEnd: Int, context: ref EmitContext -> RegionStatementProjection {
     [Int; ~] => firstChildren!
     [Int; ~] => lastChildren!
     [Int; ~] => nextSiblings!
+    [Int; ~] => firstMembers!
+    [Int; ~] => nextMembers!
     localEnd - localStart => count
     nextSiblings! -> reserve(count)
+    firstMembers! -> reserve(count)
+    nextMembers! -> reserve(count)
     # The parent table also has a slot for the function itself.
     firstChildren! -> reserve(count + 1)
     lastChildren! -> reserve(count + 1)
@@ -157,6 +189,8 @@ prepareRegionStatementProjection localStart: Int, localEnd: Int, context: ref Em
         firstChildren! -> push(-1)
         lastChildren! -> push(-1)
         nextSiblings! -> push(-1)
+        firstMembers! -> push(-1)
+        nextMembers! -> push(-1)
         index! + 1 => index!
     }
     localStart => child!
@@ -173,8 +207,20 @@ prepareRegionStatementProjection localStart: Int, localEnd: Int, context: ref Em
             }
         child! + 1 => child!
     }
+    # Walking backwards and prepending keeps the original IR order even
+    # when siblings and their operands are interleaved in the function.
+    localEnd => member!
+    member! > localStart -> while {
+        member! - 1 => member!
+        member! -> candidateRegion(-1, context) => scope
+        scope >= localStart and scope < localEnd -> if {
+            firstMembers![scope - localStart] => nextMembers![member! - localStart]
+            member! => firstMembers![scope - localStart]
+        }
+    }
     RegionStatementProjection {
-        firstChildren: firstChildren!, nextSiblings: nextSiblings!
+        firstChildren: firstChildren!, nextSiblings: nextSiblings!,
+        firstMembers: firstMembers!, nextMembers: nextMembers!
     }
 }
 
@@ -242,7 +288,7 @@ regionStatementConsumes laterIndex: Int, earlierIndex: Int, context: ref EmitCon
     false
 }
 
-projectRegionStatement candidateIndex: Int, regionIndex: Int, localStart: Int, localEnd: Int, bindingViaOperand: Bool, known: mut [Bool; ~], roots: mut [Int; ~], previousKnown: mut [Bool; ~], previousRoots: mut [Int; ~], projection: ref RegionStatementProjection, context: ref EmitContext, state: ref CoreEmitterState -> Unit {
+projectRegionStatement candidateIndex: Int, regionIndex: Int, localStart: Int, localEnd: Int, previousKnown: mut [Bool; ~], previousRoots: mut [Int; ~], projection: ref RegionStatementProjection, context: ref EmitContext, state: ref CoreEmitterState -> Int {
     regionIndex => scope!
     candidateIndex => child!
     context.ir[candidateIndex].parent => ancestor!
@@ -256,17 +302,16 @@ projectRegionStatement candidateIndex: Int, regionIndex: Int, localStart: Int, l
         }
     candidateIndex => root!
     context.ir[candidateIndex].parent => rootParent!
-    bindingViaOperand -> if {
-        context.ir[candidateIndex].operand0 => root!
-        context.ir[root!].parent => rootParent!
-    }
+    context.ir[candidateIndex] => candidate
+    candidate.kind == 17 and candidate.operand0 >= 0 and (candidate.parent -> nearestRegion(regionIndex, context)) < 0
+        -> if {
+            context.ir[candidateIndex].operand0 => root!
+            context.ir[root!].parent => rootParent!
+        }
     rootParent! >= 0 and rootParent! != scope! -> while {
         rootParent! => root!
         context.ir[rootParent!].parent => rootParent!
     }
-    candidateIndex - localStart => candidateSlot
-    root! => roots[candidateSlot]
-    true => known[candidateSlot]
     root! - localStart => rootSlot
     not previousKnown[rootSlot] -> if {
         -1 => previousRoot!
@@ -287,6 +332,7 @@ projectRegionStatement candidateIndex: Int, regionIndex: Int, localStart: Int, l
         previousRoot! => previousRoots[rootSlot]
         true => previousKnown[rootSlot]
     }
+    previousRoots[rootSlot]
 }
 
 regionPreviousStatementPending rootIndex: Int, localStart: Int, scheduled: ref [Bool; ~], projection: ref RegionStatementProjection, context: ref EmitContext -> Bool {
@@ -316,6 +362,186 @@ regionPreviousStatementPending rootIndex: Int, localStart: Int, scheduled: ref [
         }
     }
     false
+}
+
+regionCandidateReady candidate: RegionCandidate, regionTaskNode: Int, regionLocalStart: Int, regionLocalEnd: Int, localScheduled: ref [Bool; ~], statementProjection: ref RegionStatementProjection, context: ref EmitContext, state: ref CoreEmitterState -> Bool uses Process {
+    candidate.nodeIndex => localCandidateIndex
+    context.ir[localCandidateIndex] => localCandidate
+    candidate.previousRoot => localPreviousRoot
+    true => localReady!
+    # A role's body still waits for its current header state.
+    # Its source does not acquire that dynamic edge.
+    localCandidateIndex => eachChild!
+    localCandidate.parent => eachAncestor!
+    eachAncestor! >= regionLocalStart
+        and eachAncestor! < regionLocalEnd
+        and eachAncestor! != regionTaskNode
+        -> while {
+            context.ir[eachAncestor!] => eachOwner
+            eachOwner.kind == 6 and (eachOwner.opcode -> isDirectIterationOpcode)
+                and eachChild! != eachOwner.operand0
+                and not localScheduled[eachAncestor! - regionLocalStart]
+                -> if { false => localReady! }
+            eachAncestor! => eachChild!
+            eachOwner.parent => eachAncestor!
+        }
+    localPreviousRoot >= 0
+        and (localPreviousRoot -> regionPreviousStatementPending(regionLocalStart, localScheduled, statementProjection, context))
+        -> if { false => localReady! }
+    localCandidate.kind != 20 and localCandidate.operand0 >= 0 and (localCandidate.kind != 5 or context.ir[localCandidate.operand0].flags % 2 == 0)
+        and not (localCandidateIndex -> scopeOwnsInputDependency(context))
+        -> if {
+            context.ir[localCandidate.operand0].parent => localOperandAncestor!
+            false => localOperandBelongs!
+            localOperandAncestor! >= 0 and not localOperandBelongs!
+                -> while {
+                    localOperandAncestor! == regionTaskNode -> if { true => localOperandBelongs! } else { context.ir[localOperandAncestor!].parent => localOperandAncestor! }
+                }
+            localOperandBelongs!
+                and (localCandidate.operand0 -> localSchedulePending(regionLocalStart, regionLocalEnd, localScheduled))
+                -> if { false => localReady! }
+        }
+    # A field or index assignment can point at a transparent
+    # value wrapper while its emitter reads the wrapper's
+    # canonical child. Region-local scheduling must wait for
+    # that child just like the function and entry schedulers;
+    # otherwise a control-producing take can leave the store
+    # before the binary SSA value used by the store.
+    (localCandidate.kind == 24 or localCandidate.kind == 25)
+        and localCandidate.operand0 >= regionLocalStart
+        and localCandidate.operand0 < regionLocalEnd
+        -> if {
+            localCandidate.operand0 -> aggregateValueIndex(context, state) -> regionValueScheduleIndex(regionTaskNode, context) => localAssignmentValue
+            localAssignmentValue >= regionLocalStart
+                and localAssignmentValue < regionLocalEnd
+                and not localScheduled[localAssignmentValue - regionLocalStart]
+                -> if { false => localReady! }
+            regionLocalStart => localAssignmentChildSearch!
+            localAssignmentChildSearch! < regionLocalEnd and localReady!
+                -> while {
+                    context.ir[localAssignmentChildSearch!].parent == localCandidate.operand0
+                        and ((localAssignmentChildSearch! -> regionValueScheduleIndex(regionTaskNode, context)) -> localSchedulePending(regionLocalStart, regionLocalEnd, localScheduled))
+                        -> if { false => localReady! }
+                    localAssignmentChildSearch! + 1 => localAssignmentChildSearch!
+                }
+        }
+    localCandidate.kind != 6 and localCandidate.kind != 18 and localCandidate.kind != 20 and not (localCandidate -> isUserBlockScope) and localCandidate.operand1 >= 0
+        -> if {
+            context.ir[localCandidate.operand1].parent => localSecondAncestor!
+            false => localSecondBelongs!
+            localSecondAncestor! >= 0 and not localSecondBelongs!
+                -> while {
+                    localSecondAncestor! == regionTaskNode -> if { true => localSecondBelongs! } else { context.ir[localSecondAncestor!].parent => localSecondAncestor! }
+                }
+            localSecondBelongs!
+                and (localCandidate.operand1 -> localSchedulePending(regionLocalStart, regionLocalEnd, localScheduled))
+                -> if { false => localReady! }
+        }
+    localCandidate.kind == 6 and localCandidate.opcode != -207 and not (localCandidate.opcode -> isDirectIterationOpcode) and localCandidate.opcode != -209 and localCandidate.operand1 >= 0
+        -> if {
+            localCandidate.operand1 -> aggregateValueIndex(context, state) -> regionValueScheduleIndex(regionTaskNode, context) => localAdditionalArgument
+            localAdditionalArgument >= regionLocalStart and localAdditionalArgument < regionLocalEnd
+                -> if {
+                    context.ir[localAdditionalArgument].parent => localAdditionalAncestor!
+                    false => localAdditionalBelongs!
+                    localAdditionalAncestor! >= 0 and not localAdditionalBelongs!
+                        -> while {
+                            localAdditionalAncestor! == regionTaskNode -> if { true => localAdditionalBelongs! } else { context.ir[localAdditionalAncestor!].parent => localAdditionalAncestor! }
+                        }
+                    localAdditionalBelongs! and not localScheduled[localAdditionalArgument - regionLocalStart]
+                        -> if { false => localReady! }
+                }
+        }
+    localCandidate.kind == 6 and localCandidate.parent >= regionLocalStart and localCandidate.parent < regionLocalEnd and context.ir[localCandidate.parent].kind == 37
+        -> if {
+            context.ir[localCandidate.parent].operand0 => localBranchArm!
+            -1 => localPreviousBranchArm!
+            localBranchArm! >= regionLocalStart and localBranchArm! < regionLocalEnd and localBranchArm! != localCandidateIndex
+                -> while {
+                    localBranchArm! => localPreviousBranchArm!
+                    context.ir[localBranchArm!].nextOperand => localBranchArm!
+                }
+            localBranchArm! == localCandidateIndex
+                and (localPreviousBranchArm! -> localSchedulePending(regionLocalStart, regionLocalEnd, localScheduled))
+                -> if { false => localReady! }
+        }
+    # Resolved intrinsics consume the same
+    # linked argument chain as ordinary
+    # calls and therefore share its value
+    # readiness requirement.
+    (localCandidate.kind == 9 or localCandidate.kind == 6)
+        and localCandidate.operand0 >= 0
+        and localCandidate.opcode != -207
+        and not (localCandidate.opcode -> isDirectIterationOpcode)
+        and localCandidate.opcode != -209
+        -> if {
+            localCandidate.operand0 => localCallArgument!
+            localCallArgument! >= regionLocalStart and localCallArgument! < regionLocalEnd and context.ir[localCallArgument!].parent == localCandidateIndex
+                -> while {
+                    not localScheduled[localCallArgument! - regionLocalStart]
+                        -> if { false => localReady! }
+                    localCallArgument! -> aggregateValueIndex(context, state) -> regionValueScheduleIndex(regionTaskNode, context) => localCallArgumentValue
+                    localCallArgumentValue >= regionLocalStart
+                        and localCallArgumentValue < regionLocalEnd
+                        and not localScheduled[localCallArgumentValue - regionLocalStart]
+                        -> if { false => localReady! }
+                    context.ir[localCallArgument!].nextOperand => localCallArgument!
+                }
+        }
+    localCandidate.kind == 9 and localCandidate.opcode == -203 and localCandidate.operand1 >= 0 and context.ir[localCandidate.operand1].nextOperand >= 0
+        -> if {
+            context.ir[localCandidate.operand1].nextOperand => localSliceLength
+            context.ir[localSliceLength].parent => localSliceLengthAncestor!
+            false => localSliceLengthBelongs!
+            localSliceLengthAncestor! >= 0 and not localSliceLengthBelongs!
+                -> while {
+                    localSliceLengthAncestor! == regionTaskNode -> if { true => localSliceLengthBelongs! } else { context.ir[localSliceLengthAncestor!].parent => localSliceLengthAncestor! }
+                }
+            localSliceLengthBelongs!
+                and (localSliceLength -> localSchedulePending(regionLocalStart, regionLocalEnd, localScheduled))
+                -> if { false => localReady! }
+        }
+    localCandidate.kind == 9 and (localCandidate.opcode == -204 or localCandidate.opcode == -213) and localCandidate.operand1 >= 0
+        -> if {
+            localCandidate.operand1 -> aggregateValueIndex(context, state) -> regionValueScheduleIndex(regionTaskNode, context) => localPushValue
+            localPushValue >= 0 and localPushValue != localCandidate.operand1
+                -> if {
+                    context.ir[localPushValue].parent => localPushValueAncestor!
+                    false => localPushValueBelongs!
+                    localPushValueAncestor! >= 0 and not localPushValueBelongs!
+                        -> while {
+                            localPushValueAncestor! == regionTaskNode -> if { true => localPushValueBelongs! } else { context.ir[localPushValueAncestor!].parent => localPushValueAncestor! }
+                        }
+                    localPushValueBelongs!
+                        and (localPushValue -> localSchedulePending(regionLocalStart, regionLocalEnd, localScheduled))
+                        -> if { false => localReady! }
+                }
+        }
+    localCandidate.kind == 26 and localCandidate.operand0 >= 0
+        -> if {
+            localCandidate.operand0 -> aggregateValueIndex(context, state) -> regionValueScheduleIndex(regionTaskNode, context) => localEnumPayloadValue
+            localEnumPayloadValue >= regionLocalStart and localEnumPayloadValue < regionLocalEnd and not localScheduled[localEnumPayloadValue - regionLocalStart]
+                -> if { false => localReady! }
+        }
+    localCandidate.kind == 12 or localCandidate.kind == 14 or localCandidate.kind == 16 or localCandidate.kind == 35
+        -> if {
+            localCandidate.operand0 => localAggregateOperand!
+            localAggregateOperand! >= 0 -> while {
+                localAggregateOperand! -> aggregateValueIndex(context, state) -> regionValueScheduleIndex(regionTaskNode, context) => localAggregateValue
+                localAggregateValue -> localSchedulePending(regionLocalStart, regionLocalEnd, localScheduled)
+                    -> if { false => localReady! }
+                context.ir[localAggregateOperand!].nextOperand => localAggregateOperand!
+            }
+        }
+    localCandidate.kind == 37 -> if {
+        localCandidate.operand0 => localBranchArmDependency!
+        localBranchArmDependency! >= 0 -> while {
+            localBranchArmDependency! >= regionLocalStart and localBranchArmDependency! < regionLocalEnd and not localScheduled[localBranchArmDependency! - regionLocalStart]
+                -> if { false => localReady! }
+            context.ir[localBranchArmDependency!].nextOperand => localBranchArmDependency!
+        }
+    }
+    localReady!
 }
 
 emitRegion regionIndex: Int, emissionOrder: [Int], context: ref EmitContext, state: ref CoreEmitterState -> Unit uses Console, Process {
@@ -351,20 +577,13 @@ emitRegionState regionIndex: Int, emissionOrder: [Int], context: ref EmitContext
     # nested region. Reset task-specific readiness before each traversal.
     regionLocalStart -> prepareRegionStatementProjection(regionLocalEnd, context) => statementProjection
     regionLocalEnd - regionLocalStart => regionSize
-    [Bool; ~] => statementKnown!
-    [Int; ~] => statementRoots!
     [Bool; ~] => previousKnown!
     [Int; ~] => previousRoots!
-    statementKnown! -> reserve(regionSize)
-    statementRoots! -> reserve(regionSize)
     previousKnown! -> reserve(regionSize)
     previousRoots! -> reserve(regionSize)
+    [RegionCandidate; ~] => candidates!
     [Bool; ~] => localScheduled!
-    [Bool; ~] => localIfConditionKnown!
-    [Bool; ~] => localIfConditions!
     localScheduled! -> reserve(regionSize)
-    localIfConditionKnown! -> reserve(regionSize)
-    localIfConditions! -> reserve(regionSize)
     ifActive! -> reserve(regionSize)
     ifThenReachesMerge! -> reserve(regionSize)
     loopActive! -> reserve(regionSize)
@@ -374,10 +593,6 @@ emitRegionState regionIndex: Int, emissionOrder: [Int], context: ref EmitContext
         ifThenReachesMerge! -> push(false)
         loopActive! -> push(false)
         localScheduled! -> push(false)
-        localIfConditionKnown! -> push(false)
-        localIfConditions! -> push(false)
-        statementKnown! -> push(false)
-        statementRoots! -> push(-1)
         previousKnown! -> push(false)
         previousRoots! -> push(-1)
         regionStateIndex! + 1 => regionStateIndex!
@@ -413,299 +628,90 @@ emitRegionState regionIndex: Int, emissionOrder: [Int], context: ref EmitContext
             localScheduleInit! < regionLocalEnd -> while {
                 localScheduleInit! - regionLocalStart => slot
                 false => localScheduled![slot]
-                false => localIfConditionKnown![slot]
-                false => statementKnown![slot]
                 false => previousKnown![slot]
                 localScheduleInit! + 1 => localScheduleInit!
             }
-            [Int; ~] => localOrder!
-            true => localProgress!
-            localProgress! -> while {
-                false => localProgress!
-                regionLocalStart => localCandidateIndex!
-                localCandidateIndex! < regionLocalEnd -> while {
-                    not localScheduled![localCandidateIndex! - regionLocalStart]
-                        -> if {
-                            context.ir[localCandidateIndex!] => localCandidate
-                            localCandidate.parent => localAncestor!
-                            false => belongsToLocalRegion!
-                            false => belongsToNestedRegion!
-                            false => bindingBelongsViaOperand!
-                            localAncestor! >= 0 and not belongsToLocalRegion! and not belongsToNestedRegion!
-                                -> while {
-                                    localAncestor! == regionTaskNode -> if { true => belongsToLocalRegion! } else {
-                                        context.ir[localAncestor!].kind == 19 or context.ir[localAncestor!].kind == 20
-                                            -> if { true => belongsToNestedRegion! } else { context.ir[localAncestor!].parent => localAncestor! }
-                                    }
-                                }
-                            localCandidate.kind == 17 and localCandidate.operand0 >= 0 and not belongsToLocalRegion! and not belongsToNestedRegion!
-                                -> if {
-                                    context.ir[localCandidate.operand0].parent => bindingOperandAncestor!
-                                    bindingOperandAncestor! >= 0 and not belongsToLocalRegion! and not belongsToNestedRegion!
-                                        -> while {
-                                            bindingOperandAncestor! == regionTaskNode -> if {
-                                                true => belongsToLocalRegion!
-                                                true => bindingBelongsViaOperand!
-                                            } else {
-                                                context.ir[bindingOperandAncestor!].kind == 19 or context.ir[bindingOperandAncestor!].kind == 20
-                                                    -> if { true => belongsToNestedRegion! } else { context.ir[bindingOperandAncestor!].parent => bindingOperandAncestor! }
-                                            }
-                                        }
-                                }
-                            # Parallel evaluates its source before entering the callback.
-                            # A callback region rooted at the call owns only its body.
-                            belongsToLocalRegion! and context.ir[regionTaskNode].kind == 6
-                                and (context.ir[regionTaskNode].opcode == -207 or context.ir[regionTaskNode].opcode == -209)
-                                and context.ir[regionTaskNode].operand0 >= 0
-                                -> if {
-                                    context.ir[regionTaskNode].operand0 => parallelSourceRoot
-                                    NodeAncestorRequest { nodeIndex: localCandidateIndex!, ownerIndex: parallelSourceRoot } -> irDescendsFrom(context, state) => belongsToParallelSource
-                                    localCandidateIndex! == parallelSourceRoot or belongsToParallelSource
-                                        -> if {
-                                            false => belongsToLocalRegion!
-                                            true => localScheduled![localCandidateIndex! - regionLocalStart]
-                                            true => localProgress!
-                                        }
-                                }
-                            belongsToLocalRegion!
-                                and (localCandidateIndex! -> parallelCallbackOwner(context)) != regionCallbackOwner!
-                                -> if {
-                                    false => belongsToLocalRegion!
-                                    true => belongsToNestedRegion!
-                                }
-                            belongsToLocalRegion! -> if {
-                                false => localIfCondition!
-                                # Condition ownership depends only on frozen IR and this
-                                # region task. Readiness revisits reuse that decision;
-                                # dynamic operand readiness still runs on every pass.
-                                localIfConditionKnown![localCandidateIndex! - regionLocalStart]
-                                    -> if {
-                                        localIfConditions![localCandidateIndex! - regionLocalStart] => localIfCondition!
-                                    } else {
-                                        0 => localIfCursor!
-                                        localIfCursor! < (localLogicalIfRoots! -> len)
-                                            -> while {
-                                                localLogicalIfRoots![localIfCursor!] => localIfRootIndex
-                                                NodeAncestorRequest { nodeIndex: localCandidateIndex!, ownerIndex: localIfRootIndex } -> irDescendsFrom(context, state) => localIfDescends
-                                                localCandidateIndex! == localIfRootIndex or localIfDescends
-                                                    -> if { true => localIfCondition! }
-                                                localIfCursor! + 1 => localIfCursor!
-                                            }
-                                        localIfCondition! => localIfConditions![localCandidateIndex! - regionLocalStart]
-                                        true => localIfConditionKnown![localCandidateIndex! - regionLocalStart]
-                                    }
-                                false => localInsideLogicalValue!
-                                localCandidate.parent => localLogicalAncestor!
-                                localLogicalAncestor! >= 0 and localLogicalAncestor! != regionTaskNode and not localInsideLogicalValue!
-                                    -> while {
-                                        context.ir[localLogicalAncestor!] => localLogicalAncestorNode
-                                        localLogicalAncestorNode.kind == 8 and (localLogicalAncestorNode.opcode == -24 or localLogicalAncestorNode.opcode == -25)
-                                            -> if {
-                                                true => localInsideLogicalValue!
-                                            } else {
-                                                localLogicalAncestorNode.parent => localLogicalAncestor!
-                                            }
-                                    }
-                                localIfCondition! -> if {
-                                    true => localScheduled![localCandidateIndex! - regionLocalStart]
-                                    true => localProgress!
-                                }
-                                not localIfCondition! and localCandidate.kind == 19 and not (localCandidate -> isUserBlockScope)
-                                    -> if {
-                                        true => localScheduled![localCandidateIndex! - regionLocalStart]
-                                        true => localProgress!
-                                    }
-                                not localIfCondition! and (localCandidate.kind != 19 or (localCandidate -> isUserBlockScope))
-                                    -> if {
-                                        true => localReady!
-                                        not statementKnown![localCandidateIndex! - regionLocalStart]
-                                            -> if {
-                                                localCandidateIndex! -> projectRegionStatement(regionTaskNode, regionLocalStart, regionLocalEnd, bindingBelongsViaOperand!, statementKnown!, statementRoots!, previousKnown!, previousRoots!, statementProjection, context, state)
-                                            }
-                                        statementRoots![localCandidateIndex! - regionLocalStart] => localStatementRoot
-                                        previousRoots![localStatementRoot - regionLocalStart] => localPreviousRoot
-                                        # A role's body still waits for its current header state.
-                                        # Its source does not acquire that dynamic edge.
-                                        localCandidateIndex! => eachChild!
-                                        localCandidate.parent => eachAncestor!
-                                        eachAncestor! >= regionLocalStart
-                                            and eachAncestor! < regionLocalEnd
-                                            and eachAncestor! != regionTaskNode
-                                            -> while {
-                                                context.ir[eachAncestor!] => eachOwner
-                                                eachOwner.kind == 6 and (eachOwner.opcode -> isDirectIterationOpcode)
-                                                    and eachChild! != eachOwner.operand0
-                                                    and not localScheduled![eachAncestor! - regionLocalStart]
-                                                    -> if { false => localReady! }
-                                                eachAncestor! => eachChild!
-                                                eachOwner.parent => eachAncestor!
-                                            }
-                                        localPreviousRoot >= 0
-                                            and (localPreviousRoot -> regionPreviousStatementPending(regionLocalStart, localScheduled!, statementProjection, context))
-                                            -> if { false => localReady! }
-                                        localCandidate.kind != 20 and localCandidate.operand0 >= 0 and (localCandidate.kind != 5 or context.ir[localCandidate.operand0].flags % 2 == 0)
-                                            and not (localCandidateIndex! -> scopeOwnsInputDependency(context))
-                                            -> if {
-                                                context.ir[localCandidate.operand0].parent => localOperandAncestor!
-                                                false => localOperandBelongs!
-                                                localOperandAncestor! >= 0 and not localOperandBelongs!
-                                                    -> while {
-                                                        localOperandAncestor! == regionTaskNode -> if { true => localOperandBelongs! } else { context.ir[localOperandAncestor!].parent => localOperandAncestor! }
-                                                    }
-                                                localOperandBelongs!
-                                                    and (localCandidate.operand0 -> localSchedulePending(regionLocalStart, regionLocalEnd, localScheduled!))
-                                                    -> if { false => localReady! }
-                                            }
-                                        # A field or index assignment can point at a transparent
-                                        # value wrapper while its emitter reads the wrapper's
-                                        # canonical child. Region-local scheduling must wait for
-                                        # that child just like the function and entry schedulers;
-                                        # otherwise a control-producing take can leave the store
-                                        # before the binary SSA value used by the store.
-                                        (localCandidate.kind == 24 or localCandidate.kind == 25)
-                                            and localCandidate.operand0 >= regionLocalStart
-                                            and localCandidate.operand0 < regionLocalEnd
-                                            -> if {
-                                                localCandidate.operand0 -> aggregateValueIndex(context, state) -> regionValueScheduleIndex(regionTaskNode, context) => localAssignmentValue
-                                                localAssignmentValue >= regionLocalStart
-                                                    and localAssignmentValue < regionLocalEnd
-                                                    and not localScheduled![localAssignmentValue - regionLocalStart]
-                                                    -> if { false => localReady! }
-                                                regionLocalStart => localAssignmentChildSearch!
-                                                localAssignmentChildSearch! < regionLocalEnd and localReady!
-                                                    -> while {
-                                                        context.ir[localAssignmentChildSearch!].parent == localCandidate.operand0
-                                                            and ((localAssignmentChildSearch! -> regionValueScheduleIndex(regionTaskNode, context)) -> localSchedulePending(regionLocalStart, regionLocalEnd, localScheduled!))
-                                                            -> if { false => localReady! }
-                                                        localAssignmentChildSearch! + 1 => localAssignmentChildSearch!
-                                                    }
-                                            }
-                                        localCandidate.kind != 6 and localCandidate.kind != 18 and localCandidate.kind != 20 and not (localCandidate -> isUserBlockScope) and localCandidate.operand1 >= 0
-                                            -> if {
-                                                context.ir[localCandidate.operand1].parent => localSecondAncestor!
-                                                false => localSecondBelongs!
-                                                localSecondAncestor! >= 0 and not localSecondBelongs!
-                                                    -> while {
-                                                        localSecondAncestor! == regionTaskNode -> if { true => localSecondBelongs! } else { context.ir[localSecondAncestor!].parent => localSecondAncestor! }
-                                                    }
-                                                localSecondBelongs!
-                                                    and (localCandidate.operand1 -> localSchedulePending(regionLocalStart, regionLocalEnd, localScheduled!))
-                                                    -> if { false => localReady! }
-                                            }
-                                        localCandidate.kind == 6 and localCandidate.opcode != -207 and not (localCandidate.opcode -> isDirectIterationOpcode) and localCandidate.opcode != -209 and localCandidate.operand1 >= 0
-                                            -> if {
-                                                localCandidate.operand1 -> aggregateValueIndex(context, state) -> regionValueScheduleIndex(regionTaskNode, context) => localAdditionalArgument
-                                                localAdditionalArgument >= regionLocalStart and localAdditionalArgument < regionLocalEnd
-                                                    -> if {
-                                                        context.ir[localAdditionalArgument].parent => localAdditionalAncestor!
-                                                        false => localAdditionalBelongs!
-                                                        localAdditionalAncestor! >= 0 and not localAdditionalBelongs!
-                                                            -> while {
-                                                                localAdditionalAncestor! == regionTaskNode -> if { true => localAdditionalBelongs! } else { context.ir[localAdditionalAncestor!].parent => localAdditionalAncestor! }
-                                                            }
-                                                        localAdditionalBelongs! and not localScheduled![localAdditionalArgument - regionLocalStart]
-                                                            -> if { false => localReady! }
-                                                    }
-                                            }
-                                        localCandidate.kind == 6 and localCandidate.parent >= regionLocalStart and localCandidate.parent < regionLocalEnd and context.ir[localCandidate.parent].kind == 37
-                                            -> if {
-                                                context.ir[localCandidate.parent].operand0 => localBranchArm!
-                                                -1 => localPreviousBranchArm!
-                                                localBranchArm! >= regionLocalStart and localBranchArm! < regionLocalEnd and localBranchArm! != localCandidateIndex!
-                                                    -> while {
-                                                        localBranchArm! => localPreviousBranchArm!
-                                                        context.ir[localBranchArm!].nextOperand => localBranchArm!
-                                                    }
-                                                localBranchArm! == localCandidateIndex!
-                                                    and (localPreviousBranchArm! -> localSchedulePending(regionLocalStart, regionLocalEnd, localScheduled!))
-                                                    -> if { false => localReady! }
-                                            }
-                                        # Resolved intrinsics consume the same
-                                        # linked argument chain as ordinary
-                                        # calls and therefore share its value
-                                        # readiness requirement.
-                                        (localCandidate.kind == 9 or localCandidate.kind == 6)
-                                            and localCandidate.operand0 >= 0
-                                            and localCandidate.opcode != -207
-                                            and not (localCandidate.opcode -> isDirectIterationOpcode)
-                                            and localCandidate.opcode != -209
-                                            -> if {
-                                                localCandidate.operand0 => localCallArgument!
-                                                localCallArgument! >= regionLocalStart and localCallArgument! < regionLocalEnd and context.ir[localCallArgument!].parent == localCandidateIndex!
-                                                    -> while {
-                                                        not localScheduled![localCallArgument! - regionLocalStart]
-                                                            -> if { false => localReady! }
-                                                        localCallArgument! -> aggregateValueIndex(context, state) -> regionValueScheduleIndex(regionTaskNode, context) => localCallArgumentValue
-                                                        localCallArgumentValue >= regionLocalStart
-                                                            and localCallArgumentValue < regionLocalEnd
-                                                            and not localScheduled![localCallArgumentValue - regionLocalStart]
-                                                            -> if { false => localReady! }
-                                                        context.ir[localCallArgument!].nextOperand => localCallArgument!
-                                                    }
-                                            }
-                                        localCandidate.kind == 9 and localCandidate.opcode == -203 and localCandidate.operand1 >= 0 and context.ir[localCandidate.operand1].nextOperand >= 0
-                                            -> if {
-                                                context.ir[localCandidate.operand1].nextOperand => localSliceLength
-                                                context.ir[localSliceLength].parent => localSliceLengthAncestor!
-                                                false => localSliceLengthBelongs!
-                                                localSliceLengthAncestor! >= 0 and not localSliceLengthBelongs!
-                                                    -> while {
-                                                        localSliceLengthAncestor! == regionTaskNode -> if { true => localSliceLengthBelongs! } else { context.ir[localSliceLengthAncestor!].parent => localSliceLengthAncestor! }
-                                                    }
-                                                localSliceLengthBelongs!
-                                                    and (localSliceLength -> localSchedulePending(regionLocalStart, regionLocalEnd, localScheduled!))
-                                                    -> if { false => localReady! }
-                                            }
-                                        localCandidate.kind == 9 and (localCandidate.opcode == -204 or localCandidate.opcode == -213) and localCandidate.operand1 >= 0
-                                            -> if {
-                                                localCandidate.operand1 -> aggregateValueIndex(context, state) -> regionValueScheduleIndex(regionTaskNode, context) => localPushValue
-                                                localPushValue >= 0 and localPushValue != localCandidate.operand1
-                                                    -> if {
-                                                        context.ir[localPushValue].parent => localPushValueAncestor!
-                                                        false => localPushValueBelongs!
-                                                        localPushValueAncestor! >= 0 and not localPushValueBelongs!
-                                                            -> while {
-                                                                localPushValueAncestor! == regionTaskNode -> if { true => localPushValueBelongs! } else { context.ir[localPushValueAncestor!].parent => localPushValueAncestor! }
-                                                            }
-                                                        localPushValueBelongs!
-                                                            and (localPushValue -> localSchedulePending(regionLocalStart, regionLocalEnd, localScheduled!))
-                                                            -> if { false => localReady! }
-                                                    }
-                                            }
-                                        localCandidate.kind == 26 and localCandidate.operand0 >= 0
-                                            -> if {
-                                                localCandidate.operand0 -> aggregateValueIndex(context, state) -> regionValueScheduleIndex(regionTaskNode, context) => localEnumPayloadValue
-                                                localEnumPayloadValue >= regionLocalStart and localEnumPayloadValue < regionLocalEnd and not localScheduled![localEnumPayloadValue - regionLocalStart]
-                                                    -> if { false => localReady! }
-                                            }
-                                        localCandidate.kind == 12 or localCandidate.kind == 14 or localCandidate.kind == 16 or localCandidate.kind == 35
-                                            -> if {
-                                                localCandidate.operand0 => localAggregateOperand!
-                                                localAggregateOperand! >= 0 -> while {
-                                                    localAggregateOperand! -> aggregateValueIndex(context, state) -> regionValueScheduleIndex(regionTaskNode, context) => localAggregateValue
-                                                    localAggregateValue -> localSchedulePending(regionLocalStart, regionLocalEnd, localScheduled!)
-                                                        -> if { false => localReady! }
-                                                    context.ir[localAggregateOperand!].nextOperand => localAggregateOperand!
-                                                }
-                                            }
-                                        localCandidate.kind == 37 -> if {
-                                            localCandidate.operand0 => localBranchArmDependency!
-                                            localBranchArmDependency! >= 0 -> while {
-                                                localBranchArmDependency! >= regionLocalStart and localBranchArmDependency! < regionLocalEnd and not localScheduled![localBranchArmDependency! - regionLocalStart]
-                                                    -> if { false => localReady! }
-                                                context.ir[localBranchArmDependency!].nextOperand => localBranchArmDependency!
-                                            }
-                                        }
-                                        localReady! -> if {
-                                            not localInsideLogicalValue! -> if { localOrder! -> push(localCandidateIndex!) }
-                                            true => localScheduled![localCandidateIndex! - regionLocalStart]
-                                            true => localProgress!
-                                        }
-                                    }
-                            }
+            # Membership and the preceding statement are frozen. Readiness
+            # changes as operands finish, including within the same pass.
+            regionTaskNode >= regionLocalStart and regionTaskNode < regionLocalEnd
+                and (regionTask.kind == 19 or regionTask.kind == 20) => indexedRegion
+            indexedRegion -> if {
+                statementProjection.firstMembers[regionTaskNode - regionLocalStart]
+            } else { regionLocalStart } => candidateIndex!
+            0 => candidateCount!
+            candidateIndex! >= regionLocalStart and candidateIndex! < regionLocalEnd
+                -> while {
+                    candidateIndex! => index
+                    indexedRegion -> if {
+                        statementProjection.nextMembers[index - regionLocalStart] => candidateIndex!
+                    } else {
+                        index + 1 => candidateIndex!
+                        (index -> candidateRegion(regionTaskNode, context)) != regionTaskNode
+                            -> if { continue }
+                    }
+                    context.ir[index] => node
+                    false => immediate!
+                    # The parallel source runs before the callback. It counts as
+                    # scheduled at its original position but emits no body event.
+                    regionTask.kind == 6 and (regionTask.opcode == -207 or regionTask.opcode == -209)
+                        and regionTask.operand0 >= 0 -> if {
+                            regionTask.operand0 => source
+                            index == source or (NodeAncestorRequest { nodeIndex: index, ownerIndex: source } -> irDescendsFrom(context, state))
+                                -> if { true => immediate! }
                         }
-                    localCandidateIndex! + 1 => localCandidateIndex!
+                    not immediate! and (index -> parallelCallbackOwner(context)) != regionCallbackOwner!
+                        -> if { continue }
+                    node.kind == 19 and not (node -> isUserBlockScope)
+                        -> if { true => immediate! }
+                    0 => rootCursor!
+                    not immediate! and rootCursor! < (localLogicalIfRoots! -> len)
+                        -> while {
+                            localLogicalIfRoots![rootCursor!] => root
+                            index == root or (NodeAncestorRequest { nodeIndex: index, ownerIndex: root } -> irDescendsFrom(context, state))
+                                -> if { true => immediate! }
+                            rootCursor! + 1 => rootCursor!
+                        }
+                    -1 => previous!
+                    not immediate! => emit!
+                    not immediate! -> if {
+                        index -> projectRegionStatement(regionTaskNode, regionLocalStart, regionLocalEnd,
+                        previousKnown!, previousRoots!, statementProjection, context, state) => previous!
+                        node.parent => logicalAncestor!
+                        logicalAncestor! >= 0 and logicalAncestor! != regionTaskNode and emit!
+                            -> while {
+                                context.ir[logicalAncestor!] => owner
+                                owner.kind == 8 and (owner.opcode == -24 or owner.opcode == -25)
+                                    -> if { false => emit! }
+                                owner.parent => logicalAncestor!
+                            }
+                    }
+                    RegionCandidate { nodeIndex: index, previousRoot: previous!, immediate: immediate!, emit: emit! } => candidate
+                    candidateCount! < (candidates! -> len) -> if {
+                        candidate => candidates![candidateCount!]
+                    } else { candidates! -> push(candidate) }
+                    candidateCount! + 1 => candidateCount!
                 }
+            [Int; ~] => localOrder!
+            # Compact in place. A waiting node never moves in front of an
+            # earlier waiting node or overwrites an entry still to be read.
+            candidateCount! > 0 -> while {
+                0 => pendingCount!
+                0 => cursor!
+                cursor! < candidateCount! -> while {
+                    candidates![cursor!] => candidate
+                    candidate.immediate or (candidate -> regionCandidateReady(regionTaskNode, regionLocalStart, regionLocalEnd,
+                    localScheduled!, statementProjection, context, state))
+                        -> if {
+                            candidate.emit -> if { localOrder! -> push(candidate.nodeIndex) }
+                            true => localScheduled![candidate.nodeIndex - regionLocalStart]
+                        } else {
+                            pendingCount! != cursor! -> if { candidate => candidates![pendingCount!] }
+                            pendingCount! + 1 => pendingCount!
+                        }
+                    cursor! + 1 => cursor!
+                }
+                pendingCount! == candidateCount! -> if { break }
+                pendingCount! => candidateCount!
             }
             localOrder! -> len => localReverseIndex!
             localReverseIndex! > 0 -> while {

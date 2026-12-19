@@ -61,7 +61,7 @@ emitRegionOrderState regionIndex: Int, emissionOrder: [Int], regionEventKinds: r
 }
 
 '''
-    for name in ("RegionStatementProjection", "UserBlockStatementOrder"):
+    for name in ("RegionStatementProjection", "RegionCandidate", "UserBlockStatementOrder"):
         record = re.search(r"^struct " + name + r" \{.*?^\}", control, re.M | re.S)
         if record is None:
             raise ValueError("REGION_FIXTURE_RECORD_MISSING: " + name)
@@ -77,11 +77,13 @@ emitRegionOrderState regionIndex: Int, emissionOrder: [Int], regionEventKinds: r
                        (paths[4], "parallelCallbackOwner"),
                        (paths[2], "sourceStart"), (paths[0], "localSchedulePending"),
                        (paths[0], "regionValueScheduleIndex"),
+                       (paths[0], "nearestRegion"), (paths[0], "candidateRegion"),
                        (paths[0], "prepareRegionStatementProjection"),
                        (paths[0], "userBlockStatementOrder"), (paths[0], "regionStatementPrecedes"),
                        (paths[0], "regionStatementConsumes"),
                        (paths[0], "projectRegionStatement"),
                        (paths[0], "regionPreviousStatementPending"),
+                       (paths[0], "regionCandidateReady"),
                        (paths[0], "emitRegion"), (paths[0], "emitRegionState")]:
         body += function(path, name) + "\n\n"
     return (body.rstrip() + "\n").encode("utf-8"), paths
