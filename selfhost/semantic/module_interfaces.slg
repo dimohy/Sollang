@@ -239,10 +239,14 @@ mappedSourceIdentity source: file.SourceText -> UInt64 {
 }
 
 public hashWords words: [UInt64; ~] -> UInt64 {
+    words -> hashWordRange(0, words -> len)
+}
+
+hashWordRange words: ref [UInt64; ~], start: Int, length: Int -> UInt64 {
     UInt64(7809847782465536322) => hash!
     0 => index!
-    index! < (words -> len) -> while {
-        hash! -> mix(words[index!]) => hash!
+    index! < length -> while {
+        hash! -> mix(words[start + index!]) => hash!
         index! + 1 => index!
     }
     hash!
@@ -351,55 +355,70 @@ appendHeaderWords package: ref analysis.PackageAnalysis, sourceIndex: Int, symbo
 # The key contains namespace bytes and the named/structural declaration scope.
 # Source, symbol, AST and token ordinals are lookup coordinates only.
 public declarationIdentityAnalyzed package: ref analysis.PackageAnalysis, identities: ref [modules.ModuleIdentity; ~], sourceIndex: Int, symbolIndex: Int -> DeclarationIdentity {
+    [Int; ~] => scopes!
+    [UInt64; ~] => words!
+    package -> appendDeclarationIdentity(identities, sourceIndex, symbolIndex, scopes!, words!) => status
+    DeclarationIdentity { words: words!, status: status }
+}
+
+# Validate the full path before appending any words. Batch callers reuse the
+# scope stack and write each identity directly into its final range.
+appendDeclarationIdentity package: ref analysis.PackageAnalysis, identities: ref [modules.ModuleIdentity; ~], sourceIndex: Int, symbolIndex: Int, scopes: mut [Int; ~], words: mut [UInt64; ~] -> Int {
     sourceIndex < 0 or sourceIndex >= (package.ranges -> len) or sourceIndex >= (identities -> len)
-        -> if { DeclarationIdentity { words: [UInt64; ~], status: 1 } -> return }
+        -> if { 1 -> return }
     identities[sourceIndex].sourceIndex != sourceIndex
-        -> if { DeclarationIdentity { words: [UInt64; ~], status: 1 } -> return }
+        -> if { 1 -> return }
     package.ranges[sourceIndex] => range
     symbolIndex < 0 or symbolIndex >= range.symbolCount
-        -> if { DeclarationIdentity { words: [UInt64; ~], status: 1 } -> return }
-    [Int; ~] => scopes!
+        -> if { 1 -> return }
+    0 => depth!
     symbolIndex => scope!
     scope! >= 0 -> while {
-        scope! >= range.symbolCount or (scopes! -> len) >= range.symbolCount
-            -> if { DeclarationIdentity { words: [UInt64; ~], status: 1 } -> return }
-        scopes! -> push(scope!)
-        package.symbols[range.symbolStart + scope!].parent => scope!
+        scope! >= range.symbolCount or depth! >= range.symbolCount
+            -> if { 1 -> return }
+        package.symbols[range.symbolStart + scope!] => current
+        current.nameToken < -1 or current.nameToken >= range.tokenCount
+            -> if { 1 -> return }
+        depth! < (scopes -> len) -> if {
+            scope! => scopes[depth!]
+        } else {
+            scopes -> push(scope!)
+        }
+        depth! + 1 => depth!
+        current.parent => scope!
     }
-    scope! != -1 -> if { DeclarationIdentity { words: [UInt64; ~], status: 1 } -> return }
-    [UInt64; ~] => words!
-    package -> appendNamespaceWords(identities[sourceIndex], words!)
-    words! -> push(UInt64(scopes! -> len))
-    (scopes! -> len) - 1 => scopeOrdinal!
-    scopeOrdinal! >= 0 -> while {
-        scopes![scopeOrdinal!] => currentIndex
+    scope! != -1 -> if { 1 -> return }
+    package -> appendNamespaceWords(identities[sourceIndex], words)
+    words -> push(UInt64(depth!))
+    depth! > 0 -> while {
+        depth! - 1 => depth!
+        scopes[depth!] => currentIndex
         package.symbols[range.symbolStart + currentIndex] => symbol
-        symbol.nameToken < -1 or symbol.nameToken >= range.tokenCount
-            -> if { DeclarationIdentity { words: [UInt64; ~], status: 1 } -> return }
-        words! -> push(UInt64(symbol.kind))
-        symbol.nameToken >= 0 and symbol.nameToken < range.tokenCount
+        words -> push(UInt64(symbol.kind))
+        symbol.nameToken >= 0
             -> if {
                 package.tokens[range.tokenStart + symbol.nameToken] => name
-                words! -> push(1)
-                words! -> push(UInt64(name.span.length))
+                words -> push(1)
+                words -> push(UInt64(name.span.length))
                 UIntSize(0) => byteIndex!
                 byteIndex! < name.span.length -> while {
-                    words! -> push(UInt64(package.sources[sourceIndex] -> byte(name.span.start + byteIndex!)))
+                    words -> push(UInt64(package.sources[sourceIndex] -> byte(name.span.start + byteIndex!)))
                     byteIndex! + 1 => byteIndex!
                 }
-            } else { words! -> push(0) }
-        words! -> len => headerLengthIndex
-        words! -> push(0)
+            } else { words -> push(0) }
+        words -> len => headerLengthIndex
+        words -> push(0)
         symbol.kind == 6 or symbol.kind == 7 or symbol.kind == 31 or symbol.nameToken < 0
-            -> if { package -> appendHeaderWords(sourceIndex, currentIndex, words!) }
-        UInt64((words! -> len) - headerLengthIndex - 1) => words![headerLengthIndex]
-        scopeOrdinal! - 1 => scopeOrdinal!
+            -> if { package -> appendHeaderWords(sourceIndex, currentIndex, words) }
+        UInt64((words -> len) - headerLengthIndex - 1) => words[headerLengthIndex]
     }
-    DeclarationIdentity { words: words!, status: 0 }
+    0
 }
 
 public declarationIdentitiesAnalyzed package: ref analysis.PackageAnalysis, identities: ref [modules.ModuleIdentity; ~] -> DeclarationIdentityIndex {
+    [Int; ~] => scopes!
     [Int; ~] => keyIndexBySymbol!
+    keyIndexBySymbol! -> reserve(package.symbols -> len)
     package.symbols -> each { keyIndexBySymbol! -> push(-1) }
     [Int; ~] => sourceModules!
     [Int; ~] => symbols!
@@ -416,17 +435,18 @@ public declarationIdentitiesAnalyzed package: ref analysis.PackageAnalysis, iden
             kind == 3 or kind == 4 or kind == 5 or kind == 6 or kind == 7
                 or kind == 28 or kind == 31 or kind == 32 or kind == 35
                 -> if {
-                    package -> declarationIdentityAnalyzed(identities, sourceIndex!, symbolIndex!) => key
-                    key.status != 0 -> if {
-                        DeclarationIdentityIndex { keyIndexBySymbol: [Int; ~], sourceModules: [Int; ~], symbols: [Int; ~], starts: [Int; ~], lengths: [Int; ~], hashes: [UInt64; ~], words: [UInt64; ~], status: key.status } -> return
+                    words! -> len => start
+                    package -> appendDeclarationIdentity(identities, sourceIndex!, symbolIndex!, scopes!, words!) => status
+                    status != 0 -> if {
+                        DeclarationIdentityIndex { keyIndexBySymbol: [Int; ~], sourceModules: [Int; ~], symbols: [Int; ~], starts: [Int; ~], lengths: [Int; ~], hashes: [UInt64; ~], words: [UInt64; ~], status: status } -> return
                     }
                     sourceModules! -> len => keyIndexBySymbol![range.symbolStart + symbolIndex!]
                     sourceModules! -> push(sourceIndex!)
                     symbols! -> push(symbolIndex!)
-                    starts! -> push(words! -> len)
-                    lengths! -> push(key.words -> len)
-                    hashes! -> push(key.words -> hashWords)
-                    key.words -> each word { words! -> push(word) }
+                    Int(words! -> len) - start => length
+                    starts! -> push(start)
+                    lengths! -> push(length)
+                    hashes! -> push(words! -> hashWordRange(start, length))
                 }
             symbolIndex! + 1 => symbolIndex!
         }
@@ -447,15 +467,10 @@ public findDeclarationIdentityRange index: ref DeclarationIdentityIndex, words: 
     start < 0 or length <= 0 or start > (words -> len)
         -> if { result! -> return }
     length > (words -> len) - start -> if { result! -> return }
-    UInt64(7809847782465536322) => hash!
-    0 => hashIndex!
-    hashIndex! < length -> while {
-        hash! -> mix(words[start + hashIndex!]) => hash!
-        hashIndex! + 1 => hashIndex!
-    }
+    words -> hashWordRange(start, length) => hash
     0 => candidate!
     candidate! < (index.sourceModules -> len) -> while {
-        index.hashes[candidate!] == hash! and index.lengths[candidate!] == length => matches!
+        index.hashes[candidate!] == hash and index.lengths[candidate!] == length => matches!
         0 => wordIndex!
         matches! and wordIndex! < length
             -> while {
