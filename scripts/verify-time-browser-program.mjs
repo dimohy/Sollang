@@ -57,7 +57,7 @@ function reallocate(rawPointer, rawLength) {
   return replacement;
 }
 
-const { instance } = await WebAssembly.instantiate(module, {
+const instance = new WebAssembly.Instance(module, {
   env: {
     sollang_browser_alloc: allocate,
     sollang_browser_realloc: reallocate,
