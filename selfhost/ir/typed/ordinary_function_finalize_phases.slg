@@ -1551,6 +1551,64 @@ finalizeOrdinaryControls nodes: mut [TypedIrNode; ~], astToIr: mut [Int; ~], sou
     nodes -> bindImplicitWhenSubjects(prepared, sourceIndex, functionIr, expressionIrStart)
 }
 
+# Bucket storage is proportional to this function, not the number of
+# symbols in the source. Compare the exact symbol even for sentinel values.
+bindingDefinitionBucket symbol: Int, count: Int -> Int {
+    symbol >= 0 -> if { symbol % count } else { 0 }
+}
+
+linkBindingReads nodes: mut [TypedIrNode; ~], syntaxNodes: ref [ast.AstNode; ~], astStart: Int, first: Int, end: Int -> Unit {
+    end - first => count
+    count <= 0 -> if { return }
+    [Int; ~] => latest!
+    [Int; ~] => previous!
+    latest! -> reserve(count)
+    previous! -> reserve(count)
+    0..<count -> each { latest! -> push(-1) }
+    first..<end -> each index {
+        nodes[index] => definition
+        (definition.kind == 17 or definition.kind == 29) and definition.astNode >= 0
+            -> if {
+                definition.symbol -> bindingDefinitionBucket(count) => bucket
+                previous! -> push(latest![bucket])
+                index => latest![bucket]
+            } else { previous! -> push(-1) }
+    }
+    # The old ascending scan retained its last eligible definition. Source
+    # position determines visibility even for a definition later in the IR.
+    first..<end -> each index {
+        nodes[index] => read!
+        read!.kind == 5 and read!.astNode >= 0 -> if {
+            read!.symbol -> bindingDefinitionBucket(count) => bucket
+            latest![bucket] => candidate!
+            candidate! >= 0 -> while {
+                nodes[candidate!] => definition
+                definition.symbol == read!.symbol and candidate! != read!.parent
+                    and definition.operand0 != index
+                    and syntaxNodes[astStart + definition.astNode].start <= syntaxNodes[astStart + read!.astNode].start
+                    -> if {
+                        candidate! => read!.operand0
+                        read! => nodes[index]
+                        break
+                    }
+                previous![candidate! - first] => candidate!
+            }
+        }
+    }
+}
+
+# Keep IR order. Assignments can redirect the current operand through
+# several controls. Only the candidate indices are independent of rewrites.
+indexBindingFlowControls nodes: ref [TypedIrNode; ~], first: Int, end: Int -> [Int; ~] {
+    [Int; ~] => controls!
+    first..<end -> each index {
+        nodes[index] => bindingFlowControlCandidate
+        bindingFlowControlCandidate.kind == 27 or bindingFlowControlCandidate.kind == 34
+            -> if { controls! -> push(index) }
+    }
+    controls!
+}
+
 finalizeOrdinaryBindings nodes: mut [TypedIrNode; ~], astToIr: mut [Int; ~], resolvedNames: ref [resolution.ResolvedName; ~], prepared: ref semanticContext.SemanticSnapshot, frozenRecursiveSemanticTypes: ref [typeIds.SemanticType; ~], recursiveTypeFlags: ref [Int; ~], sourceIndex: Int, functionSymbolIndex: Int, functionIr: Int, expressionIrStart: Int, resultRootAst: Int, returnIr: Int, functionResultOrigin: Int, functionResultModule: Int, functionResultSymbol: Int, functionResultTypeId: Int -> Unit {
     prepared.package.ranges[sourceIndex] => sourceRange
     prepared.package.sources[sourceIndex] -> len => sourceLength
@@ -1667,6 +1725,7 @@ finalizeOrdinaryBindings nodes: mut [TypedIrNode; ~], astToIr: mut [Int; ~], res
         nestedRegionIndex! + 1 => nestedRegionIndex!
     }
 
+    nodes -> indexBindingFlowControls(expressionIrStart, expressionIrEnd) => flowControls
     expressionIrStart => bindingControlResultIndex!
     bindingControlResultIndex! < expressionIrEnd
         -> while {
@@ -1676,18 +1735,13 @@ finalizeOrdinaryBindings nodes: mut [TypedIrNode; ~], astToIr: mut [Int; ~], res
                 and bindingControlResult!.operand0 >= expressionIrStart
                 and bindingControlResult!.operand0 < expressionIrEnd
                 -> if {
-                    expressionIrStart => bindingFlowControlSearch!
-                    bindingFlowControlSearch! < expressionIrEnd -> while {
-                        nodes[bindingFlowControlSearch!] => bindingFlowControlCandidate
-                        (bindingFlowControlCandidate.kind == 27 or bindingFlowControlCandidate.kind == 34)
-                            and (bindingFlowControlCandidate.parent == bindingControlResultIndex!
+                    flowControls -> each control {
+                        nodes[control] => bindingFlowControlCandidate
+                        bindingFlowControlCandidate.parent == bindingControlResultIndex!
                             or (bindingFlowControlCandidate.operand0 == bindingControlResult!.operand0
                             and (bindingFlowControlCandidate.parent == bindingControlResult!.operand0
-                            or nodes[bindingControlResult!.operand0].nextOperand == bindingFlowControlSearch!)))
-                            -> if {
-                                bindingFlowControlSearch! => bindingFlowControlResult!
-                            }
-                        bindingFlowControlSearch! + 1 => bindingFlowControlSearch!
+                            or nodes[bindingControlResult!.operand0].nextOperand == control))
+                            -> if { control => bindingFlowControlResult! }
                     }
                 }
             bindingFlowControlResult! >= 0 -> if {
@@ -1768,18 +1822,10 @@ finalizeOrdinaryBindings nodes: mut [TypedIrNode; ~], astToIr: mut [Int; ~], res
                 and assignmentControlResult!.operand0 >= expressionIrStart
                 and assignmentControlResult!.operand0 < expressionIrEnd
                 -> if {
-                    expressionIrStart => assignmentFlowControlSearch!
-                    assignmentFlowControlSearch! < expressionIrEnd
-                        -> while {
-                            nodes[assignmentFlowControlSearch!] => assignmentFlowControlCandidate
-                            (assignmentFlowControlCandidate.kind == 27
-                                or assignmentFlowControlCandidate.kind == 34)
-                                and assignmentFlowControlCandidate.operand0 == assignmentControlResult!.operand0
-                                -> if {
-                                    assignmentFlowControlSearch! => assignmentControlResult!.operand0
-                                }
-                            assignmentFlowControlSearch! + 1 => assignmentFlowControlSearch!
-                        }
+                    flowControls -> each control {
+                        nodes[control].operand0 == assignmentControlResult!.operand0
+                            -> if { control => assignmentControlResult!.operand0 }
+                    }
                     assignmentControlResult! => nodes[assignmentControlResultIndex!]
                 }
             (assignmentControlResult!.kind == 24 or assignmentControlResult!.kind == 25)
@@ -1806,7 +1852,6 @@ finalizeOrdinaryBindings nodes: mut [TypedIrNode; ~], astToIr: mut [Int; ~], res
             assignmentControlResultIndex! + 1 => assignmentControlResultIndex!
         }
 
-    expressionIrStart => bindingNameIrIndex!
     # A result-producing role owns both the call and its result
     # binding on the same AST node. Equal-AST siblings are not
     # connected by the ordinary child-operand pass.
@@ -1826,22 +1871,7 @@ finalizeOrdinaryBindings nodes: mut [TypedIrNode; ~], astToIr: mut [Int; ~], res
         roleBindingIndex! + 1 => roleBindingIndex!
     }
 
-    expressionIrStart => bindingNameIrIndex!
-    bindingNameIrIndex! < expressionIrEnd -> while {
-        nodes[bindingNameIrIndex!] => bindingName!
-        bindingName!.kind == 5 -> if {
-            expressionIrStart => bindingDefinitionSearch!
-            bindingDefinitionSearch! < expressionIrEnd -> while {
-                (nodes[bindingDefinitionSearch!].kind == 17 or nodes[bindingDefinitionSearch!].kind == 29) and nodes[bindingDefinitionSearch!].symbol == bindingName!.symbol and nodes[bindingDefinitionSearch!].astNode >= 0 and bindingName!.astNode >= 0 and prepared.package.nodes[sourceRange.astStart + nodes[bindingDefinitionSearch!].astNode].start <= prepared.package.nodes[sourceRange.astStart + bindingName!.astNode].start and bindingDefinitionSearch! != bindingName!.parent and nodes[bindingDefinitionSearch!].operand0 != bindingNameIrIndex!
-                    -> if {
-                        bindingDefinitionSearch! => bindingName!.operand0
-                    }
-                bindingDefinitionSearch! + 1 => bindingDefinitionSearch!
-            }
-            bindingName! => nodes[bindingNameIrIndex!]
-        }
-        bindingNameIrIndex! + 1 => bindingNameIrIndex!
-    }
+    nodes -> linkBindingReads(prepared.package.nodes, sourceRange.astStart, expressionIrStart, expressionIrEnd)
 
     expressionIrStart => memberAssignmentIrIndex!
     memberAssignmentIrIndex! < expressionIrEnd -> while {
