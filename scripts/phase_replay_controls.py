@@ -16,6 +16,7 @@ GROUPS = {
 }
 DIRECT = 'scripts/contracts/direct-owned-field-binding.json'
 STEPS = ('build', 'run', 'assemble', 'closure', 'audit-link', 'audit-run')
+PARALLEL_SOURCE_SHA256 = 'D736C65564AC5650D0AC9FB0896C2B331E3C4C3F156D4A0FCBCEBDCF32F4474A'
 
 
 def verify_pins(reader, record, required):
@@ -192,8 +193,41 @@ def groups(plan, receipt):
     return by_name
 
 
-def managed_contract(reader, old, current, before, earlier, record, contract):
-    """A new DLL needs a fresh run against exactly the previous cases and options."""
+def same_contract(left, right):
+    # JSON booleans and numbers must remain distinct even when Python considers them equal.
+    return json.dumps(left, sort_keys=True) == json.dumps(right, sort_keys=True)
+
+
+def required_growable_source(reader, before, managed, cases):
+    """C904: the archived parallel block requires [T; ~]. Retain both original warnings."""
+    warning = ("warning S003 in module '' at 12:99: growable array 'values' has a fixed length of 24; "
+               "use a fixed array value")
+    source = 'artifacts/wr/c892-llvm-bounded-owned-drop/inputs/compute-runtime-inputs/329-parallel-active-workers.slg'
+    original = dict(id='compute-active', source=source, exit=0, stdout='pool-active=true, results=24',
+                    stderr=warning, runStderr='')
+    matches = [i for i, case in enumerate(cases) if same_contract(case, original)]
+    require(len(matches) == 1, 'REPLAY_MANAGED_CONTRACT')
+    index = matches[0]
+    path = reader.local(source)
+    native = reader.linked(before['native'])
+    require(reader.hashes.hash(path) == PARALLEL_SOURCE_SHA256 and native['mode'] == 'paired'
+            and native['managedCompilerDllSha256'] == managed['managedCompilerDllSha256']
+            and all(native['inputHashes'].get(str(reader.local(ref['path']))) == ref['sha256']
+                    for ref in (before['managed'], before['contract'])), 'REPLAY_PARALLEL_INPUTS')
+    for proof in (managed, native):
+        require(proof['status'] == 'passed' and proof['inputsStable'] is True and proof['processesStopped'] is True
+                and proof['inputHashes'].get(str(path)) == PARALLEL_SOURCE_SHA256
+                and proof['completed'] == proof['total'] == len(cases) == len(proof['cases']),
+                'REPLAY_PARALLEL_HISTORY')
+        observed = proof['cases'][index]
+        expected = dict(id=original['id'], passed=True, buildExit=0, runExit=0,
+                        buildStderr=warning, runStdout=original['stdout'], runStderr='')
+        require(same_contract({k: observed.get(k) for k in expected}, expected), 'REPLAY_PARALLEL_WARNING')
+    return [dict(case, stderr='') if i == index else case for i, case in enumerate(cases)]
+
+
+def managed_contract(reader, old, current, before, earlier, record, contract, *, group=None):
+    """Require the original inputs and options and verify any diagnostic transition."""
     if old['sha256'] == current['sha256']:
         require(record['contract'] == earlier['contract'], 'REPLAY_MANAGED_CONTRACT')
         return
@@ -210,9 +244,9 @@ def managed_contract(reader, old, current, before, earlier, record, contract):
             and all(pins.get(str(reader.local(ref['path']))) == ref['sha256'] for ref in (old, before['contract'])),
             'REPLAY_MANAGED_HISTORY')
     expected = dict(original, expectedManagedDllSha256=current['sha256'])
-    # Python's equality treats True and 1 as equal. Preserve the JSON types as well.
-    require(json.dumps(contract, sort_keys=True) == json.dumps(expected, sort_keys=True),
-            'REPLAY_MANAGED_CONTRACT')
+    if group == 'windows' and contract['cases'] != original['cases']:
+        expected['cases'] = required_growable_source(reader, before, proof, original['cases'])
+    require(same_contract(contract, expected), 'REPLAY_MANAGED_CONTRACT')
 
 
 def ownership_cases(reader, name, record, before, old, compilers, controls):
@@ -253,7 +287,7 @@ def generic_cases(reader, name, group, unit, prior, review, compilers):
                 and comparison['sourceHashes'] == earlier['sourceHashes']
                 == reader.linked(review['previousComparison'])['sourceHashes'], 'REPLAY_PRIOR_ASSOCIATION')
     dll = compilers['managed']
-    managed_contract(reader, prior['managed'], dll, before, earlier, record, contract)
+    managed_contract(reader, prior['managed'], dll, before, earlier, record, contract, group=name)
     for role, mode, compiler in [('managed', 'managed', reader.reference(reader.local(dll['path']).with_suffix('.exe'))),
                                  ('native', 'paired', compilers['selfhost'])]:
         proof = reader.linked(record[role])
