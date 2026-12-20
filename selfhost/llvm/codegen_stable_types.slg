@@ -32,7 +32,7 @@ stableRuntimeResultAlias name: ref Field -> Bool {
     false
 }
 
-appendStableRuntimeResult context: mut TypeFieldContext, package: ref analysis.PackageAnalysis, semantic: ref typeIds.SemanticTypeSet, type: typeIds.SemanticType, signatureIds: ref [Int; ~], visiting: mut [Bool; ~], bytes: mut [UInt8; ~] -> Result<Unit, TypeUniverseCaptureError> {
+appendStableRuntimeResult context: mut TypeFieldContext, package: ref analysis.PackageAnalysis, semantic: ref typeIds.SemanticTypeSet, type: typeIds.SemanticType, signatureIds: ref [Int; ~], visiting: mut [ActiveTypeWord; ~], bytes: mut [UInt8; ~] -> Result<Unit, TypeUniverseCaptureError> {
     package.ranges[type.module] => range
     names.stableResultPrefix() -> appendTypeText(bytes)
     0..<2 -> each ordinal {
@@ -82,7 +82,7 @@ stableBuiltin symbol: Int, bytes: mut [UInt8; ~] -> Result<Unit, TypeUniverseCap
     Result<Unit, TypeUniverseCaptureError>.Ok
 }
 
-stableTypeCore context: mut TypeFieldContext, package: ref analysis.PackageAnalysis, semantic: ref typeIds.SemanticTypeSet, typeId: Int, signatureIds: ref [Int; ~], visiting: mut [Bool; ~], bytes: mut [UInt8; ~] -> Result<Unit, TypeUniverseCaptureError> {
+stableTypeCore context: mut TypeFieldContext, package: ref analysis.PackageAnalysis, semantic: ref typeIds.SemanticTypeSet, typeId: Int, signatureIds: ref [Int; ~], visiting: mut [ActiveTypeWord; ~], bytes: mut [UInt8; ~] -> Result<Unit, TypeUniverseCaptureError> {
     semantic.types[typeId] => type
     type.kind == 1 and type.origin == 1 -> if { type.symbol -> stableBuiltin(bytes) -> return }
     type.kind == 1 and type.origin == 3 -> if {
@@ -214,14 +214,14 @@ stableTypeCore context: mut TypeFieldContext, package: ref analysis.PackageAnaly
     Result<Unit, TypeUniverseCaptureError>.Ok
 }
 
-appendStableType context: mut TypeFieldContext, package: ref analysis.PackageAnalysis, semantic: ref typeIds.SemanticTypeSet, typeId: Int, signatureIds: ref [Int; ~], visiting: mut [Bool; ~], bytes: mut [UInt8; ~] -> Result<Unit, TypeUniverseCaptureError> {
+appendStableType context: mut TypeFieldContext, package: ref analysis.PackageAnalysis, semantic: ref typeIds.SemanticTypeSet, typeId: Int, signatureIds: ref [Int; ~], visiting: mut [ActiveTypeWord; ~], bytes: mut [UInt8; ~] -> Result<Unit, TypeUniverseCaptureError> {
     typeId < 0 or typeId >= (semantic.types -> len)
         -> if { Result<Unit, TypeUniverseCaptureError>.Err(TypeUniverseCaptureError.InvalidType) -> return }
-    visiting[typeId] or semantic.types[typeId].status != 0
+    (visiting -> typeIsActive(typeId)) or semantic.types[typeId].status != 0
         -> if { Result<Unit, TypeUniverseCaptureError>.Err(TypeUniverseCaptureError.InvalidType) -> return }
-    true => visiting[typeId]
+    visiting -> setTypeActive(typeId, true)
     context -> stableTypeCore(package, semantic, typeId, signatureIds, visiting, bytes) => result
-    false => visiting[typeId]
+    visiting -> setTypeActive(typeId, false)
     result
 }
 
@@ -238,8 +238,7 @@ public stableUtf16Length bytes: ref [UInt8; ~] -> Int {
 }
 
 public resolvedStableTypeIdentityField context: mut TypeFieldContext, package: ref analysis.PackageAnalysis, semantic: ref typeIds.SemanticTypeSet, typeId: Int, signatureIds: ref [Int; ~] -> Result<Field, TypeUniverseCaptureError> {
-    [Bool; ~] => visiting!
-    semantic.types -> each _ { visiting! -> push(false) }
+    Int(semantic.types -> len) -> activeTypePath => visiting!
     [UInt8; ~] => bytes!
     context -> appendStableType(package, semantic, typeId, signatureIds, visiting!, bytes!) -> when {
         Err(error) { Result<Field, TypeUniverseCaptureError>.Err(error) -> return }
