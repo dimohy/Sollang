@@ -59,6 +59,35 @@ function Convert-PayloadInstructions {
     return $output.ToString()
 }
 
+function Get-ScalarArrayDropHelper {
+    param([string]$Text)
+    # Follow the kind=3 (growable Int array) path in the production helper.
+    # Int has no owned storage, so the guarded element loop must be skipped.
+    # Keep the load and free in the same branch. Other collections also use %data.
+    $pattern = @'
+(?m)^(?<indent> +)dropType\.kind == 3 or dropType\.kind == 12 or \(dropType\.kind == 7 and dropType\.origin == 4 and dropType\.symbol == 7\)
+\k<indent>    -> if \{
+\k<indent>        dropType\.kind == 12 -> if \{
+(?:\k<indent>            [^\n]*\n)+\k<indent>        \} else \{
+\k<indent>            "(?<data>  %data = extractvalue %sollang\.array\.i32 %value, 0)" -> println
+\k<indent>            "(?<length>  %length = extractvalue %sollang\.array\.i32 %value, 1)" -> println
+\k<indent>        \}
+\k<indent>        dropType\.first -> requiresOwnedDropCall\(context, state\)
+\k<indent>            -> if \{
+(?:\k<indent>                [^\n]*\n)+\k<indent>            \}
+\k<indent>        dropType\.kind == 3 or \(dropType\.kind == 7 and dropType\.origin == 4 and dropType\.symbol == 7\)
+\k<indent>            -> if \{ "(?<free>  call void @sollang_free\(ptr %data\))" -> println \}
+\k<indent>        "(?<ret>  ret void)" -> println
+\k<indent>    \}$
+'@
+    $branches = [regex]::Matches($Text.Replace("`r`n", "`n"), $pattern.Replace("`r`n", "`n"))
+    if ($branches.Count -ne 1) {
+        throw "Expected one growable-array cleanup with guarded element drops and one buffer release, found $($branches.Count)."
+    }
+    $instructions = foreach ($name in 'data', 'length', 'free', 'ret') { $branches[0].Groups[$name].Value }
+    return "define internal void @sollang_drop_t0(%sollang.array.i32 %value) {`nentry:`n$($instructions -join "`n")`n}"
+}
+
 function Get-StringHash {
     param([string]$Text)
     return [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($Text)))
@@ -119,12 +148,7 @@ if (-not $BaselineOnly) { $sourceBranches.candidate = Get-PayloadBranch $candida
 $arrayBaseline = Get-PayloadBranch $baseline array
 $arrayCandidate = Get-PayloadBranch $candidate array-delegated
 $arrayInstructions = Convert-PayloadInstructions $arrayCandidate.Groups['body'].Value
-# Follow the production scalar growable-array cleanup helper. This probe fixes
-# kind=3, element=Int (no element cleanup), and alignment=8 explicitly.
-$arrayDropData = [regex]::Matches($candidate.Replace("`r`n", "`n"), '(?m)^\s*} else \{\n\s*"(?<line>  %data = extractvalue %sollang\.array\.i32 %value, 0)" -> println\n\s*"  %length = extractvalue %sollang\.array\.i32 %value, 1" -> println\n\s*}\n\s*dropType\.first >= 0')
-$arrayDropFree = [regex]::Matches($candidate.Replace("`r`n", "`n"), '(?m)^\s*dropType\.kind == 3 or \(dropType\.kind == 7 and dropType\.origin == 4 and dropType\.symbol == 7\)\n\s*-> if \{ "(?<line>  call void @sollang_free\(ptr %data\))" -> println \}\n\s*"  ret void" -> println')
-if ($arrayDropData.Count -ne 1 -or $arrayDropFree.Count -ne 1) { throw 'Expected one scalar growable-array cleanup data load and terminal.' }
-$arrayDropHelper = "define internal void @sollang_drop_t0(%sollang.array.i32 %value) {`nentry:`n$($arrayDropData[0].Groups['line'].Value)`n$($arrayDropFree[0].Groups['line'].Value)`n  ret void`n}"
+$arrayDropHelper = Get-ScalarArrayDropHelper $candidate
 $runtimeFunctions = [regex]::Matches($runtime, '(?ms)^\s*define void @sollang_runtime_unmap_text\([^\n]+\) \{.*?^\s*\}')
 if ($runtimeFunctions.Count -ne 2) { throw 'Expected exactly two production native SourceText runtime cleanup declarations.' }
 $platformRuntimes = [ordered]@{}
