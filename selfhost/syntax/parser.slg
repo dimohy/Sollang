@@ -214,6 +214,12 @@ arrayRepeatSyntaxIssue source: Text, tokens: ref [syntax.SyntaxToken; ~], end: I
     CommittedSyntaxIssue { code: 25, tokenIndex: count }
 }
 
+checksLegacySyntax rule: Int -> Bool {
+    rule == grammar.ruleIdFunctionBody() or rule == grammar.ruleIdReturnStatement()
+        or rule == grammar.ruleIdWhenArmBody() or rule == grammar.ruleIdAtomExpression()
+        or rule == grammar.ruleIdCollectionElement()
+}
+
 legacySyntaxIssue source: Text, tokens: ref [syntax.SyntaxToken; ~], rule: Int, parentRule: Int, index: Int -> CommittedSyntaxIssue {
     tokens[index] => token
     # A leading return commits the statement to the bare form. If its
@@ -285,6 +291,28 @@ struct ParserCall {
     rule: Int
     startToken: Int
     returnPc: Int
+}
+
+# Negative codes identify keywords; nonnegative codes identify token kinds.
+# Keep only the furthest position and the first mismatch for each code there.
+struct ExpectedTokens {
+    position: Int
+    count: Int
+}
+
+recordExpected state: mut ExpectedTokens, token: Int, code: Int, keywordCount: Int, positions: mut [Int; ~], codes: mut [Int; ~] -> Unit {
+    token < state.position -> if { return }
+    keywordCount + code => slot
+    positions[slot] == token -> if { return }
+    token > state.position -> if {
+        token => state.position
+        0 => state.count
+    }
+    token => positions[slot]
+    state.count < (codes -> len) -> if {
+        code => codes[state.count]
+    } else { codes -> push(code) }
+    state.count + 1 => state.count
 }
 
 struct ParserChoice {
@@ -375,6 +403,22 @@ ruleFailed words: ref [FailedRuleWord; ~], slot: Int -> Bool {
     words[slot / 64].flags -> contains(slot % 64)
 }
 
+# Once a cached failure reaches the last arm, an untouched caller can
+# also fail immediately if each earlier arm was one already failed call.
+# Require the complete choice/call/commit shape at the same input token.
+# Token tests, lookahead and longer sequences keep the ordinary retry path.
+earlierCallsFailed program: ref [Int; ~], failed: ref [FailedRuleWord; ~], base: Int, first: Int, last: Int -> Bool {
+    first => arm!
+    arm! < last -> while {
+        arm! + 6 > last or program[arm!] != 4 or program[arm! + 1] != arm! + 6
+            or program[arm! + 2] != 3 or program[arm! + 4] != 5
+            or not (failed -> ruleFailed(base + program[arm! + 3]))
+            -> if { false -> return }
+        arm! + 6 => arm!
+    }
+    arm! == last
+}
+
 public parseWithTables request: ParseRequest, tokens: ref [syntax.SyntaxToken; ~], tables: ref ParserTables -> [ParseEvent; ~] {
     request.source => source
 
@@ -425,8 +469,7 @@ public parseWithTables request: ParseRequest, tokens: ref [syntax.SyntaxToken; ~
     0 => committedIssueCode!
     -1 => functionIssueToken!
     0 => furthestToken!
-    -1 => expectedAtToken!
-    0 => expectedCount!
+    ExpectedTokens { position: -1, count: 0 } => expectedTokens!
     # Each token owns a row of rule failures. The final row covers a call
     # immediately after the last token. Backtracking only adds failures.
     tables.offsets -> len => failureRuleCount
@@ -498,6 +541,30 @@ public parseWithTables request: ParseRequest, tokens: ref [syntax.SyntaxToken; ~
         # all see this same position, call stack and event prefix.
         tables.program[pc!] => instruction!
         instruction! == 4 -> while {
+            tables.program[pc! + 2] => lead
+            false => retryNow!
+            # The next test sees this exact token. An immediate mismatch
+            # would pop this choice without discarding any calls or events.
+            (lead == 1 or lead == 2 or lead == 7) and tokens[tokenIndex!].kind != tables.program[pc! + 3]
+                and choiceDepth! >= functionChoiceBarrier! -> if {
+                    lead == 2 -> if { -1 - tables.program[pc! + 4] } else { tables.program[pc! + 3] } => expected
+                    tokenIndex! >= expectedTokens!.position and expectedPositions![keywordCount + expected] != tokenIndex!
+                        -> if { expectedTokens! -> recordExpected(tokenIndex!, expected, keywordCount, expectedPositions!, expectedCodes!) }
+                    true => retryNow!
+                }
+            # Rules with a committed syntax check must still run that check.
+            lead == 3 and choiceDepth! >= functionChoiceBarrier!
+                -> if {
+                    tables.program[pc! + 3] => candidate
+                    (failedRules! -> ruleFailed(tokenIndex! * failureRuleCount + candidate))
+                        and not (candidate -> checksLegacySyntax)
+                        -> if { true => retryNow! }
+                }
+            retryNow! -> if {
+                tables.program[pc! + 1] => pc!
+                tables.program[pc!] => instruction!
+                continue
+            }
             ParserChoice {
                 targetPc: tables.program[pc! + 1]
                 tokenIndex: tokenIndex!
@@ -511,7 +578,7 @@ public parseWithTables request: ParseRequest, tokens: ref [syntax.SyntaxToken; ~
             }
             choiceDepth! + 1 => choiceDepth!
             pc! + 2 => pc!
-            tables.program[pc!] => instruction!
+            lead => instruction!
         }
         instruction! => opcode
         opcode == 0 -> if {
@@ -557,11 +624,11 @@ public parseWithTables request: ParseRequest, tokens: ref [syntax.SyntaxToken; ~
             callDepth! == 0 -> if {
                 tokens -> len => tokenCount
                 (tokenIndex! == tokenCount or (tokenIndex! + 1 == tokenCount and tokens[tokenIndex!].kind == grammar.tokenIdEnd())) and not invalidSeen! => accepted!
-                not accepted! and not invalidSeen! and expectedAtToken! <= tokenIndex!
+                not accepted! and not invalidSeen! and expectedTokens!.position <= tokenIndex!
                     -> if {
                         tokenIndex! => furthestToken!
-                        tokenIndex! => expectedAtToken!
-                        1 => expectedCount!
+                        tokenIndex! => expectedTokens!.position
+                        1 => expectedTokens!.count
                         (expectedCodes! -> len) == 0 -> if {
                             expectedCodes! -> push(grammar.tokenIdEnd())
                         } else { grammar.tokenIdEnd() => expectedCodes![0] }
@@ -699,19 +766,7 @@ public parseWithTables request: ParseRequest, tokens: ref [syntax.SyntaxToken; ~
                     tokenIndex! + 1 => tokenIndex!
                     pc! + 2 => pc!
                 } else {
-                    tokenIndex! > expectedAtToken! -> if {
-                        tokenIndex! => expectedAtToken!
-                        0 => expectedCount!
-                    }
-                    keywordCount + expectedKind => expectedSlot
-                    tokenIndex! == expectedAtToken! and expectedPositions![expectedSlot] != tokenIndex!
-                        -> if {
-                            tokenIndex! => expectedPositions![expectedSlot]
-                            expectedCount! < (expectedCodes! -> len) -> if {
-                                expectedKind => expectedCodes![expectedCount!]
-                            } else { expectedCodes! -> push(expectedKind) }
-                            expectedCount! + 1 => expectedCount!
-                        }
+                    expectedTokens! -> recordExpected(tokenIndex!, expectedKind, keywordCount, expectedPositions!, expectedCodes!)
                     0 => failedFromDepth!
                     choiceDepth! > 0 -> if { choices![choiceDepth! - 1].callDepth + 1 => failedFromDepth! }
                     failedFromDepth! => failedDepth!
@@ -752,19 +807,7 @@ public parseWithTables request: ParseRequest, tokens: ref [syntax.SyntaxToken; ~
                             pc! + 3 => pc!
                         } else {
                             0 - keywordIndex - 1 => expectedKeywordCode
-                            tokenIndex! > expectedAtToken! -> if {
-                                tokenIndex! => expectedAtToken!
-                                0 => expectedCount!
-                            }
-                            keywordCount + expectedKeywordCode => expectedSlot
-                            tokenIndex! == expectedAtToken! and expectedPositions![expectedSlot] != tokenIndex!
-                                -> if {
-                                    tokenIndex! => expectedPositions![expectedSlot]
-                                    expectedCount! < (expectedCodes! -> len) -> if {
-                                        expectedKeywordCode => expectedCodes![expectedCount!]
-                                    } else { expectedCodes! -> push(expectedKeywordCode) }
-                                    expectedCount! + 1 => expectedCount!
-                                }
+                            expectedTokens! -> recordExpected(tokenIndex!, expectedKeywordCode, keywordCount, expectedPositions!, expectedCodes!)
                             0 => keywordFailedFromDepth!
                             choiceDepth! > 0 -> if { choices![choiceDepth! - 1].callDepth + 1 => keywordFailedFromDepth! }
                             keywordFailedFromDepth! => keywordFailedDepth!
@@ -789,11 +832,7 @@ public parseWithTables request: ParseRequest, tokens: ref [syntax.SyntaxToken; ~
                 } else {
                     opcode == 3 -> if {
                         tables.program[pc! + 1] => rule
-                        not invalidSeen! and (rule == grammar.ruleIdFunctionBody()
-                            or rule == grammar.ruleIdReturnStatement()
-                            or rule == grammar.ruleIdWhenArmBody()
-                            or rule == grammar.ruleIdAtomExpression()
-                            or rule == grammar.ruleIdCollectionElement())
+                        not invalidSeen! and (rule -> checksLegacySyntax)
                             -> if {
                                 source -> legacySyntaxIssue(tokens, rule, calls![callDepth!].rule, tokenIndex!) => issue
                                 issue.code != 0 -> if {
@@ -810,13 +849,15 @@ public parseWithTables request: ParseRequest, tokens: ref [syntax.SyntaxToken; ~
                                     choiceDepth! - 1 => choiceDepth!
                                     choices![choiceDepth!] => retry
                                     # The failed call may itself be the first instruction of
-                                    # a required prefix. Cache only untouched callers above
+                                    # an exhausted prefix. Cache only untouched callers above
                                     # the retry point. Each call occupies two program words.
                                     callDepth! => prefixDepth!
                                     pc! => prefixPc!
                                     prefixDepth! > retry.callDepth
                                         and calls![prefixDepth!].startToken == tokenIndex!
-                                        and tables.offsets[calls![prefixDepth!].rule] == prefixPc!
+                                        and (tables.offsets[calls![prefixDepth!].rule] == prefixPc!
+                                        or (tables.program -> earlierCallsFailed(failedRules!, tokenIndex! * failureRuleCount,
+                                    tables.offsets[calls![prefixDepth!].rule], prefixPc!)))
                                         -> while {
                                             calls![prefixDepth!] => prefix
                                             failedRules! -> markFailed(tokenIndex! * failureRuleCount + prefix.rule)
@@ -890,19 +931,7 @@ public parseWithTables request: ParseRequest, tokens: ref [syntax.SyntaxToken; ~
                                     tokens[tokenIndex!].kind == expectedKind -> if {
                                         pc! + 2 => pc!
                                     } else {
-                                        tokenIndex! > expectedAtToken! -> if {
-                                            tokenIndex! => expectedAtToken!
-                                            0 => expectedCount!
-                                        }
-                                        keywordCount + expectedKind => expectedSlot
-                                        tokenIndex! == expectedAtToken! and expectedPositions![expectedSlot] != tokenIndex!
-                                            -> if {
-                                                tokenIndex! => expectedPositions![expectedSlot]
-                                                expectedCount! < (expectedCodes! -> len) -> if {
-                                                    expectedKind => expectedCodes![expectedCount!]
-                                                } else { expectedCodes! -> push(expectedKind) }
-                                                expectedCount! + 1 => expectedCount!
-                                            }
+                                        expectedTokens! -> recordExpected(tokenIndex!, expectedKind, keywordCount, expectedPositions!, expectedCodes!)
                                         0 => lookaheadFailedFromDepth!
                                         choiceDepth! > 0 -> if { choices![choiceDepth! - 1].callDepth + 1 => lookaheadFailedFromDepth! }
                                         lookaheadFailedFromDepth! => lookaheadFailedDepth!
@@ -1035,14 +1064,14 @@ public parseWithTables request: ParseRequest, tokens: ref [syntax.SyntaxToken; ~
 
     not accepted! and not invalidSeen! and stringLiteralIssueToken! < 0 and committedIssueToken! < 0 and functionIssueToken! < 0
         -> if {
-            expectedAtToken! >= 0 and expectedAtToken! < (tokens -> len)
+            expectedTokens!.position >= 0 and expectedTokens!.position < (tokens -> len)
                 -> if {
                     [grammar.ruleIdStatementEnd(), grammar.ruleIdPrimaryExpression(), grammar.ruleIdTypeName()]
                         -> each failedRule {
-                            expectedAtToken! * failureRuleCount + failedRule => slot
+                            expectedTokens!.position * failureRuleCount + failedRule => slot
                             failedRules! -> ruleFailed(slot)
                                 -> if {
-                                    ParseEvent { kind: 6, value: failedRule, tokenIndex: expectedAtToken! } => failedEvent
+                                    ParseEvent { kind: 6, value: failedRule, tokenIndex: expectedTokens!.position } => failedEvent
                                     eventDepth! < (events! -> len)
                                         -> if { failedEvent => events![eventDepth!] }
                                     eventDepth! >= (events! -> len)
@@ -1052,11 +1081,11 @@ public parseWithTables request: ParseRequest, tokens: ref [syntax.SyntaxToken; ~
                         }
                 }
             0 => expectedEventIndex!
-            expectedEventIndex! < expectedCount! -> while {
+            expectedEventIndex! < expectedTokens!.count -> while {
                 ParseEvent {
                     kind: 4
                     value: expectedCodes![expectedEventIndex!]
-                    tokenIndex: expectedAtToken!
+                    tokenIndex: expectedTokens!.position
                 } => expectedEvent
                 eventDepth! < (events! -> len) -> if {
                     expectedEvent => events![eventDepth!]
