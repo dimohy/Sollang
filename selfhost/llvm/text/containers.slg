@@ -82,17 +82,22 @@ mutableBindingRoot bindingIndex: Int, context: ref emitterContext.EmitContext, s
     bindingIndex -> resolveMutableBindingRoot(context, state)
 }
 
+# Lexical binding ownership stops at a function body as well as a
+# function. The linear function ranges alone cannot distinguish these.
+mutableBindingOwner parent: Int, context: ref emitterContext.EmitContext -> Int {
+    parent => owner!
+    owner! >= 0 and context.ir[owner!].kind != 0 and context.ir[owner!].kind != 1 and context.ir[owner!].kind != 11
+        -> while { context.ir[owner!].parent => owner! }
+    owner!
+}
+
 resolveMutableBindingRoot bindingIndex: Int, context: ref emitterContext.EmitContext, state: ref CoreEmitterState -> Int {
     context.ir[bindingIndex] => binding
     bindingIndex -> isAwaitSourceNode(context)
         -> if { bindingIndex -> return }
     binding.kind == 17 and binding.flags != 1
         -> if { bindingIndex -> return }
-    binding.parent => bindingOwner!
-    bindingOwner! >= 0 and context.ir[bindingOwner!].kind != 0 and context.ir[bindingOwner!].kind != 1 and context.ir[bindingOwner!].kind != 11
-        -> while {
-            context.ir[bindingOwner!].parent => bindingOwner!
-        }
+    binding.parent -> mutableBindingOwner(context) => bindingOwner
     binding.parent => bindingScope!
     bindingScope! >= 0 and context.ir[bindingScope!].kind != 0 and context.ir[bindingScope!].kind != 1 and context.ir[bindingScope!].kind != 11 and context.ir[bindingScope!].kind != 19
         -> while {
@@ -103,7 +108,7 @@ resolveMutableBindingRoot bindingIndex: Int, context: ref emitterContext.EmitCon
     binding -> sourceStart(context, state) => rootStart!
     0 => candidateIndex!
     context.ir -> len => candidateEnd!
-    bindingOwner! => searchFunction!
+    bindingOwner => searchFunction!
     searchFunction! >= 0 and context.ir[searchFunction!].kind != 0 and context.ir[searchFunction!].kind != 11
         -> while { context.ir[searchFunction!].parent => searchFunction! }
     searchFunction! >= 0
@@ -120,16 +125,12 @@ resolveMutableBindingRoot bindingIndex: Int, context: ref emitterContext.EmitCon
         # identify the storage root without merging sibling scopes.
         candidate.sourceModule == binding.sourceModule
             -> if {
-                candidate.parent => candidateOwner!
-                candidateOwner! >= 0 and context.ir[candidateOwner!].kind != 0 and context.ir[candidateOwner!].kind != 1 and context.ir[candidateOwner!].kind != 11
-                    -> while {
-                        context.ir[candidateOwner!].parent => candidateOwner!
-                    }
-                candidateOwner! == bindingOwner! => candidateOwnerMatches!
+                state.frozenMutableBindingOwners[candidateIndex!] => candidateOwner
+                candidateOwner == bindingOwner => candidateOwnerMatches!
                 candidate.kind == 10
-                    and bindingOwner! >= 0
-                    and context.ir[bindingOwner!].kind == 1
-                    and context.ir[bindingOwner!].parent == candidateOwner!
+                    and bindingOwner >= 0
+                    and context.ir[bindingOwner].kind == 1
+                    and context.ir[bindingOwner].parent == candidateOwner
                     -> if {
                         true => candidateOwnerMatches!
                     }
