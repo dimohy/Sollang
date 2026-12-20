@@ -280,9 +280,13 @@ public resolve sources: [Text; ~] -> [QualifiedResolution; ~] {
 }
 public resolveAnalyzed package: analysis.PackageAnalysis -> [QualifiedResolution; ~] {
     package -> modules.identitiesAnalyzed => identities
-    identities -> indexNamespaces => namespaces
     package -> modules.importsAnalyzed => imports
-    package -> moduleResolve.resolveAnalyzed => resolvedImports
+    package -> moduleResolve.resolvePrepared(identities, imports) => resolvedImports
+    package -> resolvePrepared(identities, imports, resolvedImports)
+}
+
+public resolvePrepared package: ref analysis.PackageAnalysis, identities: ref [modules.ModuleIdentity; ~], imports: ref [modules.ImportEdge; ~], resolvedImports: ref [moduleResolve.ResolvedImport; ~] -> [QualifiedResolution; ~] {
+    identities -> indexNamespaces => namespaces
     # Index the uncommon explicit declaration paths once, rather than scanning
     # every function for each projection in a large stdlib package.
     [QualifiedFunctionDeclaration; ~] => qualifiedFunctions!
@@ -305,20 +309,34 @@ public resolveAnalyzed package: analysis.PackageAnalysis -> [QualifiedResolution
     [QualifiedResolution; ~] => results!
     package.sources -> len => sourceCount
     imports -> len => importCount
+    0 => importStart!
     0 => sourceIndex!
     sourceIndex! < sourceCount -> while {
-        -1 => currentModule!
-        0 => currentModuleSearch!
-        currentModuleSearch! < (identities -> len) -> while {
-            identities[currentModuleSearch!].sourceIndex == sourceIndex!
-                -> if { currentModuleSearch! => currentModule! }
-            currentModuleSearch! + 1 => currentModuleSearch!
-        }
+        # identitiesAnalyzed emits one identity per source, even in a split namespace.
+        importStart! => importEnd!
+        importEnd! < importCount and imports[importEnd!].sourceModule == sourceIndex!
+            -> while { importEnd! + 1 => importEnd! }
         package -> hasLocalNestedStructs(sourceIndex!) => hasNestedStructs
         package.sources[sourceIndex!] -> len => sourceLength
         package.sources[sourceIndex!] -> slice(UIntSize(0), sourceLength) => source
         package.ranges[sourceIndex!] => sourceRange
         sourceRange.astCount => astCount
+        # Foreign members are rare. Keep their original local symbol indices
+        # so a matching path still selects the first eligible declaration.
+        [Int; ~] => nativeHandles!
+        [Int; ~] => nativeFunctions!
+        [Int; ~] => comFunctions!
+        0 => foreignIndex!
+        foreignIndex! < sourceRange.symbolCount -> while {
+            package.symbols[sourceRange.symbolStart + foreignIndex!] => foreign
+            foreign.kind == 3 and foreign.flags / 65536 % 2 == 1 and foreign.astNode >= 0
+                -> if { nativeHandles! -> push(foreignIndex!) }
+            foreign.kind == 7 and foreign.flags / 128 % 2 == 1 and foreign.astNode >= 0
+                -> if { nativeFunctions! -> push(foreignIndex!) }
+            (foreign.kind == 7 or foreign.kind == 36) and foreign.flags / 512 % 2 == 1 and foreign.parent >= 0
+                -> if { comFunctions! -> push(foreignIndex!) }
+            foreignIndex! + 1 => foreignIndex!
+        }
         # A resolved lexical value owns its projection even when its spelling
         # also names an enum, native library or import. Index exact reference
         # tokens once instead of rescanning bindings for every qualified path.
@@ -388,242 +406,228 @@ public resolveAnalyzed package: analysis.PackageAnalysis -> [QualifiedResolution
                                     }
                                 qualifiedFunctionIndex! + 1 => qualifiedFunctionIndex!
                             }
-                        not localVariantResolved! and currentModule! >= 0 and previousIdentifier! >= 0
+                        not localVariantResolved! and previousIdentifier! >= 0
                             -> if {
                                 0 => nativeHandleSearch!
-                                nativeHandleSearch! < sourceRange.symbolCount
+                                identifierCount! == 2 and not localVariantResolved! and nativeHandleSearch! < (nativeHandles! -> len)
                                     -> while {
-                                        package.symbols[sourceRange.symbolStart + nativeHandleSearch!] => nativeHandle
-                                        nativeHandle.kind == 3
-                                            and nativeHandle.flags / 65536 % 2 == 1
-                                            and nativeHandle.astNode >= 0 and identifierCount! == 2
-                                            -> if {
-                                                package.nodes[sourceRange.astStart + nativeHandle.astNode] => nativeHandleAst
-                                                nativeHandleAst.parent >= 0 -> if {
-                                                    package.nodes[sourceRange.astStart + nativeHandleAst.parent] => nativeHandleLibraryAst
-                                                    nativeHandleLibraryAst.kind == 65
-                                                        and nativeHandleLibraryAst.payloadToken >= 0
-                                                        and nativeHandle.nameToken >= 0 -> if {
-                                                            package.tokens[sourceRange.tokenStart + nativeHandleLibraryAst.payloadToken] => nativeHandleAliasName
-                                                            package.tokens[sourceRange.tokenStart + firstIdentifier!] => nativeHandleAliasReference
-                                                            nativeHandleAliasName.span.length == nativeHandleAliasReference.span.length => nativeHandleAliasEqual!
-                                                            UIntSize(0) => nativeHandleAliasByte!
-                                                            nativeHandleAliasEqual! and nativeHandleAliasByte! < nativeHandleAliasName.span.length
-                                                                -> while {
-                                                                    (source -> byte(nativeHandleAliasName.span.start + nativeHandleAliasByte!)) != (source -> byte(nativeHandleAliasReference.span.start + nativeHandleAliasByte!))
-                                                                        -> if {
-                                                                            false => nativeHandleAliasEqual!
-                                                                        }
-                                                                    nativeHandleAliasByte! + 1 => nativeHandleAliasByte!
-                                                                }
-                                                            package.tokens[sourceRange.tokenStart + nativeHandle.nameToken] => nativeHandleName
-                                                            package.tokens[sourceRange.tokenStart + lastIdentifier!] => nativeHandleReference
-                                                            nativeHandleName.span.length == nativeHandleReference.span.length => nativeHandleEqual!
-                                                            UIntSize(0) => nativeHandleByte!
-                                                            nativeHandleEqual! and nativeHandleByte! < nativeHandleName.span.length
-                                                                -> while {
-                                                                    (source -> byte(nativeHandleName.span.start + nativeHandleByte!)) != (source -> byte(nativeHandleReference.span.start + nativeHandleByte!))
-                                                                        -> if {
-                                                                            false => nativeHandleEqual!
-                                                                        }
-                                                                    nativeHandleByte! + 1 => nativeHandleByte!
-                                                                }
-                                                            nativeHandleAliasEqual! and nativeHandleEqual!
-                                                                -> if {
-                                                                    results! -> push(QualifiedResolution {
-                                                                        sourceModule: sourceIndex!
-                                                                        pathAst: pathAstIndex!
-                                                                        targetModule: currentModule!
-                                                                        targetSymbol: nativeHandleSearch!
-                                                                        status: 0
-                                                                    })
-                                                                    true => localVariantResolved!
-                                                                    sourceRange.symbolCount => nativeHandleSearch!
-                                                                }
-                                                        }
-                                                }
-                                            }
-                                        nativeHandleSearch! + 1 => nativeHandleSearch!
-                                    }
-                                0 => nativeFunctionSearch!
-                                localVariantResolved! -> if { sourceRange.symbolCount => nativeFunctionSearch! }
-                                nativeFunctionSearch! < sourceRange.symbolCount
-                                    -> while {
-                                        package.symbols[sourceRange.symbolStart + nativeFunctionSearch!] => nativeFunction
-                                        nativeFunction.kind == 7 and nativeFunction.flags / 128 % 2 == 1 and nativeFunction.astNode >= 0 and identifierCount! == 2
-                                            -> if {
-                                                package.nodes[sourceRange.astStart + nativeFunction.astNode] => nativeFunctionAst
-                                                nativeFunctionAst.parent >= 0 -> if {
-                                                    package.nodes[sourceRange.astStart + nativeFunctionAst.parent] => nativeLibraryAst
-                                                    nativeLibraryAst.kind == 65 and nativeLibraryAst.payloadToken >= 0 and nativeFunction.nameToken >= 0
-                                                        -> if {
-                                                            package.tokens[sourceRange.tokenStart + nativeLibraryAst.payloadToken] => nativeAliasName
-                                                            package.tokens[sourceRange.tokenStart + firstIdentifier!] => nativeAliasReference
-                                                            nativeAliasName.span.length == nativeAliasReference.span.length => nativeAliasEqual!
-                                                            UIntSize(0) => nativeAliasByte!
-                                                            nativeAliasEqual! and nativeAliasByte! < nativeAliasName.span.length
-                                                                -> while {
-                                                                    (source -> byte(nativeAliasName.span.start + nativeAliasByte!)) != (source -> byte(nativeAliasReference.span.start + nativeAliasByte!))
-                                                                        -> if { false => nativeAliasEqual! }
-                                                                    nativeAliasByte! + 1 => nativeAliasByte!
-                                                                }
-                                                            package.tokens[sourceRange.tokenStart + nativeFunction.nameToken] => nativeFunctionName
-                                                            package.tokens[sourceRange.tokenStart + lastIdentifier!] => nativeFunctionReference
-                                                            nativeFunctionName.span.length == nativeFunctionReference.span.length => nativeFunctionEqual!
-                                                            UIntSize(0) => nativeFunctionByte!
-                                                            nativeFunctionEqual! and nativeFunctionByte! < nativeFunctionName.span.length
-                                                                -> while {
-                                                                    (source -> byte(nativeFunctionName.span.start + nativeFunctionByte!)) != (source -> byte(nativeFunctionReference.span.start + nativeFunctionByte!))
-                                                                        -> if { false => nativeFunctionEqual! }
-                                                                    nativeFunctionByte! + 1 => nativeFunctionByte!
-                                                                }
-                                                            nativeAliasEqual! and nativeFunctionEqual! -> if {
-                                                                QualifiedResolution { sourceModule: sourceIndex!, pathAst: pathAstIndex!, targetModule: currentModule!, targetSymbol: nativeFunctionSearch!, status: 0 } => nativeResult
-                                                                results! -> push(nativeResult)
-                                                                true => localVariantResolved!
-                                                                sourceRange.symbolCount => nativeFunctionSearch!
-                                                            }
-                                                        }
-                                                }
-                                            }
-                                        nativeFunctionSearch! + 1 => nativeFunctionSearch!
-                                    }
-                                0 => comFunctionSearch!
-                                localVariantResolved! -> if { sourceRange.symbolCount => comFunctionSearch! }
-                                comFunctionSearch! < sourceRange.symbolCount
-                                    -> while {
-                                        package.symbols[sourceRange.symbolStart + comFunctionSearch!] => comFunction
-                                        (comFunction.kind == 7 or comFunction.kind == 36)
-                                            and comFunction.flags / 512 % 2 == 1
-                                            and comFunction.parent >= 0 -> if {
-                                                package.symbols[sourceRange.symbolStart + comFunction.parent] => comInterfaceSymbol
-                                                package.nodes[sourceRange.astStart + comInterfaceSymbol.astNode] => comInterfaceAst
-                                                comInterfaceAst.parent >= 0 -> if {
-                                                    package.nodes[sourceRange.astStart + comInterfaceAst.parent] => comClassAst
-                                                    package.tokens[sourceRange.tokenStart + comClassAst.payloadToken] => comAliasName
-                                                    package.tokens[sourceRange.tokenStart + firstIdentifier!] => comAliasReference
-                                                    comAliasName.span.length == comAliasReference.span.length => comAliasEqual!
-                                                    UIntSize(0) => comAliasByte!
-                                                    comAliasEqual! and comAliasByte! < comAliasName.span.length
+                                        nativeHandles![nativeHandleSearch!] => nativeHandleSymbol
+                                        package.symbols[sourceRange.symbolStart + nativeHandleSymbol] => nativeHandle
+                                        package.nodes[sourceRange.astStart + nativeHandle.astNode] => nativeHandleAst
+                                        nativeHandleAst.parent >= 0 -> if {
+                                            package.nodes[sourceRange.astStart + nativeHandleAst.parent] => nativeHandleLibraryAst
+                                            nativeHandleLibraryAst.kind == 65
+                                                and nativeHandleLibraryAst.payloadToken >= 0
+                                                and nativeHandle.nameToken >= 0 -> if {
+                                                    package.tokens[sourceRange.tokenStart + nativeHandleLibraryAst.payloadToken] => nativeHandleAliasName
+                                                    package.tokens[sourceRange.tokenStart + firstIdentifier!] => nativeHandleAliasReference
+                                                    nativeHandleAliasName.span.length == nativeHandleAliasReference.span.length => nativeHandleAliasEqual!
+                                                    UIntSize(0) => nativeHandleAliasByte!
+                                                    nativeHandleAliasEqual! and nativeHandleAliasByte! < nativeHandleAliasName.span.length
                                                         -> while {
-                                                            (source -> byte(comAliasName.span.start + comAliasByte!)) != (source -> byte(comAliasReference.span.start + comAliasByte!))
-                                                                -> if { false => comAliasEqual! }
-                                                            comAliasByte! + 1 => comAliasByte!
-                                                        }
-                                                    false => comFunctionEqual!
-                                                    package.tokens[sourceRange.tokenStart + lastIdentifier!] => comFunctionReference
-                                                    comFunction.flags / 131072 % 2 == 1 -> if {
-                                                        package.symbols[sourceRange.symbolStart + comFunction.parent] => comQuerySource
-                                                        package.symbols[sourceRange.symbolStart + comFunction.secondaryTypeNode] => comQueryTarget
-                                                        package.tokens[sourceRange.tokenStart + comQuerySource.nameToken] => comQuerySourceName
-                                                        package.tokens[sourceRange.tokenStart + comQueryTarget.nameToken] => comQueryTargetName
-                                                        9 + comQuerySourceName.span.length + comQueryTargetName.span.length => comQueryLength
-                                                        comFunctionReference.span.length == comQueryLength
-                                                            -> if {
-                                                                true => comFunctionEqual!
-                                                                UIntSize(0) => comQueryByte!
-                                                                "query" => comQueryPrefix
-                                                                comFunctionEqual! and comQueryByte! < 5 -> while {
-                                                                    (source -> byte(comFunctionReference.span.start + comQueryByte!)) != (comQueryPrefix -> byte(comQueryByte!))
-                                                                        -> if { false => comFunctionEqual! }
-                                                                    comQueryByte! + 1 => comQueryByte!
+                                                            (source -> byte(nativeHandleAliasName.span.start + nativeHandleAliasByte!)) != (source -> byte(nativeHandleAliasReference.span.start + nativeHandleAliasByte!))
+                                                                -> if {
+                                                                    false => nativeHandleAliasEqual!
                                                                 }
-                                                                UIntSize(0) => comQueryTargetByte!
-                                                                comFunctionEqual! and comQueryTargetByte! < comQueryTargetName.span.length
-                                                                    -> while {
-                                                                        (source -> byte(comFunctionReference.span.start + 5 + comQueryTargetByte!)) != (source -> byte(comQueryTargetName.span.start + comQueryTargetByte!))
-                                                                            -> if { false => comFunctionEqual! }
-                                                                        comQueryTargetByte! + 1 => comQueryTargetByte!
-                                                                    }
-                                                                "From" => comQueryFrom
-                                                                UIntSize(0) => comQueryFromByte!
-                                                                comFunctionEqual! and comQueryFromByte! < 4
-                                                                    -> while {
-                                                                        (source -> byte(comFunctionReference.span.start + 5 + comQueryTargetName.span.length + comQueryFromByte!)) != (comQueryFrom -> byte(comQueryFromByte!))
-                                                                            -> if { false => comFunctionEqual! }
-                                                                        comQueryFromByte! + 1 => comQueryFromByte!
-                                                                    }
-                                                                UIntSize(0) => comQuerySourceByte!
-                                                                comFunctionEqual! and comQuerySourceByte! < comQuerySourceName.span.length
-                                                                    -> while {
-                                                                        (source -> byte(comFunctionReference.span.start + 9 + comQueryTargetName.span.length + comQuerySourceByte!)) != (source -> byte(comQuerySourceName.span.start + comQuerySourceByte!))
-                                                                            -> if { false => comFunctionEqual! }
-                                                                        comQuerySourceByte! + 1 => comQuerySourceByte!
-                                                                    }
-                                                            }
-                                                    } else {
-                                                        comFunction.flags / 4096 % 2 == 1 -> if {
-                                                            comFunctionReference.span.length == 6 -> if {
-                                                                "create" => comCreateName
-                                                                true => comFunctionEqual!
-                                                                UIntSize(0) => comCreateByte!
-                                                                comFunctionEqual! and comCreateByte! < comFunctionReference.span.length
-                                                                    -> while {
-                                                                        (source -> byte(comFunctionReference.span.start + comCreateByte!)) != (comCreateName -> byte(comCreateByte!))
-                                                                            -> if { false => comFunctionEqual! }
-                                                                        comCreateByte! + 1 => comCreateByte!
-                                                                    }
-                                                            }
-                                                        } else {
-                                                            comFunction.flags / 8192 % 2 == 1 -> if {
-                                                                comFunctionReference.span.length == 5 -> if {
-                                                                    "clone" => comCloneName
-                                                                    true => comFunctionEqual!
-                                                                    UIntSize(0) => comCloneByte!
-                                                                    comFunctionEqual! and comCloneByte! < comFunctionReference.span.length
-                                                                        -> while {
-                                                                            (source -> byte(comFunctionReference.span.start + comCloneByte!)) != (comCloneName -> byte(comCloneByte!))
-                                                                                -> if { false => comFunctionEqual! }
-                                                                            comCloneByte! + 1 => comCloneByte!
-                                                                        }
-                                                                }
-                                                            } else {
-                                                                package.tokens[sourceRange.tokenStart + comFunction.nameToken] => comMethodName
-                                                                comMethodName.span.length == comFunctionReference.span.length => comFunctionEqual!
-                                                                UIntSize(0) => comMethodByte!
-                                                                comFunctionEqual! and comMethodByte! < comMethodName.span.length
-                                                                    -> while {
-                                                                        (source -> byte(comMethodName.span.start + comMethodByte!)) != (source -> byte(comFunctionReference.span.start + comMethodByte!))
-                                                                            -> if { false => comFunctionEqual! }
-                                                                        comMethodByte! + 1 => comMethodByte!
-                                                                    }
-                                                            }
+                                                            nativeHandleAliasByte! + 1 => nativeHandleAliasByte!
                                                         }
-                                                    }
-                                                    comAliasEqual!
-                                                        and comFunctionEqual!
-                                                        and (comFunction.flags / 4096 % 2 == 1
-                                                        or comFunction.flags / 8192 % 2 == 1
-                                                        or comFunction.flags / 131072 % 2 == 1
-                                                        or pathAst.kind == 16) -> if {
+                                                    package.tokens[sourceRange.tokenStart + nativeHandle.nameToken] => nativeHandleName
+                                                    package.tokens[sourceRange.tokenStart + lastIdentifier!] => nativeHandleReference
+                                                    nativeHandleName.span.length == nativeHandleReference.span.length => nativeHandleEqual!
+                                                    UIntSize(0) => nativeHandleByte!
+                                                    nativeHandleEqual! and nativeHandleByte! < nativeHandleName.span.length
+                                                        -> while {
+                                                            (source -> byte(nativeHandleName.span.start + nativeHandleByte!)) != (source -> byte(nativeHandleReference.span.start + nativeHandleByte!))
+                                                                -> if {
+                                                                    false => nativeHandleEqual!
+                                                                }
+                                                            nativeHandleByte! + 1 => nativeHandleByte!
+                                                        }
+                                                    nativeHandleAliasEqual! and nativeHandleEqual!
+                                                        -> if {
                                                             results! -> push(QualifiedResolution {
                                                                 sourceModule: sourceIndex!
                                                                 pathAst: pathAstIndex!
-                                                                targetModule: currentModule!
-                                                                targetSymbol: comFunctionSearch!
+                                                                targetModule: sourceIndex!
+                                                                targetSymbol: nativeHandleSymbol
                                                                 status: 0
                                                             })
                                                             true => localVariantResolved!
-                                                            sourceRange.symbolCount => comFunctionSearch!
                                                         }
                                                 }
+                                        }
+                                        nativeHandleSearch! + 1 => nativeHandleSearch!
+                                    }
+                                0 => nativeFunctionSearch!
+                                identifierCount! == 2 and not localVariantResolved! and nativeFunctionSearch! < (nativeFunctions! -> len)
+                                    -> while {
+                                        nativeFunctions![nativeFunctionSearch!] => nativeFunctionSymbol
+                                        package.symbols[sourceRange.symbolStart + nativeFunctionSymbol] => nativeFunction
+                                        package.nodes[sourceRange.astStart + nativeFunction.astNode] => nativeFunctionAst
+                                        nativeFunctionAst.parent >= 0 -> if {
+                                            package.nodes[sourceRange.astStart + nativeFunctionAst.parent] => nativeLibraryAst
+                                            nativeLibraryAst.kind == 65 and nativeLibraryAst.payloadToken >= 0 and nativeFunction.nameToken >= 0
+                                                -> if {
+                                                    package.tokens[sourceRange.tokenStart + nativeLibraryAst.payloadToken] => nativeAliasName
+                                                    package.tokens[sourceRange.tokenStart + firstIdentifier!] => nativeAliasReference
+                                                    nativeAliasName.span.length == nativeAliasReference.span.length => nativeAliasEqual!
+                                                    UIntSize(0) => nativeAliasByte!
+                                                    nativeAliasEqual! and nativeAliasByte! < nativeAliasName.span.length
+                                                        -> while {
+                                                            (source -> byte(nativeAliasName.span.start + nativeAliasByte!)) != (source -> byte(nativeAliasReference.span.start + nativeAliasByte!))
+                                                                -> if { false => nativeAliasEqual! }
+                                                            nativeAliasByte! + 1 => nativeAliasByte!
+                                                        }
+                                                    package.tokens[sourceRange.tokenStart + nativeFunction.nameToken] => nativeFunctionName
+                                                    package.tokens[sourceRange.tokenStart + lastIdentifier!] => nativeFunctionReference
+                                                    nativeFunctionName.span.length == nativeFunctionReference.span.length => nativeFunctionEqual!
+                                                    UIntSize(0) => nativeFunctionByte!
+                                                    nativeFunctionEqual! and nativeFunctionByte! < nativeFunctionName.span.length
+                                                        -> while {
+                                                            (source -> byte(nativeFunctionName.span.start + nativeFunctionByte!)) != (source -> byte(nativeFunctionReference.span.start + nativeFunctionByte!))
+                                                                -> if { false => nativeFunctionEqual! }
+                                                            nativeFunctionByte! + 1 => nativeFunctionByte!
+                                                        }
+                                                    nativeAliasEqual! and nativeFunctionEqual! -> if {
+                                                        QualifiedResolution { sourceModule: sourceIndex!, pathAst: pathAstIndex!, targetModule: sourceIndex!, targetSymbol: nativeFunctionSymbol, status: 0 } => nativeResult
+                                                        results! -> push(nativeResult)
+                                                        true => localVariantResolved!
+                                                    }
+                                                }
+                                        }
+                                        nativeFunctionSearch! + 1 => nativeFunctionSearch!
+                                    }
+                                0 => comFunctionSearch!
+                                not localVariantResolved! and comFunctionSearch! < (comFunctions! -> len)
+                                    -> while {
+                                        comFunctions![comFunctionSearch!] => comFunctionSymbol
+                                        package.symbols[sourceRange.symbolStart + comFunctionSymbol] => comFunction
+                                        package.symbols[sourceRange.symbolStart + comFunction.parent] => comInterfaceSymbol
+                                        package.nodes[sourceRange.astStart + comInterfaceSymbol.astNode] => comInterfaceAst
+                                        comInterfaceAst.parent >= 0 -> if {
+                                            package.nodes[sourceRange.astStart + comInterfaceAst.parent] => comClassAst
+                                            package.tokens[sourceRange.tokenStart + comClassAst.payloadToken] => comAliasName
+                                            package.tokens[sourceRange.tokenStart + firstIdentifier!] => comAliasReference
+                                            comAliasName.span.length == comAliasReference.span.length => comAliasEqual!
+                                            UIntSize(0) => comAliasByte!
+                                            comAliasEqual! and comAliasByte! < comAliasName.span.length
+                                                -> while {
+                                                    (source -> byte(comAliasName.span.start + comAliasByte!)) != (source -> byte(comAliasReference.span.start + comAliasByte!))
+                                                        -> if { false => comAliasEqual! }
+                                                    comAliasByte! + 1 => comAliasByte!
+                                                }
+                                            false => comFunctionEqual!
+                                            package.tokens[sourceRange.tokenStart + lastIdentifier!] => comFunctionReference
+                                            comFunction.flags / 131072 % 2 == 1 -> if {
+                                                package.symbols[sourceRange.symbolStart + comFunction.parent] => comQuerySource
+                                                package.symbols[sourceRange.symbolStart + comFunction.secondaryTypeNode] => comQueryTarget
+                                                package.tokens[sourceRange.tokenStart + comQuerySource.nameToken] => comQuerySourceName
+                                                package.tokens[sourceRange.tokenStart + comQueryTarget.nameToken] => comQueryTargetName
+                                                9 + comQuerySourceName.span.length + comQueryTargetName.span.length => comQueryLength
+                                                comFunctionReference.span.length == comQueryLength
+                                                    -> if {
+                                                        true => comFunctionEqual!
+                                                        UIntSize(0) => comQueryByte!
+                                                        "query" => comQueryPrefix
+                                                        comFunctionEqual! and comQueryByte! < 5 -> while {
+                                                            (source -> byte(comFunctionReference.span.start + comQueryByte!)) != (comQueryPrefix -> byte(comQueryByte!))
+                                                                -> if { false => comFunctionEqual! }
+                                                            comQueryByte! + 1 => comQueryByte!
+                                                        }
+                                                        UIntSize(0) => comQueryTargetByte!
+                                                        comFunctionEqual! and comQueryTargetByte! < comQueryTargetName.span.length
+                                                            -> while {
+                                                                (source -> byte(comFunctionReference.span.start + 5 + comQueryTargetByte!)) != (source -> byte(comQueryTargetName.span.start + comQueryTargetByte!))
+                                                                    -> if { false => comFunctionEqual! }
+                                                                comQueryTargetByte! + 1 => comQueryTargetByte!
+                                                            }
+                                                        "From" => comQueryFrom
+                                                        UIntSize(0) => comQueryFromByte!
+                                                        comFunctionEqual! and comQueryFromByte! < 4
+                                                            -> while {
+                                                                (source -> byte(comFunctionReference.span.start + 5 + comQueryTargetName.span.length + comQueryFromByte!)) != (comQueryFrom -> byte(comQueryFromByte!))
+                                                                    -> if { false => comFunctionEqual! }
+                                                                comQueryFromByte! + 1 => comQueryFromByte!
+                                                            }
+                                                        UIntSize(0) => comQuerySourceByte!
+                                                        comFunctionEqual! and comQuerySourceByte! < comQuerySourceName.span.length
+                                                            -> while {
+                                                                (source -> byte(comFunctionReference.span.start + 9 + comQueryTargetName.span.length + comQuerySourceByte!)) != (source -> byte(comQuerySourceName.span.start + comQuerySourceByte!))
+                                                                    -> if { false => comFunctionEqual! }
+                                                                comQuerySourceByte! + 1 => comQuerySourceByte!
+                                                            }
+                                                    }
+                                            } else {
+                                                comFunction.flags / 4096 % 2 == 1 -> if {
+                                                    comFunctionReference.span.length == 6 -> if {
+                                                        "create" => comCreateName
+                                                        true => comFunctionEqual!
+                                                        UIntSize(0) => comCreateByte!
+                                                        comFunctionEqual! and comCreateByte! < comFunctionReference.span.length
+                                                            -> while {
+                                                                (source -> byte(comFunctionReference.span.start + comCreateByte!)) != (comCreateName -> byte(comCreateByte!))
+                                                                    -> if { false => comFunctionEqual! }
+                                                                comCreateByte! + 1 => comCreateByte!
+                                                            }
+                                                    }
+                                                } else {
+                                                    comFunction.flags / 8192 % 2 == 1 -> if {
+                                                        comFunctionReference.span.length == 5 -> if {
+                                                            "clone" => comCloneName
+                                                            true => comFunctionEqual!
+                                                            UIntSize(0) => comCloneByte!
+                                                            comFunctionEqual! and comCloneByte! < comFunctionReference.span.length
+                                                                -> while {
+                                                                    (source -> byte(comFunctionReference.span.start + comCloneByte!)) != (comCloneName -> byte(comCloneByte!))
+                                                                        -> if { false => comFunctionEqual! }
+                                                                    comCloneByte! + 1 => comCloneByte!
+                                                                }
+                                                        }
+                                                    } else {
+                                                        package.tokens[sourceRange.tokenStart + comFunction.nameToken] => comMethodName
+                                                        comMethodName.span.length == comFunctionReference.span.length => comFunctionEqual!
+                                                        UIntSize(0) => comMethodByte!
+                                                        comFunctionEqual! and comMethodByte! < comMethodName.span.length
+                                                            -> while {
+                                                                (source -> byte(comMethodName.span.start + comMethodByte!)) != (source -> byte(comFunctionReference.span.start + comMethodByte!))
+                                                                    -> if { false => comFunctionEqual! }
+                                                                comMethodByte! + 1 => comMethodByte!
+                                                            }
+                                                    }
+                                                }
                                             }
+                                            comAliasEqual!
+                                                and comFunctionEqual!
+                                                and (comFunction.flags / 4096 % 2 == 1
+                                                or comFunction.flags / 8192 % 2 == 1
+                                                or comFunction.flags / 131072 % 2 == 1
+                                                or pathAst.kind == 16) -> if {
+                                                    results! -> push(QualifiedResolution {
+                                                        sourceModule: sourceIndex!
+                                                        pathAst: pathAstIndex!
+                                                        targetModule: sourceIndex!
+                                                        targetSymbol: comFunctionSymbol
+                                                        status: 0
+                                                    })
+                                                    true => localVariantResolved!
+                                                }
+                                        }
                                         comFunctionSearch! + 1 => comFunctionSearch!
                                     }
                                 not localVariantResolved! and identifierCount! == 2
                                     -> if {
                                         package -> enumVariantInSource(sourceIndex!, previousIdentifier!, lastIdentifier!, sourceIndex!) => localVariant
                                         localVariant >= 0 -> if {
-                                            results! -> push(QualifiedResolution { sourceModule: sourceIndex!, pathAst: pathAstIndex!, targetModule: currentModule!, targetSymbol: localVariant, status: 0 })
+                                            results! -> push(QualifiedResolution { sourceModule: sourceIndex!, pathAst: pathAstIndex!, targetModule: sourceIndex!, targetSymbol: localVariant, status: 0 })
                                             true => localVariantResolved!
                                         }
                                     }
                             }
                         # A namespace can span source files. An unqualified enum
                         # owner uses that logical namespace before import aliases.
-                        not localVariantResolved! and currentModule! >= 0 and identifierCount! == 2
+                        not localVariantResolved! and identifierCount! == 2
                             -> if {
-                                identities[currentModule!].pathHash => enumNamespaceHash
+                                identities[sourceIndex!].pathHash => enumNamespaceHash
                                 0 => enumModuleIndex!
                                 enumModuleIndex! < (identities -> len) and not localVariantResolved!
                                     -> while {
@@ -645,9 +649,9 @@ public resolveAnalyzed package: analysis.PackageAnalysis -> [QualifiedResolution
                         # several source fragments, so resolve a qualified native
                         # function or handle against sibling fragments before
                         # consulting explicit imports.
-                        not localVariantResolved! and currentModule! >= 0
+                        not localVariantResolved!
                             -> if {
-                                identities[currentModule!].pathHash => currentPathHash
+                                identities[sourceIndex!].pathHash => currentPathHash
                                 0 => siblingModuleIndex!
                                 siblingModuleIndex! < (identities -> len) -> while {
                                     identities[siblingModuleIndex!] => siblingIdentity
@@ -718,21 +722,21 @@ public resolveAnalyzed package: analysis.PackageAnalysis -> [QualifiedResolution
                             }
                         # A local nominal type owns its inherent functions; it is
                         # not a namespace alias or a runtime receiver.
-                        hasNestedStructs and not localVariantResolved! and currentModule! >= 0
+                        hasNestedStructs and not localVariantResolved!
                             -> if {
                                 package -> localStructPath(sourceIndex!, firstIdentifier!, lastIdentifier!) => nested
                                 nested >= 0 -> if {
                                     package -> localNestedStructIsVisible(sourceIndex!, pathAstIndex!, nested) => visible
-                                    results! -> push(QualifiedResolution { sourceModule: sourceIndex!, pathAst: pathAstIndex!, targetModule: currentModule!, targetSymbol: nested, status: visible
+                                    results! -> push(QualifiedResolution { sourceModule: sourceIndex!, pathAst: pathAstIndex!, targetModule: sourceIndex!, targetSymbol: nested, status: visible
                                             -> if { 0 } else { 3 } })
                                     true => localVariantResolved!
                                 }
                             }
-                        not localVariantResolved! and identifierCount! == 2 and currentModule! >= 0
+                        not localVariantResolved! and identifierCount! == 2
                             -> if {
                                 package -> localNominalFunction(sourceIndex!, firstIdentifier!, lastIdentifier!) => localFunction
                                 localFunction >= 0 -> if {
-                                    results! -> push(QualifiedResolution { sourceModule: sourceIndex!, pathAst: pathAstIndex!, targetModule: currentModule!, targetSymbol: localFunction, status: 0 })
+                                    results! -> push(QualifiedResolution { sourceModule: sourceIndex!, pathAst: pathAstIndex!, targetModule: sourceIndex!, targetSymbol: localFunction, status: 0 })
                                     true => localVariantResolved!
                                 }
                             }
@@ -891,215 +895,216 @@ public resolveAnalyzed package: analysis.PackageAnalysis -> [QualifiedResolution
                                 true => localVariantResolved!
                             }
                         }
-                        0 => edgeIndex!
-                        localVariantResolved! -> if { importCount => edgeIndex! }
-                        edgeIndex! < importCount -> while {
-                            imports[edgeIndex!] => edge
-                            resolvedImports[edgeIndex!] => resolvedImport
-                            edge.sourceModule == sourceIndex! and resolvedImport.status == 0
-                                -> if {
-                                    package.tokens[sourceRange.tokenStart + edge.aliasToken] => aliasName
-                                    package.tokens[sourceRange.tokenStart + firstIdentifier!] => pathAlias
-                                    aliasName.span.length == pathAlias.span.length => aliasEqual!
-                                    UIntSize(0) => aliasByte!
-                                    aliasEqual! and aliasByte! < aliasName.span.length
-                                        -> while {
-                                            source -> byte(aliasName.span.start + aliasByte!) => aliasLeftByte
-                                            source -> byte(pathAlias.span.start + aliasByte!) => aliasRightByte
-                                            aliasLeftByte != aliasRightByte -> if { false => aliasEqual! }
-                                            aliasByte! + 1 => aliasByte!
-                                        }
-                                    aliasEqual! -> if {
-                                        resolvedImport.targetModule => targetModule
-                                        targetModule => selectedTargetModule!
-                                        identities[targetModule].sourceIndex => targetSourceIndex
-                                        package.sources[targetSourceIndex] -> len => targetSourceLength
-                                        package.sources[targetSourceIndex] -> slice(UIntSize(0), targetSourceLength) => targetSource
-                                        package.ranges[targetSourceIndex] => targetRange
-                                        -1 => targetSymbol!
-                                        false => targetPublic!
-                                        0 => symbolIndex!
-                                        symbolIndex! < targetRange.symbolCount -> while {
-                                            package.symbols[targetRange.symbolStart + symbolIndex!] => candidate
-                                            # An impl header repeats its target type's name, but it is
-                                            # not an exported namespace member. Without this filter a
-                                            # later `impl SourceSpan` shadows the public `SourceSpan`
-                                            # declaration during qualified type resolution.
-                                            candidate.parent < 0 and candidate.kind != 6
-                                                -> if {
-                                                    package.tokens[targetRange.tokenStart + candidate.nameToken] => candidateName
-                                                    lastIdentifier! => topLevelIdentifier!
-                                                    identifierCount! >= 3 -> if { secondIdentifier! => topLevelIdentifier! }
-                                                    package.tokens[sourceRange.tokenStart + topLevelIdentifier!] => memberName
-                                                    candidateName.span.length == memberName.span.length => memberEqual!
-                                                    UIntSize(0) => memberByte!
-                                                    memberEqual! and memberByte! < candidateName.span.length
-                                                        -> while {
-                                                            targetSource -> byte(candidateName.span.start + memberByte!) => memberLeftByte
-                                                            source -> byte(memberName.span.start + memberByte!) => memberRightByte
-                                                            memberLeftByte != memberRightByte -> if { false => memberEqual! }
-                                                            memberByte! + 1 => memberByte!
-                                                        }
-                                                    memberEqual! -> if {
-                                                        identifierCount! >= 3 -> if {
-                                                            candidate.kind == 4 -> if {
-                                                                0 => nestedSymbolIndex!
-                                                                nestedSymbolIndex! < targetRange.symbolCount
-                                                                    -> while {
-                                                                        package.symbols[targetRange.symbolStart + nestedSymbolIndex!] => nestedCandidate
-                                                                        nestedCandidate.parent == symbolIndex! -> if {
-                                                                            package.tokens[targetRange.tokenStart + nestedCandidate.nameToken] => nestedName
-                                                                            package.tokens[sourceRange.tokenStart + lastIdentifier!] => nestedMemberName
-                                                                            nestedName.span.length == nestedMemberName.span.length => nestedEqual!
-                                                                            UIntSize(0) => nestedByte!
-                                                                            nestedEqual! and nestedByte! < nestedName.span.length
-                                                                                -> while {
-                                                                                    targetSource -> byte(nestedName.span.start + nestedByte!) => nestedLeftByte
-                                                                                    source -> byte(nestedMemberName.span.start + nestedByte!) => nestedRightByte
-                                                                                    nestedLeftByte != nestedRightByte -> if { false => nestedEqual! }
-                                                                                    nestedByte! + 1 => nestedByte!
-                                                                                }
-                                                                            nestedEqual! -> if {
-                                                                                nestedSymbolIndex! => targetSymbol!
-                                                                                candidate.flags / 4 % 2 == 1 -> if { true => targetPublic! }
-                                                                            }
-                                                                        }
-                                                                        nestedSymbolIndex! + 1 => nestedSymbolIndex!
-                                                                    }
-                                                            }
-                                                        } else {
-                                                            symbolIndex! => targetSymbol!
-                                                            candidate.flags / 4 % 2 == 1 -> if { true => targetPublic! }
-                                                        }
-                                                    }
-                                                }
-                                            symbolIndex! + 1 => symbolIndex!
-                                        }
-                                        # The import facade is the first source of a
-                                        # logical module. If a member or enum variant lives
-                                        # in another source fragment, continue the
-                                        # lookup across identities with the same path.
-                                        -1 => missingEnumOwnerModule!
-                                        -1 => missingEnumOwnerSymbol!
-                                        false => missingEnumVariant!
-                                        targetSymbol! < 0 and identifierCount! == 3 -> if {
-                                            package -> enumOwnerInSource(sourceIndex!, secondIdentifier!, targetSourceIndex) => facadeEnumOwner
-                                            facadeEnumOwner >= 0 -> if {
-                                                targetModule => missingEnumOwnerModule!
-                                                facadeEnumOwner => missingEnumOwnerSymbol!
+                        importStart! => edgeIndex!
+                        not localVariantResolved! and edgeIndex! < importEnd!
+                            -> while {
+                                imports[edgeIndex!] => edge
+                                resolvedImports[edgeIndex!] => resolvedImport
+                                edge.sourceModule == sourceIndex! and resolvedImport.status == 0
+                                    -> if {
+                                        package.tokens[sourceRange.tokenStart + edge.aliasToken] => aliasName
+                                        package.tokens[sourceRange.tokenStart + firstIdentifier!] => pathAlias
+                                        aliasName.span.length == pathAlias.span.length => aliasEqual!
+                                        UIntSize(0) => aliasByte!
+                                        aliasEqual! and aliasByte! < aliasName.span.length
+                                            -> while {
+                                                source -> byte(aliasName.span.start + aliasByte!) => aliasLeftByte
+                                                source -> byte(pathAlias.span.start + aliasByte!) => aliasRightByte
+                                                aliasLeftByte != aliasRightByte -> if { false => aliasEqual! }
+                                                aliasByte! + 1 => aliasByte!
                                             }
-                                        }
-                                        targetSymbol! < 0 and identifierCount! <= 3 -> if {
-                                            identities[targetModule].pathHash => targetPathHash
-                                            0 => fragmentModuleIndex!
-                                            fragmentModuleIndex! < (identities -> len) -> while {
-                                                identities[fragmentModuleIndex!] => fragmentIdentity
-                                                fragmentIdentity.pathHash == targetPathHash and fragmentModuleIndex! != targetModule
-                                                    and modules.sameLogicalAnalyzedSource(package.sources, identities, identities[targetModule].sourceIndex, fragmentIdentity.sourceIndex, package.tokens, package.ranges)
+                                        aliasEqual! -> if {
+                                            resolvedImport.targetModule => targetModule
+                                            targetModule => selectedTargetModule!
+                                            identities[targetModule].sourceIndex => targetSourceIndex
+                                            package.sources[targetSourceIndex] -> len => targetSourceLength
+                                            package.sources[targetSourceIndex] -> slice(UIntSize(0), targetSourceLength) => targetSource
+                                            package.ranges[targetSourceIndex] => targetRange
+                                            -1 => targetSymbol!
+                                            false => targetPublic!
+                                            0 => symbolIndex!
+                                            symbolIndex! < targetRange.symbolCount -> while {
+                                                package.symbols[targetRange.symbolStart + symbolIndex!] => candidate
+                                                # An impl header repeats its target type's name, but it is
+                                                # not an exported namespace member. Without this filter a
+                                                # later `impl SourceSpan` shadows the public `SourceSpan`
+                                                # declaration during qualified type resolution.
+                                                candidate.parent < 0 and candidate.kind != 6
                                                     -> if {
-                                                        fragmentIdentity.sourceIndex => fragmentSourceIndex
-                                                        package.sources[fragmentSourceIndex] -> len => fragmentSourceLength
-                                                        package.sources[fragmentSourceIndex] -> slice(UIntSize(0), fragmentSourceLength) => fragmentSource
-                                                        package.ranges[fragmentSourceIndex] => fragmentRange
-                                                        identifierCount! == 3 -> if {
-                                                            package -> enumVariantInSource(sourceIndex!, secondIdentifier!, lastIdentifier!, fragmentSourceIndex) => fragmentVariant
-                                                            fragmentVariant >= 0 -> if {
-                                                                package.symbols[fragmentRange.symbolStart + fragmentVariant] => variant
-                                                                package.symbols[fragmentRange.symbolStart + variant.parent] => owner
-                                                                fragmentVariant => targetSymbol!
-                                                                fragmentModuleIndex! => selectedTargetModule!
-                                                                owner.flags / 4 % 2 == 1 => targetPublic!
-                                                            } else {
-                                                                package -> enumOwnerInSource(sourceIndex!, secondIdentifier!, fragmentSourceIndex) => fragmentEnumOwner
-                                                                fragmentEnumOwner >= 0 and missingEnumOwnerSymbol! < 0
-                                                                    -> if {
-                                                                        fragmentModuleIndex! => missingEnumOwnerModule!
-                                                                        fragmentEnumOwner => missingEnumOwnerSymbol!
-                                                                    }
+                                                        package.tokens[targetRange.tokenStart + candidate.nameToken] => candidateName
+                                                        lastIdentifier! => topLevelIdentifier!
+                                                        identifierCount! >= 3 -> if { secondIdentifier! => topLevelIdentifier! }
+                                                        package.tokens[sourceRange.tokenStart + topLevelIdentifier!] => memberName
+                                                        candidateName.span.length == memberName.span.length => memberEqual!
+                                                        UIntSize(0) => memberByte!
+                                                        memberEqual! and memberByte! < candidateName.span.length
+                                                            -> while {
+                                                                targetSource -> byte(candidateName.span.start + memberByte!) => memberLeftByte
+                                                                source -> byte(memberName.span.start + memberByte!) => memberRightByte
+                                                                memberLeftByte != memberRightByte -> if { false => memberEqual! }
+                                                                memberByte! + 1 => memberByte!
                                                             }
-                                                        } else {
-                                                            0 => fragmentSymbolIndex!
-                                                            fragmentSymbolIndex! < fragmentRange.symbolCount
-                                                                -> while {
-                                                                    package.symbols[fragmentRange.symbolStart + fragmentSymbolIndex!] => fragmentCandidate
-                                                                    fragmentCandidate.parent < 0 and fragmentCandidate.kind != 6
-                                                                        -> if {
-                                                                            package.tokens[fragmentRange.tokenStart + fragmentCandidate.nameToken] => fragmentCandidateName
-                                                                            package.tokens[sourceRange.tokenStart + lastIdentifier!] => fragmentMemberName
-                                                                            fragmentCandidateName.span.length == fragmentMemberName.span.length => fragmentMemberEqual!
-                                                                            UIntSize(0) => fragmentMemberByte!
-                                                                            fragmentMemberEqual! and fragmentMemberByte! < fragmentCandidateName.span.length
-                                                                                -> while {
-                                                                                    (fragmentSource -> byte(fragmentCandidateName.span.start + fragmentMemberByte!)) != (source -> byte(fragmentMemberName.span.start + fragmentMemberByte!))
-                                                                                        -> if {
-                                                                                            false => fragmentMemberEqual!
-                                                                                        }
-                                                                                    fragmentMemberByte! + 1 => fragmentMemberByte!
+                                                        memberEqual! -> if {
+                                                            identifierCount! >= 3 -> if {
+                                                                candidate.kind == 4 -> if {
+                                                                    0 => nestedSymbolIndex!
+                                                                    nestedSymbolIndex! < targetRange.symbolCount
+                                                                        -> while {
+                                                                            package.symbols[targetRange.symbolStart + nestedSymbolIndex!] => nestedCandidate
+                                                                            nestedCandidate.parent == symbolIndex! -> if {
+                                                                                package.tokens[targetRange.tokenStart + nestedCandidate.nameToken] => nestedName
+                                                                                package.tokens[sourceRange.tokenStart + lastIdentifier!] => nestedMemberName
+                                                                                nestedName.span.length == nestedMemberName.span.length => nestedEqual!
+                                                                                UIntSize(0) => nestedByte!
+                                                                                nestedEqual! and nestedByte! < nestedName.span.length
+                                                                                    -> while {
+                                                                                        targetSource -> byte(nestedName.span.start + nestedByte!) => nestedLeftByte
+                                                                                        source -> byte(nestedMemberName.span.start + nestedByte!) => nestedRightByte
+                                                                                        nestedLeftByte != nestedRightByte -> if { false => nestedEqual! }
+                                                                                        nestedByte! + 1 => nestedByte!
+                                                                                    }
+                                                                                nestedEqual! -> if {
+                                                                                    nestedSymbolIndex! => targetSymbol!
+                                                                                    candidate.flags / 4 % 2 == 1 -> if { true => targetPublic! }
                                                                                 }
-                                                                            fragmentMemberEqual! -> if {
-                                                                                fragmentSymbolIndex! => targetSymbol!
-                                                                                fragmentCandidate.flags / 4 % 2 == 1 -> if { true => targetPublic! }
-                                                                                fragmentModuleIndex! => selectedTargetModule!
                                                                             }
+                                                                            nestedSymbolIndex! + 1 => nestedSymbolIndex!
                                                                         }
-                                                                    fragmentSymbolIndex! + 1 => fragmentSymbolIndex!
                                                                 }
+                                                            } else {
+                                                                symbolIndex! => targetSymbol!
+                                                                candidate.flags / 4 % 2 == 1 -> if { true => targetPublic! }
+                                                            }
                                                         }
                                                     }
-                                                fragmentModuleIndex! + 1 => fragmentModuleIndex!
+                                                symbolIndex! + 1 => symbolIndex!
                                             }
-                                        }
-                                        targetSymbol! < 0 and identifierCount! == 3 -> if {
-                                            package.tokens[sourceRange.tokenStart + secondIdentifier!] => ownerToken
-                                            package.tokens[sourceRange.tokenStart + lastIdentifier!] => memberToken
-                                            source -> slice(ownerToken.span.start, ownerToken.span.length) => ownerName
-                                            source -> slice(memberToken.span.start, memberToken.span.length) => memberName
-                                            package -> resolveNominalFunction(identities, sourceIndex!, targetModule, ownerName, memberName) => method
-                                            method.symbol >= 0 -> if {
-                                                method.moduleIndex => selectedTargetModule!
-                                                method.symbol => targetSymbol!
-                                                method.isAccessible => targetPublic!
+                                            # The import facade is the first source of a
+                                            # logical module. If a member or enum variant lives
+                                            # in another source fragment, continue the
+                                            # lookup across identities with the same path.
+                                            -1 => missingEnumOwnerModule!
+                                            -1 => missingEnumOwnerSymbol!
+                                            false => missingEnumVariant!
+                                            targetSymbol! < 0 and identifierCount! == 3 -> if {
+                                                package -> enumOwnerInSource(sourceIndex!, secondIdentifier!, targetSourceIndex) => facadeEnumOwner
+                                                facadeEnumOwner >= 0 -> if {
+                                                    targetModule => missingEnumOwnerModule!
+                                                    facadeEnumOwner => missingEnumOwnerSymbol!
+                                                }
                                             }
-                                        }
-                                        targetSymbol! < 0 and missingEnumOwnerSymbol! >= 0
-                                            -> if {
-                                                missingEnumOwnerModule! => selectedTargetModule!
-                                                missingEnumOwnerSymbol! => targetSymbol!
-                                                package.ranges[identities[selectedTargetModule!].sourceIndex] => enumOwnerRange
-                                                package.symbols[enumOwnerRange.symbolStart + targetSymbol!] => owner
-                                                owner.flags / 4 % 2 == 1 => targetPublic!
-                                                true => missingEnumVariant!
+                                            targetSymbol! < 0 and identifierCount! <= 3 -> if {
+                                                identities[targetModule].pathHash => targetPathHash
+                                                0 => fragmentModuleIndex!
+                                                fragmentModuleIndex! < (identities -> len) -> while {
+                                                    identities[fragmentModuleIndex!] => fragmentIdentity
+                                                    fragmentIdentity.pathHash == targetPathHash and fragmentModuleIndex! != targetModule
+                                                        and modules.sameLogicalAnalyzedSource(package.sources, identities, identities[targetModule].sourceIndex, fragmentIdentity.sourceIndex, package.tokens, package.ranges)
+                                                        -> if {
+                                                            fragmentIdentity.sourceIndex => fragmentSourceIndex
+                                                            package.sources[fragmentSourceIndex] -> len => fragmentSourceLength
+                                                            package.sources[fragmentSourceIndex] -> slice(UIntSize(0), fragmentSourceLength) => fragmentSource
+                                                            package.ranges[fragmentSourceIndex] => fragmentRange
+                                                            identifierCount! == 3 -> if {
+                                                                package -> enumVariantInSource(sourceIndex!, secondIdentifier!, lastIdentifier!, fragmentSourceIndex) => fragmentVariant
+                                                                fragmentVariant >= 0 -> if {
+                                                                    package.symbols[fragmentRange.symbolStart + fragmentVariant] => variant
+                                                                    package.symbols[fragmentRange.symbolStart + variant.parent] => owner
+                                                                    fragmentVariant => targetSymbol!
+                                                                    fragmentModuleIndex! => selectedTargetModule!
+                                                                    owner.flags / 4 % 2 == 1 => targetPublic!
+                                                                } else {
+                                                                    package -> enumOwnerInSource(sourceIndex!, secondIdentifier!, fragmentSourceIndex) => fragmentEnumOwner
+                                                                    fragmentEnumOwner >= 0 and missingEnumOwnerSymbol! < 0
+                                                                        -> if {
+                                                                            fragmentModuleIndex! => missingEnumOwnerModule!
+                                                                            fragmentEnumOwner => missingEnumOwnerSymbol!
+                                                                        }
+                                                                }
+                                                            } else {
+                                                                0 => fragmentSymbolIndex!
+                                                                fragmentSymbolIndex! < fragmentRange.symbolCount
+                                                                    -> while {
+                                                                        package.symbols[fragmentRange.symbolStart + fragmentSymbolIndex!] => fragmentCandidate
+                                                                        fragmentCandidate.parent < 0 and fragmentCandidate.kind != 6
+                                                                            -> if {
+                                                                                package.tokens[fragmentRange.tokenStart + fragmentCandidate.nameToken] => fragmentCandidateName
+                                                                                package.tokens[sourceRange.tokenStart + lastIdentifier!] => fragmentMemberName
+                                                                                fragmentCandidateName.span.length == fragmentMemberName.span.length => fragmentMemberEqual!
+                                                                                UIntSize(0) => fragmentMemberByte!
+                                                                                fragmentMemberEqual! and fragmentMemberByte! < fragmentCandidateName.span.length
+                                                                                    -> while {
+                                                                                        (fragmentSource -> byte(fragmentCandidateName.span.start + fragmentMemberByte!)) != (source -> byte(fragmentMemberName.span.start + fragmentMemberByte!))
+                                                                                            -> if {
+                                                                                                false => fragmentMemberEqual!
+                                                                                            }
+                                                                                        fragmentMemberByte! + 1 => fragmentMemberByte!
+                                                                                    }
+                                                                                fragmentMemberEqual! -> if {
+                                                                                    fragmentSymbolIndex! => targetSymbol!
+                                                                                    fragmentCandidate.flags / 4 % 2 == 1 -> if { true => targetPublic! }
+                                                                                    fragmentModuleIndex! => selectedTargetModule!
+                                                                                }
+                                                                            }
+                                                                        fragmentSymbolIndex! + 1 => fragmentSymbolIndex!
+                                                                    }
+                                                            }
+                                                        }
+                                                    fragmentModuleIndex! + 1 => fragmentModuleIndex!
+                                                }
                                             }
-                                        2 => status!
-                                        targetSymbol! >= 0 -> if {
-                                            # Visibility belongs to the selected declaration's logical
-                                            # module, including another fragment behind an import facade.
-                                            modules.sameLogicalAnalyzedSource(package.sources, identities, sourceIndex!, identities[selectedTargetModule!].sourceIndex, package.tokens, package.ranges)
-                                                -> if { true => targetPublic! }
-                                            targetPublic! -> if {
-                                                not missingEnumVariant! -> if { 0 => status! }
-                                            } else { 3 => status! }
+                                            targetSymbol! < 0 and identifierCount! == 3 -> if {
+                                                package.tokens[sourceRange.tokenStart + secondIdentifier!] => ownerToken
+                                                package.tokens[sourceRange.tokenStart + lastIdentifier!] => memberToken
+                                                source -> slice(ownerToken.span.start, ownerToken.span.length) => ownerName
+                                                source -> slice(memberToken.span.start, memberToken.span.length) => memberName
+                                                package -> resolveNominalFunction(identities, sourceIndex!, targetModule, ownerName, memberName) => method
+                                                method.symbol >= 0 -> if {
+                                                    method.moduleIndex => selectedTargetModule!
+                                                    method.symbol => targetSymbol!
+                                                    method.isAccessible => targetPublic!
+                                                }
+                                            }
+                                            targetSymbol! < 0 and missingEnumOwnerSymbol! >= 0
+                                                -> if {
+                                                    missingEnumOwnerModule! => selectedTargetModule!
+                                                    missingEnumOwnerSymbol! => targetSymbol!
+                                                    package.ranges[identities[selectedTargetModule!].sourceIndex] => enumOwnerRange
+                                                    package.symbols[enumOwnerRange.symbolStart + targetSymbol!] => owner
+                                                    owner.flags / 4 % 2 == 1 => targetPublic!
+                                                    true => missingEnumVariant!
+                                                }
+                                            2 => status!
+                                            targetSymbol! >= 0 -> if {
+                                                # Visibility belongs to the selected declaration's logical
+                                                # module, including another fragment behind an import facade.
+                                                modules.sameLogicalAnalyzedSource(package.sources, identities, sourceIndex!, identities[selectedTargetModule!].sourceIndex, package.tokens, package.ranges)
+                                                    -> if { true => targetPublic! }
+                                                targetPublic! -> if {
+                                                    not missingEnumVariant! -> if { 0 => status! }
+                                                } else { 3 => status! }
+                                            }
+                                            QualifiedResolution {
+                                                sourceModule: sourceIndex!
+                                                pathAst: pathAstIndex!
+                                                targetModule: selectedTargetModule!
+                                                targetSymbol: targetSymbol!
+                                                status: status!
+                                            } => result
+                                            results! -> push(result)
+                                            importEnd! => edgeIndex!
+                                        } else {
+                                            edgeIndex! + 1 => edgeIndex!
                                         }
-                                        QualifiedResolution {
-                                            sourceModule: sourceIndex!
-                                            pathAst: pathAstIndex!
-                                            targetModule: selectedTargetModule!
-                                            targetSymbol: targetSymbol!
-                                            status: status!
-                                        } => result
-                                        results! -> push(result)
-                                        importCount => edgeIndex!
                                     } else {
                                         edgeIndex! + 1 => edgeIndex!
                                     }
-                                } else {
-                                    edgeIndex! + 1 => edgeIndex!
-                                }
-                        }
+                            }
                     }
             }
             pathAstIndex! + 1 => pathAstIndex!
         }
+        importEnd! => importStart!
         sourceIndex! + 1 => sourceIndex!
     }
     results!
