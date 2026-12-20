@@ -1,0 +1,45 @@
+# Replace the first entry of selfhost-sollangc-driver.sources.txt with this probe.
+# The second arena has the same lengths and different row owners.
+import sollang.compiler.semantic.context as context
+import sollang.compiler.semantic.type_ids as types
+import sys.process as process
+
+arena first: Int, second: Int -> types.SemanticTypeSet {
+    [types.TypeReference; ~] => references!
+    [types.NominalField; ~] => fields!
+    [first, second, first, -1, 99; ~] -> each source {
+        references! -> push(types.TypeReference { sourceModule: source, typeAst: 13, typeId: 42, status: 0 })
+    }
+    # Five rows make six buckets. The two nonnegative owners differ by six.
+    [first + 6, first, first + 6, -1, second; ~] -> each owner {
+        fields! -> push(types.NominalField { ownerType: owner, sourceModule: 0, ownerSymbol: -1, fieldSymbol: -1, labelToken: -1, ordinal: 0, fieldType: 42, status: 0 })
+    }
+    types.SemanticTypeSet { types: [types.SemanticType; ~], references: references!, fields: fields! }
+}
+
+verify rows: ref context.TypeRows, first: Int, second: Int -> Unit uses Process {
+    rows.references.first[first] != 0 or rows.references.next[0] != 2 or rows.references.next[2] != -1
+        -> if { process.exit(1) }
+    rows.references.first[second] != 1 or rows.references.next[1] != -1
+        -> if { process.exit(2) }
+    rows.references.next[3] != -1 or rows.references.next[4] != -1
+        -> if { process.exit(3) }
+    (rows -> context.firstField(first)) != 0 or (rows -> context.firstField(first + 6)) != 0
+        -> if { process.exit(4) }
+    rows.fields.next[0] != 1 or rows.fields.next[1] != 2 or rows.fields.next[2] != -1
+        -> if { process.exit(5) }
+    (rows -> context.firstField(second)) != 4 or rows.fields.next[4] != -1 or rows.fields.next[3] != -1
+        -> if { process.exit(6) }
+}
+
+main {
+    ["namespace alpha", "namespace beta"; ~] -> context.prepare => initial!
+    (initial!.package.ranges -> len) != 2 -> if { process.exit(7) }
+    arena(0, 1) => initial!.semantic
+    initial! -> context.freeze => prepared!
+    prepared!.typeRows -> verify(0, 1)
+    arena(1, 0) => prepared!.semantic
+    prepared! -> context.freeze => rebound
+    rebound.typeRows -> verify(1, 0)
+    "type rows ok" -> println
+}

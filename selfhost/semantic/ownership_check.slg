@@ -3369,8 +3369,8 @@ appendStorageChildren prepared: ref semanticContext.SemanticSnapshot, types: ref
                 -> if { true => ownerIsEnum! }
         }
         ownerIsEnum! -> if {
-            0 => payloadReferenceIndex!
-            payloadReferenceIndex! < (prepared.semantic.references -> len)
+            prepared.typeRows.references.first[ownerSourceModule!] => payloadReferenceIndex!
+            payloadReferenceIndex! >= 0
                 -> while {
                     prepared.semantic.references[payloadReferenceIndex!] => payloadReference
                     payloadReference.status == 0 and payloadReference.sourceModule == ownerSourceModule! and payloadReference.typeAst >= 0
@@ -3390,18 +3390,18 @@ appendStorageChildren prepared: ref semanticContext.SemanticSnapshot, types: ref
                                 }
                             payloadBelongs! -> if { pending -> push(payloadReference.typeId) }
                         }
-                    payloadReferenceIndex! + 1 => payloadReferenceIndex!
+                    prepared.typeRows.references.next[payloadReferenceIndex!] => payloadReferenceIndex!
                 }
         } else {
-            0 => fieldIndex!
-            fieldIndex! < (prepared.semantic.fields -> len)
+            prepared.typeRows -> semanticContext.firstField(currentTypeId) => fieldIndex!
+            fieldIndex! >= 0
                 -> while {
                     prepared.semantic.fields[fieldIndex!] => field
                     field.status == 0 and field.ownerType == currentTypeId
                         -> if {
                             pending -> push(field.fieldType)
                         }
-                    fieldIndex! + 1 => fieldIndex!
+                    prepared.typeRows.fields.next[fieldIndex!] => fieldIndex!
                 }
         }
     } else {
