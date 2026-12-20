@@ -6,6 +6,7 @@ from phase_compiler_preflight import CompilerPreflight
 from phase_replay_coverage import ReplayCoverage, wsl_path
 from verification_focused_proof import closed_processes
 from verification_observations import read, require
+from verification_source_proof import current_build_inputs
 from verification_sweep_observations import batch
 
 
@@ -51,14 +52,38 @@ def checked_fixture(reader, inputs, oracle, name):
                 'KINDS_SOURCE_DRIFT')
 
 
+def sweep_reader(reader, sweep):
+    """Use an archived compiler check only when the LLVM phase declared that revision."""
+    view = reader.linked(reader.contract['buildViews']['selfhost'])
+    product = sweep['native']
+    require(view['actualBuildRecord'] == sweep['build']
+            and view['binary'] == product == reader.reference(product['path']), 'KINDS_BUILD')
+    if 'compilerPreflight' in reader.contract:
+        require(reader.contract.get('preflightReader') == reader.reference('scripts/phase_compiler_preflight.py'),
+                'KINDS_PREFLIGHT_READER')
+        guard = CompilerPreflight(reader, reader.contract['compilerPreflight'], sweep['build'], product)
+        return guard.sweep_reader(reader)
+
+    require('preflightReader' not in reader.contract, 'KINDS_PREFLIGHT_MISSING')
+    build = reader.linked(sweep['build'])
+    current_build_inputs(reader.root, build)
+    require(build['processesStopped'] is True and type(build['exit']) is int and build['exit'] == 0
+            and build['completed'] == build['total'] == 1
+            and build['compilerSha256'] == product['sha256']
+            == build['generatedOutputHashes'].get(str(reader.local(product['path'])))
+            and build['inputHashes'] == build['inputHashesStart']
+            and all(reader.hashes.hash(path) == digest for path, digest in build['inputHashes'].items()),
+            'KINDS_CURRENT_BUILD')
+    return reader
+
+
 def check_sweep(reader, unit):
     """Consume the original batches with the same snapshot and compiler identities as the LLVM phase."""
     sweep = reader.linked(reader.contract['windows'])
     products = {'managed': unit['managed'], 'selfhost': unit['native']}
     require(unit['whole'] == reader.contract['windows'] and sweep['managed'] == products['managed']
             and sweep['native'] == products['selfhost'], 'KINDS_PRODUCTS')
-    guard = CompilerPreflight(reader, reader.contract['compilerPreflight'], sweep['build'], sweep['native'])
-    observer = guard.sweep_reader(reader)
+    observer = sweep_reader(reader, sweep)
     progress, plan = (reader.linked(sweep[key]) for key in ('result', 'plan'))
     require(progress['status'] == 'passed' and not progress['failed'] and not progress['unverified']
             and progress['passed'] == progress['checked'] == progress['total'] == plan['total'] == 2708
