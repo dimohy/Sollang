@@ -139,13 +139,23 @@ def intermediate_digest(reader, history, inputs, name, data):
     """Check a pinned LF Git blob against the C# checkout used by the previous build."""
     digest = hashlib.sha256(data).hexdigest().upper()
     blobs = history.get('gitLfBlobs', {})
+    mixed = history.get('mixedManagedCheckouts', {})
+    require(mixed.keys() <= blobs.keys(), 'REPLAY_MIXED_CHECKOUT_SCOPE')
     if name not in blobs:
         return digest
     require(name.endswith('.cs') and blobs[name] == digest and b'\n' in data
             and b'\r' not in data and b'\x00' not in data, 'REPLAY_GIT_LF_BLOB')
     view = reader.linked(inputs['builds']['managed'])
     build = reader.linked(view['actualBuildRecord'])
-    checkout = hashlib.sha256(data.replace(b'\n', b'\r\n')).hexdigest().upper()
+    if name in mixed:
+        source = mixed[name]
+        require(reader.reference(source['path']) == source, 'REPLAY_MIXED_CHECKOUT_PIN')
+        raw = reader.local(source['path']).read_bytes()
+        checkout = hashlib.sha256(raw).hexdigest().upper()
+        require(checkout == source['sha256'] and 0 < raw.count(b'\r\n') < raw.count(b'\n')
+                and raw.replace(b'\r\n', b'\n') == data, 'REPLAY_MIXED_CHECKOUT_CONTENT')
+    else:
+        checkout = hashlib.sha256(data.replace(b'\n', b'\r\n')).hexdigest().upper()
     require(view['phase'] == reader.phase and view['compilerSide'] == 'managed'
             and view['status'] == build['status'] == 'passed' and view['inputStable'] is True
             and build['inputsStable'] is True and build['processesStopped'] is True
