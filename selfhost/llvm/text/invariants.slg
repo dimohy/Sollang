@@ -2246,6 +2246,8 @@ mapAstOpcode context: ref emitterContext.EmitContext, sourceModule: Int, astNode
     opcode!
 }
 
+# Diagnostics can request the original source scan independently, including
+# a malformed binding whose AST index cannot address the parent table.
 mapAstForBinding context: ref emitterContext.EmitContext, bindingIndex: Int -> Int {
     -1 => mapAst!
     bindingIndex >= 0 and bindingIndex < (context.ir -> len)
@@ -2359,8 +2361,28 @@ isUnspecializedTemplateBody context: ref emitterContext.EmitContext, irIndex: In
 }
 
 invalidMapBindingIr context: ref emitterContext.EmitContext -> Int {
+    # The source association is fixed across all IR clones. Keep the first
+    # direct map child in source AST order, even when its producer is missing.
+    [Int; ~] => mapByParent!
+    mapByParent! -> reserve(context.nodes -> len)
+    context.nodes -> each node { mapByParent! -> push(-1) }
+    false => hasMaps!
+    context.ranges -> each range {
+        0..<range.astCount -> each local {
+            context.nodes[range.astStart + local] => node
+            node.kind == 49 -> if {
+                true => hasMaps!
+                node.parent >= 0 and node.parent < range.astCount
+                    and mapByParent![range.astStart + node.parent] < 0
+                    -> if { local => mapByParent![range.astStart + node.parent] }
+            }
+        }
+    }
+    not hasMaps! -> if { -1 -> return }
     [Int; ~] => mapIrByAst!
     [Int; ~] => nextMapIrByNode!
+    mapIrByAst! -> reserve(context.nodes -> len)
+    nextMapIrByNode! -> reserve(context.ir -> len)
     0 => irInit!
     irInit! < (context.ir -> len) -> while {
         nextMapIrByNode! -> push(-1)
@@ -2399,10 +2421,13 @@ invalidMapBindingIr context: ref emitterContext.EmitContext -> Int {
                 and binding.sourceModule >= 0
                 and binding.sourceModule < (context.ranges -> len)
                 -> if {
-                    context -> mapAstForBinding(bindingIndex!) => mapAst
+                    context.ranges[binding.sourceModule] => sourceRange
+                    binding.astNode >= 0 and binding.astNode < sourceRange.astCount
+                        -> if { mapByParent![sourceRange.astStart + binding.astNode] } else {
+                            context -> mapAstForBinding(bindingIndex!)
+                        } => mapAst
                     mapAst >= 0 and not (context -> isUnspecializedTemplateBody(bindingIndex!))
                         -> if {
-                            context.ranges[binding.sourceModule] => sourceRange
                             sourceRange.astStart + mapAst => globalMapAst
                             context -> mapAstOpcode(binding.sourceModule, mapAst) => expectedOpcode
                             -1 => expectedSymbol!
