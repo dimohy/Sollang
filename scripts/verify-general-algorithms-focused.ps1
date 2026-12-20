@@ -1,13 +1,14 @@
 [CmdletBinding()]
-param([string]$RepositoryRoot = (Split-Path -Parent $PSScriptRoot))
+param(
+    [string]$RepositoryRoot = (Split-Path -Parent $PSScriptRoot),
+    [switch]$ValidateFixturesOnly
+)
 
 $ErrorActionPreference = 'Stop'
 $repo = [IO.Path]::GetFullPath($RepositoryRoot)
 $verifierPath = [IO.Path]::GetFullPath($PSCommandPath)
 $compiler = Join-Path $repo 'src/Sollang.Compiler/bin/Release/net11.0/Sollang.Compiler.dll'
 $llvm = Join-Path $repo '.tools/llvm-22.1.8'
-$output = Join-Path $repo ('artifacts/scratch/general-algorithms/' + [guid]::NewGuid().ToString('N'))
-New-Item -ItemType Directory -Path $output -Force | Out-Null
 $contractPath = Join-Path $repo 'scripts/contracts/general-algorithms.json'
 $contract = Get-Content -LiteralPath $contractPath -Raw | ConvertFrom-Json
 $partitionPointContractPath = Join-Path $repo $contract.partitionPoint.contract
@@ -32,7 +33,6 @@ $requiredNegativeFixtures = @(
     'algorithm-selection-owned-negative'
 )
 $requiredReadonlyMethods = @('isSorted', 'lowerBound', 'upperBound', 'equalRange', 'binarySearchRef')
-$requiredRemainingSequence = @()
 $requiredUnresolved = @(
     'partitionPoint selfhost/platform validation',
     'partitionInPlace managed/selfhost/platform validation',
@@ -88,6 +88,7 @@ if ($contract.schemaVersion -ne 6 -or $contract.scope -ne 'caller-owned-growable
     $contract.partitionInPlace.schema -cne 'scripts/contracts/general-algorithms-partition.schema.json' -or
     $contract.partitionInPlace.resultSchema -cne 'scripts/contracts/general-algorithms-partition-result.schema.json' -or
     $contract.partitionInPlace.verifier -cne 'scripts/verify-general-algorithms-partition-focused.ps1' -or
+    $contract.remainingSequence -isnot [System.Management.Automation.PSCustomObject] -or
     @($contract.remainingSequence.PSObject.Properties).Count -ne 0 -or
     $contract.iteratorTransforms.status -cne 'managed-windows-focused-complete' -or
     $contract.iteratorTransforms.module -cne 'stdlib/std/sequence.slg' -or
@@ -101,14 +102,8 @@ if ($contract.schemaVersion -ne 6 -or $contract.scope -ne 'caller-owned-growable
 Assert-ExactSet $contract.fixtures $requiredFixtures 'reference fixtures'
 Assert-ExactSet $contract.negativeFixtures $requiredNegativeFixtures 'negative fixtures'
 Assert-ExactSet $contract.readonlySequence.methods $requiredReadonlyMethods 'readonly sequence methods'
-Assert-ExactSet @($contract.remainingSequence.PSObject.Properties.Name) $requiredRemainingSequence 'remaining sequence backlog'
 Assert-ExactSet $contract.unresolved $requiredUnresolved 'unresolved work'
 Assert-ExactSet $contract.selfhostPendingProbes $requiredPendingProbes 'selfhost pending probes'
-foreach ($remaining in $contract.remainingSequence.PSObject.Properties) {
-    if ([string]$remaining.Value -cnotmatch '^(?:unimplemented|blocked)\b') {
-        throw "remaining sequence item must stay explicitly unimplemented or blocked: $($remaining.Name)"
-    }
-}
 if ($contract.acceptance -cne 'managed Windows algorithm slice plus current-input sequence iterator-transform and partitionPoint focused closure; partitionInPlace static/parser 5/5 complete; partitionInPlace managed, selfhost, and platform closure pending') {
     throw 'general algorithms acceptance must not overstate selfhost or platform closure'
 }
@@ -219,6 +214,38 @@ $references = @{
     '1718-algorithm-min-max-clamp' = $selection -join "`n"
 }
 
+# These reference programs must produce only their .NET reference output.
+# The regression runner treats a missing exact stderr file as a warning-free build.
+function Assert-WarningFreeFixtures {
+    foreach ($fixture in $contract.fixtures) {
+        $diagnostics = Join-Path $repo "examples/regression/expected/$fixture.compiler.stderr.exact.txt"
+        if (Test-Path -LiteralPath $diagnostics) {
+            throw "GENERAL_FIXTURE_UNEXPECTED_DIAGNOSTICS: $fixture must compile without warnings"
+        }
+    }
+}
+
+Assert-WarningFreeFixtures
+$probeHashes = @{}
+foreach ($fixture in $contract.fixtures) {
+    $sourcePath = Join-Path $repo "examples/regression/$fixture.slg"
+    $expectationPath = Join-Path $repo "examples/regression/expected/$fixture.stdout.txt"
+    if (-not (Test-Path -LiteralPath $sourcePath -PathType Leaf) -or
+        -not (Test-Path -LiteralPath $expectationPath -PathType Leaf)) {
+        throw "$fixture source or exact-output authority is missing"
+    }
+    $probeHashes[$sourcePath] = (Get-FileHash -LiteralPath $sourcePath -Algorithm SHA256).Hash
+    $probeHashes[$expectationPath] = (Get-FileHash -LiteralPath $expectationPath -Algorithm SHA256).Hash
+    $expected = (Get-Content -LiteralPath $expectationPath -Raw).Replace("`r`n", "`n").TrimEnd()
+    if ($expected -cne $references[$fixture]) { throw "$fixture expectation disagrees with independent .NET reference" }
+}
+if ($ValidateFixturesOnly) {
+    Write-Output "General algorithms reference inputs verified: $($contract.fixtures.Count)"
+    return
+}
+
+$output = Join-Path $repo ('artifacts/scratch/general-algorithms/' + [guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $output -Force | Out-Null
 $compilerHash = (Get-FileHash -LiteralPath $compiler -Algorithm SHA256).Hash
 $moduleHash = (Get-FileHash -LiteralPath (Join-Path $repo $contract.module) -Algorithm SHA256).Hash
 $contractHash = (Get-FileHash -LiteralPath $contractPath -Algorithm SHA256).Hash
@@ -238,7 +265,6 @@ $probeAuthority = @{
     'sorted-merge' = @{ source = 'scripts/probes/general-algorithms/sorted-merge.slg'; stdout = "ascending=7`n1:0:0`n2:0:1`n2:0:2`n2:1:0`n2:1:1`n3:1:2`n5:0:3`nstorage=7,7,7`ninputs=4,3`ndescending=7`n5:0:3`n3:1:2`n2:0:1`n2:0:2`n2:1:0`n2:1:1`n1:0:0`nempty=0,0,0`nshort-capacity`ncapacity-unchanged=99,1,1`nshort-length`nlength-unchanged=0,4" }
 }
 Assert-ExactSet @($contract.managedProbes | ForEach-Object id) @($probeAuthority.Keys) 'managed probes'
-$probeHashes = @{}
 foreach ($probe in $contract.managedProbes) {
     $algorithmBodyAudit = $null
     if (-not $probeAuthority.ContainsKey($probe.id) -or
@@ -322,14 +348,7 @@ $results = @($sequenceAggregateResult)
 foreach ($fixture in $contract.fixtures) {
     $sourcePath = Join-Path $repo "examples/regression/$fixture.slg"
     $expectationPath = Join-Path $repo "examples/regression/expected/$fixture.stdout.txt"
-    if (-not (Test-Path -LiteralPath $sourcePath -PathType Leaf) -or
-        -not (Test-Path -LiteralPath $expectationPath -PathType Leaf)) {
-        throw "$fixture source or exact-output authority is missing"
-    }
-    $probeHashes[$sourcePath] = (Get-FileHash -LiteralPath $sourcePath -Algorithm SHA256).Hash
-    $probeHashes[$expectationPath] = (Get-FileHash -LiteralPath $expectationPath -Algorithm SHA256).Hash
-    $expected = (Get-Content -LiteralPath $expectationPath -Raw).Replace("`r`n", "`n").TrimEnd()
-    if ($expected -cne $references[$fixture]) { throw "$fixture expectation disagrees with independent .NET reference" }
+    $expected = $references[$fixture]
     $executable = Join-Path $output "$fixture.exe"
     $actual = (& dotnet $compiler run $sourcePath --llvm $llvm -o $executable --keep-temps 2>&1) -join "`n"
     if ($LASTEXITCODE -ne 0) { throw "$fixture failed: $actual" }
@@ -542,6 +561,7 @@ if ((Get-FileHash -LiteralPath $compiler -Algorithm SHA256).Hash -ne $compilerHa
     (Get-FileHash -LiteralPath $sequenceResultPath -Algorithm SHA256).Hash -ne $sequenceResultHash) {
     throw 'compiler, algorithm source, contract, or verifier changed during focused verification'
 }
+Assert-WarningFreeFixtures
 foreach ($probePath in $probeHashes.Keys) {
     if ((Get-FileHash -LiteralPath $probePath -Algorithm SHA256).Hash -ne $probeHashes[$probePath]) {
         throw "managed probe changed during focused verification: $probePath"
