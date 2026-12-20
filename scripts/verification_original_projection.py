@@ -1026,6 +1026,41 @@ def _cache_library_annotations(review, contract, previous, current):
     return extra
 
 
+CACHE_PRODUCER = 'scripts/verify-contextual-numeric-cache.py'
+CACHE_SCHEMA12_REVIEW = 'scripts/contracts/evidence/current-cached-container-intrinsics-2026-12-16.json'
+
+
+def _cache_producer_update(review, reference, path, digest):
+    """Only the reviewed schema-12 reader may replace the archived cache producer."""
+    code = 'ORIGINAL_PHASE_PROJECTION_CACHE_PRODUCER'
+    require(isinstance(reference, dict) and reference.get('path') == CACHE_SCHEMA12_REVIEW
+            and path == review.source_root / CACHE_PRODUCER and review.hashes.hash(path) == digest, code)
+    proof = review.linked(reference)
+    require(proof['status'] == 'passed' and proof['completed'] == proof['total'] == proof['passed'] > 0
+            and {'path': CACHE_PRODUCER, 'sha256': digest} in proof['sources'], code)
+    expected = {(side, scope) for side in ('managed', 'native')
+                for scope in ('numeric', 'generic-closure', 'container-intrinsics')}
+    expected.add(('native', 'link-failure'))
+    for group in proof['cached']:
+        record = review.linked(group['result'])
+        folder = review.local(group['result']['path']).parent
+        scope = group['scope']
+        require(folder.name == scope, code)
+        if record.get('compilerKind') == group['compiler']:
+            scope = 'numeric'
+        key = group['compiler'], scope
+        ids = ['existing-cache-link-failure'] if scope == 'link-failure' else ['cold', 'warm']
+        require(key in expected and record['status'] == 'passed'
+                and record['inputsStable'] is True and record['processesStopped'] is True
+                and record['inputHashes'].get(str(review.root / CACHE_PRODUCER)) == digest
+                and record['completed'] == record['total'] == len(record['cases']) == len(ids)
+                and [case['id'] for case in record['cases'] if case['passed'] is True] == ids, code)
+        compiler = proof[group['compiler']]
+        require(record['inputHashes'].get(str(review.root / compiler['path'])) == compiler['sha256'], code)
+        expected.remove(key)
+    require(not expected, code)
+
+
 def _cache_original_record(review, row, reference, proof, original, seen):
     """Keep original cache cases, producer, facts and commands across relocation."""
     from verification_cache_observations import cache_observations
@@ -1085,8 +1120,12 @@ def _cache_original_record(review, row, reference, proof, original, seen):
     compiler = review.local(builds[1][0])
     review.compiler_reference({'path': str(compiler),
         'sha256': current['inputHashes'].get(str(compiler), '')}, 'managed' if mode == 'managed' else 'selfhost')
-    producer = review.root / 'scripts/verify-contextual-numeric-cache.py'
-    require(original['inputHashes'].get(str(producer), '').upper() == review.hashes.hash(producer),
+    producer = review.root / CACHE_PRODUCER
+    saved = archive_record['inputs'].get(str(producer)) if archive is not None else None
+    original_producer = review.local(saved['path']) if saved else producer
+    require(original['inputHashes'].get(str(producer), '').upper() == review.hashes.hash(original_producer)
+            and (not saved or (original_producer == review.local(archive['path']).parent / CACHE_PRODUCER
+                               and saved['sha256'] == review.hashes.hash(original_producer))),
             'ORIGINAL_PHASE_PROJECTION_CACHE_PRODUCER')
     additions = {}
     if archive is None:
@@ -1130,6 +1169,12 @@ def _cache_original_record(review, row, reference, proof, original, seen):
         for role, (old_path, old_hash) in before.items():
             new_path, new_hash = after[role]
             if old_hash == new_hash:
+                continue
+            if role == ('repository', CACHE_PRODUCER):
+                require(saved and 'stdlibRequalification' in q
+                        and comparison.get('producerReview') == q.get('producerReview'),
+                        'ORIGINAL_PHASE_PROJECTION_CACHE_PRODUCER')
+                _cache_producer_update(review, q.get('producerReview'), new_path, new_hash)
                 continue
             if mode == 'managed' and role == ('compiler-companion', compiler.with_suffix('.deps.json').name):
                 require(review.hashes.hash(old_path) == old_hash and review.hashes.hash(new_path) == new_hash

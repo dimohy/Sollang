@@ -7,7 +7,8 @@ import unittest
 from unittest.mock import patch
 
 from phase_original_observations import MODEL, OriginalScopeReview
-from verification_original_projection import (_socket_import_sources, _verify_managed_epoch,
+from verification_original_projection import (CACHE_PRODUCER, CACHE_SCHEMA12_REVIEW, _cache_producer_update,
+                                              _socket_import_sources, _verify_managed_epoch,
                                               _windows_link_policy_expectation, verify_original_record)
 
 
@@ -517,6 +518,53 @@ class OriginalRecordProjection(unittest.TestCase):
     def test_cache_record_relocates_owned_paths_and_selected_compiler_only(self):
         review,row=self.cache_review()
         self.assertEqual(verify_original_record(review,row,set())['specialObservations'],2)
+
+    def check_schema12_review(self, invalid=None):
+        review, _ = self.cache_review()
+        producer = self.ref(self.root / CACHE_PRODUCER)
+        compilers = {name: self.file(name + '.bin', name) for name in ('managed', 'native')}
+        groups = []
+        for side, compiler in compilers.items():
+            scopes = ['numeric', 'generic-closure', 'container-intrinsics']
+            if side == 'native':
+                scopes.append('link-failure')
+            for scope in scopes:
+                if invalid == 'missing' and scope == 'link-failure':
+                    continue
+                ids = ['existing-cache-link-failure'] if scope == 'link-failure' else ['cold', 'warm']
+                pins = {str(self.root / r['path']): r['sha256'] for r in (producer, compiler)}
+                if invalid == 'compiler' and side == 'native' and scope == 'generic-closure':
+                    pins[str(self.root / compiler['path'])] = compilers['managed']['sha256']
+                if invalid == 'producer' and scope == 'numeric':
+                    pins[str(self.root / CACHE_PRODUCER)] = '0' * 64
+                result = dict(status='passed', inputsStable=True, processesStopped=True,
+                              completed=len(ids), total=len(ids), inputHashes=pins,
+                              cases=[dict(id=name, passed=True) for name in ids])
+                if scope == 'numeric':
+                    result['compilerKind'] = side
+                    scope = side + '-cache'
+                record = self.save(f'{side}/{scope}/result.json', result)
+                groups.append(dict(compiler=side, scope=scope, result=record))
+        if invalid == 'duplicate':
+            groups.append(groups[0])
+        name = 'other-proof.json' if invalid == 'path' else CACHE_SCHEMA12_REVIEW
+        reference = self.save(name, dict(status='passed', completed=1, passed=1, total=1,
+                                          sources=[producer], cached=groups, **compilers))
+        _cache_producer_update(review, reference, self.root / CACHE_PRODUCER, producer['sha256'])
+        review.hashes.finish()
+
+    def test_cache_producer_change_needs_the_complete_schema12_review(self):
+        self.check_schema12_review()
+
+    def test_cache_producer_change_rejects_partial_or_duplicate_observations(self):
+        for kind in ('missing', 'duplicate'):
+            with self.subTest(kind=kind), self.assertRaisesRegex(ValueError, 'CACHE_PRODUCER'):
+                self.check_schema12_review(kind)
+
+    def test_cache_producer_change_rejects_unreviewed_tools_and_other_proofs(self):
+        for kind in ('compiler', 'producer', 'path'):
+            with self.subTest(kind=kind), self.assertRaisesRegex(ValueError, 'CACHE_PRODUCER'):
+                self.check_schema12_review(kind)
 
     def test_cache_record_preserves_original_producer(self):
         review,row=self.cache_review('producer')
