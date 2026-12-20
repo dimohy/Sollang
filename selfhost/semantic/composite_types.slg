@@ -36,16 +36,44 @@ public resolve sources: [Text; ~] -> [CompositeType; ~] {
 }
 
 public resolveAnalyzed package: analysis.PackageAnalysis, semanticTypeSet: typeIds.SemanticTypeSet -> [CompositeType; ~] {
+    package -> typeResolve.resolveAnalyzed => importedTypes
+    package -> modules.identitiesAnalyzed => identities
+    package -> resolvePrepared(semanticTypeSet, identities, importedTypes)
+}
+
+public resolvePrepared package: ref analysis.PackageAnalysis, semanticTypeSet: ref typeIds.SemanticTypeSet, identities: ref [modules.ModuleIdentity; ~], importedTypes: ref [typeResolve.ResolvedType; ~] -> [CompositeType; ~] {
     ["Unit", "Text", "Int", "Int8", "Int16", "Int32", "Int64", "Long", "UInt8", "UInt16", "UInt32", "UInt64", "Size", "UIntSize", "CodePoint", "Arena", "Arguments", "MappedBytes", "MutableMappedBytes", "Float", "Float32", "Float64", "Double", "Bool", "SourceText", "Range"] => builtinNames
     [CompositeType; ~] => results!
-    package -> typeResolve.resolveAnalyzed => importedTypes
     # Use the canonical recursive type arena as the authoritative component
     # identity source. Token ordinals remain below only as a compatibility
     # projection for older unresolved forms; qualified names such as
     # `{keys.OwnedKey: Int; ...}` cannot be decoded from identifier position.
-    package -> modules.identitiesAnalyzed => identities
+    # Seed references can precede other sources' references. Link each
+    # annotation separately and keep the last successful exact-kind match.
+    [Int; ~] => latestReference!
+    latestReference! -> reserve(package.nodes -> len)
+    package.nodes -> each { latestReference! -> push(-1) }
+    [Int; ~] => previousReference!
+    previousReference! -> reserve(semanticTypeSet.references -> len)
+    semanticTypeSet.references -> each reference {
+        -1 => previous!
+        reference.status == 0 and reference.sourceModule >= 0 and reference.sourceModule < (package.ranges -> len)
+            -> if {
+                package.ranges[reference.sourceModule] => owner
+                reference.typeAst >= 0 and reference.typeAst < owner.astCount
+                    -> if {
+                        owner.astStart + reference.typeAst => annotation
+                        latestReference![annotation] => previous!
+                        previousReference! -> len => current
+                        current => latestReference![annotation]
+                    }
+            }
+        previousReference! -> push(previous!)
+    }
+    0 => importedStart!
     0 => sourceIndex!
     sourceIndex! < (package.sources -> len) -> while {
+        importedTypes -> typeResolve.sourceEnd(importedStart!, sourceIndex!) => importedEnd
         package.sources[sourceIndex!] -> len => sourceLength
         package.sources[sourceIndex!] -> slice(UIntSize(0), sourceLength) => source
         package.ranges[sourceIndex!] => sourceRange
@@ -200,39 +228,30 @@ public resolveAnalyzed package: analysis.PackageAnalysis, semanticTypeSet: typeI
                     }
                     typeUse.kind != 5 and typeUse.kind != 13 and componentOrigins![0] < 0
                         -> if {
-                            0 => importedTypeIndex!
-                            importedTypeIndex! < (importedTypes -> len) -> while {
-                                importedTypes[importedTypeIndex!] => importedType
-                                importedType.sourceModule == sourceIndex! and importedType.typeAst == typeUse.astNode and importedType.status == 0
-                                    -> if {
-                                        package -> typeIds.intrinsicNominalSymbol(identities, importedType.targetModule, importedType.targetSymbol) => intrinsicSymbol
-                                        intrinsicSymbol >= 0 -> if {
-                                            1 => componentOrigins![0]
-                                            -1 => componentModules![0]
-                                            intrinsicSymbol => componentSymbols![0]
-                                        } else {
-                                            2 => componentOrigins![0]
-                                            importedType.targetModule => componentModules![0]
-                                            importedType.targetSymbol => componentSymbols![0]
-                                        }
-                                        0 => status!
-                                    }
-                                importedTypeIndex! + 1 => importedTypeIndex!
+                            importedTypes -> typeResolve.lastForType(importedStart!, importedEnd, typeUse.astNode, true) => importedTypeIndex
+                            importedTypeIndex >= 0 -> if {
+                                importedTypes[importedTypeIndex] => importedType
+                                package -> typeIds.intrinsicNominalSymbol(identities, importedType.targetModule, importedType.targetSymbol) => intrinsicSymbol
+                                intrinsicSymbol >= 0 -> if {
+                                    1 => componentOrigins![0]
+                                    -1 => componentModules![0]
+                                    intrinsicSymbol => componentSymbols![0]
+                                } else {
+                                    2 => componentOrigins![0]
+                                    importedType.targetModule => componentModules![0]
+                                    importedType.targetSymbol => componentSymbols![0]
+                                }
+                                0 => status!
                             }
                         }
                     -1 => canonicalCompositeTypeId!
-                    0 => canonicalReferenceSearch!
-                    canonicalReferenceSearch! < (semanticTypeSet.references -> len)
+                    latestReference![sourceRange.astStart + typeUse.astNode] => referenceIndex!
+                    referenceIndex! >= 0 and canonicalCompositeTypeId! < 0
                         -> while {
-                            semanticTypeSet.references[canonicalReferenceSearch!] => canonicalReference
-                            canonicalReference.status == 0 and canonicalReference.sourceModule == sourceIndex! and canonicalReference.typeAst == typeUse.astNode
-                                -> if {
-                                    semanticTypeSet.types[canonicalReference.typeId].kind == typeUse.kind
-                                        -> if {
-                                            canonicalReference.typeId => canonicalCompositeTypeId!
-                                        }
-                                }
-                            canonicalReferenceSearch! + 1 => canonicalReferenceSearch!
+                            semanticTypeSet.references[referenceIndex!].typeId => candidate
+                            semanticTypeSet.types[candidate].kind == typeUse.kind
+                                -> if { candidate => canonicalCompositeTypeId! }
+                            previousReference![referenceIndex!] => referenceIndex!
                         }
                     canonicalCompositeTypeId! >= 0 -> if {
                         semanticTypeSet.types[canonicalCompositeTypeId!] => canonicalComposite
@@ -279,6 +298,7 @@ public resolveAnalyzed package: analysis.PackageAnalysis, semanticTypeSet: typeI
                 }
             typeIndex! + 1 => typeIndex!
         }
+        importedEnd => importedStart!
         sourceIndex! + 1 => sourceIndex!
     }
     results!

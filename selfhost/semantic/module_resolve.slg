@@ -21,7 +21,14 @@ public resolve sources: [Text; ~] -> [ResolvedImport; ~] {
 public resolveAnalyzed package: analysis.PackageAnalysis -> [ResolvedImport; ~] {
     package -> modules.identitiesAnalyzed => identities
     package -> modules.importsAnalyzed => imports
+    package -> resolvePrepared(identities, imports)
+}
+
+# importsAnalyzed emits each source's edges consecutively, in declaration order.
+public resolvePrepared package: ref analysis.PackageAnalysis, identities: ref [modules.ModuleIdentity; ~], imports: ref [modules.ImportEdge; ~] -> [ResolvedImport; ~] {
     [ResolvedImport; ~] => resolved!
+    resolved! -> reserve(imports -> len)
+    0 => sourceStart!
     identities -> len => moduleCount
     imports -> len => importCount
     0 => edgeIndex!
@@ -32,7 +39,9 @@ public resolveAnalyzed package: analysis.PackageAnalysis -> [ResolvedImport; ~] 
         package.ranges[edge.sourceModule] => sourceRange
         package.tokens[sourceRange.tokenStart + edge.aliasToken] => edgeAlias
         false => duplicateAlias!
-        0 => priorEdgeIndex!
+        imports[sourceStart!].sourceModule != edge.sourceModule
+            -> if { edgeIndex! => sourceStart! }
+        sourceStart! => priorEdgeIndex!
         priorEdgeIndex! < edgeIndex! -> while {
             imports[priorEdgeIndex!] => priorEdge
             priorEdge.sourceModule == edge.sourceModule -> if {

@@ -23,45 +23,94 @@ public resolve sources: [Text; ~] -> [ResolvedType; ~] {
 
 public resolveAnalyzed package: analysis.PackageAnalysis -> [ResolvedType; ~] {
     package -> qualified.resolveAnalyzed => qualifiedResults
+    package -> resolvePrepared(qualifiedResults)
+}
+
+# A path may belong to nested type uses. Prepend candidates in reverse
+# order, then visit the original type-use sequence and each chain in order.
+struct TypePath {
+    candidate: Int
+    next: Int
+}
+
+public resolvePrepared package: ref analysis.PackageAnalysis, qualifiedResults: ref [qualified.QualifiedResolution; ~] -> [ResolvedType; ~] {
     [ResolvedType; ~] => results!
-    package.sources -> len => sourceCount
     0 => qualifiedStart!
     0 => sourceIndex!
-    sourceIndex! < sourceCount -> while {
+    sourceIndex! < (package.sources -> len) -> while {
         qualifiedResults -> qualified.sourceEnd(qualifiedStart!, sourceIndex!) => qualifiedEnd
         package.ranges[sourceIndex!] => sourceRange
-        0 => typeIndex!
-        typeIndex! < sourceRange.typeCount -> while {
-            package.typeUses[sourceRange.typeStart + typeIndex!] => typeUse
-            qualifiedStart! => qualifiedIndex!
-            qualifiedIndex! < qualifiedEnd -> while {
-                qualifiedResults[qualifiedIndex!] => candidate
-                candidate.pathAst => ancestor!
-                false => belongsToType!
-                ancestor! >= 0 and not belongsToType! -> while {
-                    ancestor! == typeUse.astNode -> if {
-                        true => belongsToType!
-                    } else {
+        qualifiedStart! < qualifiedEnd and sourceRange.typeCount > 0
+            -> if {
+                # -2 is not a type use. -1 is a type use with no linked paths.
+                [Int; ~] => heads!
+                heads! -> reserve(sourceRange.astCount)
+                (heads! -> len) < sourceRange.astCount -> while { heads! -> push(-2) }
+                0 => mark!
+                mark! < sourceRange.typeCount -> while {
+                    package.typeUses[sourceRange.typeStart + mark!].astNode => typeAst
+                    typeAst >= 0 and typeAst < sourceRange.astCount
+                        -> if { -1 => heads![typeAst] }
+                    mark! + 1 => mark!
+                }
+                [TypePath; ~] => links!
+                qualifiedEnd => pathIndex!
+                pathIndex! > qualifiedStart! -> while {
+                    pathIndex! - 1 => pathIndex!
+                    qualifiedResults[pathIndex!].pathAst => ancestor!
+                    ancestor! >= 0 -> while {
+                        heads![ancestor!] != -2 -> if {
+                            links! -> len => linkIndex
+                            links! -> push(TypePath { candidate: pathIndex!, next: heads![ancestor!] })
+                            linkIndex => heads![ancestor!]
+                        }
                         package.nodes[sourceRange.astStart + ancestor!].parent => ancestor!
                     }
                 }
-                belongsToType! -> if {
-                    ResolvedType {
-                        sourceModule: sourceIndex!
-                        typeAst: typeUse.astNode
-                        canonical: typeUse.canonical
-                        targetModule: candidate.targetModule
-                        targetSymbol: candidate.targetSymbol
-                        status: candidate.status
-                    } => result
-                    results! -> push(result)
+                0 => typeIndex!
+                typeIndex! < sourceRange.typeCount -> while {
+                    package.typeUses[sourceRange.typeStart + typeIndex!] => typeUse
+                    -1 => linkIndex!
+                    typeUse.astNode >= 0 and typeUse.astNode < sourceRange.astCount
+                        -> if { heads![typeUse.astNode] => linkIndex! }
+                    linkIndex! >= 0 -> while {
+                        links![linkIndex!] => link
+                        qualifiedResults[link.candidate] => candidate
+                        results! -> push(ResolvedType {
+                            sourceModule: sourceIndex!
+                            typeAst: typeUse.astNode
+                            canonical: typeUse.canonical
+                            targetModule: candidate.targetModule
+                            targetSymbol: candidate.targetSymbol
+                            status: candidate.status
+                        })
+                        link.next => linkIndex!
+                    }
+                    typeIndex! + 1 => typeIndex!
                 }
-                qualifiedIndex! + 1 => qualifiedIndex!
             }
-            typeIndex! + 1 => typeIndex!
-        }
         qualifiedEnd => qualifiedStart!
         sourceIndex! + 1 => sourceIndex!
     }
     results!
+}
+
+public sourceEnd results: ref [ResolvedType; ~], start: Int, sourceModule: Int -> Int {
+    start => cursor!
+    cursor! < (results -> len) and results[cursor!].sourceModule == sourceModule
+        -> while { cursor! + 1 => cursor! }
+    cursor!
+}
+
+# Nominal diagnostics retain failures. A composite's fallback accepts only
+# a successful component. Both select the last eligible path in this source.
+public lastForType results: ref [ResolvedType; ~], start: Int, end: Int, typeAst: Int, requireSuccess: Bool -> Int {
+    end => cursor!
+    cursor! > start -> while {
+        cursor! - 1 => cursor!
+        results[cursor!] => candidate
+        candidate.typeAst == typeAst and (not requireSuccess or candidate.status == 0)
+            -> if { cursor! -> return }
+    }
+    -1
 }

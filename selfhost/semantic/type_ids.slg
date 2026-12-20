@@ -1804,11 +1804,20 @@ public resolveAnalyzed package: analysis.PackageAnalysis -> SemanticTypeSet {
 
 # Reuse canonical interning while keeping supplied IDs and references authoritative.
 public resolveAnalyzedSeeded package: analysis.PackageAnalysis, seed: ref SemanticTypeSet -> SemanticTypeSet {
-    ["Unit", "Text", "Int", "Int8", "Int16", "Int32", "Int64", "Long", "UInt8", "UInt16", "UInt32", "UInt64", "Size", "UIntSize", "CodePoint", "Arena", "Arguments", "MappedBytes", "MutableMappedBytes", "Float", "Float32", "Float64", "Double", "Bool", "SourceText", "Range"] => builtinNames
     package -> modules.identitiesAnalyzed => identities
     package -> modules.importsAnalyzed => imports
-    package -> moduleResolve.resolveAnalyzed => resolvedImports
-    package -> qualified.resolveAnalyzed => qualifiedResults
+    package -> moduleResolve.resolvePrepared(identities, imports) => resolvedImports
+    package -> qualified.resolvePrepared(identities, imports, resolvedImports) => qualifiedResults
+    package -> resolvePreparedSeeded(seed, identities, imports, resolvedImports, qualifiedResults)
+}
+
+public resolvePrepared package: ref analysis.PackageAnalysis, identities: ref [modules.ModuleIdentity; ~], imports: ref [modules.ImportEdge; ~], resolvedImports: ref [moduleResolve.ResolvedImport; ~], qualifiedResults: ref [qualified.QualifiedResolution; ~] -> SemanticTypeSet {
+    SemanticTypeSet { types: [SemanticType; ~], references: [TypeReference; ~], fields: [NominalField; ~] } => empty
+    package -> resolvePreparedSeeded(empty, identities, imports, resolvedImports, qualifiedResults)
+}
+
+resolvePreparedSeeded package: ref analysis.PackageAnalysis, seed: ref SemanticTypeSet, identities: ref [modules.ModuleIdentity; ~], imports: ref [modules.ImportEdge; ~], resolvedImports: ref [moduleResolve.ResolvedImport; ~], qualifiedResults: ref [qualified.QualifiedResolution; ~] -> SemanticTypeSet {
+    ["Unit", "Text", "Int", "Int8", "Int16", "Int32", "Int64", "Long", "UInt8", "UInt16", "UInt32", "UInt64", "Size", "UIntSize", "CodePoint", "Arena", "Arguments", "MappedBytes", "MutableMappedBytes", "Float", "Float32", "Float64", "Double", "Bool", "SourceText", "Range"] => builtinNames
     package -> intrinsicSourceTextDeclaration(identities) => sourceTextDeclaration
     [SemanticType; ~] => semanticTypes!
     [TypeReference; ~] => references!
@@ -1913,6 +1922,22 @@ public resolveAnalyzedSeeded package: analysis.PackageAnalysis, seed: ref Semant
         package.sources[sourceIndex!] -> len => sourceLength
         package.sources[sourceIndex!] -> slice(UIntSize(0), sourceLength) => source
         package.ranges[sourceIndex!] => sourceRange
+        # Multiple paths can begin at the same token. Keep the last one,
+        # including failed resolutions, for every pass over the type terms.
+        [Int; ~] => qualifiedByToken!
+        qualifiedStart! < qualifiedEnd and sourceRange.termCount > 0
+            -> if {
+                qualifiedByToken! -> reserve(sourceRange.tokenCount)
+                (qualifiedByToken! -> len) < sourceRange.tokenCount
+                    -> while { qualifiedByToken! -> push(-1) }
+                qualifiedStart! => qualifiedSearch!
+                qualifiedSearch! < qualifiedEnd -> while {
+                    qualifiedResults[qualifiedSearch!] => candidate
+                    package.nodes[sourceRange.astStart + candidate.pathAst] => candidatePath
+                    qualifiedSearch! => qualifiedByToken![candidatePath.firstToken]
+                    qualifiedSearch! + 1 => qualifiedSearch!
+                }
+            }
         [Int; ~] => mapped!
         0 => mapSeed!
         mapSeed! < sourceRange.termCount -> while {
@@ -1988,15 +2013,8 @@ public resolveAnalyzedSeeded package: analysis.PackageAnalysis, seed: ref Semant
                                 }
                                 term.kind == 1 -> if {
                                     -1 => qualifiedIndex!
-                                    qualifiedStart! => qualifiedSearch!
-                                    qualifiedSearch! < qualifiedEnd -> while {
-                                        qualifiedResults[qualifiedSearch!] => candidate
-                                        package.nodes[sourceRange.astStart + candidate.pathAst] => candidatePath
-                                        term.nameToken == candidatePath.firstToken -> if {
-                                            qualifiedSearch! => qualifiedIndex!
-                                        }
-                                        qualifiedSearch! + 1 => qualifiedSearch!
-                                    }
+                                    term.nameToken >= 0 and term.nameToken < (qualifiedByToken! -> len)
+                                        -> if { qualifiedByToken![term.nameToken] => qualifiedIndex! }
                                     qualifiedIndex! >= 0 -> if {
                                         qualifiedResults[qualifiedIndex!] => imported
                                         2 => origin!

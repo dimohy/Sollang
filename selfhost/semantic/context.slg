@@ -12,6 +12,7 @@ import sollang.compiler.semantic.qualified as qualified
 import sollang.compiler.semantic.resolve as resolution
 import sollang.compiler.semantic.symbols as symbols
 import sollang.compiler.semantic.type_ids as typeIds
+import sollang.compiler.semantic.type_resolve as typeResolve
 import sollang.compiler.semantic.type_terms as typeTerms
 import sollang.compiler.semantic.types as semanticTypes
 import sollang.compiler.syntax as syntax
@@ -444,29 +445,38 @@ public struct CallArgumentBinding {
 public functionParameterSymbolsInSourceOrder package: ref analysis.PackageAnalysis, sourceModule: Int, functionSymbol: Int -> [Int; ~] {
     [Int; ~] => ordered!
     package.ranges[sourceModule] => range
-    -1 => previousAst!
-    false => done!
-    not done! -> while {
-        -1 => selected!
-        0 => search!
-        search! < range.symbolCount -> while {
-            package.symbols[range.symbolStart + search!] => parameter
-            parameter.kind == 35 and parameter.parent == functionSymbol
-                and parameter.astNode >= 0 and parameter.astNode < range.astCount
-                -> if {
-                    range.astStart + parameter.astNode => candidateAst
-                    (previousAst! < 0 or package.nodes[candidateAst].start > package.nodes[previousAst!].start)
-                        and (selected! < 0 or package.nodes[candidateAst].start < package.nodes[range.astStart + package.symbols[range.symbolStart + selected!].astNode].start)
-                        -> if { search! => selected! }
+    # Select each parameter once. Insert it at its lexical start, keeping
+    # the first symbol when two entries refer to the same source position.
+    0 => selected!
+    selected! < range.symbolCount -> while {
+        package.symbols[range.symbolStart + selected!] => parameter
+        parameter.kind == 35 and parameter.parent == functionSymbol
+            and parameter.astNode >= 0 and parameter.astNode < range.astCount
+            -> if {
+                range.astStart + parameter.astNode => candidateAst
+                package.nodes[candidateAst].start => start
+                ordered! -> len => position!
+                false => duplicate!
+                position! > 0 -> while {
+                    package.symbols[range.symbolStart + ordered![position! - 1]] => prior
+                    package.nodes[range.astStart + prior.astNode].start => priorStart
+                    priorStart <= start -> if {
+                        priorStart == start => duplicate!
+                        break
+                    }
+                    position! - 1 => position!
                 }
-            search! + 1 => search!
-        }
-        selected! < 0 -> if {
-            true => done!
-        } else {
-            ordered! -> push(selected!)
-            range.astStart + package.symbols[range.symbolStart + selected!].astNode => previousAst!
-        }
+                not duplicate! -> if {
+                    ordered! -> len => shift!
+                    ordered! -> push(selected!)
+                    shift! > position! -> while {
+                        ordered![shift! - 1] => ordered![shift!]
+                        shift! - 1 => shift!
+                    }
+                    selected! => ordered![position!]
+                }
+            }
+        selected! + 1 => selected!
     }
     ordered!
 }
@@ -1639,13 +1649,15 @@ public lowerAnalyzedInterpolations package: ref analysis.PackageAnalysis, identi
 }
 
 prepareAnalyzed packageAnalysis: move analysis.PackageAnalysis, supportsComputePool: Bool -> SemanticSnapshot {
-    packageAnalysis -> typeIds.resolveAnalyzed => semanticSet
-    packageAnalysis -> nominalTypes.resolveAnalyzed => nominalTypes
-    packageAnalysis -> compositeTypes.resolveAnalyzed(semanticSet) => compositeTypes
+    # Freeze module and path facts once for all consumers of this package.
     packageAnalysis -> modules.identitiesAnalyzed => moduleIdentities
     packageAnalysis -> modules.importsAnalyzed => importEdges
-    packageAnalysis -> moduleResolve.resolveAnalyzed => resolvedImports
-    packageAnalysis -> qualified.resolveAnalyzed => qualifiedResults
+    packageAnalysis -> moduleResolve.resolvePrepared(moduleIdentities, importEdges) => resolvedImports
+    packageAnalysis -> qualified.resolvePrepared(moduleIdentities, importEdges, resolvedImports) => qualifiedResults
+    packageAnalysis -> typeIds.resolvePrepared(moduleIdentities, importEdges, resolvedImports, qualifiedResults) => semanticSet
+    packageAnalysis -> typeResolve.resolvePrepared(qualifiedResults) => importedTypes
+    packageAnalysis -> nominalTypes.resolvePrepared(moduleIdentities, importEdges, resolvedImports, importedTypes) => nominalTypes
+    packageAnalysis -> compositeTypes.resolvePrepared(semanticSet, moduleIdentities, importedTypes) => compositeTypes
     packageAnalysis -> indexQualifiedFunctionsByParentAst(moduleIdentities, qualifiedResults) => qualifiedFunctionByParentAst
     packageAnalysis -> calls.resolveModulesTypedPreparedWithExecutionMode(semanticSet, moduleIdentities, importEdges, resolvedImports, qualifiedResults, supportsComputePool) => resolvedCalls
     packageAnalysis -> indexCallsByAst(resolvedCalls) => callIndexByAst
