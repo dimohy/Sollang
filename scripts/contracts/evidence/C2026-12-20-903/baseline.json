@@ -1,0 +1,11 @@
+{
+  "schemaVersion": 1,
+  "defectId": "C2026-12-20-903",
+  "phase": "baseline",
+  "inputFingerprint": "ED597A1EAB4E52554EE6BCB84223180A2910D7784CB49E96CFD2302C640DD81C",
+  "command": "C:\\Users\\dimohy\\AppData\\Local\\Programs\\Python\\Python311\\python.exe -B -c from pathlib import Path\nimport hashlib,json,re\ndef linked(v):\n p=Path(v['path']);raw=p.read_bytes()\n assert hashlib.sha256(raw).hexdigest().upper()==v['sha256']\n return raw\ndef load(v):return json.loads(linked(v))\nsrc=Path(\"scripts/probes/general-algorithms/partition-point-boundaries.slg\")\nroot=Path(\"artifacts/scratch/f1404-lifetime\")\nreport=json.loads((root/'review.json').read_bytes())\nassert report['status']=='reproduced'\nplan=load(report['inputs']);assert plan['level']=='-O2'\nassert src.read_bytes()==linked(plan['cases'][0]['source'])\nexpected={\"m\":[10,9,9,0],\"n\":[10,9,22,7]}\nseen=set()\nfor ref in report['results']:\n a=load(ref);side=Path(ref['path']).parent.name\n assert side not in seen and a['status']=='passed' and a['completed']==a['total']==4 and a['inputsStable'] and a['processesStopped']\n assert len(a['processes'])==16 and all(q['exit']==0 and q['shutdownConfirmed'] for q in a['processes'])\n seen.add(side)\n starts=ends=early=loops=0\n for q,t in zip(a['cases'],plan['cases'],strict=True):\n  assert q['passed'] and q['id']==t['id'] and q['stdout']==t['stdout'] and not q['buildStderr']\n  ir=linked(q['llvm']).decode('utf8')\n  starts+=ir.count('call void @llvm.lifetime.start.')\n  ends+=ir.count('call void @llvm.lifetime.end.')\n  regions=re.findall(r'^(?:bb_while_condition\\d+|while\\d+_header):.*?^(?:bb_while_end\\d+|while\\d+_exit):',ir,re.M|re.S)\n  early+=sum(r.count('call void @llvm.lifetime.end.') for r in regions)\n  loops+=len(regions)\n counts=[loops,starts,ends,early]\n assert counts==report['counts'][side]==expected[side[0]],(side,counts)\n print(side,'loops, lifetime starts, ends, ends inside loops:',counts,ref['sha256'])\nassert seen=={'m-windows','m-linux','n-windows','n-linux'}\nprint('confirmed '+src.stem+' managed 2/2; SLG lifetime mismatch on both platforms despite identical runtime output')",
+  "exitCode": 0,
+  "expectedExitCode": 0,
+  "outputPath": "scripts/contracts/evidence/C2026-12-20-903/baseline.output.txt",
+  "outputSha256": "A0D8F8288F6ABB77C7D8027E2888D6265A08891F8D749FFB1E02C5666A28AF09"
+}
