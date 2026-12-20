@@ -330,15 +330,25 @@ prepareCoreEmitterStateWithRoots context: ref emitterContext.EmitContext, roots:
     }
     [Int; ~] => functionEndCache!
     [Int; ~] => nextMutableBinding!
+    [Int; ~] => mutableBindingOwners!
     [Int; ~] => firstIrChildByParent!
     [Int; ~] => lastIrChildByParent!
     [Int; ~] => nextIrSiblingByNode!
     [Bool; ~] => valuesHaveFunctionLocalDirectBindings!
+    context.ir -> len => nodeCount
+    functionEndCache! -> reserve(nodeCount)
+    nextMutableBinding! -> reserve(nodeCount + 1)
+    mutableBindingOwners! -> reserve(nodeCount)
+    firstIrChildByParent! -> reserve(nodeCount)
+    lastIrChildByParent! -> reserve(nodeCount)
+    nextIrSiblingByNode! -> reserve(nodeCount)
+    valuesHaveFunctionLocalDirectBindings! -> reserve(nodeCount)
     context -> irFunctionOwners => functionOwnerByIrNode
     0 => structuralCacheInit!
     structuralCacheInit! < (context.ir -> len) -> while {
         functionEndCache! -> push(-1)
         nextMutableBinding! -> push(-1)
+        mutableBindingOwners! -> push(-1)
         firstIrChildByParent! -> push(-1)
         lastIrChildByParent! -> push(-1)
         nextIrSiblingByNode! -> push(-1)
@@ -357,6 +367,8 @@ prepareCoreEmitterStateWithRoots context: ref emitterContext.EmitContext, roots:
             or (mutableNode.kind == 10 and mutableNode.flags / 2 % 2 == 1)
             -> if { mutableCursor! => nextMutable! }
         nextMutable! => nextMutableBinding![mutableCursor!]
+        nextMutable! == mutableCursor!
+            -> if { mutableNode.parent -> mutableBindingOwner(context) => mutableBindingOwners![mutableCursor!] }
     }
     # Preserve Typed IR order while indexing direct children once. Aggregate
     # wrapper resolution depends on the last compatible direct child, so a
@@ -625,6 +637,7 @@ prepareCoreEmitterStateWithRoots context: ref emitterContext.EmitContext, roots:
         bodySchedules: [BodySchedulePlan; ~]
         frozenFunctionEnds: frozenFunctionEnds
         frozenNextMutableBinding: frozenNextMutableBinding
+        frozenMutableBindingOwners: mutableBindingOwners!
         frozenMutableBindingRoots: [Int; ~]
         frozenFirstIrChildByParent: frozenFirstIrChildByParent
         frozenNextIrSiblingByNode: frozenNextIrSiblingByNode
