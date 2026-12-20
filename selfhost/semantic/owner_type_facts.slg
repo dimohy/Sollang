@@ -28,17 +28,59 @@ public struct RestoredOwnerTypeFacts {
     public status: Int
 }
 
+public struct SourceRows {
+    public first: [Int; ~]
+    public next: [Int; ~]
+}
+
+emptyLinks count: Int -> [Int; ~] {
+    [Int; ~] => links!
+    links! -> reserve(count)
+    0..<count -> each { links! -> push(-1) }
+    links!
+}
+
+prependRow source: Int, row: Int, first: mut [Int; ~], next: mut [Int; ~] -> Unit {
+    source >= 0 and source < (first -> len) -> if {
+        first[source] => next[row]
+        row => first[source]
+    }
+}
+
 # Valid only for the unchanged prepared snapshot and final type set that
 # produced it. Normal capture prepares this once after semantic resolution.
 public struct CaptureMetadata {
     public details: artifacts.TypeDetails
     public declarations: interfaces.DeclarationIdentityIndex
+    public values: SourceRows
+    public arguments: SourceRows
 }
 
 public prepareCaptureMetadata prepared: ref context.SemanticSnapshot, finalTypes: ref expressions.ExpressionTypeIdSet -> CaptureMetadata {
     prepared.package -> artifacts.captureTypeDetailsAnalyzed(finalTypes.types, finalTypes.references, finalTypes.fields) => details
     prepared.package -> interfaces.declarationIdentitiesAnalyzed(prepared.modules) => declarations
-    CaptureMetadata { details: details, declarations: declarations }
+    # Prepend in reverse so each owner sees exactly its original row order.
+    Int(prepared.package.ranges -> len) => sourceCount
+    sourceCount -> emptyLinks => firstValue!
+    Int(finalTypes.expressions -> len) => value!
+    value! -> emptyLinks => nextValue!
+    value! > 0 -> while {
+        value! - 1 => value!
+        finalTypes.expressions[value!].sourceModule -> prependRow(value!, firstValue!, nextValue!)
+    }
+    sourceCount -> emptyLinks => firstArgument!
+    Int(finalTypes.callArguments -> len) => argument!
+    argument! -> emptyLinks => nextArgument!
+    argument! > 0 -> while {
+        argument! - 1 => argument!
+        finalTypes.callArguments[argument!].sourceModule -> prependRow(argument!, firstArgument!, nextArgument!)
+    }
+    CaptureMetadata {
+        details: details
+        declarations: declarations
+        values: SourceRows { first: firstValue!, next: nextValue! }
+        arguments: SourceRows { first: firstArgument!, next: nextArgument! }
+    }
 }
 
 failedEncoding status: Int -> EncodedOwnerTypeFacts {
@@ -91,16 +133,18 @@ public capturePreparedWithRoots prepared: ref context.SemanticSnapshot, finalTyp
     [Bool; ~] => seenValues!
     seenValues! -> reserve(range.astCount)
     0..<range.astCount -> each { seenValues! -> push(false) }
-    finalTypes.expressions -> each value {
-        value.sourceModule == sourceModule and value.status == 0
-            -> if {
-                value.astNode < 0 or value.astNode >= range.astCount or value.typeId < 0
-                    -> if { 1 -> failedEncoding -> return }
-                seenValues![value.astNode] -> if { 1 -> failedEncoding -> return }
-                true => seenValues![value.astNode]
-                values! -> push(value)
-                roots! -> push(value.typeId)
-            }
+    metadata.values.first[sourceModule] => row!
+    row! >= 0 -> while {
+        finalTypes.expressions[row!] => value
+        value.status == 0 -> if {
+            value.astNode < 0 or value.astNode >= range.astCount or value.typeId < 0
+                -> if { 1 -> failedEncoding -> return }
+            seenValues![value.astNode] -> if { 1 -> failedEncoding -> return }
+            true => seenValues![value.astNode]
+            values! -> push(value)
+            roots! -> push(value.typeId)
+        }
+        metadata.values.next[row!] => row!
     }
     finalTypes.types -> artifacts.encodeSelectedRecipes(metadata.details, metadata.declarations, roots!) => recipes
     recipes.status != 0 -> if { recipes.status -> failedEncoding -> return }
