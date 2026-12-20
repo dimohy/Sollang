@@ -141,6 +141,30 @@ def check_relocated_manifest(before, after, previous_root, root, *, removed=None
             'SWEEP_FIXTURE_TRANSITION')
 
 
+def _support_for_pair(reader, plan, config, review, prior, before, support):
+    """Rebind only the two compiler copies consumed by the frozen example runner."""
+    old, new = prior['compilerPair']['managed'], plan['compilerPair']['managed']
+    if old == new:
+        return support
+    product, receipt = review['managed'], review['managedBuild']
+    pins = plan['inputHashes']
+    require(config['managed'] == str(reader.local(product['path']))
+            and config['managedBuild'] == str(reader.local(receipt['path']))
+            and pins.get(config['managed']) == product['sha256'] == new
+            and pins.get(config['managedBuild']) == receipt['sha256'], 'SWEEP_MANAGED_BUILD')
+    build = reader.linked(receipt)
+    require(build['status'] == 'passed' and build['inputsStable'] is True and build['processesStopped'] is True
+            and build['compilerSha256'] == build['generatedOutputHashes'].get(config['managed']) == new,
+            'SWEEP_MANAGED_BUILD')
+    expected = support.copy()
+    for name in ('src/Sollang.Compiler/bin/Release/net11.0/Sollang.Compiler.dll',
+                 'artifacts/runner-host-qualified/Sollang.Compiler.dll'):
+        path = str(before / name)
+        require(expected.get(path) == old, 'SWEEP_MANAGED_SUPPORT')
+        expected[path] = new
+    return expected
+
+
 def _verify_recheck(reader, plan, review, paired):
     """A later compiler pair must reproduce the original controls on both sources."""
     ref = review.get('diagnosticRecheck')
@@ -224,6 +248,9 @@ def verify_fixture_scope(reader, plan, config, review, frozen, support):
     source = Path('examples/regression') / (case + '.slg')
     diagnostic = source.parent / 'expected' / (case + '.compiler.stderr.exact.txt')
     removed = before / diagnostic
+    # The correction and its controls belong to the first corrected snapshot.
+    # Subsequent snapshots must still contain exactly the same source bytes.
+    corrected = reader.local(fix['currentSource']['path'])
     require(Path(case).name == case and before != root and len(old) == 8672
             and str(reader.local(observed['frozenAdmission']['path'])) == prior['fixtureAdmission']
             == old_config['nativeInput'] and str(reader.local(observed['support']['path'])) == old_config['support']
@@ -232,11 +259,14 @@ def verify_fixture_scope(reader, plan, config, review, frozen, support):
             and old.get(str(removed)) == fix['priorDiagnostic']['sha256']
             and not (root / diagnostic).exists()
             and observed['failedSource'] == reader.reference(before / source)
-            and fix['currentSource'] == reader.reference(root / source)
+            and corrected.parts[-len(source.parts):] == source.parts
+            and fix['currentSource'] == reader.reference(corrected)
             and old.get(str(before / source)) == observed['failedSource']['sha256']
-            == fix['currentSource']['sha256'], 'SWEEP_CORRECTION_INPUT')
+            == fix['currentSource']['sha256'] == reader.reference(root / source)['sha256'],
+            'SWEEP_CORRECTION_INPUT')
     check_relocated_manifest(old, frozen, before, root, removed=removed)
-    check_relocated_manifest(prior_support, support, before, root)
+    expected = _support_for_pair(reader, plan, config, review, prior, before, prior_support)
+    check_relocated_manifest(expected, support, before, root)
 
     paired = reader.linked(fix['paired'])
     results = paired['results']

@@ -109,7 +109,8 @@ class DiagnosticCorrectionTests(unittest.TestCase):
         self.current = {k: v for k, v in old.items() if v == 'tool'}
         self.current[str(after / source)] = 'fixed'
         self.support = {str(after / str(i)): 'support' for i in range(80)}
-        self.plan = dict(compilerPair='pair', batches=['search'], environment={}, inputHashes={'fix': 'pin'})
+        pair = dict(managed='dll', native='previous')
+        self.plan = dict(compilerPair=pair, batches=['search'], environment={}, inputHashes={'fix': 'pin'})
         self.config = dict(root=str(after))
         ref = dict(path='fix', sha256='pin')
         self.review = dict(diagnosticCorrection=ref)
@@ -117,12 +118,12 @@ class DiagnosticCorrectionTests(unittest.TestCase):
                         removed=diagnostic.as_posix(), priorDiagnostic=reference(before / diagnostic),
                         currentSource=reference(after / source), paired='paired')
         self.progress = dict(status='failed', failed=['search'], unverified=[], passed=2707, checked=2708,
-                             total=2708, inputsStable=True, processesStopped=True, compilerPair='pair')
+                             total=2708, inputsStable=True, processesStopped=True, compilerPair=pair.copy())
         failure = dict(plan='prior', result='result', configuration='config')
         results = dict(growable=dict(stdout='1', expectedOutput='1', diagnostics=warning,
                                      expectedDiagnostics=warning),
                        fixed=dict(stdout='1', expectedOutput='1', diagnostics='', expectedDiagnostics=''))
-        self.pair = dict(status='passed', compilerPair='pair', previousFailedReview='failure',
+        self.pair = dict(status='passed', compilerPair=pair.copy(), previousFailedReview='failure',
                          sources=dict(fixed=reference(after / source)), completed=4, total=4,
                          results=dict(managed=results, native=results.copy()))
         records = {
@@ -172,7 +173,7 @@ class DiagnosticCorrectionTests(unittest.TestCase):
                                           processes=[build, run], cases=[case])
 
     def test_changed_pair_requires_a_pinned_recheck(self):
-        self.plan['compilerPair'] = 'later'
+        self.plan['compilerPair'] = dict(managed='dll', native='later')
         with self.assertRaisesRegex(ValueError, 'SWEEP_UNPINNED_RECHECK'):
             self.check()
         self.recheck()
@@ -216,6 +217,73 @@ class DiagnosticCorrectionTests(unittest.TestCase):
 
     def check(self):
         verify_fixture_scope(self.reader, self.plan, self.config, self.review, self.current, self.support)
+
+    def replace_managed_compiler(self):
+        self.recheck()
+        before, after = self.root / 'prior', self.root / 'next'
+        old, new = self.records['support'], self.support
+        copies = ('src/Sollang.Compiler/bin/Release/net11.0/Sollang.Compiler.dll',
+                  'artifacts/runner-host-qualified/Sollang.Compiler.dll')
+        for index, name in enumerate(copies):
+            del old[str(before / str(index))], new[str(after / str(index))]
+            old[str(before / name)] = 'old-dll'
+            new[str(after / name)] = 'dll'
+        for record in (self.records['prior'], self.progress, self.pair):
+            record['compilerPair']['managed'] = 'old-dll'
+        self.config.update(managed='managed', managedBuild='build')
+        self.review.update(managed=dict(path='managed', sha256='dll'),
+                           managedBuild=dict(path='build', sha256='receipt'))
+        self.plan['inputHashes'].update(managed='dll', build='receipt')
+        self.records['build'] = dict(status='passed', inputsStable=True, processesStopped=True,
+                                     compilerSha256='dll', generatedOutputHashes={'managed': 'dll'})
+        return [str(after / name) for name in copies]
+
+    def test_pair_with_new_managed_build_and_relocated_snapshot(self):
+        self.replace_managed_compiler()
+        self.check()
+        # The six original controls still run on the paths pinned by the correction.
+        after, fresh = self.root / 'next', self.root / 'fresh'
+        self.config['root'] = str(fresh)
+        for manifest in (self.current, self.support):
+            for name in list(manifest):
+                if Path(name).is_relative_to(after):
+                    manifest[str(fresh / Path(name).relative_to(after))] = manifest.pop(name)
+        self.check()
+        self.current[str(fresh / 'examples/regression/search.slg')] = 'replacement'
+        with self.assertRaisesRegex(ValueError, 'SWEEP_FIXTURE_TRANSITION'):
+            self.check()
+
+    def test_both_managed_copies_must_match_and_no_other_support_can_change(self):
+        copies = self.replace_managed_compiler()
+        for path in copies + [str(self.root / 'next' / '3')]:
+            with self.subTest(path=path):
+                original = self.support[path]
+                self.support[path] = 'old-dll' if path in copies else 'dll'
+                with self.assertRaisesRegex(ValueError, 'SWEEP_FIXTURE_TRANSITION'):
+                    self.check()
+                self.support[path] = original
+
+    def test_new_managed_build_requires_a_pinned_successful_producer(self):
+        self.replace_managed_compiler()
+        receipt = self.records['build']
+        for key, value in (('status', 'failed'), ('inputsStable', False), ('processesStopped', False),
+                           ('compilerSha256', 'stale'), ('generatedOutputHashes', {'other': 'dll'})):
+            with self.subTest(key=key):
+                original = receipt[key]
+                receipt[key] = value
+                with self.assertRaisesRegex(ValueError, 'SWEEP_MANAGED_BUILD'):
+                    self.check()
+                receipt[key] = original
+        self.plan['inputHashes']['build'] = 'substituted'
+        with self.assertRaisesRegex(ValueError, 'SWEEP_MANAGED_BUILD'):
+            self.check()
+
+    def test_previous_support_must_identify_the_previous_product(self):
+        self.replace_managed_compiler()
+        support = self.records['support']
+        support[next(path for path in support if path.endswith('Compiler.dll'))] = 'unrelated'
+        with self.assertRaisesRegex(ValueError, 'SWEEP_MANAGED_SUPPORT'):
+            self.check()
 
     def test_only_the_reviewed_warning_can_be_retired(self):
         self.check()
