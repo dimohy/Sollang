@@ -19,9 +19,7 @@ public struct ModuleIdentity {
 # Complete namespace and containing declaration path, shared by metadata and
 # semantic registration. Source symbol coordinates stay local to their file.
 public appendDeclarationNameBytes source: Text, identity: ModuleIdentity, range: analysis.SourceAnalysisRange, tokens: ref [syntax.SyntaxToken; ~], declarations: ref [symbols.Symbol; ~], declaration: Int, bytes: mut [UInt8; ~] -> Unit {
-    [UInt64; ~] => words!
-    appendLogicalNameWords(source, identity, range, tokens, words!)
-    words! -> each word { bytes -> push(UInt8(word)) }
+    appendLogicalNameBytes(source, identity, range, tokens, bytes)
     appendDeclarationPathBytes(source, range, tokens, declarations, declaration, bytes)
 }
 
@@ -88,6 +86,21 @@ public struct ImportEdge {
     public pathStart: UIntSize
     public pathLength: UIntSize
     public aliasToken: Int
+}
+
+# Both byte names and cache words use the same trivia-free path tokens.
+public appendLogicalNameBytes source: Text, identity: ModuleIdentity, range: analysis.SourceAnalysisRange, tokens: ref [syntax.SyntaxToken; ~], bytes: mut [UInt8; ~] -> Unit {
+    range.tokenStart + range.tokenCount => tokenEnd
+    tokens -> nextPathToken(range.tokenStart, tokenEnd, identity) => index!
+    index! < tokenEnd -> while {
+        tokens[index!].span => span
+        UIntSize(0) => offset!
+        offset! < span.length -> while {
+            bytes -> push(source -> byte(span.start + offset!))
+            offset! + 1 => offset!
+        }
+        tokens -> nextPathToken(index! + 1, tokenEnd, identity) => index!
+    }
 }
 
 public appendLogicalNameWords source: Text, identity: ModuleIdentity, range: analysis.SourceAnalysisRange, tokens: ref [syntax.SyntaxToken; ~], words: mut [UInt64; ~] -> Unit {

@@ -1009,6 +1009,10 @@ failedTypeRecipeDecoding status: Int -> DecodedTypeRecipes {
     DecodedTypeRecipes { types: [typeIds.SemanticType; ~], details: emptyTypeDetails(), declarations: declarations, status: status }
 }
 
+recipeSymbolBucket symbol: Int, count: Int -> Int {
+    symbol >= 0 -> if { symbol % count } else { 0 }
+}
+
 # Auxiliary generation payload. The enclosing normal cache must supply and
 # validate compiler/target/config/module digests and its SHA-256 checksum.
 # A type payload owns only the declaration keys its nominal recipes reference.
@@ -1027,34 +1031,54 @@ typeRecipeDeclarations types: ref [typeIds.SemanticType; ~], declarations: ref i
         and (declarations.hashes -> len) == count => valid
     0 => status!
     not valid -> if { 1 => status! }
-    0 => index!
-    status! == 0 and index! < count -> while {
-        false => needed!
-        types -> each type {
-            type.module >= 0 and type.module == declarations.sourceModules[index!]
-                and type.symbol == declarations.symbols[index!]
-                -> if { true => needed! }
+    # Index the smaller, referenced side. Keep the declaration scan in input
+    # order and compare both coordinates, including synthetic symbol numbers.
+    types -> len => typeCount
+    [Int; ~] => heads!
+    [Int; ~] => next!
+    valid and count > 0 and typeCount > 0 -> if {
+        heads! -> reserve(typeCount)
+        next! -> reserve(typeCount)
+        0..<typeCount -> each { heads! -> push(-1) }
+        0..<typeCount -> each typeIndex {
+            types[typeIndex] => type
+            type.symbol -> recipeSymbolBucket(typeCount) => slot
+            next! -> push(heads![slot])
+            type.module >= 0 -> if { typeIndex => heads![slot] }
         }
-        needed! -> if {
-            declarations.starts[index!] => start
-            declarations.lengths[index!] => length
-            start < 0 or length <= 0 or start > (declarations.words -> len)
-                -> if { 1 => status! }
-            status! == 0 -> if {
-                length > (declarations.words -> len) - start
-                    -> if { 1 => status! }
-            }
-            status! == 0 -> if {
-                sourceModules! -> push(declarations.sourceModules[index!])
-                symbols! -> push(declarations.symbols[index!])
-                starts! -> push(words! -> len)
-                lengths! -> push(length)
-                hashes! -> push(declarations.hashes[index!])
-                0..<length -> each offset { words! -> push(declarations.words[start + offset]) }
-            }
-        }
-        index! + 1 => index!
     }
+    0 => index!
+    status! == 0 and index! < count and typeCount > 0
+        -> while {
+            declarations.symbols[index!] => symbol
+            declarations.sourceModules[index!] => sourceModule
+            heads![symbol -> recipeSymbolBucket(typeCount)] => candidate!
+            candidate! >= 0 -> while {
+                types[candidate!] => type
+                type.module == sourceModule and type.symbol == symbol
+                    -> if { break }
+                next![candidate!] => candidate!
+            }
+            candidate! >= 0 -> if {
+                declarations.starts[index!] => start
+                declarations.lengths[index!] => length
+                start < 0 or length <= 0 or start > (declarations.words -> len)
+                    -> if { 1 => status! }
+                status! == 0 -> if {
+                    length > (declarations.words -> len) - start
+                        -> if { 1 => status! }
+                }
+                status! == 0 -> if {
+                    sourceModules! -> push(declarations.sourceModules[index!])
+                    symbols! -> push(declarations.symbols[index!])
+                    starts! -> push(words! -> len)
+                    lengths! -> push(length)
+                    hashes! -> push(declarations.hashes[index!])
+                    0..<length -> each offset { words! -> push(declarations.words[start + offset]) }
+                }
+            }
+            index! + 1 => index!
+        }
     interfaces.DeclarationIdentityIndex { keyIndexBySymbol: [Int; ~], sourceModules: sourceModules!, symbols: symbols!, starts: starts!, lengths: lengths!, hashes: hashes!, words: words!, status: status! }
 }
 
