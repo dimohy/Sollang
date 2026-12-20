@@ -19,6 +19,14 @@ if ($AdditionalManifest.Count -gt 0 -and -not $RefreshManifestClosure) {
     throw 'FORMAL_CLOSURE_ADDITIONAL_REQUIRES_REFRESH: additional manifests are write-mode inputs'
 }
 
+# The late type sealing probe checks a focused library projection before
+# compiling against the full stdlib. Injecting all sources here would mask
+# missing imports in that projection until after the Stage2 compiler build.
+& $closureVerifierPath -RepositoryRoot $RepositoryRoot -Manifest @(
+    'scripts/contracts/late-type-sealing.sources.txt'
+    'tests/Sollang.ExampleTests/Fixtures/selfhost-compiler-runtime.sources.txt'
+)
+
 if ($RefreshManifestClosure) {
     . (Join-Path $PSScriptRoot 'source-module-header.ps1')
     $catalog = [Collections.Generic.Dictionary[string, string]]::new([StringComparer]::Ordinal)

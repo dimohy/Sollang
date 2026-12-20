@@ -40,10 +40,21 @@ function Expect-Failure([scriptblock]$Action, [string]$Pattern) {
     if ($message -notmatch $Pattern) { throw "Expected formal closure rejection '$Pattern', observed '$message'" }
     $failures.Add($message)
 }
+# An import available in the full stdlib must still be explicit in a
+# focused projection. The runtime manifest supplies the other dependency.
+$focused = 'scripts/contracts/late-type-sealing.sources.txt'
+Write-ControlSource 'tests/Sollang.ExampleTests/Fixtures/selfhost-compiler-runtime.sources.txt' "stdlib/sys/runtime.slg`n"
+Write-ControlSource 'stdlib/sys/runtime.slg' "namespace sys.runtime`n"
+Write-ControlSource 'stdlib/std/hash/crc32.slg' "namespace std.hash.crc32`n"
+Write-ControlSource 'stdlib/std/compress/gzip.slg' "namespace std.compress.gzip`nimport std.hash.crc32`nimport sys.runtime`n"
+Write-ControlSource $focused "stdlib/std/compress/gzip.slg`n"
+Expect-Failure { & $verifier -RepositoryRoot $fixtureRoot } 'std\.hash\.crc32 imported by stdlib/std/compress/gzip\.slg'
+Write-ControlSource $focused "stdlib/std/compress/gzip.slg`nstdlib/std/hash/crc32.slg`n"
+$completed = 1
 # Full stdlib injection resolves a dependency absent from bootstrap projections.
 & $verifier -RepositoryRoot $fixtureRoot
 if (-not $?) { throw 'Full standard library positive control failed' }
-$completed = 1
+$completed++
 Write-ControlSource 'stdlib/std/algorithm.slg' "namespace std.absent`n"
 Expect-Failure { & $verifier -RepositoryRoot $fixtureRoot } 'std\.algorithm'
 Write-ControlSource 'stdlib/std/algorithm.slg' "namespace std.algorithm`n"
@@ -71,6 +82,6 @@ $completed++
 Write-ControlSource $manifest "$provider`n$main`n$leaf`n"
 Expect-Failure { & $verifier -RepositoryRoot $fixtureRoot } 'must start with'
 $completed++
-$result = @{ schemaVersion = 1; status = 'passed'; completed = $completed; total = 5; fixtureRoot = $fixtureRoot; expectedRejections = @($failures) }
+$result = @{ schemaVersion = 1; status = 'passed'; completed = $completed; total = 6; fixtureRoot = $fixtureRoot; expectedRejections = @($failures) }
 $result | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $OutputDirectory 'result.json') -Encoding utf8NoBOM
 $result | ConvertTo-Json -Depth 4
