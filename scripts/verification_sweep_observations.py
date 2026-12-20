@@ -141,11 +141,62 @@ def check_relocated_manifest(before, after, previous_root, root, *, removed=None
             'SWEEP_FIXTURE_TRANSITION')
 
 
+def _verify_recheck(reader, plan, review, paired):
+    """A later compiler pair must reproduce the original controls on both sources."""
+    ref = review.get('diagnosticRecheck')
+    require(ref and plan['inputHashes'].get(str(reader.local(ref['path']))) == ref['sha256'],
+            'SWEEP_UNPINNED_RECHECK')
+    current = reader.linked(ref)
+    require(current['compilerPair'] == plan['compilerPair']
+            and current['correction'] == review['diagnosticCorrection']
+            and all(current[key] == paired[key] for key in (
+                'status', 'completed', 'total', 'sources', 'results', 'previousFailedReview'))
+            and set(current['sources']) == set(current['results']['managed']),
+            'SWEEP_RECHECK_SCOPE')
+    for side in ('managed', 'native'):
+        digest = plan['compilerPair'][side]
+        for version in ('original', 'current'):
+            run = reader.linked(current['receipts'][side][version]['execution'])
+            inputs = {key: source for key, source in current['sources'].items()
+                      if (key == 'growable') == (version == 'original')}
+            probes = {Path(source['path']).stem: key for key, source in inputs.items()}
+            require(len(probes) == len(inputs) > 0
+                    and run['status'] == 'passed' and run['compilerSha256'] == digest
+                    and run['inputsStable'] is True and run['processesStopped'] is True
+                    and run['completed'] == run['total'] == len(probes)
+                    and sorted(row['id'] for row in run['cases']) == sorted(probes),
+                    'SWEEP_RECHECK_EXECUTION')
+            for row in run['cases']:
+                key = probes[row['id']]
+                source = current['sources'][key]
+                processes = [run['processes'][i] for i in row['processes']]
+                require(row['status'] == 'passed' and [p['role'] for p in processes] == ['compile', 'run']
+                        and all(p['shutdownConfirmed'] and p['exit'] == p['actualExit'] == 0
+                                and not p.get('error') for p in processes)
+                        and case_targets(row, processes, Path(run['compiler']), None) == ('direct', ['windows-x64']),
+                        'SWEEP_RECHECK_PROCESSES')
+                build, execute = processes
+                observed = build['commandInputHashes']
+                cmd = build['command']
+                path = reader.local(source['path'])
+                require(observed.get(run['compiler']) == digest
+                        and observed.get(str(path)) == reader.reference(path)['sha256'] == source['sha256']
+                        and cmd.count('build') == 1 and cmd[cmd.index('build') + 1] == str(path)
+                        and cmd.count('-o') == 1 and cmd[cmd.index('-o') + 1] == execute['command'][0],
+                        'SWEEP_RECHECK_PRODUCER')
+                result = current['results'][side][key]
+                for proc, stream, expected in ((build, 'stderr', result['diagnostics']),
+                                               (execute, 'stdout', result['stdout']), (execute, 'stderr', '')):
+                    path = reader.local(proc[stream + 'Path'])
+                    require(reader.reference(path)['sha256'] == proc[stream + 'Sha256']
+                            and path.read_text('utf-8-sig') == expected, 'SWEEP_RECHECK_OUTPUT')
+
+
 def verify_fixture_scope(reader, plan, config, review, frozen, support):
     """Bind a diagnostic correction to the failed sweep and its paired regression."""
     require(len(support) == 80, 'SWEEP_PLAN_INPUTS')
     if 'diagnosticCorrection' not in review:
-        require(len(frozen) == 8672, 'SWEEP_PLAN_INPUTS')
+        require('diagnosticRecheck' not in review and len(frozen) == 8672, 'SWEEP_PLAN_INPUTS')
         return
 
     ref = review['diagnosticCorrection']
@@ -162,7 +213,7 @@ def verify_fixture_scope(reader, plan, config, review, frozen, support):
             and progress['failed'] == [case] and progress['unverified'] == []
             and progress['checked'] == progress['total'] == 2708 and progress['passed'] == 2707
             and progress['inputsStable'] is True and progress['processesStopped'] is True
-            and prior['compilerPair'] == progress['compilerPair'] == plan['compilerPair']
+            and prior['compilerPair'] == progress['compilerPair']
             and prior['batches'] == plan['batches'] and prior['environment'] == plan['environment']
             and observed['result'] == failed['result'] and observed['plan'] == failed['plan']
             and observed['configuration'] == failed['configuration'], 'SWEEP_CORRECTION_BASE')
@@ -190,7 +241,7 @@ def verify_fixture_scope(reader, plan, config, review, frozen, support):
     paired = reader.linked(fix['paired'])
     results = paired['results']
     previous, current = results['managed']['growable'], results['managed']['fixed']
-    require(paired['status'] == 'passed' and paired['compilerPair'] == plan['compilerPair']
+    require(paired['status'] == 'passed' and paired['compilerPair'] == prior['compilerPair']
             and paired['previousFailedReview'] == fix['failedReview']
             and paired['sources']['fixed'] == fix['currentSource']
             and paired['completed'] == paired['total'] == 2 * len(results['managed'])
@@ -200,6 +251,8 @@ def verify_fixture_scope(reader, plan, config, review, frozen, support):
             and current['diagnostics'] == current['expectedDiagnostics'] == ''
             and previous['stdout'] == previous['expectedOutput'] == current['stdout']
             == current['expectedOutput'], 'SWEEP_CORRECTION_CONTROL')
+    if plan['compilerPair'] != prior['compilerPair'] or 'diagnosticRecheck' in review:
+        _verify_recheck(reader, plan, review, paired)
 
 
 def verify_sweep(reader, ref, compilers):
