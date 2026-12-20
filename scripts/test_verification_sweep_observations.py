@@ -137,6 +137,82 @@ class DiagnosticCorrectionTests(unittest.TestCase):
         }
         self.reader = SimpleNamespace(local=Path, reference=reference,
                                       linked=lambda r: records[r['path'] if isinstance(r, dict) else r])
+        self.records = records
+        self.root = root
+
+    def recheck(self):
+        root = self.root
+        self.pair['sources']['growable'] = self.reader.reference(root / 'old' / 'search.slg')
+        self.plan['compilerPair'] = {'managed': 'dll', 'native': 'new'}
+        self.plan['inputHashes']['recheck'] = 'pinned'
+        self.review['diagnosticRecheck'] = dict(path='recheck', sha256='pinned')
+        receipts = {}
+        self.records['recheck'] = dict(self.pair, compilerPair=self.plan['compilerPair'],
+                                       correction=self.review['diagnosticCorrection'], receipts=receipts)
+        for side, digest in self.plan['compilerPair'].items():
+            receipts[side] = {}
+            for version, key in [('original', 'growable'), ('current', 'fixed')]:
+                name = side + '-' + version
+                receipts[side][version] = dict(execution=name)
+                source = self.pair['sources'][key]['path']
+                observed = dict(case='search', shutdownConfirmed=True, exit=0, actualExit=0)
+                build = dict(observed, role='compile', commandInputHashes={side: digest, source: 'fixed'},
+                             command=[side, 'build', source, '-o', 'program', '--target', 'windows-x64'])
+                run = dict(observed, role='run', command=['program'])
+                result = self.pair['results'][side][key]
+                for proc, stream, text in [(build, 'stderr', result['diagnostics']),
+                                           (run, 'stdout', result['stdout']), (run, 'stderr', '')]:
+                    log = root / (name + proc['role'] + stream)
+                    log.write_text(text, encoding='utf-8')
+                    proc[stream + 'Path'] = str(log)
+                    proc[stream + 'Sha256'] = 'fixed'
+                case = dict(id='search', processes=[0, 1], status='passed', requiresSelfHostCompiler=False)
+                self.records[name] = dict(status='passed', compiler=side, compilerSha256=digest,
+                                          inputsStable=True, processesStopped=True, completed=1, total=1,
+                                          processes=[build, run], cases=[case])
+
+    def test_changed_pair_requires_a_pinned_recheck(self):
+        self.plan['compilerPair'] = 'later'
+        with self.assertRaisesRegex(ValueError, 'SWEEP_UNPINNED_RECHECK'):
+            self.check()
+        self.recheck()
+        self.check()
+        self.plan['inputHashes']['recheck'] = 'different'
+        with self.assertRaisesRegex(ValueError, 'SWEEP_UNPINNED_RECHECK'):
+            self.check()
+
+    def test_recheck_cannot_replace_the_original_control(self):
+        self.recheck()
+        self.records['recheck']['sources'] = {'fixed': self.fix['currentSource']}
+        with self.assertRaisesRegex(ValueError, 'SWEEP_RECHECK_SCOPE'):
+            self.check()
+
+    def test_recheck_rejects_a_previous_compiler_receipt(self):
+        self.recheck()
+        self.records['native-current']['compilerSha256'] = 'old'
+        with self.assertRaisesRegex(ValueError, 'SWEEP_RECHECK_EXECUTION'):
+            self.check()
+
+    def test_recheck_verifies_the_compiler_and_program(self):
+        self.recheck()
+        build, run = self.records['native-original']['processes']
+        build['commandInputHashes']['native'] = 'old'
+        with self.assertRaisesRegex(ValueError, 'SWEEP_RECHECK_PRODUCER'):
+            self.check()
+        build['commandInputHashes']['native'] = 'new'
+        run['command'] = ['other']
+        with self.assertRaisesRegex(ValueError, 'SWEEP_RECHECK_PRODUCER'):
+            self.check()
+
+    def test_recheck_rejects_a_stale_warning_or_changed_output(self):
+        self.recheck()
+        build, run = self.records['native-current']['processes']
+        for path in (build['stderrPath'], run['stdoutPath']):
+            original = Path(path).read_bytes()
+            Path(path).write_text('changed', encoding='utf-8')
+            with self.assertRaisesRegex(ValueError, 'SWEEP_RECHECK_OUTPUT'):
+                self.check()
+            Path(path).write_bytes(original)
 
     def check(self):
         verify_fixture_scope(self.reader, self.plan, self.config, self.review, self.current, self.support)
