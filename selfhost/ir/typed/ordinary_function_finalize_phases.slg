@@ -84,18 +84,17 @@ finalizeOrdinaryStructure nodes: mut [TypedIrNode; ~], astToIr: mut [Int; ~], so
                     prepared.qualifiedFunctionByParentAst[sourceRange.astStart + operatorIr!.astNode] >= 0
                         -> if { true => operatorHasDirectQualifiedTarget! }
                 }
-                expressionIrStart => childIrIndex!
-                # Keep binding reparenting ordered; indexed operators retain the
-                # live parent check so moved block calls cannot remain operands.
-                operatorIr!.kind != 17 -> if {
-                    childHeads![operandIrIndex! - expressionIrStart] => childIrIndex!
-                }
+                # Only a block result can acquire a child after indexing. Keep
+                # its adoption scan in IR order and recheck every live parent.
+                operatorIr!.kind == 17
+                    and prepared.package.nodes[sourceRange.astStart + operatorIr!.astNode].kind == 48 => bindsBlock
+                childHeads![operandIrIndex! - expressionIrStart] => childIrIndex!
+                bindsBlock -> if { expressionIrStart => childIrIndex! }
                 childIrIndex! >= expressionIrStart and childIrIndex! < expressionIrEnd
                     -> while {
                         nodes[childIrIndex!] => childIr
-                        operatorIr!.kind == 17 and childIr.kind == 6
+                        bindsBlock and childIr.kind == 6
                             and childIr.astNode == operatorIr!.astNode
-                            and prepared.package.nodes[sourceRange.astStart + childIr.astNode].kind == 48
                             -> if {
                                 childIr => boundBlockCall!
                                 operandIrIndex! => boundBlockCall!.parent
@@ -139,7 +138,7 @@ finalizeOrdinaryStructure nodes: mut [TypedIrNode; ~], astToIr: mut [Int; ~], so
                                         }
                                 }
                             }
-                        operatorIr!.kind == 17
+                        bindsBlock
                             -> if {
                                 childIrIndex! + 1 => childIrIndex!
                             } else {
@@ -1036,6 +1035,39 @@ moveOrdinaryChild child: Int, former: Int, current: Int, first: Int, heads: mut 
     }
 }
 
+struct OrdinaryCondition {
+    flowAst: Int
+    ir: Int
+    distance: Int
+    next: Int
+}
+
+# AST ancestors are fixed even when lowering moves an IR child. Only index
+# buckets containing a control flow. Reverse insertion preserves IR tie order.
+indexOrdinaryConditions nodes: ref [TypedIrNode; ~], syntaxNodes: ref [ast.AstNode; ~], astStart: Int, types: ref [typeIds.SemanticType; ~], first: Int, heads: mut [Int; ~], conditions: mut [OrdinaryCondition; ~] -> Unit {
+    heads -> len => count
+    first + count => index!
+    index! > first -> while {
+        index! - 1 => index!
+        nodes[index!] => value
+        # Propagation can change the type of a try expression or its binding.
+        value.kind == 30 or value.kind == 17 or (value -> ordinaryControlBool(types))
+            -> if {
+                syntaxNodes[astStart + value.astNode].parent => ancestor!
+                1 => distance!
+                ancestor! >= 0 -> while {
+                    ancestor! % count => slot
+                    heads[slot] != -2 -> if {
+                        conditions -> push(OrdinaryCondition { flowAst: ancestor!, ir: index!, distance: distance!, next: heads[slot] })
+                        (conditions -> len) - 1 => heads[slot]
+                    }
+                    syntaxNodes[astStart + ancestor!].parent => ancestor!
+                    distance! + 1 => distance!
+                }
+            }
+    }
+}
+
 finalizeOrdinaryControls nodes: mut [TypedIrNode; ~], astToIr: mut [Int; ~], sourceFacts: ref SourceLowerFacts, prepared: ref semanticContext.SemanticSnapshot, frozenRecursiveSemanticTypes: ref [typeIds.SemanticType; ~], recursiveTypeFlags: ref [Int; ~], sourceIndex: Int, functionSymbolIndex: Int, functionIr: Int, expressionIrStart: Int, resultRootAst: Int, returnIr: Int, functionResultOrigin: Int, functionResultModule: Int, functionResultSymbol: Int, functionResultTypeId: Int -> Unit {
     prepared.package.ranges[sourceIndex] => sourceRange
     prepared.package.sources[sourceIndex] -> len => sourceLength
@@ -1045,27 +1077,37 @@ finalizeOrdinaryControls nodes: mut [TypedIrNode; ~], astToIr: mut [Int; ~], sou
     expressionIrEnd - expressionIrStart => expressionCount
     [Int; ~] => firstChild!
     [Int; ~] => nextSibling!
-    [Int; ~] => possibleConditions!
+    [Int; ~] => conditionHeads!
+    [OrdinaryCondition; ~] => conditions!
+    false => hasConditions!
     firstChild! -> reserve(expressionCount)
     nextSibling! -> reserve(expressionCount)
+    conditionHeads! -> reserve(expressionCount)
     expressionIrStart..<expressionIrEnd -> each index {
         firstChild! -> push(-1)
         nextSibling! -> push(-1)
-        nodes[index] => value
-        # Propagation can change the type of a try expression or its binding.
-        # Test their live types again when choosing a condition.
-        value.kind == 30 or value.kind == 17 or (value -> ordinaryControlBool(frozenRecursiveSemanticTypes))
-            -> if { possibleConditions! -> push(index) }
+        conditionHeads! -> push(-2)
     }
     expressionIrEnd => childIndex!
     childIndex! > expressionIrStart -> while {
         childIndex! - 1 => childIndex!
-        nodes[childIndex!].parent => parent
+        nodes[childIndex!] => child
+        child.kind == 18 or child.kind == 20 -> if {
+            prepared.package.nodes[sourceRange.astStart + child.astNode].parent => flowAst
+            flowAst >= 0 -> if {
+                -1 => conditionHeads![flowAst % expressionCount]
+                true => hasConditions!
+            }
+        }
+        child.parent => parent
         parent >= expressionIrStart and parent < expressionIrEnd
             -> if {
                 firstChild![parent - expressionIrStart] => nextSibling![childIndex! - expressionIrStart]
                 childIndex! => firstChild![parent - expressionIrStart]
             }
+    }
+    hasConditions! -> if {
+        nodes -> indexOrdinaryConditions(prepared.package.nodes, sourceRange.astStart, frozenRecursiveSemanticTypes, expressionIrStart, conditionHeads!, conditions!)
     }
     expressionIrStart => controlIrIndex!
     controlIrIndex! < expressionIrEnd -> while {
@@ -1522,29 +1564,23 @@ finalizeOrdinaryControls nodes: mut [TypedIrNode; ~], astToIr: mut [Int; ~], sou
             UIntSize(0) => conditionStart!
             -1 => conditionDistance!
             prepared.package.nodes[sourceRange.astStart + control!.astNode].start => controlStart
-            possibleConditions! -> each conditionIndex {
-                nodes[conditionIndex] => conditionCandidate
-                # Only an earlier Bool can be the condition. Read the current
-                # node since prior controls can update operand types.
-                conditionCandidate -> ordinaryControlBool(frozenRecursiveSemanticTypes)
+            -1 => conditionSite!
+            controlFlowAst >= 0 -> if { conditionHeads![controlFlowAst % expressionCount] => conditionSite! }
+            conditionSite! >= 0 -> while {
+                conditions![conditionSite!] => site
+                site.next => conditionSite!
+                # Compare the exact ancestor after bucketing and read the live
+                # type, since a preceding control can update an operand.
+                site.flowAst == controlFlowAst and (conditionIr! < 0 or site.distance <= conditionDistance!)
+                    and (nodes[site.ir] -> ordinaryControlBool(frozenRecursiveSemanticTypes))
                     -> if {
-                        prepared.package.nodes[sourceRange.astStart + conditionCandidate.astNode] => candidateAst
+                        prepared.package.nodes[sourceRange.astStart + nodes[site.ir].astNode] => candidateAst
                         candidateAst.start + candidateAst.length <= controlStart
+                            and (conditionIr! < 0 or site.distance < conditionDistance! or candidateAst.start > conditionStart!)
                             -> if {
-                                candidateAst.parent => ancestor!
-                                1 => distance!
-                                ancestor! >= 0 and ancestor! != controlFlowAst and (conditionIr! < 0 or distance! < conditionDistance!)
-                                    -> while {
-                                        prepared.package.nodes[sourceRange.astStart + ancestor!].parent => ancestor!
-                                        distance! + 1 => distance!
-                                    }
-                                ancestor! >= 0 and ancestor! == controlFlowAst
-                                    and (conditionIr! < 0 or distance! < conditionDistance! or (distance! == conditionDistance! and candidateAst.start > conditionStart!))
-                                    -> if {
-                                        conditionIndex => conditionIr!
-                                        candidateAst.start => conditionStart!
-                                        distance! => conditionDistance!
-                                    }
+                                site.ir => conditionIr!
+                                candidateAst.start => conditionStart!
+                                site.distance => conditionDistance!
                             }
                     }
             }
