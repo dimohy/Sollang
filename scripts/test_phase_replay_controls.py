@@ -3,6 +3,7 @@ import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 from phase_replay_controls import (GROUPS, STEPS, direct_cases, groups, managed_contract,
                                    ownership_cases, positive_cases)
@@ -81,6 +82,64 @@ class ManagedTransitionTests(unittest.TestCase):
     def test_only_compiler_identity_changes(self):
         self.check()
         self.reader.hashes.finish()
+
+    def parallel_transition(self):
+        source = 'artifacts/wr/c892-llvm-bounded-owned-drop/inputs/compute-runtime-inputs/329-parallel-active-workers.slg'
+        pin = self.reader.pin(source)
+        warning = ("warning S003 in module '' at 12:99: growable array 'values' has a fixed length of 24; "
+                   "use a fixed array value")
+        case = dict(id='compute-active', source=source, exit=0, stdout='pool-active=true, results=24',
+                    stderr=warning, runStderr='')
+        self.original['cases'].append(case)
+        self.current['cases'] = [dict(self.original['cases'][0]), dict(case, stderr='')]
+        proof = self.reader.proof
+        proof.update(total=2, completed=2)
+        proof['cases'].append(dict(id=case['id'], passed=True, buildExit=0, buildStderr=warning,
+                                   runExit=0, runStdout=case['stdout'], runStderr=''))
+        self.before['native'] = self.reader.pin('native.json')
+        self.native = json.loads(json.dumps(dict(proof, mode='paired')))
+        linked = self.reader.linked
+        self.reader.linked = lambda ref: self.native if ref == self.before['native'] else linked(ref)
+        return patch('phase_replay_controls.PARALLEL_SOURCE_SHA256', pin['sha256'])
+
+    def check_windows(self):
+        managed_contract(self.reader, self.old, self.new, self.before, self.earlier, self.record,
+                         self.current, group='windows')
+
+    def test_replay_required_growable_source(self):
+        with self.parallel_transition():
+            self.check_windows()
+            self.assertIn('S003', self.original['cases'][1]['stderr'])
+            with self.assertRaisesRegex(ValueError, 'REPLAY_MANAGED_CONTRACT'):
+                self.check()
+            for edit in (dict(exit=False), dict(stdout='changed'), dict(stderr='warning S003'),
+                         dict(runStderr='other'), dict(source='new.slg')):
+                with self.subTest(edit=edit), patch.dict(self.current['cases'][1], edit):
+                    with self.assertRaisesRegex(ValueError, 'REPLAY_MANAGED_CONTRACT'):
+                        self.check_windows()
+            with patch.dict(self.current['cases'][0], dict(exit=0)):
+                with self.assertRaisesRegex(ValueError, 'REPLAY_MANAGED_CONTRACT'):
+                    self.check_windows()
+
+    def test_reject_missing_or_unrelated_warning_history(self):
+        with self.parallel_transition():
+            with patch.dict(self.original['cases'][1], dict(stderr='warning S003 on another value')):
+                with self.assertRaisesRegex(ValueError, 'REPLAY_MANAGED_CONTRACT'):
+                    self.check_windows()
+            for proof in (self.reader.proof, self.native):
+                for edit in (dict(buildStderr='other'), dict(runExit=1), dict(buildExit=False), dict(passed=False)):
+                    with self.subTest(edit=edit), patch.dict(proof['cases'][1], edit):
+                        with self.assertRaisesRegex(ValueError, 'REPLAY_'):
+                            self.check_windows()
+            for edit in (dict(inputsStable=False), dict(managedCompilerDllSha256=self.new['sha256'])):
+                with self.subTest(edit=edit), patch.dict(self.native, edit):
+                    with self.assertRaisesRegex(ValueError, 'REPLAY_'):
+                        self.check_windows()
+            with patch.dict(self.native['inputHashes'], {}, clear=True):
+                with self.assertRaisesRegex(ValueError, 'REPLAY_'):
+                    self.check_windows()
+        with self.assertRaisesRegex(ValueError, 'REPLAY_'):
+            self.check_windows()
 
     def test_same_dll_keeps_original_contract(self):
         self.new = self.old
