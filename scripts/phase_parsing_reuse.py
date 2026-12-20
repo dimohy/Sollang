@@ -50,7 +50,8 @@ class ParsingReuse:
     def verify_managed_whole(self, original, reuse, plan, managed, changes):
         prior_path, prior = self.linked(original["wholeFixtureBatch"])
         require(prior["state"] == "passed" and prior["total"] == prior["passed"] == len(plan)
-                and prior["phaseFixturePlan"] == plan and all(row["Success"] for row in prior["results"])
+                and len(prior["results"]) == len(plan) == len(set(plan)) > 0
+                and prior["phaseFixturePlan"] == plan and all(row["Success"] is True for row in prior["results"])
                 and {row["Fixture"] for row in prior["results"]} == set(plan)
                 and prior["compilerSha256"].upper() == managed["sha256"].upper(), "PARSING_PRIOR_BATCH")
         rows = reuse["cases"]
@@ -59,11 +60,21 @@ class ParsingReuse:
                 and reuse["commonInputFingerprint"] == prior["commonInputFingerprint"]
                 and {row["fixture"] for row in rows} == set(plan), "PARSING_REUSE_BATCH")
         touched = {str((self.root / name).resolve()).casefold() for name in changes}
-        affected = {fixture for fixture in plan if self.fixture_sources(fixture) & touched}
-        require(affected and all(any(path in self.fixture_sources(f) for f in affected) for path in touched),
-                "PARSING_UNSCOPED_INPUT_CHANGE")
-        require(reuse["fresh"] == len(affected) and reuse["reused"] == len(plan) - len(affected)
-                and {row["fixture"] for row in rows if not row["reused"]} == affected, "PARSING_REUSE_SCOPE")
+        # A new self-host compiler can leave every managed input unchanged. In that
+        # case every process must still belong to the original output directory.
+        # Otherwise attribute each changed path to *all* fixtures that use it.
+        affected, covered = set(), set()
+        if touched:
+            for fixture in plan:
+                matches = self.fixture_sources(fixture) & touched
+                if matches:
+                    affected.add(fixture)
+                    covered.update(matches)
+        require(covered == touched, "PARSING_UNSCOPED_INPUT_CHANGE")
+        require(type(reuse["fresh"]) is int and type(reuse["reused"]) is int
+                and reuse["fresh"] == len(affected) and reuse["reused"] == len(plan) - len(affected)
+                and all(row["reused"] is (row["fixture"] not in affected) for row in rows),
+                "PARSING_REUSE_SCOPE")
         self.verify_fixture_processes(rows, affected, managed, prior_path.parent,
                                       prior["commonInputFingerprint"])
         return touched
