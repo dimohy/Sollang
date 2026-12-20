@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from phase_replay_history import ArchivedTypeCoverage, compare_revisions
+from phase_replay_history import ArchivedTypeCoverage, compare_revisions, intermediate_digest
 from phase_requalified_coverage import MODEL, RequalifiedCoverage
 
 
@@ -78,6 +78,41 @@ class ReviewHistoryTests(unittest.TestCase):
     def test_intermediate_git_content_must_match_the_review(self):
         with self.assertRaisesRegex(ValueError, 'LATEST_DIFF_HASH'):
             self.check(b'current')
+
+    def managed_checkout(self, actual=None, binary=None):
+        name = 'src/input.cs'
+        data = b'a\nb\n'
+        expected = digest(b'a\r\nb\r\n')
+        product = dict(path='bin/compiler.dll', sha256=digest(b'compiler'))
+        build = self.save('build', dict(status='passed', completed=1, total=1, inputsStable=True,
+            processesStopped=True, inputHashes={str(self.root / name): actual or expected},
+            generatedOutputHashes={str(self.root / product['path']): binary or product['sha256']}))
+        view = self.save('view', dict(phase=self.phase, compilerSide='managed', actualBuildRecord=build,
+            status='passed', inputStable=True, completed=1, total=1, binary=product,
+            sourceHashesStart={name: expected}, sourceHashesEnd={name: expected}))
+        return dict(gitLfBlobs={name: digest(data)}), dict(builds=dict(managed=view)), name, data
+
+    def test_managed_checkout_requires_explicit_git_pin(self):
+        history, inputs, name, data = self.managed_checkout()
+        self.assertEqual(intermediate_digest(self.reader, {}, inputs, name, data), digest(data))
+        self.assertEqual(intermediate_digest(self.reader, history, inputs, name, data), digest(b'a\r\nb\r\n'))
+        self.reader.hashes.finish()
+
+    def test_pinned_checkout_rejects_git_edits_mixed_endings_and_unrelated_inputs(self):
+        history, inputs, name, data = self.managed_checkout()
+        with self.assertRaisesRegex(ValueError, 'GIT_LF_BLOB'):
+            intermediate_digest(self.reader, history, inputs, name, b'a\nc\n')
+        for source, blob in [(name, b'a\r\nb\n'), (name, b'a\0b\n'), (self.name, data)]:
+            with self.subTest(source=source, blob=blob), self.assertRaisesRegex(ValueError, 'GIT_LF_BLOB'):
+                intermediate_digest(self.reader, dict(gitLfBlobs={source: digest(blob)}), inputs, source, blob)
+
+    def test_checkout_must_match_actual_build_inputs(self):
+        with self.assertRaisesRegex(ValueError, 'MANAGED_CHECKOUT'):
+            intermediate_digest(self.reader, *self.managed_checkout(actual=digest(b'a\nb\n')))
+
+    def test_checkout_must_match_actual_compiler(self):
+        with self.assertRaisesRegex(ValueError, 'MANAGED_CHECKOUT'):
+            intermediate_digest(self.reader, *self.managed_checkout(binary=digest(b'other')))
 
     def test_omitted_transition(self):
         self.current['reviewInputs']['delta'].clear()

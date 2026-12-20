@@ -135,6 +135,27 @@ def changed_scopes(root, phase, inventory, primary, changed):
     return result
 
 
+def intermediate_digest(reader, history, inputs, name, data):
+    """Check a pinned LF Git blob against the C# checkout used by the previous build."""
+    digest = hashlib.sha256(data).hexdigest().upper()
+    blobs = history.get('gitLfBlobs', {})
+    if name not in blobs:
+        return digest
+    require(name.endswith('.cs') and blobs[name] == digest and b'\n' in data
+            and b'\r' not in data and b'\x00' not in data, 'REPLAY_GIT_LF_BLOB')
+    view = reader.linked(inputs['builds']['managed'])
+    build = reader.linked(view['actualBuildRecord'])
+    checkout = hashlib.sha256(data.replace(b'\n', b'\r\n')).hexdigest().upper()
+    require(view['phase'] == reader.phase and view['compilerSide'] == 'managed'
+            and view['status'] == build['status'] == 'passed' and view['inputStable'] is True
+            and build['inputsStable'] is True and build['processesStopped'] is True
+            and view['completed'] == view['total'] == build['completed'] == build['total'] == 1
+            and build['generatedOutputHashes'].get(str(reader.root / view['binary']['path'])) == view['binary']['sha256']
+            and view['sourceHashesStart'].get(name) == view['sourceHashesEnd'].get(name)
+            == build['inputHashes'].get(str(reader.root / name)) == checkout, 'REPLAY_MANAGED_CHECKOUT')
+    return checkout
+
+
 def compare_revisions(reader, history, before, after, inventory, primary):
     phase = reader.phase
     row = history['phases'][phase]
@@ -175,11 +196,12 @@ def compare_revisions(reader, history, before, after, inventory, primary):
     delta = current['reviewInputs']['delta']
     revision = history['intermediateCommit']
     require(re.fullmatch('[a-f0-9]{40}', revision) and current['changedFiles'] == len(delta)
+            and history.get('gitLfBlobs', {}).keys() <= history['intermediate'].keys()
             and delta.keys() == {n for n in middle if middle[n] != after[n]}, 'REPLAY_LATEST_DIFF_SCOPE')
     for name, item in delta.items():
         data = subprocess.check_output(['git', 'show', revision + ':' + name], cwd=reader.root)
         proof = reader.linked(item['evidence'])
-        require(hashlib.sha256(data).hexdigest().upper() == history['intermediate'][name]
+        require(intermediate_digest(reader, history, inputs, name, data) == history['intermediate'][name]
                 == item['before'] == middle[name] and item['current'] == after[name]
                 and proof['status'] == 'passed' and proof['completed'] == proof['total'] > 0
                 and {'path': name, 'sha256': after[name]} in proof['sources'], 'REPLAY_LATEST_DIFF_HASH')
