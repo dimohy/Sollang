@@ -1,11 +1,89 @@
 """Later interpolation roles must keep their own cases and compiler pair."""
+import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
-from interpolation_source_kinds import ROOT, check_roles, checked_fixture
+from interpolation_source_kinds import ROOT, check_roles, checked_fixture, sweep_reader
 from phase_replay_coverage import ReplayCoverage
 from verification_observations import InputSnapshot
+
+
+class SweepReaderTests(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory(dir=ROOT / 'artifacts/scratch')
+        self.addCleanup(folder.cleanup)
+        reader = self.reader = ReplayCoverage.__new__(ReplayCoverage)
+        reader.root = Path(folder.name).resolve()
+        reader.hashes = InputSnapshot()
+
+        def write(name, text):
+            path = reader.root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text, encoding='utf-8')
+            return reader.reference(name)
+
+        source = 'selfhost/main.slg'
+        manifest = 'tests/Sollang.ExampleTests/Fixtures/selfhost-sollangc-driver.sources.txt'
+        inputs = [write(manifest, source), write(source, 'main {}'), write('stdlib/std/test.slg', 'namespace std.test')]
+        pins = {str(reader.local(ref['path'])): ref['sha256'] for ref in inputs}
+        product = write('compiler.exe', 'current')
+        build = dict(status='passed', inputsStable=True, processesStopped=True, exit=0, completed=1, total=1,
+                     compilerSha256=product['sha256'],
+                     generatedOutputHashes={str(reader.local('compiler.exe')): product['sha256']},
+                     inputHashes=pins, inputHashesStart=pins, inputHashesEnd=pins,
+                     inputFingerprint='same', finalInputFingerprint='same')
+        self.sweep = dict(native=product, build=write('build.json', json.dumps(build)))
+        view = dict(binary=product, actualBuildRecord=self.sweep['build'])
+        reader.contract = dict(buildViews=dict(selfhost=write('view.json', json.dumps(view))))
+        self.guard = write('scripts/phase_compiler_preflight.py', '# reader')
+        reader.hashes = InputSnapshot()
+
+    def test_current_build_needs_no_archived_check(self):
+        self.assertIs(sweep_reader(self.reader, self.sweep), self.reader)
+        self.reader.hashes.finish()
+
+    def test_current_build_rejects_source_drift(self):
+        self.reader.local('selfhost/main.slg').write_text('changed', encoding='utf-8')
+        with self.assertRaisesRegex(ValueError, 'SOURCE_INPUT_DRIFT'):
+            sweep_reader(self.reader, self.sweep)
+
+    def test_another_build_record_cannot_replace_the_reviewed_producer(self):
+        self.sweep['build'] = self.guard
+        with self.assertRaisesRegex(ValueError, 'KINDS_BUILD'):
+            sweep_reader(self.reader, self.sweep)
+
+    def test_current_build_must_be_complete_and_name_the_executable(self):
+        reader = self.reader
+        original = reader.linked(self.sweep['build'])
+        for field, value in [('generatedOutputHashes', {}), ('completed', 0), ('processesStopped', False),
+                             ('inputHashes', {}), ('exit', 1), ('exit', False)]:
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, 'KINDS_CURRENT_BUILD'):
+                reader.hashes = InputSnapshot()
+                reader.local('build.json').write_text(json.dumps({**original, field: value}), encoding='utf-8')
+                self.sweep['build'] = reader.reference('build.json')
+                view = dict(binary=self.sweep['native'], actualBuildRecord=self.sweep['build'])
+                reader.local('view.json').write_text(json.dumps(view), encoding='utf-8')
+                reader.contract['buildViews']['selfhost'] = reader.reference('view.json')
+                sweep_reader(reader, self.sweep)
+
+    def test_partial_archive_declaration_cannot_select_current_or_archived_inputs(self):
+        for field, error in [('preflightReader', 'KINDS_PREFLIGHT_MISSING'),
+                             ('compilerPreflight', 'KINDS_PREFLIGHT_READER')]:
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, error):
+                self.reader.contract[field] = self.guard
+                sweep_reader(self.reader, self.sweep)
+            del self.reader.contract[field]
+
+    def test_archive_rejection_never_retries_with_live_files(self):
+        self.reader.contract.update(compilerPreflight=self.sweep['build'], preflightReader=self.guard)
+        with patch('interpolation_source_kinds.CompilerPreflight') as check:
+            self.assertIs(sweep_reader(self.reader, self.sweep), check.return_value.sweep_reader.return_value)
+            check.return_value.sweep_reader.assert_called_once_with(self.reader)
+            check.side_effect = ValueError('COMPILER_PREFLIGHT_REVISION')
+            with self.assertRaisesRegex(ValueError, 'COMPILER_PREFLIGHT_REVISION'):
+                sweep_reader(self.reader, self.sweep)
 
 
 class SourceKindTests(unittest.TestCase):
