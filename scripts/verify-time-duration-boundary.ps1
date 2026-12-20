@@ -3,7 +3,8 @@ param(
     [string]$RepositoryRoot = (Split-Path -Parent $PSScriptRoot),
     [string]$Compiler = "",
     [string]$Llvm = "",
-    [string]$ResultPath = ""
+    [string]$ResultPath = "",
+    [switch]$ValidateInputsOnly
 )
 
 $ErrorActionPreference = "Stop"
@@ -98,7 +99,7 @@ $expectedHashes = [ordered]@{
     "examples/regression/1716-process-child-try-wait.slg" = "d0bc7f12f892d372904edb40a00448d20f8ff2dfe5266d353d7749360e9a6c52"
     "examples/regression/1717-process-child-exit-259.windows-x64.slg" = "93ecfcbf20148d7eb13fb82e16a9fd34e28fb1a4c80be739e2c9b432e5ee001a"
     "examples/regression/1737-process-child-kill.slg" = "aae89be960d7e510ab1aff9b7ed911b9578593b27788ac8350905e9a875f73ae"
-    "examples/regression/260-selfhost-async-timer-plan.slg" = "89fe4166782e1e979457d3bff3a1513dc7514ae8e318ee7e4ed0b24747ffae2d"
+    "examples/regression/260-selfhost-async-timer-plan.slg" = "26085078b8b25a571ce0b93dec6fbb158ddb7da57fa30e7d5bf328ddb3e183a9"
     "examples/regression/diagnostics/time-duration-private-construction.slg" = "2ab357a6d7fdc5e15846d2114fc6035fe49a8b637cfc7fcb295680d57a35e856"
     "examples/regression/expected/1062-time-values-and-injectable-clock.stdout.txt" = "8613cb6fb70de5d9168a475263b56f9a2537ad27ad97ffd117cc822ad0005913"
     "examples/regression/expected/1390-browser-time-domain-separation.stdout.txt" = "f066293dffce0a0acd3383c1616143cd59b0b6beee68959fd661458c6ec43514"
@@ -174,6 +175,13 @@ foreach ($write in $numericWrites) {
     }
 }
 
+# The cross-target matrix executes these same seven cases with the selected
+# compiler. Stop after the structural checks when it is the caller.
+if ($ValidateInputsOnly) {
+    if ($ResultPath) { throw 'An input check cannot publish a runtime result.' }
+    Write-Host "[time Duration inputs] PASS $($startHashes.Count) hashes and direct construction inventory."
+    return
+}
 $managed = [System.IO.Path]::GetExtension($compilerPath) -ceq ".dll"
 $scratch = Join-Path ([System.IO.Path]::GetTempPath()) ("sollang-time-duration-" + [Guid]::NewGuid().ToString("N"))
 [System.IO.Directory]::CreateDirectory($scratch) | Out-Null

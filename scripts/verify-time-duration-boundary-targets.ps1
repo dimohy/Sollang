@@ -24,7 +24,12 @@ if ([string]::IsNullOrWhiteSpace($Compiler)) {
 }
 $compilerPath = [IO.Path]::GetFullPath($Compiler)
 $scriptPath = [IO.Path]::GetFullPath($PSCommandPath)
-$pwshPath = (Get-Command pwsh -CommandType Application -ErrorAction Stop).Source
+# Get-Command can return several installations. Pin the one PowerShell
+# would run, so the recorded tool hash and the executable always agree.
+function Get-ToolPath([string]$Name) {
+    (Get-Command -Name $Name -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
+}
+$pwshPath = Get-ToolPath 'pwsh'
 $logPath = Join-Path $outputRoot "run.stdout.log"
 $errorLogPath = Join-Path $outputRoot "run.stderr.log"
 $resultPath = Join-Path $outputRoot "result.json"
@@ -77,9 +82,9 @@ $verificationProcessPath = Join-Path $root "scripts\verification-process.ps1"
 $llvmRoot = Join-Path $root ".tools\llvm-22.1.8"
 $clangPath = Join-Path $llvmRoot "bin\clang.exe"
 $wasmLdPath = Join-Path $llvmRoot "bin\wasm-ld.exe"
-$dotnetPath = (Get-Command dotnet -CommandType Application -ErrorAction Stop).Source
-$nodePath = (Get-Command node -CommandType Application -ErrorAction Stop).Source
-$wslPath = (Get-Command wsl.exe -CommandType Application -ErrorAction Stop).Source
+$dotnetPath = Get-ToolPath 'dotnet'
+$nodePath = Get-ToolPath 'node'
+$wslPath = Get-ToolPath 'wsl.exe'
 
 foreach ($path in @(
     $compilerPath, $contractPath, $contractSchemaPath, $resultSchemaPath,
@@ -154,7 +159,7 @@ function Observe-Descendants([int]$RootProcessId, [hashtable]$Observed) {
 function Invoke-CapturedProcess {
     param(
         [Parameter(Mandatory)][string]$FilePath,
-        [Parameter(Mandatory)][string[]]$Arguments,
+        [Parameter(Mandatory)][AllowEmptyCollection()][string[]]$Arguments,
         [Parameter(Mandatory)][string]$Description,
         [int]$TimeoutMilliseconds = 60000
     )
@@ -238,7 +243,7 @@ $toolHashes = [ordered]@{
     wasmLd = [ordered]@{ path = [IO.Path]::GetFullPath($wasmLdPath); sha256 = Get-Sha256 $wasmLdPath }
     browserRunner = [ordered]@{ path = [IO.Path]::GetFullPath($browserRunnerPath); sha256 = Get-Sha256 $browserRunnerPath }
 }
-$compiler = [ordered]@{ path = $compilerPath; sha256 = Get-Sha256 $compilerPath }
+$compilerInfo = [ordered]@{ path = $compilerPath; sha256 = Get-Sha256 $compilerPath }
 $checks = [Collections.Generic.List[object]]::new()
 $failureIds = [Collections.Generic.List[string]]::new()
 $orphanProcessIds = [Collections.Generic.List[int]]::new()
@@ -257,7 +262,7 @@ function Publish-Result([string]$Status, [Nullable[int]]$ExitCode) {
         total = 30
         failureIds = @($failureIds)
         orphanProcessIds = @($orphanProcessIds | Sort-Object -Unique)
-        compiler = $compiler
+        compiler = $compilerInfo
         toolHashes = $toolHashes
         inputHashes = $inputHashes
         checks = @($checks)
@@ -282,6 +287,16 @@ function Add-Orphans([object]$ProcessResult) {
     }
 }
 
+function Invoke-DurationBuild([string]$Source, [string]$ArtifactPath, [string]$BuildTarget,
+    [string]$Optimization, [string]$Id) {
+    $buildArgs = @('build', (Join-Path $root $Source), '-o', $ArtifactPath,
+        '--target', $BuildTarget, $Optimization, '--llvm', $llvmRoot)
+    if ([IO.Path]::GetExtension($compilerPath) -ieq '.dll') {
+        return Invoke-CapturedProcess -FilePath $dotnetPath -Arguments (@($compilerPath) + $buildArgs) -Description "$Id compilation"
+    }
+    return Invoke-CapturedProcess -FilePath $compilerPath -Arguments ($buildArgs + @('--stdlib', (Join-Path $root 'stdlib'))) -Description "$Id compilation"
+}
+
 function Assert-CleanCompilation([object]$Result, [string]$ArtifactPath, [string]$Id) {
     Add-Orphans $Result
     if ($Result.ExitCode -ne 0 -or -not [string]::IsNullOrEmpty($Result.Stderr) -or
@@ -298,11 +313,21 @@ function Add-Check([string]$Id, [string]$Kind, [string]$Target, [string]$Optimiz
     [AllowNull()][string]$ExactOutput = $null, [AllowNull()][string]$Diagnostic = $null,
     [string[]]$Capabilities = @()) {
     $observedCompilerSha256 = Get-Sha256 $compilerPath
-    if ($observedCompilerSha256 -cne $compiler.sha256) {
+    if ($observedCompilerSha256 -cne $compilerInfo.sha256) {
         $script:currentFailureId = "compiler.input-drift"
-        throw "compiler SHA-256 changed during verification: started $($compiler.sha256), now $observedCompilerSha256"
+        throw "compiler SHA-256 changed during verification: started $($compilerInfo.sha256), now $observedCompilerSha256"
     }
-    $artifact = if ($null -eq $ArtifactPath) { $null } else {
+    # A null bound to [string] becomes an empty string. Keep absent paths
+    # out of GetFullPath and preserve the result schema's null observations.
+    $executed = $Kind -ceq 'exact-execution'
+    if ($executed) {
+        if ([string]::IsNullOrWhiteSpace($ArtifactPath) -or -not $PSBoundParameters.ContainsKey('ExactOutput') -or
+            $PSBoundParameters.ContainsKey('Diagnostic')) { throw "$Id is missing its exact execution result" }
+    } elseif ($Kind -cnotin @('exact-diagnostic', 'unavailable-diagnostic') -or
+        $ArtifactPath -or -not $Diagnostic -or $PSBoundParameters.ContainsKey('ExactOutput')) {
+        throw "$Id has an invalid diagnostic result"
+    }
+    $artifact = if ($executed) {
         [ordered]@{ path = [IO.Path]::GetFullPath($ArtifactPath); sha256 = Get-Sha256 $ArtifactPath }
     }
     $checks.Add([ordered]@{
@@ -316,8 +341,8 @@ function Add-Check([string]$Id, [string]$Kind, [string]$Target, [string]$Optimiz
         stderrSha256 = Get-TextSha256 $Stderr
         artifact = $artifact
         observation = [ordered]@{
-            exactOutput = $ExactOutput
-            diagnostic = $Diagnostic
+            exactOutput = if ($executed) { $ExactOutput }
+            diagnostic = if (-not $executed) { $Diagnostic }
             capabilities = @($Capabilities)
         }
     })
@@ -348,15 +373,15 @@ try {
 
     $static = Invoke-CapturedProcess -FilePath $pwshPath -Arguments @(
         "-NoProfile", "-File", $staticVerifierPath,
-        "-RepositoryRoot", $root, "-Compiler", $compilerPath, "-Llvm", $llvmRoot
-    ) -Description "time Duration static and managed boundary verifier" -TimeoutMilliseconds 60000
+        "-RepositoryRoot", $root, "-Compiler", $compilerPath, "-Llvm", $llvmRoot, "-ValidateInputsOnly"
+    ) -Description "time Duration input verification" -TimeoutMilliseconds 60000
     Add-Orphans $static
     if ($static.ExitCode -ne 0 -or -not [string]::IsNullOrEmpty($static.Stderr) -or
-        $static.Stdout -cnotmatch '(?m)^\[time Duration boundary\] PASS ') {
+        $static.Stdout -cnotmatch '(?m)^\[time Duration inputs\] PASS 17 hashes ') {
         $currentFailureId = "static-boundary"
         throw "time Duration static boundary failed`n$($static.Stderr)$($static.Stdout)"
     }
-    if ((Get-Sha256 $compilerPath) -cne $compiler.sha256) {
+    if ((Get-Sha256 $compilerPath) -cne $compilerInfo.sha256) {
         $currentFailureId = "compiler.input-drift"
         throw "compiler changed during static boundary verification"
     }
@@ -369,10 +394,7 @@ try {
                 $caseDirectory = Join-Path $outputRoot $id
                 [IO.Directory]::CreateDirectory($caseDirectory) | Out-Null
                 $artifactPath = if ($target -ceq "windows-x64") { Join-Path $caseDirectory "probe.exe" } else { Join-Path $caseDirectory "probe" }
-                $compile = Invoke-CapturedProcess -FilePath $dotnetPath -Arguments @(
-                    $compilerPath, "build", (Join-Path $root $case.source), "-o", $artifactPath,
-                    "--target", $target, "-$optimization", "--llvm", $llvmRoot
-                ) -Description "$id compilation"
+                $compile = Invoke-DurationBuild $case.source $artifactPath $target "-$optimization" $id
                 Assert-CleanCompilation $compile $artifactPath $id
                 $currentFailureId = "$id.execute"
                 $execution = if ($target -ceq "windows-x64") {
@@ -401,10 +423,7 @@ try {
         [IO.Directory]::CreateDirectory($caseDirectory) | Out-Null
         $extension = if ($target -ceq "windows-x64") { ".exe" } elseif ($target -ceq "wasm32-browser") { ".wasm" } else { "" }
         $artifactPath = Join-Path $caseDirectory ("forgery" + $extension)
-        $diagnostic = Invoke-CapturedProcess -FilePath $dotnetPath -Arguments @(
-            $compilerPath, "build", (Join-Path $root $case.source), "-o", $artifactPath,
-            "--target", $target, "-O0", "--llvm", $llvmRoot
-        ) -Description "$id compilation"
+        $diagnostic = Invoke-DurationBuild $case.source $artifactPath $target "-O0" $id
         Add-Orphans $diagnostic
         $stderr = Normalize-Output $diagnostic.Stderr
         $expectedDiagnostic = $case.diagnostic + "`n"
@@ -421,10 +440,7 @@ try {
         $caseDirectory = Join-Path $outputRoot $id
         [IO.Directory]::CreateDirectory($caseDirectory) | Out-Null
         $artifactPath = Join-Path $caseDirectory "probe.wasm"
-        $diagnostic = Invoke-CapturedProcess -FilePath $dotnetPath -Arguments @(
-            $compilerPath, "build", (Join-Path $root $case.source), "-o", $artifactPath,
-            "--target", "wasm32-browser", "-O0", "--llvm", $llvmRoot
-        ) -Description "$id compilation"
+        $diagnostic = Invoke-DurationBuild $case.source $artifactPath "wasm32-browser" "-O0" $id
         Add-Orphans $diagnostic
         $stderr = Normalize-Output $diagnostic.Stderr
         $expectedDiagnostic = "sollang: $($contract.platformContract.browserUnavailableDiagnostic)`n"
@@ -442,10 +458,7 @@ try {
             $caseDirectory = Join-Path $outputRoot $id
             [IO.Directory]::CreateDirectory($caseDirectory) | Out-Null
             $artifactPath = Join-Path $caseDirectory "probe.wasm"
-            $compile = Invoke-CapturedProcess -FilePath $dotnetPath -Arguments @(
-                $compilerPath, "build", (Join-Path $root $case.source), "-o", $artifactPath,
-                "--target", "wasm32-browser", "-$optimization", "--llvm", $llvmRoot
-            ) -Description "$id compilation"
+            $compile = Invoke-DurationBuild $case.source $artifactPath "wasm32-browser" "-$optimization" $id
             Assert-CleanCompilation $compile $artifactPath $id
             $currentFailureId = "$id.execute"
             $execution = Invoke-CapturedProcess -FilePath $nodePath -Arguments @(
@@ -473,9 +486,9 @@ try {
         throw "time Duration target count drifted: expected 30, actual $($checks.Count)"
     }
     $endingCompilerSha256 = Get-Sha256 $compilerPath
-    if ($endingCompilerSha256 -cne $compiler.sha256) {
+    if ($endingCompilerSha256 -cne $compilerInfo.sha256) {
         $currentFailureId = "compiler.input-drift"
-        throw "compiler changed during verification: started $($compiler.sha256), ended $endingCompilerSha256"
+        throw "compiler changed during verification: started $($compilerInfo.sha256), ended $endingCompilerSha256"
     }
     foreach ($toolName in $toolHashes.Keys) {
         $endingToolSha256 = Get-Sha256 $toolHashes[$toolName].path
@@ -496,7 +509,7 @@ try {
     Write-Host "[time Duration targets] PASS 30/30; result=$resultPath"
 } catch {
     if ((Test-Path -LiteralPath $compilerPath -PathType Leaf) -and
-        (Get-Sha256 $compilerPath) -cne $compiler.sha256) {
+        (Get-Sha256 $compilerPath) -cne $compilerInfo.sha256) {
         $currentFailureId = "compiler.input-drift"
     }
     if (-not $failureIds.Contains($currentFailureId)) { $failureIds.Add($currentFailureId) }
