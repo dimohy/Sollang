@@ -1,0 +1,42 @@
+{
+  "ruleId": "AS-US-001",
+  "traceAuthority": "orchestrator",
+  "orchestratorEvidence": {
+    "runner": "agentic-shaping-orchestrator",
+    "runId": "C2026-12-20-902-signal-observed",
+    "targetRepository": "W:/MyWorks/Sollang",
+    "targetRevision": "89e3d0fce9d5f8e0ae4df5153ac09edbea074eb9",
+    "inputFingerprint": "C8E12C61039DB21D3BDE17DB0269744FA699840A2C75431CEB03D3BEF2F8AAEE",
+    "executedCommands": [
+      {
+        "purpose": "baseline",
+        "command": "python -B -c from pathlib import Path\nimport hashlib,json\nroot=Path(\"artifacts/scratch/f1271-mapping\")\nload=lambda f:json.loads(Path(f).read_bytes())\nsha=lambda f:hashlib.sha256(Path(f).read_bytes()).hexdigest().upper()\nplan=load(root/\"current.json\")\nsrc=Path(plan[\"cases\"][0][\"source\"][\"path\"])\nassert src.stem==\"1832-map-read-return-flow-length-index\" and sha(src)==plan[\"cases\"][0][\"source\"][\"sha256\"]\nfor h in plan[\"targets\"]:\n    for s in (\"corrected\",\"before\"):\n        f=root/(s+\"-\"+h)/\"result.json\"\n        a=load(f)\n        assert a[\"inputsStable\"] and a[\"processesStopped\"] and a[\"completed\"]==a[\"total\"]==len(plan[\"cases\"])\n        assert all(sha(p)==v for p,v in a[\"inputHashes\"].items())\n        assert all(p[\"shutdownConfirmed\"] for p in a[\"processes\"])\n        t=a[\"cases\"][0]\n        assert t[\"source\"]==plan[\"cases\"][0][\"source\"] and a[\"compiler\"][\"sha256\"]==sha(a[\"compiler\"][\"path\"])\n        if s==\"corrected\":\n            assert a[\"status\"]==\"passed\" and not a[\"mismatches\"]\n            assert t[\"buildExit\"]==t[\"runExit\"]==t[\"verifyExit\"]==t[\"assemblyExit\"]==t[\"closureExit\"]==0 and t[\"stdout\"]==\"byte=15\\n\"\n        else:\n            assert a[\"status\"]==\"failed\" and src.stem in a[\"mismatches\"] and t[\"buildExit\"]==1\n            assert \"void type only allowed\" in t[\"stderr\"]\n            p=t[\"failedIr\"][0]\n            assert p[\"sha256\"]==sha(p[\"path\"]) and \"getelementptr void\" in Path(p[\"path\"]).read_text()\n        print(h,s,t[\"buildExit\"],sha(f))\nold=Path(\"artifacts/scratch/f1270-previous/1832-n/.l0.ll\")\nassert sha(old)==sha(old.parents[2]/\"f1261-mapped/1832-n/.l0.ll\")\nprint(\"confirmed\",src.stem,sha(src),sha(old))",
+        "exitCode": 0,
+        "expectedExitCode": 0,
+        "outputSha256": "C0141AA03AB76D5276A7ED81F431F5B765A4E441C1153DF14F67E19621B8B6B7"
+      }
+    ]
+  },
+  "signal": {
+    "id": "C2026-12-20-902",
+    "durable": true,
+    "machineDecidable": true,
+    "sourceEvidence": [
+      "examples/regression/1832-map-read-return-flow-length-index.slg",
+      "scripts/contracts/evidence/C2026-12-20-902/baseline.json",
+      "scripts/contracts/evidence/C2026-12-20-902/baseline.output.txt"
+    ]
+  },
+  "decision": {
+    "structured": false,
+    "claimLevel": "signal-observed",
+    "reason": "The ordinary index path omits both mapped byte owners from receiver selection and result inference. Interpolation fragments with flows or propagation use this same path, losing the UInt8 result. The flat interpolation and managed checks retain it.",
+    "plannedAsset": {
+      "kind": "invariant",
+      "authorityPath": "selfhost/semantic/expression_type_ids_paths.slg",
+      "nextGate": "Keep UIntSize index validation and diagnostic precedence. Verify ordinary and interpolated reads, retained len and propagation, mutable mappings, rejected indices, both platforms and downstream parity."
+    }
+  },
+  "currentTaskComplete": false,
+  "forbiddenActions": []
+}
