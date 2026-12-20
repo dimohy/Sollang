@@ -5,7 +5,25 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
-from phase_parsing_reuse import ParsingReuse
+from phase_parsing_reuse import ParsingReuse, same_contract
+
+
+class ParsingContractTests(unittest.TestCase):
+    reference = dict(path="parsing/contract.json", sha256="ab12" * 16)
+
+    def test_native_hex_casing_does_not_change_the_reference(self):
+        managed = dict(self.reference, sha256=self.reference["sha256"].upper())
+        self.assertTrue(same_contract(self.reference, managed))
+        self.assertEqual(self.reference["sha256"], "ab12" * 16)
+
+    def test_changed_digest_is_not_a_case_difference(self):
+        self.assertFalse(same_contract(self.reference, dict(self.reference, sha256="AB13" * 16)))
+
+    def test_paths_are_not_normalized_as_hex(self):
+        self.assertFalse(same_contract(self.reference, dict(self.reference, path="PARSING/contract.json")))
+
+    def test_extra_metadata_is_not_ignored(self):
+        self.assertFalse(same_contract(self.reference, dict(self.reference, old=True)))
 
 
 class ParsingReuseTests(unittest.TestCase):
