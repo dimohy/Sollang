@@ -453,6 +453,8 @@ public declaredNumericReturnContextByAst package: ref analysis.PackageAnalysis, 
 indexedNumericReturnContexts package: ref analysis.PackageAnalysis, types: ref [typeIds.SemanticType; ~], references: [typeIds.TypeReference], firstChild: ref [Int; ~], nextChild: ref [Int; ~] -> [Int; ~] {
     [Int; ~] => expected!
     [Int; ~] => referenceType!
+    expected! -> reserve(package.nodes -> len)
+    referenceType! -> reserve(package.nodes -> len)
     package.nodes -> each node {
         expected! -> push(-1)
         referenceType! -> push(-1)
@@ -3017,17 +3019,28 @@ resolveCompositeLiteralTypes prepared: ref semanticContext.SemanticSnapshot, typ
     # Their slots are fixed, but each round must derive fresh facts in AST order.
     [Int; ~] => literalSlotByAst!
     literalSlotByAst! -> reserve(prepared.package.nodes -> len)
-    0 => literalCount!
-    prepared.package.nodes -> each node {
-        node.kind == 23 or node.kind == 37 or node.kind == 38
-            -> if {
-                literalSlotByAst! -> push(literalCount!)
-                literalCount! + 1 => literalCount!
-            } else {
-                literalSlotByAst! -> push(-1)
-            }
+    prepared.package.nodes -> each node { literalSlotByAst! -> push(-1) }
+    [ContextualRecordAst; ~] => literalSites!
+    # A typed site stays typed. A slot of -1 proves that no unresolved
+    # literal is on this path. Keep walking through -2, including a
+    # forward parent whose own ancestors have not been classified yet.
+    0..<(prepared.package.sources -> len) -> each source {
+        prepared.package.ranges[source] => range
+        0..<range.astCount -> each local {
+            range.astStart + local => globalAst
+            prepared.package.nodes[globalAst] => node
+            (node.kind == 23 or node.kind == 37 or node.kind == 38) and expressionIndexByAst[globalAst] < 0
+                -> if {
+                    literalSites! -> len => literalSlotByAst![globalAst]
+                    literalSites! -> push(ContextualRecordAst { sourceModule: source, astNode: local })
+                } else {
+                    node.parent >= 0 and (node.parent >= local or literalSlotByAst![range.astStart + node.parent] != -1)
+                        -> if { -2 => literalSlotByAst![globalAst] }
+                }
+        }
     }
-    literalCount! == 0 -> if { return }
+    literalSites! -> len => literalCount
+    literalCount == 0 -> if { return }
     true => compositeChanged!
     compositeChanged! -> while {
         false => compositeChanged!
@@ -3036,12 +3049,12 @@ resolveCompositeLiteralTypes prepared: ref semanticContext.SemanticSnapshot, typ
         [Int; ~] => compositeSecondChildType!
         [Int; ~] => compositeChildCount!
         [Bool; ~] => compositeHomogeneous!
-        compositeChildDistance! -> reserve(literalCount!)
-        compositeFirstChildType! -> reserve(literalCount!)
-        compositeSecondChildType! -> reserve(literalCount!)
-        compositeChildCount! -> reserve(literalCount!)
-        compositeHomogeneous! -> reserve(literalCount!)
-        0..<literalCount! -> each slot {
+        compositeChildDistance! -> reserve(literalCount)
+        compositeFirstChildType! -> reserve(literalCount)
+        compositeSecondChildType! -> reserve(literalCount)
+        compositeChildCount! -> reserve(literalCount)
+        compositeHomogeneous! -> reserve(literalCount)
+        0..<literalCount -> each slot {
             compositeChildDistance! -> push(1000000)
             compositeFirstChildType! -> push(-1)
             compositeSecondChildType! -> push(-1)
@@ -3060,13 +3073,14 @@ resolveCompositeLiteralTypes prepared: ref semanticContext.SemanticSnapshot, typ
                     prepared.package.nodes[childRange.astStart + childCandidate.astNode].parent => childAncestor!
                     1 => childDistance!
                     childAncestor! >= 0 -> while {
-                        prepared.package.nodes[childRange.astStart + childAncestor!] => childAncestorNode
                         childRange.astStart + childAncestor! => childAncestorGlobal
+                        literalSlotByAst![childAncestorGlobal] => childSlot
+                        childSlot == -1 -> if { break }
+                        prepared.package.nodes[childAncestorGlobal] => childAncestorNode
                         childCandidate.typeId => childValueTypeId!
                         childAncestorNode.kind == 37 -> if {
                             types -> typeIds.materializedReadTypeId(childCandidate.typeId) => childValueTypeId!
                         }
-                        literalSlotByAst![childAncestorGlobal] => childSlot
                         childSlot >= 0 and expressionIndexByAst[childAncestorGlobal] < 0
                             -> if {
                                 childDistance! < compositeChildDistance![childSlot]
@@ -3141,18 +3155,18 @@ resolveCompositeLiteralTypes prepared: ref semanticContext.SemanticSnapshot, typ
                 }
                 childCandidateAst! + 1 => childCandidateAst!
             }
-        0 => compositeSourceIndex!
-        compositeSourceIndex! < (prepared.package.sources -> len)
+        0 => siteIndex!
+        siteIndex! < literalCount
             -> while {
-                prepared.package.ranges[compositeSourceIndex!] => compositeRange
-                0 => compositeAstIndex!
-                compositeAstIndex! < compositeRange.astCount
+                literalSites![siteIndex!].sourceModule => compositeSourceIndex
+                prepared.package.ranges[compositeSourceIndex] => compositeRange
+                siteIndex! < literalCount and literalSites![siteIndex!].sourceModule == compositeSourceIndex
                     -> while {
-                        prepared.package.nodes[compositeRange.astStart + compositeAstIndex!] => compositeNode
-                        compositeRange.astStart + compositeAstIndex! => compositeGlobalAst
-                        expressionIndexByAst[compositeGlobalAst] >= 0 => alreadyTyped
-                        literalSlotByAst![compositeGlobalAst] => literalSlot
-                        literalSlot >= 0 and not alreadyTyped
+                        siteIndex! => literalSlot
+                        literalSites![literalSlot].astNode => compositeAstIndex
+                        compositeRange.astStart + compositeAstIndex => compositeGlobalAst
+                        prepared.package.nodes[compositeGlobalAst] => compositeNode
+                        expressionIndexByAst[compositeGlobalAst] < 0
                             -> if {
                                 compositeFirstChildType![literalSlot] => firstChildType!
                                 compositeSecondChildType![literalSlot] => secondChildType
@@ -3164,7 +3178,7 @@ resolveCompositeLiteralTypes prepared: ref semanticContext.SemanticSnapshot, typ
                                 -1 => fixedRepeatLength!
                                 false => symbolicRepeat!
                                 compositeNode.kind == 37 -> if {
-                                    prepared.package -> typeIds.arrayStorageSyntax(compositeSourceIndex!, compositeAstIndex!) => compositeStorage
+                                    prepared.package -> typeIds.arrayStorageSyntax(compositeSourceIndex, compositeAstIndex) => compositeStorage
                                     compositeStorage.dynamic => dynamicArray!
                                     compositeStorage.bounded => boundedComposite!
                                     compositeStorage.length => boundedCompositeCapacity!
@@ -3172,7 +3186,7 @@ resolveCompositeLiteralTypes prepared: ref semanticContext.SemanticSnapshot, typ
                                     not compositeStorage.bounded -> if { compositeStorage.length => fixedRepeatLength! }
                                 }
                                 compositeNode.kind == 38 -> if {
-                                    prepared.package -> typeIds.arrayStorageSyntax(compositeSourceIndex!, compositeAstIndex!) => compositeDictionaryStorage
+                                    prepared.package -> typeIds.arrayStorageSyntax(compositeSourceIndex, compositeAstIndex) => compositeDictionaryStorage
                                     compositeDictionaryStorage.bounded => boundedComposite!
                                     compositeDictionaryStorage.length => boundedCompositeCapacity!
                                 }
@@ -3210,7 +3224,7 @@ resolveCompositeLiteralTypes prepared: ref semanticContext.SemanticSnapshot, typ
                                     }
                                 compositeNode.kind == 37 and (compositeKind! == 4 or compositeKind! == 12) and canBuildComposite!
                                     -> if {
-                                        prepared.package -> typeIds.arrayStorageSyntax(compositeSourceIndex!, compositeAstIndex!) => literalStorage
+                                        prepared.package -> typeIds.arrayStorageSyntax(compositeSourceIndex, compositeAstIndex) => literalStorage
                                         not literalStorage.isRepeat and not literalStorage.dynamic
                                             and (types -> typeIds.unsupportedFixedArrayLiteralElement(firstChildType!))
                                             -> if { false => canBuildComposite! }
@@ -3258,8 +3272,8 @@ resolveCompositeLiteralTypes prepared: ref semanticContext.SemanticSnapshot, typ
                                     }
                                     expressions -> len => compositeExpressionIndex
                                     expressions -> push(ExpressionTypeId {
-                                        sourceModule: compositeSourceIndex!
-                                        astNode: compositeAstIndex!
+                                        sourceModule: compositeSourceIndex
+                                        astNode: compositeAstIndex
                                         typeId: existingType!
                                         status: 0
                                     })
@@ -3280,7 +3294,7 @@ resolveCompositeLiteralTypes prepared: ref semanticContext.SemanticSnapshot, typ
                                         directDictionaryChildSearch! < compositeRange.astCount
                                             -> while {
                                                 prepared.package.nodes[compositeRange.astStart + directDictionaryChildSearch!] => directDictionaryChild
-                                                directDictionaryChild.parent == compositeAstIndex!
+                                                directDictionaryChild.parent == compositeAstIndex
                                                     -> if {
                                                         directDictionaryFirstChild! < 0 -> if {
                                                             directDictionaryChildSearch! => directDictionaryFirstChild!
@@ -3298,7 +3312,7 @@ resolveCompositeLiteralTypes prepared: ref semanticContext.SemanticSnapshot, typ
                                             directDictionaryCandidateSearch! < (expressions -> len)
                                                 -> while {
                                                     expressions[directDictionaryCandidateSearch!] => directDictionaryCandidate
-                                                    directDictionaryCandidate.sourceModule == compositeSourceIndex!
+                                                    directDictionaryCandidate.sourceModule == compositeSourceIndex
                                                         -> if {
                                                             prepared.package.nodes[compositeRange.astStart + directDictionaryCandidate.astNode].parent => directDictionaryAncestor!
                                                             1 => directDictionaryCandidateDistance!
@@ -3331,7 +3345,7 @@ resolveCompositeLiteralTypes prepared: ref semanticContext.SemanticSnapshot, typ
                                             directDictionaryCandidateSearch! < (expressions -> len)
                                                 -> while {
                                                     expressions[directDictionaryCandidateSearch!] => directDictionaryCandidate
-                                                    directDictionaryCandidate.sourceModule == compositeSourceIndex!
+                                                    directDictionaryCandidate.sourceModule == compositeSourceIndex
                                                         -> if {
                                                             prepared.package.nodes[compositeRange.astStart + directDictionaryCandidate.astNode].parent => directDictionaryAncestor!
                                                             1 => directDictionaryCandidateDistance!
@@ -3395,15 +3409,14 @@ resolveCompositeLiteralTypes prepared: ref semanticContext.SemanticSnapshot, typ
                                                     } => types[directDictionaryType!]
                                                 }
                                                 expressions -> len => directDictionaryExpressionIndex
-                                                expressions -> push(ExpressionTypeId { sourceModule: compositeSourceIndex!, astNode: compositeAstIndex!, typeId: directDictionaryType!, status: 0 })
+                                                expressions -> push(ExpressionTypeId { sourceModule: compositeSourceIndex, astNode: compositeAstIndex, typeId: directDictionaryType!, status: 0 })
                                                 directDictionaryExpressionIndex => expressionIndexByAst[compositeGlobalAst]
                                                 true => compositeChanged!
                                             }
                                     }
                             }
-                        compositeAstIndex! + 1 => compositeAstIndex!
+                        siteIndex! + 1 => siteIndex!
                     }
-                compositeSourceIndex! + 1 => compositeSourceIndex!
             }
     }
 
