@@ -55,16 +55,30 @@ public struct GenericFunctionInstance {
 
 public sealDirectAwaitFunctionOrder nodes: mut [TypedIrNode; ~] -> [Int; ~] {
     nodes -> len => count
+    [Int; ~] => relocation!
     false => hasUserBlockScopes!
+    false => hasAwaitCandidate!
     nodes -> each scopeCandidate {
         scopeCandidate.kind == 19 and scopeCandidate.opcode == -227
             -> if { true => hasUserBlockScopes! }
+        scopeCandidate.kind == 5 and scopeCandidate.symbol == -1
+            and scopeCandidate.parent >= 0 and scopeCandidate.parent < count
+            and scopeCandidate.operand0 >= 0 and scopeCandidate.operand0 < count
+            -> if { true => hasAwaitCandidate! }
     }
+    # Both sources of moves are absent. No edge can require relocation.
+    not hasUserBlockScopes! and not hasAwaitCandidate!
+        -> if { relocation! -> return }
     [Int; ~] => owners!
     [Int; ~] => first!
     [Int; ~] => last!
     [Int; ~] => next!
     [Bool; ~] => moved!
+    owners! -> reserve(count)
+    first! -> reserve(count)
+    last! -> reserve(count)
+    next! -> reserve(count)
+    moved! -> reserve(count)
     -1 => owner!
     0 => index!
     index! < count -> while {
@@ -132,9 +146,10 @@ public sealDirectAwaitFunctionOrder nodes: mut [TypedIrNode; ~] -> [Int; ~] {
             }
         candidateIndex! + 1 => candidateIndex!
     }
-    [Int; ~] => relocation!
     moveCount! == 0 -> if { relocation! -> return }
     [Int; ~] => order!
+    order! -> reserve(count)
+    relocation! -> reserve(count)
     -1 => currentOwner!
     0 => oldIndex!
     oldIndex! < count -> while {
@@ -175,6 +190,7 @@ public sealDirectAwaitFunctionOrder nodes: mut [TypedIrNode; ~] -> [Int; ~] {
         newIndex! + 1 => newIndex!
     }
     [TypedIrNode; ~] => ordered!
+    ordered! -> reserve(count)
     0 => copyIndex!
     copyIndex! < count -> while {
         nodes[order![copyIndex!]] => node!
