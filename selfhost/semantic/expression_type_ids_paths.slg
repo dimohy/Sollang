@@ -1009,6 +1009,17 @@ inferencePath astIndex: Int, operation: CollectionOperation -> InferencePath {
     InferencePath { ast: astIndex, operation: operation, memberPass: 0, baseAst: -1, baseType: -1, memberResult: -1 }
 }
 
+# Both receiver selection and result inference use this projection. An index
+# containing a flow or propagation in an interpolation is an ordinary path.
+# Arguments yields Text; both mapped views and SourceText yield UInt8.
+indexedBuiltinResultSymbol owner: typeIds.SemanticType -> Int {
+    owner.kind != 1 or owner.origin != 1 -> if { -1 -> return }
+    owner.symbol == 16 -> if { 1 -> return }
+    owner.symbol == 17 or owner.symbol == 18 or owner.symbol == 24
+        -> if { 8 -> return }
+    -1
+}
+
 resolveMemberPath prepared: ref semanticContext.SemanticSnapshot, types: ref [typeIds.SemanticType; ~], fields: ref [typeIds.NominalField; ~], firstFieldByOwnerType: ref [Int; ~], nextFieldByField: ref [Int; ~], pathSource: Text, pathRange: analysis.SourceAnalysisRange, pathNode: ast.AstNode, baseExpression: ExpressionTypeId -> Int {
     baseExpression.typeId => memberCurrentType!
     false => memberReadonlyProjection!
@@ -3284,7 +3295,8 @@ resolvePaths prepared: semanticContext.SemanticSnapshot, mutableOwners: ref [Int
                                     types[indexedCandidateTypeId!].first => indexedCandidateTypeId!
                                 }
                             types[indexedCandidateTypeId!] => indexedCandidateType
-                            (indexedCandidateType.kind >= 2 and indexedCandidateType.kind <= 5) or indexedCandidateType.kind == 13 or (indexedCandidateType.kind == 1 and indexedCandidateType.origin == 1 and (indexedCandidateType.symbol == 16 or indexedCandidateType.symbol == 24))
+                            (indexedCandidateType.kind >= 2 and indexedCandidateType.kind <= 5)
+                                or indexedCandidateType.kind == 13 or (indexedCandidateType -> indexedBuiltinResultSymbol) >= 0
                                 -> if { true => usablePathBase! }
                         }
                         usablePathBase! -> if {
@@ -3355,10 +3367,9 @@ resolvePaths prepared: semanticContext.SemanticSnapshot, mutableOwners: ref [Int
                                     -> if { indexedBaseType.first => indexedElementType! }
                                 indexedBaseType.kind == 5 or indexedBaseType.kind == 13
                                     -> if { indexedBaseType.second => indexedElementType! }
-                                indexedBaseType.kind == 1 and indexedBaseType.origin == 1 and indexedBaseType.symbol == 16
-                                    -> if { 1 => indexedElementType! }
-                                indexedBaseType.kind == 1 and indexedBaseType.origin == 1 and indexedBaseType.symbol == 24
-                                    -> if { 8 => indexedElementType! }
+                                indexedBaseType -> indexedBuiltinResultSymbol => resultSymbol
+                                resultSymbol >= 0
+                                    -> if { types -> typeIds.builtinTypeId(resultSymbol) => indexedElementType! }
                                 indexedElementType! >= 0
                                     and setPathExpressionType(expressions, expressionIndexByAst, pathSourceIndex!, pathAstIndex, pathGlobalAst, indexedElementType!)
                                     -> if {
