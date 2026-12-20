@@ -430,7 +430,7 @@ emitNamedPlaceRead expressionIndex: Int, functionIndex: Int, context: ref emitte
             }
             expression -> referenceValueTypeId(context, state) => expressionReferenceValueTypeId
             expressionIndex -> mutableBorrowParameterOrdinal(functionIndex, context, state) => expressionMutableParameterOrdinal
-            expressionIndex -> bindingFixedStorageCopyTypeId(context) => bindingCopyTypeId
+            expressionIndex -> bindingFixedStorageCopyTypeId(context, state) => bindingCopyTypeId
             expressionMutableParameterOrdinal >= 0 -> if {
                 expressionIndex -> emitCurrentMutableParameterValue(expressionMutableParameterOrdinal, functionIndex, context, state)
             } else {
@@ -907,7 +907,7 @@ emitAggregateExpressions expressionIndex: Int, functionIndex: Int, whileIndex: I
                 false => copyNamedFixedStructField!
                 emittedFieldIndex -> namedStructFieldProjection(context) => copyProjectedFixedField
                 targetFieldTypeId! >= 0
-                    and (targetFieldTypeId! -> directCopyableFixedStructType(context))
+                    and (targetFieldTypeId! -> directCopyableFixedStructType(context, state))
                     and (emittedFieldValue.kind == 5 or copyProjectedFixedField)
                     -> if {
                         true => copyNamedFixedStructField!
@@ -1055,10 +1055,10 @@ emitFunctionLoopExpressions expressionIndex: Int, functionIndex: Int, functionEn
                                                 true => canonicalMemberReference!
                                             }
                                         -1 => canonicalMemberResolvedField!
-                                        canonicalMemberOwnerType! -> canonicalMemberFieldIndex(expression.sourceModule, canonicalMemberTokenIndex!, context) => canonicalMemberResolvedField!
+                                        canonicalMemberOwnerType! -> canonicalMemberFieldIndex(expression.sourceModule, canonicalMemberTokenIndex!, context, state) => canonicalMemberResolvedField!
                                         canonicalMemberResolvedField! < 0 and canonicalMemberOrdinal! == canonicalMemberCount! - 1
                                             -> if {
-                                                canonicalMemberOwnerType! -> canonicalMemberFieldOrdinalIndex(expression.symbol, context) => canonicalMemberResolvedField!
+                                                canonicalMemberOwnerType! -> canonicalMemberFieldOrdinalIndex(expression.symbol, context, state) => canonicalMemberResolvedField!
                                             }
                                         context.fields[canonicalMemberResolvedField!] => canonicalMemberField
                                         context.types[canonicalMemberField.fieldType] => canonicalMemberFieldType
@@ -1186,7 +1186,7 @@ emitFunctionLoopExpressions expressionIndex: Int, functionIndex: Int, functionEn
                                                                         memberCanonicalOwnerSearch! + 1 => memberCanonicalOwnerSearch!
                                                                     }
                                                                 memberCanonicalOwnerType! >= 0 -> if {
-                                                                    memberCanonicalOwnerType! -> canonicalMemberFieldOrdinalIndex(fieldOrdinal!, context) => memberCanonicalField
+                                                                    memberCanonicalOwnerType! -> canonicalMemberFieldOrdinalIndex(fieldOrdinal!, context, state) => memberCanonicalField
                                                                     memberCanonicalField >= 0 -> if {
                                                                         context.fields[memberCanonicalField].fieldType => memberNextTypeId!
                                                                     }
@@ -1352,7 +1352,7 @@ emitFunctionLoopExpressions expressionIndex: Int, functionIndex: Int, functionEn
                         }
                     }
             }
-        expressionIndex -> bindingFixedStorageCopyTypeId(context) => bindingCopyTypeId
+        expressionIndex -> bindingFixedStorageCopyTypeId(context, state) => bindingCopyTypeId
         bindingCopyTypeId >= 0 -> if {
             "%v$(expressionIndex -> valueNameId(state))_binding_copy" -> emitCopyableFixedStorageValue("%v$(expressionIndex -> valueNameId(state))", bindingCopyTypeId, functionIndex, context, state)
         }
