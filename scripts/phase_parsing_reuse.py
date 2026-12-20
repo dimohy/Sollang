@@ -210,6 +210,12 @@ class ParsingReuse:
                 "PARSING_NATIVE_RECORD_CHANGED")
 
 
+def same_contract(native, paired):
+    """PowerShell and Python can spell the same SHA-256 digest in different cases."""
+    normalize = authority.normalize_phase_digest_fields
+    return normalize(native) == normalize(paired)
+
+
 def validate_canonical(root, inventory, managed, paired):
     check = ParsingReuse(root)
     require(managed["phase"] == paired["phase"] == "parsing", "PARSING_PHASE_ONLY")
@@ -223,7 +229,7 @@ def validate_canonical(root, inventory, managed, paired):
     _, audit = check.linked(managed["managedReuseAudit"])
     native_path, native = check.linked(paired["nativeOrigin"])
     _, origin_contract = check.linked(original["executionInputs"]["contract"])
-    require(native["executionInputs"]["contract"] == paired["executionInputs"]["contract"]
+    require(same_contract(native["executionInputs"]["contract"], paired["executionInputs"]["contract"])
             and paired["compilerBinaries"] == contract["compilerBinaries"]
             and contract["decisionIds"] == inventory["requiredDecisionIds"]
             and all(origin_contract[key] == contract[key]
