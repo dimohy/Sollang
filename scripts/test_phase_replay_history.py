@@ -79,10 +79,10 @@ class ReviewHistoryTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'LATEST_DIFF_HASH'):
             self.check(b'current')
 
-    def managed_checkout(self, actual=None, binary=None):
+    def managed_checkout(self, actual=None, binary=None, checkout=b'a\r\nb\r\n'):
         name = 'src/input.cs'
         data = b'a\nb\n'
-        expected = digest(b'a\r\nb\r\n')
+        expected = digest(checkout)
         product = dict(path='bin/compiler.dll', sha256=digest(b'compiler'))
         build = self.save('build', dict(status='passed', completed=1, total=1, inputsStable=True,
             processesStopped=True, inputHashes={str(self.root / name): actual or expected},
@@ -113,6 +113,38 @@ class ReviewHistoryTests(unittest.TestCase):
     def test_checkout_must_match_actual_compiler(self):
         with self.assertRaisesRegex(ValueError, 'MANAGED_CHECKOUT'):
             intermediate_digest(self.reader, *self.managed_checkout(binary=digest(b'other')))
+
+    def test_mixed_checkout_requires_the_original_file_and_previous_build(self):
+        raw = b'a\r\nb\n'
+        history, inputs, name, data = self.managed_checkout(checkout=raw)
+        with self.assertRaisesRegex(ValueError, 'MANAGED_CHECKOUT'):
+            intermediate_digest(self.reader, history, inputs, name, data)
+        history['mixedManagedCheckouts'] = {name: self.save('checkout', raw)}
+        self.assertEqual(intermediate_digest(self.reader, history, inputs, name, data), digest(raw))
+        self.reader.hashes.finish()
+
+    def test_mixed_checkout_cannot_move_line_endings(self):
+        history, inputs, name, data = self.managed_checkout(checkout=b'a\r\nb\n')
+        history['mixedManagedCheckouts'] = {name: self.save('checkout', b'a\nb\r\n')}
+        with self.assertRaisesRegex(ValueError, 'MANAGED_CHECKOUT'):
+            intermediate_digest(self.reader, history, inputs, name, data)
+
+    def test_mixed_checkout_cannot_change_git_text_or_replace_original(self):
+        history, inputs, name, data = self.managed_checkout(checkout=b'a\r\nb\n')
+        for i, raw in enumerate((b'a\r\nc\n', b'a\nb\n', b'a\r\nb\r\n', b'a\r\r\nb\n')):
+            history['mixedManagedCheckouts'] = {name: self.save(str(i), raw)}
+            with self.subTest(raw=raw), self.assertRaisesRegex(ValueError, 'MIXED_CHECKOUT_CONTENT'):
+                intermediate_digest(self.reader, history, inputs, name, data)
+
+    def test_mixed_checkout_rejects_missing_git_pin_or_wrong_archive_digest(self):
+        history, inputs, name, data = self.managed_checkout(checkout=b'a\r\nb\n')
+        archive = self.save('checkout', b'a\r\nb\n')
+        mixed = {name: dict(archive, sha256=digest(data))}
+        with self.assertRaisesRegex(ValueError, 'MIXED_CHECKOUT_SCOPE'):
+            intermediate_digest(self.reader, dict(mixedManagedCheckouts=mixed), inputs, name, data)
+        history['mixedManagedCheckouts'] = mixed
+        with self.assertRaisesRegex(ValueError, 'MIXED_CHECKOUT_PIN'):
+            intermediate_digest(self.reader, history, inputs, name, data)
 
     def test_omitted_transition(self):
         self.current['reviewInputs']['delta'].clear()
