@@ -1,4 +1,5 @@
 """Controls for missing observations and false positives in replayed phase receipts."""
+import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -41,6 +42,8 @@ class Fixture(RequalifiedCoverage):
         self.proof = {'inputHashes': {}}
 
     def linked(self, ref):
+        if ref['path'] == 'admission.json':
+            return super().linked(ref)
         return self.proof if ref['path'] == 'result.json' else {'cases': self.tests}
 
     def pin(self, name):
@@ -137,7 +140,9 @@ class ManagedTransitionTests(unittest.TestCase):
                             {'managed': self.new}, {})
 
 
-class StorageTests(unittest.TestCase):
+class StorageFixture(unittest.TestCase):
+    side = 'selfhost'
+
     def setUp(self):
         folder = TemporaryDirectory()
         self.addCleanup(folder.cleanup)
@@ -153,17 +158,96 @@ class StorageTests(unittest.TestCase):
             case = str(i)
             source = reader.pin(case + '.slg')
             reader.tests.append(dict(id=case, source=source['path'], stdout=case, allocations=1))
-            obs = dict(id=case, steps={}, status='passed',
-                       selfhost=dict(allocations=1, releases=1, invalidReleases=0, stdout=case))
+            obs = dict(id=case, steps={}, status='passed')
+            obs[self.side] = dict(allocations=1, releases=1, invalidReleases=0, stdout=case)
             reader.proof['cases'].append(obs)
             for stage in STEPS:
-                name = f'{case}.selfhost.{stage}'
+                name = f'{case}.{self.side}.{stage}'
                 obs['steps'][name] = dict(exit=0)
                 reader.proof['processes'].append(dict(status='terminal', exitCode=0, step=name))
                 out = {'run': case, 'audit-run': case + '\nallocations=1,releases=1'}.get(stage, '')
                 reader.local(name + '.stdout').write_text(out, encoding='utf-8')
                 reader.local(name + '.stderr').write_bytes(b'')
 
+
+class PriorStorageTests(StorageFixture):
+    side = 'managed'
+
+    def setUp(self):
+        super().setUp()
+        reader = self.reader
+        pin = reader.pin('stdlib/std/algorithm.slg')
+        self.live = reader.local(pin['path'])
+        self.frozen = reader.local('artifacts/original') / pin['path']
+        self.frozen.parent.mkdir(parents=True)
+        self.frozen.write_bytes(self.live.read_bytes())
+        self.live.write_bytes(b'current library')
+        self.admission = dict(status='validated', completed=0, inputsStable=True, processesStopped=True,
+                              compiler=self.compiler['path'], compilerSha256=self.compiler['sha256'],
+                              fixtureInputHashes={str(self.frozen): pin['sha256']})
+        reader.hashes = InputSnapshot()
+
+    def check(self, *, side='managed', root='artifacts/original', prior=True):
+        self.reader.local('admission.json').write_text(json.dumps(self.admission), encoding='utf-8')
+        providers = dict(admission=self.reader.reference('admission.json'), root=root)
+        return positive_cases(self.reader, self.ref, self.compiler, side, self.contract,
+                              prior_providers=providers if prior else None)
+
+    def test_previous_compiler_uses_exact_archived_library(self):
+        original = self.reader.proof['inputHashes'].copy()
+        self.assertEqual(self.check(), list(map(str, range(10))))
+        self.assertEqual(self.reader.proof['inputHashes'], original)
+        self.reader.hashes.finish()
+
+    def test_current_managed_run_needs_live_library(self):
+        with self.assertRaisesRegex(ValueError, 'REPLAY_REQUIRED_INPUTS'):
+            self.check(prior=False)
+
+    def test_current_ownership_control_cannot_use_prior_providers(self):
+        controls = dict(positiveContract=self.contract, priorManagedProviders={})
+        with self.assertRaisesRegex(ValueError, 'REPLAY_REQUIRED_INPUTS'):
+            ownership_cases(self.reader, 'positive', {'managed': self.ref}, {'managed': {}},
+                            {'sha256': '0' * 64}, {'managed': self.compiler}, controls)
+
+    def test_fixture_in_library_tree_is_still_a_fixture(self):
+        self.reader.tests[0]['source'] = 'stdlib/std/algorithm.slg'
+        with self.assertRaisesRegex(ValueError, 'REPLAY_REQUIRED_INPUTS'):
+            self.check()
+
+    def test_native_may_not_use_archive(self):
+        with self.assertRaisesRegex(ValueError, 'REPLAY_STORAGE_ADMISSION'):
+            self.check(side='selfhost')
+
+    def test_prior_compiler_must_match_admission(self):
+        self.admission['compilerSha256'] = '0' * 64
+        with self.assertRaisesRegex(ValueError, 'REPLAY_STORAGE_ADMISSION'):
+            self.check()
+
+    def test_reject_unregistered_archive(self):
+        self.admission['fixtureInputHashes'].clear()
+        with self.assertRaisesRegex(ValueError, 'REPLAY_STORAGE_PROVIDER'):
+            self.check()
+
+    def test_reject_source_tree_as_archive(self):
+        with self.assertRaisesRegex(ValueError, 'REPLAY_STORAGE_ADMISSION'):
+            self.check(root='stdlib')
+
+    def test_rehash_previous_provider(self):
+        self.frozen.write_bytes(b'changed')
+        with self.assertRaisesRegex(ValueError, 'REPLAY_REQUIRED_INPUTS'):
+            self.check()
+
+    def test_old_fixture_cannot_replace_current_source(self):
+        source = self.reader.local('2.slg')
+        saved = self.reader.local('artifacts/original/2.slg')
+        saved.write_bytes(source.read_bytes())
+        self.admission['fixtureInputHashes'][str(saved)] = self.reader.proof['inputHashes'][str(source)]
+        source.write_bytes(b'changed')
+        with self.assertRaisesRegex(ValueError, 'REPLAY_REQUIRED_INPUTS'):
+            self.check()
+
+
+class StorageTests(StorageFixture):
     def check(self):
         return positive_cases(self.reader, self.ref, self.compiler, 'selfhost', self.contract)
 

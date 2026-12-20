@@ -54,10 +54,40 @@ def direct_cases(reader, proof, compiler):
     return [t['id'] for t in tests]
 
 
-def positive_cases(reader, ref, compiler, side, contract):
+def prior_storage_pins(reader, proof, compiler, providers, tests):
+    """Resolve only changed standard-library inputs of the previous managed run."""
+    admission = reader.linked(providers['admission'])
+    root = reader.local(providers['root'])
+    require(root.is_relative_to(reader.root / 'artifacts')
+            and admission['status'] == 'validated' and admission['completed'] == 0
+            and admission['inputsStable'] is True and admission['processesStopped'] is True
+            and reader.local(admission['compiler']) == reader.local(compiler['path'])
+            and admission['compilerSha256'] == compiler['sha256'], 'REPLAY_STORAGE_ADMISSION')
+    sources = {reader.local(test['source']) for test in tests}
+    pins = proof['inputHashes'].copy()
+    for name, digest in proof['inputHashes'].items():
+        live = reader.local(name)
+        if live in sources or not live.is_relative_to(reader.root / 'stdlib') or live.suffix != '.slg':
+            continue
+        if reader.hashes.hash(live) == digest:
+            continue
+        original = reader.local(root / live.relative_to(reader.root))
+        require(original.is_relative_to(root / 'stdlib') and str(original) not in pins
+                and admission['fixtureInputHashes'].get(str(original)) == digest,
+                'REPLAY_STORAGE_PROVIDER')
+        pins[str(original)] = pins.pop(name)
+    return pins
+
+
+def positive_cases(reader, ref, compiler, side, contract, *, prior_providers=None):
     proof = reader.linked(ref)
     tests = reader.linked(contract)['cases']
-    verify_pins(reader, proof, [contract, compiler, reader.reference('scripts/verify-fixed-storage-ownership.py')])
+    pins = proof['inputHashes']
+    if prior_providers is not None:
+        require(side == 'managed', 'REPLAY_STORAGE_ADMISSION')
+        pins = prior_storage_pins(reader, proof, compiler, prior_providers, tests)
+    verify_pins(reader, {'inputHashes': pins},
+                [contract, compiler, reader.reference('scripts/verify-fixed-storage-ownership.py')])
     folder = reader.local(ref['path']).parent
     require(proof['status'] == 'passed' and proof['inputStable'] is True
             and proof['processShutdownConfirmed'] is True and proof['orphanProcessIds'] == []
@@ -189,14 +219,16 @@ def ownership_cases(reader, name, record, before, old, compilers, controls):
     changed = old['sha256'] != compilers['managed']['sha256']
     require((record['managed'] != before['managed']) == changed, 'REPLAY_OWNERSHIP_LINK')
 
-    def observe(ref, compiler, side):
+    def observe(ref, compiler, side, *, prior=False):
         if name == 'positive':
-            return positive_cases(reader, ref, compiler, side, controls['positiveContract'])
+            providers = controls.get('priorManagedProviders') if prior else None
+            return positive_cases(reader, ref, compiler, side, controls['positiveContract'],
+                                  prior_providers=providers)
         return direct_cases(reader, reader.linked(ref), compiler)
 
     managed = observe(record['managed'], compilers['managed'], 'managed')
     if changed:
-        require(managed == observe(before['managed'], old, 'managed'), 'REPLAY_OWNERSHIP_HISTORY')
+        require(managed == observe(before['managed'], old, 'managed', prior=True), 'REPLAY_OWNERSHIP_HISTORY')
     require(managed == observe(record['native'], compilers['selfhost'], 'selfhost'), 'REPLAY_OWNERSHIP_CASES')
     return managed
 
