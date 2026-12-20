@@ -38,6 +38,18 @@ public failedRestoration status: Int -> RestoredOwnerCalls {
     RestoredOwnerCalls { owner: owner, calls: [calls.ModuleCallResolution; ~], arguments: [expressions.ResolvedCallArgument; ~], status: status }
 }
 
+# Reserve space for keys already known to this snapshot. Lexical keys are
+# resolved only by appendReference, which also checks every reference.
+indexedKeyLength package: ref analysis.PackageAnalysis, declarations: ref interfaces.DeclarationIdentityIndex, sourceModule: Int, symbol: Int -> UInt64 {
+    symbol < 0 or sourceModule < 0 or sourceModule >= (package.ranges -> len) or declarations.status != 0
+        -> if { 0 -> return }
+    package.ranges[sourceModule] => range
+    symbol >= range.symbolCount -> if { 0 -> return }
+    declarations.keyIndexBySymbol[range.symbolStart + symbol] => index
+    index < 0 -> if { 0 -> return }
+    UInt64(declarations.lengths[index])
+}
+
 # Declaration references carry full keys. Negative intrinsic codes are stable
 # only under the enclosing generation's compiler/target/config admission.
 appendReference prepared: ref context.SemanticSnapshot, declarations: ref interfaces.DeclarationIdentityIndex, sourceModule: Int, symbol: Int, words: mut [UInt64; ~] -> Bool {
@@ -143,6 +155,7 @@ public capturePrepared prepared: ref context.SemanticSnapshot, finalTypes: ref e
         -> if { 1 -> failedEncoding -> return }
     prepared.package.ranges[sourceModule] => range
     [calls.ModuleCallResolution; ~] => targets!
+    UInt64(0) => keyWords!
     0 => ast!
     ast! < range.astCount -> while {
         prepared.callIndexByAst[range.astStart + ast!] => index
@@ -152,26 +165,33 @@ public capturePrepared prepared: ref context.SemanticSnapshot, finalTypes: ref e
             target.sourceModule != sourceModule or target.callAst != ast!
                 -> if { 1 -> failedEncoding -> return }
             (target.targetSourceModule >= 0 and target.functionSymbol >= 0) or target.functionSymbol < -1
-                -> if { targets! -> push(target) }
+                -> if {
+                    targets! -> push(target)
+                    keyWords! + (prepared.package -> indexedKeyLength(metadata.declarations, target.targetSourceModule, target.functionSymbol)) => keyWords!
+                }
         }
         ast! + 1 => ast!
     }
-    [expressions.ResolvedCallArgument; ~] => arguments!
+    0 => argumentCount!
     [Int; ~] => roots!
-    finalTypes.callArguments -> each argument {
-        argument.sourceModule == sourceModule -> if {
-            arguments! -> push(argument)
-            argument -> argumentTypes -> each typeId {
-                typeId < -1 -> if { 1 -> failedEncoding -> return }
-                typeId >= 0 -> if { roots! -> push(typeId) }
-            }
+    metadata.arguments.first[sourceModule] => row!
+    row! >= 0 -> while {
+        finalTypes.callArguments[row!] => argument
+        argumentCount! + 1 => argumentCount!
+        argument -> argumentTypes -> each typeId {
+            typeId < -1 -> if { 1 -> failedEncoding -> return }
+            typeId >= 0 -> if { roots! -> push(typeId) }
         }
+        argument.targetSourceModule => targetSource
+        keyWords! + (prepared.package -> indexedKeyLength(metadata.declarations, targetSource, argument.functionSymbol)) => keyWords!
+        keyWords! + (prepared.package -> indexedKeyLength(metadata.declarations, targetSource, argument.parameterSymbol)) => keyWords!
+        keyWords! + (prepared.package -> indexedKeyLength(metadata.declarations, targetSource, argument.genericParameterSymbol)) => keyWords!
+        metadata.arguments.next[row!] => row!
     }
     prepared -> ownerTypes.capturePreparedWithRoots(finalTypes, sourceModule, roots!, metadata) => owner
     owner.status != 0 -> if { owner.status -> failedEncoding -> return }
-    [UInt64(6002245308495514451), 2, 6, UInt64(owner.words -> len), UInt64(targets! -> len), UInt64(arguments! -> len); ~] => words!
-    # Header, owner and fixed fields. Variable declaration keys follow.
-    UInt64(owner.words -> len) + 6 + UInt64(targets! -> len) * 5 + UInt64(arguments! -> len) * 17 => minimumLength
+    [UInt64(6002245308495514451), 2, 6, UInt64(owner.words -> len), UInt64(targets! -> len), UInt64(argumentCount!); ~] => words!
+    UInt64(owner.words -> len) + 6 + UInt64(targets! -> len) * 5 + UInt64(argumentCount!) * 17 + keyWords! => minimumLength
     minimumLength > 2147483647 -> if { 1 -> failedEncoding -> return }
     words! -> reserve(Int(minimumLength))
     owner.words -> each word { words! -> push(word) }
@@ -186,7 +206,9 @@ public capturePrepared prepared: ref context.SemanticSnapshot, finalTypes: ref e
         prepared -> appendReference(metadata.declarations, target.targetSourceModule, target.functionSymbol, words!)
             -> unless { 1 -> failedEncoding -> return }
     }
-    arguments! -> each argument {
+    metadata.arguments.first[sourceModule] => row!
+    row! >= 0 -> while {
+        finalTypes.callArguments[row!] => argument
         argument.callAst < 0 or argument.callAst >= range.astCount or argument.argumentAst < -1
             or argument.argumentAst >= range.astCount or argument.parameterOrdinal < -1 or argument.parameterOrdinal == 2147483647
             or argument.status < 0 or argument.status > 3
@@ -209,6 +231,7 @@ public capturePrepared prepared: ref context.SemanticSnapshot, finalTypes: ref e
             -> unless { 1 -> failedEncoding -> return }
         prepared -> appendReference(metadata.declarations, argument.targetSourceModule, argument.genericParameterSymbol, words!)
             -> unless { 1 -> failedEncoding -> return }
+        metadata.arguments.next[row!] => row!
     }
     UInt64(words! -> len) => words![2]
     EncodedOwnerCalls { words: words!, status: 0 }
