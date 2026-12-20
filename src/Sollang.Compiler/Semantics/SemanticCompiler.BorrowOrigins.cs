@@ -2779,149 +2779,135 @@ internal sealed partial class SemanticCompiler
         }
     }
 
-    private static bool ReferencesBorrowCarrier(Statement statement, string carrier) => statement switch
+    private static bool ReferencesBorrowCarrier(Statement statement, string carrier) =>
+        new SyntaxReferenceSearch(carrier, projected: true).Contains(statement);
+
+    private static bool ReferencesBorrowCarrier(Expression expression, string carrier) =>
+        new SyntaxReferenceSearch(carrier, projected: true).Contains(expression);
+
+    // Storage tracks an exact binding name. Borrow liveness also distinguishes
+    // projected places. The two checks share evaluation order everywhere else.
+    internal readonly struct SyntaxReferenceSearch(string name, bool projected)
     {
-        BindingStatement binding => ReferencesBorrowCarrier(binding.Value, carrier),
-        IndexAssignmentStatement assignment =>
-            BorrowPlacesConflict(BorrowOriginIndexedPlace(assignment.Name, assignment.Index), carrier)
-            || ReferencesBorrowCarrier(assignment.Index, carrier)
-            || ReferencesBorrowCarrier(assignment.Value, carrier),
-        FieldAssignmentStatement assignment =>
-            BorrowPlacesConflict(
-                CanonicalBorrowOriginName(assignment.Name) + "." + assignment.FieldName,
-                carrier)
-            || ReferencesBorrowCarrier(assignment.Value, carrier),
-        BlockFunctionCallStatement block => ReferencesBorrowCarrier(block.Source, carrier)
-            || (block.Arguments ?? []).Any(argument => ReferencesBorrowCarrier(argument, carrier))
-            || ReferencesBorrowCarrier(block.Body, carrier),
-        BlockFunctionPipelineStatement pipeline => pipeline.Calls.Any(
-            block => ReferencesBorrowCarrier(block.Source, carrier)
-                || (block.Arguments ?? []).Any(argument => ReferencesBorrowCarrier(argument, carrier))
-                || ReferencesBorrowCarrier(block.Body, carrier)),
-        ExpressionStatement expression => ReferencesBorrowCarrier(expression.Expression, carrier),
-        ReturnStatement { Value: { } value } => ReferencesBorrowCarrier(value, carrier),
-        GuardLoopControlStatement guard => ReferencesBorrowCarrier(guard.Condition, carrier),
-        _ => false
-    };
-
-    private static bool ReferencesBorrowCarrier(BlockBody body, string carrier) =>
-        body.Statements.Any(statement => ReferencesBorrowCarrier(statement, carrier))
-        || (body.Value is not null && ReferencesBorrowCarrier(body.Value, carrier));
-
-    private static bool ReferencesBorrowCarrier(
-        IReadOnlyList<Statement> statements,
-        string carrier) => statements.Any(statement =>
-            ReferencesBorrowCarrier(statement, carrier));
-
-    private static bool ReferencesBorrowCarrier(Expression expression, string carrier)
-    {
-        if (expression is FieldAccessExpression field)
+        internal bool Contains(Statement statement) => statement switch
         {
-            return (TryGetBorrowPlace(field, out var place) && BorrowPlacesConflict(place, carrier))
-                || ReferencesBorrowProjectionEvaluation(field.Source, carrier);
-        }
-        if (expression is IndexExpression index)
-        {
-            return (TryGetBorrowPlace(index, out var place) && BorrowPlacesConflict(place, carrier))
-                || ReferencesBorrowCarrier(index.Index, carrier)
-                || ReferencesBorrowProjectionEvaluation(index.Source, carrier);
-        }
-        if (expression is NameExpression name)
-        {
-            return BorrowPlacesConflict(CanonicalBorrowOriginName(name.Name), carrier);
-        }
-
-        return expression switch
-        {
-            StringExpression text => text.Segments.OfType<InterpolationSegment>()
-                .Any(segment => ReferencesBorrowCarrier(segment.Expression, carrier)),
-            AddExpression add => ReferencesBorrowCarrier(add.Left, carrier)
-                || ReferencesBorrowCarrier(add.Right, carrier),
-            SubtractExpression subtract => ReferencesBorrowCarrier(subtract.Left, carrier)
-                || ReferencesBorrowCarrier(subtract.Right, carrier),
-            MultiplyExpression multiply => ReferencesBorrowCarrier(multiply.Left, carrier)
-                || ReferencesBorrowCarrier(multiply.Right, carrier),
-            DivideExpression divide => ReferencesBorrowCarrier(divide.Left, carrier)
-                || ReferencesBorrowCarrier(divide.Right, carrier),
-            ModuloExpression modulo => ReferencesBorrowCarrier(modulo.Left, carrier)
-                || ReferencesBorrowCarrier(modulo.Right, carrier),
-            NegateExpression negate => ReferencesBorrowCarrier(negate.Value, carrier),
-            CompareExpression compare => ReferencesBorrowCarrier(compare.Left, carrier)
-                || ReferencesBorrowCarrier(compare.Right, carrier),
-            AndExpression and => ReferencesBorrowCarrier(and.Left, carrier)
-                || ReferencesBorrowCarrier(and.Right, carrier),
-            OrExpression or => ReferencesBorrowCarrier(or.Left, carrier)
-                || ReferencesBorrowCarrier(or.Right, carrier),
-            NotExpression not => ReferencesBorrowCarrier(not.Value, carrier),
-            RangeExpression range => ReferencesBorrowCarrier(range.Start, carrier)
-                || ReferencesBorrowCarrier(range.End, carrier),
-            FoldExpression fold => ReferencesBorrowCarrier(fold.Source, carrier)
-                || ReferencesBorrowCarrier(fold.Initial, carrier)
-                || ReferencesBorrowCarrier(fold.Body, carrier),
-            IfExpression conditional => ReferencesBorrowCarrier(conditional.Condition, carrier)
-                || ReferencesBorrowCarrier(conditional.Then, carrier)
-                || (conditional.Else is not null
-                    && ReferencesBorrowCarrier(conditional.Else, carrier)),
-            WhenExpression selection =>
-                (selection.Subject is not null
-                    && ReferencesBorrowCarrier(selection.Subject, carrier))
-                || selection.Arms.Any(arm =>
-                    ReferencesBorrowCarrier(arm.Condition, carrier)
-                    || ReferencesBorrowCarrier(arm.Body, carrier))
-                || ReferencesBorrowCarrier(selection.Else, carrier),
-            EnumMatchExpression match => ReferencesBorrowCarrier(match.Subject, carrier)
-                || match.Arms.Any(arm => ReferencesBorrowCarrier(arm.Body, carrier))
-                || (match.Else is not null && ReferencesBorrowCarrier(match.Else, carrier)),
-            SubjectCompareExpression subject => ReferencesBorrowCarrier(subject.Right, carrier),
-            SubjectRangeExpression subject => ReferencesBorrowCarrier(subject.Start, carrier)
-                || ReferencesBorrowCarrier(subject.End, carrier),
-            FlowExpression flow => ReferencesBorrowCarrier(flow.Source, carrier)
-                || flow.Targets.Any(target => target.Arguments.Any(argument =>
-                    ReferencesBorrowCarrier(argument, carrier))),
-            BranchExpression branch => ReferencesBorrowCarrier(branch.Source, carrier)
-                || branch.Arms.SelectMany(static arm => arm.Targets).Any(target =>
-                    target.Arguments.Any(argument => ReferencesBorrowCarrier(argument, carrier))),
-            TapExpression tap => ReferencesBorrowCarrier(tap.Source, carrier)
-                || tap.Targets.Any(target => target.Arguments.Any(argument =>
-                    ReferencesBorrowCarrier(argument, carrier))),
-            PartitionExpression partition => ReferencesBorrowCarrier(partition.Source, carrier)
-                || partition.Arms.Any(arm => arm.Condition is not null
-                    && ReferencesBorrowCarrier(arm.Condition, carrier)),
-            StreamJoinExpression join => ReferencesBorrowCarrier(join.Source, carrier),
-            CallExpression call => call.Arguments.Any(argument =>
-                ReferencesBorrowCarrier(argument, carrier)),
-            ArrayLiteralExpression array => array.Elements.Any(element =>
-                ReferencesBorrowCarrier(element, carrier)),
-            ArrayRepeatExpression repeat => ReferencesBorrowCarrier(repeat.Value, carrier),
-            StructLiteralExpression structure => structure.Fields.Any(field =>
-                ReferencesBorrowCarrier(field.Value, carrier)),
-            ProductExpression product => product.Elements.Any(element =>
-                ReferencesBorrowCarrier(element.Value, carrier)),
-            BoxExpression box => ReferencesBorrowCarrier(box.Value, carrier),
-            DictionaryLiteralExpression dictionary => dictionary.Entries.Any(entry =>
-                ReferencesBorrowCarrier(entry.Key, carrier)
-                || ReferencesBorrowCarrier(entry.Value, carrier)),
-            TryExpression attempt => ReferencesBorrowCarrier(attempt.Value, carrier),
-            MapExpression map => ReferencesBorrowCarrier(map.Path, carrier)
-                || (map.Offset is not null && ReferencesBorrowCarrier(map.Offset, carrier))
-                || (map.Length is not null && ReferencesBorrowCarrier(map.Length, carrier))
-                || (map.FileSize is not null && ReferencesBorrowCarrier(map.FileSize, carrier)),
+            BindingStatement binding => Contains(binding.Value),
+            IndexAssignmentStatement assignment =>
+                (projected
+                    ? BorrowPlacesConflict(BorrowOriginIndexedPlace(assignment.Name, assignment.Index), name)
+                    : assignment.Name == name)
+                || Contains(assignment.Index) || Contains(assignment.Value),
+            FieldAssignmentStatement assignment =>
+                (projected
+                    ? BorrowPlacesConflict(CanonicalBorrowOriginName(assignment.Name) + "." + assignment.FieldName, name)
+                    : assignment.Name == name)
+                || Contains(assignment.Value),
+            BlockFunctionCallStatement call => Contains(call.Source)
+                || ContainsAny(call.Arguments) || ContainsAny(call.Body),
+            BlockFunctionPipelineStatement pipeline => ContainsAny(pipeline.Calls),
+            ExpressionStatement expression => Contains(expression.Expression),
+            ReturnStatement result => Contains(result.Value),
+            GuardLoopControlStatement guard => Contains(guard.Condition),
             _ => false
         };
-    }
 
-    private static bool ReferencesBorrowProjectionEvaluation(Expression expression, string carrier) =>
-        expression switch
+        private bool Contains(BlockBody? body) => body is not null
+            && (ContainsAny(body.Statements) || Contains(body.Value));
+
+        private bool ContainsAny(IReadOnlyList<Statement> statements)
         {
-            // A known lexical base is already compared as the exact projected
-            // place. Reading an owned sibling field does not consume its loan.
-            NameExpression => false,
-            FieldAccessExpression field => ReferencesBorrowProjectionEvaluation(field.Source, carrier),
-            IndexExpression index => ReferencesBorrowCarrier(index.Index, carrier)
-                || ReferencesBorrowProjectionEvaluation(index.Source, carrier),
-            // Calls, flows and conditional receivers must still be evaluated.
-            _ => ReferencesBorrowCarrier(expression, carrier)
+            for (var i = 0; i < statements.Count; i++)
+                if (Contains(statements[i])) return true;
+            return false;
+        }
+
+        private bool ContainsAny(IReadOnlyList<Expression>? expressions)
+        {
+            if (expressions is null) return false;
+            for (var i = 0; i < expressions.Count; i++)
+                if (Contains(expressions[i])) return true;
+            return false;
+        }
+
+        // Pass the search as a value to static predicates. Capturing the name
+        // in a closure would allocate even for a leaf expression.
+        private bool Any<T>(IReadOnlyList<T> items, Func<SyntaxReferenceSearch, T, bool> match)
+        {
+            for (var i = 0; i < items.Count; i++)
+                if (match(this, items[i])) return true;
+            return false;
+        }
+
+        private bool ContainsArguments(IReadOnlyList<FlowTarget> targets) =>
+            Any(targets, static (search, target) => search.ContainsAny(target.Arguments));
+
+        internal bool Contains(Expression? expression) => expression switch
+        {
+            NameExpression identifier => projected
+                ? BorrowPlacesConflict(CanonicalBorrowOriginName(identifier.Name), name)
+                : identifier.Name == name,
+            FieldAccessExpression field => projected
+                ? (TryGetBorrowPlace(field, out var fieldPlace) && BorrowPlacesConflict(fieldPlace, name))
+                    || EvaluatesProjection(field.Source)
+                : Contains(field.Source),
+            IndexExpression index => projected
+                ? (TryGetBorrowPlace(index, out var indexPlace) && BorrowPlacesConflict(indexPlace, name))
+                    || Contains(index.Index) || EvaluatesProjection(index.Source)
+                : Contains(index.Source) || Contains(index.Index),
+            StringExpression text => Any(text.Segments, static (search, segment) =>
+                segment is InterpolationSegment interpolation && search.Contains(interpolation.Expression)),
+            AddExpression add => Contains(add.Left) || Contains(add.Right),
+            SubtractExpression subtract => Contains(subtract.Left) || Contains(subtract.Right),
+            MultiplyExpression multiply => Contains(multiply.Left) || Contains(multiply.Right),
+            DivideExpression divide => Contains(divide.Left) || Contains(divide.Right),
+            ModuloExpression modulo => Contains(modulo.Left) || Contains(modulo.Right),
+            NegateExpression negate => Contains(negate.Value),
+            CompareExpression compare => Contains(compare.Left) || Contains(compare.Right),
+            AndExpression and => Contains(and.Left) || Contains(and.Right),
+            OrExpression or => Contains(or.Left) || Contains(or.Right),
+            NotExpression not => Contains(not.Value),
+            RangeExpression range => Contains(range.Start) || Contains(range.End),
+            FoldExpression fold => Contains(fold.Source) || Contains(fold.Initial) || Contains(fold.Body),
+            IfExpression conditional => Contains(conditional.Condition)
+                || Contains(conditional.Then) || Contains(conditional.Else),
+            WhenExpression selection => Contains(selection.Subject)
+                || Any(selection.Arms, static (search, arm) => search.Contains(arm.Condition) || search.Contains(arm.Body))
+                || Contains(selection.Else),
+            EnumMatchExpression match => Contains(match.Subject)
+                || Any(match.Arms, static (search, arm) => search.Contains(arm.Body))
+                || Contains(match.Else),
+            SubjectCompareExpression subject => Contains(subject.Right),
+            SubjectRangeExpression subject => Contains(subject.Start) || Contains(subject.End),
+            FlowExpression flow => Contains(flow.Source) || ContainsArguments(flow.Targets),
+            BranchExpression branch => Contains(branch.Source)
+                || Any(branch.Arms, static (search, arm) => search.ContainsArguments(arm.Targets)),
+            TapExpression tap => Contains(tap.Source) || ContainsArguments(tap.Targets),
+            PartitionExpression partition => Contains(partition.Source)
+                || Any(partition.Arms, static (search, arm) => search.Contains(arm.Condition)),
+            StreamJoinExpression join => Contains(join.Source),
+            CallExpression call => ContainsAny(call.Arguments),
+            ArrayLiteralExpression array => ContainsAny(array.Elements),
+            ArrayRepeatExpression repeat => Contains(repeat.Value),
+            StructLiteralExpression structure => Any(structure.Fields, static (search, field) => search.Contains(field.Value)),
+            ProductExpression product => Any(product.Elements, static (search, element) => search.Contains(element.Value)),
+            BoxExpression box => Contains(box.Value),
+            DictionaryLiteralExpression dictionary => Any(dictionary.Entries,
+                static (search, entry) => search.Contains(entry.Key) || search.Contains(entry.Value)),
+            TryExpression attempt => Contains(attempt.Value),
+            MapExpression map => Contains(map.Path) || Contains(map.Offset) || Contains(map.Length) || Contains(map.FileSize),
+            _ => false
         };
+
+        private bool EvaluatesProjection(Expression expression) => expression switch
+        {
+            // The caller already checked the exact place. A lexical base must
+            // not turn a sibling field read into a use of the borrowed field.
+            NameExpression => false,
+            FieldAccessExpression field => EvaluatesProjection(field.Source),
+            IndexExpression index => Contains(index.Index) || EvaluatesProjection(index.Source),
+            _ => Contains(expression)
+        };
+    }
 
     private BorrowOriginState CaptureBorrowedTextOriginState() => new(
         new Dictionary<string, IReadOnlySet<string>>(
@@ -3079,74 +3065,55 @@ internal sealed partial class SemanticCompiler
 
     private static bool BorrowPlacesConflict(string left, string right)
     {
-        var leftParts = SplitBorrowPlace(left);
-        var rightParts = SplitBorrowPlace(right);
-        if (!StringComparer.Ordinal.Equals(leftParts[0], rightParts[0]))
-        {
+        var a = left.AsSpan();
+        var b = right.AsSpan();
+        if (!ReadBorrowRoot(ref a).SequenceEqual(ReadBorrowRoot(ref b)))
             return false;
-        }
 
-        var shared = Math.Min(leftParts.Count, rightParts.Count);
-        for (var index = 1; index < shared; index++)
+        while (!a.IsEmpty && !b.IsEmpty)
         {
-            if (StringComparer.Ordinal.Equals(leftParts[index], rightParts[index]))
-            {
-                continue;
-            }
-
-            if (leftParts[index][0] == '.' && rightParts[index][0] == '.')
-            {
+            var x = ReadBorrowProjection(ref a);
+            var y = ReadBorrowProjection(ref b);
+            if (x.SequenceEqual(y)) continue;
+            if (x[0] == '.' && y[0] == '.') return false;
+            if (x[0] == '[' && y[0] == '[' && !x.SequenceEqual("[*]") && !y.SequenceEqual("[*]"))
                 return false;
-            }
-
-            if (leftParts[index][0] == '['
-                && rightParts[index][0] == '['
-                && leftParts[index] != "[*]"
-                && rightParts[index] != "[*]")
-            {
-                return false;
-            }
-
+            // A wildcard index or projections of different kinds may overlap.
             return true;
         }
 
+        // A parent place overlaps all of its descendants.
         return true;
+    }
+
+    private static ReadOnlySpan<char> ReadBorrowRoot(ref ReadOnlySpan<char> place)
+    {
+        var end = place.IndexOfAny('.', '[');
+        if (end < 0) end = place.Length;
+        var root = place[..end];
+        place = place[end..];
+        return root;
+    }
+
+    private static ReadOnlySpan<char> ReadBorrowProjection(ref ReadOnlySpan<char> place)
+    {
+        var tail = place[1..];
+        var bracket = place[0] == '[';
+        var end = bracket ? tail.IndexOf(']') : tail.IndexOfAny('.', '[');
+        var length = end < 0 ? place.Length : end + (bracket ? 2 : 1);
+        var projection = place[..length];
+        place = place[length..];
+        return projection;
     }
 
     private static List<string> SplitBorrowPlace(string place)
     {
-        var parts = new List<string>();
-        var projectionStart = place.IndexOfAny(['.', '[']);
-        if (projectionStart < 0)
-        {
-            parts.Add(place);
-            return parts;
-        }
-
-        parts.Add(place[..projectionStart]);
-        var index = projectionStart;
-        while (index < place.Length)
-        {
-            var next = index + 1;
-            if (place[index] == '[')
-            {
-                next = place.IndexOf(']', next);
-                if (next < 0)
-                {
-                    next = place.Length - 1;
-                }
-                next++;
-            }
-            else
-            {
-                while (next < place.Length && place[next] is not ('.' or '['))
-                {
-                    next++;
-                }
-            }
-            parts.Add(place[index..next]);
-            index = next;
-        }
+        var rest = place.AsSpan();
+        var root = ReadBorrowRoot(ref rest);
+        if (rest.IsEmpty) return [place];
+        var parts = new List<string> { root.ToString() };
+        while (!rest.IsEmpty)
+            parts.Add(ReadBorrowProjection(ref rest).ToString());
         return parts;
     }
 
