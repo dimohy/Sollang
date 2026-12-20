@@ -887,14 +887,14 @@ internal sealed class StoragePlacementAnalyzer(
         Expression? result,
         string ownerName)
     {
-        if (result is not null && ContainsOwner(result, ownerName))
+        if (result is not null && ReferencesName(result, ownerName))
         {
             return result;
         }
 
         for (var i = statements.Count - 1; i >= start; i--)
         {
-            if (ContainsOwner(statements[i], ownerName))
+            if (ReferencesName(statements[i], ownerName))
             {
                 return statements[i];
             }
@@ -1332,105 +1332,11 @@ internal sealed class StoragePlacementAnalyzer(
                 : BoundType.IntDictionaryView);
     }
 
-    private static bool ContainsOwner(Statement statement, string ownerName)
-    {
-        return statement switch
-        {
-            BindingStatement binding => ContainsOwner(binding.Value, ownerName),
-            IndexAssignmentStatement assignment => StringComparer.Ordinal.Equals(assignment.Name, ownerName)
-                || ContainsOwner(assignment.Index, ownerName)
-                || ContainsOwner(assignment.Value, ownerName),
-            FieldAssignmentStatement assignment => StringComparer.Ordinal.Equals(assignment.Name, ownerName)
-                || ContainsOwner(assignment.Value, ownerName),
-            BlockFunctionCallStatement call => ContainsOwner(call.Source, ownerName)
-                || (call.Arguments?.Any(argument => ContainsOwner(argument, ownerName)) ?? false)
-                || call.Body.Any(nested => ContainsOwner(nested, ownerName)),
-            BlockFunctionPipelineStatement pipeline => pipeline.Calls.Any(
-                call => ContainsOwner(call.Source, ownerName)
-                    || (call.Arguments?.Any(argument => ContainsOwner(argument, ownerName)) ?? false)
-                    || call.Body.Any(nested => ContainsOwner(nested, ownerName))),
-            ExpressionStatement expression => ContainsOwner(expression.Expression, ownerName),
-            ReturnStatement { Value: { } value } => ContainsOwner(value, ownerName),
-            GuardLoopControlStatement guard => ContainsOwner(guard.Condition, ownerName),
-            _ => false
-        };
-    }
-
     internal static bool ReferencesName(Statement statement, string name) =>
-        ContainsOwner(statement, name);
+        new SemanticCompiler.SyntaxReferenceSearch(name, projected: false).Contains(statement);
 
     internal static bool ReferencesName(Expression expression, string name) =>
-        ContainsOwner(expression, name);
-
-    private static bool ContainsOwner(BlockBody body, string ownerName)
-    {
-        return body.Statements.Any(statement => ContainsOwner(statement, ownerName))
-            || (body.Value is not null && ContainsOwner(body.Value, ownerName));
-    }
-
-    private static bool ContainsOwner(Expression expression, string ownerName)
-    {
-        return expression switch
-        {
-            NameExpression name => StringComparer.Ordinal.Equals(name.Name, ownerName),
-            StringExpression text => text.Segments.OfType<InterpolationSegment>()
-                .Any(segment => ContainsOwner(segment.Expression, ownerName)),
-            AddExpression add => ContainsOwner(add.Left, ownerName) || ContainsOwner(add.Right, ownerName),
-            SubtractExpression subtract => ContainsOwner(subtract.Left, ownerName) || ContainsOwner(subtract.Right, ownerName),
-            MultiplyExpression multiply => ContainsOwner(multiply.Left, ownerName) || ContainsOwner(multiply.Right, ownerName),
-            DivideExpression divide => ContainsOwner(divide.Left, ownerName) || ContainsOwner(divide.Right, ownerName),
-            ModuloExpression modulo => ContainsOwner(modulo.Left, ownerName) || ContainsOwner(modulo.Right, ownerName),
-            NegateExpression negate => ContainsOwner(negate.Value, ownerName),
-            CompareExpression compare => ContainsOwner(compare.Left, ownerName) || ContainsOwner(compare.Right, ownerName),
-            AndExpression and => ContainsOwner(and.Left, ownerName) || ContainsOwner(and.Right, ownerName),
-            OrExpression or => ContainsOwner(or.Left, ownerName) || ContainsOwner(or.Right, ownerName),
-            NotExpression not => ContainsOwner(not.Value, ownerName),
-            RangeExpression range => ContainsOwner(range.Start, ownerName) || ContainsOwner(range.End, ownerName),
-            FoldExpression fold => ContainsOwner(fold.Source, ownerName)
-                || ContainsOwner(fold.Initial, ownerName)
-                || ContainsOwner(fold.Body, ownerName),
-            IfExpression conditional => ContainsOwner(conditional.Condition, ownerName)
-                || ContainsOwner(conditional.Then, ownerName)
-                || (conditional.Else is not null && ContainsOwner(conditional.Else, ownerName)),
-            WhenExpression selection => (selection.Subject is not null && ContainsOwner(selection.Subject, ownerName))
-                || selection.Arms.Any(arm => ContainsOwner(arm.Condition, ownerName)
-                    || ContainsOwner(arm.Body, ownerName))
-                || ContainsOwner(selection.Else, ownerName),
-            EnumMatchExpression match => ContainsOwner(match.Subject, ownerName)
-                || match.Arms.Any(arm => ContainsOwner(arm.Body, ownerName))
-                || (match.Else is not null && ContainsOwner(match.Else, ownerName)),
-            EnumPatternExpression => false,
-            SubjectCompareExpression subjectCompare => ContainsOwner(subjectCompare.Right, ownerName),
-            SubjectRangeExpression subjectRange => ContainsOwner(subjectRange.Start, ownerName)
-                || ContainsOwner(subjectRange.End, ownerName),
-            FlowExpression flow => ContainsOwner(flow.Source, ownerName)
-                || flow.Targets.Any(target => target.Arguments.Any(argument => ContainsOwner(argument, ownerName))),
-            BranchExpression branch => ContainsOwner(branch.Source, ownerName)
-                || branch.Arms.SelectMany(static arm => arm.Targets)
-                    .Any(target => target.Arguments.Any(argument => ContainsOwner(argument, ownerName))),
-            TapExpression tap => ContainsOwner(tap.Source, ownerName)
-                || tap.Targets.Any(target => target.Arguments.Any(argument => ContainsOwner(argument, ownerName))),
-            PartitionExpression partition => ContainsOwner(partition.Source, ownerName)
-                || partition.Arms.Any(arm => arm.Condition is not null && ContainsOwner(arm.Condition, ownerName)),
-            StreamJoinExpression join => ContainsOwner(join.Source, ownerName),
-            CallExpression call => call.Arguments.Any(argument => ContainsOwner(argument, ownerName)),
-            ArrayLiteralExpression array => array.Elements.Any(element => ContainsOwner(element, ownerName)),
-            ArrayRepeatExpression repeat => ContainsOwner(repeat.Value, ownerName),
-            StructLiteralExpression structure => structure.Fields.Any(field => ContainsOwner(field.Value, ownerName)),
-            ProductExpression product => product.Elements.Any(element => ContainsOwner(element.Value, ownerName)),
-            BoxExpression box => ContainsOwner(box.Value, ownerName),
-            FieldAccessExpression field => ContainsOwner(field.Source, ownerName),
-            DictionaryLiteralExpression dictionary => dictionary.Entries.Any(entry =>
-                ContainsOwner(entry.Key, ownerName) || ContainsOwner(entry.Value, ownerName)),
-            IndexExpression index => ContainsOwner(index.Source, ownerName) || ContainsOwner(index.Index, ownerName),
-            TryExpression attempt => ContainsOwner(attempt.Value, ownerName),
-            MapExpression map => ContainsOwner(map.Path, ownerName)
-                || (map.Offset is not null && ContainsOwner(map.Offset, ownerName))
-                || (map.Length is not null && ContainsOwner(map.Length, ownerName))
-                || (map.FileSize is not null && ContainsOwner(map.FileSize, ownerName)),
-            _ => false
-        };
-    }
+        new SemanticCompiler.SyntaxReferenceSearch(name, projected: false).Contains(expression);
 
     private static bool IsOwnerName(Expression expression, string ownerName)
     {
