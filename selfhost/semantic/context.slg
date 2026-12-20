@@ -27,10 +27,73 @@ public struct AnalyzedInterpolations {
     public nodes: [interpolation.InterpolationNode; ~]
 }
 
+# Reverse insertion keeps the exact order of duplicate reads, including
+# interleaved rows from restored sources. Both arrays belong to one arena.
+public struct RowLinks {
+    public first: [Int; ~]
+    public next: [Int; ~]
+}
+
+public emptyLinks count: Int -> [Int; ~] {
+    [Int; ~] => links!
+    links! -> reserve(count)
+    0..<count -> each { links! -> push(-1) }
+    links!
+}
+
+public prependRow key: Int, row: Int, first: mut [Int; ~], next: mut [Int; ~] -> Unit {
+    key >= 0 and key < (first -> len) -> if {
+        first[key] => next[row]
+        row => first[key]
+    }
+}
+
+public struct TypeRows {
+    public references: RowLinks
+    public fields: RowLinks
+}
+
+public unindexedTypeRows: -> TypeRows {
+    TypeRows {
+        references: RowLinks { first: [Int; ~], next: [Int; ~] }
+        fields: RowLinks { first: [Int; ~], next: [Int; ~] }
+    }
+}
+
+# Fields may name a type from an extended table. Bound the bucket count
+# by the number of rows. Readers still check ownerType on each candidate.
+public firstField rows: ref TypeRows, owner: Int -> Int {
+    rows.fields.first[owner % (rows.fields.first -> len)]
+}
+
+indexTypeRows semantic: ref typeIds.SemanticTypeSet, sourceCount: Int -> TypeRows {
+    sourceCount -> emptyLinks => firstReference!
+    Int(semantic.references -> len) => reference!
+    reference! -> emptyLinks => nextReference!
+    reference! > 0 -> while {
+        reference! - 1 => reference!
+        semantic.references[reference!].sourceModule -> prependRow(reference!, firstReference!, nextReference!)
+    }
+    Int(semantic.fields -> len) => field!
+    field! + 1 => bucketCount
+    bucketCount -> emptyLinks => firstField!
+    field! -> emptyLinks => nextField!
+    field! > 0 -> while {
+        field! - 1 => field!
+        semantic.fields[field!].ownerType => owner
+        owner >= 0 -> if { (owner % bucketCount) -> prependRow(field!, firstField!, nextField!) }
+    }
+    TypeRows {
+        references: RowLinks { first: firstReference!, next: nextReference! }
+        fields: RowLinks { first: firstField!, next: nextField! }
+    }
+}
+
 public struct SemanticSnapshot {
     public standardLibrarySourceStart: Int
     public standardLibrarySourceCount: Int
     public semantic: typeIds.SemanticTypeSet
+    public typeRows: TypeRows
     public package: analysis.PackageAnalysis
     public interpolationRanges: [interpolation.InterpolationSourceRange; ~]
     public interpolations: [interpolation.InterpolationNode; ~]
@@ -1448,14 +1511,14 @@ public typeContainsOwnedStorageWithFields snapshot: ref SemanticSnapshot, types:
                                                         snapshot.package.symbols[range.symbolStart + variantIndex!] => variant
                                                         variant.kind == 27 and variant.parent == current.symbol and variant.typeNode >= 0
                                                             -> if {
-                                                                0 => referenceIndex!
-                                                                referenceIndex! < (snapshot.semantic.references -> len)
+                                                                snapshot.typeRows.references.first[current.module] => referenceIndex!
+                                                                referenceIndex! >= 0
                                                                     -> while {
                                                                         snapshot.semantic.references[referenceIndex!] => reference
                                                                         reference.status == 0 and reference.sourceModule == current.module
                                                                             and reference.typeAst == variant.typeNode and reference.typeId >= 0
                                                                             -> if { pending! -> push(reference.typeId) }
-                                                                        referenceIndex! + 1 => referenceIndex!
+                                                                        snapshot.typeRows.references.next[referenceIndex!] => referenceIndex!
                                                                     }
                                                             }
                                                         variantIndex! + 1 => variantIndex!
@@ -1498,8 +1561,8 @@ typeRequiresFixedStorageCopyDepth snapshot: ref SemanticSnapshot, types: ref [ty
                 }
         }
     false => copiesStorage!
-    0 => fieldIndex!
-    fieldIndex! < (snapshot.semantic.fields -> len)
+    snapshot.typeRows -> firstField(typeId) => fieldIndex!
+    fieldIndex! >= 0
         -> while {
             snapshot.semantic.fields[fieldIndex!] => field
             field.status == 0 and field.ownerType == typeId and field.fieldType >= 0
@@ -1509,7 +1572,7 @@ typeRequiresFixedStorageCopyDepth snapshot: ref SemanticSnapshot, types: ref [ty
                         -> unless { false -> return }
                     true => copiesStorage!
                 }
-            fieldIndex! + 1 => fieldIndex!
+            snapshot.typeRows.fields.next[fieldIndex!] => fieldIndex!
         }
     copiesStorage!
 }
@@ -1603,7 +1666,12 @@ public ownedResourceSeeds snapshot: SemanticSnapshot, sourceTypes: ref [typeIds.
 }
 
 public freeze snapshot: move SemanticSnapshot -> SemanticSnapshot {
-    snapshot
+    # A restored owner can replace the type arena without changing its
+    # length. Derive both indexes from the final rows before sharing it.
+    snapshot.semantic -> indexTypeRows(Int(snapshot.package.ranges -> len)) => rows
+    snapshot => frozen!
+    rows => frozen!.typeRows
+    frozen!
 }
 
 # Parse each source's interpolation expressions once, before the semantic
@@ -1673,6 +1741,7 @@ prepareAnalyzed packageAnalysis: move analysis.PackageAnalysis, supportsComputeP
         standardLibrarySourceStart: 0
         standardLibrarySourceCount: 0
         semantic: semanticSet
+        typeRows: unindexedTypeRows()
         package: packageAnalysis
         interpolationRanges: analyzedInterpolations.ranges
         interpolations: analyzedInterpolations.nodes
