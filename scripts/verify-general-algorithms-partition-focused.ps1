@@ -17,6 +17,7 @@ $contractSchemaPath = Join-Path $repo 'scripts/contracts/general-algorithms-part
 $resultSchemaPath = Join-Path $repo 'scripts/contracts/general-algorithms-partition-result.schema.json'
 $modulePath = Join-Path $repo 'stdlib/std/algorithm.slg'
 $formatterPath = Join-Path $repo 'scripts/format-authoritative-slg.ps1'
+$loopPath = Join-Path $repo 'scripts/verify-block-stack-lifetime.py'
 $closurePath = Join-Path $repo 'scripts/verify-llvm-direct-call-closure.ps1'
 $auditShimPath = Join-Path $repo 'tests/native-interop/indexed_owned_exchange_audit.c'
 $llvmRoot = Join-Path $repo '.tools/llvm-22.1.8'
@@ -55,7 +56,7 @@ function Inspect-PartitionLlvm([string]$LlvmPath) {
     foreach ($region in $partitionRegions) {
         $forbidden += [regex]::Matches(
             $region.Value,
-            '(?im)\bcall\b[^\r\n]*@(?:sollang_(?:alloc|realloc|free|drop)|llvm\.mem(?:cpy|move)|memcpy|memmove)\(').Count
+            '(?im)\bcall\b[^\r\n]*@(?:sollang_(?:alloc|realloc|free|drop)|llvm\.mem(?:cpy|move)(?:\.[a-zA-Z0-9_]+)*|memcpy|memmove)\(').Count
     }
     [pscustomobject]@{ BodyCount = $partitionRegions.Count; ForbiddenCallCount = $forbidden }
 }
@@ -85,7 +86,7 @@ function Invoke-AllocationAudit([string]$LlvmPath, [string]$Expected, [string]$P
     }
 }
 
-foreach ($path in @($contractPath, $contractSchemaPath, $resultSchemaPath, $modulePath, $formatterPath, $closurePath, $auditShimPath, $llvmAsPath, $clangPath, $PSCommandPath)) {
+foreach ($path in @($contractPath, $contractSchemaPath, $resultSchemaPath, $modulePath, $formatterPath, $closurePath, $loopPath, $auditShimPath, $llvmAsPath, $clangPath, $PSCommandPath)) {
     if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw "partitionInPlace authority input is missing: $path" }
 }
 $contractText = [IO.File]::ReadAllText($contractPath)
@@ -96,7 +97,7 @@ Assert-ExactSet @($contract.fixtures.id) @('P-BOUNDARIES', 'P-NONCOPYABLE', 'N-C
 $inputPaths = [ordered]@{
     contract = $contractPath; contractSchema = $contractSchemaPath; resultSchema = $resultSchemaPath
     module = $modulePath; verifier = $PSCommandPath; formatter = $formatterPath
-    closureVerifier = $closurePath; auditShim = $auditShimPath; llvmAs = $llvmAsPath; clang = $clangPath
+    closureVerifier = $closurePath; loopVerifier = $loopPath; auditShim = $auditShimPath; llvmAs = $llvmAsPath; clang = $clangPath
 }
 foreach ($case in $contract.fixtures) {
     $inputPaths["source:$($case.id)"] = Join-Path $repo $case.source
@@ -145,6 +146,7 @@ if ($compilerHash -cne $ExpectedCompilerSha256.ToUpperInvariant()) {
 $inputPaths.compiler = $compiler
 $inputHashes = [ordered]@{}
 foreach ($entry in $inputPaths.GetEnumerator()) { $inputHashes[$entry.Key] = Hash $entry.Value }
+if (Test-Path -LiteralPath $output) { throw "Expected a fresh output directory: $output" }
 [IO.Directory]::CreateDirectory($output) | Out-Null
 $resultPath = Join-Path $output 'result.json'
 
@@ -153,7 +155,7 @@ $results = foreach ($case in $contract.fixtures) {
     $expectedPath = $inputPaths["expected:$($case.id)"]
     $expected = Normalize ([IO.File]::ReadAllText($expectedPath))
     $prefix = Join-Path $output ([string]$case.id)
-    $exe = "$prefix.exe"; $ll = "$prefix.ll"
+    $exe = "$prefix.exe"; $ll = "$exe.ll"
     $compile = Run 'dotnet' @($compiler, 'build', $source, '-o', $exe, '--target', 'windows-x64', '--llvm', $llvmRoot, '-O1', '--keep-temps') "$($case.id) compile"
     $diagnostics = Normalize ($compile.Stdout + "`n" + $compile.Stderr)
     $warningNoteFree = -not [regex]::IsMatch($diagnostics, '(?im)^\s*(?:sollang:\s*)?(?:warning|note)(?:\[|\s|:)')
@@ -178,6 +180,9 @@ $results = foreach ($case in $contract.fixtures) {
             if ($compile.ExitCode -ne 0 -or -not $llvmProduced) { throw "positive compile failed: $diagnostics" }
             $assemble = Run $llvmAsPath @($ll, '-o', "$prefix.bc") "$($case.id) llvm-as"
             $closure = Run 'pwsh' @('-NoProfile', '-File', $closurePath, '-LlvmPath', $ll) "$($case.id) V004"
+            $name = [IO.Path]::GetFileNameWithoutExtension($source)
+            $loops = Run 'python' @('-B', $loopPath, $name, $ll) "$($case.id) partition loops"
+            if ($loops.ExitCode -ne 0) { throw "partition lowering failed: $($loops.Stdout) $($loops.Stderr)" }
             $native = Run $exe @() "$($case.id) native"
             $structure = Inspect-PartitionLlvm $ll
             $observed = Normalize $native.Stdout

@@ -67,13 +67,72 @@ def check(case: str, ir: str) -> None:
         raise ValueError(f"missing functions {sorted(expected.keys() - seen)}")
 
 
+# The two emitters spell labels and diagnostics differently. Inspect the
+# actual array accesses in the fixture's entry function instead of relying
+# on a bounds message or on the optimizer retaining a helper symbol.
+PARTITION_LOOPS = {
+    "partition-boundaries": 4,
+    "partition-noncopyable": 1,
+    "partition-point-boundaries": 6,
+    "partition-point-fixed-readonly-lifetime": 1,
+    "partition-point-noncopyable": 1,
+}
+ADDRESS = re.compile(r"^ +(%[\w.]+) = getelementptr\b", re.M)
+LOAD = re.compile(r"^ +(%[\w.]+) = load [^,\n]+, ptr (%[\w.]+)", re.M)
+STORE = re.compile(r"^ +store [^,\n]+ (\S+), ptr (%[\w.]+)", re.M)
+
+
+def check_partition(case: str, ir: str) -> int:
+    readonly = case.startswith("partition-point-")
+    if readonly:
+        check(case, ir)
+    entries = [body for name, body in FUNCTION.findall(ir) if name in {"sollang_start", "main"}]
+    if len(entries) != 1:
+        raise ValueError("expected a single program entry")
+    loops = list(LOOP.finditer(entries[0]))
+    if len(loops) != PARTITION_LOOPS[case]:
+        raise ValueError(f"unexpected partition loop count: {len(loops)}")
+    for match in loops:
+        body = match.group()
+        header = body.split(":", 1)[0]
+        if f"br label %{header}\n" not in body:
+            raise ValueError(f"{header}: missing loop back edge")
+        # These probes have pure, inline predicates. The bounds-failure path
+        # may trap and report the location on Windows.
+        for line in body.splitlines():
+            if re.search(r"\b(?:call|invoke|callbr)\b", line) and not re.match(
+                r"^ +(?:%[\w.]+ = )?call \w+ @(llvm\.trap|GetStdHandle|WriteFile)\(", line
+            ):
+                raise ValueError(f"{header}: unexpected call in partition loop: {line.strip()}")
+        addresses = set(ADDRESS.findall(body))
+        writes = [item for item in STORE.finditer(body) if item[2] in addresses]
+        if readonly:
+            if len(addresses) != 1 or writes or body.count("sdiv ") != 1 or body.count("icmp ult ") != 1:
+                raise ValueError(f"{header}: expected a read-only binary search step")
+            continue
+        # A permutation must exchange two distinct slots. Both loads precede
+        # either store, and neither store can copy its own slot back.
+        if len(addresses) != 3 or len(writes) != 2 or body.count("icmp ult ") != 3:
+            raise ValueError(f"{header}: expected one predicate read and one checked exchange")
+        (x, left), (y, right) = (item.groups() for item in writes)
+        loads = dict(LOAD.findall(body[:writes[0].start()]))
+        if left == right or loads.get(x) != right or loads.get(y) != left:
+            raise ValueError(f"{header}: expected two crosswise stores after both loads")
+    return len(loops)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("case", choices=CASES)
+    parser.add_argument("case", choices=sorted(CASES.keys() | PARTITION_LOOPS.keys()))
     parser.add_argument("llvm", type=Path)
     args = parser.parse_args()
     try:
-        check(args.case, args.llvm.read_text(encoding="utf-8"))
+        ir = args.llvm.read_text(encoding="utf-8-sig")
+        if args.case in PARTITION_LOOPS:
+            count = check_partition(args.case, ir)
+            print(f"{args.case}: PASS {count} complete partition loop(s)")
+            return
+        check(args.case, ir)
     except ValueError as error:
         parser.error(f"{args.case}: {error}")
     print(f"{args.case}: PASS complete block lifetimes")

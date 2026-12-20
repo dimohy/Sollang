@@ -23,6 +23,7 @@ $resultSchemaPath = Join-Path $repo 'scripts/contracts/general-algorithms-partit
 $generalPath = Join-Path $repo 'scripts/contracts/general-algorithms.json'
 $modulePath = Join-Path $repo 'stdlib/std/algorithm.slg'
 $verifierPath = [IO.Path]::GetFullPath($PSCommandPath)
+$lifetimePath = Join-Path $repo 'scripts/verify-block-stack-lifetime.py'
 $closurePath = Join-Path $repo 'scripts/verify-llvm-direct-call-closure.ps1'
 $formatterPath = Join-Path $repo 'scripts/format-authoritative-slg.ps1'
 $llvmRoot = Join-Path $repo '.tools/llvm-22.1.8'
@@ -65,7 +66,7 @@ function Inspect-PartitionPointLlvm([string]$LlvmPath) {
     $prematureLifetimeEndCount = 0
     foreach ($bodyMatch in $bodies) {
         $body = $bodyMatch.Value
-        $forbidden += [regex]::Matches($body, '(?m)\bcall\b[^\r\n]*@(?:sollang_(?:alloc|realloc|free)|llvm\.mem(?:cpy|move)|memcpy|memmove)\(').Count
+        $forbidden += [regex]::Matches($body, '(?m)\bcall\b[^\r\n]*@(?:sollang_(?:alloc|realloc|free)|llvm\.mem(?:cpy|move)(?:\.[a-zA-Z0-9_]+)*|memcpy|memmove)\(').Count
         $gepNames = @([regex]::Matches($body, '(?m)^\s*(?<name>%[A-Za-z0-9_.]+)\s*=\s*getelementptr\b') | ForEach-Object { $_.Groups['name'].Value })
         foreach ($name in $gepNames) {
             $inputMutations += [regex]::Matches($body, '(?m)^\s*store\b[^\r\n]*,\s*ptr\s+' + [regex]::Escape($name) + '(?:,|\s|$)').Count
@@ -97,7 +98,7 @@ function Inspect-PartitionPointLlvm([string]$LlvmPath) {
     }
 }
 
-foreach ($path in @($contractPath, $schemaPath, $resultSchemaPath, $generalPath, $modulePath, $verifierPath, $closurePath, $formatterPath, $llvmAs)) {
+foreach ($path in @($contractPath, $schemaPath, $resultSchemaPath, $generalPath, $modulePath, $verifierPath, $closurePath, $lifetimePath, $formatterPath, $llvmAs)) {
     if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw "partitionPoint authority input is missing: $path" }
 }
 $contractJson = [IO.File]::ReadAllText($contractPath)
@@ -113,6 +114,7 @@ $paths = [ordered]@{
     module = $modulePath
     verifier = $verifierPath
     closureVerifier = $closurePath
+    lifetimeVerifier = $lifetimePath
     formatter = $formatterPath
     llvmAs = $llvmAs
 }
@@ -195,6 +197,7 @@ if ($compilerHash -cne $expectedCompilerHash) {
 $paths['compiler'] = $compiler
 $inputHashes = [ordered]@{}
 foreach ($entry in $paths.GetEnumerator()) { $inputHashes[$entry.Key] = Hash $entry.Value }
+if (Test-Path -LiteralPath $output) { throw "Expected a fresh output directory: $output" }
 [IO.Directory]::CreateDirectory($output) | Out-Null
 $resultPath = Join-Path $output 'result.json'
 
@@ -203,19 +206,26 @@ $cases = foreach ($fixture in $contract.fixtures) {
     $expectedPath = Join-Path $repo $fixture.expected
     $prefix = Join-Path $output $fixture.id
     $exe = "$prefix.exe"
-    $ll = "$prefix.ll"
+    $ll = "$exe.ll"
     $bc = "$prefix.bc"
     $compile = Run 'dotnet' @($compiler, 'build', $source, '--target', 'windows-x64', '--llvm', $llvmRoot, '-o', $exe, '--keep-temps') "$($fixture.id) compile"
     $native = $null
     $assemble = $null
     $closure = $null
+    $lifetime = $null
     $structure = $null
     $failure = $null
     if ($compile.ExitCode -eq 0 -and (Test-Path -LiteralPath $ll -PathType Leaf)) {
         $assemble = Run $llvmAs @($ll, '-o', $bc) "$($fixture.id) llvm-as"
         $closure = Run 'pwsh' @('-NoProfile', '-File', $closurePath, '-LlvmPath', $ll) "$($fixture.id) V004"
         $structure = Inspect-PartitionPointLlvm $ll
-        $native = Run $exe @() "$($fixture.id) native"
+        $caseName = [IO.Path]::GetFileNameWithoutExtension($source)
+        $lifetime = Run 'python' @('-B', $lifetimePath, $caseName, $ll) "$($fixture.id) block lifetime"
+        if ($lifetime.ExitCode -ne 0) {
+            $structure.LifetimeOrderingPassed = $false
+        } else {
+            $native = Run $exe @() "$($fixture.id) native"
+        }
     }
     $expected = Normalize ([IO.File]::ReadAllText($expectedPath))
     $observed = if ($null -eq $native) { $null } else { Normalize $native.Stdout }
@@ -228,6 +238,9 @@ $cases = foreach ($fixture in $contract.fixtures) {
         $passed = $false; $failure = "llvm-as failed or emitted diagnostics: $($assemble.Stdout) $($assemble.Stderr)"
     } elseif ($closure.ExitCode -ne 0) {
         $passed = $false; $failure = "V004 failed: $($closure.Stdout) $($closure.Stderr)"
+    } elseif ($lifetime.ExitCode -ne 0) {
+        $passed = $false
+        $failure = "block lifetime mismatch: $($lifetime.Stdout) $($lifetime.Stderr)"
     } elseif ($structure.BodyCount -lt 1 -or $structure.ForbiddenMemoryCallCount -ne 0 -or $structure.InputMutationCount -ne 0 -or -not $structure.LifetimeOrderingPassed) {
         $passed = $false; $failure = "partitionPoint LLVM body contract failed: bodies=$($structure.BodyCount), forbidden=$($structure.ForbiddenMemoryCallCount), mutation=$($structure.InputMutationCount), fixedSlices=$($structure.FixedSliceLifetimeCount), prematureLifetimeEnd=$($structure.PrematureLifetimeEndCount)"
     } elseif ($native.ExitCode -ne 0 -or $observed -cne $expected -or -not [string]::IsNullOrWhiteSpace($native.Stderr)) {
