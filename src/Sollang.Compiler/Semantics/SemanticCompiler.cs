@@ -7686,6 +7686,12 @@ internal sealed partial class SemanticCompiler
                 $"block function '{target}' expects {FormatType(function.InputType.Value)} but received {FormatType(inputType)}");
         }
 
+        // Only the first stage receives the written source. Later stages receive stream elements.
+        if (streamedInputType is null)
+        {
+            MarkFixedLengthCandidateRequiresGrowable(call.Source, function.InputType, inputType);
+        }
+
         if (_types.IsReference(function.InputType.Value) && !_types.IsReference(inputType))
         {
             EnsureReferenceArgumentPlace(call.Source, bindings, mutableBindings, target);

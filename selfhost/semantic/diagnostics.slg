@@ -3249,6 +3249,7 @@ public struct NumericCallArgumentDiagnostic {
     # 6/7 identify async file writer arity/unsupported scalar diagnostics.
     # 8 identifies arguments supplied to the zero-argument syncAsync member.
     # 15 identifies a readonly reference passed to a runtime primary value input.
+    # 16 identifies a non-growable value passed to a generic growable array input.
     public code: Int
     public sourceModule: Int
     public argumentAst: Int
@@ -4725,28 +4726,29 @@ numericCallArgumentMismatch package: ref analysis.PackageAnalysis, resolved: ref
                 and not (actual.kind == 7 and actual.origin == 4 and actual.symbol == 3) => streamMismatch
             expected.kind == 7 and expected.origin == 4 and expected.symbol == 4
                 and not (actual.kind == 7 and actual.origin == 4 and actual.symbol == 4) => eventStreamMismatch
-            (expected.kind == 6 and actual.kind != 6) or dequeMismatch or boundedArrayMismatch
-                or streamMismatch or eventStreamMismatch
+            0 => shapeCode!
+            expected.kind == 6 and actual.kind != 6 -> if { 5 => shapeCode! }
+            dequeMismatch -> if { 9 => shapeCode! }
+            boundedArrayMismatch -> if { 10 => shapeCode! }
+            streamMismatch -> if { 11 => shapeCode! }
+            eventStreamMismatch -> if { 12 => shapeCode! }
+            expected.kind == 3 and actual.kind != 3 -> if { 16 => shapeCode! }
+            shapeCode! > 0
                 -> if {
                     argument.argumentAst => diagnosticAst!
                     argument.parameterOrdinal == 0 and argument.callAst >= 0
                         -> if {
                             package.ranges[argument.sourceModule] => range
                             range.astStart + argument.callAst => globalCall
-                            package.nodes[globalCall].kind == 10 -> if {
-                                package -> semanticContext.indexDirectFlowTargetPathsByAst => paths
-                                paths[globalCall] => target
-                                target >= 0 -> if { target => diagnosticAst! }
-                            }
+                            package.nodes[globalCall].kind == 10 or package.nodes[globalCall].kind == 48
+                                -> if {
+                                    package -> semanticContext.indexDirectFlowTargetPathsByAst => paths
+                                    paths[globalCall] => target
+                                    target >= 0 -> if { target => diagnosticAst! }
+                                }
                         }
                     NumericCallArgumentDiagnostic {
-                        code: streamMismatch -> if { 11 } else {
-                            eventStreamMismatch -> if { 12 } else {
-                                boundedArrayMismatch -> if { 10 } else {
-                                    dequeMismatch -> if { 9 } else { 5 }
-                                }
-                            }
-                        }
+                        code: shapeCode!
                         sourceModule: argument.sourceModule
                         argumentAst: diagnosticAst!
                         callAst: argument.callAst

@@ -1,14 +1,34 @@
 [CmdletBinding()]
-param([string]$RepositoryRoot = (Split-Path -Parent $PSScriptRoot))
+param(
+    [string]$RepositoryRoot = (Split-Path -Parent $PSScriptRoot),
+    [string]$CompilerAssembly = '',
+    [string]$ExpectedCompilerSha256 = '',
+    [string]$OutputDirectory = ''
+)
 
 $ErrorActionPreference = 'Stop'
 $repo = [IO.Path]::GetFullPath($RepositoryRoot)
 $verifierPath = [IO.Path]::GetFullPath($PSCommandPath)
 $contractPath = Join-Path $repo 'scripts/contracts/sequence-iterator-transforms.json'
 $schemaPath = Join-Path $repo 'scripts/contracts/sequence-iterator-transforms.schema.json'
-$compiler = Join-Path $repo 'src/Sollang.Compiler/bin/Release/net11.0/Sollang.Compiler.dll'
+$compiler = if ($CompilerAssembly) {
+    [IO.Path]::GetFullPath($CompilerAssembly)
+} else {
+    Join-Path $repo 'src/Sollang.Compiler/bin/Release/net11.0/Sollang.Compiler.dll'
+}
+if ($CompilerAssembly -or $ExpectedCompilerSha256) {
+    if ($ExpectedCompilerSha256 -notmatch '^[0-9A-Fa-f]{64}$' -or
+        (Get-FileHash -LiteralPath $compiler -Algorithm SHA256).Hash -ne $ExpectedCompilerSha256) {
+        throw 'The selected managed compiler must match ExpectedCompilerSha256.'
+    }
+}
 $llvm = Join-Path $repo '.tools/llvm-22.1.8'
-$output = Join-Path $repo ('artifacts/scratch/sequence-iterator-transforms/' + [guid]::NewGuid().ToString('N'))
+$output = if ([string]::IsNullOrWhiteSpace($OutputDirectory)) {
+    Join-Path $repo ('artifacts/scratch/sequence-iterator-transforms/' + [guid]::NewGuid().ToString('N'))
+} else {
+    [IO.Path]::GetFullPath($OutputDirectory)
+}
+if (Test-Path -LiteralPath $output) { throw "Expected a fresh output directory: $output" }
 New-Item -ItemType Directory -Path $output -Force | Out-Null
 
 function Normalize([string]$Value) { $Value.Replace("`r`n", "`n").TrimEnd() }
@@ -85,7 +105,7 @@ $formatSources = @(
     $sequencePath,
     (Join-Path $repo 'scripts/probes/sequence-iterator-transforms/composition.slg')
 )
-& (Join-Path $repo 'scripts/format-authoritative-slg.ps1') -Check -Source $formatSources
+& (Join-Path $repo 'scripts/format-authoritative-slg.ps1') -Check -Compiler $compiler -Source $formatSources
 if ($LASTEXITCODE -ne 0) { throw 'iterator transforms authoritative format check failed' }
 
 $expectations = @{
@@ -116,7 +136,7 @@ foreach ($source in $allSources) {
     $actual = (& dotnet $compiler run $sourcePath --llvm $llvm -o $executable --keep-temps 2>&1) -join "`n"
     if ($LASTEXITCODE -ne 0) { throw "$source failed: $actual" }
     if ((Normalize $actual) -cne $expected) { throw "$source output mismatch, warning, or note: $actual" }
-    $irPath = [IO.Path]::ChangeExtension($executable, '.ll')
+    $irPath = "$executable.ll"
     $bcPath = [IO.Path]::ChangeExtension($executable, '.bc')
     $assemblyOutput = (& (Join-Path $llvm 'bin/llvm-as.exe') $irPath -o $bcPath 2>&1) -join "`n"
     if ($LASTEXITCODE -ne 0 -or -not [string]::IsNullOrWhiteSpace($assemblyOutput)) {

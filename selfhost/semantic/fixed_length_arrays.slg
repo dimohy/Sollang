@@ -280,15 +280,9 @@ public collect prepared: ref semanticContext.SemanticSnapshot, resolved: ref exp
         prepared -> mutableArgumentOwner(argument, sourceByAst, symbolByAst!) => mutableOwner
         mutableOwner >= 0 and candidates![mutableOwner].length >= 0
             -> if { candidates![mutableOwner] -> afterOperation(4, false) => candidates![mutableOwner] }
-        false => blockSource!
-        argument.parameterOrdinal == 0 and argument.callAst >= 0
-            -> if {
-                prepared.package.ranges[argument.sourceModule] => range
-                prepared.package.nodes[range.astStart + argument.callAst].kind == 48 => blockSource!
-            }
-        # A block invocation infers its primary source without a callee-provided
-        # growable requirement. Additional ordinary arguments retain theirs.
-        not blockSource! and argument.status == 0 and argument.argumentAst >= 0 and (resolved.types -> isGrowableType(argument.expectedTypeId))
+        # A block's direct source has the same parameter contract as an ordinary
+        # argument. A later stage consumes a stream result with no named owner.
+        argument.status == 0 and argument.argumentAst >= 0 and (resolved.types -> isGrowableType(argument.expectedTypeId))
             -> if {
                 prepared.package.ranges[argument.sourceModule] => range
                 symbolByAst![range.astStart + argument.argumentAst] => owner

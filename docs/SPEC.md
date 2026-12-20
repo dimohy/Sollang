@@ -987,6 +987,9 @@ Notes:
   Known lexical, parse, and semantic frontend failures use the emitter's
   diagnostic-only stdout stage. The native CLI relays those diagnostics once
   to stderr, removes its claimed stages, and omits a retained-stage message.
+  For a standalone `; sollang semantic error: <message>` line the CLI writes
+  `sollang: <message>`. The raw emitter keeps the comment. A missing message
+  or a mixture of diagnostics and generated code preserves the stages.
   An empty stage or an arbitrary nonzero child exit does not establish a known
   frontend diagnostic; unexpected emission failures retain their diagnostic
   evidence. Standalone syntax diagnostic APIs continue to write to stderr.
@@ -1098,7 +1101,8 @@ source form without changing semantics:
   `if`, `unless`, `when`, or loop does not establish an exact final length. The
   warning is also suppressed when a downstream parameter requires the
   growable-array type, because the proposed fixed-array rewrite would not
-  satisfy that contract.
+  satisfy that contract. This includes a named source passed to a block
+  function such as `mapArray<T, R>` after its parameter types are inferred.
   Passing a writable place to a mutable parameter marks its named owner as
   length-unknown for this analysis, including a member or indexed projection
   and a native ABI parameter. Readonly borrows do not make that transition.
@@ -3720,6 +3724,10 @@ This keeps `Range` lazy while allowing the projected type to be any valid
 Sollang value. `filter<T>` conditionally emits its input, and `tap<T>` invokes
 an effectful callback before emitting the unchanged value. `take<T>` and
 `skip<T>` are ordinary library stream functions, not compiler intrinsics.
+Each stage receives the preceding stage's specialized stream element type.
+For example, in `filter` followed by `tap` and `skip`, all three stages emit
+the same element type even though their callbacks return `Bool` and `Unit`
+and the last stage has no callback.
 Generic parameters may also be inferred from additional arguments, allowing
 `scan<T, S>` to derive `S` directly from its initial accumulator.
 Ordinary generic calls and user-block calls share recursive inference for

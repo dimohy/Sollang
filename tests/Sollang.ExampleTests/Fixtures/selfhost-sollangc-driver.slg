@@ -65,7 +65,7 @@ compilerDiagnosticLineEnd diagnostics: Text, start: UIntSize -> UIntSize {
 
 # Frontend messages use the host's stderr line ending, like CompilerApp.Run.
 # Inspect the whole payload before treating a stage as diagnostic-only.
-enum CompilerDiagnosticLineKind { Unknown, Prefixed, OwnedFieldOverlap, SemanticComment }
+enum CompilerDiagnosticLineKind { Unknown, Prefixed, OwnedFieldOverlap, SemanticComment(UIntSize) }
 
 compilerDiagnosticLineKind diagnostics: Text, start: UIntSize, length: UIntSize -> CompilerDiagnosticLineKind {
     "sollang: " => prefix
@@ -81,6 +81,11 @@ compilerDiagnosticLineKind diagnostics: Text, start: UIntSize, length: UIntSize 
                 and (diagnostics -> slice(start + length - (ownedSuffix -> len), ownedSuffix -> len) -> textEquals(ownedSuffix))
                 -> if { CompilerDiagnosticLineKind.OwnedFieldOverlap -> return }
         }
+    "; sollang semantic error: " => messagePrefix
+    messagePrefix -> len => prefixLength
+    length > prefixLength and (diagnostics -> byte(start + prefixLength)) > 32
+        and (diagnostics -> slice(start, prefixLength) -> textEquals(messagePrefix))
+        -> if { CompilerDiagnosticLineKind.SemanticComment(prefixLength) -> return }
     "; sollang error[E" => semanticPrefix
     length > (semanticPrefix -> len) + 4 -> if {
         diagnostics -> slice(start, semanticPrefix -> len) -> textEquals(semanticPrefix)
@@ -93,7 +98,7 @@ compilerDiagnosticLineKind diagnostics: Text, start: UIntSize, length: UIntSize 
                     and (diagnostics -> byte(digit!)) == 93
                     and (diagnostics -> byte(digit! + 1)) == 58
                     and (diagnostics -> byte(digit! + 2)) == 32
-                    -> if { CompilerDiagnosticLineKind.SemanticComment -> return }
+                    -> if { CompilerDiagnosticLineKind.SemanticComment(2) -> return }
             }
     }
     CompilerDiagnosticLineKind.Unknown
@@ -146,9 +151,9 @@ relayCompilerDiagnosticText diagnostics: Text -> Bool uses Console {
                 "sollang: " -> runtime.eprint
                 diagnostics -> slice(lineStart!, lineLength!) -> runtime.eprintln
             }
-            SemanticComment {
+            SemanticComment(skip) {
                 "sollang: " -> runtime.eprint
-                diagnostics -> slice(lineStart! + 2, lineLength! - 2) -> runtime.eprintln
+                diagnostics -> slice(lineStart! + skip, lineLength! - skip) -> runtime.eprintln
             }
             Unknown { false -> return }
         }
