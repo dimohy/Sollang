@@ -8,6 +8,7 @@ param(
 $ErrorActionPreference = "Stop"
 Set-StrictMode -Version Latest
 . (Join-Path $PSScriptRoot "verification-process.ps1")
+. (Join-Path $PSScriptRoot "ArtifactLifecycle.ps1")
 
 $repoRoot = Split-Path -Parent $PSScriptRoot
 if ([string]::IsNullOrWhiteSpace($Compiler)) {
@@ -26,8 +27,12 @@ foreach ($required in @($Compiler, $llvmAs)) {
     }
 }
 
-if ([string]::IsNullOrWhiteSpace($OutputDirectory)) {
-    $artifacts = Join-Path $repoRoot "artifacts\native-binary-codecs"
+$ownsOutput = [string]::IsNullOrWhiteSpace($OutputDirectory)
+if ($ownsOutput) {
+    # A semantic cache belongs to one compiler and declaration fingerprint.
+    # An earlier stage's cache must never change this cold-build check.
+    $artifacts = Join-Path $repoRoot ('artifacts/scratch/native-binary-codecs-' + [guid]::NewGuid().ToString('N'))
+    Initialize-ArtifactOutput -OutputDirectory $artifacts
 } else {
     $artifacts = [IO.Path]::GetFullPath($OutputDirectory, $repoRoot)
     $scratch = (Join-Path $repoRoot 'artifacts\scratch') + [IO.Path]::DirectorySeparatorChar
@@ -35,7 +40,8 @@ if ([string]::IsNullOrWhiteSpace($OutputDirectory)) {
         throw 'OutputDirectory must be a fresh directory under artifacts/scratch'
     }
 }
-New-Item -ItemType Directory -Path $artifacts -Force | Out-Null
+New-Item -ItemType Directory -Path $artifacts | Out-Null
+Write-Host "[native binary] Output: $artifacts"
 
 function Invoke-CodecBuild {
     param(
@@ -143,6 +149,24 @@ $cases = @(
     }
 )
 
+$contractPath = Join-Path $PSScriptRoot 'contracts/binary-checksum-codecs.json'
+$contract = Get-Content -Raw -LiteralPath $contractPath | ConvertFrom-Json
+if (@($contract.negativeProbes).Count -ne $contract.executionMatrix.negativeTotal) { throw 'negative probe count mismatch' }
+
+function Get-CodecInputHashes {
+    $paths = @($Compiler, $llvmAs, (Join-Path $LlvmHome 'bin/clang.exe'), $PSCommandPath, $contractPath,
+        (Join-Path $PSScriptRoot 'verification-process.ps1'), (Join-Path $PSScriptRoot 'verification_build_stdout.py'),
+        (Join-Path $PSScriptRoot 'verify-llvm-direct-call-closure.ps1'))
+    $paths += @($cases | ForEach-Object { $_.Source; $_.Expected })
+    $paths += @($contract.negativeProbes | ForEach-Object { Join-Path $repoRoot $_.source })
+    $paths += @(Get-ChildItem -LiteralPath $stdlibRoot -Recurse -File -Filter '*.slg' | ForEach-Object FullName)
+    $hashes = [ordered]@{}
+    foreach ($item in Get-FileHash -LiteralPath $paths -Algorithm SHA256) { $hashes[$item.Path] = $item.Hash }
+    return $hashes
+}
+
+$inputHashes = Get-CodecInputHashes
+$verified = [Collections.Generic.List[object]]::new()
 $caseIndex = 0
 foreach ($case in $cases) {
     $caseIndex++
@@ -233,10 +257,11 @@ foreach ($case in $cases) {
     $optimizedExecutable = Join-Path $artifacts "$($case.Name)-O2.exe"
     Invoke-CodecBuild -Source $case.Source -Executable $optimizedExecutable -Optimization 'O2'
     Assert-NormalizedOutput $optimizedExecutable $case.Expected "$($case.Name) O2"
+    foreach ($optimization in 'O0', 'O2') {
+        $verified.Add([ordered]@{ id = "$($case.Name)-$optimization"; passed = $true })
+    }
 }
 
-$contract = Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot 'contracts/binary-checksum-codecs.json') | ConvertFrom-Json
-if (@($contract.negativeProbes).Count -ne $contract.executionMatrix.negativeTotal) { throw 'negative probe count mismatch' }
 foreach ($probe in $contract.negativeProbes) {
     $negative = Join-Path $artifacts $probe.id
     New-Item -ItemType Directory -Path $negative -Force | Out-Null
@@ -252,6 +277,30 @@ foreach ($probe in $contract.negativeProbes) {
         throw "private state diagnostic mismatch for $($probe.id). $($compile.Stdout)$($compile.Stderr)"
     }
     Write-Host "[native binary] PASS $($probe.id)"
+    $verified.Add([ordered]@{ id = $probe.id; passed = $true; diagnostic = $probe.diagnostic })
+}
+
+if ($ownsOutput) {
+    $current = Get-CodecInputHashes
+    if ($inputHashes.Count -ne $current.Count) { throw 'native binary input set changed' }
+    foreach ($path in $inputHashes.Keys) {
+        if ($inputHashes[$path] -cne $current[$path]) { throw "native binary input changed: $path" }
+    }
+    $generated = [ordered]@{}
+    foreach ($file in Get-ChildItem -LiteralPath $artifacts -Recurse -Force -File) {
+        if ($file.Extension -in '.exe', '.ll', '.bc', '.semantic', '.cgu') {
+            $generated[$file.FullName] = (Get-FileHash -LiteralPath $file.FullName).Hash
+        }
+    }
+    # The capture helper waits for process shutdown. Assembly and closure checks run synchronously.
+    $record = [ordered]@{
+        schemaVersion = 1; status = 'passed'; outputDirectory = $artifacts
+        total = 2 * $cases.Count + $contract.executionMatrix.negativeTotal; completed = $verified.Count
+        cases = $verified; inputsStable = $true; processesStopped = $true
+        inputHashes = $inputHashes; generatedOutputHashes = $generated
+    }
+    Write-VerificationExecutionRecord -Path (Join-Path $artifacts 'result.json') -Record $record
+    Complete-VerifiedArtifactOutput -OutputDirectory $artifacts | Out-Host
 }
 
 Write-Host "[native binary] PASS binary, CRC32, XXH64, GZIP checksum parity, UInt32 interpolation, and chained enum-method interpolation at O0/O2; fixed-input Hasher path is heap-allocation-free, direct-dispatch, and function-entry-hoisted at O0."
