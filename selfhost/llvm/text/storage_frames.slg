@@ -427,8 +427,22 @@ storageLifetimeUnitCompleted unitIndex: Int, sourceUnitAst: Int, ownerIndex: Int
             "; sollang compiler error S052: PLACEMENT_INVALID_UNIT $unitIndex" -> println
             process.exit(1)
         }
-    context.nodes[range.astStart + sourceUnitAst].kind != 10
-        -> if { unit.astNode == sourceUnitAst -> return }
+    context.nodes[range.astStart + sourceUnitAst].kind => sourceKind
+    sourceKind != 10 -> if {
+        unit.astNode != sourceUnitAst -> if { false -> return }
+        # A block call, its yielded inputs and its optional result binding
+        # share a source node. Only the outermost one completes the call.
+        sourceKind == 48 -> if {
+            unit.parent => parent!
+            parent! >= 0 and parent! != ownerIndex -> while {
+                context.ir[parent!] => enclosing
+                enclosing.sourceModule == unit.sourceModule and enclosing.astNode == sourceUnitAst
+                    -> if { false -> return }
+                enclosing.parent => parent!
+            }
+        }
+        true -> return
+    }
     unit.astNode => ancestor!
     0 => depth!
     ancestor! >= 0 and ancestor! < range.astCount and ancestor! != sourceUnitAst
