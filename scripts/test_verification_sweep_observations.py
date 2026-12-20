@@ -1,9 +1,10 @@
 """Cases that must keep the catalog side separate from the emitting product."""
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
 
-from verification_sweep_observations import case_targets, verify_plan_inputs
+from verification_sweep_observations import case_targets, verify_fixture_scope, verify_plan_inputs
 
 
 DLL = Path('current/compiler.dll')
@@ -84,6 +85,122 @@ class PlanInputsTests(unittest.TestCase):
     def test_wrong_admission(self):
         self.plan['fixtureAdmission'] = self.config['managedInput']
         with self.assertRaisesRegex(ValueError, 'SWEEP_REQUIRED_INPUTS'):
+            self.check()
+
+
+class DiagnosticCorrectionTests(unittest.TestCase):
+    def setUp(self):
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        root = Path(directory.name)
+        before, after = root / 'prior', root / 'next'
+        source = Path('examples/regression/search.slg')
+        diagnostic = source.parent / 'expected/search.compiler.stderr.exact.txt'
+        self.stale = after / diagnostic
+        warning = 'warning S003 in module'
+        (before / diagnostic).parent.mkdir(parents=True)
+        (before / diagnostic).write_text(warning, encoding='utf-8')
+
+        def reference(path):
+            return dict(path=str(path), sha256='stale' if path == before / diagnostic else 'fixed')
+
+        old = {str(before / source): 'fixed', str(before / diagnostic): 'stale',
+               **{f'external-{i}': 'tool' for i in range(8670)}}
+        self.current = {k: v for k, v in old.items() if v == 'tool'}
+        self.current[str(after / source)] = 'fixed'
+        self.support = {str(after / str(i)): 'support' for i in range(80)}
+        self.plan = dict(compilerPair='pair', batches=['search'], environment={}, inputHashes={'fix': 'pin'})
+        self.config = dict(root=str(after))
+        ref = dict(path='fix', sha256='pin')
+        self.review = dict(diagnosticCorrection=ref)
+        self.fix = dict(status='passed', failedReview='failure', case='search',
+                        removed=diagnostic.as_posix(), priorDiagnostic=reference(before / diagnostic),
+                        currentSource=reference(after / source), paired='paired')
+        self.progress = dict(status='failed', failed=['search'], unverified=[], passed=2707, checked=2708,
+                             total=2708, inputsStable=True, processesStopped=True, compilerPair='pair')
+        failure = dict(plan='prior', result='result', configuration='config')
+        results = dict(growable=dict(stdout='1', expectedOutput='1', diagnostics=warning,
+                                     expectedDiagnostics=warning),
+                       fixed=dict(stdout='1', expectedOutput='1', diagnostics='', expectedDiagnostics=''))
+        self.pair = dict(status='passed', compilerPair='pair', previousFailedReview='failure',
+                         sources=dict(fixed=reference(after / source)), completed=4, total=4,
+                         results=dict(managed=results, native=results.copy()))
+        records = {
+            'failure': dict(failure, status='passed', observations='observed'),
+            'config': dict(root=str(before), nativeInput='admission', support='support'),
+            'prior': dict(self.plan, fixtureAdmission='admission'), 'result': self.progress,
+            'observed': dict(failure, frozenAdmission=dict(path='admission'), support=dict(path='support'),
+                             failedSource=reference(before / source), failedExpectation=reference(before / diagnostic)),
+            'admission': dict(fixtureInputHashes=old),
+            'support': {str(before / str(i)): 'support' for i in range(80)},
+            'paired': self.pair, 'fix': self.fix,
+        }
+        self.reader = SimpleNamespace(local=Path, reference=reference,
+                                      linked=lambda r: records[r['path'] if isinstance(r, dict) else r])
+
+    def check(self):
+        verify_fixture_scope(self.reader, self.plan, self.config, self.review, self.current, self.support)
+
+    def test_only_the_reviewed_warning_can_be_retired(self):
+        self.check()
+        self.fix['removed'] = 'examples/regression/search.slg'
+        with self.assertRaisesRegex(ValueError, 'SWEEP_CORRECTION_INPUT'):
+            self.check()
+
+    def test_original_size_remains_required_without_review(self):
+        self.review.clear()
+        with self.assertRaisesRegex(ValueError, 'SWEEP_PLAN_INPUTS'):
+            self.check()
+        self.current['original'] = 'present'
+        self.check()
+
+    def test_review_must_be_pinned(self):
+        self.plan['inputHashes'].clear()
+        with self.assertRaisesRegex(ValueError, 'SWEEP_UNPINNED_CORRECTION'):
+            self.check()
+
+    def test_stale_file_omitted_from_manifest_is_still_rejected(self):
+        self.stale.parent.mkdir(parents=True)
+        self.stale.touch()
+        with self.assertRaisesRegex(ValueError, 'SWEEP_CORRECTION_INPUT'):
+            self.check()
+
+    def test_missing_extra_replaced_or_changed_inputs(self):
+        saved = self.current.copy()
+        for operation in ('remove', 'insert', 'replace', 'change', 'support'):
+            with self.subTest(operation=operation):
+                self.current = saved.copy()
+                if operation in ('remove', 'replace'):
+                    del self.current['external-0']
+                if operation in ('insert', 'replace'):
+                    self.current['unknown'] = 'tool'
+                if operation == 'change':
+                    self.current[next(k for k in saved if k.endswith('.slg'))] = 'modified'
+                if operation == 'support':
+                    self.support[next(iter(self.support))] = 'modified'
+                with self.assertRaisesRegex(ValueError, 'SWEEP_FIXTURE_TRANSITION'):
+                    self.check()
+
+    def test_unverified_or_unrelated_prior_failure(self):
+        for update in (dict(failed=['other']), dict(unverified=['case']), dict(processesStopped=False),
+                       dict(compilerPair='other')):
+            with self.subTest(update=update), self.assertRaisesRegex(ValueError, 'SWEEP_CORRECTION_BASE'):
+                previous = self.progress.copy()
+                try:
+                    self.progress.update(update)
+                    self.check()
+                finally:
+                    self.progress.update(previous)
+
+    def test_lost_warning_on_original_source(self):
+        self.pair['results']['managed']['growable'].update(diagnostics='', expectedDiagnostics='')
+        with self.assertRaisesRegex(ValueError, 'SWEEP_CORRECTION_CONTROL'):
+            self.check()
+
+    def test_unexpected_diagnostic_on_only_one_compiler(self):
+        fixed = self.pair['results']['native']['fixed']
+        self.pair['results']['native']['fixed'] = dict(fixed, diagnostics='warning')
+        with self.assertRaisesRegex(ValueError, 'SWEEP_CORRECTION_CONTROL'):
             self.check()
 
 

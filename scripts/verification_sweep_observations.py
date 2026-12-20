@@ -126,6 +126,82 @@ def verify_plan_inputs(reader, unit, plan, config):
     verify_frozen_inputs(reader, unit, plan['inputHashes'])
 
 
+def check_relocated_manifest(before, after, previous_root, root, *, removed=None):
+    """A new snapshot relocates local inputs. External tools keep their exact paths."""
+    expected = {}
+    for name, digest in before.items():
+        path = Path(name)
+        if path == removed:
+            continue
+        if path.is_relative_to(previous_root):
+            require('..' not in path.parts, 'SWEEP_FIXTURE_PATH')
+            path = root / path.relative_to(previous_root)
+        expected[str(path)] = digest
+    require(len(expected) == len(before) - int(removed is not None) and expected == after,
+            'SWEEP_FIXTURE_TRANSITION')
+
+
+def verify_fixture_scope(reader, plan, config, review, frozen, support):
+    """Bind a diagnostic correction to the failed sweep and its paired regression."""
+    require(len(support) == 80, 'SWEEP_PLAN_INPUTS')
+    if 'diagnosticCorrection' not in review:
+        require(len(frozen) == 8672, 'SWEEP_PLAN_INPUTS')
+        return
+
+    ref = review['diagnosticCorrection']
+    require(plan['inputHashes'].get(str(reader.local(ref['path']))) == ref['sha256'],
+            'SWEEP_UNPINNED_CORRECTION')
+    fix = reader.linked(ref)
+    failed = reader.linked(fix['failedReview'])
+    prior = reader.linked(failed['plan'])
+    progress = reader.linked(failed['result'])
+    old_config = reader.linked(failed['configuration'])
+    observed = reader.linked(failed['observations'])
+    case = fix['case']
+    require(fix['status'] == failed['status'] == 'passed' and progress['status'] == 'failed'
+            and progress['failed'] == [case] and progress['unverified'] == []
+            and progress['checked'] == progress['total'] == 2708 and progress['passed'] == 2707
+            and progress['inputsStable'] is True and progress['processesStopped'] is True
+            and prior['compilerPair'] == progress['compilerPair'] == plan['compilerPair']
+            and prior['batches'] == plan['batches'] and prior['environment'] == plan['environment']
+            and observed['result'] == failed['result'] and observed['plan'] == failed['plan']
+            and observed['configuration'] == failed['configuration'], 'SWEEP_CORRECTION_BASE')
+
+    old = reader.linked(observed['frozenAdmission'])['fixtureInputHashes']
+    prior_support = reader.linked(observed['support'])
+    before, root = Path(old_config['root']), Path(config['root'])
+    source = Path('examples/regression') / (case + '.slg')
+    diagnostic = source.parent / 'expected' / (case + '.compiler.stderr.exact.txt')
+    removed = before / diagnostic
+    require(Path(case).name == case and before != root and len(old) == 8672
+            and str(reader.local(observed['frozenAdmission']['path'])) == prior['fixtureAdmission']
+            == old_config['nativeInput'] and str(reader.local(observed['support']['path'])) == old_config['support']
+            and fix['removed'] == diagnostic.as_posix()
+            and observed['failedExpectation'] == fix['priorDiagnostic'] == reader.reference(removed)
+            and old.get(str(removed)) == fix['priorDiagnostic']['sha256']
+            and not (root / diagnostic).exists()
+            and observed['failedSource'] == reader.reference(before / source)
+            and fix['currentSource'] == reader.reference(root / source)
+            and old.get(str(before / source)) == observed['failedSource']['sha256']
+            == fix['currentSource']['sha256'], 'SWEEP_CORRECTION_INPUT')
+    check_relocated_manifest(old, frozen, before, root, removed=removed)
+    check_relocated_manifest(prior_support, support, before, root)
+
+    paired = reader.linked(fix['paired'])
+    results = paired['results']
+    previous, current = results['managed']['growable'], results['managed']['fixed']
+    require(paired['status'] == 'passed' and paired['compilerPair'] == plan['compilerPair']
+            and paired['previousFailedReview'] == fix['failedReview']
+            and paired['sources']['fixed'] == fix['currentSource']
+            and paired['completed'] == paired['total'] == 2 * len(results['managed'])
+            and results['managed'] == results['native']
+            and previous['diagnostics'] == previous['expectedDiagnostics'] == removed.read_text('utf-8-sig')
+            and previous['diagnostics'].startswith('warning S003 ')
+            and current['diagnostics'] == current['expectedDiagnostics'] == ''
+            and previous['stdout'] == previous['expectedOutput'] == current['stdout']
+            == current['expectedOutput'], 'SWEEP_CORRECTION_CONTROL')
+
+
 def verify_sweep(reader, ref, compilers):
     unit = reader.linked(ref)
     progress = reader.linked(unit['result'])
@@ -154,9 +230,10 @@ def verify_sweep(reader, ref, compilers):
             'SWEEP_DRIVER_IDENTITY')
     frozen = read(admission)['fixtureInputHashes']
     support = read(reader.local(inputs['support']))
-    for files, size in [(frozen, 8672), (support, 80)]:
-        require(len(files) == size and all(reader.hashes.hash(k) == v for k, v in files.items()),
-                'SWEEP_PLAN_INPUTS')
+    review = reader.linked(unit['review'])
+    verify_fixture_scope(reader, plan, inputs, review, frozen, support)
+    for files in (frozen, support):
+        require(all(reader.hashes.hash(k) == v for k, v in files.items()), 'SWEEP_PLAN_INPUTS')
     targets, totals = {}, Counter()
     for group, stamp in zip(plan['batches'], progress['batches'], strict=True):
         found, counts = batch(reader, group, stamp, root / group['name'], compilers, driver, frozen)
@@ -166,7 +243,6 @@ def verify_sweep(reader, ref, compilers):
     shared = {name for name, (kind, _) in targets.items() if kind == 'shared'}
     independent = reader.linked(observation['references'])
     source = reader.linked(independent['reference'])
-    review = reader.linked(unit['review'])
     verified = {r['id'] for r in independent['details'] if r['status'] == 'passed'}
     require(independent['reference'] == review['linkedManagedReferences'] and source['managed'] == unit['managed']
             and verified == {r['id'] for r in source['actual']} and len(source['actual']) == 185
