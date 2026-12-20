@@ -995,12 +995,78 @@ armPatternSites facts: ref SourceLowerFacts, prepared: ref semanticContext.Seman
     (firstPayload: firstPayload!, lastPattern: lastPattern!)
 }
 
+ordinaryControlBool value: ref TypedIrNode, types: ref [typeIds.SemanticType; ~] -> Bool {
+    (value.typeOrigin == 1 and value.typeSymbol == 23)
+        or (value.typeId >= 0 and types[value.typeId].origin == 1 and types[value.typeId].symbol == 23)
+}
+
+# Heads and links store absolute IR indices. A condition can move from
+# an enclosing expression to a loop, so keep both lists in IR order.
+moveOrdinaryChild child: Int, former: Int, current: Int, first: Int, heads: mut [Int; ~], links: mut [Int; ~] -> Unit {
+    former == current -> if { return }
+    first + (heads -> len) => end
+    former >= first and former < end -> if {
+        heads[former - first] => previousHead
+        previousHead == child -> if {
+            links[child - first] => heads[former - first]
+        } else {
+            previousHead => previous!
+            previous! >= 0 and links[previous! - first] != child
+                -> while {
+                    links[previous! - first] => previous!
+                }
+            previous! >= 0 -> if { links[child - first] => links[previous! - first] }
+        }
+    }
+    -1 => links[child - first]
+    current >= first and current < end -> if {
+        heads[current - first] => head
+        head < 0 or child < head -> if {
+            head => links[child - first]
+            child => heads[current - first]
+        } else {
+            head => prior!
+            links[prior! - first] >= 0 and links[prior! - first] < child
+                -> while {
+                    links[prior! - first] => prior!
+                }
+            links[prior! - first] => links[child - first]
+            child => links[prior! - first]
+        }
+    }
+}
+
 finalizeOrdinaryControls nodes: mut [TypedIrNode; ~], astToIr: mut [Int; ~], sourceFacts: ref SourceLowerFacts, prepared: ref semanticContext.SemanticSnapshot, frozenRecursiveSemanticTypes: ref [typeIds.SemanticType; ~], recursiveTypeFlags: ref [Int; ~], sourceIndex: Int, functionSymbolIndex: Int, functionIr: Int, expressionIrStart: Int, resultRootAst: Int, returnIr: Int, functionResultOrigin: Int, functionResultModule: Int, functionResultSymbol: Int, functionResultTypeId: Int -> Unit {
     prepared.package.ranges[sourceIndex] => sourceRange
     prepared.package.sources[sourceIndex] -> len => sourceLength
     prepared.package.sources[sourceIndex] -> slice(UIntSize(0), sourceLength) => source
     prepared.package.symbols[sourceRange.symbolStart + functionSymbolIndex] => function
     nodes -> len => expressionIrEnd
+    expressionIrEnd - expressionIrStart => expressionCount
+    [Int; ~] => firstChild!
+    [Int; ~] => nextSibling!
+    [Int; ~] => possibleConditions!
+    firstChild! -> reserve(expressionCount)
+    nextSibling! -> reserve(expressionCount)
+    expressionIrStart..<expressionIrEnd -> each index {
+        firstChild! -> push(-1)
+        nextSibling! -> push(-1)
+        nodes[index] => value
+        # Propagation can change the type of a try expression or its binding.
+        # Test their live types again when choosing a condition.
+        value.kind == 30 or value.kind == 17 or (value -> ordinaryControlBool(frozenRecursiveSemanticTypes))
+            -> if { possibleConditions! -> push(index) }
+    }
+    expressionIrEnd => childIndex!
+    childIndex! > expressionIrStart -> while {
+        childIndex! - 1 => childIndex!
+        nodes[childIndex!].parent => parent
+        parent >= expressionIrStart and parent < expressionIrEnd
+            -> if {
+                firstChild![parent - expressionIrStart] => nextSibling![childIndex! - expressionIrStart]
+                childIndex! => firstChild![parent - expressionIrStart]
+            }
+    }
     expressionIrStart => controlIrIndex!
     controlIrIndex! < expressionIrEnd -> while {
         nodes[controlIrIndex!] => control!
@@ -1009,23 +1075,20 @@ finalizeOrdinaryControls nodes: mut [TypedIrNode; ~], astToIr: mut [Int; ~], sou
             -1 => lastRegionChild!
             UIntSize(0) => firstRegionChildStart!
             UIntSize(0) => lastRegionChildStart!
-            expressionIrStart => regionChildSearch!
-            regionChildSearch! < expressionIrEnd -> while {
-                nodes[regionChildSearch!].parent == controlIrIndex!
+            firstChild![controlIrIndex! - expressionIrStart] => regionChildSearch!
+            regionChildSearch! >= 0 -> while {
+                prepared.package.nodes[sourceRange.astStart + nodes[regionChildSearch!].astNode].start => regionChildStart
+                firstRegionChild! < 0 or regionChildStart < firstRegionChildStart!
                     -> if {
-                        prepared.package.nodes[sourceRange.astStart + nodes[regionChildSearch!].astNode].start => regionChildStart
-                        firstRegionChild! < 0 or regionChildStart < firstRegionChildStart!
-                            -> if {
-                                regionChildSearch! => firstRegionChild!
-                                regionChildStart => firstRegionChildStart!
-                            }
-                        lastRegionChild! < 0 or regionChildStart > lastRegionChildStart! or (regionChildStart == lastRegionChildStart! and (nodes[regionChildSearch!].kind == 18 or nodes[regionChildSearch!].kind == 20) and nodes[lastRegionChild!].kind != 18 and nodes[lastRegionChild!].kind != 20)
-                            -> if {
-                                regionChildSearch! => lastRegionChild!
-                                regionChildStart => lastRegionChildStart!
-                            }
+                        regionChildSearch! => firstRegionChild!
+                        regionChildStart => firstRegionChildStart!
                     }
-                regionChildSearch! + 1 => regionChildSearch!
+                lastRegionChild! < 0 or regionChildStart > lastRegionChildStart! or (regionChildStart == lastRegionChildStart! and (nodes[regionChildSearch!].kind == 18 or nodes[regionChildSearch!].kind == 20) and nodes[lastRegionChild!].kind != 18 and nodes[lastRegionChild!].kind != 20)
+                    -> if {
+                        regionChildSearch! => lastRegionChild!
+                        regionChildStart => lastRegionChildStart!
+                    }
+                nextSibling![regionChildSearch! - expressionIrStart] => regionChildSearch!
             }
             firstRegionChild! => control!.operand0
             lastRegionChild! >= 0
@@ -1040,8 +1103,8 @@ finalizeOrdinaryControls nodes: mut [TypedIrNode; ~], astToIr: mut [Int; ~], sou
                 -> if {
                     nodes[lastRegionChild!] => contextualEnumWrapper
                     -1 => contextualEnumControl!
-                    expressionIrStart => contextualEnumChildSearch!
-                    contextualEnumChildSearch! < expressionIrEnd
+                    firstChild![lastRegionChild! - expressionIrStart] => contextualEnumChildSearch!
+                    contextualEnumChildSearch! >= 0
                         -> while {
                             nodes[contextualEnumChildSearch!] => contextualEnumChild
                             contextualEnumChild.parent == lastRegionChild!
@@ -1053,7 +1116,7 @@ finalizeOrdinaryControls nodes: mut [TypedIrNode; ~], astToIr: mut [Int; ~], sou
                                 and contextualEnumChild.typeModule == contextualEnumWrapper.typeModule
                                 and contextualEnumChild.typeSymbol == contextualEnumWrapper.typeSymbol
                                 -> if { contextualEnumChildSearch! => contextualEnumControl! }
-                            contextualEnumChildSearch! + 1 => contextualEnumChildSearch!
+                            nextSibling![contextualEnumChildSearch! - expressionIrStart] => contextualEnumChildSearch!
                         }
                     contextualEnumControl! >= 0 -> if { contextualEnumControl! => lastRegionChild! }
                 }
@@ -1065,23 +1128,20 @@ finalizeOrdinaryControls nodes: mut [TypedIrNode; ~], astToIr: mut [Int; ~], sou
                 -> while {
                     -1 => nestedRegionResult!
                     UIntSize(0) => nestedRegionResultStart!
-                    expressionIrStart => nestedResultSearch!
-                    nestedResultSearch! < expressionIrEnd -> while {
-                        nodes[nestedResultSearch!].parent == lastRegionChild!
+                    firstChild![lastRegionChild! - expressionIrStart] => nestedResultSearch!
+                    nestedResultSearch! >= 0 -> while {
+                        prepared.package.nodes[sourceRange.astStart + nodes[nestedResultSearch!].astNode].start => nestedResultStart
+                        nestedRegionResult! < 0
+                            or nestedResultStart > nestedRegionResultStart!
+                            or (nestedResultStart == nestedRegionResultStart!
+                            and (nodes[nestedResultSearch!].kind == 18 or nodes[nestedResultSearch!].kind == 20)
+                            and nodes[nestedRegionResult!].kind != 18
+                            and nodes[nestedRegionResult!].kind != 20)
                             -> if {
-                                prepared.package.nodes[sourceRange.astStart + nodes[nestedResultSearch!].astNode].start => nestedResultStart
-                                nestedRegionResult! < 0
-                                    or nestedResultStart > nestedRegionResultStart!
-                                    or (nestedResultStart == nestedRegionResultStart!
-                                    and (nodes[nestedResultSearch!].kind == 18 or nodes[nestedResultSearch!].kind == 20)
-                                    and nodes[nestedRegionResult!].kind != 18
-                                    and nodes[nestedRegionResult!].kind != 20)
-                                    -> if {
-                                        nestedResultSearch! => nestedRegionResult!
-                                        nestedResultStart => nestedRegionResultStart!
-                                    }
+                                nestedResultSearch! => nestedRegionResult!
+                                nestedResultStart => nestedRegionResultStart!
                             }
-                        nestedResultSearch! + 1 => nestedResultSearch!
+                        nextSibling![nestedResultSearch! - expressionIrStart] => nestedResultSearch!
                     }
                     nestedRegionResult! >= 0 -> if { nestedRegionResult! => lastRegionChild! } else { false => nestedRegionUnwrap! }
                 }
@@ -1091,11 +1151,10 @@ finalizeOrdinaryControls nodes: mut [TypedIrNode; ~], astToIr: mut [Int; ~], sou
         control!.kind == 30 and prepared.package.nodes[sourceRange.astStart + control!.astNode].kind == 82
             -> if {
                 -1 => tryOperandIr!
-                expressionIrStart => tryOperandSearch!
-                tryOperandSearch! < expressionIrEnd -> while {
-                    nodes[tryOperandSearch!].parent == controlIrIndex!
-                        -> if { tryOperandSearch! => tryOperandIr! }
-                    tryOperandSearch! + 1 => tryOperandSearch!
+                firstChild![controlIrIndex! - expressionIrStart] => tryOperandSearch!
+                tryOperandSearch! >= 0 -> while {
+                    tryOperandSearch! => tryOperandIr!
+                    nextSibling![tryOperandSearch! - expressionIrStart] => tryOperandSearch!
                 }
                 # Preserve the actual operand even when it is not Result.
                 # Semantic diagnostics must reject its type before emission.
@@ -1139,11 +1198,10 @@ finalizeOrdinaryControls nodes: mut [TypedIrNode; ~], astToIr: mut [Int; ~], sou
                 tryOperandIr! >= 0 and tryOperandUnwrap! and nodes[tryOperandIr!].kind == 9 and nodes[tryOperandIr!].opcode == -1
                     -> while {
                         -1 => nestedTryOperand!
-                        expressionIrStart => nestedTryOperandSearch!
-                        nestedTryOperandSearch! < expressionIrEnd -> while {
-                            nodes[nestedTryOperandSearch!].parent == tryOperandIr!
-                                -> if { nestedTryOperandSearch! => nestedTryOperand! }
-                            nestedTryOperandSearch! + 1 => nestedTryOperandSearch!
+                        firstChild![tryOperandIr! - expressionIrStart] => nestedTryOperandSearch!
+                        nestedTryOperandSearch! >= 0 -> while {
+                            nestedTryOperandSearch! => nestedTryOperand!
+                            nextSibling![nestedTryOperandSearch! - expressionIrStart] => nestedTryOperandSearch!
                         }
                         nestedTryOperand! >= 0 -> if { nestedTryOperand! => tryOperandIr! } else { false => tryOperandUnwrap! }
                     }
@@ -1402,10 +1460,10 @@ finalizeOrdinaryControls nodes: mut [TypedIrNode; ~], astToIr: mut [Int; ~], sou
         }
         control!.kind == 33 -> if {
             -1 => firstWhenArm!
-            expressionIrStart => whenArmSearch!
-            whenArmSearch! < expressionIrEnd -> while {
+            firstChild![controlIrIndex! - expressionIrStart] => whenArmSearch!
+            whenArmSearch! >= 0 -> while {
                 nodes[whenArmSearch!] => whenArmCandidate
-                whenArmCandidate.kind == 19 and whenArmCandidate.parent == controlIrIndex!
+                whenArmCandidate.kind == 19
                     -> if {
                         firstWhenArm! < 0 -> if { whenArmSearch! => firstWhenArm! }
                         whenArmCandidate.operand0 >= expressionIrStart and nodes[whenArmCandidate.operand0].kind == 8 and nodes[whenArmCandidate.operand0].operand1 < 0
@@ -1452,7 +1510,7 @@ finalizeOrdinaryControls nodes: mut [TypedIrNode; ~], astToIr: mut [Int; ~], sou
                                 }
                             }
                     }
-                whenArmSearch! + 1 => whenArmSearch!
+                nextSibling![whenArmSearch! - expressionIrStart] => whenArmSearch!
             }
             firstWhenArm! => control!.operand0
             -1 => control!.operand1
@@ -1464,14 +1522,11 @@ finalizeOrdinaryControls nodes: mut [TypedIrNode; ~], astToIr: mut [Int; ~], sou
             UIntSize(0) => conditionStart!
             -1 => conditionDistance!
             prepared.package.nodes[sourceRange.astStart + control!.astNode].start => controlStart
-            expressionIrStart => conditionSearch!
-            conditionSearch! < expressionIrEnd -> while {
-                nodes[conditionSearch!] => conditionCandidate
+            possibleConditions! -> each conditionIndex {
+                nodes[conditionIndex] => conditionCandidate
                 # Only an earlier Bool can be the condition. Read the current
                 # node since prior controls can update operand types.
-                (conditionCandidate.typeOrigin == 1 and conditionCandidate.typeSymbol == 23)
-                    or (conditionCandidate.typeId >= 0 and frozenRecursiveSemanticTypes[conditionCandidate.typeId].origin == 1
-                    and frozenRecursiveSemanticTypes[conditionCandidate.typeId].symbol == 23)
+                conditionCandidate -> ordinaryControlBool(frozenRecursiveSemanticTypes)
                     -> if {
                         prepared.package.nodes[sourceRange.astStart + conditionCandidate.astNode] => candidateAst
                         candidateAst.start + candidateAst.length <= controlStart
@@ -1486,15 +1541,14 @@ finalizeOrdinaryControls nodes: mut [TypedIrNode; ~], astToIr: mut [Int; ~], sou
                                 ancestor! >= 0 and ancestor! == controlFlowAst
                                     and (conditionIr! < 0 or distance! < conditionDistance! or (distance! == conditionDistance! and candidateAst.start > conditionStart!))
                                     -> if {
-                                        conditionSearch! => conditionIr!
+                                        conditionIndex => conditionIr!
                                         candidateAst.start => conditionStart!
                                         distance! => conditionDistance!
                                     }
                             }
                     }
-                conditionSearch! + 1 => conditionSearch!
             }
-            conditionIr! < 0 and control!.parent >= expressionIrStart and nodes[control!.parent].astNode >= 0 and prepared.package.nodes[sourceRange.astStart + nodes[control!.parent].astNode].start + prepared.package.nodes[sourceRange.astStart + nodes[control!.parent].astNode].length <= prepared.package.nodes[sourceRange.astStart + control!.astNode].start and nodes[control!.parent].kind != 19 and ((nodes[control!.parent].typeOrigin == 1 and nodes[control!.parent].typeSymbol == 23) or (nodes[control!.parent].typeId >= 0 and frozenRecursiveSemanticTypes[nodes[control!.parent].typeId].origin == 1 and frozenRecursiveSemanticTypes[nodes[control!.parent].typeId].symbol == 23))
+            conditionIr! < 0 and control!.parent >= expressionIrStart and nodes[control!.parent].astNode >= 0 and prepared.package.nodes[sourceRange.astStart + nodes[control!.parent].astNode].start + prepared.package.nodes[sourceRange.astStart + nodes[control!.parent].astNode].length <= prepared.package.nodes[sourceRange.astStart + control!.astNode].start and nodes[control!.parent].kind != 19 and (nodes[control!.parent] -> ordinaryControlBool(frozenRecursiveSemanticTypes))
                 -> if {
                     control!.parent => enclosingConditionIr
                     nodes[enclosingConditionIr].parent => control!.parent
@@ -1508,38 +1562,37 @@ finalizeOrdinaryControls nodes: mut [TypedIrNode; ~], astToIr: mut [Int; ~], sou
                 and nodes[conditionIr!].typeSymbol == 0 -> while {
                     -1 => nestedConditionResult!
                     UIntSize(0) => nestedConditionStart!
-                    expressionIrStart => nestedConditionSearch!
-                    nestedConditionSearch! < expressionIrEnd -> while {
-                        nodes[nestedConditionSearch!].parent == conditionIr!
+                    firstChild![conditionIr! - expressionIrStart] => nestedConditionSearch!
+                    nestedConditionSearch! >= 0 -> while {
+                        prepared.package.nodes[sourceRange.astStart + nodes[nestedConditionSearch!].astNode].start => nestedCandidateStart
+                        nestedConditionResult! < 0 or nestedCandidateStart > nestedConditionStart!
                             -> if {
-                                prepared.package.nodes[sourceRange.astStart + nodes[nestedConditionSearch!].astNode].start => nestedCandidateStart
-                                nestedConditionResult! < 0 or nestedCandidateStart > nestedConditionStart!
-                                    -> if {
-                                        nestedConditionSearch! => nestedConditionResult!
-                                        nestedCandidateStart => nestedConditionStart!
-                                    }
+                                nestedConditionSearch! => nestedConditionResult!
+                                nestedCandidateStart => nestedConditionStart!
                             }
-                        nestedConditionSearch! + 1 => nestedConditionSearch!
+                        nextSibling![nestedConditionSearch! - expressionIrStart] => nestedConditionSearch!
                     }
                     nestedConditionResult! >= 0 -> if { nestedConditionResult! => conditionIr! } else { false => conditionUnwrap! }
                 }
             -1 => thenRegion!
             -1 => elseRegion!
-            expressionIrStart => regionSearch!
-            regionSearch! < expressionIrEnd -> while {
+            firstChild![controlIrIndex! - expressionIrStart] => regionSearch!
+            regionSearch! >= 0 -> while {
                 nodes[regionSearch!] => regionCandidate
-                regionCandidate.kind == 19 and regionCandidate.parent == controlIrIndex!
+                regionCandidate.kind == 19
                     -> if {
                         thenRegion! < 0 -> if { regionSearch! => thenRegion! } else { regionSearch! => elseRegion! }
                     }
-                regionSearch! + 1 => regionSearch!
+                nextSibling![regionSearch! - expressionIrStart] => regionSearch!
             }
             conditionIr! => control!.operand0
             thenRegion! => control!.operand1
             control!.kind == 18 -> if { elseRegion! => control!.nextOperand } else { -1 => control!.nextOperand }
+            controlIrIndex! -> moveOrdinaryChild(nodes[controlIrIndex!].parent, control!.parent, expressionIrStart, firstChild!, nextSibling!)
             control! => nodes[controlIrIndex!]
             control!.kind == 20 and conditionIr! >= 0 -> if {
                 nodes[conditionIr!] => loopCondition!
+                conditionIr! -> moveOrdinaryChild(loopCondition!.parent, controlIrIndex!, expressionIrStart, firstChild!, nextSibling!)
                 controlIrIndex! => loopCondition!.parent
                 loopCondition! => nodes[conditionIr!]
             }
