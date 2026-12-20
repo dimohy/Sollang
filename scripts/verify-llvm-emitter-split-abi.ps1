@@ -1,6 +1,7 @@
 [CmdletBinding()]
 param(
-    [string]$OutputDirectory = ''
+    [string]$OutputDirectory = '',
+    [string]$Compiler = ''
 )
 
 $ErrorActionPreference = "Stop"
@@ -37,8 +38,111 @@ function Get-SplitContextMaterializations {
     if ($allocations.Count -ne 1) { throw 'Entry context must have exactly one owner in its own function.' }
     $allocations[0]
 }
+function Get-SplitStatefulParameters {
+    param([string]$RepoRoot)
+    $fragmentPaths = @(
+        "selfhost/llvm/text/entry_expressions.slg"
+        "selfhost/llvm/text/core_prepare.slg"
+        "selfhost/llvm/text/core_calls.slg"
+        "selfhost/llvm/text/call_arguments.slg"
+        "selfhost/llvm/text/ownership.slg"
+        "selfhost/llvm/text/platform_io.slg"
+        "selfhost/llvm/text/containers.slg"
+        "selfhost/llvm/text/container_control.slg"
+        "selfhost/llvm/text/control.slg"
+        "selfhost/llvm/text/control_regions.slg"
+        "selfhost/llvm/text/control_region_expressions.slg"
+        "selfhost/llvm/text/functions.slg"
+        "selfhost/llvm/text/function_expressions.slg"
+        "selfhost/llvm/text/function_calls.slg"
+        "selfhost/llvm/text/function_returns.slg"
+    )
+    $declarationPattern = [regex]::new(
+        '(?m)^([A-Za-z_][A-Za-z0-9_]*)[^\r\n{]*context: ref emitterContext\.EmitContext, state: ref CoreEmitterState[^\r\n{]*\{')
+    $helperTrailingParameters = [Collections.Generic.Dictionary[string, int]]::new([StringComparer]::Ordinal)
+    foreach ($relativePath in $fragmentPaths) {
+        $source = [IO.File]::ReadAllText((Join-Path $repoRoot $relativePath))
+        foreach ($match in $declarationPattern.Matches($source)) {
+            $suffix = [regex]::Match($match.Value, 'state: ref CoreEmitterState(?<following>.*?) ->')
+            if (-not $suffix.Success -or $suffix.Groups['following'].Value -notmatch '^(?:, [A-Za-z_][A-Za-z0-9_]*: Int)*$') {
+                throw "Unsupported split helper parameter suffix: $($match.Value)"
+            }
+            $name = $match.Groups[1].Value
+            $trailing = [regex]::Matches($suffix.Groups['following'].Value, ', ').Count
+            if (-not $helperTrailingParameters.TryAdd($name, $trailing)) {
+                throw "Duplicate stateful split declaration '$name'."
+            }
+        }
+    }
+    return $helperTrailingParameters
+}
+
+function Assert-SplitStatefulInventory {
+    param([string[]]$HelperNames)
+    if ($HelperNames.Count -ne 626) {
+        throw "Expected 626 stateful split declarations, found $($HelperNames.Count). Update the ABI gate with the intentional split."
+    }
+    $requiredStatefulHelpers = @(
+        "asyncPointHasSlot"
+        "bindingFixedStorageCopyTypeId"
+        "borrowedFixedStructReturnNeedsCopy"
+        "directCopyableFixedStructType"
+        "fixedStructCopyState"
+        "regionCandidateReady"
+        "boundedDictionaryEntriesNeedDrop"
+        "emitIndexTemporaryDrop"
+        "emitStoredValueDrop"
+        "prepareMutableBindingRoots"
+        "projectRegionStatement"
+        "requiresOwnedDropCall"
+        "resolveMutableBindingRoot"
+        "storedValueNeedsDrop"
+        "emitBorrowedFixedStructReturnCopy"
+        "emitDirectNumericConversion"
+        "emitFixedArrayStorageCopy"
+        "emitReferenceTemporaryRootStore"
+        "emitReturnParameterDrops"
+        "emitSubjectWhenWithSubjectDomain"
+        "enumArmVariantCarriesPayload"
+        "fixedResultBranchRegion"
+        "partialMoveDescendsField"
+        "projectedEnumMatchPathMatchesDropTask"
+        "boundedIntrinsicDictionaryTypeId"
+        "emitAsyncFileScalarCall"
+        "usesReachableAsyncFileRuntime"
+        "usesReachableAsyncRuntime"
+        "emitBoundedDictionaryIndexAssignment"
+        "emitBoundedDictionaryPut"
+        "emitBoundedDictionaryTake"
+        "emitCancelTaskValue"
+        "emitCompletedFileRead"
+        "emitDeferredBoolTextRoot"
+        "emitWhilePathText"
+        "isImportedLibraryFunction"
+        "targetsImportedLibraryFunction"
+        "emitNativeTargetLoad"
+        "writeResolvedCallTarget"
+        "emitImportedLibraryGlobals"
+        "isNativePathStyleCall"
+        "emitNativePathStyleValue"
+        "emitAwaitTaskValue"
+        "emitDurationSleepTask"
+        "emitAsyncFunction"
+        "workerTryParallelResultType"
+        "emitExchange"
+    )
+    foreach ($requiredStatefulHelper in $requiredStatefulHelpers) {
+        if ($requiredStatefulHelper -cnotin $HelperNames) {
+            throw "Stateful split helper '$requiredStatefulHelper' is missing from the pointer-ABI gate."
+        }
+    }
+}
+
 $repoRoot = Split-Path -Parent $PSScriptRoot
-$compiler = Join-Path $repoRoot "src/Sollang.Compiler/bin/Release/net11.0/Sollang.Compiler.dll"
+if ([string]::IsNullOrWhiteSpace($Compiler)) {
+    $Compiler = Join-Path $repoRoot "src/Sollang.Compiler/bin/Release/net11.0/Sollang.Compiler.dll"
+}
+$Compiler = (Resolve-Path -LiteralPath $Compiler).Path
 $manifest = Join-Path $repoRoot "tests/Sollang.ExampleTests/Fixtures/selfhost-sollangc-driver.sources.txt"
 $outputRoot = if ([string]::IsNullOrWhiteSpace($OutputDirectory)) {
     Join-Path $repoRoot ("artifacts/scratch/llvm-emitter-split-abi-" + [guid]::NewGuid().ToString('N'))
@@ -51,23 +155,6 @@ if (-not [string]::IsNullOrWhiteSpace($OutputDirectory) -and
 }
 $output = Join-Path $outputRoot "generator.exe"
 $llvm = "${output}.ll"
-$fragmentPaths = @(
-    "selfhost/llvm/text/entry_expressions.slg"
-    "selfhost/llvm/text/core_prepare.slg"
-    "selfhost/llvm/text/core_calls.slg"
-    "selfhost/llvm/text/call_arguments.slg"
-    "selfhost/llvm/text/ownership.slg"
-    "selfhost/llvm/text/platform_io.slg"
-    "selfhost/llvm/text/containers.slg"
-    "selfhost/llvm/text/container_control.slg"
-    "selfhost/llvm/text/control.slg"
-    "selfhost/llvm/text/control_regions.slg"
-    "selfhost/llvm/text/control_region_expressions.slg"
-    "selfhost/llvm/text/functions.slg"
-    "selfhost/llvm/text/function_expressions.slg"
-    "selfhost/llvm/text/function_calls.slg"
-    "selfhost/llvm/text/function_returns.slg"
-)
 $readonlyFragmentPaths = @(
     "selfhost/llvm/emitter/diagnostics.slg"
     "selfhost/llvm/text/foundation.slg"
@@ -75,80 +162,15 @@ $readonlyFragmentPaths = @(
     "selfhost/llvm/text/native_handles.slg"
 )
 
-New-Item -ItemType Directory -Force $outputRoot | Out-Null
 $sources = [IO.File]::ReadAllLines($manifest)
 $sources[0] = "examples/regression/1195-selfhost-emitter-split-abi.slg"
 $stdlibSources = @(Get-ChildItem -LiteralPath (Join-Path $repoRoot 'stdlib') -Recurse -File -Filter '*.slg' |
     ForEach-Object { $_.FullName })
 & (Join-Path $PSScriptRoot 'verify-source-manifest-closure.ps1') -SourcePath (@($sources) + $stdlibSources)
 
-$declarationPattern = [regex]::new(
-    '(?m)^([A-Za-z_][A-Za-z0-9_]*)[^\r\n{]*context: ref emitterContext\.EmitContext, state: ref CoreEmitterState[^\r\n{]*\{')
-$helperTrailingParameters = @{}
-$helperNames = foreach ($relativePath in $fragmentPaths) {
-    $source = [IO.File]::ReadAllText((Join-Path $repoRoot $relativePath))
-    foreach ($match in $declarationPattern.Matches($source)) {
-        $suffix = [regex]::Match($match.Value, 'state: ref CoreEmitterState(?<following>.*?) ->')
-        if (-not $suffix.Success -or $suffix.Groups['following'].Value -notmatch '^(?:, [A-Za-z_][A-Za-z0-9_]*: Int)*$') {
-            throw "Unsupported split helper parameter suffix: $($match.Value)"
-        }
-        $helperTrailingParameters[$match.Groups[1].Value] = [regex]::Matches($suffix.Groups['following'].Value, ', ').Count
-        $match.Groups[1].Value
-    }
-}
-$helperNames = @($helperNames | Sort-Object -CaseSensitive -Unique)
-if ($helperNames.Count -ne 621) {
-    throw "Expected 621 stateful split declarations, found $($helperNames.Count). Update the ABI gate with the intentional split."
-}
-$requiredStatefulHelpers = @(
-    "asyncPointHasSlot"
-    "boundedDictionaryEntriesNeedDrop"
-    "emitIndexTemporaryDrop"
-    "emitStoredValueDrop"
-    "prepareMutableBindingRoots"
-    "projectRegionStatement"
-    "requiresOwnedDropCall"
-    "resolveMutableBindingRoot"
-    "storedValueNeedsDrop"
-    "emitBorrowedFixedStructReturnCopy"
-    "emitDirectNumericConversion"
-    "emitFixedArrayStorageCopy"
-    "emitReferenceTemporaryRootStore"
-    "emitReturnParameterDrops"
-    "emitSubjectWhenWithSubjectDomain"
-    "enumArmVariantCarriesPayload"
-    "fixedResultBranchRegion"
-    "partialMoveDescendsField"
-    "projectedEnumMatchPathMatchesDropTask"
-    "boundedIntrinsicDictionaryTypeId"
-    "emitAsyncFileScalarCall"
-    "usesReachableAsyncFileRuntime"
-    "usesReachableAsyncRuntime"
-    "emitBoundedDictionaryIndexAssignment"
-    "emitBoundedDictionaryPut"
-    "emitBoundedDictionaryTake"
-    "emitCancelTaskValue"
-    "emitCompletedFileRead"
-    "emitDeferredBoolTextRoot"
-    "emitWhilePathText"
-    "isImportedLibraryFunction"
-    "targetsImportedLibraryFunction"
-    "emitNativeTargetLoad"
-    "writeResolvedCallTarget"
-    "emitImportedLibraryGlobals"
-    "isNativePathStyleCall"
-    "emitNativePathStyleValue"
-    "emitAwaitTaskValue"
-    "emitDurationSleepTask"
-    "emitAsyncFunction"
-    "workerTryParallelResultType"
-    "emitExchange"
-)
-foreach ($requiredStatefulHelper in $requiredStatefulHelpers) {
-    if ($requiredStatefulHelper -cnotin $helperNames) {
-        throw "Stateful split helper '$requiredStatefulHelper' is missing from the pointer-ABI gate."
-    }
-}
+$helperTrailingParameters = Get-SplitStatefulParameters -RepoRoot $repoRoot
+$helperNames = @($helperTrailingParameters.Keys | Sort-Object -CaseSensitive)
+Assert-SplitStatefulInventory -HelperNames $helperNames
 
 $readonlyDeclarationPattern = [regex]::new(
     '(?m)^(?:public\s+)?([A-Za-z_][A-Za-z0-9_]*)\s+context: ref emitterContext\.EmitContext[^\r\n{]*\{')
@@ -202,7 +224,8 @@ $llvmHome = Join-Path $repoRoot '.tools/llvm-22.1.8'
 if (-not (Test-Path -LiteralPath (Join-Path $llvmHome 'bin/clang.exe') -PathType Leaf)) {
     throw 'LLVM emitter split ABI pinned clang tool is missing.'
 }
-& dotnet $compiler build @sources -o $output --keep-temps --llvm $llvmHome
+New-Item -ItemType Directory -Force $outputRoot | Out-Null
+& dotnet $Compiler build @sources -o $output --keep-temps --llvm $llvmHome
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 if (-not (Test-Path -LiteralPath $llvm -PathType Leaf)) {
     throw "Emitter split ABI LLVM was not produced: $llvm"
