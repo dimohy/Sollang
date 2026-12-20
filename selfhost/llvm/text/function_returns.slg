@@ -16,7 +16,7 @@ fixedArrayReturnNeedsPromotion valueIndex: Int, ownerIndex: Int, context: ref em
     # A binding that copied a parameter or field already owns heap storage.
     sourceIndex >= 0 and sourceIndex < (context.ir -> len)
         and context.ir[sourceIndex].kind == 17
-        and (context.ir[sourceIndex].operand0 -> bindingFixedStorageCopyTypeId(context)) >= 0
+        and (context.ir[sourceIndex].operand0 -> bindingFixedStorageCopyTypeId(context, state)) >= 0
         -> if { false -> return }
     sourceIndex >= 0 and sourceIndex < (context.ir -> len)
         and context.ir[sourceIndex].kind == 14
@@ -46,14 +46,14 @@ emitFixedArrayStorageCopy valueIndex: Int, ownerIndex: Int, typeId: Int, nameRoo
 # A borrowed parameter, or a field projection of one, still belongs to the
 # caller. Returning it as a fixed-storage struct needs a deep copy so the
 # caller and the result never release the same backing.
-borrowedFixedStructReturnNeedsCopy valueIndex: Int, functionIndex: Int, typeId: Int, context: ref emitterContext.EmitContext -> Bool {
+borrowedFixedStructReturnNeedsCopy valueIndex: Int, functionIndex: Int, typeId: Int, context: ref emitterContext.EmitContext, state: ref CoreEmitterState -> Bool {
     valueIndex >= 0 and valueIndex < (context.ir -> len)
         and functionIndex >= 0 and functionIndex < (context.ir -> len)
         and typeId >= 0 and typeId < (context.types -> len)
         -> unless { false -> return }
     context.ir[functionIndex].kind == 0 -> unless { false -> return }
     context.types[typeId].kind == 4 -> if { false -> return }
-    (typeId -> fixedStructCopyState(0, context)) == 1
+    (typeId -> fixedStructCopyState(0, context, state)) == 1
         -> unless { false -> return }
     context.ir[valueIndex].kind == 5 or (valueIndex -> namedStructFieldProjection(context))
         -> unless { false -> return }
@@ -71,7 +71,7 @@ borrowedFixedStructReturnNeedsCopy valueIndex: Int, functionIndex: Int, typeId: 
 }
 
 emitBorrowedFixedStructReturnCopy valueIndex: Int, functionIndex: Int, typeId: Int, nameRoot: Int, context: ref emitterContext.EmitContext, state: ref CoreEmitterState -> Bool uses Console, Process {
-    valueIndex -> borrowedFixedStructReturnNeedsCopy(functionIndex, typeId, context)
+    valueIndex -> borrowedFixedStructReturnNeedsCopy(functionIndex, typeId, context, state)
         -> unless { false -> return }
     "  %return_struct$(nameRoot)_source = freeze " -> print
     typeId -> writeSemanticTypeId(context, state)
@@ -250,7 +250,7 @@ emitFunctionReturn functionIndex: Int, expressionStart: Int, functionEnd: Int, e
                         -> if { dropIndex! => dropCandidateValueIndex! }
                 }
             false => dropCandidateTransferredToAggregate!
-            (dropCandidate.kind == 17 or dropCandidate.kind == 12 or dropCandidate.kind == 14 or dropCandidate.kind == 16 or dropCandidate.kind == 26 or dropCandidate.kind == 35) and dropCandidate.typeId >= 0 and ((dropCandidate.typeId -> semanticTypeOwns(context, state)) or (dropCandidate.typeId -> directCopyableFixedStructType(context)))
+            (dropCandidate.kind == 17 or dropCandidate.kind == 12 or dropCandidate.kind == 14 or dropCandidate.kind == 16 or dropCandidate.kind == 26 or dropCandidate.kind == 35) and dropCandidate.typeId >= 0 and ((dropCandidate.typeId -> semanticTypeOwns(context, state)) or (dropCandidate.typeId -> directCopyableFixedStructType(context, state)))
                 -> if {
                     dropIndex! => dropTransferValueIndex!
                     dropCandidate.kind == 17 -> if { dropCandidateValueIndex! => dropTransferValueIndex! }
@@ -298,7 +298,7 @@ emitFunctionReturn functionIndex: Int, expressionStart: Int, functionEnd: Int, e
             false => dropCandidateHasPartialMoves!
             true => dropCandidateIsRoot!
             dropIndex! => dropCandidateRoot!
-            dropCandidate.kind == 17 and dropCandidate.parent == function.operand0 and ((dropCandidate -> ownsType) or (dropCandidate.typeId >= 0 and ((dropCandidate.typeId -> semanticTypeOwns(context, state)) or (dropCandidate.typeId -> directCopyableFixedStructType(context)))))
+            dropCandidate.kind == 17 and dropCandidate.parent == function.operand0 and ((dropCandidate -> ownsType) or (dropCandidate.typeId >= 0 and ((dropCandidate.typeId -> semanticTypeOwns(context, state)) or (dropCandidate.typeId -> directCopyableFixedStructType(context, state)))))
                 -> if {
                     dropIndex! -> mutableBindingRoot(context, state) => dropCandidateRoot!
                     dropCandidateRoot! != dropIndex! -> if { false => dropCandidateIsRoot! }
@@ -316,7 +316,7 @@ emitFunctionReturn functionIndex: Int, expressionStart: Int, functionEnd: Int, e
                         returnedBindingRoot == dropCandidateRoot! -> if { true => dropCandidateReturned! }
                     }
                 }
-            dropCandidate.kind == 17 and ((dropCandidate -> ownsType) or (dropCandidate.typeId >= 0 and ((dropCandidate.typeId < (context.types -> len) and context.types[dropCandidate.typeId].kind == 4) or (dropCandidate.typeId -> semanticTypeOwns(context, state)) or (dropCandidate.typeId -> directCopyableFixedStructType(context)))))
+            dropCandidate.kind == 17 and ((dropCandidate -> ownsType) or (dropCandidate.typeId >= 0 and ((dropCandidate.typeId < (context.types -> len) and context.types[dropCandidate.typeId].kind == 4) or (dropCandidate.typeId -> semanticTypeOwns(context, state)) or (dropCandidate.typeId -> directCopyableFixedStructType(context, state)))))
                 -> if {
                     0 => dropMoveIndex!
                     dropMoveIndex! < (context.moves -> len) and not dropCandidateMoved!
@@ -629,7 +629,7 @@ emitFunctionReturn functionIndex: Int, expressionStart: Int, functionEnd: Int, e
                         regionIndex: function.operand0
                     } -> emitEnumDrop(context, state)
                 }
-            (dropCandidate.typeId -> directCopyableFixedStructType(context))
+            (dropCandidate.typeId -> directCopyableFixedStructType(context, state))
                 and not (dropCandidate.typeId -> semanticTypeOwns(context, state)) => dropCandidateCopiedFixedStorage
             dropCandidate.kind == 17 and dropCandidateInitialized! and dropCandidateIsRoot!
                 and dropCandidate.parent == function.operand0 and not dropCandidateMoved! and not dropCandidateReturned!

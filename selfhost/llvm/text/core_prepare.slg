@@ -517,12 +517,20 @@ prepareCoreEmitterStateWithRoots context: ref emitterContext.EmitContext, roots:
                 }
             functionCaptureCacheFunctionIndex! + 1 => functionCaptureCacheFunctionIndex!
         }
+    # Keep resolved row indices in declaration order for both member lookup
+    # and recursive fixed-storage copies. Only construction needs the tails.
+    [Int; ~] => firstFieldByOwner!
+    [Int; ~] => lastFieldByOwner!
+    [Int; ~] => nextFieldByIndex!
+    expressionTypeIds.synchronizeFieldIndex(context.types, context.fields, firstFieldByOwner!, lastFieldByOwner!, nextFieldByIndex!, true)
     # The indexes used by parallel emitters are constructed mutably once, then
     # copied into immutable snapshots before worker callbacks can capture them.
     functionEndCache! -> snapshotIntArray => frozenFunctionEnds
     nextMutableBinding! -> snapshotIntArray => frozenNextMutableBinding
     firstIrChildByParent! -> snapshotIntArray => frozenFirstIrChildByParent
     nextIrSiblingByNode! -> snapshotIntArray => frozenNextIrSiblingByNode
+    firstFieldByOwner! -> snapshotIntArray => frozenFirstFieldByOwner
+    nextFieldByIndex! -> snapshotIntArray => frozenNextFieldByIndex
     valuesHaveFunctionLocalDirectBindings! -> snapshotBoolArray => frozenValuesHaveFunctionLocalDirectBindings
     captureFunctionBySymbol! -> snapshotIntArray => frozenCaptureFunctionsBySymbol
     functionHasDeclaredEffectsBySymbol! -> snapshotBoolArray => frozenFunctionsHaveDeclaredEffectsBySymbol
@@ -620,6 +628,8 @@ prepareCoreEmitterStateWithRoots context: ref emitterContext.EmitContext, roots:
         frozenMutableBindingRoots: [Int; ~]
         frozenFirstIrChildByParent: frozenFirstIrChildByParent
         frozenNextIrSiblingByNode: frozenNextIrSiblingByNode
+        frozenFirstFieldByOwner: frozenFirstFieldByOwner
+        frozenNextFieldByIndex: frozenNextFieldByIndex
         frozenValuesHaveFunctionLocalDirectBindings: frozenValuesHaveFunctionLocalDirectBindings
         frozenReachableFunctions: frozenReachableFunctions
         frozenCaptureFunctionsBySymbol: frozenCaptureFunctionsBySymbol

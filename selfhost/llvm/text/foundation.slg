@@ -525,6 +525,8 @@ struct CoreEmitterState {
     frozenMutableBindingRoots: [Int; ~]
     frozenFirstIrChildByParent: [Int; ~]
     frozenNextIrSiblingByNode: [Int; ~]
+    frozenFirstFieldByOwner: [Int; ~]
+    frozenNextFieldByIndex: [Int; ~]
     frozenValuesHaveFunctionLocalDirectBindings: [Bool; ~]
     frozenReachableFunctions: [Bool; ~]
     frozenCaptureFunctionsBySymbol: [Int; ~]
@@ -2561,19 +2563,21 @@ interpolationMemberFieldIndex nodeIndex: Int, nodes: ref [interpolation.Interpol
     -1
 }
 
-canonicalMemberFieldIndex ownerTypeId: Int, sourceModule: Int, memberTokenIndex: Int, context: ref emitterContext.EmitContext -> Int {
+canonicalMemberFieldIndex ownerTypeId: Int, sourceModule: Int, memberTokenIndex: Int, context: ref emitterContext.EmitContext, state: ref CoreEmitterState -> Int {
+    ownerTypeId < 0 or ownerTypeId >= (state.frozenFirstFieldByOwner -> len)
+        -> if { -1 -> return }
     context.ranges[sourceModule] => memberRange
     context.tokens[memberRange.tokenStart + memberTokenIndex] => memberName
     -1 => fieldIndex!
-    0 => fieldSearch!
-    fieldSearch! < (context.fields -> len) -> while {
+    state.frozenFirstFieldByOwner[ownerTypeId] => fieldSearch!
+    fieldSearch! >= 0 -> while {
         context.fields[fieldSearch!] => field
-        field.status == 0 and field.ownerType == ownerTypeId and (context.types[ownerTypeId] -> typeIds.isBuiltinStruct)
+        context.types[ownerTypeId] -> typeIds.isBuiltinStruct
             -> if {
                 context.sources[sourceModule] -> slice(memberName.span.start, memberName.span.length) -> typeIds.builtinStructFieldOrdinal => ordinal
                 ordinal == field.ordinal -> if { fieldSearch! => fieldIndex! }
             }
-        field.status == 0 and field.ownerType == ownerTypeId and field.sourceModule >= 0 and (field.fieldSymbol >= 0 or field.labelToken >= 0)
+        field.sourceModule >= 0 and (field.fieldSymbol >= 0 or field.labelToken >= 0)
             -> if {
                 context.ranges[field.sourceModule] => fieldRange
                 field.labelToken => fieldNameToken!
@@ -2594,21 +2598,23 @@ canonicalMemberFieldIndex ownerTypeId: Int, sourceModule: Int, memberTokenIndex:
                     }
                 equal! -> if { fieldSearch! => fieldIndex! }
             }
-        fieldSearch! + 1 => fieldSearch!
+        state.frozenNextFieldByIndex[fieldSearch!] => fieldSearch!
     }
     fieldIndex!
 }
 
-canonicalMemberFieldOrdinalIndex ownerTypeId: Int, ordinal: Int, context: ref emitterContext.EmitContext -> Int {
+canonicalMemberFieldOrdinalIndex ownerTypeId: Int, ordinal: Int, context: ref emitterContext.EmitContext, state: ref CoreEmitterState -> Int {
+    ownerTypeId < 0 or ownerTypeId >= (state.frozenFirstFieldByOwner -> len)
+        -> if { -1 -> return }
     -1 => fieldIndex!
-    0 => fieldSearch!
-    fieldSearch! < (context.fields -> len) -> while {
+    state.frozenFirstFieldByOwner[ownerTypeId] => fieldSearch!
+    fieldSearch! >= 0 -> while {
         context.fields[fieldSearch!] => field
-        field.status == 0 and field.ownerType == ownerTypeId and field.ordinal == ordinal
+        field.ordinal == ordinal
             -> if {
                 fieldSearch! => fieldIndex!
             }
-        fieldSearch! + 1 => fieldSearch!
+        state.frozenNextFieldByIndex[fieldSearch!] => fieldSearch!
     }
     fieldIndex!
 }
@@ -2656,10 +2662,10 @@ canonicalMemberValueTypeId nodeIndex: Int, context: ref emitterContext.EmitConte
                                             context.types[ownerTypeId!].first => ownerTypeId!
                                         }
                                     -1 => fieldIndex!
-                                    ownerTypeId! -> canonicalMemberFieldIndex(node.sourceModule, memberTokenIndex!, context) => fieldIndex!
+                                    ownerTypeId! -> canonicalMemberFieldIndex(node.sourceModule, memberTokenIndex!, context, state) => fieldIndex!
                                     fieldIndex! < 0 and memberOrdinal! == memberCount! - 1
                                         -> if {
-                                            ownerTypeId! -> canonicalMemberFieldOrdinalIndex(node.symbol, context) => fieldIndex!
+                                            ownerTypeId! -> canonicalMemberFieldOrdinalIndex(node.symbol, context, state) => fieldIndex!
                                         }
                                     fieldIndex! >= 0 -> if {
                                         context.fields[fieldIndex!].fieldType => ownerTypeId!
@@ -3351,7 +3357,7 @@ emitInterpolationOperation labelIndex: Int, nodeIndex: Int, nodes: ref [interpol
             payloadIr: -1, payloadInterpolation: payloadInterpolation!,
             labelIndex: labelIndex, sourceModule: sourceModule, ownerIndex: ownerIndex,
             beforeIndex: beforeIndex,
-            copyBorrowedFixed: borrowedPayload! and (constructor.expectedTypeId -> fixedStructCopyState(0, context)) == 1
+            copyBorrowedFixed: borrowedPayload! and (constructor.expectedTypeId -> fixedStructCopyState(0, context, state)) == 1
         } -> emitEnumStorage(nodes, context, state)
         constructor.argumentNode >= 0 -> if {
             constructor.argumentNode -> emitInterpolationEnumTransferMark(sourceModule, ownerIndex, beforeIndex, context, state)

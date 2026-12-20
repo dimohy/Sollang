@@ -781,7 +781,7 @@ owningBindingSourceParameterSymbol bindingIndex: Int, functionIndex: Int, contex
         -> if {
             context.ir[bindingIndex] => binding
             binding.kind == 17 and binding.operand0 >= 0
-                and not (binding.typeId >= 0 and (binding.typeId -> directCopyableFixedStructType(context)))
+                and not (binding.typeId >= 0 and (binding.typeId -> directCopyableFixedStructType(context, state)))
                 -> if {
                     context.ir[binding.operand0] => directBindingSource
                     context -> parameterIndexForFunction(functionIndex, directBindingSource.symbol)
@@ -864,7 +864,7 @@ writeCleanupValueName valueIndex: Int, parameterIndex: Int, functionIndex: Int, 
         context -> writeParameterReference(functionIndex, context.ir[parameterIndex].symbol) => parameterWritten
     } else {
         valueIndex -> aggregateValueIndex(context, state) => producer
-        producer -> bindingFixedStorageCopyTypeId(context) => bindingCopyType
+        producer -> bindingFixedStorageCopyTypeId(context, state) => bindingCopyType
         bindingCopyType >= 0 -> if { "%v$(producer -> valueNameId(state))_binding_copy" -> print } else { "%v$(producer -> valueNameId(state))" -> print }
     }
 }
@@ -1420,14 +1420,14 @@ aggregateFieldCopiesFixedStorage aggregateIndex: Int, valueIndex: Int, fieldOrdi
         -> if {
             context.types[ownerTypeId!].first => targetTypeId!
         } else {
-            ownerTypeId! -> canonicalMemberFieldOrdinalIndex(fieldOrdinal, context) => fieldIndex
+            ownerTypeId! -> canonicalMemberFieldOrdinalIndex(fieldOrdinal, context, state) => fieldIndex
             fieldIndex >= 0 -> unless { false -> return }
             context.fields[fieldIndex].fieldType => targetTypeId!
         }
     targetTypeId! => targetTypeId
     targetTypeId >= 0 and targetTypeId < (context.types -> len)
         -> unless { false -> return }
-    targetTypeId -> directCopyableFixedStructType(context)
+    targetTypeId -> directCopyableFixedStructType(context, state)
         -> if { true -> return }
     context.types[targetTypeId] => targetType
     targetType.kind == 4 and targetType.first >= 0
@@ -1817,7 +1817,7 @@ singleFixedFieldTemporaryValue valueIndex: Int, context: ref emitterContext.Emit
     fieldCount! == 1 and matchingField!
 }
 promotedFixedArrayCall valueIndex: Int, context: ref emitterContext.EmitContext, state: ref CoreEmitterState -> Int {
-    valueIndex -> bindingFixedStorageCopyTypeId(context) => bindingCopyType
+    valueIndex -> bindingFixedStorageCopyTypeId(context, state) => bindingCopyType
     bindingCopyType >= 0 and context.types[bindingCopyType].kind == 4
         -> if { valueIndex -> return }
     -1 => result!
@@ -1869,7 +1869,7 @@ fixedBranchTransferredBacking valueIndex: Int, regionIndex: Int, context: ref em
 emitPromotedFixedBackingDrop callIndex: Int, edgeIndex: Int, context: ref emitterContext.EmitContext, state: ref CoreEmitterState -> Unit uses Console {
     # A direct literal owns its physical allocation; a copy or returned value
     # owns the backing carried by its descriptor instead.
-    context.ir[callIndex].kind == 14 and (callIndex -> bindingFixedStorageCopyTypeId(context)) < 0
+    context.ir[callIndex].kind == 14 and (callIndex -> bindingFixedStorageCopyTypeId(context, state)) < 0
         -> if {
             "  call void @sollang_free(ptr " -> print
             ArrayStorageIdentity { resultDomain: 0, resultIndex: callIndex, labelIndex: -1 } -> writeArrayHeapIdentity(state)
@@ -1877,7 +1877,7 @@ emitPromotedFixedBackingDrop callIndex: Int, edgeIndex: Int, context: ref emitte
             return
         }
     "  %fixedbacking$(edgeIndex)_$(callIndex) = extractvalue %sollang.int_slice " -> print
-    (callIndex -> bindingFixedStorageCopyTypeId(context)) >= 0
+    (callIndex -> bindingFixedStorageCopyTypeId(context, state)) >= 0
         -> if { "%v$(callIndex -> valueNameId(state))_binding_copy" -> print } else { "%v$(callIndex -> valueNameId(state))" -> print }
     ", 0" -> println
     "  call void @sollang_free(ptr %fixedbacking$(edgeIndex)_$(callIndex))" -> println
@@ -1886,7 +1886,7 @@ emitPromotedFixedBackingDrop callIndex: Int, edgeIndex: Int, context: ref emitte
 # Classify nested struct fields independently of their nominal owning bit.
 # 0 needs no backing copy, 1 contains copyable fixed storage, -1 is affine
 # or unsupported. Value layouts are acyclic; the arena bound rejects cycles.
-fixedStructCopyState typeId: Int, depth: Int, context: ref emitterContext.EmitContext -> Int {
+fixedStructCopyState typeId: Int, depth: Int, context: ref emitterContext.EmitContext, state: ref CoreEmitterState -> Int {
     typeId < 0 or typeId >= (context.types -> len) or depth >= (context.types -> len)
         -> if { -1 -> return }
     context.types[typeId] => owner
@@ -1913,30 +1913,30 @@ fixedStructCopyState typeId: Int, depth: Int, context: ref emitterContext.EmitCo
                 }
             context.typeTraits[typeId] / 4 % 2 == 1 -> if { -1 -> return }
             0 => result!
-            0 => fieldIndex!
-            fieldIndex! < (context.fields -> len) and result! >= 0
+            state.frozenFirstFieldByOwner[typeId] => fieldIndex!
+            fieldIndex! >= 0 and result! >= 0
                 -> while {
                     context.fields[fieldIndex!] => field
-                    field.status == 0 and field.ownerType == typeId and field.fieldType >= 0
+                    field.fieldType >= 0
                         -> if {
-                            field.fieldType -> fixedStructCopyState(depth + 1, context) => fieldState
+                            field.fieldType -> fixedStructCopyState(depth + 1, context, state) => fieldState
                             fieldState < 0 -> if { -1 => result! } else {
                                 fieldState == 1 -> if { 1 => result! }
                             }
                         }
-                    fieldIndex! + 1 => fieldIndex!
+                    state.frozenNextFieldByIndex[fieldIndex!] => fieldIndex!
                 }
             result! -> return
         }
     context.typeTraits[typeId] % 2 == 1 -> if { -1 } else { 0 }
 }
 
-directCopyableFixedStructType typeId: Int, context: ref emitterContext.EmitContext -> Bool {
+directCopyableFixedStructType typeId: Int, context: ref emitterContext.EmitContext, state: ref CoreEmitterState -> Bool {
     typeId >= 0 and typeId < (context.types -> len)
         -> unless { false -> return }
     context.types[typeId] => owner
     ((owner.kind == 1 and (owner.origin == 0 or owner.origin == 2)) or owner.kind == 10)
-        and (typeId -> fixedStructCopyState(0, context)) == 1
+        and (typeId -> fixedStructCopyState(0, context, state)) == 1
 }
 
 # Fixed arrays and aggregate fields share one backing-copy implementation.
@@ -1961,11 +1961,11 @@ emitCopyableFixedStorageValue prefix: Text, sourceName: Text, typeId: Int, owner
 
 emitCopyableFixedStructValue prefix: Text, sourceName: Text, typeId: Int, ownerIndex: Int, context: ref emitterContext.EmitContext, state: ref CoreEmitterState -> Unit uses Console {
     -1 => previousCopiedField!
-    0 => fieldIndex!
-    fieldIndex! < (context.fields -> len) -> while {
+    state.frozenFirstFieldByOwner[typeId] => fieldIndex!
+    fieldIndex! >= 0 -> while {
         context.fields[fieldIndex!] => field
-        field.status == 0 and field.ownerType == typeId and field.fieldType >= 0
-            and (field.fieldType -> fixedStructCopyState(0, context)) == 1
+        field.fieldType >= 0
+            and (field.fieldType -> fixedStructCopyState(0, context, state)) == 1
             -> if {
                 "  $(prefix)_copy_field$(field.ordinal) = extractvalue " -> print
                 typeId -> writeSemanticTypeId(context, state)
@@ -1994,7 +1994,7 @@ emitCopyableFixedStructValue prefix: Text, sourceName: Text, typeId: Int, ownerI
                 }
                 field.ordinal => previousCopiedField!
             }
-        fieldIndex! + 1 => fieldIndex!
+        state.frozenNextFieldByIndex[fieldIndex!] => fieldIndex!
     }
     "  $(prefix) = freeze " -> print
     typeId -> writeSemanticTypeId(context, state)
@@ -2373,11 +2373,13 @@ emitDropGlue request: DropGlueRequest, edgeNodeIndex: Int, context: ref emitterC
                                 # A partial move also requires descending into live fixed
                                 # fields of nominal structs, including nested siblings.
                                 not dropTaskMoved! and (dropTaskIsProduct or dropTask.hasPartialMoves)
-                                    and (dropTask.typeId -> directCopyableFixedStructType(context))
+                                    and (dropTask.typeId -> directCopyableFixedStructType(context, state))
                                     -> if {
-                                        context.fields -> each field {
-                                            field.status == 0 and field.ownerType == dropTask.typeId
-                                                and (field.fieldType -> fixedStructCopyState(0, context)) == 1
+                                        state.frozenFirstFieldByOwner[dropTask.typeId] => copiedDropField!
+                                        copiedDropField! >= 0 -> while {
+                                            context.fields[copiedDropField!] => field
+                                            state.frozenNextFieldByIndex[copiedDropField!] => copiedDropField!
+                                            (field.fieldType -> fixedStructCopyState(0, context, state)) == 1
                                                 -> if {
                                                     context.types[field.fieldType] => fieldType
                                                     dropTasks! -> len => dropFieldPath
@@ -2408,7 +2410,7 @@ emitDropGlue request: DropGlueRequest, edgeNodeIndex: Int, context: ref emitterC
                                 not dropTaskMoved! and dropTask.hasPartialMoves
                                     and (dropTask.typeId -> hasCanonicalDropFields(context))
                                     and (dropTask.typeId -> partialMoveDescendsField(context, state))
-                                    and not (dropTask.typeId -> directCopyableFixedStructType(context))
+                                    and not (dropTask.typeId -> directCopyableFixedStructType(context, state))
                                     -> if {
                                         context.fields -> each field {
                                             field.status == 0 and field.ownerType == dropTask.typeId
@@ -4141,7 +4143,8 @@ memberNodeIntegerWidth node: typedIr.TypedIrNode, context: ref emitterContext.Em
                                 -> canonicalMemberFieldIndex(
                             node.sourceModule,
                             canonicalWidthTokenIndex!,
-                            context)
+                            context,
+                            state)
                                 => canonicalWidthFieldIndex
                             canonicalWidthFieldIndex >= 0 -> if {
                                 context.fields[canonicalWidthFieldIndex].fieldType

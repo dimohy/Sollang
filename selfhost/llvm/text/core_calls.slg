@@ -3935,7 +3935,7 @@ emitArgumentsIntrinsic nodeIndex: Int, context: ref emitterContext.EmitContext, 
 
 # Binding copies follow the source place and canonical destination type. Reads
 # that are not the direct RHS of a binding retain their borrowed representation.
-bindingFixedStorageCopyTypeId valueIndex: Int, context: ref emitterContext.EmitContext -> Int {
+bindingFixedStorageCopyTypeId valueIndex: Int, context: ref emitterContext.EmitContext, state: ref CoreEmitterState -> Int {
     valueIndex >= 0 and valueIndex < (context.ir -> len)
         -> unless { -1 -> return }
     context.ir[valueIndex] => value
@@ -3945,7 +3945,7 @@ bindingFixedStorageCopyTypeId valueIndex: Int, context: ref emitterContext.EmitC
         -> unless { -1 -> return }
     context.ir[value.parent] => binding
     binding.kind == 17 and binding.operand0 == valueIndex
-        and (binding.typeId -> fixedStructCopyState(0, context)) == 1
+        and (binding.typeId -> fixedStructCopyState(0, context, state)) == 1
         -> if { binding.typeId } else { -1 }
 }
 
@@ -3992,7 +3992,7 @@ writeValue nodeIndex: Int, ownerIndex: Int, context: ref emitterContext.EmitCont
             return
         }
     }
-    (nodeIndex -> bindingFixedStorageCopyTypeId(context)) >= 0
+    (nodeIndex -> bindingFixedStorageCopyTypeId(context, state)) >= 0
         -> if {
             "%v$(nodeIndex -> valueNameId(state))_binding_copy" -> print -> return
         }
@@ -5151,7 +5151,7 @@ ownedValueSourceIndex valueIndex: Int, context: ref emitterContext.EmitContext, 
         false => searching!
         context.ir[resolved!] => candidate
         -1 => next!
-        (resolved! -> bindingFixedStorageCopyTypeId(context)) >= 0 => copiedBindingSource
+        (resolved! -> bindingFixedStorageCopyTypeId(context, state)) >= 0 => copiedBindingSource
         copiedBindingSource -> if { candidate.parent => next! }
         candidate.kind == 36 and candidate.operand0 >= 0
             -> if {
@@ -5160,14 +5160,14 @@ ownedValueSourceIndex valueIndex: Int, context: ref emitterContext.EmitContext, 
         not copiedBindingSource and candidate.kind == 5 and candidate.operand0 >= 0 and context.ir[candidate.operand0].kind == 17 and context.ir[candidate.operand0].operand0 >= 0
             -> if {
                 (candidate.operand0 -> fixedResultPropagationBinding(context, state))
-                    or (context.ir[candidate.operand0].operand0 -> bindingFixedStorageCopyTypeId(context)) >= 0
+                    or (context.ir[candidate.operand0].operand0 -> bindingFixedStorageCopyTypeId(context, state)) >= 0
                     -> if { candidate.operand0 => next! } else {
                         context.ir[candidate.operand0].operand0 => next!
                     }
             }
         candidate.kind == 17 and candidate.operand0 >= 0
             and not (resolved! -> fixedResultPropagationBinding(context, state))
-            and (candidate.operand0 -> bindingFixedStorageCopyTypeId(context)) < 0
+            and (candidate.operand0 -> bindingFixedStorageCopyTypeId(context, state)) < 0
             -> if {
                 candidate.operand0 => next!
             }
