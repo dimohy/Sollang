@@ -15,6 +15,31 @@ public struct TypeFieldContext {
 
 public enum TypeFieldError { InvalidInput, AmbiguousName }
 
+# Only the current recursion path is active. Siblings can revisit a type.
+struct ActiveTypeWord {
+    flags: BitSet<64>
+}
+
+activeTypePath typeCount: Int -> [ActiveTypeWord; ~] {
+    typeCount % 64 == 0 -> if { 0 } else { 1 } => partial
+    typeCount / 64 + partial => count
+    [ActiveTypeWord; ~] => path!
+    path! -> reserve(count)
+    0..<count -> each { path! -> push(ActiveTypeWord { flags: BitSet<64>() }) }
+    path!
+}
+
+typeIsActive path: ref [ActiveTypeWord; ~], typeId: Int -> Bool {
+    path[typeId / 64].flags -> contains(typeId % 64)
+}
+
+setTypeActive path: mut [ActiveTypeWord; ~], typeId: Int, active: Bool -> Unit {
+    typeId / 64 => index
+    path[index].flags => flags!
+    active -> if { flags! -> set(typeId % 64) } else { flags! -> clear(typeId % 64) }
+    ActiveTypeWord { flags: flags! } => path[index]
+}
+
 typeTokenText context: ref TypeFieldContext, package: ref analysis.PackageAnalysis, sourceModule: Int, tokenIndex: Int -> Text {
     package.tokens[package.ranges[sourceModule].tokenStart + tokenIndex].span => span
     package.sources[sourceModule] -> slice(span.start, span.length)

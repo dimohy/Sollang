@@ -34,7 +34,7 @@ appendResolvedBuiltinName symbol: Int, bytes: mut [UInt8; ~] -> Result<Unit, Typ
     Result<Unit, TypeUniverseCaptureError>.Ok
 }
 
-appendResolvedTypeNameCore context: mut TypeFieldContext, package: ref analysis.PackageAnalysis, semantic: ref typeIds.SemanticTypeSet, typeId: Int, visiting: mut [Bool; ~], bytes: mut [UInt8; ~], signatureIds: ref [Int; ~] -> Result<Unit, TypeUniverseCaptureError> {
+appendResolvedTypeNameCore context: mut TypeFieldContext, package: ref analysis.PackageAnalysis, semantic: ref typeIds.SemanticTypeSet, typeId: Int, visiting: mut [ActiveTypeWord; ~], bytes: mut [UInt8; ~], signatureIds: ref [Int; ~] -> Result<Unit, TypeUniverseCaptureError> {
     semantic.types[typeId] => type
     type.kind == 1 and type.origin == 3 -> if {
         (signatureIds -> len) != (semantic.types -> len)
@@ -161,15 +161,15 @@ appendResolvedTypeNameCore context: mut TypeFieldContext, package: ref analysis.
     Result<Unit, TypeUniverseCaptureError>.Err(TypeUniverseCaptureError.InvalidType)
 }
 
-appendResolvedTypeName context: mut TypeFieldContext, package: ref analysis.PackageAnalysis, semantic: ref typeIds.SemanticTypeSet, typeId: Int, visiting: mut [Bool; ~], bytes: mut [UInt8; ~], signatureIds: ref [Int; ~] -> Result<Unit, TypeUniverseCaptureError> {
+appendResolvedTypeName context: mut TypeFieldContext, package: ref analysis.PackageAnalysis, semantic: ref typeIds.SemanticTypeSet, typeId: Int, visiting: mut [ActiveTypeWord; ~], bytes: mut [UInt8; ~], signatureIds: ref [Int; ~] -> Result<Unit, TypeUniverseCaptureError> {
     typeId < 0 or typeId >= (semantic.types -> len)
         -> if { Result<Unit, TypeUniverseCaptureError>.Err(TypeUniverseCaptureError.InvalidType) -> return }
-    visiting[typeId] or semantic.types[typeId].status != 0
+    (visiting -> typeIsActive(typeId)) or semantic.types[typeId].status != 0
         or (semantic.types[typeId].containsParameter and ((signatureIds -> len) != (semantic.types -> len) or signatureIds[typeId] < 0))
         -> if { Result<Unit, TypeUniverseCaptureError>.Err(TypeUniverseCaptureError.InvalidType) -> return }
-    true => visiting[typeId]
+    visiting -> setTypeActive(typeId, true)
     context -> appendResolvedTypeNameCore(package, semantic, typeId, visiting, bytes, signatureIds) => result
-    false => visiting[typeId]
+    visiting -> setTypeActive(typeId, false)
     result
 }
 
@@ -180,8 +180,7 @@ public resolvedTypeNameField context: mut TypeFieldContext, package: ref analysi
 
 # A nonempty signature map grants abstract-name projection only to selected identities.
 public resolvedMetadataSignatureNameField context: mut TypeFieldContext, package: ref analysis.PackageAnalysis, semantic: ref typeIds.SemanticTypeSet, typeId: Int, signatureIds: ref [Int; ~] -> Result<Field, TypeUniverseCaptureError> {
-    [Bool; ~] => visiting!
-    semantic.types -> each _ { visiting! -> push(false) }
+    Int(semantic.types -> len) -> activeTypePath => visiting!
     [UInt8; ~] => bytes!
     context -> appendResolvedTypeName(package, semantic, typeId, visiting!, bytes!, signatureIds) -> when {
         Err(error) { Result<Field, TypeUniverseCaptureError>.Err(error) -> return }
