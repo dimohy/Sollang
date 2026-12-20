@@ -1,13 +1,26 @@
 [CmdletBinding()]
 param(
     [string]$RepositoryRoot = (Split-Path -Parent $PSScriptRoot),
+    [string]$CompilerAssembly = '',
+    [string]$ExpectedCompilerSha256 = '',
+    [string]$OutputDirectory = '',
     [switch]$ValidateFixturesOnly
 )
 
 $ErrorActionPreference = 'Stop'
 $repo = [IO.Path]::GetFullPath($RepositoryRoot)
 $verifierPath = [IO.Path]::GetFullPath($PSCommandPath)
-$compiler = Join-Path $repo 'src/Sollang.Compiler/bin/Release/net11.0/Sollang.Compiler.dll'
+$compiler = if ($CompilerAssembly) {
+    [IO.Path]::GetFullPath($CompilerAssembly)
+} else {
+    Join-Path $repo 'src/Sollang.Compiler/bin/Release/net11.0/Sollang.Compiler.dll'
+}
+if ($CompilerAssembly -or $ExpectedCompilerSha256) {
+    if ($ExpectedCompilerSha256 -notmatch '^[0-9A-Fa-f]{64}$' -or
+        (Get-FileHash -LiteralPath $compiler -Algorithm SHA256).Hash -ne $ExpectedCompilerSha256) {
+        throw 'The selected managed compiler must match ExpectedCompilerSha256.'
+    }
+}
 $llvm = Join-Path $repo '.tools/llvm-22.1.8'
 $contractPath = Join-Path $repo 'scripts/contracts/general-algorithms.json'
 $contract = Get-Content -LiteralPath $contractPath -Raw | ConvertFrom-Json
@@ -49,6 +62,31 @@ $requiredPendingProbes = @(
     'scripts/probes/general-algorithms/partition-point-noncopyable.slg',
     'scripts/probes/general-algorithms/partition-point-fixed-readonly-lifetime.slg'
 )
+function Get-OrderingBody {
+    param(
+        [Parameter(Mandatory)][string]$Ir,
+        [string[]]$Methods = @()
+    )
+    # Generic instances use the UTF-8 bytes of the fully qualified name.
+    # Inspect definitions only. Debug strings, calls and user comparators
+    # cannot stand in for a library-owned body.
+    $utf8 = [Text.UTF8Encoding]::new($false, $true)
+    $pattern = '(?ms)^define\b[^\r\n]*?@(sollang_fn_\$([A-F0-9]+))\([^\r\n]*\{.*?^\}'
+    $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    foreach ($definition in [regex]::Matches($Ir, $pattern)) {
+        $name = $utf8.GetString([Convert]::FromHexString($definition.Groups[2].Value))
+        if ($name -cnotmatch '^std\.algorithm\.Ordering\.([A-Za-z0-9_]+)\$') { continue }
+        $method = $Matches[1]
+        if ($Methods.Count -and $method -cnotin $Methods) { continue }
+        if (-not $seen.Add($name)) { throw "duplicate algorithm definition: $name" }
+        if ($definition.Value -match '\bcall\b[^\r\n]*@(?:sollang_(?:alloc|realloc)|memcpy|memmove|llvm\.mem(?:cpy|move)(?:\.[a-zA-Z0-9_]+)*)\(') {
+            throw "algorithm body allocates or bulk-copies storage: $name"
+        }
+        [pscustomobject]@{ Symbol = $definition.Groups[1].Value; Method = $method }
+    }
+    if ($seen.Count -eq 0) { throw "no inspectable algorithm body ($($Methods -join ', '))" }
+}
+
 function Assert-ExactSet([object[]]$Actual, [string[]]$Expected, [string]$Name) {
     $values = @($Actual | ForEach-Object { [string]$_ })
     if ($values.Count -ne $Expected.Count -or
@@ -244,7 +282,12 @@ if ($ValidateFixturesOnly) {
     return
 }
 
-$output = Join-Path $repo ('artifacts/scratch/general-algorithms/' + [guid]::NewGuid().ToString('N'))
+$output = if ([string]::IsNullOrWhiteSpace($OutputDirectory)) {
+    Join-Path $repo ('artifacts/scratch/general-algorithms/' + [guid]::NewGuid().ToString('N'))
+} else {
+    [IO.Path]::GetFullPath($OutputDirectory)
+}
+if (Test-Path -LiteralPath $output) { throw "Expected a fresh output directory: $output" }
 New-Item -ItemType Directory -Path $output -Force | Out-Null
 $compilerHash = (Get-FileHash -LiteralPath $compiler -Algorithm SHA256).Hash
 $moduleHash = (Get-FileHash -LiteralPath (Join-Path $repo $contract.module) -Algorithm SHA256).Hash
@@ -266,7 +309,6 @@ $probeAuthority = @{
 }
 Assert-ExactSet @($contract.managedProbes | ForEach-Object id) @($probeAuthority.Keys) 'managed probes'
 foreach ($probe in $contract.managedProbes) {
-    $algorithmBodyAudit = $null
     if (-not $probeAuthority.ContainsKey($probe.id) -or
         $probe.source -cne $probeAuthority[$probe.id].source -or
         $probe.stdout -cne $probeAuthority[$probe.id].stdout) {
@@ -290,7 +332,7 @@ $sequenceContractJson = Get-Content -LiteralPath $sequenceContractPath -Raw
 if (-not ($sequenceContractJson | Test-Json -SchemaFile $sequenceSchemaPath)) {
     throw 'sequence iterator-transform contract failed its current schema'
 }
-$sequenceOutput = (& $sequenceVerifierPath -RepositoryRoot $repo 6>&1 2>&1) -join "`n"
+$sequenceOutput = (& $sequenceVerifierPath -RepositoryRoot $repo -CompilerAssembly $compiler -ExpectedCompilerSha256 $compilerHash -OutputDirectory (Join-Path $output "sequence") 6>&1 2>&1) -join "`n"
 if ($LASTEXITCODE -ne 0) { throw "sequence iterator-transform focused verifier failed: $sequenceOutput" }
 $sequenceResultMatch = [regex]::Match($sequenceOutput, '(?m)^\[sequence iterator transforms\] result=(.+)$')
 if (-not $sequenceResultMatch.Success) { throw 'sequence iterator-transform verifier emitted no result path' }
@@ -342,7 +384,7 @@ $formatSources = @(
     (Join-Path $repo 'scripts/probes/general-algorithms/partition-point-noncopyable.slg'),
     (Join-Path $repo 'scripts/probes/general-algorithms/partition-point-fixed-readonly-lifetime.slg')
 )
-& (Join-Path $repo 'scripts/format-authoritative-slg.ps1') -Check -Source $formatSources
+& (Join-Path $repo 'scripts/format-authoritative-slg.ps1') -Check -Compiler $compiler -Source $formatSources
 if ($LASTEXITCODE -ne 0) { throw 'general algorithms authoritative format check failed' }
 $results = @($sequenceAggregateResult)
 foreach ($fixture in $contract.fixtures) {
@@ -353,7 +395,7 @@ foreach ($fixture in $contract.fixtures) {
     $actual = (& dotnet $compiler run $sourcePath --llvm $llvm -o $executable --keep-temps 2>&1) -join "`n"
     if ($LASTEXITCODE -ne 0) { throw "$fixture failed: $actual" }
     if ($actual.Replace("`r`n", "`n").TrimEnd() -cne $expected) { throw "$fixture output mismatch or warning: $actual" }
-    $irPath = [IO.Path]::ChangeExtension($executable, '.ll')
+    $irPath = "$executable.ll"
     $assemblyOutput = (& (Join-Path $llvm 'bin/llvm-as.exe') $irPath -o ([IO.Path]::ChangeExtension($executable, '.bc')) 2>&1) -join "`n"
     if ($LASTEXITCODE -ne 0 -or -not [string]::IsNullOrWhiteSpace($assemblyOutput)) {
         throw "$fixture LLVM assembly failed or produced diagnostics: $assemblyOutput"
@@ -385,7 +427,7 @@ impl AlgorithmAuditBorrow {
     clamp<T, C>: self, value: T, lower: T, upper: T, comparison: C -> Result<T, algorithm.Error> where C: algorithm.Comparison, C.Item == T {
         Result<T, algorithm.Error>.Ok(value)
     }
-    first<T, C>: self, values: [T; ~], needle: T, comparison: C -> algorithm.SearchResult where C: algorithm.Comparison, C.Item == T {
+    first<T, C>: self, values: [T], needle: T, comparison: C -> algorithm.SearchResult where C: algorithm.Comparison, C.Item == T {
         false => found!
         values -> len > 0 -> if {
             comparison -> algorithm.Comparison.compare(values[0], needle) == 0 => found!
@@ -403,7 +445,7 @@ main {
     $baselineLog = (& dotnet $compiler build $baselineSource --llvm $llvm -o $baselineExecutable --keep-temps 2>&1) -join "`n"
     if ($LASTEXITCODE -ne 0 -or $baselineLog -match '(?m)^(?:warning|note) ') { throw "$fixture baseline failed: $baselineLog" }
     $ir = Get-Content -LiteralPath $irPath -Raw
-    $baselineIr = Get-Content -LiteralPath ([IO.Path]::ChangeExtension($baselineExecutable, '.ll')) -Raw
+    $baselineIr = Get-Content -LiteralPath ("$baselineExecutable.ll") -Raw
     $siteCounts = @{}
     foreach ($name in @('sollang_alloc', 'memcpy', 'memmove')) {
         $pattern = '(?m)^\s*.*\bcall\b[^\r\n]*@' + $name + '\('
@@ -412,14 +454,8 @@ main {
         if ($count -ne $baselineCount) { throw "$fixture added $name sites: active=$count baseline=$baselineCount" }
         $siteCounts[$name] = @{ active = $count; baseline = $baselineCount; delta = 0 }
     }
-    $algorithmBodies = [regex]::Matches($ir, '(?ms)^define[^\r\n]*@(sollang_fn_std_algorithm_(?!Comparison_)[A-Za-z0-9_]+)[^\r\n]*\{.*?^\}')
-    if ($algorithmBodies.Count -eq 0) { throw "$fixture emitted no independently inspectable algorithm helper bodies" }
-    $helperNames = @($algorithmBodies | ForEach-Object { $_.Groups[1].Value })
-    foreach ($body in $algorithmBodies) {
-        if ($body.Value -match '\bcall\b[^\r\n]*@(sollang_alloc|memcpy|memmove)\(') {
-            throw "$fixture algorithm body allocates or bulk-copies storage"
-        }
-    }
+    $algorithmBodies = @(Get-OrderingBody -Ir $ir)
+    $helperNames = @($algorithmBodies | ForEach-Object Symbol)
     $results += [ordered]@{
         fixture = $fixture
         status = 'passed'
@@ -448,7 +484,7 @@ foreach ($fixture in $contract.negativeFixtures) {
     $probeHashes[$diagnosticPath] = (Get-FileHash -LiteralPath $diagnosticPath -Algorithm SHA256).Hash
     $diagnostic = (Get-Content -LiteralPath $diagnosticPath -Raw).Trim()
     $negativeExecutable = Join-Path $output "$fixture.exe"
-    $negativeLlvm = [IO.Path]::ChangeExtension($negativeExecutable, '.ll')
+    $negativeLlvm = "$negativeExecutable.ll"
     $negativeBitcode = [IO.Path]::ChangeExtension($negativeExecutable, '.bc')
     $actual = (& dotnet $compiler build $sourcePath --llvm $llvm -o $negativeExecutable 2>&1) -join "`n"
     $actualLines = @($actual.Replace("`r`n", "`n") -split "`n" | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
@@ -465,13 +501,14 @@ foreach ($fixture in $contract.negativeFixtures) {
 }
 
 foreach ($probe in $contract.managedProbes) {
+    $algorithmBodyAudit = $null
     $sourcePath = Join-Path $repo $probe.source
     $executable = Join-Path $output ($probe.id + '.exe')
     $actual = (& dotnet $compiler run $sourcePath --llvm $llvm -o $executable --keep-temps 2>&1) -join "`n"
     if ($LASTEXITCODE -ne 0) { throw "$($probe.id) failed: $actual" }
     $normalized = $actual.Replace("`r`n", "`n").TrimEnd()
     if ($normalized -cne $probeAuthority[$probe.id].stdout) { throw "$($probe.id) output mismatch or warning: $actual" }
-    $irPath = [IO.Path]::ChangeExtension($executable, '.ll')
+    $irPath = "$executable.ll"
     $assemblyOutput = (& (Join-Path $llvm 'bin/llvm-as.exe') $irPath -o ([IO.Path]::ChangeExtension($executable, '.bc')) 2>&1) -join "`n"
     if ($LASTEXITCODE -ne 0 -or -not [string]::IsNullOrWhiteSpace($assemblyOutput)) {
         throw "$($probe.id) LLVM assembly produced a failure or diagnostic: $assemblyOutput"
@@ -487,13 +524,7 @@ foreach ($probe in $contract.managedProbes) {
                 throw "readonly sequence LLVM lost the specialized $method path"
             }
         }
-        $sequenceBodies = [regex]::Matches($ir, '(?ms)^define[^\r\n]*@(sollang_fn_std_algorithm_Ordering_(?:isSorted|lowerBound|upperBound|equalRange|binarySearchRef)[A-Za-z0-9_]*)[^\r\n]*\{.*?^\}')
-        if ($sequenceBodies.Count -eq 0) { throw 'readonly sequence emitted no independently inspectable algorithm body' }
-        foreach ($body in $sequenceBodies) {
-            if ($body.Value -match '\bcall\b[^\r\n]*@(sollang_alloc|memcpy|memmove)\(') {
-                throw "readonly sequence helper allocates or bulk-copies storage: $($body.Groups[1].Value)"
-            }
-        }
+        $sequenceBodies = @(Get-OrderingBody -Ir $ir -Methods $requiredReadonlyMethods)
         $algorithmSource = Get-Content -LiteralPath (Join-Path $repo $contract.module) -Raw
         foreach ($method in @('lowerBound', 'upperBound', 'equalRange', 'isSorted', 'binarySearchRef')) {
             $methodBody = [regex]::Match($algorithmSource, '(?ms)^    public ' + $method + '<.*?^    \}').Value
@@ -502,34 +533,14 @@ foreach ($probe in $contract.managedProbes) {
             }
         }
     }
-    if ($probe.id -eq 'stable-sort') {
+    if ($probe.id -in 'stable-sort', 'sorted-merge') {
         $ir = Get-Content -LiteralPath $irPath -Raw
-        $stableBodies = [regex]::Matches($ir, '(?ms)^define[^\r\n]*@(sollang_fn_std_algorithm_Ordering_(?:stableSort|mergeStable)[A-Za-z0-9_]*)[^\r\n]*\{.*?^\}')
-        if ($stableBodies.Count -eq 0) { throw 'stable sort emitted no independently inspectable algorithm body' }
-        foreach ($body in $stableBodies) {
-            if ($body.Value -match '\bcall\b[^\r\n]*@(sollang_alloc|memcpy|memmove)\(') {
-                throw "stable sort helper allocates or bulk-copies storage: $($body.Groups[1].Value)"
-            }
-        }
+        $methods = if ($probe.id -eq 'stable-sort') { @('stableSort', 'mergeStable') } else { 'mergeSorted' }
+        $bodies = @(Get-OrderingBody -Ir $ir -Methods $methods)
         $algorithmBodyAudit = [ordered]@{
-            inspectedBodyCount = $stableBodies.Count
+            inspectedBodyCount = $bodies.Count
             forbiddenAllocationOrBulkCopyCallCount = 0
-            forbiddenSymbols = @('sollang_alloc', 'memcpy', 'memmove')
-        }
-    }
-    if ($probe.id -eq 'sorted-merge') {
-        $ir = Get-Content -LiteralPath $irPath -Raw
-        $mergeBodies = [regex]::Matches($ir, '(?ms)^define[^\r\n]*@(sollang_fn_std_algorithm_Ordering_mergeSorted_[A-Za-z0-9_]*)[^\r\n]*\{.*?^\}')
-        if ($mergeBodies.Count -eq 0) { throw 'sorted merge emitted no independently inspectable algorithm body' }
-        foreach ($body in $mergeBodies) {
-            if ($body.Value -match '\bcall\b[^\r\n]*@(sollang_alloc|memcpy|memmove)\(') {
-                throw "sorted merge helper allocates or bulk-copies storage: $($body.Groups[1].Value)"
-            }
-        }
-        $algorithmBodyAudit = [ordered]@{
-            inspectedBodyCount = $mergeBodies.Count
-            forbiddenAllocationOrBulkCopyCallCount = 0
-            forbiddenSymbols = @('sollang_alloc', 'memcpy', 'memmove')
+            forbiddenSymbols = @('sollang_alloc', 'sollang_realloc', 'memcpy', 'memmove', 'llvm.memcpy', 'llvm.memmove')
         }
     }
     $probeResult = [ordered]@{
