@@ -12,30 +12,51 @@ appendStableFunctionField field: ref Field, bytes: mut [UInt8; ~] -> Unit {
     field.bytes -> each byte { bytes -> push(byte) }
 }
 
-stableAnnotation context: mut TypeFieldContext, prepared: ref semanticContext.SemanticSnapshot, annotation: Int, signatureIds: ref [Int; ~] -> Result<Field, TypeUniverseCaptureError> {
+# Reference order is significant. The last successful reference in the
+# declaration source wins, independently of later type specialization.
+struct FunctionAnnotationIndex {
+    latest: [Int; ~]
+    previous: [Int; ~]
+}
+
+indexFunctionAnnotations prepared: ref semanticContext.SemanticSnapshot -> FunctionAnnotationIndex {
+    [Int; ~] => latest!
+    [Int; ~] => previous!
+    latest! -> reserve(prepared.package.ranges -> len)
+    previous! -> reserve(prepared.semantic.references -> len)
+    prepared.package.ranges -> each { latest! -> push(-1) }
+    prepared.semantic.references -> each reference {
+        reference.status == 0 and reference.sourceModule >= 0 and reference.sourceModule < (latest! -> len)
+            -> if {
+                previous! -> len => index
+                previous! -> push(latest![reference.sourceModule])
+                index => latest![reference.sourceModule]
+            } else { previous! -> push(-1) }
+    }
+    FunctionAnnotationIndex { latest: latest!, previous: previous! }
+}
+
+stableAnnotation context: mut TypeFieldContext, prepared: ref semanticContext.SemanticSnapshot, annotations: ref FunctionAnnotationIndex, annotation: Int, signatureIds: ref [Int; ~] -> Result<Field, TypeUniverseCaptureError> {
     annotation < 0 -> if { Result<Field, TypeUniverseCaptureError>.Ok(textField("-")) -> return }
-    -1 => resolved!
-    prepared.semantic.references -> each reference {
-        reference.sourceModule == context.sourceModule and reference.typeAst == annotation and reference.status == 0
-            -> if { reference.typeId => resolved! }
-    }
-    resolved! < 0
+    context -> functionAnnotationType(prepared, annotations, annotation) => resolved
+    resolved < 0
         -> if { Result<Field, TypeUniverseCaptureError>.Err(TypeUniverseCaptureError.InvalidType) -> return }
-    context -> resolvedStableTypeIdentityField(prepared.package, prepared.semantic, resolved!, signatureIds)
+    context -> resolvedStableTypeIdentityField(prepared.package, prepared.semantic, resolved, signatureIds)
 }
 
-functionAnnotationType context: ref TypeFieldContext, prepared: ref semanticContext.SemanticSnapshot, annotation: Int -> Int {
-    -1 => resolved!
-    prepared.semantic.references -> each reference {
-        reference.sourceModule == context.sourceModule and reference.typeAst == annotation and reference.status == 0
-            -> if { reference.typeId => resolved! }
+functionAnnotationType context: ref TypeFieldContext, prepared: ref semanticContext.SemanticSnapshot, annotations: ref FunctionAnnotationIndex, annotation: Int -> Int {
+    annotations.latest[context.sourceModule] => index!
+    index! >= 0 -> while {
+        prepared.semantic.references[index!] => reference
+        reference.typeAst == annotation -> if { reference.typeId -> return }
+        annotations.previous[index!] => index!
     }
-    resolved!
+    -1
 }
 
-functionHasTemplate context: ref TypeFieldContext, prepared: ref semanticContext.SemanticSnapshot, annotation: Int -> Bool {
+functionHasTemplate context: ref TypeFieldContext, prepared: ref semanticContext.SemanticSnapshot, annotations: ref FunctionAnnotationIndex, annotation: Int -> Bool {
     annotation < 0 -> if { false -> return }
-    context -> functionAnnotationType(prepared, annotation) => resolved
+    context -> functionAnnotationType(prepared, annotations, annotation) => resolved
     resolved < 0 -> if { false -> return }
     prepared.semantic.types[resolved] => type
     not type.containsParameter -> if { false -> return }
@@ -48,8 +69,8 @@ functionHasTemplate context: ref TypeFieldContext, prepared: ref semanticContext
     false
 }
 
-functionTemplateField context: ref TypeFieldContext, prepared: ref semanticContext.SemanticSnapshot, annotation: Int -> Result<Field, TypeUniverseCaptureError> {
-    not (context -> functionHasTemplate(prepared, annotation))
+functionTemplateField context: ref TypeFieldContext, prepared: ref semanticContext.SemanticSnapshot, annotations: ref FunctionAnnotationIndex, annotation: Int -> Result<Field, TypeUniverseCaptureError> {
+    not (context -> functionHasTemplate(prepared, annotations, annotation))
         -> if { Result<Field, TypeUniverseCaptureError>.Ok(textField("")) -> return }
     context -> typeAnnotationField(prepared.package, annotation) -> when {
         Ok(field) { Result<Field, TypeUniverseCaptureError>.Ok(field) }
@@ -57,12 +78,12 @@ functionTemplateField context: ref TypeFieldContext, prepared: ref semanticConte
     }
 }
 
-functionBoundType context: mut TypeFieldContext, prepared: ref semanticContext.SemanticSnapshot, annotation: Int, input: Bool, signatureIds: ref [Int; ~] -> Result<Field, TypeUniverseCaptureError> {
-    context -> functionHasTemplate(prepared, annotation) => template
+functionBoundType context: mut TypeFieldContext, prepared: ref semanticContext.SemanticSnapshot, annotations: ref FunctionAnnotationIndex, annotation: Int, input: Bool, signatureIds: ref [Int; ~] -> Result<Field, TypeUniverseCaptureError> {
+    context -> functionHasTemplate(prepared, annotations, annotation) => template
     input and template -> if { Result<Field, TypeUniverseCaptureError>.Ok(textField("-")) -> return }
     not input and not bindingPolicy.bindReturnTypeEagerly(template, false, false)
         -> if { Result<Field, TypeUniverseCaptureError>.Ok(textField("builtin:Unit")) -> return }
-    context -> stableAnnotation(prepared, annotation, signatureIds)
+    context -> stableAnnotation(prepared, annotations, annotation, signatureIds)
 }
 
 functionGenericName context: ref TypeFieldContext, prepared: ref semanticContext.SemanticSnapshot, ordinal: Int -> Field {
@@ -79,7 +100,7 @@ functionGenericName context: ref TypeFieldContext, prepared: ref semanticContext
     textField("")
 }
 
-explicitFunctionPart context: mut TypeFieldContext, prepared: ref semanticContext.SemanticSnapshot, signatureIds: ref [Int; ~], inputAst: Int, part: plans.KeyPart -> Result<Field, TypeUniverseCaptureError> {
+explicitFunctionPart context: mut TypeFieldContext, prepared: ref semanticContext.SemanticSnapshot, annotations: ref FunctionAnnotationIndex, signatureIds: ref [Int; ~], inputAst: Int, part: plans.KeyPart -> Result<Field, TypeUniverseCaptureError> {
     prepared.package.ranges[context.sourceModule] => range
     prepared.package.symbols[range.symbolStart + context.ownerSymbol] => function
     part -> plans.partIndex => selected
@@ -105,20 +126,20 @@ explicitFunctionPart context: mut TypeFieldContext, prepared: ref semanticContex
             Result<Field, TypeUniverseCaptureError>.Ok(unsignedDeclarationField(UInt64(function.flags % 4))) -> return
         }
     selected == (plans.KeyPart.StableInput -> plans.partIndex)
-        -> if { context -> functionBoundType(prepared, inputAst, true, signatureIds) -> return }
+        -> if { context -> functionBoundType(prepared, annotations, inputAst, true, signatureIds) -> return }
     selected == (plans.KeyPart.StableReturn -> plans.partIndex)
         -> if {
             function.flags / 64 % 2 == 1 -> if { Result<Field, TypeUniverseCaptureError>.Ok(textField("builtin:Unit")) -> return }
             function.secondaryTypeNode >= 0 -> if { function.secondaryTypeNode } else { function.typeNode } => resultAst
             resultAst < 0 -> if { Result<Field, TypeUniverseCaptureError>.Err(TypeUniverseCaptureError.InvalidType) -> return }
-            context -> functionBoundType(prepared, resultAst, false, signatureIds) -> return
+            context -> functionBoundType(prepared, annotations, resultAst, false, signatureIds) -> return
         }
     selected == (plans.KeyPart.StableInputTemplate -> plans.partIndex)
-        -> if { context -> functionTemplateField(prepared, inputAst) -> return }
+        -> if { context -> functionTemplateField(prepared, annotations, inputAst) -> return }
     selected == (plans.KeyPart.StableReturnTemplate -> plans.partIndex)
         -> if {
             function.secondaryTypeNode >= 0 -> if { function.secondaryTypeNode } else { function.typeNode } => resultAst
-            context -> functionTemplateField(prepared, resultAst) -> return
+            context -> functionTemplateField(prepared, annotations, resultAst) -> return
         }
     selected == (plans.KeyPart.StableGenericPrimary -> plans.partIndex)
         -> if { Result<Field, TypeUniverseCaptureError>.Ok(context -> functionGenericName(prepared, 0)) -> return }
@@ -143,7 +164,7 @@ explicitFunctionPart context: mut TypeFieldContext, prepared: ref semanticContex
                         -> if { Result<Field, TypeUniverseCaptureError>.Ok(constraints.traitBound) -> return }
                     selected == (plans.KeyPart.StableGenericAssociatedName -> plans.partIndex)
                         -> if { Result<Field, TypeUniverseCaptureError>.Ok(constraints.associatedName) -> return }
-                    context -> stableAnnotation(prepared, constraints.associatedTypeAst, signatureIds) -> return
+                    context -> stableAnnotation(prepared, annotations, constraints.associatedTypeAst, signatureIds) -> return
                 }
             }
         }
@@ -153,10 +174,10 @@ explicitFunctionPart context: mut TypeFieldContext, prepared: ref semanticContex
             Result<Field, TypeUniverseCaptureError>.Ok(field) -> return
         }
     selected == (plans.KeyPart.StableStream -> plans.partIndex) and function.flags / 64 % 2 == 1
-        -> if { context -> stableAnnotation(prepared, function.typeNode, signatureIds) -> return }
+        -> if { context -> stableAnnotation(prepared, annotations, function.typeNode, signatureIds) -> return }
     selected == (plans.KeyPart.StableStreamTemplate -> plans.partIndex) and function.flags / 64 % 2 == 1
         -> if {
-            context -> functionAnnotationType(prepared, function.typeNode) => element
+            context -> functionAnnotationType(prepared, annotations, function.typeNode) => element
             element >= 0 and prepared.semantic.types[element].containsParameter
                 -> if {
                     context -> typeAnnotationField(prepared.package, function.typeNode) -> when {
@@ -219,8 +240,8 @@ public functionBindingName context: ref TypeFieldContext, prepared: ref semantic
     }
 }
 
-boundFunctionPart context: mut TypeFieldContext, prepared: ref semanticContext.SemanticSnapshot, semantic: ref typeIds.SemanticTypeSet, signatureIds: ref [Int; ~], inputAst: Int, binding: ref FunctionBinding, part: plans.KeyPart -> Result<Field, TypeUniverseCaptureError> {
-    not binding.active -> if { context -> explicitFunctionPart(prepared, signatureIds, inputAst, part) -> return }
+boundFunctionPart context: mut TypeFieldContext, prepared: ref semanticContext.SemanticSnapshot, annotations: ref FunctionAnnotationIndex, semantic: ref typeIds.SemanticTypeSet, signatureIds: ref [Int; ~], inputAst: Int, binding: ref FunctionBinding, part: plans.KeyPart -> Result<Field, TypeUniverseCaptureError> {
+    not binding.active -> if { context -> explicitFunctionPart(prepared, annotations, signatureIds, inputAst, part) -> return }
     part -> plans.partIndex => selected
     binding.valueArgument >= 0 and selected == (plans.KeyPart.StableSpecializedValue -> plans.partIndex)
         -> if { Result<Field, TypeUniverseCaptureError>.Ok(textField("$(binding.valueArgument)")) -> return }
@@ -243,13 +264,13 @@ boundFunctionPart context: mut TypeFieldContext, prepared: ref semanticContext.S
     }
     type! == -1 -> if { Result<Field, TypeUniverseCaptureError>.Ok(textField("-")) -> return }
     type! >= 0 -> if { context -> resolvedStableTypeIdentityField(prepared.package, semantic, type!, signatureIds) -> return }
-    context -> explicitFunctionPart(prepared, signatureIds, inputAst, part)
+    context -> explicitFunctionPart(prepared, annotations, signatureIds, inputAst, part)
 }
 
 # Declaration signatures and resolved ordinary/specialized signatures share
 # the compiled C# field plan. Local, block and native facts have separate paths.
 # Callers must select a collector; this function never substitutes an identity.
-captureFunctionIdentity context: mut TypeFieldContext, prepared: ref semanticContext.SemanticSnapshot, semantic: ref typeIds.SemanticTypeSet, signatureIds: ref [Int; ~], binding: ref FunctionBinding, parentIdentity: ref Field -> Result<Field, TypeUniverseCaptureError> {
+captureFunctionIdentity context: mut TypeFieldContext, prepared: ref semanticContext.SemanticSnapshot, annotations: ref FunctionAnnotationIndex, semantic: ref typeIds.SemanticTypeSet, signatureIds: ref [Int; ~], binding: ref FunctionBinding, parentIdentity: ref Field -> Result<Field, TypeUniverseCaptureError> {
     prepared.package.ranges[context.sourceModule] => range
     prepared.package.symbols[range.symbolStart + context.ownerSymbol] => function
     (function.kind != 7 and function.kind != 31) or (function.flags / 32 % 2 == 1 and not binding.active)
@@ -298,7 +319,7 @@ captureFunctionIdentity context: mut TypeFieldContext, prepared: ref semanticCon
             } else { (parentIdentity.bytes -> len) > 0 and (part -> plans.partIndex) == (plans.KeyPart.StableParent -> plans.partIndex)
                     -> if {
                         Result<Field, TypeUniverseCaptureError>.Ok(parentIdentity -> copyFunctionField)
-                    } else { context -> boundFunctionPart(prepared, semantic, signatureIds, inputAst!, binding, part) } } -> when {
+                    } else { context -> boundFunctionPart(prepared, annotations, semantic, signatureIds, inputAst!, binding, part) } } -> when {
                 Ok(field) { field -> appendStableFunctionField(bytes!) }
                 Err(error) { Result<Field, TypeUniverseCaptureError>.Err(error) -> return }
             }
@@ -324,16 +345,16 @@ captureFunctionIdentity context: mut TypeFieldContext, prepared: ref semanticCon
                                     -> if { Result<Field, TypeUniverseCaptureError>.Err(TypeUniverseCaptureError.InvalidType) -> return }
                                 binding.additionalTypes[parameterOrdinal!] == -2
                                     -> if {
-                                        context -> functionBoundType(prepared, member.typeNode, false, signatureIds)
+                                        context -> functionBoundType(prepared, annotations, member.typeNode, false, signatureIds)
                                     } else { context -> resolvedStableTypeIdentityField(prepared.package, semantic, binding.additionalTypes[parameterOrdinal!], signatureIds) }
-                            } else { context -> functionBoundType(prepared, member.typeNode, false, signatureIds) } -> when {
+                            } else { context -> functionBoundType(prepared, annotations, member.typeNode, false, signatureIds) } -> when {
                                 Ok(field) { field -> appendStableFunctionField(bytes!) }
                                 Err(error) { Result<Field, TypeUniverseCaptureError>.Err(error) -> return }
                             }
                             parameterOrdinal! + 1 => parameterOrdinal!
                             unsignedDeclarationField(UInt64(member.flags % 4)) => ownership
                             ownership -> appendStableFunctionField(bytes!)
-                            binding.valueArgument >= 0 -> if { Result<Field, TypeUniverseCaptureError>.Ok(textField("")) } else { context -> functionTemplateField(prepared, member.typeNode) } -> when {
+                            binding.valueArgument >= 0 -> if { Result<Field, TypeUniverseCaptureError>.Ok(textField("")) } else { context -> functionTemplateField(prepared, annotations, member.typeNode) } -> when {
                                 Ok(template) { template -> appendStableFunctionField(bytes!) }
                                 Err(error) { Result<Field, TypeUniverseCaptureError>.Err(error) -> return }
                             }
@@ -356,7 +377,7 @@ captureFunctionIdentity context: mut TypeFieldContext, prepared: ref semanticCon
                                     prepared.package.symbols[range.symbolStart + index] => member
                                     context -> typeTokenText(prepared.package, context.sourceModule, member.nameToken) -> textField => name
                                     name -> appendStableFunctionField(bytes!)
-                                    context -> stableAnnotation(prepared, member.typeNode, signatureIds) -> when {
+                                    context -> stableAnnotation(prepared, annotations, member.typeNode, signatureIds) -> when {
                                         Err(error) { Result<Field, TypeUniverseCaptureError>.Err(error) -> return }
                                         Ok(field) { field -> appendStableFunctionField(bytes!) }
                                     }
@@ -374,22 +395,37 @@ captureFunctionIdentity context: mut TypeFieldContext, prepared: ref semanticCon
     Result<Field, TypeUniverseCaptureError>.Ok(Field { bytes: bytes! })
 }
 
-public captureExplicitFunctionIdentity context: mut TypeFieldContext, prepared: ref semanticContext.SemanticSnapshot, signatureIds: ref [Int; ~] -> Result<Field, TypeUniverseCaptureError> {
+indexedExplicitFunctionIdentity context: mut TypeFieldContext, prepared: ref semanticContext.SemanticSnapshot, annotations: ref FunctionAnnotationIndex, signatureIds: ref [Int; ~] -> Result<Field, TypeUniverseCaptureError> {
     unboundFunction() => binding
     textField("") => parent
-    context -> captureFunctionIdentity(prepared, prepared.semantic, signatureIds, binding, parent)
+    context -> captureFunctionIdentity(prepared, annotations, prepared.semantic, signatureIds, binding, parent)
 }
 
-public captureBoundFunctionIdentity context: mut TypeFieldContext, prepared: ref semanticContext.SemanticSnapshot, semantic: ref typeIds.SemanticTypeSet, signatureIds: ref [Int; ~], binding: ref FunctionBinding -> Result<Field, TypeUniverseCaptureError> {
+indexedBoundFunctionIdentity context: mut TypeFieldContext, prepared: ref semanticContext.SemanticSnapshot, annotations: ref FunctionAnnotationIndex, semantic: ref typeIds.SemanticTypeSet, signatureIds: ref [Int; ~], binding: ref FunctionBinding -> Result<Field, TypeUniverseCaptureError> {
     not binding.active or context.sourceModule != binding.sourceModule or context.ownerSymbol != binding.ownerSymbol
         or (binding.arguments -> len) != (binding.argumentIdentities -> len)
         -> if { Result<Field, TypeUniverseCaptureError>.Err(TypeUniverseCaptureError.InvalidType) -> return }
     textField("") => parent
-    context -> captureFunctionIdentity(prepared, semantic, signatureIds, binding, parent)
+    context -> captureFunctionIdentity(prepared, annotations, semantic, signatureIds, binding, parent)
+}
+
+indexedLocalFunctionIdentity context: mut TypeFieldContext, prepared: ref semanticContext.SemanticSnapshot, annotations: ref FunctionAnnotationIndex, semantic: ref typeIds.SemanticTypeSet, signatureIds: ref [Int; ~], binding: ref FunctionBinding, parentIdentity: ref Field -> Result<Field, TypeUniverseCaptureError> {
+    (parentIdentity.bytes -> len) == 0 or (binding.active and (context.sourceModule != binding.sourceModule or context.ownerSymbol != binding.ownerSymbol or (binding.arguments -> len) != (binding.argumentIdentities -> len)))
+        -> if { Result<Field, TypeUniverseCaptureError>.Err(TypeUniverseCaptureError.InvalidType) -> return }
+    context -> captureFunctionIdentity(prepared, annotations, semantic, signatureIds, binding, parentIdentity)
+}
+
+public captureExplicitFunctionIdentity context: mut TypeFieldContext, prepared: ref semanticContext.SemanticSnapshot, signatureIds: ref [Int; ~] -> Result<Field, TypeUniverseCaptureError> {
+    prepared -> indexFunctionAnnotations => annotations
+    context -> indexedExplicitFunctionIdentity(prepared, annotations, signatureIds)
+}
+
+public captureBoundFunctionIdentity context: mut TypeFieldContext, prepared: ref semanticContext.SemanticSnapshot, semantic: ref typeIds.SemanticTypeSet, signatureIds: ref [Int; ~], binding: ref FunctionBinding -> Result<Field, TypeUniverseCaptureError> {
+    prepared -> indexFunctionAnnotations => annotations
+    context -> indexedBoundFunctionIdentity(prepared, annotations, semantic, signatureIds, binding)
 }
 
 public captureLocalFunctionIdentity context: mut TypeFieldContext, prepared: ref semanticContext.SemanticSnapshot, semantic: ref typeIds.SemanticTypeSet, signatureIds: ref [Int; ~], binding: ref FunctionBinding, parentIdentity: ref Field -> Result<Field, TypeUniverseCaptureError> {
-    (parentIdentity.bytes -> len) == 0 or (binding.active and (context.sourceModule != binding.sourceModule or context.ownerSymbol != binding.ownerSymbol or (binding.arguments -> len) != (binding.argumentIdentities -> len)))
-        -> if { Result<Field, TypeUniverseCaptureError>.Err(TypeUniverseCaptureError.InvalidType) -> return }
-    context -> captureFunctionIdentity(prepared, semantic, signatureIds, binding, parentIdentity)
+    prepared -> indexFunctionAnnotations => annotations
+    context -> indexedLocalFunctionIdentity(prepared, annotations, semantic, signatureIds, binding, parentIdentity)
 }
