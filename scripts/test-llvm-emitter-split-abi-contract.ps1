@@ -5,8 +5,8 @@ $path = Join-Path $RepositoryRoot 'scripts/verify-llvm-emitter-split-abi.ps1'
 $tokens = $null; $errors = $null
 $ast = [Management.Automation.Language.Parser]::ParseFile($path, [ref]$tokens, [ref]$errors)
 if ($errors.Count) { throw 'Split ABI verifier parse failure.' }
-$functions = @($ast.FindAll({ param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -in @('Test-UnreferencedSplitHelper', 'Get-SplitContextStateParameters', 'Get-SplitContextMaterializations') }, $true))
-if ($functions.Count -ne 3) { throw 'Expected three production ABI classifiers.' }
+$functions = @($ast.FindAll({ param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -in @('Test-UnreferencedSplitHelper', 'Get-SplitContextStateParameters', 'Get-SplitContextMaterializations', 'Get-SplitStatefulParameters', 'Assert-SplitStatefulInventory') }, $true))
+if ($functions.Count -ne 5) { throw 'Expected five production ABI classifiers.' }
 foreach ($function in $functions) { . ([scriptblock]::Create($function.Extent.Text)) }
 $declaration = 'helper context: ref EmitContext, state: ref State -> Unit {}'
 $llvmName = 'sollang_fn_sollang_compiler_llvm_emitter_diagnostics_helper'
@@ -54,4 +54,28 @@ try {
     Get-SplitContextMaterializations -LlvmText $llvm.Replace('WasmContextWithUnitStream(ptr %ref_arg0', 'WasmContextWithUnitStream(ptr %different') | Out-Null
 } catch { $rejected = $true }
 if (-not $rejected) { throw 'A distinct context owner for the WASM target was accepted.' }
-Write-Host '[split ABI controls] PASS 12/12; pointer positions, unused declarations and function-scoped owners checked.'
+
+$parameters = Get-SplitStatefulParameters -RepoRoot $RepositoryRoot
+$names = @($parameters.Keys)
+Assert-SplitStatefulInventory -HelperNames $names
+$missing = $names[1..($names.Count - 1)]
+try {
+    Assert-SplitStatefulInventory -HelperNames $missing
+    throw 'Incomplete stateful inventory accepted.'
+} catch {
+    if ($_.Exception.Message -notlike 'Expected * stateful split declarations, found *') { throw }
+}
+
+# A replacement preserves the total. The required name must still be rejected.
+foreach ($helper in @('bindingFixedStorageCopyTypeId', 'borrowedFixedStructReturnNeedsCopy',
+                       'directCopyableFixedStructType', 'fixedStructCopyState', 'regionCandidateReady')) {
+    if ($parameters[$helper] -ne 0) { throw "Unexpected parameter after state for '$helper'." }
+    $replaced = @($names -cne $helper) + 'unrelatedSplitHelper'
+    try {
+        Assert-SplitStatefulInventory -HelperNames $replaced
+        throw "Missing helper '$helper' was accepted."
+    } catch {
+        if ($_.Exception.Message -cne "Stateful split helper '$helper' is missing from the pointer-ABI gate.") { throw }
+    }
+}
+Write-Host '[split ABI controls] PASS 19/19. Pointer positions, unused declarations, function-scoped owners and stateful names checked.'
