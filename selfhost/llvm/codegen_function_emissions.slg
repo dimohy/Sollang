@@ -96,7 +96,7 @@ appendFunctionHex value: UInt8, bytes: mut [UInt8; ~] -> Unit {
     bytes -> push(digits -> byte(UIntSize(value % 16)))
 }
 
-appendFunctionSymbol moduleName: Text, name: Text, local: Bool, line: Int, column: Int, bytes: mut [UInt8; ~] -> Unit {
+appendFunctionSymbol moduleName: Text, name: Text, local: Bool, source: Text, offset: UIntSize, bytes: mut [UInt8; ~] -> Unit {
     [UInt8; ~] => canonical!
     false => qualified!
     (moduleName -> len) > 0 and (name -> len) > (moduleName -> len)
@@ -119,7 +119,10 @@ appendFunctionSymbol moduleName: Text, name: Text, local: Bool, line: Int, colum
         raw! -> push('$')
         canonical! -> each byte { byte -> appendFunctionHex(raw!) }
     }
+    # Source coordinates distinguish local functions only. Top-level names
+    # do not require a scan from the start of the source.
     local -> if {
+        source -> functionLocations.sourceLocation(offset) => location
         "_local_m" -> appendTypeText(raw!)
         UIntSize(0) => cursor!
         cursor! < (moduleName -> len) -> while {
@@ -138,7 +141,7 @@ appendFunctionSymbol moduleName: Text, name: Text, local: Bool, line: Int, colum
                 cursor! + scalarWidth => cursor!
             }
         }
-        "_$(line)_$(column)" -> appendTypeText(raw!)
+        "_$(location.line)_$(location.column)" -> appendTypeText(raw!)
     }
     false => quoted!
     raw! -> each byte { byte > 127 -> if { true => quoted! } }
@@ -226,9 +229,9 @@ public prepareFunctionSymbols context: mut TypeFieldContext, prepared: ref seman
                         Ok(field) {
                             field.bytes -> file.borrowBytes => nameSource
                             nameSource -> slice(0, nameSource -> len) => name
-                            source -> functionLocations.sourceLocation(prepared.package.nodes[range.astStart + declaration.astNode].start) => location
+                            prepared.package.nodes[range.astStart + declaration.astNode].start => offset
                             bytes! -> len => start!
-                            moduleName -> appendFunctionSymbol(name, (context -> functionParentSymbol(prepared.package)) >= 0, location.line, location.column, bytes!)
+                            moduleName -> appendFunctionSymbol(name, (context -> functionParentSymbol(prepared.package)) >= 0, source, offset, bytes!)
                             (bytes! -> len) - start! => length!
                         }
                     }
@@ -258,9 +261,9 @@ public prepareFunctionSymbols context: mut TypeFieldContext, prepared: ref seman
                 function.name.bytes -> file.borrowBytes => nameSource
                 nameSource -> slice(0, nameSource -> len) => name
                 prepared.package.symbols[range.symbolStart + function.ownerSymbol] => declaration
-                source -> functionLocations.sourceLocation(prepared.package.nodes[range.astStart + declaration.astNode].start) => location
+                prepared.package.nodes[range.astStart + declaration.astNode].start => offset
                 instanceBytes! -> len => start
-                moduleName -> appendFunctionSymbol(name, (context -> functionParentSymbol(prepared.package)) >= 0, location.line, location.column, instanceBytes!)
+                moduleName -> appendFunctionSymbol(name, (context -> functionParentSymbol(prepared.package)) >= 0, source, offset, instanceBytes!)
                 (instanceBytes! -> len) - start => length
                 capturedStarts! -> push(start)
                 capturedLengths! -> push(length)
