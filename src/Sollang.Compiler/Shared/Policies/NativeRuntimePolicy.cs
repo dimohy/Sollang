@@ -716,6 +716,408 @@ internal static class NativeRuntimePolicy
           ret i32 0
         }
         """;
+    public static string ProcessPipeTypes() =>
+        """
+        %sollang.process_pipe = type { i64, i64 }
+        %sollang.process_piped_result = type { i64, i64, i32, i64, i64, i64 }
+        """;
+    public static string ProcessPipedSpawnStart() =>
+        """
+        define internal %sollang.process_piped_result @sollang_spawn_process_piped(ptr %records, i64 %count, ptr %working_directory_data, i64 %working_directory_length, i1 %has_working_directory, ptr %environment_changes, i64 %environment_change_count, i1 %inherits_environment, i32 %stdin_mode, i32 %stdout_mode, i32 %stderr_mode) #0 {
+        entry:
+          %outputs = or i32 %stdout_mode, %stderr_mode
+          %modes = or i32 %stdin_mode, %outputs
+          %available = icmp eq i32 %modes, 0
+          br i1 %available, label %open_stdin, label %conflict
+
+        open_stdin:
+          %input = call %sollang.process_pipe @sollang_open_process_pipe(i1 true)
+          %input_writer = extractvalue %sollang.process_pipe %input, 0
+          %input_reader = extractvalue %sollang.process_pipe %input, 1
+          %stdin_ok = icmp ne i64 %input_writer, -1
+          br i1 %stdin_ok, label %open_stdout, label %pipe_error
+
+        open_stdout:
+          %output = call %sollang.process_pipe @sollang_open_process_pipe(i1 false)
+          %output_reader = extractvalue %sollang.process_pipe %output, 0
+          %output_writer = extractvalue %sollang.process_pipe %output, 1
+          %stdout_ok = icmp ne i64 %output_reader, -1
+          br i1 %stdout_ok, label %open_stderr, label %rollback_stdin
+
+        open_stderr:
+          %errors = call %sollang.process_pipe @sollang_open_process_pipe(i1 false)
+          %error_reader = extractvalue %sollang.process_pipe %errors, 0
+          %error_writer = extractvalue %sollang.process_pipe %errors, 1
+          %stderr_ok = icmp ne i64 %error_reader, -1
+          br i1 %stderr_ok, label %spawn, label %rollback_stdout
+
+        spawn:
+        """;
+    public static string ProcessPipedSpawnFinish() =>
+        """
+          call void @sollang_platform_close_owned_file(i64 %input_reader)
+          call void @sollang_platform_close_owned_file(i64 %output_writer)
+          call void @sollang_platform_close_owned_file(i64 %error_writer)
+          %error = extractvalue %sollang.process_spawn_result %result, 2
+          %ok = icmp eq i32 %error, 0
+          br i1 %ok, label %success, label %spawn_error
+
+        success:
+          %token = extractvalue %sollang.process_spawn_result %result, 0
+          %pid = extractvalue %sollang.process_spawn_result %result, 1
+          %ok0 = insertvalue %sollang.process_piped_result zeroinitializer, i64 %token, 0
+          %ok1 = insertvalue %sollang.process_piped_result %ok0, i64 %pid, 1
+          %ok2 = insertvalue %sollang.process_piped_result %ok1, i64 %input_writer, 3
+          %ok3 = insertvalue %sollang.process_piped_result %ok2, i64 %output_reader, 4
+          %ok4 = insertvalue %sollang.process_piped_result %ok3, i64 %error_reader, 5
+          ret %sollang.process_piped_result %ok4
+
+        spawn_error:
+          call void @sollang_platform_close_owned_file(i64 %input_writer)
+          call void @sollang_platform_close_owned_file(i64 %output_reader)
+          call void @sollang_platform_close_owned_file(i64 %error_reader)
+          %failed = insertvalue %sollang.process_piped_result zeroinitializer, i32 1, 2
+          ret %sollang.process_piped_result %failed
+
+        rollback_stdout:
+          call void @sollang_platform_close_owned_file(i64 %output_writer)
+          call void @sollang_platform_close_owned_file(i64 %output_reader)
+          br label %rollback_stdin
+
+        rollback_stdin:
+          call void @sollang_platform_close_owned_file(i64 %input_reader)
+          call void @sollang_platform_close_owned_file(i64 %input_writer)
+          br label %pipe_error
+
+        pipe_error:
+          %unavailable = insertvalue %sollang.process_piped_result zeroinitializer, i32 2, 2
+          ret %sollang.process_piped_result %unavailable
+
+        conflict:
+          %configured = insertvalue %sollang.process_piped_result zeroinitializer, i32 3, 2
+          ret %sollang.process_piped_result %configured
+        }
+        """;
+    public static string WindowsPipeDeclarations() =>
+        """
+        declare dllimport i32 @SetNamedPipeHandleState(ptr, ptr, ptr, ptr)
+        declare dllimport i32 @InitializeProcThreadAttributeList(ptr, i32, i32, ptr)
+        declare dllimport i32 @UpdateProcThreadAttribute(ptr, i32, i64, ptr, i64, ptr, ptr)
+        declare dllimport void @DeleteProcThreadAttributeList(ptr)
+        """;
+    public static string WindowsRestrictedProcessStart() =>
+        """
+        create:
+          %startup = alloca [112 x i8], align 8
+          %process_info = alloca [24 x i8], align 8
+          call void @llvm.memset.p0.i64(ptr %startup, i8 0, i64 112, i1 false)
+          call void @llvm.memset.p0.i64(ptr %process_info, i8 0, i64 24, i1 false)
+          store i32 112, ptr %startup, align 4
+          %flags_ptr = getelementptr i8, ptr %startup, i64 60
+          store i32 256, ptr %flags_ptr, align 4
+          %stdin_ptr = getelementptr i8, ptr %startup, i64 80
+          store ptr %stdin_handle, ptr %stdin_ptr, align 8
+          %stdout_ptr = getelementptr i8, ptr %startup, i64 88
+          store ptr %stdout_handle, ptr %stdout_ptr, align 8
+          %stderr_ptr = getelementptr i8, ptr %startup, i64 96
+          store ptr %stderr_handle, ptr %stderr_ptr, align 8
+          %has_environment = icmp ne ptr %environment, null
+          %creation_flags = select i1 %has_environment, i32 1024, i32 0
+          %explicit_application = call i1 @sollang_process_windows_explicit_application(ptr %program)
+          %application = select i1 %explicit_application, ptr %program, ptr null
+          %attribute_size = alloca i64, align 8
+          store i64 0, ptr %attribute_size, align 8
+          %sized = call i32 @InitializeProcThreadAttributeList(ptr null, i32 1, i32 0, ptr %attribute_size)
+          %needed = load i64, ptr %attribute_size, align 8
+          %nonempty = icmp ne i64 %needed, 0
+          br i1 %nonempty, label %allocate_attributes, label %close_handles_fail
+
+        allocate_attributes:
+          %heap = call ptr @GetProcessHeap()
+          %list = call ptr @HeapAlloc(ptr %heap, i32 0, i64 %needed)
+          %allocated = icmp ne ptr %list, null
+          br i1 %allocated, label %initialize_attributes, label %close_handles_fail
+
+        initialize_attributes:
+          %initialized = call i32 @InitializeProcThreadAttributeList(ptr %list, i32 1, i32 0, ptr %attribute_size)
+          %list_ok = icmp ne i32 %initialized, 0
+          br i1 %list_ok, label %restrict_handles, label %release_storage
+
+        restrict_handles:
+          %added = call i32 @UpdateProcThreadAttribute(ptr %list, i32 0, i64 131074, ptr %stdin_ptr, i64 24, ptr null, ptr null)
+          %handles_ok = icmp ne i32 %added, 0
+          br i1 %handles_ok, label %start_process, label %release_attributes
+
+        start_process:
+          %list_slot = getelementptr i8, ptr %startup, i64 104
+          store ptr %list, ptr %list_slot, align 8
+          %extended_flags = or i32 %creation_flags, 524288
+          %created = call i32 @CreateProcessW(ptr %application, ptr %command, ptr null, ptr null, i32 1, i32 %extended_flags, ptr %environment, ptr %working_directory, ptr %startup, ptr %process_info)
+          %created_ok = icmp ne i32 %created, 0
+          br label %release_attributes
+
+        release_attributes:
+          %launched = phi i1 [ false, %restrict_handles ], [ %created_ok, %start_process ]
+          call void @DeleteProcThreadAttributeList(ptr %list)
+          br label %release_storage
+
+        release_storage:
+          %result_ready = phi i1 [ false, %initialize_attributes ], [ %launched, %release_attributes ]
+          %freed = call i32 @HeapFree(ptr %heap, i32 0, ptr %list)
+          br i1 %result_ready, label %spawned, label %close_handles_fail
+        """;
+    public static string WindowsPipeOpen() =>
+        """
+        define internal %sollang.process_pipe @sollang_open_process_pipe(i1 %input) #0 {
+        entry:
+          %read_slot = alloca ptr, align 8
+          %write_slot = alloca ptr, align 8
+          %mode = alloca i32, align 4
+          %created = call i32 @CreatePipe(ptr %read_slot, ptr %write_slot, ptr null, i32 4096)
+          %ready = icmp ne i32 %created, 0
+          br i1 %ready, label %set_mode, label %failure
+
+        set_mode:
+          %reader = load ptr, ptr %read_slot, align 8
+          %writer = load ptr, ptr %write_slot, align 8
+          %parent = select i1 %input, ptr %writer, ptr %reader
+          %child = select i1 %input, ptr %reader, ptr %writer
+          store i32 1, ptr %mode, align 4
+          %changed = call i32 @SetNamedPipeHandleState(ptr %parent, ptr %mode, ptr null, ptr null)
+          %changed_ok = icmp ne i32 %changed, 0
+          br i1 %changed_ok, label %success, label %close
+
+        success:
+          %first = ptrtoint ptr %parent to i64
+          %second = ptrtoint ptr %child to i64
+          %a = insertvalue %sollang.process_pipe poison, i64 %first, 0
+          %b = insertvalue %sollang.process_pipe %a, i64 %second, 1
+          ret %sollang.process_pipe %b
+
+        close:
+          %closed_reader = call i32 @CloseHandle(ptr %reader)
+          %closed_writer = call i32 @CloseHandle(ptr %writer)
+          br label %failure
+
+        failure:
+          ret %sollang.process_pipe { i64 -1, i64 -1 }
+        }
+        """;
+    public static string WindowsPipedSpawnCall() =>
+        """
+          %in = inttoptr i64 %input_reader to ptr
+          %out = inttoptr i64 %output_writer to ptr
+          %err = inttoptr i64 %error_writer to ptr
+          %result = call %sollang.process_spawn_result @sollang_spawn_process_with_stdio(ptr %records, i64 %count, ptr %working_directory_data, i64 %working_directory_length, i1 %has_working_directory, ptr %environment_changes, i64 %environment_change_count, i1 %inherits_environment, ptr %in, ptr %out, ptr %err)
+        """;
+    public static string WindowsPipeTransfer() =>
+        """
+        define internal i32 @sollang_process_pipe_io(i1 %writing, i64 %handle_value, ptr %data, i64 %length, i64 %start, i64 %size) #0 {
+        entry:
+          %amount = alloca i32, align 4
+          %within = icmp ule i64 %start, %length
+          %remaining = sub i64 %length, %start
+          %fits = icmp ule i64 %size, %remaining
+          %valid = and i1 %within, %fits
+          br i1 %valid, label %check_count, label %invalid
+
+        invalid:
+          ret i32 -4
+
+        check_count:
+          %empty = icmp eq i64 %size, 0
+          br i1 %empty, label %empty_range, label %prepare
+
+        empty_range:
+          ret i32 0
+
+        prepare:
+          %buffer = getelementptr i8, ptr %data, i64 %start
+          %handle = inttoptr i64 %handle_value to ptr
+          %ceiling = select i1 %writing, i64 4096, i64 65536
+          %large = icmp ugt i64 %size, %ceiling
+          %bounded = select i1 %large, i64 %ceiling, i64 %size
+          %request = trunc i64 %bounded to i32
+          br i1 %writing, label %write, label %read
+
+        read:
+          %r = call i32 @ReadFile(ptr %handle, ptr %buffer, i32 %request, ptr %amount, ptr null)
+          %read_ok = icmp ne i32 %r, 0
+          br i1 %read_ok, label %complete, label %error
+
+        write:
+          %w = call i32 @WriteFile(ptr %handle, ptr %buffer, i32 %request, ptr %amount, ptr null)
+          %write_ok = icmp ne i32 %w, 0
+          br i1 %write_ok, label %check_progress, label %error
+
+        check_progress:
+          %written = load i32, ptr %amount, align 4
+          %none = icmp eq i32 %written, 0
+          %several = icmp ugt i32 %request, 1
+          %retry = and i1 %none, %several
+          br i1 %retry, label %one_byte, label %complete
+
+        one_byte:
+          %single = call i32 @WriteFile(ptr %handle, ptr %buffer, i32 1, ptr %amount, ptr null)
+          %single_ok = icmp ne i32 %single, 0
+          br i1 %single_ok, label %complete, label %error
+
+        complete:
+          %count = load i32, ptr %amount, align 4
+          %zero = icmp eq i32 %count, 0
+          %result = select i1 %zero, i32 -3, i32 %count
+          ret i32 %result
+
+        error:
+          %code = call i32 @GetLastError()
+          %broken = icmp eq i32 %code, 109
+          %disconnected = icmp eq i32 %code, 233
+          %closed = or i1 %broken, %disconnected
+          %fallback = select i1 %closed, i32 -2, i32 -1
+          %no_data = icmp eq i32 %code, 232
+          %status = select i1 %writing, i32 -2, i32 -3
+          %reason = select i1 %no_data, i32 %status, i32 %fallback
+          ret i32 %reason
+        }
+        """;
+    public static string LinuxPipeOpen() =>
+        """
+        define internal i32 @sollang_child_pipe_fd(i32 %fd) #0 {
+        entry:
+          %standard = icmp ult i32 %fd, 3
+          br i1 %standard, label %relocate, label %unchanged
+
+        relocate:
+          %owned = call i32 (i32, i32, ...) @fcntl(i32 %fd, i32 1030, i32 3)
+          %closed = call i32 @close(i32 %fd)
+          ret i32 %owned
+
+        unchanged:
+          ret i32 %fd
+        }
+
+        define internal %sollang.process_pipe @sollang_open_process_pipe(i1 %input) #0 {
+        entry:
+          %fds = alloca [2 x i32], align 4
+          br i1 %input, label %pair, label %pipe
+
+        pair:
+          %pair_rc = call i32 @socketpair(i32 1, i32 524289, i32 0, ptr %fds)
+          br label %verify
+
+        pipe:
+          %pipe_rc = call i32 @pipe2(ptr %fds, i32 524288)
+          br label %verify
+
+        verify:
+          %rc = phi i32 [ %pair_rc, %pair ], [ %pipe_rc, %pipe ]
+          %created = icmp eq i32 %rc, 0
+          br i1 %created, label %configure, label %failure
+
+        configure:
+          %right = getelementptr [2 x i32], ptr %fds, i32 0, i32 1
+          %left_fd = load i32, ptr %fds, align 4
+          %right_fd = load i32, ptr %right, align 4
+          %parent_fd = call i32 @sollang_child_pipe_fd(i32 %left_fd)
+          %child_fd = call i32 @sollang_child_pipe_fd(i32 %right_fd)
+          %first = sext i32 %parent_fd to i64
+          %second = sext i32 %child_fd to i64
+          %left_ok = icmp sge i32 %parent_fd, 3
+          %right_ok = icmp sge i32 %child_fd, 3
+          %ready = and i1 %left_ok, %right_ok
+          br i1 %ready, label %mode, label %close
+
+        mode:
+          br i1 %input, label %success, label %nonblocking
+
+        nonblocking:
+          %changed = call i32 (i32, i32, ...) @fcntl(i32 %parent_fd, i32 4, i32 2048)
+          %mode_ok = icmp eq i32 %changed, 0
+          br i1 %mode_ok, label %success, label %close
+
+        success:
+          %a = insertvalue %sollang.process_pipe poison, i64 %first, 0
+          %b = insertvalue %sollang.process_pipe %a, i64 %second, 1
+          ret %sollang.process_pipe %b
+
+        close:
+          call void @sollang_platform_close_owned_file(i64 %first)
+          call void @sollang_platform_close_owned_file(i64 %second)
+          br label %failure
+
+        failure:
+          ret %sollang.process_pipe { i64 -1, i64 -1 }
+        }
+        """;
+    public static string LinuxPipedSpawnCall() =>
+        """
+          %in = trunc i64 %input_reader to i32
+          %out = trunc i64 %output_writer to i32
+          %err = trunc i64 %error_writer to i32
+          %result = call %sollang.process_spawn_result @sollang_spawn_process_with_stdio(ptr %records, i64 %count, ptr %working_directory_data, i64 %working_directory_length, i1 %has_working_directory, ptr %environment_changes, i64 %environment_change_count, i1 %inherits_environment, i32 %in, i1 true, i32 %out, i1 true, i32 %err, i1 true)
+        """;
+    public static string LinuxPipeTransfer() =>
+        """
+        define internal i32 @sollang_process_pipe_io(i1 %writing, i64 %handle_value, ptr %data, i64 %length, i64 %start, i64 %size) #0 {
+        entry:
+          %within = icmp ule i64 %start, %length
+          %remaining = sub i64 %length, %start
+          %fits = icmp ule i64 %size, %remaining
+          %valid = and i1 %within, %fits
+          br i1 %valid, label %check_count, label %invalid
+
+        invalid:
+          ret i32 -4
+
+        check_count:
+          %empty = icmp eq i64 %size, 0
+          br i1 %empty, label %empty_range, label %prepare
+
+        empty_range:
+          ret i32 0
+
+        prepare:
+          %buffer = getelementptr i8, ptr %data, i64 %start
+          %fd = trunc i64 %handle_value to i32
+          %large = icmp ugt i64 %size, 65536
+          %request = select i1 %large, i64 65536, i64 %size
+          br i1 %writing, label %write, label %read
+
+        write:
+          %w = call i64 @send(i32 %fd, ptr %buffer, i64 %request, i32 16448)
+          br label %check
+
+        read:
+          %r = call i64 @read(i32 %fd, ptr %buffer, i64 %request)
+          br label %check
+
+        check:
+          %count = phi i64 [ %w, %write ], [ %r, %read ]
+          %ok = icmp sge i64 %count, 0
+          br i1 %ok, label %complete, label %error
+
+        complete:
+          %n = trunc i64 %count to i32
+          %zero = icmp eq i32 %n, 0
+          %without_bytes = select i1 %writing, i32 -3, i32 -2
+          %result = select i1 %zero, i32 %without_bytes, i32 %n
+          ret i32 %result
+
+        error:
+          %location = call ptr @__errno_location()
+          %code = load i32, ptr %location, align 4
+          %would_block = icmp eq i32 %code, 11
+          %interrupted = icmp eq i32 %code, 4
+          %later = or i1 %would_block, %interrupted
+          %broken_pipe = icmp eq i32 %code, 32
+          %reset = icmp eq i32 %code, 104
+          %lost_peer = or i1 %broken_pipe, %reset
+          %closed = and i1 %writing, %lost_peer
+          %fallback = select i1 %closed, i32 -2, i32 -1
+          %reason = select i1 %later, i32 -3, i32 %fallback
+          ret i32 %reason
+        }
+        """;
     public static string WindowsStandardHandles() =>
         """
         handles:

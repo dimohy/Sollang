@@ -3366,7 +3366,13 @@ internal sealed partial class SemanticCompiler
             "sys.process.Command.spawn" => RequireProcessSpawnIntrinsicSignature(
                 function,
                 inputType,
-                returnType),
+                returnType, piped: false),
+            "sys.process.Command.spawnPiped" => RequireProcessSpawnIntrinsicSignature(
+                function,
+                inputType,
+                returnType, piped: true),
+            "sys.process.readChildPipe" => RequireChildPipeSignature(function, inputType, returnType, write: false),
+            "sys.process.writeChildPipe" => RequireChildPipeSignature(function, inputType, returnType, write: true),
             "sys.process.Command.runToFile" => RequireProcessRunToFileIntrinsicSignature(
                 function,
                 inputType,
@@ -4785,20 +4791,49 @@ internal sealed partial class SemanticCompiler
     private BoundFunctionKind RequireProcessSpawnIntrinsicSignature(
         FunctionDeclaration function,
         BoundType? inputType,
-        BoundType returnType)
+        BoundType returnType,
+        bool piped)
     {
-        if (inputType is not { } commandType
+        if (function.IsAsync
+            || inputType is not { } commandType
             || !IsNamedStructType(commandType, "sys.process.Command")
             || function.InputOwnership != FunctionInputOwnership.Move
             || (function.AdditionalParameters?.Count ?? 0) != 0
             || !_types.TryGetResultTypes(returnType, out var resultTypes)
-            || !IsNamedStructType(resultTypes.Ok, "sys.process.Child")
-            || resultTypes.Error != BoundType.Text)
+            || !IsNamedStructType(resultTypes.Ok, piped ? "sys.process.PipedChild" : "sys.process.Child")
+            || (piped ? !IsNamedEnumType(resultTypes.Error, "sys.process.SpawnError") : resultTypes.Error != BoundType.Text))
         {
+            var result = piped ? "Result<PipedChild, SpawnError>" : "Result<Child, Text>";
             throw Error(function.Line, function.Column,
-                $"intrinsic '{function.Name}' must have signature move Command -> Result<Child, Text>");
+                $"intrinsic '{function.Name}' must have signature move Command -> {result}");
         }
-        return BoundFunctionKind.RuntimeSpawnProcess;
+        return piped ? BoundFunctionKind.RuntimeSpawnPiped : BoundFunctionKind.RuntimeSpawnProcess;
+    }
+
+    private BoundFunctionKind RequireChildPipeSignature(
+        FunctionDeclaration function,
+        BoundType? inputType,
+        BoundType returnType,
+        bool write)
+    {
+        var parameters = function.AdditionalParameters ?? [];
+        if (function.IsAsync
+            || inputType != BoundType.UInt64
+            || function.InputOwnership != FunctionInputOwnership.Default
+            || parameters.Count != 3
+            || parameters[0].TypeName != (write ? "ref [UInt8; ~]" : "[UInt8; ~]")
+            || parameters[0].Ownership != (write ? FunctionInputOwnership.Default : FunctionInputOwnership.MutableBorrow)
+            || parameters[1].TypeName != "UIntSize"
+            || parameters[1].Ownership != FunctionInputOwnership.Default
+            || parameters[2].TypeName != "UIntSize"
+            || parameters[2].Ownership != FunctionInputOwnership.Default
+            || returnType != BoundType.Int)
+        {
+            var mode = write ? "ref" : "mut";
+            throw Error(function.Line, function.Column,
+                $"intrinsic '{function.Name}' must have signature UInt64, {mode} [UInt8; ~], UIntSize, UIntSize -> Int");
+        }
+        return write ? BoundFunctionKind.RuntimeWriteChildPipe : BoundFunctionKind.RuntimeReadChildPipe;
     }
 
     private BoundFunctionKind RequireProcessWaitIntrinsicSignature(
@@ -11768,6 +11803,9 @@ internal sealed partial class SemanticCompiler
                     case BoundFunctionKind.RuntimeRunProcessToFile:
                     case BoundFunctionKind.RuntimeCollectProcess:
                     case BoundFunctionKind.RuntimeSpawnProcess:
+                    case BoundFunctionKind.RuntimeSpawnPiped:
+                    case BoundFunctionKind.RuntimeReadChildPipe:
+                    case BoundFunctionKind.RuntimeWriteChildPipe:
                     case BoundFunctionKind.RuntimeWaitProcess:
                     case BoundFunctionKind.RuntimePollChildProcess:
                     case BoundFunctionKind.RuntimeKillChildProcess:
@@ -13442,6 +13480,9 @@ internal sealed partial class SemanticCompiler
             case BoundFunctionKind.RuntimeRunProcessToFile:
             case BoundFunctionKind.RuntimeCollectProcess:
             case BoundFunctionKind.RuntimeSpawnProcess:
+            case BoundFunctionKind.RuntimeSpawnPiped:
+            case BoundFunctionKind.RuntimeReadChildPipe:
+            case BoundFunctionKind.RuntimeWriteChildPipe:
             case BoundFunctionKind.RuntimeWaitProcess:
             case BoundFunctionKind.RuntimePollChildProcess:
             case BoundFunctionKind.RuntimeKillChildProcess:
@@ -15692,6 +15733,9 @@ internal sealed partial class SemanticCompiler
                 or BoundFunctionKind.RuntimeRunProcess
                 or BoundFunctionKind.RuntimeCollectProcess
                 or BoundFunctionKind.RuntimeSpawnProcess
+                or BoundFunctionKind.RuntimeSpawnPiped
+                or BoundFunctionKind.RuntimeReadChildPipe
+                or BoundFunctionKind.RuntimeWriteChildPipe
                 or BoundFunctionKind.RuntimeWaitProcess
                 or BoundFunctionKind.RuntimePollChildProcess
                 or BoundFunctionKind.RuntimeKillChildProcess => ["Process"],

@@ -2017,6 +2017,15 @@ request. `AlreadyTerminated` means the child had already been reaped. Use
 `tryWaitTermination` to distinguish a signal from an ordinary exit. The
 request alone cannot tell you why the child exited.
 
+To exchange data with a native child, leave all three stream policies at
+their defaults and consume the command with `spawnPiped`. On `Written(n)`,
+advance by the actual byte count. On `Pending`, service the other streams.
+Read `standardOutput` and `standardError` independently. An empty read gives
+`Data(0)`. Only `Eof` signals the end of a stream.
+Use `child -> closeInput` when the child needs EOF to proceed. The returned
+`ChildStreams` still owns the child and both readers. The [pipe example](../scripts/contracts/fixtures/process/pipes.slg)
+waits before reading only because its child emits two short replies.
+
 Inspect `clock -> capabilities` when behavior depends on resolution, maximum
 delay, or whether monotonic time includes system suspend. Match every
 `SuspendPolicy` case explicitly; `Unspecified` is a real target boundary, not a

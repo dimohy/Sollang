@@ -342,7 +342,13 @@ public mapExpressionTypeSymbolForOpcode opcode: Int -> Int => opcode -> when {
 # self-host lowering is an aggregate field extraction, never a wrapper call.
 public isProcessProjectionOpcode opcode: Int -> Bool => opcode == -285 or opcode == -286
 
-public isProcessExecutionOpcode opcode: Int -> Bool => opcode == -210 or opcode == -211 or opcode == -277 or opcode == -278 or opcode == -288 or opcode == -308 or opcode == -309
+public isProcessPipeOpcode opcode: Int -> Bool => opcode == -358 or opcode == -359 or opcode == -360
+
+public isProcessExecutionOpcode opcode: Int -> Bool {
+    opcode == -210 or opcode == -211 or opcode == -277 or opcode == -278
+        or opcode == -288 or opcode == -308 or opcode == -309
+        or (opcode -> isProcessPipeOpcode)
+}
 
 # Built-in runtime calls have no source declaration from which the ordinary
 # function-result resolver can recover a type. Keep their value contract in
@@ -2135,10 +2141,10 @@ public movesFrom ir: [TypedIrNode; ~], prepared: ref semanticContext.SemanticSna
         # A value-producing process intrinsic is materialized as kind 9 when
         # its Result immediately feeds `when`. Its declared move receiver is
         # therefore no longer visible to the ordinary kind-6 function scan.
-        # Record Command.spawn and Child.wait receivers explicitly so enum-arm
+        # Record consuming process receivers explicitly so enum-arm
         # cleanup cannot drop the consumed Command or Child a second time.
         (site.kind == 6 or site.kind == 9)
-            and (site.opcode == -277 or site.opcode == -278 or site.opcode == -288)
+            and (site.opcode == -277 or site.opcode == -278 or site.opcode == -288 or site.opcode == -358)
             and site.operand0 >= 0
             and (movedValueIrs! -> len) == 0
             -> if {

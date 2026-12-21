@@ -1,0 +1,85 @@
+import sys.file as file
+import sys.process as process
+import sys.runtime as runtime
+
+# The child only answers once the parent closes its writer. Each stream
+# contains one line at most, so this probe can wait before checking EOF.
+exchange child: move process.PipedChild -> Bool uses Process {
+    child => live!
+    [UInt8(0), 97, 98, 99, 0; ~] => input
+    [UInt8(0), 0, 0, 0; ~] => buffer!
+    live!.streams.standardOutput -> readInto(buffer!) -> when {
+        Pending { true }
+        else { false }
+    } => pending
+    live!.standardInput -> writeRange(input, 4, 2) -> when {
+        InvalidRange { true }
+        else { false }
+    } => range
+    live!.standardInput -> writeRange(input, 5, 0) -> when {
+        Written(n) { n == 0 }
+        else { false }
+    } => empty
+    live!.standardInput -> writeRange(input, 1, 3) -> when {
+        Written(n) { n == 3 }
+        else { false }
+    } => sent
+    live! -> closeInput => pipes!
+    pipes!.child -> wait -> when {
+        Ok(status) { (status -> exitCode) == 17 }
+        Err(_) { false }
+    } => exited
+    pipes!.standardOutput -> readInto(buffer!) -> when {
+        Data(n) { n == 1 and buffer![0] == 79 }
+        else { false }
+    } => out
+    pipes!.standardOutput -> readInto(buffer!) -> when {
+        Eof { true }
+        else { false }
+    } => outputEnd
+    pipes!.standardError -> readInto(buffer!) -> when {
+        Data(n) { n >= 2 and buffer![0] == 69 }
+        else { false }
+    } => err
+    pipes!.standardError -> readInto(buffer!) -> when {
+        Eof { true }
+        else { false }
+    } => errorEnd
+    pending and range and empty and sent and exited and out and outputEnd and err and errorEnd
+}
+
+main {
+    process.arguments() => args
+    (args -> len) > 1 -> if {
+        file.readStandardInput() => input
+        (input -> len) == 3 -> unless { process.exit(2) }
+        (input -> slice(0, 3)) == "abc" -> unless { process.exit(3) }
+        "O" -> runtime.print
+        "E" -> runtime.eprintln
+        process.exit(17)
+    } else {
+        process.command(args[0]) => cmd!
+        cmd! -> arg("--child")
+        cmd! -> spawnPiped -> when {
+            Ok(child) { child -> exchange }
+            Err(_) { false }
+        } => success
+        process.command(args[0]) => invalid!
+        invalid! -> stdout(process.Output.Null)
+        invalid! -> spawnPiped -> when {
+            Err(error) => error -> when {
+                StdioConflict { true }
+                else { false }
+            }
+            Ok(_) { false }
+        } => conflict
+        process.command("sollang-missing-command-1825") -> spawnPiped -> when {
+            Err(error) => error -> when {
+                LaunchFailed { true }
+                else { false }
+            }
+            Ok(_) { false }
+        } => missing
+        "exchange=$success conflict=$conflict missing=$missing" -> println
+    }
+}

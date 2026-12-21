@@ -23,6 +23,9 @@ internal sealed partial class LlvmEmitter
                     or BoundFunctionKind.RuntimeRunProcessToFile
                     or BoundFunctionKind.RuntimeCollectProcess
                     or BoundFunctionKind.RuntimeSpawnProcess
+                    or BoundFunctionKind.RuntimeSpawnPiped
+                    or BoundFunctionKind.RuntimeReadChildPipe
+                    or BoundFunctionKind.RuntimeWriteChildPipe
                     or BoundFunctionKind.RuntimeWaitProcess
                     or BoundFunctionKind.RuntimePollChildProcess
                     or BoundFunctionKind.RuntimeKillChildProcess))
@@ -211,6 +214,9 @@ internal sealed partial class LlvmEmitter
                         or BoundFunctionKind.RuntimeRunProcessToFile
                         or BoundFunctionKind.RuntimeCollectProcess
                         or BoundFunctionKind.RuntimeSpawnProcess
+                        or BoundFunctionKind.RuntimeSpawnPiped
+                        or BoundFunctionKind.RuntimeReadChildPipe
+                        or BoundFunctionKind.RuntimeWriteChildPipe
                         or BoundFunctionKind.RuntimeWaitProcess
                         or BoundFunctionKind.RuntimePollChildProcess
                         or BoundFunctionKind.RuntimeKillChildProcess
@@ -419,6 +425,9 @@ internal sealed partial class LlvmEmitter
                     case BoundFunctionKind.RuntimeRunProcessToFile:
                     case BoundFunctionKind.RuntimeCollectProcess:
                     case BoundFunctionKind.RuntimeSpawnProcess:
+                    case BoundFunctionKind.RuntimeSpawnPiped:
+                    case BoundFunctionKind.RuntimeReadChildPipe:
+                    case BoundFunctionKind.RuntimeWriteChildPipe:
                     case BoundFunctionKind.RuntimeWaitProcess:
                     case BoundFunctionKind.RuntimePollChildProcess:
                     case BoundFunctionKind.RuntimeKillChildProcess:

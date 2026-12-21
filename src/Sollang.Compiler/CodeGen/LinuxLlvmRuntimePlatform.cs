@@ -84,9 +84,18 @@ internal sealed partial class LinuxLlvmRuntimePlatform(TargetArchitecture archit
         functions.AppendLine("declare i32 @waitpid(i32, ptr, i32)");
         functions.AppendLine("declare i32 @kill(i32, i32)");
         functions.AppendLine("declare ptr @__errno_location()");
-        if (UsesProcessCapture)
+        if (UsesProcessCapture || UsesProcessPipes)
         {
             functions.AppendLine("declare i32 @pipe2(ptr, i32)");
+        }
+        if (UsesProcessPipes)
+        {
+            functions.AppendLine("declare i32 @socketpair(i32, i32, i32, ptr)");
+            if (!UsesNetwork)
+            {
+                functions.AppendLine("declare i32 @fcntl(i32, i32, ...)");
+                functions.AppendLine("declare i64 @send(i32, ptr, i64, i32)");
+            }
         }
         if (UsesDirectoryTraversal)
         {
@@ -268,6 +277,15 @@ internal sealed partial class LinuxLlvmRuntimePlatform(TargetArchitecture archit
 
     public override void EmitProcessPrimitives(StringBuilder functions)
     {
+        if (UsesProcessPipes)
+        {
+            functions.AppendLine(NativeRuntimePolicy.ProcessPipeTypes());
+            functions.AppendLine(NativeRuntimePolicy.LinuxPipeOpen());
+            functions.AppendLine(NativeRuntimePolicy.ProcessPipedSpawnStart());
+            functions.AppendLine(NativeRuntimePolicy.LinuxPipedSpawnCall());
+            functions.AppendLine(NativeRuntimePolicy.ProcessPipedSpawnFinish());
+            functions.AppendLine(NativeRuntimePolicy.LinuxPipeTransfer());
+        }
         functions.AppendLine("""
             define internal i64 @sollang_argument_count() #0 {
             entry:
