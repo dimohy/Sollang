@@ -221,6 +221,7 @@ internal sealed partial class LlvmEmitter
                         or BoundFunctionKind.RuntimePollChildProcess
                         or BoundFunctionKind.RuntimeKillChildProcess
                         or BoundFunctionKind.RuntimeChildProcessId
+                        or BoundFunctionKind.RuntimePathQuery
                         or BoundFunctionKind.RuntimeProcessIdValue)
                     && target.Arguments.Count != 0)
                 {
@@ -359,7 +360,8 @@ internal sealed partial class LlvmEmitter
                         current = EmitRuntimePathAbsolute(function, current);
                         continue;
                     case BoundFunctionKind.RuntimePathQuery:
-                        current = EmitRuntimePathQuery(function, current);
+                        current = EmitRuntimePathQuery(function, current,
+                            target.Arguments.Count == 1 ? EmitExpression(target.Arguments[0]) : null);
                         continue;
                     case BoundFunctionKind.RuntimeRangeStream:
                         current = EmitRuntimeRangeStream(function, current, path);

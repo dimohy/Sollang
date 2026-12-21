@@ -1649,6 +1649,13 @@ ordinary functions when constructing a native Path; it does not require
 `uses File`. Filesystem queries and absolute-path resolution retain their
 explicit `File` capability and target restrictions.
 
+Use `root -> queryBeneath(relative)` to inspect an existing child of a trusted
+directory without following child links. Supply native component separators
+and omit dot segments. For example, `root -> queryBeneath("manifest.json")`
+reads metadata through the child handle. Use `query` to follow links and
+`containsResolved` to compare snapshots. Recheck containment when opening a
+file later because a path may have changed.
+
 Keep the global `sys.file.openWriter`, `closeWriter`, `openReader`, and
 `closeReader` wrappers in user `main`; `uses File` does not widen that slice.
 Ordinary functions may use scalar `write<T>` with `File`. Classify the resolved

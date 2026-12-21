@@ -335,13 +335,17 @@ internal sealed partial class LlvmEmitter
 
         if (function.Kind is BoundFunctionKind.RuntimePathQuery or BoundFunctionKind.RuntimePathAbsolute)
         {
-            if (expression.Arguments.Count != 1)
+            var relativeQuery = function.Kind == BoundFunctionKind.RuntimePathQuery && function.AdditionalParameters is { Count: 1 };
+            if (expression.Arguments.Count != (relativeQuery ? 2 : 1))
             {
-                throw new SollangException($"{path} expects exactly one Path argument");
+                throw new SollangException(relativeQuery
+                    ? $"{path} expects a Path and a relative Text name"
+                    : $"{path} expects exactly one Path argument");
             }
             return function.Kind == BoundFunctionKind.RuntimePathAbsolute
                 ? EmitRuntimePathAbsolute(function, EmitExpression(expression.Arguments[0]))
-                : EmitRuntimePathQuery(function, EmitExpression(expression.Arguments[0]));
+                : EmitRuntimePathQuery(function, EmitExpression(expression.Arguments[0]),
+                    expression.Arguments.Count == 2 ? EmitExpression(expression.Arguments[1]) : null);
         }
 
         if (function.Kind is BoundFunctionKind.RuntimeSyncFile
@@ -1672,7 +1676,7 @@ internal sealed partial class LlvmEmitter
             }
             return function.Kind == BoundFunctionKind.RuntimePathAbsolute
                 ? EmitRuntimePathAbsolute(function, argument)
-                : EmitRuntimePathQuery(function, argument);
+                : EmitRuntimePathQuery(function, argument, additionalArguments is [var relative] ? relative : null);
         }
 
         if (function.Kind is BoundFunctionKind.RuntimeCreateExclusiveFile

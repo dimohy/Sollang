@@ -3370,9 +3370,9 @@ emitFileCall request: FileCallRequest, context: ref emitterContext.EmitContext, 
 emitPathQueryCall request: DirectoryCallRequest, context: ref emitterContext.EmitContext, state: ref CoreEmitterState -> Unit uses Console, Process {
     context.ir[request.callIndex] => call
     call.opcode == typedIr.pathAbsoluteOpcode() => absolute
-    request.callIndex -> callArgumentIndex(context, state) => argumentIndex!
-    argumentIndex! -> aggregateValueIndex(context, state) => argumentIndex!
-    context.ir[argumentIndex!] => pathValue
+    call.operand0 -> aggregateValueIndex(context, state) => argumentIndex
+    context.ir[call.operand0].nextOperand => childArgument
+    context.ir[argumentIndex] => pathValue
     pathValue.typeId => pathTypeId!
     pathValue -> referenceValueTypeId(context, state) => referencedPathTypeId
     referencedPathTypeId >= 0 -> if { referencedPathTypeId => pathTypeId! }
@@ -3403,9 +3403,9 @@ emitPathQueryCall request: DirectoryCallRequest, context: ref emitterContext.Emi
         rawFieldSearch! + 1 => rawFieldSearch!
     }
     "  %v$(request.callIndex -> valueNameId(state))_path_query_bytes = extractvalue " -> print
-    argumentIndex! -> writeSocketReceiverType(context, state)
+    argumentIndex -> writeSocketReceiverType(context, state)
     " " -> print
-    argumentIndex! -> writeSocketReceiverValue(request.ownerIndex, context, state)
+    argumentIndex -> writeSocketReceiverValue(request.ownerIndex, context, state)
     ", 0" -> println
     "  %v$(request.callIndex -> valueNameId(state))_path_query_data = extractvalue " -> print
     pathBytesType! -> writeSemanticTypeId(context, state)
@@ -3414,9 +3414,9 @@ emitPathQueryCall request: DirectoryCallRequest, context: ref emitterContext.Emi
     pathBytesType! -> writeSemanticTypeId(context, state)
     " %v$(request.callIndex -> valueNameId(state))_path_query_bytes, 1" -> println
     "  %v$(request.callIndex -> valueNameId(state))_path_query_style_value = extractvalue " -> print
-    argumentIndex! -> writeSocketReceiverType(context, state)
+    argumentIndex -> writeSocketReceiverType(context, state)
     " " -> print
-    argumentIndex! -> writeSocketReceiverValue(request.ownerIndex, context, state)
+    argumentIndex -> writeSocketReceiverValue(request.ownerIndex, context, state)
     ", 1" -> println
     "  %v$(request.callIndex -> valueNameId(state))_path_query_style = extractvalue " -> print
     pathStyleType! -> writeSemanticTypeId(context, state)
@@ -3424,7 +3424,21 @@ emitPathQueryCall request: DirectoryCallRequest, context: ref emitterContext.Emi
     absolute -> if {
         "  %v$(request.callIndex -> valueNameId(state))_path_query_raw = call %sollang.path_absolute_result @sollang_platform_absolute_path(ptr %v$(request.callIndex -> valueNameId(state))_path_query_data, i64 %v$(request.callIndex -> valueNameId(state))_path_query_length, i32 %v$(request.callIndex -> valueNameId(state))_path_query_style)" -> println
     } else {
-        "  %v$(request.callIndex -> valueNameId(state))_path_query_raw = call %sollang.path_query_result @sollang_platform_query_path(ptr %v$(request.callIndex -> valueNameId(state))_path_query_data, i64 %v$(request.callIndex -> valueNameId(state))_path_query_length, i32 %v$(request.callIndex -> valueNameId(state))_path_query_style)" -> println
+        childArgument >= 0 -> if {
+            childArgument -> aggregateValueIndex(context, state) => childIndex
+            "  %v$(request.callIndex -> valueNameId(state))_child_data = extractvalue %sollang.text " -> print
+            childIndex -> writeValue(request.ownerIndex, context, state)
+            ", 0" -> println
+            "  %v$(request.callIndex -> valueNameId(state))_child_length = extractvalue %sollang.text " -> print
+            childIndex -> writeValue(request.ownerIndex, context, state)
+            ", 1" -> println
+        }
+        "  %v$(request.callIndex -> valueNameId(state))_path_query_raw = call %sollang.path_query_result @sollang_platform_query_path(ptr %v$(request.callIndex -> valueNameId(state))_path_query_data, i64 %v$(request.callIndex -> valueNameId(state))_path_query_length, i32 %v$(request.callIndex -> valueNameId(state))_path_query_style, " -> print
+        childArgument >= 0 -> if {
+            "ptr %v$(request.callIndex -> valueNameId(state))_child_data, i64 %v$(request.callIndex -> valueNameId(state))_child_length)" -> println
+        } else {
+            "ptr null, i64 0)" -> println
+        }
     }
     absolute -> if { "%sollang.path_absolute_result" } else { "%sollang.path_query_result" } => platformResult
     "  %v$(request.callIndex -> valueNameId(state))_path_query_canonical = extractvalue $platformResult %v$(request.callIndex -> valueNameId(state))_path_query_raw, 0" -> println

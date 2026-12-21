@@ -1,10 +1,17 @@
 [CmdletBinding()]
-param([string]$RepositoryRoot = (Split-Path -Parent $PSScriptRoot))
+param(
+    [string]$RepositoryRoot = (Split-Path -Parent $PSScriptRoot),
+    [string]$CompilerPath
+)
 
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 $root = [IO.Path]::GetFullPath($RepositoryRoot)
-$compiler = Join-Path $root 'src/Sollang.Compiler/bin/Release/net11.0/Sollang.Compiler.dll'
+$compiler = if ($CompilerPath) {
+    (Resolve-Path -LiteralPath $CompilerPath).Path
+} else {
+    Join-Path $root 'src/Sollang.Compiler/bin/Release/net11.0/Sollang.Compiler.dll'
+}
 $llvm = Join-Path $root '.tools/llvm-22.1.8'
 $module = Join-Path $root 'stdlib/std/path.slg'
 $probe = Join-Path $root 'scripts/probes/text-data-paths/resolved-containment.slg'
@@ -40,7 +47,7 @@ function Complete-Check([string]$Name) {
 }
 
 try {
-    & (Join-Path $root 'scripts/format-authoritative-slg.ps1') -Check -Source @($module, $probe)
+    & (Join-Path $root 'scripts/format-authoritative-slg.ps1') -Check -Compiler $compiler -Source @($module, $probe)
     Complete-Check 'authoritative-format'
     $moduleText = [IO.File]::ReadAllText($module)
     if ($moduleText -notmatch 'public containsResolved: self, candidate: ref Path -> Result<Bool, Text> uses File' -or
@@ -69,9 +76,9 @@ try {
         throw "resolved containment exact output failed (exit $exitCode): $actual"
     }
     Complete-Check 'real-child-and-junction-exact-output'
-    & (Join-Path $llvm 'bin/llvm-as.exe') ([IO.Path]::ChangeExtension($exe, '.ll')) -o ([IO.Path]::ChangeExtension($exe, '.bc'))
+    & (Join-Path $llvm 'bin/llvm-as.exe') "$exe.ll" -o ([IO.Path]::ChangeExtension($exe, '.bc'))
     if ($LASTEXITCODE -ne 0) { throw 'resolved containment LLVM assembly failed' }
-    & (Join-Path $root 'scripts/verify-llvm-direct-call-closure.ps1') -LlvmPath ([IO.Path]::ChangeExtension($exe, '.ll'))
+    & (Join-Path $root 'scripts/verify-llvm-direct-call-closure.ps1') -LlvmPath "$exe.ll"
     Complete-Check 'llvm-assembly-and-direct-call-closure'
     foreach ($input in $hashes.Keys) {
         if ((Get-FileHash -LiteralPath $input -Algorithm SHA256).Hash -cne $hashes[$input]) {

@@ -805,7 +805,7 @@ internal sealed partial class LlvmEmitter
             [(success, successExit), (failure, errorExit)]);
     }
 
-    private RuntimeEnum EmitRuntimePathQuery(BoundFunction function, RuntimeValue argument)
+    private RuntimeEnum EmitRuntimePathQuery(BoundFunction function, RuntimeValue argument, RuntimeValue? relative)
     {
         if (argument is not RuntimeStruct path
             || !_program.Types.IsStruct(path.Type)
@@ -830,9 +830,15 @@ internal sealed partial class LlvmEmitter
         var styleTag = NextTemp("path_query_input_style_tag");
         EmitAssign(styleTag, $"extractvalue {LlvmEnumType(styleField.Type)} {styleAggregate}, 0");
 
+        var child = (function.AdditionalParameters?.Count ?? 0, relative) switch
+        {
+            (0, null) => "ptr null, i64 0",
+            (1, RuntimeText name) => $"ptr {name.PointerName}, i64 {name.LengthName}",
+            _ => throw new SollangException("path query has invalid relative name arguments")
+        };
         var platformResult = NextTemp("path_query_platform_result");
         EmitCall(platformResult, "%sollang.path_query_result", "sollang_platform_query_path",
-            $"ptr {bytes.PointerName}, i64 {bytes.LengthName}, i32 {styleTag}");
+            $"ptr {bytes.PointerName}, i64 {bytes.LengthName}, i32 {styleTag}, {child}");
         string Extract(string name, int index)
         {
             var value = NextTemp(name);

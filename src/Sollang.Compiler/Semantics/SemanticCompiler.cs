@@ -3437,7 +3437,7 @@ internal sealed partial class SemanticCompiler
                 function, inputType, returnType, expectedInputType: null, TypeId.PathStyle,
                 BoundFunctionKind.RuntimePathStyle),
             "std.path.Path.absolute" => RequirePathAbsoluteSignature(function, inputType, returnType),
-            "std.path.Path.queryRaw" => RequirePathQuerySignature(
+            "std.path.Path.queryRaw" or "std.path.Path.queryBeneathRaw" => RequirePathQuerySignature(
                 function,
                 inputType,
                 returnType),
@@ -3772,7 +3772,11 @@ internal sealed partial class SemanticCompiler
         BoundType? inputType,
         BoundType returnType)
     {
-        if (inputType is not { } pathType
+        var relative = function.Name.EndsWith(".queryBeneathRaw", StringComparison.Ordinal);
+        var parameters = function.AdditionalParameters ?? [];
+        if (parameters.Count != (relative ? 1 : 0)
+            || relative && (parameters[0].TypeName != "Text" || parameters[0].Ownership != FunctionInputOwnership.Default)
+            || inputType is not { } pathType
             || !_types.IsStruct(pathType)
             || _types.GetStruct(pathType).Name != "std.path.Path"
             || !_types.TryGetResultTypes(returnType, out var resultTypes)
@@ -3781,7 +3785,7 @@ internal sealed partial class SemanticCompiler
             || resultTypes.Error != BoundType.Text)
         {
             throw Error(function.Line, function.Column,
-                $"intrinsic '{function.Name}' must have signature Path -> Result<RawInfo, Text>");
+                $"intrinsic '{function.Name}' must have signature Path{(relative ? ", Text" : "")} -> Result<RawInfo, Text>");
         }
 
         return BoundFunctionKind.RuntimePathQuery;
@@ -13522,14 +13526,23 @@ internal sealed partial class SemanticCompiler
             case BoundFunctionKind.RuntimePathQuery:
             case BoundFunctionKind.RuntimePathAbsolute:
             case BoundFunctionKind.RuntimeRangeStream:
-                if (expression.Arguments.Count != 1)
+                var relativeQuery = function.Kind == BoundFunctionKind.RuntimePathQuery && function.AdditionalParameters is { Count: 1 };
+                if (expression.Arguments.Count != (relativeQuery ? 2 : 1))
                 {
-                    throw Error(expression.Line, expression.Column, $"{path} expects exactly one argument");
+                    throw Error(expression.Line, expression.Column, relativeQuery
+                        ? $"{path} expects a Path and a relative Text name"
+                        : $"{path} expects exactly one argument");
                 }
                 var directoryPathType = InferExpression(
                     expression.Arguments[0], functions, bindings,
                     allowPrintCall: false, allowReadIntCall, allowFlowBindingTarget: false);
                 EnsureRuntimeInput(directoryPathType, function, expression.Arguments[0].Line, expression.Arguments[0].Column, path);
+                if (function.Kind == BoundFunctionKind.RuntimePathQuery)
+                {
+                    ValidateAdditionalFunctionArguments(function, expression.Arguments.Skip(1).ToArray(),
+                        functions, bindings, allowReadIntCall, mutableBindings, path, expression.Line,
+                        expression.Column, primaryArgument: expression.Arguments[0]);
+                }
                 return function.ReturnType;
             case BoundFunctionKind.RuntimeExitProcess:
                 if (expression.Arguments.Count != 1)
