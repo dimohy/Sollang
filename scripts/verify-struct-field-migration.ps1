@@ -197,10 +197,7 @@ $expectedPrivateFields = [ordered]@{
     'stdlib/std/uri.slg' = 1
     # Path iteration retains its borrowed source, cursor, bounds, style, limits,
     # and parsed header; callers observe components only through instance APIs.
-    'stdlib/std/path.slg' = 7
-    # sys.path.Path retains validated UTF-8 bytes and style behind factories
-    # and inherent observation/normalization methods.
-    'stdlib/sys/path.slg' = 2
+    'stdlib/std/path.slg' = 9
     # CSV reader/writer cursors, budgets, and format state are advanced only by
     # their checked instance APIs; callers receive public Field/Error values.
     'stdlib/std/text/csv.slg' = 13
@@ -211,6 +208,11 @@ $expectedPrivateFields = [ordered]@{
     # Child owns the OS token and cached exit state. TimedWait exposes the
     # outcome and transfers the child only when intoChild consumes the result.
     'stdlib/sys/process.slg' = @(
+        'ChildInput.writer', 'ChildOutput.reader', 'Collection.child',
+        'Collector.output', 'Collector.error', 'Collector.child', 'Collector.reason',
+        'Collector.stop', 'Collector.termination', 'Collector.drain', 'Collector.descendants',
+        'Collector.standardOutput', 'Collector.standardError', 'Collector.policy', 'Collector.deadline',
+        'Collector.scratch', 'Collector.remainingBytes', 'Collector.stopping', 'Collector.terminal', 'Collector.done',
         'Child.token', 'Child.processId', 'Child.completionState', 'Child.exitCode',
         'TimedWait.child'
     )

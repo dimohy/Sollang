@@ -15,7 +15,7 @@ $managed = (Resolve-Path -LiteralPath $ManagedCompiler).Path
 $selfhost = (Resolve-Path -LiteralPath $SelfhostCompiler).Path
 $cases = @('box-unsupported-path-style', 'box-unsupported-directory-kind', 'box-unsupported-path')
 $nominalSources = @(
-    (Join-Path $root 'stdlib/sys/path.slg'),
+    (Join-Path $root 'stdlib/std/path.slg'),
     (Join-Path $root 'stdlib/sys/runtime/path.slg'),
     (Join-Path $root 'stdlib/sys/directory/kind.slg')
 )

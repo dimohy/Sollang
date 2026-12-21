@@ -2102,7 +2102,7 @@ Assert-Contains $semanticDiagnostics 'typedOperandAtSpan(boxGlobal!, firstChildB
 Assert-Contains $semanticDiagnostics 'materializedReadTypeId(typeIdByAst![typedBoxGlobal])' "box child traversal preserves type, order and scope"
 Assert-Contains $emitterDiagnostics 'typeIds.intrinsicGenericName' "intrinsic generic box diagnostic formats the constructor name"
 Assert-Contains $semanticDiagnostics 'excludedBoxNominal' "excluded registered nominal boxes are decided in semantic type commitment"
-Assert-Contains $semanticDiagnostics '"sys.path", "sys.path"' "path nominal exclusions share the C# registered type decision"
+Assert-Contains $semanticDiagnostics '"std.path", "std.path"' "path nominal exclusions share the C# registered type decision"
 Assert-Contains $emitterDiagnostics 'typeModule.pathLength > 0' "nominal box diagnostic preserves the qualified module name"
 Assert-Contains $semanticDiagnostics 'logical.kind == 49' "map path validity is checked from the semantic MapExpression"
 Assert-Contains $semanticDiagnostics 'firstChildByAst![range.astStart + astIndex!] => mapPathGlobal' "mapped path child traversal preserves type, order and scope"

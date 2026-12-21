@@ -38,7 +38,7 @@ $inputs = [ordered]@{
     invariants = Repo 'selfhost/llvm/text/invariants.slg'
     diagnostics = Repo 'selfhost/llvm/text/invariant_diagnostics.slg'
     pathKind = Repo 'stdlib/sys/directory/kind.slg'
-    path = Repo 'stdlib/sys/path.slg'
+    path = Repo 'stdlib/std/path.slg'
     pathRuntime = Repo 'stdlib/sys/runtime/path.slg'
     fixture1703 = Repo 'examples/regression/1703-selfhost-type-application-angle-ownership.slg'
     expected1703 = Repo 'examples/regression/expected/1703-selfhost-type-application-angle-ownership.stdout.txt'
@@ -62,7 +62,7 @@ $fixture = [ordered]@{ id='1703-selfhost-type-application-angle-ownership'; comp
 $failureIds = [Collections.Generic.List[string]]::new(); $failure = $null
 $sourceSet = @(
     'stdlib/sys/directory/kind.slg',
-    'stdlib/sys/path.slg',
+    'stdlib/std/path.slg',
     'stdlib/sys/runtime/path.slg',
     'examples/regression/1703-selfhost-type-application-angle-ownership.slg'
 )

@@ -7,8 +7,8 @@ $root = [IO.Path]::GetFullPath($RepositoryRoot)
 $compiler = Join-Path $root 'src/Sollang.Compiler/bin/Release/net11.0/Sollang.Compiler.dll'
 $llvm = Join-Path $root '.tools/llvm-22.1.8'
 $csv = Join-Path $root 'stdlib/std/text/csv.slg'
-$pathModule = Join-Path $root 'stdlib/sys/path.slg'
-$directoryModule = Join-Path $root 'stdlib/sys/directory.slg'
+$pathModule = Join-Path $root 'stdlib/std/path.slg'
+$directoryModule = Join-Path $root 'stdlib/std/directory.slg'
 $contractPath = Join-Path $root 'scripts/contracts/text-data-paths.json'
 $migrationPath = Join-Path $root 'scripts/contracts/text-data-paths-migration.json'
 $probe = Join-Path $root 'scripts/probes/text-data-paths/path-security.slg'
@@ -44,7 +44,7 @@ $record = [ordered]@{
     inputHashes = $hashes
     failureIds = @()
     checks = @()
-    integration = 'focused managed only; selfhost canonical-module migration and Stage2/Stage3 are pending'
+    integration = 'focused managed only; paired execution and Stage2/Stage3 are verified separately'
 }
 function Write-Record {
     [IO.File]::WriteAllText($resultPath, (($record | ConvertTo-Json -Depth 10) + "`n"), [Text.UTF8Encoding]::new($false))
@@ -172,7 +172,7 @@ try {
 
     $migration = [IO.File]::ReadAllText($migrationPath) | ConvertFrom-Json
     $expectedBlockers = @('stdlib-canonical-module', 'selfhost-owned-path-runtime-parity', 'symlink-aware-containment', 'browser-path-capability')
-    $expectedStates = @('blocked', 'blocked', 'partial', 'blocked')
+    $expectedStates = @('verified', 'verified', 'partial', 'verified')
     if ((@($migration.blockers.id) -join "`n") -cne ($expectedBlockers -join "`n") -or
         (@($migration.blockers.state) -join "`n") -cne ($expectedStates -join "`n") -or
         ($migration.blockers | Where-Object id -eq 'browser-path-capability').forbiddenFallback -cne 'io') {

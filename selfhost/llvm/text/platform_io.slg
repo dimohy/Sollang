@@ -3495,8 +3495,11 @@ emitPathQueryCall request: DirectoryCallRequest, context: ref emitterContext.Emi
     call -> writeIrType(context, state)
     ", ptr %v$(request.callIndex -> valueNameId(state))_path_query_result_slot, i32 0, i32 0" -> println
     "  store i32 1, ptr %v$(request.callIndex -> valueNameId(state))_path_query_error_tag, align 4" -> println
-    "  %v$(request.callIndex -> valueNameId(state))_path_query_error_text0 = insertvalue %sollang.text poison, ptr @sollang_directory_error_io, 0" -> println
-    "  %v$(request.callIndex -> valueNameId(state))_path_query_error_text = insertvalue %sollang.text %v$(request.callIndex -> valueNameId(state))_path_query_error_text0, i64 2, 1" -> println
+    context.pointerBitWidth == 32 => browser
+    browser -> if { "@sollang_path_query_unavailable" } else { "@sollang_directory_error_io" } => message
+    browser -> if { 55 } else { 2 } => messageLength
+    "  %v$(request.callIndex -> valueNameId(state))_path_query_error_text0 = insertvalue %sollang.text poison, ptr $message, 0" -> println
+    "  %v$(request.callIndex -> valueNameId(state))_path_query_error_text = insertvalue %sollang.text %v$(request.callIndex -> valueNameId(state))_path_query_error_text0, i64 $messageLength, 1" -> println
     "  %v$(request.callIndex -> valueNameId(state))_path_query_error_payload = getelementptr inbounds " -> print
     call -> writeIrType(context, state)
     ", ptr %v$(request.callIndex -> valueNameId(state))_path_query_result_slot, i32 0, i32 1" -> println

@@ -31,17 +31,17 @@ internal static class TypeNamePolicy
 
     public static string OptionVariantNames() => "None|Some";
     public static string ResultVariantNames() => "Ok|Err";
-    public static string RuntimeResultAliasNames() => "sys.directory.RawResult|sys.directory.ReadResult";
+    public static string RuntimeResultAliasNames() => "std.directory.RawResult|std.directory.ReadResult";
 
     public static string IntrinsicStructDefinitions() =>
-        "Duration:std.time.Duration|File:sys.file.File|FileWriter:sys.file.FileWriter|SourceText:sys.file.SourceText|ProcessCommand:sys.process.Command|AtomicReplaceRequest:sys.file.AtomicReplaceRequest|Path:sys.path.Path|DirectoryRaw:sys.directory.Raw|DirectoryEntry:sys.directory.Entry|MouseEvent:sys.input.mouse.Event";
+        "Duration:std.time.Duration|File:sys.file.File|FileWriter:sys.file.FileWriter|SourceText:sys.file.SourceText|ProcessCommand:sys.process.Command|AtomicReplaceRequest:sys.file.AtomicReplaceRequest|Path:std.path.Path|DirectoryRaw:std.directory.Raw|DirectoryEntry:std.directory.Entry|MouseEvent:sys.input.mouse.Event";
     public static string IntrinsicEnumDefinitions() =>
-        "PathStyle:sys.path.Style|DirectoryEntryKind:sys.directory.kind.Kind|DirectoryRawResult:sys.directory.RawResult|DirectoryReadResult:sys.directory.ReadResult|MouseEventKind:sys.input.mouse.Kind|EventOverflowPolicy:sys.input.mouse.OverflowPolicy";
+        "PathStyle:std.path.Style|DirectoryEntryKind:sys.directory.kind.Kind|DirectoryRawResult:std.directory.RawResult|DirectoryReadResult:std.directory.ReadResult|MouseEventKind:sys.input.mouse.Kind|EventOverflowPolicy:sys.input.mouse.OverflowPolicy";
 
     public static string PredeclaredFixedArrays() =>
         "FixedUInt8Array12:UInt8:12|FixedUInt8Array16:UInt8:16|FixedUInt8Array32:UInt8:32";
     public static string PredeclaredDynamicArrays() =>
-        "DynamicUInt8Array:UInt8|DynamicDirectoryEntryArray:sys.directory.Entry";
+        "DynamicUInt8Array:UInt8|DynamicDirectoryEntryArray:std.directory.Entry";
     public static bool SourceDynamicArrayIsImplicit(bool builtinInt) => builtinInt;
     public static bool SourceDictionaryIsImplicit(bool builtinIntKey, bool builtinIntValue) =>
         builtinIntKey && builtinIntValue;
@@ -55,7 +55,7 @@ internal static class TypeNamePolicy
     public static string BoxExcludedStructNames() =>
         "sys.file.File|sys.file.FileWriter|sys.file.SourceText|sys.process.Command|sys.file.AtomicReplaceRequest";
     public static string BoxExcludedNominalNames() =>
-        "sys.path.Path|sys.path.Style|sys.directory.Raw|sys.directory.kind.Kind|sys.directory.Entry|sys.directory.RawResult|sys.directory.ReadResult|sys.input.mouse.Event|sys.input.mouse.Kind|sys.input.mouse.OverflowPolicy";
+        "std.path.Path|std.path.Style|std.directory.Raw|sys.directory.kind.Kind|std.directory.Entry|std.directory.RawResult|std.directory.ReadResult|sys.input.mouse.Event|sys.input.mouse.Kind|sys.input.mouse.OverflowPolicy";
     public static bool CanRegisterBoxName(bool primitive, bool structure, bool enumeration,
         bool excludedStructure, bool excludedNominal) =>
         (primitive || structure && !excludedStructure || enumeration) && !excludedNominal;

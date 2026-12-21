@@ -6,7 +6,7 @@ Set-StrictMode -Version Latest
 $root = [IO.Path]::GetFullPath($RepositoryRoot)
 $compiler = Join-Path $root 'src/Sollang.Compiler/bin/Release/net11.0/Sollang.Compiler.dll'
 $llvm = Join-Path $root '.tools/llvm-22.1.8'
-$module = Join-Path $root 'stdlib/sys/path.slg'
+$module = Join-Path $root 'stdlib/std/path.slg'
 $probe = Join-Path $root 'scripts/probes/text-data-paths/resolved-containment.slg'
 $expected = Join-Path $root 'scripts/probes/text-data-paths/resolved-containment.stdout.txt'
 $scratch = Join-Path $root ('artifacts/scratch/path-resolved-containment-' + [guid]::NewGuid().ToString('N'))

@@ -40,7 +40,7 @@ function Save-Result([string]$Status, [int]$ExitCode) {
 
 try {
     $fixture = Join-Path $root 'tests/Sollang.ExampleTests/Fixtures/selfhost-stage2-path-normalize-result.slg'
-    $pathSource = Join-Path $root 'stdlib/sys/path.slg'
+    $pathSource = Join-Path $root 'stdlib/std/path.slg'
     $stdlibRoot = Join-Path $root 'stdlib'
     $llvmRoot = Join-Path $root '.tools/llvm-22.1.8'
     $llvmAs = Join-Path $llvmRoot 'bin/llvm-as.exe'
