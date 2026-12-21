@@ -145,6 +145,9 @@ $expectedPrivateFields = [ordered]@{
     'stdlib/std/net/http/client.slg' = 25
     'stdlib/std/net/http/content.slg' = 5
     'stdlib/std/net/http/request.slg' = 2
+    'stdlib/std/net/http/server.slg' = @(
+        'ResponseStream.request', 'ResponseStream.mode', 'ResponseStream.remainingBytes', 'Drain.deadline'
+    )
     # The handshake owns the authenticated leaf, offers, transcript, framing
     # cursor and traffic secrets. Record protection advances its own sequence.
     'stdlib/std/net/tls/auth.slg' = 1

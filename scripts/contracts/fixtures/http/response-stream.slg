@@ -1,0 +1,179 @@
+import std.net as net
+import std.net.http as http
+import std.net.http.response as response
+import std.net.http.server as server
+import std.net.socket as socket
+import std.time as time
+
+responseHead method: Text, version: http.Version, length: UIntSize, connection: response.ConnectionMode -> Result<response.ResponseHead, http.Error> {
+    response.ResponseLimits {
+        maxHeadBytes: 512
+        maxFieldCount: 8
+        maxFieldNameBytes: 64
+        maxFieldValueBytes: 256
+    } -> policy? => policy
+    policy -> response(method, version, 200, "OK", length, connection)? => writer
+    writer -> finish
+}
+
+readAll connection: move socket.TcpStream -> Result<[UInt8; ~], socket.SocketError> uses Network {
+    [UInt8; ~] => bytes!
+    bytes! -> reserve(512)
+    false => complete!
+    not complete! -> while {
+        connection -> receiveAppend(bytes!)? => received
+        received == 0 -> if { true => complete! }
+    }
+    connection -> close
+    Result<[UInt8; ~], socket.SocketError>.Ok(bytes!)
+}
+
+same bytes: ref [UInt8; ~], expected: Text -> Bool {
+    UIntSize(bytes -> len) == (expected -> len) -> unless { false -> return }
+    UIntSize(0) => index!
+    index! < (expected -> len) -> while {
+        bytes[Int(index!)] == (expected -> byte(index!))
+            -> unless { false -> return }
+        index! + 1 => index!
+    }
+    true
+}
+
+clientFor address: net.Endpoint, timeout: time.Duration, headersOnly: Bool -> Result<socket.TcpStream, socket.SocketError> uses Network {
+    address -> connect? => client
+    client -> setReadTimeout(Option<time.Duration>.Some(timeout))?
+    headersOnly -> if { "HEAD / HTTP/1.1\r\nHost: test\r\n\r\n" } else { "GET / HTTP/1.1\r\nHost: test\r\n\r\n" } => message
+    client -> sendText(message)? => sent
+    sent == (message -> len) -> unless {
+        Result<socket.TcpStream, socket.SocketError>.Err(socket.SocketError {
+            kind: socket.SocketErrorKind.WriteZero
+            code: 0
+        }) -> return
+    }
+    Result<socket.TcpStream, socket.SocketError>.Ok(client)
+}
+
+send service: move server.Server, request: move server.Request, head: move response.ResponseHead, mode: Int, deadline: time.Deadline -> Result<Bool, server.Error> uses Network, Clock {
+    [UInt8('h'), 'e'; ~] => first
+    [UInt8('l'), 'l', 'o'; ~] => last
+    request -> beginResponse(head)? => sender
+    mode == 6 -> if {
+        service -> close
+        sender -> finish -> when {
+            Ok(_) { Result<Bool, server.Error>.Ok(true) -> return }
+            Err(error) { Result<Bool, server.Error>.Err(error) -> return }
+        }
+    }
+    sender -> remaining == 5 -> unless { Result<Bool, server.Error>.Ok(false) -> return }
+    sender -> write(first)? => pending
+    pending -> remaining == 3 -> unless { Result<Bool, server.Error>.Ok(false) -> return }
+    mode == 0 -> if {
+        service -> close
+        pending -> write(last)? => complete
+        complete -> finish? => outcome
+        outcome -> when {
+            Closed { Result<Bool, server.Error>.Ok(true) -> return }
+            Reusable(next) {
+                next -> close
+                Result<Bool, server.Error>.Ok(false) -> return
+            }
+        }
+    }
+    mode == 1 or mode == 2 or mode == 3 -> if {
+        service -> shutdown(deadline) => drain
+        drain -> finish(pending, last) -> when {
+            Ok(_) { Result<Bool, server.Error>.Ok(mode == 1) -> return }
+            Err(error) => error -> when {
+                TimedOut { Result<Bool, server.Error>.Ok(mode == 2) -> return }
+                Deadline(_) { Result<Bool, server.Error>.Ok(mode == 3) -> return }
+                else { Result<Bool, server.Error>.Ok(false) -> return }
+            }
+        }
+    }
+    service -> close
+    mode == 4 -> if {
+        [UInt8('l'), 'l', 'o', '!'; ~] => excess
+        pending -> write(excess) -> when {
+            Err(error) => error -> when {
+                BodyLengthMismatch { Result<Bool, server.Error>.Ok(true) -> return }
+                else { Result<Bool, server.Error>.Ok(false) -> return }
+            }
+            Ok(unexpected) {
+                unexpected -> abort
+                Result<Bool, server.Error>.Ok(false) -> return
+            }
+        }
+    }
+    pending -> finish -> when {
+        Err(error) => error -> when {
+            BodyLengthMismatch { Result<Bool, server.Error>.Ok(mode == 5) }
+            else { Result<Bool, server.Error>.Ok(false) }
+        }
+        Ok(_) { Result<Bool, server.Error>.Ok(false) }
+    }
+}
+
+probe limits: http.Limits, mode: Int, deadline: time.Deadline, timeout: time.Duration -> Result<Bool, server.Error> uses Network, Clock {
+    server.ServerOptions {
+        listener: socket.ListenOptions {
+            endpoint: net.loopback(0) -> unified
+            backlog: 2
+            reuseAddress: true
+        }
+        requestLimits: limits
+    } -> listen? => service
+    service -> localEndpoint? => address
+    clientFor(address, timeout, mode == 6) -> when {
+        Ok(client) { client }
+        Err(error) { Result<Bool, server.Error>.Err(server.Error.Socket(error)) -> return }
+    } => peer
+    service -> accept? => connection
+    connection -> readRequest? => request
+    request.head -> methodText => method
+    responseHead(method, request.head.version, 5, response.ConnectionMode.Close) -> when {
+        Ok(head) { head }
+        Err(error) { Result<Bool, server.Error>.Err(server.Error.Http(error)) -> return }
+    } => header
+    send(service, request, header, mode, deadline)? => passed
+    readAll(peer) -> when {
+        Err(error) { Result<Bool, server.Error>.Err(server.Error.Socket(error)) }
+        Ok(bytes) {
+            mode < 2 -> if { "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello" } else {
+                mode == 6 -> if { "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\n" } else { "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhe" }
+            } => expected
+            Result<Bool, server.Error>.Ok(passed and same(bytes, expected))
+        }
+    }
+}
+
+run limits: http.Limits -> Result<Unit, time.Error> uses Network, Clock, Console {
+    time.seconds(5)? => timeout
+    time.milliseconds(0)? => zero
+    time.monotonicClock() -> deadlineAfter(zero)? => due
+    time.manualClock(9, 0)? -> deadlineAfter(timeout)? => alien
+    0 => mode!
+    mode! < 7 -> while {
+        time.monotonicClock() -> deadlineAfter(timeout)? => future
+        mode! -> when {
+            == 2 { due }
+            == 3 { alien }
+            else { future }
+        } => deadline
+        probe(limits, mode!, deadline, timeout) -> when {
+            Ok(value) { "case=$(mode!),$value" -> println }
+            Err(_) { "case=$(mode!),failed" -> println }
+        }
+        mode! + 1 => mode!
+    }
+    Result<Unit, time.Error>.Ok
+}
+
+main {
+    http.limits(1_024, 256, 16, 64, 512) -> when {
+        Err(_) { "limits failed" -> println }
+        Ok(limits) => run(limits) -> when {
+            Err(_) { "clock failed" -> println }
+            Ok(_) { }
+        }
+    }
+}

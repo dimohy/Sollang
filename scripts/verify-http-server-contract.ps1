@@ -34,6 +34,27 @@ foreach ($path in @($fixturePath, $expectedPath, $endpointFixturePath, $endpoint
     }
 }
 
+$streamFixture = Join-Path $root $contract.streamFixture
+$streamSource = [IO.File]::ReadAllText("$streamFixture.slg")
+foreach ($required in @(
+    "service -> shutdown(deadline)",
+    "drain -> finish(pending, last)",
+    "sender -> write(first)",
+    "pending -> write(excess)",
+    "pending -> finish",
+    "BodyLengthMismatch",
+    "TimedOut",
+    "Deadline(_)",
+    "same(bytes, expected)"
+)) {
+    if (!$streamSource.Contains($required, [StringComparison]::Ordinal)) {
+        throw "HTTP response stream coverage is missing $required"
+    }
+}
+$expectedStream = 0..6 | ForEach-Object { "case=$_,true" }
+if (([IO.File]::ReadAllLines("$streamFixture.stdout.txt") -join ',') -cne ($expectedStream -join ',')) {
+    throw 'HTTP response stream oracle changed'
+}
 $source = [System.IO.File]::ReadAllText((Join-Path $root "stdlib\std\net\http\server.slg"))
 foreach ($required in @(
     "namespace std.net.http.server",
@@ -61,7 +82,18 @@ foreach ($required in @(
     "parser -> parseRequestBytesRange(state.bytes, cursor, available)",
     "compact! -> reserve(maxHeadBytes)",
     "compacted -> readFresh",
-    "request.bodyComplete -> unless",
+    "self.bodyComplete -> unless",
+    "public shutdown: move self, deadline: time.Deadline",
+    "public beginResponse: move self",
+    "public struct ResponseStream",
+    "public write: move self, body: ref [UInt8; ~]",
+    "count > self.remainingBytes",
+    "self.remainingBytes != 0",
+    "public enum DrainError",
+    "self.deadline -> remaining(now)",
+    "transport -> setWriteTimeout(Option<time.Duration>.Some(delay))",
+    "public finish: self, sender: move ResponseStream",
+    "sender -> abort",
     "request -> reuseRequest(received)",
     "state!.transport -> receiveAppend(state!.bytes)",
     "self.decoder -> writeRange(self.bytes, self.bodyCursor, available, output)",
