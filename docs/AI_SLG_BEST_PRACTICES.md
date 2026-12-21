@@ -763,7 +763,7 @@ same eligibility rules after specialization. Construct a fresh owned box when
 returning one; generic `move` inputs remain outside the current subset.
 The same input contract applies to `Option<box T>` and `ref box T`; inference
 does not turn an unboxed value into a heap owner.
-Standard runtime identities such as `sys.path.Style` and
+Standard runtime identities such as `std.path.Style` and
 `sys.directory.kind.Kind` are also excluded. The current `dyn` subset accepts only
 traits without associated type declarations and methods with readonly `self`,
 no additional inputs, and an `Int` result. A static trait with additional inputs
@@ -1644,7 +1644,7 @@ describes suspension, while `Console`, `File`, `Clock`, `Random`, `Process`, and
 must fail through an explicit capability boundary, not an ambient native
 fallback.
 
-`sys.path.nativeStyle()` is a pure, zero-argument target constant. Use it in
+`std.path.nativeStyle()` is a pure, zero-argument target constant. Use it in
 ordinary functions when constructing a native Path; it does not require
 `uses File`. Filesystem queries and absolute-path resolution retain their
 explicit `File` capability and target restrictions.

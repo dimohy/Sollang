@@ -13,7 +13,7 @@ $callResolution = Join-Path $root 'selfhost/semantic/call_resolution_sources.slg
 $callArguments = Join-Path $root 'selfhost/llvm/text/call_arguments.slg'
 $fixture = Join-Path $root 'examples/regression/1759-array-inherent-selfhost.slg'
 $module = Join-Path $root 'examples/regression/fixtures/1759-array-inherent-methods.slg'
-$pathModule = Join-Path $root 'stdlib/sys/path.slg'
+$pathModule = Join-Path $root 'stdlib/std/path.slg'
 $externalPathCaller = Join-Path $root 'selfhost/cli_cpp_binding.slg'
 foreach ($path in @($harness,$typeIds,$typeTerms,$expressionTypes,$ordinary,$callResolution,$callArguments,$fixture,$module,$pathModule,$externalPathCaller)) {
     if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw "array-inherent contract input is missing: $path" }

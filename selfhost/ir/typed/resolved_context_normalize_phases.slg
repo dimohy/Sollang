@@ -1867,45 +1867,52 @@ normalizeResolvedDirectoryRuntime nodes: mut [TypedIrNode; ~], prepared: ref sem
     # canonical module and function symbol so unrelated functions named
     # `readRaw` keep ordinary call semantics.
     -1 => directoryModuleSource!
-    0 => directoryModuleSearch!
-    directoryModuleSearch! < (prepared.modules -> len)
-        -> while {
-            prepared.modules[directoryModuleSearch!] => directoryModuleIdentity
-            directoryModuleIdentity.pathHash == 3466438528969553761
-                -> if { directoryModuleIdentity.sourceIndex => directoryModuleSource! }
-            directoryModuleSearch! + 1 => directoryModuleSearch!
-        }
     -1 => directoryReadRawSymbol!
     -1 => directoryCreateSymbol!
-    directoryModuleSource! >= 0 -> if {
-        prepared.package.ranges[directoryModuleSource!] => directorySourceRange
-        prepared.package.sources[directoryModuleSource!] -> len => directorySourceLength
-        prepared.package.sources[directoryModuleSource!] -> slice(UIntSize(0), directorySourceLength) => directorySource
-        0 => directorySymbolSearch!
-        directorySymbolSearch! < directorySourceRange.symbolCount
-            -> while {
-                prepared.package.symbols[directorySourceRange.symbolStart + directorySymbolSearch!] => directorySymbol
-                directorySymbol.kind == 7
-                    and directorySymbol.parent < 0
-                    and directorySymbol.flags / 128 % 2 == 1
-                    -> if {
-                        prepared.package.tokens[directorySourceRange.tokenStart + directorySymbol.nameToken] => directoryNameToken
-                        directorySource -> sourceMatches(directoryNameToken.span.start, directoryNameToken.span.length, "readRaw")
-                            -> if { directorySymbolSearch! => directoryReadRawSymbol! }
-                        directorySource -> sourceMatches(directoryNameToken.span.start, directoryNameToken.span.length, "create")
-                            -> if { directorySymbolSearch! => directoryCreateSymbol! }
+    # Only the fragment declaring the intrinsic owns its symbol indices.
+    # Source ordering can put the public directory module on either side.
+    prepared.modules -> each identity {
+        identity.sourceIndex => candidate
+        identity.pathLength == 13
+            and (prepared.package.sources[candidate] -> slice(identity.pathStart, identity.pathLength)) == "std.directory"
+            -> if {
+                prepared.package.ranges[candidate] => directorySourceRange
+                prepared.package.sources[candidate] -> len => directorySourceLength
+                prepared.package.sources[candidate] -> slice(UIntSize(0), directorySourceLength) => directorySource
+                0 => directorySymbolSearch!
+                directorySymbolSearch! < directorySourceRange.symbolCount
+                    -> while {
+                        prepared.package.symbols[directorySourceRange.symbolStart + directorySymbolSearch!] => directorySymbol
+                        directorySymbol.kind == 7
+                            and directorySymbol.parent < 0
+                            and directorySymbol.flags / 128 % 2 == 1
+                            -> if {
+                                prepared.package.tokens[directorySourceRange.tokenStart + directorySymbol.nameToken] => directoryNameToken
+                                directorySource -> sourceMatches(directoryNameToken.span.start, directoryNameToken.span.length, "readRaw")
+                                    -> if {
+                                        candidate => directoryModuleSource!
+                                        directorySymbolSearch! => directoryReadRawSymbol!
+                                    }
+                                directorySource -> sourceMatches(directoryNameToken.span.start, directoryNameToken.span.length, "create")
+                                    -> if {
+                                        candidate => directoryModuleSource!
+                                        directorySymbolSearch! => directoryCreateSymbol!
+                                    }
+                            }
+                        directorySymbolSearch! + 1 => directorySymbolSearch!
                     }
-                directorySymbolSearch! + 1 => directorySymbolSearch!
             }
+    }
+    directoryModuleSource! >= 0 -> if {
         0 => directoryCallIndex!
         directoryCallIndex! < (nodes -> len) -> while {
             nodes[directoryCallIndex!] => directoryCall!
-            directoryCall!.kind == 6 and directoryCall!.targetModule == directoryModuleSource! and directoryCall!.symbol == directoryReadRawSymbol!
+            directoryCall!.kind == 6 and directoryCall!.symbol >= 0 and directoryCall!.targetModule == directoryModuleSource! and directoryCall!.symbol == directoryReadRawSymbol!
                 -> if {
                     -215 => directoryCall!.opcode
                     directoryCall! => nodes[directoryCallIndex!]
                 }
-            directoryCall!.kind == 6 and directoryCall!.targetModule == directoryModuleSource! and directoryCall!.symbol == directoryCreateSymbol!
+            directoryCall!.kind == 6 and directoryCall!.symbol >= 0 and directoryCall!.targetModule == directoryModuleSource! and directoryCall!.symbol == directoryCreateSymbol!
                 -> if {
                     -233 => directoryCall!.opcode
                     directoryCall! => nodes[directoryCallIndex!]

@@ -228,13 +228,13 @@ $pathCategories = [System.Collections.Generic.HashSet[string]]::new(
     [string[]]@("factory", "raw-boundary", "migration-debt"),
     [System.StringComparer]::Ordinal)
 $pathContract = Get-Content -LiteralPath $pathContractPath -Raw | ConvertFrom-Json
-if ($pathContract.schemaVersion -ne 2 -or $pathContract.scope -ne "sys.path") {
-    throw "unsupported sys.path global API contract schema or scope"
+if ($pathContract.schemaVersion -ne 2 -or $pathContract.scope -ne "std.path") {
+    throw "unsupported std.path global API contract schema or scope"
 }
 $pathSources = @($pathContract.sources | ForEach-Object {
     $source = Join-Path $RepositoryRoot ([string]$_)
     if (-not (Test-Path -LiteralPath $source -PathType Leaf)) {
-        throw "sys.path contract source is missing: $source"
+        throw "std.path contract source is missing: $source"
     }
     $source
 })
@@ -245,10 +245,10 @@ foreach ($entry in $pathContract.entries) {
     $api = [string]$entry.api
     $category = [string]$entry.category
     if (-not $pathCategories.Contains($category)) {
-        throw "unsupported sys.path category '$category' for '$api'"
+        throw "unsupported std.path category '$category' for '$api'"
     }
     if (-not $pathDeclared.TryAdd($api, $category)) {
-        throw "duplicate sys.path global API contract entry: $api"
+        throw "duplicate std.path global API contract entry: $api"
     }
 }
 
@@ -277,14 +277,14 @@ foreach ($pathSource in $pathSources) {
         if ($line -notmatch $declarationPattern) {
             if (($line -match '^public\s+') -and
                 ($line -notmatch '^public\s+(?:struct|enum|trait)\s+')) {
-                throw "unrecognized sys.path public declaration at $($pathSource):$($index + 1)"
+                throw "unrecognized std.path public declaration at $($pathSource):$($index + 1)"
             }
             continue
         }
         $api = "$pathNamespace.$($Matches.name)"
         $location = "$($pathSource):$($index + 1)"
         if (-not $pathDiscovered.TryAdd($api, $location)) {
-            throw "duplicate sys.path public global function '$api' at $location"
+            throw "duplicate std.path public global function '$api' at $location"
         }
     }
 }
@@ -297,14 +297,14 @@ $pathStale = @($pathDeclared.Keys |
     Sort-Object)
 if ($pathUnclassified.Count -gt 0 -or $pathStale.Count -gt 0) {
     if ($pathUnclassified.Count -gt 0) {
-        Write-Error "Unclassified sys.path global APIs:`n$($pathUnclassified -join "`n")" -ErrorAction Continue
+        Write-Error "Unclassified std.path global APIs:`n$($pathUnclassified -join "`n")" -ErrorAction Continue
     }
     if ($pathStale.Count -gt 0) {
-        Write-Error "Stale sys.path global API contract entries:`n$($pathStale -join "`n")" -ErrorAction Continue
+        Write-Error "Stale std.path global API contract entries:`n$($pathStale -join "`n")" -ErrorAction Continue
     }
-    throw "sys.path shrinking migration contract drifted"
+    throw "std.path shrinking migration contract drifted"
 }
 
 $pathDebt = @($pathDeclared.GetEnumerator() |
     Where-Object { $_.Value -eq "migration-debt" }).Count
-Write-Host "[stdlib instance policy] sys.path: $pathDebt explicit migration-debt globals; no unreviewed additions."
+Write-Host "[stdlib instance policy] std.path: $pathDebt explicit migration-debt globals; no unreviewed additions."

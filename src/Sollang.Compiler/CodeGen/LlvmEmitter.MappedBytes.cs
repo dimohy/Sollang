@@ -204,9 +204,9 @@ internal sealed partial class LlvmEmitter
     {
         if (value is not RuntimeStruct path
             || !_program.Types.IsStruct(path.Type)
-            || _program.Types.GetStruct(path.Type) is not { Name: "sys.path.Path" } definition)
+            || _program.Types.GetStruct(path.Type) is not { Name: "std.path.Path" } definition)
         {
-            throw new SollangException("mapPath expects sys.path.Path");
+            throw new SollangException("mapSource expects std.path.Path");
         }
 
         var bytesField = definition.Fields.First(field => field.Name == "bytes");
@@ -217,7 +217,7 @@ internal sealed partial class LlvmEmitter
         if (DematerializeAggregateValue(bytesField.Type, bytesAggregate) is not RuntimeDynamicInlineArray bytes
             || bytes.ElementType != BoundType.UInt8)
         {
-            throw new SollangException("sys.path.Path.bytes must be [UInt8; ~]");
+            throw new SollangException("std.path.Path.bytes must be [UInt8; ~]");
         }
 
         var styleAggregate = NextTemp("source_path_style");
@@ -252,9 +252,9 @@ internal sealed partial class LlvmEmitter
 
         if (value is not RuntimeStruct path
             || !_program.Types.IsStruct(path.Type)
-            || _program.Types.GetStruct(path.Type) is not { Name: "sys.path.Path" } definition)
+            || _program.Types.GetStruct(path.Type) is not { Name: "std.path.Path" } definition)
         {
-            throw new SollangException("pathText expects sys.path.Path");
+            throw new SollangException("pathText expects std.path.Path");
         }
 
         var bytesField = definition.Fields.First(field => field.Name == "bytes");
@@ -264,7 +264,7 @@ internal sealed partial class LlvmEmitter
         if (DematerializeAggregateValue(bytesField.Type, bytesAggregate) is not RuntimeDynamicInlineArray bytes
             || bytes.ElementType != BoundType.UInt8)
         {
-            throw new SollangException("sys.path.Path.bytes must be [UInt8; ~]");
+            throw new SollangException("std.path.Path.bytes must be [UInt8; ~]");
         }
 
         return new RuntimeText(bytes.PointerName, bytes.LengthName);
@@ -273,9 +273,9 @@ internal sealed partial class LlvmEmitter
     private RuntimeEnum EmitRuntimePathStyle(BoundFunction function)
     {
         if (!_program.Types.IsEnum(function.ReturnType)
-            || _program.Types.GetEnum(function.ReturnType) is not { Name: "sys.path.Style" } definition)
+            || _program.Types.GetEnum(function.ReturnType) is not { Name: "std.path.Style" } definition)
         {
-            throw new SollangException("sys.path.nativeStyle must return sys.path.Style");
+            throw new SollangException("std.path.nativeStyle must return std.path.Style");
         }
         var variantName = _platform is WindowsLlvmRuntimePlatform ? "Windows" : "Posix";
         var variant = definition.Variants.First(candidate => candidate.Name == variantName);

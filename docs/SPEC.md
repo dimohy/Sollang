@@ -2849,8 +2849,8 @@ Every exception is classified as a factory, receiver-less parser, generic flow
 adapter, pure constant, or explicit migration debt. Adding an unclassified
 global or retaining a stale exception after an instance migration fails
 `scripts/verify-stdlib-instance-policy.ps1`.
-The same gate permits only the `sys.path.fromText` factory and
-`sys.path.nativeStyle` raw boundary as public globals. Path operations are
+The same gate permits the `std.path.fromText`, `std.path.fromBytes` and `std.path.components` factories and the
+`std.path.nativeStyle` raw boundary as public globals. Path operations are
 instance methods; new migration-debt globals are not permitted. Fixed-width
 crypto bit operations are qualified `UInt32` or `UInt64` instance methods, and
 QUIC packet-threshold and congestion-window arithmetic are qualified `UInt64`
@@ -3078,17 +3078,15 @@ both namespaces after its replacement path is verified. Existing protocol code
 under `std.net.quic` is migrated incrementally into `std.net.quic`; this transition
 does not authorize new portable APIs to accumulate under `sys`.
 
-The canonical portable path vocabulary is migrating from `sys.path.Path` to
-`std.path.Path`. Lexical style, components, joining, comparison, and confined
-normalization are pure instance operations. Filesystem metadata and canonical
-resolution are explicit `uses File` operations backed by raw `sys` primitives;
-lexical normalization does not claim to resolve symbolic links. The migration
-must not introduce a reverse `sys -> std` dependency or leave two public path
-types after the replacement is verified.
+The portable path type is `std.path.Path`. Its lexical operations are pure.
+The host-dependent methods live in the `std.path` runtime fragments under
+`stdlib/sys/runtime`. The `std.directory` module consumes the same Path and
+returns the low-level `sys.directory.kind.Kind` code for each entry. The
+bootstrap projection uses the same nominal identity.
 
 `std.path.components(text, style, limits)` creates a bounded lexical
 `Components` iterator over borrowed UTF-8 input. It reuses the existing
-`sys.path.Style` identity; it neither introduces a second owned `Path` nor
+`std.path.Style` identity; it neither introduces a second owned `Path` nor
 performs filesystem access. `Limits` explicitly bounds input bytes, component
 count, and bytes per component. All limits are nonnegative, and zero is a real
 ceiling. Construction rejects an overlong input, its first NUL byte, and
@@ -5730,8 +5728,8 @@ including `Option<box T>` and `ref box T`. Inference preserves the declared box
 layer and does not insert a heap allocation for an unboxed argument.
 The standard runtime identities excluded from boxing are
 `sys.file.{File, FileWriter, SourceText, AtomicReplaceRequest}`,
-`sys.process.Command`, `sys.path.{Path, Style}`,
-`sys.directory.{Raw, Entry, RawResult, ReadResult}`,
+`sys.process.Command`, `std.path.{Path, Style}`,
+`std.directory.{Raw, Entry, RawResult, ReadResult}`,
 `sys.directory.kind.Kind`, and
 `sys.input.mouse.{Event, Kind, OverflowPolicy}`.
 
@@ -6148,13 +6146,13 @@ child directory.
 
 ## Owned Portable Paths
 
-`sys.path.Path` owns its UTF-8 byte storage rather than borrowing a `Text`.
+`std.path.Path` owns its UTF-8 byte storage rather than borrowing a `Text`.
 The representation carries an explicit `Style.Posix` or `Style.Windows`, so a
 cross-compiler applies the target's lexical path rules instead of silently
 using the host operating system:
 
 ```sollang
-import sys.path as path
+import std.path as path
 
 "src//compiler/./../main.slg" -> path.fromText(path.Style.Posix) => source!
 source! -> path.normalizeConfined => normalized!
@@ -6181,18 +6179,18 @@ adding the module cannot renumber unrelated user nominal or parametric types.
 wasm targets, even when the compiler itself runs on another operating system.
 It is valid in ordinary functions and requires no `File` capability. Arguments
 are rejected before code generation. Only the intrinsic declaration in
-`sys.path` has this behavior; a user function named `nativeStyle` retains its
+`std.path` has this behavior; a user function named `nativeStyle` retains its
 declared return type and body.
-`sys.file.mapPath(Path)` borrows the Path bytes and returns the same affine
+`Path.mapSource` borrows the Path bytes and returns the same affine
 `SourceText` mapping as `mapText(Text)`, but first requires the carried style to
 match the compilation target:
 
 ```sollang
-import sys.path as path
+import std.path as path
 import sys.file as file
 
 "src/main.slg" -> path.fromText(path.nativeStyle()) => sourcePath
-sourcePath -> file.mapPath => source
+sourcePath -> mapSource => source
 source -> len -> println
 ```
 
@@ -6208,7 +6206,7 @@ or length failure occurs before any file effect. This limit is separate from
 the owned-file Text path limit of 259 UTF-8 bytes.
 
 On Windows and Linux, opening an existing empty file with `mapText` or
-`mapPath` returns a `SourceText` of length zero. Its empty slice is valid.
+`mapSource` returns a `SourceText` of length zero. Its empty slice is valid.
 The runtime closes the file without creating a mapped region, so dropping
 the source requires no unmap. An open or size query failure still traps.
 An ordinary `map read` or `map write` requires a nonempty byte region.
@@ -6216,17 +6214,17 @@ An ordinary `map read` or `map write` requires a nonempty byte region.
 ## Deterministic Directory Snapshots
 
 Directory enumeration and creation require the `File` effect. This includes
-`sys.directory.readRaw`, `readRawSnapshot`, `read`, and `create`; an ordinary
+`std.directory.readRaw`, `readRawSnapshot`, `read`, and `create`; an ordinary
 function calling any of them must declare `uses File`. Main retains its
 implicit authority, and pure path transformations do not acquire this effect.
 
-`sys.directory.read(Path)` returns an owned `ReadResult`. A successful snapshot
+`std.directory.read(Path)` returns an owned `ReadResult`. A successful snapshot
 contains independently owned `Entry` values with an owned basename `Path` and a
 `Kind` of `File`, `Directory`, `Symlink`, or `Other`:
 
 ```sollang
-import sys.path as path
-import sys.directory as directory
+import std.path as path
+import std.directory as directory
 
 "src" -> path.fromText(path.Style.Posix) -> directory.read -> when {
     Ok(entries) => entries -> each entry { entry.name -> path.byteCount }
@@ -6243,9 +6241,11 @@ operating system does not promise enumeration order. Windows and Linux support
 the operation; browser wasm rejects it until a host filesystem capability is
 provided. The supplied `Path.Style` must match the target path syntax.
 
-`sys.path.query` adds target-native canonical resolution, file/directory kind,
+`std.path.Path.query` adds target-native canonical resolution, file/directory kind,
 byte length, and nanosecond modification time. Lexical normalization remains a
-separate operation and does not claim to resolve symlinks by itself.
+separate operation and does not claim to resolve symlinks by itself. On browser
+targets, the query returns `Err("path query capability is unavailable on browser targets")`
+without attempting a host call.
 
 ## Generic Binary Scalar I/O
 

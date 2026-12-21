@@ -780,7 +780,12 @@ internal sealed partial class LlvmEmitter
         {
             throw new SollangException("async functions are unavailable on the current target");
         }
-        if (_usesDirectoryTraversal && !_platform.SupportsDirectoryTraversal)
+        // Browser path queries have a typed unavailable result. A mixed
+        // program must still reject any operation that traverses the host.
+        if (_usesDirectoryTraversal && !_platform.SupportsDirectoryTraversal
+            && _reachableFunctions.Any(static function => function.Kind is
+                BoundFunctionKind.RuntimeReadDirectory or BoundFunctionKind.RuntimeCreateDirectory
+                or BoundFunctionKind.RuntimePathAbsolute))
         {
             throw new SollangException("directory traversal is unavailable on the current target");
         }

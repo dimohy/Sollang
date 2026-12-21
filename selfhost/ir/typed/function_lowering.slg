@@ -2809,41 +2809,14 @@ sealPathRuntimeOpcodes results: mut [TypedIrNode; ~], prepared: ref semanticCont
             and pathCall!.symbol >= 0
             -> if {
                 false => canonicalPathModule!
-                false => canonicalFileModule!
-                false => canonicalMapPathIntrinsic!
-                0 => pathModuleSearch!
-                pathModuleSearch! < (prepared.modules -> len)
-                    -> while {
-                        prepared.modules[pathModuleSearch!] => pathModuleIdentity
-                        pathModuleIdentity.sourceIndex == pathCall!.targetModule
-                            and pathModuleIdentity.pathHash == 7794543808165292697
-                            -> if { true => canonicalPathModule! }
-                        pathModuleIdentity.sourceIndex == pathCall!.targetModule
-                            and pathModuleIdentity.pathHash == 1560534979202565016
-                            -> if { true => canonicalFileModule! }
-                        pathModuleSearch! + 1 => pathModuleSearch!
-                    }
-                canonicalFileModule! and pathCall!.targetModule < (prepared.package.ranges -> len)
-                    -> if {
-                        prepared.package.ranges[pathCall!.targetModule] => fileSourceRange
-                        pathCall!.symbol < fileSourceRange.symbolCount
-                            -> if {
-                                prepared.package.symbols[fileSourceRange.symbolStart + pathCall!.symbol] => fileSymbol
-                                fileSymbol.kind == 7 and fileSymbol.parent < 0 and fileSymbol.flags / 128 % 2 == 1
-                                    -> if {
-                                        prepared.package.sources[pathCall!.targetModule] -> len => fileSourceLength
-                                        prepared.package.sources[pathCall!.targetModule] -> slice(UIntSize(0), fileSourceLength) => fileSource
-                                        prepared.package.tokens[fileSourceRange.tokenStart + fileSymbol.nameToken] => fileNameToken
-                                        fileSource -> sourceMatches(fileNameToken.span.start, fileNameToken.span.length, "mapPath")
-                                            -> if {
-                                                true => canonicalMapPathIntrinsic!
-                                                -214 => pathCall!.opcode
-                                            }
-                                    }
-                            }
-                    }
-                not canonicalMapPathIntrinsic! and pathCall!.opcode == -214
-                    -> if { -1 => pathCall!.opcode }
+                prepared.modules -> each identity {
+                    identity.sourceIndex == pathCall!.targetModule and identity.pathHash == 6844490462444228527
+                        and (prepared.package.sources[identity.sourceIndex] -> slice(identity.pathStart, identity.pathLength)) == "std.path"
+                        -> if { true => canonicalPathModule! }
+                }
+                # Re-establish identity from this declaration, never from an
+                # earlier provisional opcode for a same-spelled method.
+                pathCall!.opcode == -214 -> if { -1 => pathCall!.opcode }
                 canonicalPathModule! -> if {
                     false => canonicalPathIntrinsic!
                     prepared.package.ranges[pathCall!.targetModule] => pathSourceRange
@@ -2855,6 +2828,8 @@ sealPathRuntimeOpcodes results: mut [TypedIrNode; ~], prepared: ref semanticCont
                             prepared.package.sources[pathCall!.targetModule] -> len => pathSourceLength
                             prepared.package.sources[pathCall!.targetModule] -> slice(UIntSize(0), pathSourceLength) => pathSource
                             prepared.package.tokens[pathSourceRange.tokenStart + pathSymbol.nameToken] => pathNameToken
+                            pathSource -> sourceMatches(pathNameToken.span.start, pathNameToken.span.length, "mapSource")
+                                -> if { -214 => pathCall!.opcode }
                             pathSource -> sourceMatches(pathNameToken.span.start, pathNameToken.span.length, "absolute")
                                 -> if { pathAbsoluteOpcode() => pathCall!.opcode }
                             pathSource -> sourceMatches(pathNameToken.span.start, pathNameToken.span.length, "queryRaw")

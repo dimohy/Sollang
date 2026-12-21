@@ -3427,25 +3427,25 @@ internal sealed partial class SemanticCompiler
             "sys.file.readStandardInputChunk" => RequireIntrinsicSignature(
                 function, inputType, returnType, BoundType.UIntSize, BoundType.SourceText,
                 BoundFunctionKind.RuntimeReadStandardInputChunk),
-            "sys.file.mapPath" => RequireIntrinsicSignature(
+            "std.path.Path.mapSource" => RequireIntrinsicSignature(
                 function, inputType, returnType, TypeId.Path, BoundType.SourceText,
                 BoundFunctionKind.RuntimeMapSourcePath),
-            "sys.path.Path.pathText" => RequireIntrinsicSignature(
+            "std.path.Path.pathText" => RequireIntrinsicSignature(
                 function, inputType, returnType, TypeId.Path, BoundType.Text,
                 BoundFunctionKind.RuntimePathText),
-            "sys.path.nativeStyle" => RequireIntrinsicSignature(
+            "std.path.nativeStyle" => RequireIntrinsicSignature(
                 function, inputType, returnType, expectedInputType: null, TypeId.PathStyle,
                 BoundFunctionKind.RuntimePathStyle),
-            "sys.path.Path.absolute" => RequirePathAbsoluteSignature(function, inputType, returnType),
-            "sys.path.Path.queryRaw" => RequirePathQuerySignature(
+            "std.path.Path.absolute" => RequirePathAbsoluteSignature(function, inputType, returnType),
+            "std.path.Path.queryRaw" => RequirePathQuerySignature(
                 function,
                 inputType,
                 returnType),
-            "sys.directory.readRaw" => RequireReadDirectorySignature(
+            "std.directory.readRaw" => RequireReadDirectorySignature(
                 function,
                 inputType,
                 returnType),
-            "sys.directory.create" => RequireCreateDirectorySignature(
+            "std.directory.create" => RequireCreateDirectorySignature(
                 function,
                 inputType,
                 returnType),
@@ -3721,10 +3721,10 @@ internal sealed partial class SemanticCompiler
     {
         if (inputType is not { } pathType
             || !_types.IsStruct(pathType)
-            || _types.GetStruct(pathType).Name != "sys.path.Path"
+            || _types.GetStruct(pathType).Name != "std.path.Path"
             || !_types.TryGetResultTypes(returnType, out var resultTypes)
             || !_types.IsStruct(resultTypes.Ok)
-            || _types.GetStruct(resultTypes.Ok).Name != "sys.directory.Raw"
+            || _types.GetStruct(resultTypes.Ok).Name != "std.directory.Raw"
             || resultTypes.Error != BoundType.Text)
         {
             throw Error(function.Line, function.Column,
@@ -3741,7 +3741,7 @@ internal sealed partial class SemanticCompiler
     {
         if (inputType is not { } pathType
             || !_types.IsStruct(pathType)
-            || _types.GetStruct(pathType).Name != "sys.path.Path"
+            || _types.GetStruct(pathType).Name != "std.path.Path"
             || returnType != BoundType.Bool)
         {
             throw Error(function.Line, function.Column,
@@ -3756,7 +3756,7 @@ internal sealed partial class SemanticCompiler
     {
         if (inputType is not { } pathType
             || !_types.IsStruct(pathType)
-            || _types.GetStruct(pathType).Name != "sys.path.Path"
+            || _types.GetStruct(pathType).Name != "std.path.Path"
             || !_types.TryGetResultTypes(returnType, out var resultTypes)
             || resultTypes.Ok != pathType
             || resultTypes.Error != BoundType.Text)
@@ -3774,10 +3774,10 @@ internal sealed partial class SemanticCompiler
     {
         if (inputType is not { } pathType
             || !_types.IsStruct(pathType)
-            || _types.GetStruct(pathType).Name != "sys.path.Path"
+            || _types.GetStruct(pathType).Name != "std.path.Path"
             || !_types.TryGetResultTypes(returnType, out var resultTypes)
             || !_types.IsStruct(resultTypes.Ok)
-            || _types.GetStruct(resultTypes.Ok).Name != "sys.path.RawInfo"
+            || _types.GetStruct(resultTypes.Ok).Name != "std.path.RawInfo"
             || resultTypes.Error != BoundType.Text)
         {
             throw Error(function.Line, function.Column,

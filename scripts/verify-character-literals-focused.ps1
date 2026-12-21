@@ -178,8 +178,8 @@ try {
     # Independent phase checks remain separate when a successful arm advances
     # state and deliberately allows the next phase to run in the same call.
     foreach ($control in @(
-        @{ Path = 'stdlib/sys/path.slg'; Text = 'code -> when {' },
-        @{ Path = 'stdlib/sys/directory.slg'; Text = 'code -> when {' },
+        @{ Path = 'stdlib/std/path.slg'; Text = 'code -> when {' },
+        @{ Path = 'stdlib/std/directory.slg'; Text = 'code -> when {' },
         @{ Path = 'stdlib/sys/runtime/process.slg'; Text = 'self.completionState -> when {' },
         @{ Path = 'stdlib/sys/runtime/process.slg'; Text = 'polled.state -> when {' },
         @{ Path = 'stdlib/std/encoding/base64.slg'; Text = 'plan.valueLength -> when {' },

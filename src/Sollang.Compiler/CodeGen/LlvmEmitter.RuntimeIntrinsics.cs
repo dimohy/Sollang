@@ -637,9 +637,9 @@ internal sealed partial class LlvmEmitter
     {
         if (argument is not RuntimeStruct path
             || !_program.Types.IsStruct(path.Type)
-            || _program.Types.GetStruct(path.Type) is not { Name: "sys.path.Path" } pathDefinition)
+            || _program.Types.GetStruct(path.Type) is not { Name: "std.path.Path" } pathDefinition)
         {
-            throw new SollangException($"{function.Name} expects sys.path.Path");
+            throw new SollangException($"{function.Name} expects std.path.Path");
         }
 
         var bytesField = pathDefinition.Fields.First(field => field.Name == "bytes");
@@ -651,7 +651,7 @@ internal sealed partial class LlvmEmitter
         if (DematerializeAggregateValue(bytesField.Type, bytesAggregate) is not RuntimeDynamicInlineArray bytes
             || bytes.ElementType != BoundType.UInt8)
         {
-            throw new SollangException("sys.path.Path.bytes must be [UInt8; ~]");
+            throw new SollangException("std.path.Path.bytes must be [UInt8; ~]");
         }
 
         var styleAggregate = NextTemp("directory_path_style");
@@ -680,7 +680,7 @@ internal sealed partial class LlvmEmitter
 
         if (!_program.Types.TryGetResultTypes(function.ReturnType, out var resultTypes)
             || !_program.Types.IsStruct(resultTypes.Ok)
-            || _program.Types.GetStruct(resultTypes.Ok) is not { Name: "sys.directory.Raw" } rawDefinition
+            || _program.Types.GetStruct(resultTypes.Ok) is not { Name: "std.directory.Raw" } rawDefinition
             || resultTypes.Error != BoundType.Text)
         {
             throw new SollangException($"{function.Name} has an invalid directory result type");
@@ -747,7 +747,7 @@ internal sealed partial class LlvmEmitter
     {
         if (argument is not RuntimeStruct path
             || !_program.Types.IsStruct(path.Type)
-            || _program.Types.GetStruct(path.Type) is not { Name: "sys.path.Path" } definition
+            || _program.Types.GetStruct(path.Type) is not { Name: "std.path.Path" } definition
             || !_program.Types.TryGetResultTypes(function.ReturnType, out var resultTypes)
             || resultTypes.Ok != path.Type || resultTypes.Error != BoundType.Text)
         {
@@ -760,7 +760,7 @@ internal sealed partial class LlvmEmitter
         if (DematerializeAggregateValue(bytesField.Type, bytesValue) is not RuntimeDynamicInlineArray bytes
             || bytes.ElementType != BoundType.UInt8)
         {
-            throw new SollangException("sys.path.Path.bytes must be [UInt8; ~]");
+            throw new SollangException("std.path.Path.bytes must be [UInt8; ~]");
         }
         var styleValue = NextTemp("absolute_style");
         EmitAssign(styleValue, $"extractvalue {LlvmStructType(path.Type)} {path.ValueName}, {styleField.Index}");
@@ -809,9 +809,9 @@ internal sealed partial class LlvmEmitter
     {
         if (argument is not RuntimeStruct path
             || !_program.Types.IsStruct(path.Type)
-            || _program.Types.GetStruct(path.Type) is not { Name: "sys.path.Path" } pathDefinition)
+            || _program.Types.GetStruct(path.Type) is not { Name: "std.path.Path" } pathDefinition)
         {
-            throw new SollangException($"{function.Name} expects sys.path.Path");
+            throw new SollangException($"{function.Name} expects std.path.Path");
         }
 
         var bytesField = pathDefinition.Fields.First(field => field.Name == "bytes");
@@ -822,7 +822,7 @@ internal sealed partial class LlvmEmitter
         if (DematerializeAggregateValue(bytesField.Type, bytesAggregate) is not RuntimeDynamicInlineArray bytes
             || bytes.ElementType != BoundType.UInt8)
         {
-            throw new SollangException("sys.path.Path.bytes must be [UInt8; ~]");
+            throw new SollangException("std.path.Path.bytes must be [UInt8; ~]");
         }
         var styleAggregate = NextTemp("path_query_input_style");
         EmitAssign(styleAggregate,
@@ -850,7 +850,7 @@ internal sealed partial class LlvmEmitter
 
         if (!_program.Types.TryGetResultTypes(function.ReturnType, out var resultTypes)
             || !_program.Types.IsStruct(resultTypes.Ok)
-            || _program.Types.GetStruct(resultTypes.Ok) is not { Name: "sys.path.RawInfo" } rawDefinition
+            || _program.Types.GetStruct(resultTypes.Ok) is not { Name: "std.path.RawInfo" } rawDefinition
             || resultTypes.Error != BoundType.Text)
         {
             throw new SollangException($"{function.Name} has an invalid path query result type");
@@ -892,7 +892,11 @@ internal sealed partial class LlvmEmitter
 
         EmitLabel(errorLabel);
         _currentBlockLabel = errorLabel;
-        var failure = EmitEnumValue(function.ReturnType, errVariant, EmitRuntimeErrorText("io"));
+        var diagnostic = _platform is WasmBrowserLlvmRuntimePlatform
+            ? "path query capability is unavailable on browser targets"
+            : "io";
+        var failure = EmitEnumValue(function.ReturnType, errVariant, EmitRuntimeErrorText(diagnostic));
+
         EmitBranch(endLabel);
         var errorExit = _currentBlockLabel;
 
@@ -906,9 +910,9 @@ internal sealed partial class LlvmEmitter
     {
         if (argument is not RuntimeStruct path
             || !_program.Types.IsStruct(path.Type)
-            || _program.Types.GetStruct(path.Type) is not { Name: "sys.path.Path" } pathDefinition)
+            || _program.Types.GetStruct(path.Type) is not { Name: "std.path.Path" } pathDefinition)
         {
-            throw new SollangException($"{function.Name} expects sys.path.Path");
+            throw new SollangException($"{function.Name} expects std.path.Path");
         }
 
         var bytesField = pathDefinition.Fields.First(field => field.Name == "bytes");
@@ -919,7 +923,7 @@ internal sealed partial class LlvmEmitter
         if (DematerializeAggregateValue(bytesField.Type, bytesAggregate) is not RuntimeDynamicInlineArray bytes
             || bytes.ElementType != BoundType.UInt8)
         {
-            throw new SollangException("sys.path.Path.bytes must be [UInt8; ~]");
+            throw new SollangException("std.path.Path.bytes must be [UInt8; ~]");
         }
         var styleAggregate = NextTemp("create_directory_input_style");
         EmitAssign(styleAggregate,
