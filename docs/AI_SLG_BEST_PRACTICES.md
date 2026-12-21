@@ -2026,6 +2026,15 @@ Use `child -> closeInput` when the child needs EOF to proceed. The returned
 `ChildStreams` still owns the child and both readers. The [pipe example](../scripts/contracts/fixtures/process/pipes.slg)
 waits before reading only because its child emits two short replies.
 
+For large or untrusted output, close input and call `collectUntil` with an
+absolute monotonic deadline, a positive polling interval, per-stream and
+combined byte limits, and a separate drain grace. Check `reason`, `termination`
+and both truncation flags before using the bytes. To cancel after starting,
+use `beginCollect`, supply the current cancellation value to each `poll`,
+and consume the collector with `finish` when it reports `Done`. See the
+[collection example](../scripts/contracts/fixtures/process/collect.slg)
+and the [inherited writer example](../scripts/contracts/fixtures/process/collect-edges.slg).
+
 Inspect `clock -> capabilities` when behavior depends on resolution, maximum
 delay, or whether monotonic time includes system suspend. Match every
 `SuspendPolicy` case explicitly; `Unspecified` is a real target boundary, not a

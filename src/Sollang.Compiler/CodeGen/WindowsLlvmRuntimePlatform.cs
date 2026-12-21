@@ -660,7 +660,6 @@ internal sealed partial class WindowsLlvmRuntimePlatform : LlvmRuntimePlatform
     {
         if (UsesProcessPipes)
         {
-            functions.AppendLine(NativeRuntimePolicy.ProcessPipeTypes());
             functions.AppendLine(NativeRuntimePolicy.WindowsPipeOpen());
             functions.AppendLine(NativeRuntimePolicy.ProcessPipedSpawnStart());
             functions.AppendLine(NativeRuntimePolicy.WindowsPipedSpawnCall());

@@ -889,6 +889,11 @@ internal sealed partial class LlvmEmitter
 
                 """;
         }
+        if (_platform.UsesProcessPipes)
+        {
+            // User functions can extract fields before process primitives are emitted.
+            header += "\n" + NativeRuntimePolicy.ProcessPipeTypes() + "\n";
+        }
         header += EmitStructTypeDefinitions();
 
         var units = new List<LlvmCodegenUnit>();

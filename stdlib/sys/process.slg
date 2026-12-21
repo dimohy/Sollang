@@ -3,6 +3,7 @@ namespace sys.process
 import sys.file as file
 import sys.process as model
 import std.time as time
+import std.io.async as asyncio
 
 # One ordered child-environment edit. Later entries for the same key win.
 # `removed` distinguishes an explicit removal from an empty value.
@@ -358,5 +359,334 @@ impl Child {
             }
         }
         state!
+    }
+}
+
+# Time and storage limits apply to this collection, including bytes the child
+# writes after cancellation. The caller can supply a different cancellation
+# value on every poll. A zero drain grace permits no additional wait.
+public struct CollectionPolicy {
+    public limits: CaptureLimits
+    public totalBytes: UIntSize
+    public interval: time.Duration
+    public drainGrace: time.Duration
+}
+
+public enum CollectionEnd {
+    Completed
+    TimedOut
+    Cancelled
+    InvalidInterval
+    InvalidLimit
+    ClockError(time.Error)
+    WaitFailed(Text)
+    OutputFailed
+    ErrorFailed
+}
+
+public enum StopRequest {
+    NotRequested
+    Accepted
+    AlreadyTerminated
+    Failed
+}
+
+public enum Drain {
+    Complete
+    GraceExpired
+    Interrupted
+}
+
+public enum Descendants {
+    NotTracked
+    WritersMayRemain
+}
+
+public enum CollectionStep {
+    Progress
+    Delay(time.Duration)
+    Done
+}
+
+public struct CapturedStream {
+    public bytes: [UInt8; ~]
+    public truncated: Bool
+    public eof: Bool
+    public failed: Bool
+}
+
+# Neither the reason for stopping nor the host's reply proves that the child
+# has exited. Only a terminal observation does. The caller still owns the
+# child if the final poll failed or the grace period expired before reaping.
+public struct Collection {
+    child: Child
+    public reason: CollectionEnd
+    public stop: StopRequest
+    public termination: Option<TerminationStatus>
+    public drain: Drain
+    public descendants: Descendants
+    public standardOutput: CapturedStream
+    public standardError: CapturedStream
+}
+
+impl Collection {
+    public intoChild: move self -> Child {
+        self.child => child
+        child
+    }
+}
+
+public struct Collector {
+    output: ChildOutput
+    error: ChildOutput
+    child: Child
+    reason: CollectionEnd
+    stop: StopRequest
+    termination: Option<TerminationStatus>
+    drain: Drain
+    descendants: Descendants
+    standardOutput: CapturedStream
+    standardError: CapturedStream
+    policy: CollectionPolicy
+    deadline: time.Deadline
+    scratch: [UInt8; ~]
+    remainingBytes: UIntSize
+    stopping: Bool
+    terminal: Bool
+    done: Bool
+}
+
+impl ChildStreams {
+    public beginCollect: move self, deadline: time.Deadline, policy: CollectionPolicy -> Collector uses Process {
+        self.child => child
+        self.standardOutput => output
+        self.standardError => error
+        [UInt8; ~] => buffer!
+        buffer! -> reserve(4096)
+        (buffer! -> len) < 4096 -> while { buffer! -> push(0) }
+        Collector {
+            output: output
+            error: error
+            child: child
+            reason: model.CollectionEnd.Completed
+            stop: model.StopRequest.NotRequested
+            termination: Option<TerminationStatus>.None
+            drain: model.Drain.Interrupted
+            descendants: model.Descendants.NotTracked
+            standardOutput: CapturedStream { bytes: [UInt8; ~], truncated: false, eof: false, failed: false }
+            standardError: CapturedStream { bytes: [UInt8; ~], truncated: false, eof: false, failed: false }
+            policy: policy
+            deadline: deadline
+            scratch: buffer!
+            remainingBytes: policy.totalBytes
+            stopping: false
+            terminal: false
+            done: false
+        }
+    }
+}
+
+impl CapturedStream {
+    # Bound both counters by subtraction before converting to array indices.
+    retain: mut self, chunk: ref [UInt8; ~], count: UIntSize, limit: UIntSize, remaining: UIntSize -> UIntSize {
+        limit - UIntSize(self.bytes -> len) => room
+        count => keep!
+        keep! > room -> if { room => keep! }
+        keep! > remaining -> if { remaining => keep! }
+        keep! < count -> if { true => self.truncated }
+        0 => index!
+        index! < Int(keep!) -> while {
+            self.bytes -> push(chunk[index!])
+            index! + 1 => index!
+        }
+        keep!
+    }
+}
+
+impl ChildOutput {
+    # Never wait for one stream to close before servicing the other.
+    drainOne: mut self, target: mut CapturedStream, scratch: mut [UInt8; ~], limit: UIntSize, remaining: UIntSize -> DrainStep uses Process {
+        target.eof or target.failed -> if { model.DrainStep.Idle -> return }
+        self -> readInto(scratch) -> when {
+            Data(count) {
+                target -> retain(scratch, count, limit, remaining) => kept
+                model.DrainStep.Read(kept)
+            }
+            Eof {
+                true => target.eof
+                model.DrainStep.Idle
+            }
+            Pending { model.DrainStep.Idle }
+            else {
+                true => target.failed
+                model.DrainStep.Idle
+            }
+        }
+    }
+}
+
+enum DrainStep {
+    Idle
+    Read(UIntSize)
+}
+
+impl Collector {
+    pump: mut self -> Bool uses Process {
+        false => progressed!
+        self.output -> drainOne(self.standardOutput, self.scratch, self.policy.limits.standardOutputBytes, self.remainingBytes) -> when {
+            Read(count) {
+                self.remainingBytes - count => self.remainingBytes
+                true => progressed!
+            }
+            Idle { }
+        }
+        self.error -> drainOne(self.standardError, self.scratch, self.policy.limits.standardErrorBytes, self.remainingBytes) -> when {
+            Read(count) {
+                self.remainingBytes - count => self.remainingBytes
+                true => progressed!
+            }
+            Idle { }
+        }
+        progressed!
+    }
+
+    observe: mut self -> Bool uses Process {
+        self.terminal -> if { true -> return }
+        self.child -> tryWaitTermination -> when {
+            Err(error) {
+                model.CollectionEnd.WaitFailed(error) => self.reason
+                false
+            }
+            Ok(status) => status -> when {
+                None { true }
+                Some(value) {
+                    Option<TerminationStatus>.Some(value) => self.termination
+                    true => self.terminal
+                    true
+                }
+            }
+        }
+    }
+
+    stopOnce: mut self, cause: CollectionEnd -> CollectionStep uses Process, Clock {
+        cause => self.reason
+        self.child -> requestKill -> when {
+            Err(_) { model.StopRequest.Failed }
+            Ok(reply) => reply -> when {
+                Accepted { model.StopRequest.Accepted }
+                AlreadyTerminated { model.StopRequest.AlreadyTerminated }
+            }
+        } => self.stop
+        true => self.stopping
+        time.monotonicClock() -> deadlineAfter(self.policy.drainGrace) -> when {
+            Err(error) {
+                model.CollectionEnd.ClockError(error) => self.reason
+                true => self.done
+                model.CollectionStep.Done
+            }
+            Ok(deadline) {
+                deadline => self.deadline
+                model.CollectionStep.Progress
+            }
+        }
+    }
+
+    # At most one read from each stream and one poll of the direct child.
+    # Drain even after the storage budget is exhausted. The cancellation
+    # grace starts once, so a busy descendant cannot extend it indefinitely.
+    public poll: mut self, cancellation: asyncio.Cancellation -> CollectionStep uses Process, Clock {
+        self.done -> if { model.CollectionStep.Done -> return }
+        self.policy.interval -> isZero -> if {
+            model.CollectionEnd.InvalidInterval => self.reason
+            true => self.done
+            model.CollectionStep.Done -> return
+        }
+        self.policy.totalBytes > 2_147_483_647 -> if {
+            model.CollectionEnd.InvalidLimit => self.reason
+            true => self.done
+            model.CollectionStep.Done -> return
+        }
+        self.deadline -> remaining(time.monotonicClock() -> now) -> when {
+            Err(error) {
+                model.CollectionEnd.ClockError(error) => self.reason
+                true => self.done
+                model.CollectionStep.Done -> return
+            }
+            Ok(value) { value }
+        } => remaining
+        self -> pump => progress
+        self -> observe -> unless {
+            true => self.done
+            model.CollectionStep.Done -> return
+        }
+        self.terminal and self.standardOutput.eof and self.standardError.eof
+            -> if {
+                model.Drain.Complete => self.drain
+                true => self.done
+                model.CollectionStep.Done -> return
+            }
+        self.stopping -> if {
+            remaining -> isZero -> if {
+                model.Drain.GraceExpired => self.drain
+                self.terminal and (not self.standardOutput.eof or not self.standardError.eof)
+                    -> if {
+                        model.Descendants.WritersMayRemain => self.descendants
+                    }
+                true => self.done
+                model.CollectionStep.Done -> return
+            }
+        } else {
+            self.standardOutput.failed -> if {
+                self -> stopOnce(model.CollectionEnd.OutputFailed) -> return
+            }
+            self.standardError.failed -> if {
+                self -> stopOnce(model.CollectionEnd.ErrorFailed) -> return
+            }
+            cancellation.requested -> if {
+                self -> stopOnce(model.CollectionEnd.Cancelled) -> return
+            }
+            remaining -> isZero -> if {
+                self -> stopOnce(model.CollectionEnd.TimedOut) -> return
+            }
+        }
+        progress -> if { model.CollectionStep.Progress -> return }
+        (remaining -> asMilliseconds) < (self.policy.interval -> asMilliseconds)
+            -> if { model.CollectionStep.Delay(remaining) } else { model.CollectionStep.Delay(self.policy.interval) }
+    }
+
+    intoResult: move self -> Collection uses Process {
+        self.child => child
+        self.standardOutput => output
+        self.standardError => error
+        Collection {
+            child: child
+            reason: self.reason
+            stop: self.stop
+            termination: self.termination
+            drain: self.drain
+            descendants: self.descendants
+            standardOutput: output
+            standardError: error
+        }
+    }
+
+    public finish: move self -> Result<Collection, Collector> uses Process {
+        self.done -> unless { Result<Collection, Collector>.Err(self) -> return }
+        self -> intoResult => collected
+        Result<Collection, Collector>.Ok(collected)
+    }
+}
+
+impl ChildStreams {
+    public collectUntil: move self, deadline: time.Deadline, policy: CollectionPolicy, cancellation: asyncio.Cancellation -> async Collection uses Process, Clock {
+        self -> beginCollect(deadline, policy) => collector!
+        true -> while {
+            collector! -> poll(cancellation) -> when {
+                Progress { }
+                Delay(delay) { delay -> sleep -> await }
+                Done { break }
+            }
+        }
+        collector! -> intoResult
     }
 }
