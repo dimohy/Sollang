@@ -10,6 +10,9 @@ public environment name: Text -> Option<Text> uses Environment = intrinsic
 impl Command {
     public spawn: move self -> Result<Child, Text> uses Process = intrinsic
 
+    # Take ownership of all three pipes. Do not mix with file or null overrides.
+    public spawnPiped: move self -> Result<PipedChild, SpawnError> uses Process = intrinsic
+
     public run: move self -> Result<Int, Text> uses Process = intrinsic
 
     public runToFile: move self, output: Text -> Result<Int, Text> uses Process, File = intrinsic
@@ -127,3 +130,9 @@ public exit code: Int -> Unit uses Process = intrinsic
 pollChild token: UInt64 -> ChildPoll uses Process = intrinsic
 
 killChild token: UInt64 -> Bool uses Process = intrinsic
+
+# A nonnegative count reports progress or an empty request. -2 denotes
+# the end of this direction, -3 a transient wait and -4 an invalid range.
+readChildPipe token: UInt64, output: mut [UInt8; ~], offset: UIntSize, length: UIntSize -> Int uses Process = intrinsic
+
+writeChildPipe token: UInt64, input: ref [UInt8; ~], offset: UIntSize, length: UIntSize -> Int uses Process = intrinsic

@@ -130,23 +130,34 @@ internal sealed partial class LlvmEmitter
         {
             throw new SollangException("child processes are unavailable on the current target");
         }
+        var piped = function.Kind == BoundFunctionKind.RuntimeSpawnPiped;
+        var expected = piped ? "sys.process.PipedChild" : "sys.process.Child";
         if (!_program.Types.TryGetResultTypes(function.ReturnType, out var resultTypes)
-            || !IsRuntimeNamedStruct(resultTypes.Ok, "sys.process.Child")
-            || resultTypes.Error != BoundType.Text)
+            || !IsRuntimeNamedStruct(resultTypes.Ok, expected)
+            || (piped ? !IsPipeSpawnError(resultTypes.Error) : resultTypes.Error != BoundType.Text))
         {
-            throw new SollangException($"{function.Name} must return Result<Child, Text>");
+            throw new SollangException($"{function.Name} has incompatible process result types");
         }
 
         var invocation = ExtractProcessCommandInvocation(function, command);
         var raw = NextTemp("process_spawn_result");
-        EmitCall(raw, "%sollang.process_spawn_result", "sollang_spawn_process_configured",
-            ProcessConfiguredInvocationArguments(invocation));
+        var rawType = piped ? "%sollang.process_piped_result" : "%sollang.process_spawn_result";
+        if (piped)
+        {
+            EmitCall(raw, rawType, "sollang_spawn_process_piped",
+                ProcessInvocationArguments(invocation)
+                + $", i32 {invocation.StandardInput.ModeName}, i32 {invocation.StandardOutput.ModeName}, i32 {invocation.StandardError.ModeName}");
+        }
+        else
+        {
+            EmitCall(raw, rawType, "sollang_spawn_process_configured", ProcessConfiguredInvocationArguments(invocation));
+        }
         var handle = NextTemp("process_child_handle");
-        EmitAssign(handle, $"extractvalue %sollang.process_spawn_result {raw}, 0");
+        EmitAssign(handle, $"extractvalue {rawType} {raw}, 0");
         var processId = NextTemp("process_child_id");
-        EmitAssign(processId, $"extractvalue %sollang.process_spawn_result {raw}, 1");
+        EmitAssign(processId, $"extractvalue {rawType} {raw}, 1");
         var errorCode = NextTemp("process_spawn_error_code");
-        EmitAssign(errorCode, $"extractvalue %sollang.process_spawn_result {raw}, 2");
+        EmitAssign(errorCode, $"extractvalue {rawType} {raw}, 2");
 
         var definition = _program.Types.GetEnum(function.ReturnType);
         var okVariant = definition.Variants.First(variant => variant.Name == "Ok");
@@ -160,41 +171,24 @@ internal sealed partial class LlvmEmitter
 
         EmitLabel(okLabel);
         _currentBlockLabel = okLabel;
-        var childDefinition = _program.Types.GetStruct(resultTypes.Ok);
-        var tokenField = childDefinition.GetField("token");
-        var processIdField = childDefinition.GetField("processId");
-        var completionStateField = childDefinition.GetField("completionState");
-        var exitCodeField = childDefinition.GetField("exitCode");
-        var processIdDefinition = _program.Types.GetStruct(processIdField.Type);
-        if (!string.Equals(processIdDefinition.Name, "sys.process.ProcessId", StringComparison.Ordinal))
+        var childType = resultTypes.Ok;
+        if (piped)
         {
-            throw new SollangException($"{function.Name} expects Child.processId to be ProcessId");
+            var streams = _program.Types.GetStruct(resultTypes.Ok).GetField("streams");
+            childType = _program.Types.GetStruct(streams.Type).GetField("child").Type;
         }
-        var processIdValueField = processIdDefinition.GetField("value");
-        var processIdAggregate = NextTemp("process_id");
-        EmitAssign(processIdAggregate,
-            $"insertvalue {LlvmStructType(processIdField.Type)} poison, i64 {processId}, {processIdValueField.Index}");
-        var childWithToken = NextTemp("process_child_token");
-        EmitAssign(childWithToken,
-            $"insertvalue {LlvmStructType(resultTypes.Ok)} poison, i64 {handle}, {tokenField.Index}");
-        var childWithProcessId = NextTemp("process_child_id");
-        EmitAssign(childWithProcessId,
-            $"insertvalue {LlvmStructType(resultTypes.Ok)} {childWithToken}, {LlvmStructType(processIdField.Type)} {processIdAggregate}, {processIdField.Index}");
-        var childWithoutExitStatus = NextTemp("process_child_status");
-        EmitAssign(childWithoutExitStatus,
-            $"insertvalue {LlvmStructType(resultTypes.Ok)} {childWithProcessId}, i32 0, {completionStateField.Index}");
-        var childAggregate = NextTemp("process_child");
-        EmitAssign(childAggregate,
-            $"insertvalue {LlvmStructType(resultTypes.Ok)} {childWithoutExitStatus}, i32 0, {exitCodeField.Index}");
-        var success = EmitEnumValue(function.ReturnType, okVariant,
-            new RuntimeStruct(resultTypes.Ok, childAggregate));
+        var child = EmitSpawnedChild(childType, handle, processId);
+        var payload = piped ? EmitPipedChild(resultTypes.Ok, child, raw) : child;
+        var success = EmitEnumValue(function.ReturnType, okVariant, payload);
         EmitBranch(endLabel);
         var successExit = _currentBlockLabel;
 
         EmitLabel(errorLabel);
         _currentBlockLabel = errorLabel;
-        var failure = EmitEnumValue(function.ReturnType, errVariant,
-            EmitProcessErrorText("spawn"));
+        RuntimeValue error = piped
+            ? EmitPipeSpawnError(resultTypes.Error, errorCode)
+            : EmitProcessErrorText("spawn");
+        var failure = EmitEnumValue(function.ReturnType, errVariant, error);
         EmitBranch(endLabel);
         var failureExit = _currentBlockLabel;
 
@@ -202,6 +196,146 @@ internal sealed partial class LlvmEmitter
         _currentBlockLabel = endLabel;
         return EmitEnumPhi("process_spawn_result", function.ReturnType,
             [(success, successExit), (failure, failureExit)]);
+    }
+
+    private RuntimeStruct EmitSpawnedChild(BoundType childType, string handle, string processId)
+    {
+        if (!IsRuntimeNamedStruct(childType, "sys.process.Child"))
+        {
+            throw new SollangException("expected sys.process.Child");
+        }
+        var childDefinition = _program.Types.GetStruct(childType);
+        var tokenField = childDefinition.GetField("token");
+        var processIdField = childDefinition.GetField("processId");
+        var completionStateField = childDefinition.GetField("completionState");
+        var exitCodeField = childDefinition.GetField("exitCode");
+        var processIdDefinition = _program.Types.GetStruct(processIdField.Type);
+        if (!string.Equals(processIdDefinition.Name, "sys.process.ProcessId", StringComparison.Ordinal))
+        {
+            throw new SollangException("expected Child.processId to be ProcessId");
+        }
+        var processIdValueField = processIdDefinition.GetField("value");
+        var processIdAggregate = NextTemp("process_id");
+        EmitAssign(processIdAggregate,
+            $"insertvalue {LlvmStructType(processIdField.Type)} poison, i64 {processId}, {processIdValueField.Index}");
+        var childWithToken = NextTemp("process_child_token");
+        EmitAssign(childWithToken,
+            $"insertvalue {LlvmStructType(childType)} poison, i64 {handle}, {tokenField.Index}");
+        var childWithProcessId = NextTemp("process_child_id");
+        EmitAssign(childWithProcessId,
+            $"insertvalue {LlvmStructType(childType)} {childWithToken}, {LlvmStructType(processIdField.Type)} {processIdAggregate}, {processIdField.Index}");
+        var childWithoutExitStatus = NextTemp("process_child_status");
+        EmitAssign(childWithoutExitStatus,
+            $"insertvalue {LlvmStructType(childType)} {childWithProcessId}, i32 0, {completionStateField.Index}");
+        var childAggregate = NextTemp("process_child");
+        EmitAssign(childAggregate,
+            $"insertvalue {LlvmStructType(childType)} {childWithoutExitStatus}, i32 0, {exitCodeField.Index}");
+        return new RuntimeStruct(childType, childAggregate);
+    }
+
+    private bool IsPipeSpawnError(BoundType type)
+    {
+        if (!_program.Types.IsEnum(type)) return false;
+        var definition = _program.Types.GetEnum(type);
+        return definition.Name == "sys.process.SpawnError"
+            && definition.Variants is
+            [
+                { Name: "LaunchFailed", Tag: 0, PayloadType: null },
+                { Name: "PipeFailed", Tag: 1, PayloadType: null },
+                { Name: "StdioConflict", Tag: 2, PayloadType: null }
+            ];
+    }
+
+    private RuntimeEnum EmitPipeSpawnError(BoundType type, string code)
+    {
+        var tag = NextTemp("pipe_error_tag");
+        var value = NextTemp("pipe_error_value");
+        EmitAssign(tag, $"sub i32 {code}, 1");
+        EmitAssign(value, $"insertvalue {LlvmEnumType(type)} zeroinitializer, i32 {tag}, 0");
+        return new RuntimeEnum(type, value);
+    }
+
+    private RuntimeStruct EmitPipedChild(BoundType type, RuntimeStruct child, string raw)
+    {
+        var bundle = _program.Types.GetStruct(type);
+        var streamsField = bundle.GetField("streams");
+        var streams = _program.Types.GetStruct(streamsField.Type);
+        var childField = streams.GetField("child");
+        var value = NextTemp("piped_child");
+        var llvm = LlvmStructType(type);
+        EmitAssign(value, $"insertvalue {llvm} poison, {LlvmStructType(child.Type)} {child.ValueName}, {streamsField.Index}, {childField.Index}");
+
+        void InsertPipe(string name, bool write, int sourceIndex)
+        {
+            var endpoint = (write ? bundle : streams).GetField(name);
+            var owner = _program.Types.GetStruct(endpoint.Type).GetField(write ? "writer" : "reader");
+            if (!IsRuntimeNamedStruct(owner.Type, write ? "sys.file.FileWriter" : "sys.file.File"))
+            {
+                throw new SollangException($"unexpected file owner in pipe '{name}'");
+            }
+            var token = _program.Types.GetStruct(owner.Type).GetField("token");
+            var handle = NextTemp("pipe_handle");
+            var next = NextTemp("piped_child");
+            var path = write ? "" : $"{streamsField.Index}, ";
+            EmitAssign(handle, $"extractvalue %sollang.process_piped_result {raw}, {sourceIndex}");
+            EmitAssign(next, $"insertvalue {llvm} {value}, i64 {handle}, {path}{endpoint.Index}, {owner.Index}, {token.Index}");
+            value = next;
+        }
+        InsertPipe("standardInput", true, 3);
+        InsertPipe("standardOutput", false, 4);
+        InsertPipe("standardError", false, 5);
+        return new RuntimeStruct(type, value);
+    }
+
+    private RuntimeInt EmitRuntimeChildPipeTransfer(
+        BoundFunction function,
+        RuntimeValue? token,
+        IReadOnlyList<RuntimeValue>? arguments)
+    {
+        if (!_platform.SupportsChildProcesses)
+        {
+            throw new SollangException("child processes are unavailable on the current target");
+        }
+        if (token is not RuntimeInt { Type: BoundType.UInt64 } handle
+            || arguments is not { Count: 3 }
+            || arguments[1] is not RuntimeInt { Type: BoundType.UIntSize } offset
+            || arguments[2] is not RuntimeInt { Type: BoundType.UIntSize } size)
+        {
+            throw new SollangException($"{function.Name} expects a pipe token, byte buffer, offset and length");
+        }
+
+        var write = function.Kind == BoundFunctionKind.RuntimeWriteChildPipe;
+        string pointer;
+        string length;
+        if (write)
+        {
+            var bytes = arguments[0] is RuntimeReference reference ? LoadReference(reference) : arguments[0];
+            if (bytes is not RuntimeDynamicInlineArray input || input.ElementType != BoundType.UInt8)
+            {
+                throw new SollangException($"{function.Name} expects ref [UInt8; ~]");
+            }
+            pointer = input.PointerName;
+            length = input.LengthName;
+        }
+        else
+        {
+            if (arguments[0] is not RuntimeMutableContainerReference output
+                || !_program.Types.IsDynamicArray(output.TargetType)
+                || _program.Types.GetDynamicArray(output.TargetType).ElementType != BoundType.UInt8)
+            {
+                throw new SollangException($"{function.Name} expects mut [UInt8; ~]");
+            }
+            pointer = NextTemp("pipe_read_pointer");
+            length = NextTemp("pipe_read_length");
+            EmitLoad(pointer, "ptr", output.PointerAddress, 8);
+            EmitLoad(length, "i64", output.LengthAddress, 8);
+        }
+        var start = EmitRuntimeIntegerAsI64(offset, "pipe_offset");
+        var count = EmitRuntimeIntegerAsI64(size, "pipe_count");
+        var status = NextTemp("pipe_status");
+        EmitCall(status, "i32", "sollang_process_pipe_io",
+            $"i1 {(write ? "true" : "false")}, i64 {handle.ValueName}, ptr {pointer}, i64 {length}, i64 {start}, i64 {count}");
+        return new RuntimeInt(status);
     }
 
     private RuntimeEnum EmitRuntimeWaitProcessIntrinsic(BoundFunction function, RuntimeStruct child)

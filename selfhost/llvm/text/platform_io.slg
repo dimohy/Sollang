@@ -402,8 +402,96 @@ emitProcessProjectionCall request: ProcessCallRequest, context: ref emitterConte
     receiverIndex -> writeValue(request.ownerIndex, context, state)
     call.opcode == -285 -> if { ", 1" -> println } else { ", 0" -> println }
 }
+# File and process transfers take the same byte-array views. The mutable
+# descriptor contains addresses. The borrowed view contains a pointer and length.
+emitMutableByteBuffer callIndex: Int, context: ref emitterContext.EmitContext, state: ref CoreEmitterState -> Unit uses Console, Process {
+    "  %v$(callIndex -> valueNameId(state))_file_read_into_pointer_address = extractvalue %sollang.mutable_container %callmut$(callIndex)_arg1, 0" -> println
+    "  %v$(callIndex -> valueNameId(state))_file_read_into_length_address = extractvalue %sollang.mutable_container %callmut$(callIndex)_arg1, 1" -> println
+    "  %v$(callIndex -> valueNameId(state))_file_read_into_pointer = load ptr, ptr %v$(callIndex -> valueNameId(state))_file_read_into_pointer_address, align 8" -> println
+    "  %v$(callIndex -> valueNameId(state))_file_read_into_length = load i64, ptr %v$(callIndex -> valueNameId(state))_file_read_into_length_address, align 8" -> println
+}
+
+emitBorrowedByteBuffer bufferIndex: Int, callIndex: Int, ownerIndex: Int, context: ref emitterContext.EmitContext, state: ref CoreEmitterState -> Unit uses Console, Process {
+    context.ir[bufferIndex] => fileInput
+    fileInput.typeId => fileInputType!
+    false => fileInputReference!
+    fileInputType! >= 0 and context.types[fileInputType!].kind == 8
+        -> if {
+            context.types[fileInputType!].first => fileInputType!
+            true => fileInputReference!
+            "  %v$(callIndex -> valueNameId(state))_file_input = load " -> print
+            fileInputType! -> writeSemanticTypeId(context, state)
+            ", ptr " -> print
+            bufferIndex -> writeValue(ownerIndex, context, state)
+            ", align 8" -> println
+        }
+    "  %v$(callIndex -> valueNameId(state))_file_input_data = extractvalue " -> print
+    fileInputType! -> writeSemanticTypeId(context, state)
+    " " -> print
+    fileInputReference! -> if { "%v$(callIndex -> valueNameId(state))_file_input" -> print } else { bufferIndex -> writeValue(ownerIndex, context, state) }
+    ", 0" -> println
+    "  %v$(callIndex -> valueNameId(state))_file_input_length = extractvalue " -> print
+    fileInputType! -> writeSemanticTypeId(context, state)
+    " " -> print
+    fileInputReference! -> if { "%v$(callIndex -> valueNameId(state))_file_input" -> print } else { bufferIndex -> writeValue(ownerIndex, context, state) }
+    ", 1" -> println
+}
+
+emitProcessPipeTransfer request: ProcessCallRequest, context: ref emitterContext.EmitContext, state: ref CoreEmitterState -> Unit uses Console, Process {
+    context.ir[request.callIndex] => call
+    call.operand0 -> aggregateValueIndex(context, state) => tokenIndex
+    context.ir[call.operand0].nextOperand => bufferIndex
+    context.ir[bufferIndex].nextOperand => offsetIndex
+    context.ir[offsetIndex].nextOperand => countIndex
+    request.callIndex -> valueNameId(state) => id
+    call.opcode == -359 -> if {
+        call.operand0 -> emitMutableBorrowArgumentValues(request.callIndex, request.ownerIndex, 0, context, state)
+        request.callIndex -> emitMutableByteBuffer(context, state)
+        "  %v$(id) = call i32 @sollang_process_pipe_io(i1 false, i64 " -> print
+        tokenIndex -> writeValue(request.ownerIndex, context, state)
+        ", ptr %v$(id)_file_read_into_pointer, i64 %v$(id)_file_read_into_length, i64 " -> print
+    } else {
+        bufferIndex -> aggregateValueIndex(context, state) -> emitBorrowedByteBuffer(request.callIndex, request.ownerIndex, context, state)
+        "  %v$(id) = call i32 @sollang_process_pipe_io(i1 true, i64 " -> print
+        tokenIndex -> writeValue(request.ownerIndex, context, state)
+        ", ptr %v$(id)_file_input_data, i64 %v$(id)_file_input_length, i64 " -> print
+    }
+    offsetIndex -> aggregateValueIndex(context, state) -> writeValue(request.ownerIndex, context, state)
+    ", i64 " -> print
+    countIndex -> aggregateValueIndex(context, state) -> writeValue(request.ownerIndex, context, state)
+    ")" -> println
+}
+
+# The child is the first field of ChildStreams, itself first in PipedChild.
+# Its token and pid share the normal spawn path. Address each pipe owner
+# through the actual result payload type so the target layout determines offsets.
+emitProcessPipeOwners request: ProcessCallRequest, context: ref emitterContext.EmitContext, state: ref CoreEmitterState -> Unit uses Console, Process {
+    context.ir[request.callIndex].typeId -> enumPayloadTypes(context, state) => payloads
+    payloads[0] => pipedType
+    request.callIndex -> valueNameId(state) => id
+    "  %v$(id)_pipe_input = extractvalue %sollang.process_piped_result %v$(id)_process_spawn_raw, 3" -> println
+    "  %v$(id)_pipe_input_ptr = getelementptr inbounds " -> print
+    pipedType -> writeSemanticTypeId(context, state)
+    ", ptr %v$(id)_process_ok_payload, i32 0, i32 1, i32 0, i32 0" -> println
+    "  store i64 %v$(id)_pipe_input, ptr %v$(id)_pipe_input_ptr, align 8" -> println
+    "  %v$(id)_pipe_output = extractvalue %sollang.process_piped_result %v$(id)_process_spawn_raw, 4" -> println
+    "  %v$(id)_pipe_output_ptr = getelementptr inbounds " -> print
+    pipedType -> writeSemanticTypeId(context, state)
+    ", ptr %v$(id)_process_ok_payload, i32 0, i32 0, i32 1, i32 0, i32 0" -> println
+    "  store i64 %v$(id)_pipe_output, ptr %v$(id)_pipe_output_ptr, align 8" -> println
+    "  %v$(id)_pipe_error = extractvalue %sollang.process_piped_result %v$(id)_process_spawn_raw, 5" -> println
+    "  %v$(id)_pipe_error_ptr = getelementptr inbounds " -> print
+    pipedType -> writeSemanticTypeId(context, state)
+    ", ptr %v$(id)_process_ok_payload, i32 0, i32 0, i32 2, i32 0, i32 0" -> println
+    "  store i64 %v$(id)_pipe_error, ptr %v$(id)_pipe_error_ptr, align 8" -> println
+}
+
 emitProcessCall request: ProcessCallRequest, context: ref emitterContext.EmitContext, state: ref CoreEmitterState -> Unit uses Console, Process {
     context.ir[request.callIndex] => call
+    call.opcode == -359 or call.opcode == -360 -> if {
+        request -> emitProcessPipeTransfer(context, state)
+        return
+    }
     call.opcode == -309 -> if {
         call.operand0 -> aggregateValueIndex(context, state) => tokenValueIndex
         "  %v$(request.callIndex -> valueNameId(state)) = call i1 @sollang_kill_process(i64 " -> print
@@ -575,11 +663,18 @@ emitProcessCall request: ProcessCallRequest, context: ref emitterContext.EmitCon
         call.opcode == -210 -> if {
             "  %v$(request.callIndex -> valueNameId(state))_process_raw = call %sollang.process_result @sollang_run_process_configured(ptr %v$(request.callIndex -> valueNameId(state))_process_records, i64 %v$(request.callIndex -> valueNameId(state))_process_count, ptr %v$(request.callIndex -> valueNameId(state))_process_working_directory_ptr, i64 %v$(request.callIndex -> valueNameId(state))_process_working_directory_len, i1 %v$(request.callIndex -> valueNameId(state))_process_has_working_directory, ptr %v$(request.callIndex -> valueNameId(state))_process_environment_change_records, i64 %v$(request.callIndex -> valueNameId(state))_process_environment_change_count, i1 %v$(request.callIndex -> valueNameId(state))_process_inherits_environment, i32 %v$(request.callIndex -> valueNameId(state))_process_stdin_mode, ptr %v$(request.callIndex -> valueNameId(state))_process_stdin_path_ptr, i64 %v$(request.callIndex -> valueNameId(state))_process_stdin_path_len, i32 %v$(request.callIndex -> valueNameId(state))_process_stdout_mode, ptr %v$(request.callIndex -> valueNameId(state))_process_stdout_path_ptr, i64 %v$(request.callIndex -> valueNameId(state))_process_stdout_path_len, i32 %v$(request.callIndex -> valueNameId(state))_process_stderr_mode, ptr %v$(request.callIndex -> valueNameId(state))_process_stderr_path_ptr, i64 %v$(request.callIndex -> valueNameId(state))_process_stderr_path_len)" -> println
         } else {
-            call.opcode == -277 -> if {
-                "  %v$(request.callIndex -> valueNameId(state))_process_spawn_raw = call %sollang.process_spawn_result @sollang_spawn_process_configured(ptr %v$(request.callIndex -> valueNameId(state))_process_records, i64 %v$(request.callIndex -> valueNameId(state))_process_count, ptr %v$(request.callIndex -> valueNameId(state))_process_working_directory_ptr, i64 %v$(request.callIndex -> valueNameId(state))_process_working_directory_len, i1 %v$(request.callIndex -> valueNameId(state))_process_has_working_directory, ptr %v$(request.callIndex -> valueNameId(state))_process_environment_change_records, i64 %v$(request.callIndex -> valueNameId(state))_process_environment_change_count, i1 %v$(request.callIndex -> valueNameId(state))_process_inherits_environment, i32 %v$(request.callIndex -> valueNameId(state))_process_stdin_mode, ptr %v$(request.callIndex -> valueNameId(state))_process_stdin_path_ptr, i64 %v$(request.callIndex -> valueNameId(state))_process_stdin_path_len, i32 %v$(request.callIndex -> valueNameId(state))_process_stdout_mode, ptr %v$(request.callIndex -> valueNameId(state))_process_stdout_path_ptr, i64 %v$(request.callIndex -> valueNameId(state))_process_stdout_path_len, i32 %v$(request.callIndex -> valueNameId(state))_process_stderr_mode, ptr %v$(request.callIndex -> valueNameId(state))_process_stderr_path_ptr, i64 %v$(request.callIndex -> valueNameId(state))_process_stderr_path_len)" -> println
-                "  %v$(request.callIndex -> valueNameId(state))_process_value = extractvalue %sollang.process_spawn_result %v$(request.callIndex -> valueNameId(state))_process_spawn_raw, 0" -> println
-                "  %v$(request.callIndex -> valueNameId(state))_process_id = extractvalue %sollang.process_spawn_result %v$(request.callIndex -> valueNameId(state))_process_spawn_raw, 1" -> println
-                "  %v$(request.callIndex -> valueNameId(state))_process_error = extractvalue %sollang.process_spawn_result %v$(request.callIndex -> valueNameId(state))_process_spawn_raw, 2" -> println
+            call.opcode == -277 or call.opcode == -358 -> if {
+                call.opcode == -358 -> if {
+                    "  %v$(request.callIndex -> valueNameId(state))_process_spawn_raw = call %sollang.process_piped_result @sollang_spawn_process_piped(ptr %v$(request.callIndex -> valueNameId(state))_process_records, i64 %v$(request.callIndex -> valueNameId(state))_process_count, ptr %v$(request.callIndex -> valueNameId(state))_process_working_directory_ptr, i64 %v$(request.callIndex -> valueNameId(state))_process_working_directory_len, i1 %v$(request.callIndex -> valueNameId(state))_process_has_working_directory, ptr %v$(request.callIndex -> valueNameId(state))_process_environment_change_records, i64 %v$(request.callIndex -> valueNameId(state))_process_environment_change_count, i1 %v$(request.callIndex -> valueNameId(state))_process_inherits_environment, i32 %v$(request.callIndex -> valueNameId(state))_process_stdin_mode, i32 %v$(request.callIndex -> valueNameId(state))_process_stdout_mode, i32 %v$(request.callIndex -> valueNameId(state))_process_stderr_mode)" -> println
+                    "  %v$(request.callIndex -> valueNameId(state))_process_value = extractvalue %sollang.process_piped_result %v$(request.callIndex -> valueNameId(state))_process_spawn_raw, 0" -> println
+                    "  %v$(request.callIndex -> valueNameId(state))_process_id = extractvalue %sollang.process_piped_result %v$(request.callIndex -> valueNameId(state))_process_spawn_raw, 1" -> println
+                    "  %v$(request.callIndex -> valueNameId(state))_process_error = extractvalue %sollang.process_piped_result %v$(request.callIndex -> valueNameId(state))_process_spawn_raw, 2" -> println
+                } else {
+                    "  %v$(request.callIndex -> valueNameId(state))_process_spawn_raw = call %sollang.process_spawn_result @sollang_spawn_process_configured(ptr %v$(request.callIndex -> valueNameId(state))_process_records, i64 %v$(request.callIndex -> valueNameId(state))_process_count, ptr %v$(request.callIndex -> valueNameId(state))_process_working_directory_ptr, i64 %v$(request.callIndex -> valueNameId(state))_process_working_directory_len, i1 %v$(request.callIndex -> valueNameId(state))_process_has_working_directory, ptr %v$(request.callIndex -> valueNameId(state))_process_environment_change_records, i64 %v$(request.callIndex -> valueNameId(state))_process_environment_change_count, i1 %v$(request.callIndex -> valueNameId(state))_process_inherits_environment, i32 %v$(request.callIndex -> valueNameId(state))_process_stdin_mode, ptr %v$(request.callIndex -> valueNameId(state))_process_stdin_path_ptr, i64 %v$(request.callIndex -> valueNameId(state))_process_stdin_path_len, i32 %v$(request.callIndex -> valueNameId(state))_process_stdout_mode, ptr %v$(request.callIndex -> valueNameId(state))_process_stdout_path_ptr, i64 %v$(request.callIndex -> valueNameId(state))_process_stdout_path_len, i32 %v$(request.callIndex -> valueNameId(state))_process_stderr_mode, ptr %v$(request.callIndex -> valueNameId(state))_process_stderr_path_ptr, i64 %v$(request.callIndex -> valueNameId(state))_process_stderr_path_len)" -> println
+                    "  %v$(request.callIndex -> valueNameId(state))_process_value = extractvalue %sollang.process_spawn_result %v$(request.callIndex -> valueNameId(state))_process_spawn_raw, 0" -> println
+                    "  %v$(request.callIndex -> valueNameId(state))_process_id = extractvalue %sollang.process_spawn_result %v$(request.callIndex -> valueNameId(state))_process_spawn_raw, 1" -> println
+                    "  %v$(request.callIndex -> valueNameId(state))_process_error = extractvalue %sollang.process_spawn_result %v$(request.callIndex -> valueNameId(state))_process_spawn_raw, 2" -> println
+                }
             } else {
                 context.ir[commandArgumentIndex].nextOperand => processAdditionalArgumentIndex
                 processAdditionalArgumentIndex -> aggregateValueIndex(context, state) => processAdditionalValueIndex
@@ -621,10 +716,11 @@ emitProcessCall request: ProcessCallRequest, context: ref emitterContext.EmitCon
                 }
             }
         }
-        call.opcode != -277 and call.opcode != -288 -> if {
-            "  %v$(request.callIndex -> valueNameId(state))_process_value = extractvalue %sollang.process_result %v$(request.callIndex -> valueNameId(state))_process_raw, 0" -> println
-            "  %v$(request.callIndex -> valueNameId(state))_process_error = extractvalue %sollang.process_result %v$(request.callIndex -> valueNameId(state))_process_raw, 1" -> println
-        }
+        call.opcode != -277 and call.opcode != -358 and call.opcode != -288
+            -> if {
+                "  %v$(request.callIndex -> valueNameId(state))_process_value = extractvalue %sollang.process_result %v$(request.callIndex -> valueNameId(state))_process_raw, 0" -> println
+                "  %v$(request.callIndex -> valueNameId(state))_process_error = extractvalue %sollang.process_result %v$(request.callIndex -> valueNameId(state))_process_raw, 1" -> println
+            }
     }
     "  %v$(request.callIndex -> valueNameId(state))_process_ok = icmp eq i32 %v$(request.callIndex -> valueNameId(state))_process_error, 0" -> println
     "  %v$(request.callIndex -> valueNameId(state))_process_result_slot = alloca " -> print
@@ -642,10 +738,11 @@ emitProcessCall request: ProcessCallRequest, context: ref emitterContext.EmitCon
     "  %v$(request.callIndex -> valueNameId(state))_process_ok_payload = getelementptr inbounds " -> print
     call -> writeIrType(context, state)
     ", ptr %v$(request.callIndex -> valueNameId(state))_process_result_slot, i32 0, i32 1" -> println
-    call.opcode == -277 -> if {
+    call.opcode == -277 or call.opcode == -358 -> if {
         "  store i64 %v$(request.callIndex -> valueNameId(state))_process_value, ptr %v$(request.callIndex -> valueNameId(state))_process_ok_payload, align 8" -> println
         "  %v$(request.callIndex -> valueNameId(state))_process_id_payload = getelementptr i8, ptr %v$(request.callIndex -> valueNameId(state))_process_ok_payload, i64 8" -> println
         "  store i64 %v$(request.callIndex -> valueNameId(state))_process_id, ptr %v$(request.callIndex -> valueNameId(state))_process_id_payload, align 8" -> println
+        call.opcode == -358 -> if { request -> emitProcessPipeOwners(context, state) }
     } else {
         call.opcode == -288 -> if {
             call.typeId -> enumPayloadTypes(context, state) => processResultPayloads
@@ -710,21 +807,26 @@ emitProcessCall request: ProcessCallRequest, context: ref emitterContext.EmitCon
     call -> writeIrType(context, state)
     ", ptr %v$(request.callIndex -> valueNameId(state))_process_result_slot, i32 0, i32 0" -> println
     "  store i32 1, ptr %v$(request.callIndex -> valueNameId(state))_process_error_tag, align 4" -> println
-    "  %v$(request.callIndex -> valueNameId(state))_process_is_wait = icmp eq i32 %v$(request.callIndex -> valueNameId(state))_process_error, 2" -> println
-    "  %v$(request.callIndex -> valueNameId(state))_process_is_signal = icmp eq i32 %v$(request.callIndex -> valueNameId(state))_process_error, 3" -> println
-    "  %v$(request.callIndex -> valueNameId(state))_process_is_capture = icmp eq i32 %v$(request.callIndex -> valueNameId(state))_process_error, 4" -> println
-    "  %v$(request.callIndex -> valueNameId(state))_process_wait_ptr = select i1 %v$(request.callIndex -> valueNameId(state))_process_is_wait, ptr @sollang_process_error_wait, ptr @sollang_process_error_spawn" -> println
-    "  %v$(request.callIndex -> valueNameId(state))_process_wait_len = select i1 %v$(request.callIndex -> valueNameId(state))_process_is_wait, i64 4, i64 5" -> println
-    "  %v$(request.callIndex -> valueNameId(state))_process_signal_ptr = select i1 %v$(request.callIndex -> valueNameId(state))_process_is_signal, ptr @sollang_process_error_signal, ptr %v$(request.callIndex -> valueNameId(state))_process_wait_ptr" -> println
-    "  %v$(request.callIndex -> valueNameId(state))_process_signal_len = select i1 %v$(request.callIndex -> valueNameId(state))_process_is_signal, i64 6, i64 %v$(request.callIndex -> valueNameId(state))_process_wait_len" -> println
-    "  %v$(request.callIndex -> valueNameId(state))_process_error_ptr = select i1 %v$(request.callIndex -> valueNameId(state))_process_is_capture, ptr @sollang_process_error_capture, ptr %v$(request.callIndex -> valueNameId(state))_process_signal_ptr" -> println
-    "  %v$(request.callIndex -> valueNameId(state))_process_error_len = select i1 %v$(request.callIndex -> valueNameId(state))_process_is_capture, i64 7, i64 %v$(request.callIndex -> valueNameId(state))_process_signal_len" -> println
-    "  %v$(request.callIndex -> valueNameId(state))_process_error_text0 = insertvalue %sollang.text poison, ptr %v$(request.callIndex -> valueNameId(state))_process_error_ptr, 0" -> println
-    "  %v$(request.callIndex -> valueNameId(state))_process_error_text = insertvalue %sollang.text %v$(request.callIndex -> valueNameId(state))_process_error_text0, i64 %v$(request.callIndex -> valueNameId(state))_process_error_len, 1" -> println
     "  %v$(request.callIndex -> valueNameId(state))_process_error_payload = getelementptr inbounds " -> print
     call -> writeIrType(context, state)
     ", ptr %v$(request.callIndex -> valueNameId(state))_process_result_slot, i32 0, i32 1" -> println
-    "  store %sollang.text %v$(request.callIndex -> valueNameId(state))_process_error_text, ptr %v$(request.callIndex -> valueNameId(state))_process_error_payload, align 8" -> println
+    call.opcode == -358 -> if {
+        "  %v$(request.callIndex -> valueNameId(state))_spawn_error_tag = sub i32 %v$(request.callIndex -> valueNameId(state))_process_error, 1" -> println
+        "  store i32 %v$(request.callIndex -> valueNameId(state))_spawn_error_tag, ptr %v$(request.callIndex -> valueNameId(state))_process_error_payload, align 4" -> println
+    } else {
+        "  %v$(request.callIndex -> valueNameId(state))_process_is_wait = icmp eq i32 %v$(request.callIndex -> valueNameId(state))_process_error, 2" -> println
+        "  %v$(request.callIndex -> valueNameId(state))_process_is_signal = icmp eq i32 %v$(request.callIndex -> valueNameId(state))_process_error, 3" -> println
+        "  %v$(request.callIndex -> valueNameId(state))_process_is_capture = icmp eq i32 %v$(request.callIndex -> valueNameId(state))_process_error, 4" -> println
+        "  %v$(request.callIndex -> valueNameId(state))_process_wait_ptr = select i1 %v$(request.callIndex -> valueNameId(state))_process_is_wait, ptr @sollang_process_error_wait, ptr @sollang_process_error_spawn" -> println
+        "  %v$(request.callIndex -> valueNameId(state))_process_wait_len = select i1 %v$(request.callIndex -> valueNameId(state))_process_is_wait, i64 4, i64 5" -> println
+        "  %v$(request.callIndex -> valueNameId(state))_process_signal_ptr = select i1 %v$(request.callIndex -> valueNameId(state))_process_is_signal, ptr @sollang_process_error_signal, ptr %v$(request.callIndex -> valueNameId(state))_process_wait_ptr" -> println
+        "  %v$(request.callIndex -> valueNameId(state))_process_signal_len = select i1 %v$(request.callIndex -> valueNameId(state))_process_is_signal, i64 6, i64 %v$(request.callIndex -> valueNameId(state))_process_wait_len" -> println
+        "  %v$(request.callIndex -> valueNameId(state))_process_error_ptr = select i1 %v$(request.callIndex -> valueNameId(state))_process_is_capture, ptr @sollang_process_error_capture, ptr %v$(request.callIndex -> valueNameId(state))_process_signal_ptr" -> println
+        "  %v$(request.callIndex -> valueNameId(state))_process_error_len = select i1 %v$(request.callIndex -> valueNameId(state))_process_is_capture, i64 7, i64 %v$(request.callIndex -> valueNameId(state))_process_signal_len" -> println
+        "  %v$(request.callIndex -> valueNameId(state))_process_error_text0 = insertvalue %sollang.text poison, ptr %v$(request.callIndex -> valueNameId(state))_process_error_ptr, 0" -> println
+        "  %v$(request.callIndex -> valueNameId(state))_process_error_text = insertvalue %sollang.text %v$(request.callIndex -> valueNameId(state))_process_error_text0, i64 %v$(request.callIndex -> valueNameId(state))_process_error_len, 1" -> println
+        "  store %sollang.text %v$(request.callIndex -> valueNameId(state))_process_error_text, ptr %v$(request.callIndex -> valueNameId(state))_process_error_payload, align 8" -> println
+    }
     "  br label %process$(request.callIndex)_merge" -> println
     "process$(request.callIndex)_merge:" -> println
     "  %v$(request.callIndex -> valueNameId(state)) = load " -> print
@@ -2961,10 +3063,7 @@ emitFileCall request: FileCallRequest, context: ref emitterContext.EmitContext, 
         call -> writeIrType(context, state)
         " zeroinitializer, ptr %v$(request.callIndex -> valueNameId(state))_file_result_slot, align 8" -> println
         call.opcode == -304 -> if {
-            "  %v$(request.callIndex -> valueNameId(state))_file_read_into_pointer_address = extractvalue %sollang.mutable_container %callmut$(request.callIndex)_arg1, 0" -> println
-            "  %v$(request.callIndex -> valueNameId(state))_file_read_into_length_address = extractvalue %sollang.mutable_container %callmut$(request.callIndex)_arg1, 1" -> println
-            "  %v$(request.callIndex -> valueNameId(state))_file_read_into_pointer = load ptr, ptr %v$(request.callIndex -> valueNameId(state))_file_read_into_pointer_address, align 8" -> println
-            "  %v$(request.callIndex -> valueNameId(state))_file_read_into_length = load i64, ptr %v$(request.callIndex -> valueNameId(state))_file_read_into_length_address, align 8" -> println
+            request.callIndex -> emitMutableByteBuffer(context, state)
             "  %v$(request.callIndex -> valueNameId(state))_file_read_into_raw = call %sollang.file_count_result @sollang_platform_read_owned_file_at(i64 %v$(request.callIndex -> valueNameId(state))_file_buffer_handle, ptr %v$(request.callIndex -> valueNameId(state))_file_read_into_pointer, i64 %v$(request.callIndex -> valueNameId(state))_file_read_into_length, i64 " -> print
             thirdArgumentIndex! -> writeValue(request.ownerIndex, context, state)
             ")" -> println
@@ -2973,29 +3072,7 @@ emitFileCall request: FileCallRequest, context: ref emitterContext.EmitContext, 
             "  %v$(request.callIndex -> valueNameId(state))_file_buffer_ok = icmp ne i32 %v$(request.callIndex -> valueNameId(state))_file_buffer_status, 0" -> println
             "  br i1 %v$(request.callIndex -> valueNameId(state))_file_buffer_ok, label %file$(request.callIndex)_buffer_ok, label %file$(request.callIndex)_buffer_io_error" -> println
         } else {
-            context.ir[secondArgumentIndex!] => fileInput
-            fileInput.typeId => fileInputType!
-            false => fileInputReference!
-            fileInputType! >= 0 and context.types[fileInputType!].kind == 8
-                -> if {
-                    context.types[fileInputType!].first => fileInputType!
-                    true => fileInputReference!
-                    "  %v$(request.callIndex -> valueNameId(state))_file_input = load " -> print
-                    fileInputType! -> writeSemanticTypeId(context, state)
-                    ", ptr " -> print
-                    secondArgumentIndex! -> writeValue(request.ownerIndex, context, state)
-                    ", align 8" -> println
-                }
-            "  %v$(request.callIndex -> valueNameId(state))_file_input_data = extractvalue " -> print
-            fileInputType! -> writeSemanticTypeId(context, state)
-            " " -> print
-            fileInputReference! -> if { "%v$(request.callIndex -> valueNameId(state))_file_input" -> print } else { secondArgumentIndex! -> writeValue(request.ownerIndex, context, state) }
-            ", 0" -> println
-            "  %v$(request.callIndex -> valueNameId(state))_file_input_length = extractvalue " -> print
-            fileInputType! -> writeSemanticTypeId(context, state)
-            " " -> print
-            fileInputReference! -> if { "%v$(request.callIndex -> valueNameId(state))_file_input" -> print } else { secondArgumentIndex! -> writeValue(request.ownerIndex, context, state) }
-            ", 1" -> println
+            secondArgumentIndex! -> emitBorrowedByteBuffer(request.callIndex, request.ownerIndex, context, state)
             context.pointerBitWidth == 32 -> if {
                 "  %v$(request.callIndex -> valueNameId(state))_file_range_offset64 = zext i32 " -> print
                 thirdArgumentIndex! -> writeValue(request.ownerIndex, context, state)

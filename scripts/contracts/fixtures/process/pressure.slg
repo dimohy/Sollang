@@ -1,0 +1,61 @@
+import std.time as time
+import sys.process as process
+
+# The direct child never reads. A bounded write must report backpressure.
+# Closing the peer must be observable without a SIGPIPE in the parent.
+pressure child: move process.PipedChild -> Bool uses Process {
+    child => live!
+    [UInt8; ~] => bytes!
+    bytes! -> reserve(65536)
+    (bytes! -> len) < 65536 -> while { bytes! -> push(91) }
+    false => progress!
+    false => pending!
+    false => partial!
+    0 => attempts!
+    not pending! and attempts! < 512 -> while {
+        live!.standardInput -> writeRange(bytes!, 0, 65536) -> when {
+            Written(count) {
+                count > 0 and count <= 65536 -> unless { false -> return }
+                true => progress!
+                count < 65536 -> if { true => partial! }
+            }
+            Pending { true => pending! }
+            else { false -> return }
+        }
+        attempts! + 1 => attempts!
+    }
+    live!.streams.child -> requestKill -> when {
+        Ok(reply) => reply -> when {
+            Accepted { }
+            AlreadyTerminated { false -> return }
+        }
+        Err(_) { false -> return }
+    }
+    live!.streams.child -> wait -> when {
+        Ok(code) { (code -> exitCode) == 1 }
+        Err(reason) { reason == "signal" }
+    } => waited
+    live!.standardInput -> writeRange(bytes!, 0, 1) -> when {
+        Closed { true }
+        else { false }
+    } => closed
+    progress! and pending! and partial! and waited and closed
+}
+
+main {
+    process.arguments() => args
+    (args -> len) > 1 -> if {
+        time.seconds(30) -> when {
+            Ok(delay) { delay -> sleep -> await }
+            Err(_) { process.exit(2) }
+        }
+    } else {
+        process.command(args[0]) => command!
+        command! -> arg("--no-read")
+        command! -> spawnPiped -> when {
+            Ok(child) { child -> pressure }
+            Err(_) { false }
+        } => ok
+        "backpressure=$ok" -> println
+    }
+}

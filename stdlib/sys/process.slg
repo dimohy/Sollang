@@ -1,5 +1,6 @@
 namespace sys.process
 
+import sys.file as file
 import sys.process as model
 import std.time as time
 
@@ -20,7 +21,7 @@ public enum Input {
 }
 
 # Directional standard-output policy shared by stdout and stderr. Pipe is not
-# exposed until Child owns bounded, concurrently drained pipe endpoints.
+# selected through a file mode. Use spawnPiped to own all three endpoints.
 public enum Output {
     Inherit
     File(Text)
@@ -100,6 +101,84 @@ public struct Child {
     processId: ProcessId
     completionState: Int
     exitCode: Int
+}
+
+# The endpoints own only the parent ends. The corresponding child ends
+# never escape spawnPiped. Output is raw bytes, with bounded work per call.
+public enum SpawnError {
+    LaunchFailed
+    PipeFailed
+    StdioConflict
+}
+
+public enum PipeRead {
+    Data(UIntSize)
+    Pending
+    Eof
+    InvalidRange
+    Failed
+}
+
+public enum PipeWrite {
+    Written(UIntSize)
+    Pending
+    Closed
+    InvalidRange
+    Failed
+}
+
+public struct ChildInput {
+    writer: file.FileWriter
+}
+
+public struct ChildOutput {
+    reader: file.File
+}
+
+public struct ChildStreams {
+    public child: Child
+    public standardOutput: ChildOutput
+    public standardError: ChildOutput
+}
+
+public struct PipedChild {
+    public streams: ChildStreams
+    public standardInput: ChildInput
+}
+
+impl PipedChild {
+    # The remaining input writer closes when this owner leaves scope.
+    public closeInput: move self -> ChildStreams uses Process {
+        self.streams => streams
+        streams
+    }
+}
+
+impl ChildInput {
+    public writeRange: mut self, input: ref [UInt8; ~], offset: UIntSize, length: UIntSize -> PipeWrite uses Process {
+        self.writer.token -> writeChildPipe(input, offset, length) => count
+        count >= 0 -> if { PipeWrite.Written(UIntSize(count)) -> return }
+        0 - count -> when {
+            == 4 { PipeWrite.InvalidRange }
+            == 3 { PipeWrite.Pending }
+            == 2 { PipeWrite.Closed }
+            else { PipeWrite.Failed }
+        }
+    }
+}
+
+impl ChildOutput {
+    public readInto: mut self, output: mut [UInt8; ~] -> PipeRead uses Process {
+        UIntSize(output -> len) => length
+        self.reader.token -> readChildPipe(output, 0, length) => count
+        count >= 0 -> if { PipeRead.Data(UIntSize(count)) -> return }
+        0 - count -> when {
+            == 4 { PipeRead.InvalidRange }
+            == 3 { PipeRead.Pending }
+            == 2 { PipeRead.Eof }
+            else { PipeRead.Failed }
+        }
+    }
 }
 
 # Private compiler/runtime boundary for one nonblocking operating-system poll.

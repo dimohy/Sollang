@@ -333,7 +333,10 @@ internal enum BoundFunctionKind
     RuntimeMouseEvents,
     Native,
     RuntimePathAbsolute,
-    FloatBitCast
+    FloatBitCast,
+    RuntimeSpawnPiped,
+    RuntimeReadChildPipe,
+    RuntimeWriteChildPipe
 }
 
 [Shared.SelfHostPolicy("sollang.compiler.semantic.reference_type_ids",

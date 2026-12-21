@@ -160,6 +160,9 @@ internal sealed partial class LlvmEmitter
                     or BoundFunctionKind.RuntimeRunProcessToFile
                     or BoundFunctionKind.RuntimeCollectProcess
                     or BoundFunctionKind.RuntimeSpawnProcess
+                    or BoundFunctionKind.RuntimeSpawnPiped
+                    or BoundFunctionKind.RuntimeReadChildPipe
+                    or BoundFunctionKind.RuntimeWriteChildPipe
                     or BoundFunctionKind.RuntimeWaitProcess
                     or BoundFunctionKind.RuntimePollChildProcess
                     or BoundFunctionKind.RuntimeKillChildProcess);
@@ -273,6 +276,10 @@ internal sealed partial class LlvmEmitter
         _platform.UsesAsyncFile = _usesAsyncFile;
         _platform.UsesProcessRuntime = UsesProcessRuntime;
         _platform.UsesProcessCapture = _usesProcessCapture;
+        _platform.UsesProcessPipes = _reachableFunctions.Any(static function =>
+            function.Kind is BoundFunctionKind.RuntimeSpawnPiped
+                or BoundFunctionKind.RuntimeReadChildPipe
+                or BoundFunctionKind.RuntimeWriteChildPipe);
         _platform.UsesProcessExit = _usesProcessExit
             || (!_sharedLibrary && _platform is WindowsLlvmRuntimePlatform);
         _platform.UsesComputePool = _usesParallel;
@@ -316,13 +323,18 @@ internal sealed partial class LlvmEmitter
         _ => false
     };
 
+    private static bool IsChildProcessFunction(string name) => name is
+        "sys.process.Command.run" or "sys.process.Command.runToFile" or "sys.process.Command.collect"
+        or "sys.process.Command.spawn" or "sys.process.Command.spawnPiped"
+        or "sys.process.Child.wait" or "sys.process.Child.tryWait" or "sys.process.Child.kill"
+        or "sys.process.pollChild" or "sys.process.killChild"
+        or "sys.process.readChildPipe" or "sys.process.writeChildPipe";
+
     private bool UsesChildProcess(Expression expression)
     {
-        if (expression is CallExpression call
-                && string.Join('.', call.Path) is "sys.process.Command.run" or "sys.process.Command.runToFile" or "sys.process.Command.collect" or "sys.process.Command.spawn" or "sys.process.Child.wait" or "sys.process.Child.tryWait" or "sys.process.Child.kill" or "sys.process.pollChild" or "sys.process.killChild") return true;
+        if (expression is CallExpression call && IsChildProcessFunction(string.Join('.', call.Path))) return true;
         if (expression is FlowExpression flow
-                && flow.Targets.Any(target =>
-                    string.Join('.', target.Path) is "sys.process.Command.run" or "sys.process.Command.runToFile" or "sys.process.Command.collect" or "sys.process.Command.spawn" or "sys.process.Child.wait" or "sys.process.Child.tryWait" or "sys.process.Child.kill" or "sys.process.pollChild" or "sys.process.killChild")) return true;
+            && flow.Targets.Any(target => IsChildProcessFunction(string.Join('.', target.Path)))) return true;
         return expression switch
         {
             StringExpression value => value.Segments.OfType<InterpolationSegment>().Any(x => UsesChildProcess(x.Expression)),

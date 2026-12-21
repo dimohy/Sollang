@@ -482,6 +482,9 @@ internal sealed partial class LlvmEmitter
             or BoundFunctionKind.RuntimeRunProcessToFile
             or BoundFunctionKind.RuntimeCollectProcess
             or BoundFunctionKind.RuntimeSpawnProcess
+            or BoundFunctionKind.RuntimeSpawnPiped
+            or BoundFunctionKind.RuntimeReadChildPipe
+            or BoundFunctionKind.RuntimeWriteChildPipe
             or BoundFunctionKind.RuntimeWaitProcess
             or BoundFunctionKind.RuntimePollChildProcess
             or BoundFunctionKind.RuntimeKillChildProcess
@@ -1511,7 +1514,12 @@ internal sealed partial class LlvmEmitter
             return EmitRuntimeRunProcessIntrinsic(function, command);
         }
 
-        if (function.Kind == BoundFunctionKind.RuntimeSpawnProcess)
+        if (function.Kind is BoundFunctionKind.RuntimeReadChildPipe or BoundFunctionKind.RuntimeWriteChildPipe)
+        {
+            return EmitRuntimeChildPipeTransfer(function, argument, additionalArguments);
+        }
+
+        if (function.Kind is BoundFunctionKind.RuntimeSpawnProcess or BoundFunctionKind.RuntimeSpawnPiped)
         {
             if (argument is not RuntimeStruct command || additionalArguments is { Count: > 0 })
             {

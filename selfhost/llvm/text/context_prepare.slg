@@ -894,10 +894,11 @@ emitPreparedWindowsContextWithUnitStream context: ref emitterContext.EmitContext
     context -> diagnostics.usesStandardError => usesStandardError
     context -> usesReachableProcessRuntime(state) => needsProcessRuntime
     context -> diagnostics.usesProcessCaptureWithReachability(state.frozenReachableFunctions) => needsProcessCapture
+    context -> diagnostics.usesProcessPipesWithReachability(state.frozenReachableFunctions) => needsProcessPipes
     context -> diagnostics.usesEnvironmentRuntimeWithReachability(state.frozenReachableFunctions) => needsEnvironmentRuntime
     context -> diagnostics.usesArgumentsRuntimeWithReachability(state.frozenReachableFunctions) => needsArgumentsRuntime
     context -> diagnostics.usesDirectoryRuntimeWithReachability(state.frozenReachableFunctions) => needsDirectoryRuntime
-    context -> usesReachableOwnedFileRuntime(state) => needsOwnedFileRuntime
+    needsProcessPipes or (context -> usesReachableOwnedFileRuntime(state)) => needsOwnedFileRuntime
     context -> diagnostics.usesSocketRuntimeWithReachability(state.frozenReachableFunctions) => needsSocketRuntime
     context -> diagnostics.usesSocketCompletionRuntimeWithReachability(state.frozenReachableFunctions) => needsSocketCompletionRuntime
     context -> diagnostics.usesDnsRuntimeWithReachability(state.frozenReachableFunctions) => needsDnsRuntime
@@ -1031,7 +1032,8 @@ emitPreparedWindowsContextWithUnitStream context: ref emitterContext.EmitContext
                 "declare dllimport i32 @GetProcessId(ptr)" -> println
                 "declare dllimport i32 @GetExitCodeProcess(ptr, ptr)" -> println
                 "declare dllimport i32 @TerminateProcess(ptr, i32)" -> println
-                needsProcessCapture -> if {
+                needsProcessPipes -> if { llvmRuntime.windowsPipeDeclarations() -> println }
+                needsProcessCapture or needsProcessPipes -> if {
                     "declare dllimport i32 @CreatePipe(ptr, ptr, ptr, i32)" -> println
                     not needsOwnedFileRuntime -> if {
                         "declare dllimport i32 @ReadFile(ptr, ptr, i32, ptr, ptr)" -> println
@@ -1039,7 +1041,7 @@ emitPreparedWindowsContextWithUnitStream context: ref emitterContext.EmitContext
                 }
                 not usesTextOutput and not capturesParallelOutput and not needsDirectoryRuntime and not needsEnvironmentRuntime
                     -> if { "declare dllimport i32 @MultiByteToWideChar(i32, i32, ptr, i32, ptr, i32)" -> println }
-                processRuntime.emitProcessTypeRuntime()
+                processRuntime.emitProcessTypeRuntime(needsProcessPipes)
             }
             needsSocketRuntime -> if { socketRuntime.emitTypeRuntime() }
             needsSocketRuntime -> if { "declare i64 @strlen(ptr)" -> println }
@@ -1054,7 +1056,8 @@ emitPreparedWindowsContextWithUnitStream context: ref emitterContext.EmitContext
             needsDnsRuntime -> if { dnsRuntime.emitWindowsRuntime() }
             needsEnvironmentRuntime -> if { environmentRuntime.emitWindowsRuntime() }
             needsMouseEventsRuntime -> if { needsAsyncRuntime -> mouseEventRuntime.emitWindowsMouseEventRuntime }
-            needsProcessRuntime -> if { processRuntime.emitWindowsProcessRuntime(false) }
+            needsProcessRuntime -> if { processRuntime.emitWindowsProcessRuntime(false, needsProcessPipes) }
+            needsProcessPipes -> if { processRuntime.emitProcessPipes(true) }
             needsProcessCapture -> if { processRuntime.emitWindowsProcessCaptureRuntime() }
             needsDirectoryRuntime -> if { llvmRuntime.emitWindowsDirectory() }
             needsDirectoryRuntime or needsOwnedFileRuntime or needsSourceTextRuntime or needsMappedBytesRuntime
@@ -1102,11 +1105,12 @@ emitPreparedLinuxContextWithUnitStream context: ref emitterContext.EmitContext, 
     context -> diagnostics.usesStandardError => usesStandardError
     context -> usesReachableProcessRuntime(state) => needsProcessRuntime
     context -> diagnostics.usesProcessCaptureWithReachability(state.frozenReachableFunctions) => needsProcessCapture
+    context -> diagnostics.usesProcessPipesWithReachability(state.frozenReachableFunctions) => needsProcessPipes
     context -> diagnostics.usesEnvironmentRuntimeWithReachability(state.frozenReachableFunctions) => needsEnvironmentRuntime
     context -> usesReachableSourceTextRuntime(state) => needsSourceTextRuntime
     context -> diagnostics.usesStandardInputSourceTextRuntimeWithReachability(state.frozenReachableFunctions) => needsStandardInputSourceTextRuntime
     context -> diagnostics.usesDirectoryRuntimeWithReachability(state.frozenReachableFunctions) => needsDirectoryRuntime
-    context -> usesReachableOwnedFileRuntime(state) => needsOwnedFileRuntime
+    needsProcessPipes or (context -> usesReachableOwnedFileRuntime(state)) => needsOwnedFileRuntime
     context -> diagnostics.usesMappedBytesRuntime => needsMappedBytesRuntime
     context -> diagnostics.usesSocketRuntimeWithReachability(state.frozenReachableFunctions) => needsSocketRuntime
     context -> diagnostics.usesSocketCompletionRuntimeWithReachability(state.frozenReachableFunctions) => needsSocketCompletionRuntime
@@ -1165,7 +1169,7 @@ emitPreparedLinuxContextWithUnitStream context: ref emitterContext.EmitContext, 
                 -> if { numberFormat.emitIntStandardErrorRuntime() }
             usesStandardError and usesBoolOutput
                 -> if { numberFormat.emitBoolStandardErrorRuntime() }
-            needsProcessRuntime -> if { processRuntime.emitProcessTypeRuntime() }
+            needsProcessRuntime -> if { processRuntime.emitProcessTypeRuntime(needsProcessPipes) }
             needsEnvironmentRuntime -> if { environmentRuntime.emitTypeRuntime() }
             needsSocketRuntime -> if { socketRuntime.emitTypeRuntime() }
         }
@@ -1182,10 +1186,16 @@ emitPreparedLinuxContextWithUnitStream context: ref emitterContext.EmitContext, 
             needsEnvironmentRuntime -> if { environmentRuntime.emitLinuxRuntime() }
             needsMouseEventsRuntime -> if { mouseEventRuntime.emitLinuxMouseEventRuntime() }
             needsProcessRuntime -> if { processRuntime.emitLinuxProcessRuntime() }
-            needsProcessCapture -> if {
-                "declare i32 @pipe2(ptr, i32)" -> println
-                processRuntime.emitLinuxProcessCaptureRuntime()
+            needsProcessCapture or needsProcessPipes -> if { "declare i32 @pipe2(ptr, i32)" -> println }
+            needsProcessPipes -> if {
+                "declare i32 @socketpair(i32, i32, i32, ptr)" -> println
+                not needsSocketRuntime -> if {
+                    "declare i32 @fcntl(i32, i32, ...)" -> println
+                    "declare i64 @send(i32, ptr, i64, i32)" -> println
+                }
+                processRuntime.emitProcessPipes(false)
             }
+            needsProcessCapture -> if { processRuntime.emitLinuxProcessCaptureRuntime() }
             needsDirectoryRuntime -> if { llvmRuntime.emitLinuxDirectory(context.targetArchitecture == 2) }
             needsOwnedFileRuntime -> if {
                 not needsProcessRuntime -> llvmRuntime.emitLinuxOwnedFile

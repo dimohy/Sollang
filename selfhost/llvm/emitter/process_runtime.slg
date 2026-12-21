@@ -83,7 +83,7 @@ public emitProcessRuntimeCommon: -> Unit uses Console {
     """ -> println
 }
 
-public emitProcessTypeRuntime: -> Unit uses Console {
+public emitProcessTypeRuntime pipes: Bool -> Unit uses Console {
     """
     %sollang.process_result = type { i32, i32 }
     %sollang.process_poll_result = type { i32, i32 }
@@ -95,9 +95,19 @@ public emitProcessTypeRuntime: -> Unit uses Console {
     @sollang_process_error_signal = private constant [6 x i8] c"signal"
     @sollang_process_error_capture = private constant [7 x i8] c"capture"
     """ -> println
+    # A projected result needs a complete type before its first extractvalue.
+    pipes -> if { llvmRuntime.processPipeTypes() -> println }
 }
 
-public emitWindowsProcessRuntime declareStandardHandles: Bool -> Unit uses Console {
+public emitProcessPipes windows: Bool -> Unit uses Console {
+    windows -> if { llvmRuntime.windowsPipeOpen() -> println } else { llvmRuntime.linuxPipeOpen() -> println }
+    llvmRuntime.processPipedSpawnStart() -> println
+    windows -> if { llvmRuntime.windowsPipedSpawnCall() -> println } else { llvmRuntime.linuxPipedSpawnCall() -> println }
+    llvmRuntime.processPipedSpawnFinish() -> println
+    windows -> if { llvmRuntime.windowsPipeTransfer() -> println } else { llvmRuntime.linuxPipeTransfer() -> println }
+}
+
+public emitWindowsProcessRuntime declareStandardHandles: Bool, restrictHandles: Bool -> Unit uses Console {
     true -> if { emitProcessRuntimeCommon() }
     declareStandardHandles -> if { "declare dllimport ptr @GetStdHandle(i32)" -> println }
     """
@@ -915,27 +925,35 @@ public emitWindowsProcessRuntime declareStandardHandles: Bool -> Unit uses Conso
       %io_ok0 = and i1 %stdin_ok, %stdout_ok
       %io_ok = and i1 %io_ok0, %stderr_ok
       br i1 %io_ok, label %create, label %close_handles_fail
-    create:
-      %startup = alloca [104 x i8], align 8
-      %process_info = alloca [24 x i8], align 8
-      call void @llvm.memset.p0.i64(ptr %startup, i8 0, i64 104, i1 false)
-      call void @llvm.memset.p0.i64(ptr %process_info, i8 0, i64 24, i1 false)
-      store i32 104, ptr %startup, align 4
-      %flags_ptr = getelementptr i8, ptr %startup, i64 60
-      store i32 256, ptr %flags_ptr, align 4
-      %stdin_ptr = getelementptr i8, ptr %startup, i64 80
-      store ptr %stdin_handle, ptr %stdin_ptr, align 8
-      %stdout_ptr = getelementptr i8, ptr %startup, i64 88
-      store ptr %stdout_handle, ptr %stdout_ptr, align 8
-      %stderr_ptr = getelementptr i8, ptr %startup, i64 96
-      store ptr %stderr_handle, ptr %stderr_ptr, align 8
-      %has_environment = icmp ne ptr %environment, null
-      %creation_flags = select i1 %has_environment, i32 1024, i32 0
-      %explicit_application = call i1 @sollang_process_windows_explicit_application(ptr %program)
-      %application = select i1 %explicit_application, ptr %program, ptr null
-      %created = call i32 @CreateProcessW(ptr %application, ptr %command, ptr null, ptr null, i32 1, i32 %creation_flags, ptr %environment, ptr %working_directory, ptr %startup, ptr %process_info)
-      %created_ok = icmp ne i32 %created, 0
-      br i1 %created_ok, label %spawned, label %close_handles_fail
+    """ -> println
+    restrictHandles -> if {
+        llvmRuntime.windowsRestrictedProcessStart() -> println
+    } else {
+        """
+        create:
+          %startup = alloca [104 x i8], align 8
+          %process_info = alloca [24 x i8], align 8
+          call void @llvm.memset.p0.i64(ptr %startup, i8 0, i64 104, i1 false)
+          call void @llvm.memset.p0.i64(ptr %process_info, i8 0, i64 24, i1 false)
+          store i32 104, ptr %startup, align 4
+          %flags_ptr = getelementptr i8, ptr %startup, i64 60
+          store i32 256, ptr %flags_ptr, align 4
+          %stdin_ptr = getelementptr i8, ptr %startup, i64 80
+          store ptr %stdin_handle, ptr %stdin_ptr, align 8
+          %stdout_ptr = getelementptr i8, ptr %startup, i64 88
+          store ptr %stdout_handle, ptr %stdout_ptr, align 8
+          %stderr_ptr = getelementptr i8, ptr %startup, i64 96
+          store ptr %stderr_handle, ptr %stderr_ptr, align 8
+          %has_environment = icmp ne ptr %environment, null
+          %creation_flags = select i1 %has_environment, i32 1024, i32 0
+          %explicit_application = call i1 @sollang_process_windows_explicit_application(ptr %program)
+          %application = select i1 %explicit_application, ptr %program, ptr null
+          %created = call i32 @CreateProcessW(ptr %application, ptr %command, ptr null, ptr null, i32 1, i32 %creation_flags, ptr %environment, ptr %working_directory, ptr %startup, ptr %process_info)
+          %created_ok = icmp ne i32 %created, 0
+          br i1 %created_ok, label %spawned, label %close_handles_fail
+        """ -> println
+    }
+    """
     spawned:
       %process_handle = load ptr, ptr %process_info, align 8
       %thread_ptr = getelementptr i8, ptr %process_info, i64 8

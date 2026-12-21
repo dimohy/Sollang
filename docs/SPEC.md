@@ -6037,8 +6037,7 @@ parent copy immediately after spawn. Windows selects the three handles passed
 to `STARTUPINFO`; Linux attaches guarded `posix_spawn` `dup2` and close actions
 for descriptors 0, 1, and 2. Neither platform temporarily replaces a parent
 descriptor. `Null` uses `NUL` on Windows and `/dev/null` on Linux without
-changing a parent stream. `Pipe` is intentionally absent until `Child` exposes
-typed live endpoints; bounded synchronous capture is a separate operation.
+changing a parent stream. Use `spawnPiped` for all three live channels.
 On Windows, selecting process execution also selects the configured stdio
 runtime body, so its `CreateFileA` declaration is required even when the current
 command uses only inherited streams. This is compile-time capability closure;
@@ -6046,6 +6045,35 @@ it does not open a file on the inherited fast path.
 `statusToFile(path)` is the compatibility spelling for an explicit stdout file
 override. It retains the configured stdin and stderr policies; only the
 Command's stdout policy is replaced by the supplied path.
+
+Use `spawnPiped` for live input and output on native targets. It consumes a
+command whose three directional settings are `Inherit` and returns
+`Result<PipedChild, SpawnError>`. A file or null override gives `StdioConflict`
+before any pipe opens. Endpoint setup can give `PipeFailed`. If the host cannot
+start the child, the result is `LaunchFailed`. A failed launch releases both
+ends of each open channel. A successful launch releases the parent's copies
+of the child ends. Only the direct child and the three parent ends transfer to
+the caller. All four owners are affine.
+
+`PipedChild.standardInput.writeRange` borrows a byte array and accepts an offset
+and count. It reports `Written(n)`, `Pending`, `Closed`, `InvalidRange` or
+`Failed`. Check the offset against the array length and the count against the
+remaining length before computing an address. `Written(n)` may be shorter than
+the requested count. Advance by exactly `n`. Both `streams.standardOutput`
+and `streams.standardError` support `readInto` with a mutable byte array.
+`Data(n)` replaces only the first `n` bytes. `Pending` means the channel is
+still open. `Eof` ends that stream. An empty in-range operation always
+succeeds with a zero count and does not probe the peer. A closed input peer
+cannot terminate the caller with SIGPIPE. These operations require `Process`
+and never change the parent process's standard descriptors.
+
+`closeInput(move self)` releases the write end and returns the original
+`ChildStreams`. Its child remains available for polling, termination and
+waiting. Closing one stream never consumes the other two owners. Service
+both readers while the child can produce output. Waiting first can deadlock
+once a pipe fills. Windows restricts handle inheritance to the standard
+handles on the pipe-enabled launch path. Linux keeps new endpoints
+close-on-exec and maps the three child ends to descriptors 0 through 2.
 
 `collect(CaptureLimits)` consumes a `Command` and returns
 `Result<CapturedOutput, Text>`. `CaptureLimits.standardOutputBytes` and

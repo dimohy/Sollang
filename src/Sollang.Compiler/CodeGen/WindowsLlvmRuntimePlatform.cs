@@ -105,9 +105,13 @@ internal sealed partial class WindowsLlvmRuntimePlatform : LlvmRuntimePlatform
             functions.AppendLine("declare dllimport i32 @GetExitCodeProcess(ptr, ptr)");
             functions.AppendLine("declare dllimport i32 @TerminateProcess(ptr, i32)");
         }
-        if (UsesProcessCapture)
+        if (UsesProcessCapture || UsesProcessPipes)
         {
             functions.AppendLine("declare dllimport i32 @CreatePipe(ptr, ptr, ptr, i32)");
+        }
+        if (UsesProcessPipes)
+        {
+            functions.AppendLine(NativeRuntimePolicy.WindowsPipeDeclarations());
         }
         if (UsesProcessRuntime || UsesIoCompletion || UsesComputePool || UsesMouseEvents || UsesConcurrentStreamJoins)
         {
@@ -654,6 +658,15 @@ internal sealed partial class WindowsLlvmRuntimePlatform : LlvmRuntimePlatform
 
     public override void EmitProcessPrimitives(StringBuilder functions)
     {
+        if (UsesProcessPipes)
+        {
+            functions.AppendLine(NativeRuntimePolicy.ProcessPipeTypes());
+            functions.AppendLine(NativeRuntimePolicy.WindowsPipeOpen());
+            functions.AppendLine(NativeRuntimePolicy.ProcessPipedSpawnStart());
+            functions.AppendLine(NativeRuntimePolicy.WindowsPipedSpawnCall());
+            functions.AppendLine(NativeRuntimePolicy.ProcessPipedSpawnFinish());
+            functions.AppendLine(NativeRuntimePolicy.WindowsPipeTransfer());
+        }
         EmitProcessCapturePrimitives(functions);
         functions.AppendLine("""
             define internal i32 @sollang_init_arguments() #0 {
@@ -1538,27 +1551,38 @@ internal sealed partial class WindowsLlvmRuntimePlatform : LlvmRuntimePlatform
               %io_ok = and i1 %io_ok0, %stderr_ok
               br i1 %io_ok, label %create, label %close_handles_fail
 
-            create:
-              %startup = alloca [104 x i8], align 8
-              %process_info = alloca [24 x i8], align 8
-              call void @llvm.memset.p0.i64(ptr %startup, i8 0, i64 104, i1 false)
-              call void @llvm.memset.p0.i64(ptr %process_info, i8 0, i64 24, i1 false)
-              store i32 104, ptr %startup, align 4
-              %flags_ptr = getelementptr i8, ptr %startup, i64 60
-              store i32 256, ptr %flags_ptr, align 4
-              %stdin_ptr = getelementptr i8, ptr %startup, i64 80
-              store ptr %stdin_handle, ptr %stdin_ptr, align 8
-              %stdout_ptr = getelementptr i8, ptr %startup, i64 88
-              store ptr %stdout_handle, ptr %stdout_ptr, align 8
-              %stderr_ptr = getelementptr i8, ptr %startup, i64 96
-              store ptr %stderr_handle, ptr %stderr_ptr, align 8
-              %has_environment = icmp ne ptr %environment, null
-              %creation_flags = select i1 %has_environment, i32 1024, i32 0
-              %explicit_application = call i1 @sollang_process_windows_explicit_application(ptr %program)
-              %application = select i1 %explicit_application, ptr %program, ptr null
-              %created = call i32 @CreateProcessW(ptr %application, ptr %command, ptr null, ptr null, i32 1, i32 %creation_flags, ptr %environment, ptr %working_directory, ptr %startup, ptr %process_info)
-              %created_ok = icmp ne i32 %created, 0
-              br i1 %created_ok, label %spawned, label %close_handles_fail
+            """);
+        if (UsesProcessPipes)
+        {
+            functions.AppendLine(NativeRuntimePolicy.WindowsRestrictedProcessStart());
+        }
+        else
+        {
+            functions.AppendLine("""
+                create:
+                  %startup = alloca [104 x i8], align 8
+                  %process_info = alloca [24 x i8], align 8
+                  call void @llvm.memset.p0.i64(ptr %startup, i8 0, i64 104, i1 false)
+                  call void @llvm.memset.p0.i64(ptr %process_info, i8 0, i64 24, i1 false)
+                  store i32 104, ptr %startup, align 4
+                  %flags_ptr = getelementptr i8, ptr %startup, i64 60
+                  store i32 256, ptr %flags_ptr, align 4
+                  %stdin_ptr = getelementptr i8, ptr %startup, i64 80
+                  store ptr %stdin_handle, ptr %stdin_ptr, align 8
+                  %stdout_ptr = getelementptr i8, ptr %startup, i64 88
+                  store ptr %stdout_handle, ptr %stdout_ptr, align 8
+                  %stderr_ptr = getelementptr i8, ptr %startup, i64 96
+                  store ptr %stderr_handle, ptr %stderr_ptr, align 8
+                  %has_environment = icmp ne ptr %environment, null
+                  %creation_flags = select i1 %has_environment, i32 1024, i32 0
+                  %explicit_application = call i1 @sollang_process_windows_explicit_application(ptr %program)
+                  %application = select i1 %explicit_application, ptr %program, ptr null
+                  %created = call i32 @CreateProcessW(ptr %application, ptr %command, ptr null, ptr null, i32 1, i32 %creation_flags, ptr %environment, ptr %working_directory, ptr %startup, ptr %process_info)
+                  %created_ok = icmp ne i32 %created, 0
+                  br i1 %created_ok, label %spawned, label %close_handles_fail
+                """);
+        }
+        functions.AppendLine("""
 
             spawned:
               %process_handle = load ptr, ptr %process_info, align 8
