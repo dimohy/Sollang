@@ -414,6 +414,12 @@ caller chooses an identity and byte limit. Repeated frames restore the seed,
 and a mismatched frame ID leaves the output unchanged. Training happens
 outside the codec. The raw writer does not require a dictionary.
 
+Brotli and Zstandard share `std.compress.DecodeBudget`. Each decoder
+charges input and output bytes once and validates the full-stream expansion
+ratio before the caller receives output. Zstandard also charges the supplied
+dictionary once. `decode-budget.slg` exercises exact limits, invalid limits,
+one-byte overruns, and nonintegral ratios in bulk and bytewise input.
+
 P3 Brotli status refinement: fixtures 1275, 1277, 1278, and 1279 pass focused
 managed native execution. `HeaderReader` composes exactly three affine
 `BlockStreamReader` owners, `ContextReader` reuses one context-map owner for

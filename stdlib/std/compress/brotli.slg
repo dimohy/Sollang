@@ -1,5 +1,6 @@
 namespace std.compress.brotli
 
+import std.compress as compression
 import std.compress.brotli.error as errors
 import std.compress.brotli.decoder_phase as phases
 import std.compress.brotli.command as commands
@@ -42,6 +43,7 @@ public struct Encoder {
 }
 
 public struct Decoder {
+    work: compression.DecodeMeter
     public maxEncodedBytes: Int
     public maxDecodedBytes: Int
     public maxWindowBytes: Int
@@ -547,6 +549,11 @@ streamStep decoder: mut Decoder, input: [UInt8], cursor: mut StreamCursor -> Uni
                                 decoder -> streamFail(errors.Kind.OutputLimitExceeded, decoder.totalInputBytes + cursor.offset)
                                 return
                             }
+                        decoder.work -> takeBytes(decoder.blockRemaining)
+                            -> unless {
+                                decoder -> streamFail(errors.Kind.WorkLimitExceeded, decoder.totalInputBytes + cursor.offset)
+                                return
+                            }
                         decoder.lastMetaBlock -> if {
                             phases.Phase.Compressed => decoder.phase
                         } else {
@@ -651,6 +658,11 @@ impl Codec {
     }
 
     public decoder: self -> Result<Decoder, Error> {
+        self -> decoderWithin(compression.decodeBudget(self.limits.maxEncodedBytes, self.limits.maxDecodedBytes, 0))
+    }
+
+    public decoderWithin: self, budget: compression.DecodeBudget -> Result<Decoder, Error> {
+        budget -> valid -> unless { errorDecoder(errors.Kind.InvalidLimit, 0) -> return }
         prefix.WindowLimits { maxBufferedBits: 56 } -> window -> when {
             Err(error) { errorDecoder(errors.Kind.InvalidLimit, error.offset) -> return }
             Ok(window) { window }
@@ -660,7 +672,9 @@ impl Codec {
             Ok(parser) { parser }
         } => headerParser
         self.limits -> dormantCompressed(headerParser)? => compressed
+        budget -> meter => work
         Result<Decoder, Error>.Ok(Decoder {
+            work: work
             maxEncodedBytes: self.limits.maxEncodedBytes
             maxDecodedBytes: self.limits.maxDecodedBytes
             maxWindowBytes: self.limits.maxWindowBytes
@@ -835,8 +849,12 @@ impl Decoder {
     public write: mut self, input: [UInt8] -> Result<Int, Error> {
         (input -> len) <= self.maxEncodedBytes - self.totalInputBytes
             -> unless {
-                errorInt(errors.Kind.InputLimitExceeded, UIntSize(self.totalInputBytes + (input -> len))) -> return
+                errorInt(errors.Kind.InputLimitExceeded, UIntSize(self.totalInputBytes) + UIntSize(input -> len)) -> return
             }
+        self.work -> takeBytes(input -> len) -> unless {
+            self -> streamFail(errors.Kind.WorkLimitExceeded, self.totalInputBytes)
+            Result<Int, Error>.Err(self.failure) -> return
+        }
         StreamCursor { offset: 0, bitOffset: 0 } => cursor!
         cursor!.offset < (input -> len) and not self.failed
             -> while {
@@ -851,6 +869,10 @@ impl Decoder {
         self.failed -> if { Result<Int, Error>.Err(self.failure) -> return }
         self -> streamFinished
             -> unless { errorInt(errors.Kind.TruncatedInput, UIntSize(self.totalInputBytes)) -> return }
+        self.work -> allows(self.totalInputBytes, self.verifiedOutput -> len)
+            -> unless { errorInt(errors.Kind.ExpansionRatioExceeded, UIntSize(self.totalInputBytes)) -> return }
+        (self.verifiedOutput -> len) <= 2_147_483_647 - (output -> len)
+            -> unless { errorInt(errors.Kind.OutputLimitExceeded, UIntSize(self.totalInputBytes)) -> return }
         output -> reserve((output -> len) + (self.verifiedOutput -> len))
         0 => index!
         index! < (self.verifiedOutput -> len) -> while {

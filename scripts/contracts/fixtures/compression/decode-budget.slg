@@ -1,0 +1,155 @@
+import std.compress as compression
+import std.compress.brotli as brotli
+import std.compress.zstd as zstd
+
+budget ratio: Int, work: UInt64 -> compression.DecodeBudget {
+    compression.DecodeBudget { maxExpansionRatio: ratio, maxWorkBytes: work }
+}
+
+checkZ codec: zstd.Codec, limits: compression.DecodeBudget, split: Bool -> Bool {
+    # A single RLE block. 21 output bytes from 10 input bytes.
+    [UInt8(40), 181, 47, 253, 32, 21, 171, 0, 0, 65] => frame
+    codec -> decoderWithin(limits) -> when {
+        Err(error) => error.kind -> when {
+            InvalidLimit { (limits.maxExpansionRatio == 0 or limits.maxWorkBytes == 0) -> return }
+            else { false -> return }
+        }
+        Ok(value) { value }
+    } => decoder!
+    split -> if {
+        0 => i!
+        i! < (frame -> len) -> while {
+            decoder! -> write([frame[i!]]) -> when {
+                Ok(n) { n == 1 -> unless { false -> return } }
+                Err(error) => error.kind -> when {
+                    WorkLimitExceeded { (limits.maxWorkBytes < 31) -> return }
+                    else { false -> return }
+                }
+            }
+            i! + 1 => i!
+        }
+    } else {
+        decoder! -> write(frame) -> when {
+            Ok(n) { n == 10 -> unless { false -> return } }
+            Err(_) { false -> return }
+        }
+    }
+    [UInt8(3); ~] => output!
+    decoder! -> finish(output!) -> when {
+        Ok(n) { n == 21 and limits.maxWorkBytes >= 31 and limits.maxExpansionRatio >= 3 and (output! -> len) == 22 and output![21] == 65 }
+        Err(error) {
+            (output! -> len) == 1 and output![0] == 3 -> unless { false -> return }
+            error.kind -> when {
+                ExpansionRatioExceeded { limits.maxExpansionRatio == 2 }
+                WorkLimitExceeded { limits.maxWorkBytes == 30 }
+                else { false }
+            }
+        }
+    }
+}
+
+checkB codec: brotli.Codec, limits: compression.DecodeBudget, split: Bool -> Bool {
+    [UInt8(27), 99, 0, 248, 37, 194, 2, 177, 64, 160, 3] => frame
+    codec -> decoderWithin(limits) -> when {
+        Err(error) => error.kind -> when {
+            InvalidLimit { (limits.maxExpansionRatio == 0 or limits.maxWorkBytes == 0) -> return }
+            else { false -> return }
+        }
+        Ok(value) { value }
+    } => decoder!
+    split -> if {
+        0 => i!
+        i! < (frame -> len) -> while {
+            decoder! -> write([frame[i!]]) -> when {
+                Ok(n) { n == 1 -> unless { false -> return } }
+                Err(error) => error.kind -> when {
+                    WorkLimitExceeded { (limits.maxWorkBytes == 110) -> return }
+                    else { false -> return }
+                }
+            }
+            i! + 1 => i!
+        }
+    } else {
+        decoder! -> write(frame) -> when {
+            Ok(n) { n == 11 -> unless { false -> return } }
+            Err(error) => error.kind -> when {
+                WorkLimitExceeded { (limits.maxWorkBytes == 110) -> return }
+                else { false -> return }
+            }
+        }
+    }
+    [UInt8(5); ~] => output!
+    decoder! -> finish(output!) -> when {
+        Ok(n) { n == 100 and limits.maxWorkBytes >= 111 and limits.maxExpansionRatio >= 10 and (output! -> len) == 101 and output![100] == 97 }
+        Err(error) => error.kind -> when {
+            ExpansionRatioExceeded { (output! -> len) == 1 and output![0] == 5 and limits.maxExpansionRatio == 9 }
+            else { false }
+        }
+    }
+}
+
+checkSequence codec: zstd.Codec, work: UInt64 -> Bool {
+    [UInt8(40), 181, 47, 253, 0, 0, 85, 0, 0,
+    24, 97, 98, 99, 1, 84, 3, 2, 3, 6] => frame
+    codec -> decoderWithin(budget(2, work)) -> when {
+        Ok(value) { value }
+        Err(_) { false -> return }
+    } => decoder!
+    decoder! -> write(frame) -> when {
+        Ok(n) { n == 19 -> unless { false -> return } }
+        Err(_) { false -> return }
+    }
+    [UInt8(7); ~] => output!
+    decoder! -> finish(output!) -> when {
+        Ok(n) { work == 28 and n == 9 and (output! -> len) == 10 and output![9] == 99 }
+        Err(error) => error.kind -> when {
+            WorkLimitExceeded { work == 27 and (output! -> len) == 1 and output![0] == 7 }
+            else { false }
+        }
+    }
+}
+
+main {
+    zstd.Limits {
+        maxEncodedBytes: 64
+        maxDecodedBytes: 128
+        maxWindowBytes: 2_097_152
+        maxFrames: 2
+        maxSkippableFrameBytes: 0
+    } -> codec(zstd.FrameOptions { checksum: false }) -> when {
+        Err(_) { "invalid-zstd" -> println }
+        Ok(z) {
+            checkZ(z, budget(3, 31), false) and checkZ(z, budget(3, 31), true) => exact
+            checkZ(z, budget(2, 31), false) and checkZ(z, budget(2, 31), true) => ratio
+            checkZ(z, budget(3, 30), false) and checkZ(z, budget(3, 30), true) => work
+            checkZ(z, budget(0, 31), false) and checkZ(z, budget(3, 0), false) => invalid
+            "zstd=$exact,$ratio,$work,$invalid" -> println
+            z -> decoderWithDictionaryWithin([1, 2], 0, 2, budget(8, 1)) -> when {
+                Err(error) => error.kind -> when {
+                    WorkLimitExceeded { true }
+                    else { false }
+                }
+                Ok(_) { false }
+            } => limited
+            "dictionary=$limited" -> println
+            checkSequence(z, 28) and checkSequence(z, 27) => sequence
+            "sequence=$sequence" -> println
+        }
+    }
+    brotli.Limits {
+        maxEncodedBytes: 64
+        maxDecodedBytes: 128
+        maxWindowBytes: 4_194_288
+        maxMetaBlocks: 16
+        maxMetadataBytes: 128
+    } -> codec -> when {
+        Err(_) { "invalid-brotli" -> println }
+        Ok(b) {
+            checkB(b, budget(10, 111), false) and checkB(b, budget(10, 111), true) => exact
+            checkB(b, budget(9, 111), false) and checkB(b, budget(9, 111), true) => ratio
+            checkB(b, budget(10, 110), false) and checkB(b, budget(10, 110), true) => work
+            checkB(b, budget(0, 111), false) and checkB(b, budget(10, 0), false) => invalid
+            "brotli=$exact,$ratio,$work,$invalid" -> println
+        }
+    }
+}

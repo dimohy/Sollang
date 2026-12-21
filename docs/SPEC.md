@@ -3290,6 +3290,23 @@ points one byte past the supplied input, even when the decoder reserves space
 for a trailer. For a single member, `TrailingData` points just past its eight-byte
 trailer. A raw DEFLATE stream has no trailer.
 
+`std.compress.DecodeBudget` gives Brotli and Zstandard decoders a positive
+integer `maxExpansionRatio` and a positive `UInt64` `maxWorkBytes`.
+`Codec.decoderWithin(budget)` uses a fresh meter. Zstandard also accepts
+`decoderWithDictionaryWithin(input, expectedId, maxDictionaryBytes, budget)`.
+Work counts the dictionary once, the encoded input once and the decoded
+output once. Declared output is charged before expanding a block. For a
+compressed Zstandard block, the remaining work caps sequence and literal
+output before the block is committed. Metadata and skippable bytes count as
+encoded input. Each decoder checks the ratio of total decoded to total
+encoded bytes on consuming `finish` before appending to the caller's buffer.
+Dictionary bytes do not increase the denominator. The two errors are
+`WorkLimitExceeded` and `ExpansionRatioExceeded`. Existing constructors
+derive finite bounds from their encoded, decoded and dictionary byte limits.
+The work unit is a byte. It does not measure elapsed time or allocator
+overhead. The output, window, frame or meta-block and codec-specific table
+bounds still apply independently.
+
 `std.compress.zstd` is the pure Sollang RFC 8878 foundation. Its `Limits` value
 independently bounds encoded bytes, decoded bytes, frame window bytes, data
 frame count, and each skippable-frame payload. `Limits.codec` creates an
