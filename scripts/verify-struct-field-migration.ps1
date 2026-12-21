@@ -145,7 +145,9 @@ $expectedPrivateFields = [ordered]@{
     'stdlib/std/net/http/client.slg' = 25
     'stdlib/std/net/http/content.slg' = 5
     'stdlib/std/net/http/request.slg' = 2
-    'stdlib/std/compress/zstd.slg' = @('Decoder.seed')
+    'stdlib/std/compress.slg' = @('DecodeMeter.ratio', 'DecodeMeter.remaining')
+    'stdlib/std/compress/brotli.slg' = @('Decoder.work')
+    'stdlib/std/compress/zstd.slg' = @('Decoder.seed', 'Decoder.work')
     'stdlib/std/net/http/server.slg' = @(
         'ResponseStream.request', 'ResponseStream.mode', 'ResponseStream.remainingBytes', 'Drain.deadline'
     )

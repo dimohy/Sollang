@@ -1440,6 +1440,13 @@ is known. Pass readonly tables by `ref` instead of cloning them. Use caller-owne
 output buffers for streaming and native-style APIs when that makes allocation,
 capacity, and transfer visible.
 
+For untrusted Brotli or Zstandard streams, pass an explicit
+`std.compress.DecodeBudget` to `decoderWithin`. Allow for the compressed
+input, the decoded output and any supplied dictionary in `maxWorkBytes`.
+Handle both `write` and consuming `finish` errors. Only `finish` publishes
+the decoded bytes. Use `decoderWithDictionaryWithin` for a raw prefix
+(ID zero) or a trained Zstandard dictionary with a known nonzero ID.
+
 Keep interpolation deferred for immediate sinks. Before storing it in an
 array, record, or collection, materialize it explicitly; the resulting `Text`
 borrows its arena and must not outlive that owner:

@@ -1,0 +1,50 @@
+namespace std.compress
+
+# Each decoder takes its own meter. Account for input once, output once
+# and any supplied dictionary once, independent of the caller's chunk size.
+public struct DecodeBudget {
+    public maxExpansionRatio: Int
+    public maxWorkBytes: UInt64
+}
+
+public struct DecodeMeter {
+    ratio: Int
+    remaining: UInt64
+}
+
+public decodeBudget encoded: Int, decoded: Int, dictionary: Int -> DecodeBudget {
+    decoded > 0 -> if { decoded } else { 1 } => ratio
+    DecodeBudget {
+        maxExpansionRatio: ratio
+        maxWorkBytes: UInt64(encoded) + UInt64(decoded) + UInt64(dictionary)
+    }
+}
+
+impl DecodeBudget {
+    public valid: self -> Bool {
+        self.maxExpansionRatio > 0 and self.maxWorkBytes > 0
+    }
+
+    public meter: self -> DecodeMeter {
+        DecodeMeter { ratio: self.maxExpansionRatio, remaining: self.maxWorkBytes }
+    }
+}
+
+impl DecodeMeter {
+    public takeBytes: mut self, count: Int -> Bool {
+        count >= 0 and UInt64(count) <= self.remaining
+            -> unless { false -> return }
+        self.remaining - UInt64(count) => self.remaining
+        true
+    }
+
+    public outputLimit: self, limit: Int -> Int {
+        self.remaining < UInt64(limit) -> if { Int(self.remaining) } else { limit }
+    }
+
+    public allows: self, encoded: Int, decoded: Int -> Bool {
+        encoded > 0 -> unless { decoded == 0 -> return }
+        decoded / encoded => quotient
+        quotient < self.ratio or (quotient == self.ratio and decoded % encoded == 0)
+    }
+}

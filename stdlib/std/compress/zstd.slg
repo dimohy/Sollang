@@ -1,5 +1,6 @@
 namespace std.compress.zstd
 
+import std.compress as compression
 import std.compress.zstd.error as errors
 import std.compress.zstd.decoder_phase as phases
 import std.compress.zstd.fse as fse
@@ -152,6 +153,7 @@ parseSeed input: [UInt8], expectedId: UInt32 -> Result<Seed, Error> {
 }
 
 public struct Decoder {
+    work: compression.DecodeMeter
     seed: Seed
     public maxEncodedBytes: Int
     public maxDecodedBytes: Int
@@ -538,9 +540,12 @@ finishSequenceBlock input: [UInt8], sequenceOffset: Int, literals: move [UInt8; 
     windowSize, maxDecodedBytes, previousLiteralLengths, hasLiteralLengths,
     previousOffsets, hasOffsets, previousMatchLengths, hasMatchLengths,
     recentOffset1, recentOffset2, recentOffset3) -> when {
-        Err(_) {
-            errorCompressedBlock(errors.Kind.InvalidBlock,
-            UIntSize(blockOffset + sequenceOffset))
+        Err(failure) {
+            failure -> when {
+                OutputLimitExceeded { errors.Kind.OutputLimitExceeded }
+                Invalid { errors.Kind.InvalidBlock }
+            } => kind
+            errorCompressedBlock(kind, UIntSize(blockOffset + sequenceOffset))
         }
         Ok(decoded) {
             Result<CompressedBlock, Error>.Ok(CompressedBlock {
@@ -729,7 +734,8 @@ commitCompressedBlock decoded: move CompressedBlock, decoder: mut Decoder -> Uni
 
 completeCompressedBlock decoder: mut Decoder -> Unit {
     decoder.processedInputBytes - (decoder.compressedBlock -> len) => blockOffset
-    decoder.maxDecodedBytes - (decoder.verifiedOutput -> len) => remainingOutput
+    decoder.maxDecodedBytes - (decoder.verifiedOutput -> len) => capacity
+    decoder.work -> outputLimit(capacity) => remainingOutput
     decodeCompressedBlock(decoder.compressedBlock, remainingOutput, blockOffset,
     decoder.seed.prefix, decoder.verifiedOutput, decoder.frameOutputBytes, decoder.windowSize,
     decoder.huffmanTable, decoder.hasHuffmanTable,
@@ -737,8 +743,22 @@ completeCompressedBlock decoder: mut Decoder -> Unit {
     decoder.offsetTable, decoder.hasOffsetTable,
     decoder.matchLengthTable, decoder.hasMatchLengthTable,
     decoder.recentOffset1, decoder.recentOffset2, decoder.recentOffset3) -> when {
-        Err(error) { decoder -> fail(error.kind, Int(error.offset)) }
+        Err(error) {
+            error.kind -> when {
+                OutputLimitExceeded {
+                    remainingOutput < capacity -> if {
+                        decoder -> fail(errors.Kind.WorkLimitExceeded, Int(error.offset))
+                    } else { decoder -> fail(error.kind, Int(error.offset)) }
+                }
+                else { decoder -> fail(error.kind, Int(error.offset)) }
+            }
+        }
         Ok(decoded) {
+            decoder.work -> takeBytes(decoded.output -> len)
+                -> unless {
+                    decoder -> fail(errors.Kind.WorkLimitExceeded, blockOffset)
+                    return
+                }
             commitCompressedBlock(decoded, decoder)
             [UInt8; ~] => decoder.compressedBlock
             decoder.lastBlock -> if { decoder -> completeDataBlocks } else { decoder -> beginBlock }
@@ -758,13 +778,19 @@ finishBlockHeader decoder: mut Decoder -> Unit {
             return
         }
     blockSize => decoder.blockRemaining
+    blockType == 0 or blockType == 1 -> if {
+        blockSize <= decoder.maxDecodedBytes - (decoder.verifiedOutput -> len)
+            -> unless {
+                decoder -> fail(errors.Kind.OutputLimitExceeded, decoder.processedInputBytes - 3)
+                return
+            }
+        decoder.work -> takeBytes(blockSize) -> unless {
+            decoder -> fail(errors.Kind.WorkLimitExceeded, decoder.processedInputBytes - 3)
+            return
+        }
+    }
     blockType -> when {
         == 0 {
-            blockSize <= decoder.maxDecodedBytes - (decoder.verifiedOutput -> len)
-                -> unless {
-                    decoder -> fail(errors.Kind.OutputLimitExceeded, decoder.processedInputBytes - 3)
-                    return
-                }
             blockSize == 0 -> if {
                 decoder.lastBlock -> if { decoder -> completeDataBlocks } else { decoder -> beginBlock }
             } else {
@@ -772,11 +798,6 @@ finishBlockHeader decoder: mut Decoder -> Unit {
             }
         }
         == 1 {
-            blockSize <= decoder.maxDecodedBytes - (decoder.verifiedOutput -> len)
-                -> unless {
-                    decoder -> fail(errors.Kind.OutputLimitExceeded, decoder.processedInputBytes - 3)
-                    return
-                }
             phases.Phase.BlockRle => decoder.phase
         }
         == 2 {
@@ -940,20 +961,34 @@ impl Codec {
     # An id of zero explicitly selects raw prefix history. A nonzero id
     # requires a formatted Zstandard dictionary with exactly that identity.
     public decoderWithDictionary: self, input: [UInt8], expectedId: UInt32, maxDictionaryBytes: Int -> Result<Decoder, Error> {
-        maxDictionaryBytes > 0 and (input -> len) > 0 and (input -> len) <= maxDictionaryBytes
+        compression.decodeBudget(self.limits.maxEncodedBytes, self.limits.maxDecodedBytes, input -> len) => budget
+        self -> decoderWithDictionaryWithin(input, expectedId, maxDictionaryBytes, budget)
+    }
+
+    public decoderWithDictionaryWithin: self, input: [UInt8], expectedId: UInt32, maxDictionaryBytes: Int, budget: compression.DecodeBudget -> Result<Decoder, Error> {
+        (budget -> valid) and maxDictionaryBytes > 0 and (input -> len) > 0 and (input -> len) <= maxDictionaryBytes
             -> unless { errorDecoder(errors.Kind.InvalidLimit, 0) -> return }
+        budget -> meter => work!
+        work! -> takeBytes(input -> len)
+            -> unless { errorDecoder(errors.Kind.WorkLimitExceeded, 0) -> return }
         parseSeed(input, expectedId)? => seed
-        self -> seededDecoder(seed)
+        self -> seededDecoder(seed, work!)
     }
 
     public decoder: self -> Result<Decoder, Error> {
-        [UInt8; ~] => empty
-        self -> seededDecoder(rawSeed(empty))
+        self -> decoderWithin(compression.decodeBudget(self.limits.maxEncodedBytes, self.limits.maxDecodedBytes, 0))
     }
 
-    seededDecoder: self, seed: move Seed -> Result<Decoder, Error> {
+    public decoderWithin: self, budget: compression.DecodeBudget -> Result<Decoder, Error> {
+        budget -> valid -> unless { errorDecoder(errors.Kind.InvalidLimit, 0) -> return }
+        [UInt8; ~] => empty
+        self -> seededDecoder(rawSeed(empty), budget -> meter)
+    }
+
+    seededDecoder: self, seed: move Seed, work: compression.DecodeMeter -> Result<Decoder, Error> {
         xxhash64.Seed { value: 0 } -> hasher => frameHash
         Result<Decoder, Error>.Ok(Decoder {
+            work: work
             seed: seed
             maxEncodedBytes: self.limits.maxEncodedBytes
             maxDecodedBytes: self.limits.maxDecodedBytes
@@ -1065,8 +1100,12 @@ impl Decoder {
     public write: mut self, input: [UInt8] -> Result<Int, Error> {
         (input -> len) <= self.maxEncodedBytes - self.totalInputBytes
             -> unless {
-                errorInt(errors.Kind.InputLimitExceeded, UIntSize(self.totalInputBytes + (input -> len))) -> return
+                errorInt(errors.Kind.InputLimitExceeded, UIntSize(self.totalInputBytes) + UIntSize(input -> len)) -> return
             }
+        self.work -> takeBytes(input -> len) -> unless {
+            self -> fail(errors.Kind.WorkLimitExceeded, self.totalInputBytes)
+            Result<Int, Error>.Err(self.failure) -> return
+        }
         not self.failed -> if {
             0 => index!
             index! < (input -> len) and not self.failed -> while {
@@ -1082,6 +1121,10 @@ impl Decoder {
         self.failed -> if { Result<Int, Error>.Err(self.failure) -> return }
         self.frameCount > 0 and (self -> atFrameBoundary)
             -> unless { errorInt(errors.Kind.TruncatedInput, UIntSize(self.processedInputBytes)) -> return }
+        self.work -> allows(self.totalInputBytes, self.verifiedOutput -> len)
+            -> unless { errorInt(errors.Kind.ExpansionRatioExceeded, UIntSize(self.totalInputBytes)) -> return }
+        (self.verifiedOutput -> len) <= 2_147_483_647 - (output -> len)
+            -> unless { errorInt(errors.Kind.OutputLimitExceeded, UIntSize(self.totalInputBytes)) -> return }
         output -> reserve((output -> len) + (self.verifiedOutput -> len))
         0 => index!
         index! < (self.verifiedOutput -> len) -> while {
