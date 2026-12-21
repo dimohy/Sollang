@@ -1981,6 +1981,13 @@ spinning -> cancel
 finiteTask -> await => result
 ```
 
+For a fixed-length server response, use `request -> beginResponse(head)?`
+and bind the new sender returned by every `write(bytes)?`. Keep the payload
+buffers in the caller. Call `finish` once the announced length is complete,
+or `abort` to close early. During cooperative shutdown, consume the listener
+with `server -> shutdown(deadline)` and pass the remaining response owners
+to the returned drain using `drain -> finish(sender, tail)`.
+
 For HTTP/1.1, move the request into `Client.beginSend` and drive each
 `AsyncRequestWriter.write` until it returns the response head reader. Open an
 `AsyncResponse` into a body reader and pass the output owner to each read.

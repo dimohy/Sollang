@@ -4255,6 +4255,29 @@ consuming the decoder. Use it only when an affine aggregate such as
 aggregate exactly once; ordinary standalone decoder callers should keep using
 consuming `finish()`.
 
+## HTTP/1.x Server Response Streaming
+
+`Request.beginResponse(head)` checks request framing and buffered suffixes
+before it sends the head. It returns an affine `ResponseStream`. A response
+with a suppressed payload starts with zero bytes remaining. For other
+responses the head fixes the exact byte count. Tunnel responses are rejected.
+`write(bytes)` borrows the buffer, consumes the sender and returns its successor
+only when the full chunk was sent. A chunk larger than `remaining()` fails
+before that chunk reaches the peer. `finish()` rejects a short body and
+returns a reusable connection only after a complete persistent message.
+`abort()` closes without sending any more bytes. The single-buffer
+`Request.respond` checks the payload length before it commits the head.
+
+`Server.close()` closes the listener. `Server.shutdown(deadline)` also stops
+accepting connections and returns a `Drain` with one monotonic cutoff.
+Shutdown is cooperative. Accepted connections are separately owned. Pass
+each outstanding sender and its exact unsent suffix to `Drain.finish`.
+This consumes the sender, checks the clock and updates the socket timeout
+before bounded writes. It closes the connection even when the original
+head allowed reuse. A wrong clock, timeout, length mismatch or socket error
+is a `DrainError`. The API cannot revoke independent owners held elsewhere.
+It does not schedule concurrent responses or encode chunked transfers.
+
 ## HTTP/1.1 Client Connection Pool
 
 `std.net.Endpoint.connectWithin(duration)` establishes a TCP connection to a

@@ -7,6 +7,7 @@ import std.net.http.error as errors
 import std.net.http.response as response
 import std.net.http.server as model
 import std.net.socket as socket
+import std.time as time
 
 # Synchronous HTTP/1.x persistent-connection foundation. Server owns the
 # listener, Connection owns one accepted transport plus unparsed bytes, and
@@ -277,6 +278,11 @@ impl Server {
         }
     }
 
+    public shutdown: move self, deadline: time.Deadline -> Drain uses Network {
+        self.listener -> close
+        Drain { deadline: deadline }
+    }
+
     public close: move self -> Unit uses Network {
         self.listener -> close
     }
@@ -363,58 +369,173 @@ impl Request {
         initial + received
     }
 
-    # ResponseHead keeps framing authority. Close consumes the transport;
-    # persistent mode returns the next affine Connection with every already-read
-    # suffix byte. Body storage is sent directly without an intermediate copy.
-    public respond: move self, head: move response.ResponseHead, body: ref [UInt8; ~] -> Result<ResponseOutcome, Error> uses Network {
-        self => request
+    # Validate before sending the first byte. A suppressed body carries no
+    # payload even when the head advertises a representation length.
+    startResponse: move self, head: move response.ResponseHead, supplied: Option<UIntSize> -> Result<ResponseStream, Error> uses Network {
         head.connection -> when {
             Persistent {
-                request.bodyComplete -> unless {
-                    Result<ResponseOutcome, Error>.Err(model.Error.BodyNotComplete) -> return
+                self.bodyComplete -> unless {
+                    Result<ResponseStream, Error>.Err(model.Error.BodyNotComplete) -> return
                 }
+                self.bodyCursor < UIntSize(self.bytes -> len) and self.inputCursor < UIntSize(self.input -> len)
+                    -> if { Result<ResponseStream, Error>.Err(model.Error.DiscontiguousLeftover) -> return }
             }
             Close { }
         }
         head.bodyDisposition -> when {
             Send {
-                UIntSize(body -> len) == head.bodyLength -> unless {
-                    Result<ResponseOutcome, Error>.Err(model.Error.BodyLengthMismatch) -> return
+                supplied -> when {
+                    Some(length) => length != head.bodyLength -> if {
+                        Result<ResponseStream, Error>.Err(model.Error.BodyLengthMismatch) -> return
+                    }
+                    None { }
                 }
+                head.bodyLength
             }
-            Suppress { }
-            Tunnel { Result<ResponseOutcome, Error>.Err(model.Error.TunnelUnavailable) -> return }
-        }
-        UIntSize(request.bytes -> len) - request.bodyCursor => initial
-        UIntSize(request.input -> len) - request.inputCursor => received
-        head.connection -> when {
-            Persistent {
-                initial > 0 and received > 0 -> if {
-                    Result<ResponseOutcome, Error>.Err(model.Error.DiscontiguousLeftover) -> return
-                }
-            }
-            Close { }
-        }
-        head.connection => connectionMode
-        head.bodyDisposition => disposition
+            Suppress { UIntSize(0) }
+            Tunnel { Result<ResponseStream, Error>.Err(model.Error.TunnelUnavailable) -> return }
+        } => count
+        head.connection => connection
         head -> intoBytes => headBytes
-        request.transport -> sendAll(headBytes) -> socketSuccess?
-        disposition -> when {
-            Send { request.transport -> sendAll(body) -> socketSuccess? }
-            Suppress { }
-            Tunnel { }
+        self.transport -> sendAll(headBytes) -> socketSuccess?
+        Result<ResponseStream, Error>.Ok(ResponseStream {
+            request: self
+            mode: connection
+            remainingBytes: count
+        })
+    }
+
+    public beginResponse: move self, head: move response.ResponseHead -> Result<ResponseStream, Error> uses Network {
+        self -> startResponse(head, Option<UIntSize>.None)
+    }
+
+    public respond: move self, head: move response.ResponseHead, body: ref [UInt8; ~] -> Result<ResponseOutcome, Error> uses Network {
+        self -> startResponse(head, Option<UIntSize>.Some(UIntSize(body -> len)))? => sender
+        sender -> remaining == 0 -> if { sender -> finish -> return }
+        sender -> write(body)? => complete
+        complete -> finish
+    }
+}
+
+# The head commits the wire length once. Each successful write returns the
+# sole owner. An error drops the transport so a partial body cannot be reused.
+public struct ResponseStream {
+    request: Request
+    mode: response.ConnectionMode
+    remainingBytes: UIntSize
+}
+
+# A listener never owns an accepted TCP stream. Shutdown stops new accepts
+# and gives the caller one cutoff shared by all outstanding response owners.
+public struct Drain {
+    deadline: time.Deadline
+}
+
+impl ResponseStream {
+    public remaining: self -> UIntSize => self.remainingBytes
+
+    public write: move self, body: ref [UInt8; ~] -> Result<ResponseStream, Error> uses Network {
+        UIntSize(body -> len) => count
+        count > self.remainingBytes -> if {
+            Result<ResponseStream, Error>.Err(model.Error.BodyLengthMismatch) -> return
         }
-        connectionMode -> when {
+        self.request.transport -> sendAll(body) -> socketSuccess?
+        self.remainingBytes - count => rest
+        Result<ResponseStream, Error>.Ok(ResponseStream {
+            request: self.request
+            mode: self.mode
+            remainingBytes: rest
+        })
+    }
+
+    public finish: move self -> Result<ResponseOutcome, Error> uses Network {
+        self.remainingBytes != 0 -> if {
+            Result<ResponseOutcome, Error>.Err(model.Error.BodyLengthMismatch) -> return
+        }
+        self.mode -> when {
             Close {
-                request -> closeRequest
+                self.request -> closeRequest
                 Result<ResponseOutcome, Error>.Ok(model.ResponseOutcome.Closed) -> return
             }
             Persistent {
-                request -> reuseRequest(received) => outcome
+                UIntSize(self.request.input -> len) - self.request.inputCursor => received
+                self.request -> reuseRequest(received) => outcome
                 Result<ResponseOutcome, Error>.Ok(outcome) -> return
             }
         }
         Result<ResponseOutcome, Error>.Err(model.Error.PeerClosed)
+    }
+
+    public abort: move self -> Unit uses Network {
+        self.request -> closeRequest
+    }
+}
+
+public enum DrainError {
+    Deadline(time.Error)
+    TimedOut
+    BodyLengthMismatch
+    Socket(socket.SocketError)
+}
+
+impl Drain {
+    remaining: self -> Result<time.Duration, DrainError> uses Clock {
+        time.monotonicClock() -> now => now
+        self.deadline -> remaining(now) -> when {
+            Err(error) { Result<time.Duration, DrainError>.Err(model.DrainError.Deadline(error)) }
+            Ok(delay) => delay -> isZero -> if {
+                Result<time.Duration, DrainError>.Err(model.DrainError.TimedOut)
+            } else { Result<time.Duration, DrainError>.Ok(delay) }
+        }
+    }
+
+    send: self, transport: ref socket.TcpStream, bytes: ref [UInt8; ~] -> Result<Unit, DrainError> uses Network, Clock {
+        UIntSize(bytes -> len) => length
+        UIntSize(0) => offset!
+        offset! < length -> while {
+            self -> remaining? => delay
+            transport -> setWriteTimeout(Option<time.Duration>.Some(delay)) -> when {
+                Err(error) { Result<Unit, DrainError>.Err(model.DrainError.Socket(error)) -> return }
+                Ok(_) { }
+            }
+            length - offset! => pending
+            pending > 1_048_576 -> if { UIntSize(1_048_576) } else { pending } => count
+            transport -> sendRange(bytes, offset!, count) -> when {
+                Err(error) => error.kind -> when {
+                    TimedOut { Result<Unit, DrainError>.Err(model.DrainError.TimedOut) -> return }
+                    WouldBlock => self -> remaining -> when {
+                        Err(issue) { Result<Unit, DrainError>.Err(issue) -> return }
+                        Ok(_) { Result<Unit, DrainError>.Err(model.DrainError.Socket(error)) -> return }
+                    }
+                    else { Result<Unit, DrainError>.Err(model.DrainError.Socket(error)) -> return }
+                }
+                Ok(sent) {
+                    sent == 0 -> if {
+                        Result<Unit, DrainError>.Err(model.DrainError.Socket(socket.SocketError {
+                            kind: socket.SocketErrorKind.WriteZero
+                            code: 0
+                        })) -> return
+                    }
+                    offset! + sent => offset!
+                }
+            }
+        }
+        Result<Unit, DrainError>.Ok
+    }
+
+    # Finish an already-started message, closing even a persistent connection.
+    public finish: self, sender: move ResponseStream, tail: ref [UInt8; ~] -> Result<Unit, DrainError> uses Network, Clock {
+        UIntSize(tail -> len) == sender.remainingBytes
+            -> unless {
+                Result<Unit, DrainError>.Err(model.DrainError.BodyLengthMismatch) -> return
+            }
+        self -> remaining -> when {
+            Err(error) { Result<Unit, DrainError>.Err(error) -> return }
+            Ok(_) { }
+        }
+        self -> send(sender.request.transport, tail)?
+        sender -> abort
+        Result<Unit, DrainError>.Ok
     }
 }
 
