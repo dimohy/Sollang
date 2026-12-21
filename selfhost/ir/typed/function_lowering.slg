@@ -383,6 +383,9 @@ public publishGenericCallTypes nodes: mut [TypedIrNode; ~], instances: ref [Gene
     prepared -> semanticContext.ownedResourceSeeds(resolved.types) => resourceSeeds
     typeIds.classifyWithResources(resolved.types, resolved.fields, payloadEdges, resourceSeeds) => flags
     nodes -> sealGenericCallDependentTypes(prepared, resolved, flags)
+    # A named Result can supply the numeric peer only after the call,
+    # propagation, binding and dependent method have their concrete types.
+    nodes -> sealFinalContextualNumericLiterals(prepared, resolved.types, flags)
 }
 
 # Keep the helper result and its dependent bindings/projections in the same
@@ -405,6 +408,18 @@ sealIntrinsicPayloadsAfterGenericCalls nodes: mut [TypedIrNode; ~], types: ref [
     0 => payloadIndex!
     payloadIndex! < (nodes -> len) -> while {
         nodes[payloadIndex!] => payload!
+        # A postfix propagation uses the same success payload as an Ok arm.
+        # The direct producer may have acquired its Result only in this pass.
+        payload!.kind == 30 and payload!.operand0 >= 0 and payload!.operand0 < (nodes -> len)
+            and nodes[payload!.operand0].parent == payloadIndex!
+            -> if {
+                nodes[payload!.operand0].typeId -> intrinsicResultTypeId(types) => resultType
+                resultType >= 0 and not types[resultType].containsParameter
+                    -> if {
+                        payload! -> sealNodeTypeIdentity(types[resultType].first, types, flags)
+                        payload! => nodes[payloadIndex!]
+                    }
+            }
         payload!.kind == 29 and payload!.parent >= 0 and payload!.parent < (nodes -> len)
             -> if {
                 nodes[payload!.parent] => arm
@@ -761,10 +776,6 @@ public materializeGenericClosure nodes: mut [TypedIrNode; ~], prepared: ref sema
             bindingIndex! + 1 => bindingIndex!
         }
         progress! -> if {
-            # A concrete clone supplies numeric peers that the immutable template
-            # could not decide. Seal its value contexts before publishing types.
-            resolved.types -> typeIds.classifyWithResources(resolved.fields, payloadEdges, resourceSeeds) => numericFlags
-            nodes -> sealFinalContextualNumericLiterals(prepared, resolved.types, numericFlags)
             nodes -> publishGenericCallTypes(instances!, prepared, resolved)
         }
     }
@@ -4071,6 +4082,23 @@ directAwaitCallSourceAst call: ref TypedIrNode, prepared: ref semanticContext.Se
     sourceAst >= 0 and prepared.awaitSourceByAst[range.astStart + sourceAst]
         -> if { sourceAst -> return }
     -1
+}
+
+# Local and imported qualified trait flows retain their dispatch marker
+# when the receiver finally selects an ordinary implementation.
+public isTraitDispatch node: TypedIrNode -> Bool {
+    (node.kind == 9 or node.kind == 6) and (node.opcode == -225 or node.opcode == -226)
+}
+
+# A direct await reads a temporary task, not a named binding. Its result
+# owns the payload even though there is no source symbol to invalidate.
+public isDirectAwaitResult value: TypedIrNode, nodes: ref [TypedIrNode; ~], prepared: ref semanticContext.SemanticSnapshot -> Bool {
+    value.kind == 5 and value.symbol == -1 and value.astNode >= 0
+        and value.operand0 >= 0 and value.operand0 < (nodes -> len)
+        -> unless { false -> return }
+    nodes[value.operand0] => producer
+    producer.sourceModule == value.sourceModule
+        and (producer -> directAwaitCallSourceAst(prepared)) == value.astNode
 }
 
 ensureDirectAwaitValue results: mut [TypedIrNode; ~], callIndex: Int, parentIndex: Int, awaitSourceAst: Int -> Int {
