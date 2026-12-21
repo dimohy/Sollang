@@ -2011,6 +2011,11 @@ current readiness. A queued QUIC datagram stays in the endpoint.
 For a child, await `child -> waitUntil(deadline, interval)` with a positive
 polling interval. Inspect the returned `outcome` and recover the child through
 `intoChild`. A timeout leaves the child available for another wait.
+To stop a child, use `child! -> requestKill` and keep the owner until you
+observe its termination. `Accepted` means the operating system accepted the
+request. `AlreadyTerminated` means the child had already been reaped. Use
+`tryWaitTermination` to distinguish a signal from an ordinary exit. The
+request alone cannot tell you why the child exited.
 
 Inspect `clock -> capabilities` when behavior depends on resolution, maximum
 delay, or whether monotonic time includes system suspend. Match every

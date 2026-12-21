@@ -92,19 +92,25 @@ impl Child {
         }
     }
 
-    # Requests forced termination without consuming or reaping the owner. The
-    # existing wait/tryWait path remains the single authority that observes and
-    # caches terminal state, so successful kill never closes the native token.
+    # A cached observation proves that no host request is necessary. Never
+    # infer the cause of an exit from a reserved integer or from this reply.
+    public requestKill: mut self -> Result<KillRequest, Text> uses Process {
+        self.completionState != 0 -> if {
+            KillRequest.AlreadyTerminated -> Result<KillRequest, Text>.Ok -> return
+        }
+        self.token -> killChild -> if {
+            Result<KillRequest, Text>.Ok(KillRequest.Accepted)
+        } else {
+            Result<KillRequest, Text>.Err("kill")
+        }
+    }
+
+    # Compatibility callers discard the distinction between a request and
+    # a cached no-op. They retain exactly the same owner on both paths.
     public kill: mut self -> Result<Unit, Text> uses Process {
-        self.completionState -> when {
-            == 0 {
-                self.token -> killChild -> if {
-                    Result<Unit, Text>.Ok
-                } else {
-                    Result<Unit, Text>.Err("kill")
-                }
-            }
-            else { Result<Unit, Text>.Ok }
+        self -> requestKill -> when {
+            Ok(_) { Result<Unit, Text>.Ok }
+            Err(error) { Result<Unit, Text>.Err(error) }
         }
     }
 

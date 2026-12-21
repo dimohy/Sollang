@@ -1,0 +1,92 @@
+import std.time as time
+import sys.process as process
+
+# Verify the outcome without inferring the cause from its numeric value.
+reaped attempt: move process.TimedWait, live: Bool -> Bool uses Process {
+    live -> if { 1 } else { 19 } => expectedCode
+    attempt.outcome -> when {
+        Terminated(status) => status -> when {
+            Exited(result) { (result -> exitCode) == expectedCode }
+            Signaled(signal) { live and (signal -> signalNumber) == 9 }
+        }
+        else { false }
+    } => terminal
+    attempt -> intoChild => owner!
+    owner! -> requestKill -> when {
+        Ok(request) => request -> when {
+            AlreadyTerminated { true }
+            Accepted { false }
+        }
+        Err(_) { false }
+    } => cached
+    owner! -> tryWaitTermination -> when {
+        Ok(status) => status -> when {
+            Some(_) { true }
+            None { false }
+        }
+        Err(_) { false }
+    } => repeated
+    owner! -> wait -> when {
+        Ok(status) { (status -> exitCode) == expectedCode }
+        Err(error) { live and error == "signal" }
+    } => consumed
+    terminal and cached and repeated and consumed
+}
+
+struct Settings {
+    step: time.Duration
+    deadline: time.Deadline
+}
+
+settings: -> Result<Settings, time.Error> uses Clock {
+    time.milliseconds(5)? => step
+    time.monotonicClock() -> deadlineAfter(time.seconds(15)?)? => deadline
+    Settings { step: step, deadline: deadline } -> Result<Settings, time.Error>.Ok
+}
+
+main {
+    process.arguments() => args
+    (args -> len) > 1 -> if {
+        args[1] == "--live" -> if {
+            time.seconds(30) -> when {
+                Ok(delay) { delay -> sleep -> await }
+                Err(_) { process.exit(2) }
+            }
+        }
+        process.exit(19)
+    } else {
+        settings() -> when {
+            Err(_) { process.exit(3) }
+            Ok(plan) {
+                process.command(args[0]) => active!
+                active! -> arg("--live")
+                active! -> spawn -> when {
+                    Ok(child) {
+                        child => owner!
+                        owner! -> requestKill -> when {
+                            Ok(request) => request -> when {
+                                Accepted { true }
+                                AlreadyTerminated { false }
+                            }
+                            Err(_) { false }
+                        } => requested
+                        owner! -> waitUntil(plan.deadline, plan.step) -> await => observed
+                        observed -> reaped(true) => finished
+                        requested and finished
+                    }
+                    Err(_) { false }
+                } => killed
+                process.command(args[0]) => normal!
+                normal! -> arg("--done")
+                normal! -> spawn -> when {
+                    Ok(child) {
+                        child -> waitUntil(plan.deadline, plan.step) -> await => observed
+                        observed -> reaped(false)
+                    }
+                    Err(_) { false }
+                } => cached
+                "accepted=$killed cached=$cached" -> println
+            }
+        }
+    }
+}

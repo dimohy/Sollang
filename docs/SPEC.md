@@ -5973,6 +5973,14 @@ is reaped. An unconsumed `Child` remains attached to its lexical owner;
 scope exit kills and reaps it before releasing the platform handle or PID.
 `child! -> kill` mutably borrows that owner and requests forced termination
 without waiting, reaping, closing, clearing, or copying its native token.
+For attribution use `child! -> requestKill`, which returns
+`Result<KillRequest, Text>`. The `Accepted` variant reports a successful
+operating-system request against the direct child. `AlreadyTerminated`
+reports that an earlier observation already reaped the child and no new host
+call was made. Neither reply establishes what caused the exit or that any
+descendant exited. A terminal observation and the result of a termination
+request are independent. `kill` discards this distinction and returns
+`Ok(Unit)` in both cases.
 Windows uses `TerminateProcess`; Linux sends `SIGKILL`. Success means that the
 host accepted the termination request, not that terminal state has already been
 observed. `tryWaitTermination(mut)` or `wait(move)` remains the single reap
