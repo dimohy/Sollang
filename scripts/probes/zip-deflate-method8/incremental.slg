@@ -1,0 +1,105 @@
+import std.archive.zip as zip
+import std.archive.zip.error as errors
+
+check condition: Bool -> Result<Unit, zip.Error> {
+    condition -> unless { Result<Unit, zip.Error>.Err(zip.Error { kind: errors.Kind.InvalidState, offset: 0 }) -> return }
+    Result<Unit, zip.Error>.Ok
+}
+
+rejected outcome: Result<Int, zip.Error>, expected: Int -> Bool => outcome -> when {
+    Ok(_) { false }
+    Err(failure) => failure.kind -> when {
+        SizeMismatch { expected == 1 }
+        OutputLimitExceeded { expected == 2 }
+        EntryLimitExceeded { expected == 3 }
+        else { false }
+    }
+}
+
+limits maximum: Int -> zip.DeflateLimits => zip.DeflateLimits {
+    maxCompressedBytes: maximum
+    maxExpansionRatio: 32
+    maxWorkUnits: 2_048
+}
+
+run: -> Result<Unit, zip.Error> uses Console {
+    zip.Limits {
+        maxEncodedBytes: 512
+        maxDecodedBytes: 128
+        maxNameBytes: 16
+        maxExtraBytes: 8
+        maxCommentBytes: 8
+    } -> codec? => codec
+    zip.WriterLimits {
+        maxEncodedBytes: 512
+        maxEntryBytes: 128
+        maxEntries: 1
+        maxNameBytes: 16
+        maxExtraBytes: 8
+        maxCommentBytes: 8
+        maxDirectoryBytes: 128
+        maxWorkUnits: 2_048
+    } => options
+    codec -> writer(options)? => writer!
+    [UInt8; ~] => output!
+    [UInt8; ~] => extra
+    limits(128) => budget
+    writer! -> beginDeflated(['x'], extra, 1, budget)? => short
+    short -> finish(writer!, output!) -> rejected(1) -> check?
+    writer! -> beginDeflated(['x'], extra, 1, limits(2))? => tiny!
+    tiny! -> write(['a']) -> rejected(2) -> check?
+    (output! -> len) == 0 -> check?
+
+    [UInt8('a'), 255, 0, 'b', 144, 'c', 128, 1] => input
+    writer! -> beginDeflated(['x'], extra, input -> len, budget)? => entry!
+    entry! -> write(extra)? => empty
+    empty == 0 -> check?
+    0 => index!
+    index! < (input -> len) -> while {
+        entry! -> write([input[index!]])? => accepted
+        accepted == 1 -> check?
+        index! + 1 => index!
+    }
+    entry! -> write([0]) -> rejected(1) -> check?
+    (output! -> len) == 0 -> check?
+    writer! -> beginDeflated(['y'], extra, 0, budget)? => late
+    entry! -> finish(writer!, output!)? => local
+    late -> finish(writer!, output!) -> rejected(3) -> check?
+    (output! -> len) == local -> check?
+    writer! -> finish(extra, output!)? => directory
+    (output! -> len) == local + directory -> check?
+    codec -> deflateDecoder(budget)? => decoder!
+    decoder! -> write(output!)? => consumed
+    consumed == (output! -> len) -> check?
+    [UInt8; ~] => restored!
+    decoder! -> finish(restored!)? => count
+    count == (input -> len) -> check?
+    0 => index!
+    index! < count -> while {
+        restored![index!] == input[index!] -> check?
+        index! + 1 => index!
+    }
+    "archive=" -> print
+    0 => index!
+    index! < (output! -> len) -> while {
+        index! > 0 -> if { "," -> print }
+        "$(output![index!])" -> print
+        index! + 1 => index!
+    }
+    "" -> println
+    codec -> writer(options)? => second!
+    second! -> beginDeflated(['e'], extra, 0, limits(2))? => blank
+    [UInt8; ~] => emptyArchive!
+    blank -> finish(second!, emptyArchive!)? => header
+    second! -> finish(extra, emptyArchive!)? => tail
+    (emptyArchive! -> len) == 102 -> check?
+    "incremental=true" -> println
+    Result<Unit, zip.Error>.Ok
+}
+
+main {
+    run() -> when {
+        Ok(_) { "ok" -> println }
+        Err(failure) { "error=$(failure.offset)" -> println }
+    }
+}

@@ -77,6 +77,23 @@ public struct WriterLimits {
     public maxWorkUnits: Int
 }
 
+struct DeflatePlan {
+    budget: Int
+    limitKind: errors.Kind
+}
+
+public struct DeflatedEntry {
+    name: [UInt8; ~]
+    extra: [UInt8; ~]
+    declaredBytes: Int
+    accepted: Int
+    limits: DeflateLimits
+    limitKind: errors.Kind
+    encoder: gzip.RawDeflateEncoder
+    checksum: crc32.Hasher
+    compressed: [UInt8; ~]
+}
+
 public struct Writer {
     limits: WriterLimits
     phase: encoder_phases.Phase
@@ -816,6 +833,137 @@ impl Decoder {
     }
 }
 
+errorPlan kind: errors.Kind, offset: UIntSize -> Result<DeflatePlan, Error> {
+    Result<DeflatePlan, Error>.Err(Error { kind: kind, offset: offset })
+}
+
+planDeflated writer: Writer, name: [UInt8], extra: [UInt8], decodedBytes: Int, limits: DeflateLimits, scratchBytes: Int -> Result<DeflatePlan, Error> {
+    writer.phase -> requireWriterPhase(encoder_phases.Phase.Ready, UIntSize(writer.encodedBytes))?
+    decodedBytes >= 0 and limits.maxCompressedBytes >= 0 and limits.maxExpansionRatio > 0 and limits.maxWorkUnits >= 0
+        -> unless { errorPlan(errors.Kind.InvalidLimit, UIntSize(writer.encodedBytes)) -> return }
+    decodedBytes <= writer.limits.maxEntryBytes
+        -> unless { errorPlan(errors.Kind.InputLimitExceeded, UIntSize(writer.encodedBytes)) -> return }
+    writer.entryCount < writer.limits.maxEntries and writer.entryCount < 65_535
+        -> unless { errorPlan(errors.Kind.EntryLimitExceeded, UIntSize(writer.encodedBytes)) -> return }
+    (name -> len) <= writer.limits.maxNameBytes and (name -> len) <= 65_535
+        -> unless { errorPlan(errors.Kind.NameLimitExceeded, UIntSize(writer.encodedBytes)) -> return }
+    (extra -> len) <= writer.limits.maxExtraBytes and (extra -> len) <= 65_535
+        -> unless { errorPlan(errors.Kind.ExtraLimitExceeded, UIntSize(writer.encodedBytes)) -> return }
+    extra -> validateWriterExtra?
+    decodedBytes <= limits.maxWorkUnits
+        -> unless { errorPlan(errors.Kind.WorkLimitExceeded, UIntSize(writer.encodedBytes)) -> return }
+    scratchBytes == 0
+        -> unless { errorPlan(errors.Kind.InvalidState, UIntSize(writer.encodedBytes)) -> return }
+    30 + (name -> len) + (extra -> len) => localBytes
+    46 + (name -> len) + (extra -> len) => directoryBytes
+    localBytes <= limits.maxWorkUnits - decodedBytes
+        -> unless { errorPlan(errors.Kind.WorkLimitExceeded, UIntSize(writer.encodedBytes)) -> return }
+    directoryBytes <= limits.maxWorkUnits - decodedBytes - localBytes
+        -> unless { errorPlan(errors.Kind.WorkLimitExceeded, UIntSize(writer.encodedBytes)) -> return }
+    22 <= limits.maxWorkUnits - decodedBytes - localBytes - directoryBytes
+        -> unless { errorPlan(errors.Kind.WorkLimitExceeded, UIntSize(writer.encodedBytes)) -> return }
+    limits.maxWorkUnits - decodedBytes - localBytes - directoryBytes - 22 => deflateWorkBudget
+
+    writer.workUnits <= writer.limits.maxWorkUnits
+        and decodedBytes <= writer.limits.maxWorkUnits - writer.workUnits
+        -> unless { errorPlan(errors.Kind.WorkLimitExceeded, UIntSize(writer.encodedBytes)) -> return }
+    localBytes <= writer.limits.maxWorkUnits - writer.workUnits - decodedBytes
+        and directoryBytes <= writer.limits.maxWorkUnits - writer.workUnits - decodedBytes - localBytes
+        -> unless { errorPlan(errors.Kind.WorkLimitExceeded, UIntSize(writer.encodedBytes)) -> return }
+    22 <= writer.limits.maxWorkUnits - writer.workUnits - decodedBytes - localBytes - directoryBytes
+        -> unless { errorPlan(errors.Kind.WorkLimitExceeded, UIntSize(writer.encodedBytes)) -> return }
+    writer.limits.maxWorkUnits - writer.workUnits - decodedBytes - localBytes - directoryBytes - 22 => archiveWorkBudget
+
+    writer.encodedBytes <= writer.limits.maxEncodedBytes
+        and localBytes <= writer.limits.maxEncodedBytes - writer.encodedBytes
+        -> unless { errorPlan(errors.Kind.OutputLimitExceeded, UIntSize(writer.encodedBytes)) -> return }
+    (writer.directory -> len) <= writer.limits.maxEncodedBytes - writer.encodedBytes - localBytes
+        and directoryBytes <= writer.limits.maxEncodedBytes - writer.encodedBytes - localBytes - (writer.directory -> len)
+        -> unless { errorPlan(errors.Kind.OutputLimitExceeded, UIntSize(writer.encodedBytes)) -> return }
+    22 <= writer.limits.maxEncodedBytes - writer.encodedBytes - localBytes - (writer.directory -> len) - directoryBytes
+        -> unless { errorPlan(errors.Kind.OutputLimitExceeded, UIntSize(writer.encodedBytes)) -> return }
+    writer.limits.maxEncodedBytes - writer.encodedBytes - localBytes - (writer.directory -> len) - directoryBytes - 22 => encodedBudget
+
+    limits.maxCompressedBytes => compressionBudget!
+    errors.Kind.OutputLimitExceeded => compressionLimitKind!
+    deflateWorkBudget < compressionBudget! -> if {
+        deflateWorkBudget => compressionBudget!
+        errors.Kind.WorkLimitExceeded => compressionLimitKind!
+    }
+    archiveWorkBudget < compressionBudget! -> if {
+        archiveWorkBudget => compressionBudget!
+        errors.Kind.WorkLimitExceeded => compressionLimitKind!
+    }
+    encodedBudget < compressionBudget! -> if {
+        encodedBudget => compressionBudget!
+        errors.Kind.OutputLimitExceeded => compressionLimitKind!
+    }
+    Result<DeflatePlan, Error>.Ok(DeflatePlan { budget: compressionBudget!, limitKind: compressionLimitKind! })
+}
+
+publishDeflated writer: mut Writer, plan: DeflatePlan, name: [UInt8], extra: [UInt8], decodedBytes: Int, value: UInt32, compressed: [UInt8], ratio: Int, output: mut [UInt8; ~] -> Result<Int, Error> {
+    compressed -> len => encoded
+    encoded > 0 -> unless { errorInt(errors.Kind.InvalidDeflate, UIntSize(writer.encodedBytes)) -> return }
+    encoded <= plan.budget -> unless { errorInt(plan.limitKind, UIntSize(writer.encodedBytes)) -> return }
+    decodedBytes > 0 -> if {
+        (decodedBytes - 1) / encoded + 1 <= ratio
+            -> unless { errorInt(errors.Kind.ExpansionRatioExceeded, UIntSize(writer.encodedBytes)) -> return }
+    }
+    30 + (name -> len) + (extra -> len) => localBytes
+    46 + (name -> len) + (extra -> len) => directoryBytes
+    (output -> len) <= 2_147_483_647 - localBytes - encoded
+        -> unless { errorInt(errors.Kind.OutputLimitExceeded, UIntSize(writer.encodedBytes)) -> return }
+    output -> reserve((output -> len) + localBytes + encoded)
+    output -> appendLocalHeader(name, extra, 8, encoded, decodedBytes, value)
+    output -> appendBytes(compressed)
+    writer.directory -> appendCentralHeader(name, extra, 8, encoded, decodedBytes, value, writer.encodedBytes)
+    writer.encodedBytes + localBytes + encoded => writer.encodedBytes
+    writer.workUnits + localBytes + encoded + decodedBytes + directoryBytes => writer.workUnits
+    writer.entryCount + 1 => writer.entryCount
+    Result<Int, Error>.Ok(localBytes + encoded)
+}
+
+impl DeflatedEntry {
+    public write: mut self, input: [UInt8] -> Result<Int, Error> {
+        (input -> len) <= self.declaredBytes - self.accepted
+            -> unless { errorInt(errors.Kind.SizeMismatch, UIntSize(self.accepted)) -> return }
+        self.encoder => encoder!
+        encoder! -> write(input, self.compressed) -> when {
+            Err(failure) => failure.kind -> when {
+                OutputLimitExceeded { errorInt(self.limitKind, UIntSize(self.accepted)) -> return }
+                else { errorInt(errors.Kind.InvalidDeflate, UIntSize(self.accepted)) -> return }
+            }
+            Ok(_) {
+                encoder! => self.encoder
+                self.checksum -> write(input)
+                self.accepted + (input -> len) => self.accepted
+                Result<Int, Error>.Ok(input -> len) -> return
+            }
+        }
+        errorInt(errors.Kind.InvalidDeflate, UIntSize(self.accepted))
+    }
+
+    public finish: move self, writer: mut Writer, output: mut [UInt8; ~] -> Result<Int, Error> {
+        self.accepted == self.declaredBytes
+            -> unless { errorInt(errors.Kind.SizeMismatch, UIntSize(self.accepted)) -> return }
+        # The destination may have accepted other entries while this one was open.
+        planDeflated(writer, self.name, self.extra, self.accepted, self.limits, 0)? => plan
+        self => entry!
+        entry!.encoder => encoder
+        encoder -> finish(entry!.compressed) -> when {
+            Err(failure) => failure.kind -> when {
+                OutputLimitExceeded { errorInt(entry!.limitKind, UIntSize(entry!.accepted)) -> return }
+                else { errorInt(errors.Kind.InvalidDeflate, UIntSize(entry!.accepted)) -> return }
+            }
+            Ok(_) {
+                entry!.checksum -> checksum => value
+                publishDeflated(writer, plan, entry!.name, entry!.extra, entry!.accepted, value, entry!.compressed, entry!.limits.maxExpansionRatio, output) -> return
+            }
+        }
+        errorInt(errors.Kind.InvalidDeflate, UIntSize(entry!.accepted))
+    }
+}
+
 impl Writer {
     public beginStored: mut self, name: [UInt8], extra: [UInt8], declaredBytes: Int, declaredChecksum: UInt32, output: mut [UInt8; ~] -> Result<Int, Error> {
         self.phase -> requireWriterPhase(encoder_phases.Phase.Ready, UIntSize(self.encodedBytes))?
@@ -875,129 +1023,50 @@ impl Writer {
         Result<Int, Error>.Ok(localBytes)
     }
 
+    public beginDeflated: self, name: [UInt8], extra: [UInt8], declaredBytes: Int, limits: DeflateLimits -> Result<DeflatedEntry, Error> {
+        planDeflated(self, name, extra, declaredBytes, limits, 0)? => plan
+        plan.budget >= 2 -> unless {
+            Result<DeflatedEntry, Error>.Err(Error { kind: plan.limitKind, offset: UIntSize(self.encodedBytes) }) -> return
+        }
+        gzip.Limits { maxOutputBytes: plan.budget, maxExpansionRatio: limits.maxExpansionRatio } -> codec -> when {
+            Err(_) { Result<DeflatedEntry, Error>.Err(Error { kind: errors.Kind.InvalidLimit, offset: UIntSize(self.encodedBytes) }) -> return }
+            Ok(codec) {
+                [UInt8; ~] => savedName!
+                [UInt8; ~] => savedExtra!
+                savedName! -> appendBytes(name)
+                savedExtra! -> appendBytes(extra)
+                Result<DeflatedEntry, Error>.Ok(DeflatedEntry {
+                    name: savedName!
+                    extra: savedExtra!
+                    declaredBytes: declaredBytes
+                    accepted: 0
+                    limits: limits
+                    limitKind: plan.limitKind
+                    encoder: codec -> rawDeflateEncoder
+                    checksum: crc32.Polynomial.Ieee -> hasher
+                    compressed: [UInt8; ~]
+                }) -> return
+            }
+        }
+        Result<DeflatedEntry, Error>.Err(Error { kind: errors.Kind.InvalidDeflate, offset: UIntSize(self.encodedBytes) })
+    }
+
     public addDeflated: mut self, name: [UInt8], extra: [UInt8], input: [UInt8], limits: DeflateLimits, scratch: mut [UInt8; ~], output: mut [UInt8; ~] -> Result<Int, Error> {
-        self.phase -> requireWriterPhase(encoder_phases.Phase.Ready, UIntSize(self.encodedBytes))?
-        limits.maxCompressedBytes >= 0 and limits.maxExpansionRatio > 0 and limits.maxWorkUnits >= 0
-            -> unless { errorInt(errors.Kind.InvalidLimit, UIntSize(self.encodedBytes)) -> return }
-        (input -> len) <= self.limits.maxEntryBytes
-            -> unless { errorInt(errors.Kind.InputLimitExceeded, UIntSize(self.encodedBytes)) -> return }
-        self.entryCount < self.limits.maxEntries and self.entryCount < 65_535
-            -> unless { errorInt(errors.Kind.EntryLimitExceeded, UIntSize(self.encodedBytes)) -> return }
-        (name -> len) <= self.limits.maxNameBytes and (name -> len) <= 65_535
-            -> unless { errorInt(errors.Kind.NameLimitExceeded, UIntSize(self.encodedBytes)) -> return }
-        (extra -> len) <= self.limits.maxExtraBytes and (extra -> len) <= 65_535
-            -> unless { errorInt(errors.Kind.ExtraLimitExceeded, UIntSize(self.encodedBytes)) -> return }
-        extra -> validateWriterExtra?
-        (input -> len) <= limits.maxWorkUnits
-            -> unless { errorInt(errors.Kind.WorkLimitExceeded, UIntSize(self.encodedBytes)) -> return }
-        (scratch -> len) == 0
-            -> unless { errorInt(errors.Kind.InvalidState, UIntSize(self.encodedBytes)) -> return }
-        30 + (name -> len) + (extra -> len) => localBytes
-        46 + (name -> len) + (extra -> len) => directoryBytes
-        localBytes <= limits.maxWorkUnits - (input -> len)
-            -> unless { errorInt(errors.Kind.WorkLimitExceeded, UIntSize(self.encodedBytes)) -> return }
-        directoryBytes <= limits.maxWorkUnits - (input -> len) - localBytes
-            -> unless { errorInt(errors.Kind.WorkLimitExceeded, UIntSize(self.encodedBytes)) -> return }
-        22 <= limits.maxWorkUnits - (input -> len) - localBytes - directoryBytes
-            -> unless { errorInt(errors.Kind.WorkLimitExceeded, UIntSize(self.encodedBytes)) -> return }
-        limits.maxWorkUnits - (input -> len) - localBytes - directoryBytes - 22 => deflateWorkBudget
-
-        self.workUnits <= self.limits.maxWorkUnits
-            and (input -> len) <= self.limits.maxWorkUnits - self.workUnits
-            -> unless { errorInt(errors.Kind.WorkLimitExceeded, UIntSize(self.encodedBytes)) -> return }
-        localBytes <= self.limits.maxWorkUnits - self.workUnits - (input -> len)
-            and directoryBytes <= self.limits.maxWorkUnits - self.workUnits - (input -> len) - localBytes
-            -> unless { errorInt(errors.Kind.WorkLimitExceeded, UIntSize(self.encodedBytes)) -> return }
-        22 <= self.limits.maxWorkUnits - self.workUnits - (input -> len) - localBytes - directoryBytes
-            -> unless { errorInt(errors.Kind.WorkLimitExceeded, UIntSize(self.encodedBytes)) -> return }
-        self.limits.maxWorkUnits - self.workUnits - (input -> len) - localBytes - directoryBytes - 22 => archiveWorkBudget
-
-        self.encodedBytes <= self.limits.maxEncodedBytes
-            and localBytes <= self.limits.maxEncodedBytes - self.encodedBytes
-            -> unless { errorInt(errors.Kind.OutputLimitExceeded, UIntSize(self.encodedBytes)) -> return }
-        (self.directory -> len) <= self.limits.maxEncodedBytes - self.encodedBytes - localBytes
-            and directoryBytes <= self.limits.maxEncodedBytes - self.encodedBytes - localBytes - (self.directory -> len)
-            -> unless { errorInt(errors.Kind.OutputLimitExceeded, UIntSize(self.encodedBytes)) -> return }
-        22 <= self.limits.maxEncodedBytes - self.encodedBytes - localBytes - (self.directory -> len) - directoryBytes
-            -> unless { errorInt(errors.Kind.OutputLimitExceeded, UIntSize(self.encodedBytes)) -> return }
-        self.limits.maxEncodedBytes - self.encodedBytes - localBytes - (self.directory -> len) - directoryBytes - 22 => encodedBudget
-
-        limits.maxCompressedBytes => compressionBudget!
-        errors.Kind.OutputLimitExceeded => compressionLimitKind!
-        deflateWorkBudget < compressionBudget! -> if {
-            deflateWorkBudget => compressionBudget!
-            errors.Kind.WorkLimitExceeded => compressionLimitKind!
-        }
-        archiveWorkBudget < compressionBudget! -> if {
-            archiveWorkBudget => compressionBudget!
-            errors.Kind.WorkLimitExceeded => compressionLimitKind!
-        }
-        encodedBudget < compressionBudget! -> if {
-            encodedBudget => compressionBudget!
-            errors.Kind.OutputLimitExceeded => compressionLimitKind!
-        }
-
-        gzip.Limits { maxOutputBytes: compressionBudget!, maxExpansionRatio: limits.maxExpansionRatio } -> codec -> when {
+        planDeflated(self, name, extra, input -> len, limits, scratch -> len)? => plan
+        gzip.Limits { maxOutputBytes: plan.budget, maxExpansionRatio: limits.maxExpansionRatio } -> codec -> when {
             Err(_) { errorInt(errors.Kind.InvalidLimit, UIntSize(self.encodedBytes)) -> return }
             Ok(codec) {
                 codec -> compressDeflateFixedInto(input, scratch) -> when {
                     Err(failure) {
                         failure.kind -> when {
-                            gzip_errors.Kind.OutputLimitExceeded { errorInt(compressionLimitKind!, UIntSize(self.encodedBytes)) -> return }
+                            gzip_errors.Kind.OutputLimitExceeded { errorInt(plan.limitKind, UIntSize(self.encodedBytes)) -> return }
                             else { errorInt(errors.Kind.InvalidDeflate, UIntSize(self.encodedBytes)) -> return }
                         }
                     }
                     Ok(_) {
-                        (input -> len) > 0 -> if {
-                            (scratch -> len) > 0
-                                -> unless { errorInt(errors.Kind.InvalidDeflate, UIntSize(self.encodedBytes)) -> return }
-                            ((input -> len) - 1) / (scratch -> len) + 1 <= limits.maxExpansionRatio
-                                -> unless { errorInt(errors.Kind.ExpansionRatioExceeded, UIntSize(self.encodedBytes)) -> return }
-                        }
-                        (self.directory -> len) <= self.limits.maxDirectoryBytes
-                            and directoryBytes <= self.limits.maxDirectoryBytes - (self.directory -> len)
-                            -> unless { errorInt(errors.Kind.DirectoryLimitExceeded, UIntSize(self.encodedBytes)) -> return }
-                        self.encodedBytes <= self.limits.maxEncodedBytes
-                            and localBytes <= self.limits.maxEncodedBytes - self.encodedBytes
-                            -> unless { errorInt(errors.Kind.OutputLimitExceeded, UIntSize(self.encodedBytes)) -> return }
-                        (scratch -> len) <= self.limits.maxEncodedBytes - self.encodedBytes - localBytes
-                            -> unless { errorInt(errors.Kind.OutputLimitExceeded, UIntSize(self.encodedBytes)) -> return }
-                        (self.directory -> len) <= self.limits.maxEncodedBytes - self.encodedBytes - localBytes - (scratch -> len)
-                            and directoryBytes <= self.limits.maxEncodedBytes - self.encodedBytes - localBytes - (scratch -> len) - (self.directory -> len)
-                            -> unless { errorInt(errors.Kind.OutputLimitExceeded, UIntSize(self.encodedBytes)) -> return }
-                        22 <= self.limits.maxEncodedBytes - self.encodedBytes - localBytes - (scratch -> len) - (self.directory -> len) - directoryBytes
-                            -> unless { errorInt(errors.Kind.OutputLimitExceeded, UIntSize(self.encodedBytes)) -> return }
-                        (input -> len) <= limits.maxWorkUnits
-                            and (scratch -> len) <= limits.maxWorkUnits - (input -> len)
-                            -> unless { errorInt(errors.Kind.WorkLimitExceeded, UIntSize(self.encodedBytes)) -> return }
-                        localBytes <= limits.maxWorkUnits - (input -> len) - (scratch -> len)
-                            and directoryBytes <= limits.maxWorkUnits - (input -> len) - (scratch -> len) - localBytes
-                            -> unless { errorInt(errors.Kind.WorkLimitExceeded, UIntSize(self.encodedBytes)) -> return }
-                        22 <= limits.maxWorkUnits - (input -> len) - (scratch -> len) - localBytes - directoryBytes
-                            -> unless { errorInt(errors.Kind.WorkLimitExceeded, UIntSize(self.encodedBytes)) -> return }
-                        self.workUnits <= self.limits.maxWorkUnits
-                            and (input -> len) <= self.limits.maxWorkUnits - self.workUnits
-                            -> unless { errorInt(errors.Kind.WorkLimitExceeded, UIntSize(self.encodedBytes)) -> return }
-                        (scratch -> len) <= self.limits.maxWorkUnits - self.workUnits - (input -> len)
-                            and localBytes <= self.limits.maxWorkUnits - self.workUnits - (input -> len) - (scratch -> len)
-                            -> unless { errorInt(errors.Kind.WorkLimitExceeded, UIntSize(self.encodedBytes)) -> return }
-                        directoryBytes <= self.limits.maxWorkUnits - self.workUnits - (input -> len) - (scratch -> len) - localBytes
-                            and 22 <= self.limits.maxWorkUnits - self.workUnits - (input -> len) - (scratch -> len) - localBytes - directoryBytes
-                            -> unless { errorInt(errors.Kind.WorkLimitExceeded, UIntSize(self.encodedBytes)) -> return }
-                        (output -> len) <= 2_147_483_647 - localBytes - (scratch -> len)
-                            -> unless { errorInt(errors.Kind.OutputLimitExceeded, UIntSize(self.encodedBytes)) -> return }
-
                         crc32.Polynomial.Ieee -> hasher => checksum!
                         checksum! -> write(input)
-                        checksum! -> checksum => value
-                        output -> reserve((output -> len) + localBytes + (scratch -> len))
-                        output -> appendLocalHeader(name, extra, 8, scratch -> len, input -> len, value)
-                        output -> appendBytes(scratch)
-                        self.directory -> appendCentralHeader(name, extra, 8, scratch -> len, input -> len, value, self.encodedBytes)
-                        self.encodedBytes + localBytes + (scratch -> len) => self.encodedBytes
-                        self.workUnits + localBytes + (scratch -> len) + (input -> len) + directoryBytes => self.workUnits
-                        self.entryCount + 1 => self.entryCount
-                        Result<Int, Error>.Ok(localBytes + (scratch -> len)) -> return
+                        publishDeflated(self, plan, name, extra, input -> len, checksum! -> checksum, scratch, limits.maxExpansionRatio, output) -> return
                     }
                 }
             }
