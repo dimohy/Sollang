@@ -1,0 +1,42 @@
+{
+  "ruleId": "AS-US-001",
+  "traceAuthority": "orchestrator",
+  "orchestratorEvidence": {
+    "runner": "agentic-shaping-orchestrator",
+    "runId": "C2026-12-21-909-signal-observed",
+    "targetRepository": "W:/MyWorks/Sollang",
+    "targetRevision": "6b5187daa6a6c9245566f51183126938ae14a895",
+    "inputFingerprint": "A97E4FDEA36DEC40CFCB9B2DEFD2F1C54795D8809C330B3D005C79F709BFD6F8",
+    "executedCommands": [
+      {
+        "purpose": "baseline",
+        "command": "C:\\Users\\dimohy\\AppData\\Local\\Programs\\Python\\Python311\\python.exe -B -c unit=909;from pathlib import Path;src=Path('scripts/contracts/fixtures/time/source.slg')\nfrom pathlib import Path\nimport json,hashlib\nread=lambda f:json.loads(Path(f).read_bytes())\nsha=lambda f:hashlib.sha256(Path(f).read_bytes()).hexdigest().upper()\nroot=Path('artifacts/scratch')\nfirst=root/'f1692-time/first-pair.json'\nsmall=root/'f1710-split/split.json'\nt=read(first);s=read(small)\nassert t['counts']==dict(m=[77,77],n=[61,77])and s['managed']==24 and s['native']==13\nassert set(s['failed'])==set('array direct-await call-await fixed constrained manual manual-named offset offset-named view view-nochain'.split())\ndef result(name):\n ref=(t['results']|s['results'])[name]\n f=Path(ref['path']);assert sha(f)==ref['sha256']\n x=read(f)\n assert x['inputsStable']and x['processesStopped']and all(p['shutdownConfirmed']and not p.get('error')for p in x['processes'])\n assert all(sha(p)==v for k in ['inputHashes','generatedOutputHashes']for p,v in x[k].items())\n assert all(sha(p[c+'Path'])==p[c+'Sha256'] for p in x['processes']for c in ['stderr','stdout'])\n return x\ndef line(name,case):\n x=result(name)\n z=next(f for f in x['processes']if Path(f['stderrPath']).parent.name==case)\n if name.startswith('f17')and 'split'not in name:assert x['inputHashes'][str(src.resolve())]==sha(src)\n path=Path(z['stderrPath'])\n assert z['exit']==1 and not Path(z['stdoutPath']).stat().st_size\n msg=path.read_text('utf-8')\n print(name+'/'+case,msg.splitlines()[0][:169])\n return msg\ndef check(cases,msg):\n for n in cases.split():\n  base='f1709-split/' if n in ['direct-await','array','call-await','fixed']else 'f1710-split/'\n  assert n in [k['id'] for k in result(base+'m')['cases']if k['passed']]\n  assert msg in line(base+'n',n)\nprint(unit,src.as_posix(),sha(src))\nprint(first.as_posix(),sha(first),small.as_posix(),sha(small))\nif unit==907:\n for host in ('windows','linux'):\n  assert result('f1703-time/m-'+host)['completed']==1\n  if host=='windows':assert 'owned container' in line('f1703-time/n-'+host,'wait')\n  assert t['failures']['f1703-time/n-'+host]==['wait']\n check('array call-await direct-await','owned container')\n assert {'named-await','named-array'}.issubset({z['id']for z in result('f1709-split/n')['cases']})\nelif unit==908:\n check('constrained','returns Instant but declares Int')\n check('fixed view','V006')\n assert result('f1704-time/m-windows')['completed']==9\nelif unit==909:\n check('manual manual-named','asMilliseconds')\n check('offset offset-named','asUnixMilliseconds')\n assert {'manual-direct','offset-direct'}.issubset({z['id']for z in result('f1710-split/n')['cases']})\n assert 'asMilliseconds' in line('f1704-time/n-windows','source')\nelif unit in (910,911):\n name='source-domain'if unit==910 else 'source-effect'\n for host in ('windows','linux','browser'):\n  case=host+'-'+name\n  m=line('f1705-reject-m',case);n=line('f1705-reject-n',case)\n  if unit==910:assert m.replace('std.time.UtcInstant','time.UtcInstant')==n!=m\n  else:assert 'requires effect Clock'in m and 'V006'in n\n if unit==911:check('view-nochain','requires effect Clock')\nelse:raise AssertionError(unit)\n",
+        "exitCode": 0,
+        "expectedExitCode": 0,
+        "outputSha256": "F31D399C0C0CD68BACBCF6D477EE5A5834E86A0E9B1DA082BEE2FFF60649C214"
+      }
+    ]
+  },
+  "signal": {
+    "id": "C2026-12-21-909",
+    "durable": true,
+    "machineDecidable": true,
+    "sourceEvidence": [
+      "scripts/contracts/fixtures/time/source.slg",
+      "scripts/contracts/evidence/C2026-12-21-909/baseline.json",
+      "scripts/contracts/evidence/C2026-12-21-909/baseline.output.txt"
+    ]
+  },
+  "decision": {
+    "structured": false,
+    "claimLevel": "signal-observed",
+    "reason": "After generic specialization the concrete Result reaches its call but the propagation node still has no success type. Bindings and method receivers after direct or named propagation remain untyped.",
+    "plannedAsset": {
+      "kind": "invariant",
+      "authorityPath": "selfhost/ir/typed/function_lowering.slg",
+      "nextGate": "Carry the specialized payload through direct and named propagation, through a dependent method and onward to the next call. Preserve rejection of incompatible error and result types."
+    }
+  },
+  "currentTaskComplete": false,
+  "forbiddenActions": []
+}

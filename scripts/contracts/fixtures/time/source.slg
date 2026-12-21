@@ -1,0 +1,39 @@
+import std.time as time
+
+read<C, R> source: C -> R uses Clock where C: time.ClockSource, C.Reading == R {
+    source -> time.ClockSource.now
+}
+
+printInjected<C> source: C -> Unit uses Console where C: time.ClockSource, C.Reading == time.UtcInstant {
+    source -> time.ClockSource.now -> asUnixMilliseconds -> println
+}
+
+run: -> Result<Unit, time.Error> uses Console, Clock {
+    time.UtcInstant { unixMillis: -7 } -> time.fixedClock -> printInjected
+    time.manualWallClock(19) => wall!
+    wall! -> printInjected
+    time.UtcInstant { unixMillis: 21 } => later
+    wall! -> set(later)
+    wall! -> printInjected
+    time.manualClock(37, 500)? => clock!
+    clock! -> read => first
+    clock! -> advance(time.milliseconds(12)?)?
+    clock! -> read => second
+    second -> durationSince(first)? -> asMilliseconds -> println
+    first -> sourceIdentity -> println
+
+    time.monotonicClock() -> read => system
+    system -> sourceIdentity -> println
+    time.wallClock() -> read => utc
+    (utc -> asUnixMilliseconds) > 0 -> println
+    time.offsetClock(0) -> read? => offset
+    (offset -> asUnixMilliseconds) > 0 -> println
+    Result<Unit, time.Error>.Ok
+}
+
+main {
+    run() -> when {
+        Ok(_) { }
+        Err(_) { "failed" -> println }
+    }
+}

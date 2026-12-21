@@ -1,0 +1,49 @@
+import std.net.quic as quic
+import std.net as net
+import std.net.socket as socket
+import std.time as time
+
+rejected error: socket.SocketError -> Bool => error.kind -> when {
+    InvalidArgument { true }
+    else { false }
+}
+
+run: -> Result<Bool, time.Error> uses Network, Clock {
+    time.milliseconds(0)? => zero
+    time.monotonicClock() -> deadlineAfter(zero)? => due
+    time.manualClock(19, 0)? -> deadlineAfter(zero)? => alien
+    quic.bind(quic.loopback(0)) -> when {
+        Err(_) { false }
+        Ok(endpoint) {
+            endpoint => owner!
+            owner! -> pollReadUntil(due) -> when {
+                Ok(value) { not value }
+                Err(_) { false }
+            } => empty
+            owner!.pendingPackets -> push(socket.Datagram {
+                source: net.loopback(71) -> unified
+                bytes: [67; ~]
+                truncated: false
+            })
+            owner! -> pollReadUntil(alien) -> when {
+                Ok(_) { false }
+                Err(error) { rejected(error) }
+            } => wrongClock
+            owner! -> pollReadUntil(due) -> when {
+                Ok(value) { value }
+                Err(_) { false }
+            } => queued
+            owner!.pendingPackets -> len => pending
+            owner! -> close
+            empty and wrongClock and queued and pending == 1
+        }
+    } => ok
+    Result<Bool, time.Error>.Ok(ok)
+}
+
+main {
+    run() -> when {
+        Ok(value) { "queued=$value" -> println }
+        Err(_) { "clock-error" -> println }
+    }
+}

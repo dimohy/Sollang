@@ -30,6 +30,13 @@ struct CalendarDate {
     day: Long
 }
 
+# A generic caller chooses the reading type explicitly. Each implementation
+# keeps its own effects and returns its native value without boxing.
+public trait ClockSource {
+    type Reading
+    now: self -> Reading
+}
+
 # The system monotonic source has no mutable state in user space. Querying it is
 # still an explicit Clock effect.
 public struct MonotonicClock {
@@ -297,12 +304,16 @@ impl MonotonicInstant {
     public sameSource: self, other: MonotonicInstant -> Bool => self.source == other.source
 }
 
-impl MonotonicClock {
+impl ClockSource for MonotonicClock {
+    type Reading = MonotonicInstant
+
     public now: self -> MonotonicInstant uses Clock => MonotonicInstant {
         ticksMillis: runtime.nowMillis()
         source: 0
     }
+}
 
+impl MonotonicClock {
     public deadlineAfter: self, duration: Duration -> Result<Deadline, Error> uses Clock {
         self -> now -> checkedAdd(duration)? => instant
         Result<Deadline, Error>.Ok(Deadline { instant: instant })
@@ -422,11 +433,15 @@ impl UtcInstant {
     }
 }
 
-impl WallClock {
+impl ClockSource for WallClock {
+    type Reading = UtcInstant
+
     public now: self -> UtcInstant uses Clock => UtcInstant {
         unixMillis: runtime.utcNowMillis()
     }
+}
 
+impl WallClock {
     public capabilities: self -> ClockCapabilities => ClockCapabilities {
         resolution: Duration { millis: 1 }
         suspendPolicy: model.SuspendPolicy.IncludesSystemSuspend
@@ -434,12 +449,16 @@ impl WallClock {
     }
 }
 
-impl ManualClock {
+impl ClockSource for ManualClock {
+    type Reading = MonotonicInstant
+
     public now: self -> MonotonicInstant => MonotonicInstant {
         ticksMillis: self.ticksMillis
         source: self.source
     }
+}
 
+impl ManualClock {
     public advance: mut self, duration: Duration -> Result<Unit, Error> {
         self.ticksMillis > 9_223_372_036_854_775_807 - duration.millis
             -> if {
@@ -456,9 +475,13 @@ impl ManualClock {
     }
 }
 
-impl ManualWallClock {
-    public now: self -> UtcInstant => UtcInstant { unixMillis: self.unixMillis }
+impl ClockSource for ManualWallClock {
+    type Reading = UtcInstant
 
+    public now: self -> UtcInstant => UtcInstant { unixMillis: self.unixMillis }
+}
+
+impl ManualWallClock {
     public set: mut self, instant: UtcInstant -> Unit {
         instant.unixMillis => self.unixMillis
     }
@@ -484,11 +507,15 @@ impl Deadline {
     }
 }
 
-impl FixedClock {
+impl ClockSource for FixedClock {
+    type Reading = UtcInstant
+
     public now: self -> UtcInstant => self.instant
 }
 
-impl OffsetClock {
+impl ClockSource for OffsetClock {
+    type Reading = Result<UtcInstant, Error>
+
     public now: self -> Result<UtcInstant, Error> uses Clock {
         runtime.utcNowMillis() => current
         self.offsetMillis > 0 and current > 9_223_372_036_854_775_807 - self.offsetMillis
