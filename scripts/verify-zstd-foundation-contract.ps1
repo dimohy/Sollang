@@ -40,6 +40,12 @@ foreach ($path in @($fixturePath, $expectedPath, $compressedLiteralFixturePath, 
     }
 }
 
+foreach ($item in @('dictionary-oracle.py', 'zstd-dictionary.slg', 'zstd-dictionary.stdout.txt')) {
+    $path = Join-Path $root "scripts/contracts/fixtures/compression/$item"
+    if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
+        throw "Zstandard dictionary fixture is missing: $path"
+    }
+}
 $sourcePath = Join-Path $root $contract.sources[0]
 $source = [System.IO.File]::ReadAllText($sourcePath)
 foreach ($required in @(
@@ -58,6 +64,11 @@ foreach ($required in @(
     "public codec: self, frame: FrameOptions",
     "public encoder: self, expectedInputBytes: Int",
     "public decoder: self",
+    "public decoderWithDictionary: self, input: [UInt8], expectedId: UInt32, maxDictionaryBytes: Int",
+    "decoder.fieldValue == 0 or decoder.fieldValue == UInt64(decoder.seed.id)",
+    "decoder.seed.prefix",
+    "decoder.huffmanTable -> replaceFrom(decoder.seed.literals)",
+    "decoder.seed.first => decoder.recentOffset1",
     "public compress: self, input: [UInt8]",
     "public decompress: self, input: [UInt8]",
     "public write: mut self, input: [UInt8], output: mut [UInt8; ~]",
@@ -150,6 +161,8 @@ foreach ($required in @(
     "literalLengthBase",
     "matchLengthBase",
     "copyMatch",
+    "produced < windowSize and offset - produced <= (dictionary -> len)",
+    "dictionary[(dictionary -> len) + source]",
     "public decode input:",
     "public resolve: mut self")) {
     if (-not $sequenceSource.Contains($required, [System.StringComparison]::Ordinal)) {

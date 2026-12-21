@@ -3299,13 +3299,24 @@ instance conveniences over the same public lifecycle. The deterministic writer
 emits an independent single-segment frame with raw blocks no larger than 128
 KiB. Encoder writes publish raw blocks directly to caller-owned output without
 retaining input, and consuming `finish` checks the declared content size before
-emitting the final block. The incremental decoder accepts raw and RLE blocks,
-bounded skippable frames, and concatenated independent frames one byte at a
-time. It does not retain encoded input and appends private decoded output to the
-caller only when consuming `finish` at a validated frame boundary. Invalid
-magic, header, block, size, truncation, and every limit fail explicitly.
-Entropy-compressed blocks, dictionaries, and content checksums are not yet
-implemented and return distinct unsupported errors rather than a fallback.
+emitting the final block. The incremental decoder accepts raw, RLE and
+compressed blocks, bounded skippable frames and concatenated data frames.
+It buffers at most one compressed block at a time. Huffman and FSE tables,
+recent offsets and frame history are local to a data frame. The decoder checks
+each optional content checksum and appends output only after consuming
+`finish` validates the entire stream, including the last frame boundary.
+
+`Codec.decoderWithDictionary(input, expectedId, maxDictionaryBytes)` requires
+a nonempty dictionary within a positive caller limit. Zero selects the exact
+input as a raw prefix. A nonzero ID selects a formatted dictionary and checks
+the magic, ID, entropy descriptions, three nonzero offsets within the content
+and the presence of content. Training is external and the encoder emits
+independent frames. The decoder owns the seed and restores it before each
+data frame, including frames without an ID. A nonzero wire ID must match the
+supplied ID. No dictionary is looked up implicitly. A prefix is available
+only until the frame reaches its window size. Matches may span the prefix,
+previous output of this frame and their own newly produced bytes. Rejected
+dictionary input or a mismatched frame cannot publish partial output.
 
 `std.archive.zip` provides bounded stored-method ZIP reading and writing without
 ambient file access. `Codec.writer(WriterLimits)` creates an affine `Writer`;
