@@ -3384,6 +3384,20 @@ cannot be finished. `Codec.zip64Writer` opts into a ZIP64 end record and locator
 writer retains its 65,535-entry ceiling. Both APIs use bounded Int capacities
 for actual buffers and archive size.
 
+`std.archive.zip.directory.Limits.open` takes ownership of the encoded buffer
+and indexes a single-disk ZIP archive. It accepts classic and ZIP64 directory
+records, independent ZIP64 member sizes and both forms of the data descriptor.
+The directory fixes the boundary of a stored payload even when the same bytes
+as a descriptor signature occur inside it. The index preserves directory order
+and rejects local ranges that overlap or leave gaps. The encoded archive, total
+decoded size, central directory, member count, work and per-member DEFLATE
+limits are explicit. The archive's work allowance covers the encoded length
+plus the sum of the declared decoded lengths. `count`, `entry`, `usesZip64` and
+`copyName` expose metadata. `extract(index, output!)` checks the selected
+payload and its CRC32 before appending any bytes. Names remain uninterpreted
+bytes and no filesystem operations occur. The original streaming decoder
+continues to accept one bounded entry with sizes in its local header.
+
 Brotli follows as a separate bounded codec/encoder/decoder contract over
 caller-owned buffers or portable `std.io` streams; neither format adds ambient
 file APIs or unbounded allocating globals.

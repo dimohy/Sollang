@@ -1,0 +1,186 @@
+import std.archive.zip as zip
+import std.archive.zip.directory as directory
+import std.archive.zip.stream as streams
+import std.archive.zip.error as errors
+
+limits: -> directory.Limits => directory.Limits {
+    archive: zip.Limits {
+        maxEncodedBytes: 2_048
+        maxDecodedBytes: 1_024
+        maxNameBytes: 32
+        maxExtraBytes: 128
+        maxCommentBytes: 32
+    }
+    deflate: zip.DeflateLimits {
+        maxCompressedBytes: 512
+        maxExpansionRatio: 64
+        maxWorkUnits: 2_048
+    }
+    maxEntries: 8
+    maxDirectoryBytes: 1_024
+    maxWorkUnits: 4_096
+}
+
+check ok: Bool -> Result<Unit, zip.Error> {
+    ok -> unless { Result<Unit, zip.Error>.Err(zip.Error { kind: errors.Kind.InvalidState, offset: 0 }) -> return }
+    Result<Unit, zip.Error>.Ok
+}
+
+makeWriter wide: Bool -> Result<zip.Writer, zip.Error> {
+    limits() => policy
+    policy.archive -> codec? => codec
+    zip.WriterLimits {
+        maxEncodedBytes: 1_024
+        maxEntryBytes: 64
+        maxEntries: 4
+        maxNameBytes: 16
+        maxExtraBytes: 32
+        maxCommentBytes: 12
+        maxDirectoryBytes: 256
+        maxWorkUnits: 2_048
+    } => options
+    wide -> if { codec -> zip64Writer(options) } else { codec -> writer(options) }
+}
+
+streamArchive wide: Bool -> Result<[UInt8; ~], zip.Error> {
+    limits() => policy
+    wide -> makeWriter? => writer!
+    [UInt8; ~] => bytes!
+    [UInt8; ~] => empty
+    writer! -> beginStream(['s'], empty, streams.Compression.Stored, policy.deflate, bytes!)? => local
+    writer! -> writeStream(['P', 'K', 7, 8, 'X'], bytes!)? => stored
+    writer! -> finishStream(bytes!)? => first
+    writer! -> beginStream(['d'], empty, streams.Compression.Deflated, policy.deflate, bytes!)? => other
+    writer! -> writeStream(['a', 'l', 'p', 'h', 'a'], bytes!)? => a
+    writer! -> writeStream(['b', 'e', 't', 'a'], bytes!)? => b
+    writer! -> finishStream(bytes!)? => last
+    writer! -> finish(['o', 'k'], bytes!)? => end
+    Result<[UInt8; ~], zip.Error>.Ok(bytes!)
+}
+
+verify wide: Bool -> Result<Unit, zip.Error> {
+    streamArchive(wide)? => encoded
+    limits() -> open(encoded)? => archive
+    (archive -> count) == 2 -> check?
+    wide -> if { archive -> usesZip64 } else { not (archive -> usesZip64) } => correctEnd
+    correctEnd -> check?
+    archive -> entry(1)? => second
+    wide -> if { second.usesZip64 } else { not second.usesZip64 } => correctEntry
+    (second.hasDescriptor and correctEntry and second.decodedBytes == 9) -> check?
+    [UInt8; ~] => output!
+    archive -> copyName(1, output!)? => name
+    archive -> extract(1, output!)? => decoded
+    archive -> extract(0, output!)? => first
+    (name == 1 and decoded == 9 and first == 5 and (output! -> len) == 15) -> check?
+    (output![0] == 'd' and output![1] == 'a' and output![9] == 'a' and output![14] == 'X') -> check?
+    Result<Unit, zip.Error>.Ok
+}
+
+# Python zipfile on a non-seekable stream, payload b"zip" * 28.
+# Classic omits the optional signature. The other uses force_zip64.
+pythonArchive wide: Bool -> [UInt8; ~] {
+    wide -> if {
+        [
+        UInt8(80), 75, 3, 4, 45, 0, 8, 0, 8, 0, 0, 0, 33, 0, 0, 0,
+        0, 0, 255, 255, 255, 255, 255, 255, 255, 255, 4, 0, 20, 0, 100, 101,
+        109, 111, 1, 0, 16, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 171, 202, 44, 168, 162, 54, 2, 0, 80, 75,
+        7, 8, 226, 215, 127, 209, 8, 0, 0, 0, 0, 0, 0, 0, 84, 0,
+        0, 0, 0, 0, 0, 0, 80, 75, 1, 2, 45, 0, 45, 0, 8, 0,
+        8, 0, 0, 0, 33, 0, 226, 215, 127, 209, 8, 0, 0, 0, 84, 0,
+        0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 1,
+        0, 0, 0, 0, 100, 101, 109, 111, 80, 75, 5, 6, 0, 0, 0, 0,
+        1, 0, 1, 0, 50, 0, 0, 0, 86, 0, 0, 0, 0, 0; ~
+        ]
+    } else {
+        [
+        UInt8(80), 75, 3, 4, 20, 0, 8, 0, 8, 0, 0, 0, 33, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 100, 101,
+        109, 111, 171, 202, 44, 168, 162, 54, 2, 0, 226, 215, 127, 209, 8, 0,
+        0, 0, 84, 0, 0, 0, 80, 75, 1, 2, 20, 0, 20, 0, 8, 0,
+        8, 0, 0, 0, 33, 0, 226, 215, 127, 209, 8, 0, 0, 0, 84, 0,
+        0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 1,
+        0, 0, 0, 0, 100, 101, 109, 111, 80, 75, 5, 6, 0, 0, 0, 0,
+        1, 0, 1, 0, 50, 0, 0, 0, 54, 0, 0, 0, 0, 0; ~
+        ]
+    }
+}
+
+foreign wide: Bool -> Result<Unit, zip.Error> {
+    pythonArchive(wide) => input
+    limits() -> open(input)? => archive
+    archive -> entry(0)? => item
+    item.hasDescriptor -> check?
+    wide -> if { archive -> usesZip64 } else { not (archive -> usesZip64) } => correct
+    correct -> check?
+    [UInt8; ~] => output!
+    archive -> extract(0, output!)? => count
+    count == 84 -> check?
+    0 => index!
+    index! < count -> while {
+        (output![index!] == 'z' and output![index! + 1] == 'i' and output![index! + 2] == 'p') -> check?
+        index! + 3 => index!
+    }
+    Result<Unit, zip.Error>.Ok
+}
+
+reject outcome: Result<directory.Archive, zip.Error> -> Result<Unit, zip.Error> => outcome -> when {
+    Ok(_) { false -> check }
+    Err(_) { true -> check }
+}
+
+damaged: -> Result<Unit, zip.Error> {
+    streamArchive(false)? => stored!
+    0 => stored![31]
+    limits() -> open(stored!)? => archive
+    [UInt8(99),; ~] => output!
+    archive -> extract(0, output!) -> when {
+        Ok(_) { false -> check? }
+        Err(failure) => failure.kind -> when {
+            ChecksumMismatch { true -> check? }
+            else { false -> check? }
+        }
+    }
+    ((output! -> len) == 1 and output![0] == 99) -> check?
+    streamArchive(false)? => descriptor!
+    6 => descriptor![44]
+    limits() -> open(descriptor!) -> reject?
+    streamArchive(true)? => locator!
+    255 => locator![(locator! -> len) - 29]
+    limits() -> open(locator!) -> reject?
+    streamArchive(true)? => oversized!
+    240 => oversized![42]
+    limits() -> open(oversized!) -> reject?
+    streamArchive(false)? => extra!
+    extra! -> push(1)
+    limits() -> open(extra!) -> reject?
+    limits() => restricted!
+    1 => restricted!.maxEntries
+    streamArchive(false)? => two
+    restricted! -> open(two) -> reject?
+    2 => restricted!.maxEntries
+    93 => restricted!.maxDirectoryBytes
+    streamArchive(false)? => full
+    restricted! -> open(full) -> reject?
+    94 => restricted!.maxDirectoryBytes
+    243 => restricted!.maxWorkUnits
+    streamArchive(false)? => work
+    restricted! -> open(work) -> reject?
+    Result<Unit, zip.Error>.Ok
+}
+
+run: -> Result<Unit, zip.Error> {
+    foreign(false)?
+    foreign(true)?
+    damaged()?
+    verify(false)?
+    verify(true)?
+    Result<Unit, zip.Error>.Ok
+}
+
+main {
+    run() -> when {
+        Ok(_) { "directory=true" -> println }
+        Err(failure) { "error=$(failure.offset)" -> println }
+    }
+}
