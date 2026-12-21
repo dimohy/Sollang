@@ -3398,6 +3398,25 @@ payload and its CRC32 before appending any bytes. Names remain uninterpreted
 bytes and no filesystem operations occur. The original streaming decoder
 continues to accept one bounded entry with sizes in its local header.
 
+`Writer.addEncrypted(name, input, compression, strength, password, limits, output!)`
+writes a stored or DEFLATE entry in the WinZip AES AE-2 format. The strength is
+`std.archive.zip.aes.Strength.Aes128`, `Aes192` or `Aes256`. The password is a
+nonempty byte string. Each call requires `Random` for a fresh salt. The writer
+owns the method 99 header and AES extra field (0x9901). Limits include the salt,
+password verifier and authentication code in the encoded size. The expansion
+ratio uses the compressed size without this overhead. Failure leaves the writer
+and the caller's output unchanged.
+
+`Entry.encrypted` distinguishes encrypted entries. `Archive.extractEncrypted`
+accepts AE-1 and AE-2 and checks the password verifier and the ten-byte
+authentication code over the ciphertext before decoding. A mismatch returns
+`AuthenticationFailed` without appending bytes. AE-1 also checks the plaintext
+CRC32. AE-2 requires a zero CRC field. The index checks local and central
+metadata for consistency. The authentication code does not cover entry names
+or directory metadata. Plain `extract` refuses encrypted entries. The low-level
+`Strength.seal` and `Strength.open` operate on the WinZip AES payload only.
+The password derivation parameters are specific to that format.
+
 Brotli follows as a separate bounded codec/encoder/decoder contract over
 caller-owned buffers or portable `std.io` streams; neither format adds ambient
 file APIs or unbounded allocating globals.
@@ -4172,10 +4191,10 @@ tag covers the zero-padded AAD, ciphertext and both little-endian lengths.
 complete tag without an early exit and returns `InvalidTag` before producing
 any plaintext.
 
-`std.crypto.aes128.prepare256(key: [UInt8; 32])` expands a FIPS-197 AES-256
-schedule of 240 bytes into the same `aes128.Key`; `encryptBlock` derives its
-round count from the schedule length, so `prepare` keys run 10 rounds and
-`prepare256` keys run 14. `std.crypto.aes128_gcm.prepare256` builds the
+`std.crypto.aes128.prepare192(key: [UInt8; 24])` and
+`std.crypto.aes128.prepare256(key: [UInt8; 32])` expand the 208-byte AES-192
+and 240-byte AES-256 schedules into the same `aes128.Key`. `encryptBlock`
+uses 10, 12 or 14 rounds according to the schedule length. `std.crypto.aes128_gcm.prepare256` builds the
 matching GCM `Key` for `TLS_AES_256_GCM_SHA384`; `seal` and `open` are shared
 with AES-128-GCM. For both key sizes, `open` compares all 16 tag bytes
 without an early exit. Any difference returns `InvalidTag` before decryption.

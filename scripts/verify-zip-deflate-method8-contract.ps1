@@ -14,6 +14,11 @@ $zipSourcePath = Join-Path $root 'stdlib/std/archive/zip.slg'
 $contractText = [IO.File]::ReadAllText($contractPath)
 if (-not ($contractText | Test-Json -SchemaFile $contractSchemaPath -ErrorAction Stop)) { throw 'ZIP DEFLATE contract schema rejected the authority' }
 $contract = $contractText | ConvertFrom-Json
+foreach ($file in @($contract.sources) + @($contract.extensions.PSObject.Properties.Value)) {
+    if (-not (Test-Path -LiteralPath (Join-Path $root $file) -PathType Leaf)) {
+        throw "ZIP DEFLATE dependency missing: $file"
+    }
+}
 if (@($contract.semanticNegatives).Count -ne 2 -or @($contract.resultNegativeControls).Count -ne 8) { throw 'ZIP DEFLATE contract denominator drift' }
 $fixtureText = [IO.File]::ReadAllText($fixturePath)
 if (-not $fixtureText.Contains("[UInt8('t'), 'h', 'e'", [StringComparison]::Ordinal)) {

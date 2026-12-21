@@ -1,6 +1,7 @@
 namespace std.archive.zip
 
 import std.archive.zip.error as errors
+import std.archive.zip.aes as aes
 import std.archive.zip.stream as streams
 import std.archive.zip.decoder_phase as phases
 import std.archive.zip.encoder_phase as encoder_phases
@@ -180,6 +181,7 @@ validateWriterExtra bytes: [UInt8] -> Result<Unit, Error> {
         Int(bytes -> readLe(index! + 2, 2)) => valueBytes
         valueBytes <= (bytes -> len) - index! - 4
             -> unless { errorUnit(errors.Kind.InvalidHeader, UIntSize(index!)) -> return }
+        identifier == 39_169 -> if { errorUnit(errors.Kind.UnsupportedEncryption, UIntSize(index!)) -> return }
         identifier == 1
             -> if { errorUnit(errors.Kind.UnsupportedZip64, UIntSize(index!)) -> return }
         index! + 4 + valueBytes => index!
@@ -849,7 +851,7 @@ errorPlan kind: errors.Kind, offset: UIntSize -> Result<DeflatePlan, Error> {
     Result<DeflatePlan, Error>.Err(Error { kind: kind, offset: offset })
 }
 
-planDeflated writer: Writer, name: [UInt8], extra: [UInt8], decodedBytes: Int, limits: DeflateLimits, scratchBytes: Int, descriptorBytes: Int -> Result<DeflatePlan, Error> {
+planDeflated writer: Writer, name: [UInt8], extra: [UInt8], decodedBytes: Int, limits: DeflateLimits, scratchBytes: Int, descriptorBytes: Int, encrypted: Bool -> Result<DeflatePlan, Error> {
     writer.phase -> requireWriterPhase(encoder_phases.Phase.Ready, UIntSize(writer.encodedBytes))?
     decodedBytes >= 0 and limits.maxCompressedBytes >= 0 and limits.maxExpansionRatio > 0 and limits.maxWorkUnits >= 0
         -> unless { errorPlan(errors.Kind.InvalidLimit, UIntSize(writer.encodedBytes)) -> return }
@@ -861,7 +863,7 @@ planDeflated writer: Writer, name: [UInt8], extra: [UInt8], decodedBytes: Int, l
         -> unless { errorPlan(errors.Kind.NameLimitExceeded, UIntSize(writer.encodedBytes)) -> return }
     (extra -> len) <= writer.limits.maxExtraBytes and (extra -> len) <= 65_535
         -> unless { errorPlan(errors.Kind.ExtraLimitExceeded, UIntSize(writer.encodedBytes)) -> return }
-    extra -> validateWriterExtra?
+    not encrypted -> if { extra -> validateWriterExtra? }
     decodedBytes <= limits.maxWorkUnits
         -> unless { errorPlan(errors.Kind.WorkLimitExceeded, UIntSize(writer.encodedBytes)) -> return }
     scratchBytes == 0
@@ -918,12 +920,22 @@ planDeflated writer: Writer, name: [UInt8], extra: [UInt8], decodedBytes: Int, l
     Result<DeflatePlan, Error>.Ok(DeflatePlan { budget: compressionBudget!, workBudget: workBudget, limitKind: compressionLimitKind! })
 }
 
-publishDeflated writer: mut Writer, plan: DeflatePlan, name: [UInt8], extra: [UInt8], decodedBytes: Int, value: UInt32, compressed: [UInt8], ratio: Int, output: mut [UInt8; ~] -> Result<Int, Error> {
+sealEntry strength: aes.Strength, password: [UInt8], input: [UInt8], output: mut [UInt8; ~] -> Result<Unit, Error> uses Random {
+    strength -> seal(password, input, output) -> when {
+        Err(failure) => failure -> when {
+            RandomUnavailable { errorUnit(errors.Kind.RandomUnavailable, 0) }
+            else { errorUnit(errors.Kind.InvalidState, 0) }
+        }
+        Ok(_) { Result<Unit, Error>.Ok }
+    }
+}
+
+publishEntry writer: mut Writer, plan: DeflatePlan, name: [UInt8], extra: [UInt8], decodedBytes: Int, value: UInt32, compressed: [UInt8], ratio: Int, overhead: Int, output: mut [UInt8; ~] -> Result<Int, Error> {
     compressed -> len => encoded
     encoded > 0 -> unless { errorInt(errors.Kind.InvalidDeflate, UIntSize(writer.encodedBytes)) -> return }
     encoded <= plan.budget -> unless { errorInt(plan.limitKind, UIntSize(writer.encodedBytes)) -> return }
     decodedBytes > 0 -> if {
-        (decodedBytes - 1) / encoded + 1 <= ratio
+        encoded > overhead and (decodedBytes - 1) / (encoded - overhead) + 1 <= ratio
             -> unless { errorInt(errors.Kind.ExpansionRatioExceeded, UIntSize(writer.encodedBytes)) -> return }
     }
     30 + (name -> len) + (extra -> len) => localBytes
@@ -931,9 +943,16 @@ publishDeflated writer: mut Writer, plan: DeflatePlan, name: [UInt8], extra: [UI
     (output -> len) <= 2_147_483_647 - localBytes - encoded
         -> unless { errorInt(errors.Kind.OutputLimitExceeded, UIntSize(writer.encodedBytes)) -> return }
     output -> reserve((output -> len) + localBytes + encoded)
-    output -> appendLocalHeader(name, extra, 8, encoded, decodedBytes, value)
+    overhead > 0 -> if { 99 } else { 8 } => method
+    output -> len => local
+    writer.directory -> len => central
+    output -> appendLocalHeader(name, extra, method, encoded, decodedBytes, value)
     output -> appendBytes(compressed)
-    writer.directory -> appendCentralHeader(name, extra, 8, encoded, decodedBytes, value, writer.encodedBytes)
+    writer.directory -> appendCentralHeader(name, extra, method, encoded, decodedBytes, value, writer.encodedBytes)
+    overhead > 0 -> if {
+        output -> patchLe32(local + 4, 65_587)
+        writer.directory -> patchLe32(central + 6, 65_587)
+    }
     writer.encodedBytes + localBytes + encoded => writer.encodedBytes
     writer.workUnits + localBytes + encoded + decodedBytes + directoryBytes => writer.workUnits
     writer.entryCount + 1 => writer.entryCount
@@ -964,7 +983,7 @@ impl DeflatedEntry {
         self.accepted == self.declaredBytes
             -> unless { errorInt(errors.Kind.SizeMismatch, UIntSize(self.accepted)) -> return }
         # The destination may have accepted other entries while this one was open.
-        planDeflated(writer, self.name, self.extra, self.accepted, self.limits, 0, 0)? => plan
+        planDeflated(writer, self.name, self.extra, self.accepted, self.limits, 0, 0, false)? => plan
         self => entry!
         entry!.encoder => encoder
         encoder -> finish(entry!.compressed) -> when {
@@ -974,7 +993,7 @@ impl DeflatedEntry {
             }
             Ok(_) {
                 entry!.checksum -> checksum => value
-                publishDeflated(writer, plan, entry!.name, entry!.extra, entry!.accepted, value, entry!.compressed, entry!.limits.maxExpansionRatio, output) -> return
+                publishEntry(writer, plan, entry!.name, entry!.extra, entry!.accepted, value, entry!.compressed, entry!.limits.maxExpansionRatio, 0, output) -> return
             }
         }
         errorInt(errors.Kind.InvalidDeflate, UIntSize(entry!.accepted))
@@ -1048,7 +1067,7 @@ impl Writer {
         extension <= self.limits.maxExtraBytes and (extra -> len) <= self.limits.maxExtraBytes - extension
             and (extra -> len) <= 65_535 - extension
             -> unless { errorInt(errors.Kind.ExtraLimitExceeded, UIntSize(self.encodedBytes)) -> return }
-        planDeflated(self, name, extra, 0, limits, 0, (self -> descriptorBytes) + extension * 2)? => plan
+        planDeflated(self, name, extra, 0, limits, 0, (self -> descriptorBytes) + extension * 2, false)? => plan
         46 + (name -> len) + (extra -> len) + extension => centralBytes
         centralBytes <= self.limits.maxDirectoryBytes - (self.directory -> len)
             -> unless { errorInt(errors.Kind.DirectoryLimitExceeded, UIntSize(self.encodedBytes)) -> return }
@@ -1231,7 +1250,7 @@ impl Writer {
     }
 
     public beginDeflated: self, name: [UInt8], extra: [UInt8], declaredBytes: Int, limits: DeflateLimits -> Result<DeflatedEntry, Error> {
-        planDeflated(self, name, extra, declaredBytes, limits, 0, 0)? => plan
+        planDeflated(self, name, extra, declaredBytes, limits, 0, 0, false)? => plan
         plan.budget >= 2 -> unless {
             Result<DeflatedEntry, Error>.Err(Error { kind: plan.limitKind, offset: UIntSize(self.encodedBytes) }) -> return
         }
@@ -1258,8 +1277,46 @@ impl Writer {
         Result<DeflatedEntry, Error>.Err(Error { kind: errors.Kind.InvalidDeflate, offset: UIntSize(self.encodedBytes) })
     }
 
+    # AE-2 uses a freshly generated salt. The authentication code replaces the
+    # CRC for encrypted entries and covers the ciphertext before any extraction.
+    public addEncrypted: mut self, name: [UInt8], input: [UInt8], compression: streams.Compression, strength: aes.Strength, password: [UInt8], limits: DeflateLimits, output: mut [UInt8; ~] -> Result<Int, Error> uses Random {
+        (password -> len) > 0 -> unless { errorInt(errors.Kind.InvalidState, UIntSize(self.encodedBytes)) -> return }
+        compression -> when {
+            Stored { 0 }
+            Deflated { 8 }
+        } => method
+        [UInt8(1), 153, 7, 0, 2, 0, 'A', 'E', UInt8(strength -> code), UInt8(method), 0] => extra
+        planDeflated(self, name, extra, input -> len, limits, 0, 0, true)? => plan
+        strength -> overhead => overhead
+        overhead <= plan.budget -> unless { errorInt(plan.limitKind, UIntSize(self.encodedBytes)) -> return }
+        plan.budget - overhead => available
+        [UInt8; ~] => sealed!
+        method == 0 -> if {
+            (input -> len) <= available -> unless { errorInt(plan.limitKind, UIntSize(self.encodedBytes)) -> return }
+            sealEntry(strength, password, input, sealed!)?
+        } else {
+            [UInt8; ~] => compressed!
+            gzip.Limits { maxOutputBytes: available, maxExpansionRatio: limits.maxExpansionRatio } -> codec -> when {
+                Err(_) { errorInt(errors.Kind.InvalidLimit, UIntSize(self.encodedBytes)) -> return }
+                Ok(codec) {
+                    codec -> compressDeflateFixedInto(input, compressed!) -> when {
+                        Err(_) { errorInt(plan.limitKind, UIntSize(self.encodedBytes)) -> return }
+                        Ok(size) {
+                            (input -> len) > 0 -> if {
+                                size > 0 and ((input -> len) - 1) / size + 1 <= limits.maxExpansionRatio
+                                    -> unless { errorInt(errors.Kind.ExpansionRatioExceeded, UIntSize(self.encodedBytes)) -> return }
+                            }
+                        }
+                    }
+                }
+            }
+            sealEntry(strength, password, compressed!, sealed!)?
+        }
+        publishEntry(self, plan, name, extra, input -> len, 0, sealed!, limits.maxExpansionRatio, overhead, output)
+    }
+
     public addDeflated: mut self, name: [UInt8], extra: [UInt8], input: [UInt8], limits: DeflateLimits, scratch: mut [UInt8; ~], output: mut [UInt8; ~] -> Result<Int, Error> {
-        planDeflated(self, name, extra, input -> len, limits, scratch -> len, 0)? => plan
+        planDeflated(self, name, extra, input -> len, limits, scratch -> len, 0, false)? => plan
         gzip.Limits { maxOutputBytes: plan.budget, maxExpansionRatio: limits.maxExpansionRatio } -> codec -> when {
             Err(_) { errorInt(errors.Kind.InvalidLimit, UIntSize(self.encodedBytes)) -> return }
             Ok(codec) {
@@ -1273,7 +1330,7 @@ impl Writer {
                     Ok(_) {
                         crc32.Polynomial.Ieee -> hasher => checksum!
                         checksum! -> write(input)
-                        publishDeflated(self, plan, name, extra, input -> len, checksum! -> checksum, scratch, limits.maxExpansionRatio, output) -> return
+                        publishEntry(self, plan, name, extra, input -> len, checksum! -> checksum, scratch, limits.maxExpansionRatio, 0, output) -> return
                     }
                 }
             }

@@ -2,6 +2,7 @@ namespace std.archive.zip.directory
 
 import std.algorithm as algorithm
 import std.archive.zip as zip
+import std.archive.zip.aes as aes
 import std.archive.zip.error as errors
 import std.archive.zip.stream as streams
 import std.compress.gzip as gzip
@@ -23,6 +24,7 @@ public struct Entry {
     public encodedBytes: Int
     public decodedBytes: Int
     public checksum: UInt32
+    public encrypted: Bool
     public hasDescriptor: Bool
     public usesZip64: Bool
 }
@@ -35,6 +37,8 @@ public struct Archive {
 }
 
 struct Member {
+    aesVersion: Int
+    strength: Int
     entry: Entry
     name: Int
     payload: Int
@@ -51,6 +55,9 @@ struct Directory {
 }
 
 struct Sizes {
+    aesVersion: Int
+    strength: Int
+    method: Int
     decoded: UInt64
     encoded: UInt64
     local: UInt64
@@ -165,6 +172,15 @@ resolveSizes bytes: [UInt8], start: Int, length: Int, sizes: Sizes, localHeader:
         pos! + 4 => pos!
         size <= end - pos! -> unless { Result<Sizes, zip.Error>.Err(invalid(pos! - 4)) -> return }
         pos! + size => next
+        kind == 39_169 -> if {
+            size == 7 and result!.aesVersion == 0 and bytes[pos! + 2] == 'A' and bytes[pos! + 3] == 'E'
+                -> unless { Result<Sizes, zip.Error>.Err(invalid(pos! - 4)) -> return }
+            Int(bytes -> le(pos!, 2)) => result!.aesVersion
+            Int(bytes[pos! + 4]) => result!.strength
+            Int(bytes -> le(pos! + 5, 2)) => result!.method
+            (result!.aesVersion == 1 or result!.aesVersion == 2) and result!.strength >= 1 and result!.strength <= 3
+                -> unless { Result<Sizes, zip.Error>.Err(failure(errors.Kind.UnsupportedEncryption, pos!)) -> return }
+        }
         kind == 1 -> if {
             not result!.wide -> unless { Result<Sizes, zip.Error>.Err(invalid(pos! - 4)) -> return }
             true => result!.wide
@@ -222,8 +238,11 @@ checkSizes sizes: Sizes, method: Int, limits: Limits, offset: Int -> Result<Unit
     sizes.disk == 0 -> unless { Result<Unit, zip.Error>.Err(invalid(offset)) -> return }
     sizes.decoded <= UInt64(limits.archive.maxDecodedBytes)
         -> unless { Result<Unit, zip.Error>.Err(failure(errors.Kind.OutputLimitExceeded, offset)) -> return }
+    sizes.aesVersion == 0 -> if { 0 } else { sizes.strength * 4 + 16 } => overhead
+    sizes.encoded >= UInt64(overhead) -> unless { Result<Unit, zip.Error>.Err(invalid(offset)) -> return }
+    sizes.encoded - UInt64(overhead) => compressed
     method == 0 -> if {
-        sizes.decoded == sizes.encoded -> unless { Result<Unit, zip.Error>.Err(failure(errors.Kind.SizeMismatch, offset)) -> return }
+        sizes.decoded == compressed -> unless { Result<Unit, zip.Error>.Err(failure(errors.Kind.SizeMismatch, offset)) -> return }
     } else {
         sizes.encoded <= UInt64(limits.deflate.maxCompressedBytes)
             -> unless { Result<Unit, zip.Error>.Err(failure(errors.Kind.InputLimitExceeded, offset)) -> return }
@@ -231,7 +250,7 @@ checkSizes sizes: Sizes, method: Int, limits: Limits, offset: Int -> Result<Unit
             and sizes.decoded <= UInt64(limits.deflate.maxWorkUnits) - sizes.encoded
             -> unless { Result<Unit, zip.Error>.Err(failure(errors.Kind.WorkLimitExceeded, offset)) -> return }
         sizes.decoded > 0 -> if {
-            sizes.encoded > 0 and (sizes.decoded - 1) / sizes.encoded + 1 <= UInt64(limits.deflate.maxExpansionRatio)
+            compressed > 0 and (sizes.decoded - 1) / compressed + 1 <= UInt64(limits.deflate.maxExpansionRatio)
                 -> unless { Result<Unit, zip.Error>.Err(failure(errors.Kind.ExpansionRatioExceeded, offset)) -> return }
         }
     }
@@ -242,13 +261,12 @@ readMember bytes: [UInt8], offset: Int, directory: Directory, limits: Limits, av
     directory.end - offset >= 46 and (bytes -> le(offset, 4)) == 33_639_248
         -> unless { Result<Member, zip.Error>.Err(invalid(offset)) -> return }
     Int(bytes -> le(offset + 8, 2)) => flags
-    flags % 2 == 1 -> if { Result<Member, zip.Error>.Err(failure(errors.Kind.UnsupportedEncryption, offset + 8)) -> return }
-    Int(bytes -> le(offset + 10, 2)) => method
-    method == 0 or method == 8
-        -> unless { Result<Member, zip.Error>.Err(failure(errors.Kind.UnsupportedMethod, offset + 10)) -> return }
+    Int(bytes -> le(offset + 10, 2)) => wireMethod
+    flags % 2 == 1 => encrypted
+    (encrypted and wireMethod != 99) or (not encrypted and wireMethod == 99)
+        -> if { Result<Member, zip.Error>.Err(failure(errors.Kind.UnsupportedEncryption, offset + 8)) -> return }
     flags / 16 == 0 or flags / 16 == 128
         -> unless { Result<Member, zip.Error>.Err(invalid(offset + 8)) -> return }
-    method == 0 and flags % 8 != 0 -> if { Result<Member, zip.Error>.Err(invalid(offset + 8)) -> return }
     flags / 8 % 2 == 1 => described
     UInt32(bytes -> le(offset + 16, 4)) => checksum
     Int(bytes -> le(offset + 28, 2)) => nameBytes
@@ -264,6 +282,9 @@ readMember bytes: [UInt8], offset: Int, directory: Directory, limits: Limits, av
         -> unless { Result<Member, zip.Error>.Err(invalid(offset + 28)) -> return }
     offset + 46 => name
     Sizes {
+        aesVersion: 0
+        strength: 0
+        method: 0
         encoded: bytes -> le(offset + 20, 4)
         decoded: bytes -> le(offset + 24, 4)
         local: bytes -> le(offset + 42, 4)
@@ -271,12 +292,19 @@ readMember bytes: [UInt8], offset: Int, directory: Directory, limits: Limits, av
         wide: false
     } => central
     resolveSizes(bytes, name + nameBytes, extraBytes, central, false)? => sizes
+    (encrypted and sizes.aesVersion == 0) or (not encrypted and sizes.aesVersion != 0)
+        or (sizes.aesVersion == 2 and checksum != 0)
+        -> if { Result<Member, zip.Error>.Err(invalid(offset + 8)) -> return }
+    encrypted -> if { sizes.method } else { wireMethod } => method
+    method == 0 or method == 8
+        -> unless { Result<Member, zip.Error>.Err(failure(errors.Kind.UnsupportedMethod, offset + 10)) -> return }
+    method == 0 and flags % 8 > 1 -> if { Result<Member, zip.Error>.Err(invalid(offset + 8)) -> return }
     sizes -> checkSizes(method, limits, offset)?
     directory.start >= 30 and sizes.local <= UInt64(directory.start - 30)
         -> unless { Result<Member, zip.Error>.Err(invalid(offset + 42)) -> return }
     Int(sizes.local) => local
     (bytes -> le(local, 4)) == 67_324_752 and (bytes -> le(local + 6, 2)) == UInt64(flags)
-        and (bytes -> le(local + 8, 2)) == UInt64(method)
+        and (bytes -> le(local + 8, 2)) == UInt64(wireMethod)
         and (bytes -> le(local + 10, 4)) == (bytes -> le(offset + 12, 4))
         and (bytes -> le(local + 26, 2)) == UInt64(nameBytes)
         -> unless { Result<Member, zip.Error>.Err(invalid(local)) -> return }
@@ -292,6 +320,9 @@ readMember bytes: [UInt8], offset: Int, directory: Directory, limits: Limits, av
         i! + 1 => i!
     }
     Sizes {
+        aesVersion: 0
+        strength: 0
+        method: 0
         encoded: bytes -> le(local + 18, 4)
         decoded: bytes -> le(local + 22, 4)
         local: 0
@@ -299,6 +330,8 @@ readMember bytes: [UInt8], offset: Int, directory: Directory, limits: Limits, av
         wide: false
     } => fields
     resolveSizes(bytes, local + 30 + nameBytes, localExtra, fields, true)? => declared
+    declared.aesVersion == sizes.aesVersion and declared.strength == sizes.strength and declared.method == sizes.method
+        -> unless { Result<Member, zip.Error>.Err(invalid(local + 30 + nameBytes)) -> return }
     (not declared.wide or (bytes -> le(local + 4, 2)) >= 45)
         and (not sizes.wide or (bytes -> le(offset + 6, 2)) >= 45)
         -> unless { Result<Member, zip.Error>.Err(invalid(local + 4)) -> return }
@@ -317,7 +350,10 @@ readMember bytes: [UInt8], offset: Int, directory: Directory, limits: Limits, av
     }
     method == 8 -> if { streams.Compression.Deflated } else { streams.Compression.Stored } => compression
     Result<Member, zip.Error>.Ok(Member {
+        aesVersion: sizes.aesVersion
+        strength: sizes.strength
         entry: Entry {
+            encrypted: encrypted
             compression: compression
             nameBytes: nameBytes
             encodedBytes: Int(sizes.encoded)
@@ -388,31 +424,31 @@ impl Limits {
     }
 }
 
-inflate bytes: [UInt8], member: Member, ratio: Int, output: mut [UInt8; ~] -> Result<Unit, zip.Error> {
-    gzip.Limits { maxOutputBytes: member.entry.decodedBytes, maxExpansionRatio: ratio } -> codec -> when {
-        Err(_) { Result<Unit, zip.Error>.Err(failure(errors.Kind.InvalidLimit, member.payload)) -> return }
+inflate bytes: [UInt8], start: Int, encoded: Int, decoded: Int, ratio: Int, output: mut [UInt8; ~] -> Result<Unit, zip.Error> {
+    gzip.Limits { maxOutputBytes: decoded, maxExpansionRatio: ratio } -> codec -> when {
+        Err(_) { Result<Unit, zip.Error>.Err(failure(errors.Kind.InvalidLimit, start)) -> return }
         Ok(codec) {
-            codec -> rawDeflateDecoder(member.entry.encodedBytes) -> when {
-                Err(_) { Result<Unit, zip.Error>.Err(failure(errors.Kind.InvalidDeflate, member.payload)) -> return }
+            codec -> rawDeflateDecoder(encoded) -> when {
+                Err(_) { Result<Unit, zip.Error>.Err(failure(errors.Kind.InvalidDeflate, start)) -> return }
                 Ok(raw) {
                     raw => decoder!
                     0 => index!
-                    index! < member.entry.encodedBytes -> while {
-                        decoder! -> write([bytes[member.payload + index!]]) -> when {
-                            Err(_) { Result<Unit, zip.Error>.Err(failure(errors.Kind.InvalidDeflate, member.payload + index!)) -> return }
+                    index! < encoded -> while {
+                        decoder! -> write([bytes[start + index!]]) -> when {
+                            Err(_) { Result<Unit, zip.Error>.Err(failure(errors.Kind.InvalidDeflate, start + index!)) -> return }
                             Ok(_) {}
                         }
                         index! + 1 => index!
                     }
-                    decoder! -> finish(member.entry.decodedBytes, output) -> when {
-                        Err(_) { Result<Unit, zip.Error>.Err(failure(errors.Kind.InvalidDeflate, member.payload)) -> return }
+                    decoder! -> finish(decoded, output) -> when {
+                        Err(_) { Result<Unit, zip.Error>.Err(failure(errors.Kind.InvalidDeflate, start)) -> return }
                         Ok(_) { Result<Unit, zip.Error>.Ok -> return }
                     }
                 }
             }
         }
     }
-    Result<Unit, zip.Error>.Err(failure(errors.Kind.InvalidDeflate, member.payload))
+    Result<Unit, zip.Error>.Err(failure(errors.Kind.InvalidDeflate, start))
 }
 
 appendRange bytes: [UInt8], start: Int, count: Int, output: mut [UInt8; ~] -> Unit {
@@ -422,6 +458,28 @@ appendRange bytes: [UInt8], start: Int, count: Int, output: mut [UInt8; ~] -> Un
         output -> push(bytes[start + index!])
         index! + 1 => index!
     }
+}
+
+deliver bytes: [UInt8], start: Int, encoded: Int, member: Member, ratio: Int, output: mut [UInt8; ~] -> Result<Int, zip.Error> {
+    member.entry => item
+    (output -> len) <= 2_147_483_647 - item.decodedBytes
+        -> unless { Result<Int, zip.Error>.Err(failure(errors.Kind.OutputLimitExceeded, member.payload)) -> return }
+    [UInt8; ~] => data!
+    item.compression -> when {
+        Stored {
+            encoded == item.decodedBytes -> unless { Result<Int, zip.Error>.Err(invalid(member.payload)) -> return }
+            bytes -> appendRange(start, encoded, data!)
+        }
+        Deflated { bytes -> inflate(start, encoded, item.decodedBytes, ratio, data!)? }
+    }
+    member.aesVersion != 2 -> if {
+        crc32.Polynomial.Ieee -> hasher => check!
+        check! -> write(data!)
+        (check! -> checksum) == item.checksum
+            -> unless { Result<Int, zip.Error>.Err(failure(errors.Kind.ChecksumMismatch, member.payload)) -> return }
+    }
+    data! -> appendRange(0, item.decodedBytes, output)
+    Result<Int, zip.Error>.Ok(item.decodedBytes)
 }
 
 impl Archive {
@@ -446,18 +504,25 @@ impl Archive {
     public extract: self, index: Int, output: mut [UInt8; ~] -> Result<Int, zip.Error> {
         self -> entry(index)? => item
         self.members[index] => member
-        (output -> len) <= 2_147_483_647 - item.decodedBytes
-            -> unless { Result<Int, zip.Error>.Err(failure(errors.Kind.OutputLimitExceeded, member.payload)) -> return }
-        [UInt8; ~] => data!
-        item.compression -> when {
-            Stored { self.bytes -> appendRange(member.payload, item.decodedBytes, data!) }
-            Deflated { self.bytes -> inflate(member, self.ratio, data!)? }
+        item.encrypted -> if { Result<Int, zip.Error>.Err(failure(errors.Kind.UnsupportedEncryption, member.payload)) -> return }
+        deliver(self.bytes, member.payload, item.encodedBytes, member, self.ratio, output)
+    }
+
+    public extractEncrypted: self, index: Int, password: [UInt8], output: mut [UInt8; ~] -> Result<Int, zip.Error> {
+        self -> entry(index)? => item
+        self.members[index] => member
+        item.encrypted -> unless { Result<Int, zip.Error>.Err(invalid(member.payload)) -> return }
+        member.strength -> when {
+            == 1 { aes.Strength.Aes128 }
+            == 2 { aes.Strength.Aes192 }
+            == 3 { aes.Strength.Aes256 }
+            else { Result<Int, zip.Error>.Err(failure(errors.Kind.UnsupportedEncryption, member.payload)) -> return }
+        } => strength
+        [UInt8; ~] => plain!
+        strength -> open(password, self.bytes, member.payload, item.encodedBytes, plain!) -> when {
+            Err(_) { Result<Int, zip.Error>.Err(failure(errors.Kind.AuthenticationFailed, member.payload)) -> return }
+            Ok(count) { deliver(plain!, 0, count, member, self.ratio, output) -> return }
         }
-        crc32.Polynomial.Ieee -> hasher => check!
-        check! -> write(data!)
-        (check! -> checksum) == item.checksum
-            -> unless { Result<Int, zip.Error>.Err(failure(errors.Kind.ChecksumMismatch, member.payload)) -> return }
-        data! -> appendRange(0, item.decodedBytes, output)
-        Result<Int, zip.Error>.Ok(item.decodedBytes)
+        Result<Int, zip.Error>.Err(invalid(member.payload))
     }
 }
