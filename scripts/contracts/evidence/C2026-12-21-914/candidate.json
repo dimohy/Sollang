@@ -1,0 +1,11 @@
+{
+  "schemaVersion": 1,
+  "defectId": "C2026-12-21-914",
+  "phase": "candidate",
+  "inputFingerprint": "2DEE2CA1C35592E0FE4556ACF0CD7AC86ECF2DF906AB7F769ABD638E3EEDE51F",
+  "command": "python -B -c from pathlib import Path\nimport json,hashlib\ndigest=lambda p:hashlib.sha256(Path(p).read_bytes()).hexdigest().upper()\nread=lambda p:json.loads(Path(p).read_bytes())\ns=Path('scripts/probes/nested-owned-call-boundaries/match-subject.slg')\nd=Path('artifacts/scratch')\nprint(914,s.as_posix(),digest(s))\npair=d/'f1887-pair/result.json'\nb=read(pair)\nassert b['compilerSha256']==digest(pair.parent/'compiler.exe') and b['status']=='passed' and b['inputsStable'] and b['processesStopped']\nprint(digest(pair),b['compilerSha256'])\nfor platform in ('windows','linux'):\n out=[]\n for name,side in [('f1885-parameter','m'),('f1888-parameter','n')]:\n  p=d/name/(side+'-'+platform)/'result.json'\n  a=read(p)\n  assert a['completed']==a['total']==6 and a['status']=='passed' and a['inputsStable'] and a['processesStopped'] and a['inputHashes'][str(s.resolve())]==digest(s)\n  assert all(c['passed'] and (c['assemblyExit']==c['closureExit']==c['runExit']==0 and not c['buildStderr'] if c['positive'] else c['rejectedBeforeLlvm'] and c['buildExit']==1 and not c['unexpectedLlvmOutputs']) for c in a['cases'])\n  out.append([(c['id'],c['stdout'],c['buildExit'],c['buildStderr'])for c in a['cases']])\n  print(p.as_posix(),digest(p))\n assert out[0]==out[1] and out[0][0][1]=='7\\n8\\n'\n print(platform,'aligned 12')\n",
+  "exitCode": 0,
+  "expectedExitCode": 0,
+  "outputPath": "scripts/contracts/evidence/C2026-12-21-914/candidate.output.txt",
+  "outputSha256": "4BA1E7E0FA02CBEE599ACEF333A3B0BC6C5756A455783C90A5A72A87E1A2E819"
+}
