@@ -172,7 +172,7 @@ try{
             $artifact=Join-Path $output "1754-$optimization.exe";$compile=Invoke-Compiler "1754-$optimization-compile" @('build',$fixturePath,'-o',$artifact,'--target','windows-x64','--llvm',$llvmRoot,"-$optimization",'--keep-temps')
             Require-Success $compile "MANAGED_${optimization}_COMPILE_FAILED" -RejectDiagnostics;$compileText=[Text.Encoding]::UTF8.GetString($compile.Capture.StdoutBytes)
             $check.warningCount=[regex]::Matches($compileText,'(?im)(?:^|\r?\n)\s*warning\b').Count;$check.noteCount=[regex]::Matches($compileText,'(?im)(?:^|\r?\n)\s*note\b').Count
-            $stem=[IO.Path]::GetFileNameWithoutExtension($artifact);$llvm=Join-Path $output "$stem.slg-tmp/$stem.ll";if(-not(Test-Path -LiteralPath $llvm -PathType Leaf)){$currentFailureId="MANAGED_${optimization}_LLVM_MISSING";throw "$optimization LLVM missing"}
+            $stem=[IO.Path]::GetFileNameWithoutExtension($artifact);$llvm="$artifact.ll";if(-not(Test-Path -LiteralPath $llvm -PathType Leaf)){$currentFailureId="MANAGED_${optimization}_LLVM_MISSING";throw "$optimization LLVM missing"}
             $closure=Invoke-Captured "1754-$optimization-V004" $pwshPath @('-NoProfile','-File',$closureVerifier,'-LlvmPath',$llvm);Require-Success $closure "MANAGED_${optimization}_V004_FAILED" -RejectDiagnostics
             $bitcode=Join-Path $output "$stem.bc";$assembly=Invoke-Captured "1754-$optimization-llvm-as" $llvmAs @($llvm,'-o',$bitcode);Require-Success $assembly "MANAGED_${optimization}_LLVM_AS_FAILED" -RejectDiagnostics
             $native=Invoke-Captured "1754-$optimization-native" $artifact @();Require-Success $native "MANAGED_${optimization}_NATIVE_FAILED"

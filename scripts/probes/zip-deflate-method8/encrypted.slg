@@ -1,0 +1,88 @@
+import std.archive.zip as zip
+import std.archive.zip.directory as directory
+import std.archive.zip.error as errors
+
+legacy: -> [UInt8; ~] => [80, 75, 3, 4, 51, 0, 1, 0, 99, 0, 0, 0, 33, 0, 226, 215, 127, 209, 104, 0, 0, 0, 84, 0, 0, 0, 1, 0, 11, 0, 120, 1, 153, 7, 0, 1, 0, 65, 69, 1, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 249, 159, 216, 30, 108, 195, 158, 242, 92, 255, 96, 169, 200, 46, 52, 157, 33, 108, 53, 183, 126, 199, 192, 77, 43, 146, 34, 255, 101, 3, 191, 97, 162, 118, 44, 68, 130, 16, 35, 87, 116, 220, 80, 191, 128, 54, 88, 230, 208, 228, 148, 143, 92, 101, 117, 117, 240, 100, 138, 122, 91, 121, 68, 220, 225, 226, 179, 34, 57, 146, 197, 67, 170, 23, 133, 32, 166, 7, 86, 192, 253, 8, 108, 8, 158, 18, 96, 25, 160, 2, 154, 93, 63, 87, 92, 195, 80, 75, 1, 2, 51, 0, 51, 0, 1, 0, 99, 0, 0, 0, 33, 0, 226, 215, 127, 209, 104, 0, 0, 0, 84, 0, 0, 0, 1, 0, 11, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 120, 1, 153, 7, 0, 1, 0, 65, 69, 1, 0, 0, 80, 75, 5, 6, 0, 0, 0, 0, 1, 0, 1, 0, 58, 0, 0, 0, 146, 0, 0, 0, 0, 0; ~]
+
+current: -> [UInt8; ~] => [80, 75, 3, 4, 51, 0, 1, 0, 99, 0, 0, 0, 33, 0, 0, 0, 0, 0, 36, 0, 0, 0, 84, 0, 0, 0, 1, 0, 11, 0, 120, 1, 153, 7, 0, 2, 0, 65, 69, 3, 8, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 196, 109, 253, 198, 171, 242, 84, 187, 12, 13, 161, 241, 118, 203, 234, 168, 46, 79, 37, 47, 80, 75, 1, 2, 51, 0, 51, 0, 1, 0, 99, 0, 0, 0, 33, 0, 0, 0, 0, 0, 36, 0, 0, 0, 84, 0, 0, 0, 1, 0, 11, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 120, 1, 153, 7, 0, 2, 0, 65, 69, 3, 8, 0, 80, 75, 5, 6, 0, 0, 0, 0, 1, 0, 1, 0, 58, 0, 0, 0, 78, 0, 0, 0, 0, 0; ~]
+
+limits: -> directory.Limits => directory.Limits {
+    archive: zip.Limits {
+        maxEncodedBytes: 2_048
+        maxDecodedBytes: 1_024
+        maxNameBytes: 32
+        maxExtraBytes: 128
+        maxCommentBytes: 32
+    }
+    deflate: zip.DeflateLimits {
+        maxCompressedBytes: 512
+        maxExpansionRatio: 64
+        maxWorkUnits: 2_048
+    }
+    maxEntries: 8
+    maxDirectoryBytes: 1_024
+    maxWorkUnits: 4_096
+}
+
+check ok: Bool -> Result<Unit, zip.Error> {
+    ok -> unless { Result<Unit, zip.Error>.Err(zip.Error { kind: errors.Kind.InvalidState, offset: 0 }) -> return }
+    Result<Unit, zip.Error>.Ok
+}
+
+verify input: move [UInt8; ~], password: [UInt8] -> Result<Unit, zip.Error> {
+    limits() -> open(input)? => archive
+    archive -> entry(0)? => item
+    item.encrypted -> check?
+    [UInt8; ~] => output!
+    archive -> extract(0, output!) -> when {
+        Ok(_) { false -> check? }
+        Err(_) {}
+    }
+    archive -> extractEncrypted(0, password, output!)? => count
+    (count == 84 and (output! -> len) == 84) -> check?
+    0 => i!
+    i! < 84 -> while {
+        (output![i!] == 'z' and output![i! + 1] == 'i' and output![i! + 2] == 'p') -> check?
+        i! + 3 => i!
+    }
+    Result<Unit, zip.Error>.Ok
+}
+
+reject input: move [UInt8; ~], password: [UInt8] -> Result<Unit, zip.Error> {
+    limits() -> open(input)? => archive
+    [UInt8(33),; ~] => output!
+    archive -> extractEncrypted(0, password, output!) -> when {
+        Ok(_) { false -> check? }
+        Err(failure) => failure.kind -> when {
+            AuthenticationFailed { true -> check? }
+            else { false -> check? }
+        }
+    }
+    ((output! -> len) == 1 and output![0] == 33) -> check?
+    Result<Unit, zip.Error>.Ok
+}
+
+run: -> Result<Unit, zip.Error> {
+    [UInt8('s'), 'a', 'm', 'p', 'l', 'e'] => password
+    legacy() => first
+    first -> verify(password)?
+    current() => second
+    second -> verify(password)?
+    current() => invalid
+    invalid -> reject(['x'])?
+    current() => damaged!
+    UInt8((Int(damaged![62]) + 1) % 256) => damaged![62]
+    damaged! -> reject(password)?
+    current() => tag!
+    (tag! -> len) - 81 => last
+    UInt8((Int(tag![last]) + 1) % 256) => tag![last]
+    tag! -> reject(password)?
+    Result<Unit, zip.Error>.Ok
+}
+
+main {
+    run() -> when {
+        Ok(_) { "encrypted=true" -> println }
+        Err(failure) { "error=$(failure.offset)" -> println }
+    }
+}

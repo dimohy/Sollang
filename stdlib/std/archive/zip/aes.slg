@@ -1,0 +1,347 @@
+namespace std.archive.zip.aes
+
+import std.crypto.aes128 as cipher
+import std.crypto.bits as bits
+import std.crypto.random as random
+
+# WinZip AES framing. SHA-1 and the fixed PBKDF2 parameters here are private
+# to the AE-1/AE-2 wire format, not a general password storage API.
+public enum Strength {
+    Aes128
+    Aes192
+    Aes256
+}
+
+public enum Error {
+    InvalidInput
+    RandomUnavailable
+    AuthenticationFailed
+}
+
+struct State {
+    a: UInt32
+    b: UInt32
+    c: UInt32
+    d: UInt32
+    e: UInt32
+}
+
+struct Hmac {
+    inner: State
+    outer: State
+}
+
+initial: -> State => State {
+    a: 1_732_584_193
+    b: 4_023_233_417
+    c: 2_562_383_102
+    d: 271_733_878
+    e: 3_285_377_520
+}
+
+xorByte a: UInt8, b: UInt8 -> UInt8 => UInt8(UInt32(a) -> bits.xor(UInt32(b)))
+
+roundFunction i: Int, b: UInt32, c: UInt32, d: UInt32 -> UInt32 {
+    i < 20 -> if { d -> bits.xor(b -> bits.and(c -> bits.xor(d))) -> return }
+    i >= 40 and i < 60 -> if { (b -> bits.and(c)) -> bits.xor(d -> bits.and(b -> bits.xor(c))) -> return }
+    b -> bits.xor(c) -> bits.xor(d)
+}
+
+roundConstant i: Int -> UInt32 => i -> when {
+    < 20 { 1_518_500_249 }
+    < 40 { 1_859_775_393 }
+    < 60 { 2_400_959_708 }
+    else { 3_395_469_782 }
+}
+
+compress state: mut State, input: [UInt8], start: Int -> Unit {
+    [UInt32(0); 80] => words!
+    0 => i!
+    i! < 16 -> while {
+        start + i! * 4 => k
+        UInt32(input[k]) * 16_777_216 + UInt32(input[k + 1]) * 65_536 + UInt32(input[k + 2]) * 256 + UInt32(input[k + 3]) => words![i!]
+        i! + 1 => i!
+    }
+    i! < 80 -> while {
+        words![i! - 3] -> bits.xor(words![i! - 8]) -> bits.xor(words![i! - 14])
+            -> bits.xor(words![i! - 16]) -> bits.rotateRight(31) => words![i!]
+        i! + 1 => i!
+    }
+    state.a => a!
+    state.b => b!
+    state.c => c!
+    state.d => d!
+    state.e => e!
+    0 => i!
+    i! < 80 -> while {
+        (a! -> bits.rotateRight(27)) + roundFunction(i!, b!, c!, d!) + e! + roundConstant(i!) + words![i!] => sum
+        d! => e!
+        c! => d!
+        b! -> bits.rotateRight(2) => c!
+        a! => b!
+        sum => a!
+        i! + 1 => i!
+    }
+    state.a + a! => state.a
+    state.b + b! => state.b
+    state.c + c! => state.c
+    state.d + d! => state.d
+    state.e + e! => state.e
+}
+
+digest state: State, input: [UInt8], start: Int, length: Int, prefix: Int -> [UInt8; 20] {
+    state => hash!
+    0 => offset!
+    length - offset! >= 64 -> while {
+        hash! -> compress(input, start + offset!)
+        offset! + 64 => offset!
+    }
+    [UInt8(0); 64] => block!
+    0 => i!
+    offset! < length -> while {
+        input[start + offset!] => block![i!]
+        i! + 1 => i!
+        offset! + 1 => offset!
+    }
+    128 => block![i!]
+    i! >= 56 -> if {
+        hash! -> compress(block!, 0)
+        0 => i!
+        i! < 64 -> while {
+            0 => block![i!]
+            i! + 1 => i!
+        }
+    }
+    (UInt64(length) + UInt64(prefix)) * 8 => remaining!
+    0 => i!
+    i! < 8 -> while {
+        UInt8(remaining! % 256) => block![63 - i!]
+        remaining! / 256 => remaining!
+        i! + 1 => i!
+    }
+    hash! -> compress(block!, 0)
+    [hash!.a, hash!.b, hash!.c, hash!.d, hash!.e] => values
+    [UInt8(0); 20] => result!
+    0 => i!
+    i! < 5 -> while {
+        values[i!] => value
+        UInt8(value / 16_777_216) => result![4 * i!]
+        UInt8(value / 65_536 % 256) => result![4 * i! + 1]
+        UInt8(value / 256 % 256) => result![4 * i! + 2]
+        UInt8(value % 256) => result![4 * i! + 3]
+        i! + 1 => i!
+    }
+    result!
+}
+
+hmacKey key: [UInt8] -> Hmac {
+    [UInt8(0); 64] => pad!
+    0 => i!
+    (key -> len) > 64 -> if {
+        digest(initial(), key, 0, key -> len, 0) => reduced
+        i! < 20 -> while {
+            reduced[i!] => pad![i!]
+            i! + 1 => i!
+        }
+    } else {
+        i! < (key -> len) -> while {
+            key[i!] => pad![i!]
+            i! + 1 => i!
+        }
+    }
+    0 => i!
+    i! < 64 -> while {
+        xorByte(pad![i!], 54) => pad![i!]
+        i! + 1 => i!
+    }
+    initial() => inner!
+    inner! -> compress(pad!, 0)
+    0 => i!
+    i! < 64 -> while {
+        xorByte(pad![i!], 106) => pad![i!]
+        i! + 1 => i!
+    }
+    initial() => outer!
+    outer! -> compress(pad!, 0)
+    Hmac { inner: inner!, outer: outer! }
+}
+
+mac key: Hmac, input: [UInt8], start: Int, length: Int -> [UInt8; 20] {
+    digest(key.inner, input, start, length, 64) => inner
+    digest(key.outer, inner, 0, 20, 64)
+}
+
+derive password: [UInt8], input: [UInt8], start: Int, saltBytes: Int -> [UInt8; ~] {
+    password -> hmacKey => prf
+    [UInt8(0); 20] => seed!
+    0 => i!
+    i! < saltBytes -> while {
+        input[start + i!] => seed![i!]
+        i! + 1 => i!
+    }
+    [UInt8; ~] => material!
+    saltBytes * 4 + 2 => required
+    1 => block!
+    (material! -> len) < required -> while {
+        UInt8(block!) => seed![saltBytes + 3]
+        prf -> mac(seed!, 0, saltBytes + 4) => u!
+        [UInt8(0); 20] => sum!
+        0 => i!
+        i! < 20 -> while {
+            u![i!] => sum![i!]
+            i! + 1 => i!
+        }
+        1 => round!
+        round! < 1_000 -> while {
+            prf -> mac(u!, 0, 20) => next
+            0 => i!
+            i! < 20 -> while {
+                next[i!] => u![i!]
+                xorByte(sum![i!], next[i!]) => sum![i!]
+                i! + 1 => i!
+            }
+            round! + 1 => round!
+        }
+        0 => i!
+        i! < 20 and (material! -> len) < required -> while {
+            material! -> push(sum![i!])
+            i! + 1 => i!
+        }
+        block! + 1 => block!
+    }
+    material!
+}
+
+makeKey material: [UInt8], strength: Strength -> cipher.Key {
+    0 => i!
+    strength -> when {
+        Aes128 {
+            [UInt8(0); 16] => key!
+            i! < 16 -> while {
+                material[i!] => key![i!]
+                i! + 1 => i!
+            }
+            cipher.prepare(key!)
+        }
+        Aes192 {
+            [UInt8(0); 24] => key!
+            i! < 24 -> while {
+                material[i!] => key![i!]
+                i! + 1 => i!
+            }
+            cipher.prepare192(key!)
+        }
+        Aes256 {
+            [UInt8(0); 32] => key!
+            i! < 32 -> while {
+                material[i!] => key![i!]
+                i! + 1 => i!
+            }
+            cipher.prepare256(key!)
+        }
+    }
+}
+
+authenticationKey material: [UInt8], keyBytes: Int -> Hmac {
+    [UInt8(0); 32] => key!
+    0 => i!
+    i! < keyBytes -> while {
+        material[keyBytes + i!] => key![i!]
+        i! + 1 => i!
+    }
+    key! -> hmacKey
+}
+
+transform key: cipher.Key, input: [UInt8], start: Int, length: Int, output: mut [UInt8; ~] -> Unit {
+    [UInt8(0); 16] => counter!
+    0 => offset!
+    offset! < length -> while {
+        offset! / 16 + 1 => counterValue
+        UInt8(counterValue % 256) => counter![0]
+        UInt8(counterValue / 256 % 256) => counter![1]
+        UInt8(counterValue / 65_536 % 256) => counter![2]
+        UInt8(counterValue / 16_777_216) => counter![3]
+        key -> encryptBlock(counter!) => mask
+        0 => i!
+        i! < 16 and offset! < length -> while {
+            output -> push(xorByte(input[start + offset!], mask[i!]))
+            offset! + 1 => offset!
+            i! + 1 => i!
+        }
+    }
+}
+
+impl Strength {
+    public code: self -> Int => self -> when {
+        Aes128 { 1 }
+        Aes192 { 2 }
+        Aes256 { 3 }
+    }
+
+    public overhead: self -> Int => (self -> code) * 4 + 16
+
+    public seal: self, password: [UInt8], input: [UInt8], output: mut [UInt8; ~] -> Result<Int, Error> uses Random {
+        self -> overhead => overhead
+        overhead - 12 => saltBytes
+        (password -> len) > 0 and (input -> len) <= 2_147_483_647 - overhead
+            and (output -> len) <= 2_147_483_647 - overhead - (input -> len)
+            -> unless { Result<Int, Error>.Err(Error.InvalidInput) -> return }
+        random.secure() -> bytes(UIntSize(saltBytes)) -> when {
+            Err(_) { Result<Int, Error>.Err(Error.RandomUnavailable) -> return }
+            Ok(salt) {
+                (salt -> len) == saltBytes -> unless { Result<Int, Error>.Err(Error.RandomUnavailable) -> return }
+                derive(password, salt, 0, saltBytes) => material
+                makeKey(material, self) => key
+                authenticationKey(material, saltBytes * 2) => auth
+                output -> reserve((output -> len) + overhead + (input -> len))
+                0 => i!
+                i! < saltBytes -> while {
+                    output -> push(salt[i!])
+                    i! + 1 => i!
+                }
+                output -> push(material[saltBytes * 4])
+                output -> push(material[saltBytes * 4 + 1])
+                output -> len => start
+                transform(key, input, 0, input -> len, output)
+                auth -> mac(output, start, input -> len) => tag
+                0 => i!
+                i! < 10 -> while {
+                    output -> push(tag[i!])
+                    i! + 1 => i!
+                }
+                Result<Int, Error>.Ok((input -> len) + overhead) -> return
+            }
+        }
+        Result<Int, Error>.Err(Error.RandomUnavailable)
+    }
+
+    public open: self, password: [UInt8], input: [UInt8], start: Int, length: Int, output: mut [UInt8; ~] -> Result<Int, Error> {
+        self -> overhead => overhead
+        overhead - 12 => saltBytes
+        start >= 0 and start <= (input -> len) and length >= overhead and length <= (input -> len) - start
+            and (output -> len) <= 2_147_483_647 - (length - overhead)
+            -> unless { Result<Int, Error>.Err(Error.InvalidInput) -> return }
+        derive(password, input, start, saltBytes) => material
+        authenticationKey(material, saltBytes * 2) => auth
+        start + saltBytes + 2 => payload
+        length - overhead => count
+        auth -> mac(input, payload, count) => tag
+        # Check the entire MAC and verifier before releasing any plaintext.
+        UInt32(0) => difference!
+        0 => i!
+        i! < 2 -> while {
+            difference! + UInt32(xorByte(input[start + saltBytes + i!], material[saltBytes * 4 + i!])) => difference!
+            i! + 1 => i!
+        }
+        0 => i!
+        i! < 10 -> while {
+            difference! + UInt32(xorByte(input[payload + count + i!], tag[i!])) => difference!
+            i! + 1 => i!
+        }
+        difference! == 0 -> unless { Result<Int, Error>.Err(Error.AuthenticationFailed) -> return }
+        makeKey(material, self) => key
+        output -> reserve((output -> len) + count)
+        transform(key, input, payload, count, output)
+        Result<Int, Error>.Ok(count)
+    }
+}
