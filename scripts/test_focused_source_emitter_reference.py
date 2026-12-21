@@ -26,6 +26,15 @@ class SourceLinkOutputTests(unittest.TestCase):
                  for index in range(1, count + 1)]
         return '\n'.join([*lines, json.dumps(result)])
 
+    def test_numeric_emission_may_link_two_partitions_with_one_worker(self):
+        output = self.observation(2, optimization='-O1', maximumWorkers=1, resolvedWorkerLimit=1)
+        self.assertEqual(validate_link(output, 'A' * 64, '-O1', 1)['resolvedWorkerLimit'], 1)
+        for changed in (output.replace('"maximumWorkers": 1', '"maximumWorkers": true'),
+                        output.replace('"resolvedWorkerLimit": 1', '"resolvedWorkerLimit": 2'),
+                        output.replace('[native 2/2]', '[native 1/2]')):
+            with self.assertRaises(ValueError):
+                validate_link(changed, 'A' * 64, '-O1', 1)
+
     def test_actual_partition_count_is_independent_of_requested_workers(self):
         for count in (0, 6, 20, 24, 32):
             with self.subTest(count=count):

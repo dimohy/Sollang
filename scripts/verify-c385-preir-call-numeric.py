@@ -5,6 +5,7 @@ import hashlib
 import importlib.util
 import json
 import re
+from verification_link_output import validate_link_output
 import subprocess
 import time
 from pathlib import Path
@@ -236,6 +237,7 @@ def producer_lease_paths(args, contract):
     managed = args.managed_compiler.resolve()
     paths = [*link_inputs, *managed_runtime_inputs(managed), Path(__file__),
              ROOT / "scripts/verification_async_workers.py",
+             ROOT / "scripts/verification_link_output.py",
              ROOT / "src/Sollang.Compiler/Semantics/SemanticCompiler.cs",
              *[p for case in contract["cases"] for p in case_sources(case)],
              *sorted((ROOT / "stdlib").rglob("*.slg"))]
@@ -547,6 +549,7 @@ def execute(args, parser, lease_mode, observed, stdlib_proof_inputs=(), runtime_
              ROOT / 'scripts/verification_observed_sources.py', *observed, *runtime_inputs,
              ROOT / "scripts/verification_contract_lease.py",
              ROOT / "scripts/verification_async_workers.py",
+             ROOT / "scripts/verification_link_output.py",
              ROOT / "scripts/verification_llvm_allocation.py",
              ROOT / "src/Sollang.Compiler/Semantics/SemanticCompiler.cs",
              *[path for case in cases for path in case_sources(case)], *sorted((ROOT / "stdlib").rglob("*.slg"))]
@@ -770,7 +773,8 @@ def execute(args, parser, lease_mode, observed, stdlib_proof_inputs=(), runtime_
                             folder / "native-link")
                         passed = row["nativeLinkExit"] == 0 and not read(folder / "native-link.stderr").strip()
                         if passed:
-                            row['windowsLink'] = json.loads(read(folder / 'native-link.stdout'))
+                            row['windowsLink'] = validate_link_output(
+                                read(folder / 'native-link.stdout'), sha(managed.with_suffix('.dll')), '-O1', 1)
                             passed = (row['windowsLink'].get('status') == 'passed'
                                       and row['windowsLink'].get('entryPoint') == row['emittedEntryPoint'])
                     if passed:
