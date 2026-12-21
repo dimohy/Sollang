@@ -299,7 +299,15 @@ ownedParameterCallNestedAncestor prepared: ref semanticContext.SemanticSnapshot,
             ancestor.kind == 10
                 -> if {
                     child.kind != 10 -> if { child.firstToken == ancestor.firstToken => flowSource! }
-                    flowSource! -> if { ancestorAst! => invalidAncestor! }
+                    flowSource! -> if {
+                        # The subject and the enum selection are siblings in a
+                        # flow. The match ends the enclosing nested-call search
+                        # for its subject just as it does for its arm values.
+                        prepared.package -> expressionTypeIds.terminalWhenAst(sourceModule, ancestorAst!) => selection
+                        selection >= 0 and (prepared -> ownedParameterCallEnumMatch(sourceModule, selection))
+                            -> if { -1 -> return }
+                        ancestorAst! => invalidAncestor!
+                    }
                 }
             ancestor.kind != 10 -> if { false => flowSource! }
             ancestor.kind == 11 or ancestor.kind == 13
