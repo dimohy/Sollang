@@ -2091,6 +2091,15 @@ is pure: it does not allocate, read clocks, query locale/timezone settings, or
 serialize monotonic readings. Negative epoch values retain floor-based day and
 millisecond decomposition.
 
+The `std.time.ClockSource` trait has an associated `Reading` type and a
+borrowed `now` method. A specialization uses the effects of its concrete
+implementation. `ManualClock` and `MonotonicClock` produce `MonotonicInstant`.
+`ManualWallClock`, `FixedClock`, and `WallClock` produce `UtcInstant`.
+`OffsetClock` returns `Result<UtcInstant, Error>` so overflow remains visible.
+Only `MonotonicClock`, `WallClock`, and `OffsetClock` require the `Clock`
+effect. Generic code can constrain the reading type without allocating a
+wrapper or weakening the effect bound.
+
 Every `MonotonicInstant` carries its source identity. The system
 `MonotonicClock` uses the reserved source zero; `manualClock(source,
 ticksMillis)` requires a nonzero caller-selected identity. `durationSince`,
@@ -2121,8 +2130,8 @@ calling the async body. Scalar inputs and an affine Dictionary input pass the
 focused normal-completion contract. A standalone Windows or Linux native async
 module emits the complete Task scheduler even when its source root contains no
 stdlib runtime module. Captures, direct chained await with an affine additional
-input, cancellation before the body first executes, general state-machine
-parity, and network/process deadline consumers remain unfinished slices.
+input, cancellation before the body first executes, and general state-machine
+parity remain unfinished slices.
 The direct scalar form `asyncCall() -> await -> println` consumes the awaited
 result after joining and releasing its Task, with the same single-consumer
 semantics as `asyncCall() -> await => result`.
@@ -2590,6 +2599,20 @@ shutdown ABI, so selecting a direction adds no allocation or wrapper dispatch.
 return `Result`, and lower directly to one native socket-option call. The public
 API intentionally exposes the portable policy name rather than native option
 levels or numbers, and it does not allocate or cache a second copy of the state.
+
+A `TcpListener`, `TcpStream`, or `UdpSocket` accepts
+`pollUntil(mode, deadline)` for a single readiness wait.
+`Reactor.waitIntoUntil(events, deadline)` uses the same conversion.
+Both require `Network` and `Clock`. They sample the system monotonic clock once
+and pass the remaining whole milliseconds to the readiness operation.
+An expired deadline requests a nonblocking poll. A different clock or more
+than 2,147,483,647 remaining milliseconds yields `InvalidArgument` before
+the host wait. Neither operation changes the stream's socket options.
+
+`std.net.quic.Endpoint.pollReadUntil(deadline)` reports endpoint readiness.
+A queued datagram satisfies the request immediately after a clock identity
+check. An empty queue delegates to the UDP socket. The check leaves the
+datagram queued and makes no guarantee about any particular stream.
 
 `TcpStream.setReadTimeout(timeout)` and `setWriteTimeout(timeout)` configure
 synchronous relative I/O timeouts on the live stream. Their argument is
@@ -5963,6 +5986,19 @@ that same observation and maps `Signaled` to `Err("signal")`; it does not issue 
 second host poll. A terminal state already cached by either poll makes a later `kill` an idempotent
 success without another host call. An invalid token or rejected request returns
 `Err("kill")` and leaves the owner available for a later wait or lexical cleanup.
+`Child.waitUntil(move self, deadline, interval)` transfers the child to an
+asynchronous task that requires `Process` and `Clock`. The task returns a
+`TimedWait` containing the original owner and a public `WaitOutcome`.
+A zero interval gives `InvalidInterval` before observing the child.
+A foreign deadline gives `ClockError(DifferentClock)`. After validation
+a terminal observation takes precedence over an expired deadline.
+`Terminated` carries the cached termination status. A live process at the
+deadline gives `TimedOut`. A polling failure gives `WaitFailed`.
+After a live poll the task sleeps for the smaller of the interval and the
+sampled time remaining. A timeout never asks the host to kill the child.
+The caller can consume the result with `intoChild` to retry, inspect or reap
+the child. Dropping the owner retains ordinary child cleanup.
+
 After `wait(move)`, a second use is a compile-time ownership error with guidance
 to retain a returned owner, borrow before moving, or create a new owner.
 `Err("spawn")`, `Err("kill")`, and `Err("wait")` distinguish host launch and

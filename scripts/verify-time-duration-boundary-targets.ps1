@@ -78,6 +78,7 @@ $contractSchemaPath = Join-Path $root "scripts\contracts\time-duration-boundary.
 $resultSchemaPath = Join-Path $root "scripts\contracts\time-duration-boundary-result.schema.json"
 $staticVerifierPath = Join-Path $root "scripts\verify-time-duration-boundary.ps1"
 $browserRunnerPath = Join-Path $root "scripts\verify-time-browser-program.mjs"
+$descendantsPath = Join-Path $PSScriptRoot 'verification-descendants.ps1'
 $verificationProcessPath = Join-Path $root "scripts\verification-process.ps1"
 $llvmRoot = Join-Path $root ".tools\llvm-22.1.8"
 $clangPath = Join-Path $llvmRoot "bin\clang.exe"
@@ -88,7 +89,7 @@ $wslPath = Get-ToolPath 'wsl.exe'
 
 foreach ($path in @(
     $compilerPath, $contractPath, $contractSchemaPath, $resultSchemaPath,
-    $staticVerifierPath, $browserRunnerPath, $verificationProcessPath,
+    $staticVerifierPath, $browserRunnerPath, $verificationProcessPath, $descendantsPath,
     $clangPath, $wasmLdPath, $dotnetPath, $pwshPath, $nodePath, $wslPath)) {
     if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
         throw "time Duration target verifier input is missing: $path"
@@ -121,40 +122,7 @@ function Get-RepoRelative([string]$Path) {
     $full.Replace([char]92, [char]47)
 }
 
-function Get-LiveObservedProcessIds([hashtable]$Observed) {
-    $live = [Collections.Generic.List[int]]::new()
-    foreach ($entry in $Observed.GetEnumerator()) {
-        $process = Get-Process -Id ([int]$entry.Key) -ErrorAction SilentlyContinue
-        if ($null -eq $process) { continue }
-        try {
-            if ($process.StartTime.ToUniversalTime().Ticks -eq [long]$entry.Value) {
-                $live.Add([int]$entry.Key)
-            }
-        } catch { }
-        finally { $process.Dispose() }
-    }
-    @($live | Sort-Object -Unique)
-}
-
-function Observe-Descendants([int]$RootProcessId, [hashtable]$Observed) {
-    $records = @(Get-CimInstance Win32_Process)
-    $frontier = @($RootProcessId)
-    while ($frontier.Count -gt 0) {
-        $children = @($records | Where-Object { $frontier -contains [int]$_.ParentProcessId })
-        $frontier = @()
-        foreach ($child in $children) {
-            $childId = [int]$child.ProcessId
-            if (-not $Observed.ContainsKey($childId)) {
-                $process = Get-Process -Id $childId -ErrorAction SilentlyContinue
-                if ($null -ne $process) {
-                    try { $Observed[$childId] = $process.StartTime.ToUniversalTime().Ticks } catch { }
-                    finally { $process.Dispose() }
-                }
-            }
-            $frontier += $childId
-        }
-    }
-}
+. $descendantsPath
 
 function Invoke-CapturedProcess {
     param(
@@ -179,24 +147,25 @@ function Invoke-CapturedProcess {
     try {
         if (-not $process.Start()) { throw "$Description did not start" }
         $rootPid = $process.Id
+        $startedUtc = $process.StartTime.ToUniversalTime()
         $stdoutTask = $process.StandardOutput.ReadToEndAsync()
         $stderrTask = $process.StandardError.ReadToEndAsync()
         $deadline = [DateTimeOffset]::UtcNow.AddMilliseconds($TimeoutMilliseconds)
         while (-not $process.WaitForExit(100)) {
-            Observe-Descendants -RootProcessId $rootPid -Observed $observed
+            Observe-Descendants -RootProcessId $rootPid -RootStartedUtc $startedUtc -Observed $observed
             if ([DateTimeOffset]::UtcNow -ge $deadline) {
                 $process.Kill($true)
                 [void]$process.WaitForExit(10000)
                 throw "$Description exceeded ${TimeoutMilliseconds}ms"
             }
         }
-        Observe-Descendants -RootProcessId $rootPid -Observed $observed
+        Observe-Descendants -RootProcessId $rootPid -RootStartedUtc $startedUtc -Observed $observed
         $process.WaitForExit()
         $stdout = $stdoutTask.GetAwaiter().GetResult()
         $stderr = $stderrTask.GetAwaiter().GetResult()
         $orphanDeadline = [DateTimeOffset]::UtcNow.AddSeconds(3)
         do {
-            $orphans = @(Get-LiveObservedProcessIds $observed)
+            $orphans = @(Get-LiveDescendants $observed | Sort-Object -Unique)
             if ($orphans.Count -eq 0) { break }
             Start-Sleep -Milliseconds 100
         } while ([DateTimeOffset]::UtcNow -lt $orphanDeadline)
@@ -217,7 +186,7 @@ if (-not (Test-Json -Json $contractText -SchemaFile $contractSchemaPath)) {
 }
 $contract = $contractText | ConvertFrom-Json
 $inputPaths = [Collections.Generic.List[string]]::new()
-foreach ($path in @($contractPath, $contractSchemaPath, $resultSchemaPath, $staticVerifierPath, $scriptPath, $browserRunnerPath, $verificationProcessPath)) {
+foreach ($path in @($contractPath, $contractSchemaPath, $resultSchemaPath, $staticVerifierPath, $scriptPath, $browserRunnerPath, $verificationProcessPath, $descendantsPath)) {
     $inputPaths.Add([IO.Path]::GetFullPath($path))
 }
 foreach ($entry in $contract.trackedInputs) { $inputPaths.Add([IO.Path]::GetFullPath((Join-Path $root $entry.path))) }

@@ -56,33 +56,40 @@ Write-Output $rejected
 
 class ProcessTrackingTests(unittest.TestCase):
     def test_pid_reuse_and_late_descendants(self):
-        source = Path(__file__).with_name('verify-c437-current-source.ps1').resolve()
+        source = Path(__file__).with_name('verification-descendants.ps1').resolve()
         script = r'''
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
-$tokens = $null; $errors = $null
-$ast = [System.Management.Automation.Language.Parser]::ParseFile($args[0], [ref]$tokens, [ref]$errors)
-if ($errors.Count) { throw 'Invalid production source' }
-foreach ($name in 'Observe-Descendants','Get-LiveDescendants') {
-    $function = $ast.Find({param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq $name}, $true)
-    . ([scriptblock]::Create($function.Extent.Text))
-}
-$start = [datetime]::UtcNow
+. $args[0]
+$start = [datetime]::new(638000000000000000, [DateTimeKind]::Utc)
 function New-Row($id, $parent, $offset) {
     [pscustomobject]@{ProcessId=$id; ParentProcessId=$parent; CreationDate=$start.AddSeconds($offset)}
 }
 function Get-CimInstance { $script:snapshot }
 $seen = @{}
-$snapshot = @((New-Row 51292 47200 -900), (New-Row 25856 51292 -899), (New-Row 12 47200 0))
-Observe-Descendants 47200 $start $seen
+$snapshot = @((New-Row 47200 10 0), (New-Row 51292 47200 -900), (New-Row 25856 51292 -899), (New-Row 12 47200 0))
+Observe-Descendants 47200 ($start.AddTicks(9)) $seen
 if ($seen.Count -ne 1 -or !$seen.ContainsKey(12)) { throw 'stale child or lost equal-time child' }
 $snapshot += @((New-Row 13 12 1), (New-Row 14 13 -1))
 Observe-Descendants 47200 $start $seen
 if ($seen.Count -ne 2 -or !$seen.ContainsKey(13)) { throw 'late child or stale grandchild' }
+# The root can exit before a later poll. A surviving child is still observable.
+$snapshot = @((New-Row 12 47200 0), (New-Row 13 12 1), (New-Row 15 47200 1))
+Observe-Descendants 47200 $start $seen
+if ($seen.Count -ne 3 -or !$seen.ContainsKey(15)) { throw 'lost child after root exit' }
+# Follow the original live parent, excluding a replacement root and a stale tree.
+$snapshot = @((New-Row 47200 2 3), (New-Row 16 47200 4), (New-Row 13 12 1), (New-Row 17 13 4))
+Observe-Descendants 47200 $start $seen
+if ($seen.Count -ne 4 -or !$seen.ContainsKey(17) -or $seen.ContainsKey(16)) { throw 'root PID reuse' }
 $snapshot = @((New-Row 12 100 2), (New-Row 13 12 1))
 if ((@(Get-LiveDescendants $seen) -join ',') -cne '13') { throw 'live orphan lost or reused PID included' }
 $snapshot = @()
 if (@(Get-LiveDescendants $seen).Count) { throw 'exited descendants still live' }
+# A stale process can have many current children sharing its original parent PID.
+$snapshot = @((New-Row 110 101 -500)) + @(111..121 | ForEach-Object { New-Row $_ 110 -400 })
+$seen = @{}
+Observe-Descendants 101 $start $seen
+if ($seen.Count) { throw 'unrelated process tree predates verification' }
 '''
         script = script.replace('$args[0]', "'" + str(source).replace("'", "''") + "'")
         result = subprocess.run(['pwsh', '-NoProfile', '-Command', script],

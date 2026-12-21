@@ -1998,6 +1998,20 @@ the source instance, compare them only with a reading from that source, and
 propagate the typed different-clock error. Fixed and offset wall clocks do not
 replace a monotonic source for elapsed time or scheduling.
 
+For an injectable reading, constrain the source with `C: time.ClockSource`
+and its associated type with `C.Reading == R`. Use
+`source -> time.ClockSource.now` in generic code. A caller that accepts a
+system clock must allow the `Clock` effect. Keep `OffsetClock`'s fallible
+reading visible to callers.
+
+Use a system monotonic deadline for `socket -> pollUntil(mode, deadline)`,
+`reactor -> waitIntoUntil(events!, deadline)`, and
+`endpoint -> pollReadUntil(deadline)`. An expired deadline still checks
+current readiness. A queued QUIC datagram stays in the endpoint.
+For a child, await `child -> waitUntil(deadline, interval)` with a positive
+polling interval. Inspect the returned `outcome` and recover the child through
+`intoChild`. A timeout leaves the child available for another wait.
+
 Inspect `clock -> capabilities` when behavior depends on resolution, maximum
 delay, or whether monotonic time includes system suspend. Match every
 `SuspendPolicy` case explicitly; `Unspecified` is a real target boundary, not a

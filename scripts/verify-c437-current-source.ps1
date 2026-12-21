@@ -93,43 +93,6 @@ function Find-Drift([System.Collections.IDictionary]$Start, [System.Collections.
     })
 }
 
-function Observe-Descendants([int]$RootProcessId, [datetime]$RootStartedUtc, [hashtable]$Observed) {
-    # ParentProcessId survives the parent. Compare creation times at every
-    # edge, and revisit live parents even if an earlier poll saw them.
-    $rows = @(Get-CimInstance Win32_Process -Property ProcessId,ParentProcessId,CreationDate -ErrorAction Stop)
-    $children = @{}
-    $live = @{}
-    foreach ($row in $rows) {
-        $id = [int]$row.ProcessId
-        $parent = [int]$row.ParentProcessId
-        $live[$id] = $row.CreationDate.ToUniversalTime()
-        if (-not $children.ContainsKey($parent)) { $children[$parent] = [Collections.Generic.List[int]]::new() }
-        $children[$parent].Add($id)
-    }
-    $frontier = [Collections.Generic.Queue[int]]::new()
-    $frontier.Enqueue($RootProcessId)
-    foreach ($id in $Observed.Keys) {
-        if ($live[$id] -eq $Observed[$id]) { $frontier.Enqueue($id) }
-    }
-    while ($frontier.Count -gt 0) {
-        $parent = $frontier.Dequeue()
-        $start = if ($parent -eq $RootProcessId) { $RootStartedUtc } else { $Observed[$parent] }
-        foreach ($id in $children[$parent]) {
-            if ($id -eq $RootProcessId -or $live[$id] -lt $start -or $Observed[$id] -eq $live[$id]) { continue }
-            $Observed[$id] = $live[$id]
-            $frontier.Enqueue($id)
-        }
-    }
-}
-
-function Get-LiveDescendants([hashtable]$Observed) {
-    if ($Observed.Count -eq 0) { return }
-    foreach ($row in Get-CimInstance Win32_Process -Property ProcessId,CreationDate -ErrorAction Stop) {
-        $id = [int]$row.ProcessId
-        if ($Observed.ContainsKey($id) -and $Observed[$id] -eq $row.CreationDate.ToUniversalTime()) { $id }
-    }
-}
-
 function Save-Stream([byte[]]$Bytes, [string]$Path) {
     [IO.File]::WriteAllBytes($Path, $Bytes)
     [ordered]@{ path = Relative $Path; sha256 = Hash-Bytes $Bytes; byteCount = $Bytes.Length; text = $utf8.GetString($Bytes) }
@@ -164,8 +127,6 @@ function Run-Tracked([string]$File, [string[]]$Arguments, [string]$Description, 
     try {
         if (-not $process.Start()) { throw "$Description could not start" }
         $startedUtc = $process.StartTime.ToUniversalTime()
-        # CIM_DATETIME has microsecond precision.
-        $startedUtc = $startedUtc.AddTicks(-($startedUtc.Ticks % 10))
         $trackedProcessId = $process.Id; [void]$rootProcessIds.Add($trackedProcessId)
         $stdoutCopy = $process.StandardOutput.BaseStream.CopyToAsync($stdout)
         $stderrCopy = $process.StandardError.BaseStream.CopyToAsync($stderr)
@@ -240,7 +201,9 @@ if ($contract.total -ne 14 -or (@($contract.cases.id) -join "`n") -cne ($caseIds
     @($contract.cases | Where-Object { -not $_.requiresLlvm }).Count -ne 5) {
     throw 'C437 contract must contain the exact ordered 9-positive/5-negative topology'
 }
-$paths = [ordered]@{ compiler=$compilerPath; verifier=$PSCommandPath; resultSchema=$resultSchemaPath; contract=$contractPath; contractSchema=$contractSchemaPath; closure=$closurePath; ownerAudit=$ownerAuditPath; allocationAudit=$allocationAuditPath; llvmAs=$llvmAsPath; clang=$clangPath }
+$descendantsPath = Join-Path $PSScriptRoot 'verification-descendants.ps1'
+. $descendantsPath
+$paths = [ordered]@{ compiler=$compilerPath; verifier=$PSCommandPath; descendants=$descendantsPath; resultSchema=$resultSchemaPath; contract=$contractPath; contractSchema=$contractSchemaPath; closure=$closurePath; ownerAudit=$ownerAuditPath; allocationAudit=$allocationAuditPath; llvmAs=$llvmAsPath; clang=$clangPath }
 foreach ($case in $contract.cases) { $paths["source:$($case.id)"] = Join-Path $root ([string]$case.source) }
 foreach ($entry in $paths.GetEnumerator()) { if (-not (Test-Path -LiteralPath $entry.Value -PathType Leaf) -or (Get-Item $entry.Value).Length -eq 0) { throw "C437 authority input missing or empty: $($entry.Value)" } }
 $manifestStart = Snapshot-Stdlib; $inputStart = Snapshot-Inputs $paths $manifestStart

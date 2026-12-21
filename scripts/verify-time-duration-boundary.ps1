@@ -75,7 +75,7 @@ if ($contract.platformContract.authoritativeTotal -ne 30 -or
     $contract.platformContract.browser.total -ne 6 -or
     (@($contract.platformContract.optimizations) -join ',') -cne 'O0,O2' -or
     @($contract.platformContract.unsupported).Count -ne 0 -or
-    @($contract.platformContract.blockers).Count -ne 4) {
+    @($contract.platformContract.blockers).Count -ne 0) {
     throw "time platform authority drifted"
 }
 
@@ -261,7 +261,7 @@ if (-not [string]::IsNullOrWhiteSpace($ResultPath)) {
         trackedInputHashes = $startHashes
         authoritativeFactoryCount = 4
         canonicalRfc3339ByteCount = 7
-        pending = @("selfhost", "Stage2", "Stage3")
+        separateChecks = @("selfhost", "Stage2", "Stage3")
     }
     $temporaryResultPath = "$absoluteResultPath.tmp"
     [System.IO.File]::WriteAllText(
