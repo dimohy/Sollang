@@ -856,6 +856,9 @@ planDeflated writer: Writer, name: [UInt8], extra: [UInt8], decodedBytes: Int, l
         -> unless { errorPlan(errors.Kind.InvalidState, UIntSize(writer.encodedBytes)) -> return }
     30 + (name -> len) + (extra -> len) => localBytes
     46 + (name -> len) + (extra -> len) => directoryBytes
+    (writer.directory -> len) <= writer.limits.maxDirectoryBytes
+        and directoryBytes <= writer.limits.maxDirectoryBytes - (writer.directory -> len)
+        -> unless { errorPlan(errors.Kind.DirectoryLimitExceeded, UIntSize(writer.encodedBytes)) -> return }
     localBytes <= limits.maxWorkUnits - decodedBytes
         -> unless { errorPlan(errors.Kind.WorkLimitExceeded, UIntSize(writer.encodedBytes)) -> return }
     directoryBytes <= limits.maxWorkUnits - decodedBytes - localBytes

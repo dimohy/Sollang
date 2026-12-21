@@ -12,6 +12,7 @@ rejected outcome: Result<Int, zip.Error>, expected: Int -> Bool => outcome -> wh
         SizeMismatch { expected == 1 }
         OutputLimitExceeded { expected == 2 }
         EntryLimitExceeded { expected == 3 }
+        DirectoryLimitExceeded { expected == 4 }
         else { false }
     }
 }
@@ -44,6 +45,27 @@ run: -> Result<Unit, zip.Error> uses Console {
     [UInt8; ~] => output!
     [UInt8; ~] => extra
     limits(128) => budget
+    options => tight!
+    46 => tight!.maxDirectoryBytes
+    codec -> writer(tight!)? => limited!
+    [UInt8; ~] => scratch!
+    limited! -> addDeflated(['x'], extra, extra, budget, scratch!, output!) -> rejected(4) -> check?
+    ((scratch! -> len) == 0 and (output! -> len) == 0) -> check?
+    limited! -> beginDeflated(['x'], extra, 0, budget) -> when {
+        Ok(_) { false -> check? }
+        Err(failure) => failure.kind -> when {
+            DirectoryLimitExceeded { true -> check? }
+            else { false -> check? }
+        }
+    }
+    47 => tight!.maxDirectoryBytes
+    codec -> writer(tight!)? => exact!
+    exact! -> beginDeflated(['x'], extra, 0, budget)? => fitting
+    [UInt8; ~] => exactOutput!
+    fitting -> finish(exact!, exactOutput!)? => acceptedHeader
+    acceptedHeader == 33 -> check?
+    exact! -> finish(extra, exactOutput!)? => acceptedTail
+    acceptedTail == 69 -> check?
     writer! -> beginDeflated(['x'], extra, 1, budget)? => short
     short -> finish(writer!, output!) -> rejected(1) -> check?
     writer! -> beginDeflated(['x'], extra, 1, limits(2))? => tiny!
