@@ -208,28 +208,20 @@ public disallowedMainOnlyCall prepared: ref semanticContext.SemanticSnapshot, in
 }
 
 public indexDeclaredEffects prepared: ref semanticContext.SemanticSnapshot -> DeclaredEffectIndex {
-    [Int; ~] => owners!
+    prepared.package -> semanticContext.indexFunctionOwners => owners
     [Int; ~] => masks!
+    masks! -> reserve(prepared.package.nodes -> len)
     0 => failureCode!
     -1 => failureSource!
     -1 => failureFunction!
     -1 => failureReference!
-    prepared.package.nodes -> each node {
-        owners! -> push(-1)
-        masks! -> push(0)
-    }
+    prepared.package.nodes -> each node { masks! -> push(0) }
     prepared.package.ranges -> each range {
         0 => astIndex!
         astIndex! < range.astCount -> while {
             range.astStart + astIndex! => globalAst
             prepared.package.nodes[globalAst] => node
-            node.kind == 7 or node.kind == 31 -> if {
-                globalAst => owners![globalAst]
-            } else {
-                node.kind != 8 and node.parent >= 0 and node.parent < astIndex!
-                    -> if { owners![range.astStart + node.parent] => owners![globalAst] }
-            }
-            owners![globalAst] => owner
+            owners[globalAst] => owner
             node.kind == 52 and owner >= 0 and node.tokenCount == 1
                 and node.firstToken >= 0 and node.firstToken < range.tokenCount
                 -> if {
@@ -262,7 +254,7 @@ public indexDeclaredEffects prepared: ref semanticContext.SemanticSnapshot -> De
         }
     }
     DeclaredEffectIndex {
-        owners: owners!
+        owners: owners
         masks: masks!
         failureCode: failureCode!
         failureSourceModule: failureSource!

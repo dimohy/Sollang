@@ -594,6 +594,33 @@ arrayCallElementMismatch context: ref emitterContext.EmitContext, callIndex: Int
     None { 0 }
 }
 
+# Trace only exact read-to-binding edges. Unrelated values in the same
+# function and concrete implementations cannot supply this dependency.
+templateReceiverDependency context: ref emitterContext.EmitContext, receiver: Int -> Int {
+    receiver => value!
+    0 => depth!
+    value! >= 0 and value! < (context.ir -> len) and depth! < (context.ir -> len)
+        -> while {
+            context.ir[value!] => node
+            node.typeId >= 0 and node.typeId < (context.types -> len)
+                and context.types[node.typeId].containsParameter
+                -> if { node.typeId -> return }
+            node.operand0 >= 0 and node.operand0 < (context.ir -> len)
+                -> unless { -1 -> return }
+            (node -> typedIr.isTraitDispatch) and node.symbol < 0
+                -> if { node.operand0 => value! } else {
+                    context.ir[node.operand0] => binding
+                    node.kind == 5 and binding.kind == 17
+                        and node.sourceModule == binding.sourceModule
+                        and node.symbol >= 0 and node.symbol == binding.symbol
+                        -> unless { -1 -> return }
+                    binding.operand0 => value!
+                }
+            depth! + 1 => depth!
+        }
+    -1
+}
+
 # A parameter-dependent call belongs to the unspecialized template until its
 # concrete body supplies the receiver owner. Concrete instances never qualify:
 # every unresolved instance still receives the ordinary call-identity error.
@@ -602,9 +629,11 @@ isDeferredTemplateReceiverCall context: ref emitterContext.EmitContext, irIndex:
     false => deferred!
     call.operand0 >= 0 and call.operand0 < (context.ir -> len)
         -> if {
-            context.ir[call.operand0].typeId => receiverType
-            receiverType >= 0 and receiverType < (context.types -> len)
-                and context.types[receiverType].containsParameter
+            # A provisional trait projection may still carry the return type
+            # of a different implementation. Its input determines the method.
+            context -> templateReceiverDependency(call.operand0) => dependency
+            dependency >= 0 and dependency < (context.types -> len)
+                and context.types[dependency].containsParameter
                 -> if {
                     call.parent => owner!
                     owner! >= 0 and owner! < (context.ir -> len)

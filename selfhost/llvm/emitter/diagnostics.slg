@@ -7078,6 +7078,22 @@ emitExpressionOperandDiagnostics context: ref emitterContext.EmitContext -> Unit
         }
     }
 }
+# An unresolved method already has a source diagnostic. Only a missing
+# operand type needs this lookup; valid comparisons stay on the typed path.
+comparisonCallFailed context: ref emitterContext.EmitContext, operand: typedIr.TypedIrNode -> Bool {
+    operand.astNode < 0 or operand.sourceModule < 0
+        -> if { false -> return }
+    0 => index!
+    index! < (context.calls -> len) -> while {
+        context.calls[index!] => call
+        call.sourceModule == operand.sourceModule and call.callAst == operand.astNode
+            and (context -> isBlockingUnresolvedCall(index!))
+            -> if { true -> return }
+        index! + 1 => index!
+    }
+    false
+}
+
 # Only source-owned binary comparisons use this contract. Subject-style when
 # arms have their own synthetic comparison topology and are checked separately.
 comparisonOperandFailureAt context: ref emitterContext.EmitContext, index: Int -> Int {
@@ -7104,9 +7120,14 @@ comparisonOperandFailureAt context: ref emitterContext.EmitContext, index: Int -
     context.ir[comparison.operand1] => right
     context.types -> typeIds.materializedReadTypeId(left.typeId) => leftTypeId
     context.types -> typeIds.materializedReadTypeId(right.typeId) => rightTypeId
-    leftTypeId >= 0 and leftTypeId < (context.types -> len)
-        and rightTypeId >= 0 and rightTypeId < (context.types -> len)
-        -> unless { 5 -> return }
+    leftTypeId >= 0 and leftTypeId < (context.types -> len) => validLeft
+    rightTypeId >= 0 and rightTypeId < (context.types -> len) => validRight
+    validLeft and validRight -> unless {
+        (not validLeft and (context -> comparisonCallFailed(left)))
+            or (not validRight and (context -> comparisonCallFailed(right)))
+            -> if { 0 -> return }
+        5 -> return
+    }
     context.types[leftTypeId] => leftType
     context.types[rightTypeId] => rightType
     leftType.kind == 1 -> if { leftType.origin } else { -1 } => leftOrigin
@@ -9786,7 +9807,12 @@ emitGenericConstraintMismatch context: ref emitterContext.EmitContext, planIndex
     "." -> print
     source -> slice(member.span.start, member.span.length) -> print
     " == " -> print
-    source -> slice(required.start, required.length) -> print
+    function.sourceModule -> signatureTypeId(equality.typeNode, context) => requiredId
+    requiredId >= 0 and requiredId < (context.types -> len)
+        and not context.types[requiredId].containsParameter
+        -> if { requiredId -> emitBoxOperandTypeName(context) } else {
+            source -> slice(required.start, required.length) -> print
+        }
     "' required by '" -> print
     context -> emitBorrowedTextDeclarationName(function.sourceModule, function.symbol)
     "'" -> println

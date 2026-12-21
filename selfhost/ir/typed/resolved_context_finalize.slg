@@ -401,6 +401,18 @@ sealFinalFunctionReturnAncestors nodes: mut [TypedIrNode; ~], prepared: ref sema
                                 directFunctionResult! => nodes[functionBody!.operand0]
                             }
                     }
+                # A provisional trait dispatch can appear to match the return
+                # type before its outer call is specialized. The linked consumer
+                # is the terminal flow, even if its type is not available yet.
+                functionBody!.operand0 >= 0 and functionBody!.operand0 < (nodes -> len)
+                    and (nodes[functionBody!.operand0] -> isTraitDispatch)
+                    -> if {
+                        nodes[functionBody!.operand0].parent => consumer
+                        consumer >= 0 and consumer < (nodes -> len)
+                            and nodes[consumer].kind == 6 and nodes[consumer].parent == function.operand0
+                            and nodes[consumer].operand0 == functionBody!.operand0
+                            -> if { consumer => functionBody!.operand0 }
+                    }
                 functionBody!.operand0 => returnAncestor!
                 -1 => outermostReturnValue!
                 true => returnAncestorOpen!

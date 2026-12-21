@@ -1884,7 +1884,7 @@ struct DeclarationActivationEdge {
 # roots: an unused generic cycle must remain inactive. Build this index once;
 # diagnostic consumers borrow the completed facts without graph rescans.
 indexActiveDeclarationBodies prepared: ref semanticContext.SemanticSnapshot, interpolationMethods: ref [InterpolationMethodDecision; ~] -> [Bool; ~] {
-    [Int; ~] => ownerByAst!
+    prepared.package -> semanticContext.indexFunctionOwners => ownerByAst
     [Int; ~] => ownerByToken!
     [Int; ~] => firstEdge!
     [Bool; ~] => generic!
@@ -1892,7 +1892,6 @@ indexActiveDeclarationBodies prepared: ref semanticContext.SemanticSnapshot, int
     [Int; ~] => pending!
     [DeclarationActivationEdge; ~] => edges!
     prepared.package.nodes -> each node {
-        ownerByAst! -> push(-1)
         firstEdge! -> push(-1)
         generic! -> push(false)
         active! -> push(false)
@@ -1910,31 +1909,19 @@ indexActiveDeclarationBodies prepared: ref semanticContext.SemanticSnapshot, int
         astIndex! < range.astCount -> while {
             range.astStart + astIndex! => globalAst
             prepared.package.nodes[globalAst] => node
-            astIndex! => owner!
-            owner! >= 0 -> while {
-                prepared.package.nodes[range.astStart + owner!] => candidate
-                candidate.kind == 7 or candidate.kind == 31 -> if { break }
-                candidate.parent => owner!
-            }
-            owner! >= 0 -> if { range.astStart + owner! => ownerByAst![globalAst] }
             node.payloadToken >= 0 and node.payloadToken < range.tokenCount
-                -> if { ownerByAst![globalAst] => ownerByToken![range.tokenStart + node.payloadToken] }
+                -> if { ownerByAst[globalAst] => ownerByToken![range.tokenStart + node.payloadToken] }
             (node.kind == 7 or node.kind == 31) and not generic![globalAst]
                 -> if {
                     # Local bodies are validated with their enclosing body,
                     # even when never called. They are not independent roots.
-                    node.parent => parent!
-                    parent! >= 0 -> while {
-                        prepared.package.nodes[range.astStart + parent!] => enclosing
-                        enclosing.kind == 7 or enclosing.kind == 31 -> if { break }
-                        enclosing.parent => parent!
-                    }
-                    parent! < 0 -> if {
+                    node.parent >= 0 -> if { ownerByAst[range.astStart + node.parent] } else { -1 } => parent
+                    parent < 0 -> if {
                         true => active![globalAst]
                         pending! -> push(globalAst)
                     } else {
                         edges! -> push(DeclarationActivationEdge {
-                            caller: range.astStart + parent!
+                            caller: parent
                             target: globalAst
                         })
                     }
@@ -1949,7 +1936,7 @@ indexActiveDeclarationBodies prepared: ref semanticContext.SemanticSnapshot, int
                 prepared.package.ranges[call.targetSourceModule] => targetRange
                 prepared.package.symbols[targetRange.symbolStart + call.functionSymbol] => target
                 edges! -> push(DeclarationActivationEdge {
-                    caller: ownerByAst![callerRange.astStart + call.callAst]
+                    caller: ownerByAst[callerRange.astStart + call.callAst]
                     target: targetRange.astStart + target.astNode
                 })
             }
@@ -2010,7 +1997,7 @@ indexActiveDeclarationBodies prepared: ref semanticContext.SemanticSnapshot, int
         pendingIndex! + 1 => pendingIndex!
     }
     [Bool; ~] => result!
-    ownerByAst! -> each owner {
+    ownerByAst -> each owner {
         owner < 0 -> if { result! -> push(true) } else { result! -> push(active![owner]) }
     }
     result!

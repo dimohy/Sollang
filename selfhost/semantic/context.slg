@@ -180,6 +180,42 @@ public lexicalYieldScope prepared: ref SemanticSnapshot, sourceModule: Int, flow
     (functionAst: -1, valid: false)
 }
 
+# Package-global function or method for every AST node. Normalized flows
+# may point to a parent stored later. Resolve each pending path once so
+# nesting depth does not multiply the cost. Main has no restricted caller.
+public indexFunctionOwners package: ref analysis.PackageAnalysis -> [Int; ~] {
+    [Int; ~] => owners!
+    owners! -> reserve(package.nodes -> len)
+    -2 => pending
+    package.nodes -> each node {
+        node.kind == 7 or node.kind == 31 -> if {
+            owners! -> len => owner
+            owners! -> push(owner)
+        } else {
+            node.kind == 8 or node.parent < 0 -> if { owners! -> push(-1) } else { owners! -> push(pending) }
+        }
+    }
+    package.ranges -> each range {
+        0..<range.astCount -> each local {
+            range.astStart + local => index
+            owners![index] == pending -> if {
+                index => cursor!
+                owners![cursor!] == pending -> while {
+                    package.nodes[cursor!].parent => parent
+                    range.astStart + parent => cursor!
+                }
+                owners![cursor!] => owner
+                index => cursor!
+                owners![cursor!] == pending -> while {
+                    owner => owners![cursor!]
+                    range.astStart + package.nodes[cursor!].parent => cursor!
+                }
+            }
+        }
+    }
+    owners!
+}
+
 public declarationScope package: ref analysis.PackageAnalysis, sourceModule: Int, astNode: Int -> Int {
     package.ranges[sourceModule] => range
     package.nodes[range.astStart + astNode].parent => parent!
