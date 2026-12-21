@@ -208,9 +208,12 @@ $expectedPrivateFields = [ordered]@{
     # their representation is not a public construction or mutation surface.
     'stdlib/std/text/glob.slg' = 4
     'stdlib/std/text/regex.slg' = 9
-    # Child owns the affine OS token and cached terminal observation. Callers
-    # use processId/tryWait/wait rather than fabricating lifecycle state.
-    'stdlib/sys/process.slg' = 4
+    # Child owns the OS token and cached exit state. TimedWait exposes the
+    # outcome and transfers the child only when intoChild consumes the result.
+    'stdlib/sys/process.slg' = @(
+        'Child.token', 'Child.processId', 'Child.completionState', 'Child.exitCode',
+        'TimedWait.child'
+    )
     # Cross-module method-owner fixtures construct and inspect state through methods.
     'examples/regression/fixtures/1501-method-owner-leaf.slg' = 1
     'examples/regression/fixtures/1501-method-owner-wrapper.slg' = 2
