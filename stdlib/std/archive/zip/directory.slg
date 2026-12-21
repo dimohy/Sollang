@@ -1,0 +1,463 @@
+namespace std.archive.zip.directory
+
+import std.algorithm as algorithm
+import std.archive.zip as zip
+import std.archive.zip.error as errors
+import std.archive.zip.stream as streams
+import std.compress.gzip as gzip
+import std.hash.crc32 as crc32
+
+# Index an owned archive before offering any entry data. The directory supplies
+# the payload boundary even when a stored file contains a descriptor signature.
+public struct Limits {
+    public archive: zip.Limits
+    public deflate: zip.DeflateLimits
+    public maxEntries: Int
+    public maxDirectoryBytes: Int
+    public maxWorkUnits: Int
+}
+
+public struct Entry {
+    public compression: streams.Compression
+    public nameBytes: Int
+    public encodedBytes: Int
+    public decodedBytes: Int
+    public checksum: UInt32
+    public hasDescriptor: Bool
+    public usesZip64: Bool
+}
+
+public struct Archive {
+    bytes: [UInt8; ~]
+    members: [Member; ~]
+    ratio: Int
+    wide: Bool
+}
+
+struct Member {
+    entry: Entry
+    name: Int
+    payload: Int
+    start: Int
+    end: Int
+    next: Int
+}
+
+struct Directory {
+    start: Int
+    end: Int
+    count: Int
+    wide: Bool
+}
+
+struct Sizes {
+    decoded: UInt64
+    encoded: UInt64
+    local: UInt64
+    disk: UInt64
+    wide: Bool
+}
+
+struct Extent {
+    start: Int
+    end: Int
+}
+
+struct ByOffset { }
+
+impl algorithm.Comparison for ByOffset {
+    type Item = Extent
+    public compare: self, left: ref Extent, right: ref Extent -> Int => left.start - right.start
+}
+
+failure kind: errors.Kind, offset: Int -> zip.Error => zip.Error { kind: kind, offset: UIntSize(offset) }
+
+invalid at: Int -> zip.Error => failure(errors.Kind.InvalidHeader, at)
+
+le bytes: [UInt8], offset: Int, width: Int -> UInt64 {
+    UInt64(0) => result!
+    width => remaining!
+    remaining! > 0 -> while {
+        remaining! - 1 => remaining!
+        result! * 256 + UInt64(bytes[offset + remaining!]) => result!
+    }
+    result!
+}
+
+endRecord bytes: [UInt8] -> Result<Int, zip.Error> {
+    (bytes -> len) - 22 => cursor!
+    cursor! >= 0 and (bytes -> len) - cursor! <= 65_557
+        -> while {
+            (bytes -> le(cursor!, 4)) == 101_010_256
+                and (bytes -> le(cursor! + 20, 2)) == UInt64((bytes -> len) - cursor! - 22)
+                -> if { Result<Int, zip.Error>.Ok(cursor!) -> return }
+            cursor! - 1 => cursor!
+        }
+    Result<Int, zip.Error>.Err(failure(errors.Kind.TruncatedInput, bytes -> len))
+}
+
+locate bytes: [UInt8], limits: Limits -> Result<Directory, zip.Error> {
+    bytes -> endRecord? => end
+    (bytes -> len) - end - 22 <= limits.archive.maxCommentBytes
+        -> unless { Result<Directory, zip.Error>.Err(failure(errors.Kind.CommentLimitExceeded, end + 20)) -> return }
+    (bytes -> le(end + 4, 4)) == 0
+        -> unless { Result<Directory, zip.Error>.Err(invalid(end + 4)) -> return }
+    bytes -> le(end + 8, 2) => diskCount
+    bytes -> le(end + 10, 2) => count!
+    bytes -> le(end + 12, 4) => length!
+    bytes -> le(end + 16, 4) => start!
+    end => boundary!
+    false => wide!
+    end >= 20 and (bytes -> le(end - 20, 4)) == 117_853_008
+        and (start! > UInt64(end) or length! != UInt64(end) - start!)
+        -> if {
+            end - 20 => locator
+            (bytes -> le(locator + 4, 4)) == 0 and (bytes -> le(locator + 16, 4)) == 1
+                -> unless { Result<Directory, zip.Error>.Err(invalid(locator)) -> return }
+            bytes -> le(locator + 8, 8) => wideOffset
+            locator >= 56 and wideOffset <= UInt64(locator - 56)
+                -> unless { Result<Directory, zip.Error>.Err(invalid(locator + 8)) -> return }
+            Int(wideOffset) => record
+            (bytes -> le(record, 4)) == 101_075_792 and (bytes -> le(record + 4, 8)) == UInt64(locator - record - 12)
+                and (bytes -> le(record + 14, 2)) >= 45 and (bytes -> le(record + 16, 8)) == 0
+                -> unless { Result<Directory, zip.Error>.Err(invalid(record)) -> return }
+            bytes -> le(record + 32, 8) => wideCount
+            bytes -> le(record + 40, 8) => wideLength
+            bytes -> le(record + 48, 8) => wideStart
+            (bytes -> le(record + 24, 8)) == wideCount
+                and (diskCount == 65_535 or diskCount == wideCount)
+                and (count! == 65_535 or count! == wideCount)
+                and (length! == 4_294_967_295 or length! == wideLength)
+                and (start! == 4_294_967_295 or start! == wideStart)
+                -> unless { Result<Directory, zip.Error>.Err(invalid(record + 24)) -> return }
+            wideCount => count!
+            wideLength => length!
+            wideStart => start!
+            record => boundary!
+            true => wide!
+        } else {
+            diskCount == count! -> unless { Result<Directory, zip.Error>.Err(invalid(end + 8)) -> return }
+        }
+    start! <= UInt64(boundary!) and length! == UInt64(boundary!) - start!
+        -> unless { Result<Directory, zip.Error>.Err(invalid(end + 16)) -> return }
+    count! <= UInt64(limits.maxEntries)
+        -> unless { Result<Directory, zip.Error>.Err(failure(errors.Kind.EntryLimitExceeded, end + 10)) -> return }
+    length! <= UInt64(limits.maxDirectoryBytes)
+        -> unless { Result<Directory, zip.Error>.Err(failure(errors.Kind.DirectoryLimitExceeded, end + 12)) -> return }
+    count! <= length! / 46 -> unless { Result<Directory, zip.Error>.Err(invalid(end + 10)) -> return }
+    Result<Directory, zip.Error>.Ok(Directory {
+        start: Int(start!)
+        end: boundary!
+        count: Int(count!)
+        wide: wide!
+    })
+}
+
+# ZIP64 fields occur in the order of the corresponding sentinel values.
+resolveSizes bytes: [UInt8], start: Int, length: Int, sizes: Sizes, localHeader: Bool -> Result<Sizes, zip.Error> {
+    sizes => result!
+    start => pos!
+    start + length => end
+    pos! < end -> while {
+        end - pos! >= 4 -> unless { Result<Sizes, zip.Error>.Err(invalid(pos!)) -> return }
+        bytes -> le(pos!, 2) => kind
+        Int(bytes -> le(pos! + 2, 2)) => size
+        pos! + 4 => pos!
+        size <= end - pos! -> unless { Result<Sizes, zip.Error>.Err(invalid(pos! - 4)) -> return }
+        pos! + size => next
+        kind == 1 -> if {
+            not result!.wide -> unless { Result<Sizes, zip.Error>.Err(invalid(pos! - 4)) -> return }
+            true => result!.wide
+            localHeader -> if {
+                sizes.decoded == 4_294_967_295 and sizes.encoded == 4_294_967_295
+                    -> unless { Result<Sizes, zip.Error>.Err(invalid(pos!)) -> return }
+            }
+            sizes.decoded == 4_294_967_295 -> if {
+                next - pos! >= 8 -> unless { Result<Sizes, zip.Error>.Err(invalid(pos!)) -> return }
+                bytes -> le(pos!, 8) => result!.decoded
+                pos! + 8 => pos!
+            }
+            sizes.encoded == 4_294_967_295 -> if {
+                next - pos! >= 8 -> unless { Result<Sizes, zip.Error>.Err(invalid(pos!)) -> return }
+                bytes -> le(pos!, 8) => result!.encoded
+                pos! + 8 => pos!
+            }
+            sizes.local == 4_294_967_295 -> if {
+                next - pos! >= 8 -> unless { Result<Sizes, zip.Error>.Err(invalid(pos!)) -> return }
+                bytes -> le(pos!, 8) => result!.local
+                pos! + 8 => pos!
+            }
+            sizes.disk == 65_535 -> if {
+                next - pos! >= 4 -> unless { Result<Sizes, zip.Error>.Err(invalid(pos!)) -> return }
+                bytes -> le(pos!, 4) => result!.disk
+                pos! + 4 => pos!
+            }
+            pos! == next and size > 0 -> unless { Result<Sizes, zip.Error>.Err(invalid(pos!)) -> return }
+        }
+        next => pos!
+    }
+    not result!.wide and (sizes.encoded == 4_294_967_295 or sizes.decoded == 4_294_967_295
+        or sizes.local == 4_294_967_295 or sizes.disk == 65_535)
+        -> if { Result<Sizes, zip.Error>.Err(invalid(start)) -> return }
+    Result<Sizes, zip.Error>.Ok(result!)
+}
+
+descriptorMatches bytes: [UInt8], pos: Int, end: Int, width: Int, checksum: UInt32, sizes: Sizes -> Bool {
+    end - pos >= 4 + 2 * width and (bytes -> le(pos, 4)) == UInt64(checksum)
+        and (bytes -> le(pos + 4, width)) == sizes.encoded and (bytes -> le(pos + 4 + width, width)) == sizes.decoded
+}
+
+descriptorEnd bytes: [UInt8], start: Int, end: Int, wide: Bool, checksum: UInt32, sizes: Sizes -> Result<Int, zip.Error> {
+    wide -> if { 8 } else { 4 } => width
+    # A signature is optional. CRC32 can itself have the signature's value.
+    end - start >= 4 and (bytes -> le(start, 4)) == 134_695_760
+        and descriptorMatches(bytes, start + 4, end, width, checksum, sizes)
+        -> if { Result<Int, zip.Error>.Ok(start + 8 + 2 * width) -> return }
+    descriptorMatches(bytes, start, end, width, checksum, sizes)
+        -> if { Result<Int, zip.Error>.Ok(start + 4 + 2 * width) -> return }
+    Result<Int, zip.Error>.Err(failure(errors.Kind.SizeMismatch, start))
+}
+
+checkSizes sizes: Sizes, method: Int, limits: Limits, offset: Int -> Result<Unit, zip.Error> {
+    sizes.disk == 0 -> unless { Result<Unit, zip.Error>.Err(invalid(offset)) -> return }
+    sizes.decoded <= UInt64(limits.archive.maxDecodedBytes)
+        -> unless { Result<Unit, zip.Error>.Err(failure(errors.Kind.OutputLimitExceeded, offset)) -> return }
+    method == 0 -> if {
+        sizes.decoded == sizes.encoded -> unless { Result<Unit, zip.Error>.Err(failure(errors.Kind.SizeMismatch, offset)) -> return }
+    } else {
+        sizes.encoded <= UInt64(limits.deflate.maxCompressedBytes)
+            -> unless { Result<Unit, zip.Error>.Err(failure(errors.Kind.InputLimitExceeded, offset)) -> return }
+        sizes.encoded <= UInt64(limits.deflate.maxWorkUnits)
+            and sizes.decoded <= UInt64(limits.deflate.maxWorkUnits) - sizes.encoded
+            -> unless { Result<Unit, zip.Error>.Err(failure(errors.Kind.WorkLimitExceeded, offset)) -> return }
+        sizes.decoded > 0 -> if {
+            sizes.encoded > 0 and (sizes.decoded - 1) / sizes.encoded + 1 <= UInt64(limits.deflate.maxExpansionRatio)
+                -> unless { Result<Unit, zip.Error>.Err(failure(errors.Kind.ExpansionRatioExceeded, offset)) -> return }
+        }
+    }
+    Result<Unit, zip.Error>.Ok
+}
+
+readMember bytes: [UInt8], offset: Int, directory: Directory, limits: Limits, available: Int -> Result<Member, zip.Error> {
+    directory.end - offset >= 46 and (bytes -> le(offset, 4)) == 33_639_248
+        -> unless { Result<Member, zip.Error>.Err(invalid(offset)) -> return }
+    Int(bytes -> le(offset + 8, 2)) => flags
+    flags % 2 == 1 -> if { Result<Member, zip.Error>.Err(failure(errors.Kind.UnsupportedEncryption, offset + 8)) -> return }
+    Int(bytes -> le(offset + 10, 2)) => method
+    method == 0 or method == 8
+        -> unless { Result<Member, zip.Error>.Err(failure(errors.Kind.UnsupportedMethod, offset + 10)) -> return }
+    flags / 16 == 0 or flags / 16 == 128
+        -> unless { Result<Member, zip.Error>.Err(invalid(offset + 8)) -> return }
+    method == 0 and flags % 8 != 0 -> if { Result<Member, zip.Error>.Err(invalid(offset + 8)) -> return }
+    flags / 8 % 2 == 1 => described
+    UInt32(bytes -> le(offset + 16, 4)) => checksum
+    Int(bytes -> le(offset + 28, 2)) => nameBytes
+    Int(bytes -> le(offset + 30, 2)) => extraBytes
+    Int(bytes -> le(offset + 32, 2)) => commentBytes
+    nameBytes <= limits.archive.maxNameBytes
+        -> unless { Result<Member, zip.Error>.Err(failure(errors.Kind.NameLimitExceeded, offset + 28)) -> return }
+    extraBytes <= limits.archive.maxExtraBytes
+        -> unless { Result<Member, zip.Error>.Err(failure(errors.Kind.ExtraLimitExceeded, offset + 30)) -> return }
+    commentBytes <= limits.archive.maxCommentBytes
+        -> unless { Result<Member, zip.Error>.Err(failure(errors.Kind.CommentLimitExceeded, offset + 32)) -> return }
+    nameBytes + extraBytes + commentBytes <= directory.end - offset - 46
+        -> unless { Result<Member, zip.Error>.Err(invalid(offset + 28)) -> return }
+    offset + 46 => name
+    Sizes {
+        encoded: bytes -> le(offset + 20, 4)
+        decoded: bytes -> le(offset + 24, 4)
+        local: bytes -> le(offset + 42, 4)
+        disk: bytes -> le(offset + 34, 2)
+        wide: false
+    } => central
+    resolveSizes(bytes, name + nameBytes, extraBytes, central, false)? => sizes
+    sizes -> checkSizes(method, limits, offset)?
+    directory.start >= 30 and sizes.local <= UInt64(directory.start - 30)
+        -> unless { Result<Member, zip.Error>.Err(invalid(offset + 42)) -> return }
+    Int(sizes.local) => local
+    (bytes -> le(local, 4)) == 67_324_752 and (bytes -> le(local + 6, 2)) == UInt64(flags)
+        and (bytes -> le(local + 8, 2)) == UInt64(method)
+        and (bytes -> le(local + 10, 4)) == (bytes -> le(offset + 12, 4))
+        and (bytes -> le(local + 26, 2)) == UInt64(nameBytes)
+        -> unless { Result<Member, zip.Error>.Err(invalid(local)) -> return }
+    Int(bytes -> le(local + 28, 2)) => localExtra
+    localExtra <= limits.archive.maxExtraBytes
+        -> unless { Result<Member, zip.Error>.Err(failure(errors.Kind.ExtraLimitExceeded, local + 28)) -> return }
+    nameBytes + localExtra <= directory.start - local - 30 and nameBytes + localExtra <= available - 30
+        -> unless { Result<Member, zip.Error>.Err(invalid(local + 28)) -> return }
+    0 => i!
+    i! < nameBytes -> while {
+        bytes[local + 30 + i!] == bytes[name + i!]
+            -> unless { Result<Member, zip.Error>.Err(invalid(local + 30 + i!)) -> return }
+        i! + 1 => i!
+    }
+    Sizes {
+        encoded: bytes -> le(local + 18, 4)
+        decoded: bytes -> le(local + 22, 4)
+        local: 0
+        disk: 0
+        wide: false
+    } => fields
+    resolveSizes(bytes, local + 30 + nameBytes, localExtra, fields, true)? => declared
+    (not declared.wide or (bytes -> le(local + 4, 2)) >= 45)
+        and (not sizes.wide or (bytes -> le(offset + 6, 2)) >= 45)
+        -> unless { Result<Member, zip.Error>.Err(invalid(local + 4)) -> return }
+    bytes -> le(local + 14, 4) => localChecksum
+    (localChecksum == UInt64(checksum) or (described and localChecksum == 0))
+        and (declared.encoded == sizes.encoded or (described and declared.encoded == 0))
+        and (declared.decoded == sizes.decoded or (described and declared.decoded == 0))
+        -> unless { Result<Member, zip.Error>.Err(failure(errors.Kind.SizeMismatch, local + 14)) -> return }
+    local + 30 + nameBytes + localExtra => payload
+    sizes.encoded <= UInt64(directory.start - payload) and sizes.encoded <= UInt64(available - (payload - local))
+        -> unless { Result<Member, zip.Error>.Err(failure(errors.Kind.SizeMismatch, payload)) -> return }
+    payload + Int(sizes.encoded) => end!
+    described -> if {
+        descriptorEnd(bytes, end!, directory.start, declared.wide or sizes.wide, checksum, sizes)? => descriptor
+        descriptor => end!
+    }
+    method == 8 -> if { streams.Compression.Deflated } else { streams.Compression.Stored } => compression
+    Result<Member, zip.Error>.Ok(Member {
+        entry: Entry {
+            compression: compression
+            nameBytes: nameBytes
+            encodedBytes: Int(sizes.encoded)
+            decodedBytes: Int(sizes.decoded)
+            checksum: checksum
+            hasDescriptor: described
+            usesZip64: sizes.wide or declared.wide
+        }
+        name: name
+        payload: payload
+        start: local
+        end: end!
+        next: name + nameBytes + extraBytes + commentBytes
+    })
+}
+
+impl Limits {
+    public open: self, bytes: move [UInt8; ~] -> Result<Archive, zip.Error> {
+        self.archive -> codec? => codec
+        self.deflate.maxCompressedBytes >= 0 and self.deflate.maxExpansionRatio > 0
+            and self.deflate.maxWorkUnits >= 0 and self.maxWorkUnits >= 0
+            and self.maxEntries >= 0 and self.maxDirectoryBytes >= 0
+            -> unless { Result<Archive, zip.Error>.Err(failure(errors.Kind.InvalidLimit, 0)) -> return }
+        (bytes -> len) <= self.archive.maxEncodedBytes
+            -> unless { Result<Archive, zip.Error>.Err(failure(errors.Kind.InputLimitExceeded, 0)) -> return }
+        (bytes -> len) <= self.maxWorkUnits
+            -> unless { Result<Archive, zip.Error>.Err(failure(errors.Kind.WorkLimitExceeded, 0)) -> return }
+        bytes -> locate(self)? => directory
+        directory.start => cursor!
+        directory.start => available!
+        directory.wide => wide!
+        [Member; ~] => members!
+        [Extent; ~] => ranges!
+        0 => decoded!
+        (members! -> len) < directory.count -> while {
+            bytes -> readMember(cursor!, directory, self, available!)? => member
+            member.end - member.start <= available! -> unless { Result<Archive, zip.Error>.Err(invalid(member.start)) -> return }
+            available! - (member.end - member.start) => available!
+            member.entry.usesZip64 -> if { true => wide! }
+            member.entry.decodedBytes <= self.archive.maxDecodedBytes - decoded!
+                -> unless { Result<Archive, zip.Error>.Err(failure(errors.Kind.OutputLimitExceeded, cursor!)) -> return }
+            member.entry.decodedBytes <= self.maxWorkUnits - (bytes -> len) - decoded!
+                -> unless { Result<Archive, zip.Error>.Err(failure(errors.Kind.WorkLimitExceeded, cursor!)) -> return }
+            decoded! + member.entry.decodedBytes => decoded!
+            ranges! -> push(Extent { start: member.start, end: member.end })
+            members! -> push(member)
+            member.next => cursor!
+        }
+        cursor! == directory.end -> unless { Result<Archive, zip.Error>.Err(invalid(cursor!)) -> return }
+        # Directory order need not match physical order. Reject aliases, gaps,
+        # overlapping records and extra local files absent from the index.
+        algorithm.Ordering { direction: algorithm.Direction.Ascending } => ordering
+        ordering -> sort(ranges!, ByOffset {})
+        0 => next!
+        0 => i!
+        i! < (ranges! -> len) -> while {
+            ranges![i!].start == next! -> unless { Result<Archive, zip.Error>.Err(invalid(next!)) -> return }
+            ranges![i!].end => next!
+            i! + 1 => i!
+        }
+        next! == directory.start -> unless { Result<Archive, zip.Error>.Err(invalid(next!)) -> return }
+        Result<Archive, zip.Error>.Ok(Archive {
+            bytes: bytes
+            members: members!
+            ratio: self.deflate.maxExpansionRatio
+            wide: wide!
+        })
+    }
+}
+
+inflate bytes: [UInt8], member: Member, ratio: Int, output: mut [UInt8; ~] -> Result<Unit, zip.Error> {
+    gzip.Limits { maxOutputBytes: member.entry.decodedBytes, maxExpansionRatio: ratio } -> codec -> when {
+        Err(_) { Result<Unit, zip.Error>.Err(failure(errors.Kind.InvalidLimit, member.payload)) -> return }
+        Ok(codec) {
+            codec -> rawDeflateDecoder(member.entry.encodedBytes) -> when {
+                Err(_) { Result<Unit, zip.Error>.Err(failure(errors.Kind.InvalidDeflate, member.payload)) -> return }
+                Ok(raw) {
+                    raw => decoder!
+                    0 => index!
+                    index! < member.entry.encodedBytes -> while {
+                        decoder! -> write([bytes[member.payload + index!]]) -> when {
+                            Err(_) { Result<Unit, zip.Error>.Err(failure(errors.Kind.InvalidDeflate, member.payload + index!)) -> return }
+                            Ok(_) {}
+                        }
+                        index! + 1 => index!
+                    }
+                    decoder! -> finish(member.entry.decodedBytes, output) -> when {
+                        Err(_) { Result<Unit, zip.Error>.Err(failure(errors.Kind.InvalidDeflate, member.payload)) -> return }
+                        Ok(_) { Result<Unit, zip.Error>.Ok -> return }
+                    }
+                }
+            }
+        }
+    }
+    Result<Unit, zip.Error>.Err(failure(errors.Kind.InvalidDeflate, member.payload))
+}
+
+appendRange bytes: [UInt8], start: Int, count: Int, output: mut [UInt8; ~] -> Unit {
+    output -> reserve((output -> len) + count)
+    0 => index!
+    index! < count -> while {
+        output -> push(bytes[start + index!])
+        index! + 1 => index!
+    }
+}
+
+impl Archive {
+    public count: self -> Int => self.members -> len
+
+    public usesZip64: self -> Bool => self.wide
+
+    public entry: self, index: Int -> Result<Entry, zip.Error> {
+        index >= 0 and index < (self.members -> len)
+            -> unless { Result<Entry, zip.Error>.Err(failure(errors.Kind.InvalidState, 0)) -> return }
+        Result<Entry, zip.Error>.Ok(self.members[index].entry)
+    }
+
+    public copyName: self, index: Int, output: mut [UInt8; ~] -> Result<Int, zip.Error> {
+        self -> entry(index)? => item
+        (output -> len) <= 2_147_483_647 - item.nameBytes
+            -> unless { Result<Int, zip.Error>.Err(failure(errors.Kind.OutputLimitExceeded, 0)) -> return }
+        self.bytes -> appendRange(self.members[index].name, item.nameBytes, output)
+        Result<Int, zip.Error>.Ok(item.nameBytes)
+    }
+
+    public extract: self, index: Int, output: mut [UInt8; ~] -> Result<Int, zip.Error> {
+        self -> entry(index)? => item
+        self.members[index] => member
+        (output -> len) <= 2_147_483_647 - item.decodedBytes
+            -> unless { Result<Int, zip.Error>.Err(failure(errors.Kind.OutputLimitExceeded, member.payload)) -> return }
+        [UInt8; ~] => data!
+        item.compression -> when {
+            Stored { self.bytes -> appendRange(member.payload, item.decodedBytes, data!) }
+            Deflated { self.bytes -> inflate(member, self.ratio, data!)? }
+        }
+        crc32.Polynomial.Ieee -> hasher => check!
+        check! -> write(data!)
+        (check! -> checksum) == item.checksum
+            -> unless { Result<Int, zip.Error>.Err(failure(errors.Kind.ChecksumMismatch, member.payload)) -> return }
+        data! -> appendRange(0, item.decodedBytes, output)
+        Result<Int, zip.Error>.Ok(item.decodedBytes)
+    }
+}
