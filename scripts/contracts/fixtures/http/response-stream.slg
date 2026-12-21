@@ -1,5 +1,6 @@
 import std.net as net
 import std.net.http as http
+import std.net.http.body as body
 import std.net.http.response as response
 import std.net.http.server as server
 import std.net.socket as socket
@@ -113,6 +114,156 @@ send service: move server.Server, request: move server.Request, head: move respo
     }
 }
 
+chunkPolicy bytes: Int -> Result<response.ResponsePolicy, http.Error> {
+    response.ResponseLimits {
+        maxHeadBytes: bytes
+        maxFieldCount: 3
+        maxFieldNameBytes: 64
+        maxFieldValueBytes: 256
+    } -> policy
+}
+
+chunkHead mode: Int, bytes: Int -> Result<response.ChunkedHead, http.Error> {
+    chunkPolicy(bytes)? => policy
+    mode == 14 or mode == 15 -> if { response.ConnectionMode.Persistent } else { response.ConnectionMode.Close } => connection
+    policy -> chunkedResponse("GET", http.Version.Http11, 200, "OK", connection)? => writer!
+    writer! -> field("X-Test", "1")?
+    writer! -> finish
+}
+
+rejects policy: response.ResponsePolicy, method: Text, version: http.Version, status: Int -> Bool {
+    policy -> chunkedResponse(method, version, status, "OK", response.ConnectionMode.Close) -> when {
+        Err(_) { true }
+        Ok(_) { false }
+    }
+}
+
+checkHeaders: -> Result<Bool, http.Error> {
+    chunkPolicy(512)? => policy
+    policy -> chunkedResponse("GET", http.Version.Http11, 200, "OK", response.ConnectionMode.Close)? => writer!
+    writer! -> field("Transfer-Encoding", "gzip") -> when {
+        Err(_) { true }
+        Ok(_) { false }
+    } => reserved
+    writer! -> field("Content-Length", "5") -> when {
+        Err(_) { true }
+        Ok(_) { false }
+    } => conflict
+    chunkHead(7, 77)? => exact
+    exact -> intoBytes => bytes
+    chunkHead(7, 76) -> when {
+        Err(error) => error.kind -> when {
+            ResponseHeadLimitExceeded { true }
+            else { false }
+        }
+        Ok(_) { false }
+    } => limited
+    Result<Bool, http.Error>.Ok(reserved and conflict and limited and (bytes -> len) == 77
+        and rejects(policy, "GET", http.Version.Http10, 200)
+        and rejects(policy, "HEAD", http.Version.Http11, 200)
+        and rejects(policy, "CONNECT", http.Version.Http11, 200)
+        and rejects(policy, "GET", http.Version.Http11, 101)
+        and rejects(policy, "GET", http.Version.Http11, 204)
+        and rejects(policy, "GET", http.Version.Http11, 205)
+        and rejects(policy, "GET", http.Version.Http11, 304))
+}
+
+prepare request: move server.Request, mode: Int -> Result<server.Request, server.Error> uses Network {
+    mode != 15 -> if { Result<server.Request, server.Error>.Ok(request) -> return }
+    body.BodyLimits {
+        maxEncodedBytes: 256
+        maxDecodedBytes: 256
+        maxChunkLineBytes: 64
+        maxTrailerBytes: 64
+        maxTrailerFields: 4
+    } -> policy -> when {
+        Ok(p) { p }
+        Err(error) { Result<server.Request, server.Error>.Err(server.Error.Http(error)) -> return }
+    } => policy
+    [UInt8; ~] => output!
+    request -> openBody(policy, 64)? => reader!
+    reader! -> readInto(output!)? => progress
+    progress.complete -> unless { Result<server.Request, server.Error>.Err(server.Error.BodyNotComplete) -> return }
+    reader! -> finish
+}
+
+sendChunks service: move server.Server, request: move server.Request, mode: Int, deadline: time.Deadline -> Result<Bool, server.Error> uses Network, Clock {
+    chunkHead(mode, 512) -> when {
+        Ok(header) { header }
+        Err(error) { Result<Bool, server.Error>.Err(server.Error.Http(error)) -> return }
+    } => head
+    prepare(request, mode)? => ready
+    mode == 10 -> if { UIntSize(11) } else { UIntSize(12) } => capacity
+    mode == 11 -> if { UIntSize(1) } else { UIntSize(2) } => chunks
+    ready -> beginChunked(head, capacity, chunks) -> when {
+        Err(error) => error -> when {
+            BodyNotComplete { Result<Bool, server.Error>.Ok(mode == 14) -> return }
+            Http(failure) => failure.kind -> when {
+                ResponseBodyNotAllowed { Result<Bool, server.Error>.Ok(mode == 13) -> return }
+                else { Result<Bool, server.Error>.Ok(false) -> return }
+            }
+            else { Result<Bool, server.Error>.Ok(false) -> return }
+        }
+        Ok(opened) { opened }
+    } => sender
+    [UInt8; ~] => empty
+    sender -> write(empty)? => started
+    mode == 12 -> if {
+        service -> close
+        started -> finish? => closed
+        Result<Bool, server.Error>.Ok(true) -> return
+    }
+    [UInt8('x'), 'y'; ~] => first
+    [UInt8('0'), '1', '2', '3', '4', '5', '6', '7', '8', '9'; ~] => tail
+    started -> write(first)? => pending
+    mode == 8 or mode == 9 -> if {
+        service -> shutdown(deadline) => drain
+        drain -> finishChunked(pending, tail) -> when {
+            Ok(_) { Result<Bool, server.Error>.Ok(mode == 8) -> return }
+            Err(error) => error -> when {
+                TimedOut { Result<Bool, server.Error>.Ok(mode == 9) -> return }
+                else { Result<Bool, server.Error>.Ok(false) -> return }
+            }
+        }
+    }
+    service -> close
+    mode == 16 -> if {
+        pending -> abort
+        Result<Bool, server.Error>.Ok(true) -> return
+    }
+    pending -> write(tail) -> when {
+        Err(error) => error -> when {
+            Http(failure) => failure.kind -> when {
+                BodyLimitExceeded { Result<Bool, server.Error>.Ok(mode == 10 or mode == 11) -> return }
+                else { Result<Bool, server.Error>.Ok(false) -> return }
+            }
+            else { Result<Bool, server.Error>.Ok(false) -> return }
+        }
+        Ok(completed) { completed }
+    } => finalStream
+    finalStream -> finish? => outcome
+    outcome -> when {
+        Closed { Result<Bool, server.Error>.Ok(mode == 7) }
+        Reusable(next) {
+            next -> close
+            Result<Bool, server.Error>.Ok(mode == 15)
+        }
+    }
+}
+
+chunkBytes bytes: ref [UInt8; ~], mode: Int -> Bool {
+    mode -> when {
+        == 7 { "HTTP/1.1 200 OK\r\nX-Test: 1\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n2\r\nxy\r\na\r\n0123456789\r\n0\r\n\r\n" }
+        == 8 { "HTTP/1.1 200 OK\r\nX-Test: 1\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n2\r\nxy\r\na\r\n0123456789\r\n0\r\n\r\n" }
+        == 12 { "HTTP/1.1 200 OK\r\nX-Test: 1\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n0\r\n\r\n" }
+        == 13 { "" }
+        == 14 { "" }
+        == 15 { "HTTP/1.1 200 OK\r\nX-Test: 1\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nxy\r\na\r\n0123456789\r\n0\r\n\r\n" }
+        else { "HTTP/1.1 200 OK\r\nX-Test: 1\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n2\r\nxy\r\n" }
+    } => expected
+    same(bytes, expected)
+}
+
 probe limits: http.Limits, mode: Int, deadline: time.Deadline, timeout: time.Duration -> Result<Bool, server.Error> uses Network, Clock {
     server.ServerOptions {
         listener: socket.ListenOptions {
@@ -123,21 +274,31 @@ probe limits: http.Limits, mode: Int, deadline: time.Deadline, timeout: time.Dur
         requestLimits: limits
     } -> listen? => service
     service -> localEndpoint? => address
-    clientFor(address, timeout, mode == 6) -> when {
+    clientFor(address, timeout, mode == 6 or mode == 13) -> when {
         Ok(client) { client }
         Err(error) { Result<Bool, server.Error>.Err(server.Error.Socket(error)) -> return }
     } => peer
     service -> accept? => connection
     connection -> readRequest? => request
-    request.head -> methodText => method
-    responseHead(method, request.head.version, 5, response.ConnectionMode.Close) -> when {
-        Ok(head) { head }
-        Err(error) { Result<Bool, server.Error>.Err(server.Error.Http(error)) -> return }
-    } => header
-    send(service, request, header, mode, deadline)? => passed
-    readAll(peer) -> when {
+    mode >= 7 -> if {
+        sendChunks(service, request, mode, deadline)? => chunksPassed
+        chunksPassed
+    } else {
+        request.head -> methodText => method
+        responseHead(method, request.head.version, 5, response.ConnectionMode.Close) -> when {
+            Ok(head) { head }
+            Err(error) { Result<Bool, server.Error>.Err(server.Error.Http(error)) -> return }
+        } => header
+        send(service, request, header, mode, deadline)? => fixedPassed
+        fixedPassed
+    } => passed
+    readAll(peer) => received
+    received -> when {
         Err(error) { Result<Bool, server.Error>.Err(server.Error.Socket(error)) }
         Ok(bytes) {
+            mode >= 7 -> if {
+                Result<Bool, server.Error>.Ok(passed and chunkBytes(bytes, mode)) -> return
+            }
             mode < 2 -> if { "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello" } else {
                 mode == 6 -> if { "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\n" } else { "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhe" }
             } => expected
@@ -152,10 +313,11 @@ run limits: http.Limits -> Result<Unit, time.Error> uses Network, Clock, Console
     time.monotonicClock() -> deadlineAfter(zero)? => due
     time.manualClock(9, 0)? -> deadlineAfter(timeout)? => alien
     0 => mode!
-    mode! < 7 -> while {
+    mode! < 17 -> while {
         time.monotonicClock() -> deadlineAfter(timeout)? => future
         mode! -> when {
             == 2 { due }
+            == 9 { due }
             == 3 { alien }
             else { future }
         } => deadline
@@ -169,6 +331,10 @@ run limits: http.Limits -> Result<Unit, time.Error> uses Network, Clock, Console
 }
 
 main {
+    checkHeaders() -> when {
+        Ok(result) { "headers=$result" -> println }
+        Err(_) { "headers=failed" -> println }
+    }
     http.limits(1_024, 256, 16, 64, 512) -> when {
         Err(_) { "limits failed" -> println }
         Ok(limits) => run(limits) -> when {

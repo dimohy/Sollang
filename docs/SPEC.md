@@ -3607,6 +3607,13 @@ informational and 204 responses omit Content-Length, and successful CONNECT is
 a tunnel. This layer does not send bytes or own a socket, timeout, server loop,
 content decoder, TLS session, QUIC connection, or protocol upgrade.
 
+`ResponsePolicy.chunkedResponse` builds an HTTP/1.1 `ChunkedWriter` for a
+response with a permitted body. It rejects HEAD, CONNECT, HTTP/1.0, 1xx,
+204, 205 and 304. It shares the ordinary header validation and field limits.
+Consuming `finish` returns a distinct `ChunkedHead`. Its automatic suffix
+uses `Transfer-Encoding: chunked` and omits `Content-Length`. Neither
+writer accepts framing fields supplied through `field`.
+
 `std.net.http.request` provides the matching pure, bounded HTTP/1.x request-
 head writer. A `RequestTarget` explicitly selects origin, absolute, authority,
 or asterisk form. `RequestPolicy.request` validates the method-dependent form,
@@ -4304,7 +4311,19 @@ This consumes the sender, checks the clock and updates the socket timeout
 before bounded writes. It closes the connection even when the original
 head allowed reuse. A wrong clock, timeout, length mismatch or socket error
 is a `DrainError`. The API cannot revoke independent owners held elsewhere.
-It does not schedule concurrent responses or encode chunked transfers.
+It does not schedule concurrent responses.
+
+`Request.beginChunked(head, maxBodyBytes, maxChunks)` checks the actual
+method, version and persistence requirements before sending any bytes. A
+`ChunkedStream` consumes one chunk and its byte count per nonempty `write`.
+Each call sends a hexadecimal size line, the caller's payload and a CRLF.
+An empty write consumes no capacity and sends nothing. Consuming `finish`
+sends one terminal zero chunk with an empty trailer section and follows the
+same connection rules as a completed fixed-length response. `abort`, limit
+failures and transport errors close without a terminator. `Drain.finishChunked`
+may send one last bounded chunk, then the terminator. Every write shares the
+shutdown deadline, and the drain always closes the connection. Extensions and
+response trailers are outside this interface.
 
 ## HTTP/1.1 Client Connection Pool
 

@@ -1,6 +1,6 @@
 {
   "$schema": "http-response-writing.schema.json",
-  "version": 1,
+  "version": 2,
   "module": "std.net.http.response",
   "sources": [
     "stdlib/std/net/http.slg",
@@ -18,6 +18,11 @@
   "surfaces": [
     "ResponseLimits.policy",
     "ResponsePolicy.response",
+    "ResponsePolicy.chunkedResponse",
+    "ChunkedWriter.field",
+    "ChunkedWriter.finish",
+    "ChunkedHead.accepts",
+    "ChunkedHead.intoBytes",
     "ResponseWriter.field",
     "ResponseWriter.finish",
     "ResponseHead.intoBytes"
@@ -30,7 +35,9 @@
     "Content-Length Transfer-Encoding Connection and Trailer have one framing owner",
     "head field-name field-value and field-count limits are independently bounded",
     "the complete automatic suffix is bounded before finish mutates the writer",
-    "Content-Length is generated from explicit body length rather than inferred storage",
+    "fixed-length heads generate Content-Length from the explicit body length",
+    "only HTTP 1.1 responses with a permitted payload may use a chunked head",
+    "a chunked head reserves one transfer coding field and omits Content-Length",
     "HEAD and 304 suppress body transmission while retaining representation length",
     "informational 204 and successful CONNECT responses omit Content-Length",
     "successful CONNECT is exposed as a tunnel disposition",
@@ -40,9 +47,8 @@
     "finish consumes the writer and intoBytes transfers the existing head buffer without copying"
   ],
   "unsupported": [
-    "persistent request orchestration beyond the bounded one-request close mode",
-    "streaming or chunked response bodies and trailers",
-    "HTTP client pooling and redirects",
+    "response trailers",
+    "chunk extensions",
     "HTTP/2 and HTTP/3 framing"
   ]
 }

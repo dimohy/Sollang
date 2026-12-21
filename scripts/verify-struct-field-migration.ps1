@@ -148,7 +148,9 @@ $expectedPrivateFields = [ordered]@{
     'stdlib/std/compress.slg' = @('DecodeMeter.ratio', 'DecodeMeter.remaining')
     'stdlib/std/compress/brotli.slg' = @('Decoder.work')
     'stdlib/std/compress/zstd.slg' = @('Decoder.seed', 'Decoder.work')
+    'stdlib/std/net/http/response.slg' = @('ChunkedWriter.writer', 'ChunkedHead.head')
     'stdlib/std/net/http/server.slg' = @(
+        'ChunkedStream.sender', 'ChunkedStream.remainingBytes', 'ChunkedStream.remainingChunks', 'ChunkedStream.line',
         'ResponseStream.request', 'ResponseStream.mode', 'ResponseStream.remainingBytes', 'Drain.deadline'
     )
     # The handshake owns the authenticated leaf, offers, transcript, framing
