@@ -81,6 +81,12 @@ public struct Decoder {
     rawComplete: Bool
 }
 
+public struct RawDeflateEncoder {
+    maximum: Int
+    produced: Int
+    bits: BitWriter
+}
+
 public struct RawDeflateDecoder {
     decoder: Decoder
 }
@@ -1702,6 +1708,14 @@ impl Codec {
     # emitting or accepting an RFC 1952 wrapper. Compression writes into an
     # explicit caller-owned work buffer; archive layers retain responsibility
     # for publishing that work transactionally.
+    public rawDeflateEncoder: self -> RawDeflateEncoder {
+        RawDeflateEncoder {
+            maximum: self.limits.maxOutputBytes
+            produced: 0
+            bits: BitWriter { currentByte: 0, bitCount: 0 }
+        }
+    }
+
     public compressDeflateFixedInto: self, input: [UInt8], output: mut [UInt8; ~] -> Result<Int, Error> {
         output -> len => before
         before <= 2_147_483_647 - self.limits.maxOutputBytes
@@ -2156,6 +2170,44 @@ impl Decoder {
             index! + 1 => index!
         }
         Result<Int, Error>.Ok(self.verifiedOutput -> len)
+    }
+}
+
+impl RawDeflateEncoder {
+    # A failed write must not publish a partial block or advance the bit cursor.
+    public write: mut self, input: [UInt8], output: mut [UInt8; ~] -> Result<Int, Error> {
+        (output -> len) == self.produced
+            -> unless { errorInt(errors.Kind.SizeMismatch, UIntSize(self.produced)) -> return }
+        (input -> len) == 0 -> if { Result<Int, Error>.Ok(0) -> return }
+        self.maximum - self.produced => remaining
+        self.bits => bits!
+        [UInt8; ~] => block!
+        writeBits(bits!, block!, 2, 3, remaining)? => header
+        writeLz77Payload(bits!, input, block!, remaining, false)? => payload
+        # BFINAL plus the fixed tree tag and end-of-block symbol take ten bits.
+        (bits!.bitCount + 10 + 7) / 8 <= remaining - (block! -> len)
+            -> unless { errorInt(errors.Kind.OutputLimitExceeded, UIntSize(self.produced)) -> return }
+        output -> reserve(self.produced + (block! -> len))
+        0 => index!
+        index! < (block! -> len) -> while {
+            output -> push(block![index!])
+            index! + 1 => index!
+        }
+        bits! => self.bits
+        output -> len => self.produced
+        Result<Int, Error>.Ok(block! -> len)
+    }
+
+    public finish: move self, output: mut [UInt8; ~] -> Result<Int, Error> {
+        (output -> len) == self.produced
+            -> unless { errorInt(errors.Kind.SizeMismatch, UIntSize(self.produced)) -> return }
+        (self.bits.bitCount + 10 + 7) / 8 <= self.maximum - self.produced
+            -> unless { errorInt(errors.Kind.OutputLimitExceeded, UIntSize(self.produced)) -> return }
+        self.bits => bits!
+        writeBits(bits!, output, 3, 3, self.maximum)? => header
+        writeBits(bits!, output, 0, 7, self.maximum)? => endCode
+        flushBits(bits!, output, self.maximum)? => flushed
+        Result<Int, Error>.Ok((output -> len) - self.produced)
     }
 }
 

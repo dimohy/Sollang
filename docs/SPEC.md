@@ -3335,7 +3335,7 @@ only until the frame reaches its window size. Matches may span the prefix,
 previous output of this frame and their own newly produced bytes. Rejected
 dictionary input or a mismatched frame cannot publish partial output.
 
-`std.archive.zip` provides bounded stored-method ZIP reading and writing without
+`std.archive.zip` reads and writes bounded ZIP entries without
 ambient file access. `Codec.writer(WriterLimits)` creates an affine `Writer`;
 `beginStored` emits one deterministic local header, `write` streams caller-owned
 payload bytes without retaining them, `finishEntry` validates the declared size
@@ -3349,9 +3349,26 @@ character literals; wire signatures, lengths, and binary payload octets remain
 numeric. The focused contract requires deterministic two-entry agreement with
 Python `zipfile`, exact Windows and Linux O0/O2 execution, LLVM assembly and
 direct-call closure, affine/privacy rejection, and exact execution of the
-produced wasm artifact through the repository browser harness. DEFLATE method 8,
-data descriptors, ZIP64, encryption, and fixed-point promotion remain separate
-gates.
+produced wasm artifact through the repository browser harness.
+
+For method 8, `Writer.addDeflated` accepts a complete input and an empty work
+buffer. `Writer.beginDeflated(name, extra, declaredBytes, limits)` instead
+returns a separate `DeflatedEntry`. Its `write` accepts successive slices,
+updates the CRC, and retains only bounded metadata and compressed bytes between
+calls. A failed write leaves the entry available for retry. Consuming
+`entry.finish(writer!, output!)` checks the declared byte count, rechecks the
+destination's remaining capacity, and commits one local record and its central
+directory metadata together. No ZIP bytes are visible before this call.
+`Codec.deflateDecoder` reads both stored and deflated entries. Its limits bound
+compressed bytes, expansion and work in addition to the archive limits.
+
+`std.compress.gzip.Codec.rawDeflateEncoder` produces a raw DEFLATE stream
+without a gzip wrapper. Use the same initially empty output buffer for
+`write(input, output!)` and consuming `finish(output!)`. Each nonempty write
+emits a nonfinal fixed Huffman block, carries pending bits into the next block,
+and checks space for the final block. The stream may differ across chunk
+boundaries. No input slice is retained. The codec's output limit includes the
+final block. Data descriptors, ZIP64 and encryption are separate ZIP features.
 
 Brotli follows as a separate bounded codec/encoder/decoder contract over
 caller-owned buffers or portable `std.io` streams; neither format adds ambient
