@@ -1,0 +1,53 @@
+import std.archive.zip as zip
+
+run: -> Result<Bool, zip.Error> {
+    zip.Limits {
+        maxEncodedBytes: 4_980_834
+        maxDecodedBytes: 0
+        maxNameBytes: 0
+        maxExtraBytes: 0
+        maxCommentBytes: 0
+    } -> codec? => codec
+    zip.WriterLimits {
+        maxEncodedBytes: 4_980_834
+        maxEntryBytes: 0
+        maxEntries: 65_536
+        maxNameBytes: 0
+        maxExtraBytes: 0
+        maxCommentBytes: 0
+        maxDirectoryBytes: 3_014_656
+        maxWorkUnits: 4_980_834
+    } => options
+    codec -> zip64Writer(options)? => writer!
+    [UInt8; ~] => empty
+    [UInt8; ~] => output!
+    output! -> reserve(4_980_834)
+    0 => index!
+    index! < 65_536 -> while {
+        writer! -> beginStored(empty, empty, 0, 0, output!)? => header
+        writer! -> finishEntry?
+        index! + 1 => index!
+    }
+    writer! -> beginStored(empty, empty, 0, 0, output!) -> when {
+        Ok(_) { false }
+        Err(failure) => failure.kind -> when {
+            EntryLimitExceeded { true }
+            else { false }
+        }
+    } => rejected
+    output! -> len => before
+    writer! -> finish(empty, output!)? => tail
+    4_980_736 => start
+    Result<Bool, zip.Error>.Ok(rejected and before == 1_966_080 and tail == 3_014_754
+        and (output! -> len) == 4_980_834 and output![start + 2] == 6 and output![start + 3] == 6
+        and output![start + 26] == 1 and output![start + 34] == 1
+        and output![start + 58] == 6 and output![start + 59] == 7
+        and output![start + 84] == 255 and output![start + 85] == 255)
+}
+
+main {
+    run() -> when {
+        Ok(value) { "entries=$value" -> println }
+        Err(failure) { "error=$(failure.offset)" -> println }
+    }
+}

@@ -1,0 +1,98 @@
+import std.archive.zip as zip
+import std.archive.zip.error as errors
+import std.archive.zip.stream as streams
+
+check condition: Bool -> Result<Unit, zip.Error> {
+    condition -> unless { Result<Unit, zip.Error>.Err(zip.Error { kind: errors.Kind.InvalidState, offset: 0 }) -> return }
+    Result<Unit, zip.Error>.Ok
+}
+
+reject result: Result<Int, zip.Error> -> Bool => result -> when {
+    Err(_) { true }
+    Ok(_) { false }
+}
+
+options: -> zip.WriterLimits => zip.WriterLimits {
+    maxEncodedBytes: 1_024
+    maxEntryBytes: 12
+    maxEntries: 2
+    maxNameBytes: 12
+    maxExtraBytes: 32
+    maxCommentBytes: 12
+    maxDirectoryBytes: 256
+    maxWorkUnits: 2_048
+}
+
+budget: -> zip.DeflateLimits => zip.DeflateLimits {
+    maxCompressedBytes: 128
+    maxExpansionRatio: 16
+    maxWorkUnits: 2_048
+}
+
+archive writer: move zip.Writer -> Result<[UInt8; ~], zip.Error> {
+    writer => sink!
+    [UInt8; ~] => empty
+    [UInt8; ~] => output!
+    sink! -> beginStream(['s'], empty, streams.Compression.Stored, budget(), output!)? => first
+    sink! -> write([1], output!) -> reject -> check?
+    sink! -> writeStream(['P', 'K', 7], output!)? => bytes
+    bytes == 3 -> check?
+    sink! -> writeStream([8, 'X'], output!)? => more
+    more == 2 -> check?
+    sink! -> finishStream(output!)? => suffix
+    (output! -> len) == first + bytes + more + suffix -> check?
+    sink! -> beginStream(['d'], empty, streams.Compression.Deflated, budget(), output!)? => second
+    output! -> len => before
+    sink! -> writeStream([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13], output!) -> reject -> check?
+    (output! -> len) == before -> check?
+    sink! -> writeStream(['a', 'l', 'p', 'h', 'a'], output!)? => a
+    sink! -> writeStream(empty, output!)? => none
+    none == 0 -> check?
+    sink! -> writeStream(['b', 'e', 't', 'a'], output!)? => b
+    sink! -> finishStream(output!)? => last
+    sink! -> finishStream(output!) -> reject -> check?
+    (output! -> len) == before + a + b + last -> check?
+    sink! -> finish(['o', 'k'], output!)? => tail
+    tail > second -> check?
+    Result<[UInt8; ~], zip.Error>.Ok(output!)
+}
+
+emit data: [UInt8] -> Unit uses Console {
+    0 => index!
+    index! < (data -> len) -> while {
+        index! > 0 -> if { "," -> print }
+        "$(data[index!])" -> print
+        index! + 1 => index!
+    }
+    "" -> println
+}
+
+run: -> Result<Unit, zip.Error> uses Console {
+    zip.Limits {
+        maxEncodedBytes: 1_024
+        maxDecodedBytes: 256
+        maxNameBytes: 12
+        maxExtraBytes: 32
+        maxCommentBytes: 12
+    } -> codec? => codec
+    codec -> writer(options())? => classic
+    classic -> archive? => small
+    small -> emit
+    codec -> zip64Writer(options())? => wide
+    wide -> archive? => large
+    large -> emit
+    options() => bounded!
+    192 => bounded!.maxEncodedBytes
+    codec -> zip64Writer(bounded!)? => limited!
+    [UInt8; ~] => untouched!
+    limited! -> beginStream(['x'], [UInt8; ~], streams.Compression.Stored, budget(), untouched!) -> reject -> check?
+    (untouched! -> len) == 0 -> check?
+    Result<Unit, zip.Error>.Ok
+}
+
+main {
+    run() -> when {
+        Err(failure) { "failed=$(failure.offset)" -> println }
+        Ok(_) { "stream=true" -> println }
+    }
+}

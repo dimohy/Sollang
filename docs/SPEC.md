@@ -3368,7 +3368,21 @@ without a gzip wrapper. Use the same initially empty output buffer for
 emits a nonfinal fixed Huffman block, carries pending bits into the next block,
 and checks space for the final block. The stream may differ across chunk
 boundaries. No input slice is retained. The codec's output limit includes the
-final block. Data descriptors, ZIP64 and encryption are separate ZIP features.
+final block. For a drainable sink, `writeChunk` and `finishChunk` append to
+independent buffers and report the appended counts. `finalBytes` includes any
+pending bits. Pass all chunks to the same logical destination in order.
+
+For a source of unknown length, `Writer.beginStream` accepts a stored or
+deflated `std.archive.zip.stream.Compression`, emits a local header with bit 3
+set and defers the sizes and CRC32. `writeStream` and `finishStream` append
+payload chunks and a signed data descriptor. Each call reports the number of
+output bytes, which may be drained between calls. These methods share the
+entry, directory, output and work limits. The final expansion ratio is checked
+before committing the descriptor. Discard an unfinished archive if a stream
+cannot be finished. `Codec.zip64Writer` opts into a ZIP64 end record and locator,
+64-bit descriptors and ZIP64 size fields for streamed entries. The classic
+writer retains its 65,535-entry ceiling. Both APIs use bounded Int capacities
+for actual buffers and archive size.
 
 Brotli follows as a separate bounded codec/encoder/decoder contract over
 caller-owned buffers or portable `std.io` streams; neither format adds ambient
