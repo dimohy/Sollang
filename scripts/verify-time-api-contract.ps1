@@ -35,16 +35,16 @@ if (-not (Test-Json -Json $contractText -SchemaFile $schemaPath)) {
     throw "time API contract does not satisfy its schema"
 }
 $contract = $contractText | ConvertFrom-Json
-if ($contract.version -ne 1 -or
+if ($contract.version -ne 2 -or
     $contract.module -cne "std.time" -or
     $contract.runtimeModule -cne "sys.runtime" -or
     $contract.officialReferences.Count -ne 5 -or
-    $contract.implementedSurfaces.Count -ne 34 -or
-    $contract.invariants.Count -ne 11 -or
+    $contract.implementedSurfaces.Count -ne 35 -or
+    $contract.invariants.Count -ne 12 -or
     $contract.orderedSlices.Count -ne 6) {
     throw "time API contract dimensions drifted"
 }
-if ($contract.calendarFormatting.status -cne "in-progress" -or
+if ($contract.calendarFormatting.status -cne "complete" -or
     $contract.calendarFormatting.surface -cne "UtcInstant.formatRfc3339" -or
     $contract.calendarFormatting.format -cne "YYYY-MM-DDTHH:mm:ss.SSSZ" -or
     $contract.calendarFormatting.outputBytes -ne 24 -or
@@ -59,10 +59,9 @@ if ($contract.calendarFormatting.status -cne "in-progress" -or
 }
 
 $expectedSliceIds = @("T1", "T2", "T3", "T4", "T5", "T6")
-$expectedSliceStatuses = @("complete", "complete", "complete", "in-progress", "complete", "pending")
 for ($index = 0; $index -lt $expectedSliceIds.Count; $index += 1) {
     $slice = $contract.orderedSlices[$index]
-    if ($slice.id -cne $expectedSliceIds[$index] -or $slice.status -cne $expectedSliceStatuses[$index]) {
+    if ($slice.id -cne $expectedSliceIds[$index] -or $slice.status -cne "complete") {
         throw "time API slice order or status drifted at $($expectedSliceIds[$index])"
     }
 }
@@ -74,6 +73,8 @@ if (@($contract.targetPolicy.psobject.Properties).Count -ne 3 -or
 $publicSource = [System.IO.File]::ReadAllText($publicPath)
 foreach ($required in @(
     "namespace std.time",
+    "public trait ClockSource {",
+    "now: self -> Reading",
     "public struct Duration",
     "public struct MonotonicInstant",
     "public struct UtcInstant",
@@ -118,6 +119,35 @@ foreach ($required in @(
         throw "time API implementation is missing: $required"
     }
 }
+if ("ClockSource.now" -cnotin $contract.implementedSurfaces -or
+    "ClockSource.now" -cnotin $contract.orderedSlices[4].requiredSurfaces) {
+    throw "Missing shared clock source contract."
+}
+$clockTypes = @("FixedClock", "ManualWallClock", "ManualClock", "WallClock", "OffsetClock", "MonotonicClock")
+foreach ($name in $clockTypes) {
+    if (-not $publicSource.Contains("impl ClockSource for $name {", [StringComparison]::Ordinal)) {
+        throw "ClockSource implementation missing for $name."
+    }
+}
+
+$deadlineMethods = [ordered]@{
+    "std.net.socket" = @("stdlib/std/net/socket.slg", "public pollUntil:", "public waitIntoUntil:")
+    "std.net.quic" = @("stdlib/std/net/quic.slg", "public pollReadUntil:")
+    "std.net.http" = @("stdlib/std/net/http/client.slg", "self.deadline -> remaining(now)")
+    "sys.process" = @("stdlib/sys/process.slg", "public waitUntil: move self", "public intoChild: move self -> Child")
+}
+if (($contract.orderedSlices[5].requiredConsumers -join ",") -cne ($deadlineMethods.Keys -join ",")) {
+    throw "T6 deadline consumer list drifted."
+}
+foreach ($methods in $deadlineMethods.Values) {
+    $source = [System.IO.File]::ReadAllText((Join-Path $root $methods[0]))
+    foreach ($method in $methods[1..($methods.Count - 1)]) {
+        if (-not $source.Contains($method, [StringComparison]::Ordinal)) {
+            throw "Missing deadline method in $($methods[0]) - $method"
+        }
+    }
+}
+
 $selfhostRuntime = [System.IO.File]::ReadAllText($selfhostRuntimePath)
 $selfhostRuntimeResolution = [System.IO.File]::ReadAllText($selfhostRuntimeResolutionPath)
 foreach ($required in @(
@@ -266,4 +296,4 @@ foreach ($required in @(
     }
 }
 
-Write-Host "[time API contract] PASS $($contract.implementedSurfaces.Count) implemented surfaces, $($contract.invariants.Count) invariants, T1/T2/T3/T5 complete, T4 and calendar formatting in progress, and 3 target policies."
+Write-Host "[time API contract] PASS $($contract.implementedSurfaces.Count) implemented surfaces, $($contract.invariants.Count) invariants, T1-T6, RFC 3339 formatting, and 3 target policies."
