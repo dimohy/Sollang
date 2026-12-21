@@ -1,0 +1,42 @@
+import std.path as path
+
+inspect root: ref path.Path, child: Text -> Unit uses File, Console {
+    root -> queryBeneath(child) -> when {
+        Ok(info) {
+            info.canonical -> byteCount > 0 => named
+            "ok,$named" -> println
+        }
+        Err(error) { "err,$error" -> println }
+    }
+}
+
+main {
+    path.nativeStyle() => style
+    path.fromText("stdlib", style) => root
+    root -> inspect("std")
+    style -> when {
+        Windows {
+            root -> inspect("std\\path.slg")
+            root -> inspect("..\\docs")
+            root -> inspect("std\\.\\path.slg")
+            root -> inspect("std\\\\path.slg")
+            root -> inspect("\\std")
+        }
+        Posix {
+            root -> inspect("std/path.slg")
+            root -> inspect("../docs")
+            root -> inspect("std/./path.slg")
+            root -> inspect("std//path.slg")
+            root -> inspect("/std")
+        }
+    }
+    root -> inspect("")
+    root -> inspect(".")
+    root -> inspect("..")
+    root -> inspect("C:std")
+    root -> inspect("not-a-real-sollang-directory")
+    root -> query -> when {
+        Ok(info) { "root=ok" -> println }
+        Err(error) { "root=$error" -> println }
+    }
+}

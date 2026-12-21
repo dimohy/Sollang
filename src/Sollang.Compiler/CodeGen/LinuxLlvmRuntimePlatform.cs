@@ -107,6 +107,10 @@ internal sealed partial class LinuxLlvmRuntimePlatform(TargetArchitecture archit
             functions.AppendLine("declare ptr @getcwd(ptr, i64)");
             functions.AppendLine("declare i64 @strlen(ptr)");
             functions.AppendLine("declare i32 @stat(ptr, ptr)");
+            functions.AppendLine("declare i32 @fstat(i32, ptr)");
+            functions.AppendLine("declare i64 @readlink(ptr, ptr, i64)");
+            functions.AppendLine("declare i32 @snprintf(ptr, i64, ptr, ...)");
+            functions.AppendLine("@.sollang.path_fd = private constant [17 x i8] c\"/proc/self/fd/%d\\00\"");
         }
         if (UsesProcessCapture || UsesIoCompletion || UsesComputePool || UsesMouseEvents || UsesConcurrentStreamJoins)
         {
@@ -129,6 +133,9 @@ internal sealed partial class LinuxLlvmRuntimePlatform(TargetArchitecture archit
         if (UsesComputePool)
         {
             functions.AppendLine("declare i64 @sysconf(i32)");
+        }
+        if (UsesComputePool || UsesDirectoryTraversal)
+        {
             functions.AppendLine("declare i64 @syscall(i64, ...)");
         }
         if (UsesConcurrentStreamJoins || UsesSocketCompletion)
@@ -2580,8 +2587,9 @@ internal sealed partial class LinuxLlvmRuntimePlatform(TargetArchitecture archit
 
             """);
         functions.AppendLine($$"""
-            define internal %sollang.path_query_result @sollang_platform_query_path(ptr %path, i64 %len, i32 %style) #0 {
+            define internal %sollang.path_query_result @sollang_platform_query_path(ptr %path, i64 %len, i32 %style, ptr %child, i64 %child_len) #0 {
             entry:
+              %stat_buffer = alloca [{{StatSize}} x i8], align 8
               %style_ok = icmp eq i32 %style, 0
               br i1 %style_ok, label %prepare, label %fail
 
@@ -2595,19 +2603,83 @@ internal sealed partial class LinuxLlvmRuntimePlatform(TargetArchitecture archit
               call void @llvm.memcpy.p0.p0.i64(ptr %buffer, ptr %path, i64 %len, i1 false)
               %zero_ptr = getelementptr i8, ptr %buffer, i64 %len
               store i8 0, ptr %zero_ptr, align 1
-              %canonical = call ptr @realpath(ptr %buffer, ptr null)
+              %relative = icmp ne ptr %child, null
+              br i1 %relative, label %anchor, label %ordinary
+
+            ordinary:
+              %resolved = call ptr @realpath(ptr %buffer, ptr null)
               call void @sollang_free(ptr %buffer)
-              %canonical_ok = icmp ne ptr %canonical, null
-              br i1 %canonical_ok, label %metadata, label %fail
+              %resolved_ok = icmp ne ptr %resolved, null
+              br i1 %resolved_ok, label %ordinary_stat, label %fail
+
+            ordinary_stat:
+              %ordinary_status = call i32 @stat(ptr %resolved, ptr %stat_buffer)
+              %ordinary_len = call i64 @strlen(ptr %resolved)
+              br label %metadata
+
+            anchor:
+              ; O_PATH | O_DIRECTORY | O_CLOEXEC. Only the caller-selected anchor follows links.
+              %root = call i32 @open(ptr %buffer, i32 2686976, i32 0)
+              call void @sollang_free(ptr %buffer)
+              %root_ok = icmp sge i32 %root, 0
+              br i1 %root_ok, label %name, label %fail
+
+            name:
+              %child_size = add i64 %child_len, 1
+              %child_buf = call ptr @sollang_alloc(i64 %child_size)
+              %child_ok = icmp ne ptr %child_buf, null
+              br i1 %child_ok, label %lookup, label %root_fail
+
+            lookup:
+              call void @llvm.memcpy.p0.p0.i64(ptr %child_buf, ptr %child, i64 %child_len, i1 false)
+              %end = getelementptr i8, ptr %child_buf, i64 %child_len
+              store i8 0, ptr %end, align 1
+              ; openat2(O_PATH | O_CLOEXEC, RESOLVE_BENEATH | NO_SYMLINKS | NO_MAGICLINKS).
+              %how = alloca [3 x i64], align 8
+              store [3 x i64] [i64 2621440, i64 0, i64 14], ptr %how, align 8
+              %root64 = zext i32 %root to i64
+              %opened = call i64 (i64, ...) @syscall(i64 437, i64 %root64, ptr %child_buf, ptr %how, i64 24)
+              call void @sollang_free(ptr %child_buf)
+              %closed_root = call i32 @close(i32 %root)
+              %found = icmp sge i64 %opened, 0
+              br i1 %found, label %snapshot, label %fail
+
+            snapshot:
+              %fd = trunc i64 %opened to i32
+              %link = alloca [40 x i8], align 1
+              %link_len = call i32 (ptr, i64, ptr, ...) @snprintf(ptr %link, i64 40, ptr @.sollang.path_fd, i32 %fd)
+              %link_ok = icmp ult i32 %link_len, 40
+              br i1 %link_ok, label %allocate_name, label %fd_fail
+
+            allocate_name:
+              %snapshot_name = call ptr @sollang_alloc(i64 4096)
+              %allocated = icmp ne ptr %snapshot_name, null
+              br i1 %allocated, label %read_name, label %fd_fail
+
+            read_name:
+              %snapshot_len = call i64 @readlink(ptr %link, ptr %snapshot_name, i64 4096)
+              %snapshot_status = call i32 @fstat(i32 %fd, ptr %stat_buffer)
+              %closed = call i32 @close(i32 %fd)
+              %fits = icmp ult i64 %snapshot_len, 4096
+              %checked_status = select i1 %fits, i32 %snapshot_status, i32 -1
+              br label %metadata
+
+            root_fail:
+              %discard_root = call i32 @close(i32 %root)
+              br label %fail
+
+            fd_fail:
+              %discard_fd = call i32 @close(i32 %fd)
+              br label %fail
 
             metadata:
-              %stat_buffer = alloca [{{StatSize}} x i8], align 8
-              %stat_status = call i32 @stat(ptr %canonical, ptr %stat_buffer)
+              %canonical = phi ptr [ %resolved, %ordinary_stat ], [ %snapshot_name, %read_name ]
+              %canonical_len = phi i64 [ %ordinary_len, %ordinary_stat ], [ %snapshot_len, %read_name ]
+              %stat_status = phi i32 [ %ordinary_status, %ordinary_stat ], [ %checked_status, %read_name ]
               %stat_ok = icmp eq i32 %stat_status, 0
               br i1 %stat_ok, label %success, label %canonical_fail
 
             success:
-              %canonical_len = call i64 @strlen(ptr %canonical)
               %mode_ptr = getelementptr i8, ptr %stat_buffer, i64 {{StatModeOffset}}
               %mode = load i32, ptr %mode_ptr, align 4
               %type = and i32 %mode, 61440

@@ -981,6 +981,7 @@ emitPreparedWindowsContextWithUnitStream context: ref emitterContext.EmitContext
                 "declare dllimport i32 @GetFinalPathNameByHandleW(ptr, ptr, i32, i32)" -> println
                 "declare dllimport i32 @GetFullPathNameW(ptr, i32, ptr, ptr)" -> println
                 "declare dllimport i32 @GetFileInformationByHandle(ptr, ptr)" -> println
+                "declare dllimport i32 @NtCreateFile(ptr, i32, ptr, ptr, ptr, i32, i32, i32, i32, ptr, i32)" -> println
                 not usesTextOutput and not capturesParallelOutput
                     -> if {
                         "declare dllimport i32 @MultiByteToWideChar(i32, i32, ptr, i32, ptr, i32)" -> println
@@ -1196,7 +1197,10 @@ emitPreparedLinuxContextWithUnitStream context: ref emitterContext.EmitContext, 
                 processRuntime.emitProcessPipes(false)
             }
             needsProcessCapture -> if { processRuntime.emitLinuxProcessCaptureRuntime() }
-            needsDirectoryRuntime -> if { llvmRuntime.emitLinuxDirectory(context.targetArchitecture == 2) }
+            needsDirectoryRuntime -> if {
+                not capturesParallelOutput -> if { "declare i64 @syscall(i64, ...)" -> println }
+                llvmRuntime.emitLinuxDirectory(context.targetArchitecture == 2)
+            }
             needsOwnedFileRuntime -> if {
                 not needsProcessRuntime -> llvmRuntime.emitLinuxOwnedFile
                 needsAsyncFileRuntime -> if { llvmRuntime.emitLinuxOwnedFileDuplicate() }

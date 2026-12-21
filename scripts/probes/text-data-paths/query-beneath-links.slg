@@ -1,0 +1,31 @@
+import std.path as path
+
+inspect root: ref path.Path, child: Text -> Unit uses File, Console {
+    root -> queryBeneath(child) -> when {
+        Ok(info) { "ok,$(info.byteLength)" -> println }
+        Err(error) { "err,$error" -> println }
+    }
+}
+
+main {
+    path.nativeStyle() => style
+    path.fromText("root", style) => root
+    style -> when {
+        Windows {
+            root -> inspect("folder\\leaf")
+            root -> inspect("linked\\leaf")
+            root -> inspect("inside\\leaf")
+        }
+        Posix {
+            root -> inspect("folder/leaf")
+            root -> inspect("linked/leaf")
+            root -> inspect("inside/leaf")
+        }
+    }
+    root -> inspect("linked")
+    root -> inspect("inside")
+    path.fromText("root/linked/leaf", style) -> query -> when {
+        Ok(info) { "followed,$(info.byteLength)" -> println }
+        Err(error) { "unexpected,$error" -> println }
+    }
+}

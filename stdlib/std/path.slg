@@ -28,31 +28,76 @@ queryKind code: UInt8 -> kinds.Kind {
     }
 }
 
+# A directory handle anchors the lookup. Only native relative components are
+# accepted. No child component may be a symbolic link or a reparse point.
+validChildName name: Text, style: Style -> Bool {
+    name -> len => length
+    length == 0 or length > 32767 -> if { false -> return }
+    style -> when {
+        Posix => UInt8('/')
+        Windows => UInt8('\\')
+    } => separator
+    UIntSize(0) => begin!
+    UIntSize(0) => index!
+    index! <= length -> while {
+        index! == length or (name -> byte(index!)) == separator
+            -> if {
+                index! - begin! => count
+                count == 0 -> if { false -> return }
+                (name -> byte(begin!)) == '.' and (count == 1 or (count == 2 and (name -> byte(begin! + 1)) == '.'))
+                    -> if { false -> return }
+                index! + 1 => begin!
+            } else {
+                name -> byte(index!) => value
+                value == 0 or value == ':' or value == '/' or value == '\\'
+                    -> if { false -> return }
+            }
+        index! + 1 => index!
+    }
+    true
+}
+
 impl Path {
     public query: self -> Result<Info, Text> uses File {
-        self.style => style
-        self -> queryRaw -> when {
-            Ok(raw) {
-                raw.bytes -> copyBytes => canonicalBytes
-                fromBytes(canonicalBytes, style) -> when {
-                    Ok(canonical) {
-                        Info {
-                            canonical: canonical
-                            kind: raw.kindCode -> queryKind
-                            byteLength: raw.byteLength
-                            modifiedNanos: raw.modifiedNanos
-                        } => info
-                        Result<Info, Text>.Ok(info) -> return
-                    }
-                    Err(error) { Result<Info, Text>.Err(error) -> return }
+        self -> queryRaw -> queryInfo(self.style)
+    }
+
+    # The returned name and metadata describe the handle at query time. A
+    # later open by name requires a fresh containment check.
+    public queryBeneath: self, relative: Text -> Result<Info, Text> uses File {
+        (self.bytes -> len) == 0 or not validChildName(relative, self.style)
+            -> if { Result<Info, Text>.Err("invalid relative path") -> return }
+        0 => index!
+        index! < (self.bytes -> len) -> while {
+            self.bytes[index!] == 0 -> if { Result<Info, Text>.Err("invalid root path") -> return }
+            index! + 1 => index!
+        }
+        self -> queryBeneathRaw(relative) -> queryInfo(self.style)
+    }
+}
+
+queryInfo result: move Result<RawInfo, Text>, style: Style -> Result<Info, Text> {
+    result -> when {
+        Ok(raw) {
+            raw.bytes -> copyBytes => canonicalBytes
+            fromBytes(canonicalBytes, style) -> when {
+                Ok(canonical) {
+                    Info {
+                        canonical: canonical
+                        kind: raw.kindCode -> queryKind
+                        byteLength: raw.byteLength
+                        modifiedNanos: raw.modifiedNanos
+                    } => info
+                    Result<Info, Text>.Ok(info) -> return
                 }
-            }
-            Err(error) {
-                Result<Info, Text>.Err(error) -> return
+                Err(error) { Result<Info, Text>.Err(error) -> return }
             }
         }
-        Result<Info, Text>.Err("io")
+        Err(error) {
+            Result<Info, Text>.Err(error) -> return
+        }
     }
+    Result<Info, Text>.Err("io")
 }
 
 public struct Info {

@@ -1,6 +1,7 @@
 [CmdletBinding()]
 param(
     [string]$RepositoryRoot = (Split-Path -Parent $PSScriptRoot),
+    [string]$CompilerPath,
     [switch]$AllowMissingGolden
 )
 
@@ -8,7 +9,11 @@ $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 . (Join-Path $PSScriptRoot 'llvm-no-allocation-audit.ps1')
 $root = [IO.Path]::GetFullPath($RepositoryRoot)
-$compiler = Join-Path $root 'src/Sollang.Compiler/bin/Release/net11.0/Sollang.Compiler.dll'
+$compiler = if ($CompilerPath) {
+    (Resolve-Path -LiteralPath $CompilerPath).Path
+} else {
+    Join-Path $root 'src/Sollang.Compiler/bin/Release/net11.0/Sollang.Compiler.dll'
+}
 $module = Join-Path $root 'stdlib/std/path.slg'
 $fixture = Join-Path $root 'examples/regression/1726-path-components.slg'
 $golden = Join-Path $root 'examples/regression/expected/1726-path-components.stdout.txt'
@@ -132,7 +137,7 @@ try {
     Complete-Check 'contract-schema-and-independent-reference-shape'
     $diagnostic = ([IO.File]::ReadAllText($negativeExpected)).Trim()
     if ([string]::IsNullOrWhiteSpace($diagnostic)) { throw 'path components source-escape diagnostic must not be empty' }
-    & (Join-Path $root 'scripts/format-authoritative-slg.ps1') -Check -Source @($module, $fixture, $negative)
+    & (Join-Path $root 'scripts/format-authoritative-slg.ps1') -Check -Compiler $compiler -Source @($module, $fixture, $negative)
     Complete-Check 'authoritative-format'
     $exe = Join-Path $output 'path-components.exe'
     $actual = (& dotnet $compiler run $fixture --llvm $llvm -o $exe --keep-temps 2>&1) -join "`n"
@@ -193,7 +198,7 @@ try {
         }
         Complete-Check 'published-golden'
     }
-    $irPath = [IO.Path]::ChangeExtension($exe, '.ll')
+    $irPath = "$exe.ll"
     & (Join-Path $llvm 'bin/llvm-as.exe') $irPath -o ([IO.Path]::ChangeExtension($exe, '.bc'))
     if ($LASTEXITCODE -ne 0) { throw 'path components LLVM assembly failed' }
     & (Join-Path $root 'scripts/verify-llvm-direct-call-closure.ps1') -LlvmPath $irPath
@@ -209,7 +214,7 @@ try {
     $failure = (& dotnet $compiler build $negative --llvm $llvm -o $negativeExe --keep-temps 2>&1) -join "`n"
     $failureExit = $LASTEXITCODE
     [IO.File]::WriteAllText((Join-Path $output 'source-escape.log'), $failure + "`n")
-    $products = @(@($negativeExe, $negativeLlvm, $negativeTemporaryLlvm) | Where-Object { Test-Path -LiteralPath $_ })
+    $products = @(@($negativeExe, "$negativeExe.ll", $negativeLlvm, $negativeTemporaryLlvm) | Where-Object { Test-Path -LiteralPath $_ })
     if ($failureExit -eq 0 -or $failure -notmatch 'semantic error' -or
         -not $failure.Contains($diagnostic, [StringComparison]::Ordinal) -or $products.Count -ne 0) {
         throw 'path components source escape did not fail before LLVM with the expected diagnostic'

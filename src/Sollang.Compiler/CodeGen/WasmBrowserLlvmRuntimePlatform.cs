@@ -103,7 +103,7 @@ internal sealed class WasmBrowserLlvmRuntimePlatform : LlvmRuntimePlatform
               ret %sollang.directory_result zeroinitializer
             }
 
-            define internal %sollang.path_query_result @sollang_platform_query_path(ptr %path, i64 %len, i32 %style) #0 {
+            define internal %sollang.path_query_result @sollang_platform_query_path(ptr %path, i64 %len, i32 %style, ptr %child, i64 %child_len) #0 {
             entry:
               %failure0 = insertvalue %sollang.path_query_result poison, ptr null, 0
               %failure1 = insertvalue %sollang.path_query_result %failure0, i64 0, 1

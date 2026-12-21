@@ -1,10 +1,17 @@
 [CmdletBinding()]
-param([string]$RepositoryRoot = (Split-Path -Parent $PSScriptRoot))
+param(
+    [string]$RepositoryRoot = (Split-Path -Parent $PSScriptRoot),
+    [string]$CompilerPath
+)
 
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 $root = [IO.Path]::GetFullPath($RepositoryRoot)
-$compiler = Join-Path $root 'src/Sollang.Compiler/bin/Release/net11.0/Sollang.Compiler.dll'
+$compiler = if ($CompilerPath) {
+    (Resolve-Path -LiteralPath $CompilerPath).Path
+} else {
+    Join-Path $root 'src/Sollang.Compiler/bin/Release/net11.0/Sollang.Compiler.dll'
+}
 $llvm = Join-Path $root '.tools/llvm-22.1.8'
 $csv = Join-Path $root 'stdlib/std/text/csv.slg'
 $pathModule = Join-Path $root 'stdlib/std/path.slg'
@@ -120,6 +127,7 @@ try {
     if ($pathText -notmatch 'public struct Path\s*\{\s*bytes: \[UInt8; ~\]\s*style: Style' -or
         $pathText -notmatch 'public fromBytes value: move \[UInt8; ~\], style: Style -> Result<Path, Text>' -or
         $pathText -notmatch 'public containsLexically: self, candidate: ref Path -> Result<Bool, Text>' -or
+        $pathText -notmatch 'public queryBeneath: self, relative: Text -> Result<Info, Text> uses File' -or
         $pathText -notmatch 'public containsResolved: self, candidate: ref Path -> Result<Bool, Text> uses File') {
         throw 'owned Path privacy, validated factory, or lexical containment surface is missing'
     }
@@ -132,7 +140,7 @@ try {
     if ($negativeForgeCount -ne 1) { throw 'the single retained external Path forgery negative changed' }
     Complete-Check 'private-state-and-consumer-migration-surface'
 
-    & (Join-Path $root 'scripts/format-authoritative-slg.ps1') -Check -Source (@($csv, $pathModule, $directoryModule, $probe, $negative) + $migratedConsumers)
+    & (Join-Path $root 'scripts/format-authoritative-slg.ps1') -Check -Compiler $compiler -Source (@($csv, $pathModule, $directoryModule, $probe, $negative) + $migratedConsumers)
     Complete-Check 'authoritative-format'
 
     $exe = Join-Path $scratch 'path-security.exe'
@@ -150,7 +158,7 @@ try {
     $record.executableSha256 = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash
     Complete-Check 'warning-free-native-exact-output'
 
-    $ir = [IO.Path]::ChangeExtension($exe, '.ll')
+    $ir = "$exe.ll"
     & (Join-Path $llvm 'bin/llvm-as.exe') $ir -o ([IO.Path]::ChangeExtension($exe, '.bc'))
     if ($LASTEXITCODE -ne 0) { throw 'path security LLVM assembly failed' }
     & $closure -LlvmPath $ir
@@ -162,7 +170,7 @@ try {
     $failureExit = $LASTEXITCODE
     [IO.File]::WriteAllText((Join-Path $scratch 'negative.log'), $failure + "`n", [Text.UTF8Encoding]::new($false))
     $diagnostic = ([IO.File]::ReadAllText($negativeExpected)).Trim()
-    $negativeProducts = @(@($negativeExe, [IO.Path]::ChangeExtension($negativeExe, '.ll'),
+    $negativeProducts = @(@($negativeExe, "$negativeExe.ll", [IO.Path]::ChangeExtension($negativeExe, '.ll'),
         (Join-Path $scratch 'private-construction.slg-tmp/private-construction.ll')) | Where-Object { Test-Path -LiteralPath $_ })
     if ($failureExit -eq 0 -or $failure -notmatch 'semantic error' -or
         -not $failure.Contains($diagnostic, [StringComparison]::Ordinal) -or $negativeProducts.Count -ne 0) {
@@ -172,13 +180,15 @@ try {
 
     $migration = [IO.File]::ReadAllText($migrationPath) | ConvertFrom-Json
     $expectedBlockers = @('stdlib-canonical-module', 'selfhost-owned-path-runtime-parity', 'symlink-aware-containment', 'browser-path-capability')
-    $expectedStates = @('verified', 'verified', 'partial', 'verified')
+    $expectedStates = @('verified', 'verified', 'verified', 'verified')
     if ((@($migration.blockers.id) -join "`n") -cne ($expectedBlockers -join "`n") -or
         (@($migration.blockers.state) -join "`n") -cne ($expectedStates -join "`n") -or
+        $contract.handleRelativeQuery.surface -cne 'Path.queryBeneath' -or
+        ($migration.blockers | Where-Object id -eq 'symlink-aware-containment').verification -cne 'scripts/verify-path-beneath-links.ps1' -or
         ($migration.blockers | Where-Object id -eq 'browser-path-capability').forbiddenFallback -cne 'io') {
         throw 'required compiler/selfhost, symlink, or browser capability blocker manifest changed'
     }
-    Complete-Check 'deferred-boundary-manifest'
+    Complete-Check 'path-boundary-manifest'
 
     foreach ($input in $hashes.Keys) {
         if ((Get-FileHash -LiteralPath $input -Algorithm SHA256).Hash -cne $hashes[$input]) {

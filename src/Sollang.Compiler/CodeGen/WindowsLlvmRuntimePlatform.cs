@@ -138,6 +138,7 @@ internal sealed partial class WindowsLlvmRuntimePlatform : LlvmRuntimePlatform
             functions.AppendLine("declare dllimport i32 @GetFinalPathNameByHandleW(ptr, ptr, i32, i32)");
             functions.AppendLine("declare dllimport i32 @GetFullPathNameW(ptr, i32, ptr, ptr)");
             functions.AppendLine("declare dllimport i32 @GetFileInformationByHandle(ptr, ptr)");
+            functions.AppendLine("declare dllimport i32 @NtCreateFile(ptr, i32, ptr, ptr, ptr, i32, i32, i32, i32, ptr, i32)");
         }
         if (UsesProcessCapture || UsesIoCompletion || UsesComputePool || UsesMouseEvents || UsesConcurrentStreamJoins)
         {
@@ -3426,7 +3427,7 @@ internal sealed partial class WindowsLlvmRuntimePlatform : LlvmRuntimePlatform
 
             """);
         functions.AppendLine("""
-            define internal %sollang.path_query_result @sollang_platform_query_path(ptr %path, i64 %len, i32 %style) #0 {
+            define internal %sollang.path_query_result @sollang_platform_query_path(ptr %path, i64 %len, i32 %style, ptr %child, i64 %child_len) #0 {
             entry:
               %style_ok = icmp eq i32 %style, 1
               %len32 = trunc i64 %len to i32
@@ -3456,13 +3457,73 @@ internal sealed partial class WindowsLlvmRuntimePlatform : LlvmRuntimePlatform
             terminate_input:
               %wide_zero = getelementptr i16, ptr %wide_input, i64 %wide_chars64
               store i16 0, ptr %wide_zero, align 2
-              %handle = call ptr @CreateFileW(ptr %wide_input, i32 0, i32 7, ptr null, i32 3, i32 33554432, ptr null)
+              %relative = icmp ne ptr %child, null
+              %access = select i1 %relative, i32 32, i32 0
+              %root = call ptr @CreateFileW(ptr %wide_input, i32 %access, i32 7, ptr null, i32 3, i32 33554432, ptr null)
               call void @sollang_free(ptr %wide_input)
               %invalid_handle = inttoptr i64 -1 to ptr
-              %handle_ok = icmp ne ptr %handle, %invalid_handle
-              br i1 %handle_ok, label %measure_canonical, label %fail
+              %root_ok = icmp ne ptr %root, %invalid_handle
+              br i1 %root_ok, label %select_handle, label %fail
+
+            select_handle:
+              br i1 %relative, label %measure_child, label %measure_canonical
+
+            measure_child:
+              %child_len32 = trunc i64 %child_len to i32
+              %chars = call i32 @MultiByteToWideChar(i32 65001, i32 8, ptr %child, i32 %child_len32, ptr null, i32 0)
+              %positive = icmp sgt i32 %chars, 0
+              %fits = icmp ule i32 %chars, 32767
+              %valid = and i1 %positive, %fits
+              br i1 %valid, label %allocate_child, label %root_fail
+
+            allocate_child:
+              %chars64 = zext i32 %chars to i64
+              %size_bytes = shl i64 %chars64, 1
+              %name = call ptr @sollang_alloc(i64 %size_bytes)
+              %allocated = icmp ne ptr %name, null
+              br i1 %allocated, label %convert_child, label %root_fail
+
+            convert_child:
+              %child_chars = call i32 @MultiByteToWideChar(i32 65001, i32 8, ptr %child, i32 %child_len32, ptr %name, i32 %chars)
+              %name_ok = icmp eq i32 %child_chars, %chars
+              br i1 %name_ok, label %open_child, label %name_fail
+
+            open_child:
+              ; A counted UNICODE_STRING is relative to the open directory. Reject reparse traversal.
+              %size16 = trunc i64 %size_bytes to i16
+              %ustr = alloca { i16, i16, ptr }, align 8
+              %ustr1 = insertvalue { i16, i16, ptr } zeroinitializer, i16 %size16, 0
+              %ustr2 = insertvalue { i16, i16, ptr } %ustr1, i16 %size16, 1
+              %ustr3 = insertvalue { i16, i16, ptr } %ustr2, ptr %name, 2
+              store { i16, i16, ptr } %ustr3, ptr %ustr, align 8
+              %oa = alloca { i32, ptr, ptr, i32, ptr, ptr }, align 8
+              %oa1 = insertvalue { i32, ptr, ptr, i32, ptr, ptr } zeroinitializer, i32 48, 0
+              %oa2 = insertvalue { i32, ptr, ptr, i32, ptr, ptr } %oa1, ptr %root, 1
+              %oa3 = insertvalue { i32, ptr, ptr, i32, ptr, ptr } %oa2, ptr %ustr, 2
+              %oa4 = insertvalue { i32, ptr, ptr, i32, ptr, ptr } %oa3, i32 4160, 3
+              store { i32, ptr, ptr, i32, ptr, ptr } %oa4, ptr %oa, align 8
+              %iosb = alloca [2 x i64], align 8
+              %out = alloca ptr, align 8
+              %status = call i32 @NtCreateFile(ptr %out, i32 128, ptr %oa, ptr %iosb, ptr null, i32 0, i32 7, i32 1, i32 2097152, ptr null, i32 0)
+              call void @sollang_free(ptr %name)
+              %closed_root = call i32 @CloseHandle(ptr %root)
+              %opened = icmp eq i32 %status, 0
+              br i1 %opened, label %child_opened, label %fail
+
+            child_opened:
+              %found = load ptr, ptr %out, align 8
+              br label %measure_canonical
+
+            name_fail:
+              call void @sollang_free(ptr %name)
+              br label %root_fail
+
+            root_fail:
+              %discard_root = call i32 @CloseHandle(ptr %root)
+              br label %fail
 
             measure_canonical:
+              %handle = phi ptr [ %root, %select_handle ], [ %found, %child_opened ]
               %canonical_chars = call i32 @GetFinalPathNameByHandleW(ptr %handle, ptr null, i32 0, i32 0)
               %canonical_ok = icmp sgt i32 %canonical_chars, 0
               br i1 %canonical_ok, label %allocate_canonical, label %handle_fail
@@ -3487,7 +3548,14 @@ internal sealed partial class WindowsLlvmRuntimePlatform : LlvmRuntimePlatform
               %information = alloca [52 x i8], align 8
               %information_status = call i32 @GetFileInformationByHandle(ptr %handle, ptr %information)
               %information_ok = icmp ne i32 %information_status, 0
-              br i1 %information_ok, label %measure_utf8, label %canonical_wide_fail
+              br i1 %information_ok, label %check_attributes, label %canonical_wide_fail
+
+            check_attributes:
+              %attributes = load i32, ptr %information, align 4
+              %reparse_bits = and i32 %attributes, 1024
+              %reparse = icmp ne i32 %reparse_bits, 0
+              %reject = and i1 %relative, %reparse
+              br i1 %reject, label %canonical_wide_fail, label %measure_utf8
 
             measure_utf8:
               %utf8_bytes = call i32 @WideCharToMultiByte(i32 65001, i32 128, ptr %canonical_wide, i32 %canonical_written, ptr null, i32 0, ptr null, ptr null)
@@ -3506,7 +3574,6 @@ internal sealed partial class WindowsLlvmRuntimePlatform : LlvmRuntimePlatform
               br i1 %utf8_written_ok, label %success, label %utf8_fail
 
             success:
-              %attributes = load i32, ptr %information, align 4
               %directory_bits = and i32 %attributes, 16
               %is_directory = icmp ne i32 %directory_bits, 0
               %kind = select i1 %is_directory, i8 1, i8 0

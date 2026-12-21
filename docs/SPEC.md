@@ -6247,6 +6247,31 @@ separate operation and does not claim to resolve symlinks by itself. On browser
 targets, the query returns `Err("path query capability is unavailable on browser targets")`
 without attempting a host call.
 
+`root -> queryBeneath(relative)` takes a `Text` and returns `Result<Info, Text>`
+with the `File` effect. The caller chooses a trusted directory. The runtime
+opens that directory once and looks up descendants relative to its handle.
+Ordinary resolution of the trusted directory itself may follow links.
+The child must be a nonempty native relative name of at most 32,767 UTF-8
+bytes. Use a slash on Linux and a backslash on Windows. Empty components,
+`.`, `..`, NUL, colon and the other separator are rejected. These checks
+precede the platform call. An empty root is invalid and its bytes cannot
+contain NUL.
+
+The child lookup refuses symbolic links and Windows reparse points, even
+when their targets are inside the root. On Linux it requires `openat2` with
+beneath and no-link resolution, plus a readable `/proc/self/fd` entry.
+Windows uses a counted name relative to a directory handle and rejects
+reparse traversal. Both targets obtain metadata from the resulting handle
+and close their handles before returning. A missing capability or failed
+native lookup returns `Err("io")` on these targets. A valid browser request
+returns the same explicit capability error as `query`.
+
+`containsResolved` compares two independently resolved snapshots.
+`queryBeneath` anchors the child lookup, but the reported name and metadata
+can become stale. Neither operation authorizes a later open, write or
+removal by name. Such operations must resolve the child again against a
+trusted handle.
+
 ## Generic Binary Scalar I/O
 
 `sys.file` provides a generic writer alongside the legacy sorted-Int64 demo
