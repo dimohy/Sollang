@@ -2178,6 +2178,12 @@ impl RawDeflateEncoder {
     public write: mut self, input: [UInt8], output: mut [UInt8; ~] -> Result<Int, Error> {
         (output -> len) == self.produced
             -> unless { errorInt(errors.Kind.SizeMismatch, UIntSize(self.produced)) -> return }
+        self -> writeChunk(input, output)
+    }
+
+    public finalBytes: self -> Int => (self.bits.bitCount + 17) / 8
+
+    public writeChunk: mut self, input: [UInt8], output: mut [UInt8; ~] -> Result<Int, Error> {
         (input -> len) == 0 -> if { Result<Int, Error>.Ok(0) -> return }
         self.maximum - self.produced => remaining
         self.bits => bits!
@@ -2187,27 +2193,35 @@ impl RawDeflateEncoder {
         # BFINAL plus the fixed tree tag and end-of-block symbol take ten bits.
         (bits!.bitCount + 10 + 7) / 8 <= remaining - (block! -> len)
             -> unless { errorInt(errors.Kind.OutputLimitExceeded, UIntSize(self.produced)) -> return }
-        output -> reserve(self.produced + (block! -> len))
+        (output -> len) <= 2_147_483_647 - (block! -> len)
+            -> unless { errorInt(errors.Kind.OutputLimitExceeded, UIntSize(self.produced)) -> return }
+        output -> reserve((output -> len) + (block! -> len))
         0 => index!
         index! < (block! -> len) -> while {
             output -> push(block![index!])
             index! + 1 => index!
         }
         bits! => self.bits
-        output -> len => self.produced
+        self.produced + (block! -> len) => self.produced
         Result<Int, Error>.Ok(block! -> len)
     }
 
     public finish: move self, output: mut [UInt8; ~] -> Result<Int, Error> {
         (output -> len) == self.produced
             -> unless { errorInt(errors.Kind.SizeMismatch, UIntSize(self.produced)) -> return }
-        (self.bits.bitCount + 10 + 7) / 8 <= self.maximum - self.produced
+        self -> finishChunk(output)
+    }
+
+    public finishChunk: move self, output: mut [UInt8; ~] -> Result<Int, Error> {
+        self -> finalBytes => added
+        added <= self.maximum - self.produced and (output -> len) <= 2_147_483_647 - added
             -> unless { errorInt(errors.Kind.OutputLimitExceeded, UIntSize(self.produced)) -> return }
+        (output -> len) + added => maximum
         self.bits => bits!
-        writeBits(bits!, output, 3, 3, self.maximum)? => header
-        writeBits(bits!, output, 0, 7, self.maximum)? => endCode
-        flushBits(bits!, output, self.maximum)? => flushed
-        Result<Int, Error>.Ok((output -> len) - self.produced)
+        writeBits(bits!, output, 3, 3, maximum)? => header
+        writeBits(bits!, output, 0, 7, maximum)? => endCode
+        flushBits(bits!, output, maximum)? => flushed
+        Result<Int, Error>.Ok(added)
     }
 }
 
