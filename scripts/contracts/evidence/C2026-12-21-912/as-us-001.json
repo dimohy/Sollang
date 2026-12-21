@@ -1,0 +1,42 @@
+{
+  "ruleId": "AS-US-001",
+  "traceAuthority": "orchestrator",
+  "orchestratorEvidence": {
+    "runner": "agentic-shaping-orchestrator",
+    "runId": "C2026-12-21-912-signal-observed",
+    "targetRepository": "W:/MyWorks/Sollang",
+    "targetRevision": "dfb5dd2db21e2e8bfd6807f5ce773c016b3541ee",
+    "inputFingerprint": "6E547101BCBD8AE3F800F194A2359ECD68D2C87585317A2F87BAFAA39959131B",
+    "executedCommands": [
+      {
+        "purpose": "baseline",
+        "command": "C:\\Users\\dimohy\\AppData\\Local\\Programs\\Python\\Python311\\python.exe -B -c unit=912;from pathlib import Path;src=Path('scripts/probes/diagnostics/c912-missing-method-comparison.slg')\nimport hashlib,json\nsha=lambda p:hashlib.sha256(Path(p).read_bytes()).hexdigest().upper()\nroot=Path('artifacts/scratch')\nassert unit==912 and sha(src)==sha(root/'f1721-guard/direct-value.slg')\ndef messages(side):\n path=root/('f1721-guard-'+side)/'result.json'\n data=json.loads(path.read_bytes())\n assert data['inputsStable'] and data['processesStopped']and data['total']==len(data['processes'])==5\n assert all(sha(f)==v for f,v in data['inputHashes'].items())\n assert all(p['shutdownConfirmed']and p['exit']==1 and not p.get('error')and all(sha(p[c+'Path'])==p[c+'Sha256']for c in ['stdout','stderr'])for p in data['processes'])\n assert data['completed']==(5 if side=='m'else 2)\n print(path.as_posix(),sha(path),data['completed'])\n return {Path(p['stderrPath']).parent.name:Path(p['stderrPath']).read_text('utf8').splitlines()for p in data['processes']}\nm=messages('m');n=messages('n')\nassert set(m)==set(n)\nfor k in m:\n assert len(m[k])==1 and m[k][0]==n[k][0]\n if k in ['windows-wrong-comparison','windows-missing-only']:\n  assert n[k]==m[k]\n else:\n  assert len(n[k])==2 and \"unknown value-flow target 'unavailable'\" in n[k][0] and 'comparison operands must have resolved numeric or Text types' in n[k][1]\n print(k,len(m[k]),len(n[k]),n[k][-1])\n",
+        "exitCode": 0,
+        "expectedExitCode": 0,
+        "outputSha256": "05B92C9528923ABFA6AA6B408636EF7218717146F80AA66CBA626B3F65D94C1D"
+      }
+    ]
+  },
+  "signal": {
+    "id": "C2026-12-21-912",
+    "durable": true,
+    "machineDecidable": true,
+    "sourceEvidence": [
+      "scripts/probes/diagnostics/c912-missing-method-comparison.slg",
+      "scripts/contracts/evidence/C2026-12-21-912/baseline.json",
+      "scripts/contracts/evidence/C2026-12-21-912/baseline.output.txt"
+    ]
+  },
+  "decision": {
+    "structured": false,
+    "claimLevel": "signal-observed",
+    "reason": "When a missing call supplies an operand to a source comparison, the SLG emitter reports the missing flow target and then reports its unavailable type again as an invalid comparison. The same extra diagnostic occurs without a generic call.",
+    "plannedAsset": {
+      "kind": "invariant",
+      "authorityPath": "selfhost/llvm/emitter/diagnostics.slg",
+      "nextGate": "Report the missing operand method once on either side and in the checked generic clock example. Preserve independently ill-typed numeric comparisons, valid comparisons, and unresolved calls outside comparisons."
+    }
+  },
+  "currentTaskComplete": false,
+  "forbiddenActions": []
+}
