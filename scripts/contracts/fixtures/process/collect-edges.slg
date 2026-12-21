@@ -1,0 +1,131 @@
+import std.io.async as asyncio
+import std.time as time
+import sys.process as process
+
+struct Settings {
+    policy: process.CollectionPolicy
+    deadline: time.Deadline
+}
+
+settings total: UIntSize, interval: Int, timeout: Int, grace: Int -> Result<Settings, time.Error> uses Clock {
+    time.milliseconds(Long(interval))? => step
+    time.milliseconds(Long(grace))? => drain
+    time.monotonicClock() -> deadlineAfter(time.milliseconds(Long(timeout))?)? => deadline
+    process.CollectionPolicy {
+        limits: process.CaptureLimits { standardOutputBytes: 97, standardErrorBytes: 83 }
+        totalBytes: total
+        interval: step
+        drainGrace: drain
+    } => policy
+    Settings { policy: policy, deadline: deadline } -> Result<Settings, time.Error>.Ok
+}
+
+launch exe: Text, mode: Text -> Result<process.ChildStreams, process.SpawnError> uses Process {
+    process.command(exe) => command!
+    command! -> arg(mode)
+    command! -> spawnPiped? => child
+    child -> closeInput -> Result<process.ChildStreams, process.SpawnError>.Ok
+}
+
+invalidPolicy exe: Text, zero: Bool -> async Bool uses Process, Clock {
+    zero -> if { 0 } else { 1 } => step
+    zero -> if { UIntSize(1) } else { UIntSize(2147483647) + 1 } => limit
+    settings(limit, step, 15000, 100) -> when {
+        Err(_) { false }
+        Ok(plan) => launch(exe, "--short") -> when {
+            Err(_) { false }
+            Ok(streams) {
+                streams -> collectUntil(plan.deadline, plan.policy, asyncio.Cancellation { requested: true }) -> await => result
+                result.reason -> when {
+                    InvalidInterval { zero }
+                    InvalidLimit { not zero }
+                    else { false }
+                } => invalid
+                result.stop -> when {
+                    NotRequested { true }
+                    else { false }
+                } => untouched
+                result -> intoChild -> waitUntil(plan.deadline, plan.policy.drainGrace) -> await => observed
+                observed.outcome -> when {
+                    Terminated(value) => value -> when {
+                        Exited(status) { (status -> exitCode) == 23 }
+                        else { false }
+                    }
+                    else { false }
+                } => reaped
+                invalid and untouched and reaped
+            }
+        }
+    }
+}
+
+# A direct child can exit while another process still has the write ends.
+# The collector must return after its own grace, before the writer exits.
+inherited exe: Text -> async Bool uses Process, Clock {
+    settings(16, 2, 1000, 80) -> when {
+        Err(_) { false }
+        Ok(plan) => launch(exe, "--relay") -> when {
+            Err(_) { false }
+            Ok(streams) {
+                streams -> collectUntil(plan.deadline, plan.policy, asyncio.Cancellation { requested: false }) -> await => result
+                result.reason -> when {
+                    TimedOut { true }
+                    else { false }
+                } => expired
+                result.stop -> when {
+                    AlreadyTerminated { true }
+                    else { false }
+                } => cached
+                result.drain -> when {
+                    GraceExpired { true }
+                    else { false }
+                } => bounded
+                result.descendants -> when {
+                    WritersMayRemain { true }
+                    else { false }
+                } => reported
+                result -> intoChild -> waitUntil(plan.deadline, plan.policy.drainGrace) -> await => observed
+                observed.outcome -> when {
+                    Terminated(value) => value -> when {
+                        Exited(status) { (status -> exitCode) == 9 }
+                        else { false }
+                    }
+                    else { false }
+                } => reaped
+                expired and cached and bounded and reported and reaped
+            }
+        }
+    }
+}
+
+main {
+    process.arguments() => args
+    (args -> len) > 1 -> if {
+        args[1] == "--short" -> if { process.exit(23) }
+        args[1] == "--relay" -> if {
+            process.command(args[0]) => child!
+            child! -> arg("--holder")
+            child! -> spawn -> when {
+                Ok(writer) {
+                    (writer -> id -> asUInt64) > 0 -> if { process.exit(9) }
+                    process.exit(6)
+                }
+                Err(_) { process.exit(3) }
+            }
+        } else {
+            time.seconds(2) -> when {
+                Ok(delay) { delay -> sleep -> await }
+                Err(_) { process.exit(4) }
+            }
+        }
+    } else {
+        invalidPolicy(args[0], true) -> await => interval
+        invalidPolicy(args[0], false) -> await => bytes
+        inherited(args[0]) -> await => writers
+        time.seconds(2) -> when {
+            Ok(delay) { delay -> sleep -> await }
+            Err(_) { process.exit(5) }
+        }
+        "interval=$interval bytes=$bytes inherited=$writers" -> println
+    }
+}

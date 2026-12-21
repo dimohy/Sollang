@@ -14455,7 +14455,7 @@ binary gate all pass; the published verified feedback seed is
 
 ## D399 — Child processes are an owned lifecycle, not a synchronous global call
 
-Status: spawn/wait and attached-child drop implemented; bounded I/O lifecycle pending
+Status: owned child, piped I/O and bounded collection implemented on native targets
 Date: 2026-08-23
 
 The current `sys.process` surface exposes process arguments, environment lookup,
@@ -14494,8 +14494,10 @@ environment access, current-process termination, and the public lifecycle
 remain in `sys.process`; its instance methods bind directly to the platform
 operations and must retain O0/O2 no-wrapper evidence.
 
-`collect` must start both drains before waiting and close an attached piped
-stdin before the blocking boundary; a sequential read-then-wait path can
+Use `spawnPiped` and `closeInput` for explicit stdin. Begin collection on
+the resulting `ChildStreams` with `beginCollect` or `collectUntil`. Keep the
+synchronous `Command.collect` operation for its existing per-stream bounds.
+Collection must start both drains before waiting; a sequential read-then-wait path can
 deadlock when either pipe fills. Cancellation also has a separate bounded drain
 grace after termination so inherited writers cannot hold the parent forever.
 A process-tree kill result may not claim that every descendant exited merely

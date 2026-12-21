@@ -6075,6 +6075,34 @@ once a pipe fills. Windows restricts handle inheritance to the standard
 handles on the pipe-enabled launch path. Linux keeps new endpoints
 close-on-exec and maps the three child ends to descriptors 0 through 2.
 
+After closing input, use `ChildStreams.collectUntil(deadline, policy,
+cancellation)` for an asynchronous bounded drain. `CollectionPolicy` supplies
+a positive polling interval, per-stream limits, a shared `totalBytes` budget
+(up to 2,147,483,647 bytes), and a separate `drainGrace`. Zero storage is
+valid. Each poll reads at most 4096 bytes per open stream, stdout first,
+then stderr, and polls the direct child. It discards excess bytes while
+draining and marks each stream that lost bytes as truncated. `eof`, `failed`,
+and `truncated` are independent. A terminal child and EOF on both channels
+complete collection before a concurrent cancellation or timeout.
+
+For cancellation that can change during a drain, start with `beginCollect`
+and pass a fresh `std.io.async.Cancellation` to each `Collector.poll`. Poll
+again on `Progress`, suspend for at most the returned duration on `Delay`,
+and call consuming `finish` on `Done`. An early finish returns the same
+collector in `Err`. The asynchronous convenience method uses its starting
+cancellation value throughout.
+
+Timeout, cancellation and a channel error request a stop once. A separate
+monotonic deadline bounds further draining even when an inherited writer
+keeps a pipe open. `Collection.reason` reports why collection stopped,
+`stop` reports the request, and `termination` contains only an observed
+direct-child outcome. `Drain.GraceExpired` can coexist with a reaped child.
+`Descendants.WritersMayRemain` reports open channels after that child exited.
+`NotTracked` makes no claim about descendants. No descendant is targeted.
+Invalid policy, clock or wait failures return the owner without waiting
+indefinitely. Use `intoChild` to resume observation or let the normal
+attached-child drop rule apply.
+
 `collect(CaptureLimits)` consumes a `Command` and returns
 `Result<CapturedOutput, Text>`. `CaptureLimits.standardOutputBytes` and
 `standardErrorBytes` are mandatory independent byte limits. Collection retains

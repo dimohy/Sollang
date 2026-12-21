@@ -279,7 +279,6 @@ internal sealed partial class LinuxLlvmRuntimePlatform(TargetArchitecture archit
     {
         if (UsesProcessPipes)
         {
-            functions.AppendLine(NativeRuntimePolicy.ProcessPipeTypes());
             functions.AppendLine(NativeRuntimePolicy.LinuxPipeOpen());
             functions.AppendLine(NativeRuntimePolicy.ProcessPipedSpawnStart());
             functions.AppendLine(NativeRuntimePolicy.LinuxPipedSpawnCall());

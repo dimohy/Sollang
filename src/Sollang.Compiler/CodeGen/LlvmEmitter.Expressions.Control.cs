@@ -340,7 +340,9 @@ internal sealed partial class LlvmEmitter
         var condition = EmitBoolExpression(expression.Condition);
         var conditionLabel = _currentBlockLabel;
         var entryScope = CaptureLocals();
-        var continuationScopes = CaptureAsyncContinuationBranchScopes();
+        // A suspended arm also reloads bindings in enclosing lexical scopes.
+        // Restore those snapshots for the sibling and merge only live edges.
+        var continuationScopes = CaptureAsyncContinuationBranchScopes(includeLoopSnapshots: true);
         var continuationEdges = new List<(LocalScope[] Scopes, string Label)>();
         var thenLabel = NextLabel("if_then");
         var elseLabel = expression.Else is null ? null : NextLabel("if_else");

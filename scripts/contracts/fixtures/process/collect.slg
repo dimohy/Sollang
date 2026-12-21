@@ -1,0 +1,159 @@
+import std.io.async as asyncio
+import std.time as time
+import sys.file as file
+import sys.process as process
+import sys.runtime as runtime
+
+struct Settings {
+    policy: process.CollectionPolicy
+    deadline: time.Deadline
+}
+
+settings total: UIntSize, interval: Int, timeout: Int, grace: Int -> Result<Settings, time.Error> uses Clock {
+    time.milliseconds(Long(interval))? => step
+    time.milliseconds(Long(grace))? => drain
+    time.monotonicClock() -> deadlineAfter(time.milliseconds(Long(timeout))?)? => deadline
+    process.CollectionPolicy {
+        limits: process.CaptureLimits { standardOutputBytes: 97, standardErrorBytes: 83 }
+        totalBytes: total
+        interval: step
+        drainGrace: drain
+    } => policy
+    Settings { policy: policy, deadline: deadline } -> Result<Settings, time.Error>.Ok
+}
+
+launch exe: Text, mode: Text -> Result<process.ChildStreams, process.SpawnError> uses Process {
+    process.command(exe) => command!
+    command! -> arg(mode)
+    command! -> spawnPiped? => child
+    child -> closeInput -> Result<process.ChildStreams, process.SpawnError>.Ok
+}
+
+captured result: ref process.Collection, total: Int -> Bool {
+    result.reason -> when {
+        Completed { }
+        else { false -> return }
+    }
+    result.stop -> when {
+        NotRequested { }
+        else { false -> return }
+    }
+    result.termination -> when {
+        None { false -> return }
+        Some(value) => value -> when {
+            Exited(status) { (status -> exitCode) == 17 -> unless { false -> return } }
+            else { false -> return }
+        }
+    }
+    result.drain -> when {
+        Complete { }
+        else { false -> return }
+    }
+    result.standardOutput.eof and result.standardError.eof
+        -> unless { false -> return }
+    result.standardOutput.truncated and result.standardError.truncated
+        -> unless { false -> return }
+    (result.standardOutput.bytes -> len) => out
+    (result.standardError.bytes -> len) => err
+    out + err == total and out <= 97 and err <= 83
+}
+
+bounded exe: Text, total: Int -> async Bool uses Process, Clock {
+    settings(UIntSize(total), 2, 15000, 1000) -> when {
+        Err(_) { false }
+        Ok(plan) => launch(exe, "--large") -> when {
+            Err(_) { false }
+            Ok(streams) {
+                streams -> collectUntil(plan.deadline, plan.policy, asyncio.Cancellation { requested: false }) -> await => result
+                result -> captured(total)
+            }
+        }
+    }
+}
+
+stopped result: ref process.Collection, cancel: Bool -> Bool {
+    result.reason -> when {
+        Cancelled { cancel }
+        TimedOut { not cancel }
+        else { false }
+    } => expected
+    result.stop -> when {
+        Accepted { true }
+        else { false }
+    } => accepted
+    result.termination -> when {
+        Some(_) { true }
+        None { false }
+    } => reaped
+    expected and accepted and reaped and result.standardOutput.eof and result.standardError.eof
+}
+
+cancelAfterPoll job: move process.Collector -> async Bool uses Process, Clock {
+    job => active!
+    active! -> poll(asyncio.Cancellation { requested: false }) -> when {
+        Done { false }
+        else { true }
+    } => live
+    active! -> finish -> when {
+        Ok(_) { false }
+        Err(next) {
+            next => pending!
+            true -> while {
+                pending! -> poll(asyncio.Cancellation { requested: true }) -> when {
+                    Done { break }
+                    Progress { }
+                    Delay(delay) { delay -> sleep -> await }
+                }
+            }
+            pending! -> finish -> when {
+                Ok(result) { live and (result -> stopped(true)) }
+                Err(_) { false }
+            }
+        }
+    }
+}
+
+interrupt exe: Text, cancel: Bool -> async Bool uses Process, Clock {
+    cancel -> if { 15000 } else { 0 } => timeout
+    settings(1, 2, timeout, 2000) -> when {
+        Err(_) { false }
+        Ok(plan) => launch(exe, "--live") -> when {
+            Err(_) { false }
+            Ok(streams) {
+                cancel -> if {
+                    streams -> beginCollect(plan.deadline, plan.policy) -> cancelAfterPoll -> await
+                } else {
+                    streams -> collectUntil(plan.deadline, plan.policy, asyncio.Cancellation { requested: false }) -> await => result
+                    result -> stopped(false)
+                }
+            }
+        }
+    }
+}
+
+main {
+    process.arguments() => args
+    (args -> len) > 1 -> if {
+        args[1] == "--live" -> if {
+            time.seconds(30) -> when {
+                Ok(delay) { delay -> sleep -> await }
+                Err(_) { process.exit(4) }
+            }
+        }
+        (file.readStandardInput() -> len) == 0 -> unless { process.exit(2) }
+        0 => index!
+        index! < 4096 -> while {
+            "Eabcdefghijklmnopqrstuvwxyz-0123456789" -> runtime.eprintln
+            "Oabcdefghijklmnopqrstuvwxyz-0123456789" -> println
+            index! + 1 => index!
+        }
+        process.exit(17)
+    } else {
+        bounded(args[0], 180) -> await => large
+        bounded(args[0], 119) -> await => total
+        bounded(args[0], 0) -> await => zero
+        interrupt(args[0], true) -> await => cancelled
+        interrupt(args[0], false) -> await => timeout
+        "both=$large total=$total zero=$zero cancel=$cancelled timeout=$timeout" -> println
+    }
+}
