@@ -6,7 +6,7 @@ Set-StrictMode -Version Latest
 $root = [IO.Path]::GetFullPath($RepositoryRoot)
 $contractPath = Join-Path $PSScriptRoot 'contracts/process-child-kill.json'
 $contract = Get-Content -LiteralPath $contractPath -Raw | ConvertFrom-Json
-if ($contract.schemaVersion -ne 1 -or $contract.scope -cne 'sys.process.Child.kill') {
+if ($contract.schemaVersion -ne 2 -or $contract.scope -cne 'sys.process.Child.kill') {
     throw 'unsupported process Child.kill contract'
 }
 
@@ -35,8 +35,23 @@ function Select-KillFunctions([string]$RelativePath) {
 
 Assert-Contains 'stdlib/sys/runtime/process.slg' $contract.api 'public kill signature'
 Assert-Contains 'stdlib/sys/runtime/process.slg' 'killChild token: UInt64 -> Bool uses Process = intrinsic' 'private kill boundary'
-Assert-Contains 'stdlib/sys/runtime/process.slg' 'self.completionState -> when {' 'cached-state dispatch'
-Assert-Contains 'stdlib/sys/runtime/process.slg' 'else { Result<Unit, Text>.Ok }' 'cached terminal idempotence'
+Assert-Contains 'stdlib/sys/process.slg' 'public enum KillRequest {' 'typed request'
+Assert-Contains 'stdlib/sys/runtime/process.slg' $contract.requestApi 'typed mutable request signature'
+$runtime = Read-Source 'stdlib/sys/runtime/process.slg'
+$requestStart = $runtime.IndexOf($contract.requestApi, [StringComparison]::Ordinal)
+$compatStart = $runtime.IndexOf($contract.api, [StringComparison]::Ordinal)
+$waitStart = $runtime.IndexOf('public wait: move self', [StringComparison]::Ordinal)
+if ($requestStart -lt 0 -or $compatStart -le $requestStart -or $waitStart -le $compatStart) {
+    throw 'missing Child request or wait boundary'
+}
+$request = $runtime.Substring($requestStart, $compatStart - $requestStart)
+$compat = $runtime.Substring($compatStart, $waitStart - $compatStart)
+if ($request -cnotmatch '(?s)self\.completionState != 0 -> if \{\s*KillRequest\.AlreadyTerminated -> Result<KillRequest, Text>\.Ok -> return\s*\}\s*self\.token -> killChild -> if \{\s*Result<KillRequest, Text>\.Ok\(KillRequest\.Accepted\)\s*\} else \{\s*Result<KillRequest, Text>\.Err\("kill"\)' -or
+    [regex]::Matches($runtime, '-> killChild\b').Count -ne 1 -or
+    $request -cmatch '-> (?:pollChild|wait|tryWait|tryWaitTermination)\b|=> self\.' -or
+    $compat -cnotmatch '(?s)self -> requestKill -> when \{\s*Ok\(_\) \{ Result<Unit, Text>\.Ok \}\s*Err\(error\) \{ Result<Unit, Text>\.Err\(error\) \}') {
+    throw 'Child.kill must project one typed request without waiting, mutating or reaping'
+}
 Assert-Contains 'src/Sollang.Compiler/Semantics/SemanticCompiler.cs' '"sys.process.killChild" => RequireProcessKillChildIntrinsicSignature(' 'managed intrinsic binding'
 Assert-Contains 'src/Sollang.Compiler/CodeGen/LlvmEmitter.Process.cs' 'EmitRuntimeKillChildProcessIntrinsic' 'managed intrinsic lowering'
 Assert-Contains 'selfhost/ir/typed.slg' 'opcode == -309' 'selfhost kill opcode'
@@ -77,4 +92,4 @@ foreach ($fixture in $contract.fixtures) {
         throw "missing Child.kill fixture: $fixture"
     }
 }
-Write-Host '[process Child.kill contract] PASS 24/24 source and fixture authorities'
+Write-Host '[process Child.kill contract] PASS typed request, compatibility projection, Windows and Linux runtime ownership'
