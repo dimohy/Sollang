@@ -275,6 +275,63 @@ impl ResponsePolicy {
             bodyDisposition: bodyDisposition
         })
     }
+
+    # Reserving one framing field in response() also reserves the slot for
+    # Transfer-Encoding. A chunked head has a distinct consuming send path.
+    public chunkedResponse: self, method: Text, version: http.Version, status: Int, reason: Text, connection: ConnectionMode -> Result<ChunkedWriter, http.Error> {
+        version -> when {
+            Http10 { Result<ChunkedWriter, http.Error>.Err(responseError(errors.Kind.InvalidVersion, 0)) -> return }
+            Http11 { }
+        }
+        method -> asciiEqualIgnoreCase("CONNECT") -> if {
+            Result<ChunkedWriter, http.Error>.Err(responseError(errors.Kind.ResponseBodyNotAllowed, 0)) -> return
+        }
+        self -> response(method, version, status, reason, 0, connection)? => writer
+        writer.bodyDisposition -> when {
+            Send { }
+            else { Result<ChunkedWriter, http.Error>.Err(responseError(errors.Kind.ResponseBodyNotAllowed, 0)) -> return }
+        }
+        Result<ChunkedWriter, http.Error>.Ok(ChunkedWriter { writer: writer })
+    }
+}
+
+public struct ChunkedWriter {
+    writer: ResponseWriter
+}
+
+public struct ChunkedHead {
+    head: ResponseHead
+}
+
+impl ChunkedWriter {
+    public field: mut self, name: Text, value: Text -> Result<Unit, http.Error> {
+        self.writer -> field(name, value)
+    }
+
+    public finish: move self -> Result<ChunkedHead, http.Error> {
+        self.writer => writer
+        writer -> finishHead(true)? => head
+        Result<ChunkedHead, http.Error>.Ok(ChunkedHead { head: head })
+    }
+}
+
+impl ChunkedHead {
+    public connection: self -> ConnectionMode => self.head.connection
+
+    public accepts: self, request: ref http.RequestHead -> Bool {
+        request.version -> when {
+            Http10 { false }
+            Http11 {
+                request -> methodText => method
+                not (method -> asciiEqualIgnoreCase("HEAD")) and not (method -> asciiEqualIgnoreCase("CONNECT"))
+            }
+        }
+    }
+
+    public intoBytes: move self -> [UInt8; ~] {
+        self.head => head
+        head -> intoBytes
+    }
 }
 
 impl ResponseWriter {
@@ -321,6 +378,10 @@ impl ResponseWriter {
     }
 
     public finish: move self -> Result<ResponseHead, http.Error> {
+        self -> finishHead(false)
+    }
+
+    finishHead: move self, chunked: Bool -> Result<ResponseHead, http.Error> {
         self.limits => limits
         self.bodyLength => bodyLength
         self.bodyDisposition => bodyDisposition
@@ -329,16 +390,24 @@ impl ResponseWriter {
         self.includeConnectionKeepAlive => includeConnectionKeepAlive
         self.bytes => bytes!
         2 => suffixLength!
-        includeContentLength -> if {
-            suffixLength! + 18 + decimalLength(bodyLength) => suffixLength!
+        chunked -> if {
+            suffixLength! + 28 => suffixLength!
+        } else {
+            includeContentLength -> if {
+                suffixLength! + 18 + decimalLength(bodyLength) => suffixLength!
+            }
         }
         includeConnectionClose -> if { suffixLength! + 19 => suffixLength! }
         includeConnectionKeepAlive -> if { suffixLength! + 24 => suffixLength! }
-        (bytes! -> len) + suffixLength! <= limits.maxHeadBytes
+        suffixLength! <= limits.maxHeadBytes - (bytes! -> len)
             -> unless {
                 headError(errors.Kind.ResponseHeadLimitExceeded, UIntSize(bytes! -> len)) -> return
             }
-        includeContentLength -> if { appendContentLength(bytes!, bodyLength) }
+        chunked -> if {
+            appendField(bytes!, "Transfer-Encoding", "chunked")
+        } else {
+            includeContentLength -> if { appendContentLength(bytes!, bodyLength) }
+        }
         includeConnectionClose -> if { appendField(bytes!, "Connection", "close") }
         includeConnectionKeepAlive -> if { appendField(bytes!, "Connection", "keep-alive") }
         appendText(bytes!, "\r\n")

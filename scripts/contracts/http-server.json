@@ -1,6 +1,6 @@
 {
   "$schema": "http-server.schema.json",
-  "version": 5,
+  "version": 6,
   "module": "std.net.http.server",
   "sources": [
     "stdlib/std/net/http.slg",
@@ -30,6 +30,11 @@
     "Server.close",
     "Server.shutdown",
     "Drain.finish",
+    "Drain.finishChunked",
+    "Request.beginChunked",
+    "ChunkedStream.write",
+    "ChunkedStream.finish",
+    "ChunkedStream.abort",
     "Request.beginResponse",
     "ResponseStream.remaining",
     "ResponseStream.write",
@@ -76,7 +81,10 @@
     "respond consumes Request and ResponseHead",
     "beginResponse transfers the accepted request and declared body length to one response owner",
     "a write consumes its previous owner and rejects an oversized chunk before any payload bytes are sent",
-    "finish requires exactly the committed length and never reuses a partial response",
+    "fixed-length finish requires exactly the committed length and never reuses a partial response",
+    "a chunked response checks the request version and method before sending the head",
+    "empty writes do not emit a terminator and each nonempty write consumes one bounded chunk",
+    "finishChunked checks a common deadline for size line payload delimiters and terminal chunk",
     "shutdown closes the listener and gives owners a shared monotonic cutoff for draining",
     "Drain.finish consumes the response, sends only its exact unsent tail within the deadline and always closes the transport",
     "drain failures are independent of the existing server Error cases",
@@ -90,8 +98,8 @@
   ],
   "unsupported": [
     "concurrent or out-of-order pipelined response scheduling",
-    "chunked response transfer coding",
-    "HTTP client pooling redirects and cookies",
+    "response trailers",
+    "chunk extensions",
     "TLS termination",
     "HTTP/2 framing",
     "HTTP/3 framing over QUIC"

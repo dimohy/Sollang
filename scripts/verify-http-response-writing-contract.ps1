@@ -37,6 +37,11 @@ foreach ($required in @(
     "public struct ResponseHead",
     "public policy: self",
     "public response: self, method: Text",
+    "public chunkedResponse: self, method: Text",
+    "public struct ChunkedHead",
+    "public struct ChunkedWriter",
+    'appendField(bytes!, "Transfer-Encoding", "chunked")',
+    "suffixLength! <= limits.maxHeadBytes - (bytes! -> len)",
     "public field: mut self, name: Text, value: Text",
     "public finish: move self",
     "public intoBytes: move self",
@@ -51,7 +56,7 @@ foreach ($required in @(
 foreach ($forbidden in @(
     "public field writer",
     "public finish writer",
-    "Transfer-Encoding: chunked",
+    'appendText(bytes!, "Transfer-Encoding: chunked',
     "socket.",
     "dns."
 )) {

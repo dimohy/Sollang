@@ -369,19 +369,42 @@ impl Request {
         initial + received
     }
 
-    # Validate before sending the first byte. A suppressed body carries no
-    # payload even when the head advertises a representation length.
-    startResponse: move self, head: move response.ResponseHead, supplied: Option<UIntSize> -> Result<ResponseStream, Error> uses Network {
-        head.connection -> when {
+    validateReuse: self, mode: response.ConnectionMode -> Result<Unit, Error> {
+        mode -> when {
             Persistent {
                 self.bodyComplete -> unless {
-                    Result<ResponseStream, Error>.Err(model.Error.BodyNotComplete) -> return
+                    Result<Unit, Error>.Err(model.Error.BodyNotComplete) -> return
                 }
                 self.bodyCursor < UIntSize(self.bytes -> len) and self.inputCursor < UIntSize(self.input -> len)
-                    -> if { Result<ResponseStream, Error>.Err(model.Error.DiscontiguousLeftover) -> return }
+                    -> if { Result<Unit, Error>.Err(model.Error.DiscontiguousLeftover) -> return }
             }
             Close { }
         }
+        Result<Unit, Error>.Ok
+    }
+
+    public beginChunked: move self, head: move response.ChunkedHead, maxBodyBytes: UIntSize, maxChunks: UIntSize -> Result<ChunkedStream, Error> uses Network {
+        head -> accepts(self.head) -> unless {
+            Result<ChunkedStream, Error>.Err(httpError(errors.Kind.ResponseBodyNotAllowed, 0)) -> return
+        }
+        head -> connection => connection
+        self -> validateReuse(connection)?
+        head -> intoBytes => headBytes
+        [UInt8; ~] => line!
+        line! -> reserve(18)
+        self.transport -> sendAll(headBytes) -> socketSuccess?
+        Result<ChunkedStream, Error>.Ok(ChunkedStream {
+            sender: ResponseStream { request: self, mode: connection, remainingBytes: 0 }
+            remainingBytes: maxBodyBytes
+            remainingChunks: maxChunks
+            line: line!
+        })
+    }
+
+    # Validate before sending the first byte. A suppressed body carries no
+    # payload even when the head advertises a representation length.
+    startResponse: move self, head: move response.ResponseHead, supplied: Option<UIntSize> -> Result<ResponseStream, Error> uses Network {
+        self -> validateReuse(head.connection)?
         head.bodyDisposition -> when {
             Send {
                 supplied -> when {
@@ -471,6 +494,78 @@ impl ResponseStream {
     }
 }
 
+# Only the size line and delimiters are staged. Each nonempty write sends
+# the original body between two delimiters and consumes one chunk.
+public struct ChunkedStream {
+    sender: ResponseStream
+    remainingBytes: UIntSize
+    remainingChunks: UIntSize
+    line: [UInt8; ~]
+}
+
+chunkLine line: mut [UInt8; ~], count: Int, terminal: Bool -> Unit {
+    (line -> len) > 0 -> while { line -> take((line -> len) - 1) => removed }
+    count > 0 -> if {
+        [UInt8(0); 8] => digits!
+        0 => index!
+        count => value!
+        value! > 0 -> while {
+            value! % 16 => digit
+            digit < 10 -> if { '0' + UInt8(digit) } else { 'a' + UInt8(digit - 10) }
+                => digits![index!]
+            value! / 16 => value!
+            index! + 1 => index!
+        }
+        index! > 0 -> while {
+            index! - 1 => index!
+            line -> push(digits![index!])
+        }
+    }
+    terminal -> if {
+        line -> push('0')
+        line -> push('\r')
+        line -> push('\n')
+    }
+    line -> push('\r')
+    line -> push('\n')
+}
+
+impl ChunkedStream {
+    permits: self, count: Int -> Bool {
+        count == 0 or (self.remainingChunks > 0 and UIntSize(count) <= self.remainingBytes)
+    }
+
+    public write: move self, body: ref [UInt8; ~] -> Result<ChunkedStream, Error> uses Network {
+        body -> len => count
+        count == 0 -> if { Result<ChunkedStream, Error>.Ok(self) -> return }
+        self -> permits(count) -> unless {
+            Result<ChunkedStream, Error>.Err(httpError(errors.Kind.BodyLimitExceeded, UIntSize(count))) -> return
+        }
+        self => state!
+        chunkLine(state!.line, count, false)
+        state!.sender.request.transport -> sendAll(state!.line) -> socketSuccess?
+        state!.sender.request.transport -> sendAll(body) -> socketSuccess?
+        chunkLine(state!.line, 0, false)
+        state!.sender.request.transport -> sendAll(state!.line) -> socketSuccess?
+        state!.remainingBytes - UIntSize(count) => state!.remainingBytes
+        state!.remainingChunks - 1 => state!.remainingChunks
+        Result<ChunkedStream, Error>.Ok(state!)
+    }
+
+    public finish: move self -> Result<ResponseOutcome, Error> uses Network {
+        self.line => line!
+        chunkLine(line!, 0, true)
+        self.sender.request.transport -> sendAll(line!) -> socketSuccess?
+        self.sender => complete
+        complete -> finish
+    }
+
+    public abort: move self -> Unit uses Network {
+        self.sender => pending
+        pending -> abort
+    }
+}
+
 public enum DrainError {
     Deadline(time.Error)
     TimedOut
@@ -535,6 +630,25 @@ impl Drain {
         }
         self -> send(sender.request.transport, tail)?
         sender -> abort
+        Result<Unit, DrainError>.Ok
+    }
+
+    public finishChunked: self, sender: move ChunkedStream, tail: ref [UInt8; ~] -> Result<Unit, DrainError> uses Network, Clock {
+        tail -> len => count
+        sender -> permits(count) -> unless {
+            Result<Unit, DrainError>.Err(model.DrainError.BodyLengthMismatch) -> return
+        }
+        sender => state!
+        count > 0 -> if {
+            chunkLine(state!.line, count, false)
+            self -> send(state!.sender.request.transport, state!.line)?
+            self -> send(state!.sender.request.transport, tail)?
+            chunkLine(state!.line, 0, false)
+            self -> send(state!.sender.request.transport, state!.line)?
+        }
+        chunkLine(state!.line, 0, true)
+        self -> send(state!.sender.request.transport, state!.line)?
+        state! -> abort
         Result<Unit, DrainError>.Ok
     }
 }

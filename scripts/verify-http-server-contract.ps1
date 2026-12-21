@@ -39,6 +39,14 @@ $streamSource = [IO.File]::ReadAllText("$streamFixture.slg")
 foreach ($required in @(
     "service -> shutdown(deadline)",
     "drain -> finish(pending, last)",
+    "drain -> finishChunked(pending, tail)",
+    "ready -> beginChunked(head, capacity, chunks)",
+    "sender -> write(empty)",
+    'writer! -> field("Transfer-Encoding", "gzip")',
+    'writer! -> field("Content-Length", "5")',
+    'Transfer-Encoding: chunked\r\n',
+    'a\r\n0123456789\r\n0\r\n\r\n',
+    "ResponseHeadLimitExceeded",
     "sender -> write(first)",
     "pending -> write(excess)",
     "pending -> finish",
@@ -51,7 +59,7 @@ foreach ($required in @(
         throw "HTTP response stream coverage is missing $required"
     }
 }
-$expectedStream = 0..6 | ForEach-Object { "case=$_,true" }
+$expectedStream = @('headers=true') + @(0..16 | ForEach-Object { "case=$_,true" })
 if (([IO.File]::ReadAllLines("$streamFixture.stdout.txt") -join ',') -cne ($expectedStream -join ',')) {
     throw 'HTTP response stream oracle changed'
 }
@@ -64,6 +72,11 @@ foreach ($required in @(
     "public enum ResponseOutcome",
     "public struct Request",
     "public struct RequestBody",
+    "public struct ChunkedStream",
+    "public beginChunked: move self",
+    "public finishChunked: self, sender: move ChunkedStream",
+    "self -> validateReuse(connection)?",
+    "head -> accepts(self.head)",
     "public listen: self",
     "public localEndpoint: self",
     "public accept: self",

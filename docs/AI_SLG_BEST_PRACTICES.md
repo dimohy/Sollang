@@ -1447,6 +1447,11 @@ Handle both `write` and consuming `finish` errors. Only `finish` publishes
 the decoded bytes. Use `decoderWithDictionaryWithin` for a raw prefix
 (ID zero) or a trained Zstandard dictionary with a known nonzero ID.
 
+For an HTTP/1.1 response of unknown length, use `chunkedResponse` and
+`beginChunked` with explicit byte and chunk limits. Pass the next owner
+returned by `write` to the following call. End with `finish` or transfer the
+owner to `Drain.finishChunked` during shutdown. An empty write has no effect.
+
 Keep interpolation deferred for immediate sinks. Before storing it in an
 array, record, or collection, materialize it explicitly; the resulting `Text`
 borrows its arena and must not outlive that owner:
