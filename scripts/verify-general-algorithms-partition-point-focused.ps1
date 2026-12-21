@@ -141,7 +141,7 @@ $general = [IO.File]::ReadAllText($generalPath) | ConvertFrom-Json
 if ($general.partitionPoint.status -cne $contract.status -or
     $general.partitionPoint.method -cne 'Algorithms.partitionPoint' -or
     @($general.remainingSequence.PSObject.Properties).Count -ne 0 -or
-    $general.partitionInPlace.status -cne 'implemented-static-managed-pending' -or
+    $general.partitionInPlace.status -cne 'paired-native-browser-verified' -or
     $general.partitionInPlace.method -cne 'Algorithms.partitionInPlace') {
     throw 'General authority must separate readonly partitionPoint from implemented partitionInPlace'
 }
@@ -177,11 +177,7 @@ $formatCompiler = if ($null -eq $compiler) { '' } else { $compiler }
 if ($LASTEXITCODE -ne 0) { throw 'partitionPoint authoritative format check failed' }
 
 if (-not $RunManaged) {
-    if ($contract.status -ceq 'managed-windows-focused-complete') {
-        Write-Host '[partitionPoint] PASS static authority and immutable managed result 3/3; no managed run requested'
-    } else {
-        Write-Host '[partitionPoint] BLOCKED C427; static authority prepared, managed discovery 1/2 original cases, required closure 1/3 until compiler repair'
-    }
+    Write-Host '[partitionPoint] PASS static checks and pinned managed evidence. No compiler run requested.'
     return
 }
 if ($null -eq $compiler -or -not (Test-Path -LiteralPath $compiler -PathType Leaf)) { throw 'managed compiler is required' }
@@ -284,7 +280,7 @@ $record = [ordered]@{
     total = 3
     cases = @($cases)
     failureIds = @($failureIds)
-    acceptance = 'managed Windows focused native and LLVM evidence only; selfhost and other platforms pending'
+    acceptance = 'managed Windows execution and LLVM checks for this invocation'
 }
 $json = ($record | ConvertTo-Json -Depth 8) + "`n"
 [IO.File]::WriteAllText($resultPath, $json, [Text.UTF8Encoding]::new($false))

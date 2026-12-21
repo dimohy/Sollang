@@ -671,7 +671,10 @@ The same admission rule applies to the primary and additional inputs. A bare
 Pass separate buffers when one array argument is writable. In particular,
 use distinct values and scratch arrays for `stableSort`, and keep the output
 of `mergeSorted` separate from both input arrays. Two readonly inputs may
-share an array.
+share an array. Use `partitionPoint` for an already partitioned slice and
+`partitionInPlace` to rearrange an owned growable array. Both pass a readonly
+reference to the predicate. Return a `Bool` and keep the borrow local to
+the block.
 
 ```sollang
 trait Reader {

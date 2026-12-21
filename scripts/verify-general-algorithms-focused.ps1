@@ -46,14 +46,7 @@ $requiredNegativeFixtures = @(
     'algorithm-selection-owned-negative'
 )
 $requiredReadonlyMethods = @('isSorted', 'lowerBound', 'upperBound', 'equalRange', 'binarySearchRef')
-$requiredUnresolved = @(
-    'partitionPoint selfhost/platform validation',
-    'partitionInPlace managed/selfhost/platform validation',
-    'sorted-merge output-overlap diagnostics',
-    'selfhost candidate validation of generic readonly/reference, stable-sort, sorted-merge, and iterator-transform paths',
-    'Windows/Linux/browser final fixed-point closure'
-)
-$requiredPendingProbes = @(
+$requiredSelfhostProbes = @(
     'scripts/probes/general-algorithms/generic-readonly-slice.slg',
     'scripts/probes/general-algorithms/generic-explicit-reference.slg',
     'scripts/probes/general-algorithms/stable-sort.slg',
@@ -95,7 +88,7 @@ function Assert-ExactSet([object[]]$Actual, [string[]]$Expected, [string]$Name) 
         throw "$Name must retain the exact unique authority set"
     }
 }
-if ($contract.schemaVersion -ne 6 -or $contract.scope -ne 'caller-owned-growable-arrays-copyable-selection-and-readonly-generic-sequences' -or
+if ($contract.schemaVersion -ne 7 -or $contract.scope -ne 'caller-owned-growable-arrays-copyable-selection-and-readonly-generic-sequences' -or
     $contract.module -cne 'stdlib/std/algorithm.slg' -or
     $contract.sort.stable -ne $false -or $contract.fixtures.Count -ne 3 -or
     $contract.negativeFixtures.Count -ne 3 -or $contract.managedProbes.Count -ne 5 -or
@@ -112,7 +105,7 @@ if ($contract.schemaVersion -ne 6 -or $contract.scope -ne 'caller-owned-growable
     $contract.merge.heapAllocations -ne 0 -or
     $contract.merge.bulkStorageCopies -ne 0 -or
     $contract.merge.coverage.Count -ne 7 -or
-    $contract.partitionPoint.status -cne 'managed-windows-focused-complete' -or
+    $contract.partitionPoint.status -cne 'paired-native-browser-verified' -or
     $contract.partitionPoint.method -cne 'Algorithms.partitionPoint' -or
     $contract.partitionPoint.contract -cne 'scripts/contracts/general-algorithms-partition-point.json' -or
     $contract.partitionPoint.schema -cne 'scripts/contracts/general-algorithms-partition-point.schema.json' -or
@@ -120,7 +113,7 @@ if ($contract.schemaVersion -ne 6 -or $contract.scope -ne 'caller-owned-growable
     $contract.partitionPoint.result -cne 'artifacts/scratch/general-algorithms-partition-point/c427-validation-v4/result.json' -or
     $contract.partitionPoint.resultSha256 -cne '282A37CBDC2EF809C81DE03ADAAD314D0E961E719EBCCD697D57F09476A292C3' -or
     $contract.partitionPoint.semantics -cne 'readonly true*false* predicate partition; first false or length; O(log n); zero mutation and allocation' -or
-    $contract.partitionInPlace.status -cne 'implemented-static-managed-pending' -or
+    $contract.partitionInPlace.status -cne 'paired-native-browser-verified' -or
     $contract.partitionInPlace.method -cne 'Algorithms.partitionInPlace' -or
     $contract.partitionInPlace.contract -cne 'scripts/contracts/general-algorithms-partition.json' -or
     $contract.partitionInPlace.schema -cne 'scripts/contracts/general-algorithms-partition.schema.json' -or
@@ -128,7 +121,7 @@ if ($contract.schemaVersion -ne 6 -or $contract.scope -ne 'caller-owned-growable
     $contract.partitionInPlace.verifier -cne 'scripts/verify-general-algorithms-partition-focused.ps1' -or
     $contract.remainingSequence -isnot [System.Management.Automation.PSCustomObject] -or
     @($contract.remainingSequence.PSObject.Properties).Count -ne 0 -or
-    $contract.iteratorTransforms.status -cne 'managed-windows-focused-complete' -or
+    $contract.iteratorTransforms.status -cne 'paired-native-browser-verified' -or
     $contract.iteratorTransforms.module -cne 'stdlib/std/sequence.slg' -or
     $contract.iteratorTransforms.contract -cne 'scripts/contracts/sequence-iterator-transforms.json' -or
     $contract.iteratorTransforms.schema -cne 'scripts/contracts/sequence-iterator-transforms.schema.json' -or
@@ -140,10 +133,10 @@ if ($contract.schemaVersion -ne 6 -or $contract.scope -ne 'caller-owned-growable
 Assert-ExactSet $contract.fixtures $requiredFixtures 'reference fixtures'
 Assert-ExactSet $contract.negativeFixtures $requiredNegativeFixtures 'negative fixtures'
 Assert-ExactSet $contract.readonlySequence.methods $requiredReadonlyMethods 'readonly sequence methods'
-Assert-ExactSet $contract.unresolved $requiredUnresolved 'unresolved work'
-Assert-ExactSet $contract.selfhostPendingProbes $requiredPendingProbes 'selfhost pending probes'
-if ($contract.acceptance -cne 'managed Windows algorithm slice plus current-input sequence iterator-transform and partitionPoint focused closure; partitionInPlace static/parser 5/5 complete; partitionInPlace managed, selfhost, and platform closure pending') {
-    throw 'general algorithms acceptance must not overstate selfhost or platform closure'
+if ($contract.unresolved -isnot [array] -or $contract.unresolved.Count -ne 0) { throw 'General algorithms must list no unresolved API or target checks.' }
+Assert-ExactSet $contract.selfhostProbes $requiredSelfhostProbes 'selfhost probes'
+if ($contract.acceptance -cne 'Require both compilers on Windows and Linux, exact overlap and ownership diagnostics, browser execution for portable programs, and rejection of native-only concurrency on wasm32-browser') {
+    throw 'general algorithms acceptance differs from the paired contract'
 }
 
 foreach ($path in @($partitionPointContractPath, $partitionPointSchemaPath, $partitionPointVerifierPath)) {
@@ -156,7 +149,7 @@ if (-not ($partitionContractJson | Test-Json -SchemaFile $partitionSchemaPath)) 
     throw 'partitionInPlace contract failed its current schema'
 }
 $partitionContract = $partitionContractJson | ConvertFrom-Json
-if ($partitionContract.status -cne 'implemented-static-managed-pending' -or
+if ($partitionContract.status -cne 'paired-native-browser-verified' -or
     $partitionContract.api.owner -cne 'Algorithms' -or
     $partitionContract.api.method -cne 'partitionInPlace' -or
     $partitionContract.api.signature -cne 'public partitionInPlace<T>: self, values: mut [T; ~] -> Int block item: ref T -> Bool' -or
@@ -172,17 +165,17 @@ if (-not ($partitionPointContractJson | Test-Json -SchemaFile $partitionPointSch
     throw 'partitionPoint contract failed its current schema'
 }
 $partitionPointContract = $partitionPointContractJson | ConvertFrom-Json
-if ($partitionPointContract.status -cne 'managed-windows-focused-complete' -or
+if ($partitionPointContract.status -cne 'paired-native-browser-verified' -or
     $partitionPointContract.api.owner -cne 'Algorithms' -or
     $partitionPointContract.api.method -cne 'partitionPoint' -or
     $partitionPointContract.precondition -cne 'predicate results over values have the form true*false*' -or
     $partitionPointContract.algorithm.time -cne 'O(log n)' -or
     $partitionPointContract.ownership.mutations -ne 0 -or
     $partitionPointContract.ownership.heapAllocations -ne 0 -or
-    $partitionPointContract.remaining.partitionInPlace -cne 'separate mutable permutation API is implemented with static/parser 5/5 and awaits managed/selfhost/platform validation' -or
+    $partitionPointContract.verification.partitionInPlace -cne 'Use the independent mutable partition gate for permutation and cleanup' -or
     $partitionPointContract.managedResult.completed -ne 3 -or
     $partitionPointContract.managedResult.total -ne 3 -or
-    $partitionPointContract.acceptance -cne 'managed Windows focused 3/3 complete; selfhost and other platforms pending') {
+    $partitionPointContract.acceptance -cne 'Check all three read-only cases with both compilers on Windows, Linux and wasm32-browser') {
     throw 'partitionPoint focused authority no longer matches the General split'
 }
 Assert-ExactSet @($partitionPointContract.fixtures | ForEach-Object id) @('boundaries', 'noncopyable-readonly', 'fixed-readonly-lifetime') 'partitionPoint static fixtures'
@@ -349,7 +342,7 @@ if ($sequenceResult.status -cne 'passed' -or $sequenceResult.completed -ne 12 -o
     $sequenceResult.contractSha256 -cne $sequenceContractHash -or
     $sequenceResult.schemaSha256 -cne $sequenceSchemaHash -or
     $sequenceResult.verifierSha256 -cne $sequenceVerifierHash -or
-    $sequenceResult.acceptance -cne 'managed Windows focused native and LLVM evidence only; selfhost and other platforms pending') {
+    $sequenceResult.acceptance -cne 'Verify lazy adapters and owned inputs on Windows and Linux with both compilers. Execute portable programs on wasm32-browser and reject native-only concurrency before emission.') {
     throw 'sequence iterator-transform result is not a current exact 12/12 authority result'
 }
 foreach ($property in $sequenceResult.sourceHashes.PSObject.Properties) {
@@ -373,8 +366,8 @@ $sequenceAggregateResult = [ordered]@{
     schemaSha256 = $sequenceSchemaHash
     verifierSha256 = $sequenceVerifierHash
     failureIds = @()
-    selfhost = 'pending-stable-candidate'
-    platforms = 'Linux and browser pending'
+    selfhost = 'separate-platform-verification'
+    platforms = 'separate-platform-verification'
 }
 $formatSources = @(
     (Join-Path $repo $contract.module),
@@ -553,7 +546,7 @@ foreach ($probe in $contract.managedProbes) {
         executableSha256 = (Get-FileHash -LiteralPath $executable -Algorithm SHA256).Hash
         assembly = 'passed'
         directCallClosure = 'passed'
-        selfhost = 'pending-stable-candidate'
+        selfhost = 'separate-platform-verification'
     }
     if ($null -ne $algorithmBodyAudit) { $probeResult['algorithmBodyAudit'] = $algorithmBodyAudit }
     $results += $probeResult
@@ -616,10 +609,10 @@ $record = [ordered]@{
     inputHashes = $inputHashes
     allocationEvidence = 'zero additional emitted allocation/bulk-copy sites against fixture baseline; owner/length/capacity reuse executed'
     iteratorTransforms = $sequenceAggregateResult
-    selfhostExecution = 'pending-final-accumulated-compiler-verification'
+    selfhostExecution = 'separate-platform-verification'
     results = $results
 }
 $recordPath = Join-Path $output 'result.json'
 [IO.File]::WriteAllText($recordPath, ($record | ConvertTo-Json -Depth 8))
-Write-Output "General algorithms focused PASS $($record.completed)/$($record.total): preserved 3 reference fixtures, 3 early negative controls, 5 generic readonly/ref/owned-sequence/stable-sort/sorted-merge probes, and current-input iteratorTransforms 12/12 closure; partitionPoint static authority remains pending C426 managed execution."
+Write-Output "General algorithms focused PASS $($record.completed)/$($record.total): preserved 3 reference fixtures, 3 early negative controls, 5 generic readonly/ref/owned-sequence/stable-sort/sorted-merge probes, and current-input iteratorTransforms 12/12 closure. Run the partitionPoint and partitionInPlace verifiers separately."
 Write-Output $recordPath

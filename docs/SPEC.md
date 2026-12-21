@@ -3674,12 +3674,36 @@ unstable heapsort with worst-case O(n log n) comparisons and O(1) additional
 storage. It preserves the owner, length, capacity, and element multiset without
 allocating a collection or copying the whole storage. The heap exchanges elements directly in the
 array. Elements may own storage. The comparator receives readonly references.
-The separate stable merge operations `stableSort` and `mergeSorted` copy
-elements into initialized caller buffers and require copyable elements.
-`binarySearch` borrows an existing growable array already sorted by the same
-direction and comparator. In O(log n) comparisons it returns a `SearchResult`
-containing the first equal index and `found: true`, or the insertion index and
-`found: false` when absent. It does not sort or copy the input.
+`stableSort` and `mergeSorted` require copyable elements and use initialized
+storage provided by the caller. The scratch array for `stableSort` must be
+distinct from the input and at least as long. A shorter scratch array
+causes `InsufficientScratch` before mutation. The sort preserves the relative
+order of equivalent elements. `mergeSorted` takes two sorted slices and writes
+to a separate array. Both input slices may share storage. The merge places
+equivalent left items before right items and returns the length of the written
+prefix. It rejects length overflow, insufficient capacity, and insufficient
+visible output length in that order before the first write. Both operations
+preserve array owners, lengths and capacities. Overlapping a writable array
+argument with another argument is a compile-time borrow error.
+
+`binarySearch` and `binarySearchRef` borrow a slice already sorted by the
+same direction and comparator. In O(log n) comparisons they return a
+`SearchResult` containing the first equal index and `found: true`, or the
+insertion index and `found: false` when absent. For a noncopyable needle use
+`binarySearchRef`. `lowerBound` and `upperBound` locate the first element
+that does not precede the needle and the first element that follows it.
+`equalRange` combines these bounds into a half-open interval. `isSorted`
+checks adjacent pairs. These queries borrow the elements without copying them.
+
+An `Algorithms` value accepts a typed block that borrows one `ref T` for
+each predicate call and returns `Bool`. `partitionPoint` requires a readonly
+slice with a true prefix and a false suffix. It finds the first false position
+in O(log n) calls, returning the length if the predicate is always true.
+`partitionInPlace` mutably borrows a growable array. It evaluates the predicate
+once for each original element in index order, exchanges selected elements
+into the prefix, and returns the prefix length. The partition is unstable and
+uses O(n) time and O(1) additional space. The array retains its owner, length,
+capacity and elements, including elements that own storage.
 
 `min` and `max` return copyable values and preserve the first input on an
 equivalent comparison. `clamp` interprets its lower and upper bounds using the
