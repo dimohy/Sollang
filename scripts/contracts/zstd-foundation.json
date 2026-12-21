@@ -1,6 +1,6 @@
 {
   "$schema": "zstd-foundation.schema.json",
-  "version": 6,
+  "version": 7,
   "module": "std.compress.zstd",
   "hashModule": "std.hash.xxhash64",
   "sources": [
@@ -30,6 +30,7 @@
     "FrameOptions.checksum",
     "Codec.encoder",
     "Codec.decoder",
+    "Codec.decoderWithDictionary",
     "Codec.compress",
     "Codec.decompress",
     "Encoder.write",
@@ -46,10 +47,10 @@
     "decoding accepts raw and RLE blocks incrementally without retaining encoded input",
     "compressed blocks with raw or RLE literals and zero or nonzero sequences decode transactionally from one bounded block buffer",
     "direct-weight Huffman literals decode one-stream and four-stream layouts with exact regenerated-size validation",
-    "treeless Huffman literals reuse only a table established earlier in the same frame",
+    "treeless Huffman literals reuse only the current frame table initialized by the supplied dictionary or a previous block",
     "sequence tables support predefined RLE FSE-compressed and same-frame repeat modes",
     "sequence decoding reads reverse-interleaved literal offset and match states and validates exact bitstream completion",
-    "repeat offsets are frame-local state initialized to 1 4 8 and updated only after a valid sequence block commits",
+    "repeat offsets are frame-local state initialized from the supplied formatted dictionary or to 1 4 8 and updated only after a valid sequence block commits",
     "encoded decoded window frame and skippable byte limits are independent domain fields",
     "each data block is bounded by both the frame window and 128 KiB",
     "skippable frame payload is bounded before it is consumed",
@@ -59,9 +60,12 @@
     "encoder checksum policy is an immutable FrameOptions domain value owned by Codec",
     "XXH64 supports bounded 32-byte-stripe streaming without retaining complete input",
     "checksum mismatch has an exact error and preserves caller output transactionality",
-    "FSE-compressed Huffman weights use the shared bounded FSE authority and dictionaries fail explicitly"
+    "FSE-compressed Huffman weights use the shared bounded FSE authority",
+    "dictionary input is explicit and bounded; a zero expected ID selects a raw prefix and a nonzero ID verifies a formatted dictionary",
+    "a nonzero frame dictionary ID must match the supplied dictionary and every data frame starts from the same immutable seed"
   ],
   "unsupported": [
-    "dictionaries"
+    "dictionary training inside the codec",
+    "dictionary-based compression"
   ]
 }

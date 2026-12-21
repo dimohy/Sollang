@@ -12,7 +12,7 @@ import std.hash.xxhash64 as xxhash64
 # raw and RLE blocks plus bounded skippable frames. Compressed blocks with raw
 # or RLE literals and direct-weight Huffman literals with zero sequences decode
 # transactionally, including one/four streams and same-frame treeless reuse.
-# Dictionaries remain an explicit unsupported gate.
+# Dictionary selection and the dictionary byte limit are explicit.
 public struct Error {
     public kind: errors.Kind
     public offset: UIntSize
@@ -60,7 +60,99 @@ public struct Encoder {
     public hash: xxhash64.Hasher
 }
 
+# This seed owns immutable history and, for a formatted dictionary, entropy
+# tables. Working tables and recent offsets are reset for every data frame.
+struct Seed {
+    id: UInt32
+    prefix: sequence.Prefix
+    literals: huffman.Table
+    offsets: fse.Table
+    matches: fse.Table
+    lengths: fse.Table
+    first: Int
+    second: Int
+    third: Int
+}
+
+rawSeed input: [UInt8] -> Seed {
+    [UInt8; ~] => bytes!
+    bytes! -> appendBytes(input)
+    Seed {
+        id: 0
+        prefix: sequence.Prefix { bytes: bytes! }
+        literals: huffman.empty()
+        offsets: fse.empty()
+        matches: fse.empty()
+        lengths: fse.empty()
+        first: 1
+        second: 4
+        third: 8
+    }
+}
+
+readId bytes: [UInt8], index: Int -> UInt32 {
+    UInt32(bytes[index]) + UInt32(bytes[index + 1]) * 256 + UInt32(bytes[index + 2]) * 65_536 + UInt32(bytes[index + 3]) * 16_777_216
+}
+
+badDictionary offset: Int -> Result<Seed, Error> {
+    Result<Seed, Error>.Err(Error { kind: errors.Kind.UnsupportedDictionary, offset: UIntSize(offset) })
+}
+
+dictionaryTable input: [UInt8], offset: Int, symbols: Int, accuracy: Int -> Result<fse.Description, Error> {
+    fse.parseDescription(input, offset, (input -> len) - offset, symbols, accuracy) -> when {
+        Ok(description) { Result<fse.Description, Error>.Ok(description) }
+        Err(_) { Result<fse.Description, Error>.Err(Error { kind: errors.Kind.UnsupportedDictionary, offset: UIntSize(offset) }) }
+    }
+}
+
+parseSeed input: [UInt8], expectedId: UInt32 -> Result<Seed, Error> {
+    expectedId == 0 -> if { Result<Seed, Error>.Ok(rawSeed(input)) -> return }
+    input -> len => length
+    length >= 24 and input[0] == 55 and input[1] == 164 and input[2] == 48 and input[3] == 236
+        -> unless { badDictionary(0) -> return }
+    readId(input, 4) == expectedId -> unless { badDictionary(4) -> return }
+    huffman.parseDescription(input, 8, length - 8) -> when {
+        Ok(value) { value }
+        Err(_) { badDictionary(8) -> return }
+    } => tree
+    8 + tree.bytesRead => offset
+    dictionaryTable(input, offset, 32, 8)? => offsets
+    offset + offsets.bytesRead => matchStart
+    dictionaryTable(input, matchStart, 53, 9)? => matches
+    matchStart + matches.bytesRead => literalStart
+    dictionaryTable(input, literalStart, 36, 9)? => lengths
+    literalStart + lengths.bytesRead => recent
+    length - recent > 12 -> unless { badDictionary(recent) -> return }
+    recent + 12 => start
+    UInt32(length - start) => capacity
+    readId(input, recent) => first
+    readId(input, recent + 4) => second
+    readId(input, recent + 8) => third
+    first > 0 and first <= capacity and second > 0 and second <= capacity
+        and third > 0 and third <= capacity
+        -> unless { badDictionary(recent) -> return }
+    [UInt8; ~] => content!
+    content! -> reserve(length - start)
+    start => cursor!
+    cursor! < length -> while {
+        content! -> push(input[cursor!])
+        cursor! + 1 => cursor!
+    }
+    Result<Seed, Error>.Ok(Seed {
+        id: expectedId
+        prefix: sequence.Prefix { bytes: content! }
+        literals: tree.table
+        offsets: offsets.table
+        matches: matches.table
+        lengths: lengths.table
+        first: Int(first)
+        second: Int(second)
+        third: Int(third)
+    })
+}
+
 public struct Decoder {
+    seed: Seed
     public maxEncodedBytes: Int
     public maxDecodedBytes: Int
     public maxWindowBytes: Int
@@ -279,17 +371,25 @@ beginFrameHeader decoder: mut Decoder -> Unit {
     false => decoder.checksumPresent
     decoder.frameHash -> reset
     0 => decoder.windowSize
-    decoder.huffmanTable -> reset
-    false => decoder.hasHuffmanTable
-    decoder.literalLengthTable -> reset
-    decoder.offsetTable -> reset
-    decoder.matchLengthTable -> reset
-    false => decoder.hasLiteralLengthTable
-    false => decoder.hasOffsetTable
-    false => decoder.hasMatchLengthTable
-    1 => decoder.recentOffset1
-    4 => decoder.recentOffset2
-    8 => decoder.recentOffset3
+    decoder.seed.id != 0 => seeded
+    seeded -> if {
+        decoder.huffmanTable -> replaceFrom(decoder.seed.literals)
+        decoder.literalLengthTable -> replaceFrom(decoder.seed.lengths)
+        decoder.offsetTable -> replaceFrom(decoder.seed.offsets)
+        decoder.matchLengthTable -> replaceFrom(decoder.seed.matches)
+    } else {
+        decoder.huffmanTable -> reset
+        decoder.literalLengthTable -> reset
+        decoder.offsetTable -> reset
+        decoder.matchLengthTable -> reset
+    }
+    seeded => decoder.hasHuffmanTable
+    seeded => decoder.hasLiteralLengthTable
+    seeded => decoder.hasOffsetTable
+    seeded => decoder.hasMatchLengthTable
+    decoder.seed.first => decoder.recentOffset1
+    decoder.seed.second => decoder.recentOffset2
+    decoder.seed.third => decoder.recentOffset3
 }
 
 finishDescriptor decoder: mut Decoder -> Unit {
@@ -353,7 +453,7 @@ finishWindow decoder: mut Decoder -> Unit {
 }
 
 finishDictionary decoder: mut Decoder -> Unit {
-    decoder.fieldValue == 0
+    decoder.fieldValue == 0 or decoder.fieldValue == UInt64(decoder.seed.id)
         -> unless {
             decoder -> fail(errors.Kind.UnsupportedDictionary, decoder.processedInputBytes - decoder.fieldBytes)
             return
@@ -433,8 +533,8 @@ decodeHuffmanStreams table: ref huffman.Table, input: [UInt8], headerBytes: Int,
     Result<[UInt8; ~], Error>.Ok(output!)
 }
 
-finishSequenceBlock input: [UInt8], sequenceOffset: Int, literals: move [UInt8; ~], maxDecodedBytes: Int, blockOffset: Int, history: [UInt8], frameOutputBytes: Int, windowSize: Int, previousLiteralLengths: ref fse.Table, hasLiteralLengths: Bool, previousOffsets: ref fse.Table, hasOffsets: Bool, previousMatchLengths: ref fse.Table, hasMatchLengths: Bool, recentOffset1: Int, recentOffset2: Int, recentOffset3: Int, huffmanTable: move huffman.Table, replacesHuffmanTable: Bool -> Result<CompressedBlock, Error> {
-    sequence.decode(input, sequenceOffset, literals, history, frameOutputBytes,
+finishSequenceBlock input: [UInt8], sequenceOffset: Int, literals: move [UInt8; ~], maxDecodedBytes: Int, blockOffset: Int, dictionary: ref sequence.Prefix, history: [UInt8], frameOutputBytes: Int, windowSize: Int, previousLiteralLengths: ref fse.Table, hasLiteralLengths: Bool, previousOffsets: ref fse.Table, hasOffsets: Bool, previousMatchLengths: ref fse.Table, hasMatchLengths: Bool, recentOffset1: Int, recentOffset2: Int, recentOffset3: Int, huffmanTable: move huffman.Table, replacesHuffmanTable: Bool -> Result<CompressedBlock, Error> {
+    dictionary -> decode(input, sequenceOffset, literals, history, frameOutputBytes,
     windowSize, maxDecodedBytes, previousLiteralLengths, hasLiteralLengths,
     previousOffsets, hasOffsets, previousMatchLengths, hasMatchLengths,
     recentOffset1, recentOffset2, recentOffset3) -> when {
@@ -461,7 +561,7 @@ finishSequenceBlock input: [UInt8], sequenceOffset: Int, literals: move [UInt8; 
     }
 }
 
-decodeCompressedBlock input: [UInt8], maxDecodedBytes: Int, blockOffset: Int, history: [UInt8], frameOutputBytes: Int, windowSize: Int, previousTable: ref huffman.Table, hasPreviousTable: Bool, previousLiteralLengths: ref fse.Table, hasLiteralLengths: Bool, previousOffsets: ref fse.Table, hasOffsets: Bool, previousMatchLengths: ref fse.Table, hasMatchLengths: Bool, recentOffset1: Int, recentOffset2: Int, recentOffset3: Int -> Result<CompressedBlock, Error> {
+decodeCompressedBlock input: [UInt8], maxDecodedBytes: Int, blockOffset: Int, dictionary: ref sequence.Prefix, history: [UInt8], frameOutputBytes: Int, windowSize: Int, previousTable: ref huffman.Table, hasPreviousTable: Bool, previousLiteralLengths: ref fse.Table, hasLiteralLengths: Bool, previousOffsets: ref fse.Table, hasOffsets: Bool, previousMatchLengths: ref fse.Table, hasMatchLengths: Bool, recentOffset1: Int, recentOffset2: Int, recentOffset3: Int -> Result<CompressedBlock, Error> {
     (input -> len) >= 2
         -> unless { errorCompressedBlock(errors.Kind.InvalidBlock, UIntSize(blockOffset)) -> return }
     Int(input[0]) => first
@@ -538,7 +638,7 @@ decodeCompressedBlock input: [UInt8], maxDecodedBytes: Int, blockOffset: Int, hi
         }
         huffman.empty() => unchangedHuffman
         finishSequenceBlock(input, sequenceOffset, literals!, maxDecodedBytes,
-        blockOffset, history, frameOutputBytes, windowSize,
+        blockOffset, dictionary, history, frameOutputBytes, windowSize,
         previousLiteralLengths, hasLiteralLengths, previousOffsets, hasOffsets,
         previousMatchLengths, hasMatchLengths, recentOffset1, recentOffset2,
         recentOffset3, unchangedHuffman, false) -> return
@@ -570,7 +670,7 @@ decodeCompressedBlock input: [UInt8], maxDecodedBytes: Int, blockOffset: Int, hi
                     Ok(decoded) {
                         description -> intoTable => replacementHuffman
                         finishSequenceBlock(input, sequenceOffset, decoded,
-                        maxDecodedBytes, blockOffset, history, frameOutputBytes,
+                        maxDecodedBytes, blockOffset, dictionary, history, frameOutputBytes,
                         windowSize, previousLiteralLengths, hasLiteralLengths,
                         previousOffsets, hasOffsets, previousMatchLengths,
                         hasMatchLengths, recentOffset1, recentOffset2,
@@ -590,7 +690,7 @@ decodeCompressedBlock input: [UInt8], maxDecodedBytes: Int, blockOffset: Int, hi
             Ok(decoded) {
                 huffman.empty() => unchangedHuffman
                 finishSequenceBlock(input, sequenceOffset, decoded,
-                maxDecodedBytes, blockOffset, history, frameOutputBytes,
+                maxDecodedBytes, blockOffset, dictionary, history, frameOutputBytes,
                 windowSize, previousLiteralLengths, hasLiteralLengths,
                 previousOffsets, hasOffsets, previousMatchLengths,
                 hasMatchLengths, recentOffset1, recentOffset2,
@@ -631,7 +731,7 @@ completeCompressedBlock decoder: mut Decoder -> Unit {
     decoder.processedInputBytes - (decoder.compressedBlock -> len) => blockOffset
     decoder.maxDecodedBytes - (decoder.verifiedOutput -> len) => remainingOutput
     decodeCompressedBlock(decoder.compressedBlock, remainingOutput, blockOffset,
-    decoder.verifiedOutput, decoder.frameOutputBytes, decoder.windowSize,
+    decoder.seed.prefix, decoder.verifiedOutput, decoder.frameOutputBytes, decoder.windowSize,
     decoder.huffmanTable, decoder.hasHuffmanTable,
     decoder.literalLengthTable, decoder.hasLiteralLengthTable,
     decoder.offsetTable, decoder.hasOffsetTable,
@@ -837,9 +937,24 @@ impl Codec {
         })
     }
 
+    # An id of zero explicitly selects raw prefix history. A nonzero id
+    # requires a formatted Zstandard dictionary with exactly that identity.
+    public decoderWithDictionary: self, input: [UInt8], expectedId: UInt32, maxDictionaryBytes: Int -> Result<Decoder, Error> {
+        maxDictionaryBytes > 0 and (input -> len) > 0 and (input -> len) <= maxDictionaryBytes
+            -> unless { errorDecoder(errors.Kind.InvalidLimit, 0) -> return }
+        parseSeed(input, expectedId)? => seed
+        self -> seededDecoder(seed)
+    }
+
     public decoder: self -> Result<Decoder, Error> {
+        [UInt8; ~] => empty
+        self -> seededDecoder(rawSeed(empty))
+    }
+
+    seededDecoder: self, seed: move Seed -> Result<Decoder, Error> {
         xxhash64.Seed { value: 0 } -> hasher => frameHash
         Result<Decoder, Error>.Ok(Decoder {
+            seed: seed
             maxEncodedBytes: self.limits.maxEncodedBytes
             maxDecodedBytes: self.limits.maxDecodedBytes
             maxWindowBytes: self.limits.maxWindowBytes

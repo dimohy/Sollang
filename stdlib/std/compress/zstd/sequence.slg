@@ -267,145 +267,170 @@ copyLiterals literals: [UInt8], literalOffset: Int, count: Int, output: mut [UIn
     Result<Int, Failure>.Ok(literalOffset + count)
 }
 
-copyMatch history: [UInt8], frameOutputBytes: Int, offset: Int, count: Int, windowSize: Int, output: mut [UInt8; ~], maxOutputBytes: Int -> Result<Int, Failure> {
+copyMatch dictionary: [UInt8], history: [UInt8], frameOutputBytes: Int, offset: Int, count: Int, windowSize: Int, output: mut [UInt8; ~], maxOutputBytes: Int -> Result<Int, Failure> {
     frameOutputBytes >= 0 and frameOutputBytes <= (history -> len)
-        and offset > 0 and offset <= windowSize
-        and offset <= frameOutputBytes + (output -> len)
+        and offset > 0
         and count >= 0 and count <= maxOutputBytes - (output -> len)
         -> unless { errorInt() -> return }
+    # A dictionary precedes this frame, never a previous frame. A match
+    # starting in it may continue through frame history and its own output.
+    frameOutputBytes + (output -> len) => produced
+    offset > produced -> if {
+        produced < windowSize and offset - produced <= (dictionary -> len)
+            -> unless { errorInt() -> return }
+    } else {
+        offset <= windowSize -> unless { errorInt() -> return }
+    }
     (history -> len) - frameOutputBytes => frameStart
     0 => index!
     index! < count -> while {
         frameOutputBytes + (output -> len) - offset => source
-        source < frameOutputBytes -> if {
-            output -> push(history[frameStart + source])
+        source < 0 -> if {
+            output -> push(dictionary[(dictionary -> len) + source])
         } else {
-            output -> push(output[source - frameOutputBytes])
+            source < frameOutputBytes -> if {
+                output -> push(history[frameStart + source])
+            } else {
+                output -> push(output[source - frameOutputBytes])
+            }
         }
         index! + 1 => index!
     }
     Result<Int, Failure>.Ok(count)
 }
 
+public struct Prefix {
+    public bytes: [UInt8; ~]
+}
+
 public decode input: [UInt8], sequenceOffset: Int, literals: [UInt8], history: [UInt8], frameOutputBytes: Int, windowSize: Int, maxOutputBytes: Int, previousLiteralLengths: ref fse.Table, hasLiteralLengths: Bool, previousOffsets: ref fse.Table, hasOffsets: Bool, previousMatchLengths: ref fse.Table, hasMatchLengths: Bool, recentOffset1: Int, recentOffset2: Int, recentOffset3: Int -> Result<Decoded, Failure> {
-    sequenceOffset >= 0 and sequenceOffset < (input -> len)
-        and maxOutputBytes >= 0 and windowSize > 0
-        and recentOffset1 > 0 and recentOffset2 > 0 and recentOffset3 > 0
-        -> unless { errorDecoded() -> return }
-    Cursor { offset: sequenceOffset, end: input -> len } => cursor!
-    input -> sequenceCount(cursor!)? => count
-    count == 0 -> if {
-        cursor!.offset == cursor!.end and (literals -> len) <= maxOutputBytes
+    Prefix { bytes: [UInt8; ~] } => empty
+    empty -> decode(input, sequenceOffset, literals, history, frameOutputBytes, windowSize,
+    maxOutputBytes, previousLiteralLengths, hasLiteralLengths, previousOffsets, hasOffsets,
+    previousMatchLengths, hasMatchLengths, recentOffset1, recentOffset2, recentOffset3)
+}
+
+impl Prefix {
+    public decode: self, input: [UInt8], sequenceOffset: Int, literals: [UInt8], history: [UInt8], frameOutputBytes: Int, windowSize: Int, maxOutputBytes: Int, previousLiteralLengths: ref fse.Table, hasLiteralLengths: Bool, previousOffsets: ref fse.Table, hasOffsets: Bool, previousMatchLengths: ref fse.Table, hasMatchLengths: Bool, recentOffset1: Int, recentOffset2: Int, recentOffset3: Int -> Result<Decoded, Failure> {
+        sequenceOffset >= 0 and sequenceOffset < (input -> len)
+            and maxOutputBytes >= 0 and windowSize > 0
+            and recentOffset1 > 0 and recentOffset2 > 0 and recentOffset3 > 0
             -> unless { errorDecoded() -> return }
+        Cursor { offset: sequenceOffset, end: input -> len } => cursor!
+        input -> sequenceCount(cursor!)? => count
+        count == 0 -> if {
+            cursor!.offset == cursor!.end and (literals -> len) <= maxOutputBytes
+                -> unless { errorDecoded() -> return }
+            [UInt8; ~] => output!
+            output! -> reserve(literals -> len)
+            copyLiterals(literals, 0, literals -> len, output!, maxOutputBytes)? => consumed
+            Result<Decoded, Failure>.Ok(Decoded {
+                output: output!
+                literalLengths: fse.empty()
+                offsets: fse.empty()
+                matchLengths: fse.empty()
+                replacesLiteralLengths: false
+                replacesOffsets: false
+                replacesMatchLengths: false
+                recentOffset1: recentOffset1
+                recentOffset2: recentOffset2
+                recentOffset3: recentOffset3
+            }) -> return
+        }
+
+        prepare(input, cursor!, hasLiteralLengths, hasOffsets, hasMatchLengths)? => prepared
+        input -> fse.decodeReverse(prepared.bitstreamOffset, cursor!.end - prepared.bitstreamOffset) -> when {
+            Err(_) { errorDecoded() -> return }
+            Ok(value) { value }
+        } => reader!
+        activeAccuracy(prepared.literalLengthMode, previousLiteralLengths,
+        prepared.literalLengths)? => literalAccuracy
+        activeAccuracy(prepared.offsetMode, previousOffsets, prepared.offsets)? => offsetAccuracy
+        activeAccuracy(prepared.matchLengthMode, previousMatchLengths,
+        prepared.matchLengths)? => matchAccuracy
+        reader! -> read(input, literalAccuracy) -> when {
+            Err(_) { errorDecoded() -> return }
+            Ok(value) { value }
+        } => literalState!
+        reader! -> read(input, offsetAccuracy) -> when {
+            Err(_) { errorDecoded() -> return }
+            Ok(value) { value }
+        } => offsetState!
+        reader! -> read(input, matchAccuracy) -> when {
+            Err(_) { errorDecoded() -> return }
+            Ok(value) { value }
+        } => matchState!
+
+        RecentOffsets {
+            first: recentOffset1
+            second: recentOffset2
+            third: recentOffset3
+        } => recent!
         [UInt8; ~] => output!
+        # Reserve known literal storage only; the configured safety ceiling may be
+        # much larger than this block and must not become eager memory use.
         output! -> reserve(literals -> len)
-        copyLiterals(literals, 0, literals -> len, output!, maxOutputBytes)? => consumed
+        0 => literalOffset!
+        0 => sequence!
+        sequence! < count -> while {
+            activeSymbol(prepared.offsetMode, previousOffsets, prepared.offsets, offsetState!)?
+                => offsetCode
+            activeSymbol(prepared.literalLengthMode, previousLiteralLengths,
+            prepared.literalLengths, literalState!)? => literalCode
+            activeSymbol(prepared.matchLengthMode, previousMatchLengths,
+            prepared.matchLengths, matchState!)? => matchCode
+            offsetCode >= 0 and offsetCode <= 31 -> unless { errorDecoded() -> return }
+            reader! -> read(input, offsetCode) -> when {
+                Err(_) { errorDecoded() -> return }
+                Ok(value) { value }
+            } => offsetExtra
+            (offsetCode -> powerOfTwo) + offsetExtra => offsetValue
+            matchCode -> matchLengthBits? => matchBits
+            reader! -> read(input, matchBits) -> when {
+                Err(_) { errorDecoded() -> return }
+                Ok(value) { value }
+            } => matchExtra
+            matchCode -> matchLengthBase? => matchBase
+            matchBase + matchExtra => matchLength
+            literalCode -> literalLengthBits? => literalBits
+            reader! -> read(input, literalBits) -> when {
+                Err(_) { errorDecoded() -> return }
+                Ok(value) { value }
+            } => literalExtra
+            literalCode -> literalLengthBase? => literalBase
+            literalBase + literalExtra => literalLength
+            copyLiterals(literals, literalOffset!, literalLength, output!, maxOutputBytes)?
+                => literalOffset!
+            recent! -> resolve(offsetValue, literalLength)? => offset
+            copyMatch(self.bytes, history, frameOutputBytes, offset, matchLength, windowSize,
+            output!, maxOutputBytes)? => copied
+
+            sequence! + 1 < count -> if {
+                activeUpdate(prepared.literalLengthMode, previousLiteralLengths,
+                prepared.literalLengths, literalState!, reader!, input)? => literalState!
+                activeUpdate(prepared.matchLengthMode, previousMatchLengths,
+                prepared.matchLengths, matchState!, reader!, input)? => matchState!
+                activeUpdate(prepared.offsetMode, previousOffsets,
+                prepared.offsets, offsetState!, reader!, input)? => offsetState!
+            }
+            sequence! + 1 => sequence!
+        }
+        reader! -> complete -> unless { errorDecoded() -> return }
+        copyLiterals(literals, literalOffset!, (literals -> len) - literalOffset!,
+        output!, maxOutputBytes)? => allLiterals
         Result<Decoded, Failure>.Ok(Decoded {
             output: output!
-            literalLengths: fse.empty()
-            offsets: fse.empty()
-            matchLengths: fse.empty()
-            replacesLiteralLengths: false
-            replacesOffsets: false
-            replacesMatchLengths: false
-            recentOffset1: recentOffset1
-            recentOffset2: recentOffset2
-            recentOffset3: recentOffset3
-        }) -> return
+            literalLengths: prepared.literalLengths
+            offsets: prepared.offsets
+            matchLengths: prepared.matchLengths
+            replacesLiteralLengths: prepared.replacesLiteralLengths
+            replacesOffsets: prepared.replacesOffsets
+            replacesMatchLengths: prepared.replacesMatchLengths
+            recentOffset1: recent!.first
+            recentOffset2: recent!.second
+            recentOffset3: recent!.third
+        })
     }
-
-    prepare(input, cursor!, hasLiteralLengths, hasOffsets, hasMatchLengths)? => prepared
-    input -> fse.decodeReverse(prepared.bitstreamOffset, cursor!.end - prepared.bitstreamOffset) -> when {
-        Err(_) { errorDecoded() -> return }
-        Ok(value) { value }
-    } => reader!
-    activeAccuracy(prepared.literalLengthMode, previousLiteralLengths,
-    prepared.literalLengths)? => literalAccuracy
-    activeAccuracy(prepared.offsetMode, previousOffsets, prepared.offsets)? => offsetAccuracy
-    activeAccuracy(prepared.matchLengthMode, previousMatchLengths,
-    prepared.matchLengths)? => matchAccuracy
-    reader! -> read(input, literalAccuracy) -> when {
-        Err(_) { errorDecoded() -> return }
-        Ok(value) { value }
-    } => literalState!
-    reader! -> read(input, offsetAccuracy) -> when {
-        Err(_) { errorDecoded() -> return }
-        Ok(value) { value }
-    } => offsetState!
-    reader! -> read(input, matchAccuracy) -> when {
-        Err(_) { errorDecoded() -> return }
-        Ok(value) { value }
-    } => matchState!
-
-    RecentOffsets {
-        first: recentOffset1
-        second: recentOffset2
-        third: recentOffset3
-    } => recent!
-    [UInt8; ~] => output!
-    # Reserve known literal storage only; the configured safety ceiling may be
-    # much larger than this block and must not become eager memory use.
-    output! -> reserve(literals -> len)
-    0 => literalOffset!
-    0 => sequence!
-    sequence! < count -> while {
-        activeSymbol(prepared.offsetMode, previousOffsets, prepared.offsets, offsetState!)?
-            => offsetCode
-        activeSymbol(prepared.literalLengthMode, previousLiteralLengths,
-        prepared.literalLengths, literalState!)? => literalCode
-        activeSymbol(prepared.matchLengthMode, previousMatchLengths,
-        prepared.matchLengths, matchState!)? => matchCode
-        offsetCode >= 0 and offsetCode <= 31 -> unless { errorDecoded() -> return }
-        reader! -> read(input, offsetCode) -> when {
-            Err(_) { errorDecoded() -> return }
-            Ok(value) { value }
-        } => offsetExtra
-        (offsetCode -> powerOfTwo) + offsetExtra => offsetValue
-        matchCode -> matchLengthBits? => matchBits
-        reader! -> read(input, matchBits) -> when {
-            Err(_) { errorDecoded() -> return }
-            Ok(value) { value }
-        } => matchExtra
-        matchCode -> matchLengthBase? => matchBase
-        matchBase + matchExtra => matchLength
-        literalCode -> literalLengthBits? => literalBits
-        reader! -> read(input, literalBits) -> when {
-            Err(_) { errorDecoded() -> return }
-            Ok(value) { value }
-        } => literalExtra
-        literalCode -> literalLengthBase? => literalBase
-        literalBase + literalExtra => literalLength
-        copyLiterals(literals, literalOffset!, literalLength, output!, maxOutputBytes)?
-            => literalOffset!
-        recent! -> resolve(offsetValue, literalLength)? => offset
-        copyMatch(history, frameOutputBytes, offset, matchLength, windowSize,
-        output!, maxOutputBytes)? => copied
-
-        sequence! + 1 < count -> if {
-            activeUpdate(prepared.literalLengthMode, previousLiteralLengths,
-            prepared.literalLengths, literalState!, reader!, input)? => literalState!
-            activeUpdate(prepared.matchLengthMode, previousMatchLengths,
-            prepared.matchLengths, matchState!, reader!, input)? => matchState!
-            activeUpdate(prepared.offsetMode, previousOffsets,
-            prepared.offsets, offsetState!, reader!, input)? => offsetState!
-        }
-        sequence! + 1 => sequence!
-    }
-    reader! -> complete -> unless { errorDecoded() -> return }
-    copyLiterals(literals, literalOffset!, (literals -> len) - literalOffset!,
-    output!, maxOutputBytes)? => allLiterals
-    Result<Decoded, Failure>.Ok(Decoded {
-        output: output!
-        literalLengths: prepared.literalLengths
-        offsets: prepared.offsets
-        matchLengths: prepared.matchLengths
-        replacesLiteralLengths: prepared.replacesLiteralLengths
-        replacesOffsets: prepared.replacesOffsets
-        replacesMatchLengths: prepared.replacesMatchLengths
-        recentOffset1: recent!.first
-        recentOffset2: recent!.second
-        recentOffset3: recent!.third
-    })
 }
 
 impl Cursor {
