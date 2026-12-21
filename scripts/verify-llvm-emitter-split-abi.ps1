@@ -138,6 +138,82 @@ function Assert-SplitStatefulInventory {
     }
 }
 
+function Get-SplitReadonlyHelpers {
+    param([string]$RepoRoot)
+    $fragments = [ordered]@{
+        'selfhost/llvm/emitter/diagnostics.slg' = 'emitter_diagnostics'
+        'selfhost/llvm/text/foundation.slg' = 'text'
+        'selfhost/llvm/text/text_literals.slg' = 'text'
+        'selfhost/llvm/text/native_handles.slg' = 'text'
+    }
+    $declaration = [regex]::new(
+        '(?m)^(?:public\s+)?([A-Za-z_][A-Za-z0-9_]*)\s+context: ref emitterContext\.EmitContext[^\r\n{]*\{')
+    $helpers = foreach ($fragment in $fragments.GetEnumerator()) {
+        $source = [IO.File]::ReadAllText((Join-Path $RepoRoot $fragment.Key))
+        foreach ($match in $declaration.Matches($source)) {
+            $name = $match.Groups[1].Value
+            [pscustomobject]@{
+                Name = $name
+                LlvmName = "sollang_fn_sollang_compiler_llvm_$($fragment.Value)_$name"
+            }
+        }
+    }
+    $helpers | Sort-Object LlvmName -CaseSensitive -Unique
+}
+
+function Get-RequiredSplitReadonlyNames {
+    param([string[]]$LlvmNames)
+    if ($LlvmNames.Count -ne 235) {
+        throw "Expected 235 readonly-context helpers, found $($LlvmNames.Count). Update the ABI gate with the intentional split."
+    }
+    $diagnostics = @(
+        "boundedDictionaryInitializerDiagnostics"
+        "comparisonCallFailed"
+        "comparisonOperandDiagnosticCount"
+        "expressionOperandDiagnosticCount"
+        "comparisonOperandFailureAt"
+        "dictionaryPutArgumentDiagnostics"
+        "emitComparisonOperandDiagnostics"
+        "emitExpressionOperandDiagnostics"
+        "emitMissingCallParentheses"
+        "emitUnresolvedMutableNameDiagnostics"
+        "emitConsumedBindingReadDiagnostics"
+        "isBlockingMappedIndexInterpolation"
+        "isBlockingInvalidUnaryInterpolation"
+        "usesMappedBytesRuntime"
+        "arrayElementLayoutDiagnosticCount"
+        "emitArrayElementLayoutDiagnostics"
+        "libraryImportDiagnosticCount"
+        "emitLibraryImportDiagnostics"
+        "emitOpenImportAmbiguity"
+    )
+    $required = @(
+        'sollang_fn_sollang_compiler_llvm_text_invalidInterpolationFlowTargetNode'
+        foreach ($name in $diagnostics) { "sollang_fn_sollang_compiler_llvm_emitter_diagnostics_$name" }
+    )
+    foreach ($name in $required) {
+        if ($name -cnotin $LlvmNames) {
+            throw "Readonly split helper '$name' is missing from the pointer-ABI gate."
+        }
+    }
+    return $required
+}
+
+function Test-SplitReadonlyContextPointer {
+    param([string]$Parameters, [switch]$Call)
+    # The five runtime arguments precede the explicit context receiver.
+    # The first pointer belongs to stdin, even if the context is copied.
+    $parts = $Parameters.Split(',', 7, [StringSplitOptions]::TrimEntries)
+    if ($parts.Count -lt 6 -or
+        ($parts[0..4] -join ', ') -cne 'ptr %stdin, ptr %stdout, ptr %written, ptr %read, ptr %ok_state') {
+        return $false
+    }
+    if ($Call) {
+        return $parts[5] -cmatch '^ptr %[A-Za-z0-9_]+$' -and $parts[5] -cnotin $parts[0..4]
+    }
+    return $parts[5] -ceq 'ptr %it'
+}
+
 $repoRoot = Split-Path -Parent $PSScriptRoot
 if ([string]::IsNullOrWhiteSpace($Compiler)) {
     $Compiler = Join-Path $repoRoot "src/Sollang.Compiler/bin/Release/net11.0/Sollang.Compiler.dll"
@@ -155,12 +231,6 @@ if (-not [string]::IsNullOrWhiteSpace($OutputDirectory) -and
 }
 $output = Join-Path $outputRoot "generator.exe"
 $llvm = "${output}.ll"
-$readonlyFragmentPaths = @(
-    "selfhost/llvm/emitter/diagnostics.slg"
-    "selfhost/llvm/text/foundation.slg"
-    "selfhost/llvm/text/text_literals.slg"
-    "selfhost/llvm/text/native_handles.slg"
-)
 
 $sources = [IO.File]::ReadAllLines($manifest)
 $sources[0] = "examples/regression/1195-selfhost-emitter-split-abi.slg"
@@ -172,53 +242,8 @@ $helperTrailingParameters = Get-SplitStatefulParameters -RepoRoot $repoRoot
 $helperNames = @($helperTrailingParameters.Keys | Sort-Object -CaseSensitive)
 Assert-SplitStatefulInventory -HelperNames $helperNames
 
-$readonlyDeclarationPattern = [regex]::new(
-    '(?m)^(?:public\s+)?([A-Za-z_][A-Za-z0-9_]*)\s+context: ref emitterContext\.EmitContext[^\r\n{]*\{')
-$readonlyHelpers = foreach ($relativePath in $readonlyFragmentPaths) {
-    $source = [IO.File]::ReadAllText((Join-Path $repoRoot $relativePath))
-    $modulePrefix = if ($relativePath -eq "selfhost/llvm/emitter/diagnostics.slg") {
-        "sollang_compiler_llvm_emitter_diagnostics"
-    } else {
-        "sollang_compiler_llvm_text"
-    }
-    foreach ($match in $readonlyDeclarationPattern.Matches($source)) {
-        $helperName = $match.Groups[1].Value
-        [pscustomobject]@{
-            Name = $helperName
-            LlvmName = "sollang_fn_${modulePrefix}_$helperName"
-        }
-    }
-}
-$readonlyHelpers = @($readonlyHelpers | Sort-Object LlvmName -CaseSensitive -Unique)
-if ($readonlyHelpers.Count -ne 234) {
-    throw "Expected 234 readonly-context helpers, found $($readonlyHelpers.Count). Update the ABI gate with the intentional split."
-}
-$requiredDiagnosticReadonlyHelpers = @(
-    "boundedDictionaryInitializerDiagnostics"
-    "comparisonOperandDiagnosticCount"
-    "expressionOperandDiagnosticCount"
-    "comparisonOperandFailureAt"
-    "dictionaryPutArgumentDiagnostics"
-    "emitComparisonOperandDiagnostics"
-    "emitExpressionOperandDiagnostics"
-    "emitMissingCallParentheses"
-    "emitUnresolvedMutableNameDiagnostics"
-    "emitConsumedBindingReadDiagnostics"
-    "invalidInterpolationFlowTargetNode"
-    "isBlockingMappedIndexInterpolation"
-    "isBlockingInvalidUnaryInterpolation"
-    "usesMappedBytesRuntime"
-    "arrayElementLayoutDiagnosticCount"
-    "emitArrayElementLayoutDiagnostics"
-    "libraryImportDiagnosticCount"
-    "emitLibraryImportDiagnostics"
-    "emitOpenImportAmbiguity"
-)
-foreach ($requiredDiagnosticReadonlyHelper in $requiredDiagnosticReadonlyHelpers) {
-    if ($requiredDiagnosticReadonlyHelper -cnotin $readonlyHelpers.Name) {
-        throw "Diagnostic helper '$requiredDiagnosticReadonlyHelper' is missing from the readonly pointer-ABI gate."
-    }
-}
+$readonlyHelpers = @(Get-SplitReadonlyHelpers -RepoRoot $repoRoot)
+$requiredReadonlyNames = @(Get-RequiredSplitReadonlyNames -LlvmNames $readonlyHelpers.LlvmName)
 # Inventory and closure checks finish before the expensive compiler build.
 $llvmHome = Join-Path $repoRoot '.tools/llvm-22.1.8'
 if (-not (Test-Path -LiteralPath (Join-Path $llvmHome 'bin/clang.exe') -PathType Leaf)) {
@@ -237,11 +262,12 @@ foreach ($definition in [regex]::Matches($llvmText, '(?m)^define [^\r\n]*@(?<nam
 }
 $selfhostSourceText = [string]::Join("`n", @(Get-ChildItem -LiteralPath (Join-Path $repoRoot 'selfhost') -Recurse -File -Filter '*.slg' | ForEach-Object { [IO.File]::ReadAllText($_.FullName) }))
 $unreferencedReadonlyHelpers = [Collections.Generic.List[string]]::new()
+$readonlyCallees = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
 foreach ($helper in $readonlyHelpers) {
     $helperName = $helper.Name
     $llvmName = $helper.LlvmName
     if (-not $llvmDefinitions.ContainsKey($llvmName)) {
-        if ($helperName -notin $requiredDiagnosticReadonlyHelpers -and
+        if ($llvmName -cnotin $requiredReadonlyNames -and
             (Test-UnreferencedSplitHelper -Name $helperName -LlvmName $llvmName -SourceText $selfhostSourceText -LlvmText $llvmText)) {
             $unreferencedReadonlyHelpers.Add($helperName)
             continue
@@ -249,11 +275,30 @@ foreach ($helper in $readonlyHelpers) {
         throw "Generated LLVM omits readonly-context helper '$helperName'."
     }
     $definition = $llvmDefinitions[$llvmName]
-    $parameters = @($definition.Groups["parameters"].Value.Split(",") | ForEach-Object { $_.Trim() })
-    if ($parameters.Count -lt 1 -or $parameters[0] -notmatch '^ptr %') {
-        throw "Readonly-context helper '$helperName' copies EmitContext by value: $($definition.Value)"
+    if (-not (Test-SplitReadonlyContextPointer -Parameters $definition.Groups['parameters'].Value)) {
+        throw "Readonly-context helper '$helperName' lacks the EmitContext pointer after the runtime parameters: $($definition.Value)"
     }
+    [void]$readonlyCallees.Add($llvmName)
 }
+
+$readonlyCallCount = 0
+$calledReadonlyHelpers = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+$readonlyCallPattern = [regex]::new(
+    '(?m)^[ \t]*(?:%[A-Za-z0-9_]+ = )?(?:tail )?call [^@\r\n]+@(?<name>sollang_fn_sollang_compiler_llvm_\w+)\((?<arguments>[^\r\n]*)\)')
+foreach ($call in $readonlyCallPattern.Matches($llvmText)) {
+    $callee = $call.Groups['name'].Value
+    if (-not $readonlyCallees.Contains($callee)) { continue }
+    if (-not (Test-SplitReadonlyContextPointer -Parameters $call.Groups['arguments'].Value -Call)) {
+        throw "Call to '$callee' lacks the EmitContext pointer after the runtime arguments: $($call.Value)"
+    }
+    [void]$calledReadonlyHelpers.Add($callee)
+    $readonlyCallCount++
+}
+if (-not $readonlyCallees.SetEquals($calledReadonlyHelpers)) {
+    $missing = $readonlyCallees | Where-Object { -not $calledReadonlyHelpers.Contains($_) }
+    throw "No direct readonly call inspected for: $($missing -join ', ')"
+}
+Write-Host "[split ABI] Checked the EmitContext pointer in $($readonlyCallees.Count) readonly definitions and $readonlyCallCount calls."
 
 $helperLlvmNames = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
 $unreferencedHelpers = [Collections.Generic.List[string]]::new()

@@ -5,8 +5,16 @@ $path = Join-Path $RepositoryRoot 'scripts/verify-llvm-emitter-split-abi.ps1'
 $tokens = $null; $errors = $null
 $ast = [Management.Automation.Language.Parser]::ParseFile($path, [ref]$tokens, [ref]$errors)
 if ($errors.Count) { throw 'Split ABI verifier parse failure.' }
-$functions = @($ast.FindAll({ param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -in @('Test-UnreferencedSplitHelper', 'Get-SplitContextStateParameters', 'Get-SplitContextMaterializations', 'Get-SplitStatefulParameters', 'Assert-SplitStatefulInventory') }, $true))
-if ($functions.Count -ne 5) { throw 'Expected five production ABI classifiers.' }
+$classifiers = @(
+    'Test-UnreferencedSplitHelper', 'Get-SplitContextStateParameters', 'Get-SplitContextMaterializations',
+    'Get-SplitStatefulParameters', 'Assert-SplitStatefulInventory',
+    'Get-SplitReadonlyHelpers', 'Get-RequiredSplitReadonlyNames', 'Test-SplitReadonlyContextPointer'
+)
+$functions = @($ast.FindAll({
+    param($node)
+    $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -cin $classifiers
+}, $true))
+if ($functions.Count -ne $classifiers.Count) { throw 'Expected all production ABI classifiers.' }
 foreach ($function in $functions) { . ([scriptblock]::Create($function.Extent.Text)) }
 $declaration = 'helper context: ref EmitContext, state: ref State -> Unit {}'
 $llvmName = 'sollang_fn_sollang_compiler_llvm_emitter_diagnostics_helper'
@@ -78,4 +86,37 @@ foreach ($helper in @('bindingFixedStorageCopyTypeId', 'borrowedFixedStructRetur
         if ($_.Exception.Message -cne "Stateful split helper '$helper' is missing from the pointer-ABI gate.") { throw }
     }
 }
-Write-Host '[split ABI controls] PASS 19/19. Pointer positions, unused declarations, function-scoped owners and stateful names checked.'
+$readonlyHelpers = @(Get-SplitReadonlyHelpers -RepoRoot $RepositoryRoot)
+$required = @(Get-RequiredSplitReadonlyNames -LlvmNames $readonlyHelpers.LlvmName)
+$comparison = 'sollang_fn_sollang_compiler_llvm_emitter_diagnostics_comparisonCallFailed'
+if ($comparison -cnotin $required) { throw 'Missing comparison diagnostic can escape the generated LLVM check.' }
+$previous = @($readonlyHelpers.LlvmName -cne $comparison)
+try {
+    Get-RequiredSplitReadonlyNames -LlvmNames $previous | Out-Null
+    throw 'The earlier readonly inventory was accepted.'
+} catch {
+    if ($_.Exception.Message -cnotlike 'Expected 235 readonly-context helpers, found 234.*') { throw }
+}
+# Match the full name so a different diagnostic or a same-named text helper cannot replace it.
+foreach ($replacement in @('sollang_fn_sollang_compiler_llvm_emitter_diagnostics_unrelatedHelper',
+                            'sollang_fn_sollang_compiler_llvm_text_comparisonCallFailed')) {
+    try {
+        Get-RequiredSplitReadonlyNames -LlvmNames ($previous + $replacement) | Out-Null
+        throw "Replacement '$replacement' was accepted."
+    } catch {
+        if ($_.Exception.Message -cne "Readonly split helper '$comparison' is missing from the pointer-ABI gate.") { throw }
+    }
+}
+$runtime = 'ptr %stdin, ptr %stdout, ptr %written, ptr %read, ptr %ok_state'
+foreach ($case in @(
+    @{ Parameters = "$runtime, ptr %it"; Call = $false; Expected = $true },
+    @{ Parameters = "$runtime, ptr %arg_1, i32 %index"; Call = $true; Expected = $true },
+    @{ Parameters = "$runtime, %sollang.struct.1 %it, ptr %arg_0"; Call = $false; Expected = $false },
+    @{ Parameters = "$runtime, %sollang.struct.1 %copy"; Call = $true; Expected = $false },
+    @{ Parameters = "$runtime, ptr %stdin"; Call = $true; Expected = $false },
+    @{ Parameters = $runtime; Call = $false; Expected = $false }
+)) {
+    $actual = Test-SplitReadonlyContextPointer -Parameters $case.Parameters -Call:$case.Call
+    if ($actual -ne $case.Expected) { throw "Readonly context parameter misclassified: $($case.Parameters)" }
+}
+Write-Host '[split ABI controls] PASS 29/29. Pointer positions, unused declarations, function-scoped owners, stateful names and qualified readonly names checked.'
