@@ -1,0 +1,11 @@
+{
+  "schemaVersion": 1,
+  "defectId": "C2026-12-21-913",
+  "phase": "baseline",
+  "inputFingerprint": "8678AB24A224D0909B431A21EC286EDE9685498B948895AB1484A557526AC55D",
+  "command": "C:\\Users\\dimohy\\AppData\\Local\\Programs\\Python\\Python311\\python.exe -B -c unit=913;from pathlib import Path;src=Path('scripts/probes/diagnostics/c913-chained-effect.slg')\nimport hashlib,json\nsha=lambda p:hashlib.sha256(Path(p).read_bytes()).hexdigest().upper()\nread=lambda p:json.loads(Path(p).read_bytes())\nd=Path('artifacts/scratch');f=d/'f1727-guard'\nassert unit==913 and sha(src)==sha(f/'ordinary-deep.slg')\nm=read(d/'f1727-guard-m/result.json')\nassert read(f/'comparison.json')['managed']['sha256']==sha(d/'f1727-guard-m/result.json')\nassert m['status']=='passed' and m['completed']==m['total']==7\nassert all(v['passed']and v['noCodeGenerated']and 'requires effect Clock'in v['message']for v in m['cases'])\nprint(unit,src.as_posix(),sha(src))\nfor name in ('1727-guard-m','1610e-guard-n','1723e-guard-n'):\n p=d/('f'+name)/'result.json';q=read(p)\n print(name,sha(p))\n assert q['inputsStable']and q['processesStopped']and q['total']==len(q['processes'])==7\n assert all(sha(k)==h for k,h in q['inputHashes'].items())\n assert all(pr['shutdownConfirmed']and not pr.get('error')and all(sha(pr[c+'Path'])==pr[c+'Sha256']for c in ('stdout','stderr'))for pr in q['processes'])\n assert m['cases'][:4]==q['cases'][:4]\n z=q['processes'][4];assert Path(z['stderrPath']).parent.name=='windows-ordinary-deep'\n if name.endswith('-m'):\n  assert z['exit']==1 and \"function 'readClock' requires effect Clock\" in m['cases'][4]['message']\n  print(m['cases'][4]['message'].strip())\n else:\n  assert q['status']=='failed'and q['completed']==4\n  out=p.parent/'windows-ordinary-deep'/'test.exe'\n  assert z['exit']==0 and not Path(z['stderrPath']).stat().st_size and out.stat().st_size>0\n  assert q['generatedOutputHashes'][str(out.resolve())]==sha(out)\n  print('unexpected compilation',z['exit'],sha(out))",
+  "exitCode": 0,
+  "expectedExitCode": 0,
+  "outputPath": "scripts/contracts/evidence/C2026-12-21-913/baseline.output.txt",
+  "outputSha256": "6EE35AB922C40FD941B2EAB8B3B40B51D8FE8D5B12C58518A0780F78686449EF"
+}
