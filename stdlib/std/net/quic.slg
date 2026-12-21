@@ -8,6 +8,7 @@ import std.crypto.tls13_keys as tls13
 import std.crypto.x25519
 import sys.runtime
 import std.net.socket as socket
+import std.time as time
 import std.net.quic.application_engine as application
 import std.net.quic.error as errors
 import std.net.quic.frame as frames
@@ -2123,6 +2124,19 @@ receiveDatagramImpl endpoint: mut Endpoint, connection: mut Connection -> Result
 }
 
 impl Endpoint {
+    # Reports queued or newly readable datagrams for the whole endpoint.
+    # This does not promise that a particular stream has application data.
+    public pollReadUntil: self, deadline: time.Deadline -> Result<Bool, socket.SocketError> uses Network, Clock {
+        (self.pendingPackets -> len) == 0 -> if {
+            self.socket -> pollUntil(socket.PollMode.Read, deadline)
+        } else {
+            deadline -> remaining(time.monotonicClock() -> now) -> when {
+                Err(_) { Result<Bool, socket.SocketError>.Err(socket.SocketError { kind: socket.SocketErrorKind.InvalidArgument, code: 0 }) }
+                Ok(_) { Result<Bool, socket.SocketError>.Ok(true) }
+            }
+        }
+    }
+
     public localEndpoint: self -> net.Endpoint => copyNetEndpoint(self.local)
 
     public localPort: self -> UInt16 => self.local -> port

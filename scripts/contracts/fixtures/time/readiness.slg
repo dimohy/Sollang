@@ -1,0 +1,95 @@
+import std.net as net
+import std.net.socket as socket
+import std.time as time
+
+rejected error: socket.SocketError -> Bool => error.kind -> when {
+    InvalidArgument { true }
+    else { false }
+}
+
+observe due: time.Deadline, future: time.Deadline, alien: time.Deadline, distant: time.Deadline -> Result<Bool, socket.SocketError> uses Network, Clock {
+    socket.ListenOptions {
+        endpoint: net.loopback(0) -> unified
+        backlog: 2
+        reuseAddress: true
+    } -> listen? => listener
+    listener -> pollUntil(socket.PollMode.Read, due)? => before
+    listener -> pollUntil(socket.PollMode.Read, alien) -> when {
+        Ok(_) { false }
+        Err(error) { rejected(error) }
+    } => wrongClock
+    listener -> localEndpoint? => address
+    address -> connect? => client
+    listener -> pollUntil(socket.PollMode.Read, distant) -> when {
+        Ok(_) { false }
+        Err(error) { rejected(error) }
+    } => tooLong
+    listener -> pollUntil(socket.PollMode.Read, future)? => connected
+    listener -> accept? => server
+    client -> pollUntil(socket.PollMode.Write, future)? => writable
+
+    [socket.ReadyEvent; 1~] => events!
+    socket.Reactor { maximumEvents: 1, interests: [socket.Interest; ~] } => reactor!
+    reactor! -> registerStream(server, 73, socket.InterestMode.Read)?
+    reactor! -> waitIntoUntil(events!, due)? => empty
+    [UInt8(88); ~] => bytes
+    client -> sendAll(bytes)?
+    reactor! -> waitIntoUntil(events!, future)? => ready
+    reactor! -> waitIntoUntil(events!, alien) -> when {
+        Err(error) { rejected(error) }
+        Ok(_) { false }
+    } => invalidWait
+    reactor! -> clear
+    server -> pollUntil(socket.PollMode.Read, due)? => readable
+    server -> receive(1)? => received
+    server -> pollUntil(socket.PollMode.Read, due)? => drained
+    socket.DatagramBindOptions {
+        endpoint: net.loopback(0) -> unified
+        reuseAddress: true
+    } -> bind? => datagram
+    datagram -> pollUntil(socket.PollMode.Write, due)? => udpWrite
+    datagram -> pollUntil(socket.PollMode.Read, due)? => udpRead
+    datagram -> close
+    client -> close
+    server -> close
+    listener -> close
+    not before
+        and wrongClock
+        and tooLong
+        and connected
+        and writable
+        and empty == 0
+        and ready == 1
+        and invalidWait
+        and (events! -> len) == 1
+        and events![0].key == 73
+        and (events![0] -> canRead)
+        and readable
+        and not drained
+        and (received -> len) == 1
+        and received[0] == 88
+        and udpWrite
+        and not udpRead => passed
+    Result<Bool, socket.SocketError>.Ok(passed)
+}
+
+run: -> Result<Bool, time.Error> uses Network, Clock {
+    time.monotonicClock() => clock
+    time.milliseconds(0)? => zero
+    clock -> deadlineAfter(zero)? => due
+    clock -> deadlineAfter(time.seconds(5)?)? => future
+    time.manualClock(9, 0)? -> deadlineAfter(zero)? => alien
+    clock -> deadlineAfter(time.hours(720)?)? => distant
+    observe(due, future, alien, distant) -> when {
+        Ok(value) { value }
+        Err(_) { false }
+    } => ok
+    Result<Bool, time.Error>.Ok(ok)
+}
+
+main {
+    run() -> when {
+        Ok(value) { "readiness=$value" -> println }
+        Err(_) { "clock-error" -> println }
+    }
+}

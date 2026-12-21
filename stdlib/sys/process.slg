@@ -1,6 +1,7 @@
 namespace sys.process
 
 import sys.process as model
+import std.time as time
 
 # One ordered child-environment edit. Later entries for the same key win.
 # `removed` distinguishes an explicit removal from an empty value.
@@ -205,3 +206,71 @@ impl SignalStatus {
 # Runtime bindings for this public process model live in
 # stdlib/sys/runtime/process.slg. The separate fragment is still the same
 # logical sys.process module, so calls lower directly without a facade.
+
+public enum WaitOutcome {
+    Terminated(TerminationStatus)
+    TimedOut
+    InvalidInterval
+    ClockError(time.Error)
+    WaitFailed(Text)
+}
+
+# Completion, a timeout and recoverable errors all return the same child.
+# Only tryWaitTermination may reap it. An abandoned task owns its cleanup.
+public struct TimedWait {
+    child: Child
+    public outcome: WaitOutcome
+}
+
+impl TimedWait {
+    public intoChild: move self -> Child {
+        self.child => child
+        child
+    }
+}
+
+enum WaitStep {
+    Done(WaitOutcome)
+    Delay(time.Duration)
+}
+
+impl Child {
+    # Validate the clock before touching the process. A terminal observation
+    # wins over timeout, even at a past deadline.
+    waitStep: mut self, deadline: time.Deadline, interval: time.Duration -> WaitStep uses Process, Clock {
+        deadline -> remaining(time.monotonicClock() -> now) -> when {
+            Err(error) { model.WaitStep.Done(model.WaitOutcome.ClockError(error)) -> return }
+            Ok(value) { value }
+        } => remaining
+        self -> tryWaitTermination -> when {
+            Err(error) { model.WaitStep.Done(model.WaitOutcome.WaitFailed(error)) -> return }
+            Ok(status) => status -> when {
+                Some(value) { model.WaitStep.Done(model.WaitOutcome.Terminated(value)) -> return }
+                None { }
+            }
+        }
+        remaining -> isZero -> if {
+            model.WaitStep.Done(model.WaitOutcome.TimedOut) -> return
+        }
+        (remaining -> asMilliseconds) < (interval -> asMilliseconds)
+            -> if { model.WaitStep.Delay(remaining) } else { model.WaitStep.Delay(interval) }
+    }
+
+    # Keep the owner across suspension. Neither timeout nor a failed poll
+    # requests termination. A caller can inspect the outcome and wait again.
+    public waitUntil: move self, deadline: time.Deadline, interval: time.Duration -> async TimedWait uses Process, Clock {
+        TimedWait { child: self, outcome: model.WaitOutcome.InvalidInterval } => state!
+        interval -> isZero -> unless {
+            true -> while {
+                state!.child -> waitStep(deadline, interval) -> when {
+                    Done(result) {
+                        result => state!.outcome
+                        break
+                    }
+                    Delay(delay) { delay -> sleep -> await }
+                }
+            }
+        }
+        state!
+    }
+}

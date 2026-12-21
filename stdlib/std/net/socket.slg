@@ -3,6 +3,7 @@ namespace std.net.socket
 import std.net as net
 import std.net.socket as model
 import std.io as io
+import std.time as time
 
 public struct ListenOptions {
     public endpoint: net.Endpoint
@@ -336,6 +337,11 @@ borrowStream value: ref TcpStream -> ref TcpStream => value
 borrowDatagram value: ref UdpSocket -> ref UdpSocket => value
 
 impl Reactor {
+    public waitIntoUntil: self, events: mut [ReadyEvent; ~], deadline: time.Deadline -> Result<UIntSize, SocketError> uses Network, Clock {
+        deadlineTimeout(deadline)? => timeout
+        self -> waitInto(events, timeout)
+    }
+
     public registerListener: mut self, listener: ref TcpListener, key: UInt64 -> Result<Unit, SocketError> {
         UIntSize(self.interests -> len) >= self.maximumEvents
             -> if {
@@ -417,7 +423,40 @@ public struct SocketError {
     public code: Int32
 }
 
+# Readiness waits accept zero as a nonblocking poll. Reject another clock
+# and out-of-range intervals before the host can narrow the duration.
+deadlineTimeout deadline: time.Deadline -> Result<Option<time.Duration>, SocketError> uses Clock {
+    deadline -> remaining(time.monotonicClock() -> now) -> when {
+        Err(_) { Result<Option<time.Duration>, SocketError>.Err(SocketError { kind: model.SocketErrorKind.InvalidArgument, code: 0 }) }
+        Ok(delay) => (delay -> asMilliseconds) > 2_147_483_647
+            -> if {
+                Result<Option<time.Duration>, SocketError>.Err(SocketError { kind: model.SocketErrorKind.InvalidArgument, code: 0 })
+            } else {
+                Option<time.Duration>.Some(delay) -> Result<Option<time.Duration>, SocketError>.Ok
+            }
+    }
+}
+
+impl TcpListener {
+    public pollUntil: self, mode: PollMode, deadline: time.Deadline -> Result<Bool, SocketError> uses Network, Clock {
+        deadlineTimeout(deadline)? => timeout
+        self -> poll(mode, timeout)
+    }
+}
+
+impl UdpSocket {
+    public pollUntil: self, mode: PollMode, deadline: time.Deadline -> Result<Bool, SocketError> uses Network, Clock {
+        deadlineTimeout(deadline)? => timeout
+        self -> poll(mode, timeout)
+    }
+}
+
 impl TcpStream {
+    public pollUntil: self, mode: PollMode, deadline: time.Deadline -> Result<Bool, SocketError> uses Network, Clock {
+        deadlineTimeout(deadline)? => timeout
+        self -> poll(mode, timeout)
+    }
+
     # Completes the caller-owned byte range without copying it. A successful
     # zero-byte kernel write cannot make progress and is reported explicitly
     # instead of spinning forever.
@@ -473,5 +512,4 @@ impl io.Writer for TcpStream {
 # effective whole-second duration without allocating or caching a policy object.
 # Synchronous read/write timeouts use Option<std.time.Duration>: Some(duration)
 # sets a positive relative timeout and None restores blocking behavior. Absolute
-# deadlines belong to the future asynchronous reactor rather than these kernel
-# socket options.
+# deadlines govern one readiness wait and leave the socket options intact.

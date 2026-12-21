@@ -1,0 +1,123 @@
+import std.time as time
+import sys.process as process
+
+# A terminal observation must survive both a retry and a consuming wait.
+exited outcome: process.WaitOutcome -> Bool => outcome -> when {
+    Terminated(status) => status -> when {
+        Exited(code) { (code -> exitCode) == 47 }
+        Signaled(_) { false }
+    }
+    else { false }
+}
+
+struct WaitInputs {
+    zero: time.Duration
+    step: time.Duration
+    past: time.Deadline
+    wrong: time.Deadline
+    future: time.Deadline
+}
+
+waitInputs: -> Result<WaitInputs, time.Error> uses Clock {
+    time.monotonicClock() => clock
+    time.milliseconds(0)? => zero
+    time.milliseconds(5)? => step
+    clock -> deadlineAfter(zero)? => past
+    time.manualClock(23, 0)? -> deadlineAfter(step)? => wrong
+    clock -> deadlineAfter(time.seconds(10)?)? => future
+    WaitInputs { zero: zero, step: step, past: past, wrong: wrong, future: future } -> Result<WaitInputs, time.Error>.Ok
+}
+
+# Only the parent reaps the owner returned by the last wait.
+finish attempt: move process.TimedWait, original: process.ProcessId -> Bool uses Process {
+    attempt.outcome -> when {
+        TimedOut { true }
+        else { false }
+    } => timedOut
+    attempt -> intoChild => owner!
+    owner! -> id => retained
+    owner! -> tryWaitTermination -> when {
+        Ok(status) => status -> when {
+            None { true }
+            Some(_) { false }
+        }
+        Err(_) { false }
+    } => running
+    owner! -> kill -> when {
+        Ok(_) { true }
+        Err(_) { false }
+    } => requested
+    owner! -> wait -> when {
+        Ok(_) { true }
+        Err(error) { error == "signal" }
+    } => reaped
+    original.value == retained.value
+        and timedOut
+        and running
+        and requested
+        and reaped
+}
+
+main {
+    process.arguments() => args
+    (args -> len) > 1 -> if {
+        args[1] == "--live" -> if {
+            time.seconds(30) -> when {
+                Ok(pause) { pause -> sleep -> await }
+                Err(_) { process.exit(1) }
+            }
+        } else {
+            time.milliseconds(100) -> when {
+                Ok(pause) { pause -> sleep -> await }
+                Err(_) { process.exit(1) }
+            }
+        }
+        process.exit(47)
+    } else {
+        waitInputs() -> when {
+            Err(_) { "clock-error" -> println }
+            Ok(t) {
+                process.command(args[0]) => long!
+                long! -> arg("--live")
+                long! -> spawn -> when {
+                    Ok(child) {
+                        child -> id => original
+                        child -> waitUntil(t.past, t.zero) -> await => invalid
+                        invalid.outcome -> when {
+                            InvalidInterval { true }
+                            else { false }
+                        } => rejectedZero
+                        invalid -> intoChild -> waitUntil(t.wrong, t.step) -> await => foreign
+                        foreign.outcome -> when {
+                            ClockError(error) => error.kind -> when {
+                                DifferentClock { true }
+                                else { false }
+                            }
+                            else { false }
+                        } => rejectedSource
+                        foreign -> intoChild -> waitUntil(t.past, t.step) -> await => attempt
+                        finish(attempt, original) and rejectedZero and rejectedSource
+                    }
+                    Err(_) { false }
+                } => retained
+
+                process.command(args[0]) => short!
+                short! -> arg("--exit")
+                short! -> spawn -> when {
+                    Ok(child) {
+                        child -> waitUntil(t.future, t.step) -> await => first
+                        exited(first.outcome) => observed
+                        first -> intoChild -> waitUntil(t.past, t.step) -> await => cached
+                        exited(cached.outcome) => repeated
+                        cached -> intoChild -> wait -> when {
+                            Ok(code) { observed and repeated and (code -> exitCode) == 47 }
+                            Err(_) { false }
+                        }
+                    }
+                    Err(_) { false }
+                } => cachedExit
+                "wait-until=$(retained and cachedExit)" -> println
+            }
+        }
+    }
+}
