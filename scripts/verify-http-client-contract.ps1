@@ -92,14 +92,22 @@ foreach ($required in @(
     "RequestBodyLengthMismatch",
     "BodyNotComplete",
     "UnexpectedResponseBytes",
-    "responseAllowsPersistence",
-    'fieldValueHasToken(index!, "close")',
-    'fieldValueHasToken(index!, "keep-alive")',
+    "response.head -> allowsPersistence",
     "not untilClose",
     "initialLeftover > 0 or receivedLeftover > 0"
 )) {
     if (-not $source.Contains($required, [System.StringComparison]::Ordinal)) {
         throw "HTTP client implementation is missing: $required"
+    }
+}
+$headSource = [System.IO.File]::ReadAllText((Join-Path $root "stdlib\std\net\http.slg"))
+foreach ($required in @(
+    "public allowsPersistence: self",
+    'fieldValueHasToken(index!, "close")',
+    'fieldValueHasToken(index!, "keep-alive")'
+)) {
+    if (-not $headSource.Contains($required, [System.StringComparison]::Ordinal)) {
+        throw "HTTP response persistence rule is missing: $required"
     }
 }
 foreach ($forbidden in @(

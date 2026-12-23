@@ -192,23 +192,7 @@ public struct BodyRead {
     public progress: body.BodyProgress
 }
 
-samePoolEndpoint left: net.Endpoint, right: net.Endpoint -> Bool {
-    left -> when {
-        V4(a) => right -> when {
-            V4(b) => a.port == b.port and a.address.a == b.address.a and a.address.b == b.address.b
-                and a.address.c == b.address.c and a.address.d == b.address.d
-            else { false }
-        }
-        V6(a) => right -> when {
-            V6(b) => a.port == b.port and a.flowInfo == b.flowInfo and a.scopeId == b.scopeId
-                and a.address.a == b.address.a and a.address.b == b.address.b
-                and a.address.c == b.address.c and a.address.d == b.address.d
-                and a.address.e == b.address.e and a.address.f == b.address.f
-                and a.address.g == b.address.g and a.address.h == b.address.h
-            else { false }
-        }
-    }
-}
+samePoolEndpoint left: net.Endpoint, right: net.Endpoint -> Bool => left -> matches(right)
 
 impl Origin {
     sameAuthority: self, head: ref request.RequestHead -> Bool {
@@ -288,10 +272,7 @@ impl Pool {
     public sendBefore: mut self, endpoint: net.Endpoint, head: move request.RequestHead, content: ref [UInt8; ~], control: IoControl -> Result<Exchange, Error> uses Network, Clock {
         head.bodyLength == UIntSize(content -> len)
             -> unless { Result<Exchange, Error>.Err(model.Error.RequestBodyLengthMismatch) -> return }
-        control -> remaining -> when {
-            Err(error) { Result<Exchange, Error>.Err(error) -> return }
-            Ok(_) {}
-        }
+        control -> remaining? => available
         self -> takeIdle(endpoint, head) -> when {
             Some(client) { client -> sendBefore(head, content, control) -> return }
             None {}
@@ -344,30 +325,6 @@ socketSuccess outcome: Result<Unit, socket.SocketError> -> Result<Unit, Error> =
 bodyComplete outcome: Result<Unit, http.Error> -> Result<Unit, Error> => outcome -> when {
     Err(_) { Result<Unit, Error>.Err(model.Error.BodyNotComplete) }
     Ok(_) { Result<Unit, Error>.Ok }
-}
-
-responseAllowsPersistence head: ref http.ResponseHead -> Result<Bool, Error> {
-    false => closes!
-    false => keepsAlive!
-    0 => index!
-    index! < (head -> fieldCount) -> while {
-        head -> fieldNameIs(index!, "Connection") -> if {
-            head -> fieldValueHasToken(index!, "close") -> when {
-                Err(error) { Result<Bool, Error>.Err(model.Error.Http(error)) -> return }
-                Ok(found) { found -> if { true => closes! } }
-            }
-            head -> fieldValueHasToken(index!, "keep-alive") -> when {
-                Err(error) { Result<Bool, Error>.Err(model.Error.Http(error)) -> return }
-                Ok(found) { found -> if { true => keepsAlive! } }
-            }
-        }
-        index! + 1 => index!
-    }
-    closes! -> if { Result<Bool, Error>.Ok(false) -> return }
-    head.version -> when {
-        Http11 { Result<Bool, Error>.Ok(true) }
-        Http10 { Result<Bool, Error>.Ok(keepsAlive!) }
-    }
 }
 
 clientDecoder plan: body.BodyPlan -> Result<body.BodyDecoder, Error> {
@@ -837,9 +794,10 @@ impl Exchange {
                 None {
                     state.transport -> setReadTimeout(Option<time.Duration>.Some(wait)) -> socketSuccess?
                     receiveHeadBytes(state.transport, bytes!) -> when {
-                        Err(error) { Result<Response, Error>.Err(control -> transportError(error)) -> return }
-                        Ok(_) {}
-                    }
+                        Err(error) { Result<Unit, Error>.Err(control -> transportError(error)) }
+                        Ok(_) { Result<Unit, Error>.Ok }
+                    } => received
+                    received?
                 }
             }
         }
@@ -849,10 +807,11 @@ impl Exchange {
 
 impl Response {
     public status: self -> Int => self.head.status
-    public reasonText: self -> Text => self.head -> reasonText
+    public reasonText: self -> Result<Text, http.Error> => self.head -> reasonText
     public fieldCount: self -> Int => self.head -> fieldCount
     public fieldName: self, index: Int -> Text => self.head -> fieldName(index)
-    public fieldValue: self, index: Int -> Text => self.head -> fieldValue(index)
+    public fieldValue: self, index: Int -> Result<Text, http.Error> => self.head -> fieldValue(index)
+    public fieldValueBytes: self, index: Int -> [UInt8; ~] => self.head -> fieldValueBytes(index)
     public fieldNameIs: self, index: Int, name: Text -> Bool => self.head -> fieldNameIs(index, name)
 
     public localEndpoint: self -> Result<net.Endpoint, Error> uses Network {
@@ -877,8 +836,8 @@ impl Response {
             else { false }
         } => untilClose
         plan -> clientDecoder? => decoder
-        response.head -> responseAllowsPersistence -> when {
-            Err(error) { Result<ResponseBody, Error>.Err(error) -> return }
+        response.head -> allowsPersistence -> when {
+            Err(error) { Result<ResponseBody, Error>.Err(model.Error.Http(error)) -> return }
             Ok(value) { value }
         } => responsePersistent
         response.requestConnection -> when {

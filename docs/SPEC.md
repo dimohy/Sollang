@@ -3725,10 +3725,21 @@ instance operation rather than an implicit dictionary collapse.
 The parser requires CRLF, rejects bare CR or LF, obsolete line folding,
 whitespace before a field-name colon, invalid token bytes, and invalid field
 value bytes. Limits independently bound the complete head, start line, field
-count, field-name bytes, and field-value bytes. Parsing stops at the empty line
-and reports `bodyStart`; it does not choose message-body framing, open a socket,
+count, field-name bytes, and field-value bytes. One empty line before a request
+line is ignored, and a request target holds only visible ASCII. Parsing stops at
+the empty line and reports `bodyStart`; it does not choose message-body framing, open a socket,
 resolve a host, negotiate TLS or QUIC, follow redirects, retry, decompress, or
 invent timeout and cancellation policy. Those remain explicit higher layers.
+
+A field value or reason phrase may hold octets that are not text. `fieldValue`
+and `reasonText` return `Result<Text, Error>`: a value that is not UTF-8 is an
+error at its first such octet, and `fieldValueBytes` returns the octets of any
+value. `fieldValueHasToken` ignores empty list elements.
+`parseRequestBytesRange(bytes, start, length)` parses a range in place; the
+positions in the head and in an error count from the start of `bytes`.
+A client that receives `ObsoleteLineFolding` calls `unfoldLines(bytes, offset)`,
+which replaces the folding in the buffered head by spaces, and parses again. It
+returns `false` when the folded line continues no field.
 
 `std.net.http.response` provides the matching pure, bounded HTTP/1.x response-
 head writer. `ResponseLimits.policy` fixes the complete head, field count,
@@ -4463,6 +4474,31 @@ failures and transport errors close without a terminator. `Drain.finishChunked`
 may send one last bounded chunk, then the terminator. Every write shares the
 shutdown deadline, and the drain always closes the connection. Extensions and
 response trailers are outside this interface.
+
+## HTTPS Client
+
+`std.net.http.secure` sends HTTP/1.1 requests over TLS 1.3.
+`PoolOptions.open()` fixes the trust store, version policy, key-share group,
+parser and body limits of a `Pool`, so connections verified under different
+policies are never exchanged. The Pool offers exactly `http/1.1` in ALPN.
+`RequireHttp11` refuses a server that completes TLS without selecting a
+protocol, and `AllowAbsentAlpn` accepts it as HTTP/1.1. A server that offers only
+HTTP/2 fails the handshake. HTTP/2 and HTTP/3 are not spoken by this client, and
+no failure falls back to another version or to plain HTTP.
+`Pool.send(endpoint, host, unixSeconds, head, content, control)` takes a numeric
+endpoint; DNS, redirects and content decoding remain steps of the caller. `host`
+must equal the host of the request's authority, otherwise `HostMismatch` is
+returned before any network access. The certificate is verified for that host,
+and no request byte is sent before verification succeeds.
+An idle connection is reused only for the same endpoint and the same authority,
+and only while `Stream.isIdle` holds. A failed request is never repeated,
+including one that failed on a reused connection.
+`Exchange.receive`, `Response.openBody` and `ResponseBody.readInto` follow the
+plain client, with one deadline for each call. A body that ends with the connection is
+complete only after close_notify; a cut connection is an error.
+`ResponseBody.finish` requires the complete body and returns `Reusable` when both
+sides allow persistence. `Pool.retain` stores that connection, closing the
+oldest idle one above `maxIdle`. Informational responses are refused.
 
 ## HTTP/1.1 Client Connection Pool
 

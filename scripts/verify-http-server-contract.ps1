@@ -123,8 +123,7 @@ foreach ($required in @(
 $parserSource = [System.IO.File]::ReadAllText((Join-Path $root "stdlib\std\net\http.slg"))
 foreach ($required in @(
     "public parseRequestBytesRange: self",
-    "source -> slice(start, length)",
-    "parseRequestSource(self, rangedSource)"
+    "parseRequestSource(self, source, start, start + length)"
 )) {
     if (-not $parserSource.Contains($required, [System.StringComparison]::Ordinal)) {
         throw "HTTP parser range implementation is missing: $required"

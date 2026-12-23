@@ -1,0 +1,186 @@
+import std.net.http as http
+
+# Puts every byte value at every position of small heads and reads everything a
+# caller can read from an accepted head. Refused heads are only counted.
+digest value: Int, byte: Int -> Int => (value * 31 + byte) % 1_000_003
+
+digestText value: Int, text: Text -> Int {
+    value => result!
+    UIntSize(0) => index!
+    index! < (text -> len) -> while {
+        digest(result!, Int(text -> byte(index!))) => result!
+        index! + 1 => index!
+    }
+    result!
+}
+
+digestBytes value: Int, bytes: [UInt8] -> Int {
+    value => result!
+    0 => index!
+    index! < (bytes -> len) -> while {
+        digest(result!, Int(bytes[index!])) => result!
+        index! + 1 => index!
+    }
+    result!
+}
+
+headParser: -> Result<http.Parser, http.Error> {
+    http.limits(256, 64, 8, 32, 64)? => limits
+    http.parser(limits)
+}
+
+struct Totals {
+    accepted: Int
+    refused: Int
+    undecoded: Int
+    checksum: Int
+}
+
+impl Totals {
+    text: mut self, outcome: Result<Text, http.Error> -> Unit {
+        outcome -> when {
+            Ok(text) { digestText(self.checksum, text) => self.checksum }
+            Err(error) {
+                self.undecoded + 1 => self.undecoded
+                digest(self.checksum, Int(error.offset)) => self.checksum
+            }
+        }
+    }
+
+    request: mut self, parser: http.Parser, bytes: ref [UInt8; ~], start: Int -> Unit {
+        parser -> parseRequestBytesRange(bytes, UIntSize(start), UIntSize((bytes -> len) - start)) -> when {
+            Ok(head) {
+                self.accepted + 1 => self.accepted
+                digestText(self.checksum, head -> methodText) => self.checksum
+                digestText(self.checksum, head -> targetText) => self.checksum
+                0 => index!
+                index! < (head -> fieldCount) -> while {
+                    digestText(self.checksum, head -> fieldName(index!)) => self.checksum
+                    self -> text(head -> fieldValue(index!))
+                    digestBytes(self.checksum, head -> fieldValueBytes(index!)) => self.checksum
+                    index! + 1 => index!
+                }
+                digest(self.checksum, Int(head.bodyStart) - start) => self.checksum
+            }
+            Err(error) { self.refused + 1 => self.refused }
+        }
+    }
+
+    response: mut self, parser: http.Parser, bytes: ref [UInt8; ~] -> Unit {
+        parser -> parseResponseBytes(bytes) -> when {
+            Ok(head) {
+                self.accepted + 1 => self.accepted
+                self -> text(head -> reasonText)
+                0 => index!
+                index! < (head -> fieldCount) -> while {
+                    digestText(self.checksum, head -> fieldName(index!)) => self.checksum
+                    self -> text(head -> fieldValue(index!))
+                    digestBytes(self.checksum, head -> fieldValueBytes(index!)) => self.checksum
+                    head -> fieldNameIs(index!, "Connection") -> if {
+                        head -> fieldValueHasToken(index!, "close") -> when {
+                            Ok(found) { digest(self.checksum, found -> if { 1 } else { 0 }) => self.checksum }
+                            Err(error) { digest(self.checksum, 2) => self.checksum }
+                        }
+                    }
+                    index! + 1 => index!
+                }
+                head -> allowsPersistence -> when {
+                    Ok(open) { digest(self.checksum, open -> if { 3 } else { 4 }) => self.checksum }
+                    Err(error) { digest(self.checksum, 5) => self.checksum }
+                }
+            }
+            Err(error) { self.refused + 1 => self.refused }
+        }
+    }
+}
+
+replaced text: Text, position: Int, value: Int, prefix: Int -> [UInt8; ~] {
+    [UInt8; ~] => bytes!
+    0 => fill!
+    fill! < prefix -> while {
+        bytes! -> push(195)
+        fill! + 1 => fill!
+    }
+    UIntSize(0) => index!
+    index! < (text -> len) -> while {
+        Int(index!) == position -> if { UInt8(value) } else { text -> byte(index!) } => byte
+        bytes! -> push(byte)
+        index! + 1 => index!
+    }
+    bytes!
+}
+
+requests parser: http.Parser, text: Text, prefix: Int -> Totals {
+    Totals { accepted: 0, refused: 0, undecoded: 0, checksum: 1 } => totals!
+    0 => position!
+    position! < Int(text -> len) -> while {
+        0 => value!
+        value! < 256 -> while {
+            replaced(text, position!, value!, prefix) => bytes
+            totals! -> request(parser, bytes, prefix)
+            value! + 1 => value!
+        }
+        position! + 1 => position!
+    }
+    totals!
+}
+
+responses parser: http.Parser, text: Text -> Totals {
+    Totals { accepted: 0, refused: 0, undecoded: 0, checksum: 1 } => totals!
+    0 => position!
+    position! < Int(text -> len) -> while {
+        0 => value!
+        value! < 256 -> while {
+            replaced(text, position!, value!, 0) => bytes
+            totals! -> response(parser, bytes)
+            value! + 1 => value!
+        }
+        position! + 1 => position!
+    }
+    totals!
+}
+
+show label: Text, totals: Totals -> Unit uses Console {
+    "$label accepted=$(totals.accepted) refused=$(totals.refused) opaque=$(totals.undecoded) checksum=$(totals.checksum)" -> println
+}
+
+unfolded text: Text, offset: Int -> Unit uses Console {
+    replaced(text, -1, 0, 0) => bytes!
+    http.unfoldLines(bytes!, offset) => changed
+    changed -> if { "unfolded " } else { "kept " } -> print
+    headParser() -> when {
+        Ok(parser) {
+            parser -> parseResponseBytes(bytes!) -> when {
+                Ok(head) {
+                    head -> fieldValue(0) -> when {
+                        Ok(value) { "fields=$(head -> fieldCount) [$value]" -> println }
+                        Err(error) { "opaque" -> println }
+                    }
+                }
+                Err(error) { "refused at $(error.offset)" -> println }
+            }
+        }
+        Err(error) { "limits" -> println }
+    }
+}
+
+run: -> Result<Unit, http.Error> uses Console {
+    headParser()? => parser
+    "GET /a HTTP/1.1\r\nHost: a.b\r\nX: \tv w \r\n\r\n" => plain
+    show("request", requests(parser, plain, 0))
+    show("request in a range", requests(parser, plain, 3))
+    show("request after an empty line", requests(parser, "\r\nGET / HTTP/1.0\r\n\r\ntail", 0))
+    show("request before other octets", requests(parser, "GET / HTTP/1.1\r\nA: é€😀\r\n\r\n", 1))
+    show("response", responses(parser, "HTTP/1.0 200 OK\r\nConnection: a, close\r\n\r\n"))
+    show("response with text", responses(parser, "HTTP/1.1 404 é\r\nX: €\r\nY: 😀\r\n\r\n"))
+    unfolded("HTTP/1.1 200 OK\r\nX: a\r\n b\r\n\tc\r\nY: d\r\n \r\n\r\n folded body\r\n x", 23)
+    unfolded("HTTP/1.1 200 OK\r\n X: a\r\n\r\n", 17)
+    Result<Unit, http.Error>.Ok
+}
+
+main {
+    run() -> when {
+        Ok {}
+        Err(error) { "limits" -> println }
+    }
+}

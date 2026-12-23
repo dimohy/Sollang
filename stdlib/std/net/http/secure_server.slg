@@ -1,0 +1,678 @@
+namespace std.net.http.secure_server
+
+import std.io.async as asyncio
+import std.net as net
+import std.net.http as http
+import std.net.http.body as body
+import std.net.http.client as client
+import std.net.http.error as errors
+import std.net.http.response as response
+import std.net.http.secure_server as model
+import std.net.socket as socket
+import std.net.tls.hello as hello
+import std.net.tls.server as server
+import std.net.tls.stream as tls
+import std.time as time
+
+# HTTPS over TLS 1.3 for HTTP/1.1, with the request and response states of
+# std.net.http.server. The server offers exactly `http/1.1` in ALPN, so a client
+# that offers only other protocols is refused before it sends a request. Every
+# call that can wait takes one deadline and one cancellation for all its work.
+
+public enum Error {
+    Http(http.Error)
+    Socket(socket.SocketError)
+    Tls(tls.Error)
+    # The client ended the connection. Before the first byte of a request this
+    # is the normal end of a persistent connection.
+    PeerClosed
+    InvalidOptions
+    InvalidBodyBufferSize
+    BodyAlreadyRead
+    BodyNotComplete
+    BodyLengthMismatch
+    TunnelUnavailable
+    Cancelled
+    TimedOut
+    Deadline(time.Error)
+}
+
+public struct ServerOptions {
+    public listener: socket.ListenOptions
+    public requestLimits: http.Limits
+    public identity: server.Identity
+    public alpn: server.AlpnPolicy
+}
+
+public struct Server {
+    listener: socket.TcpListener
+    tls: tls.ServerOptions
+    parser: http.Parser
+    maxHeadBytes: Int
+}
+
+# An accepted TCP connection whose client has not been answered yet.
+public struct Pending {
+    transport: socket.TcpStream
+}
+
+public struct Connection {
+    channel: tls.Stream
+    parser: http.Parser
+    maxHeadBytes: Int
+    bytes: [UInt8; ~]
+    cursor: UIntSize
+}
+
+# The head keeps borrowing `bytes`, so later body bytes arrive in `input`. After
+# the body, at most one of the two still holds bytes of the next request.
+public struct Request {
+    channel: tls.Stream
+    parser: http.Parser
+    maxHeadBytes: Int
+    bytes: [UInt8; ~]
+    public head: http.RequestHead
+    cursor: UIntSize
+    input: [UInt8; ~]
+    inputCursor: UIntSize
+    bodyComplete: Bool
+}
+
+# A request whose body is being read.
+public struct RequestBody {
+    channel: tls.Stream
+    parser: http.Parser
+    maxHeadBytes: Int
+    bytes: [UInt8; ~]
+    head: http.RequestHead
+    decoder: body.BodyDecoder
+    cursor: UIntSize
+    input: [UInt8; ~]
+    inputCursor: UIntSize
+    bufferBytes: Int
+}
+
+public struct ResponseStream {
+    connection: Connection
+    mode: response.ConnectionMode
+    remainingBytes: UIntSize
+}
+
+public struct ChunkedStream {
+    sender: ResponseStream
+    remainingBytes: UIntSize
+    remainingChunks: UIntSize
+    line: [UInt8; ~]
+}
+
+public enum ResponseOutcome {
+    Closed
+    Reusable(Connection)
+}
+
+# The common cutoff for the connections that outlive a Server.
+public struct Drain {
+    deadline: time.Deadline
+}
+
+tlsFailure error: tls.Error -> Error => error -> when {
+    TimedOut { model.Error.TimedOut }
+    Cancelled { model.Error.Cancelled }
+    Deadline(cause) { model.Error.Deadline(cause) }
+    else { model.Error.Tls(error) }
+}
+
+tlsSuccess outcome: Result<Unit, tls.Error> -> Result<Unit, Error> => outcome -> when {
+    Err(error) { Result<Unit, Error>.Err(tlsFailure(error)) }
+    Ok(_) { Result<Unit, Error>.Ok }
+}
+
+socketSuccess outcome: Result<Unit, socket.SocketError> -> Result<Unit, Error> => outcome -> when {
+    Err(error) { Result<Unit, Error>.Err(model.Error.Socket(error)) }
+    Ok(_) { Result<Unit, Error>.Ok }
+}
+
+httpFailure kind: errors.Kind, offset: UIntSize -> Error {
+    model.Error.Http(http.Error { kind: kind, offset: offset })
+}
+
+tlsControl control: client.IoControl -> tls.Control => tls.Control {
+    deadline: control.deadline
+    cancellation: control.cancellation
+}
+
+remaining control: client.IoControl -> Result<time.Duration, Error> uses Clock {
+    control.cancellation.requested -> if { Result<time.Duration, Error>.Err(model.Error.Cancelled) -> return }
+    time.monotonicClock() -> now => now
+    control.deadline -> remaining(now) -> when {
+        Err(error) { Result<time.Duration, Error>.Err(model.Error.Deadline(error)) }
+        Ok(duration) => duration -> isZero -> if {
+            Result<time.Duration, Error>.Err(model.Error.TimedOut)
+        } else { Result<time.Duration, Error>.Ok(duration) }
+    }
+}
+
+impl ServerOptions {
+    # The listener never blocks, so a client that disappears between its arrival
+    # and `accept` cannot hold the server.
+    public listen: move self -> Result<Server, Error> uses Network {
+        http.parser(self.requestLimits) -> when {
+            Err(error) { Result<Server, Error>.Err(model.Error.Http(error)) -> return }
+            Ok(value) { value }
+        } => parser
+        hello.protocols() => protocols!
+        protocols! -> add([104, 116, 116, 112, 47, 49, 46, 49]) -> when {
+            Err(_) { Result<Server, Error>.Err(model.Error.InvalidOptions) -> return }
+            Ok(_) {}
+        }
+        self.listener -> listen -> when {
+            Err(error) { Result<Server, Error>.Err(model.Error.Socket(error)) -> return }
+            Ok(value) { value }
+        } => listener
+        listener -> setNonblocking(true) -> socketSuccess?
+        tls.serverOptions(self.identity, protocols!) => options!
+        self.alpn => options!.alpn
+        Result<Server, Error>.Ok(Server {
+            listener: listener
+            tls: options!
+            parser: parser
+            maxHeadBytes: self.requestLimits.maxHeadBytes
+        })
+    }
+}
+
+impl Server {
+    public localEndpoint: self -> Result<net.Endpoint, Error> uses Network {
+        self.listener -> localEndpoint -> when {
+            Err(error) { Result<net.Endpoint, Error>.Err(model.Error.Socket(error)) }
+            Ok(endpoint) { Result<net.Endpoint, Error>.Ok(endpoint) }
+        }
+    }
+
+    # Waits for one TCP connection. The TLS handshake is a separate call, so a
+    # slow client does not keep the listener busy.
+    public accept: self, control: client.IoControl -> Result<Pending, Error> uses Network, Clock {
+        true -> while {
+            remaining(control)? => wait
+            self.listener -> poll(socket.PollMode.Read, Option<time.Duration>.Some(wait)) -> when {
+                Err(error) { Result<Pending, Error>.Err(model.Error.Socket(error)) -> return }
+                Ok(arrived) { arrived }
+            } -> if {
+                self.listener -> accept -> when {
+                    Ok(transport) {
+                        transport -> setNonblocking(false) -> socketSuccess?
+                        # Records are written whole, so waiting to join them
+                        # would only delay the response.
+                        transport -> setNoDelay(true) => ignored
+                        Result<Pending, Error>.Ok(Pending { transport: transport }) -> return
+                    }
+                    Err(error) => error.kind -> when {
+                        WouldBlock {}
+                        else { Result<Pending, Error>.Err(model.Error.Socket(error)) -> return }
+                    }
+                }
+            }
+        }
+        Result<Pending, Error>.Err(model.Error.TimedOut)
+    }
+
+    # Runs the TLS handshake. A failure closes only this connection.
+    public handshake: self, pending: move Pending, control: client.IoControl -> Result<Connection, Error> uses Network, Random, Clock {
+        self.tls -> accept(pending.transport, tlsControl(control)) -> when {
+            Err(error) { Result<Connection, Error>.Err(tlsFailure(error)) -> return }
+            Ok(value) { value }
+        } => channel
+        Result<Connection, Error>.Ok(Connection {
+            channel: channel
+            parser: self.parser
+            maxHeadBytes: self.maxHeadBytes
+            bytes: [UInt8; ~]
+            cursor: 0
+        })
+    }
+
+    # Stops accepting. Connections that were accepted before finish through the
+    # returned Drain within its deadline.
+    public shutdown: move self, deadline: time.Deadline -> Drain uses Network {
+        self.listener -> close
+        Drain { deadline: deadline }
+    }
+
+    # Stops accepting and leaves accepted connections to their owners.
+    public close: move self -> Unit uses Network {
+        self.listener -> close
+    }
+}
+
+impl Pending {
+    public remoteEndpoint: self -> Result<net.Endpoint, Error> uses Network {
+        self.transport -> remoteEndpoint -> when {
+            Err(error) { Result<net.Endpoint, Error>.Err(model.Error.Socket(error)) }
+            Ok(endpoint) { Result<net.Endpoint, Error>.Ok(endpoint) }
+        }
+    }
+
+    public close: move self -> Unit uses Network {
+        self.transport -> close
+    }
+}
+
+# Moves bytes that belong to the next request to the start of a fresh buffer.
+unreadBytes bytes: ref [UInt8; ~], cursor: UIntSize, capacity: Int -> [UInt8; ~] {
+    [UInt8; ~] => fresh!
+    fresh! -> reserve(capacity)
+    Int(cursor) => index!
+    index! < (bytes -> len) -> while {
+        fresh! -> push(bytes[index!])
+        index! + 1 => index!
+    }
+    fresh!
+}
+
+impl Connection {
+    # Reads the next request head. Bytes that follow it stay available for the
+    # body and for a pipelined request.
+    public readRequest: move self, control: client.IoControl -> Result<Request, Error> uses Network, Clock {
+        self => state!
+        unreadBytes(state!.bytes, state!.cursor, state!.maxHeadBytes) => bytes!
+        true -> while {
+            bytes! -> len => have
+            have > 0 -> if {
+                state!.parser -> parseRequestBytes(bytes!) -> when {
+                    Ok(head) {
+                        head.bodyStart => cursor
+                        Result<Request, Error>.Ok(Request {
+                            channel: state!.channel
+                            parser: state!.parser
+                            maxHeadBytes: state!.maxHeadBytes
+                            bytes: bytes!
+                            head: head
+                            cursor: cursor
+                            input: [UInt8; ~]
+                            inputCursor: 0
+                            bodyComplete: false
+                        }) -> return
+                    }
+                    Err(error) => error.kind -> when {
+                        UnexpectedEnd {
+                            have >= state!.maxHeadBytes -> if {
+                                Result<Request, Error>.Err(httpFailure(errors.Kind.HeadLimitExceeded, UIntSize(state!.maxHeadBytes))) -> return
+                            }
+                        }
+                        else { Result<Request, Error>.Err(model.Error.Http(error)) -> return }
+                    }
+                }
+            }
+            state!.channel -> readAppend(bytes!, state!.maxHeadBytes - have, tlsControl(control)) -> when {
+                Ok(count) {
+                    count == 0 -> if { Result<Request, Error>.Err(model.Error.PeerClosed) -> return }
+                }
+                Err(error) {
+                    # Between two requests nothing can be cut off.
+                    error -> when {
+                        Truncated { have == 0 }
+                        else { false }
+                    } -> if { Result<Request, Error>.Err(model.Error.PeerClosed) -> return }
+                    Result<Request, Error>.Err(tlsFailure(error)) -> return
+                }
+            }
+        }
+        Result<Request, Error>.Err(model.Error.PeerClosed)
+    }
+
+    public close: move self -> Unit uses Network {
+        self.channel -> close
+    }
+
+    endAfterPeer: move self, control: client.IoControl -> Unit uses Network, Clock {
+        self.channel => channel
+        channel -> closeAfterPeer(tlsControl(control))
+    }
+}
+
+impl Request {
+    public version: self -> http.Version => self.head.version
+    public methodText: self -> Text => self.head -> methodText
+    public targetText: self -> Text => self.head -> targetText
+    public fieldCount: self -> Int => self.head -> fieldCount
+    public fieldName: self, index: Int -> Text => self.head -> fieldName(index)
+    public fieldValue: self, index: Int -> Result<Text, http.Error> => self.head -> fieldValue(index)
+    public fieldValueBytes: self, index: Int -> [UInt8; ~] => self.head -> fieldValueBytes(index)
+    public fieldNameIs: self, index: Int, name: Text -> Bool => self.head -> fieldNameIs(index, name)
+
+    public localEndpoint: self -> Result<net.Endpoint, Error> uses Network {
+        self.channel -> localEndpoint -> when {
+            Err(error) { Result<net.Endpoint, Error>.Err(model.Error.Socket(error)) }
+            Ok(endpoint) { Result<net.Endpoint, Error>.Ok(endpoint) }
+        }
+    }
+
+    public remoteEndpoint: self -> Result<net.Endpoint, Error> uses Network {
+        self.channel -> remoteEndpoint -> when {
+            Err(error) { Result<net.Endpoint, Error>.Err(model.Error.Socket(error)) }
+            Ok(endpoint) { Result<net.Endpoint, Error>.Ok(endpoint) }
+        }
+    }
+
+    # Starts reading the body with a buffer of `receiveBytes`.
+    public openBody: move self, policy: body.BodyPolicy, receiveBytes: Int -> Result<RequestBody, Error> {
+        self.bodyComplete -> if { Result<RequestBody, Error>.Err(model.Error.BodyAlreadyRead) -> return }
+        receiveBytes > 0 -> unless { Result<RequestBody, Error>.Err(model.Error.InvalidBodyBufferSize) -> return }
+        policy -> request(self.head) -> when {
+            Err(error) { Result<RequestBody, Error>.Err(model.Error.Http(error)) -> return }
+            Ok(value) { value }
+        } => plan
+        plan -> decoder -> when {
+            Err(error) { Result<RequestBody, Error>.Err(model.Error.Http(error)) -> return }
+            Ok(value) { value }
+        } => decoder
+        Result<RequestBody, Error>.Ok(RequestBody {
+            channel: self.channel
+            parser: self.parser
+            maxHeadBytes: self.maxHeadBytes
+            bytes: self.bytes
+            head: self.head
+            decoder: decoder
+            cursor: self.cursor
+            input: [UInt8; ~]
+            inputCursor: 0
+            bufferBytes: receiveBytes
+        })
+    }
+
+    # A connection is reused only after the whole request body has been read.
+    permits: self, mode: response.ConnectionMode -> Result<Unit, Error> {
+        mode -> when {
+            Persistent { self.bodyComplete }
+            Close { true }
+        } -> if { Result<Unit, Error>.Ok } else { Result<Unit, Error>.Err(model.Error.BodyNotComplete) }
+    }
+
+    startResponse: move self, head: move response.ResponseHead, supplied: Option<UIntSize>, control: client.IoControl -> Result<ResponseStream, Error> uses Network, Clock {
+        head.connection => mode
+        self -> permits(mode)?
+        head.bodyDisposition -> when {
+            Send {
+                supplied -> when {
+                    Some(length) { length == head.bodyLength }
+                    None { true }
+                } -> unless { Result<ResponseStream, Error>.Err(model.Error.BodyLengthMismatch) -> return }
+                head.bodyLength
+            }
+            Suppress { UIntSize(0) }
+            Tunnel { Result<ResponseStream, Error>.Err(model.Error.TunnelUnavailable) -> return }
+        } => count
+        head -> intoBytes => bytes
+        self -> intoConnection => connection!
+        connection!.channel -> sendAll(bytes, tlsControl(control)) -> tlsSuccess?
+        Result<ResponseStream, Error>.Ok(ResponseStream {
+            connection: connection!
+            mode: mode
+            remainingBytes: count
+        })
+    }
+
+    # Sends the response head. Its declared length must follow through `write`.
+    public beginResponse: move self, head: move response.ResponseHead, control: client.IoControl -> Result<ResponseStream, Error> uses Network, Clock {
+        self -> startResponse(head, Option<UIntSize>.None, control)
+    }
+
+    # Sends a complete response. `content` must have the declared length, also
+    # for a HEAD response, which sends only the head.
+    public respond: move self, head: move response.ResponseHead, content: ref [UInt8; ~], control: client.IoControl -> Result<ResponseOutcome, Error> uses Network, Clock {
+        self -> startResponse(head, Option<UIntSize>.Some(UIntSize(content -> len)), control)? => sender!
+        sender!.remainingBytes == 0 -> unless { sender! -> write(content, control)? }
+        sender! -> finish(control)
+    }
+
+    public beginChunked: move self, head: move response.ChunkedHead, maxBodyBytes: UIntSize, maxChunks: UIntSize, control: client.IoControl -> Result<ChunkedStream, Error> uses Network, Clock {
+        head -> accepts(self.head)
+            -> unless { Result<ChunkedStream, Error>.Err(httpFailure(errors.Kind.ResponseBodyNotAllowed, 0)) -> return }
+        head -> connection => mode
+        self -> permits(mode)?
+        head -> intoBytes => bytes
+        [UInt8; ~] => line!
+        line! -> reserve(18)
+        self -> intoConnection => connection!
+        connection!.channel -> sendAll(bytes, tlsControl(control)) -> tlsSuccess?
+        Result<ChunkedStream, Error>.Ok(ChunkedStream {
+            sender: ResponseStream { connection: connection!, mode: mode, remainingBytes: 0 }
+            remainingBytes: maxBodyBytes
+            remainingChunks: maxChunks
+            line: line!
+        })
+    }
+
+    public close: move self -> Unit uses Network {
+        self.channel -> close
+    }
+
+    # Leaves only the bytes that follow this request. The response no longer
+    # needs its head.
+    intoConnection: move self -> Connection {
+        self.inputCursor => inputCursor
+        self.cursor => cursor
+        inputCursor < UIntSize(self.input -> len) -> if {
+            Connection {
+                channel: self.channel
+                parser: self.parser
+                maxHeadBytes: self.maxHeadBytes
+                bytes: self.input
+                cursor: inputCursor
+            } -> return
+        }
+        Connection {
+            channel: self.channel
+            parser: self.parser
+            maxHeadBytes: self.maxHeadBytes
+            bytes: self.bytes
+            cursor: cursor
+        }
+    }
+}
+
+impl RequestBody {
+    decode: mut self, output: mut [UInt8; ~] -> Result<body.BodyProgress, Error> {
+        self.cursor < UIntSize(self.bytes -> len)
+            -> if {
+                UIntSize(self.bytes -> len) - self.cursor => available
+                self.decoder -> writeRange(self.bytes, self.cursor, available, output) -> when {
+                    Err(error) { Result<body.BodyProgress, Error>.Err(model.Error.Http(error)) -> return }
+                    Ok(progress) {
+                        self.cursor + progress.consumed => self.cursor
+                        Result<body.BodyProgress, Error>.Ok(progress) -> return
+                    }
+                }
+            }
+        UIntSize(self.input -> len) - self.inputCursor => available
+        self.decoder -> writeRange(self.input, self.inputCursor, available, output) -> when {
+            Err(error) { Result<body.BodyProgress, Error>.Err(model.Error.Http(error)) }
+            Ok(progress) {
+                self.inputCursor + progress.consumed => self.inputCursor
+                Result<body.BodyProgress, Error>.Ok(progress)
+            }
+        }
+    }
+
+    # Appends decoded bytes to `output`, after at most one buffer of new input.
+    public readInto: mut self, output: mut [UInt8; ~], control: client.IoControl -> Result<body.BodyProgress, Error> uses Network, Clock {
+        self -> decode(output)? => buffered
+        buffered.complete or buffered.produced > 0 or buffered.consumed > 0
+            -> if { Result<body.BodyProgress, Error>.Ok(buffered) -> return }
+        [UInt8; ~] => fresh!
+        fresh! -> reserve(self.bufferBytes)
+        self.channel -> readAppend(fresh!, self.bufferBytes, tlsControl(control)) -> when {
+            Err(error) { Result<body.BodyProgress, Error>.Err(tlsFailure(error)) -> return }
+            Ok(count) { count }
+        } => received
+        received == 0 -> if { Result<body.BodyProgress, Error>.Err(model.Error.PeerClosed) -> return }
+        fresh! => self.input
+        0 => self.inputCursor
+        self -> decode(output)
+    }
+
+    # Returns the request once its body has been read completely.
+    public finish: move self -> Result<Request, Error> {
+        self.decoder -> completion -> when {
+            Err(_) { Result<Request, Error>.Err(model.Error.BodyNotComplete) -> return }
+            Ok(_) => Result<Request, Error>.Ok(Request {
+                channel: self.channel
+                parser: self.parser
+                maxHeadBytes: self.maxHeadBytes
+                bytes: self.bytes
+                head: self.head
+                cursor: self.cursor
+                input: self.input
+                inputCursor: self.inputCursor
+                bodyComplete: true
+            })
+        }
+    }
+
+    public close: move self -> Unit uses Network {
+        self.channel -> close
+    }
+}
+
+impl ResponseStream {
+    public remaining: self -> UIntSize => self.remainingBytes
+
+    # Sends the next part of the declared length. After a failed send every
+    # further call fails as well.
+    public write: mut self, content: ref [UInt8; ~], control: client.IoControl -> Result<Unit, Error> uses Network, Clock {
+        UIntSize(content -> len) => count
+        count > self.remainingBytes
+            -> if { Result<Unit, Error>.Err(model.Error.BodyLengthMismatch) -> return }
+        self.connection.channel -> sendAll(content, tlsControl(control)) -> tlsSuccess?
+        self.remainingBytes - count => self.remainingBytes
+        Result<Unit, Error>.Ok
+    }
+
+    # Completes the response. A closing connection sends close_notify and then
+    # discards what the client still sends until the client closes or `control`
+    # expires, so that unread request bytes cannot cancel the response.
+    public finish: move self, control: client.IoControl -> Result<ResponseOutcome, Error> uses Network, Clock {
+        self.remainingBytes == 0
+            -> unless { Result<ResponseOutcome, Error>.Err(model.Error.BodyLengthMismatch) -> return }
+        self.mode -> when {
+            Persistent { true }
+            Close { false }
+        } => persistent
+        self.connection => connection
+        persistent -> if { Result<ResponseOutcome, Error>.Ok(model.ResponseOutcome.Reusable(connection)) -> return }
+        connection -> endAfterPeer(control)
+        Result<ResponseOutcome, Error>.Ok(model.ResponseOutcome.Closed)
+    }
+
+    endAfterPeer: move self, control: client.IoControl -> Unit uses Network, Clock {
+        self.connection => connection
+        connection -> endAfterPeer(control)
+    }
+
+    # Ends the connection without close_notify, which tells the client that the
+    # response is incomplete.
+    public abort: move self -> Unit uses Network {
+        self.connection => connection
+        connection.channel => channel
+        channel -> abort
+    }
+}
+
+# Writes one chunk delimiter into the reused `line`: a size line for a positive
+# count, and the end of the body when `terminal` is set.
+chunkLine line: mut [UInt8; ~], count: Int, terminal: Bool -> Unit {
+    (line -> len) > 0 -> while { line -> take((line -> len) - 1) => removed }
+    count > 0 -> if {
+        [UInt8(0); 8] => digits!
+        0 => index!
+        count => value!
+        value! > 0 -> while {
+            value! % 16 => digit
+            digit < 10 -> if { '0' + UInt8(digit) } else { 'a' + UInt8(digit - 10) }
+                => digits![index!]
+            value! / 16 => value!
+            index! + 1 => index!
+        }
+        index! > 0 -> while {
+            index! - 1 => index!
+            line -> push(digits![index!])
+        }
+    }
+    terminal -> if {
+        line -> push('0')
+        line -> push('\r')
+        line -> push('\n')
+    }
+    line -> push('\r')
+    line -> push('\n')
+}
+
+impl ChunkedStream {
+    permits: self, count: Int -> Bool {
+        count == 0 or (self.remainingChunks > 0 and UIntSize(count) <= self.remainingBytes)
+    }
+
+    # Sends `content` as one chunk. An empty write sends nothing.
+    public write: mut self, content: ref [UInt8; ~], control: client.IoControl -> Result<Unit, Error> uses Network, Clock {
+        content -> len => count
+        count == 0 -> if { Result<Unit, Error>.Ok -> return }
+        self -> permits(count)
+            -> unless { Result<Unit, Error>.Err(httpFailure(errors.Kind.BodyLimitExceeded, UIntSize(count))) -> return }
+        chunkLine(self.line, count, false)
+        self.sender.connection.channel -> sendAll(self.line, tlsControl(control)) -> tlsSuccess?
+        self.sender.connection.channel -> sendAll(content, tlsControl(control)) -> tlsSuccess?
+        chunkLine(self.line, 0, false)
+        self.sender.connection.channel -> sendAll(self.line, tlsControl(control)) -> tlsSuccess?
+        self.remainingBytes - UIntSize(count) => self.remainingBytes
+        self.remainingChunks - 1 => self.remainingChunks
+        Result<Unit, Error>.Ok
+    }
+
+    # Sends the last chunk, after which the sender has nothing left to send.
+    end: move self, control: client.IoControl -> Result<ResponseStream, Error> uses Network, Clock {
+        self.line => line!
+        chunkLine(line!, 0, true)
+        self.sender => sender!
+        sender!.connection.channel -> sendAll(line!, tlsControl(control)) -> tlsSuccess?
+        Result<ResponseStream, Error>.Ok(sender!)
+    }
+
+    public finish: move self, control: client.IoControl -> Result<ResponseOutcome, Error> uses Network, Clock {
+        self -> end(control)? => sender
+        sender -> finish(control)
+    }
+
+    public abort: move self -> Unit uses Network {
+        self.sender => sender
+        sender -> abort
+    }
+}
+
+impl Drain {
+    # The cutoff as the control of a call on a connection that is still open.
+    public control: self -> client.IoControl => client.IoControl {
+        deadline: self.deadline
+        cancellation: asyncio.Cancellation { requested: false }
+    }
+
+    # Sends the rest of a started response and closes the connection, even when
+    # its head announced a persistent one.
+    public finish: self, sender: move ResponseStream, tail: ref [UInt8; ~] -> Result<Unit, Error> uses Network, Clock {
+        self -> control => control
+        sender -> remaining == UIntSize(tail -> len)
+            -> unless { Result<Unit, Error>.Err(model.Error.BodyLengthMismatch) -> return }
+        sender => state!
+        state! -> write(tail, control)?
+        state! -> endAfterPeer(control)
+        Result<Unit, Error>.Ok
+    }
+
+    public finishChunked: self, sender: move ChunkedStream, tail: ref [UInt8; ~] -> Result<Unit, Error> uses Network, Clock {
+        self -> control => control
+        sender => state!
+        state! -> write(tail, control)?
+        state! -> end(control)? => complete
+        complete -> endAfterPeer(control)
+        Result<Unit, Error>.Ok
+    }
+}

@@ -163,7 +163,10 @@ delay milliseconds: Long -> async Unit uses Clock {
 }
 
 validatedHead response: move client.AsyncResponse -> Result<Bool, client.Error> uses Network {
-    response.head.status == 200 and (response.head -> fieldValue(0)) == "3" => status
+    response.head -> fieldValue(0) -> when {
+        Ok(length) { response.head.status == 200 and length == "3" }
+        Err(error) { false }
+    } => status
     Int(response.head.bodyStart) => start
     (response.bytes -> len) - start => overread
     overread == 3 and response.bytes[start] == 'a' and response.bytes[start + 2] == 'c' => preserved
