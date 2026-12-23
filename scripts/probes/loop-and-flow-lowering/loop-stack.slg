@@ -1,0 +1,87 @@
+import std.net
+import std.net.socket as socket
+import std.time as time
+
+# Values and calls inside a loop reuse their stack storage. Every count below
+# would exhaust the default stack if one iteration kept even a few bytes.
+enum Fail {
+    Bad(Int)
+    Other
+}
+
+step n: Int -> Result<Int, Fail> => n -> when {
+    < 0 { Result<Int, Fail>.Err(Fail.Bad(n)) }
+    else { Result<Int, Fail>.Ok(n % 7) }
+}
+
+propagated limit: Int -> Result<Int, Fail> {
+    0 => sum!
+    0 => index!
+    index! < limit -> while {
+        step(index!)? => part
+        Option<Int>.Some(part) => boxed
+        boxed -> when {
+            Some(value) { sum! + value => sum! }
+            None {}
+        }
+        index! + 1 => index!
+    }
+    Result<Int, Fail>.Ok(sum!)
+}
+
+# The inner loop ends early, and the value found there outlives it.
+polled quiet: ref socket.UdpSocket, delay: time.Duration, outer: Int -> Int uses Network {
+    0 => polls!
+    0 => index!
+    index! < outer -> while {
+        0 => inner!
+        true => again!
+        again! -> while {
+            quiet -> poll(socket.PollMode.Read, Option<time.Duration>.Some(delay)) -> when {
+                Ok(readable) { readable }
+                Err(_) { true }
+            } => readable
+            inner! + 1 => inner!
+            readable or inner! == 3 -> if { false => again! }
+        }
+        polls! + inner! => polls!
+        index! + 1 => index!
+    }
+    polls!
+}
+
+# A loop left by return restores nothing and still returns its value.
+firstAbove quiet: ref socket.UdpSocket, delay: time.Duration, limit: Int -> Int uses Network {
+    [Int; ~] => seen!
+    0 => index!
+    true -> while {
+        quiet -> poll(socket.PollMode.Read, Option<time.Duration>.Some(delay)) => ignored
+        seen! -> push(index!)
+        index! == limit -> if { seen![index!] + (seen! -> len) -> return }
+        index! + 1 => index!
+    }
+    0
+}
+
+main {
+    propagated(3_000_000) -> when {
+        Ok(value) { "propagated=$value" -> println }
+        Err(_) { "propagated failed" -> println }
+    }
+    time.milliseconds(Long(0)) -> when {
+        Ok(delay) {
+            socket.DatagramBindOptions {
+                endpoint: net.loopback(0) -> unified
+                reuseAddress: false
+            } -> bind -> when {
+                Ok(quiet) {
+                    "polled=$(polled(quiet, delay, 100_000))" -> println
+                    "first=$(firstAbove(quiet, delay, 50_000))" -> println
+                    quiet -> close
+                }
+                Err(_) { "bind failed" -> println }
+            }
+        }
+        Err(_) { "duration failed" -> println }
+    }
+}

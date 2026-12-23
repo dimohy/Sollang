@@ -3336,6 +3336,7 @@ internal sealed partial class LlvmEmitter
             }
 
             if (RequiresStandaloneStandardLibraryEmission(target)
+                || IsWordBitOperation(target, out _)
                 || IsGHashCpuSpecialization(target)
                 || IsSha256CpuSpecialization(target)
                 || _activeStandardLibraryFunctionScans.Contains(target))
@@ -3413,7 +3414,9 @@ internal sealed partial class LlvmEmitter
                 ScanExpressionForStandaloneStandardLibraryFunctions(join.Source, scope, caller, visited);
                 return;
             case FieldAccessExpression field:
-                if (TryBuildQualifiedPath(field, out var fieldPath))
+                // A computed member of an anonymous value has no qualified path.
+                if (TryBuildQualifiedPath(field, out var fieldPath)
+                    || _program.ResolvedGenericCalls.ContainsKey(field))
                 {
                     RecordTarget(field, fieldPath);
                 }

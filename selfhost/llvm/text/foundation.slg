@@ -223,6 +223,98 @@ isDirectEachEmission nodeIndex: Int, context: ref emitterContext.EmitContext, st
         and (nodeIndex -> plannedStreamPipeline(context, state)) < 0
 }
 
+# Runtime and native calls keep fixed scratch storage at the call. That
+# storage lasts until the function returns, so a long loop would exhaust the
+# stack. Only loops with such a call pay for reclaiming it.
+callKeepsStackScratch nodeIndex: Int, context: ref emitterContext.EmitContext, state: ref CoreEmitterState -> Bool {
+    context.ir[nodeIndex] => node
+    node.kind >= 37 and node.kind <= 43 -> if { true -> return }
+    node.kind == 6 or node.kind == 9 -> unless { false -> return }
+    node.opcode <= -252 and node.opcode >= -360 -> if { true -> return }
+    node.kind == 6 and node.targetModule >= 0 and node.symbol >= 0
+        -> unless { false -> return }
+    node -> targetsNativeFunction(context, state)
+        -> if { true -> return }
+    node.operand0 => argument!
+    0 => steps!
+    argument! >= 0 and steps! < (context.ir -> len)
+        -> while {
+            context.types -> typeIds.materializedReadTypeId(context.ir[argument!].typeId) => argumentType
+            argumentType >= 0 and context.types[argumentType].kind == 4
+                -> if { true -> return }
+            context.ir[argument!].nextOperand => argument!
+            steps! + 1 => steps!
+        }
+    false
+}
+
+# Resumption enters a loop below its header, where a saved stack position
+# does not exist, so a loop that can suspend keeps its scratch storage.
+loopReclaimsStack loopIndex: Int, ownerIndex: Int, context: ref emitterContext.EmitContext, state: ref CoreEmitterState -> Bool {
+    false => keepsScratch!
+    ownerIndex -> functionEnd(context, state) => end
+    ownerIndex + 1 => index!
+    index! < end -> while {
+        context.ir[index!] => node
+        node.kind == 44
+            or (node.kind == 30 and (node -> sourceNode(context, state)).kind != 82)
+            => suspends
+        suspends or (not keepsScratch! and (index! -> callKeepsStackScratch(context, state)))
+            -> if {
+                node.parent => ancestor!
+                ancestor! >= 0 and ancestor! != loopIndex -> while {
+                    context.ir[ancestor!].parent => ancestor!
+                }
+                ancestor! == loopIndex -> if {
+                    suspends -> if { false -> return }
+                    true => keepsScratch!
+                }
+            }
+        index! + 1 => index!
+    }
+    keepsScratch!
+}
+
+emitLoopHeader loopIndex: Int, label: Text, ownerIndex: Int, context: ref emitterContext.EmitContext, state: ref CoreEmitterState -> Unit uses Console, Process {
+    loopIndex -> loopReclaimsStack(ownerIndex, context, state) => reclaims
+    reclaims -> if {
+        "  %$(label)$(loopIndex -> valueNameId(state))_stack = call ptr @llvm.stacksave.p0()" -> println
+    }
+    "  br label %$(label)$(loopIndex -> valueNameId(state))_header" -> println
+    "$(label)$(loopIndex -> valueNameId(state))_header:" -> println
+    reclaims -> if {
+        "  call void @llvm.stackrestore.p0(ptr %$(label)$(loopIndex -> valueNameId(state))_stack)" -> println
+    }
+}
+
+# Both propagation forms, an explicit `?` node and a call whose binding
+# propagates its Result, share these entry slots with their emission site.
+emitResultPropagationSlots nodeIndex: Int, ownerIndex: Int, context: ref emitterContext.EmitContext, state: ref CoreEmitterState -> Unit uses Console, Process {
+    context.ir[nodeIndex] => node
+    -1 => operandIndex!
+    nodeIndex => tryIndex!
+    node.kind == 30 and (node -> sourceNode(context, state)).kind == 82
+        -> if { node.operand0 => operandIndex! }
+    node.kind == 6 -> if {
+        nodeIndex -> callResultPropagationBindingIndex(context, state) => bindingIndex
+        bindingIndex >= 0 -> if {
+            nodeIndex => operandIndex!
+            bindingIndex => tryIndex!
+        }
+    }
+    operandIndex! < 0 -> if { return }
+    context.types -> typeIds.materializedReadTypeId(context.ir[operandIndex!].typeId) => operandTypeId
+    context.ir[ownerIndex].typeId => ownerTypeId
+    operandTypeId < 0 or ownerTypeId < 0 -> if { return }
+    context.types[operandTypeId].kind != 7 -> if { return }
+    "  %try$(tryIndex! -> valueNameId(state))_slot = alloca " -> print
+    operandTypeId -> writeSemanticTypeId(context, state)
+    ", align $(context.typeAligns[operandTypeId])" -> println
+    "  %try$(tryIndex! -> valueNameId(state))_return_slot = alloca " -> print
+    ownerTypeId -> writeSemanticTypeId(context, state)
+    ", align $(context.typeAligns[ownerTypeId])" -> println
+}
+
 # LLVM allocas execute each time control reaches them. Fixed-size result and
 # scratch slots therefore belong to the owning function entry, never to a loop
 # or branch body.
@@ -424,6 +516,12 @@ emitHoistedControlAllocas ownerIndex: Int, startIndex: Int, endIndex: Int, inclu
                 context.ir[ownedArmIndex!].nextOperand => ownedArmIndex!
             }
         }
+        node.kind == 26 -> if {
+            "  %v$(nodeIndex! -> valueNameId(state))_enum_slot = alloca " -> print
+            node.typeId -> writeSemanticTypeId(context, state)
+            ", align 8" -> println
+        }
+        nodeIndex! -> emitResultPropagationSlots(ownerIndex, context, state)
         (node.kind == 6 or node.kind == 9)
             and (node.opcode == -216 or node.opcode == -217 or node.opcode == -304 or node.opcode == -305)
             -> if {
@@ -2981,6 +3079,35 @@ emitInterpolationContextualStruct labelIndex: Int, nodeIndex: Int, nodes: ref [i
 # Interpolation uses its own expression tree, so retain the same readonly-call
 # lifetime contract as Typed IR: a projected anonymous producer is the owner,
 # while a projection rooted in a name is a stable place.
+interpolationProjectionOwner nodeIndex: Int, nodes: ref [interpolation.InterpolationNode; ~], sourceModule: Int, ownerIndex: Int, beforeIndex: Int, context: ref emitterContext.EmitContext, state: ref CoreEmitterState -> Int {
+    nodeIndex => producer!
+    (nodes[producer!].kind == 5 or nodes[producer!].kind == 7) and nodes[producer!].operand0 >= 0
+        -> while { nodes[producer!].operand0 => producer! }
+    nodes[producer!].kind => kind
+    kind == 8 or kind == 10 or kind == 15 or kind == 16
+        -> unless { -1 -> return }
+    producer! -> interpolationNodeTypeId(nodes, sourceModule, ownerIndex, beforeIndex, context, state) => typeId
+    typeId >= 0 and typeId < (context.types -> len) and (typeId -> storedValueNeedsDrop(context, state))
+        -> if { producer! } else { -1 }
+}
+
+# A loaded scalar no longer reads its receiver, which is discharged at once.
+isInterpolationScalarProjection nodeIndex: Int, nodes: ref [interpolation.InterpolationNode; ~], sourceModule: Int, ownerIndex: Int, beforeIndex: Int, context: ref emitterContext.EmitContext, state: ref CoreEmitterState -> Bool {
+    (nodes[nodeIndex].kind == 5 or nodes[nodeIndex].kind == 7) and nodes[nodeIndex].operand0 >= 0
+        -> unless { false -> return }
+    nodeIndex -> interpolationNodeTypeId(nodes, sourceModule, ownerIndex, beforeIndex, context, state)
+        -> isScalarValueType(context)
+}
+
+emitInterpolationProjectionDrop labelIndex: Int, nodeIndex: Int, nodes: ref [interpolation.InterpolationNode; ~], sourceModule: Int, ownerIndex: Int, beforeIndex: Int, context: ref emitterContext.EmitContext, state: ref CoreEmitterState -> Unit uses Console, Process {
+    nodeIndex -> isInterpolationScalarProjection(nodes, sourceModule, ownerIndex, beforeIndex, context, state)
+        -> unless { return }
+    nodeIndex -> interpolationProjectionOwner(nodes, sourceModule, ownerIndex, beforeIndex, context, state) => owner
+    owner >= 0 -> if {
+        labelIndex -> emitInterpolationTemporaryDrop(nodeIndex, 0, owner, nodes, sourceModule, ownerIndex, beforeIndex, context, state)
+    }
+}
+
 emitInterpolationCallTemporaryDrops labelIndex: Int, callIndex: Int, targetIndex: Int, nodes: ref [interpolation.InterpolationNode; ~], sourceModule: Int, ownerIndex: Int, beforeIndex: Int, context: ref emitterContext.EmitContext, state: ref CoreEmitterState -> Unit uses Console, Process {
     context.ir[targetIndex] => target
     target.operand1 => parameterIndex!
@@ -2992,21 +3119,14 @@ emitInterpolationCallTemporaryDrops labelIndex: Int, callIndex: Int, targetIndex
     parameterIndex! >= 0 and argumentIndex! >= 0 and ordinal! < argumentLimit
         -> while {
             context.ir[parameterIndex!] => parameter
-            argumentIndex! => ownerNodeIndex!
-            nodes[ownerNodeIndex!].kind == 5 and nodes[ownerNodeIndex!].operand0 >= 0
-                -> while { nodes[ownerNodeIndex!].operand0 => ownerNodeIndex! }
-            nodes[ownerNodeIndex!] => ownerNode
-            ownerNodeIndex! -> interpolationNodeTypeId(nodes, sourceModule, ownerIndex, beforeIndex, context, state) => ownerTypeId
-            false => alreadyDropped!
+            argumentIndex! -> interpolationProjectionOwner(nodes, sourceModule, ownerIndex, beforeIndex, context, state) => ownerNodeIndex
+            argumentIndex! -> isInterpolationScalarProjection(nodes, sourceModule, ownerIndex, beforeIndex, context, state) => alreadyDropped!
             temporaryOwners! -> each temporaryOwner {
-                temporaryOwner == ownerNodeIndex! -> if { true => alreadyDropped! }
+                temporaryOwner == ownerNodeIndex -> if { true => alreadyDropped! }
             }
-            parameter.flags % 4 == 0 and not alreadyDropped!
-                and (ownerNode.kind == 8 or ownerNode.kind == 10 or ownerNode.kind == 15 or ownerNode.kind == 16)
-                and ownerTypeId >= 0 and ownerTypeId < (context.types -> len)
-                and (ownerTypeId -> storedValueNeedsDrop(context, state))
+            parameter.flags % 4 == 0 and not alreadyDropped! and ownerNodeIndex >= 0
                 -> if {
-                    temporaryOwners! -> push(ownerNodeIndex!)
+                    temporaryOwners! -> push(ownerNodeIndex)
                     temporaryOrdinals! -> push(ordinal!)
                 }
             ordinal! == 0 -> if { target.nextOperand => parameterIndex! } else {
@@ -3017,38 +3137,49 @@ emitInterpolationCallTemporaryDrops labelIndex: Int, callIndex: Int, targetIndex
         }
     Int(temporaryOwners! -> len) - 1 => temporaryIndex!
     temporaryIndex! >= 0 -> while {
-        temporaryOwners![temporaryIndex!] => temporaryOwner
-        temporaryOrdinals![temporaryIndex!] => temporaryOrdinal
-        temporaryOwner -> interpolationNodeTypeId(nodes, sourceModule, ownerIndex, beforeIndex, context, state) => temporaryTypeId
-        context.types[temporaryTypeId].kind == 4 -> if {
-            "  %v$(labelIndex -> valueNameId(state))_expression$(callIndex)_temporary$(temporaryOrdinal) = extractvalue %sollang.int_slice " -> print
-            labelIndex -> writeInterpolationValue(temporaryOwner, nodes, sourceModule, ownerIndex, beforeIndex, context, state)
-            ", 0" -> println
-            temporaryTypeId -> semanticTypeOwns(context, state)
-                -> if {
-                    "  %v$(labelIndex -> valueNameId(state))_expression$(callIndex)_temporary$(temporaryOrdinal)_elements = load " -> print
-                    temporaryTypeId -> writeSemanticTypeId(context, state)
-                    ", ptr %v$(labelIndex -> valueNameId(state))_expression$(callIndex)_temporary$(temporaryOrdinal), align $(context.typeAligns[temporaryTypeId])" -> println
-                    "  call void @sollang_drop_t$(temporaryTypeId)(" -> print
-                    temporaryTypeId -> writeSemanticTypeId(context, state)
-                    " %v$(labelIndex -> valueNameId(state))_expression$(callIndex)_temporary$(temporaryOrdinal)_elements)" -> println
-                }
-            "  call void @sollang_free(ptr %v$(labelIndex -> valueNameId(state))_expression$(callIndex)_temporary$(temporaryOrdinal))" -> println
-        } else {
-            context.types[temporaryTypeId].kind == 12 -> if {
-                Arena(0) => prefixStorage!
-                "v$(labelIndex -> valueNameId(state))_expression$(callIndex)_temporary$(temporaryOrdinal)_bounded" -> materialize(prefixStorage!) => prefix
-                prefix -> emitInterpolationBoundedValue(labelIndex, temporaryOwner, temporaryTypeId, nodes, sourceModule, ownerIndex, beforeIndex, context, state)
-            }
-            "  call void @sollang_drop_t$(temporaryTypeId)(" -> print
-            temporaryTypeId -> writeSemanticTypeId(context, state)
-            " " -> print
-            context.types[temporaryTypeId].kind == 12 -> if {
-                "%v$(labelIndex -> valueNameId(state))_expression$(callIndex)_temporary$(temporaryOrdinal)_bounded" -> print
-            } else { labelIndex -> writeInterpolationValue(temporaryOwner, nodes, sourceModule, ownerIndex, beforeIndex, context, state) }
-            ")" -> println
-        }
+        labelIndex -> emitInterpolationTemporaryDrop(
+        callIndex,
+        temporaryOrdinals![temporaryIndex!],
+        temporaryOwners![temporaryIndex!],
+        nodes,
+        sourceModule,
+        ownerIndex,
+        beforeIndex,
+        context,
+        state)
         temporaryIndex! - 1 => temporaryIndex!
+    }
+}
+
+emitInterpolationTemporaryDrop labelIndex: Int, nodeIndex: Int, temporaryOrdinal: Int, temporaryOwner: Int, nodes: ref [interpolation.InterpolationNode; ~], sourceModule: Int, ownerIndex: Int, beforeIndex: Int, context: ref emitterContext.EmitContext, state: ref CoreEmitterState -> Unit uses Console, Process {
+    temporaryOwner -> interpolationNodeTypeId(nodes, sourceModule, ownerIndex, beforeIndex, context, state) => temporaryTypeId
+    context.types[temporaryTypeId].kind == 4 -> if {
+        "  %v$(labelIndex -> valueNameId(state))_expression$(nodeIndex)_temporary$(temporaryOrdinal) = extractvalue %sollang.int_slice " -> print
+        labelIndex -> writeInterpolationValue(temporaryOwner, nodes, sourceModule, ownerIndex, beforeIndex, context, state)
+        ", 0" -> println
+        temporaryTypeId -> semanticTypeOwns(context, state)
+            -> if {
+                "  %v$(labelIndex -> valueNameId(state))_expression$(nodeIndex)_temporary$(temporaryOrdinal)_elements = load " -> print
+                temporaryTypeId -> writeSemanticTypeId(context, state)
+                ", ptr %v$(labelIndex -> valueNameId(state))_expression$(nodeIndex)_temporary$(temporaryOrdinal), align $(context.typeAligns[temporaryTypeId])" -> println
+                "  call void @sollang_drop_t$(temporaryTypeId)(" -> print
+                temporaryTypeId -> writeSemanticTypeId(context, state)
+                " %v$(labelIndex -> valueNameId(state))_expression$(nodeIndex)_temporary$(temporaryOrdinal)_elements)" -> println
+            }
+        "  call void @sollang_free(ptr %v$(labelIndex -> valueNameId(state))_expression$(nodeIndex)_temporary$(temporaryOrdinal))" -> println
+    } else {
+        context.types[temporaryTypeId].kind == 12 -> if {
+            Arena(0) => prefixStorage!
+            "v$(labelIndex -> valueNameId(state))_expression$(nodeIndex)_temporary$(temporaryOrdinal)_bounded" -> materialize(prefixStorage!) => prefix
+            prefix -> emitInterpolationBoundedValue(labelIndex, temporaryOwner, temporaryTypeId, nodes, sourceModule, ownerIndex, beforeIndex, context, state)
+        }
+        "  call void @sollang_drop_t$(temporaryTypeId)(" -> print
+        temporaryTypeId -> writeSemanticTypeId(context, state)
+        " " -> print
+        context.types[temporaryTypeId].kind == 12 -> if {
+            "%v$(labelIndex -> valueNameId(state))_expression$(nodeIndex)_temporary$(temporaryOrdinal)_bounded" -> print
+        } else { labelIndex -> writeInterpolationValue(temporaryOwner, nodes, sourceModule, ownerIndex, beforeIndex, context, state) }
+        ")" -> println
     }
 }
 
@@ -4543,6 +4674,7 @@ emitInterpolationIntrinsic labelIndex: Int, nodeIndex: Int, nodes: ref [interpol
                         }
                 }
         }
+    labelIndex -> emitInterpolationProjectionDrop(nodeIndex, nodes, sourceModule, ownerIndex, beforeIndex, context, state)
 }
 
 
@@ -4959,8 +5091,7 @@ emitDirectEachStart eachIndex: Int, ownerIndex: Int, ownerStart: Int, ownerEnd: 
         eachRepeat -> if { "1" -> print } else { "%each$(eachIndex -> valueNameId(state))_start" -> print }
         ", ptr %each$(eachIndex -> valueNameId(state))_index_slot, align 8" -> println
         "  store i64 %each$(eachIndex -> valueNameId(state))_limit, ptr %each$(eachIndex -> valueNameId(state))_limit_slot, align 8" -> println
-        "  br label %each$(eachIndex -> valueNameId(state))_header" -> println
-        "each$(eachIndex -> valueNameId(state))_header:" -> println
+        eachIndex -> emitLoopHeader("each", ownerIndex, context, state)
         "  %each$(eachIndex -> valueNameId(state))_index = load i64, ptr %each$(eachIndex -> valueNameId(state))_index_slot, align 8" -> println
         "  %each$(eachIndex -> valueNameId(state))_bound = load i64, ptr %each$(eachIndex -> valueNameId(state))_limit_slot, align 8" -> println
         "  %each$(eachIndex -> valueNameId(state))_done = icmp sgt i64 %each$(eachIndex -> valueNameId(state))_index, %each$(eachIndex -> valueNameId(state))_bound" -> println
@@ -5025,8 +5156,7 @@ emitDirectEachStart eachIndex: Int, ownerIndex: Int, ownerStart: Int, ownerEnd: 
             }
         }
         "  store i64 0, ptr %each$(eachIndex -> valueNameId(state))_index_slot, align 8" -> println
-        "  br label %each$(eachIndex -> valueNameId(state))_header" -> println
-        "each$(eachIndex -> valueNameId(state))_header:" -> println
+        eachIndex -> emitLoopHeader("each", ownerIndex, context, state)
         "  %each$(eachIndex -> valueNameId(state))_index = load i64, ptr %each$(eachIndex -> valueNameId(state))_index_slot, align 8" -> println
         "  %each$(eachIndex -> valueNameId(state))_done = icmp " -> print
         eachText -> if { "uge" -> print } else { "eq" -> print }

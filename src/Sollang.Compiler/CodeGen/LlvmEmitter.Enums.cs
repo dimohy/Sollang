@@ -149,7 +149,7 @@ internal sealed partial class LlvmEmitter
             .Where(local => !string.Equals(local.Key, subjectOwnerName, StringComparison.Ordinal)
                 && local.Value != subject
                 && !_borrowedOwnedLocals.Contains(local.Key)
-                && !_mutableLocals.Contains(local.Key)
+                && !_borrowedMutableLocals.Contains(local.Key)
                 && _program.Types.ContainsOwnedStorage(local.Value.Type))
             .ToDictionary(static local => local.Key, static local => local.Value, StringComparer.Ordinal);
         var bindsAnyOwnedPayload = expression.Arms.Any(arm =>

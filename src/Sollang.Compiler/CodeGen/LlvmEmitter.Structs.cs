@@ -690,16 +690,13 @@ internal sealed partial class LlvmEmitter
         {
             throw new SollangException($"owned field '{movedOwnerName}.{string.Join('.', movedFieldPath)}' overlaps an already moved field");
         }
-        var source = expression.Source switch
+        var receiver = expression.Source switch
         {
             NameExpression ownerPlace => EmitNameExpression(ownerPlace, allowPartialOwner: true),
             FieldAccessExpression parentField => EmitFieldAccessExpression(parentField, asProjectionSource: true),
             _ => EmitExpression(expression.Source)
         };
-        if (source is RuntimeReference reference)
-        {
-            source = LoadReference(reference);
-        }
+        var source = receiver is RuntimeReference reference ? LoadReference(reference) : receiver;
         if (source is RuntimeBox box)
         {
             var loaded = NextTemp("box_value");
@@ -718,7 +715,7 @@ internal sealed partial class LlvmEmitter
             if (TryResolveInstanceMethod(value.Type, expression.FieldName, out var method)
                 && method.InputOwnership == BoundFunctionInputOwnership.Default)
             {
-                return EmitFunctionCall(method, value);
+                return FinishProjection(expression, expression.Source, receiver, EmitFunctionCall(method, value));
             }
 
             throw new SollangException(
@@ -728,12 +725,27 @@ internal sealed partial class LlvmEmitter
         EmitAssign(
             extracted,
             $"extractvalue {LlvmStructType(value.Type)} {value.ValueName}, {field.Index.ToString(CultureInfo.InvariantCulture)}");
-        var projected = DematerializeAggregateValue(field.Type, extracted);
-        if (IsAnonymousOwnedExpression(expression.Source)
-            && IsOwnedContainerRuntimeValue(source))
+        return FinishProjection(
+            expression,
+            expression.Source,
+            receiver,
+            DematerializeAggregateValue(field.Type, extracted));
+    }
+
+    private RuntimeValue FinishProjection(
+        Expression projection,
+        Expression receiverExpression,
+        RuntimeValue receiver,
+        RuntimeValue projected)
+    {
+        if (TakeReadonlyTemporaryOwner(receiverExpression, receiver) is { } owner)
         {
-            _anonymousProjectionOwners[expression] =
-                _anonymousProjectionOwners.GetValueOrDefault(expression.Source) ?? source;
+            // A loaded scalar is independent of the receiver's storage. A view or
+            // aggregate can still need the complete parent until its last use.
+            if (projected is RuntimeInt or RuntimeFloat or RuntimeBool)
+                DropOwnedRuntimeValue(owner);
+            else
+                _anonymousProjectionOwners[projection] = owner;
         }
         return projected;
     }
