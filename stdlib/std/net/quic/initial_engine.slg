@@ -25,13 +25,35 @@ error kind: errors.Kind, code: UInt64 -> errors.Error {
     errors.Error { kind: kind, code: code }
 }
 
-copyBytes source: [UInt8] -> [UInt8; ~] {
-    [UInt8; ~] => output!
+# Marks a failure that precedes authentication. The packet proves nothing about
+# the peer, so a connection drops it instead of closing.
+unopened value: errors.Error -> errors.Error => error(errors.Kind.Crypto, value.code)
+
+openInitialPacket protector: ref packet.Protector, bytes: [UInt8], expectedPacketNumber: UInt64 -> Result<packet.OpenedInitial, errors.Error> {
+    protector -> openInitial(bytes, expectedPacketNumber) -> when {
+        Ok(opened) { Result<packet.OpenedInitial, errors.Error>.Ok(opened) }
+        Err(failure) { Result<packet.OpenedInitial, errors.Error>.Err(unopened(failure)) }
+    }
+}
+
+parseUnopenedHeader bytes: [UInt8] -> Result<packet.InitialHeader, errors.Error> {
+    packet.parseInitialHeader(bytes) -> when {
+        Ok(header) { Result<packet.InitialHeader, errors.Error>.Ok(header) }
+        Err(failure) { Result<packet.InitialHeader, errors.Error>.Err(unopened(failure)) }
+    }
+}
+
+appendBytes output: mut [UInt8; ~], source: [UInt8] -> Unit {
     0 => index!
     index! < (source -> len) -> while {
-        output! -> push(source[index!])
+        output -> push(source[index!])
         index! + 1 => index!
     }
+}
+
+copyBytes source: [UInt8] -> [UInt8; ~] {
+    [UInt8; ~] => output!
+    output! -> appendBytes(source)
     output!
 }
 
@@ -50,6 +72,44 @@ sameBytes left: [UInt8], right: [UInt8] -> Bool {
 cryptoPayload message: [UInt8] -> Result<[UInt8; ~], errors.Error> {
     message -> copyBytes => data
     frames.Value.Crypto(frames.Crypto { offset: 0, data: data }) -> frames.encodeValue
+}
+
+# A server may surround its ServerHello with PADDING, PING and ACK. An Initial
+# packet that closes the connection carries no ServerHello.
+serverHelloMessage plaintext: [UInt8] -> Result<[UInt8; ~], errors.Error> {
+    [UInt8; ~] => message!
+    false => found!
+    UIntSize(0) => offset!
+    offset! < UIntSize(plaintext -> len) -> while {
+        frames.decode(plaintext, offset!)? => decoded
+        decoded.nextOffset => nextOffset
+        nextOffset > offset! -> unless {
+            Result<[UInt8; ~], errors.Error>.Err(error(errors.Kind.ProtocolViolation, UInt64(offset!))) -> return
+        }
+        decoded.frame -> when {
+            Crypto(crypto) {
+                crypto.offset == 0 and not found! -> unless {
+                    Result<[UInt8; ~], errors.Error>.Err(error(errors.Kind.ProtocolViolation, crypto.offset)) -> return
+                }
+                message! -> appendBytes(crypto.data)
+                true => found!
+            }
+            Padding(_) {}
+            Ping {}
+            Ack(_) {}
+            ConnectionClose(_) {
+                Result<[UInt8; ~], errors.Error>.Err(error(errors.Kind.ConnectionClosed, 28)) -> return
+            }
+            else {
+                Result<[UInt8; ~], errors.Error>.Err(error(errors.Kind.ProtocolViolation, UInt64(offset!))) -> return
+            }
+        }
+        nextOffset => offset!
+    }
+    found! -> unless {
+        Result<[UInt8; ~], errors.Error>.Err(error(errors.Kind.ProtocolViolation, 0)) -> return
+    }
+    Result<[UInt8; ~], errors.Error>.Ok(message!)
 }
 
 validatePadding plaintext: [UInt8], offset: UIntSize -> Result<Unit, errors.Error> {
@@ -102,13 +162,13 @@ impl UInt32 {
 
 impl [UInt8] {
     public acceptClientInitial: self, expectedPacketNumber: UInt64 -> Result<AcceptedClientInitial, errors.Error> {
-        packet.parseInitialHeader(self)? => header
+        parseUnopenedHeader(self)? => header
         (header.token -> len) == 0 -> unless {
-            Result<AcceptedClientInitial, errors.Error>.Err(error(errors.Kind.ProtocolViolation, UInt64(header.token -> len))) -> return
+            Result<AcceptedClientInitial, errors.Error>.Err(error(errors.Kind.Crypto, UInt64(header.token -> len))) -> return
         }
         keys.deriveInitial(header.version, header.destinationConnectionId) => initialKeys
         packet.prepare(initialKeys.clientKey, initialKeys.clientIv, initialKeys.clientHeaderProtection) => protector
-        protector -> openInitial(self, expectedPacketNumber)? => opened
+        openInitialPacket(protector, self, expectedPacketNumber)? => opened
         opened.nextOffset == header.packetEnd -> unless {
             Result<AcceptedClientInitial, errors.Error>.Err(error(errors.Kind.ProtocolViolation, UInt64(opened.nextOffset))) -> return
         }
@@ -172,51 +232,22 @@ impl AcceptedClientInitial {
 
 impl [UInt8] {
     public openServerInitial: self, version: UInt32, originalDestinationConnectionId: [UInt8], clientSourceConnectionId: [UInt8], expectedPacketNumber: UInt64 -> Result<OpenedServerInitial, errors.Error> {
-        packet.parseInitialHeader(self)? => header
+        parseUnopenedHeader(self)? => header
         header.version == version
             and sameBytes(header.destinationConnectionId, clientSourceConnectionId)
             and (header.token -> len) == 0 -> unless {
-                Result<OpenedServerInitial, errors.Error>.Err(error(errors.Kind.ProtocolViolation, UInt64(header.version))) -> return
+                Result<OpenedServerInitial, errors.Error>.Err(error(errors.Kind.Crypto, UInt64(header.version))) -> return
             }
         keys.deriveInitial(version, originalDestinationConnectionId) => initialKeys
         packet.prepare(initialKeys.serverKey, initialKeys.serverIv, initialKeys.serverHeaderProtection) => protector
-        protector -> openInitial(self, expectedPacketNumber)? => opened
-        frames.decode(opened.plaintext, 0)? => decodedFrame
-        decodedFrame.nextOffset == UIntSize(opened.plaintext -> len)
-            -> unless {
-                Result<OpenedServerInitial, errors.Error>.Err(error(errors.Kind.ProtocolViolation, UInt64(decodedFrame.nextOffset))) -> return
-            }
-        decodedFrame.frame -> when {
-            Crypto(crypto) {
-                crypto.offset == 0 -> unless {
-                    Result<OpenedServerInitial, errors.Error>.Err(error(errors.Kind.ProtocolViolation, crypto.offset)) -> return
-                }
-                hello.decodeServerHello(crypto.data)? => decodedHello
-                copyBytes(header.sourceConnectionId) => serverSourceConnectionId
-                copyBytes(crypto.data) => serverHello
-                Result<OpenedServerInitial, errors.Error>.Ok(OpenedServerInitial {
-                    serverSourceConnectionId: serverSourceConnectionId
-                    packetNumber: opened.packetNumber
-                    serverHello: serverHello
-                })
-            }
-            Padding(count) { Result<OpenedServerInitial, errors.Error>.Err(error(errors.Kind.ProtocolViolation, count)) }
-            Ping { Result<OpenedServerInitial, errors.Error>.Err(error(errors.Kind.ProtocolViolation, 1)) }
-            Ack(ack) { Result<OpenedServerInitial, errors.Error>.Err(error(errors.Kind.ProtocolViolation, 2)) }
-            ResetStream(value) { Result<OpenedServerInitial, errors.Error>.Err(error(errors.Kind.ProtocolViolation, 4)) }
-            StopSending(value) { Result<OpenedServerInitial, errors.Error>.Err(error(errors.Kind.ProtocolViolation, 5)) }
-            Stream(streamFrame) { Result<OpenedServerInitial, errors.Error>.Err(error(errors.Kind.ProtocolViolation, 8)) }
-            Datagram(datagramFrame) { Result<OpenedServerInitial, errors.Error>.Err(error(errors.Kind.ProtocolViolation, 48)) }
-            MaxData(maximum) { Result<OpenedServerInitial, errors.Error>.Err(error(errors.Kind.ProtocolViolation, 16)) }
-            MaxStreamData(limit) { Result<OpenedServerInitial, errors.Error>.Err(error(errors.Kind.ProtocolViolation, 17)) }
-            MaxStreams(limit) { Result<OpenedServerInitial, errors.Error>.Err(error(errors.Kind.ProtocolViolation, 18)) }
-            DataBlocked(limit) { Result<OpenedServerInitial, errors.Error>.Err(error(errors.Kind.ProtocolViolation, 20)) }
-            StreamDataBlocked(blocked) { Result<OpenedServerInitial, errors.Error>.Err(error(errors.Kind.ProtocolViolation, 21)) }
-            StreamsBlocked(blocked) { Result<OpenedServerInitial, errors.Error>.Err(error(errors.Kind.ProtocolViolation, 22)) }
-            NewConnectionId(value) { Result<OpenedServerInitial, errors.Error>.Err(error(errors.Kind.ProtocolViolation, 24)) }
-            RetireConnectionId(sequence) { Result<OpenedServerInitial, errors.Error>.Err(error(errors.Kind.ProtocolViolation, 25)) }
-            ConnectionClose(close) { Result<OpenedServerInitial, errors.Error>.Err(error(errors.Kind.ProtocolViolation, 28)) }
-            HandshakeDone { Result<OpenedServerInitial, errors.Error>.Err(error(errors.Kind.ProtocolViolation, 30)) }
-        }
+        openInitialPacket(protector, self, expectedPacketNumber)? => opened
+        opened.plaintext -> serverHelloMessage? => serverHello
+        hello.decodeServerHello(serverHello)? => decodedHello
+        copyBytes(header.sourceConnectionId) => serverSourceConnectionId
+        Result<OpenedServerInitial, errors.Error>.Ok(OpenedServerInitial {
+            serverSourceConnectionId: serverSourceConnectionId
+            packetNumber: opened.packetNumber
+            serverHello: serverHello
+        })
     }
 }

@@ -1,0 +1,525 @@
+import std.net
+import std.net.quic as quic
+import std.net.quic.error as errors
+import std.net.quic.initial_engine as initial
+import std.net.quic.keys
+import std.net.quic.packet as packets
+import std.net.quic.tls_hello as hello
+import std.net.quic.transport_parameters as transport
+import std.net.socket as socket
+
+# Every case sends real datagrams to a listening endpoint and then proves that
+# ordinary connections on that same endpoint still work.
+
+openSocket: -> Result<socket.UdpSocket, socket.SocketError> uses Network {
+    socket.DatagramBindOptions {
+        endpoint: net.loopback(0) -> unified
+        reuseAddress: false
+    } -> bind
+}
+
+ids length: Int, first: UInt8 -> [UInt8; ~] {
+    [UInt8; ~] => value!
+    0 => index!
+    index! < length -> while {
+        value! -> push(first + UInt8(index! % 64))
+        index! + 1 => index!
+    }
+    value!
+}
+
+append output: mut [UInt8; ~], bytes: [UInt8] -> Unit {
+    0 => index!
+    index! < (bytes -> len) -> while {
+        output -> push(bytes[index!])
+        index! + 1 => index!
+    }
+}
+
+# A structurally valid client Initial with caller-selected connection IDs.
+clientInitial destination: [UInt8], source: [UInt8] -> Result<[UInt8; ~], errors.Error> {
+    [UInt8; ~] => parameters!
+    transport.initialSourceConnectionId() -> transport.encode(source)? => sourceParameter
+    parameters! -> append(sourceParameter)
+    transport.initialMaxStreamsBidi() -> transport.encodeInteger(4)? => streams
+    parameters! -> append(streams)
+    [UInt8(7); 32] => randomValue
+    [UInt8(9); 32] => share
+    randomValue -> hello.encodeClientHello(['s', 'o', 'l', 'l', 'a', 'n', 'g', '-', 'p', 'e', 'e', 'r'], [104, 51], share, parameters!)? => message
+    keys.version1() -> initial.encodeClientInitial(destination, source, 0, message)
+}
+
+sendRaw attacker: ref socket.UdpSocket, server: net.Endpoint, bytes: ref [UInt8; ~] -> Bool uses Network {
+    attacker -> sendTo(server, bytes) -> when {
+        Ok(count) { count == UIntSize(bytes -> len) }
+        Err(_) { false }
+    }
+}
+
+# One request and one reply over a fresh connection.
+exchange server: mut quic.Endpoint, listener: mut quic.Listener, certificate: ref [UInt8; ~] -> Result<Bool, quic.QuicError> uses Network, Random, Clock {
+    quic.bind(quic.loopback(0))? => client!
+    [UInt8; ~] => pinned!
+    pinned! -> append(certificate)
+    client! -> connect(quic.loopback(server -> localPort), pinned!)? => outgoing!
+    listener -> accept(server)? => incoming!
+    outgoing! -> openBi(client!)? => stream!
+    stream! -> send(outgoing!, client!, [65, 66])? => sent
+    incoming! -> acceptBi(server)? => request!
+    request! -> receive(incoming!, server, 8)? => received
+    request! -> send(incoming!, server, received)? => returned
+    stream! -> receive(outgoing!, client!, 8)? => reply
+    outgoing! -> close(client!, 0)?
+    incoming! -> close(server, 0)?
+    client! -> close
+    Result<Bool, quic.QuicError>.Ok(sent == 2 and returned == 2 and (reply -> len) == 2 and reply[1] == 66)
+}
+
+encodeFailure value: errors.Error -> quic.QuicError => quic.QuicError { kind: value.kind, code: value.code }
+
+craft destination: [UInt8], source: [UInt8] -> Result<[UInt8; ~], quic.QuicError> {
+    clientInitial(destination, source) -> when {
+        Ok(packet) { Result<[UInt8; ~], quic.QuicError>.Ok(packet) }
+        Err(error) { Result<[UInt8; ~], quic.QuicError>.Err(encodeFailure(error)) }
+    }
+}
+
+# Peers may use any source ID from zero to twenty bytes.
+sourceLengths attacker: ref socket.UdpSocket, server: mut quic.Endpoint, listener: mut quic.Listener, address: net.Endpoint -> Result<Bool, quic.QuicError> uses Network, Random {
+    [0, 1, 7, 8, 9, 20] => lengths
+    true => correct!
+    0 => index!
+    index! < (lengths -> len) -> while {
+        ids(lengths[index!], 10) => source
+        ids(8 + index! * 2, UInt8(100 + index!)) => destination
+        craft(destination, source)? => packet
+        sendRaw(attacker, address, packet) -> unless { false => correct! }
+        listener -> accept(server)? => accepted
+        (accepted.remoteConnectionId -> len) == lengths[index!]
+            and (accepted.originalDestinationConnectionId -> len) == 8 + index! * 2
+            -> unless { false => correct! }
+        accepted -> close(server, 0)?
+        index! + 1 => index!
+    }
+    Result<Bool, quic.QuicError>.Ok(correct!)
+}
+
+# Two first destination IDs that share their first eight bytes are different.
+sharedPrefix attacker: ref socket.UdpSocket, server: mut quic.Endpoint, listener: mut quic.Listener, address: net.Endpoint -> Result<Bool, quic.QuicError> uses Network, Random {
+    ids(4, 3) => source
+    ids(8, 40) => short
+    ids(12, 40) => long
+    craft(short, source)? => first
+    craft(long, source)? => second
+    sendRaw(attacker, address, first) => firstSent
+    sendRaw(attacker, address, second) => secondSent
+    listener -> accept(server)? => one
+    listener -> accept(server)? => two
+    (one.originalDestinationConnectionId -> len) == 8
+        and (two.originalDestinationConnectionId -> len) == 12 => distinct
+    one -> close(server, 0)?
+    two -> close(server, 0)?
+    Result<Bool, quic.QuicError>.Ok(firstSent and secondSent and distinct)
+}
+
+# Sends one to forty bytes behind the given first byte. Each group is followed
+# by an exchange, so the endpoint reads it before a socket buffer can overflow.
+truncated attacker: ref socket.UdpSocket, address: net.Endpoint, firstByte: UInt8 -> UInt64 uses Network {
+    UInt64(0) => sent!
+    1 => length!
+    length! <= 40 -> while {
+        ids(length!, 1) => bytes!
+        firstByte => bytes![0]
+        # Version 1 with an eight-byte ID exercises every truncated header.
+        length! >= 6 -> if {
+            0 => bytes![1]
+            0 => bytes![2]
+            0 => bytes![3]
+            1 => bytes![4]
+            8 => bytes![5]
+        }
+        sendRaw(attacker, address, bytes!) -> if { sent! + 1 => sent! }
+        length! + 1 => length!
+    }
+    sent!
+}
+
+# Returns the number of datagrams sent. None may open or end a connection.
+malformed attacker: ref socket.UdpSocket, address: net.Endpoint -> Result<UInt64, quic.QuicError> uses Network {
+    UInt64(0) => sent!
+    ids(8, 70) => destination
+    ids(5, 9) => source
+    craft(destination, source)? => valid
+    # Destination ID below eight bytes, a 21-byte source ID, a short datagram,
+    # a changed ciphertext byte, and an unknown version.
+    ids(7, 70) => shortDestination
+    craft(shortDestination, source)? => shortPacket
+    sendRaw(attacker, address, shortPacket) -> if { sent! + 1 => sent! }
+    [UInt8; ~] => longSource!
+    longSource! -> append(valid)
+    21 => longSource![14]
+    sendRaw(attacker, address, longSource!) -> if { sent! + 1 => sent! }
+    [UInt8; ~] => cut!
+    0 => index!
+    index! < 1_199 -> while {
+        cut! -> push(valid[index!])
+        index! + 1 => index!
+    }
+    sendRaw(attacker, address, cut!) -> if { sent! + 1 => sent! }
+    [UInt8; ~] => changed!
+    changed! -> append(valid)
+    changed![600] == 0 -> if { 1 => changed![600] } else { 0 => changed![600] }
+    sendRaw(attacker, address, changed!) -> if { sent! + 1 => sent! }
+    [UInt8; ~] => version!
+    version! -> append(valid)
+    9 => version![4]
+    sendRaw(attacker, address, version!) -> if { sent! + 1 => sent! }
+    Result<UInt64, quic.QuicError>.Ok(sent!)
+}
+
+# Seals `payload` as an Initial of either side with keys anyone can derive.
+sealedInitial original: [UInt8], destination: [UInt8], fromServer: Bool, payload: [UInt8] -> Result<[UInt8; ~], quic.QuicError> {
+    [UInt8; ~] => body!
+    body! -> append(payload)
+    (body! -> len) < 1_160 -> while { body! -> push(0) }
+    ids(3, 5) => source
+    keys.deriveInitial(keys.version1(), original) => initialKeys
+    fromServer -> if {
+        packets.prepare(initialKeys.serverKey, initialKeys.serverIv, initialKeys.serverHeaderProtection)
+    } else {
+        packets.prepare(initialKeys.clientKey, initialKeys.clientIv, initialKeys.clientHeaderProtection)
+    } => protector
+    protector -> sealInitial(keys.version1(), destination, source, [], 0, 4, body!) -> when {
+        Ok(packet) { Result<[UInt8; ~], quic.QuicError>.Ok(packet) }
+        Err(error) { Result<[UInt8; ~], quic.QuicError>.Err(encodeFailure(error)) }
+    }
+}
+
+# These Initials pass or skip authentication and still open nothing: a token
+# before unreadable bytes, PING alone, and an empty ClientHello.
+hostileInitials attacker: ref socket.UdpSocket, address: net.Endpoint -> Result<Bool, quic.QuicError> uses Network {
+    ids(8, 150) => destination
+    [UInt8; ~] => token!
+    token! -> append([192, 0, 0, 0, 1, 8])
+    token! -> append(destination)
+    token! -> append([0, 1, 7, 68, 144])
+    (token! -> len) < 1_200 -> while { token! -> push(170) }
+    sendRaw(attacker, address, token!) => tokenSent
+    sealedInitial(destination, destination, false, [1])? => ping
+    sendRaw(attacker, address, ping) => pingSent
+    sealedInitial(destination, destination, false, [6, 0, 4, 1, 0, 0, 0])? => emptyHello
+    sendRaw(attacker, address, emptyHello) => helloSent
+    Result<Bool, quic.QuicError>.Ok(tokenSent and pingSent and helloSent)
+}
+
+# An authenticated packet with a protocol error is the peer's fault, so it must
+# end the operation with that error instead of disappearing.
+authenticated server: mut quic.Endpoint, listener: mut quic.Listener, certificate: move [UInt8; ~], unknownFrame: Bool -> Result<quic.QuicError, quic.QuicError> uses Network, Random, Clock {
+    quic.loopback(server -> localPort) => address
+    quic.bind(quic.loopback(0))? => client!
+    client! -> connect(address, certificate)? => outgoing!
+    listener -> accept(server)? => incoming!
+    outgoing! -> openBi(client!)? => stream!
+    stream! -> send(outgoing!, client!, [90])? => sent
+    incoming! -> acceptBi(server)? => request!
+    request! -> receive(incoming!, server, 8)? => received
+    # The peer also updates its keys, which must survive the forged packets.
+    openSocket() -> when {
+        Ok(attacker) {
+            forge(attacker, address, incoming!.localConnectionId)
+            attacker -> close
+        }
+        Err(_) {}
+    }
+    outgoing!.sendKeys -> update
+    stream! -> send(outgoing!, client!, [91])? => sentAgain
+    request! -> receive(incoming!, server, 8)? => updated
+    updated[0] == 91 -> unless {
+        Result<quic.QuicError, quic.QuicError>.Err(quic.QuicError { kind: errors.Kind.Internal, code: 0 }) -> return
+    }
+    # An unknown frame type, or a STREAM frame that ends before its data.
+    unknownFrame -> if { [UInt8(31), 0, 0, 0] } else { [UInt8(15), 0, 0, 63] } => payload
+    outgoing!.sendKeys.keys.protector -> sealOneRtt(
+    outgoing!.remoteConnectionId,
+    outgoing!.sendKeys.phase,
+    outgoing!.nextSendPacketNumber,
+    4,
+    payload) -> when {
+        Ok(packet) { packet }
+        Err(error) { Result<quic.QuicError, quic.QuicError>.Err(encodeFailure(error)) -> return }
+    } => packet
+    sendRaw(client!.socket, address, packet) => delivered
+    request! -> receive(incoming!, server, 8) -> when {
+        Ok(_) { quic.QuicError { kind: errors.Kind.Internal, code: 1 } }
+        Err(error) { error }
+    } => outcome
+    outgoing! -> close(client!, 0)?
+    incoming! -> close(server, 0)?
+    client! -> close
+    Result<quic.QuicError, quic.QuicError>.Ok(outcome)
+}
+
+isViolation error: quic.QuicError -> Bool => error.kind -> when {
+    ProtocolViolation { true }
+    Encoding { true }
+    Truncated { true }
+    else { false }
+}
+
+# A server that opens the first stream reads the client's handshake packet
+# before any application data, and can accept a stream afterwards.
+serverOpensFirst server: mut quic.Endpoint, listener: mut quic.Listener, certificate: move [UInt8; ~] -> Result<Bool, quic.QuicError> uses Network, Random, Clock {
+    quic.bind(quic.loopback(0))? => client!
+    client! -> connect(quic.loopback(server -> localPort), certificate)? => outgoing!
+    listener -> accept(server)? => incoming!
+    outgoing! -> openBi(client!)? => late!
+    incoming! -> openBi(server)? => stream!
+    stream! -> send(incoming!, server, [60])? => sent
+    outgoing! -> acceptBi(client!)? => request!
+    request! -> receive(outgoing!, client!, 8)? => received
+    request! -> send(outgoing!, client!, [61])? => returned
+    stream! -> receive(incoming!, server, 8)? => reply
+    late! -> send(outgoing!, client!, [62])? => sentLate
+    incoming! -> acceptBi(server)? => accepted!
+    accepted! -> receive(incoming!, server, 8)? => last
+    outgoing! -> close(client!, 0)?
+    incoming! -> close(server, 0)?
+    client! -> close
+    Result<Bool, quic.QuicError>.Ok(received[0] == 60 and reply[0] == 61 and last[0] == 62)
+}
+
+# An observer sees the eight-byte ID of a live connection. Packets forged with
+# it, in both header forms, must not end that connection.
+forgedLive attacker: ref socket.UdpSocket, server: mut quic.Endpoint, listener: mut quic.Listener, certificate: move [UInt8; ~] -> Result<Bool, quic.QuicError> uses Network, Random, Clock {
+    quic.loopback(server -> localPort) => address
+    quic.bind(quic.loopback(0))? => client!
+    quic.loopback(client! -> localPort) => clientAddress
+    client! -> connect(address, certificate)? => outgoing!
+    forge(attacker, clientAddress, outgoing!.localConnectionId)
+    # The first client packet also reveals the server's Initial keys.
+    sealedInitial(outgoing!.originalDestinationConnectionId, outgoing!.localConnectionId, true, [1])? => ping
+    sendRaw(attacker, clientAddress, ping) => pingSent
+    sealedInitial(outgoing!.originalDestinationConnectionId, outgoing!.localConnectionId, true, [6, 0, 4, 2, 0, 0, 0])? => emptyHello
+    sendRaw(attacker, clientAddress, emptyHello) => helloSent
+    listener -> accept(server)? => incoming!
+    forge(attacker, clientAddress, outgoing!.localConnectionId)
+    forge(attacker, address, incoming!.localConnectionId)
+    outgoing! -> openBi(client!)? => stream!
+    stream! -> send(outgoing!, client!, [70])? => sent
+    incoming! -> acceptBi(server)? => request!
+    forge(attacker, address, incoming!.localConnectionId)
+    request! -> receive(incoming!, server, 8)? => first
+    stream! -> send(outgoing!, client!, [71])? => sentAgain
+    request! -> receive(incoming!, server, 8)? => second
+    forge(attacker, clientAddress, outgoing!.localConnectionId)
+    request! -> send(incoming!, server, [72])? => returned
+    stream! -> receive(outgoing!, client!, 8)? => reply
+    client!.droppedPackets > 0 and server.droppedPackets > 0 => counted
+    outgoing! -> close(client!, 0)?
+    incoming! -> close(server, 0)?
+    client! -> close
+    Result<Bool, quic.QuicError>.Ok(sent == 1 and sentAgain == 1 and returned == 1 and counted
+        and first[0] == 70 and second[0] == 71 and reply[0] == 72)
+}
+
+forge attacker: ref socket.UdpSocket, target: net.Endpoint, connectionId: [UInt8] -> Unit uses Network {
+    [UInt8(64), 68, 192, 208, 224, 240] => firstBytes
+    0 => form!
+    form! < (firstBytes -> len) -> while {
+        [UInt8; ~] => packet!
+        packet! -> push(firstBytes[form!])
+        firstBytes[form!] >= 192 -> if { packet! -> append([0, 0, 0, 1, 8]) }
+        packet! -> append(connectionId)
+        ids(60, 5) => tail
+        packet! -> append(tail)
+        sendRaw(attacker, target, packet!) => sent
+        form! + 1 => form!
+    }
+}
+
+# While one connection waits for data, more unopened Initials arrive than the
+# whole queue holds. The waiting call must still receive its own data.
+flood attacker: ref socket.UdpSocket, server: mut quic.Endpoint, listener: mut quic.Listener, certificate: move [UInt8; ~] -> Result<Bool, quic.QuicError> uses Network, Random, Clock {
+    quic.loopback(server -> localPort) => address
+    server.maxPendingPackets => limit
+    16 => server.maxPendingPackets
+    quic.bind(quic.loopback(0))? => client!
+    client! -> connect(address, certificate)? => outgoing!
+    listener -> accept(server)? => incoming!
+    outgoing! -> openBi(client!)? => stream!
+    0 => index!
+    index! < 40 -> while {
+        ids(8, UInt8(120 + index!)) => destination
+        ids(0, 0) => source
+        craft(destination, source)? => packet
+        sendRaw(attacker, address, packet) => sent
+        index! + 1 => index!
+    }
+    stream! -> send(outgoing!, client!, [80])? => sentData
+    incoming! -> acceptBi(server)? => request!
+    request! -> receive(incoming!, server, 8)? => received
+    (server.pendingPackets -> len) => queued
+    outgoing! -> close(client!, 0)?
+    incoming! -> close(server, 0)?
+    client! -> close
+    limit => server.maxPendingPackets
+    # The retained Initials are still accepted.
+    0 => opened!
+    opened! < 8 -> while {
+        listener -> accept(server)? => waiting
+        waiting -> close(server, 0)?
+        opened! + 1 => opened!
+    }
+    Result<Bool, quic.QuicError>.Ok(received[0] == 80 and queued == 8 and sentData == 1)
+}
+
+# The peer's port closes after its Initial, so the reply causes an ICMP error
+# on the server socket.
+departed server: mut quic.Endpoint, listener: mut quic.Listener -> Result<Bool, quic.QuicError> uses Network, Random {
+    quic.loopback(server -> localPort) => address
+    0 => round!
+    round! < 3 -> while {
+        openSocket() -> when {
+            Ok(peer) {
+                ids(8, UInt8(20 + round! * 9)) => destination
+                ids(2, 1) => source
+                craft(destination, source)? => packet
+                sendRaw(peer, address, packet) => sent
+                peer -> close
+            }
+            Err(_) { Result<Bool, quic.QuicError>.Ok(false) -> return }
+        }
+        listener -> accept(server)? => accepted
+        accepted -> close(server, 0)?
+        round! + 1 => round!
+    }
+    Result<Bool, quic.QuicError>.Ok(true)
+}
+
+# A server Initial that ends the attempt may hold other frames around the close.
+refusedDial attacker: ref socket.UdpSocket, before: [UInt8], certificate: move [UInt8; ~] -> Result<Bool, quic.QuicError> uses Network, Random, Clock {
+    openSocket() -> when {
+        Ok(silent) {
+            silent -> localEndpoint -> when {
+                Ok(address) { dialRefused(attacker, address, before, certificate) }
+                Err(_) { Result<Bool, quic.QuicError>.Ok(false) }
+            } => outcome
+            silent -> close
+            outcome
+        }
+        Err(_) { Result<Bool, quic.QuicError>.Ok(false) }
+    }
+}
+
+dialRefused attacker: ref socket.UdpSocket, address: net.Endpoint, before: [UInt8], certificate: move [UInt8; ~] -> Result<Bool, quic.QuicError> uses Network, Random, Clock {
+    quic.bind(quic.loopback(0))? => client!
+    client! -> connect(address, certificate)? => outgoing!
+    [UInt8; ~] => payload!
+    payload! -> append(before)
+    # CONNECTION_CLOSE with CONNECTION_REFUSED; sealedInitial adds the padding.
+    payload! -> append([28, 2, 0, 0])
+    sealedInitial(outgoing!.originalDestinationConnectionId, outgoing!.localConnectionId, true, payload!)? => packet
+    sendRaw(attacker, quic.loopback(client! -> localPort), packet) => sent
+    outgoing! -> openBi(client!) -> when {
+        Ok(_) { false }
+        Err(error) => error.kind -> when {
+            ConnectionClosed { true }
+            else { false }
+        }
+    } => closed
+    outgoing! -> close(client!, 0) => ignored
+    client! -> close
+    Result<Bool, quic.QuicError>.Ok(sent and closed)
+}
+
+# Two Initials that nobody accepted leave the queue with the listener.
+abandoned server: mut quic.Endpoint, listener: move quic.Listener -> Result<Bool, quic.QuicError> uses Network, Random {
+    quic.loopback(server -> localPort) => address
+    0 => index!
+    index! < 3 -> while {
+        ids(8, UInt8(30 + index! * 10)) => destination
+        ids(4, 2) => source
+        craft(destination, source)? => packet
+        server.pendingPackets -> push(socket.Datagram { source: address, bytes: packet, truncated: false })
+        index! + 1 => index!
+    }
+    server.droppedPackets => before
+    listener -> close(server)
+    Result<Bool, quic.QuicError>.Ok((server.pendingPackets -> len) == 0 and server.droppedPackets == before + 3)
+}
+
+run: -> Result<Unit, quic.QuicError> uses Network, Random, Clock, Console {
+    quic.generateIdentity()? => identity
+    identity -> certificate? => first
+    identity -> certificate? => second
+    identity -> certificate? => third
+    identity -> certificate? => fourth
+    identity -> certificate? => fifth
+    identity -> certificate? => sixth
+    identity -> certificate? => seventh
+    identity -> certificate? => eighth
+    identity -> certificate? => ninth
+    identity -> certificate? => tenth
+    identity -> certificate? => eleventh
+    quic.bind(quic.loopback(0))? => server!
+    server! -> listen(identity)? => listener!
+    quic.loopback(server! -> localPort) => address
+    openSocket() -> when {
+        Ok(attacker) {
+            sourceLengths(attacker, server!, listener!, address)? => lengths
+            "source-lengths=$lengths" -> println
+            sharedPrefix(attacker, server!, listener!, address)? => prefix
+            "shared-prefix=$prefix" -> println
+            server!.droppedPackets => before
+            UInt64(0) => sent!
+            true => healthy!
+            [UInt8(0), 64, 127, 128, 192, 195, 240, 255] => firstBytes
+            0 => form!
+            form! < (firstBytes -> len) -> while {
+                sent! + truncated(attacker, address, firstBytes[form!]) => sent!
+                exchange(server!, listener!, first)? -> unless { false => healthy! }
+                form! + 1 => form!
+            }
+            sent! + malformed(attacker, address)? => sent!
+            exchange(server!, listener!, first)? -> unless { false => healthy! }
+            server!.droppedPackets - before => dropped
+            "malformed sent=$(sent!) dropped=$dropped healthy=$(healthy!)" -> println
+            hostileInitials(attacker, address)? => hostile
+            exchange(server!, listener!, first)? => served
+            "hostile-initials=$hostile served=$served" -> println
+            forgedLive(attacker, server!, listener!, second)? => live
+            "forged-live=$live" -> println
+            flood(attacker, server!, listener!, third)? => flooded
+            "flood=$flooded" -> println
+            exchange(server!, listener!, fourth)? => after
+            "after-flood=$after" -> println
+            refusedDial(attacker, [], tenth)? => refused
+            refusedDial(attacker, [1, 0, 0], eleventh)? => padded
+            "refused-dial=$refused padded=$padded" -> println
+            attacker -> close
+        }
+        Err(error) { "socket-error=$(error.code)" -> println }
+    }
+    authenticated(server!, listener!, seventh, true)? -> isViolation => unknownFrame
+    authenticated(server!, listener!, eighth, false)? -> isViolation => cutFrame
+    "authenticated-errors unknown=$unknownFrame cut=$cutFrame" -> println
+    serverOpensFirst(server!, listener!, ninth)? => serverFirst
+    "server-first=$serverFirst" -> println
+    departed(server!, listener!)? => gone
+    exchange(server!, listener!, fifth)? => icmp
+    "departed-peer=$gone after=$icmp" -> println
+    exchange(server!, listener!, sixth)? => last
+    server!.routes -> len => routes
+    "last=$last routes=$routes" -> println
+    abandoned(server!, listener!)? => emptied
+    "abandoned=$emptied" -> println
+    server! -> close
+    Result<Unit, quic.QuicError>.Ok
+}
+
+main {
+    run() -> when {
+        Ok(_) { "done" -> println }
+        Err(error) { "failed=$(error.code)" -> println }
+    }
+}

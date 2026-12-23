@@ -45,6 +45,7 @@ public struct Endpoint {
     public routes: [Route; ~]
     public pendingPackets: [socket.Datagram; ~]
     public maxPendingPackets: UIntSize
+    public droppedPackets: UInt64
 }
 
 public struct ReceiveWindowSizes {
@@ -77,9 +78,9 @@ public struct Connection {
     public peer: net.Endpoint
     public localIsServer: Bool
     public version: UInt32
-    public originalDestinationConnectionId: [UInt8; 8]
+    public originalDestinationConnectionId: [UInt8; ~]
     public localConnectionId: [UInt8; 8]
-    public remoteConnectionId: [UInt8; 8]
+    public remoteConnectionId: [UInt8; ~]
     public sendKeys: application.KeyState
     public receiveKeys: application.KeyState
     public nextSendPacketNumber: UInt64
@@ -152,28 +153,46 @@ public struct ReceiveStream {
 
 struct Route {
     localKey: UInt64
-    originalKey: UInt64
+    original: [UInt8; ~]
 }
 
-struct PacketRoute {
-    destinationKey: UInt64
-    kind: UInt8
+# `initial` marks an Initial packet that belongs to no registered route and may
+# therefore open a new connection.
+struct RoutedDatagram {
+    datagram: socket.Datagram
+    initial: Bool
+}
+
+# Reads the header kind only after its first five bytes are present. Kinds are
+# Initial=0, 0-RTT=1, Handshake=2, Retry=3, 1-RTT=4, and unusable=255.
+packetKind bytes: [UInt8] -> UInt8 {
+    (bytes -> len) > 0 -> unless { 255 -> return }
+    bytes[0] / 64 == 1 -> if { 4 -> return }
+    bytes -> packets.longHeaderKind -> when {
+        Ok(kind) { kind }
+        Err(_) { 255 }
+    }
+}
+
+# Issued connection IDs are always eight bytes, so a peer packet selects a
+# local route only through a complete eight-byte destination ID.
+localDestinationKey bytes: [UInt8] -> Option<UInt64> {
+    packetKind(bytes) => kind
+    kind == 4 -> if {
+        # One header byte, the ID, and the 20 bytes that header protection samples.
+        (bytes -> len) >= 29 -> unless { Option<UInt64>.None -> return }
+        Option<UInt64>.Some(connectionKey(bytes, 1)) -> return
+    }
+    kind != 255 and (bytes -> len) >= 15 -> unless { Option<UInt64>.None -> return }
+    bytes[5] == 8 -> unless { Option<UInt64>.None -> return }
+    Option<UInt64>.Some(connectionKey(bytes, 6))
 }
 
 pendingMatches packet: ref socket.Datagram, connectionId: [UInt8] -> Bool {
-    connectionKey(connectionId, 0) => expectedKey
-    packet.bytes[0] / 64 == 3 -> if {
-        connectionKey(packet.bytes, 6) == expectedKey -> return
+    localDestinationKey(packet.bytes) -> when {
+        Some(key) { key == connectionKey(connectionId, 0) }
+        None { false }
     }
-    connectionKey(packet.bytes, 1) == expectedKey
-}
-
-pendingLocalRouteIndex endpoint: ref Endpoint, route: ref PacketRoute -> Int {
-    routeLocalIndex(endpoint, route.destinationKey)
-}
-
-pendingOriginalRouteIndex endpoint: ref Endpoint, route: ref PacketRoute -> Int {
-    routeOriginalIndex(endpoint, route.destinationKey)
 }
 
 struct PeerTransport {
@@ -195,6 +214,15 @@ socketFailure value: socket.SocketError -> QuicError {
 
 protocolFailure value: errors.Error -> QuicError {
     QuicError { kind: value.kind, code: value.code }
+}
+
+# The packet engines report every failure before authentication as Crypto. Such
+# a packet carries no information about the peer and is dropped, not reported.
+unauthenticated error: ref QuicError -> Bool {
+    error.kind -> when {
+        Crypto { true }
+        else { false }
+    }
 }
 
 protocolSuccess outcome: Result<Unit, errors.Error> -> Result<Unit, QuicError> => outcome -> when {
@@ -422,62 +450,57 @@ sendPacket socketValue: socket.UdpSocket, peer: net.Endpoint, bytes: ref [UInt8;
     }
 }
 
-receivePacket socketValue: socket.UdpSocket -> Result<socket.Datagram, QuicError> uses Network {
-    socketValue -> receiveFrom(65_535) -> when {
-        Ok(datagram) { Result<socket.Datagram, QuicError>.Ok(datagram) }
-        Err(receiveError) { Result<socket.Datagram, QuicError>.Err(socketFailure(receiveError)) }
+# An ICMP error that another peer caused is reported on the shared UDP socket.
+# It says nothing about the datagram being awaited. The exception is a socket
+# that serves one connection, where only that peer can have caused it.
+unrelatedReceiveError error: ref socket.SocketError -> Bool {
+    error.kind -> when {
+        ConnectionReset { true }
+        ConnectionRefused { true }
+        # WSAENETRESET: a sent datagram expired in transit.
+        else { error.code == 10_052 }
     }
 }
 
-# QUIC long headers carry an explicit CID length. This transport currently
-# issues fixed eight-byte CIDs, which also makes short-header routing a direct
-# eight-byte comparison without per-packet allocation.
-packetRoute datagram: ref socket.Datagram -> Result<PacketRoute, QuicError> {
-    UIntSize(datagram.bytes -> len) >= 1 -> unless {
-        Result<PacketRoute, QuicError>.Err(QuicError {
-            kind: errors.Kind.Truncated
-            code: 0
-        }) -> return
-    }
-    datagram.bytes[0] / 64 == 3 -> if {
-        UIntSize(datagram.bytes -> len) >= 6 -> unless {
-            Result<PacketRoute, QuicError>.Err(QuicError {
-                kind: errors.Kind.Truncated
-                code: UInt64(datagram.bytes -> len)
-            }) -> return
-        }
-        datagram.bytes[5] == 8 -> unless {
-            Result<PacketRoute, QuicError>.Err(QuicError {
-                kind: errors.Kind.ProtocolViolation
-                code: UInt64(datagram.bytes[5])
-            }) -> return
-        }
-        UIntSize(datagram.bytes -> len) >= 14 -> unless {
-            Result<PacketRoute, QuicError>.Err(QuicError {
-                kind: errors.Kind.Truncated
-                code: UInt64(datagram.bytes -> len)
-            }) -> return
-        }
-        datagram.bytes -> packets.longHeaderKind -> when {
-            Ok(kind) {
-                Result<PacketRoute, QuicError>.Ok(PacketRoute {
-                    destinationKey: connectionKey(datagram.bytes, 6)
-                    kind: kind
-                })
+receivePacket endpoint: ref Endpoint -> Result<socket.Datagram, QuicError> uses Network {
+    true -> while {
+        endpoint.socket -> receiveFrom(65_535) -> when {
+            Ok(datagram) { Result<socket.Datagram, QuicError>.Ok(datagram) -> return }
+            Err(receiveError) {
+                not endpoint.listening
+                    and (endpoint.routes -> len) == 1 => onlyPeer
+                unrelatedReceiveError(receiveError)
+                    and not onlyPeer -> unless {
+                        Result<socket.Datagram, QuicError>.Err(socketFailure(receiveError)) -> return
+                    }
             }
-            Err(value) { Result<PacketRoute, QuicError>.Err(protocolFailure(value)) }
         }
-    } else {
-        UIntSize(datagram.bytes -> len) >= 9 -> unless {
-            Result<PacketRoute, QuicError>.Err(QuicError {
-                kind: errors.Kind.Truncated
-                code: UInt64(datagram.bytes -> len)
-            }) -> return
+    }
+    Result<socket.Datagram, QuicError>.Err(internalFailure())
+}
+
+# Before the only connection of an idle endpoint starts, removes what earlier
+# connections left behind, so that their ICMP errors are not mistaken for it.
+discardLeftovers endpoint: mut Endpoint -> Unit uses Network {
+    endpoint.listening or (endpoint.routes -> len) > 0
+        -> if { return }
+    0 => count!
+    count! < 1_024 -> while {
+        time.milliseconds(0) -> when {
+            Ok(now) => endpoint.socket -> poll(socket.PollMode.Read, Option<time.Duration>.Some(now)) -> when {
+                Ok(value) { value }
+                Err(_) { false }
+            }
+            Err(_) { false }
+        } => readable
+        readable -> unless { return }
+        endpoint.socket -> receiveFrom(65_535) -> when {
+            Ok(_) { endpoint -> discardPacket }
+            Err(error) {
+                unrelatedReceiveError(error) -> unless { return }
+            }
         }
-        Result<PacketRoute, QuicError>.Ok(PacketRoute {
-            destinationKey: connectionKey(datagram.bytes, 1)
-            kind: 4
-        })
+        count! + 1 => count!
     }
 }
 
@@ -490,18 +513,33 @@ routeLocalIndex endpoint: ref Endpoint, key: UInt64 -> Int {
     -1
 }
 
-routeOriginalIndex endpoint: ref Endpoint, key: UInt64 -> Int {
+connectionIdInUse endpoint: ref Endpoint, connectionId: [UInt8] -> Bool {
+    (connectionId -> len) == 8 -> if {
+        connectionKey(connectionId, 0) => key
+        routeLocalIndex(endpoint, key) >= 0 -> if { true -> return }
+    }
     0 => index!
     index! < (endpoint.routes -> len) -> while {
-        endpoint.routes[index!].originalKey == key -> if { index! -> return }
+        sameBytes(endpoint.routes[index!].original, connectionId)
+            -> if { true -> return }
         index! + 1 => index!
     }
-    -1
+    false
 }
 
-connectionIdInUse endpoint: ref Endpoint, connectionId: [UInt8] -> Bool {
-    connectionKey(connectionId, 0) => key
-    routeLocalIndex(endpoint, key) >= 0 or routeOriginalIndex(endpoint, key) >= 0
+# RFC 9000 requires a server to ignore a client Initial in a datagram below
+# 1,200 bytes or with a first destination ID below eight bytes.
+opensConnection endpoint: ref Endpoint, bytes: [UInt8] -> Bool {
+    endpoint.listening and packetKind(bytes) == 0
+        and (bytes -> len) >= 1_200
+        -> unless { false -> return }
+    packets.parseInitialHeader(bytes) -> when {
+        Ok(header) {
+            (header.destinationConnectionId -> len) >= 8
+                and not connectionIdInUse(endpoint, header.destinationConnectionId)
+        }
+        Err(_) { false }
+    }
 }
 
 uniqueConnectionId endpoint: ref Endpoint -> Result<[UInt8; 8], QuicError> uses Random {
@@ -516,9 +554,7 @@ uniqueConnectionId endpoint: ref Endpoint -> Result<[UInt8; 8], QuicError> uses 
     Result<[UInt8; 8], QuicError>.Err(internalFailure())
 }
 
-registerRoute endpoint: mut Endpoint, localConnectionId: [UInt8; 8], originalDestinationConnectionId: [UInt8; 8] -> Result<Unit, QuicError> {
-    connectionKey(localConnectionId, 0) => localKey
-    connectionKey(originalDestinationConnectionId, 0) => originalKey
+registerRoute endpoint: mut Endpoint, localConnectionId: [UInt8; 8], originalDestinationConnectionId: [UInt8] -> Result<Unit, QuicError> {
     endpoint -> connectionIdInUse(localConnectionId) => localCollision
     endpoint -> connectionIdInUse(originalDestinationConnectionId) => originalCollision
     localCollision or originalCollision
@@ -530,8 +566,8 @@ registerRoute endpoint: mut Endpoint, localConnectionId: [UInt8; 8], originalDes
         }) -> return
     }
     endpoint.routes -> push(Route {
-        localKey: localKey
-        originalKey: originalKey
+        localKey: connectionKey(localConnectionId, 0)
+        original: copyBytes(originalDestinationConnectionId)
     })
     Result<Unit, QuicError>.Ok
 }
@@ -552,28 +588,65 @@ unregisterRoute endpoint: mut Endpoint, localConnectionId: [UInt8] -> Unit {
         }
 }
 
-enqueuePacket endpoint: mut Endpoint, packet: move socket.Datagram -> Result<Unit, QuicError> {
-    UIntSize(endpoint.pendingPackets -> len) < endpoint.maxPendingPackets
-        -> unless {
-            Result<Unit, QuicError>.Err(QuicError {
-                kind: errors.Kind.QueueLimitExceeded
-                code: UInt64(endpoint.maxPendingPackets)
-            }) -> return
-        }
-    endpoint.pendingPackets -> push(packet)
-    Result<Unit, QuicError>.Ok
+discardPacket endpoint: mut Endpoint -> Unit {
+    endpoint.droppedPackets < 18_446_744_073_709_551_615
+        -> if { endpoint.droppedPackets + 1 => endpoint.droppedPackets }
 }
 
-handleUnmatchedPacket endpoint: mut Endpoint, packet: move socket.Datagram, keep: Bool -> Result<Unit, QuicError> {
-    keep -> if {
-        endpoint -> enqueuePacket(packet) => queued
-        queued -> return
+# One peer may not consume another peer's share of the queue. Unopened Initials
+# together and each live connection may hold half of it. A datagram above its share is dropped as the network could have dropped it; the caller
+# that happened to read the socket is not at fault and sees no error.
+enqueuePacket endpoint: mut Endpoint, routed: move RoutedDatagram -> Unit {
+    routed.initial => isInitial
+    routed.datagram => datagram
+    localDestinationKey(datagram.bytes) -> when {
+        Some(key) { key }
+        None { UInt64(0) }
+    } => key
+    UIntSize(0) => sameOwner!
+    0 => index!
+    index! < (endpoint.pendingPackets -> len) -> while {
+        localDestinationKey(endpoint.pendingPackets[index!].bytes) -> when {
+            Some(pendingKey) { routeLocalIndex(endpoint, pendingKey) >= 0 and pendingKey == key }
+            None { false }
+        } => sameConnection
+        opensConnection(endpoint, endpoint.pendingPackets[index!].bytes) => pendingInitial
+        (isInitial and pendingInitial) or (not isInitial and sameConnection)
+            -> if { sameOwner! + 1 => sameOwner! }
+        index! + 1 => index!
     }
-    Result<Unit, QuicError>.Ok
+    endpoint.maxPendingPackets / 2 => share!
+    share! == 0 -> if { 1 => share! }
+    endpoint.pendingPackets -> push(datagram)
+    sameOwner! < share!
+        and UIntSize(endpoint.pendingPackets -> len) <= endpoint.maxPendingPackets
+        -> unless {
+            endpoint.pendingPackets -> take((endpoint.pendingPackets -> len) - 1) => overflow
+            endpoint -> discardPacket
+        }
+}
+
+# Returns the next datagram that belongs to a live connection or may open one.
+# Everything else is dropped here, before any connection state is involved.
+receiveRouted endpoint: mut Endpoint -> Result<RoutedDatagram, QuicError> uses Network {
+    true -> while {
+        receivePacket(endpoint)? => datagram
+        localDestinationKey(datagram.bytes) -> when {
+            Some(key) { routeLocalIndex(endpoint, key) >= 0 }
+            None { false }
+        } => local
+        local -> if {
+            Result<RoutedDatagram, QuicError>.Ok(RoutedDatagram { datagram: datagram, initial: false }) -> return
+        }
+        opensConnection(endpoint, datagram.bytes) -> if {
+            Result<RoutedDatagram, QuicError>.Ok(RoutedDatagram { datagram: datagram, initial: true }) -> return
+        }
+        endpoint -> discardPacket
+    }
+    Result<RoutedDatagram, QuicError>.Err(internalFailure())
 }
 
 receiveForConnection endpoint: mut Endpoint, connectionId: [UInt8] -> Result<socket.Datagram, QuicError> uses Network {
-    connectionKey(connectionId, 0) => expectedKey
     0 => pendingIndex!
     pendingIndex! < (endpoint.pendingPackets -> len)
         -> while {
@@ -585,15 +658,12 @@ receiveForConnection endpoint: mut Endpoint, connectionId: [UInt8] -> Result<soc
             pendingIndex! + 1 => pendingIndex!
         }
     true -> while {
-        receivePacket(endpoint.socket)? => datagram
-        packetRoute(datagram)? => route
-        route.destinationKey == expectedKey
+        receiveRouted(endpoint)? => routed
+        pendingMatches(routed.datagram, connectionId)
             -> if {
-                Result<socket.Datagram, QuicError>.Ok(datagram) -> return
+                Result<socket.Datagram, QuicError>.Ok(routed.datagram) -> return
             }
-        endpoint -> routeLocalIndex(route.destinationKey) => localRouteIndex
-        localRouteIndex >= 0 or (route.kind == 0 and endpoint.listening) => shouldQueue
-        endpoint -> handleUnmatchedPacket(datagram, shouldQueue)?
+        endpoint -> enqueuePacket(routed)
     }
     Result<socket.Datagram, QuicError>.Err(internalFailure())
 }
@@ -602,41 +672,40 @@ receiveForListener endpoint: mut Endpoint -> Result<socket.Datagram, QuicError> 
     0 => pendingIndex!
     pendingIndex! < (endpoint.pendingPackets -> len)
         -> while {
-            packetRoute(endpoint.pendingPackets[pendingIndex!])? => route
-            route.kind == 0
+            opensConnection(endpoint, endpoint.pendingPackets[pendingIndex!].bytes)
                 -> if {
-                    pendingLocalRouteIndex(endpoint, route) => localRouteIndex
-                    localRouteIndex >= 0 -> if {
-                        pendingIndex! + 1 => pendingIndex!
-                    } else {
-                        pendingOriginalRouteIndex(endpoint, route) => originalRouteIndex
-                        originalRouteIndex >= 0 -> if {
-                            endpoint.pendingPackets -> take(pendingIndex!) => duplicateInitial
-                        } else {
-                            endpoint.pendingPackets -> take(pendingIndex!) => selected
-                            Result<socket.Datagram, QuicError>.Ok(selected) -> return
-                        }
-                    }
-                } else {
-                    pendingIndex! + 1 => pendingIndex!
+                    endpoint.pendingPackets -> take(pendingIndex!) => selected
+                    Result<socket.Datagram, QuicError>.Ok(selected) -> return
                 }
+            pendingIndex! + 1 => pendingIndex!
         }
     true -> while {
-        receivePacket(endpoint.socket)? => datagram
-        packetRoute(datagram)? => route
-        endpoint -> routeLocalIndex(route.destinationKey) => localRouteIndex
-        localRouteIndex >= 0 => shouldQueue
-        localRouteIndex >= 0 -> unless {
-            endpoint -> routeOriginalIndex(route.destinationKey) => originalRouteIndex
-            originalRouteIndex >= 0 -> unless {
-                route.kind == 0 -> if {
-                    Result<socket.Datagram, QuicError>.Ok(datagram) -> return
-                }
-            }
+        receiveRouted(endpoint)? => routed
+        routed.initial -> if {
+            Result<socket.Datagram, QuicError>.Ok(routed.datagram) -> return
         }
-        endpoint -> handleUnmatchedPacket(datagram, shouldQueue)?
+        endpoint -> enqueuePacket(routed)
     }
     Result<socket.Datagram, QuicError>.Err(internalFailure())
+}
+
+# Drops queued datagrams that no reader can take: Initials after the listener
+# closed, and repeated Initials of a connection that now exists.
+dropUnreadable endpoint: mut Endpoint -> Unit {
+    0 => index!
+    index! < (endpoint.pendingPackets -> len) -> while {
+        localDestinationKey(endpoint.pendingPackets[index!].bytes) -> when {
+            Some(key) { routeLocalIndex(endpoint, key) >= 0 }
+            None { false }
+        } => local
+        local or opensConnection(endpoint, endpoint.pendingPackets[index!].bytes)
+            -> if {
+                index! + 1 => index!
+            } else {
+                endpoint.pendingPackets -> take(index!) => unreadable
+                endpoint -> discardPacket
+            }
+    }
 }
 
 public ipv4 address: Text, port: UInt16 -> Result<net.Endpoint, QuicError> {
@@ -697,6 +766,7 @@ bindEndpoint local: net.Endpoint -> Result<Endpoint, QuicError> uses Network {
                         routes: [Route; ~]
                         pendingPackets: [socket.Datagram; ~]
                         maxPendingPackets: 256
+                        droppedPackets: 0
                     }) -> return
                 }
                 Err(portError) { Result<Endpoint, QuicError>.Err(socketFailure(portError)) -> return }
@@ -1139,6 +1209,7 @@ connectVersionImpl endpoint: mut Endpoint, peer: net.Endpoint, peerCertificate: 
     clientTransportParameters(version, sourceConnectionId, checkedOptions)? => parameters
     encodeClientHello(helloRandom, publicKey, parameters)? => clientHello
     encodeClientInitial(version, destinationConnectionId, sourceConnectionId, clientHello)? => packet
+    endpoint -> discardLeftovers
     sendPacket(endpoint.socket, peer, packet)?
     keys.deriveInitial(version, destinationConnectionId) => initialKeys
     endpoint -> registerRoute(sourceConnectionId, destinationConnectionId)?
@@ -1148,9 +1219,9 @@ connectVersionImpl endpoint: mut Endpoint, peer: net.Endpoint, peerCertificate: 
         peer: peer
         localIsServer: false
         version: version
-        originalDestinationConnectionId: copy8(destinationConnectionId)
+        originalDestinationConnectionId: copyBytes(destinationConnectionId)
         localConnectionId: sourceConnectionId
-        remoteConnectionId: destinationConnectionId
+        remoteConnectionId: copyBytes(destinationConnectionId)
         sendKeys: application.create(version, initialKeys.clientSecret)
         receiveKeys: application.create(version, initialKeys.serverSecret)
         nextSendPacketNumber: 0
@@ -1194,18 +1265,17 @@ connectImpl endpoint: mut Endpoint, peer: net.Endpoint, peerCertificate: move [U
     connectVersionImpl(endpoint, peer, peerCertificate, keys.version1(), options)
 }
 
-acceptImpl listener: mut Listener, endpoint: mut Endpoint -> Result<Connection, QuicError> uses Network, Random {
-    validatedConnectionOptions(listener.connectionOptions)? => checkedOptions
-    listener.active and endpoint.listening
-        -> unless {
-            Result<Connection, QuicError>.Err(QuicError {
-                kind: errors.Kind.InvalidArgument
-                code: errors.streamStateError()
-            }) -> return
-        }
-    receiveForListener(endpoint)? => received
+# A client Initial whose ClientHello and transport parameters can be served.
+struct ReceivedClientInitial {
+    peer: net.Endpoint
+    accepted: initial.AcceptedClientInitial
+    hello: hello.ClientHello
+    transport: PeerTransport
+    streams: streamState.StreamRegistry
+}
+
+readClientInitial received: socket.Datagram, options: ConnectionOptions -> Result<ReceivedClientInitial, QuicError> {
     acceptClientInitial(received.bytes)? => accepted
-    received.source => peer
     decodeClientHello(accepted.clientHello)? => decodedClient
     validateTransportParameters(
     decodedClient.transportParameters,
@@ -1217,14 +1287,72 @@ acceptImpl listener: mut Listener, endpoint: mut Endpoint -> Result<Connection, 
     true,
     peerTransport.initialMaxStreamsBidi,
     peerTransport.initialMaxStreamsUni,
-    checkedOptions)? => streams
+    options)? => streams
+    Result<ReceivedClientInitial, QuicError>.Ok(ReceivedClientInitial {
+        peer: copyNetEndpoint(received.source)
+        accepted: accepted
+        hello: decodedClient
+        transport: peerTransport
+        streams: streams
+    })
+}
+
+# Initial keys follow from the packet itself, so opening one proves nothing
+# about its sender. Whatever is wrong with it concerns that sender alone: the
+# packet is dropped and the listener keeps waiting for other clients.
+receiveClientInitial endpoint: mut Endpoint, options: ConnectionOptions -> Result<ReceivedClientInitial, QuicError> uses Network {
+    true -> while {
+        receiveForListener(endpoint)? => received
+        readClientInitial(received, options) -> when {
+            Ok(client) { Result<ReceivedClientInitial, QuicError>.Ok(client) -> return }
+            Err(_) { endpoint -> discardPacket }
+        }
+    }
+    Result<ReceivedClientInitial, QuicError>.Err(internalFailure())
+}
+
+acceptImpl listener: mut Listener, endpoint: mut Endpoint -> Result<Connection, QuicError> uses Network, Random {
+    validatedConnectionOptions(listener.connectionOptions)? => checkedOptions
+    listener.active and endpoint.listening
+        -> unless {
+            Result<Connection, QuicError>.Err(QuicError {
+                kind: errors.Kind.InvalidArgument
+                code: errors.streamStateError()
+            }) -> return
+        }
+    true -> while {
+        receiveClientInitial(endpoint, checkedOptions)? => received
+        openAccepted(listener, endpoint, received, checkedOptions)? -> when {
+            Some(connection) { Result<Connection, QuicError>.Ok(connection) -> return }
+            None { endpoint -> discardPacket }
+        }
+    }
+    Result<Connection, QuicError>.Err(internalFailure())
+}
+
+succeeded outcome: Result<Unit, QuicError> -> Bool => outcome -> when {
+    Ok(_) { true }
+    Err(_) { false }
+}
+
+# Answers one client. None means that the reply could not be sent to the
+# address the Initial claimed.
+openAccepted listener: ref Listener, endpoint: mut Endpoint, received: move ReceivedClientInitial, checkedOptions: ConnectionOptions -> Result<Option<Connection>, QuicError> uses Network, Random {
+    received.accepted => accepted
+    received.peer => peer
+    received.hello => decodedClient
+    received.transport => peerTransport
+    received.streams => streams
     endpoint -> uniqueConnectionId()? => serverConnectionId
     random32()? => serverRandom
     random32()? => serverPrivateKey
     serverPrivateKey -> x25519.publicKey => serverPublicKey
     encodeServerHello(serverRandom, serverPublicKey, decodedClient.legacySessionId)? => serverHello
     encodeServerInitial(accepted, serverConnectionId, serverHello)? => initialPacket
-    sendPacket(endpoint.socket, peer, initialPacket)?
+    succeeded(sendPacket(endpoint.socket, peer, initialPacket))
+        -> unless {
+            Result<Option<Connection>, QuicError>.Ok(Option<Connection>.None) -> return
+        }
 
     serverPrivateKey -> x25519.scalarMultiply(decodedClient.keyShare) => sharedSecret
     createServerState(accepted.clientHello)? => handshakeState!
@@ -1261,18 +1389,22 @@ acceptImpl listener: mut Listener, endpoint: mut Endpoint -> Result<Connection, 
     serverConnectionId,
     serverFlight!,
     handshakeSecrets.serverTrafficSecret)? => handshakePacket
-    sendPacket(endpoint.socket, peer, handshakePacket)?
+    succeeded(sendPacket(endpoint.socket, peer, handshakePacket))
+        -> unless {
+            Result<Option<Connection>, QuicError>.Ok(Option<Connection>.None) -> return
+        }
     handshakeState!.transcript.bytes -> copyBytes => handshakeTranscript
-    endpoint -> registerRoute(serverConnectionId, copy8(accepted.originalDestinationConnectionId))?
-    Result<Connection, QuicError>.Ok(Connection {
+    endpoint -> registerRoute(serverConnectionId, accepted.originalDestinationConnectionId)?
+    endpoint -> dropUnreadable
+    Result<Option<Connection>, QuicError>.Ok(Option<Connection>.Some(Connection {
         peerCertificate: []
         local: copyNetEndpoint(endpoint.local)
         peer: peer
         localIsServer: true
         version: accepted.version
-        originalDestinationConnectionId: copy8(accepted.originalDestinationConnectionId)
+        originalDestinationConnectionId: copyBytes(accepted.originalDestinationConnectionId)
         localConnectionId: serverConnectionId
-        remoteConnectionId: copy8(accepted.clientSourceConnectionId)
+        remoteConnectionId: copyBytes(accepted.clientSourceConnectionId)
         sendKeys: application.create(accepted.version, applicationSecrets.serverTrafficSecret)
         receiveKeys: application.create(accepted.version, applicationSecrets.clientTrafficSecret)
         nextSendPacketNumber: 0
@@ -1309,7 +1441,7 @@ acceptImpl listener: mut Listener, endpoint: mut Endpoint -> Result<Connection, 
         peerAckDelayExponent: peerTransport.ackDelayExponent
         peerMaxAckDelay: peerTransport.maxAckDelay
         peerMaxDatagramFrameSize: peerTransport.maxDatagramFrameSize
-    })
+    }))
 }
 
 copyBytes bytes: [UInt8] -> [UInt8; ~] {
@@ -1332,57 +1464,94 @@ copyRangeBytes bytes: [UInt8], start: UIntSize -> [UInt8; ~] {
     copied!
 }
 
-handshakeCandidate bytes: [UInt8] -> Result<Bool, QuicError> {
-    bytes -> packets.longHeaderKind -> when {
-        Err(error) { Result<Bool, QuicError>.Err(protocolFailure(error)) }
-        Ok(kind) {
-            Result<Bool, QuicError>.Ok(kind == 0 or kind == 2)
+# Returns the byte after a long-header packet, or zero when it is malformed.
+longPacketEnd bytes: [UInt8], kind: UInt8 -> UIntSize {
+    kind == 0 -> if {
+        packets.parseInitialHeader(bytes) -> when {
+            Ok(header) { header.packetEnd -> return }
+            Err(_) { 0 -> return }
         }
+    }
+    packets.parseHandshakeHeader(bytes) -> when {
+        Ok(header) { header.packetEnd }
+        Err(_) { 0 }
     }
 }
 
-handshakePacket endpoint: mut Endpoint, connectionId: [UInt8] -> Result<[UInt8; ~], QuicError> uses Network {
-    [UInt8; ~] => selected!
-    false => found!
-    not found! -> while {
+# Finds the first packet of `wanted` kind in a coalesced datagram and returns it
+# with everything after it. A datagram holds at most one packet per protection
+# level, so four steps bound the work an unauthenticated sender can cause.
+coalescedPacket bytes: [UInt8], wanted: UInt8, steps: Int -> Option<[UInt8; ~]> {
+    packetKind(bytes) => kind
+    kind == wanted -> if { Option<[UInt8; ~]>.Some(copyBytes(bytes)) -> return }
+    longPacketEnd(bytes, kind) => end
+    end > 0 and steps > 1 -> unless { Option<[UInt8; ~]>.None -> return }
+    copyRangeBytes(bytes, end) => rest
+    coalescedPacket(rest, wanted, steps - 1)
+}
+
+receiveCoalesced endpoint: mut Endpoint, connectionId: [UInt8], wanted: UInt8 -> Result<[UInt8; ~], QuicError> uses Network {
+    true -> while {
         receiveForConnection(endpoint, connectionId)? => received
-        received.bytes -> packets.longHeaderKind -> when {
-            Ok(kind) {
-                kind -> when {
-                    == 2 {
-                        selected! -> appendBytes(received.bytes)
-                        true => found!
-                    }
-                    == 0 {
-                        packets.parseInitialHeader(received.bytes) -> when {
-                            Ok(header) {
-                                header.packetEnd < UIntSize(received.bytes -> len)
-                                    -> if {
-                                        copyRangeBytes(received.bytes, header.packetEnd) => remaining
-                                        remaining -> handshakeCandidate? => appended
-                                        appended -> if {
-                                            selected! -> appendBytes(remaining)
-                                            true => found!
-                                        }
-                                    }
-                            }
-                            Err(value) { Result<[UInt8; ~], QuicError>.Err(protocolFailure(value)) -> return }
-                        }
-                    }
-                    else { continue }
-                }
-            }
-            Err(value) { Result<[UInt8; ~], QuicError>.Err(protocolFailure(value)) -> return }
+        coalescedPacket(received.bytes, wanted, 4) -> when {
+            Some(packet) { Result<[UInt8; ~], QuicError>.Ok(packet) -> return }
+            None { endpoint -> discardPacket }
         }
     }
-    Result<[UInt8; ~], QuicError>.Ok(selected!)
+    Result<[UInt8; ~], QuicError>.Err(internalFailure())
+}
+
+# Anyone who saw this connection's first packet can seal a server Initial, so an
+# unusable one is dropped while the real reply may still arrive. Only a close is
+# reported, because a server that refuses the connection sends nothing else.
+receiveServerInitial endpoint: mut Endpoint, connection: ref Connection -> Result<initial.OpenedServerInitial, QuicError> uses Network {
+    true -> while {
+        receiveCoalesced(endpoint, connection.localConnectionId, 0)? => received
+        openServerInitial(connection, received) -> when {
+            Ok(opened) { Result<initial.OpenedServerInitial, QuicError>.Ok(opened) -> return }
+            Err(error) {
+                error.kind -> when {
+                    ConnectionClosed { Result<initial.OpenedServerInitial, QuicError>.Err(error) -> return }
+                    else {}
+                }
+                endpoint -> discardPacket
+            }
+        }
+    }
+    Result<initial.OpenedServerInitial, QuicError>.Err(internalFailure())
+}
+
+struct ReceivedHandshake {
+    opened: handshakeEngine.Opened
+    rest: [UInt8; ~]
+}
+
+receiveHandshake endpoint: mut Endpoint, connection: ref Connection, secret: [UInt8; 32] -> Result<ReceivedHandshake, QuicError> uses Network {
+    true -> while {
+        receiveCoalesced(endpoint, connection.localConnectionId, 2)? => received
+        openHandshakePacket(connection, received, secret) -> when {
+            Ok(opened) {
+                copyRangeBytes(received, opened.nextOffset) => rest
+                Result<ReceivedHandshake, QuicError>.Ok(ReceivedHandshake {
+                    opened: opened
+                    rest: rest
+                }) -> return
+            }
+            Err(error) {
+                unauthenticated(error) -> unless {
+                    Result<ReceivedHandshake, QuicError>.Err(error) -> return
+                }
+                endpoint -> discardPacket
+            }
+        }
+    }
+    Result<ReceivedHandshake, QuicError>.Err(internalFailure())
 }
 
 completeClient endpoint: mut Endpoint, connection: mut Connection -> Result<Unit, QuicError> uses Network {
     connection.clientPending -> unless { Result<Unit, QuicError>.Ok -> return }
-    receiveForConnection(endpoint, connection.localConnectionId)? => receivedInitial
-    openServerInitial(connection, receivedInitial.bytes)? => openedInitial
-    copy8(openedInitial.serverSourceConnectionId) => connection.remoteConnectionId
+    receiveServerInitial(endpoint, connection)? => openedInitial
+    copyBytes(openedInitial.serverSourceConnectionId) => connection.remoteConnectionId
     decodeServerHello(openedInitial.serverHello)? => decodedServer
     (decodedServer.legacySessionId -> len) == 0 -> unless {
         Result<Unit, QuicError>.Err(QuicError {
@@ -1396,11 +1565,8 @@ completeClient endpoint: mut Endpoint, connection: mut Connection -> Result<Unit
     handshakeState! -> transcriptHash => helloTranscriptHash
     sharedSecret -> tls13.deriveHandshakeFromHash(helloTranscriptHash) => handshakeSecrets
 
-    receiveForConnection(endpoint, connection.localConnectionId)? => receivedHandshake
-    openHandshakePacket(
-    connection,
-    receivedHandshake.bytes,
-    handshakeSecrets.serverTrafficSecret)? => openedHandshake
+    receiveHandshake(endpoint, connection, handshakeSecrets.serverTrafficSecret)? => receivedHandshake
+    receivedHandshake.opened => openedHandshake
     handshakeMessage(openedHandshake.handshakeBytes, 0)? => encryptedExtensions
     decodeEncryptedExtensionsMessage(encryptedExtensions.bytes)? => decodedExtensions
     validateTransportParameters(
@@ -1462,16 +1628,9 @@ completeClient endpoint: mut Endpoint, connection: mut Connection -> Result<Unit
 
 completeServer endpoint: mut Endpoint, connection: mut Connection -> Result<Unit, QuicError> uses Network {
     connection.awaitClientFinished -> unless { Result<Unit, QuicError>.Ok -> return }
-    handshakePacket(endpoint, connection.localConnectionId)? => received
-    openHandshakePacket(
-    connection,
-    received,
-    connection.handshakeReceiveSecret)? => opened
-    opened.nextOffset < UIntSize(received -> len)
-        -> if {
-            copyRangeBytes(received, opened.nextOffset) => pending
-            connection.pendingApplicationPacket -> appendBytes(pending)
-        }
+    receiveHandshake(endpoint, connection, connection.handshakeReceiveSecret)? => received
+    connection.pendingApplicationPacket -> appendBytes(received.rest)
+    received.opened => opened
     handshakeMessage(opened.handshakeBytes, 0)? => finished
     finished.nextOffset == UIntSize(opened.handshakeBytes -> len)
         -> unless {
@@ -1864,9 +2023,14 @@ applyPendingMaxStreamData connection: mut Connection, streamId: UInt64, state: m
 }
 
 pumpApplicationPacket endpoint: mut Endpoint, connection: mut Connection -> Result<Unit, QuicError> uses Network, Clock {
-    receiveApplicationPacket(endpoint, connection)? => received
-    openPacketMany(connection, received)? => opened!
-    opened!.packetNumber + 1 => connection.nextReceivePacketNumber
+    # A side that never accepted a stream still has the peer's handshake packets
+    # ahead of its first application packet.
+    completeClient(endpoint, connection)?
+    completeServer(endpoint, connection)?
+    receiveAuthenticatedPacket(endpoint, connection)? => opened!
+    # A reordered packet must not lower the number that later ones restore from.
+    opened!.packetNumber >= connection.nextReceivePacketNumber
+        -> if { opened!.packetNumber + 1 => connection.nextReceivePacketNumber }
     (opened!.frames -> len) > 0 -> while {
         opened!.frames -> take(0) -> when {
             Stream(value) {
@@ -1927,10 +2091,28 @@ receiveApplicationPacket endpoint: mut Endpoint, connection: mut Connection -> R
                     connection.pendingApplicationPacket -> take(0) => value
                     pending! -> push(value)
                 }
-            Result<[UInt8; ~], QuicError>.Ok(pending!) -> return
+            coalescedPacket(pending!, 4, 4) -> when {
+                Some(packet) { Result<[UInt8; ~], QuicError>.Ok(packet) -> return }
+                None {}
+            }
         }
-    receiveForConnection(endpoint, connection.localConnectionId)? => received
-    Result<[UInt8; ~], QuicError>.Ok(copyBytes(received.bytes))
+    receiveCoalesced(endpoint, connection.localConnectionId, 4)
+}
+
+receiveAuthenticatedPacket endpoint: mut Endpoint, connection: mut Connection -> Result<application.OpenedMany, QuicError> uses Network {
+    true -> while {
+        receiveApplicationPacket(endpoint, connection)? => received
+        openPacketMany(connection, received) -> when {
+            Ok(opened) { Result<application.OpenedMany, QuicError>.Ok(opened) -> return }
+            Err(error) {
+                unauthenticated(error) -> unless {
+                    Result<application.OpenedMany, QuicError>.Err(error) -> return
+                }
+                endpoint -> discardPacket
+            }
+        }
+    }
+    Result<application.OpenedMany, QuicError>.Err(internalFailure())
 }
 
 streamDirectionError kind: errors.Kind, code: UInt64 -> QuicError => QuicError {
@@ -2202,6 +2384,7 @@ impl Listener {
     # from it remain owned independently by Endpoint and Connection values.
     public close: move self, endpoint: mut Endpoint -> Unit {
         false => endpoint.listening
+        endpoint -> dropUnreadable
     }
 }
 

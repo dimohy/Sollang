@@ -44,6 +44,7 @@ public struct HandshakeHeader {
 
 public struct OpenedOneRtt {
     public keyPhase: Bool
+    public reservedBits: UInt8
     public packetNumber: UInt64
     public plaintext: [UInt8; ~]
 }
@@ -516,10 +517,9 @@ openOneRttPrepared protector: ref Protector, packet: [UInt8], destinationConnect
     }
     protector.header -> mask(sample!) => mask
     UInt8(UInt32(packet[0]) -> bits.xor(UInt32(mask[0]) -> bits.and(31))) => firstByte
-    (UInt32(firstByte) -> bits.and(192)) == 64
-        and (UInt32(firstByte) -> bits.and(24)) == 0 -> unless {
-            Result<OpenedOneRtt, errors.Error>.Err(error(errors.Kind.ProtocolViolation, UInt64(firstByte))) -> return
-        }
+    (UInt32(firstByte) -> bits.and(192)) == 64 -> unless {
+        Result<OpenedOneRtt, errors.Error>.Err(error(errors.Kind.ProtocolViolation, UInt64(firstByte))) -> return
+    }
     UIntSize(firstByte % 4 + 1) => packetNumberLength
     UIntSize(packet -> len) - packetNumberOffset >= packetNumberLength + 16
         -> unless {
@@ -562,6 +562,7 @@ openOneRttPrepared protector: ref Protector, packet: [UInt8], destinationConnect
         Plaintext(plaintext) {
             Result<OpenedOneRtt, errors.Error>.Ok(OpenedOneRtt {
                 keyPhase: (UInt32(firstByte) -> bits.and(4)) == 4
+                reservedBits: UInt8(UInt32(firstByte) -> bits.and(24))
                 packetNumber: restoredPacketNumber
                 plaintext: plaintext
             })
