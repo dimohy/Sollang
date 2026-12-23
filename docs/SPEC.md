@@ -2823,11 +2823,36 @@ mutation. A rejected frame therefore leaves all prior queued streams intact.
 
 Connection and stream operations receive `mut Endpoint` explicitly so the hot
 path uses direct static calls without an implicit parent object, wrapper
-allocation, or hidden copy. Routing uses fixed eight-byte connection IDs folded
-into scalar keys, queues a datagram addressed to another live Connection, and
-fails explicitly when the bounded queue is full. A long header is rejected
-before reading its CID unless at least fourteen bytes are available; a short
-header requires at least nine. Protocol state, TLS 1.3, packet protection, loss
+allocation, or hidden copy. An Endpoint issues eight-byte connection IDs and
+routes by them as scalar keys. A peer may use any source connection ID from zero
+to twenty bytes, so `Connection.remoteConnectionId` and
+`Connection.originalDestinationConnectionId` are owned byte arrays. A client's
+first destination ID is compared in full.
+
+The network cannot make an unrelated call fail. An Endpoint drops a datagram
+that is malformed, truncated, or addressed to no live Connection, an Initial in
+a datagram below 1,200 bytes, and an Initial whose destination ID is below eight
+bytes. A Connection drops a packet that fails authentication, in every
+encryption level, and keeps its keys and packet numbers unchanged. Initial keys
+follow from public packet fields, so opening an Initial does not identify its
+sender: `accept` drops a client Initial with unusable contents or an unreachable
+reply address and keeps waiting, and a connecting client drops a server Initial
+that holds neither a usable ServerHello nor CONNECTION_CLOSE. PADDING, PING and
+ACK may surround either. A failure inside an
+authenticated Handshake or 1-RTT packet still ends the operation with its typed
+error. A socket error that reports an ICMP response to an earlier send is
+ignored, except on an Endpoint that does not listen and has exactly one live
+Connection, where only that peer can have caused it. Whether the platform
+reports an unreachable peer at all depends on the platform. `connect` on an idle
+Endpoint first discards what earlier Connections left in the socket. Datagrams for other
+Connections wait in a queue of `maxPendingPackets`; one live Connection may hold
+half of it and all unopened Initials together the same amount, and a datagram
+above its share is dropped. `Endpoint.droppedPackets` counts all of these for
+diagnosis. Closing the Listener drops its queued Initials. Waiting for
+application data first completes a pending handshake, so a server may open a
+stream before it accepts one.
+
+Protocol state, TLS 1.3, packet protection, loss
 recovery, flow control, streams, and datagrams are pure reachable Sollang
 standard-library modules. The completed native path does not require a Rust
 crate, `sollang_quic.dll`, or `libsollang_quic.so`; the obsolete adapter and its

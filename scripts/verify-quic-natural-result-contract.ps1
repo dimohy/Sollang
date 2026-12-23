@@ -47,19 +47,18 @@ function Assert-NegotiationContract([string]$Source, [string]$Fixture) {
 }
 
 function Assert-HandshakeCandidateContract([string]$Source) {
-    $body = Get-SlgFunctionBody $Source 'handshakeCandidate bytes: [UInt8] -> Result<Bool, QuicError>'
+    $body = Get-SlgFunctionBody $Source 'coalescedPacket bytes: [UInt8], wanted: UInt8, steps: Int -> Option<[UInt8; ~]>'
     foreach ($expected in @(
-        'bytes -> packets.longHeaderKind -> when',
-        'Err(error) { Result<Bool, QuicError>.Err(protocolFailure(error)) }',
-        'Result<Bool, QuicError>.Ok(kind == 0 or kind == 2)'
-    )) { Assert-Contains $body $expected 'coalesced handshake candidate function body' }
-    $caller = Get-SlgFunctionBody $Source 'handshakePacket endpoint: mut Endpoint, connectionId: [UInt8] -> Result<[UInt8; ~], QuicError> uses Network'
+        'kind == wanted -> if { Option<[UInt8; ~]>.Some(copyBytes(bytes)) -> return }',
+        'end > 0 and steps > 1 -> unless { Option<[UInt8; ~]>.None -> return }',
+        'coalescedPacket(rest, wanted, steps - 1)'
+    )) { Assert-Contains $body $expected 'coalesced packet function body' }
+    $caller = Get-SlgFunctionBody $Source 'receiveCoalesced endpoint: mut Endpoint, connectionId: [UInt8], wanted: UInt8 -> Result<[UInt8; ~], QuicError> uses Network'
     foreach ($expected in @(
-        'remaining -> handshakeCandidate? => appended',
-        'appended -> if',
-        'selected! -> appendBytes(remaining)'
+        'coalescedPacket(received.bytes, wanted, 4) -> when',
+        'None { endpoint -> discardPacket }'
     )) {
-        Assert-Contains $caller $expected 'coalesced handshake caller body'
+        Assert-Contains $caller $expected 'coalesced packet caller body'
     }
 }
 
@@ -135,9 +134,9 @@ $negotiationDecoy = $negotiation.Replace(
 Assert-Rejects { Assert-NegotiationContract $negotiationDecoy $negotiationFixture } 'validateClient body decoy'
 
 $handshakeDecoy = $quic.Replace(
-    'Result<Bool, QuicError>.Ok(kind == 0 or kind == 2)',
-    'Result<Bool, QuicError>.Ok(kind == 2)') + "`n# Result<Bool, QuicError>.Ok(kind == 0 or kind == 2)"
-Assert-Rejects { Assert-HandshakeCandidateContract $handshakeDecoy } 'handshakeCandidate body decoy'
+    'coalescedPacket(rest, wanted, steps - 1)',
+    'coalescedPacket(rest, wanted, steps)') + "`n# coalescedPacket(rest, wanted, steps - 1)"
+Assert-Rejects { Assert-HandshakeCandidateContract $handshakeDecoy } 'coalescedPacket body decoy'
 
 $reassemblyDecoy = $reassembly.Replace('Option<frames.Stream>.None', 'Option<frames.Stream>.Some(value!)') + "`n# Option<frames.Stream>.None"
 Assert-Rejects { Assert-ReassemblyContract $reassemblyDecoy $reassemblyFixture } 'takeContiguous body decoy'

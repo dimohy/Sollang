@@ -29,6 +29,28 @@ error kind: errors.Kind, code: UInt64 -> errors.Error {
     errors.Error { kind: kind, code: code }
 }
 
+# Marks a failure that precedes authentication. The packet proves nothing about
+# the peer, so a connection drops it instead of closing.
+openAuthenticated keys: ref traffic_keys.Keys, datagram: [UInt8], destinationConnectionId: [UInt8], expectedPacketNumber: UInt64 -> Result<packet.OpenedOneRtt, errors.Error> {
+    keys.protector -> openOneRtt(datagram, destinationConnectionId, expectedPacketNumber) -> when {
+        Ok(opened) {
+            # RFC 9000 permits judging the reserved bits only after authentication.
+            opened.reservedBits == 0 -> unless {
+                Result<packet.OpenedOneRtt, errors.Error>.Err(error(errors.Kind.ProtocolViolation, UInt64(opened.reservedBits))) -> return
+            }
+            Result<packet.OpenedOneRtt, errors.Error>.Ok(opened)
+        }
+        Err(failure) { Result<packet.OpenedOneRtt, errors.Error>.Err(error(errors.Kind.Crypto, failure.code)) }
+    }
+}
+
+isUnauthenticated value: ref errors.Error -> Bool {
+    value.kind -> when {
+        Crypto { true }
+        else { false }
+    }
+}
+
 sameBool left: Bool, right: Bool -> Bool {
     (left and right) or (not left and not right)
 }
@@ -54,7 +76,7 @@ public create version: UInt32, secret: [UInt8; 32] -> KeyState {
 }
 
 openWithKeys keys: ref traffic_keys.Keys, datagram: [UInt8], destinationConnectionId: [UInt8], expectedPacketNumber: UInt64, expectedPhase: Bool -> Result<Opened, errors.Error> {
-    keys.protector -> openOneRtt(datagram, destinationConnectionId, expectedPacketNumber)? => opened
+    openAuthenticated(keys, datagram, destinationConnectionId, expectedPacketNumber)? => opened
     sameBool(opened.keyPhase, expectedPhase) -> unless {
         Result<Opened, errors.Error>.Err(error(errors.Kind.ProtocolViolation, UInt64(opened.packetNumber))) -> return
     }
@@ -71,7 +93,7 @@ openWithKeys keys: ref traffic_keys.Keys, datagram: [UInt8], destinationConnecti
 }
 
 openManyWithKeys keys: ref traffic_keys.Keys, datagram: [UInt8], destinationConnectionId: [UInt8], expectedPacketNumber: UInt64, expectedPhase: Bool -> Result<OpenedMany, errors.Error> {
-    keys.protector -> openOneRtt(datagram, destinationConnectionId, expectedPacketNumber)? => opened
+    openAuthenticated(keys, datagram, destinationConnectionId, expectedPacketNumber)? => opened
     sameBool(opened.keyPhase, expectedPhase) -> unless {
         Result<OpenedMany, errors.Error>.Err(error(errors.Kind.ProtocolViolation, opened.packetNumber)) -> return
     }
@@ -123,6 +145,9 @@ impl KeyState {
         self.phase) -> when {
             Ok(opened) { Result<Opened, errors.Error>.Ok(opened) }
             Err(currentError) {
+                isUnauthenticated(currentError) -> unless {
+                    Result<Opened, errors.Error>.Err(currentError) -> return
+                }
                 self.secret -> tls13.updateTrafficSecret => nextSecret
                 traffic_keys.derive(self.version, nextSecret) => nextKeys
                 not self.phase => nextPhase
@@ -138,7 +163,7 @@ impl KeyState {
                         nextPhase => self.phase
                         Result<Opened, errors.Error>.Ok(opened)
                     }
-                    Err(nextError) { Result<Opened, errors.Error>.Err(currentError) }
+                    Err(nextError) { Result<Opened, errors.Error>.Err(nextError) }
                 }
             }
         }
@@ -153,6 +178,9 @@ impl KeyState {
         self.phase) -> when {
             Ok(opened) { Result<OpenedMany, errors.Error>.Ok(opened) }
             Err(currentError) {
+                isUnauthenticated(currentError) -> unless {
+                    Result<OpenedMany, errors.Error>.Err(currentError) -> return
+                }
                 self.secret -> tls13.updateTrafficSecret => nextSecret
                 traffic_keys.derive(self.version, nextSecret) => nextKeys
                 not self.phase => nextPhase
@@ -168,7 +196,7 @@ impl KeyState {
                         nextPhase => self.phase
                         Result<OpenedMany, errors.Error>.Ok(opened)
                     }
-                    Err(nextError) { Result<OpenedMany, errors.Error>.Err(currentError) }
+                    Err(nextError) { Result<OpenedMany, errors.Error>.Err(nextError) }
                 }
             }
         }

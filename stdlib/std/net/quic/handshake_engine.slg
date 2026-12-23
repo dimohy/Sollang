@@ -18,6 +18,24 @@ error kind: errors.Kind, code: UInt64 -> errors.Error {
     errors.Error { kind: kind, code: code }
 }
 
+# Marks a failure that precedes authentication. The packet proves nothing about
+# the peer, so a connection drops it instead of closing.
+unopened value: errors.Error -> errors.Error => error(errors.Kind.Crypto, value.code)
+
+parseUnopenedHeader bytes: [UInt8] -> Result<packet.HandshakeHeader, errors.Error> {
+    packet.parseHandshakeHeader(bytes) -> when {
+        Ok(header) { Result<packet.HandshakeHeader, errors.Error>.Ok(header) }
+        Err(failure) { Result<packet.HandshakeHeader, errors.Error>.Err(unopened(failure)) }
+    }
+}
+
+openHandshakePacket protector: ref packet.Protector, bytes: [UInt8], expectedPacketNumber: UInt64 -> Result<packet.OpenedHandshake, errors.Error> {
+    protector -> openHandshake(bytes, expectedPacketNumber) -> when {
+        Ok(opened) { Result<packet.OpenedHandshake, errors.Error>.Ok(opened) }
+        Err(failure) { Result<packet.OpenedHandshake, errors.Error>.Err(unopened(failure)) }
+    }
+}
+
 copyBytes source: [UInt8] -> [UInt8; ~] {
     [UInt8; ~] => output!
     0 => index!
@@ -65,13 +83,13 @@ impl UInt32 {
 
 impl [UInt8] {
     public open: self, expectedDestinationConnectionId: [UInt8], expectedPacketNumber: UInt64, trafficSecret: [UInt8; 32] -> Result<Opened, errors.Error> {
-        packet.parseHandshakeHeader(self)? => header
+        parseUnopenedHeader(self)? => header
         sameBytes(header.destinationConnectionId, expectedDestinationConnectionId)
             -> unless {
-                Result<Opened, errors.Error>.Err(error(errors.Kind.ProtocolViolation, UInt64(header.destinationConnectionId -> len))) -> return
+                Result<Opened, errors.Error>.Err(error(errors.Kind.Crypto, UInt64(header.destinationConnectionId -> len))) -> return
             }
         traffic_keys.derive(header.version, trafficSecret) => keys
-        keys.protector -> openHandshake(self, expectedPacketNumber)? => opened
+        openHandshakePacket(keys.protector, self, expectedPacketNumber)? => opened
         frames.decodeAll(opened.plaintext)? => decoded!
         [UInt8; ~] => handshakeBytes!
         false => hasCrypto!
