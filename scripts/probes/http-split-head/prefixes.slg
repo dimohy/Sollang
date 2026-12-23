@@ -1,0 +1,85 @@
+import std.net.http as http
+import std.net.http.error as errors
+
+# A head can arrive in any number of pieces. Every proper prefix must ask for
+# more input, and only the complete head may be accepted.
+struct Counts {
+    waiting: Int
+    accepted: Int
+    refused: Int
+}
+
+prefix text: Text, length: Int -> [UInt8; ~] {
+    [UInt8; ~] => bytes!
+    0 => index!
+    index! < length -> while {
+        bytes! -> push(text -> byte(UIntSize(index!)))
+        index! + 1 => index!
+    }
+    bytes!
+}
+
+waits error: http.Error -> Bool => error.kind -> when {
+    UnexpectedEnd { true }
+    else { false }
+}
+
+requests parser: http.Parser, text: Text -> Counts {
+    Counts { waiting: 0, accepted: 0, refused: 0 } => counts!
+    0 => length!
+    length! <= Int(text -> len) -> while {
+        prefix(text, length!) => bytes
+        parser -> parseRequestBytes(bytes) -> when {
+            Ok(_) { counts!.accepted + 1 => counts!.accepted }
+            Err(error) => waits(error)
+                -> if { counts!.waiting + 1 => counts!.waiting } else { counts!.refused + 1 => counts!.refused }
+        }
+        length! + 1 => length!
+    }
+    counts!
+}
+
+responses parser: http.Parser, text: Text -> Counts {
+    Counts { waiting: 0, accepted: 0, refused: 0 } => counts!
+    0 => length!
+    length! <= Int(text -> len) -> while {
+        prefix(text, length!) => bytes
+        parser -> parseResponseBytes(bytes) -> when {
+            Ok(_) { counts!.accepted + 1 => counts!.accepted }
+            Err(error) => waits(error)
+                -> if { counts!.waiting + 1 => counts!.waiting } else { counts!.refused + 1 => counts!.refused }
+        }
+        length! + 1 => length!
+    }
+    counts!
+}
+
+kindOf outcome: Result<http.RequestHead, http.Error> -> Text => outcome -> when {
+    Ok(_) { "accepted" }
+    Err(error) => error.kind -> when {
+        BareCarriageReturn { "bare-carriage-return" }
+        HeadLimitExceeded { "head-limit" }
+        UnexpectedEnd { "unexpected-end" }
+        else { "other" }
+    }
+}
+
+main {
+    http.limits(128, 64, 8, 32, 64) -> when {
+        Ok(value) {
+            http.parser(value) -> when {
+                Ok(parser) {
+                    requests(parser, "GET /a HTTP/1.1\r\nHost: peer.test\r\nAccept: */*\r\n\r\n") => asked
+                    "request waiting=$(asked.waiting) accepted=$(asked.accepted) refused=$(asked.refused)" -> println
+                    responses(parser, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n") => answered
+                    "response waiting=$(answered.waiting) accepted=$(answered.accepted) refused=$(answered.refused)" -> println
+                    kindOf(parser -> parseRequest("GET / HTTP/1.1\rHost: a\r\n\r\n")) -> println
+                    kindOf(parser -> parseRequest("GET / HTTP/1.1\r\r\n")) -> println
+                    kindOf(parser -> parseRequest("GET / HTTP/1.1\r")) -> println
+                }
+                Err(_) { "parser" -> println }
+            }
+        }
+        Err(_) { "limits" -> println }
+    }
+}

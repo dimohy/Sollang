@@ -1,0 +1,512 @@
+namespace std.net.http.secure
+
+import std.crypto.x509 as x509
+import std.net as net
+import std.net.http as http
+import std.net.http.body as body
+import std.net.http.client as client
+import std.net.http.error as errors
+import std.net.http.request as request
+import std.net.http.secure as model
+import std.net.socket as socket
+import std.net.tls.hello as hello
+import std.net.tls.key_share as share
+import std.net.tls.stream as tls
+import std.time as time
+
+# HTTPS over TLS 1.3 for HTTP/1.1. A Pool offers exactly `http/1.1` in ALPN.
+# HTTP/2 and HTTP/3 are not spoken, and nothing falls back: a server that
+# selects another protocol, a failed handshake and an unverified identity are
+# errors, and no request byte is sent. DNS, redirects and content decoding stay
+# explicit steps of the caller.
+
+# What to do when the server completes TLS without selecting a protocol.
+public enum VersionPolicy {
+    RequireHttp11
+    AllowAbsentAlpn
+}
+
+public enum Error {
+    Http(http.Error)
+    Socket(socket.SocketError)
+    Tls(tls.Error)
+    ProtocolNotSelected
+    HostMismatch
+    InvalidOptions
+    RequestBodyLengthMismatch
+    InformationalResponseUnsupported
+    BodyNotComplete
+    UnexpectedResponseBytes
+    PeerClosed
+    Cancelled
+    TimedOut
+    Deadline(time.Error)
+}
+
+# Trust, version policy and limits belong to the Pool, so connections that were
+# opened under different policies are never exchanged.
+public struct PoolOptions {
+    public trust: x509.TrustStore
+    public version: VersionPolicy
+    public group: share.Group
+    public parser: http.Parser
+    public bodyPolicy: body.BodyPolicy
+    public maxHeadBytes: Int
+    public bodyBufferBytes: Int
+    public maxIdle: Int
+}
+
+struct Settings {
+    parser: http.Parser
+    bodyPolicy: body.BodyPolicy
+    maxHeadBytes: Int
+    bodyBufferBytes: Int
+}
+
+public struct Pool {
+    tls: tls.ClientOptions
+    version: VersionPolicy
+    settings: Settings
+    maxIdle: Int
+    idle: [Client; ~]
+}
+
+# An idle connection with the origin it was verified for.
+public struct Client {
+    channel: tls.Stream
+    endpoint: net.Endpoint
+    authority: [UInt8; ~]
+}
+
+public struct Exchange {
+    connection: Client
+    settings: Settings
+    semantics: request.ResponseSemantics
+    requestConnection: request.ConnectionMode
+}
+
+public struct Response {
+    exchange: Exchange
+    bytes: [UInt8; ~]
+    head: http.ResponseHead
+}
+
+public struct ResponseBody {
+    connection: Client
+    decoder: body.BodyDecoder
+    input: [UInt8; ~]
+    cursor: UIntSize
+    bufferBytes: Int
+    reusable: Bool
+    untilClose: Bool
+    ended: Bool
+}
+
+public enum ResponseOutcome {
+    Closed
+    Reusable(Client)
+}
+
+tlsFailure error: tls.Error -> Error => error -> when {
+    TimedOut { model.Error.TimedOut }
+    Cancelled { model.Error.Cancelled }
+    Deadline(cause) { model.Error.Deadline(cause) }
+    else { model.Error.Tls(error) }
+}
+
+tlsSuccess outcome: Result<Unit, tls.Error> -> Result<Unit, Error> => outcome -> when {
+    Err(error) { Result<Unit, Error>.Err(tlsFailure(error)) }
+    Ok(_) { Result<Unit, Error>.Ok }
+}
+
+httpFailure kind: errors.Kind, offset: Int -> Error {
+    model.Error.Http(http.Error { kind: kind, offset: UIntSize(offset) })
+}
+
+tlsControl control: client.IoControl -> tls.Control => tls.Control {
+    deadline: control.deadline
+    cancellation: control.cancellation
+}
+
+remaining control: client.IoControl -> Result<time.Duration, Error> uses Clock {
+    control.cancellation.requested -> if { Result<time.Duration, Error>.Err(model.Error.Cancelled) -> return }
+    time.monotonicClock() -> now => now
+    control.deadline -> remaining(now) -> when {
+        Err(error) { Result<time.Duration, Error>.Err(model.Error.Deadline(error)) }
+        Ok(duration) => duration -> isZero -> if {
+            Result<time.Duration, Error>.Err(model.Error.TimedOut)
+        } else { Result<time.Duration, Error>.Ok(duration) }
+    }
+}
+
+lower byte: UInt8 -> UInt8 {
+    byte >= 'A' and byte <= 'Z' -> if { byte + 32 } else { byte }
+}
+
+# Whether `host` is the host part of the request's authority. The certificate is
+# checked for `host`, so a request may not name another one.
+namesHost head: ref request.RequestHead, host: Text -> Bool {
+    head -> authoritySize => size
+    size > 0 -> unless { false -> return }
+    (head -> authorityByte(0)) == '[' => bracketed
+    bracketed -> if { UIntSize(1) } else { UIntSize(0) } => start
+    bracketed -> if { UInt8(']') } else { UInt8(':') } => stop
+    start => end!
+    true => scanning!
+    scanning! and end! < size -> while {
+        (head -> authorityByte(end!)) == stop -> if { false => scanning! } else { end! + 1 => end! }
+    }
+    end! - start => length
+    length == (host -> len) and length > 0 -> unless { false -> return }
+    UIntSize(0) => index!
+    index! < (host -> len) -> while {
+        lower(head -> authorityByte(start + index!)) == lower(host -> byte(index!))
+            -> unless { false -> return }
+        index! + 1 => index!
+    }
+    true
+}
+
+copyAuthority head: ref request.RequestHead -> [UInt8; ~] {
+    [UInt8; ~] => authority!
+    head -> authoritySize => size
+    UIntSize(0) => index!
+    index! < size -> while {
+        authority! -> push(head -> authorityByte(index!))
+        index! + 1 => index!
+    }
+    authority!
+}
+
+impl PoolOptions {
+    public open: move self -> Result<Pool, Error> {
+        self.maxIdle >= 0 and self.maxHeadBytes > 0 and self.bodyBufferBytes > 0
+            -> unless { Result<Pool, Error>.Err(model.Error.InvalidOptions) -> return }
+        hello.protocols() => protocols!
+        protocols! -> add([104, 116, 116, 112, 47, 49, 46, 49]) -> when {
+            Err(_) { false }
+            Ok(_) { true }
+        } -> unless { Result<Pool, Error>.Err(model.Error.InvalidOptions) -> return }
+        tls.clientOptions(self.trust, protocols!) => options!
+        self.group => options!.group
+        Result<Pool, Error>.Ok(Pool {
+            tls: options!
+            version: self.version
+            settings: Settings {
+                parser: self.parser
+                bodyPolicy: self.bodyPolicy
+                maxHeadBytes: self.maxHeadBytes
+                bodyBufferBytes: self.bodyBufferBytes
+            }
+            maxIdle: self.maxIdle
+            idle: [Client; ~]
+        })
+    }
+}
+
+impl Client {
+    # The authority holds the verified host, so equal bytes imply the same one.
+    serves: self, endpoint: net.Endpoint, head: ref request.RequestHead -> Bool {
+        self.endpoint -> matches(endpoint) -> unless { false -> return }
+        head -> authoritySize => size
+        size == UIntSize(self.authority -> len) -> unless { false -> return }
+        UIntSize(0) => index!
+        index! < size -> while {
+            (head -> authorityByte(index!)) == self.authority[Int(index!)]
+                -> unless { false -> return }
+            index! + 1 => index!
+        }
+        true
+    }
+
+    public localEndpoint: self -> Result<net.Endpoint, Error> uses Network {
+        self.channel -> localEndpoint -> when {
+            Err(error) { Result<net.Endpoint, Error>.Err(model.Error.Socket(error)) }
+            Ok(endpoint) { Result<net.Endpoint, Error>.Ok(endpoint) }
+        }
+    }
+
+    public close: move self -> Unit uses Network {
+        self.channel -> close
+    }
+}
+
+impl Pool {
+    public idleCount: self -> Int => self.idle -> len
+
+    # Takes the most recent idle connection of this origin that is still usable.
+    # Connections the server ended, or wrote to without a request, are closed.
+    takeIdle: mut self, endpoint: net.Endpoint, head: ref request.RequestHead, control: client.IoControl -> Option<Client> uses Network, Clock {
+        (self.idle -> len) - 1 => index!
+        index! >= 0 -> while {
+            self.idle[index!] -> serves(endpoint, head) -> if {
+                self.idle -> take(index!) => candidate!
+                candidate!.channel -> isIdle(tlsControl(control))
+                    -> if { Option<Client>.Some(candidate!) -> return }
+                candidate! -> close
+            }
+            index! - 1 => index!
+        }
+        Option<Client>.None
+    }
+
+    dial: self, endpoint: net.Endpoint, host: Text, unixSeconds: Long, head: ref request.RequestHead, control: client.IoControl -> Result<Client, Error> uses Network, Random, Clock {
+        remaining(control)? => wait
+        endpoint -> connectWithin(wait) -> when {
+            Err(error) {
+                error.kind -> when {
+                    TimedOut { model.Error.TimedOut }
+                    else { model.Error.Socket(error) }
+                } => failure
+                Result<Client, Error>.Err(failure) -> return
+            }
+            Ok(value) { value }
+        } => transport
+        self.tls -> connect(transport, host, unixSeconds, tlsControl(control)) -> when {
+            Err(error) { Result<Client, Error>.Err(tlsFailure(error)) -> return }
+            Ok(value) { value }
+        } => channel
+        self.version -> when {
+            RequireHttp11 { false }
+            AllowAbsentAlpn { channel -> protocolAbsent }
+        } => absentAllowed
+        channel -> protocolIs([104, 116, 116, 112, 47, 49, 46, 49]) => selected
+        selected or absentAllowed -> unless {
+            channel -> close
+            Result<Client, Error>.Err(model.Error.ProtocolNotSelected) -> return
+        }
+        Result<Client, Error>.Ok(Client {
+            channel: channel
+            endpoint: endpoint
+            authority: copyAuthority(head)
+        })
+    }
+
+    connection: mut self, endpoint: net.Endpoint, host: Text, unixSeconds: Long, head: ref request.RequestHead, control: client.IoControl -> Result<Client, Error> uses Network, Random, Clock {
+        self -> takeIdle(endpoint, head, control) -> when {
+            Some(client) { Result<Client, Error>.Ok(client) -> return }
+            None {}
+        }
+        self -> dial(endpoint, host, unixSeconds, head, control)
+    }
+
+    # Sends one request over an idle or a new connection. `host` must be the host
+    # in the request's authority; the server certificate must be valid for it at
+    # `unixSeconds`. A failed request is never repeated.
+    public send: mut self, endpoint: net.Endpoint, host: Text, unixSeconds: Long, head: move request.RequestHead, content: ref [UInt8; ~], control: client.IoControl -> Result<Exchange, Error> uses Network, Random, Clock {
+        head.bodyLength == UIntSize(content -> len)
+            -> unless { Result<Exchange, Error>.Err(model.Error.RequestBodyLengthMismatch) -> return }
+        namesHost(head, host)
+            -> unless { Result<Exchange, Error>.Err(model.Error.HostMismatch) -> return }
+        remaining(control)? => available
+        self -> connection(endpoint, host, unixSeconds, head, control)? => connection!
+        head -> responseSemantics => semantics
+        head.connection => requestConnection
+        head -> intoBytes => bytes
+        connection!.channel -> sendAll(bytes, tlsControl(control)) -> tlsSuccess?
+        connection!.channel -> sendAll(content, tlsControl(control)) -> tlsSuccess?
+        Result<Exchange, Error>.Ok(Exchange {
+            connection: connection!
+            settings: self.settings
+            semantics: semantics
+            requestConnection: requestConnection
+        })
+    }
+
+    # Keeps the connection of a finished response, closing the oldest idle one
+    # when the Pool is full. Returns whether it was kept.
+    public retain: mut self, outcome: move ResponseOutcome -> Bool uses Network {
+        outcome -> when {
+            Closed { false }
+            Reusable(client) {
+                self.maxIdle > 0 -> unless {
+                    client -> close
+                    false -> return
+                }
+                (self.idle -> len) >= self.maxIdle -> if {
+                    self.idle -> take(0) => oldest
+                    oldest -> close
+                }
+                self.idle -> push(client)
+                true
+            }
+        }
+    }
+
+    public close: move self -> Unit uses Network {
+        self.idle => idle!
+        (idle! -> len) > 0 -> while {
+            idle! -> take((idle! -> len) - 1) => client
+            client -> close
+        }
+    }
+}
+
+parseHead parser: http.Parser, bytes: ref [UInt8; ~], maxHeadBytes: Int -> Result<Option<http.ResponseHead>, Error> {
+    parser -> parseResponseBytes(bytes) -> when {
+        Ok(head) {
+            head.status >= 100 and head.status < 200 -> if {
+                Result<Option<http.ResponseHead>, Error>.Err(model.Error.InformationalResponseUnsupported) -> return
+            }
+            Result<Option<http.ResponseHead>, Error>.Ok(Option<http.ResponseHead>.Some(head))
+        }
+        Err(error) => error.kind -> when {
+            UnexpectedEnd {
+                (bytes -> len) >= maxHeadBytes -> if {
+                    Result<Option<http.ResponseHead>, Error>.Err(httpFailure(errors.Kind.HeadLimitExceeded, maxHeadBytes)) -> return
+                }
+                Result<Option<http.ResponseHead>, Error>.Ok(Option<http.ResponseHead>.None)
+            }
+            else { Result<Option<http.ResponseHead>, Error>.Err(model.Error.Http(error)) }
+        }
+    }
+}
+
+impl Exchange {
+    # Reads the response head. One deadline covers all of its fragments.
+    public receive: move self, control: client.IoControl -> Result<Response, Error> uses Network, Clock {
+        self => state!
+        [UInt8; ~] => bytes!
+        bytes! -> reserve(state!.settings.maxHeadBytes)
+        true -> while {
+            parseHead(state!.settings.parser, bytes!, state!.settings.maxHeadBytes)? -> when {
+                Some(head) {
+                    Result<Response, Error>.Ok(Response {
+                        exchange: state!
+                        bytes: bytes!
+                        head: head
+                    }) -> return
+                }
+                None {}
+            }
+            state!.settings.maxHeadBytes - (bytes! -> len) => room
+            state!.connection.channel -> readAppend(bytes!, room, tlsControl(control)) -> when {
+                Err(error) { Result<Response, Error>.Err(tlsFailure(error)) -> return }
+                Ok(count) {
+                    count == 0 -> if { Result<Response, Error>.Err(model.Error.PeerClosed) -> return }
+                }
+            }
+        }
+        Result<Response, Error>.Err(model.Error.PeerClosed)
+    }
+
+    public close: move self -> Unit uses Network {
+        self.connection -> close
+    }
+}
+
+impl Response {
+    public status: self -> Int => self.head.status
+    public reasonText: self -> Result<Text, http.Error> => self.head -> reasonText
+    public fieldCount: self -> Int => self.head -> fieldCount
+    public fieldName: self, index: Int -> Text => self.head -> fieldName(index)
+    public fieldValue: self, index: Int -> Result<Text, http.Error> => self.head -> fieldValue(index)
+    public fieldValueBytes: self, index: Int -> [UInt8; ~] => self.head -> fieldValueBytes(index)
+    public fieldNameIs: self, index: Int, name: Text -> Bool => self.head -> fieldNameIs(index, name)
+
+    public openBody: move self -> Result<ResponseBody, Error> {
+        self.exchange.semantics -> when {
+            Standard { self.exchange.settings.bodyPolicy -> responseContext("GET") }
+            Head { self.exchange.settings.bodyPolicy -> responseContext("HEAD") }
+            Connect { self.exchange.settings.bodyPolicy -> responseContext("CONNECT") }
+        } => context
+        context -> plan(self.head) -> when {
+            Err(error) { Result<ResponseBody, Error>.Err(model.Error.Http(error)) -> return }
+            Ok(value) { value }
+        } => plan
+        plan.framing -> when {
+            UntilClose { true }
+            else { false }
+        } => untilClose
+        plan -> decoder -> when {
+            Err(error) { Result<ResponseBody, Error>.Err(model.Error.Http(error)) -> return }
+            Ok(value) { value }
+        } => decoder
+        self.head -> allowsPersistence -> when {
+            Err(error) { Result<ResponseBody, Error>.Err(model.Error.Http(error)) -> return }
+            Ok(value) { value }
+        } => responsePersistent
+        self.exchange.requestConnection -> when {
+            Persistent { true }
+            Close { false }
+        } => requestPersistent
+        self.head.bodyStart => cursor
+        self.exchange => exchange
+        Result<ResponseBody, Error>.Ok(ResponseBody {
+            connection: exchange.connection
+            decoder: decoder
+            input: self.bytes
+            cursor: cursor
+            bufferBytes: exchange.settings.bodyBufferBytes
+            reusable: requestPersistent and responsePersistent and not untilClose
+            untilClose: untilClose
+            ended: false
+        })
+    }
+
+    public close: move self -> Unit uses Network {
+        self.exchange -> close
+    }
+}
+
+impl ResponseBody {
+    decode: mut self, output: mut [UInt8; ~] -> Result<body.BodyProgress, Error> {
+        UIntSize(self.input -> len) - self.cursor => available
+        self.decoder -> writeRange(self.input, self.cursor, available, output) -> when {
+            Err(error) { Result<body.BodyProgress, Error>.Err(model.Error.Http(error)) }
+            Ok(progress) {
+                self.cursor + progress.consumed => self.cursor
+                Result<body.BodyProgress, Error>.Ok(progress)
+            }
+        }
+    }
+
+    # Appends decoded body bytes to `output`, at most one buffer per call. A body
+    # that ends with the connection is complete only after close_notify; a cut
+    # connection is an error, never the end of the body.
+    public readInto: mut self, output: mut [UInt8; ~], control: client.IoControl -> Result<body.BodyProgress, Error> uses Network, Clock {
+        self -> decode(output)? => buffered
+        self.cursor < UIntSize(self.input -> len) or buffered.produced > 0
+            or buffered.consumed > 0 or buffered.complete
+            -> if { Result<body.BodyProgress, Error>.Ok(buffered) -> return }
+        self.ended -> if {
+            Result<body.BodyProgress, Error>.Ok(body.BodyProgress { consumed: 0, produced: 0, complete: true }) -> return
+        }
+        [UInt8; ~] => fresh!
+        fresh! -> reserve(self.bufferBytes)
+        self.connection.channel -> readAppend(fresh!, self.bufferBytes, tlsControl(control)) -> when {
+            Err(error) { Result<body.BodyProgress, Error>.Err(tlsFailure(error)) -> return }
+            Ok(count) { count }
+        } => received
+        fresh! => self.input
+        0 => self.cursor
+        received == 0 -> if {
+            self.untilClose -> unless { Result<body.BodyProgress, Error>.Err(model.Error.PeerClosed) -> return }
+            true => self.ended
+            Result<body.BodyProgress, Error>.Ok(body.BodyProgress { consumed: 0, produced: 0, complete: true }) -> return
+        }
+        self -> decode(output)
+    }
+
+    # Returns the connection when both sides allow another request on it, and
+    # closes it otherwise. The whole body must have been read.
+    public finish: move self -> Result<ResponseOutcome, Error> uses Network {
+        self.decoder -> completion -> when {
+            Err(_) { false }
+            Ok(_) { true }
+        } -> unless { Result<ResponseOutcome, Error>.Err(model.Error.BodyNotComplete) -> return }
+        self.untilClose and not self.ended
+            -> if { Result<ResponseOutcome, Error>.Err(model.Error.BodyNotComplete) -> return }
+        self.reusable -> unless {
+            self.connection -> close
+            Result<ResponseOutcome, Error>.Ok(model.ResponseOutcome.Closed) -> return
+        }
+        self.cursor == UIntSize(self.input -> len)
+            -> unless { Result<ResponseOutcome, Error>.Err(model.Error.UnexpectedResponseBytes) -> return }
+        Result<ResponseOutcome, Error>.Ok(model.ResponseOutcome.Reusable(self.connection))
+    }
+
+    public close: move self -> Unit uses Network {
+        self.connection -> close
+    }
+}

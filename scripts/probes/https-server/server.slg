@@ -1,0 +1,597 @@
+import std.crypto.p256 as p256
+import std.io.async as asyncio
+import std.net as net
+import std.net.http as http
+import std.net.http.body as body
+import std.net.http.client as client
+import std.net.http.response as response
+import std.net.http.secure_server as secure
+import std.net.socket as socket
+import std.net.tls.auth as auth
+import std.net.tls.hello as hello
+import std.net.tls.server as server
+import std.net.tls.stream as tls
+import std.time as time
+import sys.file
+import sys.runtime as runtime
+
+# An HTTPS server for run.py, configured by eight 32-bit integers in case.bin.
+# The working directory also holds key.bin (32 bytes) and chain.bin, where a
+# 32-bit length precedes each certificate. The request target selects what the
+# server does; every step prints one line.
+
+struct Case {
+    port: Int
+    kind: Int
+    alpn: Int
+    waitMillis: Int
+    drainMillis: Int
+    maxHeadBytes: Int
+    connections: Int
+    cancelled: Int
+}
+
+struct Settings {
+    responses: response.ResponsePolicy
+    bodies: body.BodyPolicy
+    waitMillis: Int
+    drainMillis: Int
+    cancelled: Bool
+}
+
+enum Route {
+    Echo
+    Early
+    Unread
+    Cut
+    Wrong
+    Close
+    Stop
+    Bytes(Int)
+    Chunks(Int)
+    Shutdown(Int)
+    ShutdownChunks(Int)
+}
+
+# A response that is finished only after the listener has been closed.
+struct LateResponse {
+    sender: secure.ResponseStream
+    size: Int
+}
+
+struct LateChunks {
+    sender: secure.ChunkedStream
+    size: Int
+}
+
+# What one request leaves behind.
+enum Step {
+    Done(secure.ResponseOutcome)
+    Stop
+    Shutdown(LateResponse)
+    ShutdownChunks(LateChunks)
+}
+
+enum Next {
+    More
+    Stop
+    Shutdown(LateResponse)
+    ShutdownChunks(LateChunks)
+}
+
+say text: Text -> Unit uses Console {
+    text -> println
+    # run.py reads the lines while the server runs.
+    runtime.flushStandardOutput()
+}
+
+report label: Text, error: secure.Error -> Unit uses Console {
+    error -> when {
+        Http(cause) { say("$label=http") }
+        Socket(cause) { say("$label=socket") }
+        Tls(cause) => cause -> when {
+            Local(alert) { say("$label=local $alert") }
+            Peer(alert) { say("$label=peer $alert") }
+            Truncated { say("$label=truncated") }
+            else { say("$label=tls") }
+        }
+        PeerClosed { say("$label=peer-closed") }
+        InvalidOptions { say("$label=invalid-options") }
+        InvalidBodyBufferSize { say("$label=buffer-size") }
+        BodyAlreadyRead { say("$label=already-read") }
+        BodyNotComplete { say("$label=body-not-complete") }
+        BodyLengthMismatch { say("$label=body-length") }
+        TunnelUnavailable { say("$label=tunnel") }
+        Cancelled { say("$label=cancelled") }
+        TimedOut { say("$label=timed-out") }
+        Deadline(cause) { say("$label=deadline") }
+    }
+}
+
+integerAt bytes: [UInt8], at: Int -> Int {
+    Int(bytes[at]) + Int(bytes[at + 1]) * 256 + Int(bytes[at + 2]) * 65_536 + Int(bytes[at + 3]) * 16_777_216
+}
+
+# Returns at most `limit` leading bytes, or nothing when the file is unreadable.
+load path: Text, limit: Int -> [UInt8; ~] uses File {
+    [UInt8; ~] => bytes!
+    0 => index!
+    index! < limit -> while {
+        bytes! -> push(0)
+        index! + 1 => index!
+    }
+    [UInt8; ~] => content!
+    path -> file.openRead -> when {
+        Ok(source) {
+            source -> readIntoAt(bytes!, 0) -> when {
+                Ok(count) {
+                    0 => at!
+                    at! < Int(count) -> while {
+                        content! -> push(bytes![at!])
+                        at! + 1 => at!
+                    }
+                }
+                Err(_) {}
+            }
+        }
+        Err(_) {}
+    }
+    content!
+}
+
+part bytes: [UInt8], start: Int, end: Int -> [UInt8; ~] {
+    [UInt8; ~] => output!
+    start => index!
+    index! < end -> while {
+        output! -> push(bytes[index!])
+        index! + 1 => index!
+    }
+    output!
+}
+
+loadChain: -> [auth.CertificateEntry; ~] uses File {
+    load("chain.bin", 65_536) => bytes
+    [auth.CertificateEntry; ~] => entries!
+    0 => offset!
+    offset! + 4 <= (bytes -> len) -> while {
+        integerAt(bytes, offset!) => size
+        entries! -> push(auth.CertificateEntry {
+            der: part(bytes, offset! + 4, offset! + 4 + size)
+            extensions: [hello.Extension; ~]
+        })
+        offset! + 4 + size => offset!
+    }
+    entries!
+}
+
+loadIdentity kind: Int -> Result<server.Identity, Text> uses File {
+    load("key.bin", 64) => bytes
+    (bytes -> len) == 32 -> unless { Result<server.Identity, Text>.Err("key") -> return }
+    kind == 0 -> if {
+        p256.preparePrivateKey(bytes) -> when {
+            Ok(value) { value }
+            Err(_) { Result<server.Identity, Text>.Err("scalar") -> return }
+        } => scalar
+        server.SigningKey.P256(scalar)
+    } else {
+        [UInt8(0); 32] => seed!
+        0 => index!
+        index! < 32 -> while {
+            bytes[index!] => seed![index!]
+            index! + 1 => index!
+        }
+        server.SigningKey.Ed25519(seed!)
+    } => key
+    server.identity(loadChain(), key) -> when {
+        Ok(value) { Result<server.Identity, Text>.Ok(value) }
+        Err(error) => error -> when {
+            EmptyChain { Result<server.Identity, Text>.Err("empty-chain") }
+            ChainTooLong { Result<server.Identity, Text>.Err("chain-too-long") }
+            InvalidCertificate { Result<server.Identity, Text>.Err("invalid-certificate") }
+            KeyMismatch { Result<server.Identity, Text>.Err("key-mismatch") }
+        }
+    }
+}
+
+pattern index: Int -> UInt8 => UInt8((index * 7 + index / 251) % 256)
+
+filled start: Int, count: Int -> [UInt8; ~] {
+    [UInt8; ~] => output!
+    output! -> reserve(count)
+    0 => index!
+    index! < count -> while {
+        output! -> push(pattern(start + index!))
+        index! + 1 => index!
+    }
+    output!
+}
+
+impl Settings {
+    deadline: self, millis: Int -> Result<time.Deadline, secure.Error> uses Clock {
+        time.milliseconds(Long(millis)) -> when {
+            Ok(delay) { time.monotonicClock() -> deadlineAfter(delay) }
+            Err(error) { Result<time.Deadline, time.Error>.Err(error) }
+        } -> when {
+            Ok(value) { Result<time.Deadline, secure.Error>.Ok(value) }
+            Err(error) { Result<time.Deadline, secure.Error>.Err(secure.Error.Deadline(error)) }
+        }
+    }
+
+    # Every step has the whole time again.
+    control: self -> Result<client.IoControl, secure.Error> uses Clock {
+        self -> deadline(self.waitMillis)? => deadline
+        Result<client.IoControl, secure.Error>.Ok(client.IoControl {
+            deadline: deadline
+            cancellation: asyncio.Cancellation { requested: self.cancelled }
+        })
+    }
+
+    head: self, method: Text, version: http.Version, status: Int, length: Int, close: Bool -> Option<response.ResponseHead> {
+        close -> if { response.ConnectionMode.Close } else { response.ConnectionMode.Persistent } => mode
+        status == 413 -> if { "Content Too Large" } else { "OK" } => reason
+        self.responses -> response(method, version, status, reason, UIntSize(length), mode) -> when {
+            Ok(value) { value }
+            Err(_) { Option<response.ResponseHead>.None -> return }
+        } => writer!
+        writer! -> field("X-Probe", "yes") => ignored
+        writer! -> finish -> when {
+            Ok(value) { Option<response.ResponseHead>.Some(value) }
+            Err(_) { Option<response.ResponseHead>.None }
+        }
+    }
+
+    chunkedHead: self, method: Text, version: http.Version -> Option<response.ChunkedHead> {
+        self.responses -> chunkedResponse(method, version, 200, "OK", response.ConnectionMode.Persistent) -> when {
+            Ok(value) { value }
+            Err(_) { Option<response.ChunkedHead>.None -> return }
+        } => writer
+        writer -> finish -> when {
+            Ok(value) { Option<response.ChunkedHead>.Some(value) }
+            Err(_) { Option<response.ChunkedHead>.None }
+        }
+    }
+}
+
+# The decimal number after `prefix`, or -1 when the target has another form.
+numberAfter target: Text, prefix: Text -> Int {
+    (target -> len) > (prefix -> len) -> unless { -1 -> return }
+    (target -> slice(0, prefix -> len)) == prefix
+        -> unless { -1 -> return }
+    0 => value!
+    prefix -> len => index!
+    index! < (target -> len) -> while {
+        target -> byte(index!) => digit
+        digit >= '0' and digit <= '9' -> unless { -1 -> return }
+        value! * 10 + Int(digit - '0') => value!
+        index! + 1 => index!
+    }
+    value!
+}
+
+readBody request: move secure.Request, settings: Settings, content: mut [UInt8; ~] -> Result<secure.Request, secure.Error> uses Network, Clock {
+    request -> openBody(settings.bodies, 4_096)? => reader!
+    true => reading!
+    reading! -> while {
+        settings -> control? => control
+        reader! -> readInto(content, control)? => progress
+        progress.complete -> if { false => reading! }
+    }
+    reader! -> finish
+}
+
+partOf sent: Int, size: Int -> [UInt8; ~] {
+    size - sent < 10_000 -> if { size - sent } else { 10_000 } => count
+    filled(sent, count)
+}
+
+sendFixed sender: mut secure.ResponseStream, from: Int, to: Int, settings: Settings -> Result<Unit, secure.Error> uses Network, Clock {
+    from => sent!
+    sent! < to -> while {
+        partOf(sent!, to) => part
+        settings -> control? => control
+        sender -> write(part, control)?
+        sent! + (part -> len) => sent!
+    }
+    Result<Unit, secure.Error>.Ok
+}
+
+sendChunks sender: mut secure.ChunkedStream, from: Int, to: Int, settings: Settings -> Result<Unit, secure.Error> uses Network, Clock {
+    from => sent!
+    sent! < to -> while {
+        partOf(sent!, to) => part
+        settings -> control? => control
+        sender -> write(part, control)?
+        sent! + (part -> len) => sent!
+    }
+    Result<Unit, secure.Error>.Ok
+}
+
+route target: Text -> Route {
+    target == "/early" -> if { Route.Early -> return }
+    target == "/unread" -> if { Route.Unread -> return }
+    target == "/cut" -> if { Route.Cut -> return }
+    target == "/wrong" -> if { Route.Wrong -> return }
+    target == "/close" -> if { Route.Close -> return }
+    target == "/stop" -> if { Route.Stop -> return }
+    numberAfter(target, "/bytes/") => bytes
+    bytes >= 0 -> if { Route.Bytes(bytes) -> return }
+    numberAfter(target, "/chunks/") => chunks
+    chunks >= 0 -> if { Route.Chunks(chunks) -> return }
+    numberAfter(target, "/shutdown/") => late
+    late >= 0 -> if { Route.Shutdown(late) -> return }
+    numberAfter(target, "/shutdown-chunks/") => lateChunks
+    lateChunks >= 0 -> if { Route.ShutdownChunks(lateChunks) -> return }
+    Route.Echo
+}
+
+headFailed: -> secure.Error => secure.Error.InvalidOptions
+
+responseHead settings: Settings, request: ref secure.Request, status: Int, length: Int, close: Bool -> Result<response.ResponseHead, secure.Error> {
+    settings -> head(request -> methodText, request -> version, status, length, close) -> when {
+        Some(value) { Result<response.ResponseHead, secure.Error>.Ok(value) }
+        None { Result<response.ResponseHead, secure.Error>.Err(headFailed()) }
+    }
+}
+
+startChunks settings: Settings, request: move secure.Request, size: Int -> Result<secure.ChunkedStream, secure.Error> uses Network, Clock {
+    settings -> chunkedHead("GET", http.Version.Http11) -> when {
+        Some(value) { value }
+        None { Result<secure.ChunkedStream, secure.Error>.Err(headFailed()) -> return }
+    } => head
+    settings -> control? => control
+    request -> beginChunked(head, UIntSize(size), 10_000, control)
+}
+
+done outcome: move Result<secure.ResponseOutcome, secure.Error> -> Result<Step, secure.Error> => outcome -> when {
+    Ok(value) { Result<Step, secure.Error>.Ok(Step.Done(value)) }
+    Err(error) { Result<Step, secure.Error>.Err(error) }
+}
+
+# Answers one request with whole content.
+whole settings: Settings, request: move secure.Request, status: Int, content: ref [UInt8; ~], length: Int, close: Bool -> Result<Step, secure.Error> uses Network, Clock {
+    responseHead(settings, request, status, length, close)? => head
+    settings -> control? => control
+    request -> respond(head, content, control) => outcome
+    outcome -> done
+}
+
+answer request: move secure.Request, settings: Settings -> Result<Step, secure.Error> uses Network, Clock, Console {
+    request -> methodText => method
+    request -> targetText => target
+    request -> fieldCount => fields
+    say("$method $target fields=$fields")
+    method == "HEAD" => bodiless
+    target -> route => chosen
+    [UInt8; ~] => content!
+    chosen -> when {
+        Early { whole(settings, request, 413, content!, 0, true) -> return }
+        Unread { whole(settings, request, 200, content!, 0, false) -> return }
+        else {}
+    }
+    request -> readBody(settings, content!)? => complete
+    content! -> len => received
+    received > 0 -> if { say("body=$received") }
+    chosen -> when {
+        Wrong { whole(settings, complete, 200, content!, received + 1, false) }
+        Close { whole(settings, complete, 200, content!, received, true) }
+        Stop {
+            whole(settings, complete, 200, content!, received, true)? => ignored
+            Result<Step, secure.Error>.Ok(Step.Stop)
+        }
+        Cut {
+            responseHead(settings, complete, 200, 100, false)? => head
+            settings -> control? => control
+            complete -> beginResponse(head, control)? => sender!
+            sendFixed(sender!, 0, 50, settings)?
+            sender! -> abort
+            Result<Step, secure.Error>.Ok(Step.Done(secure.ResponseOutcome.Closed))
+        }
+        Bytes(size) {
+            responseHead(settings, complete, 200, size, false)? => head
+            settings -> control? => control
+            complete -> beginResponse(head, control)? => sender!
+            bodiless -> unless { sendFixed(sender!, 0, size, settings)? }
+            settings -> control? => ending
+            sender! -> finish(ending) => outcome
+            outcome -> done
+        }
+        Chunks(size) {
+            startChunks(settings, complete, size)? => sender!
+            sendChunks(sender!, 0, size, settings)?
+            settings -> control? => ending
+            sender! -> finish(ending) => outcome
+            outcome -> done
+        }
+        Shutdown(size) {
+            responseHead(settings, complete, 200, size, false)? => head
+            settings -> control? => control
+            complete -> beginResponse(head, control)? => sender!
+            sendFixed(sender!, 0, 50, settings)?
+            Result<Step, secure.Error>.Ok(Step.Shutdown(LateResponse { sender: sender!, size: size }))
+        }
+        ShutdownChunks(size) {
+            startChunks(settings, complete, size)? => sender!
+            sendChunks(sender!, 0, 50, settings)?
+            Result<Step, secure.Error>.Ok(Step.ShutdownChunks(LateChunks { sender: sender!, size: size }))
+        }
+        else { whole(settings, complete, 200, content!, received, false) }
+    }
+}
+
+readNext connection: move secure.Connection, settings: Settings -> Result<secure.Request, secure.Error> uses Network, Clock {
+    settings -> control? => control
+    connection -> readRequest(control)
+}
+
+# Answers requests until the connection ends.
+serve connection: move secure.Connection, settings: Settings -> Next uses Network, Clock, Console {
+    [secure.Connection; ~] => open!
+    open! -> push(connection)
+    (open! -> len) > 0 -> while {
+        open! -> take(0) => current
+        readNext(current, settings) -> when {
+            Ok(value) { value }
+            Err(error) {
+                report("read-error", error)
+                Next.More -> return
+            }
+        } => request
+        answer(request, settings) -> when {
+            Ok(value) { value }
+            Err(error) {
+                report("answer-error", error)
+                Next.More -> return
+            }
+        } => step
+        step -> when {
+            Done(outcome) => outcome -> when {
+                Closed { say("closed") }
+                Reusable(next) {
+                    say("kept")
+                    open! -> push(next)
+                }
+            }
+            Stop { Next.Stop -> return }
+            Shutdown(late) { Next.Shutdown(late) -> return }
+            ShutdownChunks(late) { Next.ShutdownChunks(late) -> return }
+        }
+    }
+    Next.More
+}
+
+arrive service: secure.Server, settings: Settings -> Result<secure.Connection, secure.Error> uses Network, Random, Clock, Console {
+    settings -> control? => waiting
+    service -> accept(waiting)? => pending
+    settings -> control? => control
+    service -> handshake(pending, control)
+}
+
+drained outcome: Result<Unit, secure.Error> -> Unit uses Console {
+    outcome -> when {
+        Ok(_) { say("drained") }
+        Err(error) { report("drain-error", error) }
+    }
+}
+
+run value: Case, settings: Settings, service: move secure.Server -> Result<Unit, secure.Error> uses Network, Random, Clock, Console {
+    0 => served!
+    served! < value.connections -> while {
+        served! + 1 => served!
+        arrive(service, settings) -> when {
+            Err(error) { report("arrive-error", error) }
+            Ok(connection) {
+                say("accepted")
+                serve(connection, settings) -> when {
+                    More {}
+                    Stop {
+                        service -> close
+                        Result<Unit, secure.Error>.Ok -> return
+                    }
+                    Shutdown(late) {
+                        settings -> deadline(settings.drainMillis)? => cutoff
+                        service -> shutdown(cutoff) => drain
+                        say("shutdown")
+                        filled(50, late.size - 50) => tail
+                        late.sender => sender
+                        drain -> finish(sender, tail) -> drained
+                        Result<Unit, secure.Error>.Ok -> return
+                    }
+                    ShutdownChunks(late) {
+                        settings -> deadline(settings.drainMillis)? => cutoff
+                        service -> shutdown(cutoff) => drain
+                        say("shutdown")
+                        filled(50, late.size - 50) => tail
+                        late.sender => sender
+                        drain -> finishChunked(sender, tail) -> drained
+                        Result<Unit, secure.Error>.Ok -> return
+                    }
+                }
+            }
+        }
+    }
+    service -> close
+    Result<Unit, secure.Error>.Ok
+}
+
+makeSettings value: Case -> Option<Settings> {
+    response.ResponseLimits {
+        maxHeadBytes: 512
+        maxFieldCount: 8
+        maxFieldNameBytes: 64
+        maxFieldValueBytes: 256
+    } -> policy -> when {
+        Ok(value) { value }
+        Err(_) { Option<Settings>.None -> return }
+    } => responses
+    body.BodyLimits {
+        maxEncodedBytes: 20_000_000
+        maxDecodedBytes: 20_000_000
+        maxChunkLineBytes: 64
+        maxTrailerBytes: 256
+        maxTrailerFields: 4
+    } -> policy -> when {
+        Ok(value) { value }
+        Err(_) { Option<Settings>.None -> return }
+    } => bodies
+    Option<Settings>.Some(Settings {
+        responses: responses
+        bodies: bodies
+        waitMillis: value.waitMillis
+        drainMillis: value.drainMillis
+        cancelled: value.cancelled == 1
+    })
+}
+
+start value: Case, identity: move server.Identity -> Result<secure.Server, secure.Error> uses Network {
+    http.limits(value.maxHeadBytes, 256, 32, 64, 512) -> when {
+        Ok(value) { value }
+        Err(error) { Result<secure.Server, secure.Error>.Err(secure.Error.Http(error)) -> return }
+    } => limits
+    value.alpn -> when {
+        == 0 { server.AlpnPolicy.Require }
+        else { server.AlpnPolicy.AllowAbsent }
+    } => policy
+    secure.ServerOptions {
+        listener: socket.ListenOptions {
+            endpoint: net.loopback(UInt16(value.port)) -> unified
+            backlog: 16
+            reuseAddress: false
+        }
+        requestLimits: limits
+        identity: identity
+        alpn: policy
+    } => options
+    options -> listen
+}
+
+main {
+    load("case.bin", 64) => bytes
+    (bytes -> len) == 32 -> if {
+        Case {
+            port: integerAt(bytes, 0)
+            kind: integerAt(bytes, 4)
+            alpn: integerAt(bytes, 8)
+            waitMillis: integerAt(bytes, 12)
+            drainMillis: integerAt(bytes, 16)
+            maxHeadBytes: integerAt(bytes, 20)
+            connections: integerAt(bytes, 24)
+            cancelled: integerAt(bytes, 28)
+        } => value
+        loadIdentity(value.kind) -> when {
+            Err(error) { say("setup-error=$error") }
+            Ok(identity) => makeSettings(value) -> when {
+                None { say("setup-error=policy") }
+                Some(settings) => start(value, identity) -> when {
+                    Err(error) { report("setup-error", error) }
+                    Ok(service) {
+                        say("listening")
+                        run(value, settings, service) -> when {
+                            Ok(_) { say("done") }
+                            Err(error) { report("run-error", error) }
+                        }
+                    }
+                }
+            }
+        }
+    } else { say("setup-error=case.bin") }
+}

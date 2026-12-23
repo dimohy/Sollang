@@ -1,0 +1,339 @@
+import std.crypto.x509 as x509
+import std.io.async as asyncio
+import std.net
+import std.net.http as http
+import std.net.http.body as body
+import std.net.http.client as client
+import std.net.http.request as request
+import std.net.http.secure as secure
+import std.net.socket as socket
+import std.net.tls.key_share as share
+import std.net.tls.stream as tls
+import std.time as time
+import sys.file
+
+# One pooled client run, configured by 32-bit integers in case.bin and by
+# root.der in the working directory. run.py supplies the servers.
+
+report label: Text, error: secure.Error -> Unit uses Console {
+    error -> when {
+        Http(cause) { "$label=http" -> println }
+        Socket(cause) { "$label=socket" -> println }
+        Tls(cause) => cause -> when {
+            Local(alert) { "$label=local $alert" -> println }
+            Peer(alert) { "$label=peer $alert" -> println }
+            Truncated { "$label=truncated" -> println }
+            else { "$label=tls" -> println }
+        }
+        ProtocolNotSelected { "$label=protocol-not-selected" -> println }
+        HostMismatch { "$label=host-mismatch" -> println }
+        InvalidOptions { "$label=invalid-options" -> println }
+        RequestBodyLengthMismatch { "$label=body-length" -> println }
+        InformationalResponseUnsupported { "$label=informational" -> println }
+        BodyNotComplete { "$label=body-not-complete" -> println }
+        UnexpectedResponseBytes { "$label=unexpected-bytes" -> println }
+        PeerClosed { "$label=peer-closed" -> println }
+        Cancelled { "$label=cancelled" -> println }
+        TimedOut { "$label=timed-out" -> println }
+        Deadline(cause) { "$label=deadline" -> println }
+    }
+}
+
+integer bytes: [UInt8], index: Int -> Int {
+    index * 4 => at
+    Int(bytes[at]) + Int(bytes[at + 1]) * 256 + Int(bytes[at + 2]) * 65_536 + Int(bytes[at + 3]) * 16_777_216
+}
+
+# Returns at most `limit` leading bytes, or nothing when the file is unreadable.
+load path: Text, limit: Int -> [UInt8; ~] uses File {
+    [UInt8; ~] => bytes!
+    0 => index!
+    index! < limit -> while {
+        bytes! -> push(0)
+        index! + 1 => index!
+    }
+    [UInt8; ~] => content!
+    path -> file.openRead -> when {
+        Ok(source) {
+            source -> readIntoAt(bytes!, 0) -> when {
+                Ok(count) {
+                    0 => at!
+                    at! < Int(count) -> while {
+                        content! -> push(bytes![at!])
+                        at! + 1 => at!
+                    }
+                }
+                Err(_) {}
+            }
+        }
+        Err(_) {}
+    }
+    content!
+}
+
+name index: Int -> Text => index -> when {
+    == 0 { "peer.test" }
+    == 1 { "other.test" }
+    == 2 { "PEER.test" }
+    == 3 { "peer.test:8443" }
+    == 4 { "peer.test.other.test" }
+    else { "127.0.0.1" }
+}
+
+target index: Int -> Text => index -> when {
+    == 0 { "/fixed" }
+    == 1 { "/chunked" }
+    == 2 { "/until-close" }
+    == 3 { "/large" }
+    == 4 { "/empty" }
+    == 5 { "/close" }
+    == 6 { "/echo" }
+    == 7 { "/stall-head" }
+    == 8 { "/stall-body" }
+    == 9 { "/cut-body" }
+    == 10 { "/long-head" }
+    == 11 { "/extra" }
+    == 12 { "/early-hints" }
+    else { "/cut-until-close" }
+}
+
+pattern index: Int -> UInt8 => UInt8((index * 7 + index / 251) % 256)
+
+struct Case {
+    port: Int
+    policy: Int
+    host: Int
+    authority: Int
+    maxIdle: Int
+    waitMillis: Int
+    path: Int
+    count: Int
+    method: Int
+    bodySize: Int
+    pauseMillis: Int
+    cancelFrom: Int
+    readBytes: Int
+    group: Int
+}
+
+makeHead value: ref Case -> Option<request.RequestHead> {
+    request.RequestLimits {
+        maxHeadBytes: 512
+        maxFieldCount: 8
+        maxFieldNameBytes: 64
+        maxFieldValueBytes: 256
+    } -> policy -> when {
+        Err(_) { Option<request.RequestHead>.None -> return }
+        Ok(policy) { policy }
+    } => settings
+    value.method -> when {
+        == 0 { "GET" }
+        == 1 { "HEAD" }
+        else { "POST" }
+    } => method
+    settings -> request(method, request.RequestTarget.Origin(target(value.path)), http.Version.Http11, name(value.authority), UIntSize(value.bodySize), request.ConnectionMode.Persistent)
+        -> when {
+            Err(_) { Option<request.RequestHead>.None -> return }
+            Ok(writer) { writer }
+        } => writer
+    writer -> finish -> when {
+        Err(_) { Option<request.RequestHead>.None }
+        Ok(head) { Option<request.RequestHead>.Some(head) }
+    }
+}
+
+readBody response: move secure.Response, readBytes: Int, control: client.IoControl -> Option<secure.ResponseOutcome> uses Network, Clock, Console {
+    response -> status => status
+    response -> openBody -> when {
+        Err(error) {
+            report("open-error", error)
+            Option<secure.ResponseOutcome>.None -> return
+        }
+        Ok(value) { value }
+    } => reader!
+    0 => total!
+    true => same!
+    false => complete!
+    not complete! -> while {
+        [UInt8; ~] => output!
+        reader! -> readInto(output!, control) -> when {
+            Err(error) {
+                "partial=$(total!) same=$(same!)" -> println
+                report("body-error", error)
+                Option<secure.ResponseOutcome>.None -> return
+            }
+            Ok(progress) { progress.complete => complete! }
+        }
+        0 => index!
+        index! < (output! -> len) -> while {
+            output![index!] == pattern(total! + index!) -> unless { false => same! }
+            index! + 1 => index!
+        }
+        total! + (output! -> len) => total!
+    }
+    "status=$status bytes=$(total!) same=$(same!)" -> println
+    reader! -> finish -> when {
+        Err(error) {
+            report("finish-error", error)
+            Option<secure.ResponseOutcome>.None
+        }
+        Ok(outcome) { Option<secure.ResponseOutcome>.Some(outcome) }
+    }
+}
+
+controlFor value: ref Case, cancelled: Bool -> Option<client.IoControl> uses Clock {
+    time.milliseconds(Long(value.waitMillis)) -> when {
+        Ok(delay) { time.monotonicClock() -> deadlineAfter(delay) }
+        Err(error) { Result<time.Deadline, time.Error>.Err(error) }
+    } -> when {
+        Ok(deadline) {
+            Option<client.IoControl>.Some(client.IoControl {
+                deadline: deadline
+                cancellation: asyncio.Cancellation { requested: cancelled }
+            })
+        }
+        Err(_) { Option<client.IoControl>.None }
+    }
+}
+
+# Waits on a socket that nobody writes to.
+pause millis: Int -> Unit uses Network {
+    socket.DatagramBindOptions {
+        endpoint: net.loopback(0) -> unified
+        reuseAddress: false
+    } -> bind -> when {
+        Ok(quiet) {
+            time.milliseconds(Long(millis)) -> when {
+                Ok(delay) { quiet -> poll(socket.PollMode.Read, Option<time.Duration>.Some(delay)) => ignored }
+                Err(_) {}
+            }
+            quiet -> close
+        }
+        Err(_) {}
+    }
+}
+
+one pool: mut secure.Pool, value: ref Case, cancelled: Bool -> Unit uses Network, Random, Clock, Console {
+    makeHead(value) -> when {
+        Some(head) { head }
+        None {
+            "setup-error=head" -> println
+            return
+        }
+    } => head
+    controlFor(value, cancelled) -> when {
+        Some(control) { control }
+        None {
+            "setup-error=deadline" -> println
+            return
+        }
+    } => control
+    [UInt8; ~] => content!
+    0 => index!
+    index! < value.bodySize -> while {
+        content! -> push(pattern(index!))
+        index! + 1 => index!
+    }
+    net.loopback(UInt16(value.port)) -> unified => endpoint
+    pool -> send(endpoint, name(value.host), 1_800_000_000, head, content!, control) -> when {
+        Err(error) {
+            report("send-error", error)
+            return
+        }
+        Ok(exchange) { exchange }
+    } => exchange
+    exchange -> receive(control) -> when {
+        Err(error) {
+            report("receive-error", error)
+            return
+        }
+        Ok(response) { response }
+    } => response
+    readBody(response, value.readBytes, control) -> when {
+        Some(outcome) {
+            pool -> retain(outcome) => kept
+            pool -> idleCount => idle
+            "kept=$kept idle=$idle" -> println
+        }
+        None {}
+    }
+}
+
+openPool value: ref Case -> Option<secure.Pool> uses File {
+    load("root.der", 8_192) => bytes
+    bytes -> x509.decode -> when {
+        Ok(certificate) { certificate }
+        Err(_) { Option<secure.Pool>.None -> return }
+    } => root
+    x509.trustStore() => trust!
+    trust! -> add(root)
+    http.limits(2_048, 256, 32, 64, 1_024) -> when {
+        Ok(limits) => limits -> http.parser -> when {
+            Ok(parser) { parser }
+            Err(_) { Option<secure.Pool>.None -> return }
+        }
+        Err(_) { Option<secure.Pool>.None -> return }
+    } => parser
+    body.BodyLimits {
+        maxEncodedBytes: 20_000_000
+        maxDecodedBytes: 20_000_000
+        maxChunkLineBytes: 64
+        maxTrailerBytes: 256
+        maxTrailerFields: 4
+    } -> policy -> when {
+        Ok(policy) { policy }
+        Err(_) { Option<secure.Pool>.None -> return }
+    } => framing
+    value.policy == 0 -> if { secure.VersionPolicy.RequireHttp11 } else { secure.VersionPolicy.AllowAbsentAlpn } => version
+    value.group == 1 -> if { share.Group.P256 } else { share.Group.X25519 } => group
+    secure.PoolOptions {
+        trust: trust!
+        version: version
+        group: group
+        parser: parser
+        bodyPolicy: framing
+        maxHeadBytes: 2_048
+        bodyBufferBytes: value.readBytes
+        maxIdle: value.maxIdle
+    } -> open -> when {
+        Ok(pool) { Option<secure.Pool>.Some(pool) }
+        Err(_) { Option<secure.Pool>.None }
+    }
+}
+
+main {
+    load("case.bin", 128) => bytes
+    (bytes -> len) == 56 -> if {
+        Case {
+            port: bytes -> integer(0)
+            policy: bytes -> integer(1)
+            host: bytes -> integer(2)
+            authority: bytes -> integer(3)
+            maxIdle: bytes -> integer(4)
+            waitMillis: bytes -> integer(5)
+            path: bytes -> integer(6)
+            count: bytes -> integer(7)
+            method: bytes -> integer(8)
+            bodySize: bytes -> integer(9)
+            pauseMillis: bytes -> integer(10)
+            cancelFrom: bytes -> integer(11)
+            readBytes: bytes -> integer(12)
+            group: bytes -> integer(13)
+        } => value
+        openPool(value) -> when {
+            Some(pool) {
+                pool => active!
+                0 => index!
+                index! < value.count -> while {
+                    one(active!, value, index! >= value.cancelFrom)
+                    value.pauseMillis > 0 -> if { pause(value.pauseMillis) }
+                    index! + 1 => index!
+                }
+                active! -> idleCount => idle
+                "end idle=$idle" -> println
+                active! -> close
+            }
+            None { "setup-error=pool" -> println }
+        }
+    } else { "setup-error=case.bin" -> println }
+}

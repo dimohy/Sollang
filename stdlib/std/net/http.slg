@@ -148,62 +148,98 @@ asciiEqualIgnoreCase source: ref file.SourceText, value: Span, expected: Text ->
     true
 }
 
+# Whether a comma-separated list of tokens holds `expected`. Empty elements are
+# ignored, as RFC 9110 section 5.6.1.2 requires of a recipient.
 listValueHasToken source: ref file.SourceText, value: Span, expected: Text -> Result<Bool, Error> {
-    value.length > 0 -> unless {
-        errorBool(errors.Kind.InvalidFieldValue, value.start) -> return
-    }
-    UIntSize(0) => index!
+    value.start + value.length => end
+    value.start => index!
     false => matched!
-    index! < value.length -> while {
-        index! < value.length
-            and ((source -> byte(value.start + index!)) == ' ' or (source -> byte(value.start + index!)) == '\t')
-            -> while { index! + 1 => index! }
-        index! < value.length -> unless {
-            errorBool(errors.Kind.InvalidFieldValue, value.start + index!) -> return
-        }
-        index! => tokenStart
-        index! < value.length and ((source -> byte(value.start + index!)) -> isTchar)
-            -> while { index! + 1 => index! }
-        index! > tokenStart -> unless {
-            errorBool(errors.Kind.InvalidFieldValue, value.start + index!) -> return
-        }
-        index! => tokenEnd
-        source -> asciiEqualIgnoreCase(Span {
-            start: value.start + tokenStart
-            length: tokenEnd - tokenStart
-        }, expected) -> if { true => matched! }
-        index! < value.length
-            and ((source -> byte(value.start + index!)) == ' ' or (source -> byte(value.start + index!)) == '\t')
-            -> while { index! + 1 => index! }
-        index! < value.length -> if {
-            (source -> byte(value.start + index!)) == ','
-                -> unless {
-                    errorBool(errors.Kind.InvalidFieldValue, value.start + index!) -> return
+    index! < end -> while {
+        source -> byte(index!) => separator
+        separator == ',' or separator == ' ' or separator == '\t'
+            -> if { index! + 1 => index! } else {
+                index! => tokenStart
+                index! < end and ((source -> byte(index!)) -> isTchar)
+                    -> while { index! + 1 => index! }
+                index! > tokenStart -> unless { errorBool(errors.Kind.InvalidFieldValue, index!) -> return }
+                source -> asciiEqualIgnoreCase(span(tokenStart, index!), expected)
+                    -> if { true => matched! }
+                index! < end
+                    and ((source -> byte(index!)) == ' ' or (source -> byte(index!)) == '\t')
+                    -> while { index! + 1 => index! }
+                index! < end -> if {
+                    (source -> byte(index!)) == ','
+                        -> unless { errorBool(errors.Kind.InvalidFieldValue, index!) -> return }
                 }
-            index! + 1 => index!
-            index! < value.length -> unless {
-                errorBool(errors.Kind.InvalidFieldValue, value.start + index!) -> return
             }
-        }
     }
     Result<Bool, Error>.Ok(matched!)
 }
 
-lineEnd source: ref file.SourceText, start: UIntSize, headEnd: UIntSize -> Result<UIntSize, Error> {
+# Position of the first byte in [start, end) that is not part of well-formed
+# UTF-8, or `end`.
+invalidTextAt source: ref file.SourceText, start: UIntSize, end: UIntSize -> UIntSize {
+    start => index!
+    index! < end -> while {
+        source -> byte(index!) => first
+        first < 128 -> if { index! + 1 => index! } else {
+            first >= 194 and first <= 244 -> unless { index! -> return }
+            first < 224 -> if { UIntSize(1) } else { first < 240 -> if { UIntSize(2) } else { UIntSize(3) } } => rest
+            end - index! > rest -> unless { index! -> return }
+            source -> byte(index! + 1) => second
+            first == 224 -> if { UInt8(160) } else { first == 240 -> if { UInt8(144) } else { UInt8(128) } } => low
+            first == 237 -> if { UInt8(159) } else { first == 244 -> if { UInt8(143) } else { UInt8(191) } } => high
+            second >= low and second <= high -> unless { index! -> return }
+            UIntSize(2) => next!
+            next! <= rest -> while {
+                source -> byte(index! + next!) => continuation
+                continuation >= 128 and continuation <= 191 -> unless { index! -> return }
+                next! + 1 => next!
+            }
+            index! + rest + 1 => index!
+        }
+    }
+    end
+}
+
+spanText source: ref file.SourceText, value: Span, kind: errors.Kind -> Result<Text, Error> {
+    value.start + value.length => end
+    source -> invalidTextAt(value.start, end) => invalid
+    invalid == end -> unless { Result<Text, Error>.Err(Error { kind: kind, offset: invalid }) -> return }
+    Result<Text, Error>.Ok(source -> slice(value.start, value.length))
+}
+
+spanBytes source: ref file.SourceText, value: Span -> [UInt8; ~] {
+    [UInt8; ~] => output!
+    output! -> reserve(Int(value.length))
+    UIntSize(0) => index!
+    index! < value.length -> while {
+        output! -> push(source -> byte(value.start + index!))
+        index! + 1 => index!
+    }
+    output!
+}
+
+# `headEnd` is the last position the limits allow, `end` the end of the input.
+lineEnd source: ref file.SourceText, start: UIntSize, headEnd: UIntSize, end: UIntSize -> Result<UIntSize, Error> {
     start => index!
     index! < headEnd -> while {
         source -> byte(index!) => byte
         byte -> when {
             == '\r' {
-                index! + 1 < headEnd and (source -> byte(index! + 1)) == '\n'
-                    -> if { Result<UIntSize, Error>.Ok(index!) -> return }
-                errorOffset(errors.Kind.BareCarriageReturn, index!) -> return
+                # At the end of the input its line feed may still arrive.
+                index! + 1 < headEnd -> if {
+                    (source -> byte(index! + 1)) == '\n'
+                        -> if { Result<UIntSize, Error>.Ok(index!) -> return }
+                    errorOffset(errors.Kind.BareCarriageReturn, index!) -> return
+                }
+                headEnd => index!
             }
             == '\n' { errorOffset(errors.Kind.BareLineFeed, index!) -> return }
             else { index! + 1 => index! }
         }
     }
-    headEnd < (source -> len) -> if {
+    headEnd < end -> if {
         errorOffset(errors.Kind.HeadLimitExceeded, headEnd)
     } else {
         errorOffset(errors.Kind.UnexpectedEnd, headEnd)
@@ -223,15 +259,15 @@ parseVersion source: ref file.SourceText, start: UIntSize, end: UIntSize -> Resu
     Result<Version, Error>.Err(Error { kind: errors.Kind.InvalidVersion, offset: start })
 }
 
-parseFields source: ref file.SourceText, start: UIntSize, headEnd: UIntSize, limits: Limits -> Result<ParsedFields, Error> {
+parseFields source: ref file.SourceText, start: UIntSize, headEnd: UIntSize, end: UIntSize, limits: Limits -> Result<ParsedFields, Error> {
     [Field; ~] => fields!
     start => lineStart!
     lineStart! < headEnd -> while {
-        source -> lineEnd(lineStart!, headEnd)? => end
-        end == lineStart! -> if {
+        source -> lineEnd(lineStart!, headEnd, end)? => fieldEnd
+        fieldEnd == lineStart! -> if {
             Result<ParsedFields, Error>.Ok(ParsedFields {
                 fields: fields!
-                bodyStart: end + 2
+                bodyStart: fieldEnd + 2
             }) -> return
         }
         (source -> byte(lineStart!)) == ' ' or (source -> byte(lineStart!)) == '\t'
@@ -241,14 +277,14 @@ parseFields source: ref file.SourceText, start: UIntSize, headEnd: UIntSize, lim
         }
 
         lineStart! => colon!
-        colon! < end and (source -> byte(colon!)) != ':'
+        colon! < fieldEnd and (source -> byte(colon!)) != ':'
             -> while {
                 (source -> byte(colon!)) -> isTchar -> unless {
                     errorFields(errors.Kind.InvalidFieldName, colon!) -> return
                 }
                 colon! + 1 => colon!
             }
-        colon! < end and colon! > lineStart! -> unless {
+        colon! < fieldEnd and colon! > lineStart! -> unless {
             errorFields(errors.Kind.InvalidFieldName, lineStart!) -> return
         }
         Int(colon! - lineStart!) <= limits.maxFieldNameBytes
@@ -257,10 +293,10 @@ parseFields source: ref file.SourceText, start: UIntSize, headEnd: UIntSize, lim
             }
 
         colon! + 1 => valueStart!
-        valueStart! < end
+        valueStart! < fieldEnd
             and ((source -> byte(valueStart!)) == ' ' or (source -> byte(valueStart!)) == '\t')
             -> while { valueStart! + 1 => valueStart! }
-        end => valueEnd!
+        fieldEnd => valueEnd!
         valueEnd! > valueStart!
             and ((source -> byte(valueEnd! - 1)) == ' ' or (source -> byte(valueEnd! - 1)) == '\t')
             -> while { valueEnd! - 1 => valueEnd! }
@@ -280,9 +316,9 @@ parseFields source: ref file.SourceText, start: UIntSize, headEnd: UIntSize, lim
             name: span(lineStart!, colon!)
             value: span(valueStart!, valueEnd!)
         })
-        end + 2 => lineStart!
+        fieldEnd + 2 => lineStart!
     }
-    headEnd < (source -> len) -> if {
+    headEnd < end -> if {
         errorFields(errors.Kind.HeadLimitExceeded, headEnd)
     } else {
         errorFields(errors.Kind.UnexpectedEnd, headEnd)
@@ -317,17 +353,21 @@ public parser limits: Limits -> Result<Parser, Error> {
     Result<Parser, Error>.Ok(Parser { limits: limits })
 }
 
-parseRequestSource parser: Parser, source: move file.SourceText -> Result<RequestHead, Error> {
-    source -> len => length
-    length < UIntSize(parser.limits.maxHeadBytes)
-        -> if { length } else { UIntSize(parser.limits.maxHeadBytes) } => headEnd
-    source -> lineEnd(0, headEnd)? => startLineEnd
-    Int(startLineEnd) <= parser.limits.maxStartLineBytes
+# Parses the head in [start, end) of `source`. Every position counts from the
+# start of `source`.
+parseRequestSource parser: Parser, source: move file.SourceText, start: UIntSize, end: UIntSize -> Result<RequestHead, Error> {
+    end - start < UIntSize(parser.limits.maxHeadBytes)
+        -> if { end } else { start + UIntSize(parser.limits.maxHeadBytes) } => headEnd
+    # RFC 9112 section 2.2: one empty line before the request line is ignored.
+    start + 1 < headEnd and (source -> byte(start)) == '\r' and (source -> byte(start + 1)) == '\n'
+        -> if { start + 2 } else { start } => lineStart
+    source -> lineEnd(lineStart, headEnd, end)? => startLineEnd
+    Int(startLineEnd - lineStart) <= parser.limits.maxStartLineBytes
         -> unless {
             errorRequest(errors.Kind.StartLineLimitExceeded, startLineEnd) -> return
         }
 
-    UIntSize(0) => firstSpace!
+    lineStart => firstSpace!
     firstSpace! < startLineEnd and (source -> byte(firstSpace!)) != ' '
         -> while {
             (source -> byte(firstSpace!)) -> isTchar -> unless {
@@ -335,7 +375,7 @@ parseRequestSource parser: Parser, source: move file.SourceText -> Result<Reques
             }
             firstSpace! + 1 => firstSpace!
         }
-    firstSpace! > 0 and firstSpace! < startLineEnd
+    firstSpace! > lineStart and firstSpace! < startLineEnd
         -> unless {
             errorRequest(errors.Kind.InvalidMethod, firstSpace!) -> return
         }
@@ -343,7 +383,7 @@ parseRequestSource parser: Parser, source: move file.SourceText -> Result<Reques
     secondSpace! < startLineEnd and (source -> byte(secondSpace!)) != ' '
         -> while {
             source -> byte(secondSpace!) => byte
-            byte > ' ' and byte != 127 -> unless {
+            byte > ' ' and byte < 127 -> unless {
                 errorRequest(errors.Kind.InvalidTarget, secondSpace!) -> return
             }
             secondSpace! + 1 => secondSpace!
@@ -357,10 +397,10 @@ parseRequestSource parser: Parser, source: move file.SourceText -> Result<Reques
     }
     secondSpace! + 1 => versionStart
     source -> parseVersion(versionStart, startLineEnd)? => version
-    source -> parseFields(startLineEnd + 2, headEnd, parser.limits)? => parsed
+    source -> parseFields(startLineEnd + 2, headEnd, end, parser.limits)? => parsed
     Result<RequestHead, Error>.Ok(RequestHead {
         source: source
-        method: span(0, firstSpace!)
+        method: span(lineStart, firstSpace!)
         target: span(firstSpace! + 1, secondSpace!)
         version: version
         fields: parsed.fields
@@ -372,7 +412,7 @@ parseResponseSource parser: Parser, source: move file.SourceText -> Result<Respo
     source -> len => length
     length < UIntSize(parser.limits.maxHeadBytes)
         -> if { length } else { UIntSize(parser.limits.maxHeadBytes) } => headEnd
-    source -> lineEnd(0, headEnd)? => startLineEnd
+    source -> lineEnd(0, headEnd, length)? => startLineEnd
     Int(startLineEnd) <= parser.limits.maxStartLineBytes
         -> unless {
             errorResponse(errors.Kind.StartLineLimitExceeded, startLineEnd) -> return
@@ -402,7 +442,7 @@ parseResponseSource parser: Parser, source: move file.SourceText -> Result<Respo
             }
         reasonIndex! + 1 => reasonIndex!
     }
-    source -> parseFields(startLineEnd + 2, headEnd, parser.limits)? => parsed
+    source -> parseFields(startLineEnd + 2, headEnd, length, parser.limits)? => parsed
     Result<ResponseHead, Error>.Ok(ResponseHead {
         source: source
         version: version
@@ -413,27 +453,51 @@ parseResponseSource parser: Parser, source: move file.SourceText -> Result<Respo
     })
 }
 
+# Replaces the obsolete line folding in a buffered response head by spaces, as
+# RFC 9112 section 5.2 requires of a client. `offset` is the position of an
+# ObsoleteLineFolding error. Returns false when that line follows the status line,
+# because it then continues no field.
+public unfoldLines bytes: mut [UInt8; ~], offset: Int -> Bool {
+    0 => index!
+    index! < offset and bytes[index!] != '\n'
+        -> while { index! + 1 => index! }
+    index! + 1 < offset and offset < (bytes -> len)
+        -> unless { false -> return }
+    offset => lineStart!
+    lineStart! < (bytes -> len) -> while {
+        bytes[lineStart!] == '\r' -> if { true -> return }
+        bytes[lineStart!] == ' ' or bytes[lineStart!] == '\t'
+            -> if {
+                ' ' => bytes[lineStart! - 2]
+                ' ' => bytes[lineStart! - 1]
+            }
+        lineStart! => index!
+        index! < (bytes -> len) and bytes[index!] != '\n'
+            -> while { index! + 1 => index! }
+        index! + 1 => lineStart!
+    }
+    true
+}
+
 impl Parser {
     public parseRequest: self, text: Text -> Result<RequestHead, Error> {
         text -> file.borrowText => source
-        parseRequestSource(self, source)
+        parseRequestSource(self, source, 0, text -> len)
     }
 
     public parseRequestBytes: self, bytes: ref [UInt8; ~] -> Result<RequestHead, Error> {
         bytes -> file.borrowBytes => source
-        parseRequestSource(self, source)
+        parseRequestSource(self, source, 0, UIntSize(bytes -> len))
     }
 
-    # Parses one contiguous range without copying it. Returned spans are
-    # relative to the range, while the caller retains the complete byte owner.
+    # Parses one contiguous range without copying it. The positions in the head
+    # and in an error count from the start of `bytes`, not of the range.
     public parseRequestBytesRange: self, bytes: ref [UInt8; ~], start: UIntSize, length: UIntSize -> Result<RequestHead, Error> {
         UIntSize(bytes -> len) => available
         start <= available and length <= available - start
             -> unless { errorRequest(errors.Kind.InvalidBodyRange, start) -> return }
         bytes -> file.borrowBytes => source
-        source -> slice(start, length) => text
-        text -> file.borrowText => rangedSource
-        parseRequestSource(self, rangedSource)
+        parseRequestSource(self, source, start, start + length)
     }
 
     public parseResponse: self, text: Text -> Result<ResponseHead, Error> {
@@ -452,15 +516,48 @@ impl RequestHead {
     public targetText: self -> Text => self.source -> slice(self.target.start, self.target.length)
     public fieldCount: self -> Int => self.fields -> len
     public fieldName: self, index: Int -> Text => self.source -> slice(self.fields[index].name.start, self.fields[index].name.length)
-    public fieldValue: self, index: Int -> Text => self.source -> slice(self.fields[index].value.start, self.fields[index].value.length)
+    # The value as text. A value that is not UTF-8 is an InvalidFieldValue error
+    # at its first such byte. `fieldValueBytes` returns the octets of any value.
+    public fieldValue: self, index: Int -> Result<Text, Error> => self.source -> spanText(self.fields[index].value, errors.Kind.InvalidFieldValue)
+    public fieldValueBytes: self, index: Int -> [UInt8; ~] => self.source -> spanBytes(self.fields[index].value)
     public fieldNameIs: self, index: Int, name: Text -> Bool => self.source -> asciiEqualIgnoreCase(self.fields[index].name, name)
 }
 
 impl ResponseHead {
-    public reasonText: self -> Text => self.source -> slice(self.reason.start, self.reason.length)
+    # The reason phrase, or an InvalidReason error when it is not UTF-8.
+    public reasonText: self -> Result<Text, Error> => self.source -> spanText(self.reason, errors.Kind.InvalidReason)
     public fieldCount: self -> Int => self.fields -> len
     public fieldName: self, index: Int -> Text => self.source -> slice(self.fields[index].name.start, self.fields[index].name.length)
-    public fieldValue: self, index: Int -> Text => self.source -> slice(self.fields[index].value.start, self.fields[index].value.length)
+    # The value as text. A value that is not UTF-8 is an InvalidFieldValue error
+    # at its first such byte. `fieldValueBytes` returns the octets of any value.
+    public fieldValue: self, index: Int -> Result<Text, Error> => self.source -> spanText(self.fields[index].value, errors.Kind.InvalidFieldValue)
+    public fieldValueBytes: self, index: Int -> [UInt8; ~] => self.source -> spanBytes(self.fields[index].value)
     public fieldNameIs: self, index: Int, name: Text -> Bool => self.source -> asciiEqualIgnoreCase(self.fields[index].name, name)
     public fieldValueHasToken: self, index: Int, token: Text -> Result<Bool, Error> => self.source -> listValueHasToken(self.fields[index].value, token)
+
+    # Whether the server keeps the connection open after this response, by the
+    # HTTP version and every Connection field.
+    public allowsPersistence: self -> Result<Bool, Error> {
+        false => closes!
+        false => keepsAlive!
+        false => coded!
+        0 => index!
+        index! < (self -> fieldCount) -> while {
+            self -> fieldNameIs(index!, "Connection") -> if {
+                self -> fieldValueHasToken(index!, "close")? => close
+                self -> fieldValueHasToken(index!, "keep-alive")? => keepAlive
+                close -> if { true => closes! }
+                keepAlive -> if { true => keepsAlive! }
+            }
+            self -> fieldNameIs(index!, "Transfer-Encoding")
+                -> if { true => coded! }
+            index! + 1 => index!
+        }
+        closes! -> if { Result<Bool, Error>.Ok(false) -> return }
+        self.version -> when {
+            Http11 { Result<Bool, Error>.Ok(true) }
+            # RFC 9112 section 6.1: the framing of such a message is not reliable.
+            Http10 { Result<Bool, Error>.Ok(keepsAlive! and not coded!) }
+        }
+    }
 }

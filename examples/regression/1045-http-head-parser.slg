@@ -54,14 +54,17 @@ checkRequest headParser: http.Parser -> Result<Unit, http.Error> uses Console {
     "X-TRACE" => traceName
     request -> fieldNameIs(2, traceName) => traceMatches
     traceMatches -> if { "true" } else { "false" } => traceText
-    "$(request -> methodText) $(request -> targetText) $(request -> fieldCount) $traceText $(request -> fieldValue(2)) $(request.bodyStart)" -> println
+    request -> fieldValue(2)? => trace
+    "$(request -> methodText) $(request -> targetText) $(request -> fieldCount) $traceText $trace $(request.bodyStart)" -> println
     Result<Unit, http.Error>.Ok
 }
 
 checkResponse headParser: http.Parser -> Result<Unit, http.Error> uses Console {
     "HTTP/1.1 204 No Content\r\nServer: sollang\r\n\r\n" => message
     headParser -> parseResponse(message)? => response
-    "$(response.status) $(response -> reasonText) $(response -> fieldName(0)) $(response -> fieldValue(0))" -> println
+    response -> reasonText? => reason
+    response -> fieldValue(0)? => server
+    "$(response.status) $reason $(response -> fieldName(0)) $server" -> println
     Result<Unit, http.Error>.Ok
 }
 

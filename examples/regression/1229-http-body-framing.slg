@@ -119,15 +119,17 @@ connectionTokensWork parser: http.Parser -> Result<Bool, http.Error> {
     parser -> parseResponse("HTTP/1.1 200 OK\r\nConnection: upgrade \t, \tclose\r\n\r\n")? => head
     head -> fieldValueHasToken(0, "close")? => closes
     head -> fieldValueHasToken(0, "keep-alive")? => keepsAlive
-    parser -> parseResponse("HTTP/1.1 200 OK\r\nConnection: close,\r\n\r\n")? => malformed
+    parser -> parseResponse("HTTP/1.1 200 OK\r\nConnection: , close,,\r\n\r\n")? => sparse
+    sparse -> fieldValueHasToken(0, "close")? => ignoresEmpty
+    parser -> parseResponse("HTTP/1.1 200 OK\r\nConnection: close keep-alive\r\n\r\n")? => malformed
     malformed -> fieldValueHasToken(0, "close") -> when {
         Ok(_) { false }
         Err(error) => error.kind -> when {
             InvalidFieldValue { true }
             else { false }
         }
-    } => rejectsTrailingComma
-    Result<Bool, http.Error>.Ok(closes and not keepsAlive and rejectsTrailingComma)
+    } => rejectsMissingComma
+    Result<Bool, http.Error>.Ok(closes and not keepsAlive and ignoresEmpty and rejectsMissingComma)
 }
 
 main {
