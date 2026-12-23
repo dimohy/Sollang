@@ -107,8 +107,12 @@ locate bytes: [UInt8], limits: Limits -> Result<Directory, zip.Error> {
     bytes -> endRecord? => end
     (bytes -> len) - end - 22 <= limits.archive.maxCommentBytes
         -> unless { Result<Directory, zip.Error>.Err(failure(errors.Kind.CommentLimitExceeded, end + 20)) -> return }
-    (bytes -> le(end + 4, 4)) == 0
+    # A ZIP64 writer may saturate the disk numbers, like the other classic fields.
+    bytes -> le(end + 4, 2) => disk
+    bytes -> le(end + 6, 2) => startDisk
+    (disk == 0 or disk == 65_535) and (startDisk == 0 or startDisk == 65_535)
         -> unless { Result<Directory, zip.Error>.Err(invalid(end + 4)) -> return }
+    disk + startDisk > 0 => saturated
     bytes -> le(end + 8, 2) => diskCount
     bytes -> le(end + 10, 2) => count!
     bytes -> le(end + 12, 4) => length!
@@ -116,7 +120,7 @@ locate bytes: [UInt8], limits: Limits -> Result<Directory, zip.Error> {
     end => boundary!
     false => wide!
     end >= 20 and (bytes -> le(end - 20, 4)) == 117_853_008
-        and (start! > UInt64(end) or length! != UInt64(end) - start!)
+        and (saturated or start! > UInt64(end) or length! != UInt64(end) - start!)
         -> if {
             end - 20 => locator
             (bytes -> le(locator + 4, 4)) == 0 and (bytes -> le(locator + 16, 4)) == 1
@@ -143,6 +147,7 @@ locate bytes: [UInt8], limits: Limits -> Result<Directory, zip.Error> {
             record => boundary!
             true => wide!
         } else {
+            saturated -> if { Result<Directory, zip.Error>.Err(invalid(end + 4)) -> return }
             diskCount == count! -> unless { Result<Directory, zip.Error>.Err(invalid(end + 8)) -> return }
         }
     start! <= UInt64(boundary!) and length! == UInt64(boundary!) - start!

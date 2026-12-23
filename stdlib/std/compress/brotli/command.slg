@@ -20,6 +20,14 @@ public struct Limits {
     public maxWindowBytes: Int
 }
 
+# The last four copy distances belong to the stream, not to one meta-block.
+public struct Distances {
+    fourth: Int
+    third: Int
+    second: Int
+    last: Int
+}
+
 public struct Executor {
     public header: headers.Parsed
     public expectedOutputBytes: Int
@@ -59,8 +67,7 @@ public struct Reader {
     public previousTypes: [Int; ~]
     public currentTypes: [Int; ~]
     public remaining: [Int; ~]
-    public distanceRing: [Int; ~]
-    public distanceIndex: Int
+    public distances: Distances
     public commands: Int
     public phase: ReaderPhase
     public insertCode: Int
@@ -85,6 +92,7 @@ public enum ReaderRead {
 
 public struct Streamed {
     public output: [UInt8; ~]
+    public distances: Distances
 }
 
 enum WindowBits {
@@ -376,14 +384,6 @@ copyBits code: Int -> Int => code -> when {
     else { 24 }
 }
 
-shortIndexOffset code: Int -> Int => code -> when {
-    == 0 { 3 }
-    == 1 { 2 }
-    == 2 { 1 }
-    == 3 { 0 }
-    <= 9 { 3 }
-    else { 2 }
-}
 
 shortValueOffset code: Int -> Int => code -> when {
     <= 3 { 0 }
@@ -399,6 +399,34 @@ shortValueOffset code: Int -> Int => code -> when {
     == 13 { 2 }
     == 14 { -3 }
     else { 3 }
+}
+
+public initialDistances: -> Distances => Distances {
+    fourth: 16
+    third: 15
+    second: 11
+    last: 4
+}
+
+impl Distances {
+    # Resolve a short distance code against the recent distances.
+    short: self, code: Int -> Int {
+        code -> when {
+            == 1 { self.second }
+            == 2 { self.third }
+            == 3 { self.fourth }
+            <= 9 { self.last }
+            else { self.second }
+        } => recent
+        recent + (code -> shortValueOffset)
+    }
+
+    remember: mut self, distance: Int -> Unit {
+        self.third => self.fourth
+        self.second => self.third
+        self.last => self.second
+        distance => self.last
+    }
 }
 
 impl Limits {
@@ -419,6 +447,11 @@ impl Limits {
 
 impl Executor {
     public reader: move self, history: move [UInt8; ~] -> Result<Reader, Error> {
+        self -> resume(history, initialDistances())
+    }
+
+    # Continue a stream after an earlier meta-block.
+    public resume: move self, history: move [UInt8; ~], distances: Distances -> Result<Reader, Error> {
         history => output!
         (output! -> len) <= self.maxOutputBytes
             and self.expectedOutputBytes <= self.maxOutputBytes - (output! -> len)
@@ -433,11 +466,6 @@ impl Executor {
             remaining! -> push(self.header.blockStreams[category!].initialLength)
             category! + 1 => category!
         }
-        [Int; ~] => distanceRing!
-        distanceRing! -> push(16)
-        distanceRing! -> push(15)
-        distanceRing! -> push(11)
-        distanceRing! -> push(4)
         (output! -> len) + self.expectedOutputBytes => targetOutputLength
         output! -> reserve(targetOutputLength)
         targetOutputLength -> dictionaryResolver? => dictionary
@@ -451,8 +479,7 @@ impl Executor {
             previousTypes: previousTypes!
             currentTypes: currentTypes!
             remaining: remaining!
-            distanceRing: distanceRing!
-            distanceIndex: 0
+            distances: distances
             commands: 0
             phase: model.ReaderPhase.CommandSymbol
             insertCode: 0
@@ -477,18 +504,18 @@ impl Executor {
 
     public decodeWithHistory: move self, input: [UInt8], history: move [UInt8; ~] -> Result<Decoded, Error> {
         history => output!
-        self -> decodeInto(input, output!)? => position
+        initialDistances() => distances!
+        self -> decodeInto(input, output!, distances!)? => position
         Result<Decoded, Error>.Ok(Decoded { output: output!, position: position })
     }
 
-    public decodeInto: move self, input: [UInt8], output: mut [UInt8; ~] -> Result<prefix.Position, Error> {
+    public decodeInto: move self, input: [UInt8], output: mut [UInt8; ~], distances: mut Distances -> Result<prefix.Position, Error> {
         (output -> len) <= self.maxOutputBytes
             and self.expectedOutputBytes <= self.maxOutputBytes - (output -> len)
             -> unless { errorPosition(errors.Kind.OutputLimitExceeded, UIntSize((output -> len) + self.expectedOutputBytes)) -> return }
         [Int; ~] => previousTypes!
         [Int; ~] => currentTypes!
         [Int; ~] => remaining!
-        [16, 15, 11, 4] => distanceRing!
         0 => category!
         category! < 3 -> while {
             previousTypes! -> push(1)
@@ -496,7 +523,6 @@ impl Executor {
             remaining! -> push(self.header.blockStreams[category!].initialLength)
             category! + 1 => category!
         }
-        0 => distanceIndex!
         self.header.position => current!
         output -> len => outputLength!
         outputLength! + self.expectedOutputBytes => targetOutputLength
@@ -612,21 +638,17 @@ impl Executor {
 
             0 => distance!
             distanceCode! < 16 -> if {
-                (distanceIndex! + (distanceCode! -> shortIndexOffset)) % 4 => ringIndex
-                distanceRing![ringIndex] + (distanceCode! -> shortValueOffset) => distance!
+                distances -> short(distanceCode!) => distance!
             } else {
                 distanceCode! - 15 => distance!
             }
             distance! > 0
-                -> unless { errorPosition(errors.Kind.InvalidDistance, UIntSize(distance!)) -> return }
+                -> unless { errorPosition(errors.Kind.InvalidDistance, UIntSize(current!.byteIndex)) -> return }
             outputLength! < self.maxWindowBytes -> if { outputLength! } else { self.maxWindowBytes } => maxDistance
             distance! <= maxDistance -> if {
                 copyLength <= targetOutputLength - outputLength!
                     -> unless { errorPosition(errors.Kind.OutputLimitExceeded, UIntSize(outputLength! + copyLength)) -> return }
-                distanceCode! > 0 -> if {
-                    distance! => distanceRing![distanceIndex! % 4]
-                    distanceIndex! + 1 => distanceIndex!
-                }
+                distanceCode! > 0 -> if { distances -> remember(distance!) }
                 0 => copied!
                 copied! < copyLength -> while {
                     output -> push(output[outputLength! - distance!])
@@ -704,9 +726,8 @@ impl Reader {
                             model.ReaderPhase.BlockTypeSymbol => self.phase
                             continue
                         }
-                        self.commands + 1 => self.commands
-                        self.commands <= self.maxCommands
-                            -> unless { errorReaderRead(errors.Kind.CommandLimitExceeded, UIntSize(self.commands)) -> return }
+                        self.commands < self.maxCommands
+                            -> unless { errorReaderRead(errors.Kind.CommandLimitExceeded, UIntSize(self.commands + 1)) -> return }
                         self.currentTypes[1] < (self.header.commandTrees -> len)
                             -> unless { errorReaderRead(errors.Kind.InvalidCommand, UIntSize(self.currentTypes[1])) -> return }
                         window -> symbol(self.header.commandTrees[self.currentTypes[1]]) -> when {
@@ -715,6 +736,8 @@ impl Reader {
                                 probed -> when {
                                     NeedMore(bits) { Result<ReaderRead, Error>.Ok(model.ReaderRead.NeedMore(bits)) -> return }
                                     Ready(decoded) {
+                                        # Retries of an incomplete symbol belong to the same command.
+                                        self.commands + 1 => self.commands
                                         self.remaining -> setAt(1, self.remaining[1] - 1)
                                         decoded.symbol >= 0 and decoded.symbol < 704
                                             -> unless { errorReaderRead(errors.Kind.InvalidCommand, UIntSize(decoded.symbol)) -> return }
@@ -858,21 +881,17 @@ impl Reader {
                 Copy {
                     0 => distance!
                     self.distanceCode < 16 -> if {
-                        (self.distanceIndex + (self.distanceCode -> shortIndexOffset)) % 4 => ringIndex
-                        self.distanceRing[ringIndex] + (self.distanceCode -> shortValueOffset) => distance!
+                        self.distances -> short(self.distanceCode) => distance!
                     } else {
                         self.distanceCode - 15 => distance!
                     }
                     distance! > 0
-                        -> unless { errorReaderRead(errors.Kind.InvalidDistance, UIntSize(distance!)) -> return }
+                        -> unless { errorReaderRead(errors.Kind.InvalidDistance, UIntSize(self.output -> len)) -> return }
                     (self.output -> len) < self.maxWindowBytes -> if { self.output -> len } else { self.maxWindowBytes } => maxDistance
                     distance! <= maxDistance -> if {
                         self.copyLength <= self.targetOutputLength - (self.output -> len)
                             -> unless { errorReaderRead(errors.Kind.OutputLimitExceeded, UIntSize((self.output -> len) + self.copyLength)) -> return }
-                        self.distanceCode > 0 -> if {
-                            self.distanceRing -> setAt(self.distanceIndex % 4, distance!)
-                            self.distanceIndex + 1 => self.distanceIndex
-                        }
+                        self.distanceCode > 0 -> if { self.distances -> remember(distance!) }
                         0 => copied!
                         copied! < self.copyLength -> while {
                             self.output -> push(self.output[(self.output -> len) - distance!])
@@ -897,8 +916,9 @@ impl Reader {
             else { false }
         } => finished
         finished -> unless { errorStreamed(errors.Kind.TruncatedInput, UIntSize(self.output -> len)) -> return }
+        self.distances => distances
         self.output => output
-        Result<Streamed, Error>.Ok(Streamed { output: output })
+        Result<Streamed, Error>.Ok(Streamed { output: output, distances: distances })
     }
 }
 

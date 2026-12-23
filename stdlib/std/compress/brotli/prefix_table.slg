@@ -343,10 +343,13 @@ impl Table {
                 consumedBits: bits
             })) -> return
         }
-        availableBits < bits -> if {
-            Result<Probe, Error>.Ok(model.Probe.NeedMore(bits - availableBits)) -> return
+        # Every code in this subtable is longer than the root width.
+        availableBits <= self.rootBits -> if {
+            Result<Probe, Error>.Ok(model.Probe.NeedMore(self.rootBits + 1 - availableBits)) -> return
         }
 
+        # Zero-padding selects a subtable entry just as it does at the root.
+        # The widest code in the subtable need not be the one being read.
         bits - self.rootBits => subtableBits
         bufferedBits / (self.rootBits -> powerOfTwo) % (subtableBits -> powerOfTwo) => subtableIndex
         rootIndex + symbol + subtableIndex => entryIndex
@@ -354,6 +357,9 @@ impl Table {
             -> unless { errorProbe(errors.Kind.InvalidCodeSpace, UIntSize(entryIndex)) -> return }
         self.entries[entryIndex] => entry
         entry / 65_536 + self.rootBits => consumed
+        availableBits < consumed -> if {
+            Result<Probe, Error>.Ok(model.Probe.NeedMore(consumed - availableBits)) -> return
+        }
         Result<Probe, Error>.Ok(model.Probe.Ready(Probed {
             symbol: entry % 65_536
             consumedBits: consumed

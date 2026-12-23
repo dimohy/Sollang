@@ -1,0 +1,112 @@
+import std.archive.zip as zip
+import std.archive.zip.directory as directory
+import std.archive.zip.aes as aes
+import std.archive.zip.stream as streams
+import std.archive.zip.error as errors
+
+check ok: Bool -> Result<Unit, zip.Error> {
+    ok -> unless { Result<Unit, zip.Error>.Err(zip.Error { kind: errors.Kind.InvalidState, offset: 0 }) -> return }
+    Result<Unit, zip.Error>.Ok
+}
+
+create password: [UInt8] -> Result<[UInt8; ~], zip.Error> uses Random {
+    zip.Limits {
+        maxEncodedBytes: 1_024
+        maxDecodedBytes: 64
+        maxNameBytes: 8
+        maxExtraBytes: 16
+        maxCommentBytes: 0
+    } -> codec? => codec
+    zip.WriterLimits {
+        maxEncodedBytes: 1_024
+        maxEntryBytes: 64
+        maxEntries: 2
+        maxNameBytes: 8
+        maxExtraBytes: 16
+        maxCommentBytes: 0
+        maxDirectoryBytes: 256
+        maxWorkUnits: 1_024
+    } => options
+    codec -> writer(options)? => writer!
+    zip.DeflateLimits { maxCompressedBytes: 128, maxExpansionRatio: 16, maxWorkUnits: 1_024 } => limits
+    [UInt8; ~] => output!
+    [UInt8; ~] => data!
+    (data! -> len) < 48 -> while { data! -> push('x') }
+    writer! -> addEncrypted(['x'], data!, streams.Compression.Deflated, aes.Strength.Aes192, password, limits, output!)? => first
+    writer! -> finish([UInt8; ~], output!)? => tail
+    Result<[UInt8; ~], zip.Error>.Ok(output!)
+}
+
+duplicate bytes: [UInt8] -> [UInt8; ~] {
+    [UInt8; ~] => result!
+    0 => index!
+    index! < (bytes -> len) -> while {
+        result! -> push(bytes[index!])
+        index! + 1 => index!
+    }
+    result!
+}
+
+reject outcome: Result<directory.Archive, zip.Error> -> Result<Unit, zip.Error> => outcome -> when {
+    Ok(_) { false -> check }
+    Err(failure) => failure.kind -> when {
+        InvalidHeader { true -> check }
+        else { false -> check }
+    }
+}
+
+run: -> Result<Unit, zip.Error> uses Random {
+    [UInt8('p')] => password
+    create(password)? => wire
+    directory.Limits {
+        archive: zip.Limits {
+            maxEncodedBytes: 1_024
+            maxDecodedBytes: 64
+            maxNameBytes: 8
+            maxExtraBytes: 16
+            maxCommentBytes: 0
+        }
+        deflate: zip.DeflateLimits { maxCompressedBytes: 128, maxExpansionRatio: 16, maxWorkUnits: 1_024 }
+        maxDirectoryBytes: 256
+        maxEntries: 2
+        maxWorkUnits: 1_024
+    } => limits!
+    (wire -> len) - 22 - 58 => central
+    wire -> duplicate => strength!
+    3 => strength![39]
+    limits! -> open(strength!) -> reject?
+    wire -> duplicate => version!
+    3 => version![central + 51]
+    limits! -> open(version!) -> when {
+        Ok(_) { false -> check? }
+        Err(failure) => failure.kind -> when {
+            UnsupportedEncryption { true -> check? }
+            else { false -> check? }
+        }
+    }
+    wire -> duplicate => crc!
+    1 => crc![14]
+    1 => crc![central + 16]
+    limits! -> open(crc!) -> reject?
+    wire -> duplicate => wrong
+    zip.DeflateLimits { maxCompressedBytes: 128, maxExpansionRatio: 2, maxWorkUnits: 1_024 } => limits!.deflate
+    limits! -> open(wrong) -> when {
+        Ok(_) { false -> check? }
+        Err(failure) => failure.kind -> when {
+            ExpansionRatioExceeded { true -> check? }
+            else { false -> check? }
+        }
+    }
+    zip.DeflateLimits { maxCompressedBytes: 128, maxExpansionRatio: 16, maxWorkUnits: 1_024 } => limits!.deflate
+    limits! -> open(wire)? => archive
+    [UInt8(1),; ~] => output!
+    archive -> extractEncrypted(0, password, output!)? => count
+    (count == 48 and (output! -> len) == 49 and output![0] == 1 and output![48] == 'x') -> check
+}
+
+main {
+    run() -> when {
+        Ok(_) { "encrypted-limits=true" -> println }
+        Err(failure) { "error=$(failure.offset)" -> println }
+    }
+}
