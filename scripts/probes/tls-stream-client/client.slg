@@ -1,0 +1,247 @@
+import std.crypto.x509 as x509
+import std.io.async as asyncio
+import std.net
+import std.net.socket as socket
+import std.net.tls.hello as hello
+import std.net.tls.key_share as share
+import std.net.tls.stream as tls
+import std.time as time
+import sys.file
+
+# One client run, configured by eight 32-bit integers in case.bin and by root.der
+# in the working directory. run.py supplies the peers and checks each output line.
+
+report label: Text, error: tls.Error -> Unit uses Console {
+    error -> when {
+        InvalidOptions { "$label=invalid-options" -> println }
+        Socket(cause) { "$label=socket" -> println }
+        Local(alert) { "$label=local $alert" -> println }
+        Peer(alert) { "$label=peer $alert" -> println }
+        Truncated { "$label=truncated" -> println }
+        Closed { "$label=closed" -> println }
+        TimedOut { "$label=timed-out" -> println }
+        Cancelled { "$label=cancelled" -> println }
+        Deadline(cause) { "$label=deadline" -> println }
+    }
+}
+
+integer bytes: [UInt8], index: Int -> Int {
+    index * 4 => at
+    Int(bytes[at]) + Int(bytes[at + 1]) * 256 + Int(bytes[at + 2]) * 65_536 + Int(bytes[at + 3]) * 16_777_216
+}
+
+# Returns at most `limit` leading bytes, or nothing when the file is unreadable.
+load path: Text, limit: Int -> [UInt8; ~] uses File {
+    [UInt8; ~] => bytes!
+    0 => index!
+    index! < limit -> while {
+        bytes! -> push(0)
+        index! + 1 => index!
+    }
+    [UInt8; ~] => content!
+    path -> file.openRead -> when {
+        Ok(source) {
+            source -> readIntoAt(bytes!, 0) -> when {
+                Ok(count) {
+                    0 => at!
+                    at! < Int(count) -> while {
+                        content! -> push(bytes![at!])
+                        at! + 1 => at!
+                    }
+                }
+                Err(_) {}
+            }
+        }
+        Err(_) {}
+    }
+    content!
+}
+
+loadRoot: -> Option<x509.Certificate> uses File {
+    load("root.der", 8_192) => bytes
+    bytes -> x509.decode -> when {
+        Ok(certificate) { Option<x509.Certificate>.Some(certificate) }
+        Err(_) { Option<x509.Certificate>.None }
+    }
+}
+
+# The peer computes the same bytes, so neither side stores the other's copy.
+pattern index: Int -> UInt8 => UInt8((index * 7 + index / 251) % 256)
+
+hostName index: Int -> Text => index -> when {
+    == 0 { "peer.test" }
+    == 1 { "other.test" }
+    else { "127.0.0.1" }
+}
+
+# Waits on a socket that nobody writes to.
+pause: -> Unit uses Network {
+    socket.DatagramBindOptions {
+        endpoint: net.loopback(0) -> unified
+        reuseAddress: false
+    } -> bind -> when {
+        Ok(quiet) {
+            time.milliseconds(400) -> when {
+                Ok(delay) { quiet -> poll(socket.PollMode.Read, Option<time.Duration>.Some(delay)) => ignored }
+                Err(_) {}
+            }
+            quiet -> close
+        }
+        Err(_) {}
+    }
+}
+
+# Sends the pattern and reports whether all of it was accepted.
+request secure: mut tls.Stream, size: Int, control: tls.Control -> Bool uses Network, Clock, Console {
+    [UInt8; ~] => bytes!
+    bytes! -> reserve(size)
+    0 => index!
+    index! < size -> while {
+        bytes! -> push(pattern(index!))
+        index! + 1 => index!
+    }
+    secure -> sendAll(bytes!, control) -> when {
+        Ok(_) {
+            "sent=$size" -> println
+            true
+        }
+        Err(error) {
+            report("send-error", error)
+            secure -> sendAll(bytes!, control) -> when {
+                Ok(_) { "again=ok" -> println }
+                Err(second) { report("again", second) }
+            }
+            false
+        }
+    }
+}
+
+# `idle` selects a variation: 1 asks for reuse after the response, 2 also sends
+# once more, 3 asks while plaintext is unread and again after shutdown, and 4
+# closes without shutdown.
+response secure: mut tls.Stream, size: Int, idle: Int, control: tls.Control -> Unit uses Network, Clock, Console {
+    0 => received!
+    true => same!
+    true => open!
+    open! -> while {
+        [UInt8; ~] => chunk!
+        idle == 3 and received! == 0 -> if { 7 } else { 10_000 } => limit
+        secure -> readAppend(chunk!, limit, control) -> when {
+            Ok(count) {
+                idle == 3 and received! == 0 -> if {
+                    secure -> isIdle(control) => reusable
+                    "first=$count idle=$reusable" -> println
+                }
+                0 => at!
+                at! < count -> while {
+                    chunk![at!] == pattern(received! + at!) -> unless { false => same! }
+                    at! + 1 => at!
+                }
+                received! + count => received!
+                count == 0 -> if {
+                    "end received=$(received!) same=$(same!)" -> println
+                    false => open!
+                }
+            }
+            Err(error) {
+                "received=$(received!) same=$(same!)" -> println
+                report("read-error", error)
+                secure -> readAppend(chunk!, 1, control) -> when {
+                    Ok(_) { "again=ok" -> println }
+                    Err(second) {
+                        report("again", second)
+                    }
+                }
+                false => open!
+            }
+        }
+        open! and received! == size -> if {
+            idle == 4 -> if { return }
+            idle == 1 or idle == 2 -> if {
+                # Gives the peer time to act before the connection is reused.
+                pause()
+                secure -> isIdle(control) => reusable
+                "idle=$reusable" -> println
+                # Answers a KeyUpdate that arrived meanwhile.
+                idle == 2 -> if { request(secure, 1, control) => repeated }
+            }
+            secure -> shutdown(control) -> when {
+                Ok(_) {
+                    "shutdown" -> println
+                    idle == 3 -> if {
+                        secure -> isIdle(control) => reusable
+                        "idle=$reusable" -> println
+                    }
+                }
+                Err(error) {
+                    report("shutdown-error", error)
+                    false => open!
+                }
+            }
+        }
+    }
+}
+
+run port: Int, host: Int, group: Int, rekey: Int, size: Int, idle: Int, waitMillis: Int, cancelled: Int -> Result<Unit, Text> uses Network, Random, Clock, Console, File {
+    loadRoot() -> when {
+        Some(value) { value }
+        None { Result<Unit, Text>.Err("root") -> return }
+    } => root
+    x509.trustStore() => trust!
+    trust! -> add(root)
+    hello.protocols() => protocols!
+    protocols! -> add([104, 116, 116, 112, 47, 49, 46, 49]) -> when {
+        Ok(_) {}
+        Err(_) { Result<Unit, Text>.Err("protocol") -> return }
+    }
+    tls.clientOptions(trust!, protocols!) => options!
+    group == 1 -> if { share.Group.P256 => options!.group }
+    rekey => options!.rekeyAfterRecords
+    time.milliseconds(Long(waitMillis)) -> when {
+        Ok(delay) { time.monotonicClock() -> deadlineAfter(delay) }
+        Err(error) { Result<time.Deadline, time.Error>.Err(error) }
+    } -> when {
+        Ok(value) { value }
+        Err(_) { Result<Unit, Text>.Err("deadline") -> return }
+    } => deadline
+    tls.Control {
+        deadline: deadline
+        cancellation: asyncio.Cancellation { requested: cancelled == 1 }
+    } => control
+    net.loopback(UInt16(port)) -> unified => endpoint
+    endpoint -> connect -> when {
+        Ok(value) { value }
+        Err(_) { Result<Unit, Text>.Err("connect") -> return }
+    } => transport
+    options! -> connect(transport, hostName(host), 1_800_000_000, control) -> when {
+        Ok(value) { value }
+        Err(error) {
+            report("connect-error", error)
+            Result<Unit, Text>.Ok -> return
+        }
+    } => secure!
+    secure! -> protocolIs([104, 116, 116, 112, 47, 49, 46, 49]) => http
+    secure! -> protocolAbsent => absent
+    "connected http=$http absent=$absent" -> println
+    request(secure!, size, control) -> if { response(secure!, size, idle, control) }
+    secure! -> close
+    Result<Unit, Text>.Ok
+}
+
+main {
+    load("case.bin", 64) => bytes
+    (bytes -> len) == 32 -> if {
+        run(
+        bytes -> integer(0),
+        bytes -> integer(1),
+        bytes -> integer(2),
+        bytes -> integer(3),
+        bytes -> integer(4),
+        bytes -> integer(5),
+        bytes -> integer(6),
+        bytes -> integer(7)) -> when {
+            Ok(_) { "done" -> println }
+            Err(error) { "setup-error=$error" -> println }
+        }
+    } else { "setup-error=case.bin" -> println }
+}

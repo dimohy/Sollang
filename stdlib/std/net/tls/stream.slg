@@ -1,0 +1,841 @@
+namespace std.net.tls.stream
+
+import std.crypto.x509 as x509
+import std.io.async as asyncio
+import std.net as net
+import std.net.socket as socket
+import std.net.tls.client as client
+import std.net.tls.framing as framing
+import std.net.tls.hello as hello
+import std.net.tls.key_share as share
+import std.net.tls.server as server
+import std.net.tls.stream as model
+import std.time as time
+
+# `Local` and `Peer` carry RFC 8446 alert descriptions. `Truncated` means that
+# the TCP stream ended before close_notify, so received data may be incomplete.
+# `Closed` reports use after `shutdown` or after an earlier failure.
+public enum Error {
+    InvalidOptions
+    Socket(socket.SocketError)
+    Local(Int)
+    Peer(Int)
+    Truncated
+    Closed
+    TimedOut
+    Cancelled
+    Deadline(time.Error)
+}
+
+# One absolute limit for a whole call. `cancellation` is a copy, so a call
+# observes only a cancellation that was requested before it started.
+public struct Control {
+    public deadline: time.Deadline
+    public cancellation: asyncio.Cancellation
+}
+
+# `rekeyAfterRecords` bounds how many records one traffic key protects in each
+# direction before this side starts a KeyUpdate.
+public struct ClientOptions {
+    public trust: x509.TrustStore
+    public protocols: hello.Protocols
+    public group: share.Group
+    public rekeyAfterRecords: Int
+}
+
+public clientOptions trust: move x509.TrustStore, protocols: move hello.Protocols -> ClientOptions {
+    ClientOptions {
+        trust: trust
+        protocols: protocols
+        group: share.Group.X25519
+        rekeyAfterRecords: 1_048_576
+    }
+}
+
+# The server's certificate, its ALPN protocols in order of preference, and the
+# same record limit as `ClientOptions`.
+public struct ServerOptions {
+    public identity: server.Identity
+    public protocols: hello.Protocols
+    public alpn: server.AlpnPolicy
+    public rekeyAfterRecords: Int
+}
+
+# Options that refuse a client without a common ALPN protocol.
+public serverOptions identity: move server.Identity, protocols: move hello.Protocols -> ServerOptions {
+    ServerOptions {
+        identity: identity
+        protocols: protocols
+        alpn: server.AlpnPolicy.Require
+        rekeyAfterRecords: 1_048_576
+    }
+}
+
+# The plaintext handshake message that one side waits for.
+enum Awaited {
+    ServerHello
+    ClientHello
+    RetriedClientHello
+}
+
+impl Awaited {
+    messageKind: self -> UInt8 => self -> when {
+        ServerHello { 2 }
+        else { 1 }
+    }
+
+    # Nothing may precede the first ClientHello.
+    isFirst: self -> Bool => self -> when {
+        ClientHello { true }
+        else { false }
+    }
+
+    skippableBytes: self -> Int => self -> when {
+        RetriedClientHello { server.maxEarlyData() }
+        else { 0 }
+    }
+}
+
+# A TLS 1.3 connection that owns its TCP stream.
+public struct Stream {
+    transport: socket.TcpStream
+    session: client.Session
+    inbox: framing.Inbox
+    wire: [UInt8; ~]
+    plain: [UInt8; ~]
+    cursor: Int
+    protocol: Option<[UInt8; ~]>
+    rekeyAfterRecords: Int
+    broken: Bool
+    finished: Bool
+    ended: Bool
+}
+
+maxRecordContent: -> Int => 16_384
+
+# Records that carry no application data, counted between two that do.
+maxControlRecords: -> Int => 32
+
+# All records of the encrypted server flight. The certificates in it may be
+# split into small records, so this limit is separate and much larger.
+maxFlightRecords: -> Int => 4_096
+
+append output: mut [UInt8; ~], input: [UInt8] -> Unit {
+    0 => index!
+    index! < (input -> len) -> while {
+        output -> push(input[index!])
+        index! + 1 => index!
+    }
+}
+
+# Input that `closeAfterPeer` discards at most.
+maxDiscardedBytes: -> Int => 1_048_576
+
+# Copies the next record's worth of bytes.
+partFrom bytes: ref [UInt8; ~], offset: Int -> [UInt8; ~] {
+    (bytes -> len) - offset => left
+    left < maxRecordContent() -> if { left } else { maxRecordContent() } => count
+    [UInt8; ~] => part!
+    part! -> reserve(count)
+    0 => index!
+    index! < count -> while {
+        part! -> push(bytes[offset + index!])
+        index! + 1 => index!
+    }
+    part!
+}
+
+# An older server answers without the extension or continues its flight in the
+# same record, so the version is judged before any TLS 1.3 record rule. A hello
+# that cannot be parsed is left to the full decoder.
+selectsTls13 body: [UInt8] -> Bool => body -> hello.decodeServerHello -> when {
+    Ok(server) => server -> requireTls13 -> when {
+        Ok(_) { true }
+        Err(alert) { alert != 70 and alert != 109 }
+    }
+    Err(_) { true }
+}
+
+socketSuccess outcome: Result<Unit, socket.SocketError> -> Result<Unit, Error> => outcome -> when {
+    Err(error) { Result<Unit, Error>.Err(model.Error.Socket(error)) }
+    Ok(_) { Result<Unit, Error>.Ok }
+}
+
+impl Control {
+    remaining: self -> Result<time.Duration, Error> uses Clock {
+        self.cancellation.requested -> if { Result<time.Duration, Error>.Err(model.Error.Cancelled) -> return }
+        time.monotonicClock() -> now => now
+        self.deadline -> remaining(now) -> when {
+            Err(error) { Result<time.Duration, Error>.Err(model.Error.Deadline(error)) }
+            Ok(duration) => duration -> isZero -> if {
+                Result<time.Duration, Error>.Err(model.Error.TimedOut)
+            } else { Result<time.Duration, Error>.Ok(duration) }
+        }
+    }
+
+    transportError: self, error: socket.SocketError -> Error uses Clock {
+        error.kind -> when {
+            TimedOut { model.Error.TimedOut }
+            WouldBlock => self -> remaining -> when {
+                Err(issue) { issue }
+                Ok(_) { model.Error.TimedOut }
+            }
+            else { model.Error.Socket(error) }
+        }
+    }
+
+    sendAll: self, transport: ref socket.TcpStream, bytes: ref [UInt8; ~] -> Result<Unit, Error> uses Network, Clock {
+        UIntSize(bytes -> len) => length
+        UIntSize(0) => offset!
+        offset! < length -> while {
+            self -> remaining? => wait
+            transport -> setWriteTimeout(Option<time.Duration>.Some(wait)) -> socketSuccess?
+            transport -> sendRange(bytes, offset!, length - offset!) -> when {
+                Err(error) { Result<Unit, Error>.Err(self -> transportError(error)) -> return }
+                Ok(sent) { sent }
+            } => sent
+            sent == 0 -> if {
+                Result<Unit, Error>.Err(model.Error.Socket(socket.SocketError {
+                    kind: socket.SocketErrorKind.WriteZero
+                    code: 0
+                })) -> return
+            }
+            offset! + sent => offset!
+        }
+        Result<Unit, Error>.Ok
+    }
+
+    # Returns the next complete record. `wire` is the reused receive buffer.
+    receiveRecord: self, transport: ref socket.TcpStream, inbox: mut framing.Inbox, wire: mut [UInt8; ~] -> Result<framing.Frame, Error> uses Network, Clock {
+        true -> while {
+            inbox -> take -> when {
+                Err(alert) { Result<framing.Frame, Error>.Err(model.Error.Local(alert)) -> return }
+                Ok(read) => read -> when {
+                    Ready(frame) { Result<framing.Frame, Error>.Ok(frame) -> return }
+                    Pending {}
+                }
+            }
+            self -> remaining? => wait
+            transport -> setReadTimeout(Option<time.Duration>.Some(wait)) -> socketSuccess?
+            transport -> receiveInto(wire) -> when {
+                Err(error) { Result<framing.Frame, Error>.Err(self -> transportError(error)) -> return }
+                Ok(count) {
+                    count == 0 -> if { Result<framing.Frame, Error>.Err(model.Error.Truncated) -> return }
+                }
+            }
+            inbox -> push(wire) -> when {
+                Err(alert) { Result<framing.Frame, Error>.Err(model.Error.Local(alert)) -> return }
+                Ok(_) {}
+            }
+        }
+        Result<framing.Frame, Error>.Err(model.Error.Closed)
+    }
+
+    # Reads one plaintext hello body. HelloRetryRequest is a ServerHello.
+    receiveHello: self, transport: ref socket.TcpStream, inbox: mut framing.Inbox, wire: mut [UInt8; ~], awaited: Awaited -> Result<[UInt8; ~], Error> uses Network, Clock {
+        framing.handshakes(65_536) -> when {
+            Ok(value) { value }
+            Err(alert) { Result<[UInt8; ~], Error>.Err(model.Error.Local(alert)) -> return }
+        } => messages!
+        awaited -> messageKind => expected
+        awaited -> skippableBytes => skippable!
+        0 => records!
+        records! < maxControlRecords() -> while {
+            self -> receiveRecord(transport, inbox, wire)? => record
+            record.kind -> when {
+                == 20 {
+                    (record.body -> len) == 1 and record.body[0] == 1
+                        and not (awaited -> isFirst)
+                        -> unless { Result<[UInt8; ~], Error>.Err(model.Error.Local(10)) -> return }
+                }
+                == 21 {
+                    (record.body -> len) == 2
+                        -> unless { Result<[UInt8; ~], Error>.Err(model.Error.Local(50)) -> return }
+                    Result<[UInt8; ~], Error>.Err(model.Error.Peer(Int(record.body[1]))) -> return
+                }
+                == 22 {
+                    (record.body -> len) > 0
+                        -> unless { Result<[UInt8; ~], Error>.Err(model.Error.Local(10)) -> return }
+                    (record.body -> len) <= maxRecordContent()
+                        -> unless { Result<[UInt8; ~], Error>.Err(model.Error.Local(22)) -> return }
+                    messages! -> push(record.body) -> when {
+                        Err(alert) { Result<[UInt8; ~], Error>.Err(model.Error.Local(alert)) -> return }
+                        Ok(_) {}
+                    }
+                    messages! -> take -> when {
+                        Err(alert) { Result<[UInt8; ~], Error>.Err(model.Error.Local(alert)) -> return }
+                        Ok(read) => read -> when {
+                            Ready(frame) {
+                                frame.kind == expected
+                                    -> unless { Result<[UInt8; ~], Error>.Err(model.Error.Local(10)) -> return }
+                                expected == 1 or selectsTls13(frame.body)
+                                    -> unless { Result<[UInt8; ~], Error>.Err(model.Error.Local(70)) -> return }
+                                # A key change may follow a hello, so it ends its record.
+                                (messages! -> buffered) == 0
+                                    -> unless { Result<[UInt8; ~], Error>.Err(model.Error.Local(10)) -> return }
+                                Result<[UInt8; ~], Error>.Ok(frame.body) -> return
+                            }
+                            Pending {}
+                        }
+                    }
+                }
+                == 23 {
+                    # Early data that the retry refused.
+                    skippable! - (record.body -> len) => skippable!
+                    skippable! >= 0 -> unless { Result<[UInt8; ~], Error>.Err(model.Error.Local(10)) -> return }
+                }
+                else { Result<[UInt8; ~], Error>.Err(model.Error.Local(10)) -> return }
+            }
+            records! + 1 => records!
+        }
+        Result<[UInt8; ~], Error>.Err(model.Error.Local(10))
+    }
+
+    # A long cookie can make the hello larger than one record.
+    sendHello: self, transport: ref socket.TcpStream, message: ref [UInt8; ~] -> Result<Unit, Error> uses Network, Clock {
+        message -> len => length
+        0 => offset!
+        offset! < length -> while {
+            message -> partFrom(offset!) => part
+            UInt8(22) -> framing.encodePlaintext(part) => encoded
+            encoded -> localBytes? => record
+            self -> sendAll(transport, record)?
+            offset! + (part -> len) => offset!
+        }
+        Result<Unit, Error>.Ok
+    }
+
+    # Reports a failure found on this side before any traffic key exists.
+    reportPlainly: self, transport: ref socket.TcpStream, error: Error -> Unit uses Network, Clock {
+        error -> when {
+            Local(alert) {
+                [UInt8(2), UInt8(alert)] => fatal
+                UInt8(21) -> framing.encodePlaintext(fatal) -> when {
+                    Ok(record) { self -> sendAll(transport, record) => ignored }
+                    Err(_) {}
+                }
+            }
+            else {}
+        }
+    }
+}
+
+local outcome: move Result<client.ServerFlight, Int> -> Result<client.ServerFlight, Error> => outcome -> when {
+    Ok(flight) { Result<client.ServerFlight, Error>.Ok(flight) }
+    Err(alert) { Result<client.ServerFlight, Error>.Err(model.Error.Local(alert)) }
+}
+
+localBytes outcome: move Result<[UInt8; ~], Int> -> Result<[UInt8; ~], Error> => outcome -> when {
+    Ok(bytes) { Result<[UInt8; ~], Error>.Ok(bytes) }
+    Err(alert) { Result<[UInt8; ~], Error>.Err(model.Error.Local(alert)) }
+}
+
+# A numeric address is matched against the certificate but never sent as SNI.
+serverName host: Text -> Text {
+    net.parseIpv4(host) -> when {
+        Ok(_) { "" -> return }
+        Err(_) {}
+    }
+    UIntSize(0) => index!
+    index! < (host -> len) -> while {
+        (host -> byte(index!)) == ':' -> if { "" -> return }
+        index! + 1 => index!
+    }
+    host
+}
+
+impl ClientOptions {
+    # Exchanges hellos, following at most one HelloRetryRequest.
+    negotiate: self, transport: ref socket.TcpStream, host: Text, inbox: mut framing.Inbox, wire: mut [UInt8; ~], control: Control -> Result<client.ServerFlight, Error> uses Network, Random, Clock {
+        client.start(serverName(host), self.protocols, self.group) -> when {
+            Ok(value) { value }
+            Err(alert) { Result<client.ServerFlight, Error>.Err(model.Error.Local(alert)) -> return }
+        } => offer
+        offer -> message => firstMessage
+        firstMessage -> localBytes? => first
+        control -> sendHello(transport, first)?
+        control -> receiveHello(transport, inbox, wire, Awaited.ServerHello)? => answer
+        answer -> hello.decodeServerHello -> when {
+            Ok(server) { server -> isRetry }
+            Err(alert) { Result<client.ServerFlight, Error>.Err(model.Error.Local(alert)) -> return }
+        } => retry
+        retry -> unless {
+            offer -> acceptServerHello(answer) => accepted
+            accepted -> local -> return
+        }
+        offer -> retry(answer) -> when {
+            Ok(value) { value }
+            Err(alert) { Result<client.ServerFlight, Error>.Err(model.Error.Local(alert)) -> return }
+        } => retried
+        retried -> message => secondMessage
+        secondMessage -> localBytes? => second
+        control -> sendHello(transport, second)?
+        control -> receiveHello(transport, inbox, wire, Awaited.ServerHello)? => final
+        retried -> acceptServerHello(final) => accepted
+        accepted -> local
+    }
+
+    # Reads encrypted records until the server Finished is verified.
+    verify: self, transport: ref socket.TcpStream, host: Text, unixSeconds: Long, inbox: mut framing.Inbox, wire: mut [UInt8; ~], flight: mut client.ServerFlight, control: Control -> Result<Unit, Error> uses Network, Clock {
+        0 => records!
+        0 => ignored!
+        records! < maxFlightRecords() and ignored! <= maxControlRecords()
+            -> while {
+                control -> receiveRecord(transport, inbox, wire)? => record
+                records! + 1 => records!
+                record.kind == 20 -> if { ignored! + 1 => ignored! }
+                flight -> receiveFor(record.header, record.body, self.trust, host, unixSeconds) -> when {
+                    Ok(verified) { verified -> if { Result<Unit, Error>.Ok -> return } }
+                    Err(alert) {
+                        flight -> peerAlert -> when {
+                            Some(description) { Result<Unit, Error>.Err(model.Error.Peer(description)) -> return }
+                            None { Result<Unit, Error>.Err(model.Error.Local(alert)) -> return }
+                        }
+                    }
+                }
+            }
+        Result<Unit, Error>.Err(model.Error.Local(10))
+    }
+
+    # Runs the TLS 1.3 handshake on a connected TCP stream. The certificate must
+    # chain to `trust`, be valid at `unixSeconds` and name `host`. A failed
+    # handshake reports its alert to the server when possible and closes the
+    # transport. Nothing falls back to another version or to plain TCP.
+    public connect: self, transport: move socket.TcpStream, host: Text, unixSeconds: Long, control: Control -> Result<Stream, Error> uses Network, Random, Clock {
+        self.rekeyAfterRecords >= 1 and self.rekeyAfterRecords <= 8_388_608
+            -> unless { Result<Stream, Error>.Err(model.Error.InvalidOptions) -> return }
+        framing.records() => inbox!
+        [UInt8; ~] => wire!
+        wire! -> reserve(maxRecordContent())
+        self -> negotiate(transport, host, inbox!, wire!, control) -> when {
+            Ok(value) { value }
+            Err(error) {
+                control -> reportPlainly(transport, error)
+                Result<Stream, Error>.Err(error) -> return
+            }
+        } => flight!
+        self -> verify(transport, host, unixSeconds, inbox!, wire!, flight!, control) -> when {
+            Ok(_) {}
+            Err(error) {
+                # Only a failure found on this side is reported; zero is refused.
+                error -> when {
+                    Local(alert) { alert }
+                    else { 0 }
+                } => description
+                flight! -> reject(description) -> when {
+                    Ok(record) { control -> sendAll(transport, record) => ignored }
+                    Err(_) {}
+                }
+                Result<Stream, Error>.Err(error) -> return
+            }
+        }
+        flight! -> complete -> when {
+            Ok(value) { value }
+            Err(alert) { Result<Stream, Error>.Err(model.Error.Local(alert)) -> return }
+        } => established
+        control -> sendAll(transport, established.records)?
+        Result<Stream, Error>.Ok(Stream {
+            transport: transport
+            session: established.session
+            inbox: inbox!
+            wire: wire!
+            plain: [UInt8; ~]
+            cursor: 0
+            protocol: established.protocol
+            rekeyAfterRecords: self.rekeyAfterRecords
+            broken: false
+            finished: false
+            ended: false
+        })
+    }
+}
+
+localHandshake outcome: move Result<server.Handshake, Int> -> Result<server.Handshake, Error> => outcome -> when {
+    Ok(handshake) { Result<server.Handshake, Error>.Ok(handshake) }
+    Err(alert) { Result<server.Handshake, Error>.Err(model.Error.Local(alert)) }
+}
+
+impl ServerOptions {
+    # Reads the ClientHello and prepares the flight, after at most one retry.
+    negotiate: self, transport: ref socket.TcpStream, inbox: mut framing.Inbox, wire: mut [UInt8; ~], control: Control -> Result<server.Handshake, Error> uses Network, Random, Clock {
+        control -> receiveHello(transport, inbox, wire, Awaited.ClientHello)? => first
+        server.begin(self.identity, self.protocols, self.alpn, first) -> when {
+            Ok(value) { value }
+            Err(alert) { Result<server.Handshake, Error>.Err(model.Error.Local(alert)) -> return }
+        } => reply
+        reply -> when {
+            Flight(handshake) { Result<server.Handshake, Error>.Ok(handshake) }
+            Retry(retry) {
+                control -> sendAll(transport, retry.records)?
+                control -> receiveHello(transport, inbox, wire, Awaited.RetriedClientHello)? => second
+                retry -> resume(self.identity, self.protocols, self.alpn, second) => resumed
+                resumed -> localHandshake
+            }
+        }
+    }
+
+    # Reads encrypted records until the client Finished is verified.
+    verify: self, transport: ref socket.TcpStream, inbox: mut framing.Inbox, wire: mut [UInt8; ~], handshake: mut server.Handshake, control: Control -> Result<Unit, Error> uses Network, Clock {
+        0 => records!
+        records! < maxControlRecords() -> while {
+            control -> receiveRecord(transport, inbox, wire)? => record
+            records! + 1 => records!
+            handshake -> receive(record.header, record.body) -> when {
+                Ok(verified) { verified -> if { Result<Unit, Error>.Ok -> return } }
+                Err(alert) {
+                    handshake -> peerAlert -> when {
+                        Some(description) { Result<Unit, Error>.Err(model.Error.Peer(description)) -> return }
+                        None { Result<Unit, Error>.Err(model.Error.Local(alert)) -> return }
+                    }
+                }
+            }
+        }
+        Result<Unit, Error>.Err(model.Error.Local(10))
+    }
+
+    # Runs the server side of the TLS 1.3 handshake on an accepted TCP stream.
+    # The client is not asked for a certificate. The call returns only after the
+    # client's Finished is verified. A failed handshake reports its alert when
+    # possible and closes the transport.
+    public accept: self, transport: move socket.TcpStream, control: Control -> Result<Stream, Error> uses Network, Random, Clock {
+        self.rekeyAfterRecords >= 1 and self.rekeyAfterRecords <= 8_388_608
+            -> unless { Result<Stream, Error>.Err(model.Error.InvalidOptions) -> return }
+        framing.records() => inbox!
+        [UInt8; ~] => wire!
+        wire! -> reserve(maxRecordContent())
+        self -> negotiate(transport, inbox!, wire!, control) -> when {
+            Ok(value) { value }
+            Err(error) {
+                control -> reportPlainly(transport, error)
+                Result<Stream, Error>.Err(error) -> return
+            }
+        } => handshake!
+        control -> sendAll(transport, handshake!.records)?
+        self -> verify(transport, inbox!, wire!, handshake!, control) -> when {
+            Ok(_) {}
+            Err(error) {
+                error -> when {
+                    Local(alert) { alert }
+                    else { 0 }
+                } => description
+                handshake! -> reject(description) -> when {
+                    Ok(record) { control -> sendAll(transport, record) => ignored }
+                    Err(_) {}
+                }
+                Result<Stream, Error>.Err(error) -> return
+            }
+        }
+        handshake! -> complete -> when {
+            Ok(value) { value }
+            Err(alert) { Result<Stream, Error>.Err(model.Error.Local(alert)) -> return }
+        } => accepted
+        Result<Stream, Error>.Ok(Stream {
+            transport: transport
+            session: accepted.session
+            inbox: inbox!
+            wire: wire!
+            plain: [UInt8; ~]
+            cursor: 0
+            protocol: accepted.protocol
+            rekeyAfterRecords: self.rekeyAfterRecords
+            broken: false
+            finished: false
+            ended: false
+        })
+    }
+}
+
+# The alert is far smaller than the space that makes a socket writable.
+announceEnd session: mut client.Session, transport: ref socket.TcpStream -> Unit uses Network {
+    time.milliseconds(0) -> when {
+        Ok(now) => transport -> poll(socket.PollMode.Write, Option<time.Duration>.Some(now)) -> when {
+            Ok(value) { value }
+            Err(_) { false }
+        }
+        Err(_) { false }
+    } -> unless { return }
+    session -> close -> when {
+        Ok(record) { transport -> sendRange(record, 0, UIntSize(record -> len)) => ignored }
+        Err(_) {}
+    }
+}
+
+impl Stream {
+    # True when the handshake selected exactly this ALPN protocol.
+    public protocolIs: self, name: [UInt8] -> Bool {
+        self.protocol -> when {
+            Some(selected) {
+                (selected -> len) == (name -> len) -> unless { false -> return }
+                0 => index!
+                index! < (name -> len) -> while {
+                    selected[index!] == name[index!] -> unless { false -> return }
+                    index! + 1 => index!
+                }
+                true
+            }
+            None { false }
+        }
+    }
+
+    # True when the handshake selected no ALPN protocol.
+    public protocolAbsent: self -> Bool => self.protocol -> when {
+        Some(_) { false }
+        None { true }
+    }
+
+    public localEndpoint: self -> Result<net.Endpoint, socket.SocketError> uses Network => self.transport -> localEndpoint
+
+    public remoteEndpoint: self -> Result<net.Endpoint, socket.SocketError> uses Network => self.transport -> remoteEndpoint
+
+    # Marks the stream unusable. A failure this side detected is reported to the
+    # peer once, if the transport still accepts it.
+    fail: mut self, error: Error, control: Control -> Error uses Network, Clock {
+        true => self.broken
+        error -> when {
+            Local(alert) {
+                self.session -> alertRecord(alert) -> when {
+                    Ok(record) { control -> sendAll(self.transport, record) => ignored }
+                    Err(_) {}
+                }
+            }
+            else {}
+        }
+        error
+    }
+
+    # Reads one record. Returns true when it carried application data or
+    # close_notify; a processed control record returns false.
+    advance: mut self, control: Control -> Result<Bool, Error> uses Network, Clock {
+        control -> receiveRecord(self.transport, self.inbox, self.wire)? => record
+        self.session -> open(record.header, record.body) -> when {
+            Ok(received) => received -> when {
+                Data(bytes) {
+                    bytes => self.plain
+                    0 => self.cursor
+                    Result<Bool, Error>.Ok((self.plain -> len) > 0)
+                }
+                Control { Result<Bool, Error>.Ok(false) }
+                Closed {
+                    true => self.ended
+                    Result<Bool, Error>.Ok(true)
+                }
+            }
+            Err(alert) {
+                self.session -> peerAlert -> when {
+                    Some(description) { Result<Bool, Error>.Err(model.Error.Peer(description)) }
+                    None { Result<Bool, Error>.Err(model.Error.Local(alert)) }
+                }
+            }
+        }
+    }
+
+    # Asks the peer for new keys before its current ones protect too many
+    # records. The request also replaces this side's sending keys. One request
+    # is outstanding at a time. A failure ends only the sending direction, so
+    # data that already arrived can still be read.
+    requestRekey: mut self, control: Control -> Unit uses Network, Clock {
+        (self.session -> openedRecords) >= self.rekeyAfterRecords
+            and not self.finished
+            and not (self.session -> awaitingUpdate)
+            -> unless { return }
+        self.session -> update(true) => sealed
+        sealed -> when {
+            Ok(record) => control -> sendAll(self.transport, record) -> when {
+                Ok(_) {}
+                Err(_) { true => self.finished }
+            }
+            Err(_) { true => self.finished }
+        }
+    }
+
+    fill: mut self, control: Control -> Result<Unit, Error> uses Network, Clock {
+        self -> requestRekey(control)
+        0 => controls!
+        controls! < maxControlRecords() -> while {
+            self -> advance(control)? -> if { Result<Unit, Error>.Ok -> return }
+            controls! + 1 => controls!
+        }
+        Result<Unit, Error>.Err(model.Error.Local(10))
+    }
+
+    # Appends one to `maxBytes` bytes of application data and returns their
+    # count. Zero means only that the peer sent close_notify. Every error is
+    # final for the stream.
+    public readAppend: mut self, output: mut [UInt8; ~], maxBytes: Int, control: Control -> Result<Int, Error> uses Network, Clock {
+        maxBytes > 0 -> unless { Result<Int, Error>.Err(model.Error.InvalidOptions) -> return }
+        self.broken -> if { Result<Int, Error>.Err(model.Error.Closed) -> return }
+        self.cursor == (self.plain -> len) => drained
+        drained and not self.ended -> if {
+            self -> fill(control) -> when {
+                Ok(_) {}
+                Err(error) { Result<Int, Error>.Err(self -> fail(error, control)) -> return }
+            }
+        }
+        (self.plain -> len) - self.cursor => available
+        available < maxBytes -> if { available } else { maxBytes } => count
+        0 => index!
+        index! < count -> while {
+            output -> push(self.plain[self.cursor + index!])
+            index! + 1 => index!
+        }
+        self.cursor + count => self.cursor
+        Result<Int, Error>.Ok(count)
+    }
+
+    sendRecords: mut self, bytes: ref [UInt8; ~], control: Control -> Result<Unit, Error> uses Network, Clock {
+        bytes -> len => length
+        0 => offset!
+        offset! < length -> while {
+            bytes -> partFrom(offset!) => part
+            (self.session -> sealedRecords) >= self.rekeyAfterRecords
+                -> if {
+                    self.session -> update(false) => rekeyed
+                    rekeyed -> localBytes? => updated
+                    control -> sendAll(self.transport, updated)?
+                }
+            self.session -> seal(part) => sealed
+            sealed -> localBytes? => record
+            control -> sendAll(self.transport, record)?
+            offset! + (part -> len) => offset!
+        }
+        Result<Unit, Error>.Ok
+    }
+
+    # Sends all bytes as application data. After an error an unknown prefix may
+    # have been delivered, so the stream cannot be used again.
+    public sendAll: mut self, bytes: ref [UInt8; ~], control: Control -> Result<Unit, Error> uses Network, Clock {
+        self.broken or self.finished -> if { Result<Unit, Error>.Err(model.Error.Closed) -> return }
+        self -> sendRecords(bytes, control) -> when {
+            Ok(_) { Result<Unit, Error>.Ok }
+            Err(error) { Result<Unit, Error>.Err(self -> fail(error, control)) }
+        }
+    }
+
+    # Sends close_notify. Reading may continue until the peer closes as well.
+    public shutdown: mut self, control: Control -> Result<Unit, Error> uses Network, Clock {
+        self.broken or self.finished -> if { Result<Unit, Error>.Err(model.Error.Closed) -> return }
+        self.session -> close -> when {
+            Ok(record) { control -> sendAll(self.transport, record) }
+            Err(alert) { Result<Unit, Error>.Err(model.Error.Local(alert)) }
+        } => outcome
+        true => self.finished
+        outcome -> when {
+            Ok(_) { Result<Unit, Error>.Ok }
+            Err(error) { Result<Unit, Error>.Err(self -> fail(error, control)) }
+        }
+    }
+
+    # Whether a new request may use this connection. Processes session tickets
+    # and key updates that already arrived, without waiting for more. Data that
+    # nobody asked for, an ended connection, a partial record or message, and an
+    # expired or cancelled `control` return false; the stream must then be closed.
+    public isIdle: mut self, control: Control -> Bool uses Network, Clock {
+        self.broken or self.finished or self.ended or self.cursor < (self.plain -> len)
+            -> if { false -> return }
+        0 => controls!
+        controls! < maxControlRecords() -> while {
+            control -> remaining -> when {
+                Ok(_) {}
+                Err(_) { false -> return }
+            }
+            self.inbox -> hasRecord -> unless {
+                self -> ready(socket.PollMode.Read) -> unless {
+                    (self.inbox -> buffered) == 0 and not (self.session -> midMessage) -> return
+                }
+            }
+            self -> advanceBuffered(control) -> unless {
+                true => self.broken
+                false -> return
+            }
+            controls! + 1 => controls!
+        }
+        true => self.broken
+        false
+    }
+
+    # Whether the socket can be read or written now, without waiting.
+    ready: self, mode: socket.PollMode -> Bool uses Network {
+        time.milliseconds(0) -> when {
+            Ok(now) => self.transport -> poll(mode, Option<time.Duration>.Some(now)) -> when {
+                Ok(value) { value }
+                Err(_) { false }
+            }
+            Err(_) { false }
+        }
+    }
+
+    # Processes one record that is buffered or can be received without waiting.
+    # A record still incomplete after that makes the connection unusable.
+    advanceBuffered: mut self, control: Control -> Bool uses Network, Clock {
+        self.inbox -> hasRecord -> unless {
+            self.transport -> receiveInto(self.wire) -> when {
+                Ok(count) { count == 0 -> if { false -> return } }
+                Err(_) { false -> return }
+            }
+            self.inbox -> push(self.wire) -> when {
+                Ok(_) {}
+                Err(_) { false -> return }
+            }
+        }
+        self.inbox -> hasRecord -> unless { false -> return }
+        self -> advance(control) -> when {
+            Ok(data) { not data }
+            Err(_) { false }
+        }
+    }
+
+    # Discards what the peer still sends until it closes.
+    discard: mut self, control: Control -> Unit uses Network, Clock {
+        0 => discarded!
+        discarded! < maxDiscardedBytes() -> while {
+            control -> remaining -> when {
+                Err(_) { return }
+                Ok(value) { value }
+            } => wait
+            self.transport -> setReadTimeout(Option<time.Duration>.Some(wait)) -> when {
+                Err(_) { return }
+                Ok(_) {}
+            }
+            self.transport -> receiveInto(self.wire) -> when {
+                Err(_) { return }
+                Ok(count) {
+                    count == 0 -> if { return }
+                    discarded! + Int(count) => discarded!
+                }
+            }
+        }
+    }
+
+    # Sends close_notify, stops sending and waits for the peer to close. Closing
+    # a socket with unread input would reset the connection, and the reset can
+    # destroy data that the peer has not read yet. The wait ends at the deadline
+    # or after 1 MiB of further input.
+    public closeAfterPeer: move self, control: Control -> Unit uses Network, Clock {
+        self => state!
+        state!.broken or state!.finished
+            -> unless { state! -> shutdown(control) => announced }
+        state!.broken -> unless {
+            state!.transport -> shutdown(socket.ShutdownDirection.Send) -> when {
+                Ok(_) { state! -> discard(control) }
+                Err(_) {}
+            }
+        }
+        state! -> close
+    }
+
+    # Closes the TCP stream without close_notify, which tells the peer that the
+    # data it received may be incomplete.
+    public abort: move self -> Unit uses Network {
+        self.transport => transport
+        transport -> close
+    }
+
+    # Closes the TCP stream without waiting. A usable stream that was not shut
+    # down first announces its end if the transport accepts the record at once.
+    public close: move self -> Unit uses Network {
+        self.transport => transport
+        self.session => session!
+        self.broken or self.finished -> unless { session! -> announceEnd(transport) }
+        transport -> close
+    }
+}

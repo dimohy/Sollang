@@ -49,7 +49,8 @@ writeRing output: mut [UInt8; ~], source: [UInt8], start: Int, capacity: Int -> 
         } else {
             source[index!] => output[tail!]
         }
-        (tail! + 1) % capacity => tail!
+        tail! + 1 => tail!
+        tail! == capacity -> if { 0 => tail! }
         index! + 1 => index!
     }
 }
@@ -57,15 +58,44 @@ writeRing output: mut [UInt8; ~], source: [UInt8], start: Int, capacity: Int -> 
 impl Inbox {
     public buffered: self -> Int => self.count
 
+    bodyLength: self -> Int {
+        self.headerWidth == 4 -> if {
+            Int(self -> byteAt(1)) * 65_536 + Int(self -> byteAt(2)) * 256 + Int(self -> byteAt(3))
+        } else {
+            Int(self -> byteAt(3)) * 256 + Int(self -> byteAt(4))
+        }
+    }
+
+    # A record starts with a content type from change_cipher_spec to
+    # application_data. Any other first byte is not TLS, and the length after
+    # it means nothing, so nobody waits for the rest.
+    foreign: self -> Bool {
+        self.headerWidth == 5 and self.count > 0 -> unless { false -> return }
+        self -> byteAt(0) => kind
+        kind < 20 or kind > 23
+    }
+
+    # Whether `take` would return a frame or an error instead of `Pending`.
+    public hasRecord: self -> Bool {
+        self.failure != 0 or self -> foreign -> if { true -> return }
+        self.count < self.headerWidth -> if { false -> return }
+        self -> bodyLength => length
+        length > self.maxBody or self.count >= self.headerWidth + length
+    }
+
     byteAt: self, offset: Int -> UInt8 {
         self.bytes[(self.head + offset) % self.capacity]
     }
 
     copy: self, offset: Int, length: Int -> [UInt8; ~] {
         [UInt8; ~] => output!
+        output! -> reserve(length)
+        (self.head + offset) % self.capacity => at!
         0 => index!
         index! < length -> while {
-            output! -> push(self -> byteAt(offset + index!))
+            output! -> push(self.bytes[at!])
+            at! + 1 => at!
+            at! == self.capacity -> if { 0 => at! }
             index! + 1 => index!
         }
         output!
@@ -86,12 +116,12 @@ impl Inbox {
 
     public take: mut self -> Result<Read, Int> {
         self.failure == 0 -> unless { Result<Read, Int>.Err(self.failure) -> return }
+        self -> foreign -> if {
+            10 => self.failure
+            Result<Read, Int>.Err(10) -> return
+        }
         self.count < self.headerWidth -> if { Result<Read, Int>.Ok(Read.Pending) -> return }
-        self.headerWidth == 4 -> if {
-            Int(self -> byteAt(1)) * 65_536 + Int(self -> byteAt(2)) * 256 + Int(self -> byteAt(3))
-        } else {
-            Int(self -> byteAt(3)) * 256 + Int(self -> byteAt(4))
-        } => length
+        self -> bodyLength => length
         length <= self.maxBody -> unless {
             22 => self.failure
             Result<Read, Int>.Err(22) -> return

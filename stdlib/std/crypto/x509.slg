@@ -60,8 +60,8 @@ public struct Certificate {
     issuerEnd: Int
     subjectStart: Int
     subjectEnd: Int
-    notBefore: Int
-    notAfter: Int
+    notBefore: Long
+    notAfter: Long
     keyKind: Int
     keyStart: Int
     keyEnd: Int
@@ -362,7 +362,7 @@ daysInMonth year: Int, month: Int -> Int {
 }
 
 # UTCTime or GeneralizedTime in the RFC 5280 `Z` form as Unix seconds.
-parseTime bytes: [UInt8], element: Element -> Result<Int, Error> {
+parseTime bytes: [UInt8], element: Element -> Result<Long, Error> {
     element.end - element.content => length
     -1 => year!
     element.content => offset!
@@ -376,15 +376,15 @@ parseTime bytes: [UInt8], element: Element -> Result<Int, Error> {
         offset! + 4 => offset!
     }
     year! >= 0 and bytes[element.end - 1] == 'Z'
-        -> unless { Result<Int, Error>.Err(Error.Malformed) -> return }
+        -> unless { Result<Long, Error>.Err(Error.Malformed) -> return }
     digits(bytes, offset!, 2) => month
     digits(bytes, offset! + 2, 2) => day
     digits(bytes, offset! + 4, 2) => hour
     digits(bytes, offset! + 6, 2) => minute
     digits(bytes, offset! + 8, 2) => second
     month >= 1 and month <= 12 and day >= 1 and hour >= 0 and hour < 24 and minute >= 0 and minute < 60 and second >= 0 and second < 60
-        -> unless { Result<Int, Error>.Err(Error.Malformed) -> return }
-    day <= daysInMonth(year!, month) -> unless { Result<Int, Error>.Err(Error.Malformed) -> return }
+        -> unless { Result<Long, Error>.Err(Error.Malformed) -> return }
+    day <= daysInMonth(year!, month) -> unless { Result<Long, Error>.Err(Error.Malformed) -> return }
     month <= 2 -> if { year! - 1 } else { year! } => shifted
     shifted / 400 => era
     shifted - era * 400 => yearOfEra
@@ -392,7 +392,7 @@ parseTime bytes: [UInt8], element: Element -> Result<Int, Error> {
     (153 * marchMonth + 2) / 5 + day - 1 => dayOfYear
     yearOfEra * 365 + yearOfEra / 4 - yearOfEra / 100 + dayOfYear => dayOfEra
     era * 146_097 + dayOfEra - 719_468 => days
-    Result<Int, Error>.Ok(days * 86_400 + hour * 3_600 + minute * 60 + second)
+    Result<Long, Error>.Ok(Long(days) * 86_400 + Long(hour * 3_600 + minute * 60 + second))
 }
 
 keyUsageBits bytes: [UInt8], element: Element -> Result<Int, Error> {
@@ -637,8 +637,22 @@ rsaHash code: Int -> rsa.Hash {
 }
 
 impl Certificate {
-    public isValidAt: self, unixSeconds: Int -> Bool {
+    public isValidAt: self, unixSeconds: Long -> Bool {
         unixSeconds >= self.notBefore and unixSeconds <= self.notAfter
+    }
+
+    # Whether the certificate holds this public key: 32 bytes for Ed25519 or an
+    # uncompressed 65-byte P-256 point. RSA keys never match.
+    public certifies: self, publicKey: [UInt8] -> Bool {
+        self.keyKind == rsaKind() or self.keyEnd - self.keyStart != (publicKey -> len)
+            -> if { false -> return }
+        0 => index!
+        index! < (publicKey -> len) -> while {
+            self.der[self.keyStart + index!] == publicKey[index!]
+                -> unless { false -> return }
+            index! + 1 => index!
+        }
+        true
     }
 
     # Whether this certificate's key verifies the signature on `child`.
@@ -798,7 +812,7 @@ namesIssuer issuer: Certificate, child: Certificate -> Bool {
 # 0 when `issuer` is a valid CA issuer of `child` with `depth` intermediates
 # below it; otherwise the first failed check: 1 name, 7 signature, 8 not a CA,
 # 9 path length, 10 key usage, 11 validity.
-issuerStatus issuer: Certificate, child: Certificate, depth: Int, unixSeconds: Int -> Int {
+issuerStatus issuer: Certificate, child: Certificate, depth: Int, unixSeconds: Long -> Int {
     namesIssuer(issuer, child) -> unless { 1 -> return }
     issuer -> signs(child) -> unless { 7 -> return }
     issuer.extensions.authority -> unless { 8 -> return }
@@ -811,7 +825,7 @@ issuerStatus issuer: Certificate, child: Certificate, depth: Int, unixSeconds: I
 }
 
 # Trust anchors are trusted by name and key; only validity is checked.
-anchorStatus anchor: Certificate, child: Certificate, unixSeconds: Int -> Int {
+anchorStatus anchor: Certificate, child: Certificate, unixSeconds: Long -> Int {
     namesIssuer(anchor, child) -> unless { 1 -> return }
     anchor -> signs(child) -> unless { 7 -> return }
     anchor -> isValidAt(unixSeconds) -> unless { 11 -> return }
@@ -834,7 +848,7 @@ impl TrustStore {
 
     public count: self -> Int => self.anchors -> len
 
-    anchorFor: self, child: Certificate, unixSeconds: Int -> Int {
+    anchorFor: self, child: Certificate, unixSeconds: Long -> Int {
         1 => result!
         0 => index!
         index! < (self.anchors -> len) and result! != 0
@@ -850,7 +864,7 @@ impl TrustStore {
     # `intermediates` to one of the trust anchors. Intermediates must be
     # valid CA certificates whose key usage allows certificate signing and
     # whose path length constraint admits the intermediates below them.
-    public verify: self, leaf: Certificate, intermediates: [Certificate], host: Text, unixSeconds: Int -> Result<Unit, Error> {
+    public verify: self, leaf: Certificate, intermediates: [Certificate], host: Text, unixSeconds: Long -> Result<Unit, Error> {
         leaf.notBefore <= unixSeconds -> unless { Result<Unit, Error>.Err(Error.NotYetValid) -> return }
         leaf.notAfter >= unixSeconds -> unless { Result<Unit, Error>.Err(Error.Expired) -> return }
         leaf.extensions.serverAuth -> unless { Result<Unit, Error>.Err(Error.KeyUsage) -> return }
