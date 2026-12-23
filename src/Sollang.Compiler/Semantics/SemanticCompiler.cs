@@ -19193,6 +19193,8 @@ internal sealed partial class SemanticCompiler
                 ReturnStatement { Value: { } value } => value,
                 ExpressionStatement expressionStatement => expressionStatement.Expression,
                 GuardLoopControlStatement guard => guard.Condition,
+                IndexAssignmentStatement store => store.Value,
+                FieldAssignmentStatement store => store.Value,
                 _ => null
             };
             if (expression is null)
@@ -19200,11 +19202,13 @@ internal sealed partial class SemanticCompiler
                 continue;
             }
 
+            // A store takes the named owner itself, as a block result does.
             var statementDisposition = GetMoveInputDisposition(
                 expression,
                 inputName,
                 functions,
-                isResult: false, copyResult: copyResult, continuingPathsOnly: continuingPathsOnly);
+                isResult: statement is IndexAssignmentStatement or FieldAssignmentStatement,
+                copyResult: copyResult, continuingPathsOnly: continuingPathsOnly);
             if (statementDisposition != MoveInputDisposition.Retained)
             {
                 disposition = statementDisposition;

@@ -75,6 +75,61 @@ internal sealed partial class LlvmEmitter
             && CapturedBindingsForFunction(function).Count == 0;
     }
 
+    /// <summary>
+    /// The language has no bitwise operators, so std.crypto.bits spells these
+    /// operations as arithmetic loops. One instruction gives the same result
+    /// on every target, and its duration does not depend on the operands.
+    /// </summary>
+    private bool IsWordBitOperation(BoundFunction function, out string operation)
+    {
+        operation = "";
+        if (!function.IsStandardLibrary || function.IsLocal || function.IsAsync
+            || function.InputOwnership != BoundFunctionInputOwnership.Default
+            || function.InputType is not { } word
+            || (word != BoundType.UInt32 && word != BoundType.UInt64)
+            || function.ReturnType != word)
+        {
+            return false;
+        }
+
+        var parameters = function.AdditionalParameters ?? [];
+        operation = (CanonicalFunctionName(function), word == BoundType.UInt64) switch
+        {
+            ("std.crypto.bits.UInt32.xor", false) or ("std.crypto.bits.UInt64.xor64", true) => "xor",
+            ("std.crypto.bits.UInt32.and", false) or ("std.crypto.bits.UInt64.and64", true) => "and",
+            ("std.crypto.bits.UInt32.powerOfTwo", false) or ("std.crypto.bits.UInt64.powerOfTwo64", true) => "shl",
+            _ => ""
+        };
+        return operation switch
+        {
+            "" => false,
+            "shl" => parameters.Count == 0,
+            _ => parameters is [{ Ownership: BoundFunctionInputOwnership.Default, Type: var right }] && right == word
+        } && CapturedBindingsForFunction(function).Count == 0;
+    }
+
+    private void EmitWordBitOperation(BoundFunction function, string operation)
+    {
+        var type = LlvmType(function.ReturnType);
+        EmitFunctionLine($"{FunctionRuntimeContextPolicy.FunctionDefinitionPrefix()}{type} {SymbolForFunction(function)}({ParameterListForFunction(function)}) alwaysinline {{");
+        EmitFunctionLine("entry:");
+        if (operation == "shl")
+        {
+            // The arithmetic definition doubles 1 and wraps to 0 past the word.
+            EmitFunctionLine($"  %in_word = icmp ult {type} %it, {(function.ReturnType == BoundType.UInt64 ? 64 : 32)}");
+            EmitFunctionLine($"  %count = select i1 %in_word, {type} %it, {type} 0");
+            EmitFunctionLine($"  %power = shl {type} 1, %count");
+            EmitFunctionLine($"  %result = select i1 %in_word, {type} %power, {type} 0");
+        }
+        else
+        {
+            EmitFunctionLine($"  %result = {operation} {type} %it, %arg_0");
+        }
+        EmitFunctionLine($"  ret {type} %result");
+        EmitFunctionLine("}");
+        EmitFunctionLine();
+    }
+
     private bool IsFixedCpuArray(BoundType type, BoundType element, int length)
     {
         return _program.Types.IsStaticArray(type)
@@ -85,6 +140,12 @@ internal sealed partial class LlvmEmitter
 
     private bool TryEmitCpuSpecializedFunction(BoundFunction function)
     {
+        if (IsWordBitOperation(function, out var bitOperation))
+        {
+            EmitWordBitOperation(function, bitOperation);
+            return true;
+        }
+
         if (IsSha256CpuSpecialization(function))
         {
             EmitSha256FunctionSet(function);

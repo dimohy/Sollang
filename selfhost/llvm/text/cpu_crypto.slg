@@ -124,6 +124,87 @@ isCpuLibraryFunction functionIndex: Int, moduleName: Text, functionName: Text, c
         and ((functionIndex -> functionCaptures(context, state)) -> len) == 0
 }
 
+enum WordBitOperation {
+    Other
+    Xor
+    And
+    PowerOfTwo
+}
+
+# The language has no bitwise operators, so std.crypto.bits spells these
+# operations as arithmetic loops. One instruction gives the same result on
+# every target, and its duration does not depend on the operands.
+wordBitOperation functionIndex: Int, context: ref emitterContext.EmitContext, state: ref CoreEmitterState -> WordBitOperation {
+    context.ir[functionIndex] => function
+    function.kind == 0
+        and function.flags / 8 % 2 == 0
+        and function.sourceModule >= 0
+        and function.sourceModule < (context.modules -> len)
+        and function.operand1 >= 0
+        -> unless { WordBitOperation.Other -> return }
+    context.ir[function.operand1] => left
+    function.typeId -> cpuBuiltinType(11, context) => wide
+    wide -> if { 11 } else { 10 } => word
+    (function.typeId -> cpuBuiltinType(word, context))
+        and (left.typeId -> cpuBuiltinType(word, context))
+        and left.flags % 4 == 0
+        -> unless { WordBitOperation.Other -> return }
+    function.nextOperand < 0 => unary
+    unary -> unless {
+        context.ir[function.nextOperand] => right
+        right.nextOperand < 0 and right.flags % 4 == 0
+            and (right.typeId -> cpuBuiltinType(word, context))
+            -> unless { WordBitOperation.Other -> return }
+    }
+    context.ranges[function.sourceModule] => range
+    function.symbol >= 0 and function.symbol < range.symbolCount
+        -> unless { WordBitOperation.Other -> return }
+    context.symbols[range.symbolStart + function.symbol] => symbol
+    symbol.parent >= 0 and symbol.parent < range.symbolCount
+        and symbol.nameToken >= 0 and symbol.nameToken < range.tokenCount
+        -> unless { WordBitOperation.Other -> return }
+    context.symbols[range.symbolStart + symbol.parent].kind == 6
+        -> unless { WordBitOperation.Other -> return }
+    context.sources[function.sourceModule] => source
+    modules.logicalNameIs(source, context.modules[function.sourceModule], range, context.tokens, "std.crypto.bits")
+        -> unless { WordBitOperation.Other -> return }
+    context.tokens[range.tokenStart + symbol.nameToken].span => span
+    source -> slice(span.start, span.length) => name
+    unary -> if {
+        (name == "powerOfTwo" and not wide) or (name == "powerOfTwo64" and wide)
+            -> if { WordBitOperation.PowerOfTwo } else { WordBitOperation.Other }
+    } else {
+        (name == "xor" and not wide) or (name == "xor64" and wide)
+            -> if { WordBitOperation.Xor -> return }
+        (name == "and" and not wide) or (name == "and64" and wide)
+            -> if { WordBitOperation.And } else { WordBitOperation.Other }
+    }
+}
+
+emitWordBitOperation functionIndex: Int, operation: WordBitOperation, context: ref emitterContext.EmitContext, state: ref CoreEmitterState -> Int uses Console, Process {
+    context.ir[functionIndex].typeId -> cpuBuiltinType(11, context) => wide
+    wide -> if { "i64" } else { "i32" } => type
+    wide -> if { 64 } else { 32 } => width
+    functionDefinitionPrefix() -> print
+    functionIndex -> writeCpuBinarySignature("", context, state)
+    " alwaysinline {" -> println
+    "entry:" -> println
+    operation -> when {
+        Xor { "  %result = xor $type %arg, %arg1" -> println }
+        And { "  %result = and $type %arg, %arg1" -> println }
+        else {
+            # The arithmetic definition doubles 1 and wraps to 0 past the word.
+            "  %in_word = icmp ult $type %arg, $width" -> println
+            "  %count = select i1 %in_word, $type %arg, $type 0" -> println
+            "  %power = shl $type 1, %count" -> println
+            "  %result = select i1 %in_word, $type %power, $type 0" -> println
+        }
+    }
+    "  ret $type %result" -> println
+    "}" -> println
+    functionIndex -> functionEnd(context, state)
+}
+
 isGHashMultiplyFunction functionIndex: Int, context: ref emitterContext.EmitContext, state: ref CoreEmitterState -> Bool {
     functionIndex -> isCpuLibraryFunction("std.crypto.aes128_gcm", "multiply", context, state)
         -> unless { false -> return }

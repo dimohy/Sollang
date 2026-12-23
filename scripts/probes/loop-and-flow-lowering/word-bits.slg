@@ -1,0 +1,71 @@
+import std.crypto.bits as bits
+
+# The compilers replace these library definitions with one instruction, so
+# each result is compared with the arithmetic definition.
+reference left: UInt64, right: UInt64, width: Int, both: Bool -> UInt64 {
+    left => a!
+    right => b!
+    UInt64(1) => place!
+    UInt64(0) => output!
+    0 => index!
+    index! < width -> while {
+        a! % 2 => x
+        b! % 2 => y
+        both -> if { x == 1 and y == 1 } else { x != y } => set
+        set -> if { output! + place! => output! }
+        a! / 2 => a!
+        b! / 2 => b!
+        index! + 1 < width -> if { place! * 2 => place! }
+        index! + 1 => index!
+    }
+    output!
+}
+
+doubled count: Int, width: Int -> UInt64 {
+    count >= width -> if { UInt64(0) -> return }
+    UInt64(1) => value!
+    0 => index!
+    index! < count -> while {
+        value! * 2 => value!
+        index! + 1 => index!
+    }
+    value!
+}
+
+# Same names outside std.crypto.bits keep their own meaning.
+xor left: UInt32, right: UInt32 -> UInt32 => left + right
+
+main {
+    UInt64(6_364_136_223_846_793_005) => state!
+    0 => wrong!
+    0 => index!
+    index! < 4_000 -> while {
+        state! -> bits.xor64(state! / 4_096) => first
+        first -> bits.xor64(first * 33_554_432) => second
+        second * 6_364_136_223_846_793_005 + 1_442_695_040_888_963_407 => state!
+        second => a
+        state! => b
+        UInt32(a % 4_294_967_296) => c
+        UInt32(b % 4_294_967_296) => d
+        (a -> bits.xor64(b)) == reference(a, b, 64, false)
+            -> unless { wrong! + 1 => wrong! }
+        (a -> bits.and64(b)) == reference(a, b, 64, true)
+            -> unless { wrong! + 1 => wrong! }
+        UInt64(c -> bits.xor(d)) == reference(UInt64(c), UInt64(d), 32, false)
+            -> unless { wrong! + 1 => wrong! }
+        UInt64(c -> bits.and(d)) == reference(UInt64(c), UInt64(d), 32, true)
+            -> unless { wrong! + 1 => wrong! }
+        index! + 1 => index!
+    }
+    0 => count!
+    count! < 140 -> while {
+        UInt64(UInt32(count!) -> bits.powerOfTwo) == doubled(count!, 32)
+            -> unless { wrong! + 1 => wrong! }
+        (UInt64(count!) -> bits.powerOfTwo64) == doubled(count!, 64)
+            -> unless { wrong! + 1 => wrong! }
+        count! + 1 => count!
+    }
+    "wrong=$(wrong!)" -> println
+    UInt32(5) -> xor(UInt32(1)) => own
+    "own=$own" -> println
+}

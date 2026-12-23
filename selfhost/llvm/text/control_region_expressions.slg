@@ -306,6 +306,7 @@ emitRegionBindingExpressions regionNodeIndex: Int, ownerIndex: Int, emissionOrde
         -> if { regionNodeIndex -> emitCompletedPatternBindingTransferMarks(context, state) }
     regionNode.kind == 24 -> if {
         WhileValueRequest { whileIndex: regionNodeIndex, ownerIndex: ownerIndex, nodeIndex: regionNodeIndex } -> emitIndexAssignment(context, state)
+        regionNodeIndex -> emitCompletedPatternBindingTransferMarks(context, state)
     }
     regionNode.kind == 25 -> if {
         WhileValueRequest { whileIndex: regionNodeIndex, ownerIndex: ownerIndex, nodeIndex: regionNodeIndex } -> emitMemberAssignment(context, state)
@@ -798,6 +799,7 @@ emitRegionControlExpressions regionNodeIndex: Int, ownerIndex: Int, context: ref
             "v$(regionNodeIndex -> valueNameId(state))" -> emitBoundedArrayHandle("%v$(regionNodeIndex -> valueNameId(state))_bounded_value", boundedMemberTypeId, context, state)
         }
     }
+    regionNode.kind == 13 -> if { regionNodeIndex -> emitProjectionTemporaryDrop(-1, ownerIndex, context, state) }
 }
 
 emitRegionIntrinsicExpressions regionNodeIndex: Int, ownerIndex: Int, regionPointerAlignment: Int, context: ref emitterContext.EmitContext, state: ref CoreEmitterState -> Unit uses Console, Process {
@@ -1243,7 +1245,7 @@ emitIndexRead regionNodeIndex: Int, ownerIndex: Int, context: ref emitterContext
     regionNode.kind == 15 and (context.ir[regionNode.operand0] -> boundedDictionaryValueTypeId(context)) >= 0
         -> if {
             regionNodeIndex -> emitBoundedDictionaryIndex(ownerIndex, context, state)
-            regionNodeIndex -> emitIndexTemporaryDrop(-1, ownerIndex, context, state)
+            regionNodeIndex -> emitProjectionTemporaryDrop(-1, ownerIndex, context, state)
             return
         }
     regionNode.kind == 15 -> if {
@@ -1582,7 +1584,7 @@ emitIndexRead regionNodeIndex: Int, ownerIndex: Int, context: ref emitterContext
         indexedBoundedTypeId >= 0 -> if {
             "v$(regionNodeIndex -> valueNameId(state))" -> emitStoredBoundedValueHandle(indexedBoundedTypeId, context, state)
         }
-        regionNodeIndex -> emitIndexTemporaryDrop(-1, ownerIndex, context, state)
+        regionNodeIndex -> emitProjectionTemporaryDrop(-1, ownerIndex, context, state)
     }
 }
 

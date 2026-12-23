@@ -155,7 +155,9 @@ enumAbiStorageSizeCached cache: mut [Int; ~], typeId: Int, context: ref emitterC
                     field.status == 0 and fieldBelongs! and field.fieldType >= 0
                         -> if {
                             true => aggregateHasField!
-                            context.typeAligns[field.fieldType] => fieldAlign
+                            # A stored fixed array is a pointer and a length, whatever its elements are.
+                            context.types[field.fieldType] -> aggregateFieldLayout(context.typeSizes[field.fieldType], context.typeAligns[field.fieldType]) => fieldLayout
+                            fieldLayout.align => fieldAlign
                             fieldAlign > aggregateAlign! -> if { fieldAlign => aggregateAlign! }
                             ((aggregateSize! + fieldAlign - 1) / fieldAlign) * fieldAlign => aggregateSize!
                             cache -> enumAbiStorageSizeCached(field.fieldType, context, state) => fieldSize
@@ -1226,9 +1228,11 @@ emitCorePreambleFeatures context: ref emitterContext.EmitContext, profile: Bool,
                                             and context.typeLayoutStatuses[enumPayloadField.fieldType] == 0
                                             -> if {
                                                 true => enumPayloadStructHasField!
-                                                context.typeAligns[enumPayloadField.fieldType] > enumPayloadStructAlign!
-                                                    -> if { context.typeAligns[enumPayloadField.fieldType] => enumPayloadStructAlign! }
-                                                ((enumPayloadStructSize! + context.typeAligns[enumPayloadField.fieldType] - 1) / context.typeAligns[enumPayloadField.fieldType]) * context.typeAligns[enumPayloadField.fieldType] => enumPayloadStructSize!
+                                                context.types[enumPayloadField.fieldType] -> aggregateFieldLayout(context.typeSizes[enumPayloadField.fieldType], context.typeAligns[enumPayloadField.fieldType]) => enumPayloadFieldLayout
+                                                enumPayloadFieldLayout.align => enumPayloadFieldAlign
+                                                enumPayloadFieldAlign > enumPayloadStructAlign!
+                                                    -> if { enumPayloadFieldAlign => enumPayloadStructAlign! }
+                                                ((enumPayloadStructSize! + enumPayloadFieldAlign - 1) / enumPayloadFieldAlign) * enumPayloadFieldAlign => enumPayloadStructSize!
                                                 enumAbiSizeCache![enumPayloadField.fieldType] => enumPayloadFieldSize!
                                                 enumPayloadFieldSize! < 0 -> if {
                                                     enumAbiSizeCache! -> enumAbiStorageSizeCached(enumPayloadField.fieldType, context, state) => enumPayloadFieldSize!

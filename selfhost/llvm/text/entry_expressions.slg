@@ -1745,6 +1745,7 @@ emitEntryControlExpression entryExpressionIndex: Int, functionIndex: Int, entryO
             "v$(entryExpressionIndex -> valueNameId(state))" -> emitBoundedArrayHandle("%v$(entryExpressionIndex -> valueNameId(state))_bounded_value", boundedMemberTypeId, context, state)
         }
     }
+    entryExpression.kind == 13 -> if { entryExpressionIndex -> emitProjectionTemporaryDrop(-1, functionIndex, context, state) }
 }
 
 emitEntryValueExpression entryExpressionIndex: Int, functionIndex: Int, entryEnd: Int, entryPointerAlignment: Int, entryOrder: ref [Int; ~], entryActiveEach: mut [Int; ~], activeEachSize: Int, context: ref emitterContext.EmitContext, state: ref CoreEmitterState -> Int uses Console, Process {
@@ -2174,6 +2175,7 @@ emitEntryValueExpression entryExpressionIndex: Int, functionIndex: Int, entryEnd
         }
     entryExpression.kind == 24 -> if {
         WhileValueRequest { whileIndex: entryExpressionIndex, ownerIndex: functionIndex, nodeIndex: entryExpressionIndex } -> emitIndexAssignment(context, state)
+        entryExpressionIndex -> emitCompletedPatternBindingTransferMarks(context, state)
     }
     entryExpression.kind == 25 -> if {
         WhileValueRequest { whileIndex: entryExpressionIndex, ownerIndex: functionIndex, nodeIndex: entryExpressionIndex } -> emitMemberAssignment(context, state)
@@ -3345,8 +3347,7 @@ emitEntryTerminalExpression entryExpressionIndex: Int, functionIndex: Int, entry
     }
     entryExpression.kind == 33 -> if { entryExpressionIndex -> emitBooleanWhen(entryOrder, context, state) }
     entryExpression.kind == 20 -> if {
-        "  br label %while$(entryExpressionIndex -> valueNameId(state))_header" -> println
-        "while$(entryExpressionIndex -> valueNameId(state))_header:" -> println
+        entryExpressionIndex -> emitLoopHeader("while", functionIndex, context, state)
         WhileBranchRequest { whileIndex: entryExpressionIndex, ownerIndex: functionIndex, conditionIndex: entryExpression.operand0 } -> emitWhileBranch(entryOrder, context, state)
         "while$(entryExpressionIndex -> valueNameId(state))_body:" -> println
         entryExpression.operand1 -> emitRegion(entryOrder, context, state)

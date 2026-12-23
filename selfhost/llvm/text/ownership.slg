@@ -939,10 +939,10 @@ emitReturnParameterDrops ownerIndex: Int, edgeIndex: Int, operandIndex: Int, tra
                             and returnParameterMove.siteIr < (context.ir -> len)
                             and (returnParameterMove.regionIr -> ownershipRegionContainsEdge(edgeIndex, context, state))
                             -> if {
-                                returnParameterMove.siteIr -> nearestAggregateTransferOwner(context, state) => aggregateOwner
-                                aggregateOwner >= 0 -> if {
-                                    context.ir[aggregateOwner] -> sourceNode(context, state) => aggregateSource
-                                    aggregateSource.start + aggregateSource.length <= (edge -> sourceStart(context, state))
+                                returnParameterMove.siteIr -> nearestValueTransferOwner(context, state) => transferOwner
+                                transferOwner >= 0 -> if {
+                                    context.ir[transferOwner] -> sourceNode(context, state) => transferSource
+                                    transferSource.start + transferSource.length <= (edge -> sourceStart(context, state))
                                         -> if { true => returnParameterTransferred! }
                                 }
                             }
@@ -1054,8 +1054,12 @@ resolvedCallTransfersParameterBeforeEdge callIndex: Int, parameterIndex: Int, ed
     true => findingRegion!
     callRegion! >= 0 and findingRegion! -> while {
         context.ir[callRegion!] => wrapper
+        # A flow evaluates its source before its terminal selection enters any
+        # arm, so an owner moved into the source is gone inside the arms.
         wrapper.kind == 17
             or (wrapper.kind == 30 and wrapper.operand0 == value! and (wrapper -> sourceNode(context, state)).kind == 82)
+            or (wrapper.kind == 9 and wrapper.opcode == -1 and wrapper.operand0 == value!)
+            or ((wrapper.kind == 27 or wrapper.kind == 34) and wrapper.operand0 == value!)
             -> if {
                 callRegion! => value!
                 wrapper.parent => callRegion!
@@ -1766,12 +1770,18 @@ readonlyTemporaryProducer valueIndex: Int, context: ref emitterContext.EmitConte
     true
 }
 
-scalarIndexResult value: typedIr.TypedIrNode, context: ref emitterContext.EmitContext -> Bool {
-    value.kind == 15 and value.typeId >= 0 and value.typeId < (context.types -> len)
+isScalarValueType typeId: Int, context: ref emitterContext.EmitContext -> Bool {
+    typeId >= 0 and typeId < (context.types -> len)
         -> unless { false -> return }
-    context.types[value.typeId] => result
-    result.kind == 1 and result.origin == 1
-        and (result.symbol == 23 or (result.symbol -> typeIds.isNumericBuiltinSymbol))
+    context.types[typeId] => type
+    type.kind == 1 and type.origin == 1
+        and (type.symbol == 23 or (type.symbol -> typeIds.isNumericBuiltinSymbol))
+}
+
+# A loaded scalar keeps nothing of the member or element owner it came from.
+scalarProjectionResult value: typedIr.TypedIrNode, context: ref emitterContext.EmitContext -> Bool {
+    (value.kind == 13 or value.kind == 15) and value.operand0 >= 0
+        and (value.typeId -> isScalarValueType(context))
 }
 
 anonymousProjectionOwnerIndex valueIndex: Int, context: ref emitterContext.EmitContext, state: ref CoreEmitterState -> Int {
@@ -1780,8 +1790,8 @@ anonymousProjectionOwnerIndex valueIndex: Int, context: ref emitterContext.EmitC
         -> unless { -1 -> return }
     context.ir[projectionIndex!].kind == 13 or context.ir[projectionIndex!].kind == 15
         -> unless { -1 -> return }
-    # A scalar index already discharged its receiver after the load.
-    context.ir[projectionIndex!] -> scalarIndexResult(context)
+    # A scalar projection already discharged its receiver after the load.
+    context.ir[projectionIndex!] -> scalarProjectionResult(context)
         -> if { -1 -> return }
     projectionIndex! >= 0 and projectionIndex! < (context.ir -> len)
         and (context.ir[projectionIndex!].kind == 13 or context.ir[projectionIndex!].kind == 15)
@@ -2575,6 +2585,7 @@ nearestCompletedTransferOwner siteIndex: Int, context: ref emitterContext.EmitCo
             or candidate.kind == 35
             or candidate.kind == 6
             or candidate.kind == 26
+            or candidate.kind == 24
             or candidate.kind == 25
             or (candidate.kind == 9 and candidate.opcode != -1)
             -> if {
@@ -2596,6 +2607,18 @@ nearestAggregateTransferOwner siteIndex: Int, context: ref emitterContext.EmitCo
     owner >= 0 -> if {
         context.ir[owner].kind => kind
         kind == 12 or kind == 14 or kind == 16 or kind == 35
+            -> if { owner -> return }
+    }
+    -1
+}
+
+# Literals, enum constructors, collection calls and stores always take their
+# owned operand. A user call takes only what its declared `move` parameters say.
+nearestValueTransferOwner siteIndex: Int, context: ref emitterContext.EmitContext, state: ref CoreEmitterState -> Int {
+    siteIndex -> nearestCompletedTransferOwner(context, state) => owner
+    owner >= 0 -> if {
+        context.ir[owner].kind => kind
+        kind == 9 or kind == 12 or kind == 14 or kind == 16 or (kind >= 24 and kind <= 26) or kind == 35
             -> if { owner -> return }
     }
     -1
@@ -2774,8 +2797,7 @@ namedBindingPathOwnershipFlags context: ref emitterContext.EmitContext -> [Bool;
             and transfer.memberIr < 0 -> if {
                 transfer.bindingIr -> cleanupTransferBinding(context) => owner
                 context.ir[owner] => binding
-                binding.kind == 17 and binding.flags != 1
-                    and transfer.regionIr != binding.parent
+                binding.kind == 17 and transfer.regionIr != binding.parent
                     -> if { true => flags![owner] }
             }
     }
@@ -3433,16 +3455,7 @@ emitSemanticDropHelpers active: [Int; ~], context: ref emitterContext.EmitContex
                             -> while {
                                 nominalDropPayloads[variantDropOrdinal!] => payloadType
                                 "tag$(variantDropOrdinal!):" -> println
-                                payloadType -> requiresOwnedDropCall(context, state)
-                                    -> if {
-                                        "  %payload$(variantDropOrdinal!) = load " -> print
-                                        payloadType -> writeSemanticTypeId(context, state)
-                                        ", ptr %payload, align " -> print
-                                        context.typeAligns[payloadType] -> writeDecimalLine
-                                        "  call void @sollang_drop_t$(payloadType)(" -> print
-                                        payloadType -> writeSemanticTypeId(context, state)
-                                        " %payload$(variantDropOrdinal!))" -> println
-                                    }
+                                payloadType -> emitStoredEnumPayloadDrop("payload$(variantDropOrdinal!)", context, state)
                                 "  br label %done" -> println
                                 variantDropOrdinal! + 1 => variantDropOrdinal!
                             }

@@ -2674,7 +2674,8 @@ astBelongsTo sourceModule: Int, childAst: Int, ownerAst: Int, prepared: ref sema
 # Once an enum arm owns its canonical declaration tag, resolve the payload from
 # that identity directly.  Repeating source-name and AST-shape recovery after
 # the tag is known can leave a valid nested payload untyped when transparent
-# type wrappers differ between semantic tables.
+# type wrappers differ between semantic tables. A variant declared without a
+# payload gives -2; -1 means that no type was found.
 nominalVariantPayloadTypeIdByTag subjectType: typeIds.SemanticType, tag: Int, prepared: ref semanticContext.SemanticSnapshot, recursiveTypes: ref expressionTypeIds.ExpressionTypeIdSet -> Int {
     subjectType.module => ownerSourceModule!
     subjectType.origin == 2 -> if {
@@ -2688,11 +2689,12 @@ nominalVariantPayloadTypeIdByTag subjectType: typeIds.SemanticType, tag: Int, pr
             prepared.package.ranges[ownerSourceModule!] => ownerRange
             0 => ordinal!
             0 => symbolIndex!
-            symbolIndex! < ownerRange.symbolCount and payloadTypeId! < 0
+            symbolIndex! < ownerRange.symbolCount and payloadTypeId! == -1
                 -> while {
                     prepared.package.symbols[ownerRange.symbolStart + symbolIndex!] => candidate
                     candidate.kind == 27 and candidate.parent == subjectType.symbol
                         -> if {
+                            ordinal! == tag and candidate.typeNode < 0 -> if { -2 => payloadTypeId! }
                             ordinal! == tag and candidate.typeNode >= 0 and candidate.typeNode < ownerRange.astCount
                                 -> if {
                                     recursiveTypes.referenceIndexByTypeAst[ownerRange.astStart + candidate.typeNode] => referenceIndex
@@ -2749,6 +2751,7 @@ sealNominalEnumPayloadsByArmTags results: mut [TypedIrNode; ~], types: ref [type
             }
         propagatedReadIndex! + 1 => propagatedReadIndex!
     }
+    0 -> builtinTypeId(types) => unitTypeId
     0 => payloadIndex!
     payloadIndex! < (results -> len) -> while {
         results[payloadIndex!] => payload!
@@ -2766,8 +2769,11 @@ sealNominalEnumPayloadsByArmTags results: mut [TypedIrNode; ~], types: ref [type
                                 types[results[match.operand0].typeId] => subjectType
                                 subjectType.kind == 1 -> if {
                                     subjectType -> nominalVariantPayloadTypeIdByTag(arm.opcode, prepared, recursiveTypes) => payloadTypeId
-                                    payloadTypeId >= 0 -> if {
-                                        payload! -> sealNodeTypeIdentity(payloadTypeId, types, flags)
+                                    # An earlier pass can type this arm from the Result that `?`
+                                    # unwraps. An empty variant keeps nothing of that payload.
+                                    payloadTypeId == -2 -> if { unitTypeId } else { payloadTypeId } => sealedTypeId
+                                    sealedTypeId >= 0 -> if {
+                                        payload! -> sealNodeTypeIdentity(sealedTypeId, types, flags)
                                         payload! => results[payloadIndex!]
                                     }
                                 }

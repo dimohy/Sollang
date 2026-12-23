@@ -1,0 +1,71 @@
+# A move parameter that is the source of a selected call has one owner. The
+# caller-side release after the selection must not free it a second time.
+struct Crate { bytes: [UInt8; ~] }
+
+struct Reader { item: Crate }
+
+impl Crate {
+    size: self -> Int => self.bytes -> len
+
+    wrap: move self, good: Bool -> Result<Reader, Int> {
+        good -> unless { Result<Reader, Int>.Err(1) -> return }
+        Result<Reader, Int>.Ok(Reader { item: self })
+    }
+}
+
+create size: Int -> Crate {
+    [UInt8; ~] => bytes!
+    0 => index!
+    index! < size -> while {
+        bytes! -> push(UInt8(index! % 251))
+        index! + 1 => index!
+    }
+    Crate { bytes: bytes! }
+}
+
+direct item: move Crate, good: Bool -> Int {
+    item -> wrap(good) -> when {
+        Err(code) { code -> return }
+        Ok(value) { value }
+    } => reader
+    reader.item -> size
+}
+
+observed item: move Crate, good: Bool -> Int {
+    item -> size => size
+    item -> wrap(good) -> when {
+        Err(code) { code -> return }
+        Ok(value) { value }
+    } => reader!
+    (reader!.item -> size) == size -> if { size + 9 -> return }
+    size
+}
+
+named item: move Crate, good: Bool -> Int {
+    item -> wrap(good) => opened
+    opened -> when {
+        Err(code) { code -> return }
+        Ok(value) { value }
+    } => reader
+    reader.item -> size
+}
+
+main {
+    0 => total!
+    0 => round!
+    round! < 2_000 -> while {
+        round! % 3 != 0 => good
+        create(40 + round! % 90) => first
+        direct(first, good) => one
+        create(41 + round! % 80) => second
+        observed(second, good) => two
+        create(42 + round! % 70) => third
+        named(third, good) => three
+        # Blocks released twice would now be handed out twice.
+        create(50) => left
+        create(50) => right
+        total! + one + two + three + (left -> size) - (right -> size) => total!
+        round! + 1 => round!
+    }
+    "total=$(total!)" -> println
+}

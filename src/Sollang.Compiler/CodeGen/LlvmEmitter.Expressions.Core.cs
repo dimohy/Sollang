@@ -1292,18 +1292,19 @@ internal sealed partial class LlvmEmitter
                 && _program.Types.IsStruct(inlineDictionary.KeyType)
                     ? EmitContextualStructLiteral(contextual, inlineDictionary.KeyType)
                     : EmitExpression(expression.Index);
-            return FinishIndexProjection(
+            return FinishProjection(
                 expression,
+                expression.Source,
                 receiver,
                 EmitInlineDictionaryLookup(inlineDictionary, key));
         }
         if (source is RuntimeMappedBytes mapped)
         {
-            return FinishIndexProjection(expression, receiver, EmitMappedLoad(mapped, expression.Index));
+            return FinishProjection(expression, expression.Source, receiver, EmitMappedLoad(mapped, expression.Index));
         }
         if (source is RuntimeArguments arguments)
         {
-            return FinishIndexProjection(expression, receiver, EmitArgumentLoad(arguments, expression.Index));
+            return FinishProjection(expression, expression.Source, receiver, EmitArgumentLoad(arguments, expression.Index));
         }
         var index = EmitIntExpression(expression.Index);
         var indexSize = EmitIntAsSize(index, "index_size");
@@ -1322,24 +1323,6 @@ internal sealed partial class LlvmEmitter
             RuntimeIntDictionary dictionary => EmitDictionaryLookup(dictionary, index.ValueName),
             _ => throw new SollangException("indexing expects an array or dictionary")
         };
-        return FinishIndexProjection(expression, receiver, projected);
+        return FinishProjection(expression, expression.Source, receiver, projected);
     }
-
-    private RuntimeValue FinishIndexProjection(
-        IndexExpression expression,
-        RuntimeValue source,
-        RuntimeValue projected)
-    {
-        if (TakeReadonlyTemporaryOwner(expression.Source, source) is { } owner)
-        {
-            // A loaded scalar is independent of the backing storage. A view or
-            // aggregate can still need the complete parent until its last use.
-            if (projected is RuntimeInt or RuntimeFloat or RuntimeBool)
-                DropOwnedRuntimeValue(owner);
-            else
-                _anonymousProjectionOwners[expression] = owner;
-        }
-        return projected;
-    }
-
 }
