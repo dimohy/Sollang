@@ -52,6 +52,7 @@ public struct Reader {
     public parser: headers.Parser
     public limits: Limits
     public expectedOutputBytes: Int
+    public distances: commands.Distances
     public history: [UInt8; ~]
     public state: State
 }
@@ -157,12 +158,13 @@ impl Limits {
             parser: parser
             limits: self
             expectedOutputBytes: 0
+            distances: commands.initialDistances()
             history: [UInt8; ~]
             state: model.State.Empty
         })
     }
 
-    public reader: self, parser: headers.Parser, expectedOutputBytes: Int, history: move [UInt8; ~] -> Result<Reader, Error> {
+    public reader: self, parser: headers.Parser, expectedOutputBytes: Int, history: move [UInt8; ~], distances: commands.Distances -> Result<Reader, Error> {
         self.maxOutputBytes >= 0 and self.maxCommands > 0
             and self.maxWindowBytes >= 1_008 and self.maxWindowBytes <= 16_777_200
             and expectedOutputBytes > 0 and expectedOutputBytes <= self.maxOutputBytes
@@ -173,6 +175,7 @@ impl Limits {
             parser: parser
             limits: self
             expectedOutputBytes: expectedOutputBytes
+            distances: distances
             history: history
             state: model.State.Header(header)
         })
@@ -365,7 +368,7 @@ advanceTree owner: mut Reader, reader: move headers.TreeReader, window: mut pref
                                 Ok(executor) {
                                     owner.history => history
                                     [UInt8; ~] => owner.history
-                                    executor -> reader(history) -> when {
+                                    executor -> resume(history, owner.distances) -> when {
                                         Err(error) { commandAdvanceError(error.kind, error.offset) -> return }
                                         Ok(command) {
                                             model.State.Command(command) => owner.state
@@ -431,6 +434,7 @@ advanceCommand owner: mut Reader, reader: move commands.Reader, window: mut pref
                     reader! -> finish -> when {
                         Err(error) { commandAdvanceError(error.kind, error.offset) -> return }
                         Ok(streamed) {
+                            streamed.distances => owner.distances
                             streamed -> intoOutput => output
                             model.State.Complete(output) => owner.state
                             Result<Advance, Error>.Ok(model.Advance.Ready) -> return

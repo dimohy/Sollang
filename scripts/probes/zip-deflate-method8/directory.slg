@@ -169,7 +169,31 @@ damaged: -> Result<Unit, zip.Error> {
     Result<Unit, zip.Error>.Ok
 }
 
+# The end record precedes a two-byte comment, so its disk numbers start 20 bytes
+# from the end. Saturated numbers need the ZIP64 record that replaces them.
+withDisks wide: Bool, value: UInt8 -> Result<[UInt8; ~], zip.Error> {
+    streamArchive(wide)? => bytes!
+    0 => index!
+    index! < 4 -> while {
+        value => bytes![(bytes! -> len) - 20 + index!]
+        index! + 1 => index!
+    }
+    Result<[UInt8; ~], zip.Error>.Ok(bytes!)
+}
+
+saturatedDisks: -> Result<Unit, zip.Error> {
+    withDisks(true, 255)? => encoded
+    limits() -> open(encoded)? => archive
+    ((archive -> count) == 2 and archive -> usesZip64) -> check?
+    withDisks(false, 255)? => classic
+    limits() -> open(classic) -> reject?
+    withDisks(true, 1)? => split
+    limits() -> open(split) -> reject?
+    Result<Unit, zip.Error>.Ok
+}
+
 run: -> Result<Unit, zip.Error> {
+    saturatedDisks()?
     foreign(false)?
     foreign(true)?
     damaged()?

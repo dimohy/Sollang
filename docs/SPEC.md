@@ -3387,6 +3387,8 @@ for actual buffers and archive size.
 `std.archive.zip.directory.Limits.open` takes ownership of the encoded buffer
 and indexes a single-disk ZIP archive. It accepts classic and ZIP64 directory
 records, independent ZIP64 member sizes and both forms of the data descriptor.
+Saturated `0xFFFF` disk numbers in the classic end record are accepted only when
+a ZIP64 record resolves them. Any other nonzero disk number is `InvalidHeader`.
 The directory fixes the boundary of a stored payload even when the same bytes
 as a descriptor signature occur inside it. The index preserves directory order
 and rejects local ranges that overlap or leave gaps. The encoded archive, total
@@ -3419,7 +3421,17 @@ The password derivation parameters are specific to that format.
 
 Brotli follows as a separate bounded codec/encoder/decoder contract over
 caller-owned buffers or portable `std.io` streams; neither format adds ambient
-file APIs or unbounded allocating globals.
+file APIs or unbounded allocating globals. The bulk and incremental decoders
+accept the same streams. The four recent distances start once per stream and
+carry over from one meta-block to the next, including across metadata and
+uncompressed meta-blocks. The UTF-8 literal context joins its two table lookups
+with a bitwise OR. A stream may end exactly on a byte boundary, and a metadata
+block may be the last meta-block. Any byte after the last meta-block is
+`TrailingData`, and unused bits in the last byte must be zero.
+
+The Zstandard decoder requires every Huffman bitstream to be consumed exactly.
+An end marker that fills the last byte on its own is valid, and the codes then
+start in the byte before it. Unread or missing bits are `InvalidBlock`.
 
 `std.log` provides explicit structured logging policy without an ambient
 mutable logger, global sink, implicit formatter, or hidden destination effect.

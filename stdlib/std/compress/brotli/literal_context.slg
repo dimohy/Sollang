@@ -92,11 +92,20 @@ signedClass byte: Int -> Int => byte -> when {
     else { 7 }
 }
 
+# RFC 7932 joins the two UTF8 lookups with a bitwise OR. The lookups share only
+# their low two bits, and only when the previous byte is 128 or above.
+utf8Context last: Int, second: Int -> Int {
+    last >= 4 -> if { last + second -> return }
+    last % 2 == 1 or second % 2 == 1 -> if { 1 } else { 0 } => low
+    last >= 2 or second >= 2 -> if { 2 } else { 0 } => high
+    high + low
+}
+
 impl Mode {
     public id: self, previous: UInt8, secondPrevious: UInt8 -> Int => self -> when {
         Lsb6 { Int(previous) % 64 }
         Msb6 { Int(previous) / 4 }
-        Utf8 { (Int(previous) -> utf8Last) + (Int(secondPrevious) -> utf8Second) }
+        Utf8 { (Int(previous) -> utf8Last) -> utf8Context(Int(secondPrevious) -> utf8Second) }
         Signed { (Int(previous) -> signedClass) * 8 + (Int(secondPrevious) -> signedClass) }
     }
 }

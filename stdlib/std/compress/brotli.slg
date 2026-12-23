@@ -337,11 +337,12 @@ streamAlign decoder: mut Decoder, input: [UInt8], cursor: mut StreamCursor -> Bo
 startCompressed decoder: mut Decoder -> Result<streams.Reader, Error> {
     decoder.verifiedOutput => history
     [UInt8; ~] => decoder.verifiedOutput
+    decoder.compressed.distances => distances
     streams.Limits {
         maxOutputBytes: decoder.maxDecodedBytes
         maxCommands: decoder.blockRemaining
         maxWindowBytes: decoder.windowBytes
-    } -> reader(decoder.headerParser, decoder.blockRemaining, history) -> when {
+    } -> reader(decoder.headerParser, decoder.blockRemaining, history, distances) -> when {
         Err(error) { Result<streams.Reader, Error>.Err(Error { kind: error.kind, offset: error.offset }) }
         Ok(reader) { Result<streams.Reader, Error>.Ok(reader) }
     }
@@ -577,7 +578,7 @@ streamStep decoder: mut Decoder, input: [UInt8], cursor: mut StreamCursor -> Uni
             streamAlign(decoder, input, cursor) => aligned
             aligned -> if {
                 decoder.blockRemaining == 0 -> if {
-                    phases.Phase.IsLast => decoder.phase
+                    decoder -> streamEndMetadata
                 } else {
                     phases.Phase.Metadata => decoder.phase
                 }
@@ -588,7 +589,7 @@ streamStep decoder: mut Decoder, input: [UInt8], cursor: mut StreamCursor -> Uni
             decoder.blockRemaining < available -> if { decoder.blockRemaining } else { available } => consumed
             cursor.offset + consumed => cursor.offset
             decoder.blockRemaining - consumed => decoder.blockRemaining
-            decoder.blockRemaining == 0 -> if { phases.Phase.IsLast => decoder.phase }
+            decoder.blockRemaining == 0 -> if { decoder -> streamEndMetadata }
         }
         AlignRaw {
             streamAlign(decoder, input, cursor) => aligned
@@ -608,12 +609,61 @@ streamStep decoder: mut Decoder, input: [UInt8], cursor: mut StreamCursor -> Uni
         }
         FinalAlign {
             streamAlign(decoder, input, cursor) => aligned
-            aligned -> if { phases.Phase.Finished => decoder.phase }
+            aligned -> if {
+                # A prefix lookup may already have buffered the next byte.
+                (decoder.bitWindow -> available) > 0 -> if {
+                    decoder -> streamPosition(cursor) => position
+                    decoder -> streamFail(errors.Kind.TrailingData, position.byteIndex)
+                } else {
+                    phases.Phase.Finished => decoder.phase
+                }
+            }
         }
         Finished {
             cursor.offset < (input -> len) -> if {
                 decoder -> streamFail(errors.Kind.TrailingData, decoder.totalInputBytes + cursor.offset)
             }
+        }
+    }
+}
+
+# A metadata block may also carry the flag of the last meta-block.
+streamEndMetadata decoder: mut Decoder -> Unit {
+    decoder.lastMetaBlock -> if {
+        phases.Phase.FinalAlign => decoder.phase
+    } else {
+        phases.Phase.IsLast => decoder.phase
+    }
+}
+
+# Alignment needs no bits when the preceding field ends on a byte boundary.
+streamAligning decoder: ref Decoder -> Bool => decoder.phase -> when {
+    AlignMetadata { true }
+    AlignRaw { true }
+    FinalAlign { true }
+    else { false }
+}
+
+# Compressed data and byte payloads have already consumed the available input.
+streamReadsField decoder: ref Decoder -> Bool => decoder.phase -> when {
+    Compressed { false }
+    Metadata { false }
+    Raw { false }
+    Finished { false }
+    else { true }
+}
+
+# Finish the steps that depend only on bits buffered from the current input.
+streamDrain decoder: mut Decoder, input: [UInt8], cursor: mut StreamCursor -> Unit {
+    true => advancing!
+    advancing! and not decoder.failed -> while {
+        decoder.bitWindow -> available => before
+        decoder -> streamAligning => aligning
+        decoder -> streamReadsField => reading
+        aligning or (reading and before > 0) => advancing!
+        advancing! -> if {
+            decoder -> streamStep(input, cursor)
+            aligning or (decoder.bitWindow -> available) < before => advancing!
         }
     }
 }
@@ -713,6 +763,7 @@ impl Codec {
         windowBytes <= self.limits.maxWindowBytes
             -> unless { errorBytes(errors.Kind.WindowLimitExceeded, UIntSize(windowBytes)) -> return }
         [UInt8; ~] => output!
+        commands.initialDistances() => distances!
         0 => metaBlocks!
         false => finished!
         not finished! -> while {
@@ -785,7 +836,7 @@ impl Codec {
                             Err(error) { errorBytes(error.kind -> mapHeaderError, error.offset) -> return }
                             Ok(header) {
                                 self.limits -> commandExecutor(header, length, windowBytes)? => executor
-                                executor -> decodeInto(input, output!) -> when {
+                                executor -> decodeInto(input, output!, distances!) -> when {
                                     Err(error) { errorBytes(error.kind -> mapCommandError, error.offset) -> return }
                                     Ok(position) {
                                         position.byteIndex => reader!.byteIndex
@@ -794,13 +845,13 @@ impl Codec {
                                 }
                             }
                         }
-                        isLast == 1 -> if {
-                            input -> alignReader(reader!)? => aligned
-                            reader!.byteIndex == (input -> len)
-                                -> unless { errorBytes(errors.Kind.TrailingData, UIntSize(reader!.byteIndex)) -> return }
-                            true => finished!
-                        }
                     }
+                }
+                isLast == 1 -> if {
+                    input -> alignReader(reader!)? => aligned
+                    reader!.byteIndex == (input -> len)
+                        -> unless { errorBytes(errors.Kind.TrailingData, UIntSize(reader!.byteIndex)) -> return }
+                    true => finished!
                 }
             }
         }
@@ -860,6 +911,7 @@ impl Decoder {
             -> while {
                 self -> streamStep(input, cursor!)
             }
+        self -> streamDrain(input, cursor!)
         self.failed -> if { Result<Int, Error>.Err(self.failure) -> return }
         self.totalInputBytes + (input -> len) => self.totalInputBytes
         Result<Int, Error>.Ok(input -> len)
