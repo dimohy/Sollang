@@ -121,6 +121,9 @@ prepare suite: Suite, secret: [UInt8] -> Protection {
 }
 
 impl Protection {
+    # Records sealed or opened under the current traffic secret.
+    public records: self -> Int => Int(self.sequence)
+
     # The next traffic secret after a KeyUpdate, with a reset sequence.
     public update: move self -> Protection {
         nextSecret(self.suite, self.secret) => secret
@@ -157,12 +160,14 @@ impl Protection {
         # A conservative per-key record ceiling below the TLS AES-GCM limit.
         self.sequence < 16_777_216 -> unless { Result<[UInt8; ~], Int>.Err(80) -> return }
         [UInt8; ~] => inner!
+        inner! -> reserve((content -> len) + 1)
         inner! -> pushAll(content)
         inner! -> push(contentType)
         (inner! -> len) + 16 => length
         [UInt8(23), 3, 3, UInt8(length / 256), UInt8(length % 256)] => header
         self -> nonce => nonce
         [UInt8; ~] => output!
+        output! -> reserve(length + 5)
         output! -> pushAll(header)
         self.cipher -> when {
             Gcm(key) {
@@ -210,6 +215,7 @@ impl Protection {
         length >= 17 -> unless { Result<Inner, Int>.Err(20) -> return }
         self.sequence < 16_777_216 -> unless { Result<Inner, Int>.Err(80) -> return }
         [UInt8; ~] => ciphertext!
+        ciphertext! -> reserve(length - 16)
         0 => index!
         index! < length - 16 -> while {
             ciphertext! -> push(payload[index!])
@@ -235,6 +241,7 @@ impl Protection {
         contentType -> validContentType -> unless { Result<Inner, Int>.Err(10) -> return }
         last! > 0 or contentType == 23 -> unless { Result<Inner, Int>.Err(10) -> return }
         [UInt8; ~] => content!
+        content! -> reserve(last!)
         0 => copyIndex!
         copyIndex! < last! -> while {
             content! -> push(plaintext[copyIndex!])

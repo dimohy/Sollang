@@ -24,7 +24,7 @@ public struct RetriedOffer {
 public struct Verifier {
     public trust: x509.TrustStore
     public host: Text
-    public unixSeconds: Int
+    public unixSeconds: Long
 }
 
 # Stages: 0 EncryptedExtensions, 1 CertificateRequest or Certificate,
@@ -48,14 +48,17 @@ public struct Session {
     reader: record.Protection
     writer: record.Protection
     messages: framing.Inbox
+    # Whether the peer is a server and may send session tickets.
+    tickets: Bool
     respond: Bool
+    awaiting: Bool
     closing: Bool
     ended: Bool
     alert: Int
     failure: Int
 }
 
-# What one opened server record means for the application.
+# What one opened peer record means for the application.
 public enum Received {
     Data([UInt8; ~])
     Control
@@ -151,8 +154,9 @@ offeredSchemes offer: hello.ClientHello -> [UInt16; ~] {
 checkTicket body: [UInt8] -> Result<Unit, Int> {
     body -> len => size
     size >= 9 -> unless { Result<Unit, Int>.Err(50) -> return }
-    Int(body[0]) * 16_777_216 + Int(body[1]) * 65_536 + Int(body[2]) * 256 + Int(body[3]) => lifetime
-    lifetime <= 604_800 -> unless { Result<Unit, Int>.Err(47) -> return }
+    Int(body[1]) * 65_536 + Int(body[2]) * 256 + Int(body[3]) => lifetime
+    body[0] == 0 and lifetime <= 604_800
+        -> unless { Result<Unit, Int>.Err(47) -> return }
     9 + Int(body[8]) => ticketAt
     size >= ticketAt + 2 -> unless { Result<Unit, Int>.Err(50) -> return }
     Int(body[ticketAt]) * 256 + Int(body[ticketAt + 1]) => ticketLength
@@ -263,9 +267,14 @@ impl ServerFlight {
     # Processes one record of the server's encrypted flight. Returns true once
     # the server Finished has been verified; every error is terminal.
     public receive: mut self, header: [UInt8], payload: [UInt8], verifier: Verifier -> Result<Bool, Int> {
+        self -> receiveFor(header, payload, verifier.trust, verifier.host, verifier.unixSeconds)
+    }
+
+    # `receive` with a borrowed policy, so one trust store serves many hosts.
+    public receiveFor: mut self, header: [UInt8], payload: [UInt8], trust: x509.TrustStore, host: Text, unixSeconds: Long -> Result<Bool, Int> {
         self.alert < 0 -> unless { Result<Bool, Int>.Err(self.alert) -> return }
         self.failure == 0 -> unless { Result<Bool, Int>.Err(self.failure) -> return }
-        self -> step(header, payload, verifier) -> when {
+        self -> step(header, payload, trust, host, unixSeconds) -> when {
             Ok(verified) { Result<Bool, Int>.Ok(verified) }
             Err(alert) {
                 self.alert < 0 -> if { alert => self.failure }
@@ -274,7 +283,7 @@ impl ServerFlight {
         }
     }
 
-    step: mut self, header: [UInt8], payload: [UInt8], verifier: Verifier -> Result<Bool, Int> {
+    step: mut self, header: [UInt8], payload: [UInt8], trust: x509.TrustStore, host: Text, unixSeconds: Long -> Result<Bool, Int> {
         self.stage < 4 -> unless { Result<Bool, Int>.Err(10) -> return }
         (header -> len) == 5 -> unless { Result<Bool, Int>.Err(50) -> return }
         header[0] == 20 -> if {
@@ -297,7 +306,7 @@ impl ServerFlight {
         reading! -> while {
             self.messages -> take? -> when {
                 Pending { false => reading! }
-                Ready(frame) { self -> accept(frame, verifier)? }
+                Ready(frame) { self -> accept(frame, trust, host, unixSeconds)? }
             }
         }
         # Handshake messages must not span the change to application keys.
@@ -306,7 +315,7 @@ impl ServerFlight {
         Result<Bool, Int>.Ok(self.stage == 4)
     }
 
-    accept: mut self, frame: framing.Frame, verifier: Verifier -> Result<Unit, Int> {
+    accept: mut self, frame: framing.Frame, trust: x509.TrustStore, host: Text, unixSeconds: Long -> Result<Unit, Int> {
         frame.kind => kind
         self.stage => stage
         stage -> when {
@@ -336,7 +345,7 @@ impl ServerFlight {
                             -> unless { Result<Unit, Int>.Err(110) -> return }
                         entry! + 1 => entry!
                     }
-                    message -> verifyServerIdentity(verifier.trust, verifier.host, verifier.unixSeconds)? => identity
+                    message -> verifyServerIdentity(trust, host, unixSeconds)? => identity
                     Option<auth.ServerIdentity>.Some(identity) => self.identity
                     2 => self.stage
                 }
@@ -366,6 +375,16 @@ impl ServerFlight {
         self.transcript -> append(frame.header)
         self.transcript -> append(frame.body)
         Result<Unit, Int>.Ok
+    }
+
+    # Abandons the handshake and returns one fatal alert record for the server.
+    # Consuming the flight keeps the client handshake key from sealing anything
+    # else under the same record number.
+    public reject: move self, description: Int -> Result<[UInt8; ~], Int> {
+        description >= 1 and description <= 255 -> unless { Result<[UInt8; ~], Int>.Err(80) -> return }
+        record.protection(self.suite, self.secrets.traffic.client)? => writer!
+        [UInt8(2), UInt8(description)] => alert
+        writer! -> seal(21, alert)
     }
 
     # Consumes a verified flight. Returns the client's final handshake record,
@@ -405,7 +424,9 @@ impl ServerFlight {
                 reader: reader
                 writer: writer
                 messages: self.messages
+                tickets: true
                 respond: false
+                awaiting: false
                 closing: false
                 ended: false
                 alert: -1
@@ -415,15 +436,43 @@ impl ServerFlight {
     }
 }
 
+# The server's side of an established connection, whose peer is a client.
+public serverSession reader: move record.Protection, writer: move record.Protection -> Result<Session, Int> {
+    framing.handshakes(maxHandshakeMessage())? => messages
+    Result<Session, Int>.Ok(Session {
+        reader: reader
+        writer: writer
+        messages: messages
+        tickets: false
+        respond: false
+        awaiting: false
+        closing: false
+        ended: false
+        alert: -1
+        failure: 0
+    })
+}
+
 impl Session {
-    # The alert description the server sent, if any.
+    # The alert description the peer sent, if any.
     public peerAlert: self -> Option<Int> {
         self.alert >= 0 -> if { Option<Int>.Some(self.alert) } else { Option<Int>.None }
     }
 
-    # True once the server's close_notify arrived. A transport that ends
+    # True once the peer's close_notify arrived. A transport that ends
     # before then was truncated.
     public peerClosed: self -> Bool => self.ended
+
+    # Records opened and sealed since each direction last changed its key.
+    public openedRecords: self -> Int => self.reader -> records
+
+    public sealedRecords: self -> Int => self.writer -> records
+
+    # True from `update(true)` until the peer's next KeyUpdate.
+    public awaitingUpdate: self -> Bool => self.awaiting
+
+    # True when part of a post-handshake message has arrived.
+    public midMessage: self -> Bool => (self.messages -> buffered) > 0
 
     writable: self -> Result<Unit, Int> {
         self.alert < 0 -> unless { Result<Unit, Int>.Err(self.alert) -> return }
@@ -453,31 +502,30 @@ impl Session {
     }
 
     # Seals application data into one record of at most 16,384 bytes. A
-    # KeyUpdate that the server requested precedes it in the returned bytes.
+    # KeyUpdate that the peer requested precedes it in the returned bytes.
     # Oversized data fails without changing the session; other errors are
     # terminal.
     public seal: mut self, data: [UInt8] -> Result<[UInt8; ~], Int> {
         self -> writable?
         (data -> len) <= 16_384 -> unless { Result<[UInt8; ~], Int>.Err(22) -> return }
-        [UInt8; ~] => output!
-        self.respond -> if {
-            self -> sealUpdate(false)? => update
-            output! -> append(update)
-        }
+        self.respond -> unless { self -> sealRecord(23, data) -> return }
+        self -> sealUpdate(false)? => output!
         self -> sealRecord(23, data)? => sealed
         output! -> append(sealed)
         Result<[UInt8; ~], Int>.Ok(output!)
     }
 
-    # Seals a KeyUpdate and switches to the next client traffic secret. With
-    # `request` the server must answer with a KeyUpdate of its own.
+    # Seals a KeyUpdate and switches to the next sending secret. With
+    # `request` the peer must answer with a KeyUpdate of its own.
     public update: mut self, request: Bool -> Result<[UInt8; ~], Int> {
         self -> writable?
-        self -> sealUpdate(request)
+        self -> sealUpdate(request)? => sealed
+        request -> if { true => self.awaiting }
+        Result<[UInt8; ~], Int>.Ok(sealed)
     }
 
     # Seals close_notify. Later `seal` and `update` calls fail, while `open`
-    # continues until the server closes.
+    # continues until the peer closes.
     public close: mut self -> Result<[UInt8; ~], Int> {
         self -> writable?
         [UInt8(1), 0] => alert
@@ -486,7 +534,18 @@ impl Session {
         Result<[UInt8; ~], Int>.Ok(sealed)
     }
 
-    # Opens one server record. Application data returns `Data`; a processed
+    # Seals one fatal alert that reports a failure this side detected. The
+    # session is unusable afterwards; a second call fails.
+    public alertRecord: mut self, description: Int -> Result<[UInt8; ~], Int> {
+        self.alert < 0 and not self.closing and description >= 1 and description <= 255
+            -> unless { Result<[UInt8; ~], Int>.Err(80) -> return }
+        true => self.closing
+        self.failure == 0 -> if { description => self.failure }
+        [UInt8(2), UInt8(description)] => alert
+        self.writer -> seal(21, alert)
+    }
+
+    # Opens one peer record. Application data returns `Data`; a processed
     # post-handshake record or user_canceled returns `Control`; close_notify
     # returns `Closed`, and later records are ignored. Errors are terminal.
     public open: mut self, header: [UInt8], payload: [UInt8] -> Result<Received, Int> {
@@ -534,13 +593,14 @@ impl Session {
     # NewSessionTicket and KeyUpdate are the only post-handshake messages; the
     # offer did not enable post-handshake client authentication.
     accept: mut self, frame: framing.Frame -> Result<Unit, Int> {
-        frame.kind == 4 -> if { checkTicket(frame.body) -> return }
+        frame.kind == 4 and self.tickets -> if { checkTicket(frame.body) -> return }
         frame.kind == 24 -> unless { Result<Unit, Int>.Err(10) -> return }
         (frame.body -> len) == 1 -> unless { Result<Unit, Int>.Err(50) -> return }
         frame.body[0] <= 1 -> unless { Result<Unit, Int>.Err(47) -> return }
         # A key change must end the record that carries it.
         (self.messages -> buffered) == 0 -> unless { Result<Unit, Int>.Err(10) -> return }
         self.reader -> rekey
+        false => self.awaiting
         frame.body[0] == 1 -> if { true => self.respond }
         Result<Unit, Int>.Ok
     }

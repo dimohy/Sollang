@@ -75,6 +75,18 @@ findExtension extensions: [Extension], kind: UInt16 -> Int {
     -1
 }
 
+# The next extension that a client may not change after a HelloRetryRequest.
+nextStable extensions: [Extension], start: Int -> Int {
+    start => index!
+    index! < (extensions -> len) -> while {
+        extensions[index!].kind => kind
+        kind == 21 or kind == 41 or kind == 42 or kind == 44 or kind == 51
+            -> unless { index! -> return }
+        index! + 1 => index!
+    }
+    index!
+}
+
 public retryRandom: -> [UInt8; 32] => [
 207, 33, 173, 116, 229, 154, 97, 17,
 190, 29, 140, 2, 30, 101, 184, 145,
@@ -450,7 +462,7 @@ impl EncryptedExtensions {
 }
 
 impl ClientHello {
-    offersSuite: self, suite: UInt16 -> Bool {
+    public offersSuite: self, suite: UInt16 -> Bool {
         0 => index!
         index! < (self.suites -> len) -> while {
             self.suites[index!] == suite -> if { true -> return }
@@ -459,7 +471,7 @@ impl ClientHello {
         false
     }
 
-    supportsGroup: self, group: UInt16 -> Result<Bool, Int> {
+    public supportsGroup: self, group: UInt16 -> Result<Bool, Int> {
         findExtension(self.extensions, 10) => found
         found >= 0 -> unless { Result<Bool, Int>.Err(109) -> return }
         validateGroups(self.extensions[found].data)?
@@ -471,6 +483,108 @@ impl ClientHello {
             offset! + 2 => offset!
         }
         Result<Bool, Int>.Ok(false)
+    }
+
+    # Whether signature_algorithms lists a scheme.
+    public offersScheme: self, scheme: UInt16 -> Result<Bool, Int> {
+        findExtension(self.extensions, 13) => found
+        found >= 0 -> unless { Result<Bool, Int>.Err(109) -> return }
+        self.extensions[found].data -> len => size
+        size >= 4 and size <= 65_535 and size % 2 == 0
+            -> unless { Result<Bool, Int>.Err(50) -> return }
+        Int(read16(self.extensions[found].data, 0)) == size - 2
+            -> unless { Result<Bool, Int>.Err(50) -> return }
+        2 => offset!
+        offset! < size -> while {
+            read16(self.extensions[found].data, offset!) == scheme
+                -> if { Result<Bool, Int>.Ok(true) -> return }
+            offset! + 2 => offset!
+        }
+        Result<Bool, Int>.Ok(false)
+    }
+
+    public offersEarlyData: self -> Bool => findExtension(self.extensions, 42) >= 0
+
+    # The rules of RFC 8446 for a hello that a server accepts: a pre-shared key
+    # comes last, and early data needs one. Servers here never select either.
+    public validateOffer: self -> Result<Unit, Int> {
+        findExtension(self.extensions, 41) => preshared
+        preshared < 0 or preshared == (self.extensions -> len) - 1
+            -> unless { Result<Unit, Int>.Err(47) -> return }
+        preshared < 0 and self -> offersEarlyData
+            -> if { Result<Unit, Int>.Err(47) -> return }
+        Result<Unit, Int>.Ok
+    }
+
+    # The first of the server's `protocols` that the client offers, `None` when
+    # either side names no protocols, and alert 120 when they share none.
+    public selectProtocol: self, protocols: Protocols -> Result<Option<[UInt8; ~]>, Int> {
+        findExtension(self.extensions, 16) => found
+        protocols.names -> len => known
+        found < 0 or known == 0
+            -> if { Result<Option<[UInt8; ~]>, Int>.Ok(Option<[UInt8; ~]>.None) -> return }
+        0 => offset!
+        offset! < known -> while {
+            Int(protocols.names[offset!]) => size
+            [UInt8; ~] => selection!
+            selection! -> write16(UInt16(size + 1))
+            selection! -> append(copyRange(protocols.names, offset!, size + 1))
+            validateAlpnSelection(self.extensions[found].data, selection!) -> when {
+                Ok(_) {
+                    copyRange(protocols.names, offset! + 1, size) => name
+                    Result<Option<[UInt8; ~]>, Int>.Ok(Option<[UInt8; ~]>.Some(name)) -> return
+                }
+                Err(alert) {
+                    alert == 47 -> unless { Result<Option<[UInt8; ~]>, Int>.Err(alert) -> return }
+                }
+            }
+            offset! + 1 + size => offset!
+        }
+        Result<Option<[UInt8; ~]>, Int>.Err(120)
+    }
+
+    # Checks a second ClientHello against the first after a HelloRetryRequest
+    # that named `group` and carried no cookie. Only the key share, padding and
+    # pre-shared key may change, and early data must be gone.
+    public validateRetried: self, first: ClientHello, group: UInt16 -> Result<Unit, Int> {
+        self.sessionId -> len => sessionSize
+        self.suites -> len => suiteCount
+        sessionSize == (first.sessionId -> len) and suiteCount == (first.suites -> len)
+            and equalRange(self.random, 0, first.random, 0, 32)
+            and equalRange(self.sessionId, 0, first.sessionId, 0, sessionSize)
+            -> unless { Result<Unit, Int>.Err(47) -> return }
+        0 => suite!
+        suite! < suiteCount -> while {
+            self.suites[suite!] == first.suites[suite!]
+                -> unless { Result<Unit, Int>.Err(47) -> return }
+            suite! + 1 => suite!
+        }
+        findExtension(self.extensions, 42) < 0 and findExtension(self.extensions, 44) < 0
+            -> unless { Result<Unit, Int>.Err(47) -> return }
+        0 => left!
+        0 => right!
+        true => comparing!
+        comparing! -> while {
+            nextStable(self.extensions, left!) => left!
+            nextStable(first.extensions, right!) => right!
+            left! < (self.extensions -> len) => more
+            right! < (first.extensions -> len) => expected
+            more and expected or (not more and not expected)
+                -> unless { Result<Unit, Int>.Err(47) -> return }
+            more -> if {
+                self.extensions[left!].data -> len => size
+                self.extensions[left!].kind == first.extensions[right!].kind
+                    and size == (first.extensions[right!].data -> len)
+                    and equalRange(self.extensions[left!].data, 0, first.extensions[right!].data, 0, size)
+                    -> unless { Result<Unit, Int>.Err(47) -> return }
+                left! + 1 => left!
+                right! + 1 => right!
+            } else { false => comparing! }
+        }
+        self -> keyShares? => shares
+        (shares -> len) == 1 and (shares -> containsGroup(group))
+            -> unless { Result<Unit, Int>.Err(47) -> return }
+        Result<Unit, Int>.Ok
     }
 
     public offersTls13: self -> Result<Bool, Int> {

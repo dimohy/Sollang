@@ -2889,6 +2889,13 @@ TLS 1.3 label expansion, key derivation, and traffic-secret updates borrow the
 secret as a `[UInt8]` receiver. Returned key material uses fixed-array storage.
 QUIC traffic-secret callers use the same update method through
 `std.crypto.tls13_keys`.
+`std.crypto.bits` defines XOR, AND and powers of two on `UInt32` and `UInt64` in
+arithmetic, because the language has no bitwise operators. Both compilers emit
+one machine instruction for `xor`, `and`, `xor64` and `and64` and a shift for
+`powerOfTwo` and `powerOfTwo64`, on every target. The results equal the library
+definitions, including zero for a power beyond the word. The duration of these
+calls does not depend on their operands. A function with the same name in another
+module is not affected.
 `std.net.tls.record` is the pure TLS 1.3 record-protection layer, not a
 TLS connection API. `protection(suite, secret)` creates one direction from
 a traffic secret of exactly the negotiated hash length. The supported suites
@@ -3066,6 +3073,37 @@ TLSCiphertext records. The handshake inbox is bounded to the configured
 message body limit plus one header and one maximum plaintext fragment.
 Overflow produces a terminal error. Framing does not authenticate records
 or enforce the handshake sequence.
+`std.net.tls.stream` runs the TLS 1.3 client handshake on a connected
+`TcpStream`. `clientOptions(trust, protocols)` offers X25519 first and accepts
+P-256 through HelloRetryRequest; `group` may be changed.
+`ClientOptions.connect(transport, host, unixSeconds, control)` consumes the
+transport. The certificate must chain to `trust`, be valid at `unixSeconds`
+and name `host`; a numeric host is checked but never sent as SNI. Nothing falls
+back to an older version or to plain TCP. A server that selects an older version
+fails with `Local(70)`. The resulting `Stream` owns the transport.
+A `Control` carries one absolute deadline for a whole call and a copied
+cancellation. Only a cancellation requested before the call is observed; the
+deadline also ends a call that is waiting.
+`Stream.readAppend(output, maxBytes, control)` returns between one byte and
+`maxBytes`, and zero only after close_notify. A transport that ends earlier is
+`Truncated`. `Local(n)` and `Peer(n)` carry the alert that this side found or the
+server sent; this side reports its own alert to the server once. Every read,
+send and handshake error is final, and later calls return `Closed`.
+`sendAll` returns when all bytes were handed to the transport; after an error an
+unknown prefix may have arrived. `shutdown` sends close_notify and leaves reading
+open. `close` never waits: it sends close_notify only when the transport accepts
+it at once, then closes the transport.
+Each direction changes its key after `rekeyAfterRecords` records, by default
+1,048,576. At most one KeyUpdate request is outstanding, and none follows
+close_notify in either direction. At most 32 consecutive records without
+application data are accepted, 32 compatibility records in the server flight,
+and 4,096 records in that flight altogether.
+`isIdle` tells whether another request may use the connection. It processes
+tickets and key updates that already arrived and never waits. Unread or
+unrequested data, a partial record or message, the peer's close_notify and an
+expired control return false.
+`std.net.tls.client.Session` exposes `openedRecords`, `sealedRecords`,
+`awaitingUpdate` and `midMessage` for these decisions.
 `std.net.tls.key_share` supports the X25519 (29) and secp256r1 (23) TLS
 groups. `Group.generate` uses secure randomness; `Local.publicKey` returns
 the wire-format public share, and `Local.agree` consumes the private share
@@ -4273,7 +4311,7 @@ limbs over public data only; the module provides no signing or decryption.
 path. `decode(der: [UInt8]) -> Result<Certificate, Error>` requires strict
 definite-length DER with no trailing bytes, a v1 or v3 `TBSCertificate`
 whose signature algorithm equals the outer one, UTCTime or GeneralizedTime
-validity converted to Unix seconds, and an RSA, P-256, or Ed25519
+validity converted to Unix seconds in a `Long`, and an RSA, P-256, or Ed25519
 `SubjectPublicKeyInfo` that the matching key module accepts. Signatures are
 RSASSA-PKCS1-v1_5 or RSASSA-PSS (RFC 4055 parameters with a salt as long as
 the digest) over SHA-256/384/512, ECDSA over P-256 with SHA-256 or SHA-384,

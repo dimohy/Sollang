@@ -1,0 +1,220 @@
+import std.crypto.p256 as p256
+import std.io.async as asyncio
+import std.net
+import std.net.socket as socket
+import std.net.tls.auth as auth
+import std.net.tls.hello as hello
+import std.net.tls.server as server
+import std.net.tls.stream as tls
+import std.time as time
+import sys.file
+import sys.runtime as runtime
+
+# One TLS echo server run, configured by nine 32-bit integers in case.bin. The
+# working directory also holds key.bin (32 bytes) and chain.bin, where a 32-bit
+# length precedes each certificate. run.py supplies the clients.
+
+report label: Text, error: tls.Error -> Unit uses Console {
+    error -> when {
+        InvalidOptions { "$label=invalid-options" -> println }
+        Socket(cause) { "$label=socket" -> println }
+        Local(alert) { "$label=local $alert" -> println }
+        Peer(alert) { "$label=peer $alert" -> println }
+        Truncated { "$label=truncated" -> println }
+        Closed { "$label=closed" -> println }
+        TimedOut { "$label=timed-out" -> println }
+        Cancelled { "$label=cancelled" -> println }
+        Deadline(cause) { "$label=deadline" -> println }
+    }
+}
+
+integerAt bytes: [UInt8], at: Int -> Int {
+    Int(bytes[at]) + Int(bytes[at + 1]) * 256 + Int(bytes[at + 2]) * 65_536 + Int(bytes[at + 3]) * 16_777_216
+}
+
+# Returns at most `limit` leading bytes, or nothing when the file is unreadable.
+load path: Text, limit: Int -> [UInt8; ~] uses File {
+    [UInt8; ~] => bytes!
+    0 => index!
+    index! < limit -> while {
+        bytes! -> push(0)
+        index! + 1 => index!
+    }
+    [UInt8; ~] => content!
+    path -> file.openRead -> when {
+        Ok(source) {
+            source -> readIntoAt(bytes!, 0) -> when {
+                Ok(count) {
+                    0 => at!
+                    at! < Int(count) -> while {
+                        content! -> push(bytes![at!])
+                        at! + 1 => at!
+                    }
+                }
+                Err(_) {}
+            }
+        }
+        Err(_) {}
+    }
+    content!
+}
+
+part bytes: [UInt8], start: Int, end: Int -> [UInt8; ~] {
+    [UInt8; ~] => output!
+    start => index!
+    index! < end -> while {
+        output! -> push(bytes[index!])
+        index! + 1 => index!
+    }
+    output!
+}
+
+loadChain: -> [auth.CertificateEntry; ~] uses File {
+    load("chain.bin", 65_536) => bytes
+    [auth.CertificateEntry; ~] => entries!
+    0 => offset!
+    offset! + 4 <= (bytes -> len) -> while {
+        integerAt(bytes, offset!) => size
+        entries! -> push(auth.CertificateEntry {
+            der: part(bytes, offset! + 4, offset! + 4 + size)
+            extensions: [hello.Extension; ~]
+        })
+        offset! + 4 + size => offset!
+    }
+    entries!
+}
+
+loadIdentity kind: Int -> Result<server.Identity, Text> uses File {
+    load("key.bin", 64) => bytes
+    (bytes -> len) == 32 -> unless { Result<server.Identity, Text>.Err("key") -> return }
+    kind == 0 -> if {
+        p256.preparePrivateKey(bytes) -> when {
+            Ok(value) { value }
+            Err(_) { Result<server.Identity, Text>.Err("scalar") -> return }
+        } => scalar
+        server.SigningKey.P256(scalar)
+    } else {
+        [UInt8(0); 32] => seed!
+        0 => index!
+        index! < 32 -> while {
+            bytes[index!] => seed![index!]
+            index! + 1 => index!
+        }
+        server.SigningKey.Ed25519(seed!)
+    } => key
+    server.identity(loadChain(), key) -> when {
+        Ok(value) { Result<server.Identity, Text>.Ok(value) }
+        Err(error) => error -> when {
+            EmptyChain { Result<server.Identity, Text>.Err("empty-chain") }
+            ChainTooLong { Result<server.Identity, Text>.Err("chain-too-long") }
+            InvalidCertificate { Result<server.Identity, Text>.Err("invalid-certificate") }
+            KeyMismatch { Result<server.Identity, Text>.Err("key-mismatch") }
+        }
+    }
+}
+
+# Returns every byte until the client closes. Mode 1 stops after `limit` bytes
+# and closes first, and mode 2 closes without close_notify processing.
+echo secure: mut tls.Stream, mode: Int, limit: Int, control: tls.Control -> Unit uses Network, Clock, Console {
+    0 => total!
+    true => open!
+    open! -> while {
+        [UInt8; ~] => chunk!
+        secure -> readAppend(chunk!, 16_384, control) -> when {
+            Ok(count) {
+                total! + count => total!
+                count == 0 -> if {
+                    "end received=$(total!)" -> println
+                    false => open!
+                } else {
+                    secure -> sendAll(chunk!, control) -> when {
+                        Ok(_) {}
+                        Err(error) {
+                            report("send-error", error)
+                            false => open!
+                        }
+                    }
+                }
+            }
+            Err(error) {
+                "received=$(total!)" -> println
+                report("read-error", error)
+                false => open!
+            }
+        }
+        mode == 1 and total! >= limit -> if { false => open! }
+    }
+    secure -> shutdown(control) -> when {
+        Ok(_) { "shutdown" -> println }
+        Err(error) { report("shutdown-error", error) }
+    }
+}
+
+run port: Int, kind: Int, alpn: Int, rekey: Int, waitMillis: Int, cancelled: Int, mode: Int, limit: Int -> Result<Unit, Text> uses Network, Random, Clock, Console, File {
+    loadIdentity(kind)? => identity
+    hello.protocols() => protocols!
+    alpn < 2 -> if {
+        protocols! -> add([104, 116, 116, 112, 47, 49, 46, 49]) => ignoredHttp
+        protocols! -> add([111, 116, 104, 101, 114]) => ignoredOther
+    }
+    tls.serverOptions(identity, protocols!) => options!
+    alpn > 0 -> if { server.AlpnPolicy.AllowAbsent => options!.alpn }
+    rekey => options!.rekeyAfterRecords
+    socket.ListenOptions {
+        endpoint: net.loopback(UInt16(port)) -> unified
+        backlog: 4
+        reuseAddress: true
+    } -> listen -> when {
+        Ok(value) { value }
+        Err(_) { Result<Unit, Text>.Err("listen") -> return }
+    } => listener
+    "listening" -> println
+    # Tells run.py that a client may connect.
+    runtime.flushStandardOutput()
+    listener -> accept -> when {
+        Ok(value) { value }
+        Err(_) { Result<Unit, Text>.Err("accept") -> return }
+    } => transport
+    time.milliseconds(Long(waitMillis)) -> when {
+        Ok(delay) { time.monotonicClock() -> deadlineAfter(delay) }
+        Err(error) { Result<time.Deadline, time.Error>.Err(error) }
+    } -> when {
+        Ok(value) { value }
+        Err(_) { Result<Unit, Text>.Err("deadline") -> return }
+    } => deadline
+    tls.Control {
+        deadline: deadline
+        cancellation: asyncio.Cancellation { requested: cancelled == 1 }
+    } => control
+    options! -> accept(transport, control) -> when {
+        Ok(value) { value }
+        Err(error) {
+            report("accept-error", error)
+            Result<Unit, Text>.Ok -> return
+        }
+    } => secure!
+    secure! -> protocolIs([104, 116, 116, 112, 47, 49, 46, 49]) => http
+    secure! -> protocolAbsent => absent
+    "accepted http=$http absent=$absent" -> println
+    echo(secure!, mode, limit, control)
+    secure! -> close
+    Result<Unit, Text>.Ok
+}
+
+main {
+    load("case.bin", 64) => bytes
+    (bytes -> len) == 32 -> if {
+        run(
+        integerAt(bytes, 0),
+        integerAt(bytes, 4),
+        integerAt(bytes, 8),
+        integerAt(bytes, 12),
+        integerAt(bytes, 16),
+        integerAt(bytes, 20),
+        integerAt(bytes, 24),
+        integerAt(bytes, 28)) -> when {
+            Ok(_) { "done" -> println }
+            Err(error) { "setup-error=$error" -> println }
+        }
+    } else { "setup-error=case.bin" -> println }
+}
