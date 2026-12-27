@@ -1,0 +1,178 @@
+# Structs and enums that hold fixed arrays keep every byte of their value in
+# each place a value can live: growing arrays, literals, deques, dictionaries,
+# options, results, assignments and calls. The fields around the arrays have
+# other sizes, so a wrong size or offset changes the sums.
+struct Odd { a: Bool, seed: [UInt8; 4], b: Bool, tail: [UInt8; 5] }
+
+struct Small { a: UInt8, words: [UInt16; 3], c: UInt8 }
+
+struct Deep { flag: Bool, odd: Odd, small: Small }
+
+struct Wide { flag: Bool, name: Text, seed: [UInt8; 4], last: Bool }
+
+struct Mixed { seed: [UInt8; 32], text: [UInt8; ~] }
+
+enum Choice {
+    First(Odd)
+    Second(Deep)
+    Third([UInt16; 5])
+    None
+}
+
+enum Key {
+    Seed([UInt8; 32])
+    Name(Int)
+}
+
+bit value: Bool -> Int => value -> if { 1 } else { 0 }
+
+odd value: Int -> Odd {
+    UInt8(value % 200) => byte
+    Odd { a: value % 2 == 0, seed: [byte, 2, 3, byte], b: value % 3 == 0, tail: [9, 8, 7, 6, byte] }
+}
+
+small value: Int -> Small => Small { a: 1, words: [UInt16(value * 7 % 60_000), 5, UInt16(value % 100)], c: 2 }
+
+deep value: Int -> Deep => Deep { flag: true, odd: odd(value), small: small(value) }
+
+wide value: Int -> Wide {
+    Wide { flag: true, name: "wide", seed: [1, 2, 3, UInt8(value % 200)], last: value % 2 == 0 }
+}
+
+seeded value: Int -> [UInt8; 32] {
+    [UInt8(0); 32] => bytes!
+    UInt8(value % 256) => bytes![3]
+    UInt8(255 - value % 256) => bytes![31]
+    bytes!
+}
+
+mixed value: Int -> Mixed => Mixed { seed: seeded(value), text: [1, 2; ~] }
+
+key value: Int -> Key => value % 5 == 0 -> if { Key.Name(value) } else { Key.Seed(seeded(value)) }
+
+choice value: Int -> Choice {
+    value % 4 -> when {
+        == 0 => Choice.First(odd(value))
+        == 1 => Choice.Second(deep(value))
+        == 2 => Choice.Third([UInt16(1), 2, 3, 4, UInt16(value * 11 % 60_000)])
+        else => Choice.None
+    }
+}
+
+sumOdd value: Odd -> Int {
+    bit(value.a) * 3 + bit(value.b) * 5 => flags
+    flags + Int(value.seed[0]) * 7 + Int(value.seed[3]) + Int(value.tail[0]) + Int(value.tail[4])
+}
+
+sumSmall value: Small -> Int => Int(value.a) + Int(value.words[0]) + Int(value.words[2]) + Int(value.c)
+
+sumDeep value: Deep -> Int => bit(value.flag) + sumOdd(value.odd) + sumSmall(value.small)
+
+sumWide value: Wide -> Int => bit(value.last) * 9 + Int(value.seed[3]) + Int(value.name -> len) + bit(value.flag)
+
+sumChoice value: Choice -> Int => value -> when {
+    First(odd) => sumOdd(odd)
+    Second(deep) => sumDeep(deep)
+    Third(words) => Int(words[0]) + Int(words[4])
+    None => 1
+}
+
+sumKey value: Key -> Int => value -> when {
+    Seed(bytes) => Int(bytes[3]) * 3 + Int(bytes[31])
+    Name(number) => number
+}
+
+sumMixed value: ref Mixed -> Int => Int(value.seed[3]) + Int(value.seed[31]) + (value.text -> len)
+
+checked value: Int -> Result<Choice, Deep> {
+    value % 3 == 0 -> if { Result<Choice, Deep>.Err(deep(value)) } else { Result<Choice, Deep>.Ok(choice(value)) }
+}
+
+grown value: Int -> Int {
+    [Deep; ~] => deeps!
+    [Choice; ~] => choices!
+    [Wide; ~] => wides!
+    [Key; ~] => keys!
+    [Mixed; ~] => mixes!
+    0 => index!
+    index! < 6 -> while {
+        deeps! -> push(deep(value + index!))
+        choices! -> push(choice(value + index!))
+        wides! -> push(wide(value + index!))
+        keys! -> push(key(value + index!))
+        mixes! -> push(mixed(value + index!))
+        index! + 1 => index!
+    }
+    choice(value + 9) => choices![1]
+    deep(value + 9) => deeps![2]
+    key(value + 9) => keys![3]
+    0 => total!
+    0 => index!
+    index! < 6 -> while {
+        total! + sumDeep(deeps![index!]) + sumChoice(choices![index!]) + sumWide(wides![index!]) => total!
+        total! + sumKey(keys![index!]) + sumMixed(mixes![index!]) => total!
+        index! + 1 => index!
+    }
+    total!
+}
+
+listed value: Int -> Int {
+    [odd(value), odd(value + 1), odd(value + 2); ~] => odds
+    [choice(value), choice(value + 1), choice(value + 2)] => choices
+    sumOdd(odds[1]) + sumOdd(odds[2]) + sumChoice(choices[0]) + sumChoice(choices[2])
+}
+
+queued value: Int -> Int {
+    Deque<Choice>(2) => queue!
+    queue! -> pushBack(choice(value))
+    queue! -> pushBack(choice(value + 1))
+    queue! -> pushFront(choice(value + 2))
+    0 => total!
+    0 => index!
+    index! < 3 -> while {
+        queue! -> popFront => item
+        total! * 3 % 1_000_003 + sumChoice(item) => total!
+        index! + 1 => index!
+    }
+    total!
+}
+
+mapped value: Int -> Int {
+    {0: deep(value)} => table!
+    1 => index!
+    index! < 6 -> while {
+        table! -> put(index!, deep(value + index!))
+        index! + 1 => index!
+    }
+    table! -> put(2, deep(value + 20))
+    sumDeep(table![2]) + sumDeep(table![5])
+}
+
+resulting value: Int -> Int => checked(value) -> when {
+    Ok(found) => sumChoice(found)
+    Err(problem) => sumDeep(problem)
+}
+
+assigned value: Int -> Int {
+    key(value + 1) => kept
+    odd(value + 1) => local!
+    false => local!.a
+    Option<Wide>.Some(wide(value)) -> when {
+        Some(found) => sumWide(found)
+        None => 0
+    } => optional
+    sumKey(kept) + sumOdd(local!) + optional
+}
+
+main {
+    0 => total!
+    0 => round!
+    round! < 400 -> while {
+        total! + grown(round!) + listed(round!) + queued(round!) => total!
+        (total! + mapped(round!) + resulting(round!) + assigned(round!)) % 1_000_003 => total!
+        round! + 1 => round!
+    }
+    "grown=$(grown(7)) listed=$(listed(7)) queued=$(queued(7))" -> println
+    "mapped=$(mapped(7)) resulting=$(resulting(7)) assigned=$(assigned(7))" -> println
+    "total=$(total!)" -> println
+}

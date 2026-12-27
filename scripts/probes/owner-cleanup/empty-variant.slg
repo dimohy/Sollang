@@ -1,0 +1,101 @@
+# A matched value that came out of `?` owns nothing in its empty variants. An
+# arm for such a variant must not release the payload of another one.
+struct Problem { text: [UInt8; ~] }
+
+struct Frame { kind: Int, body: [UInt8; ~] }
+
+enum Color {
+    Red
+    Green
+    Blue
+}
+
+enum Step {
+    Pending
+    Ready(Text)
+}
+
+enum Arrival {
+    Waiting
+    Arrived(Frame)
+}
+
+struct Inbox { left: Int }
+
+impl Inbox {
+    take: mut self -> Result<Arrival, Problem> {
+        self.left > 0 -> unless { Result<Arrival, Problem>.Ok(Arrival.Waiting) -> return }
+        self.left - 1 => self.left
+        self.left == 5 -> if { Result<Arrival, Problem>.Err(Problem { text: [9; ~] }) -> return }
+        Result<Arrival, Problem>.Ok(Arrival.Arrived(Frame { kind: self.left, body: [1, 2, 3; ~] }))
+    }
+}
+
+pick value: Int -> Result<Color, Problem> {
+    value == 0 -> if { Result<Color, Problem>.Ok(Color.Red) -> return }
+    value == 1 -> if { Result<Color, Problem>.Ok(Color.Green) -> return }
+    value == 2 -> if { Result<Color, Problem>.Ok(Color.Blue) -> return }
+    Result<Color, Problem>.Err(Problem { text: [1, 2, 3; ~] })
+}
+
+shade value: Int -> Result<Int, Problem> {
+    0 => result!
+    pick(value)? -> when {
+        Red { 10 => result! }
+        Green { 20 => result! }
+        Blue { 30 => result! }
+    }
+    Result<Int, Problem>.Ok(result!)
+}
+
+step value: Int -> Result<Step, Problem> {
+    value == 0 -> if { Result<Step, Problem>.Ok(Step.Pending) -> return }
+    value == 1 -> if { Result<Step, Problem>.Ok(Step.Ready("ready")) -> return }
+    Result<Step, Problem>.Err(Problem { text: [1, 2, 3; ~] })
+}
+
+name value: Int -> Result<Text, Problem> {
+    step(value)? -> when {
+        Pending => "pending"
+        Ready(text) => text
+    } => result
+    Result<Text, Problem>.Ok(result)
+}
+
+drain inbox: mut Inbox -> Result<Int, Problem> {
+    0 => total!
+    true => reading!
+    reading! -> while {
+        inbox -> take? -> when {
+            Waiting { false => reading! }
+            Arrived(frame) { total! + frame.kind + (frame.body -> len) => total! }
+        }
+    }
+    Result<Int, Problem>.Ok(total!)
+}
+
+shown result: Result<Int, Problem> -> Int => result -> when {
+    Ok(value) => value
+    Err(problem) => 1_000 + (problem.text -> len)
+}
+
+main {
+    0 => value!
+    value! < 4 -> while {
+        "shade=$(shown(shade(value!)))" -> println
+        name(value!) -> when {
+            Ok(text) { "name=$text" -> println }
+            Err(problem) { "name failed=$(problem.text -> len)" -> println }
+        }
+        value! + 1 => value!
+    }
+    0 => total!
+    0 => round!
+    round! < 1_000 -> while {
+        Inbox { left: 4 + round! % 4 } => inbox!
+        shown(drain(inbox!)) => drained
+        total! + drained + inbox!.left => total!
+        round! + 1 => round!
+    }
+    "drained=$(total!)" -> println
+}

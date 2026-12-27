@@ -1,0 +1,116 @@
+# A moved parameter that was stored in another owner belongs to that owner. A
+# return that follows, taken or not, releases the bytes exactly once. A return
+# before the store releases the parameter itself.
+struct Crate { bytes: [UInt8; ~] }
+
+struct Shelf { crate: Crate, size: Int }
+
+create size: Int -> Crate {
+    [UInt8; ~] => bytes!
+    0 => index!
+    index! < size -> while {
+        bytes! -> push(UInt8(index! % 251))
+        index! + 1 => index!
+    }
+    Crate { bytes: bytes! }
+}
+
+keep crate: move Crate -> Crate => crate
+
+mark bytes: mut [UInt8; ~] -> Unit { 254 => bytes[3] }
+
+# Blocks that were released twice would be handed out twice.
+unshared size: Int -> Int {
+    create(size) => first!
+    create(size) => second
+    mark(first!.bytes)
+    Int(second.bytes[3])
+}
+
+inField crate: move Crate, early: Bool, late: Bool -> Int {
+    Crate { bytes: [UInt8; ~] } => empty
+    Shelf { crate: empty, size: 1 } => shelf!
+    early -> if { 1 -> return }
+    crate => shelf!.crate
+    late -> if { 2 -> return }
+    shelf!.crate.bytes -> len
+}
+
+inElement crate: move Crate, early: Bool, late: Bool -> Int {
+    Crate { bytes: [UInt8; ~] } => empty
+    [Crate; ~] => crates!
+    crates! -> push(empty)
+    early -> if { 1 -> return }
+    crate => crates![0]
+    late -> if { 2 -> return }
+    crates![0].bytes -> len
+}
+
+inArray crate: move Crate, early: Bool, late: Bool -> Int {
+    [Crate; ~] => crates!
+    early -> if { 1 -> return }
+    crates! -> push(crate)
+    late -> if { 2 -> return }
+    crates![0].bytes -> len
+}
+
+inDictionary crate: move Crate, early: Bool, late: Bool -> Int {
+    Crate { bytes: [UInt8; ~] } => empty
+    {7: empty} => crates!
+    early -> if { 1 -> return }
+    crates! -> put(7, crate)
+    late -> if { 2 -> return }
+    crates! -> len
+}
+
+inStruct crate: move Crate, early: Bool, late: Bool -> Int {
+    early -> if { 1 -> return }
+    Shelf { crate: crate, size: 1 } => shelf
+    late -> if { 2 -> return }
+    shelf.crate.bytes -> len
+}
+
+inOption crate: move Crate, early: Bool, late: Bool -> Int {
+    early -> if { 1 -> return }
+    Option<Crate>.Some(crate) => slot
+    late -> if { 2 -> return }
+    slot -> when {
+        Some(kept) { kept.bytes -> len }
+        None { 0 }
+    }
+}
+
+inBinding crate: move Crate, early: Bool, late: Bool -> Int {
+    early -> if { 1 -> return }
+    crate -> keep => kept!
+    kept!.bytes -> push(1)
+    late -> if { 2 -> return }
+    kept!.bytes -> len
+}
+
+main {
+    0 => total!
+    0 => round!
+    round! < 2_000 -> while {
+        20 + round! % 60 => size
+        round! % 5 == 0 => early
+        round! % 3 == 0 => late
+        create(size) => first
+        inField(first, early, late) => one
+        create(size) => second
+        inElement(second, early, late) => two
+        create(size) => third
+        inArray(third, early, late) => three
+        create(size) => fourth
+        inDictionary(fourth, early, late) => four
+        create(size) => fifth
+        inStruct(fifth, early, late) => five
+        create(size) => sixth
+        inOption(sixth, early, late) => six
+        create(size) => seventh
+        inBinding(seventh, early, late) => seven
+        total! + one + two + three + four + five + six + seven + unshared(size) => total!
+        round! + 1 => round!
+    }
+    "total=$(total!)" -> println
+}

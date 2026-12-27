@@ -1,0 +1,114 @@
+# An index outside an array has to stop the program, for each way to use one. The
+# program runs the case with the number that it gets as its argument. In case 0 every
+# index is inside. run.py runs all of them.
+
+import sys.process as process
+
+numberIn text: Text -> Int {
+    0 => value!
+    UIntSize(0) => index!
+    index! < (text -> len) -> while {
+        value! * 10 + Int((text -> byte(index!)) - 48) => value!
+        index! + 1 => index!
+    }
+    value!
+}
+
+storeLocalFixed index: Int -> Int {
+    [UInt8(0); 16] => bytes!
+    7 => bytes![index]
+    Int(bytes![3])
+}
+
+storeFixed bytes: mut [UInt8; 16], index: Int -> Unit {
+    7 => bytes[index]
+}
+
+storeFixedParameter index: Int -> Int {
+    [UInt8(0); 16] => bytes!
+    storeFixed(bytes!, index)
+    Int(bytes![3])
+}
+
+storeLocalGrowable index: Int -> Int {
+    [UInt8(1), 2, 3; ~] => bytes!
+    # The octets behind the end belong to the array, but not to its elements.
+    bytes! -> reserve(64)
+    7 => bytes![index]
+    Int(bytes![2])
+}
+
+storeGrowable bytes: mut [UInt8; ~], index: Int -> Unit {
+    7 => bytes[index]
+}
+
+storeGrowableParameter index: Int -> Int {
+    [UInt8(1), 2, 3; ~] => bytes!
+    bytes! -> reserve(64)
+    storeGrowable(bytes!, index)
+    Int(bytes![2])
+}
+
+storeInteger index: Int -> Int {
+    [Int(0); 16] => values!
+    7 => values![index]
+    values![3]
+}
+
+# The index comes directly from the parameter.
+exchanged index: Int -> Int {
+    [UInt8(1), 2, 3; ~] => bytes!
+    bytes! -> exchange(0, index)
+    Int(bytes![2])
+}
+
+taken index: Int -> Int {
+    [UInt8(1), 2, 3; ~] => bytes!
+    bytes! -> take(index) => gone
+    Int(gone)
+}
+
+loadGrowable index: Int -> Int {
+    [UInt8(1), 2, 3; ~] => bytes
+    Int(bytes[index])
+}
+
+loadFixed index: Int -> Int {
+    [UInt8(1), 2, 3, 4] => bytes
+    Int(bytes[index])
+}
+
+inside: -> Int {
+    storeLocalFixed(3) + storeFixedParameter(3) + storeLocalGrowable(2) => stored
+    stored + storeGrowableParameter(2) + storeInteger(3) => all
+    all + exchanged(2) + taken(1) + loadGrowable(2) + loadFixed(3)
+}
+
+run choice: Int -> Int {
+    choice -> when {
+        == 1 { storeLocalFixed(16) }
+        == 2 { storeFixedParameter(16) }
+        == 3 { storeLocalGrowable(3) }
+        == 4 { storeGrowableParameter(3) }
+        == 5 { storeInteger(16) }
+        == 6 { storeLocalFixed(-1) }
+        == 7 { storeFixedParameter(-1) }
+        == 8 { storeLocalGrowable(-1) }
+        == 9 { storeGrowableParameter(-1) }
+        == 10 { exchanged(3) }
+        == 11 { exchanged(-1) }
+        == 12 { taken(3) }
+        == 13 { taken(-1) }
+        == 14 { loadGrowable(3) }
+        == 15 { loadGrowable(-1) }
+        == 16 { loadFixed(4) }
+        == 17 { loadFixed(-1) }
+        else { inside() }
+    }
+}
+
+main {
+    process.arguments() => arguments
+    numberIn(arguments[UIntSize(1)]) => choice
+    "result $(run(choice))" -> println
+}

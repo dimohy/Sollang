@@ -440,9 +440,17 @@ emitIndexAssignment request: WhileValueRequest, context: ref emitterContext.Emit
                                 " " -> print
                                 assignmentParameterOrdinal! == 0 -> if { "%arg" -> print } else { "%arg$(assignmentParameterOrdinal!)" -> print }
                                 ", 0" -> println
+                                "  %assign$(request.nodeIndex -> valueNameId(state))_length = extractvalue " -> print
+                                assignmentBinding -> writeIrType(context, state)
+                                " " -> print
+                                assignmentParameterOrdinal! == 0 -> if { "%arg" -> print } else { "%arg$(assignmentParameterOrdinal!)" -> print }
+                                ", 1" -> println
                             } else {
                                 "  %assign$(request.nodeIndex -> valueNameId(state))_data = load ptr, ptr " -> print
                                 assignmentParameterOrdinal! == 0 -> if { "%arg_mut_ptr_addr" -> print } else { "%arg$(assignmentParameterOrdinal!)_mut_ptr_addr" -> print }
+                                ", align 8" -> println
+                                "  %assign$(request.nodeIndex -> valueNameId(state))_length = load i64, ptr " -> print
+                                assignmentParameterOrdinal! == 0 -> if { "%arg_mut_len_addr" -> print } else { "%arg$(assignmentParameterOrdinal!)_mut_len_addr" -> print }
                                 ", align 8" -> println
                             }
                     } else {
@@ -451,6 +459,11 @@ emitIndexAssignment request: WhileValueRequest, context: ref emitterContext.Emit
                         " " -> print
                         assignmentParameterOrdinal! == 0 -> if { "%arg" -> print } else { "%arg$(assignmentParameterOrdinal!)" -> print }
                         ", 0" -> println
+                        "  %assign$(request.nodeIndex -> valueNameId(state))_length = extractvalue " -> print
+                        assignmentBinding -> writeIrType(context, state)
+                        " " -> print
+                        assignmentParameterOrdinal! == 0 -> if { "%arg" -> print } else { "%arg$(assignmentParameterOrdinal!)" -> print }
+                        ", 1" -> println
                     }
                 } else {
                     "  %assign$(request.nodeIndex -> valueNameId(state))_array = load " -> print
@@ -459,6 +472,9 @@ emitIndexAssignment request: WhileValueRequest, context: ref emitterContext.Emit
                     "  %assign$(request.nodeIndex -> valueNameId(state))_data = extractvalue " -> print
                     assignmentBinding -> writeIrType(context, state)
                     " %assign$(request.nodeIndex -> valueNameId(state))_array, 0" -> println
+                    "  %assign$(request.nodeIndex -> valueNameId(state))_length = extractvalue " -> print
+                    assignmentBinding -> writeIrType(context, state)
+                    " %assign$(request.nodeIndex -> valueNameId(state))_array, 1" -> println
                 }
                 assignmentIndex -> integerNodeWidth(context, state) => assignmentIndexWidth!
                 assignmentIndex -> integerNodeSigned(context, state) => assignmentIndexSigned!
@@ -482,6 +498,13 @@ emitIndexAssignment request: WhileValueRequest, context: ref emitterContext.Emit
                     assignment.operand1 -> writeValue(request.ownerIndex, context, state)
                     " to i64" -> println
                 }
+                # A store outside of the array stops the program like a load does.
+                "  %assign$(request.nodeIndex -> valueNameId(state))_in_bounds = icmp ult i64 %assign$(request.nodeIndex -> valueNameId(state))_index, %assign$(request.nodeIndex -> valueNameId(state))_length" -> println
+                "  br i1 %assign$(request.nodeIndex -> valueNameId(state))_in_bounds, label %assign$(request.nodeIndex -> valueNameId(state))_index_ok, label %assign$(request.nodeIndex -> valueNameId(state))_index_fail" -> println
+                "assign$(request.nodeIndex -> valueNameId(state))_index_fail:" -> println
+                "  call void @llvm.trap()" -> println
+                "  unreachable" -> println
+                "assign$(request.nodeIndex -> valueNameId(state))_index_ok:" -> println
                 "  %assign$(request.nodeIndex -> valueNameId(state))_ptr = getelementptr " -> print
                 assignmentBinding -> writeArrayElementType(context, state)
                 ", ptr %assign$(request.nodeIndex -> valueNameId(state))_data, i64 %assign$(request.nodeIndex -> valueNameId(state))_index" -> println

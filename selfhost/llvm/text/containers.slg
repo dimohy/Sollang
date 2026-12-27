@@ -3065,7 +3065,9 @@ emitExchange request: WhileValueRequest, context: ref emitterContext.EmitContext
             exchangeLeft -> integerNodeSigned(context, state)
                 -> if { "sext " -> print } else { "zext " -> print }
             exchangeLeft -> writeIrType(context, state)
-            " %v$(exchangeLeftIndex -> valueNameId(state)) to i64" -> println
+            " " -> print
+            exchangeLeftIndex -> writeValue(request.ownerIndex, context, state)
+            " to i64" -> println
         }
     exchangeRight -> integerNodeWidth(context, state) => exchangeRightWidth
     exchangeRight.kind != 3 and exchangeRightWidth > 0 and exchangeRightWidth < 64
@@ -3074,18 +3076,20 @@ emitExchange request: WhileValueRequest, context: ref emitterContext.EmitContext
             exchangeRight -> integerNodeSigned(context, state)
                 -> if { "sext " -> print } else { "zext " -> print }
             exchangeRight -> writeIrType(context, state)
-            " %v$(exchangeRightIndex -> valueNameId(state)) to i64" -> println
+            " " -> print
+            exchangeRightIndex -> writeValue(request.ownerIndex, context, state)
+            " to i64" -> println
         }
     "  %exchange$(exchangeIndex -> valueNameId(state))_left_in_bounds = icmp ult i64 " -> print
     exchangeLeft.kind == 3 -> if { exchangeLeft -> writeIntegerLiteral(context, state) } else {
         exchangeLeftWidth > 0 and exchangeLeftWidth < 64
-            -> if { "%exchange$(exchangeIndex -> valueNameId(state))_left" -> print } else { "%v$(exchangeLeftIndex -> valueNameId(state))" -> print }
+            -> if { "%exchange$(exchangeIndex -> valueNameId(state))_left" -> print } else { exchangeLeftIndex -> writeValue(request.ownerIndex, context, state) }
     }
     ", %exchange$(exchangeIndex -> valueNameId(state))_length" -> println
     "  %exchange$(exchangeIndex -> valueNameId(state))_right_in_bounds = icmp ult i64 " -> print
     exchangeRight.kind == 3 -> if { exchangeRight -> writeIntegerLiteral(context, state) } else {
         exchangeRightWidth > 0 and exchangeRightWidth < 64
-            -> if { "%exchange$(exchangeIndex -> valueNameId(state))_right" -> print } else { "%v$(exchangeRightIndex -> valueNameId(state))" -> print }
+            -> if { "%exchange$(exchangeIndex -> valueNameId(state))_right" -> print } else { exchangeRightIndex -> writeValue(request.ownerIndex, context, state) }
     }
     ", %exchange$(exchangeIndex -> valueNameId(state))_length" -> println
     "  %exchange$(exchangeIndex -> valueNameId(state))_in_bounds = and i1 %exchange$(exchangeIndex -> valueNameId(state))_left_in_bounds, %exchange$(exchangeIndex -> valueNameId(state))_right_in_bounds" -> println
@@ -3097,12 +3101,12 @@ emitExchange request: WhileValueRequest, context: ref emitterContext.EmitContext
     "  %exchange$(exchangeIndex -> valueNameId(state))_same = icmp eq i64 " -> print
     exchangeLeft.kind == 3 -> if { exchangeLeft -> writeIntegerLiteral(context, state) } else {
         exchangeLeftWidth > 0 and exchangeLeftWidth < 64
-            -> if { "%exchange$(exchangeIndex -> valueNameId(state))_left" -> print } else { "%v$(exchangeLeftIndex -> valueNameId(state))" -> print }
+            -> if { "%exchange$(exchangeIndex -> valueNameId(state))_left" -> print } else { exchangeLeftIndex -> writeValue(request.ownerIndex, context, state) }
     }
     ", " -> print
     exchangeRight.kind == 3 -> if { exchangeRight -> writeIntegerLiteral(context, state) } else {
         exchangeRightWidth > 0 and exchangeRightWidth < 64
-            -> if { "%exchange$(exchangeIndex -> valueNameId(state))_right" -> print } else { "%v$(exchangeRightIndex -> valueNameId(state))" -> print }
+            -> if { "%exchange$(exchangeIndex -> valueNameId(state))_right" -> print } else { exchangeRightIndex -> writeValue(request.ownerIndex, context, state) }
     }
     "" -> println
     "  br i1 %exchange$(exchangeIndex -> valueNameId(state))_same, label %exchange$(exchangeIndex -> valueNameId(state))_done, label %exchange$(exchangeIndex -> valueNameId(state))_swap" -> println
@@ -3112,7 +3116,7 @@ emitExchange request: WhileValueRequest, context: ref emitterContext.EmitContext
     ", ptr %exchange$(exchangeIndex -> valueNameId(state))_data, i64 " -> print
     exchangeLeft.kind == 3 -> if { exchangeLeft -> writeIntegerLiteral(context, state) } else {
         exchangeLeftWidth > 0 and exchangeLeftWidth < 64
-            -> if { "%exchange$(exchangeIndex -> valueNameId(state))_left" -> print } else { "%v$(exchangeLeftIndex -> valueNameId(state))" -> print }
+            -> if { "%exchange$(exchangeIndex -> valueNameId(state))_left" -> print } else { exchangeLeftIndex -> writeValue(request.ownerIndex, context, state) }
     }
     "" -> println
     "  %exchange$(exchangeIndex -> valueNameId(state))_right_ptr = getelementptr " -> print
@@ -3120,7 +3124,7 @@ emitExchange request: WhileValueRequest, context: ref emitterContext.EmitContext
     ", ptr %exchange$(exchangeIndex -> valueNameId(state))_data, i64 " -> print
     exchangeRight.kind == 3 -> if { exchangeRight -> writeIntegerLiteral(context, state) } else {
         exchangeRightWidth > 0 and exchangeRightWidth < 64
-            -> if { "%exchange$(exchangeIndex -> valueNameId(state))_right" -> print } else { "%v$(exchangeRightIndex -> valueNameId(state))" -> print }
+            -> if { "%exchange$(exchangeIndex -> valueNameId(state))_right" -> print } else { exchangeRightIndex -> writeValue(request.ownerIndex, context, state) }
     }
     "" -> println
     "  %exchange$(exchangeIndex -> valueNameId(state))_left_value = load " -> print
@@ -3409,14 +3413,16 @@ emitTake request: WhileValueRequest, context: ref emitterContext.EmitContext, st
                 takeArgument -> integerNodeSigned(context, state)
                     -> if { "sext " -> print } else { "zext " -> print }
                 takeArgument -> writeIrType(context, state)
-                " %v$(takeArgumentIndex -> valueNameId(state)) to i64" -> println
+                " " -> print
+                takeArgumentIndex -> writeValue(request.ownerIndex, context, state)
+                " to i64" -> println
             }
         "  %take$(takeIndex -> valueNameId(state))_in_bounds = icmp ult i64 " -> print
         takeArgument.kind == 3 -> if {
             takeArgument -> writeIntegerLiteral(context, state)
         } else {
             takeArgumentWidth > 0 and takeArgumentWidth < 64
-                -> if { "%take$(takeIndex -> valueNameId(state))_index" -> print } else { "%v$(takeArgumentIndex -> valueNameId(state))" -> print }
+                -> if { "%take$(takeIndex -> valueNameId(state))_index" -> print } else { takeArgumentIndex -> writeValue(request.ownerIndex, context, state) }
         }
         ", %take$(takeIndex -> valueNameId(state))_length" -> println
         "  br i1 %take$(takeIndex -> valueNameId(state))_in_bounds, label %take$(takeIndex -> valueNameId(state))_ready, label %take$(takeIndex -> valueNameId(state))_missing" -> println
@@ -3430,7 +3436,8 @@ emitTake request: WhileValueRequest, context: ref emitterContext.EmitContext, st
             "" -> println
         } else {
             takeArgumentWidth > 0 and takeArgumentWidth < 64
-                -> if { "%take$(takeIndex -> valueNameId(state))_index" -> println } else { "%v$(takeArgumentIndex -> valueNameId(state))" -> println }
+                -> if { "%take$(takeIndex -> valueNameId(state))_index" -> print } else { takeArgumentIndex -> writeValue(request.ownerIndex, context, state) }
+            "" -> println
         }
         "  %take$(takeIndex -> valueNameId(state))_value_ptr = getelementptr " -> print
         takeSource -> writeArrayElementType(context, state)

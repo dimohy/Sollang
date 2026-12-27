@@ -1,0 +1,62 @@
+# Reading one field of a struct that no binding holds releases everything else
+# the struct owns, and a field that is itself computed stays in memory.
+struct Difference { value: [UInt64; 8], borrow: UInt64 }
+
+struct Named { bytes: [UInt8; ~], size: Int }
+
+struct Pair { left: Named, right: Named, both: Int }
+
+subtract seed: UInt64 -> Difference {
+    Difference { value: [seed, 2, 3, 4, 5, 6, 7, 8], borrow: seed % 2 }
+}
+
+named size: Int -> Named {
+    [UInt8; ~] => bytes!
+    0 => index!
+    index! < size -> while {
+        bytes! -> push(UInt8(index! % 251))
+        index! + 1 => index!
+    }
+    Named { bytes: bytes!, size: size }
+}
+
+pair size: Int -> Pair {
+    named(size) => left
+    named(size + 1) => right
+    Pair { left: left, right: right, both: size * 2 + 1 }
+}
+
+impl Named {
+    doubled: self -> Int => self.size * 2
+    grown: move self -> Named => Named { bytes: self.bytes, size: self.size + 1 }
+}
+
+odd seed: UInt64 -> Bool => subtract(seed).borrow == 1
+
+element seed: UInt64 -> UInt64 => subtract(seed).value[0]
+
+width size: Int -> Int => named(size).size + 1
+
+condition size: Int -> Int => named(size).size > 30 -> if { 1 } else { 0 }
+
+argument size: Int -> Int => add(named(size).size, pair(size).both)
+
+add left: Int, right: Int -> Int => left + right
+
+chained size: Int -> Int => (named(size) -> grown).size
+
+main {
+    0 => total!
+    0 => round!
+    round! < 2_000 -> while {
+        round! % 40 => size
+        odd(UInt64(round!)) -> if { total! + 1 => total! }
+        total! + Int(element(UInt64(size))) => total!
+        total! + width(size) + condition(size) + argument(size) + chained(size) => total!
+        named(size).size => kept
+        named(size) -> doubled => doubled
+        total! + kept + doubled => total!
+        round! + 1 => round!
+    }
+    "total=$(total!)" -> println
+}

@@ -1,0 +1,145 @@
+# A mutable owner may be consumed in one arm of a match and stay unused in the
+# others. Every path releases it exactly once.
+struct Entry { der: [UInt8; ~], tag: Int }
+
+consume entries: move [Entry; ~] -> Int => Int(entries -> len)
+
+take entry: move Entry -> Int => entry.tag + (entry.der -> len)
+
+choose flag: Bool -> Result<Int, Int> => flag -> if { Result<Int, Int>.Ok(5) } else { Result<Int, Int>.Err(6) }
+
+make tag: Int -> Entry {
+    [UInt8; ~] => bytes!
+    0 => index!
+    index! < 20 + tag % 30 -> while {
+        bytes! -> push(UInt8(tag % 251))
+        index! + 1 => index!
+    }
+    Entry { der: bytes!, tag: tag }
+}
+
+mark bytes: mut [UInt8; ~] -> Unit { 254 => bytes[3] }
+
+# Blocks that were released twice would be handed out twice.
+unshared tag: Int -> Int {
+    make(tag) => first!
+    make(tag) => second
+    mark(first!.der)
+    Int(second.der[3])
+}
+
+inArm tag: Int, flag: Bool -> Int {
+    [Entry; ~] => chain!
+    chain! -> push(make(tag))
+    choose(flag) -> when {
+        Ok(key) {
+            consume(chain!) => used
+            used + key
+        }
+        Err(code) { code }
+    }
+}
+
+inOtherArm tag: Int, flag: Bool -> Int {
+    make(tag) => single!
+    9 => single!.tag
+    0 => result!
+    choose(flag) -> when {
+        Ok(_) { 1 => result! }
+        Err(code) {
+            take(single!) => used
+            used + code => result!
+        }
+    }
+    result!
+}
+
+withReturns tag: Int, left: Bool, right: Bool -> Int {
+    [Entry; ~] => chain!
+    chain! -> push(make(tag))
+    choose(left) -> when {
+        Ok(key) {
+            consume(chain!) => used
+            right -> if { used + key -> return }
+        }
+        Err(key) { right -> if { key -> return } }
+    }
+    3
+}
+
+wrapped tag: Int, flag: Bool -> Option<Entry> {
+    make(tag) => single!
+    5 => single!.tag
+    choose(flag) -> when {
+        Ok(_) => Option<Entry>.Some(single!)
+        Err(_) => Option<Entry>.None
+    }
+}
+
+pushed tag: Int, flag: Bool -> Int {
+    make(tag) => single!
+    5 => single!.tag
+    [Entry; ~] => list!
+    choose(flag) -> when {
+        Ok(_) { list! -> push(single!) }
+        Err(_) {}
+    }
+    Int(list! -> len)
+}
+
+propagated tag: Int, left: Bool, right: Bool -> Result<Int, Int> {
+    [Entry; ~] => chain!
+    chain! -> push(make(tag))
+    choose(left) -> when {
+        Ok(key) {
+            consume(chain!) => used
+            choose(right)? => other
+            Result<Int, Int>.Ok(used + key + other) -> return
+        }
+        Err(_) { choose(right)? => ignored }
+    }
+    Result<Int, Int>.Ok(3)
+}
+
+inLoop count: Int -> Int {
+    0 => total!
+    0 => index!
+    index! < count -> while {
+        make(index!) => single!
+        choose(index! % 3 == 0) -> when {
+            Ok(_) { total! + 1 => total! }
+            Err(_) {
+                take(single!) => used
+                total! + used => total!
+            }
+        }
+        index! + 1 => index!
+    }
+    total!
+}
+
+main {
+    0 => total!
+    0 => round!
+    round! < 1_500 -> while {
+        round! % 2 == 0 => left
+        round! % 3 == 0 => right
+        total! + inArm(round!, left) + inOtherArm(round!, right) => total!
+        total! + withReturns(round!, left, right) + pushed(round!, right) => total!
+        wrapped(round!, left) -> when {
+            Some(entry) {
+                take(entry) => used
+                total! + used => total!
+            }
+            None { total! + 1 => total! }
+        }
+        propagated(round!, left, right) -> when {
+            Ok(value) { total! + value => total! }
+            Err(code) { total! + code => total! }
+        }
+        total! + unshared(round!) => total!
+        round! + 1 => round!
+    }
+    "total=$(total!)" -> println
+    "loop=$(inLoop(1_000))" -> println
+}
