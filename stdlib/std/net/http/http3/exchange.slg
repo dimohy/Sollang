@@ -1,0 +1,272 @@
+namespace std.net.http.http3.exchange
+
+import std.net.http.http3.frame as frame
+import std.net.http.http3.message as message
+import std.net.http.http3.qpack as qpack
+
+# The two messages on a request stream (RFC 9114 section 4.1) without the transport.
+# A Receiver takes the octets that arrive, and a Sender has those that are to leave.
+# Server and client use them in the same way: the transport appends to `input` of the
+# one and takes from `output` of the other.
+
+# What `Sender.remaining` is without a declared length.
+unlimited: -> UInt64 => 18_446_744_073_709_551_615
+
+public enum HeadStep {
+    # `input` is used up.
+    More
+    # A header section. The caller finds out what it is and tells what follows with
+    # `expectAnotherHead`, `beginContent` or `beginTunnel`.
+    Head(qpack.Section)
+    # A header section above the limits. Nothing more can be read.
+    TooLarge
+    # Nothing more can be read.
+    Failed(frame.Failure)
+}
+
+# The message that arrives.
+public struct Receiver {
+    # What the transport has given. It is empty again, and more can be appended, after
+    # `head` has returned More and `content` less than it was asked for.
+    public input: [UInt8; ~]
+    # How much of it was taken.
+    inputAt: Int
+    limits: qpack.Limits
+    reader: frame.RequestReader
+    check: message.ContentCheck
+    # Empty or one section.
+    trailers: [message.Fields; ~]
+}
+
+public receiver role: frame.Role, limits: qpack.Limits -> Receiver {
+    [UInt8; ~] => input
+    [message.Fields; ~] => trailers
+    Receiver {
+        input: input
+        inputAt: 0
+        limits: limits
+        reader: frame.requestReader(role, limits.maxEncodedBytes)
+        check: message.contentCheck(Option<UInt64>.None)
+        trailers: trailers
+    }
+}
+
+# The reader would keep the encoded section until the next one starts.
+forgetSection reader: mut frame.RequestReader -> Unit {
+    [UInt8; ~] => reader.section
+}
+
+impl Receiver {
+    # Reads up to the end of the next header section.
+    public head: mut self -> HeadStep {
+        self.reader -> next(self.input, self.inputAt, self.input -> len) -> when {
+            Ok(value) { value }
+            Err(failure) { HeadStep.Failed(failure) -> return }
+        } => step
+        self -> advance(step.next)
+        step.event -> when {
+            Headers {}
+            SectionTooLarge { HeadStep.TooLarge -> return }
+            else { HeadStep.More -> return }
+        }
+        self -> decode -> when {
+            Ok(section) {
+                self.reader -> setSkipped(0)
+                HeadStep.Head(section)
+            }
+            Err(error) => error -> when {
+                TooLarge { HeadStep.TooLarge }
+                Invalid(failure) { HeadStep.Failed(failure) }
+            }
+        }
+    }
+
+    # The last section was that of an interim response, so `head` reads the next one.
+    public expectAnotherHead: mut self -> Unit {
+        self.reader -> expectAnotherHead
+    }
+
+    # The content follows, with its length if the head declares one.
+    public beginContent: mut self, length: Option<UInt64> -> Unit {
+        message.contentCheck(length) => self.check
+    }
+
+    # The stream is a tunnel from now on (RFC 9114 section 4.4).
+    public beginTunnel: mut self -> Unit {
+        self.reader -> startTunnel
+    }
+
+    # Appends at most `maxBytes` bytes of content to `output` and returns how many. It
+    # keeps the trailers when they come.
+    public content: mut self, output: mut [UInt8; ~], maxBytes: Int -> Result<Int, frame.Failure> {
+        0 => count!
+        self.inputAt < (self.input -> len) and count! < maxBytes
+            -> while {
+                self -> process(output, maxBytes - count!)? => added
+                count! + added => count!
+            }
+        Result<Int, frame.Failure>.Ok(count!)
+    }
+
+    # Processes at most `room` bytes of the input, so that there is not more content
+    # than that.
+    process: mut self, output: mut [UInt8; ~], room: Int -> Result<Int, frame.Failure> {
+        (self.input -> len) - self.inputAt => left
+        left < room -> if { left } else { room } => taken
+        self.reader -> next(self.input, self.inputAt, self.inputAt + taken)? => step
+        step.event -> when {
+            Content {
+                self.check -> add(step.length)?
+                self.reader -> setSkipped(0)
+                append(output, self.input, step.start, step.start + step.length)
+                step.length
+            }
+            Trailers {
+                self -> keepTrailers?
+                0
+            }
+            SectionTooLarge { Result<Int, frame.Failure>.Err(tooLarge()) -> return }
+            else { 0 }
+        } => count
+        self -> advance(step.next)
+        Result<Int, frame.Failure>.Ok(count)
+    }
+
+    # Drops the input as soon as it is used up.
+    advance: mut self, end: Int -> Unit {
+        end => self.inputAt
+        end == (self.input -> len) -> if {
+            [UInt8; ~] => self.input
+            0 => self.inputAt
+        }
+    }
+
+    decode: mut self -> Result<qpack.Section, qpack.Error> {
+        qpack.decode(self.reader.section, 0, self.reader.section -> len, self.limits) => result
+        self.reader -> forgetSection
+        result
+    }
+
+    keepTrailers: mut self -> Result<Unit, frame.Failure> {
+        self -> decode -> when {
+            Ok(value) { value }
+            Err(error) => error -> when {
+                TooLarge { Result<Unit, frame.Failure>.Err(tooLarge()) -> return }
+                Invalid(failure) { Result<Unit, frame.Failure>.Err(failure) -> return }
+            }
+        } => section
+        message.trailers(section)? => trailers
+        self.trailers -> push(trailers)
+        Result<Unit, frame.Failure>.Ok
+    }
+
+    # How many octets of a section that is not complete yet have arrived.
+    public sectionSize: self -> Int => self.reader.section -> len
+
+    # How much of the declared content is still to come, 0 without a declared length.
+    public missing: self -> UInt64 => self.check -> missing
+
+    # Checks that the message is complete when the stream has ended and the input is
+    # used up.
+    public finish: self -> Result<Unit, frame.Failure> {
+        self.reader -> finish?
+        self.check -> finish
+    }
+
+    # The first call after the trailers returns them.
+    public takeTrailers: mut self -> Option<message.Fields> {
+        (self.trailers -> len) > 0
+            -> unless { Option<message.Fields>.None -> return }
+        Option<message.Fields>.Some(self.trailers -> take(0))
+    }
+
+    # How many elements without any effect the connection has got since its last head or
+    # octet of content. `head` and `content` refuse too many of them
+    # (`frame.RequestReader.skipped`). The caller carries the number from one stream to
+    # the next with `setSkipped`.
+    public skipped: self -> Int => self.reader.skipped
+
+    public setSkipped: mut self, count: Int -> Unit {
+        self.reader -> setSkipped(count)
+    }
+}
+
+tooLarge: -> frame.Failure => frame.Failure { code: frame.excessiveLoad(), connection: false }
+
+append output: mut [UInt8; ~], source: [UInt8], start: Int, end: Int -> Unit {
+    start => index!
+    index! < end -> while {
+        output -> push(source[index!])
+        index! + 1 => index!
+    }
+}
+
+# The message that leaves.
+public struct Sender {
+    # Frames for the transport. It has taken everything before `outputAt`.
+    public output: [UInt8; ~]
+    public outputAt: Int
+    # How much of the declared content is still to come.
+    remaining: UInt64
+}
+
+# No content is permitted before the first head.
+public sender: -> Sender {
+    [UInt8; ~] => output
+    Sender {
+        output: output
+        outputAt: 0
+        remaining: 0
+    }
+}
+
+impl Sender {
+    # Begins the message with its encoded header section, or sends an interim one before
+    # it. `contentLength` is 0 when no content follows, as after an interim head.
+    public head: mut self, section: [UInt8], contentLength: Option<UInt64> -> Unit {
+        self.output -> frame.appendHeaders(section)
+        contentLength -> when {
+            Some(length) { length }
+            None { unlimited() }
+        } => self.remaining
+    }
+
+    # Ends the content, which has to be complete, with an encoded trailer section.
+    public trailers: mut self, section: [UInt8] -> Unit {
+        self.output -> frame.appendHeaders(section)
+        0 => self.remaining
+    }
+
+    # Whether the declared length has room for `count` more bytes of content.
+    public permits: self, count: Int -> Bool => UInt64(count) <= self.remaining
+
+    # Whether the content may end here.
+    public isComplete: self -> Bool => self.remaining == 0 or self.remaining == unlimited()
+
+    # Begins a DATA frame for `length` bytes, which `permits` has to allow. As soon as
+    # nothing is pending the transport can take them from the program, and `keep` has to
+    # be called for the rest of them.
+    public beginPart: mut self, length: Int -> Unit {
+        self.output -> frame.appendDataHeader(UInt64(length))
+        self.remaining < unlimited()
+            -> if { self.remaining - UInt64(length) => self.remaining }
+    }
+
+    # Keeps content[start .. end) of the last frame for the transport.
+    public keep: mut self, content: [UInt8], start: Int, end: Int -> Unit {
+        append(self.output, content, start, end)
+    }
+
+    # How many bytes of `output` the transport has not taken yet.
+    public pending: self -> Int => (self.output -> len) - self.outputAt
+
+    # The transport has taken `count` bytes from `outputAt` on.
+    public taken: mut self, count: Int -> Unit {
+        self.outputAt + count => self.outputAt
+        self.outputAt == (self.output -> len) and self.outputAt > 0
+            -> if {
+                [UInt8; ~] => self.output
+                0 => self.outputAt
+            }
+    }
+}

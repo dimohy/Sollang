@@ -1,0 +1,780 @@
+import std.net.http.http3.exchange as exchange
+import std.net.http.http3.frame as frame
+import std.net.http.http3.message as message
+import std.net.http.http3.qpack as qpack
+import sys.file as file
+
+# Checks std.net.http.http3.exchange against model.py, which reads the inputs from
+# this file. Every stream is read in one piece and in other pieces, which must not
+# make a difference.
+#
+# A stream is written in words. The first one is the method of the request whose
+# response a client reads, or "-" for a request that a server reads. The others stand
+# for frames: H and field lines like "name=value|" for a section, D and the length of
+# content, U and the length of a frame of an unknown type, and X for octets in hex.
+
+limits: -> qpack.Limits => qpack.Limits { maxEncodedBytes: 200, maxSectionBytes: 400, maxFieldCount: 8 }
+
+struct Random {
+    state: Long
+}
+
+impl Random {
+    below: mut self, limit: Int -> Int {
+        (self.state * 48_271) % 2_147_483_647 => self.state
+        Int(self.state % Long(limit))
+    }
+}
+
+# ---- Octets
+
+digit octet: UInt8 -> UInt8 => octet >= 'a' -> if { octet - 'a' + 10 } else { octet - '0' }
+
+appendHex output: mut [UInt8; ~], text: Text -> Unit {
+    UIntSize(0) => index!
+    index! + 1 < (text -> len) -> while {
+        digit(text -> byte(index!)) => high
+        digit(text -> byte(index! + 1)) => low
+        output -> push(high * 16 + low)
+        index! + 2 => index!
+    }
+}
+
+appendText output: mut [UInt8; ~], text: Text -> Unit {
+    UIntSize(0) => index!
+    index! < (text -> len) -> while {
+        output -> push(text -> byte(index!))
+        index! + 1 => index!
+    }
+}
+
+appendPart output: mut [UInt8; ~], octets: [UInt8], start: Int, end: Int -> Unit {
+    start => index!
+    index! < end -> while {
+        output -> push(octets[index!])
+        index! + 1 => index!
+    }
+}
+
+# The content of a frame.
+pattern length: Int -> [UInt8; ~] {
+    [UInt8; ~] => output!
+    (output! -> len) < length -> while { output! -> push(UInt8((output! -> len) % 251)) }
+    output!
+}
+
+isSame left: [UInt8], right: [UInt8] -> Bool {
+    (left -> len) == (right -> len) -> unless { false -> return }
+    0 => index!
+    index! < (left -> len) -> while {
+        left[index!] == right[index!] -> unless { false -> return }
+        index! + 1 => index!
+    }
+    true
+}
+
+numberOf text: Text -> Int {
+    0 => value!
+    UIntSize(0) => index!
+    index! < (text -> len) -> while {
+        value! * 10 + Int((text -> byte(index!)) - '0') => value!
+        index! + 1 => index!
+    }
+    value!
+}
+
+# The position of `octet` in `text` from `start` on, or the end.
+find text: Text, octet: UInt8, start: UIntSize -> UIntSize {
+    start => index!
+    index! < (text -> len) and (text -> byte(index!)) != octet
+        -> while { index! + 1 => index! }
+    index!
+}
+
+appendSection output: mut [UInt8; ~], lines: Text -> Unit uses Console {
+    [UInt8; ~] => section!
+    section! -> qpack.beginSection
+    UIntSize(0) => start!
+    start! < (lines -> len) -> while {
+        find(lines, '=', start!) => middle
+        find(lines, '|', middle) => end
+        section! -> qpack.appendField(lines -> slice(start!, middle - start!), lines -> slice(middle + 1, end - middle - 1)) -> when {
+            Ok { }
+            Err(_) { "a wrong field in $lines" -> println }
+        }
+        end + 1 => start!
+    }
+    output -> frame.appendHeaders(section!)
+}
+
+appendWord output: mut [UInt8; ~], word: Text -> Unit uses Console {
+    word -> slice(1, (word -> len) - 1) => rest
+    (word -> byte(0)) -> when {
+        == 'H' { appendSection(output, rest) }
+        == 'D' {
+            numberOf(rest) => length
+            output -> frame.appendDataHeader(UInt64(length))
+            appendPart(output, pattern(length), 0, length)
+        }
+        == 'U' {
+            numberOf(rest) => length
+            # The length of a DATA frame has the same form.
+            [UInt8; ~] => header!
+            header! -> frame.appendDataHeader(UInt64(length))
+            output -> push(33)
+            appendPart(output, header!, 1, header! -> len)
+            appendPart(output, pattern(length), 0, length)
+        }
+        # This many empty frames of an unknown type, or DATA frames without content.
+        == 'N' { appendEmpty(output, 33, numberOf(rest)) }
+        == 'E' { appendEmpty(output, 0, numberOf(rest)) }
+        else { appendHex(output, rest) }
+    }
+}
+
+appendEmpty output: mut [UInt8; ~], kind: UInt8, count: Int -> Unit {
+    0 => index!
+    index! < count -> while {
+        output -> push(kind)
+        output -> push(0)
+        index! + 1 => index!
+    }
+}
+
+methodOf text: Text -> Text => text -> slice(0, find(text, ' ', 0))
+
+octetsOf text: Text -> [UInt8; ~] uses Console {
+    [UInt8; ~] => output!
+    find(text, ' ', 0) + 1 => start!
+    start! < (text -> len) -> while {
+        find(text, ' ', start!) => end
+        appendWord(output!, text -> slice(start!, end - start!))
+        end + 1 => start!
+    }
+    output!
+}
+
+# ---- Reading
+
+# The transport gives `first` octets and then `size` at a time, and the program reads
+# at most `take` octets of content at once. `carried` elements without any effect came on
+# other streams before.
+struct Feed {
+    first: Int
+    size: Int
+    take: Int
+    carried: Int
+}
+
+whole: -> Feed => Feed {
+    first: 1_000_000
+    size: 1
+    take: 1_000_000
+    carried: 0
+}
+
+enum Outcome {
+    Ended
+    Reset
+    Closed
+    TooLarge
+}
+
+struct Reading {
+    outcome: Outcome
+    # What was read, in words. It does not tell in how many pieces content came.
+    log: [UInt8; ~]
+    hasHead: Bool
+    # Content that came before the end of a malformed message depends on the pieces.
+    isMalformed: Bool
+    content: Int
+    checksum: Long
+    # Whether the receiver has kept what its interface promises.
+    isSound: Bool
+}
+
+reading: -> Reading {
+    [UInt8; ~] => log
+    Reading {
+        outcome: Outcome.Ended
+        log: log
+        hasHead: false
+        isMalformed: false
+        content: 0
+        checksum: 1
+        isSound: true
+    }
+}
+
+appendFields output: mut [UInt8; ~], fields: ref message.Fields -> Unit {
+    0 => index!
+    index! < (fields -> count) -> while {
+        output -> push(' ')
+        appendText(output, fields -> name(index!))
+        output -> push('=')
+        fields -> valueBytes(index!) => value
+        appendPart(output, value, 0, value -> len)
+        index! + 1 => index!
+    }
+}
+
+impl Reading {
+    say: mut self, text: Text -> Unit {
+        appendText(self.log, text)
+    }
+
+    sayLength: mut self, length: Option<UInt64> -> Unit {
+        length -> when {
+            Some(value) { self -> say(" length=$value") }
+            None { self -> say(" any length") }
+        }
+    }
+
+    failed: mut self, failure: frame.Failure -> Unit {
+        failure.connection -> if { Outcome.Closed } else { Outcome.Reset } => self.outcome
+        failure.connection -> if { "connection" } else { "stream" } => scope
+        self -> say(" error $(failure.code) of the $scope")
+    }
+
+    # Takes what the receiver has got. False after a failure.
+    process: mut self, receiver: mut exchange.Receiver, method: Text, take: Int -> Bool {
+        true => hasMore!
+        hasMore! and not self.hasHead -> while {
+            receiver -> head => step
+            step -> when {
+                More { false => hasMore! }
+                Head(section) {
+                    (receiver -> skipped) == 0 -> unless { false => self.isSound }
+                    self -> head(receiver, method, section) => isValid
+                    isValid -> unless { false -> return }
+                }
+                TooLarge {
+                    self -> tooLarge
+                    false -> return
+                }
+                Failed(failure) {
+                    self -> failed(failure)
+                    false -> return
+                }
+            }
+        }
+        hasMore! -> while {
+            self -> takeContent(receiver, take) -> when {
+                Ok(count) { count == take => hasMore! }
+                Err(failure) {
+                    failure.code == frame.messageError() => self.isMalformed
+                    self -> failed(failure)
+                    false -> return
+                }
+            }
+        }
+        true
+    }
+
+    tooLarge: mut self -> Unit {
+        Outcome.TooLarge => self.outcome
+        self -> say(" too large")
+    }
+
+    # What a server does with a request and a client with a response.
+    head: mut self, receiver: mut exchange.Receiver, method: Text, section: move qpack.Section -> Bool {
+        method == "-" -> if { self -> request(receiver, section) } else { self -> reply(receiver, method, section) } => result
+        result -> when {
+            Ok { true }
+            Err(failure) {
+                self -> failed(failure)
+                false
+            }
+        }
+    }
+
+    request: mut self, receiver: mut exchange.Receiver, section: move qpack.Section -> Result<Unit, frame.Failure> {
+        message.request(section)? => request
+        true => self.hasHead
+        (request -> methodText) == "CONNECT" -> if { receiver -> beginTunnel }
+        receiver -> beginContent(request.contentLength)
+        self -> say(" $(request -> methodText)")
+        self -> sayLength(request.contentLength)
+        appendFields(self.log, request.fields)
+        Result<Unit, frame.Failure>.Ok
+    }
+
+    reply: mut self, receiver: mut exchange.Receiver, method: Text, section: move qpack.Section -> Result<Unit, frame.Failure> {
+        message.reply(section, method == "HEAD", method == "CONNECT")? => reply
+        reply.info.status >= 200 => self.hasHead
+        self.hasHead -> if { receiver -> beginContent(reply.info.bodyLength) } else { receiver -> expectAnotherHead }
+        reply.info.tunnel -> if { receiver -> beginTunnel }
+        self -> say(" $(reply.info.status)")
+        self -> sayLength(reply.info.bodyLength)
+        appendFields(self.log, reply.fields)
+        Result<Unit, frame.Failure>.Ok
+    }
+
+    takeContent: mut self, receiver: mut exchange.Receiver, take: Int -> Result<Int, frame.Failure> {
+        [UInt8; ~] => output!
+        receiver -> content(output!, take) => result
+        output! -> len => length
+        result -> when {
+            Ok(count) { count == length and count <= take and (count == take or (receiver.input -> len) == 0) }
+            Err(_) { true }
+        } => isSound
+        isSound -> unless { false => self.isSound }
+        self.content + length => self.content
+        0 => index!
+        index! < length -> while {
+            (self.checksum * 31 + Long(output![index!])) % 1_000_003 => self.checksum
+            index! + 1 => index!
+        }
+        result
+    }
+
+    finish: mut self, receiver: mut exchange.Receiver -> Unit {
+        receiver -> finish -> when {
+            Ok { self -> say(" end") }
+            Err(failure) {
+                self -> failed(failure)
+                receiver -> missing => missing
+                missing > 0 -> if { self -> say(" missing=$missing") }
+            }
+        }
+    }
+
+    # Tells what is known at the end.
+    summary: mut self, receiver: mut exchange.Receiver -> Unit {
+        self.isMalformed -> unless {
+            self.hasHead -> if { self -> say(" content=$(self.content):$(self.checksum)") }
+            receiver -> skipped => skipped
+            skipped > 0 -> if { self -> say(" skipped=$skipped") }
+        }
+        receiver -> takeTrailers -> when {
+            Some(fields) {
+                self -> say(" trailers")
+                appendFields(self.log, fields)
+            }
+            None { return }
+        }
+        receiver -> takeTrailers -> when {
+            Some(_) { false => self.isSound }
+            None { }
+        }
+    }
+}
+
+read method: Text, octets: [UInt8], end: Int, feed: Feed -> Reading {
+    method == "-" -> if { frame.Role.Server } else { frame.Role.Client } => role
+    exchange.receiver(role, limits()) => receiver!
+    receiver! -> setSkipped(feed.carried)
+    reading() => reading!
+    0 => at!
+    feed.first => room!
+    true => isOpen!
+    isOpen! and at! < end -> while {
+        at! + room! < end -> if { at! + room! } else { end } => next
+        (receiver!.input -> len) == 0 -> unless { false => reading!.isSound }
+        appendPart(receiver!.input, octets, at!, next)
+        next => at!
+        feed.size => room!
+        reading! -> process(receiver!, method, feed.take) => isOpen!
+    }
+    isOpen! -> if { reading! -> finish(receiver!) }
+    reading! -> summary(receiver!)
+    reading!
+}
+
+struct Totals {
+    ended: Int
+    reset: Int
+    closed: Int
+    tooLarge: Int
+    # Readings in other pieces, and how many of them led to something else.
+    runs: Int
+    different: Int
+    checksum: Long
+}
+
+totals: -> Totals => Totals {
+    ended: 0
+    reset: 0
+    closed: 0
+    tooLarge: 0
+    runs: 0
+    different: 0
+    checksum: 1
+}
+
+impl Totals {
+    add: mut self, reading: ref Reading -> Unit {
+        reading.outcome -> when {
+            Ended { self.ended + 1 => self.ended }
+            Reset { self.reset + 1 => self.reset }
+            Closed { self.closed + 1 => self.closed }
+            TooLarge { self.tooLarge + 1 => self.tooLarge }
+        }
+        self -> mark(reading.log)
+    }
+
+    mark: mut self, octets: [UInt8] -> Unit {
+        0 => index!
+        index! < (octets -> len) -> while {
+            (self.checksum * 31 + Long(octets[index!])) % 1_000_003 => self.checksum
+            index! + 1 => index!
+        }
+        (self.checksum * 31 + 256) % 1_000_003 => self.checksum
+    }
+
+    compare: mut self, reading: Reading, expected: ref Reading -> Unit {
+        self.runs + 1 => self.runs
+        reading.isSound and expected.isSound and isSame(reading.log, expected.log)
+            -> unless { self.different + 1 => self.different }
+    }
+
+    show: self, label: Text -> Unit uses Console {
+        "$label: ended=$(self.ended) reset=$(self.reset) closed=$(self.closed) too large=$(self.tooLarge)" -> print
+        " different=$(self.different) checksum=$(self.checksum)" -> println
+    }
+}
+
+printLog reading: ref Reading -> Unit uses Console {
+    reading.log -> file.borrowBytes => source
+    source -> slice(0, UIntSize(reading.log -> len)) -> println
+}
+
+# ---- Streams
+
+# Shows how a stream is read and compares this with all pairs of a first and a further
+# size of the pieces.
+showStream splits: mut Totals, text: Text -> Unit uses Console {
+    methodOf(text) => method
+    octetsOf(text) => octets
+    octets -> len => length
+    read(method, octets, length, whole()) => expected
+    "$text ->" -> print
+    printLog(expected)
+    0 => first!
+    first! <= length -> while {
+        1 => size!
+        size! == 1 or size! <= length -> while {
+            Feed { first: first!, size: size!, take: 1 + (first! + size!) % 9, carried: 0 } => feed
+            splits -> compare(read(method, octets, length, feed), expected)
+            size! + 1 => size!
+        }
+        first! + 1 => first!
+    }
+}
+
+streams: -> Unit uses Console {
+    totals() => splits!
+    # Responses.
+    showStream(splits!, "GET H:status=200|content-length=5| D5")
+    showStream(splits!, "GET H:status=200| D5 D0 U3 D2 Hx-end=1| U0")
+    showStream(splits!, "GET H:status=103|link=a| H:status=100| H:status=204|")
+    showStream(splits!, "GET U2 H:status=103| U1 D0")
+    showStream(splits!, "GET H:status=103| U1 U1 H:status=200| U2 D0")
+    showStream(splits!, "GET H:status=200|content-length=5| D4")
+    showStream(splits!, "GET H:status=200|content-length=5| D2 D4")
+    showStream(splits!, "GET H:status=200|content-length=5| D2 Hx-end=1|")
+    showStream(splits!, "GET H:status=200|content-length=2| D2 Hx-end=1|cookie=a|cookie=b|")
+    showStream(splits!, "GET H:status=200| D2 H:status=200| D2")
+    showStream(splits!, "GET H:status=200| D2 Hx-end=1| D2")
+    showStream(splits!, "GET H:status=200| D2 Hx-end=1| Hx-end=2|")
+    showStream(splits!, "GET H:status=101|")
+    showStream(splits!, "GET Hx=1|")
+    showStream(splits!, "GET H:status=200| D2 U1")
+    showStream(splits!, "GET H:status=200| D2 X2105aa")
+    showStream(splits!, "GET H:status=200| X000aaabb")
+    showStream(splits!, "GET X0102")
+    showStream(splits!, "GET X01020080")
+    showStream(splits!, "GET H:status=200| X05020001")
+    showStream(splits!, "GET H:status=200|content-length=x| D1")
+    showStream(splits!, "GET H:status=200|a=1|b=2|c=3|d=4|e=5|f=6|g=7| D1")
+    showStream(splits!, "GET H:status=200|a=1|b=2|c=3|d=4|e=5|f=6|g=7|h=8| D1")
+    showStream(splits!, "GET X0140c8 D200")
+    showStream(splits!, "GET X0140c9 D201")
+    showStream(splits!, "GET H:status=200| D3 X0140c9 D201")
+    showStream(splits!, "GET H:status=200| D3 Ha=1|b=2|c=3|d=4|e=5|f=6|g=7|h=8|i=9|")
+    showStream(splits!, "HEAD H:status=200|content-length=5|")
+    showStream(splits!, "HEAD H:status=200|content-length=5| D5")
+    showStream(splits!, "GET H:status=304|content-length=5|")
+    showStream(splits!, "CONNECT H:status=200|content-length=5| D2 U1 D9")
+    showStream(splits!, "CONNECT H:status=200| D2 Hx-end=1|")
+    showStream(splits!, "CONNECT H:status=200| D2 X05020001")
+    showStream(splits!, "CONNECT H:status=407| X05020001")
+    showStream(splits!, "CONNECT H:status=407|content-length=2| D2")
+    # Requests.
+    showStream(splits!, "- H:method=GET|:scheme=https|:authority=a|:path=/|")
+    showStream(splits!, "- U1 H:method=POST|:scheme=https|:authority=a|:path=/|content-length=3| D1 U0 D2 Hx-end=1|")
+    showStream(splits!, "- H:method=POST|:scheme=https|:authority=a|:path=/|content-length=3| D4")
+    showStream(splits!, "- H:method=CONNECT|:authority=a:1| D4 D1")
+    showStream(splits!, "- H:status=200|")
+    showStream(splits!, "- U1")
+    "other pieces: runs=$(splits!.runs) different=$(splits!.different)" -> println
+}
+
+# Content of 3,000 octets in pieces of 1 to 4,096.
+content: -> Unit uses Console {
+    pieces("GET H:status=200| D1 D10 U700 D100 D889 D0 D2000")
+    pieces("GET H:status=200|content-length=2999| D1 D10 U700 D100 D889 D0 D2000")
+    pieces("GET H:status=200|content-length=3000| D1 D10 U700 D100 D889 D0 D2000")
+    pieces("GET H:status=200|content-length=3001| D1 D10 U700 D100 D889 D0 D2000")
+    pieces("GET H:status=200| D1 D10 U700 D100 D889 D0 D2000 Hx-end=1|")
+    pieces("GET H:status=200|content-length=2999| D1 D10 U700 D100 D889 D0 D2000 Hx-end=1|")
+    pieces("GET H:status=200|content-length=3000| D1 D10 U700 D100 D889 D0 D2000 Hx-end=1|")
+    pieces("GET H:status=200|content-length=3001| D1 D10 U700 D100 D889 D0 D2000 Hx-end=1|")
+}
+
+pieces text: Text -> Unit uses Console {
+    methodOf(text) => method
+    octetsOf(text) => octets
+    read(method, octets, octets -> len, whole()) => expected
+    totals() => splits!
+    1 => size!
+    size! <= 4096 -> while {
+        Feed { first: size!, size: size!, take: 1 + size! * 7 % 4096, carried: 0 } => feed
+        splits! -> compare(read(method, octets, octets -> len, feed), expected)
+        size! + 1 => size!
+    }
+    "$text ->" -> print
+    printLog(expected)
+    "pieces of 1 to 4096: runs=$(splits!.runs) different=$(splits!.different)" -> println
+}
+
+# ---- Changed streams
+
+responses: -> [Text; ~] {
+    [Text; ~] => texts!
+    texts! -> push("GET H:status=200|content-length=5| D5")
+    texts! -> push("GET H:status=200|cache-control=no-cache| D7 U3 D0 D2 Hx-end=1|cookie=a|cookie=b| U0")
+    texts! -> push("GET H:status=103|link=</a>| U2 H:status=200|content-length=9|server=x| D4 D5")
+    texts! -> push("GET X010f0000d95481672bf2b1a48486322c1f D3")
+    texts! -> push("HEAD H:status=200|content-length=70| U1")
+    texts! -> push("CONNECT H:status=200| D3 U1 D3")
+    texts! -> push("GET H:status=404|content-length=2|x-frame-options=deny|a=1|b=2|c=3| D2 Hd=4|")
+    texts! -> push("GET H:status=204|date=now|")
+    texts!
+}
+
+requests: -> [Text; ~] {
+    [Text; ~] => texts!
+    texts! -> push("- H:method=GET|:scheme=https|:authority=a.example|:path=/|accept=*/*|")
+    texts! -> push("- H:method=POST|:scheme=https|:authority=a.example|:path=/x|content-length=6| D2 U1 D4 Hx-end=1|")
+    texts! -> push("- H:method=CONNECT|:authority=a.example:443| D3 D3")
+    texts!
+}
+
+damage random: mut Random, octets: [UInt8], count: Int -> [UInt8; ~] {
+    random -> below(8) => kind
+    random -> below((octets -> len) + 1) => at
+    random -> below(256) => value
+    changed(octets, kind, at, UInt8(value)) => output
+    count == 1 -> if { output -> return }
+    damage(random, output, count - 1)
+}
+
+# With another octet at `at`, with one more or without the next ones, with a part
+# twice, or without the rest.
+changed octets: [UInt8], kind: Int, at: Int, value: UInt8 -> [UInt8; ~] {
+    octets -> len => length
+    [UInt8; ~] => output!
+    appendPart(output!, octets, 0, at)
+    kind == 7 -> if { output! -> return }
+    kind == 6 -> if {
+        Int(value) < length - at -> if { at + Int(value) } else { length } => end
+        appendPart(output!, octets, at, end)
+        appendPart(output!, octets, at, length)
+        output! -> return
+    }
+    kind < 5 -> if { output! -> push(value) }
+    kind < 4 -> if { 1 } else { kind == 4 -> if { 0 } else { 1 + Int(value) % 4 } } => dropped
+    at + dropped < length
+        -> if { appendPart(output!, octets, at + dropped, length) }
+    output!
+}
+
+changes label: Text, texts: [Text], rounds: Int, seed: Long -> Unit uses Console {
+    Random { state: seed } => random!
+    # Has no influence on the result.
+    Random { state: 77 } => cuts!
+    totals() => totals!
+    0 => round!
+    round! < rounds -> while {
+        texts[random! -> below(texts -> len)] => text
+        methodOf(text) => method
+        random! -> below(3) => more
+        damage(random!, octetsOf(text), 1 + more) => octets
+        octets -> len => length
+        read(method, octets, length, whole()) => expected
+        totals! -> add(expected)
+        cuts! -> below(length + 1) => first
+        cuts! -> below(12) => size
+        cuts! -> below(12) => take
+        Feed { first: first, size: size + 1, take: take + 1, carried: 0 } => feed
+        totals! -> compare(read(method, octets, length, feed), expected)
+        round! + 1 => round!
+        round! % 20_000 == 0
+            -> if { totals! -> show("$(round!) $label") }
+    }
+}
+
+# ---- Sending
+
+struct Wire {
+    octets: [UInt8; ~]
+    isSound: Bool
+}
+
+impl Wire {
+    # The transport takes at most `count` octets.
+    take: mut self, sender: mut exchange.Sender, count: Int -> Unit {
+        sender -> pending => pending
+        count < pending -> if { count } else { pending } => taken
+        appendPart(self.octets, sender.output, sender.outputAt, sender.outputAt + taken)
+        sender -> taken(taken)
+        (sender -> pending) == pending - taken -> unless { false => self.isSound }
+        (sender -> pending) == 0 and (sender.output -> len) > 0
+            -> if { false => self.isSound }
+    }
+
+    takeAll: mut self, sender: mut exchange.Sender, random: mut Random -> Unit {
+        (sender -> pending) > 0 -> while { self -> take(sender, 1 + (random -> below(2000))) }
+    }
+
+    # Sends one DATA frame as the server does: the transport takes the content itself
+    # as soon as nothing is pending.
+    part: mut self, sender: mut exchange.Sender, random: mut Random, content: [UInt8] -> Unit {
+        content -> len => length
+        sender -> beginPart(length)
+        self -> take(sender, random -> below(length + 2))
+        (sender -> pending) == 0 -> if { random -> below(length + 1) } else { 0 } => count
+        appendPart(self.octets, content, 0, count)
+        sender -> keep(content, count, length)
+    }
+}
+
+wire: -> Wire {
+    [UInt8; ~] => octets
+    Wire { octets: octets, isSound: true }
+}
+
+declared length: Int -> Option<UInt64> {
+    length >= 0 -> unless { Option<UInt64>.None -> return }
+    Option<UInt64>.Some(UInt64(length))
+}
+
+yes value: Bool -> Text => value -> if { "yes" } else { "no" }
+
+# Tells for every length in `parts` whether it is permitted and then complete.
+send length: Int, parts: Text -> Unit uses Console {
+    exchange.sender() => sender!
+    Random { state: 5 } => random!
+    wire() => wire!
+    "length $length:" -> print
+    " $(yes(sender! -> permits(1)))" -> print
+    sender! -> head(pattern(3), declared(length))
+    " head $(yes(sender! -> isComplete))" -> print
+    UIntSize(0) => start!
+    start! < (parts -> len) -> while {
+        find(parts, ' ', start!) => end
+        numberOf(parts -> slice(start!, end - start!)) => count
+        sender! -> permits(count) => isPermitted
+        isPermitted -> if { wire! -> part(sender!, random!, pattern(count)) }
+        " $count $(yes(isPermitted)) $(yes(sender! -> isComplete))" -> print
+        end + 1 => start!
+    }
+    wire! -> takeAll(sender!, random!)
+    " octets " -> print
+    0 => index!
+    index! < (wire!.octets -> len) -> while {
+        Int(wire!.octets[index!]) => octet
+        "0123456789abcdef" -> slice(UIntSize(octet / 16), 1) -> print
+        "0123456789abcdef" -> slice(UIntSize(octet % 16), 1) -> print
+        index! + 1 => index!
+    }
+    wire!.isSound -> if { "" -> println } else { " not sound" -> println }
+}
+
+sending: -> Unit uses Console {
+    send(-1, "1 0 70 3")
+    send(0, "0 1")
+    send(5, "5 1 0")
+    send(5, "2 3 1")
+    send(5, "2 4 2")
+    send(5, "6")
+    send(100, "99 1")
+}
+
+randomMessages: -> Unit uses Console {
+    Random { state: 9110 } => random!
+    # Has no influence on the result.
+    Random { state: 77 } => cuts!
+    totals() => totals!
+    0 => refused!
+    0 => round!
+    round! < 20_000 -> while {
+        random! -> below(100) => sectionLength
+        (random! -> below(4000)) - 1000 => length
+        exchange.sender() => sender!
+        wire() => wire!
+        # An interim head first.
+        length % 5 == 0 -> if {
+            sender! -> head(pattern(9), declared(0))
+            sender! -> permits(1) -> if { false => wire!.isSound }
+        }
+        sender! -> head(pattern(sectionLength), declared(length))
+        random! -> below(6) => count
+        0 => index!
+        index! < count -> while {
+            random! -> below(1500) => size
+            sender! -> permits(size)
+                -> if { wire! -> part(sender!, cuts!, pattern(size)) } else { refused! + 1 => refused! }
+            index! + 1 => index!
+        }
+        wire! -> takeAll(sender!, cuts!)
+        wire!.isSound -> unless { totals!.different + 1 => totals!.different }
+        sender! -> isComplete -> if { totals!.ended + 1 => totals!.ended }
+        totals! -> mark(wire!.octets)
+        round! + 1 => round!
+    }
+    "random messages: complete=$(totals!.ended) refused=$(refused!) not sound=$(totals!.different) checksum=$(totals!.checksum)" -> println
+}
+
+# The limit for elements without any effect must not depend on the pieces.
+crowd carried: Int, text: Text -> Unit uses Console {
+    methodOf(text) => method
+    octetsOf(text) => octets
+    Feed { first: 1_000_000, size: 1, take: 1_000, carried: carried } => together
+    read(method, octets, octets -> len, together) => expected
+    "$carried before $text ->" -> print
+    printLog(expected)
+    totals() => splits!
+    [1, 2, 3, 100, 4095, 4096, 4097, 8192] => sizes
+    0 => index!
+    index! < 8 -> while {
+        sizes[index!] => size
+        Feed { first: size, size: size, take: 1 + size * 7 % 4096, carried: carried } => feed
+        splits! -> compare(read(method, octets, octets -> len, feed), expected)
+        index! + 1 => index!
+    }
+    "other pieces: runs=$(splits!.runs) different=$(splits!.different)" -> println
+}
+
+main {
+    streams()
+    content()
+    changes("changed responses", responses(), 100_000, 9114)
+    changes("changed requests", requests(), 20_000, 9204)
+    sending()
+    randomMessages()
+    crowd(0, "GET N4096 H:status=200| D1 N4096 D1 E4096 D1 N2048 E2048 Hx-end=1|")
+    crowd(0, "GET N4097 H:status=200| D1")
+    crowd(0, "GET N4096 H:status=103| N4096 H:status=200| E4096 N1 D1")
+    crowd(0, "GET H:status=200| D1 E4097 D1")
+    crowd(0, "GET H:status=200| Hx-end=1| N4096")
+    crowd(0, "GET H:status=200| Hx-end=1| N4097")
+    crowd(4000, "GET N96 H:status=200| D1")
+    crowd(4000, "GET N97 H:status=200| D1")
+    crowd(4000, "GET H:status=200| N4096 D1")
+    crowd(0, "- N4096 H:method=GET|:scheme=https|:authority=a|:path=/|")
+    crowd(0, "- N4097 H:method=GET|:scheme=https|:authority=a|:path=/|")
+    crowd(4096, "- H:method=GET|:scheme=https|:authority=a|:path=/| N4096")
+    crowd(4096, "- N1 H:method=GET|:scheme=https|:authority=a|:path=/|")
+}

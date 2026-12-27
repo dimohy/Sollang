@@ -1,0 +1,640 @@
+namespace std.net.http.http3.qpack
+
+import std.net.http.error as errors
+import std.net.http as http
+import std.net.http.http3.frame as frame
+import std.net.http.http3.huffman as huffman
+import std.net.http.http3.qpack as model
+import sys.file as file
+
+# QPACK field sections without a dynamic table (RFC 9204). This side offers no
+# table capacity, so a valid section consists of static table references and
+# literals, and it is decoded without waiting for other streams.
+
+# None of the limits may be negative.
+public struct Limits {
+    # Octets of an encoded section.
+    public maxEncodedBytes: Int
+    # Size of a decoded section: the octets of all names and values and 32 for
+    # every field line (RFC 9114 section 4.2.2).
+    public maxSectionBytes: Int
+    public maxFieldCount: Int
+}
+
+public enum Error {
+    # The section exceeds a limit. Nothing beyond the limit was stored. It can be
+    # answered with status 431; the connection is not affected.
+    TooLarge
+    # The section violates RFC 9204.
+    Invalid(frame.Failure)
+}
+
+# A decoded name or value: octets[start .. end) of its section.
+public struct Span {
+    public start: Int
+    public end: Int
+}
+
+# Field lines in the order in which they arrived. Their names and values can be
+# any octets. The N bit of a literal, which only binds an intermediary that sends
+# the field on (RFC 9204 section 4.5.4), is not kept.
+public struct Section {
+    # All names and values, each with a zero octet behind it. The zero keeps a
+    # text view of one from ending inside a character. Only to be read.
+    public octets: [UInt8; ~]
+    # Where each name and value starts, and where the next one would.
+    starts: [Int; ~]
+}
+
+struct Entry {
+    name: Text
+    value: Text
+}
+
+entry name: Text, value: Text -> Entry => Entry {
+    name: name
+    value: value
+}
+
+# The static table of RFC 9204 Appendix A for an index below 99.
+staticEntry index: Int -> Entry => index -> when {
+    == 0 { entry(":authority", "") }
+    == 1 { entry(":path", "/") }
+    == 2 { entry("age", "0") }
+    == 3 { entry("content-disposition", "") }
+    == 4 { entry("content-length", "0") }
+    == 5 { entry("cookie", "") }
+    == 6 { entry("date", "") }
+    == 7 { entry("etag", "") }
+    == 8 { entry("if-modified-since", "") }
+    == 9 { entry("if-none-match", "") }
+    == 10 { entry("last-modified", "") }
+    == 11 { entry("link", "") }
+    == 12 { entry("location", "") }
+    == 13 { entry("referer", "") }
+    == 14 { entry("set-cookie", "") }
+    == 15 { entry(":method", "CONNECT") }
+    == 16 { entry(":method", "DELETE") }
+    == 17 { entry(":method", "GET") }
+    == 18 { entry(":method", "HEAD") }
+    == 19 { entry(":method", "OPTIONS") }
+    == 20 { entry(":method", "POST") }
+    == 21 { entry(":method", "PUT") }
+    == 22 { entry(":scheme", "http") }
+    == 23 { entry(":scheme", "https") }
+    == 24 { entry(":status", "103") }
+    == 25 { entry(":status", "200") }
+    == 26 { entry(":status", "304") }
+    == 27 { entry(":status", "404") }
+    == 28 { entry(":status", "503") }
+    == 29 { entry("accept", "*/*") }
+    == 30 { entry("accept", "application/dns-message") }
+    == 31 { entry("accept-encoding", "gzip, deflate, br") }
+    == 32 { entry("accept-ranges", "bytes") }
+    == 33 { entry("access-control-allow-headers", "cache-control") }
+    == 34 { entry("access-control-allow-headers", "content-type") }
+    == 35 { entry("access-control-allow-origin", "*") }
+    == 36 { entry("cache-control", "max-age=0") }
+    == 37 { entry("cache-control", "max-age=2592000") }
+    == 38 { entry("cache-control", "max-age=604800") }
+    == 39 { entry("cache-control", "no-cache") }
+    == 40 { entry("cache-control", "no-store") }
+    == 41 { entry("cache-control", "public, max-age=31536000") }
+    == 42 { entry("content-encoding", "br") }
+    == 43 { entry("content-encoding", "gzip") }
+    == 44 { entry("content-type", "application/dns-message") }
+    == 45 { entry("content-type", "application/javascript") }
+    == 46 { entry("content-type", "application/json") }
+    == 47 { entry("content-type", "application/x-www-form-urlencoded") }
+    == 48 { entry("content-type", "image/gif") }
+    == 49 { entry("content-type", "image/jpeg") }
+    == 50 { entry("content-type", "image/png") }
+    == 51 { entry("content-type", "text/css") }
+    == 52 { entry("content-type", "text/html; charset=utf-8") }
+    == 53 { entry("content-type", "text/plain") }
+    == 54 { entry("content-type", "text/plain;charset=utf-8") }
+    == 55 { entry("range", "bytes=0-") }
+    == 56 { entry("strict-transport-security", "max-age=31536000") }
+    == 57 { entry("strict-transport-security", "max-age=31536000; includesubdomains") }
+    == 58 { entry("strict-transport-security", "max-age=31536000; includesubdomains; preload") }
+    == 59 { entry("vary", "accept-encoding") }
+    == 60 { entry("vary", "origin") }
+    == 61 { entry("x-content-type-options", "nosniff") }
+    == 62 { entry("x-xss-protection", "1; mode=block") }
+    == 63 { entry(":status", "100") }
+    == 64 { entry(":status", "204") }
+    == 65 { entry(":status", "206") }
+    == 66 { entry(":status", "302") }
+    == 67 { entry(":status", "400") }
+    == 68 { entry(":status", "403") }
+    == 69 { entry(":status", "421") }
+    == 70 { entry(":status", "425") }
+    == 71 { entry(":status", "500") }
+    == 72 { entry("accept-language", "") }
+    == 73 { entry("access-control-allow-credentials", "FALSE") }
+    == 74 { entry("access-control-allow-credentials", "TRUE") }
+    == 75 { entry("access-control-allow-headers", "*") }
+    == 76 { entry("access-control-allow-methods", "get") }
+    == 77 { entry("access-control-allow-methods", "get, post, options") }
+    == 78 { entry("access-control-allow-methods", "options") }
+    == 79 { entry("access-control-expose-headers", "content-length") }
+    == 80 { entry("access-control-request-headers", "content-type") }
+    == 81 { entry("access-control-request-method", "get") }
+    == 82 { entry("access-control-request-method", "post") }
+    == 83 { entry("alt-svc", "clear") }
+    == 84 { entry("authorization", "") }
+    == 85 { entry("content-security-policy", "script-src 'none'; object-src 'none'; base-uri 'none'") }
+    == 86 { entry("early-data", "1") }
+    == 87 { entry("expect-ct", "") }
+    == 88 { entry("forwarded", "") }
+    == 89 { entry("if-range", "") }
+    == 90 { entry("origin", "") }
+    == 91 { entry("purpose", "prefetch") }
+    == 92 { entry("server", "") }
+    == 93 { entry("timing-allow-origin", "*") }
+    == 94 { entry("upgrade-insecure-requests", "1") }
+    == 95 { entry("user-agent", "") }
+    == 96 { entry("x-forwarded-for", "") }
+    == 97 { entry("x-frame-options", "deny") }
+    else { entry("x-frame-options", "sameorigin") }
+}
+
+# The indexes of the static table by the length of their names.
+indexesByLength: -> [UInt8] => [
+2, 6, 7, 11, 59, 60, 1, 55, 5, 29, 30, 90, 92, 13, 15, 16, 17, 18, 19, 20,
+21, 22, 23, 24, 25, 26, 27, 28, 63, 64, 65, 66, 67, 68, 69, 70, 71, 83, 91, 12,
+89, 87, 88, 0, 14, 86, 95, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 9, 10,
+32, 36, 37, 38, 39, 40, 41, 84, 4, 31, 72, 96, 97, 98, 42, 43, 62, 8, 3, 93,
+61, 85, 56, 57, 58, 94, 35, 33, 34, 75, 76, 77, 78, 79, 81, 82, 80, 73, 74
+]
+
+# Where the names of each length from 0 to 32 start in `indexesByLength`, and the
+# end of the last ones.
+lengthStarts: -> [UInt8] => [
+0, 0, 0, 0, 1, 6, 8, 13, 39, 41, 43, 47, 47, 58, 68, 69, 74, 77, 78, 78,
+80, 80, 80, 81, 82, 82, 86, 86, 87, 93, 96, 97, 97, 99
+]
+
+impl UInt8 {
+    # Whether an octet may be part of a field name: a token character of RFC 9110
+    # section 5.6.2 that is not an upper-case letter (RFC 9114 section 4.2).
+    public isNameOctet: self -> Bool {
+        (self >= 'a' and self <= 'z')
+            or self == '-'
+            or (self >= '0' and self <= '9')
+            or self == '_'
+            or self == '.'
+            or self == '!'
+            or (self >= '#' and self <= '\'')
+            or self == '*'
+            or self == '+'
+            or self == '^'
+            or self == '`'
+            or self == '|'
+            or self == '~'
+    }
+
+    # Whether an octet may be part of a field value (RFC 9110 section 5.5).
+    public isValueOctet: self -> Bool => (self >= ' ' and self != 127) or self == '\t'
+}
+
+appendText output: mut [UInt8; ~], text: Text -> Unit {
+    UIntSize(0) => index!
+    index! < (text -> len) -> while {
+        output -> push(text -> byte(index!))
+        index! + 1 => index!
+    }
+}
+
+appendOctets output: mut [UInt8; ~], octets: [UInt8], start: Int, end: Int -> Unit {
+    start => index!
+    index! < end -> while {
+        output -> push(octets[index!])
+        index! + 1 => index!
+    }
+}
+
+closeString octets: mut [UInt8; ~], starts: mut [Int; ~] -> Unit {
+    octets -> push(0)
+    starts -> push(octets -> len)
+}
+
+# Position of the first octet of octets[start .. end) that is not part of
+# well-formed UTF-8 (RFC 3629 section 4), or `end`.
+invalidTextAt octets: [UInt8], start: Int, end: Int -> Int {
+    start => index!
+    index! < end -> while {
+        octets[index!] => first
+        first < 128 -> if { index! + 1 => index! } else {
+            first >= 194 and first <= 244 -> unless { index! -> return }
+            first < 224 -> if { 1 } else { first < 240 -> if { 2 } else { 3 } } => rest
+            end - index! > rest -> unless { index! -> return }
+            octets[index! + 1] => second
+            first == 224 -> if { UInt8(160) } else { first == 240 -> if { UInt8(144) } else { UInt8(128) } } => low
+            first == 237 -> if { UInt8(159) } else { first == 244 -> if { UInt8(143) } else { UInt8(191) } } => high
+            second >= low and second <= high -> unless { index! -> return }
+            2 => next!
+            next! <= rest -> while {
+                octets[index! + next!] => continuation
+                continuation >= 128 and continuation <= 191 -> unless { index! -> return }
+                next! + 1 => next!
+            }
+            index! + rest + 1 => index!
+        }
+    }
+    end
+}
+
+# The uncompressed representation is shared with HPACK. Check all boundaries
+# before accepting a section built by another decoder. An embedded zero is data
+# here; validation of names and values belongs to the HTTP message layer.
+public decoded octets: move [UInt8; ~], starts: move [Int; ~] -> Option<Section> {
+    starts -> len => count
+    count > 0 and count % 2 == 1 and starts[0] == 0 and starts[count - 1] == (octets -> len)
+        -> unless { Option<Section>.None -> return }
+    1 => index!
+    index! < count -> while {
+        starts[index!] > starts[index! - 1] and starts[index!] <= (octets -> len)
+            and octets[starts[index!] - 1] == 0 -> unless { Option<Section>.None -> return }
+        index! + 1 => index!
+    }
+    Option<Section>.Some(Section { octets: octets, starts: starts })
+}
+
+public empty: -> Section {
+    [UInt8; ~] => octets
+    [Int; ~] => starts!
+    starts! -> push(0)
+    Section { octets: octets, starts: starts! }
+}
+
+impl Section {
+    # The uncompressed size advertised by both HTTP/2 and HTTP/3, including
+    # 32 bytes per field line instead of the two terminators in storage.
+    public size: self -> UInt64 => UInt64(self.octets -> len) + UInt64(self -> fieldCount) * 30
+
+    # No bytes are appended if either check fails. Pseudo-fields are checked
+    # for order, duplication and context by the message layer.
+    public field: mut self, name: Text, value: Text -> Result<Unit, http.Error> {
+        checkName(name)?
+        checkValue(value)?
+        appendText(self.octets, name)
+        closeString(self.octets, self.starts)
+        appendText(self.octets, value)
+        closeString(self.octets, self.starts)
+        Result<Unit, http.Error>.Ok
+    }
+
+    public fieldCount: self -> Int => (self.starts -> len) / 2
+    public name: self, index: Int -> Span => self -> string(index * 2)
+    public value: self, index: Int -> Span => self -> string(index * 2 + 1)
+
+    string: self, index: Int -> Span => Span {
+        start: self.starts[index]
+        end: self.starts[index + 1] - 1
+    }
+
+    # Whether the value of a field line must not get into a compression table, because
+    # an attacker who adds fields of his own could then guess it (RFC 9204 section
+    # 7.1.3 and RFC 7541 section 7.1.3). `appendField` marks these fields itself.
+    public isSensitive: self, index: Int -> Bool => self -> textOf(self -> name(index)) -> when {
+        Ok(name) { isSensitiveName(name) }
+        Err(_) { false }
+    }
+
+    # Whether `span` holds exactly the octets of `text`.
+    public holds: self, span: Span, text: Text -> Bool {
+        UIntSize(span.end - span.start) == (text -> len)
+            -> unless { false -> return }
+        UIntSize(0) => index!
+        index! < (text -> len) -> while {
+            self.octets[span.start + Int(index!)] == (text -> byte(index!))
+                -> unless { false -> return }
+            index! + 1 => index!
+        }
+        true
+    }
+
+    public octetsOf: self, span: Span -> [UInt8; ~] {
+        [UInt8; ~] => output!
+        output! -> reserve(span.end - span.start)
+        appendOctets(output!, self.octets, span.start, span.end)
+        output!
+    }
+
+    # The octets of `span` as text, or the position in it of the first octet that
+    # is not part of UTF-8.
+    public textOf: self, span: Span -> Result<Text, Int> {
+        invalidTextAt(self.octets, span.start, span.end) => invalid
+        invalid == span.end -> unless { Result<Text, Int>.Err(invalid - span.start) -> return }
+        self.octets -> file.borrowBytes => source
+        Result<Text, Int>.Ok(source -> slice(UIntSize(span.start), UIntSize(span.end - span.start)))
+    }
+
+    # The section with one cookie field in the place of the first of several. It
+    # holds all their values in order with "; " between them, as RFC 9114 section
+    # 4.2.1 asks for before a program sees them.
+    public joinCookies: move self -> Section {
+        0 => cookies!
+        0 => index!
+        index! < (self -> fieldCount) -> while {
+            self -> holds(self -> name(index!), "cookie")
+                -> if { cookies! + 1 => cookies! }
+            index! + 1 => index!
+        }
+        cookies! > 1 -> unless { self -> return }
+        [UInt8; ~] => octets!
+        octets! -> reserve(self.octets -> len)
+        [Int; ~] => starts!
+        starts! -> push(0)
+        false => isJoined!
+        0 => field!
+        field! < (self -> fieldCount) -> while {
+            self -> name(field!) => name
+            self -> holds(name, "cookie") => isCookie
+            isCookie and isJoined! -> unless {
+                appendOctets(octets!, self.octets, name.start, name.end)
+                closeString(octets!, starts!)
+                isCookie -> if {
+                    appendCookies(octets!, self, field!)
+                    true => isJoined!
+                } else {
+                    self -> value(field!) => value
+                    appendOctets(octets!, self.octets, value.start, value.end)
+                }
+                closeString(octets!, starts!)
+            }
+            field! + 1 => field!
+        }
+        Section { octets: octets!, starts: starts! }
+    }
+}
+
+# The values of all cookie fields from the field `first` on.
+appendCookies output: mut [UInt8; ~], section: ref Section, first: Int -> Unit {
+    first => index!
+    index! < (section -> fieldCount) -> while {
+        section -> holds(section -> name(index!), "cookie")
+            -> if {
+                index! > first -> if { appendText(output, "; ") }
+                section -> value(index!) => value
+                appendOctets(output, section.octets, value.start, value.end)
+            }
+        index! + 1 => index!
+    }
+}
+
+invalidSection: -> Error => model.Error.Invalid(frame.Failure { code: frame.qpackDecompressionFailed(), connection: true })
+
+struct Decoder {
+    position: Int
+    # What `Limits.maxSectionBytes` leaves for the rest of the section.
+    room: Int
+    octets: [UInt8; ~]
+    starts: [Int; ~]
+}
+
+# Decodes the section in bytes[start .. end), the payload of a HEADERS frame.
+public decode bytes: [UInt8], start: Int, end: Int, limits: Limits -> Result<Section, Error> {
+    end - start <= limits.maxEncodedBytes -> unless { Result<Section, Error>.Err(model.Error.TooLarge) -> return }
+    [UInt8; ~] => octets!
+    octets! -> reserve(end - start)
+    [Int; ~] => starts!
+    starts! -> reserve(32)
+    starts! -> push(0)
+    Decoder { position: start, room: limits.maxSectionBytes, octets: octets!, starts: starts! } => decoder!
+    decoder! -> prefix(bytes, end)?
+    0 => count!
+    decoder!.position < end -> while {
+        count! < limits.maxFieldCount -> unless { Result<Section, Error>.Err(model.Error.TooLarge) -> return }
+        decoder! -> fieldLine(bytes, end)?
+        count! + 1 => count!
+    }
+    decoder! -> finish => section
+    Result<Section, Error>.Ok(section)
+}
+
+impl Decoder {
+    # RFC 9204 section 4.5.1. Only a Required Insert Count of 0 is possible without
+    # a dynamic table. Any base is then valid except a negative one.
+    prefix: mut self, bytes: [UInt8], end: Int -> Result<Unit, Error> {
+        self -> integer(bytes, end, 255)? => insertCount
+        insertCount == 0 and self.position < end -> unless { Result<Unit, Error>.Err(invalidSection()) -> return }
+        bytes[self.position] < 128 -> unless { Result<Unit, Error>.Err(invalidSection()) -> return }
+        self -> integer(bytes, end, 127)? => base
+        Result<Unit, Error>.Ok
+    }
+
+    # One field line of RFC 9204 sections 4.5.2 to 4.5.6. All forms that refer to
+    # the dynamic table are errors.
+    fieldLine: mut self, bytes: [UInt8], end: Int -> Result<Unit, Error> {
+        self.room >= 32 -> unless { Result<Unit, Error>.Err(model.Error.TooLarge) -> return }
+        self.room - 32 => self.room
+        bytes[self.position] => first
+        first >= 192 -> if {
+            self -> staticIndex(bytes, end, 63)? => index
+            staticEntry(index) => field
+            self -> addText(field.name)?
+            self -> addText(field.value) -> return
+        }
+        first / 16 == 5 or first / 16 == 7 -> if {
+            self -> staticIndex(bytes, end, 15)? => index
+            staticEntry(index) => field
+            self -> addText(field.name)?
+            self -> addLiteral(bytes, end, 127) -> return
+        }
+        first >= 32 and first < 64 -> if {
+            self -> addLiteral(bytes, end, 7)?
+            self -> addLiteral(bytes, end, 127) -> return
+        }
+        Result<Unit, Error>.Err(invalidSection())
+    }
+
+    # An integer of RFC 7541 section 5.1 whose prefix is the low bits of the next
+    # octet; `mask` is the largest value of the prefix. RFC 9204 section 4.1.1 asks
+    # for values of up to 62 bits. A larger value or more octets than such a value
+    # needs only affect the stream (section 7.4).
+    integer: mut self, bytes: [UInt8], end: Int, mask: UInt64 -> Result<UInt64, Error> {
+        self.position < end -> unless { Result<UInt64, Error>.Err(invalidSection()) -> return }
+        UInt64(bytes[self.position]) % (mask + 1) => value!
+        self.position + 1 => self.position
+        value! < mask -> if { Result<UInt64, Error>.Ok(value!) -> return }
+        UInt64(1) => weight!
+        UInt64(128) => octet!
+        octet! >= 128 and weight! <= 72_057_594_037_927_936
+            -> while {
+                self.position < end -> unless { Result<UInt64, Error>.Err(invalidSection()) -> return }
+                UInt64(bytes[self.position]) => octet!
+                self.position + 1 => self.position
+                value! + (octet! % 128) * weight! => value!
+                weight! * 128 => weight!
+            }
+        octet! < 128 and value! <= 4_611_686_018_427_387_903
+            -> unless {
+                model.Error.Invalid(frame.Failure { code: frame.qpackDecompressionFailed(), connection: false }) => error
+                Result<UInt64, Error>.Err(error) -> return
+            }
+        Result<UInt64, Error>.Ok(value!)
+    }
+
+    staticIndex: mut self, bytes: [UInt8], end: Int, mask: UInt64 -> Result<Int, Error> {
+        self -> integer(bytes, end, mask)? => index
+        index < 99 -> unless { Result<Int, Error>.Err(invalidSection()) -> return }
+        Result<Int, Error>.Ok(Int(index))
+    }
+
+    addText: mut self, text: Text -> Result<Unit, Error> {
+        Int(text -> len) <= self.room -> unless { Result<Unit, Error>.Err(model.Error.TooLarge) -> return }
+        self.room - Int(text -> len) => self.room
+        appendText(self.octets, text)
+        closeString(self.octets, self.starts)
+        Result<Unit, Error>.Ok
+    }
+
+    # A string literal (RFC 9204 section 4.1.2). The bit above the length prefix
+    # tells whether its octets are Huffman-coded.
+    addLiteral: mut self, bytes: [UInt8], end: Int, mask: UInt64 -> Result<Unit, Error> {
+        self.position < end -> unless { Result<Unit, Error>.Err(invalidSection()) -> return }
+        UInt64(bytes[self.position]) / (mask + 1) % 2 == 1 => isCoded
+        self -> integer(bytes, end, mask)? => length
+        length <= UInt64(end - self.position) -> unless { Result<Unit, Error>.Err(invalidSection()) -> return }
+        self.position => start
+        start + Int(length) => self.position
+        isCoded -> if {
+            huffman.decode(bytes, start, self.position, self.octets, self.room) -> when {
+                Ok(count) { count }
+                Err(failure) => failure -> when {
+                    Invalid { Result<Unit, Error>.Err(invalidSection()) -> return }
+                    TooLong { Result<Unit, Error>.Err(model.Error.TooLarge) -> return }
+                }
+            }
+        } else {
+            Int(length) <= self.room -> unless { Result<Unit, Error>.Err(model.Error.TooLarge) -> return }
+            appendOctets(self.octets, bytes, start, self.position)
+            Int(length)
+        } => count
+        self.room - count => self.room
+        closeString(self.octets, self.starts)
+        Result<Unit, Error>.Ok
+    }
+
+    finish: move self -> Section {
+        self.octets => octets
+        self.starts => starts
+        Section { octets: octets, starts: starts }
+    }
+}
+
+struct Match {
+    # The static table entry with the name, or -1.
+    index: Int
+    hasValue: Bool
+}
+
+# The entry with the same name and value, or else the first one with the name.
+findStatic name: Text, value: Text -> Match {
+    Int(name -> len) => length
+    length <= 32 -> unless { Match { index: -1, hasValue: false } -> return }
+    indexesByLength() => indexes
+    lengthStarts() => starts
+    -1 => named!
+    Int(starts[length]) => place!
+    place! < Int(starts[length + 1]) -> while {
+        Int(indexes[place!]) => index
+        staticEntry(index) => field
+        field.name == name -> if {
+            field.value == value -> if { Match { index: index, hasValue: true } -> return }
+            named! < 0 -> if { index => named! }
+        }
+        place! + 1 => place!
+    }
+    Match { index: named!, hasValue: false }
+}
+
+# An integer behind the bits `flags` in the first octet (RFC 7541 section 5.1).
+appendInteger output: mut [UInt8; ~], flags: UInt8, mask: UInt64, value: UInt64 -> Unit {
+    value < mask -> if {
+        output -> push(flags + UInt8(value))
+        return
+    }
+    output -> push(flags + UInt8(mask))
+    value - mask => rest!
+    rest! >= 128 -> while {
+        output -> push(UInt8(rest! % 128 + 128))
+        rest! / 128 => rest!
+    }
+    output -> push(UInt8(rest!))
+}
+
+fieldError kind: errors.Kind, offset: UIntSize -> Result<Unit, http.Error> {
+    Result<Unit, http.Error>.Err(http.Error { kind: kind, offset: offset })
+}
+
+checkName name: Text -> Result<Unit, http.Error> {
+    (name -> len) > 0 and (name -> byte(0)) == ':'
+        -> if { UIntSize(1) } else { UIntSize(0) } => start
+    start < (name -> len) -> unless { fieldError(errors.Kind.InvalidFieldName, start) -> return }
+    start => index!
+    index! < (name -> len) -> while {
+        (name -> byte(index!)) -> isNameOctet -> unless { fieldError(errors.Kind.InvalidFieldName, index!) -> return }
+        index! + 1 => index!
+    }
+    Result<Unit, http.Error>.Ok
+}
+
+checkValue value: Text -> Result<Unit, http.Error> {
+    UIntSize(0) => index!
+    index! < (value -> len) -> while {
+        value -> byte(index!) => octet
+        index! == 0 or index! + 1 == (value -> len) => isEdge
+        isEdge and (octet == ' ' or octet == '\t')
+            -> if { fieldError(errors.Kind.InvalidFieldValue, index!) -> return }
+        octet -> isValueOctet -> unless { fieldError(errors.Kind.InvalidFieldValue, index!) -> return }
+        index! + 1 => index!
+    }
+    Result<Unit, http.Error>.Ok
+}
+
+# The fields with which a client or a server proves who it is.
+isSensitiveName name: Text -> Bool {
+    name == "authorization"
+        or name == "proxy-authorization"
+        or name == "cookie"
+        or name == "set-cookie"
+}
+
+impl [UInt8; ~] {
+    # Starts an encoded section that refers to no dynamic table entry.
+    public beginSection: mut self -> Unit {
+        self -> push(0)
+        self -> push(0)
+    }
+
+    # Appends one field line behind `beginSection`: a static table reference where
+    # name and value or only the name are in the table, otherwise plain literals.
+    # The name must be a token in lower case, for a pseudo-header field behind a
+    # colon. The value must not hold control characters except HTAB, and it must not
+    # start or end with a space or HTAB. A refused field appends nothing. The value of
+    # a sensitive field gets the N bit, which forbids a proxy to index it.
+    public appendField: mut self, name: Text, value: Text -> Result<Unit, http.Error> {
+        checkName(name)?
+        checkValue(value)?
+        findStatic(name, value) => found
+        found.hasValue -> if {
+            appendInteger(self, 192, 63, UInt64(found.index))
+            Result<Unit, http.Error>.Ok -> return
+        }
+        isSensitiveName(name) => isSensitive
+        found.index >= 0 -> if {
+            isSensitive -> if { UInt8(112) } else { UInt8(80) } => flags
+            appendInteger(self, flags, 15, UInt64(found.index))
+        } else {
+            isSensitive -> if { UInt8(48) } else { UInt8(32) } => flags
+            appendInteger(self, flags, 7, UInt64(name -> len))
+            appendText(self, name)
+        }
+        appendInteger(self, 0, 127, UInt64(value -> len))
+        appendText(self, value)
+        Result<Unit, http.Error>.Ok
+    }
+}

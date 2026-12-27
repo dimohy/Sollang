@@ -1,0 +1,1174 @@
+import std.net.http.http3.frame as frame
+
+# Checks std.net.http.http3.frame against model.py, which reads the inputs from
+# this file. Both roles read every input, in one piece and in other pieces, which
+# must not make a difference. Inputs that both read in the same way are shown once.
+
+nameOf role: frame.Role -> Text => role -> when {
+    Client { "client" }
+    Server { "server" }
+}
+
+# Stands for the status 1xx of a response.
+isInterim section: [UInt8] -> Bool {
+    (section -> len) > 0 -> unless { false -> return }
+    section[0] % 4 == 1
+}
+
+digit octet: UInt8 -> UInt8 => octet >= 'a' -> if { octet - 'a' + 10 } else { octet - '0' }
+
+fromHex text: Text -> [UInt8; ~] {
+    [UInt8; ~] => output!
+    UIntSize(0) => index!
+    index! + 1 < (text -> len) -> while {
+        digit(text -> byte(index!)) => high
+        digit(text -> byte(index! + 1)) => low
+        output! -> push(high * 16 + low)
+        index! + 2 => index!
+    }
+    output!
+}
+
+printHex octets: [UInt8], start: Int, end: Int -> Unit uses Console {
+    start => index!
+    index! < end -> while {
+        Int(octets[index!]) => octet
+        "0123456789abcdef" -> slice(UIntSize(octet / 16), 1) -> print
+        "0123456789abcdef" -> slice(UIntSize(octet % 16), 1) -> print
+        index! + 1 => index!
+    }
+}
+
+appendAll output: mut [UInt8; ~], octets: [UInt8] -> Unit {
+    0 => index!
+    index! < (octets -> len) -> while {
+        output -> push(octets[index!])
+        index! + 1 => index!
+    }
+}
+
+# An integer of RFC 9000 section 16 with 1, 2, 4 or 8 octets for the forms 0 to 3,
+# or in the next form that is long enough.
+appendNumber output: mut [UInt8; ~], value: Int, form: Int -> Unit {
+    value < 64 -> if { 0 } else { value < 16_384 -> if { 1 } else { 2 } } => shortest
+    form > shortest -> if { form } else { shortest } => used
+    used -> when {
+        == 0 { 1 }
+        == 1 { 2 }
+        == 2 { 4 }
+        else { 8 }
+    } => count
+    output -> len => start
+    (output -> len) < start + count -> while { output -> push(0) }
+    value => rest!
+    start + count => index!
+    index! > start -> while {
+        index! - 1 => index!
+        UInt8(rest! % 256) => output[index!]
+        rest! / 256 => rest!
+    }
+    output[start] + UInt8(used * 64) => output[start]
+}
+
+struct Random {
+    state: Long
+}
+
+impl Random {
+    below: mut self, limit: Int -> Int {
+        (self.state * 48_271) % 2_147_483_647 => self.state
+        Int(self.state % Long(limit))
+    }
+
+    octets: mut self, output: mut [UInt8; ~], count: Int -> Unit {
+        0 => index!
+        index! < count -> while {
+            self -> below(256) => octet
+            output -> push(UInt8(octet))
+            index! + 1 => index!
+        }
+    }
+
+    # The shortest form of an integer, or in three of eight cases a longer one.
+    number: mut self, output: mut [UInt8; ~], value: Int -> Unit {
+        self -> below(8) => choice
+        choice < 3 -> if { choice + 1 } else { 0 } => form
+        appendNumber(output, value, form)
+    }
+}
+
+# An input ends its first piece at `first` and the others after `size` octets.
+struct Pieces {
+    first: Int
+    size: Int
+}
+
+whole: -> Pieces => Pieces {
+    first: 1_000_000
+    size: 1
+}
+
+struct Reading {
+    # 0 for a valid input, otherwise the code of a connection error or the negative
+    # code of a stream error.
+    result: Int
+    # The frames and streams without effect.
+    skipped: Int
+    # Covers every event with its octets, but not where the pieces of content end.
+    checksum: Long
+}
+
+reading: -> Reading => Reading {
+    result: 0
+    skipped: 0
+    checksum: 1
+}
+
+impl Reading {
+    isSame: self, other: Reading -> Bool {
+        self.skipped == other.skipped and self.checksum == other.checksum => hasSameEvents
+        hasSameEvents and self.result == other.result
+    }
+
+    mark: mut self, value: Long -> Unit {
+        (self.checksum * 31 + value) % 1_000_003 => self.checksum
+    }
+
+    octets: mut self, octets: [UInt8], start: Int, end: Int -> Unit {
+        start => index!
+        index! < end -> while {
+            self -> mark(Long(octets[index!]))
+            index! + 1 => index!
+        }
+    }
+
+    failed: mut self, failure: frame.Failure -> Unit {
+        failure.connection -> if { Int(failure.code) } else { 0 - Int(failure.code) } => self.result
+    }
+
+    section: mut self, kind: Long, section: [UInt8] -> Unit {
+        self -> mark(kind)
+        self -> octets(section, 0, section -> len)
+        self -> mark(303)
+    }
+
+    skip: mut self, reader: mut frame.RequestReader -> Unit {
+        self.skipped + reader.skipped => self.skipped
+        reader -> setSkipped(0)
+    }
+
+    # Takes one piece of a request stream. The marks from 900 on stand for a step
+    # with wrong positions; no input of the model has them.
+    requestPiece: mut self, role: frame.Role, reader: mut frame.RequestReader, bytes: [UInt8], start: Int, end: Int, isTunnel: Bool -> Unit {
+        start => position!
+        true => hasNext!
+        hasNext! -> while {
+            reader -> next(bytes, position!, end) -> when {
+                Ok(step) { step }
+                Err(failure) {
+                    self -> skip(reader)
+                    self -> failed(failure)
+                    return
+                }
+            } => step
+            self -> skip(reader)
+            step.next >= position! and step.next <= end -> unless { self -> mark(900) }
+            step.event -> when {
+                More {
+                    step.next == end -> unless { self -> mark(901) }
+                    false => hasNext!
+                }
+                Headers {
+                    self -> section(300, reader.section)
+                    follow(role, reader, isTunnel)
+                }
+                Trailers { self -> section(301, reader.section) }
+                SectionTooLarge {
+                    self -> mark(302)
+                    self -> mark(303)
+                }
+                Content {
+                    step.start >= position! and step.length > 0 and step.start + step.length == step.next
+                        -> unless { self -> mark(902) }
+                    self -> octets(bytes, step.start, step.start + step.length)
+                }
+            }
+            step.next => position!
+        }
+    }
+}
+
+# What the user of a reader does after a header section.
+follow role: frame.Role, reader: mut frame.RequestReader, isTunnel: Bool -> Unit {
+    role -> when {
+        Client { isInterim(reader.section) }
+        Server { false }
+    } => isFirst
+    isFirst -> if {
+        reader -> expectAnotherHead
+        return
+    }
+    isTunnel -> if { reader -> startTunnel }
+}
+
+readRequest role: frame.Role, bytes: [UInt8], end: Int, maximum: Int, isTunnel: Bool, pieces: Pieces -> Reading {
+    frame.requestReader(role, maximum) => reader!
+    reading() => reading!
+    0 => start!
+    pieces.first < end -> if { pieces.first } else { end } => last!
+    true => hasNext!
+    hasNext! -> while {
+        reading! -> requestPiece(role, reader!, bytes, start!, last!, isTunnel)
+        last! => start!
+        start! < end and reading!.result == 0 => hasNext!
+        start! + pieces.size < end -> if { start! + pieces.size } else { end } => last!
+    }
+    reading!.result == 0 -> unless { reading! -> return }
+    reader! -> finish -> when {
+        Ok { }
+        Err(failure) { reading! -> failed(failure) }
+    }
+    reading!
+}
+
+# The unidirectional streams of one peer.
+struct Peer {
+    peers: frame.PeerStreams
+    first: frame.PeerStream
+    second: frame.PeerStream
+    third: frame.PeerStream
+    fourth: frame.PeerStream
+}
+
+peer role: frame.Role -> Peer => Peer {
+    peers: frame.peerStreams(role)
+    first: frame.peerStream()
+    second: frame.peerStream()
+    third: frame.peerStream()
+    fourth: frame.peerStream()
+}
+
+impl Peer {
+    piece: mut self, number: Int, bytes: [UInt8], start: Int, end: Int -> Result<Bool, frame.Failure> => number -> when {
+        == 1 { self.peers -> receive(self.first, bytes, start, end) }
+        == 2 { self.peers -> receive(self.second, bytes, start, end) }
+        == 3 { self.peers -> receive(self.third, bytes, start, end) }
+        else { self.peers -> receive(self.fourth, bytes, start, end) }
+    }
+
+    receive: mut self, number: Int, bytes: [UInt8], end: Int, pieces: Pieces -> Result<Bool, frame.Failure> {
+        0 => start!
+        pieces.first < end -> if { pieces.first } else { end } => last!
+        start! < end -> while {
+            self -> piece(number, bytes, start!, last!)? => isKnown
+            last! => start!
+            start! + pieces.size < end -> if { start! + pieces.size } else { end } => last!
+        }
+        # A piece without octets repeats the last answer.
+        self -> piece(number, bytes, end, end)
+    }
+
+    close: mut self, number: Int -> Result<Unit, frame.Failure> => number -> when {
+        == 1 { self.peers -> close(self.first) }
+        == 2 { self.peers -> close(self.second) }
+        == 3 { self.peers -> close(self.third) }
+        else { self.peers -> close(self.fourth) }
+    }
+}
+
+readPeer role: frame.Role, bytes: [UInt8], end: Int, pieces: Pieces -> Reading {
+    peer(role) => peer!
+    reading() => reading!
+    peer! -> receive(1, bytes, end, pieces) -> when {
+        Ok(isKnown) { reading! -> mark(isKnown -> if { 1 } else { 0 }) }
+        Err(failure) { reading! -> failed(failure) }
+    }
+    peer!.peers.control.skipped => reading!.skipped
+    reading!.result == 0 -> if { reading! -> settings(peer!.peers) }
+    reading!
+}
+
+impl Reading {
+    settings: mut self, peers: ref frame.PeerStreams -> Unit {
+        self -> mark(Long((peers -> goAwayLimit) % 1000))
+        peers.control.hasSettings -> unless {
+            self -> mark(0)
+            return
+        }
+        self -> mark(1)
+        peers.control.maxFieldSectionSize => rest!
+        UInt64(72_057_594_037_927_936) => weight!
+        weight! > 0 -> while {
+            self -> mark(Long(rest! / weight!))
+            rest! % weight! => rest!
+            weight! / 256 => weight!
+        }
+    }
+}
+
+struct Totals {
+    valid: Int
+    resets: Int
+    refused: Int
+    # Readings in other pieces, and how many of them led to something else.
+    runs: Int
+    different: Int
+    skipped: Int
+    checksum: Long
+}
+
+totals: -> Totals => Totals {
+    valid: 0
+    resets: 0
+    refused: 0
+    runs: 0
+    different: 0
+    skipped: 0
+    checksum: 1
+}
+
+impl Totals {
+    add: mut self, reading: Reading -> Unit {
+        reading.result == 0 -> if { self.valid + 1 => self.valid }
+        reading.result < 0 -> if { self.resets + 1 => self.resets }
+        reading.result > 0 -> if { self.refused + 1 => self.refused }
+        self.skipped + reading.skipped => self.skipped
+        (self.checksum * 31 + Long(reading.result) + 1000) % 1_000_003 => self.checksum
+        (self.checksum * 31 + reading.checksum) % 1_000_003 => self.checksum
+    }
+
+    compare: mut self, reading: Reading, expected: Reading -> Unit {
+        self.runs + 1 => self.runs
+        reading -> isSame(expected) -> unless { self.different + 1 => self.different }
+    }
+
+    request: mut self, role: frame.Role, bytes: [UInt8], end: Int, maximum: Int, isTunnel: Bool, pieces: Pieces -> Unit {
+        readRequest(role, bytes, end, maximum, isTunnel, whole()) => expected
+        self -> add(expected)
+        self -> compare(readRequest(role, bytes, end, maximum, isTunnel, pieces), expected)
+    }
+
+    peer: mut self, role: frame.Role, bytes: [UInt8], end: Int, pieces: Pieces -> Unit {
+        readPeer(role, bytes, end, whole()) => expected
+        self -> add(expected)
+        self -> compare(readPeer(role, bytes, end, pieces), expected)
+    }
+
+    show: self, label: Text, role: frame.Role -> Unit uses Console {
+        "$label, $(nameOf(role)): valid=$(self.valid) resets=$(self.resets) refused=$(self.refused)" -> print
+        " different=$(self.different) skipped=$(self.skipped) checksum=$(self.checksum)" -> println
+    }
+}
+
+printFailure failure: frame.Failure -> Unit uses Console {
+    failure.connection -> if { "connection" } else { "stream" } => scope
+    " error $(failure.code) of the $scope" -> print
+}
+
+printEvent name: Text, octets: [UInt8], start: Int, end: Int -> Unit uses Console {
+    " $name(" -> print
+    printHex(octets, start, end)
+    ")" -> print
+}
+
+printSkipped count: Int -> Unit uses Console {
+    count > 0 -> if { " skipped=$count" -> print }
+}
+
+# Shows the elements without any effect since the last event.
+takeSkipped reader: mut frame.RequestReader -> Unit uses Console {
+    printSkipped(reader.skipped)
+    reader -> setSkipped(0)
+}
+
+printRequest role: frame.Role, bytes: [UInt8], maximum: Int, isTunnel: Bool -> Unit uses Console {
+    frame.requestReader(role, maximum) => reader!
+    0 => position!
+    true => hasNext!
+    hasNext! -> while {
+        reader! -> next(bytes, position!, bytes -> len) -> when {
+            Ok(step) { step }
+            Err(failure) {
+                takeSkipped(reader!)
+                printFailure(failure)
+                return
+            }
+        } => step
+        takeSkipped(reader!)
+        step.event -> when {
+            More { false => hasNext! }
+            Headers {
+                printEvent("headers", reader!.section, 0, reader!.section -> len)
+                follow(role, reader!, isTunnel)
+            }
+            Trailers { printEvent("trailers", reader!.section, 0, reader!.section -> len) }
+            SectionTooLarge { " too large()" -> print }
+            Content { printEvent("content", bytes, step.start, step.start + step.length) }
+        }
+        step.next => position!
+    }
+    reader! -> finish -> when {
+        Ok { " end" -> print }
+        Err(failure) { printFailure(failure) }
+    }
+}
+
+# Shows how a request stream is read and compares this with all pairs of a first
+# and a further size of the pieces.
+request splits: mut Totals, label: Text, text: Text, maximum: Int, isTunnel: Bool -> Unit uses Console {
+    fromHex(text) => bytes
+    "$label:" -> print
+    printRequest(frame.Role.Server, bytes, maximum, isTunnel)
+    "" -> println
+    requestPieces(splits, frame.Role.Server, bytes, maximum, isTunnel) => server
+    requestPieces(splits, frame.Role.Client, bytes, maximum, isTunnel) => client
+    client -> isSame(server) -> if { return }
+    "    client:" -> print
+    printRequest(frame.Role.Client, bytes, maximum, isTunnel)
+    "" -> println
+}
+
+requestPieces splits: mut Totals, role: frame.Role, bytes: [UInt8], maximum: Int, isTunnel: Bool -> Reading {
+    readRequest(role, bytes, bytes -> len, maximum, isTunnel, whole()) => expected
+    0 => first!
+    first! <= (bytes -> len) -> while {
+        1 => size!
+        size! == 1 or size! <= (bytes -> len) -> while {
+            Pieces { first: first!, size: size! } => pieces
+            splits -> compare(readRequest(role, bytes, bytes -> len, maximum, isTunnel, pieces), expected)
+            size! + 1 => size!
+        }
+        first! + 1 => first!
+    }
+    expected
+}
+
+requests: -> Unit uses Console {
+    totals() => splits!
+    request(splits!, "no octets", "", 64, false)
+    request(splits!, "headers", "0103aabbcc", 64, false)
+    request(splits!, "headers and content", "0103aabbcc000401020304", 64, false)
+    request(splits!, "headers, content and trailers", "0102aabb000111000222330101ee", 64, false)
+    request(splits!, "trailers without content", "0101aa0101bb", 64, false)
+    request(splits!, "empty section", "0100", 64, false)
+    request(splits!, "empty content", "0101aa000000000001ff", 64, false)
+    request(splits!, "unknown frames", "21000a02ffff0101aa4040010000011121000101bb7fff03010203", 64, false)
+    request(splits!, "only unknown frames", "210040210155", 64, false)
+    request(splits!, "long forms", "400180000002aabbc000000000000000400111", 64, false)
+    request(splits!, "content first", "000101", 64, false)
+    request(splits!, "empty content first", "0000", 64, false)
+    request(splits!, "content after trailers", "0101aa0101bb000101", 64, false)
+    request(splits!, "headers after trailers", "0101aa0101bb0101cc", 64, false)
+    request(splits!, "unknown frame after trailers", "0101aa0101bb2101ff", 64, false)
+    request(splits!, "settings", "0101aa0400", 64, false)
+    request(splits!, "push promise", "0101aa05020001", 64, false)
+    request(splits!, "cut type", "40", 64, false)
+    request(splits!, "cut length", "0140", 64, false)
+    request(splits!, "no length", "0101aa00", 64, false)
+    request(splits!, "forbidden type without length", "0101aa04", 64, false)
+    request(splits!, "cut section", "0103aabb", 64, false)
+    request(splits!, "cut trailers", "0101aa0102bb", 64, false)
+    request(splits!, "cut content", "0101aa0002ff", 64, false)
+    request(splits!, "cut unknown frame", "0101aa2102ff", 64, false)
+    request(splits!, "section at the limit", "0103aabbcc0001ff", 3, false)
+    request(splits!, "section above the limit", "0104aabbccdd0001ff0101ee", 3, false)
+    request(splits!, "trailers above the limit", "0101aa0104aabbccdd2100", 3, false)
+    request(splits!, "both sections above the limit", "0104aabbccdd0104aabbccdd0101ee", 3, false)
+    request(splits!, "cut section above the limit", "0104aa", 3, false)
+    request(splits!, "section of 2^62 - 1 octets", "01ffffffffffffffffaabb", 64, false)
+    request(splits!, "content of 2^62 - 1 octets", "0101aa00ffffffffffffffff0102", 64, false)
+    request(splits!, "limit of 0", "01000101aa", 0, false)
+    request(splits!, "tunnel", "0101aa00011121020102000122", 64, true)
+    request(splits!, "trailers in a tunnel", "0101aa0101bb", 64, true)
+    request(splits!, "settings in a tunnel", "0101aa0001110400", 64, true)
+    # Responses. Sections whose first octet is dd or 11 are interim.
+    request(splits!, "interim response", "0101dd0101aa0001ff0101bb", 64, false)
+    request(splits!, "two interim responses", "0102dd010101110101aa0001ff0101dd", 64, false)
+    request(splits!, "only an interim response", "0101dd", 64, false)
+    request(splits!, "content after an interim response", "0101dd0001ff0101aa", 64, false)
+    request(splits!, "unknown frames around an interim response", "21000101dd2101aa21000101aa0000210000000001ff", 64, false)
+    request(splits!, "interim section as trailers", "0101aa0101dd0101bb", 64, false)
+    request(splits!, "final response above the limit", "0101dd0104aabbccdd0001ff", 3, false)
+    request(splits!, "interim response before a tunnel", "0101dd0101aa0001ff0101bb", 64, true)
+    request(splits!, "push promise first", "05020001", 64, false)
+    request(splits!, "push promise after trailers", "0101aa0101bb05020001", 64, false)
+    request(splits!, "push promise in a tunnel", "0101aa05020001", 64, true)
+    request(splits!, "push promise after content of a tunnel", "0101aa00011105020001", 64, true)
+    "other pieces: runs=$(splits!.runs) different=$(splits!.different)" -> println
+}
+
+# The results of a frame of every type from 0 to 69 behind the frames in `before`.
+frameTypes role: frame.Role, label: Text, before: Text -> Unit uses Console {
+    "$label frame of type 0 to 69, $(nameOf(role)):" -> print
+    0 => kind!
+    kind! < 70 -> while {
+        fromHex(before) => bytes!
+        appendNumber(bytes!, kind!, 0)
+        bytes! -> push(1)
+        bytes! -> push(204)
+        readRequest(role, bytes!, bytes! -> len, 64, false, whole()) => reading
+        " $(reading.result)" -> print
+        kind! + 1 => kind!
+    }
+    "" -> println
+}
+
+# Sections of one octet below, at and above the limit.
+sectionLimits role: frame.Role -> Unit uses Console {
+    [0, 1, 63, 64, 16_383, 16_384, 16_385] => lengths
+    totals() => totals!
+    0 => index!
+    index! < (lengths -> len) -> while {
+        lengths[index!] => length
+        [UInt8; ~] => bytes!
+        bytes! -> frame.appendHeaders(section(length))
+        bytes! -> frame.appendDataHeader(1)
+        bytes! -> push(255)
+        length > 0 -> if { length - 1 } else { 0 } => limit!
+        limit! <= length + 1 -> while {
+            totals! -> request(role, bytes!, bytes! -> len, limit!, false, Pieces { first: 1, size: 1000 })
+            limit! + 1 => limit!
+        }
+        index! + 1 => index!
+    }
+    totals! -> show("section limits", role)
+}
+
+# A section of 2^20 octets is announced, and three of them have arrived.
+announcedSection: -> Unit uses Console {
+    fromHex("0180100000aabbcc") => bytes
+    frame.requestReader(frame.Role.Server, 2_000_000) => reader!
+    reader! -> next(bytes, 0, bytes -> len) -> when {
+        Ok(step) { step.next == (bytes -> len) and (reader!.section -> len) == 3 }
+        Err(_) { false }
+    } => isTaken
+    isTaken and (reader!.section -> capacity) < 1000
+        -> if { "yes" } else { "no" } => answer
+    "memory follows the octets that have arrived: $answer" -> println
+}
+
+section length: Int -> [UInt8; ~] {
+    [UInt8; ~] => output!
+    (output! -> len) < length -> while { output! -> push(UInt8((output! -> len) % 251)) }
+    output!
+}
+
+requestSamples: -> [Text; ~] {
+    [Text; ~] => samples!
+    samples! -> push("0103aabbcc0004010203042102ffff00000101dd2100")
+    samples! -> push("400180000002aabbc0000000000000004001ee402180000001110101dd")
+    samples! -> push("21000102abcd0002eeff")
+    samples! -> push("0101dd21000101110101aa000000010101010101")
+    samples!
+}
+
+# Every value of every octet, with and without a tunnel.
+requestChanges role: frame.Role -> Unit uses Console {
+    requestSamples() => samples
+    totals() => totals!
+    0 => number!
+    number! < (samples -> len) -> while {
+        fromHex(samples[number!]) => bytes!
+        0 => position!
+        position! < (bytes! -> len) -> while {
+            bytes![position!] => original
+            0 => value!
+            value! < 256 -> while {
+                UInt8(value!) => bytes![position!]
+                totals! -> request(role, bytes!, bytes! -> len, 4, false, Pieces { first: 1, size: 1 })
+                totals! -> request(role, bytes!, bytes! -> len, 4, true, Pieces { first: position!, size: 3 })
+                value! + 1 => value!
+            }
+            original => bytes![position!]
+            position! + 1 => position!
+        }
+        number! + 1 => number!
+    }
+    totals! -> show("changed octets of requests", role)
+}
+
+randomFrame output: mut [UInt8; ~], random: mut Random, isFirst: Bool -> Unit {
+    random -> below(12) => choice
+    isFirst and choice < 9 -> if { 1 } else {
+        choice -> when {
+            < 4 { 0 }
+            < 7 { 1 }
+            < 11 { random -> below(70) }
+            else { 33 + 31 * (random -> below(500)) }
+        }
+    } => kind
+    random -> number(output, kind)
+    random -> below(12) => length
+    random -> number(output, length)
+    random -> octets(output, length)
+}
+
+randomRequests role: frame.Role -> Unit uses Console {
+    totals() => totals!
+    Random { state: 9114 } => random!
+    0 => round!
+    round! < 20_000 -> while {
+        [UInt8; ~] => bytes!
+        random! -> below(6) => count
+        0 => index!
+        index! < count -> while {
+            randomFrame(bytes!, random!, index! == 0)
+            index! + 1 => index!
+        }
+        randomEnd(random!, bytes! -> len) => end
+        random! -> below(16) => limit
+        random! -> below(4) => tunnel
+        random! -> below(end + 1) => first
+        random! -> below(8) => size
+        totals! -> request(role, bytes!, end, limit, tunnel == 0, Pieces { first: first, size: size + 1 })
+        round! + 1 => round!
+    }
+    totals! -> show("random requests", role)
+}
+
+# Cuts every fourth input.
+randomEnd random: mut Random, length: Int -> Int {
+    random -> below(4) => choice
+    choice == 0 -> unless { length -> return }
+    random -> below(length + 1)
+}
+
+# Runs a script: "1=00ff" stands for two octets on stream 1 and "1!" for its end.
+# The result of every step is part of the reading.
+script role: frame.Role, text: Text, size: Int, isShown: Bool -> Reading uses Console {
+    peer(role) => peer!
+    reading() => reading!
+    UIntSize(0) => start!
+    start! < (text -> len) -> while {
+        start! => end!
+        end! < (text -> len) and (text -> byte(end!)) != ' '
+            -> while { end! + 1 => end! }
+        Int((text -> byte(start!)) - '0') => number
+        (text -> byte(start! + 1)) == '!' => isEnd
+        fromHex(text -> slice(start! + 2, end! - start! - 2)) => bytes
+        isEnd -> if { closed(peer! -> close(number)) } else {
+            peer! -> receive(number, bytes, bytes -> len, Pieces { first: size, size: size })
+        } => result
+        result -> when {
+            Ok(isKnown) {
+                isEnd -> if { "closed" } else { isKnown -> if { "ok" } else { "unknown" } } => answer
+                isShown -> if { " $answer" -> print }
+                reading! -> mark(isKnown -> if { 1 } else { 0 })
+            }
+            Err(failure) {
+                isShown -> if { printFailure(failure) }
+                reading! -> failed(failure)
+                reading! -> return
+            }
+        }
+        end! + 1 => start!
+    }
+    reading! -> settings(peer!.peers)
+    peer!.peers.control.skipped => reading!.skipped
+    isShown -> if {
+        printSettings(peer!.peers)
+        printSkipped(reading!.skipped)
+    }
+    reading!
+}
+
+closed result: Result<Unit, frame.Failure> -> Result<Bool, frame.Failure> => result -> when {
+    Ok { Result<Bool, frame.Failure>.Ok(true) }
+    Err(failure) { Result<Bool, frame.Failure>.Err(failure) }
+}
+
+printSettings peers: ref frame.PeerStreams -> Unit uses Console {
+    peers.control.hasSettings -> if { " settings=$(peers.control.maxFieldSectionSize)" -> print } else { " no settings" -> print }
+    peers -> goAwayLimit => limit
+    limit < 18_446_744_073_709_551_615 -> if { " goaway=$limit" -> print }
+}
+
+peers splits: mut Totals, label: Text, text: Text -> Unit uses Console {
+    "$label:" -> print
+    script(frame.Role.Server, text, 1_000_000, true) => server
+    "" -> println
+    scriptPieces(splits, frame.Role.Server, text, server)
+    script(frame.Role.Client, text, 1_000_000, false) => client
+    scriptPieces(splits, frame.Role.Client, text, client)
+    client -> isSame(server) -> if { return }
+    "    client:" -> print
+    script(frame.Role.Client, text, 1_000_000, true) => shown
+    "" -> println
+}
+
+scriptPieces splits: mut Totals, role: frame.Role, text: Text, expected: Reading -> Unit uses Console {
+    1 => size!
+    size! <= 4 -> while {
+        splits -> compare(script(role, text, size!, false), expected)
+        size! + 1 => size!
+    }
+}
+
+scripts: -> Unit uses Console {
+    totals() => splits!
+    # Types of streams (RFC 9114 section 6.2 and RFC 9204 section 4.2).
+    peers(splits!, "control stream", "1=000400")
+    peers(splits!, "long form of the type", "1=40000400")
+    peers(splits!, "push stream", "1=01")
+    peers(splits!, "long form of a push stream", "1=4001")
+    peers(splits!, "unknown types", "1=21 2=21aabb 3=4040 4=ffffffffffffffff01")
+    peers(splits!, "cut type", "1=40 2=c0000000000000 1=21")
+    peers(splits!, "second control stream", "1=000400 2=00")
+    peers(splits!, "second encoder stream", "1=02 2=02")
+    peers(splits!, "second decoder stream", "1=03 2=03")
+    peers(splits!, "all streams in turn", "1=00 2=02 3=03 4=21 1=04 2=20 3=40 4=ff 1=03 3=7f 1=06 3=80 1=40 4=00 3=00 1=64")
+    # Ends of streams.
+    peers(splits!, "end of the control stream", "1=000400 1!")
+    peers(splits!, "end of the encoder stream", "2=02 2!")
+    peers(splits!, "end of the decoder stream", "3=03 3!")
+    peers(splits!, "end of an unknown stream", "4=21aa 4!")
+    peers(splits!, "end before the type", "1! 2=40 2!")
+    # SETTINGS (RFC 9114 sections 7.2.4 and 11.2.2).
+    peers(splits!, "size limit", "1=000402063f")
+    peers(splits!, "settings of a browser", "1=00040f018001000006800400000740643301")
+    peers(splits!, "largest size limit", "1=00040906ffffffffffffffff")
+    peers(splits!, "GOAWAY before SETTINGS", "1=00070100")
+    peers(splits!, "unknown frame before SETTINGS", "1=002100")
+    peers(splits!, "SETTINGS twice", "1=0004000400")
+    peers(splits!, "reserved setting 0", "1=0004020000")
+    peers(splits!, "reserved setting 2", "1=0004020200")
+    peers(splits!, "reserved setting 3", "1=0004020300")
+    peers(splits!, "reserved setting 4", "1=0004020400")
+    peers(splits!, "reserved setting 5", "1=0004020500")
+    peers(splits!, "same setting twice", "1=000404060a060a")
+    peers(splits!, "same unknown setting twice", "1=0004062100220a2101")
+    peers(splits!, "same setting in two forms", "1=0004050600400600")
+    peers(splits!, "cut setting", "1=00040106")
+    peers(splits!, "cut identifier", "1=0004030600402100")
+    peers(splits!, "cut value", "1=0004020640")
+    peers(splits!, "SETTINGS without its end", "1=0004040600")
+    peers(splits!, "reserved setting in a frame without its end", "1=0004140200")
+    # Frames that must not arrive on a control stream.
+    peers(splits!, "DATA", "1=0004000000")
+    peers(splits!, "HEADERS", "1=0004000100")
+    peers(splits!, "type 2", "1=0004000200")
+    peers(splits!, "PUSH_PROMISE", "1=0004000500")
+    peers(splits!, "type 6", "1=0004000600")
+    peers(splits!, "type 8", "1=0004000800")
+    peers(splits!, "type 9", "1=0004000900")
+    peers(splits!, "unknown frames", "1=0004002103aabbcc0a000c01ff0e00402100")
+    # GOAWAY, MAX_PUSH_ID and CANCEL_PUSH.
+    peers(splits!, "GOAWAY goes down", "1=000400070109070109070108")
+    peers(splits!, "GOAWAY goes up", "1=000400070108070109")
+    peers(splits!, "GOAWAY of requests", "1=00040007024004070104070104070100")
+    peers(splits!, "GOAWAY of requests goes up", "1=000400070108070104070108")
+    peers(splits!, "GOAWAY of the last stream", "1=0004000708fffffffffffffffc")
+    peers(splits!, "GOAWAY of the last push", "1=0004000708ffffffffffffffff")
+    peers(splits!, "GOAWAY 1", "1=000400070101")
+    peers(splits!, "GOAWAY 2", "1=000400070102")
+    peers(splits!, "GOAWAY 3", "1=000400070103")
+    peers(splits!, "MAX_PUSH_ID goes up", "1=0004000d01000d01090d01090d02400a")
+    peers(splits!, "MAX_PUSH_ID goes down", "1=0004000d01090d0108")
+    peers(splits!, "CANCEL_PUSH", "1=0004000d0109030100")
+    peers(splits!, "GOAWAY without an ID", "1=0004000700")
+    peers(splits!, "GOAWAY with a cut ID", "1=000400070140")
+    peers(splits!, "GOAWAY with an octet too many", "1=00040007020000")
+    peers(splits!, "GOAWAY with too much and without its end", "1=00040007050000")
+    peers(splits!, "GOAWAY without its end", "1=000400070200")
+    peers(splits!, "MAX_PUSH_ID with an octet too many", "1=0004000d020000")
+    peers(splits!, "CANCEL_PUSH without an ID", "1=0004000300")
+    # The encoder stream without a dynamic table (RFC 9204 section 4.3).
+    peers(splits!, "capacity of 0", "1=022020")
+    peers(splits!, "capacity of 1", "1=0221")
+    peers(splits!, "capacity of 31", "1=023f00")
+    peers(splits!, "insert with a static name", "1=02c000")
+    peers(splits!, "insert with a dynamic name", "1=028000")
+    peers(splits!, "insert with a literal name", "1=02410100")
+    peers(splits!, "duplicate", "1=0200")
+    # The decoder stream (RFC 9204 section 4.4).
+    peers(splits!, "stream cancellations", "1=0340417e7f007f8001")
+    peers(splits!, "section acknowledgment", "1=0380")
+    peers(splits!, "insert count increment", "1=0301")
+    peers(splits!, "insert count increment of 0", "1=0300")
+    peers(splits!, "cancelled stream of 62 bits", "1=037fc0ffffffffffffff3f40")
+    peers(splits!, "cancelled stream above 62 bits", "1=037fc1ffffffffffffff3f")
+    peers(splits!, "integer with nine more octets", "1=037f80808080808080800040")
+    peers(splits!, "integer without its end", "1=037f8080808080808080")
+    peers(splits!, "integer with ten more octets", "1=037f808080808080808080")
+    peers(splits!, "octet behind an integer", "1=037f0000")
+    peerSamples() => samples
+    0 => number!
+    number! < (samples -> len) -> while {
+        fromHex(samples[number!]) => bytes
+        splits! -> peerPieces(frame.Role.Server, bytes)
+        splits! -> peerPieces(frame.Role.Client, bytes)
+        number! + 1 => number!
+    }
+    "other pieces: runs=$(splits!.runs) different=$(splits!.different)" -> println
+}
+
+impl Totals {
+    peerPieces: mut self, role: frame.Role, bytes: ref [UInt8; ~] -> Unit {
+        readPeer(role, bytes, bytes -> len, whole()) => expected
+        0 => first!
+        first! <= (bytes -> len) -> while {
+            1 => size!
+            size! <= (bytes -> len) -> while {
+                self -> compare(readPeer(role, bytes, bytes -> len, Pieces { first: first!, size: size! }), expected)
+                size! + 1 => size!
+            }
+            first! + 1 => first!
+        }
+    }
+}
+
+# Inputs of one stream: control streams with short and long forms, an encoder
+# stream, a decoder stream and a stream of an unknown type.
+peerSamples: -> [Text; ~] {
+    [Text; ~] => samples!
+    samples! -> push("00040a014064068004000021072102aabb0701080d024005070104")
+    samples! -> push("400080000004c00000000000000406003301400d400100")
+    samples! -> push("000400070210002100070110070108")
+    samples! -> push("02202020")
+    samples! -> push("0340417f80017fc0ffffffffffffff3f7e")
+    samples! -> push("402101020304")
+    samples!
+}
+
+peerChanges role: frame.Role -> Unit uses Console {
+    peerSamples() => samples
+    totals() => totals!
+    0 => number!
+    number! < (samples -> len) -> while {
+        fromHex(samples[number!]) => bytes!
+        0 => position!
+        position! < (bytes! -> len) -> while {
+            bytes![position!] => original
+            0 => value!
+            value! < 256 -> while {
+                UInt8(value!) => bytes![position!]
+                totals! -> peer(role, bytes!, bytes! -> len, Pieces { first: 1, size: 1 })
+                value! + 1 => value!
+            }
+            original => bytes![position!]
+            position! + 1 => position!
+        }
+        number! + 1 => number!
+    }
+    totals! -> show("changed octets of unidirectional streams", role)
+}
+
+# Around the limit of 64 settings, with a new and with a repeated last setting.
+settingCounts: -> Unit uses Console {
+    63 => count!
+    count! < 67 -> while {
+        settingCount(count!, 64 + count!)
+        settingCount(count!, 65)
+        count! + 1 => count!
+    }
+}
+
+settingCount count: Int, last: Int -> Unit uses Console {
+    [UInt8; ~] => payload!
+    65 => name!
+    name! < 64 + count -> while {
+        appendNumber(payload!, name!, 0)
+        payload! -> push(5)
+        name! + 1 => name!
+    }
+    appendNumber(payload!, last, 0)
+    payload! -> push(5)
+    fromHex("0004") => bytes!
+    appendNumber(bytes!, payload! -> len, 0)
+    appendAll(bytes!, payload!)
+    readPeer(frame.Role.Client, bytes!, bytes! -> len, whole()) => reading
+    "$count settings, the last is $last: $(reading.result)" -> println
+}
+
+# A frame with the first `length` octets of `payload`.
+appendFrame output: mut [UInt8; ~], random: mut Random, kind: Int, payload: [UInt8], length: Int -> Unit {
+    random -> number(output, kind)
+    random -> number(output, length)
+    0 => index!
+    index! < length -> while {
+        output -> push(payload[index!])
+        index! + 1 => index!
+    }
+}
+
+# A frame with one integer, sometimes with an octet too many or too few.
+numberFrame output: mut [UInt8; ~], random: mut Random, kind: Int -> Unit {
+    [UInt8; ~] => payload!
+    random -> below(20) => value
+    random -> number(payload!, value)
+    random -> below(16) => choice
+    choice == 0 -> if { payload! -> push(0) }
+    choice == 1 -> if { 1 } else { 0 } => missing
+    appendFrame(output, random, kind, payload!, (payload! -> len) - missing)
+}
+
+settingsFrame output: mut [UInt8; ~], random: mut Random -> Unit {
+    [1, 6, 7, 8, 51] => names
+    [UInt8; ~] => payload!
+    random -> below(6) => count
+    0 => index!
+    index! < count -> while {
+        random -> below(12) => choice
+        choice -> when {
+            < 8 { names[random -> below(5)] }
+            < 10 { 33 + 31 * (random -> below(4)) }
+            else { random -> below(70) }
+        } => name
+        random -> number(payload!, name)
+        random -> below(2) => size
+        size == 0 -> if { 20_000 } else { 100 } => limit
+        random -> below(limit) => value
+        random -> number(payload!, value)
+        index! + 1 => index!
+    }
+    random -> below(16) => choice
+    choice == 0 -> if { random -> octets(payload!, 1) }
+    appendFrame(output, random, 4, payload!, payload! -> len)
+}
+
+controlStream output: mut [UInt8; ~], random: mut Random -> Unit {
+    random -> number(output, 0)
+    random -> below(16) => start
+    start > 0 -> if { settingsFrame(output, random) }
+    random -> below(6) => count
+    0 => index!
+    index! < count -> while {
+        random -> below(24) => choice
+        choice -> when {
+            < 8 { numberFrame(output, random, 7) }
+            < 16 { numberFrame(output, random, 13) }
+            == 16 { numberFrame(output, random, 3) }
+            == 17 { settingsFrame(output, random) }
+            else { otherFrame(output, random, choice == 18) }
+        }
+        index! + 1 => index!
+    }
+}
+
+otherFrame output: mut [UInt8; ~], random: mut Random, isLow: Bool -> Unit {
+    isLow -> if { random -> below(70) } else { 33 + 31 * (random -> below(500)) } => kind
+    random -> number(output, kind)
+    random -> below(9) => length
+    random -> number(output, length)
+    random -> octets(output, length)
+}
+
+# The octets behind the type of an encoder stream or of another stream.
+streamOctets output: mut [UInt8; ~], random: mut Random, isEncoder: Bool -> Unit {
+    random -> below(12) => count
+    0 => index!
+    index! < count -> while {
+        random -> below(20) => kind
+        kind == 0 -> if { random -> octets(output, 1) } else {
+            isEncoder -> if { output -> push(32) } else { cancellation(output, random, kind >= 12) }
+        }
+        index! + 1 => index!
+    }
+}
+
+cancellation output: mut [UInt8; ~], random: mut Random, isLong: Bool -> Unit {
+    isLong -> unless {
+        random -> below(63) => number
+        output -> push(UInt8(64 + number))
+        return
+    }
+    output -> push(127)
+    random -> below(8) => count
+    0 => index!
+    index! < count -> while {
+        random -> below(128) => bits
+        output -> push(UInt8(128 + bits))
+        index! + 1 => index!
+    }
+    random -> below(128) => last
+    output -> push(UInt8(last))
+}
+
+randomPeers role: frame.Role -> Unit uses Console {
+    totals() => totals!
+    Random { state: 9204 } => random!
+    0 => round!
+    round! < 20_000 -> while {
+        [UInt8; ~] => bytes!
+        random! -> below(8) => choice
+        choice < 5 -> if { controlStream(bytes!, random!) } else {
+            random! -> below(200) => other
+            choice < 7 -> if { choice - 3 } else { other } => kind
+            random! -> number(bytes!, kind)
+            streamOctets(bytes!, random!, choice == 5)
+        }
+        randomEnd(random!, bytes! -> len) => end
+        random! -> below(end + 1) => first
+        random! -> below(8) => size
+        totals! -> peer(role, bytes!, end, Pieces { first: first, size: size + 1 })
+        round! + 1 => round!
+    }
+    totals! -> show("random unidirectional streams", role)
+}
+
+writers: -> Unit uses Console {
+    [UInt64(0), 63, 64, 16_383, 16_384, 1_073_741_823, 1_073_741_824, 4_611_686_018_427_387_903] => values
+    0 => index!
+    index! < (values -> len) -> while {
+        writer(values[index!])
+        index! + 1 => index!
+    }
+    [0, 1, 63, 64] => lengths
+    0 => number!
+    number! < (lengths -> len) -> while {
+        [UInt8; ~] => output!
+        output! -> frame.appendHeaders(section(lengths[number!]))
+        "section of $(lengths[number!]): " -> print
+        printHex(output!, 0, output! -> len)
+        "" -> println
+        number! + 1 => number!
+    }
+}
+
+# The control stream is also read back.
+writer value: UInt64 -> Unit uses Console {
+    [UInt8; ~] => data!
+    data! -> frame.appendDataHeader(value)
+    [UInt8; ~] => goAway!
+    goAway! -> frame.appendGoAway(value)
+    [UInt8; ~] => control!
+    control! -> frame.appendControlStart(value)
+    "$value: data " -> print
+    printHex(data!, 0, data! -> len)
+    " goaway " -> print
+    printHex(goAway!, 0, goAway! -> len)
+    " control " -> print
+    printHex(control!, 0, control! -> len)
+    appendAll(control!, goAway!)
+    peer(frame.Role.Server) => peer!
+    peer! -> receive(1, control!, control! -> len, whole()) -> when {
+        Ok(isKnown) { printSettings(peer!.peers) }
+        Err(failure) { printFailure(failure) }
+    }
+    "" -> println
+}
+
+# All codes in the order of RFC 9114 section 8.1 and RFC 9204 section 6.
+errorCodes: -> Unit uses Console {
+    "error codes: $(frame.noError()) $(frame.generalProtocolError()) $(frame.internalError())" -> print
+    " $(frame.streamCreationError()) $(frame.closedCriticalStream()) $(frame.frameUnexpected())" -> print
+    " $(frame.frameError()) $(frame.excessiveLoad()) $(frame.idError()) $(frame.settingsError())" -> print
+    " $(frame.missingSettings()) $(frame.requestRejected()) $(frame.requestCancelled())" -> print
+    " $(frame.requestIncomplete()) $(frame.messageError()) $(frame.connectError())" -> print
+    " $(frame.versionFallback()) $(frame.qpackDecompressionFailed())" -> print
+    " $(frame.qpackEncoderStreamError()) $(frame.qpackDecoderStreamError())" -> println
+}
+
+streams role: frame.Role -> Unit uses Console {
+    frameTypes(role, "first", "")
+    frameTypes(role, "second", "0101aa")
+    frameTypes(role, "third", "0101dd2100")
+    frameTypes(role, "fourth", "0101aa0001010101bb")
+    sectionLimits(role)
+    requestChanges(role)
+    randomRequests(role)
+    peerChanges(role)
+    randomPeers(role)
+}
+
+# Elements without any effect on the unidirectional streams of one connection, after
+# `carried` of them on others: empty frames on the control stream in pieces of `size`
+# octets, and then streams of an unknown type.
+skippedResult carried: Int, frames: Int, unknown: Int, size: Int -> Result<Int, frame.Failure> {
+    frame.peerStreams(frame.Role.Server) => peers!
+    peers! -> setSkipped(carried)
+    [UInt8(0), 4, 0; ~] => bytes!
+    0 => index!
+    index! < frames -> while {
+        bytes! -> push(33)
+        bytes! -> push(0)
+        index! + 1 => index!
+    }
+    frame.peerStream() => control!
+    0 => start!
+    start! < (bytes! -> len) -> while {
+        start! + size < (bytes! -> len) -> if { start! + size } else { bytes! -> len } => end
+        peers! -> receive(control!, bytes!, start!, end)? => isKnown
+        end => start!
+    }
+    [UInt8(33); ~] => kind
+    0 => index!
+    index! < unknown -> while {
+        frame.peerStream() => stream!
+        peers! -> receive(stream!, kind, 0, 1)? => isKnown
+        index! + 1 => index!
+    }
+    Result<Int, frame.Failure>.Ok(peers!.control.skipped)
+}
+
+showSkipped carried: Int, frames: Int, unknown: Int -> Unit uses Console {
+    "$carried before, $frames frames, $unknown streams:" -> print
+    [1, 7, 1_000, 100_000] => sizes
+    0 => index!
+    index! < 4 -> while {
+        skippedResult(carried, frames, unknown, sizes[index!]) -> when {
+            Ok(count) { " $count" -> print }
+            Err(failure) { printFailure(failure) }
+        }
+        index! + 1 => index!
+    }
+    "" -> println
+}
+
+skippedCounts: -> Unit uses Console {
+    showSkipped(0, 4096, 0)
+    showSkipped(0, 4097, 0)
+    showSkipped(0, 0, 4096)
+    showSkipped(0, 0, 4097)
+    showSkipped(0, 4000, 96)
+    showSkipped(0, 4000, 97)
+    showSkipped(4000, 96, 0)
+    showSkipped(4000, 97, 0)
+    showSkipped(4000, 0, 97)
+}
+
+# Stream Cancellations after so many requests have begun, in one piece.
+showCancellations begun: Int, count: Int -> Unit uses Console {
+    frame.peerStreams(frame.Role.Client) => peers!
+    0 => index!
+    index! < begun -> while {
+        peers! -> permitCancellation
+        index! + 1 => index!
+    }
+    [UInt8(3); ~] => bytes!
+    0 => index!
+    index! < count -> while {
+        bytes! -> push(64)
+        index! + 1 => index!
+    }
+    frame.peerStream() => stream!
+    "$begun requests, $count stream cancellations:" -> print
+    peers! -> receive(stream!, bytes!, 0, bytes! -> len) -> when {
+        Ok(_) { " $(peers!.control.skipped)" -> print }
+        Err(failure) { printFailure(failure) }
+    }
+    "" -> println
+}
+
+cancellationCounts: -> Unit uses Console {
+    showCancellations(0, 4096)
+    showCancellations(0, 4097)
+    showCancellations(1, 4097)
+    showCancellations(1, 4098)
+    showCancellations(5000, 5000)
+    showCancellations(5000, 9096)
+    showCancellations(5000, 9097)
+}
+
+main {
+    errorCodes()
+    requests()
+    scripts()
+    settingCounts()
+    skippedCounts()
+    cancellationCounts()
+    announcedSection()
+    streams(frame.Role.Server)
+    streams(frame.Role.Client)
+    writers()
+}

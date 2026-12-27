@@ -1,0 +1,1875 @@
+namespace std.net.http.http3
+
+import std.net
+import std.net.http
+import std.net.http.http3.exchange as shared
+import std.net.http.http3.frame
+import std.net.http.http3.message
+import std.net.http.http3.qpack
+import std.net.http.response as responses
+import std.net.quic.server as quic
+import std.net.tls.hello as hello
+import std.net.tls.server as tls
+import std.time
+
+# An HTTP/3 server on one UDP socket (RFC 9114, RFC 9204). The program calls `next`
+# in a loop. This call serves all connections and returns what the program has to
+# know. No other call waits: `read` returns the content that has arrived, and
+# `write` takes as much as there is room for. So one program works on many requests
+# at the same time, and a slow client delays only its own requests.
+#
+# `next` waits for the clients of this server only. A program that has other connections
+# as well, such as a proxy, gives each of them a deadline in the past until none has
+# news, and then lets one of them wait for a few milliseconds. That is the longest delay
+# for the others.
+#
+# There is no dynamic table for fields, no push, no extended CONNECT, no datagram,
+# and no priority among the responses of a connection.
+#
+# When hardly any room for new connections is left, the server ends the connection
+# without a request that was not used for the longest time (GOAWAY, RFC 9114 5.2).
+#
+# When a response is complete, the server discards the content that the program has
+# not read and that still arrives: at most 1 MiB, and for two seconds. Then it asks
+# the client to stop. Some browsers lose the response when they are asked before they
+# have sent everything.
+
+public struct Options {
+    # The socket, the certificate, and the limits for connections and streams. The
+    # application protocol is always h3.
+    public transport: quic.Options
+    # The limits of a header or trailer section. A request with a larger header
+    # section gets the status 431. Clients only learn `maxSectionBytes`, so the other
+    # two have to allow as much. The Huffman codes of rare bytes are up to four times as
+    # long as the bytes themselves, and a browser can send each cookie as a field.
+    public fields: qpack.Limits
+    # How long a request waits for its client: for the rest of the head after its first
+    # byte, for the next piece of content that the program wants, and for the client to
+    # acknowledge more of the response. The time that the program needs does not count, nor
+    # does the time in which the client cannot send because the program does not read. A
+    # request may also have to wait for its turn: except in the middle of a head, its time
+    # begins anew as long as the client sends or takes at least ten bytes a second of other
+    # requests. The transport tells what the client has taken only in steps that can be
+    # larger than 100,000 bytes, so a short time ends slow connections that still move. Zero
+    # means no limit at all.
+    #
+    # This is no limit for a whole request. A client that sends or takes a little of each
+    # one from time to time, or ten bytes a second of a single one, keeps all requests that
+    # it may have open, with their buffers, for as long as it likes. A program that does not
+    # want that gives them up with `cancel` by its own clock.
+    public stallTimeout: time.Duration
+}
+
+# Names one request for the time of the server. A name outlives its request and does
+# no harm then.
+public struct RequestId {
+    # No other request of the server has this number.
+    public number: UInt64
+    channel: quic.StreamId
+    # The place in the table of requests.
+    place: Int
+}
+
+public struct Request {
+    public id: RequestId
+    public head: message.Request
+}
+
+# Why a request has ended before its response was complete.
+public enum Cause {
+    # The client gave up the request or the response with this error code.
+    Reset(UInt64)
+    # The content does not have the length that the head declares, or it breaks
+    # another rule of RFC 9114.
+    Malformed
+    # The client kept the server waiting for longer than `stallTimeout`.
+    Stalled
+    # The connection is over.
+    Disconnected
+}
+
+public struct Cancellation {
+    public id: RequestId
+    public cause: Cause
+}
+
+public enum Event {
+    # The head of a request is complete. The program answers with `respond`, or with
+    # `begin`, `write` and `finish`, now or later, or gives it up with `cancel`. It has
+    # to refuse a request for an authority that is not its own, with the status 421
+    # (RFC 9110 7.4). Nothing tells it of content before it has called `read`.
+    Request(Request)
+    # `read` has something new. This comes once after `read` has returned Pending, or
+    # Data without the rest of what is there. So the program can read once or as often as
+    # it wants for each event.
+    Readable(RequestId)
+    # `write` takes content again after it did not take everything.
+    Writable(RequestId)
+    # The request has ended before the program was done with it. It is the last event
+    # of the request. After `respond` and `finish` the program is done: nothing tells it
+    # whether the client has taken the whole response.
+    Cancelled(Cancellation)
+    # All connections are over after `shutdown`.
+    Stopped
+}
+
+public enum ReadResult {
+    # This many bytes of content were appended.
+    Data(Int)
+    # Nothing is there now. A Readable event will follow.
+    Pending
+    # The content is complete.
+    End
+    # The request has ended, or its content was given up with the response.
+    Closed
+}
+
+# Why a call for a response has changed nothing.
+public enum Refusal {
+    # The request has ended. If the program was not done with it, the Cancelled event
+    # tells why.
+    Closed
+    # The response has begun already, has not begun yet or is complete.
+    OutOfOrder
+    # The content does not have the declared length, or the response has none.
+    WrongLength
+    # The client does not accept such a large head. The request stays open: the
+    # program can send a smaller head or call `cancel`.
+    HeadTooLarge
+}
+
+# What the server receives for a request.
+enum Phase {
+    # The head is not complete, and the program does not know the request.
+    Head
+    # The program can read the content.
+    Content
+    # The program is done, but the client has not ended its side. What it still
+    # sends is discarded.
+    Drain
+    Over
+}
+
+# What the server sends for a request.
+enum Stage {
+    # The final response has not begun.
+    Waiting
+    Content
+    # The program is done. The rest leaves as the client takes it.
+    Finishing
+    Over
+}
+
+# One request with its response.
+struct Exchange {
+    # The number is 0 for an unused place.
+    id: RequestId
+    phase: Phase
+    incoming: shared.Receiver
+    # Whether the stream has nothing more after the input of `incoming`.
+    hasArrived: Bool
+    # Whether the client waits for the status 100 before it sends content.
+    expectsContinue: Bool
+    # Whether the content stays readable after the end of the response.
+    keepsContent: Bool
+    # Whether the program has read the content to its end.
+    hasEnded: Bool
+    stage: Stage
+    isHead: Bool
+    # Whether the client has asked for a tunnel and got it.
+    isTunnel: Bool
+    # Whether the final response cannot have content. What the program writes is dropped.
+    isBare: Bool
+    outgoing: shared.Sender
+    # Whether the program waits for a Readable or a Writable event.
+    awaitsReadable: Bool
+    awaitsWritable: Bool
+    # Whether the request is in `Server.unread`.
+    isUnread: Bool
+    # Counts the calls of `sweep` that have found nothing new from the client.
+    waited: Int
+    # How many bytes were taken from the stream, and how many had arrived on the others of
+    # the connection when `sweep` has set `waited` to 0 for the last time.
+    taken: UInt64
+    others: UInt64
+    # How much content was discarded, and when that ends, `never` before it begins.
+    discarded: UInt64
+    discardEnd: UInt64
+}
+
+# How a request ends early.
+struct Ending {
+    cause: Cause
+    # What the client is told.
+    failure: frame.Failure
+}
+
+enum HeadResult {
+    Pending
+    Complete(message.Request)
+    TooLarge
+    Broken(Ending)
+}
+
+# A unidirectional stream of the client.
+struct Source {
+    id: UInt64
+    state: frame.PeerStream
+}
+
+# A request stream and the place of its request.
+struct Entry {
+    id: UInt64
+    place: Int
+}
+
+# One connection.
+struct Client {
+    peer: quic.Peer
+    # The control stream of this side, and what it has not taken yet.
+    control: quic.StreamId
+    output: [UInt8; ~]
+    # It also counts the elements without any effect on all streams of the connection.
+    peers: frame.PeerStreams
+    sources: [Source; ~]
+    requests: [Entry; ~]
+    # The ID of the next request stream.
+    nextRequest: UInt64
+    # Whether GOAWAY was sent, and when, and whether the end only waits for the client
+    # to acknowledge everything.
+    isLeaving: Bool
+    leftAt: UInt64
+    isEnding: Bool
+    # When the connection ends, `never` before the client has acknowledged everything.
+    endsAt: UInt64
+    # Whether the client had received everything already a while before GOAWAY.
+    hasRead: Bool
+    # When a request ended for the last time, or when the connection began.
+    usedAt: UInt64
+}
+
+struct Slot {
+    # Empty or a single client.
+    client: [Client; ~]
+}
+
+public struct Server {
+    transport: quic.Server
+    fields: qpack.Limits
+    start: time.MonotonicInstant
+    # In the order of the connections in the transport.
+    slots: [Slot; ~]
+    clients: Int
+    # With more clients unused connections have to end.
+    comfortable: Int
+    # The requests of all clients, and the unused places among them.
+    exchanges: [Exchange; ~]
+    free: [Int; ~]
+    # Requests that are over. They keep their places until the next call of `next`, so
+    # that the program can still ask for the end of the content and the trailers.
+    ended: [RequestId; ~]
+    # Requests of which the program has read a part of what was there, and whether the
+    # next event is for one of them.
+    unread: [RequestId; ~]
+    isUnreadDue: Bool
+    accepted: UInt64
+    # Requests of which the program has to learn that they have ended.
+    cancelled: [Cancellation; ~]
+    # Milliseconds between two calls of `sweep`, and the time of the next one.
+    sweepPeriod: UInt64
+    nextSweep: UInt64
+    # How many bytes of other requests excuse a client that keeps one waiting.
+    leastProgress: UInt64
+    # The earliest `discardEnd` of a request and `endsAt` of a client, or before it, and
+    # while there are too many clients the time to look for an unused one.
+    nextEnd: UInt64
+    # The field line `date` for the second `dateSecond` of Unix time.
+    date: [UInt8; ~]
+    dateSecond: Long
+    isLeaving: Bool
+    # The time limit of `shutdown`, and whether it has passed.
+    endsAt: UInt64
+    isOver: Bool
+}
+
+never: -> UInt64 => 18_446_744_073_709_551_615
+
+# The most bytes that are taken from a stream at once while there is no reader for
+# them yet.
+pieceLimit: -> Int => 4_096
+
+# The most content in one DATA frame, unless the whole content is known at once.
+partLimit: -> Int => 16_384
+
+# A client may keep the server waiting for this many calls of `sweep`.
+sweepLimit: -> Int => 8
+
+# The most content that is discarded after the end of a response, and how many
+# milliseconds that takes at most.
+discardLimit: -> UInt64 => 1_048_576
+
+discardTime: -> UInt64 => 2_000
+
+# Milliseconds between the last acknowledgment and the end of a connection. Browsers
+# drop the part of a response that the page has not read when the connection ends.
+readingTime: -> UInt64 => 500
+
+# Events of the transport that the program does not learn. This many are handled
+# within one call of `next` even after its deadline.
+eventLimit: -> Int => 256
+
+# Milliseconds that a client has to leave before it is told to when the server needs
+# its place, after which an unused client has read everything, and between two times to
+# look for one.
+leavingTime: -> UInt64 => 2_000
+
+# What a date adds to the size of a header section: the name, 29 octets and 32.
+dateSize: -> UInt64 => 65
+
+# A server on `endpoint` that offers the usual limits of web servers.
+public options endpoint: net.Endpoint, identity: move tls.Identity -> Options {
+    Options {
+        transport: quic.options(endpoint, identity, protocols())
+        fields: qpack.Limits {
+            maxEncodedBytes: 65_536
+            maxSectionBytes: 16_384
+            maxFieldCount: 512
+        }
+        stallTimeout: duration(60_000)
+    }
+}
+
+protocols: -> hello.Protocols {
+    hello.protocols() => names!
+    names! -> add(['h', '3']) => isAdded
+    names!
+}
+
+# A deadline with which the transport does not wait.
+atOnce: -> Result<time.Deadline, quic.Error> uses Clock {
+    time.monotonicClock() -> deadlineAfter(duration(0)) -> when {
+        Ok(value) { Result<time.Deadline, quic.Error>.Ok(value) }
+        Err(error) { Result<time.Deadline, quic.Error>.Err(quic.Error.Deadline(error)) }
+    }
+}
+
+duration milliseconds: Long -> time.Duration {
+    time.milliseconds(milliseconds) -> when {
+        Ok(value) { value }
+        Err(_) { duration(0) }
+    }
+}
+
+smaller left: UInt64, right: UInt64 -> UInt64 {
+    left < right -> if { left } else { right }
+}
+
+append output: mut [UInt8; ~], source: [UInt8], start: Int, end: Int -> Unit {
+    start => index!
+    index! < end -> while {
+        output -> push(source[index!])
+        index! + 1 => index!
+    }
+}
+
+# A request that ends because of its client or its connection.
+given cause: Cause -> Ending => Ending {
+    cause: cause
+    failure: frame.Failure { code: frame.requestCancelled(), connection: false }
+}
+
+broken failure: frame.Failure -> Ending => Ending { cause: Cause.Malformed, failure: failure }
+
+checked result: Result<Unit, frame.Failure> -> Result<Unit, Ending> => result -> when {
+    Ok { Result<Unit, Ending>.Ok }
+    Err(failure) { Result<Unit, Ending>.Err(broken(failure)) }
+}
+
+# Writes bytes[start .. end) as far as there is room and returns how many.
+send transport: mut quic.Server, to: quic.StreamId, bytes: [UInt8], start: Int, end: Int -> Result<Int, Ending> {
+    transport -> write(to, bytes, start, end - start) -> when {
+        Accepted(count) { Result<Int, Ending>.Ok(count) }
+        Stopped(code) { Result<Int, Ending>.Err(given(Cause.Reset(code))) }
+        Closed { Result<Int, Ending>.Err(given(Cause.Disconnected)) }
+    }
+}
+
+impl Options {
+    # Binds the socket.
+    public listen: move self -> Result<Server, quic.Error> uses Network, Random, Clock {
+        self -> isValid
+            -> unless { Result<Server, quic.Error>.Err(quic.Error.InvalidOptions) -> return }
+        self.fields => fields
+        self.stallTimeout -> asMilliseconds => timeout
+        self.transport.maxConnections => maxConnections
+        self.transport => transport!
+        protocols() => transport!.protocols
+        transport! -> listen? => server
+        Long(sweepLimit()) => count
+        [Slot; ~] => slots
+        [UInt8; ~] => date
+        [Exchange; ~] => exchanges
+        [Int; ~] => free
+        [RequestId; ~] => ended
+        [RequestId; ~] => unread
+        [Cancellation; ~] => cancelled
+        Result<Server, quic.Error>.Ok(Server {
+            transport: server
+            fields: fields
+            start: time.monotonicClock() -> now
+            slots: slots
+            clients: 0
+            comfortable: maxConnections - (maxConnections + 15) / 16
+            exchanges: exchanges
+            free: free
+            ended: ended
+            unread: unread
+            isUnreadDue: false
+            accepted: 0
+            cancelled: cancelled
+            sweepPeriod: timeout > 0 -> if { UInt64((timeout - 1) / count + 1) } else { never() }
+            nextSweep: 0
+            leastProgress: UInt64(timeout / 100 + 1)
+            nextEnd: never()
+            date: date
+            dateSecond: -1
+            isLeaving: false
+            endsAt: never()
+            isOver: false
+        })
+    }
+
+    # A client needs three streams for itself (RFC 9114 6.2).
+    isValid: self -> Bool {
+        self.transport.limits.unidirectionalStreams >= 3
+            and self.fields.maxEncodedBytes >= 0
+            and self.fields.maxSectionBytes >= 0
+            and self.fields.maxFieldCount >= 0
+    }
+}
+
+impl RequestId {
+    public isSame: self, other: RequestId -> Bool => self.number == other.number
+}
+
+impl Request {
+    # Starts the head of the response. A known length of the content is part of it.
+    public response: self, status: Int, contentLength: Option<UInt64> -> Result<message.ResponseWriter, http.Error> {
+        message.response(self.head -> methodText, status, contentLength)
+    }
+}
+
+# Starts a trailer section for `finishWith`.
+public trailerSection: -> message.TrailerWriter => message.trailerWriter()
+
+createExchange id: RequestId, limits: qpack.Limits -> Exchange {
+    shared.receiver(frame.Role.Server, limits) => incoming
+    shared.sender() => outgoing
+    Exchange {
+        id: id
+        phase: Phase.Head
+        incoming: incoming
+        hasArrived: false
+        expectsContinue: false
+        keepsContent: false
+        hasEnded: false
+        stage: Stage.Waiting
+        isHead: false
+        isTunnel: false
+        isBare: false
+        outgoing: outgoing
+        awaitsReadable: false
+        awaitsWritable: false
+        isUnread: false
+        waited: 0
+        taken: 0
+        others: 0
+        discarded: 0
+        discardEnd: never()
+    }
+}
+
+impl Exchange {
+    # ---- Receiving
+
+    # Whether the program has got the Request event.
+    isKnown: self -> Bool => self.phase -> when {
+        Head { false }
+        else { true }
+    }
+
+    # Whether the response is complete for the program.
+    isAnswered: self -> Bool => self.stage -> when {
+        Finishing { true }
+        Over { true }
+        else { false }
+    }
+
+    # Whether the program needs no news of the request, or does not know it.
+    isDone: self -> Bool {
+        self.phase -> when {
+            Head { true }
+            Content { (self -> isAnswered) and not self.keepsContent }
+            else { self -> isAnswered }
+        }
+    }
+
+    # Whether nothing is left to receive or to send.
+    isOver: self -> Bool {
+        self.phase -> when {
+            Over { true }
+            else { false }
+        } => hasReceived
+        self.stage -> when {
+            Over { hasReceived }
+            else { false }
+        }
+    }
+
+    # Whether it is the turn of the client to send something.
+    awaitsClient: self -> Bool {
+        self.id.number > 0 -> unless { false -> return }
+        self.phase -> when {
+            Head { true }
+            else { self.awaitsReadable }
+        }
+    }
+
+    # Whether a part of the head has arrived, but not all of it. The program does not know
+    # such a request, so it cannot give it up.
+    hasPartOfHead: self -> Bool => self.phase -> when {
+        Head { self.taken > 0 }
+        else { false }
+    }
+
+    isDraining: self -> Bool => self.phase -> when {
+        Drain { true }
+        else { false }
+    }
+
+    # Takes bytes from the stream until the head is complete.
+    readHead: mut self, transport: mut quic.Server -> HeadResult {
+        true -> while {
+            transport -> read(self.id.channel, self.incoming.input, pieceLimit()) -> when {
+                Data(count) {
+                    # The time for the head begins now.
+                    self.taken == 0 -> if { 0 => self.waited }
+                    self.taken + UInt64(count) => self.taken
+                }
+                Waiting { HeadResult.Pending -> return }
+                End { HeadResult.Broken(self -> endWithoutHead) -> return }
+                Reset(code) { HeadResult.Broken(given(Cause.Reset(code))) -> return }
+                Unknown { HeadResult.Broken(given(Cause.Disconnected)) -> return }
+            }
+            self.incoming -> head -> when {
+                More {}
+                Head(section) { self -> beginContent(section) -> return }
+                TooLarge { HeadResult.TooLarge -> return }
+                Failed(failure) { HeadResult.Broken(broken(failure)) -> return }
+            }
+        }
+        HeadResult.Pending
+    }
+
+    # The stream has ended before a complete head.
+    endWithoutHead: self -> Ending => self.incoming -> finish -> when {
+        Ok { given(Cause.Malformed) }
+        Err(failure) { broken(failure) }
+    }
+
+    beginContent: mut self, section: move qpack.Section -> HeadResult {
+        message.request(section) -> when {
+            Ok(value) { value }
+            Err(failure) { HeadResult.Broken(broken(failure)) -> return }
+        } => request
+        self.incoming -> beginContent(request.contentLength)
+        request -> expectsContinue => self.expectsContinue
+        (request -> methodText) == "HEAD" => self.isHead
+        Phase.Content => self.phase
+        0 => self.waited
+        HeadResult.Complete(request)
+    }
+
+    # Appends content that has arrived.
+    read: mut self, transport: mut quic.Server, output: mut [UInt8; ~], maxBytes: Int -> Result<ReadResult, Ending> {
+        0 => count!
+        true => hasMore!
+        hasMore! and count! < maxBytes -> while {
+            self.incoming -> content(output, maxBytes - count!) -> when {
+                Ok(value) { value }
+                Err(failure) { Result<ReadResult, Ending>.Err(broken(failure)) -> return }
+            } => added
+            count! + added => count!
+            count! < maxBytes
+                -> if { self -> refill(transport, maxBytes - count!)? => hasMore! }
+        }
+        count! > 0 -> if { Result<ReadResult, Ending>.Ok(ReadResult.Data(count!)) -> return }
+        self.hasArrived -> unless { Result<ReadResult, Ending>.Ok(ReadResult.Pending) -> return }
+        self.incoming -> finish -> checked?
+        Phase.Over => self.phase
+        Result<ReadResult, Ending>.Ok(ReadResult.End)
+    }
+
+    # Takes at most `room` bytes from the stream, so that there is not more content than
+    # the program wants. False when there are none.
+    refill: mut self, transport: mut quic.Server, room: Int -> Result<Bool, Ending> {
+        self.hasArrived -> if { Result<Bool, Ending>.Ok(false) -> return }
+        transport -> read(self.id.channel, self.incoming.input, room) -> when {
+            Data(count) {
+                self.taken + UInt64(count) => self.taken
+                0 => self.waited
+                Result<Bool, Ending>.Ok(true)
+            }
+            Waiting { Result<Bool, Ending>.Ok(false) }
+            End {
+                true => self.hasArrived
+                Result<Bool, Ending>.Ok(false)
+            }
+            Reset(code) { Result<Bool, Ending>.Err(given(Cause.Reset(code))) }
+            Unknown { Result<Bool, Ending>.Err(given(Cause.Disconnected)) }
+        }
+    }
+
+    # Ends the interest in the content. What has arrived until now is still checked.
+    # The client is asked to stop at once when it has announced more than the server
+    # discards (RFC 9114 4.1).
+    giveUpContent: mut self, transport: mut quic.Server -> Result<Unit, Ending> {
+        false => self.awaitsReadable
+        self -> isReading -> unless { Result<Unit, Ending>.Ok -> return }
+        true => hasMore!
+        hasMore! -> while {
+            [UInt8; ~] => unread!
+            self -> read(transport, unread!, partLimit())? -> when {
+                Data(_) {}
+                else { false => hasMore! }
+            }
+        }
+        # The end has arrived as well.
+        self -> isReading -> unless { Result<Unit, Ending>.Ok -> return }
+        Phase.Drain => self.phase
+        (self.incoming -> missing) > discardLimit()
+            -> if { self -> stopClient(transport) }
+        Result<Unit, Ending>.Ok
+    }
+
+    # Asks the client to send nothing more.
+    stopClient: mut self, transport: mut quic.Server -> Unit {
+        transport -> stopSending(self.id.channel, frame.noError())
+        self -> endReceiving
+    }
+
+    endReceiving: mut self -> Unit {
+        Phase.Over => self.phase
+        never() => self.discardEnd
+    }
+
+    isReading: self -> Bool => self.phase -> when {
+        Content { true }
+        else { false }
+    }
+
+    # Whether there is something to read that the transport has already given away.
+    hasRest: self -> Bool => self.hasArrived or (self.incoming.input -> len) > 0
+
+    # Discards what has arrived on a stream whose content nobody reads.
+    drain: mut self, transport: mut quic.Server -> Unit {
+        true => hasMore!
+        hasMore! -> while {
+            [UInt8; ~] => unread!
+            transport -> read(self.id.channel, unread!, partLimit()) -> when {
+                Data(count) {
+                    self.discarded + UInt64(count) => self.discarded
+                    self.discarded <= discardLimit() => hasMore!
+                    hasMore! -> unless { self -> stopClient(transport) }
+                }
+                Waiting { false => hasMore! }
+                else {
+                    self -> endReceiving
+                    false => hasMore!
+                }
+            }
+        }
+    }
+
+    # ---- Sending
+
+    # Writes what waits. True when nothing is left.
+    flush: mut self, transport: mut quic.Server -> Result<Bool, Ending> {
+        self.outgoing.output -> len => end
+        send(transport, self.id.channel, self.outgoing.output, self.outgoing.outputAt, end)? => count
+        self.outgoing -> taken(count)
+        Result<Bool, Ending>.Ok((self.outgoing -> pending) == 0)
+    }
+
+    # Begins the final response. `date` is the field line for a head without a date.
+    begin: mut self, head: ref message.ResponseHead, date: [UInt8] -> Unit {
+        [UInt8; ~] => section!
+        append(section!, head.section, 0, head.section -> len)
+        head.hasDate -> unless { append(section!, date, 0, date -> len) }
+        false => self.expectsContinue
+        Stage.Content => self.stage
+        head.disposition -> when {
+            Send { not self.isHead }
+            Suppress { false }
+            Tunnel {
+                self.incoming -> beginTunnel
+                true => self.isTunnel
+                true
+            }
+        } => hasContent
+        not hasContent => self.isBare
+        hasContent -> if { head.contentLength } else { Option<UInt64>.Some(0) } => length
+        self.outgoing -> head(section!, length)
+    }
+
+    # Sends an interim response.
+    announce: mut self, transport: mut quic.Server, head: ref message.ResponseHead -> Result<Bool, Ending> {
+        self.outgoing -> head(head.section, Option<UInt64>.Some(0))
+        self -> flush(transport)
+    }
+
+    # Tells the client that its content is welcome (RFC 9110 10.1.1).
+    welcome: mut self, transport: mut quic.Server -> Result<Bool, Ending> {
+        false => self.expectsContinue
+        message.response("", 100, Option<UInt64>.None) -> when {
+            Ok(value) { value }
+            Err(_) { Result<Bool, Ending>.Ok(true) -> return }
+        } => writer
+        writer -> finish -> when {
+            Ok(head) { self -> announce(transport, head) }
+            Err(_) { Result<Bool, Ending>.Ok(true) }
+        }
+    }
+
+    # Takes content[start ..] in DATA frames as far as there is room.
+    write: mut self, transport: mut quic.Server, content: [UInt8], start: Int -> Result<Int, Ending> {
+        self.isBare -> if { Result<Int, Ending>.Ok((content -> len) - start) -> return }
+        start => at!
+        self -> flush(transport)? => isFree!
+        isFree! and at! < (content -> len) -> while {
+            (content -> len) - at! => left
+            left < partLimit() -> if { left } else { partLimit() } => count
+            self -> writePart(transport, content, at!, at! + count)? => isFree!
+            at! + count => at!
+        }
+        at! < (content -> len) => self.awaitsWritable
+        Result<Int, Ending>.Ok(at! - start)
+    }
+
+    # Takes content[start .. end) as one DATA frame. True when nothing of it waits.
+    writePart: mut self, transport: mut quic.Server, content: [UInt8], start: Int, end: Int -> Result<Bool, Ending> {
+        self.outgoing -> beginPart(end - start)
+        self -> flush(transport)? => isFree
+        isFree
+            -> if { send(transport, self.id.channel, content, start, end)? } else { 0 } => count
+        self.outgoing -> keep(content, start + count, end)
+        Result<Bool, Ending>.Ok(start + count == end)
+    }
+
+    # Writes what waits, and the end after a complete response. True when nothing is
+    # left.
+    advance: mut self, transport: mut quic.Server -> Result<Bool, Ending> {
+        self -> flush(transport)? => isFree
+        isFree and (self -> isAnswered) -> if {
+            transport -> finish(self.id.channel) => isFinished
+            Stage.Over => self.stage
+        }
+        Result<Bool, Ending>.Ok(isFree)
+    }
+
+    # The program is done with the response.
+    complete: mut self, transport: mut quic.Server -> Result<Bool, Ending> {
+        Stage.Finishing => self.stage
+        false => self.awaitsWritable
+        0 => self.waited
+        self.keepsContent -> unless { self -> giveUpContent(transport)? }
+        self -> advance(transport)
+    }
+
+    # Sends a complete response.
+    respond: mut self, transport: mut quic.Server, head: ref message.ResponseHead, date: [UInt8], content: [UInt8] -> Result<Bool, Ending> {
+        self -> begin(head, date)
+        Stage.Finishing => self.stage
+        content -> len => length
+        length > 0 and (self.outgoing -> permits(length))
+            -> if { self -> writePart(transport, content, 0, length)? => isFree }
+        self -> complete(transport)
+    }
+}
+
+lengthOf head: ref message.ResponseHead -> UInt64 => head.contentLength -> when {
+    Some(length) { length }
+    None { never() }
+}
+
+storeSource sources: mut [Source; ~], index: Int, source: Source -> Unit {
+    source => sources[index]
+}
+
+impl Client {
+    # The place of the request on a stream, or -1.
+    placeOf: self, id: UInt64 -> Int {
+        0 => index!
+        index! < (self.requests -> len) -> while {
+            self.requests[index!].id == id -> if { self.requests[index!].place -> return }
+            index! + 1 => index!
+        }
+        -1
+    }
+
+    forget: mut self, id: UInt64 -> Unit {
+        0 => index!
+        index! < (self.requests -> len) and self.requests[index!].id != id
+            -> while { index! + 1 => index! }
+        index! < (self.requests -> len) -> if { self.requests -> take(index!) => removed }
+    }
+
+    # Writes what waits for the control stream. False when the client does not want
+    # this stream any more.
+    flush: mut self, transport: mut quic.Server -> Bool {
+        self.output -> len => length
+        transport -> write(self.control, self.output, 0, length) -> when {
+            Accepted(count) { count }
+            Stopped(_) { false -> return }
+            Closed { length }
+        } => count
+        [UInt8; ~] => rest!
+        append(rest!, self.output, count, length)
+        rest! => self.output
+        true
+    }
+
+    # Reads a unidirectional stream of the client as far as it has arrived.
+    receive: mut self, transport: mut quic.Server, from: quic.StreamId -> Result<Unit, frame.Failure> {
+        0 => index!
+        index! < (self.sources -> len) and self.sources[index!].id != from.id
+            -> while { index! + 1 => index! }
+        index! == (self.sources -> len)
+            -> if { self.sources -> push(Source { id: from.id, state: frame.peerStream() }) }
+        self.sources[index!].state => state!
+        true => isOpen!
+        true => hasMore!
+        hasMore! -> while {
+            [UInt8; ~] => piece!
+            transport -> read(from, piece!, pieceLimit()) -> when {
+                Data(count) {
+                    self.peers -> receive(state!, piece!, 0, count)? => isOpen!
+                    isOpen! -> unless { transport -> stopSending(from, frame.streamCreationError()) }
+                    isOpen! => hasMore!
+                }
+                Waiting { false => hasMore! }
+                Unknown { false => hasMore! }
+                else {
+                    self.peers -> close(state!)?
+                    false => isOpen!
+                    false => hasMore!
+                }
+            }
+        }
+        isOpen!
+            -> if { storeSource(self.sources, index!, Source { id: from.id, state: state! }) } else { self.sources -> take(index!) => removed }
+        Result<Unit, frame.Failure>.Ok
+    }
+}
+
+impl Server {
+    public localEndpoint: self -> Result<net.Endpoint, quic.Error> uses Network => self.transport -> localEndpoint
+
+    # The address of the client now. It can change. None when its connection is over.
+    public remoteEndpoint: self, id: RequestId -> Option<net.Endpoint> => self.transport -> remoteEndpoint(id.channel.peer)
+
+    # Milliseconds since the start of the server.
+    clock: self -> UInt64 uses Clock {
+        time.monotonicClock() -> now -> durationSince(self.start) -> when {
+            Ok(value) { UInt64(value -> asMilliseconds) }
+            Err(_) { 0 }
+        }
+    }
+
+    # ---- The tables
+
+    # Takes a request out of its place, so that it can be changed. `putBack` has to
+    # follow.
+    takeOut: mut self, place: Int -> Exchange {
+        (self.exchanges -> len) - 1 => last
+        place < last -> if { self.exchanges -> exchange(place, last) }
+        self.exchanges -> take(last)
+    }
+
+    putBack: mut self, place: Int, current: move Exchange -> Unit {
+        self.exchanges -> len => last
+        self.exchanges -> push(current)
+        place < last -> if { self.exchanges -> exchange(place, last) }
+    }
+
+    # The place of a request, or -1 after its end.
+    placeOf: self, id: RequestId -> Int {
+        id.place < (self.exchanges -> len) and id.number > 0
+            -> unless { -1 -> return }
+        self.exchanges[id.place].id.number == id.number
+            -> if { id.place } else { -1 }
+    }
+
+    # Takes a request out of its place, so that its stream can be read. `putReader` has
+    # to follow.
+    takeReader: mut self, place: Int -> Exchange {
+        self -> takeOut(place) => current!
+        current!.id.channel.peer -> place => slot
+        current!.incoming -> setSkipped(self.slots[slot].client[0].peers.control.skipped)
+        current!
+    }
+
+    putReader: mut self, place: Int, current: move Exchange -> Unit {
+        current.id.channel.peer -> place => slot
+        current.incoming -> skipped => skipped
+        self -> putBack(place, current)
+        self.slots[slot].client[0].peers.control.skipped == skipped
+            -> if { return }
+        self -> takeClient(slot) => client!
+        client!.peers -> setSkipped(skipped)
+        self -> putClient(slot, client!)
+    }
+
+    # Whether there is a client with this name.
+    hasClient: self, peer: quic.Peer -> Bool {
+        peer -> place => slot
+        slot < (self.slots -> len) and (self.slots[slot].client -> len) > 0
+            -> unless { false -> return }
+        self.slots[slot].client[0].peer -> isSame(peer)
+    }
+
+    # Takes a client out of its slot, so that it can be changed. `putClient` has to
+    # follow, unless the connection is over.
+    takeClient: mut self, slot: Int -> Client {
+        (self.slots -> len) - 1 => last
+        slot < last -> if { self.slots -> exchange(slot, last) }
+        self.slots -> take(last) => held!
+        held!.client -> take(0) => client
+        self.slots -> push(held!)
+        slot < last -> if { self.slots -> exchange(slot, last) }
+        client
+    }
+
+    putClient: mut self, slot: Int, client: move Client -> Unit {
+        slot >= (self.slots -> len) -> while {
+            [Client; ~] => none
+            self.slots -> push(Slot { client: none })
+        }
+        (self.slots -> len) - 1 => last
+        slot < last -> if { self.slots -> exchange(slot, last) }
+        self.slots -> take(last) => held!
+        held!.client -> push(client)
+        self.slots -> push(held!)
+        slot < last -> if { self.slots -> exchange(slot, last) }
+    }
+
+    # Begins a request on a new stream and returns its place.
+    accept: mut self, from: quic.StreamId -> Int {
+        (self.free -> len) == 0 -> if {
+            self.free -> push(self.exchanges -> len)
+            RequestId { number: 0, channel: from, place: 0 } => nobody
+            self.exchanges -> push(createExchange(nobody, self.fields))
+        }
+        self.free -> take((self.free -> len) - 1) => place
+        self.accepted + 1 => self.accepted
+        RequestId { number: self.accepted, channel: from, place: place } => id
+        self -> takeOut(place) => unused
+        createExchange(id, self.fields) => current!
+        self.transport -> received(from.peer, true) => current!.others
+        self -> putBack(place, current!)
+        from.peer -> place => slot
+        self -> takeClient(slot) => client!
+        client!.requests -> push(Entry { id: from.id, place: place })
+        client!.peers -> permitCancellation
+        from.id + 4 => client!.nextRequest
+        self -> putClient(slot, client!)
+        place
+    }
+
+    # Empties the place of a request.
+    clear: mut self, place: Int -> Unit {
+        self -> takeOut(place) => former
+        RequestId { number: 0, channel: former.id.channel, place: place } => nobody
+        self -> putBack(place, createExchange(nobody, self.fields))
+        self.free -> push(place)
+    }
+
+    # ---- The end of requests and connections
+
+    # Forgets the requests that are over.
+    releaseEnded: mut self -> Unit uses Clock {
+        (self.ended -> len) > 0 -> while {
+            self.ended -> take((self.ended -> len) - 1) => id
+            # Its connection can have ended as well.
+            self -> placeOf(id) => place
+            place >= 0 -> if { self -> release(place) }
+        }
+    }
+
+    # Forgets a request whose stream needs nothing more.
+    release: mut self, place: Int -> Unit uses Clock {
+        self.exchanges[place].id.channel => channel
+        self -> clear(place)
+        channel.peer -> place => slot
+        self -> clock => now
+        self -> takeClient(slot) => client!
+        client! -> forget(channel.id)
+        now => client!.usedAt
+        self -> endIfIdle(client!)
+        self -> putClient(slot, client!)
+    }
+
+    # Lets a connection end after GOAWAY as soon as all requests are over and the
+    # client has received everything.
+    endIfIdle: mut self, client: mut Client -> Unit {
+        client.isLeaving and not client.isEnding
+            and (client.requests -> len) == 0
+            and (client.output -> len) == 0
+            -> unless { return }
+        true => client.isEnding
+        self.transport -> awaitDelivery(client.peer)
+    }
+
+    # Ends a request early. The program learns it unless it was done with it.
+    end: mut self, place: Int, reason: Ending -> Unit uses Clock {
+        self -> report(place, reason.cause)
+        self -> abandon(place, reason.failure)
+    }
+
+    # Tells the client that a request has ended early.
+    abandon: mut self, place: Int, failure: frame.Failure -> Unit uses Clock {
+        self.exchanges[place].id.channel => channel
+        failure.connection -> if {
+            self -> release(place)
+            self -> closeClient(channel.peer, failure.code)
+            return
+        }
+        # The program has not worked on it, so the client can repeat the request
+        # (RFC 9114 4.1.1).
+        failure.code == frame.requestCancelled() and not (self.exchanges[place] -> isKnown)
+            -> if { frame.requestRejected() } else { failure.code } => code
+        self.exchanges[place].stage -> when {
+            Over {}
+            else { self.transport -> reset(channel, code) }
+        }
+        self.transport -> stopSending(channel, code)
+        self -> release(place)
+    }
+
+    report: mut self, place: Int, cause: Cause -> Unit {
+        self.exchanges[place] -> isDone -> if { return }
+        self.cancelled -> push(Cancellation { id: self.exchanges[place].id, cause: cause })
+    }
+
+    # Ends a connection at once.
+    closeClient: mut self, peer: quic.Peer, code: UInt64 -> Unit uses Clock {
+        self.transport -> closeConnection(peer, code)
+        self -> dropClient(peer)
+    }
+
+    # Forgets a connection that is over, with its requests.
+    dropClient: mut self, peer: quic.Peer -> Unit {
+        self -> hasClient(peer) -> unless { return }
+        self -> takeClient(peer -> place) => client
+        self.clients - 1 => self.clients
+        0 => index!
+        index! < (client.requests -> len) -> while {
+            client.requests[index!].place => place
+            self -> report(place, Cause.Disconnected)
+            self -> clear(place)
+            index! + 1 => index!
+        }
+    }
+
+    # Goes on after a request was changed: ends it after an error, or lets `next` forget
+    # it when nothing is left to do.
+    settle: mut self, place: Int, result: Result<Bool, Ending> -> Unit uses Clock {
+        result -> when {
+            Ok(_) {
+                self.exchanges[place] -> isOver -> if {
+                    self.ended -> push(self.exchanges[place].id)
+                    return
+                }
+                self.exchanges[place] -> isDraining and self.exchanges[place].discardEnd == never()
+                    -> if { self -> beginDiscard(place) }
+            }
+            Err(reason) { self -> end(place, reason) }
+        }
+    }
+
+    beginDiscard: mut self, place: Int -> Unit uses Clock {
+        (self -> clock) + discardTime() => end
+        self -> takeOut(place) => current!
+        end => current!.discardEnd
+        self -> putBack(place, current!)
+        smaller(self.nextEnd, end) => self.nextEnd
+    }
+
+    # Asks the clients to stop that still send content which is discarded, ends the
+    # connections whose clients have had the time to read everything, and makes room when
+    # clients have become unused since the last new one.
+    runEnds: mut self, now: UInt64 -> Unit uses Clock {
+        never() => next!
+        0 => place!
+        place! < (self.exchanges -> len) -> while {
+            self.exchanges[place!].discardEnd => end
+            end <= now -> if { self -> stopClient(place!) } else { smaller(next!, end) => next! }
+            place! + 1 => place!
+        }
+        0 => slot!
+        slot! < (self.slots -> len) -> while {
+            (self.slots[slot!].client -> len) > 0 -> if {
+                self.slots[slot!].client[0].endsAt => end
+                end <= now -> if {
+                    self -> closeClient(self.slots[slot!].client[0].peer, frame.noError())
+                } else { smaller(next!, end) => next! }
+            }
+            slot! + 1 => slot!
+        }
+        self.clients > self.comfortable -> if {
+            self -> makeRoom(leavingTime())
+            smaller(next!, now + leavingTime()) => next!
+        }
+        # Many ends one after the other shall not cost much time.
+        next! < now + 100 -> if { now + 100 } else { next! } => self.nextEnd
+    }
+
+    stopClient: mut self, place: Int -> Unit uses Clock {
+        self -> takeOut(place) => current!
+        current! -> stopClient(self.transport)
+        self -> putBack(place, current!)
+        self -> settle(place, Result<Bool, Ending>.Ok(true))
+    }
+
+    # ---- Events of the transport
+
+    handle: mut self, event: quic.Event -> Option<Event> uses Clock {
+        event -> when {
+            Established(peer) {
+                self -> admit(peer)
+                Option<Event>.None
+            }
+            Readable(from) { self -> onReadable(from) }
+            Writable(to) { self -> onWritable(to) }
+            Delivered(peer) {
+                self -> letRead(peer)
+                Option<Event>.None
+            }
+            Closed(closure) {
+                self -> dropClient(closure.peer)
+                Option<Event>.None
+            }
+            # The only stream of this side was opened at the beginning.
+            Openable(_) { Option<Event>.None }
+            Stopped { Option<Event>.Some(Event.Stopped) }
+        }
+    }
+
+    # Ends a connection. The client has received everything, and gets the time to read
+    # it unless it had that before.
+    letRead: mut self, peer: quic.Peer -> Unit uses Clock {
+        self -> hasClient(peer) -> unless { return }
+        self.slots[peer -> place].client[0].hasRead -> if {
+            self -> closeClient(peer, frame.noError())
+            return
+        }
+        (self -> clock) + readingTime() => end
+        self -> takeClient(peer -> place) => client!
+        end => client!.endsAt
+        self -> putClient(peer -> place, client!)
+        smaller(self.nextEnd, end) => self.nextEnd
+    }
+
+    # Begins a connection with the control stream of this side.
+    admit: mut self, peer: quic.Peer -> Unit uses Clock {
+        self.transport -> openStream(peer, false) -> when {
+            Some(id) { id }
+            None {
+                # RFC 9114 6.2 asks the client for room for three streams.
+                self.transport -> closeConnection(peer, frame.generalProtocolError())
+                return
+            }
+        } => control
+        [UInt8; ~] => output!
+        output! -> frame.appendControlStart(UInt64(self.fields.maxSectionBytes))
+        [Source; ~] => sources
+        [Entry; ~] => none
+        Client {
+            peer: peer
+            control: control
+            output: output!
+            peers: frame.peerStreams(frame.Role.Server)
+            sources: sources
+            requests: none
+            nextRequest: 0
+            isLeaving: false
+            leftAt: 0
+            isEnding: false
+            endsAt: never()
+            hasRead: false
+            usedAt: self -> clock
+        } => client
+        self.clients >= self.comfortable -> if {
+            self -> makeRoom(0)
+            smaller(self.nextEnd, (self -> clock) + leavingTime()) => self.nextEnd
+        }
+        self -> putClient(peer -> place, client)
+        self.clients + 1 => self.clients
+        self.isLeaving -> if { self -> leave(peer) } else { self -> flushControl(peer) }
+    }
+
+    # Ends a connection without a request, so that there is room for a new client: at once
+    # one that was asked to leave and does not, and otherwise the one that was not used for
+    # the longest time, by asking it to leave when that was `least` milliseconds.
+    makeRoom: mut self, least: UInt64 -> Unit uses Clock {
+        self -> clock => now
+        -1 => chosen!
+        0 => slot!
+        slot! < (self.slots -> len) -> while {
+            self -> canGo(slot!, now) -> if {
+                self.slots[slot!].client[0].isLeaving -> if {
+                    self -> closeClient(self.slots[slot!].client[0].peer, frame.noError())
+                    return
+                }
+                chosen! < 0 or self.slots[slot!].client[0].usedAt < self.slots[chosen!].client[0].usedAt
+                    -> if { slot! => chosen! }
+            }
+            slot! + 1 => slot!
+        }
+        chosen! >= 0 and now - self.slots[chosen!].client[0].usedAt >= least
+            -> if { self -> leave(self.slots[chosen!].client[0].peer) }
+    }
+
+    # Whether a slot has a client without a request that was not asked to leave, or has
+    # had the time for it, also since the end of its last request.
+    canGo: self, slot: Int, now: UInt64 -> Bool {
+        (self.slots[slot].client -> len) > 0
+            and (self.slots[slot].client[0].requests -> len) == 0
+            -> unless { false -> return }
+        self.slots[slot].client[0].isLeaving -> unless { true -> return }
+        now - self.slots[slot].client[0].leftAt >= leavingTime()
+            and now - self.slots[slot].client[0].usedAt >= leavingTime()
+    }
+
+    flushControl: mut self, peer: quic.Peer -> Unit uses Clock {
+        self -> takeClient(peer -> place) => client!
+        client! -> flush(self.transport) => isOpen
+        self -> endIfIdle(client!)
+        self -> putClient(peer -> place, client!)
+        isOpen -> unless { self -> closeClient(peer, frame.closedCriticalStream()) }
+    }
+
+    # Accepts no more requests on a connection (RFC 9114 5.2).
+    leave: mut self, peer: quic.Peer -> Unit uses Clock {
+        self -> clock => now
+        self.transport -> isDelivered(peer) => isDelivered
+        self -> takeClient(peer -> place) => client!
+        isDelivered and (client!.requests -> len) == 0
+            and now - client!.usedAt >= leavingTime() => client!.hasRead
+        true => client!.isLeaving
+        now => client!.leftAt
+        client!.output -> frame.appendGoAway(client!.nextRequest)
+        self -> putClient(peer -> place, client!)
+        self -> flushControl(peer)
+    }
+
+    onReadable: mut self, from: quic.StreamId -> Option<Event> uses Clock {
+        self -> hasClient(from.peer) -> unless { Option<Event>.None -> return }
+        from.id % 4 == 0 -> unless {
+            self -> receiveControl(from)
+            Option<Event>.None -> return
+        }
+        from.peer -> place => slot
+        self.slots[slot].client[0] -> placeOf(from.id) => known
+        known < 0 -> if {
+            # New streams come in the order of their IDs.
+            from.id < self.slots[slot].client[0].nextRequest
+                -> if { Option<Event>.None -> return }
+            self.slots[slot].client[0].isLeaving -> if {
+                self.transport -> reset(from, frame.requestRejected())
+                self.transport -> stopSending(from, frame.requestRejected())
+                Option<Event>.None -> return
+            }
+        }
+        known < 0 -> if { self -> accept(from) } else { known } => place
+        self.exchanges[place].phase -> when {
+            Head { self -> receiveHead(place) }
+            Content { self -> receiveContent(place) }
+            Drain {
+                self -> takeOut(place) => current!
+                current! -> drain(self.transport)
+                self -> putBack(place, current!)
+                self -> settle(place, Result<Bool, Ending>.Ok(true))
+                Option<Event>.None
+            }
+            Over { Option<Event>.None }
+        }
+    }
+
+    receiveControl: mut self, from: quic.StreamId -> Unit uses Clock {
+        from.peer -> place => slot
+        self -> takeClient(slot) => client!
+        client! -> receive(self.transport, from) => result
+        self -> putClient(slot, client!)
+        result -> when {
+            Ok {}
+            Err(failure) { self -> closeClient(from.peer, failure.code) }
+        }
+    }
+
+    receiveHead: mut self, place: Int -> Option<Event> uses Clock {
+        self -> takeReader(place) => current!
+        current! -> readHead(self.transport) => result
+        current!.id => id
+        self -> putReader(place, current!)
+        result -> when {
+            Pending { Option<Event>.None }
+            Complete(head) { Option<Event>.Some(Event.Request(Request { id: id, head: head })) }
+            TooLarge {
+                self -> refuse(place)
+                Option<Event>.None
+            }
+            Broken(reason) {
+                self -> end(place, reason)
+                Option<Event>.None
+            }
+        }
+    }
+
+    # Answers a request with too large a header section.
+    refuse: mut self, place: Int -> Unit uses Clock {
+        message.response("", 431, Option<UInt64>.Some(0)) -> when {
+            Ok(value) { value }
+            Err(_) { return }
+        } => writer
+        writer -> finish -> when {
+            Ok(value) { value }
+            Err(_) { return }
+        } => head
+        self -> refreshDate
+        self -> takeOut(place) => current!
+        # The reader has not kept its place behind such a section.
+        Phase.Drain => current!.phase
+        current! -> drain(self.transport)
+        [UInt8; ~] => none
+        current! -> respond(self.transport, head, self.date, none) => result
+        self -> putBack(place, current!)
+        self -> settle(place, result)
+    }
+
+    # News for a request that the program knows.
+    receiveContent: mut self, place: Int -> Option<Event> uses Clock {
+        self.exchanges[place].id => id
+        self.exchanges[place].awaitsReadable -> if {
+            self -> takeOut(place) => current!
+            false => current!.awaitsReadable
+            self -> putBack(place, current!)
+            Option<Event>.Some(Event.Readable(id)) -> return
+        }
+        # The program does not read now, but it has to learn of a reset.
+        [UInt8; ~] => nothing!
+        self.transport -> read(id.channel, nothing!, 0) -> when {
+            End {
+                self -> takeOut(place) => current!
+                true => current!.hasArrived
+                self -> putBack(place, current!)
+            }
+            Reset(code) { self -> end(place, given(Cause.Reset(code))) }
+            else {}
+        }
+        Option<Event>.None
+    }
+
+    # Whether `read` would return something else than Pending, or could.
+    hasNews: self, place: Int -> Bool {
+        self.exchanges[place] -> isReading -> unless { false -> return }
+        (self.exchanges[place] -> hasRest) or (self.transport -> isReadable(self.exchanges[place].id.channel))
+    }
+
+    # Lets `next` tell the program of what it has not read.
+    noteUnread: mut self, place: Int -> Unit {
+        not self.exchanges[place].isUnread and (self -> hasNews(place))
+            -> unless { return }
+        self -> takeOut(place) => current!
+        true => current!.isUnread
+        self.unread -> push(current!.id)
+        self -> putBack(place, current!)
+    }
+
+    # Forgets the requests of which the program has read everything after all, or of which
+    # it has learned in another way.
+    releaseUnread: mut self -> Unit {
+        (self.unread -> len) > 0 -> unless { return }
+        [RequestId; ~] => kept!
+        0 => index!
+        index! < (self.unread -> len) -> while {
+            self.unread[index!] => id
+            self -> placeOf(id) => place
+            place >= 0 -> if {
+                self.exchanges[place].awaitsReadable and (self -> hasNews(place))
+                    -> if { kept! -> push(id) } else {
+                        self -> takeOut(place) => current!
+                        false => current!.isUnread
+                        self -> putBack(place, current!)
+                    }
+            }
+            index! + 1 => index!
+        }
+        kept! => self.unread
+    }
+
+    # The next one of the others.
+    takeUnread: mut self -> Event {
+        self.unread -> take(0) => id
+        self -> placeOf(id) => place
+        self -> takeOut(place) => current!
+        false => current!.isUnread
+        false => current!.awaitsReadable
+        self -> putBack(place, current!)
+        false => self.isUnreadDue
+        Event.Readable(id)
+    }
+
+    onWritable: mut self, to: quic.StreamId -> Option<Event> uses Clock {
+        self -> hasClient(to.peer) -> unless { Option<Event>.None -> return }
+        to.peer -> place => slot
+        self.slots[slot].client[0].control.id == to.id
+            -> if {
+                self -> flushControl(to.peer)
+                Option<Event>.None -> return
+            }
+        self.slots[slot].client[0] -> placeOf(to.id) => place
+        place >= 0 -> unless { Option<Event>.None -> return }
+        self -> takeOut(place) => current!
+        current! -> advance(self.transport) => result
+        result -> when {
+            Ok(isFree) { isFree and current!.awaitsWritable }
+            Err(_) { false }
+        } => isAwaited
+        isAwaited -> if { false => current!.awaitsWritable }
+        current!.id => id
+        self -> putBack(place, current!)
+        self -> settle(place, result)
+        isAwaited
+            -> if { Option<Event>.Some(Event.Writable(id)) } else { Option<Event>.None }
+    }
+
+    # ---- Time
+
+    # Ends the requests whose clients keep the server waiting for too long.
+    sweep: mut self -> Unit uses Clock {
+        self -> sweepResponses
+        0 => place!
+        place! < (self.exchanges -> len) -> while {
+            self.exchanges[place!].id.number > 0 -> if { self -> countWait(place!) }
+            place! + 1 => place!
+        }
+    }
+
+    # Counts a call of `sweep` in which a client has sent nothing for a request that waits
+    # for it. It is not silent while it sends enough for others, except in the middle of a
+    # head, and not to blame for what the program has not taken yet, whether that is of
+    # this request or fills the window of the connection.
+    countWait: mut self, place: Int -> Unit uses Clock {
+        self -> takeOut(place) => current!
+        current!.id.channel => channel
+        (self.transport -> received(channel.peer, true)) - current!.taken => others
+        # The number falls when something of this request is taken that was there before.
+        smaller(current!.others, others) => before
+        others - before >= self.leastProgress
+            and not (current! -> hasPartOfHead) => isBusy
+        current! -> awaitsClient and not isBusy
+            and not (self.transport -> isWindowFull(channel.peer))
+            and not (self.transport -> isReadable(channel))
+            and not (current! -> hasRest) => isWaiting
+        isWaiting -> if { before } else { others } => current!.others
+        isWaiting -> if { current!.waited + 1 } else { 0 } => current!.waited
+        current!.waited > sweepLimit() => isStalled
+        self -> putBack(place, current!)
+        isStalled -> if { self -> end(place, given(Cause.Stalled)) }
+    }
+
+    # Ends the responses of which clients have acknowledged nothing for too long, also
+    # those that the server has given to the transport completely.
+    sweepResponses: mut self -> Unit uses Clock {
+        [quic.StreamId; ~] => stalled!
+        0 => slot!
+        slot! < (self.slots -> len) -> while {
+            (self.slots[slot!].client -> len) > 0 -> if {
+                self.slots[slot!].client[0].peer => peer
+                self.transport -> findStalled(peer, sweepLimit(), self.leastProgress, stalled!)
+            }
+            slot! + 1 => slot!
+        }
+        0 => index!
+        index! < (stalled! -> len) -> while {
+            # The other streams with bytes of this side are the control streams.
+            stalled![index!].id % 4 == 0 -> if { self -> giveUpResponse(stalled![index!]) }
+            index! + 1 => index!
+        }
+    }
+
+    giveUpResponse: mut self, channel: quic.StreamId -> Unit uses Clock {
+        self -> hasClient(channel.peer) -> unless { return }
+        channel.peer -> place => slot
+        self.slots[slot].client[0] -> placeOf(channel.id) => place
+        place >= 0 -> if {
+            self.exchanges[place].stage -> when {
+                Over { false }
+                else { true }
+            } => isSending
+            isSending -> if {
+                self -> end(place, given(Cause.Stalled))
+                return
+            }
+        }
+        self.transport -> reset(channel, frame.requestCancelled())
+    }
+
+    # Ends all connections at the time limit of `shutdown`.
+    stop: mut self -> Unit uses Network, Clock {
+        true => self.isOver
+        0 => slot!
+        slot! < (self.slots -> len) -> while {
+            (self.slots[slot!].client -> len) > 0
+                -> if { self -> closeClient(self.slots[slot!].client[0].peer, frame.noError()) }
+            slot! + 1 => slot!
+        }
+        self.transport -> flush
+    }
+
+    # What is due, and then the earlier of `deadline` and the next time at which
+    # something is due.
+    runTimers: mut self, deadline: time.Deadline -> Result<time.Deadline, time.Error> uses Network, Clock {
+        self -> clock => now
+        now >= self.endsAt and not self.isOver -> if { self -> stop }
+        now >= self.nextSweep -> if {
+            self -> sweep
+            self.sweepPeriod < never()
+                -> if { now + self.sweepPeriod } else { never() } => self.nextSweep
+        }
+        now >= self.nextEnd -> if { self -> runEnds(now) }
+        smaller(smaller(self.nextSweep, self.nextEnd), self.endsAt) => due
+        time.monotonicClock() => clock
+        deadline -> remaining(clock -> now)? => left
+        due > now and due - now < UInt64(left -> asMilliseconds)
+            -> unless { Result<time.Deadline, time.Error>.Ok(deadline) -> return }
+        clock -> deadlineAfter(duration(Long(due - now)))
+    }
+
+    # Makes sure that `date` tells the present second (RFC 9110 6.6.1).
+    refreshDate: mut self -> Unit uses Clock {
+        time.wallClock() -> now => now
+        now -> asUnixMilliseconds => millis
+        millis / 1_000 == self.dateSecond -> if { return }
+        [UInt8; ~] => text!
+        (text! -> len) < 29 -> while { text! -> push(' ') }
+        now -> formatHttpDate(text!) -> when {
+            Ok(_) {}
+            Err(_) { return }
+        }
+        # A literal value with the name of entry 6 of the static table (RFC 9204 4.5.4).
+        [UInt8(86), 29; ~] => line!
+        append(line!, text!, 0, 29)
+        line! => self.date
+        millis / 1_000 => self.dateSecond
+    }
+
+    # ---- For the program
+
+    # The number of requests of all clients that are not over. A request counts from the
+    # first bytes of its head on.
+    public active: self -> Int => (self.exchanges -> len) - (self.free -> len) - (self.ended -> len)
+
+    # Serves all clients until something has happened, and returns it. The server
+    # stays usable after every error. A deadline in the past makes one round without
+    # waiting.
+    public next: mut self, control: quic.Control -> Result<Event, quic.Error> uses Network, Random, Clock {
+        0 => count!
+        true -> while {
+            self -> runTimers(control.deadline) -> when {
+                Ok(value) { value }
+                Err(error) { Result<Event, quic.Error>.Err(quic.Error.Deadline(error)) -> return }
+            } => deadline
+            self -> releaseEnded
+            (self.cancelled -> len) > 0 -> if {
+                self.cancelled -> take((self.cancelled -> len) - 1) => cancellation
+                Result<Event, quic.Error>.Ok(Event.Cancelled(cancellation)) -> return
+            }
+            self.isOver -> if { Result<Event, quic.Error>.Ok(Event.Stopped) -> return }
+            # What the program has left takes turns with the clients, so neither of them
+            # keeps the other waiting.
+            self -> releaseUnread
+            (self.unread -> len) > 0 => hasUnread
+            hasUnread and self.isUnreadDue
+                -> if { Result<Event, quic.Error>.Ok(self -> takeUnread) -> return }
+            hasUnread => self.isUnreadDue
+            hasUnread -> if { atOnce()? } else { deadline } => limit
+            quic.Control {
+                deadline: limit
+                cancellation: control.cancellation
+            } => limited
+            self.transport -> next(limited) -> when {
+                Ok(event) => self -> handle(event) -> when {
+                    Some(value) { Result<Event, quic.Error>.Ok(value) -> return }
+                    None {
+                        count! + 1 => count!
+                        count! >= eventLimit() and (self -> isPast(control.deadline))
+                            -> if { Result<Event, quic.Error>.Err(quic.Error.TimedOut) -> return }
+                    }
+                }
+                Err(error) => error -> when {
+                    TimedOut {
+                        not hasUnread and (self -> isPast(control.deadline))
+                            -> if { Result<Event, quic.Error>.Err(error) -> return }
+                    }
+                    else { Result<Event, quic.Error>.Err(error) -> return }
+                }
+            }
+        }
+        Result<Event, quic.Error>.Err(quic.Error.TimedOut)
+    }
+
+    isPast: self, deadline: time.Deadline -> Bool uses Clock {
+        deadline -> isDue(time.monotonicClock() -> now) -> when {
+            Ok(isDue) { isDue }
+            Err(_) { true }
+        }
+    }
+
+    # Appends at most `maxBytes` bytes of the content of a request. After Pending, and after
+    # Data when there is more, a Readable event follows.
+    public read: mut self, id: RequestId, output: mut [UInt8; ~], maxBytes: Int -> ReadResult uses Clock {
+        self -> placeOf(id) => place
+        place >= 0 -> unless { ReadResult.Closed -> return }
+        self.exchanges[place] -> isReading -> unless {
+            self.exchanges[place].hasEnded -> if { ReadResult.End -> return }
+            ReadResult.Closed -> return
+        }
+        maxBytes > 0 -> unless { ReadResult.Data(0) -> return }
+        self -> takeReader(place) => current!
+        current! -> read(self.transport, output, maxBytes) => result
+        result -> when {
+            Ok(value) => value -> when {
+                Pending { true }
+                else { false }
+            }
+            Err(_) { false }
+        } => isPending
+        # The end is the only result after which there is nothing more to read.
+        current! -> isReading => isReading
+        isReading => current!.awaitsReadable
+        isReading -> unless { true => current!.hasEnded }
+        isPending and current!.expectsContinue
+            -> if { current! -> welcome(self.transport) } else { Result<Bool, Ending>.Ok(true) } => welcomed
+        self -> putReader(place, current!)
+        result -> when {
+            Ok(value) {
+                self -> noteUnread(place)
+                self -> settle(place, welcomed)
+                value
+            }
+            Err(reason) {
+                self -> end(place, reason)
+                ReadResult.Closed
+            }
+        }
+    }
+
+    # The trailer section of a request whose content was read to its end, as long as
+    # the response is not complete, and otherwise until the next call of `next`. The
+    # first call returns it.
+    public trailers: mut self, id: RequestId -> Option<message.Fields> {
+        self -> placeOf(id) => place
+        place >= 0 -> unless { Option<message.Fields>.None -> return }
+        self -> takeOut(place) => current!
+        current!.incoming -> takeTrailers => trailers
+        self -> putBack(place, current!)
+        trailers
+    }
+
+    # Lets the program read the content also after the end of the response. Otherwise
+    # `respond` and `finish` give up what was not read. The program then has to read
+    # up to the end or to call `cancel`.
+    public keepContent: mut self, id: RequestId -> Unit {
+        self -> placeOf(id) => place
+        place >= 0 -> unless { return }
+        self -> takeOut(place) => current!
+        true => current!.keepsContent
+        self -> putBack(place, current!)
+    }
+
+    # Whether a head can be sent now.
+    checkHead: self, place: Int, head: ref message.ResponseHead -> Result<Unit, Refusal> {
+        place >= 0 -> unless { Result<Unit, Refusal>.Err(Refusal.Closed) -> return }
+        self.exchanges[place].stage -> when {
+            Waiting {}
+            else { Result<Unit, Refusal>.Err(Refusal.OutOfOrder) -> return }
+        }
+        self.exchanges[place].id.channel.peer -> place => slot
+        head.hasDate or head.status < 200 -> if { UInt64(0) } else { dateSize() } => added
+        head.sectionSize + added <= self.slots[slot].client[0].peers.control.maxFieldSectionSize
+            -> if { Result<Unit, Refusal>.Ok } else { Result<Unit, Refusal>.Err(Refusal.HeadTooLarge) }
+    }
+
+    # Sends the head of a response, whose content follows with `write`. After a head
+    # with a status below 200 another one has to follow. The server adds a date to any
+    # other head without one. For HEAD and for a status without content the client gets
+    # only the head: `write` takes everything and sends nothing, and the response ends
+    # with `finish` as usual. A program whose content has no end has to look at the
+    # method.
+    public begin: mut self, id: RequestId, head: ref message.ResponseHead -> Result<Unit, Refusal> uses Clock {
+        self -> placeOf(id) => place
+        self -> checkHead(place, head)?
+        self -> refreshDate
+        self -> takeOut(place) => current!
+        head.status < 200 -> if {
+            head.status == 100 -> if { false => current!.expectsContinue }
+            current! -> announce(self.transport, head)
+        } else {
+            current! -> begin(head, self.date)
+            current! -> flush(self.transport)
+        } => result
+        self -> putBack(place, current!)
+        result -> when {
+            Ok(_) { true }
+            Err(_) { false }
+        } => isOpen
+        self -> settle(place, result)
+        isOpen
+            -> if { Result<Unit, Refusal>.Ok } else { Result<Unit, Refusal>.Err(Refusal.Closed) }
+    }
+
+    # Whether the response has begun and takes this much content.
+    checkContent: self, place: Int, length: Int -> Result<Unit, Refusal> {
+        place >= 0 -> unless { Result<Unit, Refusal>.Err(Refusal.Closed) -> return }
+        self.exchanges[place].stage -> when {
+            Content {}
+            else { Result<Unit, Refusal>.Err(Refusal.OutOfOrder) -> return }
+        }
+        self.exchanges[place].isBare or (self.exchanges[place].outgoing -> permits(length))
+            -> if { Result<Unit, Refusal>.Ok } else { Result<Unit, Refusal>.Err(Refusal.WrongLength) }
+    }
+
+    # Sends content[start ..] as far as there is room and returns how many bytes were
+    # taken. When that is not everything, a Writable event follows.
+    public write: mut self, id: RequestId, content: [UInt8], start: Int -> Result<Int, Refusal> uses Clock {
+        self -> placeOf(id) => place
+        self -> checkContent(place, 0)?
+        start >= 0 and start < (content -> len)
+            -> unless { Result<Int, Refusal>.Ok(0) -> return }
+        self -> checkContent(place, (content -> len) - start)?
+        self -> takeOut(place) => current!
+        current! -> write(self.transport, content, start) => result
+        self -> putBack(place, current!)
+        result -> when {
+            Ok(count) { Result<Int, Refusal>.Ok(count) }
+            Err(reason) {
+                self -> end(place, reason)
+                Result<Int, Refusal>.Err(Refusal.Closed)
+            }
+        }
+    }
+
+    # Ends a response after its content. The server keeps what the client has not
+    # taken yet.
+    public finish: mut self, id: RequestId -> Result<Unit, Refusal> uses Clock {
+        message.trailerWriter() => nothing
+        self -> finishWith(id, nothing)
+    }
+
+    # Ends a response after its content with a trailer section. A tunnel has none, and a
+    # response that cannot have content ends without it.
+    public finishWith: mut self, id: RequestId, trailers: ref message.TrailerWriter -> Result<Unit, Refusal> uses Clock {
+        self -> placeOf(id) => place
+        self -> checkContent(place, 0)?
+        (trailers -> sectionSize) > 0 and not self.exchanges[place].isBare => hasTrailers
+        hasTrailers and self.exchanges[place].isTunnel
+            -> if { Result<Unit, Refusal>.Err(Refusal.OutOfOrder) -> return }
+        self.exchanges[place].id.channel.peer -> place => slot
+        hasTrailers and (trailers -> sectionSize) > self.slots[slot].client[0].peers.control.maxFieldSectionSize
+            -> if { Result<Unit, Refusal>.Err(Refusal.HeadTooLarge) -> return }
+        self.exchanges[place].outgoing -> isComplete
+            -> unless { Result<Unit, Refusal>.Err(Refusal.WrongLength) -> return }
+        self -> takeReader(place) => current!
+        hasTrailers -> if { current!.outgoing -> trailers(trailers -> section) }
+        current! -> complete(self.transport) => result
+        self -> putReader(place, current!)
+        self -> settle(place, result)
+        Result<Unit, Refusal>.Ok
+    }
+
+    # Sends a complete response. The content has to have the declared length. For HEAD
+    # and for a status without content it is not sent. The server copies the content and
+    # keeps it until the client takes it, whatever the limits say. A client can ask for
+    # many responses and take none, so large content belongs into `write`.
+    public respond: mut self, id: RequestId, head: ref message.ResponseHead, content: [UInt8] -> Result<Unit, Refusal> uses Clock {
+        self -> placeOf(id) => place
+        self -> checkHead(place, head)?
+        head.status >= 200 -> unless { Result<Unit, Refusal>.Err(Refusal.OutOfOrder) -> return }
+        UInt64(content -> len) => length
+        head.disposition -> when {
+            Suppress { false }
+            else { not self.exchanges[place].isHead }
+        } => hasContent
+        lengthOf(head) => declared
+        hasContent and declared < never() and declared != length
+            -> if { Result<Unit, Refusal>.Err(Refusal.WrongLength) -> return }
+        self -> refreshDate
+        self -> takeReader(place) => current!
+        current! -> respond(self.transport, head, self.date, content) => result
+        self -> putReader(place, current!)
+        self -> settle(place, result)
+        Result<Unit, Refusal>.Ok
+    }
+
+    # Gives up a request and its response with an error code of `frame`, whose
+    # `requestCancelled` also stands for a code that no frame can carry. No event of it
+    # follows.
+    public cancel: mut self, id: RequestId, code: UInt64 -> Unit uses Clock {
+        self -> placeOf(id) => place
+        place >= 0 -> if {
+            code > 4_611_686_018_427_387_903
+                -> if { frame.requestCancelled() } else { code } => told
+            self.exchanges[place] -> isOver
+                -> unless { self -> abandon(place, frame.Failure { code: told, connection: false }) }
+            return
+        }
+        # It has ended already, and the program does not know that yet.
+        0 => index!
+        index! < (self.cancelled -> len) -> while {
+            self.cancelled[index!].id -> isSame(id) -> if {
+                self.cancelled -> take(index!) => known
+                return
+            }
+            index! + 1 => index!
+        }
+    }
+
+    # Accepts no more connections and requests. `next` goes on to serve the requests
+    # that have arrived. Each connection ends half a second after its last response was
+    # received, at the latest at the deadline, and Stopped is the last event.
+    public shutdown: mut self, deadline: time.Deadline -> Result<Unit, quic.Error> uses Clock {
+        deadline -> remaining(time.monotonicClock() -> now) -> when {
+            Ok(value) { UInt64(value -> asMilliseconds) }
+            Err(error) { Result<Unit, quic.Error>.Err(quic.Error.Deadline(error)) -> return }
+        } => left
+        (self -> clock) + left => self.endsAt
+        self.isLeaving -> if { Result<Unit, quic.Error>.Ok -> return }
+        true => self.isLeaving
+        self.transport -> refuseClients
+        0 => slot!
+        slot! < (self.slots -> len) -> while {
+            (self.slots[slot!].client -> len) > 0
+                -> if { self -> leave(self.slots[slot!].client[0].peer) }
+            slot! + 1 => slot!
+        }
+        Result<Unit, quic.Error>.Ok
+    }
+
+    # Ends all connections at once and closes the socket. Open requests are lost.
+    public close: move self -> Unit uses Network, Clock {
+        self.transport => transport
+        transport -> close(frame.noError())
+    }
+}

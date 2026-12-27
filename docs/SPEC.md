@@ -5032,6 +5032,118 @@ call while it lies in the past. `Probe.Space` asks for one or two packets that h
 be acknowledged, whatever the allowance is. An ACK of a number that was never sent is
 PROTOCOL_VIOLATION.
 
+## HTTP/3 Server
+
+`std.net.http.http3` serves HTTP/3 (RFC 9114) with QPACK (RFC 9204) on this QUIC
+server. `options(endpoint, identity)` and `Options.listen()` work as there, with the
+application protocol `h3`. It uses no dynamic table for fields and offers no push,
+extended CONNECT, datagram or priority among the responses of a connection. The
+library's servers do not announce HTTP/3 with Alt-Svc by themselves.
+
+`Server.next(control)` serves all clients and returns the next `Event`; no other call
+waits. A `Request` event has the complete head of a request and its `RequestId`, which
+may outlive the request. The program answers now or later, and other requests go on
+meanwhile. It has to refuse a request for an authority that is not its own with the
+status 421. `active()` is the number of requests that are not over, each counted from
+the first octets of its head.
+
+`Request.response(status, contentLength)` starts the head of a response, `field` adds a
+field, and `finish` returns the head. `respond(id, head, content)` sends a complete
+response. It copies the content and keeps it until the client takes it, whatever the
+limits say, so large content belongs into `write`. `begin`, `write` and `finish` send a
+response in parts: `write` returns how many bytes it took, and a `Writable` event
+follows when that was not everything. `begin` also sends interim responses. A `date`
+field is added to every final head without one. `finishWith(id, trailers)` ends a
+response with the trailer section that `trailerSection()` starts; a tunnel has none and
+gives `OutOfOrder`. For HEAD and for a status without content the client gets only the
+head: `write` takes everything and sends nothing, and the response ends with `finish` as
+usual. A program whose content has no end has to look at the method. A refused call
+changes nothing. `WrongLength` stands for content of another length than the head
+declares and `HeadTooLarge` for a section above the limit of the client, after which a
+smaller one can be sent.
+
+`read(id, output, maxBytes)` appends content that has arrived. After `Pending`, and
+after `Data` when there is more, a `Readable` event follows, so the program can read
+once or as often as it wants for each event. Requests of which it has read a part take
+turns with everything else that the server has to do. `End` means that the content is
+complete, and `trailers(id)` then returns the trailer section, once, until the response
+is complete or, when it is already, until the next call of `next`. The interim response
+100 is sent when the program first waits for the content of a client that expects it.
+Content is checked against the declared length and the frame rules only when it is read
+or discarded, so a program that answers before it has read everything can learn nothing
+of an error in the rest.
+
+A request that ends before the program is done with it makes one `Cancelled` event with
+its `Cause`, which is the last event of this request. A malformed request ends alone,
+with the code 0x10e. Host has to name the same server as :authority; the case of letters
+and a default port that only one of them has make no difference. A header section above
+the limits in `fields` gets the status 431. The whole connection ends in the cases for
+which RFC 9114 or RFC 9204 demand it, and with H3_EXCESSIVE_LOAD when a client has sent
+more than 4,096 elements without an effect since its last head or octet of content:
+frames and streams of unknown types, streams that end inside their type, empty DATA
+frames, GOAWAY and MAX_PUSH_ID frames that repeat the last one, and instructions of
+QPACK except one Stream Cancellation for each request.
+
+`stallTimeout`, 60 seconds by default, limits how long the server waits for a client: for
+the rest of a head after its first octet, for the next piece of content that the program
+wants, and for the client to take more of a response. The time that the program needs
+does not count, nor does the time in which the client can send nothing because the
+program does not read. A request may also have to wait for its turn. So its time begins
+anew as long as the client sends or takes at least ten octets a second of other
+requests, except in the middle of a head. The transport tells what a client has taken
+only in steps that can be larger than 100,000 octets, so a short time also ends slow
+connections that still move.
+
+This is no limit for a whole request. A client that sends or takes a little of each one
+from time to time, or ten octets a second of a single one, keeps all requests that it
+may have open, 100 by default, with their buffers, for as long as it likes. A program
+that does not want that gives them up with `cancel` by its own clock.
+
+When a response is complete, content that was not read is discarded until it ends, at
+most 1 MiB and two seconds, and then the client is asked to stop. `keepContent` lets
+the program read it instead. When more than 15 of 16 places for connections are in use,
+the server ends the one without a request that was not used for the longest time: at
+once for a new client, and then one every two seconds that was unused for so long.
+
+`shutdown(deadline)` accepts no more connections and requests. `next` serves the
+requests that have arrived. Every connection ends half a second after the client has
+acknowledged its last response, because browsers drop what their page has not read when
+a connection ends. All of them end at the deadline at the latest, and `Stopped` is the
+last event. `close()` ends all connections at once.
+
+The modules `std.net.http.http3.frame`, `.qpack`, `.huffman`, `.message` and `.exchange`
+hold the rules of HTTP/3 for either side. They have no input or output and build for
+every target. `frame.requestReader(role, maxSectionBytes)` reads one request stream from
+pieces of any size, as a `Server` the request and as a `Client` the response. It returns
+one event at a time, never copies content, keeps at most one encoded section up to the
+given limit and skips larger sections and unknown frame types. `frame.peerStreams(role)`
+checks the unidirectional streams of the peer: one control stream that starts with
+SETTINGS of at most 64 settings, and one QPACK stream of each kind. A push is refused in
+both roles. A `frame.Failure` names the error code of RFC 9114 section 8.1 or RFC 9204
+section 6 and tells whether it ends the connection or only the stream.
+`exchange.receiver` and `exchange.sender` join these parts to the two messages of a
+request stream: the owner appends what has arrived to `Receiver.input` and sends what is
+in `Sender.output`.
+
+`qpack.decode` accepts sections without references to a dynamic table. Its limits for
+encoded octets, decoded size (name, value and 32 for each field) and number of fields
+are checked before anything is stored. `qpack.appendField` marks the values of
+`authorization`, `proxy-authorization`, `cookie` and `set-cookie` so that no proxy adds
+them to a compression table.
+
+`message.request`, `message.reply` and `message.trailers` apply RFC 9114 sections 4.1.2
+to 4.4 to received sections; every violation is the stream error H3_MESSAGE_ERROR.
+HTTP/2 uses the same rules with an error code of its own. Several cookie fields of one
+section reach the program as one. A value may have octets that are not UTF-8: `value`
+returns an error with their position, and `valueBytes` returns them. `reply` accepts
+every status from 100 to 999 but 101. A declared length says nothing about the content
+of a response to HEAD or with the status 1xx, 204, 205 or 304, and none counts for a
+successful CONNECT. `message.requestWriter`, `message.response` and
+`message.trailerWriter` write sections with names in lower case and refuse fields that
+belong to the framing or the connection. A request has its host in :authority, so its
+writer also refuses Host. `response` writes a status from 100 to 599 but 101 and tells
+through its disposition whether content follows.
+
 
 ## HTTP/1.1 Client Connection Pool
 

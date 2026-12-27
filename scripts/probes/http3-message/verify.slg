@@ -1,0 +1,1484 @@
+import std.net.http as http
+import std.net.http.http3.frame as frame
+import std.net.http.http3.message as message
+import std.net.http.http3.qpack as qpack
+import std.net.http.response as responses
+import sys.file as file
+import sys.process as process
+
+# Checks std.net.http.http3.message against model.py, which reads the inputs from
+# this file. Field lines are written like "name=value|name=value|".
+#
+# With arguments it only tells whether they can be the names of fields. A command line of
+# Linux can hold a name that begins inside a character of UTF-8, which no other text of a
+# program does: verify $'\x80x' has to print "80 78 -> name 0 name 0 name 0".
+
+digitText value: Int -> Text => "0123456789abcdef" -> slice(UIntSize(value), 1)
+
+printHex octets: [UInt8] -> Unit uses Console {
+    0 => index!
+    index! < (octets -> len) -> while {
+        Int(octets[index!]) => octet
+        digitText(octet / 16) -> print
+        digitText(octet % 16) -> print
+        index! + 1 => index!
+    }
+}
+
+appendInteger output: mut [UInt8; ~], flags: Int, mask: Int, value: Int -> Unit {
+    value < mask -> if {
+        output -> push(UInt8(flags + value))
+        return
+    }
+    output -> push(UInt8(flags + mask))
+    value - mask => rest!
+    rest! >= 128 -> while {
+        output -> push(UInt8(rest! % 128 + 128))
+        rest! / 128 => rest!
+    }
+    output -> push(UInt8(rest!))
+}
+
+# A string literal without Huffman coding.
+appendLiteral output: mut [UInt8; ~], flags: Int, mask: Int, text: Text -> Unit {
+    appendInteger(output, flags, mask, Int(text -> len))
+    UIntSize(0) => index!
+    index! < (text -> len) -> while {
+        output -> push(text -> byte(index!))
+        index! + 1 => index!
+    }
+}
+
+# The position of `octet` in `text` from `start` on.
+find text: Text, octet: UInt8, start: UIntSize -> UIntSize {
+    start => index!
+    (text -> byte(index!)) != octet -> while { index! + 1 => index! }
+    index!
+}
+
+struct Line {
+    name: Text
+    value: Text
+}
+
+# The parts of the line of `lines` that starts at `start`.
+lineAt lines: Text, start: UIntSize -> Line {
+    find(lines, '=', start) => middle
+    find(lines, '|', middle) => end
+    Line {
+        name: lines -> slice(start, middle - start)
+        value: lines -> slice(middle + 1, end - middle - 1)
+    }
+}
+
+appendLine output: mut [UInt8; ~], line: Line -> Unit {
+    appendLiteral(output, 32, 7, line.name)
+    appendLiteral(output, 0, 127, line.value)
+}
+
+appendLines output: mut [UInt8; ~], lines: Text -> Unit {
+    UIntSize(0) => start!
+    start! < (lines -> len) -> while {
+        appendLine(output, lineAt(lines, start!))
+        find(lines, '|', start!) + 1 => start!
+    }
+}
+
+encoded lines: Text -> [UInt8; ~] {
+    [UInt8; ~] => output!
+    output! -> qpack.beginSection
+    appendLines(output!, lines)
+    output!
+}
+
+splitLines lines: Text -> [Line; ~] {
+    [Line; ~] => output!
+    UIntSize(0) => start!
+    start! < (lines -> len) -> while {
+        output! -> push(lineAt(lines, start!))
+        find(lines, '|', start!) + 1 => start!
+    }
+    output!
+}
+
+decoded bytes: [UInt8] -> Result<qpack.Section, qpack.Error> {
+    qpack.Limits { maxEncodedBytes: 4096, maxSectionBytes: 4096, maxFieldCount: 64 } => limits
+    qpack.decode(bytes, 0, bytes -> len, limits)
+}
+
+printFailure failure: frame.Failure -> Unit uses Console {
+    failure.code == 270 and not failure.connection
+        -> if { "malformed" -> println } else { "wrong error $(failure.code)" -> println }
+}
+
+printFields fields: ref message.Fields -> Unit uses Console {
+    0 => index!
+    index! < (fields -> count) -> while {
+        " $(fields -> name(index!)): [" -> print
+        fields -> value(index!) -> when {
+            Ok(value) { value -> print }
+            Err(error) { "not text at $(error.offset)" -> print }
+        }
+        "]" -> print
+        index! + 1 => index!
+    }
+    "" -> println
+}
+
+printRequest request: ref message.Request -> Unit uses Console {
+    "[$(request -> methodText)] [$(request -> schemeText)] [$(request -> authorityText)] [$(request -> targetText)]" -> print
+    request.contentLength -> when {
+        Some(length) { " length=$length" -> print }
+        None { }
+    }
+    printFields(request.fields)
+}
+
+showSection label: Text, bytes: [UInt8] -> Unit uses Console {
+    "$label -> " -> print
+    decoded(bytes) -> when {
+        Ok(section) {
+            message.request(section) -> when {
+                Ok(request) { printRequest(request) }
+                Err(failure) { printFailure(failure) }
+            }
+        }
+        Err(error) { "not decoded" -> println }
+    }
+}
+
+showRequest lines: Text -> Unit uses Console => showSection(lines, encoded(lines))
+
+validStart: -> Text => ":method=GET|:scheme=https|:authority=example.com|:path=/|"
+
+# A valid request with these fields behind its pseudo-header fields.
+showFields lines: Text -> Unit uses Console {
+    encoded(validStart()) => bytes!
+    appendLines(bytes!, lines)
+    showSection(lines, bytes!)
+}
+
+showTrailers lines: Text -> Unit uses Console {
+    "$lines -> " -> print
+    decoded(encoded(lines)) -> when {
+        Ok(section) {
+            message.trailers(section) -> when {
+                Ok(fields) {
+                    "valid" -> print
+                    printFields(fields)
+                }
+                Err(failure) { printFailure(failure) }
+            }
+        }
+        Err(error) { "not decoded" -> println }
+    }
+}
+
+pseudoFields: -> Unit uses Console {
+    showRequest(":method=GET|:scheme=https|:authority=example.com|:path=/|")
+    showRequest(":path=/a?b=1|:authority=example.com:8443|:method=POST|:scheme=http|accept=*/*|")
+    showRequest("")
+    showRequest("accept=*/*|")
+    # Missing, repeated, late and unknown pseudo-header fields.
+    showRequest(":scheme=https|:authority=example.com|:path=/|")
+    showRequest(":method=GET|:authority=example.com|:path=/|")
+    showRequest(":method=GET|:scheme=https|:path=/|")
+    showRequest(":method=GET|:scheme=https|:authority=example.com|")
+    showRequest(":method=GET|:method=GET|:scheme=https|:authority=example.com|:path=/|")
+    showRequest(":method=GET|:scheme=https|:scheme=https|:authority=example.com|:path=/|")
+    showRequest(":method=GET|:scheme=https|:authority=example.com|:authority=example.com|:path=/|")
+    showRequest(":method=GET|:scheme=https|:authority=example.com|:path=/|:path=/|")
+    showRequest(":method=GET|:scheme=https|:authority=example.com|accept=*/*|:path=/|")
+    showRequest(":method=GET|:scheme=https|:authority=example.com|:path=/|:protocol=websocket|")
+    showRequest(":method=GET|:scheme=https|:authority=example.com|:path=/|:status=200|")
+    showRequest(":method=GET|:scheme=https|:authority=example.com|:path=/|:=x|")
+    showRequest(":Method=GET|:scheme=https|:authority=example.com|:path=/|")
+    showRequest(":method =GET|:scheme=https|:authority=example.com|:path=/|")
+    # Methods.
+    showRequest(":method=get|:scheme=https|:authority=example.com|:path=/|")
+    showRequest(":method=X-~1|:scheme=https|:authority=example.com|:path=/|")
+    showRequest(":method=|:scheme=https|:authority=example.com|:path=/|")
+    showRequest(":method=G T|:scheme=https|:authority=example.com|:path=/|")
+    showRequest(":method=GET/|:scheme=https|:authority=example.com|:path=/|")
+    # Schemes.
+    showRequest(":method=GET|:scheme=HTTPS|:authority=example.com|:path=/|")
+    showRequest(":method=GET|:scheme=HTTPS|:authority=user@example.com|:path=/|")
+    showRequest(":method=GET|:scheme=|:authority=example.com|:path=/|")
+    showRequest(":method=GET|:scheme=1a|:authority=example.com|:path=/|")
+    showRequest(":method=GET|:scheme=a/b|:authority=example.com|:path=/|")
+    showRequest(":method=GET|:scheme=coap+tcp|:authority=user@example.com|:path=a|")
+    showRequest(":method=GET|:scheme=urn|:path=|")
+    showRequest(":method=GET|:scheme=urn|:authority=|:path=|")
+    showRequest(":authority=|:method=GET|:scheme=urn|:path=a|")
+    showRequest(":method=GET|:scheme=urn|:path=a|host=b|")
+    showRequest(":method=GET|:scheme=urn|:path=a|host=|")
+    showRequest(":method=GET|:scheme=urn|:path=a b|")
+    # Targets.
+    showRequest(":method=GET|:scheme=https|:authority=example.com|:path=|")
+    showRequest(":method=GET|:scheme=https|:authority=example.com|:path=a|")
+    showRequest(":method=GET|:scheme=https|:authority=example.com|:path=*|")
+    showRequest(":method=OPTIONS|:scheme=https|:authority=example.com|:path=*|")
+    showRequest(":method=OPTIONS|:scheme=https|:authority=example.com|:path=**|")
+    showRequest(":method=GET|:scheme=https|:authority=example.com|:path=/a#b|")
+    showRequest(":method=GET|:scheme=https|:authority=example.com|:path=/a b|")
+    showRequest(":method=GET|:scheme=https|:authority=example.com|:path=/é|")
+    showRequest(":method=GET|:scheme=https|:authority=example.com|:path=//%zz/../<^`{}>?=[]|")
+}
+
+authorities: -> Unit uses Console {
+    showRequest(":method=GET|:scheme=https|:path=/|host=example.com|accept=*/*|")
+    showRequest(":method=GET|:scheme=https|:path=/|cookie=a|cookie=b|host=example.com|cookie=c|")
+    showRequest(":method=GET|:scheme=https|:path=/|accept=*/*|")
+    showRequest(":method=GET|:scheme=https|:authority=|:path=/|")
+    showRequest(":method=GET|:scheme=https|:authority=|:path=/|host=example.com|")
+    showRequest(":method=GET|:scheme=https|:path=/|host=|")
+    showRequest(":method=GET|:scheme=https|:path=/|host=user@example.com|")
+    showRequest(":method=GET|:scheme=https|:authority=example.com|:path=/|host=example.com|")
+    showRequest(":method=GET|:scheme=https|:authority=example.com|:path=/|host=example.org|")
+    showRequest(":method=GET|:scheme=https|:authority=example.com|:path=/|host=example.com:443|")
+    showRequest(":method=GET|:scheme=https|:authority=example.com|:path=/|host=example.com|host=example.com|")
+    # The same server in another writing (RFC 9113 section 8.3.1, RFC 9110 section 4.2.3).
+    showRequest(":method=GET|:scheme=https|:authority=example.com|:path=/|host=EXAMPLE.com|")
+    showRequest(":method=GET|:scheme=https|:authority=Example.COM:443|:path=/|host=example.com|")
+    showRequest(":method=GET|:scheme=HTTPS|:authority=example.com:443|:path=/|host=example.com:0443|")
+    showRequest(":method=GET|:scheme=http|:authority=example.com|:path=/|host=example.com:80|")
+    showRequest(":method=GET|:scheme=http|:authority=example.com|:path=/|host=example.com:443|")
+    showRequest(":method=GET|:scheme=https|:authority=example.com|:path=/|host=example.com:80|")
+    showRequest(":method=GET|:scheme=https|:authority=example.com:8443|:path=/|host=example.com|")
+    showRequest(":method=GET|:scheme=https|:authority=example.com|:path=/|host=example.com:|")
+    showRequest(":method=GET|:scheme=https|:authority=example.com:80|:path=/|host=example.com:80:443|")
+    showRequest(":method=GET|:scheme=https|:authority=example.com|:path=/|host=u@example.com|")
+    showRequest(":method=GET|:scheme=https|:authority=example.com|:path=/|host=|")
+    showRequest(":method=GET|:scheme=https|:authority=[2001:DB8::1]|:path=/|host=[2001:db8::1]:443|")
+    showRequest(":method=GET|:scheme=https|:authority=[::1]|:path=/|host=[::1|")
+    showRequest(":method=GET|:scheme=ftp|:authority=example.com|:path=/|host=Example.com|")
+    showRequest(":method=GET|:scheme=ftp|:authority=example.com|:path=/|host=example.com:21|")
+    showRequest(":method=GET|:scheme=https|:authority=user@example.com|:path=/|")
+    showRequest(":method=GET|:scheme=https|:authority=example.com:|:path=/|")
+    showRequest(":method=GET|:scheme=https|:authority=:443|:path=/|")
+    showRequest(":method=GET|:scheme=https|:authority=example.com:0065535|:path=/|")
+    showRequest(":method=GET|:scheme=https|:authority=example.com:65536|:path=/|")
+    showRequest(":method=GET|:scheme=https|:authority=example.com:4294967376|:path=/|")
+    showRequest(":method=GET|:scheme=https|:authority=[2001:db8::1]|:path=/|")
+    showRequest(":method=GET|:scheme=https|:authority=[2001:db8::1]:443|:path=/|")
+    showRequest(":method=GET|:scheme=https|:authority=[2001:db8::1|:path=/|")
+    showRequest(":method=GET|:scheme=https|:authority=[]|:path=/|")
+    showRequest(":method=GET|:scheme=https|:authority=2001:db8::1|:path=/|")
+    showRequest(":method=GET|:scheme=https|:authority=[::1]443|:path=/|")
+    showRequest(":method=GET|:scheme=https|:authority=example.com/a|:path=/|")
+    showRequest(":method=GET|:scheme=https|:authority=a b|:path=/|")
+    showRequest(":method=GET|:scheme=https|:authority=é|:path=/|")
+    # CONNECT (RFC 9114 section 4.4).
+    showRequest(":method=CONNECT|:authority=example.com:443|")
+    showRequest(":authority=[::1]:443|:method=CONNECT|x-a=b|")
+    showRequest(":method=CONNECT|:authority=example.com|")
+    showRequest(":method=CONNECT|:authority=example.com:|")
+    showRequest(":method=CONNECT|:authority=user@example.com:443|")
+    showRequest(":method=CONNECT|")
+    showRequest(":method=CONNECT|host=example.com:443|")
+    showRequest(":method=CONNECT|:authority=example.com:443|host=example.com:443|")
+    showRequest(":method=CONNECT|:authority=example.com:443|host=example.com|")
+    showRequest(":method=CONNECT|:authority=example.com:443|host=EXAMPLE.com:443|")
+    showRequest(":method=CONNECT|:scheme=https|:authority=example.com:443|")
+    showRequest(":method=CONNECT|:authority=example.com:443|:path=/|")
+    showRequest(":method=CONNECT|:scheme=https|:authority=example.com:443|:path=/|")
+    showRequest(":method=CONNECT|:authority=example.com:443|content-length=5|")
+    showRequest(":method=CONNECT|:authority=example.com:443|content-length=x|")
+}
+
+fields: -> Unit uses Console {
+    showFields("x-a=b|x-a=c|x-empty=|")
+    showFields("!#$%&'*+-.^_`~09az=a b	c|")
+    showFields("X-a=b|")
+    showFields("x-A=b|")
+    showFields("=b|")
+    showFields("x a=b|")
+    showFields("x:a=b|")
+    showFields("x(a=b|")
+    showFields("é=b|")
+    showFields("x-a= b|")
+    showFields("x-a=b |")
+    showFields("x-a=	b|")
+    showFields("x-a= |")
+    showFields("x-a=café|")
+    showFields("connection=close|")
+    showFields("connection=|")
+    showFields("keep-alive=1|")
+    showFields("proxy-connection=close|")
+    showFields("transfer-encoding=chunked|")
+    showFields("upgrade=h2c|")
+    showFields("te=trailers|")
+    showFields("te=Trailers|te=trailers|")
+    showFields("te=trailers, gzip|")
+    showFields("te=trailer|")
+    showFields("te=|")
+    # Content-Length (RFC 9110 section 8.6).
+    showFields("content-length=0|")
+    showFields("content-length=0042|")
+    showFields("content-length=42, 42|")
+    showFields("content-length=42 	,	 42,042|")
+    showFields("content-length=42|content-length=42|")
+    showFields("content-length=42, 43|")
+    showFields("content-length=42|content-length=43|")
+    showFields("content-length=|")
+    showFields("content-length=42,|")
+    showFields("content-length=,42|")
+    showFields("content-length=42,,42|")
+    showFields("content-length=4 2|")
+    showFields("content-length=-1|")
+    showFields("content-length=+1|")
+    showFields("content-length=1.0|")
+    showFields("content-length=1a|")
+    showFields("content-length=4611686018427387903|")
+    showFields("content-length=4611686018427387904|")
+    showFields("content-length=4611686018427387910|")
+    showFields("content-length=9223372036854775813|")
+    showFields("content-length=18446744073709551621|")
+    showFields("content-length=184467440737095516165|")
+    showFields("content-length=99999999999999999999999999999999999999999999|")
+    # Cookies (RFC 9114 section 4.2.1).
+    showFields("cookie=a=1|")
+    showFields("x-a=b|cookie=a=1|x-c=d|cookie=b=2; c=3|cookie=|x-e=f|")
+    showFields("cookies=a|cookie2=b|")
+    # Trailer sections.
+    showTrailers("")
+    showTrailers("x-checksum=1|")
+    showTrailers("cookie=a|cookie=b|content-length=5|")
+    showTrailers("x-a=b|cookie=a=1|x-c=d|cookie=b=2; c=3|cookie=|x-e=f|")
+    showTrailers(":path=/|")
+    showTrailers("x-a=b|:status=200|")
+    showTrailers("te=trailers|")
+    showTrailers("connection=close|")
+    showTrailers("transfer-encoding=chunked|")
+    showTrailers("X-a=b|")
+    showTrailers("x-a= b|")
+    showTrailers("=b|")
+}
+
+struct Totals {
+    valid: Int
+    malformed: Int
+    # Sections that QPACK refuses, or refused responses.
+    other: Int
+    checksum: Long
+}
+
+totals: -> Totals => Totals {
+    valid: 0
+    malformed: 0
+    other: 0
+    checksum: 1
+}
+
+impl Totals {
+    mark: mut self, value: Long -> Unit {
+        (self.checksum * 31 + value) % 1_000_003 => self.checksum
+    }
+
+    octets: mut self, octets: [UInt8] -> Unit {
+        0 => index!
+        index! < (octets -> len) -> while {
+            self -> mark(Long(octets[index!]))
+            index! + 1 => index!
+        }
+        self -> mark(256)
+    }
+
+    text: mut self, text: Text -> Unit {
+        UIntSize(0) => index!
+        index! < (text -> len) -> while {
+            self -> mark(Long(text -> byte(index!)))
+            index! + 1 => index!
+        }
+        self -> mark(256)
+    }
+
+    length: mut self, length: Option<UInt64> -> Unit {
+        length -> when {
+            Some(value) { Long(value % 1_000_003) }
+            None { Long(301) }
+        } => value
+        self -> mark(value)
+    }
+
+    fields: mut self, fields: ref message.Fields -> Unit {
+        self -> mark(Long(fields -> count))
+        0 => index!
+        index! < (fields -> count) -> while {
+            self -> text(fields -> name(index!))
+            self -> octets(fields -> valueBytes(index!))
+            fields -> nameIs(index!, "Cookie") => isCookie
+            self -> mark(isCookie -> if { 1 } else { 0 })
+            fields -> value(index!) -> when {
+                Ok(value) { self -> text(value) }
+                Err(error) { self -> mark(300 + Long(error.offset)) }
+            }
+            index! + 1 => index!
+        }
+    }
+
+    failed: mut self, failure: frame.Failure -> Unit {
+        self.malformed + 1 => self.malformed
+        failure.connection -> if { Long(0) } else { Long(failure.code) } => code
+        self -> mark(code)
+    }
+
+    request: mut self, bytes: [UInt8] -> Unit {
+        decoded(bytes) -> when {
+            Ok(section) {
+                message.request(section) -> when {
+                    Ok(request) {
+                        self.valid + 1 => self.valid
+                        self -> text(request -> methodText)
+                        self -> text(request -> schemeText)
+                        self -> text(request -> authorityText)
+                        self -> text(request -> targetText)
+                        self -> length(request.contentLength)
+                        self -> fields(request.fields)
+                    }
+                    Err(failure) { self -> failed(failure) }
+                }
+            }
+            Err(error) { self -> undecoded }
+        }
+    }
+
+    trailers: mut self, bytes: [UInt8] -> Unit {
+        decoded(bytes) -> when {
+            Ok(section) {
+                message.trailers(section) -> when {
+                    Ok(fields) {
+                        self.valid + 1 => self.valid
+                        self -> fields(fields)
+                    }
+                    Err(failure) { self -> failed(failure) }
+                }
+            }
+            Err(error) { self -> undecoded }
+        }
+    }
+
+    undecoded: mut self -> Unit {
+        self.other + 1 => self.other
+        self -> mark(302)
+    }
+
+    show: self, label: Text -> Unit uses Console {
+        "$label: valid=$(self.valid) malformed=$(self.malformed) other=$(self.other) checksum=$(self.checksum)" -> println
+    }
+}
+
+impl Totals {
+    # Every value of every octet of an encoded section.
+    changed: mut self, lines: Text, areTrailers: Bool -> Unit {
+        encoded(lines) => bytes!
+        0 => position!
+        position! < (bytes! -> len) -> while {
+            bytes![position!] => original
+            0 => value!
+            value! < 256 -> while {
+                UInt8(value!) => bytes![position!]
+                areTrailers -> if { self -> trailers(bytes!) } else { self -> request(bytes!) }
+                value! + 1 => value!
+            }
+            original => bytes![position!]
+            position! + 1 => position!
+        }
+    }
+
+    changedRequest: mut self, lines: Text -> Unit => self -> changed(lines, false)
+    changedTrailers: mut self, lines: Text -> Unit => self -> changed(lines, true)
+}
+
+changedOctets: -> Unit uses Console {
+    totals() => requests!
+    requests! -> changedRequest(":method=GET|:scheme=https|:authority=a.b:8|:path=/x|te=trailers|content-length=5, 5|cookie=a|x=y|cookie=b|")
+    requests! -> changedRequest(":method=CONNECT|:authority=[a:1]:65|host=[a:1]:65|x=é|")
+    requests! -> changedRequest(":method=OPTIONS|:scheme=http|:path=*|host=a|")
+    requests! -> changedRequest(":method=GET|:scheme=ftp|:authority=u@h|:path=|")
+    requests! -> show("changed octets of requests")
+    totals() => trailers!
+    trailers! -> changedTrailers("ta=trailers|connectioN=c|x= y|")
+    trailers! -> changedTrailers("a=€|bb=x	y|")
+    trailers! -> show("changed octets of trailers")
+}
+
+# All texts of up to 5 octets of `alphabet` as the value of one more field.
+shortTexts label: Text, start: Text, name: Text, alphabet: Text -> Unit uses Console {
+    encoded(start) => first
+    Int(alphabet -> len) => symbols
+    totals() => totals!
+    0 => length!
+    1 => count!
+    length! < 6 -> while {
+        0 => number!
+        number! < count! -> while {
+            [UInt8; ~] => bytes!
+            0 => index!
+            index! < (first -> len) -> while {
+                bytes! -> push(first[index!])
+                index! + 1 => index!
+            }
+            appendLiteral(bytes!, 32, 7, name)
+            appendInteger(bytes!, 0, 127, length!)
+            count! / symbols => weight!
+            weight! > 0 -> while {
+                bytes! -> push(alphabet -> byte(UIntSize(number! / weight! % symbols)))
+                weight! / symbols => weight!
+            }
+            totals! -> request(bytes!)
+            number! + 1 => number!
+        }
+        count! * symbols => count!
+        length! + 1 => length!
+    }
+    totals! -> show(label)
+}
+
+allShortTexts: -> Unit uses Console {
+    shortTexts("content lengths", ":method=GET|:scheme=https|:authority=a|:path=/|", "content-length", "019, 	+")
+    shortTexts("authorities", ":method=GET|:scheme=https|:path=/|", ":authority", "a[]:06@%")
+    shortTexts("hosts", ":method=GET|:scheme=https|:authority=a:443|:path=/|", "host", "Aa:43[]")
+    shortTexts("authorities of CONNECT", ":method=CONNECT|", ":authority", "a[]:06@%")
+}
+
+struct Random {
+    state: Long
+}
+
+impl Random {
+    below: mut self, limit: Int -> Int {
+        (self.state * 48_271) % 2_147_483_647 => self.state
+        Int(self.state % Long(limit))
+    }
+
+    line: mut self, pool: ref [Line; ~] -> Line {
+        self -> below(pool -> len) => index
+        pool[index]
+    }
+}
+
+methodLines: -> Text => ":method=GET|:method=GET|:method=POST|:method=HEAD|:method=OPTIONS|:method=OPTIONS|:method=x|:method=G T|"
+
+schemeLines: -> Text => ":scheme=https|:scheme=https|:scheme=https|:scheme=http|:scheme=http|:scheme=HTTP|:scheme=ftp|:scheme=1|"
+
+authorityLines: -> Text => ":authority=example.com|:authority=example.com|:authority=example.com:443|:authority=example.com:443|:authority=[::1]:1|:authority=a@b|:authority=|"
+
+pathLines: -> Text => ":path=/|:path=/|:path=/a?b|:path=/a?b|:path=/c|:path=*|:path=|"
+
+fieldLines: -> Text => "accept=*/*|accept=*/*|accept=*/*|accept=a|x-a=é|x-a=|x-b=c|x-b=c|cookie=a|cookie=b|cookie=|host=example.com|host=Example.com:443|content-length=5|content-length=5, 5|content-length=6|te=trailers|te=gzip|connection=close|upgrade=h2c|X=y|x-a= b|:path=/|trailer=x|"
+
+# Adds a line of `pool`, or the method of a CONNECT request, to `chosen`: in one of
+# 16 cases if it is rare, otherwise in 15 of them. One of 32 lines comes twice.
+choose chosen: mut [Line; ~], random: mut Random, pool: ref [Line; ~], isConnect: Bool, isRare: Bool -> Unit {
+    random -> below(16) => chance
+    isConnect -> if { Line { name: ":method", value: "CONNECT" } } else { random -> line(pool) } => line
+    (chance == 0 and isRare) or (chance > 0 and not isRare)
+        -> unless { return }
+    chosen -> push(line)
+    random -> below(32) => again
+    again == 0 -> if { chosen -> push(line) }
+}
+
+randomRequests: -> Unit uses Console {
+    splitLines(methodLines()) => methods
+    splitLines(schemeLines()) => schemes
+    splitLines(authorityLines()) => authorities
+    splitLines(pathLines()) => paths
+    splitLines(fieldLines()) => others
+    totals() => totals!
+    Random { state: 9114 } => random!
+    0 => round!
+    round! < 30_000 -> while {
+        random! -> below(6) => kind
+        kind == 0 => isConnect
+        [Line; ~] => chosen!
+        choose(chosen!, random!, methods, isConnect, false)
+        choose(chosen!, random!, schemes, false, isConnect)
+        choose(chosen!, random!, authorities, false, false)
+        choose(chosen!, random!, paths, false, isConnect)
+        random! -> below(5) => count
+        addLines(chosen!, random!, others, count)
+        random! -> below(8) => turn
+        turn == 0 and (chosen! -> len) > 0 -> if { random! -> below(chosen! -> len) } else { 0 } => first
+        totals! -> request(encodedFrom(chosen!, first))
+        round! + 1 => round!
+    }
+    totals! -> show("random requests")
+    totals() => trailers!
+    0 => number!
+    number! < 10_000 -> while {
+        [Line; ~] => chosen!
+        random! -> below(4) => count
+        addLines(chosen!, random!, others, count)
+        trailers! -> trailers(encodedFrom(chosen!, 0))
+        number! + 1 => number!
+    }
+    trailers! -> show("random trailers")
+}
+
+addLines chosen: mut [Line; ~], random: mut Random, pool: ref [Line; ~], count: Int -> Unit {
+    0 => index!
+    index! < count -> while {
+        random -> line(pool) => line
+        chosen -> push(line)
+        index! + 1 => index!
+    }
+}
+
+# The section of `lines` that starts with the line `first` and ends in front of it.
+encodedFrom lines: ref [Line; ~], first: Int -> [UInt8; ~] {
+    [UInt8; ~] => output!
+    output! -> qpack.beginSection
+    0 => index!
+    index! < (lines -> len) -> while {
+        appendLine(output!, lines[(first + index!) % (lines -> len)])
+        index! + 1 => index!
+    }
+    output!
+}
+
+# The number of the first piece of content that is refused, 6 if the check at the
+# end fails, or 0.
+contentResult lines: Text, pieces: ref [Int; ~] -> Int {
+    encoded(validStart()) => bytes!
+    appendLines(bytes!, lines)
+    decoded(bytes!) -> when {
+        Ok(section) { section }
+        Err(error) { 5 -> return }
+    } => section
+    message.request(section) -> when {
+        Ok(request) { request }
+        Err(failure) { 5 -> return }
+    } => request
+    message.contentCheck(request.contentLength) => check!
+    0 => index!
+    index! < (pieces -> len) -> while {
+        check! -> add(pieces[index!]) -> when {
+            Ok { }
+            Err(failure) { index! + 1 -> return }
+        }
+        index! + 1 => index!
+    }
+    check! -> finish -> when {
+        Ok { 0 }
+        Err(failure) { 6 }
+    }
+}
+
+contentChecks: -> Unit uses Console {
+    Random { state: 4112 } => random!
+    [0, 0, 0, 0, 0, 0, 0] => results!
+    0 => round!
+    round! < 10_000 -> while {
+        random! -> below(4) => kind
+        kind -> when {
+            == 0 { "" }
+            == 1 { "content-length=0|" }
+            == 2 { "content-length=1|" }
+            else { "content-length=5|" }
+        } => lines
+        [Int; ~] => pieces!
+        random! -> below(5) => count
+        (pieces! -> len) < count -> while {
+            random! -> below(4) => size
+            pieces! -> push(size)
+        }
+        contentResult(lines, pieces!) => result
+        results![result] + 1 => results![result]
+        round! + 1 => round!
+    }
+    "content checks: $(results![0]) $(results![1]) $(results![2]) $(results![3]) $(results![4]) $(results![5]) $(results![6])" -> println
+}
+
+kindText error: http.Error -> Text => error.kind -> when {
+    InvalidStatus { "status refused" }
+    ResponseBodyNotAllowed { "content refused" }
+    ReservedResponseField { "reserved" }
+    ReservedRequestField { "reserved" }
+    InvalidMethod { "method" }
+    InvalidTarget { "target" }
+    InvalidTargetMethod { "target method" }
+    InvalidAuthority { "authority" }
+    InvalidContentLength { "length" }
+    InvalidFieldName { "name" }
+    InvalidFieldValue { "value" }
+    else { "other" }
+}
+
+dispositionText head: ref message.ResponseHead -> Text => head.disposition -> when {
+    Send { "send" }
+    Suppress { "suppress" }
+    Tunnel { "tunnel" }
+}
+
+# A length of -1 stands for an unknown one.
+showResponse method: Text, status: Int, length: Long -> Unit uses Console {
+    "$method $status $length -> " -> print
+    length < 0 -> if { Option<UInt64>.None } else { Option<UInt64>.Some(UInt64(length)) } => contentLength
+    message.response(method, status, contentLength) -> when {
+        Ok(writer) { writer }
+        Err(error) {
+            kindText(error) -> println
+            return
+        }
+    } => writer
+    writer -> finish -> when {
+        Ok(head) {
+            "$(dispositionText(head)) size=$(head.sectionSize) " -> print
+            printHex(head.section)
+            "" -> println
+        }
+        Err(error) { "not finished" -> println }
+    }
+}
+
+showResponses: -> Unit uses Console {
+    showResponse("GET", 200, 1234)
+    showResponse("GET", 200, 0)
+    showResponse("GET", 200, -1)
+    showResponse("HEAD", 200, 1234)
+    showResponse("HEAD", 404, -1)
+    showResponse("GET", 201, 5)
+    showResponse("GET", 599, 5)
+    showResponse("GET", 200, 4_611_686_018_427_387_903)
+    showResponse("GET", 200, 4_611_686_018_427_387_904)
+    showResponse("GET", 304, 4_611_686_018_427_387_904)
+    showResponse("GET", 204, 4_611_686_018_427_387_904)
+    showResponse("GET", 600, 5)
+    showResponse("GET", 99, -1)
+    showResponse("GET", 0, -1)
+    showResponse("GET", 100, -1)
+    showResponse("GET", 100, 0)
+    showResponse("GET", 100, 5)
+    showResponse("GET", 101, -1)
+    showResponse("GET", 103, -1)
+    showResponse("GET", 199, -1)
+    showResponse("GET", 204, -1)
+    showResponse("GET", 204, 0)
+    showResponse("GET", 204, 1)
+    showResponse("GET", 205, -1)
+    showResponse("GET", 205, 0)
+    showResponse("GET", 205, 1)
+    showResponse("GET", 304, 1234)
+    showResponse("GET", 304, -1)
+    showResponse("CONNECT", 200, -1)
+    showResponse("CONNECT", 200, 0)
+    showResponse("CONNECT", 200, 1)
+    showResponse("CONNECT", 299, -1)
+    showResponse("CONNECT", 300, 5)
+    showResponse("CONNECT", 407, 5)
+    showResponse("connect", 200, 5)
+}
+
+responseLines: -> Text => "Content-Type=text/html; charset=utf-8|content-type=text/plain|Server=x|X-A=é|x-empty=|Cache-Control=no-cache|ETag=a b|Vary=accept-encoding|Trailer=x|Content-Length=5|CONNECTION=close|Keep-Alive=1|TE=trailers|Upgrade=h2c|Proxy-Connection=x|Transfer-Encoding=chunked|:status=200|:=x|=x|a b=x|é=x|x:y=x|x= a|x=a |x=a	b|x=	|Set-Cookie=a=1|"
+
+statuses: -> [Int] => [
+99, 100, 101, 102, 103, 199, 200, 200, 200, 201, 204, 205, 206, 299, 300, 304, 400, 404, 500, 599, 600, 1_000_000
+]
+
+showResponseFields: -> Unit uses Console {
+    splitLines(responseLines()) => lines
+    message.response("GET", 200, Option<UInt64>.None) -> when {
+        Ok(writer) { writer }
+        Err(error) {
+            "status refused" -> println
+            return
+        }
+    } => writer!
+    0 => index!
+    index! < (lines -> len) -> while {
+        lines[index!] => line
+        "$(line.name)=$(line.value) -> " -> print
+        writer! -> field(line.name, line.value) -> when {
+            Ok { "ok 0" -> println }
+            Err(error) { "$(kindText(error)) $(error.offset)" -> println }
+        }
+        index! + 1 => index!
+    }
+}
+
+impl Totals {
+    response: mut self, method: Text, status: Int, length: Option<UInt64>, lines: ref [Line; ~] -> Unit {
+        message.response(method, status, length) -> when {
+            Ok(writer) { writer }
+            Err(error) {
+                self.other + 1 => self.other
+                self -> text(kindText(error))
+                return
+            }
+        } => writer!
+        0 => index!
+        index! < (lines -> len) -> while {
+            lines[index!] => line
+            writer! -> field(line.name, line.value) -> when {
+                Ok {
+                    self -> text("ok")
+                    self -> mark(0)
+                }
+                Err(error) {
+                    self -> text(kindText(error))
+                    self -> mark(Long(error.offset))
+                }
+            }
+            index! + 1 => index!
+        }
+        writer! -> finish -> when {
+            Ok(head) {
+                self.valid + 1 => self.valid
+                self -> text(dispositionText(head))
+                self -> mark(Long(head.status))
+                self -> length(head.contentLength)
+                self -> mark(Long(head.sectionSize))
+                self -> octets(head.section)
+            }
+            Err(error) { self -> text("not finished") }
+        }
+    }
+}
+
+randomResponses: -> Unit uses Console {
+    splitLines(responseLines()) => pool
+    statuses() => codes
+    totals() => totals!
+    Random { state: 2616 } => random!
+    0 => round!
+    round! < 20_000 -> while {
+        random! -> below(4) => kind
+        kind -> when {
+            == 0 { "GET" }
+            == 1 { "HEAD" }
+            == 2 { "POST" }
+            else { "CONNECT" }
+        } => method
+        random! -> below(codes -> len) => code
+        random! -> below(4) => size
+        size -> when {
+            == 0 { Option<UInt64>.None }
+            == 1 { Option<UInt64>.Some(0) }
+            == 2 { Option<UInt64>.Some(7) }
+            else { Option<UInt64>.Some(4_611_686_018_427_387_903) }
+        } => length
+        [Line; ~] => chosen!
+        random! -> below(6) => count
+        addLines(chosen!, random!, pool, count)
+        totals! -> response(method, codes[code], length, chosen!)
+        round! + 1 => round!
+    }
+    totals! -> show("random responses")
+}
+
+printLength length: Option<UInt64> -> Unit uses Console {
+    length -> when {
+        Some(value) { "$value" -> print }
+        None { "-" -> print }
+    }
+}
+
+printInfo info: message.ReplyInfo -> Unit uses Console {
+    "$(info.status) length=" -> print
+    printLength(info.contentLength)
+    " content=" -> print
+    printLength(info.bodyLength)
+    info.tunnel -> if { " tunnel" -> print }
+}
+
+# A received response to `method`.
+showReply method: Text, lines: Text -> Unit uses Console {
+    method == "HEAD" => isHead
+    method == "CONNECT" => isConnect
+    decoded(encoded(lines)) -> when {
+        Ok(section) { section }
+        Err(error) {
+            "not decoded" -> println
+            return
+        }
+    } => section
+    "$method $lines -> " -> print
+    message.reply(section, isHead, isConnect) -> when {
+        Ok(reply) {
+            printInfo(reply.info)
+            printFields(reply.fields)
+        }
+        Err(failure) { printFailure(failure) }
+    }
+}
+
+showReplies: -> Unit uses Console {
+    # A length where no content can follow (RFC 9114 section 4.1.2).
+    showReply("GET", ":status=204|")
+    showReply("GET", ":status=204|content-length=0|")
+    showReply("GET", ":status=204|content-length=5|")
+    showReply("GET", ":status=205|")
+    showReply("GET", ":status=205|content-length=0|")
+    showReply("GET", ":status=205|content-length=3|")
+    showReply("GET", ":status=100|content-length=0|")
+    showReply("GET", ":status=103|content-length=7|")
+    showReply("GET", ":status=304|content-length=1234|")
+    showReply("HEAD", ":status=200|content-length=1234|")
+    showReply("HEAD", ":status=204|content-length=5|")
+    showReply("GET", ":status=200|content-length=5|")
+    showReply("GET", ":status=200|content-length=4611686018427387903|")
+    showReply("GET", ":status=200|content-length=4611686018427387904|")
+    showReply("GET", ":status=200|content-length=18446744073709551615|")
+    showReply("GET", ":status=200|content-length=18446744073709551616|")
+    showReply("GET", ":status=200|")
+    # CONNECT (RFC 9110 section 9.3.6).
+    showReply("CONNECT", ":status=200|")
+    showReply("CONNECT", ":status=200|content-length=9|")
+    showReply("CONNECT", ":status=204|content-length=0|")
+    showReply("CONNECT", ":status=299|content-length=0|x-a=b|")
+    showReply("CONNECT", ":status=300|content-length=9|")
+    showReply("CONNECT", ":status=103|content-length=9|")
+    showReply("CONNECT", ":status=407|content-length=9|")
+    # The field has to be a number everywhere, or a list of equal numbers.
+    showReply("GET", ":status=200|content-length=5, 5|")
+    showReply("GET", ":status=200|content-length=5, 6|")
+    showReply("GET", ":status=200|content-length=5|content-length=6|")
+    showReply("GET", ":status=200|content-length=x|")
+    showReply("GET", ":status=103|content-length=x|")
+    showReply("GET", ":status=204|content-length=x|")
+    showReply("GET", ":status=204|content-length=|")
+    showReply("GET", ":status=204|content-length=5, 5|content-length=5|")
+    showReply("GET", ":status=204|content-length=5, 6|")
+    showReply("GET", ":status=205|content-length=x|")
+    showReply("GET", ":status=304|content-length=x|")
+    showReply("HEAD", ":status=200|content-length=x|")
+    showReply("CONNECT", ":status=200|content-length=x|")
+    showReply("CONNECT", ":status=200|content-length=5, 5|")
+    showReply("CONNECT", ":status=200|content-length=5|content-length=6|")
+    # The status.
+    showReply("GET", ":status=000|")
+    showReply("GET", ":status=099|")
+    showReply("GET", ":status=100|")
+    showReply("GET", ":status=101|")
+    showReply("GET", ":status=102|")
+    showReply("GET", ":status=599|")
+    showReply("GET", ":status=600|content-length=5|")
+    showReply("GET", ":status=999|")
+    showReply("GET", ":status=1000|")
+    showReply("GET", ":status=20|")
+    showReply("GET", ":status=|")
+    showReply("GET", ":status=2x0|")
+    showReply("GET", ":status=+20|")
+    # The other rules for the fields.
+    showReply("GET", "")
+    showReply("GET", "x-a=b|")
+    showReply("GET", "x-a=b|:status=200|")
+    showReply("GET", ":status=200|:status=200|")
+    showReply("GET", ":status=200|:path=/|")
+    showReply("GET", ":status=200|te=trailers|")
+    showReply("GET", ":status=200|connection=close|")
+    showReply("GET", ":status=200|transfer-encoding=chunked|")
+    showReply("GET", ":status=200|X-a=b|")
+    showReply("GET", ":status=200|set-cookie=a=1|set-cookie=b=2|x-a=é|")
+}
+
+replyLengths: -> Text => "content-length=0|content-length=5|content-length=5, 5|content-length=5, 6|content-length=x|"
+
+impl Totals {
+    info: mut self, info: message.ReplyInfo -> Unit {
+        self.valid + 1 => self.valid
+        self -> mark(Long(info.status))
+        self -> length(info.contentLength)
+        self -> length(info.bodyLength)
+        self -> mark(info.tunnel -> if { 1 } else { 0 })
+    }
+
+    reply: mut self, method: Text, bytes: [UInt8] -> Unit {
+        method == "HEAD" => isHead
+        method == "CONNECT" => isConnect
+        decoded(bytes) -> when {
+            Ok(section) {
+                message.reply(section, isHead, isConnect) -> when {
+                    Ok(reply) {
+                        self -> info(reply.info)
+                        self -> fields(reply.fields)
+                    }
+                    Err(failure) { self -> failed(failure) }
+                }
+            }
+            Err(error) { self -> undecoded }
+        }
+    }
+
+    changedReply: mut self, method: Text, lines: Text -> Unit {
+        encoded(lines) => bytes!
+        0 => position!
+        position! < (bytes! -> len) -> while {
+            bytes![position!] => original
+            0 => value!
+            value! < 256 -> while {
+                UInt8(value!) => bytes![position!]
+                self -> reply(method, bytes!)
+                value! + 1 => value!
+            }
+            original => bytes![position!]
+            position! + 1 => position!
+        }
+    }
+
+    # Every number below 1100, with at least three digits, and every length.
+    everyStatus: mut self, method: Text -> Unit {
+        splitLines(replyLengths()) => lengths
+        0 => status!
+        status! < 1100 -> while {
+            0 => index!
+            index! <= (lengths -> len) -> while {
+                [UInt8; ~] => bytes!
+                bytes! -> qpack.beginSection
+                appendLiteral(bytes!, 32, 7, ":status")
+                status! < 1000 -> if { 3 } else { 4 } => digits
+                appendInteger(bytes!, 0, 127, digits)
+                digits == 4 -> if { bytes! -> push(UInt8(48 + status! / 1000)) }
+                bytes! -> push(UInt8(48 + status! / 100 % 10))
+                bytes! -> push(UInt8(48 + status! / 10 % 10))
+                bytes! -> push(UInt8(48 + status! % 10))
+                index! > 0 -> if { appendLine(bytes!, lengths[index! - 1]) }
+                self -> reply(method, bytes!)
+                index! + 1 => index!
+            }
+            status! + 1 => status!
+        }
+    }
+}
+
+manyReplies: -> Unit uses Console {
+    totals() => statuses!
+    statuses! -> everyStatus("GET")
+    statuses! -> everyStatus("HEAD")
+    statuses! -> everyStatus("CONNECT")
+    statuses! -> show("every status")
+    totals() => changes!
+    changes! -> changedReply("GET", ":status=204|content-length=5, 5|x=y|")
+    changes! -> changedReply("GET", ":status=200|content-length=42|")
+    changes! -> changedReply("CONNECT", ":status=299|content-length=7|")
+    changes! -> show("changed octets of responses")
+}
+
+# The texts of a request to write.
+struct Start {
+    method: Text
+    scheme: Text
+    authority: Text
+    target: Text
+}
+
+startWriter start: Start, length: Option<UInt64> -> Result<message.RequestWriter, http.Error> {
+    message.requestWriter(start.method, start.scheme, start.authority, start.target, length)
+}
+
+printHead head: ref message.RequestHead -> Unit uses Console {
+    "length=" -> print
+    printLength(head.contentLength)
+    head.isHead -> if { " head" -> print }
+    head.isConnect -> if { " connect" -> print }
+    " size=$(head.sectionSize) " -> print
+    printHex(head.section)
+    "" -> println
+}
+
+# A length of -1 stands for an unknown one.
+showWritten method: Text, scheme: Text, authority: Text, target: Text, length: Long -> Unit uses Console {
+    length < 0 -> if { Option<UInt64>.None } else { Option<UInt64>.Some(UInt64(length)) } => contentLength
+    "[$method] [$scheme] [$authority] [$target] " -> print
+    printLength(contentLength)
+    " -> " -> print
+    message.requestWriter(method, scheme, authority, target, contentLength) -> when {
+        Ok(writer) { writer }
+        Err(error) {
+            kindText(error) -> println
+            return
+        }
+    } => writer
+    writer -> finish -> when {
+        Ok(head) {
+            printHead(head)
+            showSection(" read again", head.section)
+        }
+        Err(error) { "not finished" -> println }
+    }
+}
+
+showWrittenRequests: -> Unit uses Console {
+    # Lengths.
+    showWritten("GET", "https", "example.com", "/", 0)
+    showWritten("GET", "https", "example.com", "/", -1)
+    showWritten("GET", "https", "example.com", "/", 5)
+    showWritten("HEAD", "https", "example.com:8443", "/a?b=1", 0)
+    showWritten("POST", "https", "example.com", "/", 0)
+    showWritten("POST", "https", "example.com", "/", 5)
+    showWritten("POST", "https", "example.com", "/", -1)
+    showWritten("PUT", "https", "example.com", "/", 0)
+    showWritten("PATCH", "https", "example.com", "/", 0)
+    showWritten("DELETE", "https", "example.com", "/", 0)
+    showWritten("post", "https", "example.com", "/", 0)
+    showWritten("POST", "https", "example.com", "/", 4_611_686_018_427_387_903)
+    showWritten("POST", "https", "example.com", "/", 4_611_686_018_427_387_904)
+    # Methods without content (RFC 9110 sections 9.3.6 and 9.3.8).
+    showWritten("TRACE", "https", "example.com", "/", 0)
+    showWritten("TRACE", "https", "example.com", "/", -1)
+    showWritten("TRACE", "https", "example.com", "/", 5)
+    showWritten("CONNECT", "", "example.com:443", "", -1)
+    showWritten("CONNECT", "", "[::1]:443", "", 0)
+    showWritten("CONNECT", "", "example.com:443", "", 5)
+    showWritten("CONNECT", "", "example.com", "", -1)
+    showWritten("CONNECT", "", "", "", -1)
+    showWritten("CONNECT", "", "u@example.com:443", "", -1)
+    showWritten("CONNECT", "https", "example.com:443", "", -1)
+    showWritten("CONNECT", "", "example.com:443", "/", -1)
+    # Targets.
+    showWritten("OPTIONS", "https", "example.com", "*", 0)
+    showWritten("OPTIONS", "https", "example.com", "**", 0)
+    showWritten("GET", "https", "example.com", "*", 0)
+    showWritten("GET", "https", "example.com", "", 0)
+    showWritten("GET", "https", "example.com", "a", 0)
+    showWritten("GET", "https", "example.com", "/a b", 0)
+    showWritten("GET", "https", "example.com", "/a#b", 0)
+    showWritten("GET", "https", "example.com", "/é", 0)
+    showWritten("GET", "https", "example.com", " /", 0)
+    showWritten("GET", "https", "example.com", "https://example.com/", 0)
+    # Methods and schemes.
+    showWritten("", "https", "example.com", "/", 0)
+    showWritten("G T", "https", "example.com", "/", 0)
+    showWritten(" GET", "https", "example.com", "/", 0)
+    showWritten("GÉT", "https", "example.com", "/", 0)
+    showWritten("GET", "http", "example.com", "/", 0)
+    showWritten("GET", "HTTPS", "example.com", "/", 0)
+    showWritten("GET", "", "example.com", "/", 0)
+    showWritten("GET", "1a", "example.com", "/", 0)
+    showWritten("GET", "urn", "", "a", 0)
+    showWritten("GET", "urn", "", "", 0)
+    showWritten("GET", "coap", "u@example.com", "a", 0)
+    showWritten("GET", "coap", "a b", "a", 0)
+    # Authorities.
+    showWritten("GET", "https", "", "/", 0)
+    showWritten("GET", "https", "u@example.com", "/", 0)
+    showWritten("GET", "https", "example.com:", "/", 0)
+    showWritten("GET", "https", "example.com:65536", "/", 0)
+    showWritten("GET", "https", ":443", "/", 0)
+    showWritten("GET", "https", "[2001:db8::1]", "/", 0)
+    showWritten("GET", "https", "[2001:db8::1", "/", 0)
+    showWritten("GET", "https", "a b", "/", 0)
+    showWritten("GET", "https", "é", "/", 0)
+}
+
+requestLines: -> Text => "Accept=*/*|Referer=x|X-A=é|x-empty=|Accept-Encoding=gzip, deflate, br|Trailer=x|Authorization=Basic YTpi|Proxy-Authorization=Basic YTpi|Cookie=a=1|cookie=b=2|TE=trailers|te=Trailers|te=trailers, gzip|te=gzip|te=|Expect=100-continue|expect=100-Continue|Host=example.com|host=|Content-Length=5|CONNECTION=close|Keep-Alive=1|Upgrade=h2c|Proxy-Connection=x|Transfer-Encoding=chunked|:method=GET|:status=200|:=x|=x|a b=x|é=x|x:y=x|x= a|x=a |x=a	b|x=	|"
+
+answer writer: mut message.RequestWriter, line: Line -> Unit uses Console {
+    writer -> field(line.name, line.value) -> when {
+        Ok { " ok 0" -> print }
+        Err(error) { " $(kindText(error)) $(error.offset)" -> print }
+    }
+}
+
+# All lines to a request with content of an unknown length and to one without content.
+showRequestFields: -> Unit uses Console {
+    splitLines(requestLines()) => lines
+    Start { method: "GET", scheme: "https", authority: "a", target: "/" } => start
+    startWriter(start, Option<UInt64>.None) -> when {
+        Ok(writer) { writer }
+        Err(error) { return }
+    } => filled!
+    startWriter(start, Option<UInt64>.Some(0)) -> when {
+        Ok(writer) { writer }
+        Err(error) { return }
+    } => bare!
+    0 => index!
+    index! < (lines -> len) -> while {
+        lines[index!] => line
+        "$(line.name)=$(line.value) ->" -> print
+        answer(filled!, line)
+        answer(bare!, line)
+        "" -> println
+        index! + 1 => index!
+    }
+    showAllFields(filled!)
+    showAllFields(bare!)
+}
+
+showAllFields writer: move message.RequestWriter -> Unit uses Console {
+    "all fields: " -> print
+    writer -> finish -> when {
+        Ok(head) { printHead(head) }
+        Err(error) { "not finished" -> println }
+    }
+}
+
+impl Totals {
+    written: mut self, start: Start, length: Option<UInt64>, lines: ref [Line; ~] -> Unit {
+        startWriter(start, length) -> when {
+            Ok(writer) { writer }
+            Err(error) {
+                self.other + 1 => self.other
+                self -> text(kindText(error))
+                return
+            }
+        } => writer!
+        0 => index!
+        index! < (lines -> len) -> while {
+            lines[index!] => line
+            writer! -> field(line.name, line.value) -> when {
+                Ok {
+                    self -> text("ok")
+                    self -> mark(0)
+                }
+                Err(error) {
+                    self -> text(kindText(error))
+                    self -> mark(Long(error.offset))
+                }
+            }
+            index! + 1 => index!
+        }
+        writer! -> finish -> when {
+            Ok(head) {
+                self -> length(head.contentLength)
+                self -> mark(head.isHead -> if { 1 } else { 0 })
+                self -> mark(head.isConnect -> if { 1 } else { 0 })
+                self -> mark(Long(head.sectionSize))
+                self -> octets(head.section)
+                self -> request(head.section)
+            }
+            Err(error) { self -> text("not finished") }
+        }
+    }
+}
+
+# Method, scheme, authority and target of three requests.
+writtenTexts: -> Text => "GET|https|a.b:8|/x?y|OPTIONS|http|[a:1]|*|CONNECT||a:65||x|ftp|u@h|b|"
+
+# Every ASCII octet at every place of these texts.
+changedWrittenTexts: -> Unit uses Console {
+    writtenTexts() => texts
+    totals() => totals!
+    UIntSize(0) => start!
+    start! < (texts -> len) -> while {
+        [Text; ~] => parts!
+        (parts! -> len) < 4 -> while {
+            find(texts, '|', start!) => end
+            parts! -> push(texts -> slice(start!, end - start!))
+            end + 1 => start!
+        }
+        0 => part!
+        part! < 4 -> while {
+            changePart(totals!, parts!, part!)
+            part! + 1 => part!
+        }
+    }
+    totals! -> show("changed octets of written requests")
+}
+
+changePart totals: mut Totals, parts: ref [Text; ~], part: Int -> Unit {
+    parts[part] => original
+    [Line; ~] => none
+    UIntSize(0) => position!
+    position! < (original -> len) -> while {
+        0 => value!
+        value! < 128 -> while {
+            [UInt8; ~] => octets!
+            UIntSize(0) => index!
+            index! < (original -> len) -> while {
+                index! == position! -> if { UInt8(value!) } else { original -> byte(index!) } => octet
+                octets! -> push(octet)
+                index! + 1 => index!
+            }
+            octets! -> file.borrowBytes => source
+            source -> slice(0, source -> len) => changed
+            Start {
+                method: part == 0 -> if { changed } else { parts[0] }
+                scheme: part == 1 -> if { changed } else { parts[1] }
+                authority: part == 2 -> if { changed } else { parts[2] }
+                target: part == 3 -> if { changed } else { parts[3] }
+            } => start
+            totals -> written(start, Option<UInt64>.None, none)
+            value! + 1 => value!
+        }
+        position! + 1 => position!
+    }
+}
+
+randomWrittenRequests: -> Unit uses Console {
+    splitLines(methodLines()) => methods
+    splitLines(schemeLines()) => schemes
+    splitLines(authorityLines()) => authorities
+    splitLines(pathLines()) => paths
+    splitLines(requestLines()) => pool
+    totals() => totals!
+    Random { state: 9110 } => random!
+    0 => round!
+    round! < 20_000 -> while {
+        random! -> below(6) => kind
+        random! -> line(methods) => method
+        random! -> line(schemes) => scheme
+        random! -> line(authorities) => authority
+        random! -> line(paths) => target
+        kind == 0 -> if {
+            Start { method: "CONNECT", scheme: "", authority: authority.value, target: "" }
+        } else {
+            Start { method: method.value, scheme: scheme.value, authority: authority.value, target: target.value }
+        } => start
+        random! -> below(4) => size
+        size -> when {
+            == 0 { Option<UInt64>.None }
+            == 1 { Option<UInt64>.Some(0) }
+            == 2 { Option<UInt64>.Some(7) }
+            else { Option<UInt64>.Some(4_611_686_018_427_387_903) }
+        } => length
+        [Line; ~] => chosen!
+        random! -> below(6) => count
+        addLines(chosen!, random!, pool, count)
+        totals! -> written(start, length, chosen!)
+        round! + 1 => round!
+    }
+    totals! -> show("random written requests")
+}
+
+trailerLines: -> Text => "X-Result=ok|ETag=a|Server-Timing=é|x-empty=|Set-Cookie=a=1|Content-Length=5|HOST=a|Trailer=x|te=trailers|Connection=close|Keep-Alive=1|Upgrade=h2c|Proxy-Connection=x|Transfer-Encoding=chunked|:status=200|=x|a b=x|é=x|x:y=x|x= a|x=a |"
+
+# The answers of the writer for trailers, and what it has written, read again.
+showWrittenTrailers: -> Unit uses Console {
+    splitLines(trailerLines()) => lines
+    message.trailerWriter() => writer!
+    "no trailers: size=$(writer! -> sectionSize)" -> println
+    0 => index!
+    index! < (lines -> len) -> while {
+        lines[index!] => line
+        "trailer $(line.name)=$(line.value) -> " -> print
+        writer! -> field(line.name, line.value) -> when {
+            Ok { "ok 0" -> println }
+            Err(error) { "$(kindText(error)) $(error.offset)" -> println }
+        }
+        index! + 1 => index!
+    }
+    writer! -> section => section
+    "all trailers: size=$(writer! -> sectionSize) " -> print
+    printHex(section)
+    decoded(section) -> when {
+        Ok(value) { value }
+        Err(_) {
+            " not decoded" -> println
+            return
+        }
+    } => read
+    message.trailers(read) -> when {
+        Ok(fields) { printFields(fields) }
+        Err(failure) { printFailure(failure) }
+    }
+}
+
+# -1 when the name is right, -2 after an error that is not about the name, and otherwise
+# the place of the first wrong octet.
+nameAnswer result: Result<Unit, http.Error> -> Int => result -> when {
+    Ok { -1 }
+    Err(error) => error.kind -> when {
+        InvalidFieldName { Int(error.offset) }
+        else { -2 }
+    }
+}
+
+# The answers of the writers for a request, a response and trailers to a name.
+nameAnswers name: Text -> [Int; ~] {
+    [Int; ~] => answers!
+    message.requestWriter("GET", "https", "a", "/", Option<UInt64>.None) -> when {
+        Ok(writer) {
+            writer => writer!
+            writer! -> field(name, "v") => result
+            answers! -> push(nameAnswer(result))
+        }
+        Err(_) {}
+    }
+    message.response("GET", 200, Option<UInt64>.None) -> when {
+        Ok(writer) {
+            writer => writer!
+            writer! -> field(name, "v") => result
+            answers! -> push(nameAnswer(result))
+        }
+        Err(_) {}
+    }
+    message.trailerWriter() => writer!
+    writer! -> field(name, "v") => result
+    answers! -> push(nameAnswer(result))
+    answers!
+}
+
+printName name: Text -> Unit uses Console {
+    UIntSize(0) => index!
+    index! < (name -> len) -> while {
+        Int(name -> byte(index!)) => octet
+        "$(digitText(octet / 16))$(digitText(octet % 16)) " -> print
+        index! + 1 => index!
+    }
+    "->" -> print
+}
+
+showName name: Text -> Unit uses Console {
+    printName(name)
+    nameAnswers(name) => answers
+    0 => index!
+    index! < (answers -> len) -> while {
+        answers[index!] => answer
+        answer < 0 -> if { " ok" -> print } else { " name $answer" -> print }
+        index! + 1 => index!
+    }
+    "" -> println
+}
+
+# Every octet as the second one of a name, and every one as the only one that can begin a
+# text.
+showNames: -> Unit uses Console {
+    0 => right!
+    0 => wrong!
+    0 => value!
+    value! < 512 -> while {
+        UInt8(value! % 256) => octet
+        value! < 256 or octet < 128 or octet >= 192 -> if {
+            [UInt8; ~] => octets!
+            value! < 256 -> if { octets! -> push('x') }
+            octets! -> push(octet)
+            octets! -> file.borrowBytes => source
+            source -> slice(0, source -> len) => name
+            nameAnswers(name) => answers
+            # Only the letters change, and a token keeps all of its octets.
+            octet -> qpack.isNameOctet or (octet >= 'A' and octet <= 'Z') => isRight
+            isRight -> if { -1 } else { (octets! -> len) - 1 } => expected
+            0 => index!
+            index! < 3 -> while {
+                answers[index!] == expected -> if { right! + 1 => right! } else { wrong! + 1 => wrong! }
+                index! + 1 => index!
+            }
+        }
+        value! + 1 => value!
+    }
+    "names of any octets: right=$(right!) wrong=$(wrong!)" -> println
+}
+
+allChecks: -> Unit uses Console {
+    pseudoFields()
+    authorities()
+    fields()
+    changedOctets()
+    allShortTexts()
+    randomRequests()
+    contentChecks()
+    showResponses()
+    showResponseFields()
+    randomResponses()
+    showReplies()
+    manyReplies()
+    showWrittenRequests()
+    showRequestFields()
+    changedWrittenTexts()
+    randomWrittenRequests()
+    showWrittenTrailers()
+    showNames()
+}
+
+main {
+    process.arguments() => arguments
+    (arguments -> len) == 1 -> if { allChecks() }
+    UIntSize(1) => index!
+    index! < (arguments -> len) -> while {
+        showName(arguments[index!])
+        index! + 1 => index!
+    }
+}

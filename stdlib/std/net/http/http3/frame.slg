@@ -1,0 +1,712 @@
+namespace std.net.http.http3.frame
+
+import std.crypto.bits as bits
+import std.net.http.http3.frame as model
+
+# HTTP/3 frames (RFC 9114 section 7) and unidirectional streams (section 6.2).
+# Input arrives in pieces of any size. The readers keep their own state between
+# the pieces and never copy message content. A reader that has returned a failure
+# must not be used again.
+
+# Which side reads. The rules differ in a few places.
+public enum Role {
+    Client
+    Server
+}
+
+impl Role {
+    isClient: self -> Bool => self -> when {
+        Client { true }
+        Server { false }
+    }
+}
+
+# Error codes of RFC 9114 section 8.1.
+public noError: -> UInt64 => 256
+public generalProtocolError: -> UInt64 => 257
+public internalError: -> UInt64 => 258
+public streamCreationError: -> UInt64 => 259
+public closedCriticalStream: -> UInt64 => 260
+public frameUnexpected: -> UInt64 => 261
+public frameError: -> UInt64 => 262
+public excessiveLoad: -> UInt64 => 263
+public idError: -> UInt64 => 264
+public settingsError: -> UInt64 => 265
+public missingSettings: -> UInt64 => 266
+public requestRejected: -> UInt64 => 267
+public requestCancelled: -> UInt64 => 268
+public requestIncomplete: -> UInt64 => 269
+public messageError: -> UInt64 => 270
+public connectError: -> UInt64 => 271
+public versionFallback: -> UInt64 => 272
+
+# Error codes of RFC 9204 section 6.
+public qpackDecompressionFailed: -> UInt64 => 512
+public qpackEncoderStreamError: -> UInt64 => 513
+public qpackDecoderStreamError: -> UInt64 => 514
+
+# What the peer did wrong. A connection error ends the connection with `code`,
+# any other failure only resets the stream with it.
+public struct Failure {
+    public code: UInt64
+    public connection: Bool
+}
+
+# How many elements without any effect are accepted on one connection since the last
+# head or octet of content: frames of unknown types, DATA frames without content,
+# streams of unknown types or without a type, GOAWAY and MAX_PUSH_ID frames that repeat
+# the last one, and instructions of QPACK beyond one Stream Cancellation for each request.
+# A peer can send them without end (RFC 9114 section 10.5).
+skippedLimit: -> Int => 4_096
+
+skip count: Int -> Result<Int, Failure> {
+    count < skippedLimit() -> if { Result<Int, Failure>.Ok(count + 1) -> return }
+    Result<Int, Failure>.Err(Failure { code: excessiveLoad(), connection: true })
+}
+
+connectionFailure code: UInt64 -> Result<Unit, Failure> {
+    Result<Unit, Failure>.Err(Failure { code: code, connection: true })
+}
+
+# A variable-length integer (RFC 9000 section 16) that may arrive octet by octet.
+struct Number {
+    value: UInt64
+    # Octets that are still to come, or 8 before the first one.
+    missing: Int
+}
+
+emptyNumber: -> Number => Number {
+    value: 0
+    missing: 8
+}
+
+impl Number {
+    isEmpty: self -> Bool => self.missing == 8
+    isComplete: self -> Bool => self.missing == 0
+
+    # Takes octets of bytes[start .. end) until the integer is complete and
+    # returns the position behind them.
+    take: mut self, bytes: [UInt8], start: Int, end: Int -> Int {
+        start => position!
+        self.missing == 8 and position! < end -> if {
+            UInt64(bytes[position!]) => first
+            first / 64 -> when {
+                == 0 { 0 }
+                == 1 { 1 }
+                == 2 { 3 }
+                else { 7 }
+            } => self.missing
+            first % 64 => self.value
+            position! + 1 => position!
+        }
+        self.missing > 0 and position! < end -> while {
+            self.value * 256 + UInt64(bytes[position!]) => self.value
+            self.missing - 1 => self.missing
+            position! + 1 => position!
+        }
+        position!
+    }
+
+    clear: mut self -> Unit {
+        8 => self.missing
+    }
+}
+
+# The type and the length in front of a frame payload.
+struct Header {
+    kind: Number
+    length: Number
+}
+
+emptyHeader: -> Header => Header {
+    kind: emptyNumber()
+    length: emptyNumber()
+}
+
+impl Header {
+    isEmpty: self -> Bool => self.kind -> isEmpty
+    isComplete: self -> Bool => self.length -> isComplete
+
+    take: mut self, bytes: [UInt8], start: Int, end: Int -> Int {
+        self.kind -> take(bytes, start, end) => position
+        self.kind -> isComplete -> unless { position -> return }
+        self.length -> take(bytes, position, end)
+    }
+
+    clear: mut self -> Unit {
+        self.kind -> clear
+        self.length -> clear
+    }
+}
+
+# The end of the current payload within a piece that ends at `end`.
+payloadEnd left: UInt64, start: Int, end: Int -> Int {
+    left < UInt64(end - start) -> if { start + Int(left) } else { end }
+}
+
+public enum Event {
+    # The whole piece was taken and nothing is complete.
+    More
+    # `section` holds the encoded header section of a request or response.
+    Headers
+    # `section` holds the encoded trailer section.
+    Trailers
+    # The header or trailer section that starts here is longer than the limit.
+    # Its octets are skipped.
+    SectionTooLarge
+    # bytes[start .. start + length) is message content.
+    Content
+}
+
+public struct Step {
+    public event: Event
+    # Position of the first octet that was not taken.
+    public next: Int
+    public start: Int
+    public length: Int
+}
+
+enum Payload {
+    Content
+    Section
+    # A section above the limit that was not reported yet.
+    LargeSection
+    Skipped
+}
+
+# Reads one request stream (RFC 9114 section 4.1): a client the response and a server
+# the request.
+public struct RequestReader {
+    isClient: Bool
+    maxSectionBytes: Int
+    header: Header
+    payload: Payload
+    # Octets of the current payload that are still to come.
+    left: UInt64
+    hasHeaders: Bool
+    hasTrailers: Bool
+    isTunnel: Bool
+    # The elements without any effect on the connection so far. `next` adds those of this
+    # stream and refuses too many of them. The caller carries the number from one stream
+    # to the next with `setSkipped` and sets it to 0 after a head and after content.
+    public skipped: Int
+    # The last header or trailer section. It is kept until the next one starts.
+    public section: [UInt8; ~]
+}
+
+# `maxSectionBytes`, which must not be negative, limits an encoded header or
+# trailer section. One section is all that the reader keeps in memory.
+public requestReader role: Role, maxSectionBytes: Int -> RequestReader => RequestReader {
+    isClient: role -> isClient
+    maxSectionBytes: maxSectionBytes
+    header: emptyHeader()
+    payload: model.Payload.Skipped
+    left: 0
+    hasHeaders: false
+    hasTrailers: false
+    isTunnel: false
+    skipped: 0
+    section: [UInt8; ~]
+}
+
+# Whether RFC 9114 defines the frame type (DATA 0, HEADERS 1, CANCEL_PUSH 3,
+# SETTINGS 4, PUSH_PROMISE 5, GOAWAY 7, MAX_PUSH_ID 13) or reserves it because
+# HTTP/2 used it (2, 6, 8 and 9). Frames of all other types are skipped.
+isKnown kind: UInt64 -> Bool => kind <= 9 or kind == 13
+
+impl RequestReader {
+    # Takes octets of bytes[start .. end) up to the next event. Call it again with
+    # `next` as start until the event is More.
+    public next: mut self, bytes: [UInt8], start: Int, end: Int -> Result<Step, Failure> {
+        start => position!
+        position! < end -> while {
+            self.header -> isComplete -> unless {
+                self.header -> take(bytes, position!, end) => position!
+                self.header -> isComplete -> if { self -> beginPayload(end - position!)? }
+            }
+            # A frame without payload is complete together with its header.
+            self.header -> isComplete -> if {
+                self -> takePayload(bytes, position!, end) => step
+                step.event -> when {
+                    More { }
+                    else { Result<Step, Failure>.Ok(step) -> return }
+                }
+                step.next => position!
+            }
+        }
+        Result<Step, Failure>.Ok(Step { event: model.Event.More, next: position!, start: 0, length: 0 })
+    }
+
+    # Checks the end of the stream. A reset stream has no such check.
+    public finish: self -> Result<Unit, Failure> {
+        self.header -> isEmpty -> unless { connectionFailure(frameError()) -> return }
+        self.hasHeaders -> unless {
+            # RFC 9114 section 8.1 defines the first code for requests only.
+            self.isClient -> if { messageError() } else { requestIncomplete() } => code
+            Result<Unit, Failure>.Err(Failure { code: code, connection: false }) -> return
+        }
+        Result<Unit, Failure>.Ok
+    }
+
+    # Call it after an interim response: the next section is a header section again
+    # and not the trailer section.
+    public expectAnotherHead: mut self -> Unit {
+        false => self.hasHeaders
+    }
+
+    # Call it after a CONNECT request was accepted: from then on every known frame
+    # except DATA is refused (RFC 9114 section 4.4).
+    public startTunnel: mut self -> Unit {
+        true => self.isTunnel
+    }
+
+    public setSkipped: mut self, count: Int -> Unit {
+        count => self.skipped
+    }
+
+    # `available` counts the octets of the piece behind the frame header.
+    beginPayload: mut self, available: Int -> Result<Unit, Failure> {
+        self.header.length.value => self.left
+        self.header.kind.value => kind
+        model.Payload.Skipped => self.payload
+        kind == 0 -> if {
+            self.hasHeaders and not self.hasTrailers
+                -> unless { connectionFailure(frameUnexpected()) -> return }
+            model.Payload.Content => self.payload
+            self.left == 0 -> if { skip(self.skipped)? => self.skipped }
+            Result<Unit, Failure>.Ok -> return
+        }
+        kind == 1 -> if {
+            self.hasTrailers or self.isTunnel
+                -> if { connectionFailure(frameUnexpected()) -> return }
+            self -> beginSection(available)
+            Result<Unit, Failure>.Ok -> return
+        }
+        # No client of this library permits a push, so every push ID in a PUSH_PROMISE is
+        # above the limit (RFC 9114 section 7.2.5).
+        kind == 5 and self.isClient and not self.isTunnel
+            -> if { connectionFailure(idError()) -> return }
+        kind -> isKnown -> if { connectionFailure(frameUnexpected()) -> return }
+        skip(self.skipped)? => self.skipped
+        Result<Unit, Failure>.Ok
+    }
+
+    beginSection: mut self, available: Int -> Unit {
+        self.hasHeaders => self.hasTrailers
+        true => self.hasHeaders
+        self.left <= UInt64(self.maxSectionBytes) -> unless {
+            model.Payload.LargeSection => self.payload
+            return
+        }
+        # Memory follows what has arrived, not what the peer announces.
+        [UInt8; ~] => section!
+        section! -> reserve(payloadEnd(self.left, 0, available))
+        section! => self.section
+        model.Payload.Section => self.payload
+    }
+
+    takePayload: mut self, bytes: [UInt8], start: Int, end: Int -> Step {
+        payloadEnd(self.left, start, end) => last
+        self.payload -> when {
+            Content { last > start -> if { model.Event.Content } else { model.Event.More } }
+            Section { self -> collect(bytes, start, last) }
+            LargeSection { model.Event.SectionTooLarge }
+            Skipped { model.Event.More }
+        } => event
+        event -> when {
+            SectionTooLarge {
+                model.Payload.Skipped => self.payload
+                start
+            }
+            else { last }
+        } => next
+        self.left - UInt64(next - start) => self.left
+        self.left == 0 -> if { self.header -> clear }
+        Step { event: event, next: next, start: start, length: next - start }
+    }
+
+    collect: mut self, bytes: [UInt8], start: Int, end: Int -> Event {
+        start => index!
+        index! < end -> while {
+            self.section -> push(bytes[index!])
+            index! + 1 => index!
+        }
+        self.left > UInt64(end - start) -> if { model.Event.More -> return }
+        self.hasTrailers -> if { model.Event.Trailers } else { model.Event.Headers }
+    }
+}
+
+# A SETTINGS frame with more settings than this is refused. The limit bounds the
+# search for duplicates.
+maxSettings: -> Int => 64
+
+# Reads the control stream of the peer (RFC 9114 sections 6.2.1 and 7.2) behind
+# its stream type. Every failure is a connection error.
+public struct ControlReader {
+    isClient: Bool
+    header: Header
+    left: UInt64
+    number: Number
+    # The identifier of the setting whose value comes next.
+    identifier: UInt64
+    hasIdentifier: Bool
+    identifiers: [UInt64; ~]
+    # The lowest GOAWAY and the highest MAX_PUSH_ID so far.
+    goAway: UInt64
+    maxPushId: UInt64
+    # The elements without any effect on the connection so far, as in `RequestReader`.
+    # `PeerStreams` counts those of the other streams here as well: streams of unknown
+    # types or without a type, and instructions of QPACK. Its method `setSkipped` changes
+    # the number.
+    public skipped: Int
+    # Whether the SETTINGS frame of the peer has arrived.
+    public hasSettings: Bool
+    # The largest field section that the peer wants to receive, by the count of
+    # RFC 9114 section 4.2.2.
+    public maxFieldSectionSize: UInt64
+}
+
+controlReader isClient: Bool -> ControlReader => ControlReader {
+    isClient: isClient
+    header: emptyHeader()
+    left: 0
+    number: emptyNumber()
+    identifier: 0
+    hasIdentifier: false
+    identifiers: [UInt64; ~]
+    goAway: 18_446_744_073_709_551_615
+    maxPushId: 0
+    skipped: 0
+    hasSettings: false
+    maxFieldSectionSize: 18_446_744_073_709_551_615
+}
+
+impl ControlReader {
+    # Takes all of bytes[start .. end).
+    public receive: mut self, bytes: [UInt8], start: Int, end: Int -> Result<Unit, Failure> {
+        start => position!
+        position! < end -> while {
+            self.header -> isComplete -> unless {
+                self.header -> take(bytes, position!, end) => position!
+                self.header -> isComplete -> if { self -> beginPayload? }
+            }
+            self.header -> isComplete -> if {
+                payloadEnd(self.left, position!, end) => last
+                self -> takePayload(bytes, position!, last)?
+                self.left - UInt64(last - position!) => self.left
+                self.left == 0 -> if {
+                    self -> endPayload?
+                    self.header -> clear
+                }
+                last => position!
+            }
+        }
+        Result<Unit, Failure>.Ok
+    }
+
+    beginPayload: mut self -> Result<Unit, Failure> {
+        self.header.length.value => self.left
+        self.number -> clear
+        self.header.kind.value => kind
+        self.hasSettings -> unless {
+            kind == 4 -> unless { connectionFailure(missingSettings()) -> return }
+            Result<Unit, Failure>.Ok -> return
+        }
+        # CANCEL_PUSH, GOAWAY and MAX_PUSH_ID, which only a client sends, hold one integer.
+        kind == 3 or kind == 7 or (kind == 13 and not self.isClient)
+            -> if {
+                self.left > 8
+                    -> if { connectionFailure(frameError()) -> return }
+                Result<Unit, Failure>.Ok -> return
+            }
+        kind -> isKnown -> if { connectionFailure(frameUnexpected()) -> return }
+        self -> addSkipped
+    }
+
+    setSkipped: mut self, count: Int -> Unit {
+        count => self.skipped
+    }
+
+    # Counts an element without any effect.
+    addSkipped: mut self -> Result<Unit, Failure> {
+        skip(self.skipped)? => self.skipped
+        Result<Unit, Failure>.Ok
+    }
+
+    takePayload: mut self, bytes: [UInt8], start: Int, end: Int -> Result<Unit, Failure> {
+        self.header.kind.value => kind
+        kind == 4 -> if { self -> takeSettings(bytes, start, end) -> return }
+        kind -> isKnown -> unless { Result<Unit, Failure>.Ok -> return }
+        # The payload is one integer and nothing else.
+        self.number -> take(bytes, start, end) => position
+        position == end -> unless { connectionFailure(frameError()) -> return }
+        Result<Unit, Failure>.Ok
+    }
+
+    endPayload: mut self -> Result<Unit, Failure> {
+        self.header.kind.value => kind
+        kind == 4 -> if {
+            self.hasIdentifier or not (self.number -> isEmpty)
+                -> if { connectionFailure(frameError()) -> return }
+            true => self.hasSettings
+            Result<Unit, Failure>.Ok -> return
+        }
+        kind -> isKnown -> unless { Result<Unit, Failure>.Ok -> return }
+        self.number -> isComplete -> unless { connectionFailure(frameError()) -> return }
+        self.number.value => value
+        # A server names a request stream and a client a push (RFC 9114 section 7.2.6).
+        not self.isClient or value % 4 == 0 => isRightKind
+        kind == 7 and isRightKind and value <= self.goAway
+            -> if {
+                value == self.goAway -> if { self -> addSkipped? }
+                value => self.goAway
+                Result<Unit, Failure>.Ok -> return
+            }
+        kind == 13 and value >= self.maxPushId -> if {
+            value == self.maxPushId -> if { self -> addSkipped? }
+            value => self.maxPushId
+            Result<Unit, Failure>.Ok -> return
+        }
+        # A GOAWAY went up or names no request, a MAX_PUSH_ID went down, or a CANCEL_PUSH
+        # names a push that was never promised or permitted.
+        connectionFailure(idError())
+    }
+
+    takeSettings: mut self, bytes: [UInt8], start: Int, end: Int -> Result<Unit, Failure> {
+        start => position!
+        position! < end -> while {
+            self.number -> take(bytes, position!, end) => position!
+            self.number -> isComplete -> if {
+                self.number.value => value
+                self.number -> clear
+                self.hasIdentifier -> if { self -> applySetting(value)? } else { value => self.identifier }
+                not self.hasIdentifier => self.hasIdentifier
+            }
+        }
+        Result<Unit, Failure>.Ok
+    }
+
+    applySetting: mut self, value: UInt64 -> Result<Unit, Failure> {
+        self.identifier => identifier
+        # RFC 9114 sections 7.2.4.1 and 11.2.2 reserve 0 and 2 to 5.
+        identifier <= 5 and identifier != 1
+            -> if { connectionFailure(settingsError()) -> return }
+        0 => index!
+        index! < (self.identifiers -> len) -> while {
+            self.identifiers[index!] == identifier -> if { connectionFailure(settingsError()) -> return }
+            index! + 1 => index!
+        }
+        index! < maxSettings() -> unless { connectionFailure(excessiveLoad()) -> return }
+        self.identifiers -> push(identifier)
+        identifier == 6 -> if { value => self.maxFieldSectionSize }
+        Result<Unit, Failure>.Ok
+    }
+}
+
+# The state of one unidirectional stream that the peer opened: its type.
+public struct PeerStream {
+    kind: Number
+}
+
+public peerStream: -> PeerStream => PeerStream { kind: emptyNumber() }
+
+# What the unidirectional streams of one peer have in common (RFC 9114 section 6.2).
+# This side offers no QPACK table capacity and never refers to a dynamic table, so
+# the QPACK streams of the peer carry almost nothing.
+public struct PeerStreams {
+    isClient: Bool
+    public control: ControlReader
+    hasControl: Bool
+    hasEncoder: Bool
+    hasDecoder: Bool
+    # A Stream Cancellation whose integer has more octets: its value so far and
+    # the weight of the next octet, or a weight of 0 between two instructions.
+    cancelled: UInt64
+    weight: UInt64
+    # How many Stream Cancellations may still come before they count as useless.
+    permitted: UInt64
+}
+
+public peerStreams role: Role -> PeerStreams => PeerStreams {
+    isClient: role -> isClient
+    control: controlReader(role -> isClient)
+    hasControl: false
+    hasEncoder: false
+    hasDecoder: false
+    cancelled: 0
+    weight: 0
+    permitted: 0
+}
+
+impl PeerStreams {
+    # See `ControlReader.skipped`.
+    public setSkipped: mut self, count: Int -> Unit {
+        self.control -> setSkipped(count)
+    }
+
+    # A request has begun. When either side gives it up, a peer with a dynamic table has to
+    # tell that with one Stream Cancellation (RFC 9204 section 2.2.2.2).
+    public permitCancellation: mut self -> Unit {
+        self.permitted + 1 => self.permitted
+    }
+
+    # Takes all of bytes[start .. end) that arrived on `source`. False means that
+    # the stream has an unknown type: its data has no meaning, and reading can be
+    # stopped with H3_STREAM_CREATION_ERROR. Every failure is a connection error.
+    public receive: mut self, source: mut PeerStream, bytes: [UInt8], start: Int, end: Int -> Result<Bool, Failure> {
+        source.kind -> isComplete => isOpen
+        source.kind -> take(bytes, start, end) => position
+        source.kind -> isComplete -> unless { Result<Bool, Failure>.Ok(true) -> return }
+        source.kind.value => kind
+        isOpen -> unless { self -> register(kind)? }
+        kind == 0 -> if { self.control -> receive(bytes, position, end)? }
+        kind == 2 -> if { self -> checkEncoderStream(bytes, position, end)? }
+        kind == 3 -> if { self -> checkDecoderStream(bytes, position, end)? }
+        Result<Bool, Failure>.Ok(kind <= 3)
+    }
+
+    # Checks the end or the reset of `source`. Only the control stream and the two
+    # QPACK streams have to stay open.
+    public close: mut self, source: PeerStream -> Result<Unit, Failure> {
+        # A stream without a type was of no use.
+        source.kind -> isComplete -> unless { self.control -> addSkipped -> return }
+        source.kind.value <= 3
+            -> if { connectionFailure(closedCriticalStream()) -> return }
+        Result<Unit, Failure>.Ok
+    }
+
+    # The value of the last GOAWAY frame, or the largest number before the first one.
+    # From a server it is the ID of the first request that it does not process.
+    public goAwayLimit: self -> UInt64 => self.control.goAway
+
+    # The control stream and both QPACK streams exist at most once. Only a server may
+    # open a push stream, and only with a push ID that the client has permitted (RFC
+    # 9114 sections 4.6 and 6.2.2).
+    register: mut self, kind: UInt64 -> Result<Unit, Failure> {
+        kind == 1 and self.isClient -> if { connectionFailure(idError()) -> return }
+        kind == 1
+            or (kind == 0 and self.hasControl)
+            or (kind == 2 and self.hasEncoder)
+            or (kind == 3 and self.hasDecoder)
+            -> if { connectionFailure(streamCreationError()) -> return }
+        kind == 0 -> if { true => self.hasControl }
+        kind == 2 -> if { true => self.hasEncoder }
+        kind == 3 -> if { true => self.hasDecoder }
+        kind > 3 -> if { self.control -> addSkipped? }
+        Result<Unit, Failure>.Ok
+    }
+
+    # RFC 9204 section 4.3. Without table capacity every insert or duplicate is an
+    # error, and the capacity can only be set to 0, which is the octet 32.
+    checkEncoderStream: mut self, bytes: [UInt8], start: Int, end: Int -> Result<Unit, Failure> {
+        start => position!
+        position! < end -> while {
+            bytes[position!] == 32 -> unless { connectionFailure(qpackEncoderStreamError()) -> return }
+            self.control -> addSkipped?
+            position! + 1 => position!
+        }
+        Result<Unit, Failure>.Ok
+    }
+
+    # RFC 9204 section 4.4. Only a Stream Cancellation is possible, and it changes
+    # nothing: no section that this side sends needs an acknowledgment, and no
+    # insert can be counted.
+    checkDecoderStream: mut self, bytes: [UInt8], start: Int, end: Int -> Result<Unit, Failure> {
+        start => position!
+        position! < end -> while {
+            UInt64(bytes[position!]) => octet
+            self.weight == 0 -> if {
+                octet / 64 == 1 -> unless { connectionFailure(qpackDecoderStreamError()) -> return }
+                octet == 127 -> if {
+                    63 => self.cancelled
+                    1 => self.weight
+                }
+            } else {
+                self.cancelled + (octet % 128) * self.weight => self.cancelled
+                octet < 128 -> if { UInt64(0) } else { self.weight * 128 } => self.weight
+                # RFC 9204 section 4.1.1 asks for integers of up to 62 bits.
+                self.cancelled > 4_611_686_018_427_387_903 or self.weight > 72_057_594_037_927_936
+                    -> if { connectionFailure(qpackDecoderStreamError()) -> return }
+            }
+            self.weight == 0 -> if { self -> countCancellation? }
+            position! + 1 => position!
+        }
+        Result<Unit, Failure>.Ok
+    }
+
+    countCancellation: mut self -> Result<Unit, Failure> {
+        self.permitted > 0 -> unless { self.control -> addSkipped -> return }
+        self.permitted - 1 => self.permitted
+        Result<Unit, Failure>.Ok
+    }
+}
+
+appendOctets output: mut [UInt8; ~], value: UInt64, count: UInt64 -> Unit {
+    count => left!
+    left! > 0 -> while {
+        left! - 1 => left!
+        output -> push(UInt8((value -> bits.shiftRight64(left! * 8)) % 256))
+    }
+}
+
+numberLength value: UInt64 -> UInt64 => value -> when {
+    < 64 { 1 }
+    < 16_384 { 2 }
+    < 1_073_741_824 { 4 }
+    else { 8 }
+}
+
+# A variable-length integer below 2^62 in its shortest form.
+appendNumber output: mut [UInt8; ~], value: UInt64 -> Unit {
+    numberLength(value) => length
+    length -> when {
+        == 1 { UInt64(0) }
+        == 2 { UInt64(16_384) }
+        == 4 { UInt64(2_147_483_648) }
+        else { UInt64(13_835_058_055_282_163_712) }
+    } => mark
+    appendOctets(output, value + mark, length)
+}
+
+impl [UInt8; ~] {
+    # Appends a HEADERS frame with an encoded header or trailer section.
+    public appendHeaders: mut self, section: [UInt8] -> Unit {
+        self -> push(1)
+        appendNumber(self, UInt64(section -> len))
+        0 => index!
+        index! < (section -> len) -> while {
+            self -> push(section[index!])
+            index! + 1 => index!
+        }
+    }
+
+    # Appends the start of a DATA frame. Exactly `length` octets of content, fewer
+    # than 2^62, have to follow it.
+    public appendDataHeader: mut self, length: UInt64 -> Unit {
+        self -> push(0)
+        appendNumber(self, length)
+    }
+
+    # Appends the start of this side's control stream: the stream type and a
+    # SETTINGS frame. It announces `maxFieldSectionSize`, which is below 2^62, and
+    # one of the reserved settings that peers have to ignore (RFC 9114 section
+    # 7.2.4.1). QPACK table capacity and blocked streams keep their default of 0.
+    public appendControlStart: mut self, maxFieldSectionSize: UInt64 -> Unit {
+        self -> push(0)
+        self -> push(4)
+        appendNumber(self, numberLength(maxFieldSectionSize) + 3)
+        self -> push(6)
+        appendNumber(self, maxFieldSectionSize)
+        self -> push(33)
+        self -> push(0)
+    }
+
+    # Appends a GOAWAY frame. Requests on the stream `limit` and above were not and will
+    # not be processed; a client gives the ID of a push instead. It never goes up from
+    # one GOAWAY to the next (RFC 9114 section 5.2).
+    public appendGoAway: mut self, limit: UInt64 -> Unit {
+        self -> push(7)
+        appendNumber(self, numberLength(limit))
+        appendNumber(self, limit)
+    }
+}

@@ -1,0 +1,977 @@
+import std.crypto.bits as bits
+import std.net.http as http
+import std.net.http.http3.huffman as huffman
+import std.net.http.http3.qpack as qpack
+import sys.file as file
+
+# Checks std.net.http.http3.huffman and std.net.http.http3.qpack against model.py,
+# which reads the hex strings from this file. A checksum covers every name, value,
+# error and position that the inputs of a group lead to.
+
+# RFC 7541 Appendix B: the code word of every octet and of the end of the string.
+codeWords: -> [UInt32] => [
+8_184, 8_388_568, 268_435_426, 268_435_427, 268_435_428, 268_435_429, 268_435_430, 268_435_431, 268_435_432,
+16_777_194, 1_073_741_820, 268_435_433, 268_435_434, 1_073_741_821, 268_435_435, 268_435_436, 268_435_437,
+268_435_438, 268_435_439, 268_435_440, 268_435_441, 268_435_442, 1_073_741_822, 268_435_443, 268_435_444,
+268_435_445, 268_435_446, 268_435_447, 268_435_448, 268_435_449, 268_435_450, 268_435_451, 20, 1_016, 1_017,
+4_090, 8_185, 21, 248, 2_042, 1_018, 1_019, 249, 2_043, 250, 22, 23, 24, 0, 1, 2, 25, 26, 27, 28, 29, 30, 31,
+92, 251, 32_764, 32, 4_091, 1_020, 8_186, 33, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106,
+107, 108, 109, 110, 111, 112, 113, 114, 252, 115, 253, 8_187, 524_272, 8_188, 16_380, 34, 32_765, 3, 35, 4, 36,
+5, 37, 38, 39, 6, 116, 117, 40, 41, 42, 7, 43, 118, 44, 8, 9, 45, 119, 120, 121, 122, 123, 32_766, 2_044,
+16_381, 8_189, 268_435_452, 1_048_550, 4_194_258, 1_048_551, 1_048_552, 4_194_259, 4_194_260, 4_194_261,
+8_388_569, 4_194_262, 8_388_570, 8_388_571, 8_388_572, 8_388_573, 8_388_574, 16_777_195, 8_388_575, 16_777_196,
+16_777_197, 4_194_263, 8_388_576, 16_777_198, 8_388_577, 8_388_578, 8_388_579, 8_388_580, 2_097_116, 4_194_264,
+8_388_581, 4_194_265, 8_388_582, 8_388_583, 16_777_199, 4_194_266, 2_097_117, 1_048_553, 4_194_267, 4_194_268,
+8_388_584, 8_388_585, 2_097_118, 8_388_586, 4_194_269, 4_194_270, 16_777_200, 2_097_119, 4_194_271, 8_388_587,
+8_388_588, 2_097_120, 2_097_121, 4_194_272, 2_097_122, 8_388_589, 4_194_273, 8_388_590, 8_388_591, 1_048_554,
+4_194_274, 4_194_275, 4_194_276, 8_388_592, 4_194_277, 4_194_278, 8_388_593, 67_108_832, 67_108_833, 1_048_555,
+524_273, 4_194_279, 8_388_594, 4_194_280, 33_554_412, 67_108_834, 67_108_835, 67_108_836, 134_217_694,
+134_217_695, 67_108_837, 16_777_201, 33_554_413, 524_274, 2_097_123, 67_108_838, 134_217_696, 134_217_697,
+67_108_839, 134_217_698, 16_777_202, 2_097_124, 2_097_125, 67_108_840, 67_108_841, 268_435_453, 134_217_699,
+134_217_700, 134_217_701, 1_048_556, 16_777_203, 1_048_557, 2_097_126, 4_194_281, 2_097_127, 2_097_128,
+8_388_595, 4_194_282, 4_194_283, 33_554_414, 33_554_415, 16_777_204, 16_777_205, 67_108_842, 8_388_596,
+67_108_843, 134_217_702, 67_108_844, 67_108_845, 134_217_703, 134_217_704, 134_217_705, 134_217_706,
+134_217_707, 268_435_454, 134_217_708, 134_217_709, 134_217_710, 134_217_711, 134_217_712, 67_108_846,
+1_073_741_823
+]
+
+codeLengths: -> [Int] => [
+13, 23, 28, 28, 28, 28, 28, 28, 28, 24, 30, 28, 28, 30, 28, 28, 28, 28, 28, 28, 28, 28, 30, 28, 28, 28, 28, 28,
+28, 28, 28, 28, 6, 10, 10, 12, 13, 6, 8, 11, 10, 10, 8, 11, 8, 6, 6, 6, 5, 5, 5, 6, 6, 6, 6, 6, 6, 6, 7, 8, 15,
+6, 12, 10, 13, 6, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 8, 7, 8, 13, 19, 13, 14, 6,
+15, 5, 6, 5, 6, 5, 6, 6, 6, 5, 7, 7, 6, 6, 6, 5, 6, 7, 6, 5, 5, 6, 7, 7, 7, 7, 7, 15, 11, 14, 13, 28, 20, 22,
+20, 20, 22, 22, 22, 23, 22, 23, 23, 23, 23, 23, 24, 23, 24, 24, 22, 23, 24, 23, 23, 23, 23, 21, 22, 23, 22, 23,
+23, 24, 22, 21, 20, 22, 22, 23, 23, 21, 23, 22, 22, 24, 21, 22, 23, 23, 21, 21, 22, 21, 23, 22, 23, 23, 20, 22,
+22, 22, 23, 22, 22, 23, 26, 26, 20, 19, 22, 23, 22, 25, 26, 26, 26, 27, 27, 26, 24, 25, 19, 21, 26, 27, 27, 26,
+27, 24, 21, 21, 26, 26, 28, 27, 27, 27, 20, 24, 20, 21, 22, 21, 21, 23, 22, 22, 25, 25, 24, 24, 26, 23, 26, 27,
+26, 26, 27, 27, 27, 27, 27, 28, 27, 27, 27, 27, 27, 26, 30
+]
+
+octetsOf text: Text -> [UInt8; ~] {
+    [UInt8; ~] => output!
+    UIntSize(0) => index!
+    index! < (text -> len) -> while {
+        output! -> push(text -> byte(index!))
+        index! + 1 => index!
+    }
+    output!
+}
+
+digit octet: UInt8 -> UInt8 => octet >= 'a' -> if { octet - 'a' + 10 } else { octet - '0' }
+
+fromHex text: Text -> [UInt8; ~] {
+    [UInt8; ~] => output!
+    UIntSize(0) => index!
+    index! + 1 < (text -> len) -> while {
+        digit(text -> byte(index!)) => high
+        digit(text -> byte(index! + 1)) => low
+        output! -> push(high * 16 + low)
+        index! + 2 => index!
+    }
+    output!
+}
+
+printHex octets: [UInt8] -> Unit uses Console {
+    0 => index!
+    index! < (octets -> len) -> while {
+        Int(octets[index!]) => octet
+        "0123456789abcdef" -> slice(UIntSize(octet / 16), 1) -> print
+        "0123456789abcdef" -> slice(UIntSize(octet % 16), 1) -> print
+        index! + 1 => index!
+    }
+}
+
+struct Random {
+    state: Long
+}
+
+impl Random {
+    below: mut self, limit: Int -> Int {
+        (self.state * 48_271) % 2_147_483_647 => self.state
+        Int(self.state % Long(limit))
+    }
+}
+
+struct Totals {
+    accepted: Int
+    large: Int
+    refused: Int
+    # Failures that only affect the stream.
+    resets: Int
+    checksum: Long
+}
+
+totals: -> Totals => Totals {
+    accepted: 0
+    large: 0
+    refused: 0
+    resets: 0
+    checksum: 1
+}
+
+wideLimits: -> qpack.Limits => qpack.Limits {
+    maxEncodedBytes: 4096
+    maxSectionBytes: 4096
+    maxFieldCount: 64
+}
+
+impl Totals {
+    mark: mut self, value: Long -> Unit {
+        (self.checksum * 31 + value) % 1_000_003 => self.checksum
+    }
+
+    octets: mut self, octets: [UInt8], start: Int, end: Int -> Unit {
+        start => index!
+        index! < end -> while {
+            self -> mark(Long(octets[index!]))
+            index! + 1 => index!
+        }
+        self -> mark(256)
+    }
+
+    tooLarge: mut self -> Unit {
+        self.large + 1 => self.large
+        self -> mark(257)
+    }
+
+    section: mut self, bytes: [UInt8], start: Int, end: Int, limits: qpack.Limits -> Unit {
+        qpack.decode(bytes, start, end, limits) -> when {
+            Ok(section) {
+                self.accepted + 1 => self.accepted
+                0 => index!
+                index! < (section -> fieldCount) -> while {
+                    section -> name(index!) => name
+                    section -> value(index!) => value
+                    self -> octets(section.octets, name.start, name.end)
+                    self -> octets(section.octets, value.start, value.end)
+                    index! + 1 => index!
+                }
+                self -> mark(258)
+            }
+            Err(error) => error -> when {
+                TooLarge { self -> tooLarge }
+                Invalid(failure) {
+                    failure.connection -> if { self.refused + 1 => self.refused } else { self.resets + 1 => self.resets }
+                    failure.connection -> if { Long(0) } else { Long(1) } => flag
+                    self -> mark(Long(failure.code) + 258 + flag)
+                }
+            }
+        }
+    }
+
+    sample: mut self, text: Text -> Unit {
+        fromHex(text) => bytes
+        self -> section(bytes, 0, bytes -> len, wideLimits())
+    }
+
+    string: mut self, bytes: [UInt8], end: Int, maximum: Int -> Unit {
+        [UInt8; ~] => output!
+        huffman.decode(bytes, 0, end, output!, maximum) -> when {
+            Ok(count) {
+                self.accepted + 1 => self.accepted
+                self -> octets(output!, 0, count)
+            }
+            Err(failure) => failure -> when {
+                Invalid {
+                    self.refused + 1 => self.refused
+                    self -> mark(770)
+                }
+                TooLong { self -> tooLarge }
+            }
+        }
+    }
+
+    field: mut self, name: Text, value: Text -> Unit {
+        [UInt8; ~] => output!
+        output! -> qpack.appendField(name, value) -> when {
+            Ok {
+                self.accepted + 1 => self.accepted
+                self -> octets(output!, 0, output! -> len)
+            }
+            Err(error) {
+                self.refused + 1 => self.refused
+                error.kind -> when {
+                    InvalidFieldName { Long(300) }
+                    InvalidFieldValue { Long(301) }
+                    else { Long(302) }
+                } => kind
+                self -> mark(kind)
+                self -> mark(Long(error.offset))
+                (output! -> len) == 0 -> unless { self -> mark(303) }
+            }
+        }
+    }
+
+    show: self, label: Text -> Unit uses Console {
+        "$label: accepted=$(self.accepted) large=$(self.large) refused=$(self.refused) resets=$(self.resets) checksum=$(self.checksum)" -> println
+    }
+}
+
+appendInteger output: mut [UInt8; ~], flags: Int, mask: Int, value: Int -> Unit {
+    value < mask -> if {
+        output -> push(UInt8(flags + value))
+        return
+    }
+    output -> push(UInt8(flags + mask))
+    value - mask => rest!
+    rest! >= 128 -> while {
+        output -> push(UInt8(rest! % 128 + 128))
+        rest! / 128 => rest!
+    }
+    output -> push(UInt8(rest!))
+}
+
+encodeString symbols: [UInt8] -> [UInt8; ~] {
+    codeWords() => words
+    codeLengths() => lengths
+    [UInt8; ~] => output!
+    UInt64(0) => pending!
+    0 => held!
+    0 => index!
+    index! < (symbols -> len) -> while {
+        Int(symbols[index!]) => symbol
+        pending! * (UInt64(lengths[symbol]) -> bits.powerOfTwo64) + UInt64(words[symbol]) => pending!
+        held! + lengths[symbol] => held!
+        held! >= 8 -> while {
+            held! - 8 => held!
+            output! -> push(UInt8((pending! -> bits.shiftRight64(UInt64(held!))) % 256))
+        }
+        pending! % 256 => pending!
+        index! + 1 => index!
+    }
+    held! > 0 -> if {
+        UInt64(8 - held!) -> bits.powerOfTwo64 => padding
+        output! -> push(UInt8((pending! * padding + padding - 1) % 256))
+    }
+    output!
+}
+
+showSection label: Text, text: Text -> Unit uses Console {
+    fromHex(text) => bytes
+    "$label: " -> print
+    qpack.decode(bytes, 0, bytes -> len, wideLimits()) -> when {
+        Ok(section) {
+            showFields(section)
+            "" -> println
+        }
+        Err(error) => error -> when {
+            TooLarge { "too large" -> println }
+            Invalid(failure) {
+                failure.connection -> if { "connection" } else { "stream" } => scope
+                "error $(failure.code) of the $scope" -> println
+            }
+        }
+    }
+}
+
+showFields section: ref qpack.Section -> Unit uses Console {
+    0 => index!
+    index! < (section -> fieldCount) -> while {
+        "[" -> print
+        showText(section, section -> name(index!))
+        ": " -> print
+        showText(section, section -> value(index!))
+        "]" -> print
+        index! + 1 => index!
+    }
+}
+
+showText section: ref qpack.Section, span: qpack.Span -> Unit uses Console {
+    section -> textOf(span) -> when {
+        Ok(text) { text -> print }
+        Err(offset) { "not text at $offset" -> print }
+    }
+}
+
+showString text: Text -> Unit uses Console {
+    fromHex(text) => bytes
+    [UInt8; ~] => output!
+    "string: " -> print
+    huffman.decode(bytes, 0, bytes -> len, output!, 100) -> when {
+        Ok(count) {
+            output! -> file.borrowBytes => source
+            source -> slice(0, UIntSize(count)) -> println
+        }
+        Err(failure) { "refused" -> println }
+    }
+}
+
+showEncoded name: Text, value: Text -> Unit uses Console {
+    [UInt8; ~] => output!
+    "$name=$value: " -> print
+    output! -> qpack.appendField(name, value) -> when {
+        Ok {
+            printHex(output!)
+            "" -> println
+        }
+        Err(error) {
+            error.kind -> when {
+                InvalidFieldName { "name" }
+                InvalidFieldValue { "value" }
+                else { "other" }
+            } => part
+            "$part refused at $(error.offset)" -> println
+        }
+    }
+}
+
+sections: -> Unit uses Console {
+    showSection("RFC 9204 B.1", "0000510b2f696e6465782e68746d6c")
+    showSection("RFC 9204 B.2 needs two inserts", "03811011")
+    showSection("RFC 9204 B.4 needs four inserts", "050080c181")
+    showSection("no octets", "")
+    showSection("only the first prefix integer", "00")
+    showSection("empty section", "0000")
+    showSection("any positive base", "007f8001")
+    showSection("negative base", "0080")
+    showSection("negative base with a delta", "0085")
+    showSection("insert count of 62 bits", "ff80feffffffffffff3f00")
+    showSection("insert count above 62 bits", "ff81feffffffffffff3f00")
+    showSection("cut insert count", "ff80")
+    showSection("base of 62 bits", "007f80ffffffffffffff3f")
+    showSection("base above 62 bits", "007f81ffffffffffffff3f")
+    showSection("base with ten more octets", "007f80808080808080808000")
+    showSection("base with nine more octets", "007f808080808080808000")
+    showSection("last static entry", "0000ff23")
+    showSection("static index 99", "0000ff24")
+    showSection("static index above 62 bits", "0000ffc1ffffffffffffff3f")
+    showSection("dynamic index", "000080")
+    showSection("dynamic name", "00004000")
+    showSection("dynamic name, never indexed", "00006000")
+    showSection("index after the base", "000010")
+    showSection("name after the base", "00000000")
+    showSection("static name", "00005f500161")
+    showSection("static name, never indexed", "00007f500161")
+    showSection("static name 99", "00005f540161")
+    showSection("literal name", "000021780179")
+    showSection("literal name, never indexed", "000031780179")
+    showSection("coded name and value", "00002f0125a849e95ba97d7f8925a849e95bb8e8b4bf")
+    showSection("missing value", "00002178")
+    showSection("missing static value", "000051")
+    showSection("cut name", "00002378")
+    showSection("cut value", "000051022f")
+    showSection("value of 62 bits", "0000517f80ffffffffffffff3f")
+    showSection("value above 62 bits", "0000517f81ffffffffffffff3f")
+    showSection("cut length", "0000517f")
+    showSection("coded value with the end code", "00005184ffffffff")
+    showSection("coded value with a zero in the padding", "0000518118")
+    showSection("coded value with eight ones", "0000518207ff")
+    showSection("coded value without padding", "000051850044008801")
+}
+
+strings: -> Unit uses Console {
+    showString("f1e3c2e5f23a6ba0ab90f4ff")
+    showString("a8eb10649cbf")
+    showString("25a849e95ba97d7f")
+    showString("25a849e95bb8e8b4bf")
+    showString("6402")
+    showString("aec3771a4b")
+    showString("d07abe941054d444a8200595040b8166e082a62d1bff")
+    showString("9d29ad171863c78f0b97c8e9ae82ae43d3")
+    showString("640eff")
+    showString("d07abe941054d444a8200595040b8166e084a62d1bff")
+    showString("9bd9ab")
+    showString("94e7821dd7f2e6c7b335dfdfcd5b3960d5af27087f3672c1ab270fb5291f9587316065c003ed4ee5b1063d5007")
+}
+
+# Every index up to 399 in a reference to a field line and in both references to
+# a name.
+staticTable: -> Unit uses Console {
+    totals() => totals!
+    0 => index!
+    index! < 400 -> while {
+        [UInt8; ~] => line!
+        line! -> qpack.beginSection
+        appendInteger(line!, 192, 63, index!)
+        totals! -> section(line!, 0, line! -> len, wideLimits())
+        [UInt8; ~] => named!
+        named! -> qpack.beginSection
+        appendInteger(named!, 80, 15, index!)
+        named! -> push(1)
+        named! -> push('v')
+        totals! -> section(named!, 0, named! -> len, wideLimits())
+        [UInt8; ~] => private!
+        private! -> qpack.beginSection
+        appendInteger(private!, 112, 15, index!)
+        private! -> push(0)
+        totals! -> section(private!, 0, private! -> len, wideLimits())
+        index! + 1 => index!
+    }
+    totals! -> show("static table")
+}
+
+# Every code word at every bit position, and with 30 zeros behind it. The first code
+# word of a length is then the smallest input that belongs to this length.
+codeWordsEverywhere: -> Unit uses Console {
+    totals() => totals!
+    0 => symbol!
+    symbol! < 256 -> while {
+        0 => shift!
+        shift! < 8 -> while {
+            [UInt8; ~] => symbols!
+            0 => zeros!
+            zeros! < shift! -> while {
+                symbols! -> push('0')
+                zeros! + 1 => zeros!
+            }
+            symbols! -> push(UInt8(symbol!))
+            symbols! -> push(UInt8(symbol!))
+            symbols! -> push('a')
+            encodeString(symbols!) => encoded
+            totals! -> string(encoded, encoded -> len, 4096)
+            shift! + 1 => shift!
+        }
+        octetsOf("0000000") => symbols!
+        UInt8(symbol!) => symbols![0]
+        encodeString(symbols!) => encoded
+        totals! -> string(encoded, encoded -> len, 4096)
+        symbol! + 1 => symbol!
+    }
+    totals! -> show("code words")
+}
+
+# Every string of one and two octets.
+shortStrings: -> Unit uses Console {
+    totals() => totals!
+    0 => first!
+    first! < 256 -> while {
+        [UInt8; ~] => bytes!
+        bytes! -> push(UInt8(first!))
+        totals! -> string(bytes!, 1, 4096)
+        bytes! -> push(0)
+        0 => second!
+        second! < 256 -> while {
+            UInt8(second!) => bytes![1]
+            totals! -> string(bytes!, 2, 4096)
+            second! + 1 => second!
+        }
+        first! + 1 => first!
+    }
+    totals! -> show("short strings")
+}
+
+randomStrings: -> Unit uses Console {
+    totals() => totals!
+    Random { state: 7541 } => random!
+    0 => round!
+    round! < 20_000 -> while {
+        random! -> below(24) => length
+        random! -> below(3) => ones
+        [UInt8; ~] => bytes!
+        (bytes! -> len) < length -> while {
+            random! -> below(4) => choice
+            choice < ones -> if { bytes! -> push(255) } else {
+                random! -> below(256) => octet
+                bytes! -> push(UInt8(octet))
+            }
+        }
+        totals! -> string(bytes!, length, 4096)
+        round! + 1 => round!
+    }
+    totals! -> show("random strings")
+}
+
+stringLimits: -> Unit uses Console {
+    totals() => totals!
+    octetsOf("a maximum of {~}") => symbols!
+    symbols! -> push(0)
+    octetsOf(" octets") => rest
+    0 => index!
+    index! < (rest -> len) -> while {
+        symbols! -> push(rest[index!])
+        index! + 1 => index!
+    }
+    encodeString(symbols!) => encoded
+    0 => maximum!
+    maximum! < 26 -> while {
+        totals! -> string(encoded, encoded -> len, maximum!)
+        totals! -> string(encoded, (encoded -> len) - 1, maximum!)
+        maximum! + 1 => maximum!
+    }
+    totals! -> show("string limits")
+}
+
+# Different forms of field lines whose octets are changed one by one. The last
+# section ends with a field line without any octet, whose size is just 32.
+baseSections: -> [Text; ~] {
+    [Text; ~] => changes!
+    changes! -> push("0000510b2f696e6465782e68746d6cd1236162630378797a")
+    changes! -> push("0000508cf1e3c2e5f23a6ba0ab90f4ff2ef2b12d424f4f871c0153fff7ffbf7f39822d5f")
+    changes! -> push("000037026c6f6e672d6e616d657f0330313233343536373839303132333435363738393031323334353637383930313233343536373839303132333435363738393031323334353637383930313233343536373839303132333435363738393031323334353637383930313233343536373839303132333435363738393031323334353637383930313233343536373839d9")
+    changes! -> push("0000ff00ff235f5086ffeffff0fff35e036b3d76")
+    changes! -> push("007f05c120002880")
+    changes!
+}
+
+# The section of `text` between octets that do not belong to it.
+surrounded text: Text -> [UInt8; ~] {
+    fromHex("ffc001") => output!
+    fromHex(text) => section
+    fromHex("ff00c1") => behind
+    appendAll(output!, section)
+    appendAll(output!, behind)
+    output!
+}
+
+appendAll output: mut [UInt8; ~], octets: [UInt8] -> Unit {
+    0 => index!
+    index! < (octets -> len) -> while {
+        output -> push(octets[index!])
+        index! + 1 => index!
+    }
+}
+
+changedOctets: -> Unit uses Console {
+    baseSections() => texts
+    totals() => changed!
+    totals() => cut!
+    0 => number!
+    number! < (texts -> len) -> while {
+        surrounded(texts[number!]) => bytes!
+        (bytes! -> len) - 3 => end
+        3 => position!
+        position! < end -> while {
+            bytes![position!] => original
+            0 => value!
+            value! < 256 -> while {
+                UInt8(value!) => bytes![position!]
+                changed! -> section(bytes!, 3, end, wideLimits())
+                value! + 1 => value!
+            }
+            original => bytes![position!]
+            cut! -> section(bytes!, 3, position!, wideLimits())
+            position! + 1 => position!
+        }
+        cut! -> section(bytes!, 3, end, wideLimits())
+        number! + 1 => number!
+    }
+    changed! -> show("changed octets")
+    cut! -> show("cut sections")
+}
+
+# Octets that start field lines and strings, and parts of strings.
+alphabet: -> Text => "000001020308d1c1c0ffff51505f5e7f7021232731282a2f8182838481ff1f0761780a80104024"
+
+randomOctets: -> Unit uses Console {
+    fromHex(alphabet()) => octets
+    totals() => totals!
+    Random { state: 9204 } => random!
+    0 => round!
+    round! < 40_000 -> while {
+        [UInt8; ~] => bytes!
+        random! -> below(20) => choice
+        choice > 0 -> if { bytes! -> qpack.beginSection } else {
+            random! -> below(256) => first
+            random! -> below(256) => second
+            bytes! -> push(UInt8(first))
+            bytes! -> push(UInt8(second))
+        }
+        random! -> below(28) => length
+        (bytes! -> len) < length + 2 -> while {
+            random! -> below(octets -> len) => index
+            bytes! -> push(octets[index])
+        }
+        totals! -> section(bytes!, 0, bytes! -> len, wideLimits())
+        round! + 1 => round!
+    }
+    totals! -> show("random octets")
+}
+
+randomString random: mut Random -> [UInt8; ~] {
+    random -> below(32) => size
+    size == 0 -> if { random -> below(300) } else { random -> below(12) } => length
+    [UInt8; ~] => output!
+    (output! -> len) < length -> while {
+        random -> below(4) => kind
+        kind == 0 -> if { random -> below(256) } else { 97 + (random -> below(26)) } => octet
+        output! -> push(UInt8(octet))
+    }
+    output!
+}
+
+randomLiteral output: mut [UInt8; ~], random: mut Random, flags: Int, mask: Int -> Unit {
+    randomString(random) => octets
+    random -> below(2) => coded
+    coded == 1 -> if {
+        encodeString(octets) => encoded
+        appendInteger(output, flags + mask + 1, mask, encoded -> len)
+        appendAll(output, encoded)
+    } else {
+        appendInteger(output, flags, mask, octets -> len)
+        appendAll(output, octets)
+    }
+}
+
+randomLine output: mut [UInt8; ~], random: mut Random -> Unit {
+    random -> below(4) => form
+    random -> below(2) => never
+    form < 2 -> if {
+        random -> below(99) => index
+        form == 0 -> if { appendInteger(output, 192, 63, index) } else {
+            appendInteger(output, 80 + 32 * never, 15, index)
+            randomLiteral(output, random, 0, 127)
+        }
+        return
+    }
+    randomLiteral(output, random, 32 + 16 * never, 7)
+    randomLiteral(output, random, 0, 127)
+}
+
+# Field lines of all allowed forms. One octet is wrong in every eighth section.
+randomLines: -> Unit uses Console {
+    totals() => totals!
+    Random { state: 4504 } => random!
+    0 => round!
+    round! < 20_000 -> while {
+        [UInt8; ~] => bytes!
+        bytes! -> qpack.beginSection
+        random! -> below(6) => lines
+        0 => line!
+        line! < lines -> while {
+            randomLine(bytes!, random!)
+            line! + 1 => line!
+        }
+        random! -> below(8) => choice
+        choice == 0 -> if {
+            random! -> below(bytes! -> len) => position
+            random! -> below(256) => value
+            UInt8(value) => bytes![position]
+        }
+        totals! -> section(bytes!, 0, bytes! -> len, wideLimits())
+        round! + 1 => round!
+    }
+    totals! -> show("random field lines")
+}
+
+# Every limit from 0 to one above what a section needs.
+limits: -> Unit uses Console {
+    baseSections() => texts
+    0 => number!
+    number! < (texts -> len) -> while {
+        fromHex(texts[number!]) => bytes
+        sectionLimits(bytes)
+        number! + 1 => number!
+    }
+}
+
+sectionLimits bytes: ref [UInt8; ~] -> Unit uses Console {
+    qpack.decode(bytes, 0, bytes -> len, wideLimits()) -> when {
+        Ok(section) { section }
+        Err(error) {
+            "the section is refused" -> println
+            return
+        }
+    } => section
+    section -> fieldCount => fields
+    # Each string has a zero octet behind it.
+    (section.octets -> len) - fields * 2 + fields * 32 => size
+    totals() => totals!
+    0 => encoded!
+    encoded! < (bytes -> len) + 2 -> while {
+        qpack.Limits { maxEncodedBytes: encoded!, maxSectionBytes: 4096, maxFieldCount: 64 } => limits
+        totals! -> section(bytes, 0, bytes -> len, limits)
+        encoded! + 1 => encoded!
+    }
+    0 => decoded!
+    decoded! < size + 2 -> while {
+        qpack.Limits { maxEncodedBytes: 4096, maxSectionBytes: decoded!, maxFieldCount: 64 } => limits
+        totals! -> section(bytes, 0, bytes -> len, limits)
+        decoded! + 1 => decoded!
+    }
+    0 => count!
+    count! < fields + 2 -> while {
+        qpack.Limits { maxEncodedBytes: 4096, maxSectionBytes: 4096, maxFieldCount: count! } => limits
+        totals! -> section(bytes, 0, bytes -> len, limits)
+        count! + 1 => count!
+    }
+    totals! -> show("limits $(bytes -> len) $size $fields")
+}
+
+# Sections that pylsqpack 0.3.24 has written with a table capacity of 0.
+otherEncoder: -> Unit uses Console {
+    totals() => samples!
+    samples! -> sample("00002f004148b1275ad1ff05636166c3a92f004148b1275ad1ff06fffe007261775f0e0914a534c0c998403abe")
+    samples! -> sample("000059012f5f1d0227fb5d92497ca589d34d1f6a1271d882a60b532acf7f5f2c8390b57a5f50861c11fda84824")
+    samples! -> sample("000051032a2f2a2f16f2b0d6b0699cb62d41ea99694c5a245aa1d255a53d8b0d6a0c92d83a3f939d29ad171860be474d7415721e9607fe47013f5106fffe00726177216106fffe00726177")
+    samples! -> sample("00005f0e88089969b71d79f07f5f2c92497ca589d34d1f6a1271d882a60b532acf7f2f004148b1275ad1ff8ae4c7f2dca222c17a3fe7ff22")
+    samples! -> sample("00002ef2b12d424f4f8390b57a2161012f")
+    samples! -> sample("00005f0e038b87b05f1d09345cc2e0a09863246c2ef2b12d424f4f861c11fda848245f0e01225f5292497ca589d34d1f6a1271d882a60b532acf7f")
+    samples! -> sample("00005906fffe007261775586a8eb10649cbf5f508ae4c7f2dca222c17a3fe7cd")
+    samples! -> sample("00005f52eb5268e080631cec7c471c83526f81ce582722938e0f862650901252a8a14856232fc46c7c3039671caa4b2b0a4aa4b030a312c13c70291964525f88d88e72c848c922849209e49fe238249a0994518806c4b2c6c4104b2c8c0d860718d82412c049883f88fe0b2cc4f898bf5108e5f687d4d4037501")
+    samples! -> sample("00005f2c939d29ad171860be474d7415721e9607fe47013f5486a8eb10649cbf5f5092497ca589d34d1f6a1271d882a60b532acf7f2ef2b12d424f4f06fffe00726177")
+    samples! -> sample("00005183435d0d59861c11fda848245d0b45c9e4db3be9b956017821598ae4c7f2dca222c17a3fe7")
+    samples! -> sample("00005406fffe007261775f0ed292492490639fe2694724ea1271c13c0a471a9f036188e72312c120ca39e0292782392024f2cff0a7c40c4d20e692353e252cf1c10412c7f0a30c4d2146a14b3a8498b0413ccc0d89a78fe252cd2cb3303958")
+    samples! -> sample("0000548390b57a2f004148b1275ad1ff92497ca589d34d1f6a1271d882a60b532acf7f5f3988089969b71d79f07f")
+    samples! -> sample("00005f5299d07f66a281b0dae053fafc087ed4ce6aadf2a7979c89c6bfbf2f004148b1275ad1ff939d29ad171860be474d7415721e9607fe47013f")
+    samples! -> sample("00005405a1ad2fcc555f2c03ce098f")
+    samples! -> sample("000021618390b57a")
+    samples! -> sample("0000550bfcd1320dbd7393ad5072fa")
+    samples! -> sample("00005f1d861c11fda848245f5099d07f66a281b0dae053fafc087ed4ce6aadf2a7979c89c6bfbf")
+    samples! -> sample("00005f5204dff817c2548ae4c7f2dca222c17a3fe75d861c11fda848245f50939d29ad171860be474d7415721e9607fe47013f")
+    samples! -> sample("00005f39861c11fda848242f004148b1275ad1ff8390b57a5f2c88089969b71d79f07f5f2cdbf824b3125f829648259a4960960f853e3e092c1229040324ca29048a31f0427c485f8f890ac4a550b34ac4f028a3138e728e490b2b04967228a1208e31c1216497e18f82ccc4658fe278181c13c83f819231b0c4641a9f12cbf13f")
+    samples! -> sample("00005f52939d29ad171860be474d7415721e9607fe47013f518ae4c7f2dca222c17a3fe75192497ca589d34d1f6a1271d882a60b532acf7f")
+    samples! -> sample("00005d032a2f2a5f50939d29ad171860be474d7415721e9607fe47013f")
+    samples! -> sample("0000c55f1dcb924216560734f07c1269a498b2c0a4a39a5f89c701669208e660928e65201cd229190849239ca31a8383e262cc36189caa47f0580b20e560b2c639be092c134104f1c8a41f0492521542295492497ca589d34d1f6a1271d882a60b532acf7f2ef2b12d424f4f012f")
+    samples! -> sample("00002f16f2b0d6b0699cb62d41ea99694c5a245aa1d255a53d8b0d6a0c92d83a3f92497ca589d34d1f6a1271d882a60b532acf7f5f52012f")
+    samples! -> sample("00002ef2b12d424f4f032a2f2a2ef2b12d424f4f01d0")
+    samples! -> show("sections of pylsqpack")
+}
+
+encodedFields: -> Unit uses Console {
+    showEncoded(":status", "200")
+    showEncoded(":status", "201")
+    showEncoded(":path", "/a")
+    showEncoded("server", "")
+    showEncoded("content-type", "text/plain;charset=utf-8")
+    showEncoded("x-custom", "café")
+    showEncoded("x-tab", "a	b c")
+    showEncoded("x", "")
+    showEncoded("", "v")
+    showEncoded(":", "v")
+    showEncoded("::a", "v")
+    showEncoded("a:", "v")
+    showEncoded("Server", "v")
+    showEncoded("a b", "v")
+    showEncoded("café", "v")
+    showEncoded("x", " a")
+    showEncoded("x", "a ")
+    showEncoded("x", "	")
+    # A proxy must not index the values of these fields (RFC 9204 section 7.1.3).
+    showEncoded("authorization", "Basic YTpi")
+    showEncoded("proxy-authorization", "Basic YTpi")
+    showEncoded("cookie", "a=1")
+    showEncoded("set-cookie", "a=1; Secure")
+    showEncoded("proxy-authorization", "")
+    showEncoded("cookie", "")
+    showEncoded("cookies", "a=1")
+    showEncoded("www-authenticate", "Basic")
+    showEncoded("proxy-authenticate", "Basic")
+}
+
+# The names and values of the static table come from the decoder. The third field
+# has a name that is not in the table.
+staticMatches: -> Unit uses Console {
+    totals() => totals!
+    0 => index!
+    index! < 99 -> while {
+        [UInt8; ~] => line!
+        line! -> qpack.beginSection
+        appendInteger(line!, 192, 63, index!)
+        qpack.decode(line!, 0, line! -> len, wideLimits()) -> when {
+            Ok(section) { matchField(totals!, section) }
+            Err(error) { totals! -> tooLarge }
+        }
+        index! + 1 => index!
+    }
+    totals! -> show("static matches")
+}
+
+matchField totals: mut Totals, section: ref qpack.Section -> Unit {
+    section -> name(0) => span
+    section.octets -> file.borrowBytes => source
+    source -> slice(UIntSize(span.start), UIntSize(span.end - span.start)) => name
+    section -> value(0) => valueSpan
+    source -> slice(UIntSize(valueSpan.start), UIntSize(valueSpan.end - valueSpan.start)) => value
+    totals -> field(name, value)
+    totals -> field(name, "other")
+    octetsOf(name) => changed!
+    '0' => changed![(changed! -> len) - 1]
+    changed! -> file.borrowBytes => changedSource
+    totals -> field(changedSource -> slice(0, changedSource -> len), value)
+}
+
+repeated octet: UInt8, count: Int -> [UInt8; ~] {
+    [UInt8; ~] => output!
+    (output! -> len) < count -> while { output! -> push(octet) }
+    output!
+}
+
+encodedLengths: -> Unit uses Console {
+    totals() => totals!
+    [0, 1, 6, 7, 8, 126, 127, 128, 254, 255, 256, 300, 16_510, 16_511, 16_512] => lengths
+    0 => index!
+    index! < (lengths -> len) -> while {
+        lengths[index!] => length
+        length > 0 -> if { length } else { 1 } => nameLength
+        repeated('n', nameLength) => name
+        repeated('v', length) => value
+        name -> file.borrowBytes => nameSource
+        value -> file.borrowBytes => valueSource
+        totals! -> field(nameSource -> slice(0, nameSource -> len), valueSource -> slice(0, valueSource -> len))
+        index! + 1 => index!
+    }
+    totals! -> show("encoded lengths")
+}
+
+# Every ASCII octet at the start, in the middle and at the end.
+checkedOctets: -> Unit uses Console {
+    totals() => totals!
+    0 => octet!
+    octet! < 128 -> while {
+        0 => position!
+        position! < 3 -> while {
+            octetsOf("abc") => changed!
+            UInt8(octet!) => changed![position!]
+            changed! -> file.borrowBytes => source
+            source -> slice(0, 3) => text
+            totals! -> field(text, "v")
+            totals! -> field("n", text)
+            position! + 1 => position!
+        }
+        octet! + 1 => octet!
+    }
+    totals! -> show("checked octets")
+}
+
+impl Totals {
+    text: mut self, octets: [UInt8] -> Unit {
+        [UInt8; ~] => bytes!
+        bytes! -> qpack.beginSection
+        bytes! -> push(33)
+        bytes! -> push('n')
+        appendInteger(bytes!, 0, 127, octets -> len)
+        appendAll(bytes!, octets)
+        qpack.decode(bytes!, 0, bytes! -> len, wideLimits()) -> when {
+            Ok(section) { self -> checkText(section, section -> value(0)) }
+            Err(error) { self -> tooLarge }
+        }
+    }
+
+    checkText: mut self, section: ref qpack.Section, span: qpack.Span -> Unit {
+        section -> textOf(span) -> when {
+            Ok(text) {
+                self.accepted + 1 => self.accepted
+                octetsOf(text) => octets
+                self -> octets(octets, 0, octets -> len)
+            }
+            Err(offset) {
+                self.refused + 1 => self.refused
+                self -> mark(Long(offset))
+            }
+        }
+    }
+}
+
+# Values that are or are not UTF-8.
+texts: -> Unit uses Console {
+    totals() => totals!
+    0 => first!
+    first! < 256 -> while {
+        fromHex("00008080") => octets!
+        UInt8(first!) => octets![0]
+        0 => second!
+        second! < 256 -> while {
+            UInt8(second!) => octets![1]
+            totals! -> text(octets!)
+            second! + 1 => second!
+        }
+        first! + 1 => first!
+    }
+    fromHex("0041497f80818f909fa0bfc0c1c2dfe0e1ecedeeeff0f1f3f4f5ff") => alphabet
+    Random { state: 3629 } => random!
+    0 => round!
+    round! < 30_000 -> while {
+        random! -> below(8) => length
+        [UInt8; ~] => octets!
+        (octets! -> len) < length -> while {
+            random! -> below(alphabet -> len) => index
+            octets! -> push(alphabet[index])
+        }
+        totals! -> text(octets!)
+        round! + 1 => round!
+    }
+    totals! -> show("texts")
+}
+
+# The section of a list of name=value pairs with "|" behind each.
+encodedPairs text: Text -> [UInt8; ~] uses Console {
+    [UInt8; ~] => bytes!
+    bytes! -> qpack.beginSection
+    UIntSize(0) => start!
+    UIntSize(0) => middle!
+    UIntSize(0) => index!
+    index! < (text -> len) -> while {
+        (text -> byte(index!)) == '=' and middle! <= start!
+            -> if { index! => middle! }
+        (text -> byte(index!)) == '|' -> if {
+            text -> slice(start!, middle! - start!) => name
+            text -> slice(middle! + 1, index! - middle! - 1) => value
+            bytes! -> qpack.appendField(name, value) -> when {
+                Ok { }
+                Err(error) { "refused" -> print }
+            }
+            index! + 1 => start!
+        }
+        index! + 1 => index!
+    }
+    bytes!
+}
+
+showCookies text: Text -> Unit uses Console {
+    encodedPairs(text) => bytes
+    qpack.decode(bytes, 0, bytes -> len, wideLimits()) -> when {
+        Ok(section) {
+            section -> joinCookies => joined
+            "cookies: " -> print
+            showFields(joined)
+            "" -> println
+        }
+        Err(error) { "refused" -> println }
+    }
+}
+
+cookies: -> Unit uses Console {
+    showCookies("")
+    showCookies("a=1|b=2|")
+    showCookies("cookie=a=1|")
+    showCookies("a=1|cookie=a=1|b=2|")
+    showCookies("cookie=a=1|cookie=b=2|")
+    showCookies("a=1|cookie=a=1|b=2|cookie=b=2|cookie=c=3|cookies=no|")
+    showCookies("cookie=|cookie=|a=1|")
+    showCookies("set-cookie=a=1|set-cookie=b=2|")
+}
+
+showSensitive text: Text -> Unit uses Console {
+    encodedPairs(text) => bytes
+    "sensitive: " -> print
+    qpack.decode(bytes, 0, bytes -> len, wideLimits()) -> when {
+        Ok(section) {
+            0 => index!
+            index! < (section -> fieldCount) -> while {
+                "[" -> print
+                showText(section, section -> name(index!))
+                ": $(section -> isSensitive(index!))]" -> print
+                index! + 1 => index!
+            }
+            "" -> println
+        }
+        Err(error) { "refused" -> println }
+    }
+}
+
+sensitiveFields: -> Unit uses Console {
+    showSensitive("authorization=a|proxy-authorization=a|cookie=a|set-cookie=a|cookie=|")
+    showSensitive(":method=GET|authorizatio=a|authorizations=a|cookies=a|cooki=a|set-cookie2=a|www-authenticate=a|x=cookie|")
+}
+
+main {
+    sections()
+    strings()
+    staticTable()
+    codeWordsEverywhere()
+    shortStrings()
+    randomStrings()
+    stringLimits()
+    changedOctets()
+    randomOctets()
+    randomLines()
+    limits()
+    otherEncoder()
+    encodedFields()
+    staticMatches()
+    encodedLengths()
+    checkedOctets()
+    texts()
+    cookies()
+    sensitiveFields()
+}

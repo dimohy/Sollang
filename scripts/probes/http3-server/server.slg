@@ -1,0 +1,1125 @@
+import std.compress.gzip as gzip
+import std.crypto.p256 as p256
+import std.crypto.sha256 as sha256
+import std.io.async as asyncio
+import std.net as net
+import std.net.http.http3 as http3
+import std.net.http.http3.frame as frame
+import std.net.http.http3.message as message
+import std.net.quic.server as quic
+import std.net.quic.streams as streams
+import std.net.tls.auth as auth
+import std.net.tls.hello as hello
+import std.net.tls.server as tls
+import std.time as time
+import sys.file
+import sys.process as process
+import sys.runtime as runtime
+
+# The server of README.md in this folder.
+
+struct Settings {
+    port: Int
+    any: Int
+    seconds: Int
+    kind: Int
+    window: Int
+    streamWindow: Int
+    bidi: Int
+    idle: Int
+    retry: Int
+    fields: Int
+    drain: Int
+    stall: Int
+    names: Int
+    connections: Int
+    read: Int
+}
+
+# What is left to do for a request.
+enum Task {
+    # Sends `output` and then the pattern.
+    Send
+    # Does the same and then gives up the response.
+    Abort
+    # Sends the content back.
+    Echo
+    # Answers with the hash of the content.
+    Hash
+    # Only reads the content.
+    Read
+}
+
+struct Job {
+    request: http3.Request
+    task: Task
+    # Bytes to send, of which `written` were taken.
+    output: [UInt8; ~]
+    written: Int
+    # The part of the pattern that follows, how much of it at once, and how many
+    # milliseconds apart.
+    patternAt: Long
+    patternEnd: Long
+    piece: Int
+    delay: Int
+    due: Long
+    # The octets for one call of `read` for each event, or 0 for calls until nothing is
+    # left.
+    readSize: Int
+    hasher: [sha256.Hasher; ~]
+    count: Int
+    # Whether the content has ended.
+    hasRead: Bool
+    isOver: Bool
+}
+
+struct State {
+    jobs: [Job; ~]
+    drain: Int
+    # The only port for which there are answers, or 0.
+    port: Int
+    readSize: Int
+    isLeaving: Bool
+    # Whether all connections are to be closed at once.
+    isOver: Bool
+}
+
+say text: Text -> Unit uses Console {
+    text -> println
+    # run.py reads the lines while the server runs.
+    runtime.flushStandardOutput()
+}
+
+# The decimal number in `bytes` from `start` to `end`, or -1.
+numberIn bytes: [UInt8], start: Int, end: Int -> Int {
+    end > start and end - start < 10 -> unless { -1 -> return }
+    0 => value!
+    start => index!
+    index! < end -> while {
+        bytes[index!] >= '0' and bytes[index!] <= '9'
+            -> unless { -1 -> return }
+        value! * 10 + Int(bytes[index!] - '0') => value!
+        index! + 1 => index!
+    }
+    value!
+}
+
+appendPart output: mut [UInt8; ~], bytes: [UInt8], start: Int, end: Int -> Unit {
+    start => index!
+    index! < end -> while {
+        output -> push(bytes[index!])
+        index! + 1 => index!
+    }
+}
+
+appendText output: mut [UInt8; ~], text: Text -> Unit {
+    UIntSize(0) => index!
+    index! < (text -> len) -> while {
+        output -> push(text -> byte(index!))
+        index! + 1 => index!
+    }
+}
+
+bytesOf text: Text -> [UInt8; ~] {
+    [UInt8; ~] => bytes!
+    appendText(bytes!, text)
+    bytes!
+}
+
+# ---- Settings and the identity
+
+setting settings: mut Settings, name: Text, value: Int -> Bool {
+    true => isKnown!
+    name == "port" -> if { value => settings.port } else {
+        name == "any" -> if { value => settings.any } else {
+            name == "seconds" -> if { value => settings.seconds } else {
+                name == "kind" -> if { value => settings.kind } else { laterSetting(settings, name, value) => isKnown! }
+            }
+        }
+    }
+    isKnown!
+}
+
+laterSetting settings: mut Settings, name: Text, value: Int -> Bool {
+    name == "window" -> if {
+        value => settings.window
+        true -> return
+    }
+    name == "streamwindow" -> if {
+        value => settings.streamWindow
+        true -> return
+    }
+    name == "bidi" -> if {
+        value => settings.bidi
+        true -> return
+    }
+    name == "idle" -> if {
+        value => settings.idle
+        true -> return
+    }
+    name == "retry" -> if {
+        value => settings.retry
+        true -> return
+    }
+    name == "fields" -> if {
+        value => settings.fields
+        true -> return
+    }
+    name == "drain" -> if {
+        value => settings.drain
+        true -> return
+    }
+    name == "stall" -> if {
+        value => settings.stall
+        true -> return
+    }
+    name == "names" -> if {
+        value => settings.names
+        true -> return
+    }
+    name == "connections" -> if {
+        value => settings.connections
+        true -> return
+    }
+    name == "read" -> if {
+        value => settings.read
+        true -> return
+    }
+    false
+}
+
+readSettings: -> Option<Settings> uses Process {
+    Settings {
+        port: -1
+        any: 0
+        seconds: 60
+        kind: 0
+        window: 1_048_576
+        streamWindow: 262_144
+        bidi: 100
+        idle: 30_000
+        retry: 0
+        fields: 16_384
+        drain: 10_000
+        stall: 60_000
+        names: 0
+        connections: 256
+        read: 0
+    } => settings!
+    process.arguments() => arguments
+    UIntSize(1) => index!
+    index! < (arguments -> len) -> while {
+        arguments[index!] => argument
+        argument -> len => size
+        UIntSize(0) => split!
+        split! < size and (argument -> byte(split!)) != '='
+            -> while { split! + 1 => split! }
+        split! < size -> unless { Option<Settings>.None -> return }
+        argument -> slice(0, split!) => name
+        bytesOf(argument) => bytes
+        numberIn(bytes, Int(split!) + 1, bytes -> len) => value
+        value >= 0 and setting(settings!, name, value)
+            -> unless { Option<Settings>.None -> return }
+        index! + 1 => index!
+    }
+    settings!.port >= 0 -> unless { Option<Settings>.None -> return }
+    Option<Settings>.Some(settings!)
+}
+
+# Returns at most `limit` leading bytes, or nothing when the file is unreadable.
+load path: Text, limit: Int -> [UInt8; ~] uses File {
+    [UInt8; ~] => bytes!
+    0 => index!
+    index! < limit -> while {
+        bytes! -> push(0)
+        index! + 1 => index!
+    }
+    [UInt8; ~] => content!
+    path -> file.openRead -> when {
+        Ok(source) {
+            source -> readIntoAt(bytes!, 0) -> when {
+                Ok(count) { appendPart(content!, bytes!, 0, Int(count)) }
+                Err(_) {}
+            }
+        }
+        Err(_) {}
+    }
+    content!
+}
+
+fixed bytes: [UInt8] -> [UInt8; 32] {
+    [UInt8(0); 32] => value!
+    0 => index!
+    index! < 32 -> while {
+        bytes[index!] => value![index!]
+        index! + 1 => index!
+    }
+    value!
+}
+
+loadChain: -> [auth.CertificateEntry; ~] uses File {
+    load("chain.bin", 65_536) => bytes
+    [auth.CertificateEntry; ~] => entries!
+    0 => offset!
+    offset! + 4 <= (bytes -> len) -> while {
+        Int(bytes[offset!]) + Int(bytes[offset! + 1]) * 256 + Int(bytes[offset! + 2]) * 65_536 => size
+        [UInt8; ~] => der!
+        appendPart(der!, bytes, offset! + 4, offset! + 4 + size)
+        entries! -> push(auth.CertificateEntry { der: der!, extensions: [hello.Extension; ~] })
+        offset! + 4 + size => offset!
+    }
+    entries!
+}
+
+loadIdentity kind: Int -> Result<tls.Identity, Text> uses File {
+    load("key.bin", 64) => bytes
+    (bytes -> len) == 32 -> unless { Result<tls.Identity, Text>.Err("key") -> return }
+    kind == 0 -> if {
+        p256.preparePrivateKey(bytes) -> when {
+            Ok(value) { value }
+            Err(_) { Result<tls.Identity, Text>.Err("scalar") -> return }
+        } => scalar
+        tls.SigningKey.P256(scalar)
+    } else { tls.SigningKey.Ed25519(fixed(bytes)) } => key
+    tls.identity(loadChain(), key) -> when {
+        Ok(value) { Result<tls.Identity, Text>.Ok(value) }
+        Err(_) { Result<tls.Identity, Text>.Err("identity") }
+    }
+}
+
+# ---- Content
+
+octetAt index: Long -> UInt8 => UInt8((index * 7 + index / 251) % 256)
+
+appendPattern output: mut [UInt8; ~], start: Long, count: Int -> Unit {
+    output -> reserve(count)
+    0 => index!
+    index! < count -> while {
+        output -> push(octetAt(start + Long(index!)))
+        index! + 1 => index!
+    }
+}
+
+# The most content that is built at once.
+wholeLimit: -> Int => 16_777_216
+
+appendNumber output: mut [UInt8; ~], value: Int -> Unit {
+    value >= 10 -> if { appendNumber(output, value / 10) }
+    output -> push(UInt8(48 + value % 10))
+}
+
+appendDigit output: mut [UInt8; ~], digit: Int -> Unit {
+    digit < 10 -> if { output -> push(UInt8(48 + digit)) } else { output -> push(UInt8(87 + digit)) }
+}
+
+appendHex output: mut [UInt8; ~], bytes: [UInt8] -> Unit {
+    0 => index!
+    index! < (bytes -> len) -> while {
+        appendDigit(output, Int(bytes[index!]) / 16)
+        appendDigit(output, Int(bytes[index!]) % 16)
+        index! + 1 => index!
+    }
+}
+
+lineOf text: Text -> [UInt8; ~] {
+    [UInt8; ~] => bytes!
+    appendText(bytes!, text)
+    bytes! -> push(10)
+    bytes!
+}
+
+compressed content: [UInt8] -> Option<[UInt8; ~]> {
+    gzip.Limits { maxOutputBytes: 1_048_576 + (content -> len), maxExpansionRatio: 1_000 } => limits
+    limits -> codec -> when {
+        Ok(value) { value }
+        Err(_) { Option<[UInt8; ~]>.None -> return }
+    } => codec
+    codec -> compressDynamic(content) -> when {
+        Ok(value) { Option<[UInt8; ~]>.Some(value) }
+        Err(_) { Option<[UInt8; ~]>.None }
+    }
+}
+
+# ---- Paths: a name and numbers between slashes
+
+struct Route {
+    # The bytes of the name are target[1 .. nameEnd).
+    nameEnd: Int
+    numbers: [Int; ~]
+    isValid: Bool
+}
+
+routeOf target: [UInt8] -> Route {
+    1 => split!
+    split! < (target -> len) and target[split!] != '/'
+        -> while { split! + 1 => split! }
+    [Int; ~] => numbers!
+    true => isValid!
+    split! => start!
+    start! < (target -> len) -> while {
+        start! + 1 => end!
+        end! < (target -> len) and target[end!] != '/'
+            -> while { end! + 1 => end! }
+        numberIn(target, start! + 1, end!) => number
+        number < 0 -> if { false => isValid! }
+        numbers! -> push(number)
+        end! => start!
+    }
+    Route { nameEnd: split!, numbers: numbers!, isValid: isValid! }
+}
+
+isNamed target: [UInt8], route: ref Route, name: Text, count: Int -> Bool {
+    route.isValid
+        and (route.numbers -> len) == count
+        and Int(name -> len) == route.nameEnd - 1
+        -> unless { false -> return }
+    1 => index!
+    index! < route.nameEnd -> while {
+        target[index!] == (name -> byte(UIntSize(index! - 1)))
+            -> unless { false -> return }
+        index! + 1 => index!
+    }
+    true
+}
+
+# ---- Answers
+
+struct Field {
+    name: Text
+    value: Text
+}
+
+typeOf kind: Text -> [Field; ~] => [Field { name: "content-type", value: kind }; ~]
+
+headOf request: ref http3.Request, status: Int, length: Option<UInt64>, fields: [Field; ~] -> Option<message.ResponseHead> {
+    request -> response(status, length) -> when {
+        Ok(value) { value }
+        Err(_) { Option<message.ResponseHead>.None -> return }
+    } => writer!
+    0 => index!
+    index! < (fields -> len) -> while {
+        writer! -> field(fields[index!].name, fields[index!].value) -> when {
+            Ok(_) {}
+            Err(_) { Option<message.ResponseHead>.None -> return }
+        }
+        index! + 1 => index!
+    }
+    writer! -> finish -> when {
+        Ok(value) { Option<message.ResponseHead>.Some(value) }
+        Err(_) { Option<message.ResponseHead>.None }
+    }
+}
+
+# Sends a complete response.
+answer server: mut http3.Server, request: ref http3.Request, status: Int, fields: [Field; ~], content: [UInt8] -> Unit uses Clock {
+    # RFC 9110 8.6: the length of a response 304 would be that of another one.
+    status == 204 or status == 304 -> if { Option<UInt64>.None } else {
+        # RFC 9110 15.3.6: a response 205 has no content.
+        status == 205 -> if { 0 } else { content -> len } => size
+        Option<UInt64>.Some(UInt64(size))
+    } => length
+    headOf(request, status, length, fields) -> when {
+        Some(head) => server -> respond(request.id, head, content) -> when {
+            Ok { true }
+            Err(_) { false }
+        }
+        None { false }
+    } => isTaken
+    # The client does not accept a head of this size, or it has gone away.
+    isTaken -> unless { server -> cancel(request.id, frame.internalError()) }
+}
+
+answerLine server: mut http3.Server, request: ref http3.Request, status: Int, text: Text -> Unit uses Clock {
+    lineOf(text) => content
+    answer(server, request, status, typeOf("text/plain"), content)
+}
+
+# The answer to a method that the path does not have (RFC 9110 15.5.6).
+refuseMethod server: mut http3.Server, request: ref http3.Request, allowed: Text -> Unit uses Clock {
+    typeOf("text/plain") => fields!
+    fields! -> push(Field { name: "allow", value: allowed })
+    lineOf("405") => content
+    answer(server, request, 405, fields!, content)
+}
+
+# Starts a response whose content follows. False when the request has ended.
+begin server: mut http3.Server, request: ref http3.Request, length: Option<UInt64> -> Bool uses Clock {
+    headOf(request, 200, length, typeOf("application/octet-stream")) -> when {
+        Some(head) => server -> begin(request.id, head) -> when {
+            Ok { true }
+            Err(_) { false }
+        }
+        None { false }
+    } => isOpen
+    isOpen -> unless { server -> cancel(request.id, frame.internalError()) }
+    isOpen
+}
+
+createJob request: move http3.Request, task: Task -> Job {
+    [UInt8; ~] => output
+    [sha256.Hasher; ~] => hasher!
+    hasher! -> push(sha256.create())
+    Job {
+        request: request
+        task: task
+        output: output
+        written: 0
+        patternAt: 0
+        patternEnd: 0
+        piece: 10_000
+        delay: 0
+        due: 0
+        readSize: 0
+        hasher: hasher!
+        count: 0
+        hasRead: false
+        isOver: false
+    }
+}
+
+# What `accept-encoding` says about gzip and about any other coding: -1 nothing, 0 no,
+# 1 yes.
+struct Codings {
+    gzip: Int
+    other: Int
+}
+
+# Whether the client takes gzip (RFC 9110 12.5.3).
+acceptsGzip request: ref http3.Request -> Bool {
+    Codings { gzip: -1, other: -1 } => codings!
+    0 => index!
+    index! < (request.head.fields -> count) -> while {
+        request.head.fields -> nameIs(index!, "accept-encoding")
+            -> if {
+                request.head.fields -> valueBytes(index!) => value
+                readCodings(value, codings!)
+            }
+        index! + 1 => index!
+    }
+    codings!.gzip == 1 or codings!.gzip < 0 and codings!.other == 1
+}
+
+readCodings value: [UInt8], codings: mut Codings -> Unit {
+    0 => start!
+    start! <= (value -> len) -> while {
+        placeOf(value, start!, value -> len, ',') => end
+        placeOf(value, start!, end, ';') => nameEnd
+        hasWeight(value, nameEnd, end) -> if { 1 } else { 0 } => answer
+        isWord(value, start!, nameEnd, "gzip") or isWord(value, start!, nameEnd, "x-gzip")
+            -> if { answer => codings.gzip }
+        isWord(value, start!, nameEnd, "*") -> if { answer => codings.other }
+        end + 1 => start!
+    }
+}
+
+# The first place of `octet` from `start` on, or `end`.
+placeOf bytes: [UInt8], start: Int, end: Int, octet: UInt8 -> Int {
+    start => index!
+    index! < end and bytes[index!] != octet
+        -> while { index! + 1 => index! }
+    index!
+}
+
+isBlank octet: UInt8 -> Bool => octet == ' ' or octet == 9
+
+# Whether the part is this word of small letters, apart from the case and blanks
+# around it.
+isWord bytes: [UInt8], start: Int, end: Int, word: Text -> Bool {
+    start => first!
+    end => last!
+    first! < last! and isBlank(bytes[first!]) -> while { first! + 1 => first! }
+    first! < last! and isBlank(bytes[last! - 1]) -> while { last! - 1 => last! }
+    last! - first! == Int(word -> len) -> unless { false -> return }
+    0 => index!
+    index! < last! - first! -> while {
+        bytes[first! + index!] => octet
+        octet >= 'A' and octet <= 'Z' -> if { octet + 32 } else { octet } => lowered
+        lowered == (word -> byte(UIntSize(index!))) -> unless { false -> return }
+        index! + 1 => index!
+    }
+    true
+}
+
+# Whether the part after the name of a coding leaves it allowed: only a weight without
+# a digit from 1 to 9 forbids it, as in `;q=0` or `; Q=0.000`.
+hasWeight bytes: [UInt8], start: Int, end: Int -> Bool {
+    placeOf(bytes, start, end, '=') => split
+    split < end and isWord(bytes, start + 1, split, "q")
+        -> unless { true -> return }
+    split + 1 => index!
+    index! < end -> while {
+        bytes[index!] >= '1' and bytes[index!] <= '9' -> if { true -> return }
+        index! + 1 => index!
+    }
+    false
+}
+
+# Whether the authority is the name in the certificate with the port, which only 443
+# may lack.
+isOwn authority: Text, port: Int -> Bool {
+    bytesOf(authority) => bytes
+    placeOf(bytes, 0, bytes -> len, ':') => split
+    split < (bytes -> len) -> if { numberIn(bytes, split + 1, bytes -> len) } else { 443 } => given
+    given == port and isWord(bytes, 0, split, "peer.test")
+}
+
+# The fields of a request as lines.
+describe request: ref http3.Request -> [UInt8; ~] {
+    [UInt8; ~] => output!
+    appendText(output!, request.head -> methodText)
+    output! -> push(' ')
+    appendText(output!, request.head -> schemeText)
+    output! -> push(' ')
+    appendText(output!, request.head -> authorityText)
+    output! -> push(' ')
+    appendText(output!, request.head -> targetText)
+    output! -> push(10)
+    0 => index!
+    index! < (request.head.fields -> count) -> while {
+        appendText(output!, request.head.fields -> name(index!))
+        appendText(output!, ": ")
+        request.head.fields -> valueBytes(index!) => value
+        appendPart(output!, value, 0, value -> len)
+        output! -> push(10)
+        index! + 1 => index!
+    }
+    output!
+}
+
+milliseconds count: Int -> time.Duration {
+    time.milliseconds(Long(count)) -> when {
+        Ok(value) { value }
+        Err(_) { milliseconds(0) }
+    }
+}
+
+deadlineIn count: Int -> time.Deadline uses Clock {
+    time.monotonicClock() -> deadlineAfter(milliseconds(count)) -> when {
+        Ok(value) { value }
+        Err(_) { deadlineIn(0) }
+    }
+}
+
+# Adds the fields of a received trailer section to one to send, except those whose value is
+# not UTF-8.
+copyFields fields: ref message.Fields, output: mut message.TrailerWriter -> Unit {
+    0 => index!
+    index! < (fields -> count) -> while {
+        fields -> value(index!) -> when {
+            Ok(value) { output -> field(fields -> name(index!), value) => isAdded }
+            Err(_) {}
+        }
+        index! + 1 => index!
+    }
+}
+
+impl Job {
+    # Does what is possible now.
+    advance: mut self, server: mut http3.Server, now: Long -> Unit uses Console, Clock {
+        self.task -> when {
+            Send { self -> send(server, now) }
+            Abort { self -> send(server, now) }
+            Echo { self -> echo(server) }
+            Hash { self -> receive(server) }
+            Read { self -> receive(server) }
+        }
+    }
+
+    # Whether a Writable event has to come first.
+    isBlocked: self -> Bool => self.written < (self.output -> len)
+
+    # Writes `output`. False when something is left.
+    flush: mut self, server: mut http3.Server -> Bool uses Clock {
+        self -> isBlocked -> unless { true -> return }
+        server -> write(self.request.id, self.output, self.written) -> when {
+            Ok(count) { self.written + count => self.written }
+            # The request has ended, and the Cancelled event follows.
+            Err(_) { false -> return }
+        }
+        not (self -> isBlocked)
+    }
+
+    send: mut self, server: mut http3.Server, now: Long -> Unit uses Clock {
+        true => hasMore!
+        hasMore! -> while {
+            self -> flush(server) -> unless { return }
+            self.patternAt < self.patternEnd => hasMore!
+            hasMore! and self.delay > 0 and now < self.due
+                -> if { return }
+            hasMore! -> if { self -> nextPiece(now) }
+        }
+        self.task -> when {
+            Abort { self -> abort(server, now) }
+            else {
+                true => self.isOver
+                server -> finish(self.request.id) -> when {
+                    Ok {}
+                    Err(_) {}
+                }
+            }
+        }
+    }
+
+    # `cancel` discards what is still on its way, so the client gets some time.
+    abort: mut self, server: mut http3.Server, now: Long -> Unit uses Clock {
+        self.delay == 0 -> if {
+            100 => self.delay
+            now + 100 => self.due
+        }
+        now >= self.due -> if {
+            true => self.isOver
+            server -> cancel(self.request.id, frame.internalError())
+        }
+    }
+
+    nextPiece: mut self, now: Long -> Unit {
+        self.patternEnd - self.patternAt => left
+        left < Long(self.piece) -> if { Int(left) } else { self.piece } => count
+        [UInt8; ~] => output!
+        appendPattern(output!, self.patternAt, count)
+        output! => self.output
+        0 => self.written
+        self.patternAt + Long(count) => self.patternAt
+        now + Long(self.delay) => self.due
+    }
+
+    echo: mut self, server: mut http3.Server -> Unit uses Clock {
+        self -> flush(server) => isMoving!
+        isMoving! -> while {
+            [UInt8; ~] => bytes!
+            server -> read(self.request.id, bytes!, 65_536) -> when {
+                Data(_) {
+                    bytes! => self.output
+                    0 => self.written
+                    self -> flush(server) => isMoving!
+                }
+                End {
+                    true => self.isOver
+                    self -> endEcho(server)
+                    false => isMoving!
+                }
+                else { false => isMoving! }
+            }
+        }
+    }
+
+    # Sends the trailers of the request back. A tunnel has none, so the server has to refuse
+    # them, and a client may not accept so many. Then the response ends without them.
+    endEcho: mut self, server: mut http3.Server -> Unit uses Clock {
+        http3.trailerSection() => trailers!
+        server -> trailers(self.request.id) -> when {
+            Some(fields) { copyFields(fields, trailers!) }
+            None {}
+        }
+        (self.request.head -> methodText) == "CONNECT" -> if { trailers! -> field("x-end", "1") => isAdded }
+        server -> finishWith(self.request.id, trailers!) -> when {
+            Ok { return }
+            Err(_) {}
+        }
+        server -> finish(self.request.id) => isFinished
+    }
+
+    # The content of a request has ended whose response was complete before. The program
+    # still gets the trailers, and it does no harm that it gives the request up now.
+    endEarly: mut self, server: mut http3.Server -> Unit uses Console, Clock {
+        server -> trailers(self.request.id) -> when {
+            Some(fields) {
+                fields -> count => count
+                say("trailers $(self.request.head -> targetText) $count")
+            }
+            None {}
+        }
+        server -> cancel(self.request.id, frame.internalError())
+    }
+
+    # Reads content for the hash, or for nothing.
+    receive: mut self, server: mut http3.Server -> Unit uses Console, Clock {
+        self.readSize > 0 => readsOnce
+        readsOnce -> if { self.readSize } else { 65_536 } => size
+        true => isMoving!
+        isMoving! -> while {
+            [UInt8; ~] => bytes!
+            server -> read(self.request.id, bytes!, size) -> when {
+                Data(count) {
+                    self.count + count => self.count
+                    self.hasher -> take(0) => hasher!
+                    hasher! -> update(bytes!)
+                    self.hasher -> push(hasher!)
+                    readsOnce -> if { false => isMoving! }
+                }
+                End {
+                    true => self.isOver
+                    self -> answerHash(server)
+                    false => isMoving!
+                }
+                else { false => isMoving! }
+            }
+        }
+    }
+
+    answerHash: mut self, server: mut http3.Server -> Unit uses Console, Clock {
+        self.task -> when {
+            Hash {}
+            else {
+                self -> endEarly(server)
+                return
+            }
+        }
+        self.hasher -> take(0) => hasher
+        hasher -> finish => digest
+        [UInt8; ~] => line!
+        appendNumber(line!, self.count)
+        line! -> push(' ')
+        appendHex(line!, digest)
+        line! -> push(10)
+        answer(server, self.request, 200, typeOf("text/plain"), line!)
+    }
+}
+
+impl State {
+    handle: mut self, event: move http3.Event, server: mut http3.Server, now: Long -> Unit uses Console, Clock {
+        event -> when {
+            Request(request) { self -> start(request, server, now) }
+            Readable(id) { self -> run(id, server, now) }
+            Writable(id) { self -> run(id, server, now) }
+            Cancelled(cancellation) { self -> forget(cancellation) }
+            Stopped { true => self.isOver }
+        }
+    }
+
+    position: self, id: http3.RequestId -> Int {
+        0 => index!
+        index! < (self.jobs -> len) -> while {
+            self.jobs[index!].request.id -> isSame(id) -> if { index! -> return }
+            index! + 1 => index!
+        }
+        -1
+    }
+
+    run: mut self, id: http3.RequestId, server: mut http3.Server, now: Long -> Unit uses Console, Clock {
+        self -> position(id) => index
+        index >= 0 -> if { self -> runAt(index, server, now) }
+    }
+
+    runAt: mut self, index: Int, server: mut http3.Server, now: Long -> Unit uses Console, Clock {
+        (self.jobs -> len) - 1 => last
+        index < last -> if { self.jobs -> exchange(index, last) }
+        self.jobs -> take(last) => job!
+        job! -> advance(server, now)
+        keep(self.jobs, job!)
+    }
+
+    # Goes on with pieces that are due.
+    runDue: mut self, server: mut http3.Server, now: Long -> Unit uses Console, Clock {
+        (self.jobs -> len) - 1 => index!
+        index! >= 0 -> while {
+            self -> isTimed(index!) and self.jobs[index!].due <= now
+                -> if { self -> runAt(index!, server, now) }
+            index! - 1 => index!
+        }
+    }
+
+    # Whether a job only waits for its time.
+    isTimed: self, index: Int -> Bool {
+        self.jobs[index].delay > 0 and self.jobs[index].written == (self.jobs[index].output -> len)
+    }
+
+    # Milliseconds until the next piece is due, at most `most`.
+    nextDue: self, now: Long, most: Int -> Int {
+        Long(most) => least!
+        0 => index!
+        index! < (self.jobs -> len) -> while {
+            self -> isTimed(index!) and self.jobs[index!].due - now < least!
+                -> if { self.jobs[index!].due - now => least! }
+            index! + 1 => index!
+        }
+        least! < 0 -> if { 0 } else { Int(least!) }
+    }
+
+    forget: mut self, cancellation: http3.Cancellation -> Unit uses Console {
+        self -> position(cancellation.id) => index
+        index >= 0 -> unless { return }
+        self.jobs -> take(index) => job
+        job.request.head -> targetText => path
+        cancellation.cause -> when {
+            Reset(code) { say("cancelled $path $code") }
+            Malformed { say("malformed $path") }
+            Stalled { say("stalled $path") }
+            Disconnected { say("disconnected $path") }
+        }
+    }
+
+    leave: mut self, server: mut http3.Server -> Unit uses Console, Clock {
+        self.isLeaving -> if { return }
+        true => self.isLeaving
+        server -> shutdown(deadlineIn(self.drain)) -> when {
+            Ok {}
+            Err(_) { true => self.isOver }
+        }
+        say("shutdown")
+    }
+
+    start: mut self, request: move http3.Request, server: mut http3.Server, now: Long -> Unit uses Console, Clock {
+        request.head -> authorityText => authority
+        self.port == 0 or (request.head -> schemeText) == "https" and isOwn(authority, self.port)
+            -> unless {
+                answerLine(server, request, 421, "421")
+                return
+            }
+        request.head -> methodText => method
+        method == "CONNECT" -> if {
+            authority == "echo.test:443" -> unless {
+                answerLine(server, request, 501, "501")
+                return
+            }
+            begin(server, request, Option<UInt64>.None) -> unless { return }
+            createJob(request, Task.Echo) => job
+            self -> work(job, server, now)
+            return
+        }
+        bytesOf(request.head -> targetText) => target
+        routeOf(target) => route
+        isNamed(target, route, "echo", 0)
+            or isNamed(target, route, "sha256", 0)
+            or isNamed(target, route, "early", 0)
+            or isNamed(target, route, "unread", 0) => isUpload
+        isNamed(target, route, "bytes", 1)
+            or isNamed(target, route, "pieces", 1)
+            or isNamed(target, route, "unsized", 1)
+            or isNamed(target, route, "gzip", 1)
+            or isNamed(target, route, "slow", 2)
+            or isNamed(target, route, "abort", 1)
+            or isNamed(target, route, "status", 1)
+            or isNamed(target, route, "headers", 0)
+            or isNamed(target, route, "active", 0)
+            or isNamed(target, route, "shutdown", 0)
+            or isNamed(target, route, "close", 0) => isDownload
+        method == "GET" or method == "HEAD" => isGet
+        isUpload and method == "POST" -> if {
+            self -> startUpload(request, target, route, server, now)
+            return
+        }
+        isDownload and isGet -> if {
+            self -> startDownload(request, target, route, server, now)
+            return
+        }
+        isUpload or isDownload -> if {
+            refuseMethod(server, request, isUpload -> if { "POST" } else { "GET, HEAD" })
+            return
+        }
+        answerLine(server, request, 404, "404")
+    }
+
+    startUpload: mut self, request: move http3.Request, target: [UInt8], route: ref Route, server: mut http3.Server, now: Long -> Unit uses Console, Clock {
+        isNamed(target, route, "unread", 0) -> if {
+            answerLine(server, request, 200, "unread")
+            return
+        }
+        isNamed(target, route, "early", 0) -> if {
+            server -> keepContent(request.id)
+            answerLine(server, request, 200, "early")
+            createJob(request, Task.Read) => job
+            self -> work(job, server, now)
+            return
+        }
+        isNamed(target, route, "echo", 0) -> if {
+            begin(server, request, Option<UInt64>.None) -> unless { return }
+            createJob(request, Task.Echo) => job
+            self -> work(job, server, now)
+            return
+        }
+        createJob(request, Task.Hash) => job!
+        self.readSize => job!.readSize
+        self -> work(job!, server, now)
+    }
+
+    work: mut self, job: move Job, server: mut http3.Server, now: Long -> Unit uses Console, Clock {
+        job => current!
+        current! -> advance(server, now)
+        keep(self.jobs, current!)
+    }
+
+    startDownload: mut self, request: move http3.Request, target: [UInt8], route: ref Route, server: mut http3.Server, now: Long -> Unit uses Console, Clock {
+        isNamed(target, route, "headers", 0) -> if {
+            describe(request) => lines
+            answer(server, request, 200, typeOf("text/plain"), lines)
+            return
+        }
+        isNamed(target, route, "active", 0) -> if {
+            server -> active => count
+            answerLine(server, request, 200, "$count")
+            return
+        }
+        isNamed(target, route, "shutdown", 0) -> if {
+            answerLine(server, request, 200, "shutdown")
+            self -> leave(server)
+            return
+        }
+        isNamed(target, route, "close", 0) -> if {
+            true => self.isOver
+            return
+        }
+        route.numbers[0] => number
+        isNamed(target, route, "status", 1) -> if {
+            number >= 200 and number <= 599
+                -> if { answerLine(server, request, number, "$number") } else { answerLine(server, request, 404, "404") }
+            return
+        }
+        isNamed(target, route, "gzip", 1) -> if {
+            sendCoded(request, number, server)
+            return
+        }
+        isNamed(target, route, "bytes", 1) and number <= wholeLimit()
+            -> if {
+                [UInt8; ~] => content!
+                appendPattern(content!, 0, number)
+                answer(server, request, 200, typeOf("application/octet-stream"), content!)
+                return
+            }
+        isNamed(target, route, "pieces", 1) or isNamed(target, route, "bytes", 1)
+            -> if { Option<UInt64>.Some(UInt64(number)) } else { Option<UInt64>.None } => length
+        begin(server, request, length) -> unless { return }
+        # For pieces the server itself has to drop the content.
+        (request.head -> methodText) == "HEAD" and not isNamed(target, route, "pieces", 1)
+            -> if {
+                server -> finish(request.id) -> when {
+                    Ok {}
+                    Err(_) {}
+                }
+                return
+            }
+        isNamed(target, route, "abort", 1) -> if { Task.Abort } else { Task.Send } => task
+        createJob(request, task) => job!
+        Long(number) => job!.patternEnd
+        isNamed(target, route, "bytes", 1) -> if { 1_048_576 => job!.piece }
+        isNamed(target, route, "slow", 2) -> if {
+            100 => job!.piece
+            Long(number) * 100 => job!.patternEnd
+            route.numbers[1] => job!.delay
+        }
+        self -> work(job!, server, now)
+    }
+}
+
+sendCoded request: ref http3.Request, size: Int, server: mut http3.Server -> Unit uses Clock {
+    size <= wholeLimit() -> unless {
+        answerLine(server, request, 404, "404")
+        return
+    }
+    acceptsGzip(request) -> unless {
+        answerLine(server, request, 406, "406")
+        return
+    }
+    [UInt8; ~] => content!
+    appendPattern(content!, 0, size)
+    typeOf("application/octet-stream") => fields!
+    fields! -> push(Field { name: "content-encoding", value: "gzip" })
+    fields! -> push(Field { name: "vary", value: "accept-encoding" })
+    compressed(content!) -> when {
+        Some(coded) { answer(server, request, 200, fields!, coded) }
+        None { server -> cancel(request.id, frame.internalError()) }
+    }
+}
+
+# Puts a job back unless it is done.
+keep jobs: mut [Job; ~], job: move Job -> Unit {
+    job.isOver -> if { return }
+    jobs -> push(job)
+}
+
+listen settings: Settings -> Result<http3.Server, Text> uses Network, File, Random, Clock {
+    loadIdentity(settings.kind)? => identity
+    settings.any == 1 -> if {
+        net.Ipv4Address { a: 0, b: 0, c: 0, d: 0 }
+    } else { net.Ipv4Address { a: 127, b: 0, c: 0, d: 1 } } => address
+    net.Endpoint.V4(net.Ipv4Endpoint { address: address, port: UInt16(settings.port) }) => endpoint
+    http3.options(endpoint, identity) => options
+    options.transport => transport!
+    streams.Limits {
+        connectionWindow: UInt64(settings.window)
+        streamWindow: UInt64(settings.streamWindow)
+        bidirectionalStreams: UInt64(settings.bidi)
+        unidirectionalStreams: transport!.limits.unidirectionalStreams
+        streamSendBuffer: transport!.limits.streamSendBuffer
+        connectionSendBuffer: transport!.limits.connectionSendBuffer
+    } => limits
+    limits => transport!.limits
+    milliseconds(settings.idle) => transport!.idleTimeout
+    settings.retry == 1 -> if { 0 => transport!.retryAfter }
+    settings.connections => transport!.maxConnections
+    load("secret.bin", 64) => secret
+    (secret -> len) == 32 -> if { Option<[UInt8; 32]>.Some(fixed(secret)) => transport!.secret }
+    options.fields => fields!
+    settings.fields => fields!.maxSectionBytes
+    settings.fields * 4 => fields!.maxEncodedBytes
+    http3.Options {
+        transport: transport!
+        fields: fields!
+        stallTimeout: milliseconds(settings.stall)
+    } => changed
+    changed -> listen -> when {
+        Ok(value) { Result<http3.Server, Text>.Ok(value) }
+        Err(_) { Result<http3.Server, Text>.Err("listen") }
+    }
+}
+
+serve server: mut http3.Server, settings: Settings -> Option<Text> uses Console, Network, Random, Clock {
+    time.monotonicClock() => clock
+    clock -> now => start
+    [Job; ~] => jobs
+    settings.names == 1 -> if { settings.port } else { 0 } => port
+    State {
+        jobs: jobs
+        drain: settings.drain
+        port: port
+        readSize: settings.read
+        isLeaving: false
+        isOver: false
+    } => state!
+    Long(settings.seconds) * 1_000 => end
+    not state!.isOver -> while {
+        clock -> now -> durationSince(start) -> when {
+            Ok(value) { value -> asMilliseconds }
+            Err(_) { end }
+        } => now
+        now >= end -> if { state! -> leave(server) }
+        state! -> runDue(server, now)
+        quic.Control {
+            deadline: deadlineIn(state! -> nextDue(now, 100))
+            cancellation: asyncio.Cancellation { requested: false }
+        } => control
+        server -> next(control) -> when {
+            Ok(event) { state! -> handle(event, server, now) }
+            Err(error) => error -> when {
+                TimedOut {}
+                else { Option<Text>.Some("next") -> return }
+            }
+        }
+    }
+    Option<Text>.None
+}
+
+run: -> Result<Unit, Text> uses Console, File, Network, Random, Clock, Process {
+    readSettings() -> when {
+        Some(value) { value }
+        None { Result<Unit, Text>.Err("arguments") -> return }
+    } => settings
+    listen(settings)? => server!
+    say("listening $(settings.port)")
+    serve(server!, settings) -> when {
+        Some(reason) { Result<Unit, Text>.Err(reason) -> return }
+        None {}
+    }
+    server! -> close
+    Result<Unit, Text>.Ok
+}
+
+main {
+    run() -> when {
+        Ok(_) { say("done") }
+        Err(reason) {
+            say("failed $reason")
+            process.exit(1)
+        }
+    }
+}

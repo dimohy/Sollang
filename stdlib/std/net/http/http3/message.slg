@@ -1,0 +1,987 @@
+namespace std.net.http.http3.message
+
+import std.net.http.error as errors
+import std.net.http as http
+import std.net.http.http3.frame as frame
+import std.net.http.http3.qpack as qpack
+import std.net.http.response as responses
+import sys.file as file
+
+# The rules of RFC 9114 sections 4.1.2 to 4.4 for messages, which HTTP/2 shares:
+# checks of received header and trailer sections, a check of the content length,
+# and writers for the header and trailer sections of requests and responses.
+
+# The checked field lines of a request header or trailer section without its
+# pseudo-header fields, in the order in which they arrived. All names are tokens
+# in lower case. The index of a field must be below `count`.
+public struct Fields {
+    section: qpack.Section
+    # The number of pseudo-header fields in front.
+    first: Int
+}
+
+# A valid request. The positions are those of field lines, or -1.
+public struct Request {
+    public fields: Fields
+    method: Int
+    scheme: Int
+    # The pseudo-header field or else the Host field.
+    authority: Int
+    path: Int
+    # The value of Content-Length. A CONNECT request has no content and no length.
+    public contentLength: Option<UInt64>
+}
+
+malformed: -> frame.Failure => frame.Failure {
+    code: frame.messageError()
+    connection: false
+}
+
+lowerCase octet: UInt8 -> UInt8 => octet >= 'A' and octet <= 'Z' -> if { octet + 32 } else { octet }
+
+equalsIgnoreCase section: ref qpack.Section, span: qpack.Span, text: Text -> Bool {
+    UIntSize(span.end - span.start) == (text -> len)
+        -> unless { false -> return }
+    UIntSize(0) => index!
+    index! < (text -> len) -> while {
+        lowerCase(section.octets[span.start + Int(index!)]) => left
+        lowerCase(text -> byte(index!)) => right
+        left == right -> unless { false -> return }
+        index! + 1 => index!
+    }
+    true
+}
+
+equalSpans section: ref qpack.Section, left: qpack.Span, right: qpack.Span -> Bool {
+    left.end - left.start == right.end - right.start
+        -> unless { false -> return }
+    left.start => index!
+    index! < left.end -> while {
+        lowerCase(section.octets[index!]) => octet
+        lowerCase(section.octets[index! - left.start + right.start]) => other
+        octet == other -> unless { false -> return }
+        index! + 1 => index!
+    }
+    true
+}
+
+# Compares the names and words of a writer without regard to the case of letters.
+sameText left: Text, right: Text -> Bool {
+    (left -> len) == (right -> len) -> unless { false -> return }
+    UIntSize(0) => index!
+    index! < (left -> len) -> while {
+        lowerCase(left -> byte(index!)) => octet
+        lowerCase(right -> byte(index!)) => other
+        octet == other -> unless { false -> return }
+        index! + 1 => index!
+    }
+    true
+}
+
+# The text of a span that a check has found to be ASCII.
+asciiText section: ref qpack.Section, span: qpack.Span -> Text {
+    section.octets -> file.borrowBytes => source
+    source -> slice(UIntSize(span.start), UIntSize(span.end - span.start))
+}
+
+isWhitespace octet: UInt8 -> Bool => octet == ' ' or octet == '\t'
+
+skipWhitespace section: ref qpack.Section, start: Int, end: Int -> Int {
+    start => index!
+    index! < end and (section.octets[index!] -> isWhitespace)
+        -> while { index! + 1 => index! }
+    index!
+}
+
+isDigit octet: UInt8 -> Bool => octet >= '0' and octet <= '9'
+
+# No stream can carry 2^62 octets, so no larger length of content is ever correct.
+maxLength: -> UInt64 => 4_611_686_018_427_387_903
+
+isAlpha octet: UInt8 -> Bool => (octet >= 'a' and octet <= 'z') or (octet >= 'A' and octet <= 'Z')
+
+isName section: ref qpack.Section, span: qpack.Span -> Bool {
+    span.start => index!
+    index! < span.end -> while {
+        section.octets[index!] -> qpack.isNameOctet -> unless { false -> return }
+        index! + 1 => index!
+    }
+    span.start < span.end
+}
+
+# RFC 9110 section 5.5: visible octets, with spaces and tabs only between them.
+isValue section: ref qpack.Section, span: qpack.Span -> Bool {
+    span.start < span.end -> unless { true -> return }
+    section.octets[span.start] -> isWhitespace -> if { false -> return }
+    section.octets[span.end - 1] -> isWhitespace -> if { false -> return }
+    span.start => index!
+    index! < span.end -> while {
+        section.octets[index!] -> qpack.isValueOctet -> unless { false -> return }
+        index! + 1 => index!
+    }
+    true
+}
+
+# A field that describes one connection and has no place in HTTP/3 (RFC 9114
+# section 4.2). TE has its own rule.
+isConnectionField section: ref qpack.Section, name: qpack.Span -> Bool {
+    (section -> holds(name, "connection"))
+        or (section -> holds(name, "transfer-encoding"))
+        or (section -> holds(name, "keep-alive"))
+        or (section -> holds(name, "upgrade"))
+        or (section -> holds(name, "proxy-connection"))
+}
+
+# What every header and trailer section demands of a field line that is not a
+# pseudo-header field.
+isRegularField section: ref qpack.Section, index: Int -> Bool {
+    section -> name(index) => name
+    section -> value(index) => value
+    isName(section, name) and isValue(section, value) and not isConnectionField(section, name)
+}
+
+isMethod section: ref qpack.Section, span: qpack.Span -> Bool {
+    span.start => index!
+    index! < span.end -> while {
+        lowerCase(section.octets[index!]) -> qpack.isNameOctet
+            -> unless { false -> return }
+        index! + 1 => index!
+    }
+    span.start < span.end
+}
+
+# RFC 3986 section 3.1.
+isScheme section: ref qpack.Section, span: qpack.Span -> Bool {
+    span.start < span.end and (section.octets[span.start] -> isAlpha)
+        -> unless { false -> return }
+    span.start => index!
+    index! < span.end -> while {
+        section.octets[index!] => octet
+        (octet -> isAlpha) or (octet -> isDigit) or octet == '+' or octet == '-' or octet == '.'
+            -> unless { false -> return }
+        index! + 1 => index!
+    }
+    true
+}
+
+# Visible ASCII without the start of a fragment, which is never sent. Clients
+# leave some characters as they are that RFC 3986 wants to be escaped.
+isTarget section: ref qpack.Section, span: qpack.Span -> Bool {
+    span.start => index!
+    index! < span.end -> while {
+        section.octets[index!] => octet
+        octet > ' ' and octet < 127 and octet != '#' -> unless { false -> return }
+        index! + 1 => index!
+    }
+    true
+}
+
+# The characters of a registered name in RFC 3986 section 3.2.2.
+isHostOctet octet: UInt8 -> Bool {
+    (octet -> isAlpha)
+        or (octet -> isDigit)
+        or octet == '-'
+        or octet == '.'
+        or octet == '_'
+        or octet == '~'
+        or octet == '%'
+        or octet == '!'
+        or octet == '$'
+        or (octet >= '&' and octet <= ',')
+        or octet == ';'
+        or octet == '='
+}
+
+# The end of the host that an authority begins with, or -1 without a host. The
+# address in brackets is not parsed.
+hostEnd section: ref qpack.Section, span: qpack.Span -> Int {
+    span.start < span.end -> unless { -1 -> return }
+    section.octets[span.start] == '[' => isLiteral
+    isLiteral -> if { span.start + 1 } else { span.start } => start
+    start => end!
+    end! < span.end
+        and ((section.octets[end!] -> isHostOctet) or (isLiteral and section.octets[end!] == ':'))
+        -> while { end! + 1 => end! }
+    end! > start -> unless { -1 -> return }
+    isLiteral -> unless { end! -> return }
+    end! < span.end and section.octets[end!] == ']'
+        -> if { end! + 1 } else { -1 }
+}
+
+# The port of an authority whose host ends at `start`: `missing` when it has none,
+# or -1 when it is wrong or empty.
+portNumber section: ref qpack.Section, start: Int, end: Int, missing: Int -> Int {
+    start == end -> if { missing -> return }
+    section.octets[start] == ':' and start + 1 < end
+        -> unless { -1 -> return }
+    0 => port!
+    start + 1 => index!
+    index! < end -> while {
+        section.octets[index!] => octet
+        octet -> isDigit -> unless { -1 -> return }
+        port! * 10 + Int(octet - '0') => port!
+        port! <= 65_535 -> unless { -1 -> return }
+        index! + 1 => index!
+    }
+    port!
+}
+
+# A host with an optional or required port. As in HTTP/1.1, user information and
+# an empty port are refused.
+isAuthority section: ref qpack.Section, span: qpack.Span, needsPort: Bool -> Bool {
+    hostEnd(section, span) => end
+    end >= 0 -> unless { false -> return }
+    needsPort -> if { -1 } else { 0 } => missing
+    portNumber(section, end, span.end, missing) => port
+    port >= 0
+}
+
+# Whether two authorities name the same host and port. The one without a port means
+# `defaultPort`.
+sameServer section: ref qpack.Section, left: qpack.Span, right: qpack.Span, defaultPort: Int -> Bool {
+    hostEnd(section, left) => leftEnd
+    hostEnd(section, right) => rightEnd
+    leftEnd >= 0 and rightEnd >= 0 -> unless { false -> return }
+    portNumber(section, leftEnd, left.end, defaultPort) => leftPort
+    portNumber(section, rightEnd, right.end, defaultPort) => rightPort
+    leftPort >= 0 and leftPort == rightPort
+        -> unless { false -> return }
+    qpack.Span { start: left.start, end: leftEnd } => leftHost
+    qpack.Span { start: right.start, end: rightEnd } => rightHost
+    equalSpans(section, leftHost, rightHost)
+}
+
+# What is known about a request header section while its lines are checked. The
+# positions are those of field lines, or -1.
+struct HeaderCheck {
+    # Pseudo-header fields so far.
+    first: Int
+    method: Int
+    scheme: Int
+    authority: Int
+    path: Int
+    host: Int
+    contentLength: Option<UInt64>
+}
+
+impl HeaderCheck {
+    fieldLine: mut self, section: ref qpack.Section, index: Int -> Bool {
+        section -> name(index) => name
+        name.start < name.end and section.octets[name.start] == ':'
+            -> if { self -> pseudoField(section, name, index) -> return }
+        isRegularField(section, index) -> unless { false -> return }
+        section -> value(index) => value
+        section -> holds(name, "te") -> if { equalsIgnoreCase(section, value, "trailers") -> return }
+        section -> holds(name, "content-length") -> if { self -> addLength(section, value) -> return }
+        section -> holds(name, "host") -> unless { true -> return }
+        self.host < 0 -> unless { false -> return }
+        index => self.host
+        true
+    }
+
+    # Pseudo-header fields come first and at most once, and there are only four
+    # (RFC 9114 section 4.3).
+    pseudoField: mut self, section: ref qpack.Section, name: qpack.Span, index: Int -> Bool {
+        index == self.first -> unless { false -> return }
+        self.first + 1 => self.first
+        self.method < 0 and (section -> holds(name, ":method"))
+            -> if {
+                index => self.method
+                true -> return
+            }
+        self.scheme < 0 and (section -> holds(name, ":scheme"))
+            -> if {
+                index => self.scheme
+                true -> return
+            }
+        self.authority < 0 and (section -> holds(name, ":authority"))
+            -> if {
+                index => self.authority
+                true -> return
+            }
+        self.path < 0 and (section -> holds(name, ":path"))
+            -> if {
+                index => self.path
+                true -> return
+            }
+        false
+    }
+
+    # A decimal number, or a list of equal numbers (RFC 9110 section 8.6).
+    addLength: mut self, section: ref qpack.Section, span: qpack.Span -> Bool {
+        span.start => index!
+        true => hasNext!
+        hasNext! -> while {
+            index! => start
+            UInt64(0) => number!
+            index! < span.end and (section.octets[index!] -> isDigit)
+                -> while {
+                    UInt64(section.octets[index!] - '0') => digit
+                    number! <= (maxLength() - digit) / 10
+                        -> unless { false -> return }
+                    number! * 10 + digit => number!
+                    index! + 1 => index!
+                }
+            index! > start -> unless { false -> return }
+            self.contentLength -> when {
+                Some(length) { length == number! }
+                None { true }
+            } => isSame
+            isSame -> unless { false -> return }
+            Option<UInt64>.Some(number!) => self.contentLength
+            skipWhitespace(section, index!, span.end) => index!
+            index! < span.end => hasNext!
+            hasNext! -> if {
+                section.octets[index!] == ',' -> unless { false -> return }
+                skipWhitespace(section, index! + 1, span.end) => index!
+            }
+        }
+        true
+    }
+
+    # The rules about the pseudo-header fields together (RFC 9114 sections 4.3.1
+    # and 4.4). The authority of a scheme other than http and https is only known to
+    # be visible ASCII and not empty. The kind of the error is for a writer.
+    checkTogether: self, section: ref qpack.Section -> Result<Unit, http.Error> {
+        self.method >= 0 -> unless { fieldError(errors.Kind.InvalidMethod) -> return }
+        section -> value(self.method) => method
+        isMethod(section, method) -> unless { fieldError(errors.Kind.InvalidMethod) -> return }
+        section -> holds(method, "CONNECT") -> if {
+            self.scheme < 0 and self.path < 0
+                -> unless { fieldError(errors.Kind.InvalidTargetMethod) -> return }
+            self.authority >= 0 -> unless { fieldError(errors.Kind.InvalidAuthority) -> return }
+            isAuthority(section, section -> value(self.authority), true) and (self -> hostMatches(section, -1))
+                -> unless { fieldError(errors.Kind.InvalidAuthority) -> return }
+            Result<Unit, http.Error>.Ok -> return
+        }
+        self.scheme >= 0 and self.path >= 0
+            -> unless { fieldError(errors.Kind.InvalidTarget) -> return }
+        section -> value(self.scheme) => scheme
+        section -> value(self.path) => path
+        isScheme(section, scheme) and isTarget(section, path)
+            -> unless { fieldError(errors.Kind.InvalidTarget) -> return }
+        when {
+            equalsIgnoreCase(section, scheme, "https") { 443 }
+            equalsIgnoreCase(section, scheme, "http") { 80 }
+            else { -1 }
+        } => defaultPort
+        self -> hostMatches(section, defaultPort)
+            -> unless { fieldError(errors.Kind.InvalidAuthority) -> return }
+        self.authority >= 0 -> if { self.authority } else { self.host } => authority
+        defaultPort < 0 -> if {
+            authority >= 0 -> unless { Result<Unit, http.Error>.Ok -> return }
+            section -> value(authority) => other
+            other.start < other.end and isTarget(section, other)
+                -> unless { fieldError(errors.Kind.InvalidAuthority) -> return }
+            Result<Unit, http.Error>.Ok -> return
+        }
+        authority >= 0 -> unless { fieldError(errors.Kind.InvalidAuthority) -> return }
+        isAuthority(section, section -> value(authority), false)
+            -> unless { fieldError(errors.Kind.InvalidAuthority) -> return }
+        section -> holds(path, "*") -> if {
+            section -> holds(method, "OPTIONS")
+                -> unless { fieldError(errors.Kind.InvalidTargetMethod) -> return }
+            Result<Unit, http.Error>.Ok -> return
+        }
+        path.start < path.end and section.octets[path.start] == '/'
+            -> unless { fieldError(errors.Kind.InvalidTarget) -> return }
+        Result<Unit, http.Error>.Ok
+    }
+
+    # Host has to name the server that :authority names. RFC 9114 section 4.3.1 wants
+    # the same value, and RFC 9113 section 8.3.1 explains it: both are normalized
+    # first, so the case of letters and a default port that only one of them writes
+    # make no difference (RFC 9110 section 4.2.3). CONNECT and other schemes have no
+    # known default port.
+    hostMatches: self, section: ref qpack.Section, defaultPort: Int -> Bool {
+        self.host >= 0 and self.authority >= 0 -> unless { true -> return }
+        section -> value(self.host) => host
+        section -> value(self.authority) => authority
+        defaultPort < 0 -> if { equalSpans(section, host, authority) -> return }
+        sameServer(section, host, authority, defaultPort)
+    }
+}
+
+findField section: ref qpack.Section, name: Text -> Int {
+    0 => index!
+    index! < (section -> fieldCount) -> while {
+        section -> holds(section -> name(index!), name)
+            -> if { index! -> return }
+        index! + 1 => index!
+    }
+    -1
+}
+
+public struct ReplyInfo {
+    # From 100 to 999 without 101. RFC 9110 section 15 defines no status above 599 and
+    # advises to handle such a response like one with a status from 500 to 599.
+    public status: Int
+    # The declared length may describe a representation that is not sent. A tunnel has
+    # none.
+    public contentLength: Option<UInt64>
+    # The length of the content that follows, if it is known: 0 for HEAD and for a
+    # status 1xx, 204, 205 or 304, and unknown for a tunnel.
+    public bodyLength: Option<UInt64>
+    public tunnel: Bool
+}
+
+public struct Reply {
+    public info: ReplyInfo
+    public fields: Fields
+}
+
+emptyCheck: -> HeaderCheck => HeaderCheck {
+    first: 0
+    method: -1
+    scheme: -1
+    authority: -1
+    path: -1
+    host: -1
+    contentLength: Option<UInt64>.None
+}
+
+checkRequest section: ref qpack.Section -> Result<HeaderCheck, http.Error> {
+    emptyCheck() => check!
+    0 => index!
+    index! < (section -> fieldCount) -> while {
+        check! -> fieldLine(section, index!) -> unless {
+            http.Error { kind: errors.Kind.InvalidFieldName, offset: 0 } => error
+            Result<HeaderCheck, http.Error>.Err(error) -> return
+        }
+        index! + 1 => index!
+    }
+    check! -> checkTogether(section)?
+    Result<HeaderCheck, http.Error>.Ok(check!)
+}
+
+inspectRequest section: ref qpack.Section -> Result<HeaderCheck, frame.Failure> {
+    checkRequest(section) -> when {
+        Ok(check) { Result<HeaderCheck, frame.Failure>.Ok(check) }
+        Err(_) { Result<HeaderCheck, frame.Failure>.Err(malformed()) }
+    }
+}
+
+# The status and the lengths of a received response. Where no content can follow, a
+# declared length only has to be a number: RFC 9114 section 4.1.2 permits any length for
+# a response that never has content, and RFC 9110 section 9.3.6 makes a client ignore it
+# for CONNECT.
+inspectReply section: ref qpack.Section, head: Bool, connect: Bool -> Result<ReplyInfo, frame.Failure> {
+    (section -> fieldCount) > 0 and (section -> holds(section -> name(0), ":status"))
+        -> unless { Result<ReplyInfo, frame.Failure>.Err(malformed()) -> return }
+    section -> value(0) => span
+    span.end - span.start == 3 -> unless { Result<ReplyInfo, frame.Failure>.Err(malformed()) -> return }
+    0 => status!
+    span.start => at!
+    at! < span.end -> while {
+        section.octets[at!] -> isDigit -> unless { Result<ReplyInfo, frame.Failure>.Err(malformed()) -> return }
+        status! * 10 + Int(section.octets[at!] - '0') => status!
+        at! + 1 => at!
+    }
+    status! >= 100 and status! != 101
+        -> unless { Result<ReplyInfo, frame.Failure>.Err(malformed()) -> return }
+    connect and status! >= 200 and status! < 300 => tunnel
+    emptyCheck() => check!
+    1 => index!
+    index! < (section -> fieldCount) -> while {
+        section -> name(index!) => name
+        isRegularField(section, index!) and not (section -> holds(name, "te"))
+            -> unless { Result<ReplyInfo, frame.Failure>.Err(malformed()) -> return }
+        section -> holds(name, "content-length") -> if {
+            check! -> addLength(section, section -> value(index!))
+                -> unless { Result<ReplyInfo, frame.Failure>.Err(malformed()) -> return }
+        }
+        index! + 1 => index!
+    }
+    tunnel -> if { Option<UInt64>.None } else { check!.contentLength } => contentLength
+    head or status! < 200 or status! == 204 or status! == 205 or status! == 304 => isSuppressed
+    isSuppressed and not tunnel
+        -> if { Option<UInt64>.Some(0) } else { contentLength } => bodyLength
+    Result<ReplyInfo, frame.Failure>.Ok(ReplyInfo {
+        status: status!
+        contentLength: contentLength
+        bodyLength: bodyLength
+        tunnel: tunnel
+    })
+}
+
+isTrailerSection section: ref qpack.Section -> Bool {
+    0 => index!
+    index! < (section -> fieldCount) -> while {
+        isRegularField(section, index!) and not (section -> holds(section -> name(index!), "te"))
+            -> unless { false -> return }
+        index! + 1 => index!
+    }
+    true
+}
+
+# A received informational or final response. It owns the original bytes.
+public reply section: move qpack.Section, head: Bool, connect: Bool -> Result<Reply, frame.Failure> {
+    inspectReply(section, head, connect)? => info
+    Result<Reply, frame.Failure>.Ok(Reply { info: info, fields: Fields { section: section, first: 1 } })
+}
+
+# Checks the header section of a request. Every violation makes the request
+# malformed, which is a stream error; a server may answer it with status 400
+# before it resets the stream (RFC 9114 section 4.1.2). The program finds one
+# cookie field instead of several.
+public request section: move qpack.Section -> Result<Request, frame.Failure> {
+    inspectRequest(section)? => check
+    check.path >= 0 -> if { check.contentLength } else { Option<UInt64>.None } => contentLength
+    section -> joinCookies => joined
+    # Joining cookies can move the Host field.
+    check.authority >= 0 -> if { check.authority } else { findField(joined, "host") } => authority
+    Result<Request, frame.Failure>.Ok(Request {
+        fields: Fields { section: joined, first: check.first }
+        method: check.method
+        scheme: check.scheme
+        authority: authority
+        path: check.path
+        contentLength: contentLength
+    })
+}
+
+# Checks the trailer section of a request. It has no pseudo-header fields and no
+# TE field. A violation is a stream error. Several cookie fields become one here
+# as well.
+public trailers section: move qpack.Section -> Result<Fields, frame.Failure> {
+    isTrailerSection(section) -> unless { Result<Fields, frame.Failure>.Err(malformed()) -> return }
+    section -> joinCookies => joined
+    Result<Fields, frame.Failure>.Ok(Fields { section: joined, first: 0 })
+}
+
+impl Fields {
+    public count: self -> Int => (self.section -> fieldCount) - self.first
+    public name: self, index: Int -> Text => asciiText(self.section, self.section -> name(self.first + index))
+
+    # The value as text. A value that is not UTF-8 is an InvalidFieldValue error
+    # at its first such octet. `valueBytes` returns the octets of any value.
+    public value: self, index: Int -> Result<Text, http.Error> {
+        self.section -> textOf(self.section -> value(self.first + index)) -> when {
+            Ok(text) { Result<Text, http.Error>.Ok(text) }
+            Err(offset) { Result<Text, http.Error>.Err(http.Error { kind: errors.Kind.InvalidFieldValue, offset: UIntSize(offset) }) }
+        }
+    }
+
+    public valueBytes: self, index: Int -> [UInt8; ~] => self.section -> octetsOf(self.section -> value(self.first + index))
+
+    # Compares without regard to the case of letters.
+    public nameIs: self, index: Int, name: Text -> Bool {
+        equalsIgnoreCase(self.section, self.section -> name(self.first + index), name)
+    }
+}
+
+# Whether a list has an element, without regard to the case of letters (RFC 9110
+# section 5.6.1).
+hasElement section: ref qpack.Section, list: qpack.Span, element: Text -> Bool {
+    list.start => start!
+    start! < list.end -> while {
+        skipWhitespace(section, start!, list.end) => start!
+        start! => end!
+        end! < list.end and section.octets[end!] != ','
+            -> while { end! + 1 => end! }
+        end! => next
+        end! > start! and (section.octets[end! - 1] -> isWhitespace)
+            -> while { end! - 1 => end! }
+        equalsIgnoreCase(section, qpack.Span { start: start!, end: end! }, element)
+            -> if { true -> return }
+        next + 1 => start!
+    }
+    false
+}
+
+impl Request {
+    public methodText: self -> Text => self -> pseudoText(self.method)
+
+    # The value of :path. For http and https it starts with "/" or is the "*" of an
+    # OPTIONS request. It is empty for CONNECT.
+    public targetText: self -> Text => self -> pseudoText(self.path)
+
+    # The value of :scheme. It is empty for CONNECT.
+    public schemeText: self -> Text => self -> pseudoText(self.scheme)
+
+    # The value of :authority or else of the Host field. Only a request with a
+    # scheme other than http and https can have neither; the text is then empty.
+    public authorityText: self -> Text => self -> pseudoText(self.authority)
+
+    # Whether the client waits for the status 100 before it sends the content
+    # (RFC 9110 section 10.1.1).
+    public expectsContinue: self -> Bool {
+        self.fields.first => index!
+        index! < (self.fields.section -> fieldCount) -> while {
+            self.fields.section -> name(index!) => name
+            self.fields.section -> value(index!) => value
+            (self.fields.section -> holds(name, "expect"))
+                and hasElement(self.fields.section, value, "100-continue")
+                -> if { true -> return }
+            index! + 1 => index!
+        }
+        false
+    }
+
+    pseudoText: self, index: Int -> Text {
+        index >= 0 -> unless { "" -> return }
+        asciiText(self.fields.section, self.fields.section -> value(index))
+    }
+}
+
+# Compares the content that arrives in DATA frames with the Content-Length of the
+# message (RFC 9114 section 4.1.2). A difference is a stream error.
+public struct ContentCheck {
+    expected: Option<UInt64>
+    received: UInt64
+}
+
+# Starts the count for a message that declares the length `expected`.
+public contentCheck expected: Option<UInt64> -> ContentCheck => ContentCheck {
+    expected: expected
+    received: 0
+}
+
+contentResult isValid: Bool -> Result<Unit, frame.Failure> {
+    isValid -> unless { Result<Unit, frame.Failure>.Err(malformed()) -> return }
+    Result<Unit, frame.Failure>.Ok
+}
+
+impl ContentCheck {
+    # Counts the octets of a piece of content.
+    public add: mut self, count: Int -> Result<Unit, frame.Failure> {
+        self.received + UInt64(count) => self.received
+        self.expected -> when {
+            Some(length) { self.received <= length }
+            None { true }
+        } => isValid
+        contentResult(isValid)
+    }
+
+    # How much of the declared content is still to come, 0 without a declared length.
+    public missing: self -> UInt64 {
+        self.expected -> when {
+            Some(length) { length }
+            None { self.received }
+        } => length
+        length > self.received -> if { length - self.received } else { 0 }
+    }
+
+    # Call it at the end of the content.
+    public finish: self -> Result<Unit, frame.Failure> {
+        self.expected -> when {
+            Some(length) { self.received == length }
+            None { true }
+        } => isValid
+        contentResult(isValid)
+    }
+}
+
+# The encoded field lines of a message to send.
+struct Lines {
+    section: [UInt8; ~]
+    size: UInt64
+}
+
+# Writes the header section of a request.
+public struct RequestWriter {
+    contentLength: Option<UInt64>
+    writesLength: Bool
+    # Whether the request can have content.
+    hasContent: Bool
+    isHead: Bool
+    isConnect: Bool
+    lines: Lines
+}
+
+public struct RequestHead {
+    # The declared length of the content, if it is known. It is 0 for TRACE, and a
+    # tunnel has none.
+    public contentLength: Option<UInt64>
+    # Whether the response has no content whatever its fields say.
+    public isHead: Bool
+    # Whether the stream becomes a tunnel after a response from 200 to 299.
+    public isConnect: Bool
+    # The encoded section, which is the payload of a HEADERS frame.
+    public section: [UInt8; ~]
+    # The size that counts for the limit in the SETTINGS frame of the server.
+    public sectionSize: UInt64
+}
+
+# Writes the header section of a response.
+public struct ResponseWriter {
+    status: Int
+    contentLength: Option<UInt64>
+    writesLength: Bool
+    hasDate: Bool
+    disposition: responses.BodyDisposition
+    lines: Lines
+}
+
+public struct ResponseHead {
+    # Below 200 for an interim response, which another response has to follow.
+    public status: Int
+    # The declared length of the content, if it is known.
+    public contentLength: Option<UInt64>
+    # Whether the program has given a date.
+    public hasDate: Bool
+    # Whether the content is sent. After Tunnel the stream belongs to CONNECT.
+    public disposition: responses.BodyDisposition
+    # The encoded section, which is the payload of a HEADERS frame.
+    public section: [UInt8; ~]
+    # The size that counts for the limit in the SETTINGS frame of the client.
+    public sectionSize: UInt64
+}
+
+writerError kind: errors.Kind -> Result<ResponseWriter, http.Error> {
+    Result<ResponseWriter, http.Error>.Err(http.Error { kind: kind, offset: 0 })
+}
+
+requestWriterError kind: errors.Kind -> Result<RequestWriter, http.Error> {
+    Result<RequestWriter, http.Error>.Err(http.Error { kind: kind, offset: 0 })
+}
+
+fieldError kind: errors.Kind -> Result<Unit, http.Error> {
+    Result<Unit, http.Error>.Err(http.Error { kind: kind, offset: 0 })
+}
+
+beginLines: -> Lines {
+    [UInt8; ~] => section!
+    section! -> qpack.beginSection
+    Lines { section: section!, size: 0 }
+}
+
+impl Lines {
+    append: mut self, name: Text, value: Text -> Result<Unit, http.Error> {
+        self.section -> qpack.appendField(name, value)?
+        self.size + UInt64(name -> len) + UInt64(value -> len) + 32 => self.size
+        Result<Unit, http.Error>.Ok
+    }
+
+    # Adds a field of the program. The name is sent in lower case, as RFC 9114
+    # section 4.2 asks. The rules for name and value are those of `qpack.appendField`,
+    # but a name with a ":" is refused as well. A refused field changes nothing.
+    field: mut self, name: Text, value: Text -> Result<Unit, http.Error> {
+        lowerCaseOctets(name) => octets
+        # The name can hold any octets. `slice` stops the program when one of them
+        # continues a character of UTF-8 at the border.
+        0 => index!
+        index! < (octets -> len) -> while {
+            octets[index!] -> qpack.isNameOctet -> unless {
+                http.Error { kind: errors.Kind.InvalidFieldName, offset: UIntSize(index!) } => error
+                Result<Unit, http.Error>.Err(error) -> return
+            }
+            index! + 1 => index!
+        }
+        octets -> file.borrowBytes => source
+        source -> slice(0, source -> len) => lowered
+        self -> append(lowered, value)
+    }
+}
+
+# Adds a pseudo-header field of a request to write. A value that no field can have
+# gives the error `kind`.
+addPseudoField section: mut qpack.Section, name: Text, value: Text, kind: errors.Kind -> Result<Unit, http.Error> {
+    section -> field(name, value) -> when {
+        Ok { Result<Unit, http.Error>.Ok }
+        Err(_) { fieldError(kind) }
+    }
+}
+
+# Starts a request. The rules for method, scheme, authority and target are those that
+# `request` applies to a received one. For CONNECT scheme and target are empty. A
+# known `contentLength` is written as Content-Length, but 0 only for the methods that
+# give content a meaning (RFC 9110 section 8.6). TRACE and CONNECT have no content
+# (RFC 9110 sections 9.3.8 and 9.3.6), so only 0 can be declared.
+public requestWriter method: Text, scheme: Text, authority: Text, target: Text, contentLength: Option<UInt64> -> Result<RequestWriter, http.Error> {
+    method == "CONNECT" => isConnect
+    qpack.empty() => head!
+    addPseudoField(head!, ":method", method, errors.Kind.InvalidMethod)?
+    isConnect and (scheme -> len) == 0
+        -> unless { addPseudoField(head!, ":scheme", scheme, errors.Kind.InvalidTarget)? }
+    (authority -> len) > 0 -> if { addPseudoField(head!, ":authority", authority, errors.Kind.InvalidAuthority)? }
+    isConnect and (target -> len) == 0
+        -> unless { addPseudoField(head!, ":path", target, errors.Kind.InvalidTarget)? }
+    checkRequest(head!)? => check
+    contentLength -> when {
+        Some(length) { length }
+        None { UInt64(0) }
+    } => length
+    length <= maxLength() -> unless { requestWriterError(errors.Kind.InvalidContentLength) -> return }
+    isConnect or method == "TRACE" => isBare
+    isBare and length > 0 -> if { requestWriterError(errors.Kind.InvalidContentLength) -> return }
+    contentLength -> when {
+        Some(_) { length > 0 or method == "POST" or method == "PUT" or method == "PATCH" }
+        None { false }
+    } => writesLength
+    contentLength -> when {
+        Some(_) { length > 0 }
+        None { not isBare }
+    } => hasContent
+    isConnect -> if { Option<UInt64>.None } else {
+        isBare -> if { Option<UInt64>.Some(0) } else { contentLength }
+    } => declared
+    beginLines() => lines!
+    0 => index!
+    index! < (head! -> fieldCount) -> while {
+        asciiText(head!, head! -> name(index!)) => name
+        asciiText(head!, head! -> value(index!)) => value
+        lines! -> append(name, value)?
+        index! + 1 => index!
+    }
+    Result<RequestWriter, http.Error>.Ok(RequestWriter {
+        contentLength: declared
+        writesLength: writesLength
+        hasContent: hasContent
+        isHead: method == "HEAD"
+        isConnect: isConnect
+        lines: lines!
+    })
+}
+
+impl RequestWriter {
+    # Adds a field. The name is sent in lower case. A refused field changes nothing.
+    # Host is refused because :authority has its place, and Expect because only a
+    # request with content can wait for the status 100 (RFC 9110 section 10.1.1).
+    public field: mut self, name: Text, value: Text -> Result<Unit, http.Error> {
+        isReservedField(name)
+            or sameText(name, "host")
+            or (sameText(name, "te") and not sameText(value, "trailers"))
+            or (sameText(name, "expect") and not self.hasContent)
+            -> if { fieldError(errors.Kind.ReservedRequestField) -> return }
+        self.lines -> field(name, value)
+    }
+
+    public finish: move self -> Result<RequestHead, http.Error> {
+        self => writer!
+        writer!.contentLength -> when {
+            Some(length) { writer!.writesLength -> if { writer!.lines -> append("content-length", "$length")? } }
+            None { }
+        }
+        Result<RequestHead, http.Error>.Ok(RequestHead {
+            contentLength: writer!.contentLength
+            isHead: writer!.isHead
+            isConnect: writer!.isConnect
+            section: writer!.lines.section
+            sectionSize: writer!.lines.size
+        })
+    }
+}
+
+# Starts the response to a request with `method`. HTTP/3 has no status 101. A
+# known `contentLength` is written as Content-Length where that is allowed. For
+# HEAD and status 304 it describes content that is not sent. An interim response,
+# 204, 205 and a successful CONNECT have no content, so only 0 can be declared.
+public response method: Text, status: Int, contentLength: Option<UInt64> -> Result<ResponseWriter, http.Error> {
+    status >= 100 and status <= 599 and status != 101
+        -> unless { writerError(errors.Kind.InvalidStatus) -> return }
+    method == "CONNECT" and status >= 200 and status < 300 => isTunnel
+    status < 200 or status == 204 or isTunnel => hasNoLength
+    hasNoLength or status == 205 -> if {
+        contentLength -> when {
+            Some(length) { length == 0 }
+            None { true }
+        } => isEmpty
+        isEmpty -> unless { writerError(errors.Kind.ResponseBodyNotAllowed) -> return }
+    }
+    contentLength -> when {
+        Some(length) { length <= maxLength() }
+        None { true }
+    } => isPossible
+    isPossible -> unless { writerError(errors.Kind.InvalidContentLength) -> return }
+    method == "HEAD" or status < 200 or status == 204 or status == 205 or status == 304 => isSuppressed
+    isTunnel -> if { responses.BodyDisposition.Tunnel } else {
+        isSuppressed -> if { responses.BodyDisposition.Suppress } else { responses.BodyDisposition.Send }
+    } => disposition
+    beginLines() => lines!
+    lines! -> append(":status", "$status")?
+    Result<ResponseWriter, http.Error>.Ok(ResponseWriter {
+        status: status
+        contentLength: contentLength
+        writesLength: not hasNoLength
+        hasDate: false
+        disposition: disposition
+        lines: lines!
+    })
+}
+
+# Fields that belong to the framing or to one connection.
+isReservedField name: Text -> Bool {
+    sameText(name, "content-length")
+        or sameText(name, "connection")
+        or sameText(name, "transfer-encoding")
+        or sameText(name, "keep-alive")
+        or sameText(name, "upgrade")
+        or sameText(name, "proxy-connection")
+}
+
+# Writes the trailer section of a request or response.
+public struct TrailerWriter {
+    lines: Lines
+}
+
+public trailerWriter: -> TrailerWriter => TrailerWriter { lines: beginLines() }
+
+impl TrailerWriter {
+    # Adds a field. The name is sent in lower case. A refused field changes nothing. The
+    # fields of the framing, of the connection and of the destination have no place here
+    # (RFC 9110 section 6.5.1).
+    public field: mut self, name: Text, value: Text -> Result<Unit, http.Error> {
+        isReservedField(name)
+            or sameText(name, "te")
+            or sameText(name, "host")
+            or sameText(name, "trailer")
+            -> if { fieldError(errors.Kind.ReservedResponseField) -> return }
+        self.lines -> field(name, value)
+    }
+
+    # The size that counts for the limit in the SETTINGS frame of the receiver, 0 without
+    # a field.
+    public sectionSize: self -> UInt64 => self.lines.size
+
+    # The encoded section, which is the payload of a HEADERS frame.
+    public section: self -> [UInt8; ~] {
+        [UInt8; ~] => octets!
+        octets! -> reserve(self.lines.section -> len)
+        0 => index!
+        index! < (self.lines.section -> len) -> while {
+            octets! -> push(self.lines.section[index!])
+            index! + 1 => index!
+        }
+        octets!
+    }
+}
+
+lowerCaseOctets text: Text -> [UInt8; ~] {
+    [UInt8; ~] => output!
+    output! -> reserve(Int(text -> len))
+    UIntSize(0) => index!
+    index! < (text -> len) -> while {
+        output! -> push(lowerCase(text -> byte(index!)))
+        index! + 1 => index!
+    }
+    output!
+}
+
+impl ResponseWriter {
+    # Adds a field. The name is sent in lower case. A refused field changes nothing. A
+    # server never sends TE.
+    public field: mut self, name: Text, value: Text -> Result<Unit, http.Error> {
+        isReservedField(name) or sameText(name, "te")
+            -> if { fieldError(errors.Kind.ReservedResponseField) -> return }
+        self.lines -> field(name, value)?
+        sameText(name, "date") -> if { true => self.hasDate }
+        Result<Unit, http.Error>.Ok
+    }
+
+    public finish: move self -> Result<ResponseHead, http.Error> {
+        self => writer!
+        writer!.contentLength -> when {
+            Some(length) { writer!.writesLength -> if { writer!.lines -> append("content-length", "$length")? } }
+            None { }
+        }
+        Result<ResponseHead, http.Error>.Ok(ResponseHead {
+            status: writer!.status
+            contentLength: writer!.contentLength
+            hasDate: writer!.hasDate
+            disposition: writer!.disposition
+            section: writer!.lines.section
+            sectionSize: writer!.lines.size
+        })
+    }
+}

@@ -1,0 +1,127 @@
+namespace std.net.http.http3.huffman
+
+import std.crypto.bits as bits
+import std.net.http.http3.huffman as model
+
+# Decoder for the Huffman code of RFC 7541 Appendix B, which QPACK uses for
+# string literals (RFC 9204 section 4.1.2).
+public enum Failure {
+    # An incomplete code word, the code word for the end of the string, or a
+    # padding that is longer than 7 bits or contains a zero (RFC 7541 section 5.2).
+    Invalid
+    # The string has more octets than the caller allows.
+    TooLong
+}
+
+# The symbol times 32 plus the length of the code word that starts the 8 bits of
+# the index. Zero stands for a code word of more than 8 bits.
+shortCodes: -> [UInt16] => [
+1_541, 1_541, 1_541, 1_541, 1_541, 1_541, 1_541, 1_541, 1_573, 1_573, 1_573, 1_573, 1_573, 1_573, 1_573, 1_573,
+1_605, 1_605, 1_605, 1_605, 1_605, 1_605, 1_605, 1_605, 3_109, 3_109, 3_109, 3_109, 3_109, 3_109, 3_109, 3_109,
+3_173, 3_173, 3_173, 3_173, 3_173, 3_173, 3_173, 3_173, 3_237, 3_237, 3_237, 3_237, 3_237, 3_237, 3_237, 3_237,
+3_365, 3_365, 3_365, 3_365, 3_365, 3_365, 3_365, 3_365, 3_557, 3_557, 3_557, 3_557, 3_557, 3_557, 3_557, 3_557,
+3_685, 3_685, 3_685, 3_685, 3_685, 3_685, 3_685, 3_685, 3_717, 3_717, 3_717, 3_717, 3_717, 3_717, 3_717, 3_717,
+1_030, 1_030, 1_030, 1_030, 1_190, 1_190, 1_190, 1_190, 1_446, 1_446, 1_446, 1_446, 1_478, 1_478, 1_478, 1_478,
+1_510, 1_510, 1_510, 1_510, 1_638, 1_638, 1_638, 1_638, 1_670, 1_670, 1_670, 1_670, 1_702, 1_702, 1_702, 1_702,
+1_734, 1_734, 1_734, 1_734, 1_766, 1_766, 1_766, 1_766, 1_798, 1_798, 1_798, 1_798, 1_830, 1_830, 1_830, 1_830,
+1_958, 1_958, 1_958, 1_958, 2_086, 2_086, 2_086, 2_086, 3_046, 3_046, 3_046, 3_046, 3_142, 3_142, 3_142, 3_142,
+3_206, 3_206, 3_206, 3_206, 3_270, 3_270, 3_270, 3_270, 3_302, 3_302, 3_302, 3_302, 3_334, 3_334, 3_334, 3_334,
+3_462, 3_462, 3_462, 3_462, 3_494, 3_494, 3_494, 3_494, 3_526, 3_526, 3_526, 3_526, 3_590, 3_590, 3_590, 3_590,
+3_654, 3_654, 3_654, 3_654, 3_750, 3_750, 3_750, 3_750, 1_863, 1_863, 2_119, 2_119, 2_151, 2_151, 2_183, 2_183,
+2_215, 2_215, 2_247, 2_247, 2_279, 2_279, 2_311, 2_311, 2_343, 2_343, 2_375, 2_375, 2_407, 2_407, 2_439, 2_439,
+2_471, 2_471, 2_503, 2_503, 2_535, 2_535, 2_567, 2_567, 2_599, 2_599, 2_631, 2_631, 2_663, 2_663, 2_695, 2_695,
+2_727, 2_727, 2_759, 2_759, 2_791, 2_791, 2_855, 2_855, 3_399, 3_399, 3_431, 3_431, 3_623, 3_623, 3_783, 3_783,
+3_815, 3_815, 3_847, 3_847, 3_879, 3_879, 3_911, 3_911, 1_224, 1_352, 1_416, 1_896, 2_824, 2_888, 0, 0
+]
+
+# The code words of 10 and more bits. A row describes one length: the first value
+# of the next 30 bits of input behind its code words, the length, and the
+# difference between a code word and the place of its symbol in `longSymbols`.
+longCodes: -> [UInt32] => [
+1_070_596_096, 10, 1_016,
+1_072_168_960, 11, 2_037,
+1_072_693_248, 12, 4_082,
+1_073_479_680, 13, 8_174,
+1_073_610_752, 14, 16_364,
+1_073_709_056, 15, 32_746,
+1_073_715_200, 19, 524_251,
+1_073_723_392, 20, 1_048_526,
+1_073_730_048, 21, 2_097_084,
+1_073_736_704, 22, 4_194_213,
+1_073_740_416, 23, 8_388_497,
+1_073_741_184, 24, 16_777_094,
+1_073_741_312, 25, 33_554_300,
+1_073_741_552, 26, 67_108_716,
+1_073_741_704, 27, 134_217_563,
+1_073_741_820, 28, 268_435_276,
+1_073_741_824, 30, 1_073_741_641
+]
+
+longSymbols: -> [UInt8] => [
+33, 34, 40, 41, 63, 39, 43, 124, 35, 62, 0, 36, 64, 91, 93, 126,
+94, 125, 60, 96, 123, 92, 195, 208, 128, 130, 131, 162, 184, 194, 224, 226,
+153, 161, 167, 172, 176, 177, 179, 209, 216, 217, 227, 229, 230, 129, 132, 133,
+134, 136, 146, 154, 156, 160, 163, 164, 169, 170, 173, 178, 181, 185, 186, 187,
+189, 190, 196, 198, 228, 232, 233, 1, 135, 137, 138, 139, 140, 141, 143, 147,
+149, 150, 151, 152, 155, 157, 158, 165, 166, 168, 174, 175, 180, 182, 183, 188,
+191, 197, 231, 239, 9, 142, 144, 145, 148, 159, 171, 206, 215, 225, 236, 237,
+199, 207, 234, 235, 192, 193, 200, 201, 202, 205, 210, 213, 218, 219, 238, 240,
+242, 243, 255, 203, 204, 211, 212, 214, 221, 222, 223, 241, 244, 245, 246, 247,
+248, 250, 251, 252, 253, 254, 2, 3, 4, 5, 6, 7, 8, 11, 12, 14,
+15, 16, 17, 18, 19, 20, 21, 23, 24, 25, 26, 27, 28, 29, 30, 31,
+127, 220, 249, 10, 13, 22
+]
+
+# The same value as in `shortCodes` for the code word of 10 and more bits that
+# starts the next 30 bits of input, which are not all ones.
+longCode next: UInt32 -> UInt32 {
+    longCodes() => codes
+    0 => row!
+    next >= codes[row!] -> while { row! + 3 => row! }
+    codes[row! + 1] => length
+    (next -> bits.shiftRight(30 - length)) - codes[row! + 2] => place
+    longSymbols() => symbols
+    UInt32(symbols[Int(place)]) * 32 + length
+}
+
+# Appends the octets that bytes[start .. end) encodes to `output`, at most
+# `maximum` of them, and returns their number. After a failure `output` also holds
+# the octets that were decoded before it.
+public decode bytes: [UInt8], start: Int, end: Int, output: mut [UInt8; ~], maximum: Int -> Result<Int, Failure> {
+    shortCodes() => codes
+    start => position!
+    0 => count!
+    # The lowest `held` bits of `window` are the next input. Ones follow the last
+    # octet, so that a code word can always be read; `left` counts the bits of the
+    # input that are not decoded.
+    UInt64(0) => window!
+    UInt64(0) => held!
+    UInt64(end - start) * 8 => left!
+    left! > 0 -> while {
+        held! < 30 -> if {
+            held! <= 56 -> while {
+                position! < end -> if { UInt64(bytes[position!]) } else { UInt64(255) } => octet
+                window! * 256 + octet => window!
+                held! + 8 => held!
+                position! + 1 => position!
+            }
+        }
+        (window! -> bits.shiftRight64(held! - 30)) % 1_073_741_824 => next
+        UInt32(codes[Int(next / 4_194_304)]) => code!
+        code! == 0 -> if {
+            next == 1_073_741_823 -> if {
+                left! < 8 -> if { Result<Int, Failure>.Ok(count!) } else { Result<Int, Failure>.Err(model.Failure.Invalid) } => outcome
+                outcome -> return
+            }
+            longCode(UInt32(next)) => code!
+        }
+        UInt64(code! % 32) => length
+        length <= left! -> unless { Result<Int, Failure>.Err(model.Failure.Invalid) -> return }
+        count! < maximum -> unless { Result<Int, Failure>.Err(model.Failure.TooLong) -> return }
+        output -> push(UInt8(code! / 32))
+        count! + 1 => count!
+        left! - length => left!
+        held! - length => held!
+    }
+    Result<Int, Failure>.Ok(count!)
+}
