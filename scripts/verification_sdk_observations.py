@@ -46,7 +46,7 @@ def sdk_observations(manifest_path, *, root=ROOT):
         cleanup_path, cleanup_plan = linked(cleanup['plan'])
         execution_path, cleanup_execution = linked(cleanup['execution'])
         from completed_artifact_plan import validate_plan
-        validate_plan(cleanup_plan)
+        validate_plan(cleanup_plan, completed_execution=cleanup_execution)
         require(execution_path == Path(str(cleanup_path) + '.execution.json')
                 and Path(cleanup_plan['repoRoot']).resolve() == root
                 and cleanup_execution.get('schemaVersion') == 1

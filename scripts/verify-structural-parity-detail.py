@@ -68,7 +68,8 @@ PARSING_SHARED_DEPENDENCIES = ["syntax/sollang.lexer", "syntax/sollang.grammar",
 
 
 def read(relative: str) -> dict:
-    return json.loads((ROOT / relative).read_text(encoding="utf-8-sig"))
+    from completed_artifact_plan import read_record
+    return read_record(ROOT / relative)
 
 
 class PhaseClosureError(ValueError):
@@ -193,14 +194,14 @@ def supporting_decision_sources(decision, side, sources, root, phase):
 
 
 def phase_path(root, relative):
-    """Keep source authority local; admit evidence in the existing owned artifact root."""
-    from completed_artifact_plan import assert_artifact_path, reparse
-    path = Path(os.path.abspath(root / relative))
-    if not path.is_relative_to(root.resolve()):
-        try:
-            return assert_artifact_path(root, path)
-        except ValueError as error:
-            raise PhaseClosureError("source/record path leaves repository or owned artifacts") from error
+    """Keep authority local; output of a former folder is read where it is kept now."""
+    from completed_artifact_plan import reparse, retained_output
+    try:
+        kept = retained_output(root, relative)
+    except ValueError as error:
+        raise PhaseClosureError(str(error)) from error
+    path = Path(os.path.abspath(kept or root / relative))
+    require(path.is_relative_to(root.resolve()), "source/record path leaves repository")
     for ancestor in (path, *path.parents):
         require(not (ancestor.exists() and reparse(ancestor)), "phase path is a reparse point")
         if ancestor == root.resolve():
@@ -232,24 +233,21 @@ def validate_fixture_binary(root, reference, cleanup_evidence=None, *, archived_
         linked[kind] = evidence_path
     require(linked["execution"] == Path(str(linked["plan"]) + ".execution.json"),
             "fixture cleanup execution belongs to another plan")
-    plan = json.loads(linked["plan"].read_text(encoding="utf-8-sig"))
-    execution = json.loads(linked["execution"].read_text(encoding="utf-8-sig"))
+    from completed_artifact_plan import read_record, validate_plan
+    plan = read_record(linked["plan"], root)
+    execution = read_record(linked["execution"], root)
     require(Path(plan.get("repoRoot", "")).resolve() == root.resolve(),
             "fixture cleanup belongs to another repository")
-    from completed_artifact_plan import validate_plan
-    try:
-        if archived_inputs is None:
-            validate_plan(plan)
-        else:
-            validate_plan(plan, archived_inputs=archived_inputs, completed_execution=execution)
-    except (ValueError, OSError, KeyError) as error:
-        raise PhaseClosureError("fixture cleanup plan invalid: " + str(error)) from error
     require(execution.get("schemaVersion") == 1 and execution.get("status") == "completed"
             and type(execution.get("plannedFiles")) is int and execution["plannedFiles"] == plan["files"]
             and type(execution.get("plannedDirectories")) is int
             and execution["plannedDirectories"] == plan["directories"]
             and execution.get("logicalBytes") == plan["logicalBytes"],
             "fixture cleanup execution incomplete")
+    try:
+        validate_plan(plan, archived_inputs=archived_inputs, completed_execution=execution)
+    except (ValueError, OSError, KeyError) as error:
+        raise PhaseClosureError("fixture cleanup plan invalid: " + str(error)) from error
     targets = [target for target in plan["targets"] if Path(target["path"]).resolve() == path]
     require(len(targets) == 1 and targets[0]["sha256"].upper() == reference["sha256"].upper(),
             "fixture binary differs from cleanup target")
@@ -260,7 +258,7 @@ def validate_fixture_binary(root, reference, cleanup_evidence=None, *, archived_
     dispositions = execution.get("completionDispositions", [])
     require({"output": owner, "disposition": "verified-complete", "recordStatus": "passed"} in dispositions,
             "fixture cleanup execution lacks verified owner")
-    record = json.loads(Path(receipts[0]["path"]).read_text(encoding="utf-8-sig"))
+    record = read_record(Path(receipts[0]["path"]), root)
     require(record.get("processesStopped", record.get("processShutdownConfirmed")) is True,
             "fixture cleanup lacks process shutdown")
     expected = record.get("generatedOutputHashes", {}).get(str(path))
@@ -313,6 +311,13 @@ def phase_local_file(root, relative):
 
 
 COMPILER_PREFLIGHT = 'scripts/verify-selfhost-compiler-contracts.ps1'
+# Verification consumers preserve their exact prior bytes. These explicit
+# paths cannot replace compiler sources, fixtures, oracles or executables.
+READONLY_CONSUMERS = {'scripts/contracts/artifact-lifecycle.json', 'scripts/verification_sdk_observations.py',
+    'scripts/completed_artifact_plan.py', 'scripts/context_suite_evidence.py',
+    'scripts/verification_phase_intake.py', 'scripts/verification_stdlib_source_preflight.py',
+    'scripts/verify-c385-preir-call-numeric.py', 'scripts/verification_source_proof.py',
+    'scripts/phase_responsibility_coverage.py', 'scripts/phase_ownership_coverage.py'}
 
 
 def phase_input_file(root, relative, expected_hash, *, phase=None):
@@ -322,18 +327,12 @@ def phase_input_file(root, relative, expected_hash, *, phase=None):
         return path
     from verification_observations import PRODUCER_TOOLS
     name = phase_path(root, relative).relative_to(root.resolve()).as_posix()
-    # Verification consumers preserve their exact prior bytes. These explicit
-    # paths cannot replace compiler sources, fixtures, oracles or executables.
-    readonly_consumers = {'scripts/completed_artifact_plan.py', 'scripts/verification_phase_intake.py',
-        'scripts/verification_stdlib_source_preflight.py', 'scripts/verify-c385-preir-call-numeric.py',
-        'scripts/verification_source_proof.py',
-        'scripts/phase_responsibility_coverage.py', 'scripts/phase_ownership_coverage.py'}
-    if name in readonly_consumers:
+    if name in READONLY_CONSUMERS:
         registry_path = root / 'artifacts/verification/snapshots/readonly-consumer-origins.json'
         require(registry_path.is_file(), 'read-only consumer origin registry missing')
         registry = json.loads(registry_path.read_text(encoding='utf-8-sig'))
         require(registry.get('schemaVersion') == 1
-                and set(registry.get('tools', {})) == readonly_consumers,
+                and set(registry.get('tools', {})) == READONLY_CONSUMERS,
                 'read-only consumer origin scope differs')
         matches = [item for item in registry['tools'][name]
                    if item['sha256'].lower() == expected_hash.lower()]
@@ -346,7 +345,7 @@ def phase_input_file(root, relative, expected_hash, *, phase=None):
         return original
     # The parsing batch used these exact execution tools before adopting the
     # source-phase runner. Control flow consumes the same paired whole-fixture
-    # batches, but only pins the older batch dispatcher in its inputs.
+    # batches, but only pins the older batch dispatcher and receipt writer.
     parsing_batch_tools = {
         'scripts/native-exact-fixture-receipt.ps1',
         'scripts/verify-native-exact-fixture-batch.ps1',
@@ -355,7 +354,8 @@ def phase_input_file(root, relative, expected_hash, *, phase=None):
     # The native build pins its static preflight. Retain the exact checker
     # with that build, never as the executable or runner for a phase case.
     require(name in PRODUCER_TOOLS or (phase == 'parsing' and name in parsing_batch_tools)
-            or (phase == 'control-flow' and name == 'scripts/verify-native-exact-fixture-batch.ps1')
+            or (phase == 'control-flow' and name in ('scripts/native-exact-fixture-receipt.ps1',
+                                                     'scripts/verify-native-exact-fixture-batch.ps1'))
             or (phase is None and name == COMPILER_PREFLIGHT),
             "case execution input changed")
     registry_path = root / "artifacts/verification/snapshots/producer-origins.json"
@@ -1142,7 +1142,7 @@ def verify_detail():
     }
     if fixture_proof["suitePairedProofs"]:
         assert len(fixture_proof["suitePairedProofs"]) == 1
-        suite_pair = json.loads(Path(fixture_proof["suitePairedProofs"][0]).read_text(encoding="utf-8-sig"))
+        suite_pair = read(fixture_proof["suitePairedProofs"][0])
         assert suite_pair["status"] == "passed" and suite_pair["inputStable"]
         paired_fixtures.update(Path(source).stem for source in fixture_proof["currentSourceHashes"])
         assert closure["compilerSourcesClosed"] == closure["compilerSourcesTotal"]

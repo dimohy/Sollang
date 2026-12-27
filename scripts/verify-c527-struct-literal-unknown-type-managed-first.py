@@ -9,7 +9,7 @@ from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[1]
-RUN = Path(r"C:\Users\dimohy\AppData\Local\Sollang\c527-struct-literal-unknown-type-managed-first-20260929-01")
+RUN = ROOT / "artifacts/complete/l-drive-sollang/c527-struct-literal-unknown-type-managed-first-20260929-01"
 OUTPUT = ROOT / "artifacts/scratch/c527-struct-literal-unknown-type-managed-first-20260929-01.json"
 EXPECTED = "sollang: semantic error at 1:2: [module '<main>'] unknown struct type 'MissingPoint'\n"
 

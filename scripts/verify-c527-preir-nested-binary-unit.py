@@ -16,8 +16,8 @@ EVIDENCE = {
     "directControls": ROOT / "artifacts/scratch/c527-preir-binary-direct-controls-paired-20260929-01/result.json",
     "sourceOrder": ROOT / "artifacts/scratch/c527-semantic-source-order-20260929-07.json",
 }
-BUILD = Path("C:/Users/dimohy/AppData/Local/Sollang/c527-preir-nested-binary-compiler-o1-20260929-02")
-INTERNAL = Path("C:/Users/dimohy/AppData/Local/Sollang/c527-preir-nested-binary-facts-managed-20260929-01")
+BUILD = ROOT / "artifacts/complete/l-drive-sollang/c527-preir-nested-binary-compiler-o1-20260929-02"
+INTERNAL = ROOT / "artifacts/complete/l-drive-sollang/c527-preir-nested-binary-facts-managed-20260929-01"
 OUTPUT = ROOT / "artifacts/scratch/c527-preir-nested-binary-unit-20260929-01.json"
 FIXTURES = {
     "float": ("2138-interpolation-preir-nested-binary-float", True),

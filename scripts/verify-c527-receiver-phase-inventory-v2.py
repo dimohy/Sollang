@@ -7,9 +7,11 @@ import hashlib
 import json
 from pathlib import Path
 
+from completed_artifact_plan import read_record
+
 
 ROOT = Path(__file__).resolve().parents[1]
-BASE = Path(r"C:\Users\dimohy\AppData\Local\Sollang")
+BASE = ROOT / "artifacts/complete/l-drive-sollang"
 COMPILER = BASE / "c527-struct-literal-unknown-type-compiler-o1-20260929-01/compiler.exe"
 BUILD = BASE / "c527-struct-literal-unknown-type-compiler-o1-20260929-01/result.json"
 LOWERING = ROOT / "selfhost/ir/interpolation.slg"
@@ -38,7 +40,7 @@ def require(path: Path, fragment: str) -> None:
 def main() -> None:
     if OUTPUT.exists():
         raise ValueError(f"output already exists: {OUTPUT}")
-    build = json.loads(BUILD.read_text(encoding="utf-8"))
+    build = read_record(BUILD)
     compiler_hash = sha(COMPILER)
     if build["status"] != "passed" or not build["inputsStable"] or build["compilerSha256"] != compiler_hash:
         raise ValueError("current compiler build is invalid")
@@ -62,7 +64,7 @@ def main() -> None:
         for fragment in fragments:
             require(path, fragment)
     for name, path in PROOFS.items():
-        proof = json.loads(path.read_text(encoding="utf-8"))
+        proof = read_record(path)
         stable = proof.get("inputStable", proof.get("inputsStable"))
         if proof["status"] != "passed" or stable is not True:
             raise ValueError(f"focused receiver proof is invalid: {name}")

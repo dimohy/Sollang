@@ -15,8 +15,8 @@ INFERENCE = ROOT / "selfhost/semantic/interpolation_inference.slg"
 POSITIVE = ROOT / "scripts/probes/interpolation/c527-call-result-member-display-positive.slg"
 NEGATIVE = ROOT / "scripts/probes/interpolation/c527-call-result-member-display-negative.slg"
 PROBE = ROOT / "artifacts/scratch/c527-call-member-preir-probe-20260929-01.slg"
-MANAGED_OUTPUT = Path(r"C:\Users\dimohy\AppData\Local\Sollang\c527-call-member-managed-first-20260929-01")
-PROBE_OUTPUT = Path(r"C:\Users\dimohy\AppData\Local\Sollang\c527-call-member-preir-probe-20260929-01")
+MANAGED_OUTPUT = ROOT / "artifacts/complete/l-drive-sollang/c527-call-member-managed-first-20260929-01"
+PROBE_OUTPUT = ROOT / "artifacts/complete/l-drive-sollang/c527-call-member-preir-probe-20260929-01"
 OUTPUT = ROOT / "artifacts/scratch/c527-call-member-source-comparison-20260929-01.json"
 EXPECTED_ERROR = (
     "sollang: semantic error at 8:5: [module '<main>'] "

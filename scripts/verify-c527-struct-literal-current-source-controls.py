@@ -7,9 +7,11 @@ import hashlib
 import json
 from pathlib import Path
 
+from completed_artifact_plan import read_record
+
 
 ROOT = Path(__file__).resolve().parents[1]
-BASE = Path(r"C:\Users\dimohy\AppData\Local\Sollang")
+BASE = ROOT / "artifacts/complete/l-drive-sollang"
 COMPILER = BASE / "c527-struct-literal-unknown-type-compiler-o1-20260929-01/compiler.exe"
 BUILD = BASE / "c527-struct-literal-unknown-type-compiler-o1-20260929-01/result.json"
 RESULTS = {
@@ -28,7 +30,7 @@ def sha(path: Path) -> str:
 def main() -> None:
     if OUTPUT.exists():
         raise ValueError(f"output already exists: {OUTPUT}")
-    build = json.loads(BUILD.read_text(encoding="utf-8"))
+    build = read_record(BUILD)
     if build["status"] != "passed" or not build["inputsStable"] or build["compilerSha256"] != sha(COMPILER):
         raise ValueError("current compiler build is invalid")
     sources = [ROOT / "selfhost/ir/interpolation.slg",
@@ -39,7 +41,7 @@ def main() -> None:
     inputs = [COMPILER, BUILD, *sources, *RESULTS.values(), Path(__file__).resolve()]
     checked = {}
     for name, path in RESULTS.items():
-        result = json.loads(path.read_text(encoding="utf-8"))
+        result = read_record(path)
         if (result["status"] != "passed" or not result["inputsStable"]
                 or result["inputSha256"][str(COMPILER)] != sha(COMPILER)):
             raise ValueError(f"current-source receiver control failed: {name}")

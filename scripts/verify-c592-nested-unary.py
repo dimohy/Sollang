@@ -1,8 +1,9 @@
 """Verify C592's current-source pre-IR decision and focused C# pair."""
 
 import hashlib
-import json
 from pathlib import Path
+
+from completed_artifact_plan import read_record
 
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -22,13 +23,13 @@ def lines(value: str) -> list[str]:
     return path(value).read_text(encoding="utf-8-sig").splitlines()
 
 
-unit = json.loads(RECEIPT.read_text(encoding="utf-8-sig"))
+unit = read_record(RECEIPT)
 assert unit["status"] == "passed"
 assert (unit["completed"], unit["total"]) == (2, 2)
 assert [step["status"] for step in unit["steps"]] == ["complete", "complete"]
 for source, expected in unit["currentSourceHashes"].items():
     assert sha256(source) == expected, source
-build = json.loads(path(unit["selfhostBuild"]).read_text(encoding="utf-8-sig"))
+build = read_record(path(unit["selfhostBuild"]))
 assert build["status"] == "passed" and build["inputsStable"]
 assert build["compilerSha256"] == unit["selfhostCompilerSha256"]
 assert sha256(str(path(unit["selfhostBuild"]).parent / "compiler.exe")) == unit["selfhostCompilerSha256"]
@@ -41,7 +42,7 @@ assert lines(probe["output"]) == [
     "node=3 operand=4 type=23 status=0",
     "node=4 operand=5 type=23 status=0",
 ]
-pair = json.loads(path(unit["positivePair"]).read_text(encoding="utf-8-sig"))
+pair = read_record(path(unit["positivePair"]))
 assert pair["status"] == "passed" and pair["inputStable"]
 assert pair["completed"] == pair["total"] and pair["total"] >= 2
 assert len(pair["runs"]) == 2 * pair["total"]

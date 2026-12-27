@@ -8,11 +8,11 @@ import argparse
 from datetime import datetime, timezone
 import hashlib
 import json
-import os
 from pathlib import Path, PurePosixPath
 import re
 import zipfile
 
+from completed_artifact_plan import retained_output
 from source_phase_context import authority, source_sets
 from verification_json_records import write_json_atomic
 from verification_observations import InputSnapshot, require
@@ -40,46 +40,33 @@ class OriginalJsonStore:
                 break
         path = PurePosixPath(name)
         if path.is_absolute() or ':' in name:
-            # Keep the original identity of JSON evidence in an already owned
-            # artifact root. It is not an alias for source inside this repo.
+            # Only JSON evidence of a former output folder is read where it is
+            # kept now. It is not an alias for source inside this repo.
             require('..' not in path.parts and path.suffix.lower() == '.json',
                     'INTAKE_REFERENCE_BOUNDARY')
             preserved = self.preserved_json.get(Path(name).as_posix().lower())
             if preserved is not None:
                 return preserved['original']
-            try:
-                owned = authority.phase_path(self.root, name)
-            except ValueError:
-                raise ValueError('VERIFICATION_OBSERVATION_INTAKE_REFERENCE_BOUNDARY') from None
-            require(not owned.is_relative_to(self.root), 'INTAKE_REFERENCE_BOUNDARY')
-            return owned.as_posix()
-        require(not path.is_absolute() and ':' not in name and '..' not in path.parts
-                and bool(path.parts), 'INTAKE_REFERENCE_BOUNDARY')
+            kept = retained_output(self.root, name)
+            require(kept is not None, 'INTAKE_REFERENCE_BOUNDARY')
+            return kept.relative_to(self.root).as_posix()
+        require('..' not in path.parts and bool(path.parts), 'INTAKE_REFERENCE_BOUNDARY')
         return path.as_posix()
 
     def linked(self, reference):
         return self.get(reference['path'], reference['sha256'])[0]
 
     def attach_preserved_json(self, reference):
-        """Read explicitly preserved JSON, never follow a denied junction."""
-        from completed_artifact_plan import allowed_roots
+        """Read explicitly preserved JSON, never its former place."""
         manifest = self.linked(reference)
         require(manifest.get('schemaVersion') == 1 and bool(manifest.get('files')),
                 'INTAKE_PRESERVED_JSON_SCHEMA')
-        boundaries = allowed_roots(self.root)
-        if os.name == 'nt' and os.environ.get('LOCALAPPDATA'):
-            # The original path is only a lookup key. Older records may use the
-            # configured spelling while the artifact boundary uses its physical path.
-            boundaries.append(Path(os.path.abspath(os.environ['LOCALAPPDATA'])) / 'Sollang')
         records = {}
         for row in manifest['files']:
-            original = row['original'].replace('\\', '/')
-            require('..' not in PurePosixPath(original).parts
-                    and Path(original).is_absolute() and Path(original).suffix.lower() == '.json',
-                    'INTAKE_PRESERVED_JSON_ORIGINAL_BOUNDARY')
-            path = Path(original)
-            require(not path.is_relative_to(self.root)
-                    and any(boundary in path.parents for boundary in boundaries),
+            # The original path is only a lookup key.
+            path = Path(row['original'].replace('\\', '/'))
+            require('..' not in path.parts and path.suffix.lower() == '.json'
+                    and retained_output(self.root, path) is not None,
                     'INTAKE_PRESERVED_JSON_ORIGINAL_BOUNDARY')
             current = authority.phase_local_file(self.root, row['current']['path'])
             require(current.is_relative_to(self.root/'artifacts/verification/archives')

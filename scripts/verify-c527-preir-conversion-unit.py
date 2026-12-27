@@ -9,8 +9,8 @@ from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[1]
-BUILD = Path("C:/Users/dimohy/AppData/Local/Sollang/c527-preir-conversion-compiler-o1-20260929-02")
-INTERNAL = Path("C:/Users/dimohy/AppData/Local/Sollang/c527-preir-conversion-facts-managed-20260929-01")
+BUILD = ROOT / "artifacts/complete/l-drive-sollang/c527-preir-conversion-compiler-o1-20260929-02"
+INTERNAL = ROOT / "artifacts/complete/l-drive-sollang/c527-preir-conversion-facts-managed-20260929-01"
 MANAGED = ROOT / "artifacts/scratch/c527-preir-conversion-managed-first-20260929-01/result.json"
 PAIRED = ROOT / "artifacts/scratch/c527-preir-conversion-paired-20260929-02/result.json"
 CONTROLS = ROOT / "artifacts/scratch/c527-preir-conversion-retained-controls-20260929-01/result.json"

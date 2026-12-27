@@ -9,7 +9,7 @@ from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[1]
-FOCUSED = Path(r"C:\Users\dimohy\AppData\Local\Sollang\c527-kind10-invalid-index-focused-20260929-01\result.json")
+FOCUSED = ROOT / "artifacts/complete/l-drive-sollang/c527-kind10-invalid-index-focused-20260929-01/result.json"
 SOURCE = ROOT / "scripts/probes/interpolation/c527-kind10-indexed-invalid-bool.slg"
 RETAINED = ROOT / "examples/regression/diagnostics/2092-instance-method-result-index-invalid-bool.slg"
 EXPECTED = ROOT / "examples/regression/diagnostics/2092-instance-method-result-index-invalid-bool.stderr.contains.txt"

@@ -10,6 +10,8 @@ import unittest
 from unittest.mock import patch
 from pathlib import Path
 
+from completed_artifact_plan import RETAINED_OUTPUT
+
 
 SPEC = importlib.util.spec_from_file_location(
     "structural_detail", Path(__file__).with_name("verify-structural-parity-detail.py"))
@@ -544,22 +546,26 @@ class PhaseClosureTests(unittest.TestCase):
             "tampered-oracle", "swapped-oracles", "stale-contract-hash", "unequal-exits",
             "side-specific-run", "mixed-shared-and-sided"})
 
-    def retire_fixture_output(self):
+    def retire_fixture_output(self, parent="artifacts"):
         import completed_artifact_plan as lifecycle
         old_path = "build/positive-header-selfhost.exe"
-        new_path = "artifacts/phase-fixture/probe.exe"
+        new_path = parent + "/phase-fixture/probe.exe"
         self.write(new_path, (self.root / old_path).read_text())
         binary = self.link(new_path)
-        output = self.root / "artifacts/phase-fixture"
-        self.write_record("artifacts/phase-fixture/result.json", {
+        output = self.root / parent / "phase-fixture"
+        self.write(parent + "/input.slg", "fixture input")
+        self.write_record(parent + "/phase-fixture/result.json", {
             "status": "passed", "completed": 1, "total": 1, "inputsStable": True,
-            "inputHashes": {str(self.root / "contract.json"): MODULE.file_hash(self.root / "contract.json")},
+            "inputHashes": {str(self.root / name): MODULE.file_hash(self.root / name)
+                            for name in ("contract.json", parent + "/input.slg")},
             "processesStopped": True, "cases": [{"id": "fixture", "status": "passed",
                 "passed": True, "buildExit": 0, "runExit": 0}],
             "generatedOutputHashes": {str(self.root / new_path): binary["sha256"]}})
-        plan = lifecycle.create_plan(self.root, self.root / "artifacts", minimum_age_hours=0,
-                                     selected_outputs={str(output)}, reusable_directories=[])
-        plan_path = "artifacts/phase-fixture/artifact-cleanup-plan.json"
+        # A cleanup below RETAINED_OUTPUT was made in the former folder and moved with it.
+        with patch.object(lifecycle, "touches_retained_output", return_value=False):
+            plan = lifecycle.create_plan(self.root, self.root / parent, minimum_age_hours=0,
+                                         selected_outputs={str(output)}, reusable_directories=[])
+        plan_path = parent + "/phase-fixture/artifact-cleanup-plan.json"
         self.write_record(plan_path, plan)
         execution_path = plan_path + ".execution.json"
         self.write_record(execution_path, {"schemaVersion": 1, "status": "completed",
@@ -594,6 +600,52 @@ class PhaseClosureTests(unittest.TestCase):
         self.change_record(cleanup["execution"]["path"], status="failed")
         cleanup["execution"] = self.link(cleanup["execution"]["path"])
         with self.assertRaisesRegex(MODULE.PhaseClosureError, "execution incomplete"):
+            MODULE.validate_fixture_binary(self.root, binary, cleanup)
+
+    def test_cleanup_recorded_in_a_former_output_folder_is_read_back(self):
+        binary, cleanup = self.retire_fixture_output(RETAINED_OUTPUT)
+        record = RETAINED_OUTPUT + "/phase-fixture/result.json"
+        original = MODULE.file_hash(self.root / record).lower()
+        for name in (record, cleanup["plan"]["path"], cleanup["execution"]["path"]):
+            text = (self.root / name).read_text().replace(json.dumps(str(self.root / RETAINED_OUTPUT))[1:-1],
+                                                          json.dumps("L:\\Artifacts\\Sollang")[1:-1])
+            self.write(name, text.replace(original, MODULE.file_hash(self.root / record).lower()))
+        cleanup = {kind: self.link(value["path"]) for kind, value in cleanup.items()}
+        former = dict(binary, path="L:/Artifacts/Sollang/phase-fixture/probe.exe")
+        MODULE.validate_fixture_binary(self.root, former, cleanup)
+        self.write(RETAINED_OUTPUT + "/input.slg", "changed input")
+        with self.assertRaisesRegex(MODULE.PhaseClosureError, "ARTIFACT_CURRENT_INPUT_CHANGED"):
+            MODULE.validate_fixture_binary(self.root, former, cleanup)
+
+    def test_cleanup_under_an_earlier_policy_can_only_be_read_back(self):
+        import completed_artifact_plan as lifecycle
+        binary, cleanup = self.retire_fixture_output()
+        policy = "scripts/contracts/artifact-lifecycle.json"
+        earlier = "artifacts/verification/snapshots/earlier/artifact-lifecycle.json"
+        self.write(policy, "present policy")
+        self.write(earlier, "earlier policy")
+        self.write_record("artifacts/verification/snapshots/readonly-consumer-origins.json", {
+            "schemaVersion": 1, "tools": {**{name: [] for name in MODULE.READONLY_CONSUMERS},
+                                          policy: [self.link(earlier)]}})
+        execution = json.loads((self.root / cleanup["execution"]["path"]).read_text())
+
+        def recorded(digest):
+            self.change_record(cleanup["plan"]["path"], policySha256=digest.lower(),
+                               protectedCompilerDirectories=["L:\\Artifacts\\Sollang\\compiler"])
+            cleanup["plan"] = self.link(cleanup["plan"]["path"])
+            return lifecycle.read_record(self.root / cleanup["plan"]["path"], self.root)
+
+        plan = recorded(self.link(earlier)["sha256"])
+        MODULE.validate_fixture_binary(self.root, binary, cleanup)
+        with self.assertRaisesRegex(ValueError, "ARTIFACT_POLICY_CHANGED"):
+            lifecycle.validate_plan(plan)
+        target = Path(plan["targets"][0]["path"])
+        target.write_bytes(b"remaining target")
+        with self.assertRaisesRegex(ValueError, "REQUIRES_COMPLETED_CLEANUP"):
+            lifecycle.validate_plan(plan, completed_execution=execution)
+        target.unlink()
+        recorded("0" * 64)
+        with self.assertRaisesRegex(MODULE.PhaseClosureError, "ARTIFACT_POLICY_CHANGED"):
             MODULE.validate_fixture_binary(self.root, binary, cleanup)
 
     def test_cleanup_target_hash_cannot_replace_executed_identity(self):
@@ -1189,28 +1241,24 @@ class SourceConnectionAuditTests(unittest.TestCase):
 
 
 class PhaseArtifactPathTests(unittest.TestCase):
-    def test_owned_external_binary_and_tampering(self):
+    def test_retained_binary_and_tampering(self):
         with tempfile.TemporaryDirectory() as directory:
-            base = Path(directory)
-            root = base / 'repo'
-            root.mkdir()
-            binary = base / 'local' / 'Sollang' / 'verification' / 'compiler.exe'
+            root = Path(directory).resolve() / 'repo'
+            binary = root / RETAINED_OUTPUT / 'verification' / 'compiler.exe'
             binary.parent.mkdir(parents=True)
             binary.write_bytes(b'verified compiler')
-            with patch.dict(os.environ, {'LOCALAPPDATA': str(base / 'local')}):
-                if os.name != 'nt':
-                    self.skipTest('Windows external artifact root')
-                reference = {'path': str(binary), 'sha256': MODULE.file_hash(binary)}
+            former = 'C:/Users/someone/AppData/Local/Sollang'
+            reference = {'path': former + '/verification/compiler.exe', 'sha256': MODULE.file_hash(binary)}
+            MODULE.validate_fixture_binary(root, reference)
+            for path in (binary.parents[1] / 'escaped.exe', root.parent / 'escaped.exe'):
+                path.write_bytes(b'verified compiler')
+            for path in (former + '-other/verification/compiler.exe', former + '/../escaped.exe',
+                         str(root.parent / 'escaped.exe')):
+                with self.subTest(path=path), self.assertRaises(MODULE.PhaseClosureError):
+                    MODULE.validate_fixture_binary(root, dict(reference, path=path))
+            binary.write_bytes(b'changed')
+            with self.assertRaisesRegex(MODULE.PhaseClosureError, 'binary changed'):
                 MODULE.validate_fixture_binary(root, reference)
-                binary.write_bytes(b'changed')
-                with self.assertRaisesRegex(MODULE.PhaseClosureError, 'binary changed'):
-                    MODULE.validate_fixture_binary(root, reference)
-                for path in (base / 'local' / 'Sollang-other' / 'compiler.exe',
-                             base / 'local' / 'Sollang' / '..' / 'escaped.exe'):
-                    path.parent.mkdir(parents=True, exist_ok=True)
-                    path.write_bytes(b'outside')
-                    with self.assertRaises(MODULE.PhaseClosureError):
-                        MODULE.validate_fixture_binary(root, {'path': str(path), 'sha256': MODULE.file_hash(path)})
 
 
 class RetiredFixtureLocationTests(unittest.TestCase):

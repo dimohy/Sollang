@@ -4,12 +4,13 @@ param([string]$RepositoryRoot = (Split-Path -Parent $PSScriptRoot))
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 $root = [IO.Path]::GetFullPath($RepositoryRoot)
+. (Join-Path $PSScriptRoot 'verification-artifact-identity.ps1')
 $contract = Get-Content -LiteralPath (Join-Path $root 'scripts/contracts/interpolation-semantic-parity.json') -Raw | ConvertFrom-Json
 $unit = Get-Content -LiteralPath (Join-Path $root $contract.flowSemanticOwnerEvidence) -Raw | ConvertFrom-Json
 $managedFirst = Get-Content -LiteralPath (Join-Path $root $unit.steps[0].evidence) -Raw | ConvertFrom-Json
-$build = Get-Content -LiteralPath $unit.steps[2].evidence -Raw | ConvertFrom-Json
-$repair = Get-Content -LiteralPath $unit.steps[2].reproducedMismatchFixed -Raw | ConvertFrom-Json
-$retained = Get-Content -LiteralPath $unit.steps[3].evidence -Raw | ConvertFrom-Json
+$build = Get-Content -LiteralPath (Resolve-CompilerEvidencePath -RepositoryRoot $root -LiteralPath $unit.steps[2].evidence) -Raw | ConvertFrom-Json
+$repair = Get-Content -LiteralPath (Resolve-CompilerEvidencePath -RepositoryRoot $root -LiteralPath $unit.steps[2].reproducedMismatchFixed) -Raw | ConvertFrom-Json
+$retained = Get-Content -LiteralPath (Resolve-CompilerEvidencePath -RepositoryRoot $root -LiteralPath $unit.steps[3].evidence) -Raw | ConvertFrom-Json
 $exact = Get-Content -LiteralPath (Join-Path $root $unit.steps[3].exactNegativeEvidence) -Raw | ConvertFrom-Json
 $semantic = Get-Content -LiteralPath (Join-Path $root 'selfhost/semantic/interpolation_inference.slg') -Raw
 $preparation = Get-Content -LiteralPath (Join-Path $root 'selfhost/llvm/text/context_prepare.slg') -Raw

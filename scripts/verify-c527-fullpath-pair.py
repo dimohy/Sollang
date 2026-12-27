@@ -9,7 +9,7 @@ from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[1]
-BUILD = Path(r"C:\Users\dimohy\AppData\Local\Sollang\c527-fully-qualified-compiler-o1-20260929-02")
+BUILD = ROOT / "artifacts/complete/l-drive-sollang/c527-fully-qualified-compiler-o1-20260929-02"
 OUT = ROOT / "artifacts/scratch/c527-fullpath-paired-20260929-01.json"
 CASES = {
     "fullPathPositive": ("artifacts/scratch/c527-fully-qualified-managed-first-20260929-01/result.json",

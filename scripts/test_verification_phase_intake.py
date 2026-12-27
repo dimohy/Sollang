@@ -1,15 +1,13 @@
 """Original case discovery keeps scope, hashes and failed producers distinct."""
 import hashlib
 import json
-import os
 from pathlib import Path
 import tempfile
 import unittest
 import zipfile
-from unittest.mock import patch
 
+from completed_artifact_plan import RETAINED_OUTPUT
 from verification_phase_intake import OriginalJsonStore, PhaseIntake, case_ids, contract_shape, json_links
-from source_phase_context import authority
 
 
 class IntakeControls(unittest.TestCase):
@@ -62,117 +60,81 @@ class IntakeControls(unittest.TestCase):
             self.store.relative('retired/../secret.json')
 
     def owned(self, value):
-        temp = tempfile.TemporaryDirectory()
-        self.addCleanup(temp.cleanup)
-        path = Path(temp.name).resolve()/'result.json'
-        path.write_bytes(json.dumps(value).encode())
-        return path
+        """Save JSON of a former output folder where it is kept now, return its recorded name."""
+        self.save(RETAINED_OUTPUT+'/run/result.json', value)
+        return 'C:/Users/someone/AppData/Local/Sollang/run/result.json'
 
-    def test_owned_external_json_retains_original_identity_and_digest(self):
+    def test_former_output_json_is_read_where_it_is_kept(self):
         value = {'status': 'passed', 'consumerResult': 'original.json'}
-        path = self.owned(value)
-        def resolve(root, name):
-            self.assertEqual(root, self.root)
-            self.assertEqual(Path(name).resolve(), path)
-            return path
-        with patch.object(authority, 'phase_path', side_effect=resolve):
-            result, reference = self.store.get(path.as_posix())
+        name = self.owned(value)
+        result, reference = self.store.get(name)
         self.assertEqual(result, value)
-        self.assertEqual(reference['path'], path.as_posix())
-        self.assertEqual(reference['sha256'], hashlib.sha256(path.read_bytes()).hexdigest().upper())
+        self.assertEqual(reference['path'], RETAINED_OUTPUT+'/run/result.json')
+        self.assertEqual(reference['sha256'],
+                         hashlib.sha256((self.root/reference['path']).read_bytes()).hexdigest().upper())
+        self.assertEqual(self.store.get('L:\\Artifacts\\Sollang\\run\\result.json'), (result, reference))
+        self.assertEqual(len(self.store.cache), 1)
         self.store.finish()
 
     def test_owned_reference_still_requires_original_expected_hash(self):
-        path = self.owned({})
-        with patch.object(authority, 'phase_path', return_value=path):
-            with self.assertRaisesRegex(ValueError, 'PIN_CHANGED'):
-                self.store.get(path.as_posix(), 'A'*64)
+        name = self.owned({})
+        with self.assertRaisesRegex(ValueError, 'PIN_CHANGED'):
+            self.store.get(name, 'A'*64)
 
-    def test_owned_boundary_denial_cannot_fall_back_to_an_alias(self):
-        path = self.owned({})
-        with patch.object(authority, 'phase_path', side_effect=ValueError('outside or reparse')):
-            with self.assertRaisesRegex(ValueError, 'REFERENCE_BOUNDARY'):
-                self.store.get(path.as_posix())
+    def test_unowned_absolute_json_cannot_fall_back_to_an_alias(self):
+        name = self.owned({})
+        for other in (name.replace('/Sollang/', '/Sollang-other/'), (self.root.parent/'result.json').as_posix()):
+            with self.subTest(name=other), self.assertRaisesRegex(ValueError, 'REFERENCE_BOUNDARY'):
+                self.store.get(other)
         self.assertEqual(self.store.cache, {})
 
     def test_owned_binary_or_source_cannot_be_discovered_as_json(self):
-        path = self.owned({})
+        name = self.owned({})
         for suffix in ('.exe', '.dll', '.slg', '.py'):
-            with self.subTest(suffix=suffix), patch.object(authority, 'phase_path') as resolve:
-                with self.assertRaisesRegex(ValueError, 'REFERENCE_BOUNDARY'):
-                    self.store.relative(path.with_suffix(suffix).as_posix())
-                resolve.assert_not_called()
+            with self.subTest(suffix=suffix), self.assertRaisesRegex(ValueError, 'REFERENCE_BOUNDARY'):
+                self.store.relative(name.replace('.json', suffix))
 
     def test_owned_path_traversal_is_rejected_before_resolving(self):
-        path = self.owned({})
-        with patch.object(authority, 'phase_path') as resolve:
-            with self.assertRaisesRegex(ValueError, 'REFERENCE_BOUNDARY'):
-                self.store.relative(path.parent.as_posix()+'/../result.json')
-            resolve.assert_not_called()
+        name = self.owned({})
+        with self.assertRaisesRegex(ValueError, 'REFERENCE_BOUNDARY'):
+            self.store.relative(name.replace('/run/', '/run/../run/'))
 
     def preserved(self):
-        original = self.owned({'status': 'passed', 'cases': [{'id': 'original'}]})
-        current = self.save('artifacts/verification/archives/owned/result.json',
-                            json.loads(original.read_bytes()))
-        manifest = {'schemaVersion': 1, 'files': [{'original': original.as_posix(), 'current': current}]}
+        value = {'status': 'passed', 'cases': [{'id': 'original'}]}
+        original = self.owned(value)
+        current = self.save('artifacts/verification/archives/owned/result.json', value)
+        manifest = {'schemaVersion': 1, 'files': [{'original': original, 'current': current}]}
         return original, current, manifest
 
-    def test_preserved_json_is_read_without_following_original_junction(self):
+    def test_preserved_json_replaces_its_former_place(self):
         original, current, manifest = self.preserved()
-        reference = self.save('preserved.json', manifest)
-        with patch('completed_artifact_plan.allowed_roots', return_value=[original.parent]):
-            self.store.attach_preserved_json(reference)
-        original.unlink()
-        resolve = authority.phase_path
-        def no_live_owned_path(root, name):
-            if Path(name) == original:
-                raise AssertionError('original junction must not be followed')
-            return resolve(root, name)
-        with patch.object(authority, 'phase_path', side_effect=no_live_owned_path):
-            value, proof = self.store.get(original.as_posix(), current['sha256'])
+        self.store.attach_preserved_json(self.save('preserved.json', manifest))
+        (self.root/RETAINED_OUTPUT/'run/result.json').unlink()
+        value, proof = self.store.get(original, current['sha256'])
         self.assertEqual(value['cases'], [{'id': 'original'}])
-        self.assertEqual(proof['path'], original.as_posix())
+        self.assertEqual(proof['path'], original)
         self.assertEqual(proof['preservedAt'], current)
         self.store.finish()
-
-    @unittest.skipUnless(os.name == 'nt' and os.environ.get('LOCALAPPDATA'), 'requires Windows artifact root')
-    def test_preserved_json_admits_the_configured_logical_root(self):
-        original, current, manifest = self.preserved()
-        logical = Path(os.path.abspath(os.environ['LOCALAPPDATA'])) / 'Sollang' / 'historical' / original.name
-        manifest['files'][0]['original'] = logical.as_posix()
-        reference = self.save('preserved-logical.json', manifest)
-        with patch('completed_artifact_plan.allowed_roots', return_value=[original.parent]):
-            self.store.attach_preserved_json(reference)
-        resolve = authority.phase_path
-
-        def no_live_alias(root, name):
-            self.assertNotEqual(Path(name), logical)
-            return resolve(root, name)
-
-        with patch.object(authority, 'phase_path', side_effect=no_live_alias):
-            value, proof = self.store.get(logical.as_posix(), current['sha256'])
-        self.assertEqual(value['cases'], [{'id': 'original'}])
-        self.assertEqual(proof['preservedAt'], current)
 
     def test_preserved_json_still_checks_exact_bytes(self):
         original, current, manifest = self.preserved()
         (self.root/current['path']).write_bytes(b'changed')
         reference = self.save('preserved.json', manifest)
-        with patch('completed_artifact_plan.allowed_roots', return_value=[original.parent]):
-            with self.assertRaisesRegex(ValueError, 'PRESERVED_JSON_BYTES_CHANGED'):
-                self.store.attach_preserved_json(reference)
+        with self.assertRaisesRegex(ValueError, 'PRESERVED_JSON_BYTES_CHANGED'):
+            self.store.attach_preserved_json(reference)
 
     def test_preserved_json_requires_original_owned_scope(self):
         original, current, manifest = self.preserved()
-        reference = self.save('preserved.json', manifest)
-        with patch('completed_artifact_plan.allowed_roots', return_value=[self.root/'artifacts']):
-            with self.assertRaisesRegex(ValueError, 'ORIGINAL_BOUNDARY'):
-                self.store.attach_preserved_json(reference)
+        for name in (original.replace('/Sollang/', '/Sollang-other/'), (self.root/'artifacts/result.json').as_posix()):
+            manifest['files'][0]['original'] = name
+            reference = self.save('preserved.json', manifest)
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, 'ORIGINAL_BOUNDARY'):
+                OriginalJsonStore(self.root).attach_preserved_json(reference)
 
     def test_preserved_json_cannot_be_a_source_or_binary(self):
         original, current, manifest = self.preserved()
         for suffix in ['.py', '.slg', '.dll', '.exe']:
-            manifest['files'][0]['original'] = original.with_suffix(suffix).as_posix()
+            manifest['files'][0]['original'] = original.replace('.json', suffix)
             reference = self.save('preserved-'+suffix[1:]+'.json', manifest)
             with self.subTest(suffix=suffix), self.assertRaisesRegex(ValueError, 'ORIGINAL_BOUNDARY'):
                 self.store.attach_preserved_json(reference)
@@ -181,9 +143,8 @@ class IntakeControls(unittest.TestCase):
         original, current, manifest = self.preserved()
         manifest['files'].append(manifest['files'][0])
         reference = self.save('preserved.json', manifest)
-        with patch('completed_artifact_plan.allowed_roots', return_value=[original.parent]):
-            with self.assertRaisesRegex(ValueError, 'DUPLICATE_PRESERVED_JSON'):
-                self.store.attach_preserved_json(reference)
+        with self.assertRaisesRegex(ValueError, 'DUPLICATE_PRESERVED_JSON'):
+            self.store.attach_preserved_json(reference)
 
     def test_archived_contract_matches_original_manifest(self):
         value = {'cases': [{'id': 'a', 'source': 'a.slg', 'exit': 1, 'stderr': 'exact'}]}

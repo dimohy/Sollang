@@ -6,6 +6,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+from completed_artifact_plan import RETAINED_OUTPUT
 from phase_original_observations import MODEL, OriginalScopeReview
 from phase_auxiliary_observations import current_llvm_product
 from phase_native_producers import _symbol_products
@@ -78,20 +79,23 @@ class OriginalObservationAdmission(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'REFERENCE_BOUNDARY'):
             self.review().local('../foreign.json')
 
-    def test_hashed_record_can_use_configured_artifact_root(self):
+    def test_hashed_record_of_a_former_output_is_read_where_it_is_kept(self):
+        kept = self.root / RETAINED_OUTPUT / 'run'
+        kept.mkdir(parents=True)
+        reference = self.save(RETAINED_OUTPUT + '/run/result.json', {
+            'status': 'passed', 'compiler': 'L:\\Artifacts\\Sollang\\run\\compiler.exe'})
+        reference['path'] = 'C:/Users/someone/AppData/Local/Sollang/run/result.json'
+        review = self.review()
+        self.assertEqual(review.linked(reference), {'status': 'passed', 'compiler': str(kept / 'compiler.exe')})
+        with self.assertRaisesRegex(ValueError, 'REFERENCE_CHANGED'):
+            review.linked(dict(reference, sha256='0'*64))
+
+    def test_manifest_outside_the_repository_is_rejected(self):
         with tempfile.TemporaryDirectory() as directory:
-            artifact_root = Path(directory).resolve()
-            record = artifact_root / 'result.json'
+            record = Path(directory).resolve() / 'result.json'
             record.write_text('{"status":"passed"}', encoding='utf-8')
-            digest = hashlib.sha256(record.read_bytes()).hexdigest().upper()
-            reference = {'path': str(record), 'sha256': digest}
-            with patch('completed_artifact_plan.external_artifact_root', return_value=artifact_root):
-                review = self.review()
-                self.assertEqual(review.linked(reference), {'status': 'passed'})
-                with self.assertRaisesRegex(ValueError, 'REFERENCE_BOUNDARY'):
-                    OriginalScopeReview(self.root, record)
-                with self.assertRaisesRegex(ValueError, 'REFERENCE_CHANGED'):
-                    review.linked(dict(reference, sha256='0'*64))
+            with self.assertRaisesRegex(ValueError, 'REFERENCE_BOUNDARY'):
+                OriginalScopeReview(self.root, record)
 
     def test_unknown_producer_status(self):
         ref = self.save('proof.json', {'status': 'passed'})
@@ -149,6 +153,41 @@ class OriginalObservationAdmission(unittest.TestCase):
         with patch('verification_focused_proof.observation_set', return_value=value):
             with self.assertRaisesRegex(ValueError, 'PROOF_RESULT_CHANGED'):
                 self.review().verify_proof(annotated)
+
+    def test_sdk_proof_may_differ_only_in_its_reader_version(self):
+        compiler = self.root / 'managed.dll'
+        compiler.write_bytes(b'managed')
+        selected = dict(path=compiler.name, sha256=hashlib.sha256(compiler.read_bytes()).hexdigest().upper())
+        self.manifest['compilerBinaries'] = dict(managed=selected)
+        from source_phase_context import authority
+        name = 'scripts/verification_sdk_observations.py'
+        current = self.root / name
+        current.parent.mkdir()
+        current.write_bytes(b'current SDK reader')
+        registry = self.root / 'artifacts/verification/snapshots'
+        original = registry / 'original' / current.name
+        original.parent.mkdir(parents=True)
+        original.write_bytes(b'original SDK reader')
+        reader = dict(path=str(current), sha256=authority.file_hash(original).upper())
+        tools = {key: [] for key in authority.READONLY_CONSUMERS}
+        tools[name].append({'path': original.relative_to(self.root).as_posix(), 'sha256': reader['sha256']})
+        (registry / 'readonly-consumer-origins.json').write_text(json.dumps(dict(schemaVersion=1, tools=tools)))
+        saved = dict(status='verified-original-sdk-simple-observations', observations=[1], consumer=reader,
+                     manifest=self.save('sdk-manifest.json', dict(compiler=selected)))
+        ref = self.save('sdk-proof.json', saved)
+        newer = dict(reader, sha256=authority.file_hash(current).upper())
+        with patch('verification_sdk_observations.sdk_observations', return_value=dict(saved, consumer=newer)):
+            self.assertEqual(self.review().verify_proof(ref), saved)
+        for change in (dict(observations=[]), dict(consumer=dict(newer, path='scripts/other.py'))):
+            with self.subTest(change=change), \
+                 patch('verification_sdk_observations.sdk_observations', return_value=dict(saved, consumer=newer) | change):
+                with self.assertRaisesRegex(ValueError, 'PROOF_RESULT_CHANGED'):
+                    self.review().verify_proof(ref)
+
+        original.write_bytes(b'wrong SDK reader')
+        with patch('verification_sdk_observations.sdk_observations', return_value=dict(saved, consumer=newer)):
+            with self.assertRaisesRegex(ValueError, 'consumer bytes changed'):
+                self.review().verify_proof(ref)
 
     def test_cached_proof_cannot_hide_later_change(self):
         ref, value = self.generic_proof()

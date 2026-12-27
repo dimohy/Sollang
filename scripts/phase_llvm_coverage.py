@@ -4,6 +4,7 @@ from collections import defaultdict
 import json
 from pathlib import Path
 
+from completed_artifact_plan import RETAINED_OUTPUT
 from phase_expression_coverage import CORE, RECORDS
 from source_phase_context import authority, source_sets, validate_build
 from verification_focused_proof import closed_processes
@@ -41,10 +42,8 @@ class LlvmCoverage:
         path = self.local(name)
         return {'path': path.relative_to(self.root).as_posix(), 'sha256': self.hashes.hash(path)}
 
-    def linked(self, reference, *, roots=()):
-        path = (self.root / reference['path']).resolve()
-        require(path.is_relative_to(self.root) or any(path.is_relative_to(base) for base in roots),
-                'LLVM_COVERAGE_REFERENCE_BOUNDARY')
+    def linked(self, reference):
+        path = self.local(reference['path'])
         require(self.hashes.hash(path) == reference['sha256'].upper(), 'LLVM_COVERAGE_REFERENCE_CHANGED')
         return path, read(path)
 
@@ -187,17 +186,13 @@ class LlvmCoverage:
         self.delta_executions(progress, clock)
 
     def delta_executions(self, progress, clock):
-        # Four retained short-path Windows runs live outside the checkout by design.
-        windows = Path.home() / 'AppData/Local/Sollang'
-        roots = tuple((windows / f'v05-resume-llvm-{kind}-{side}').resolve()
-                      for kind in ('cache', 'library') for side in ('managed', 'native'))
         verified = set()
         for group in progress['evidence'].values():
             for name in ('managedFirst', 'native', 'linuxTargetExecution', 'wasmTargetExecution',
                          'wasmUnsupportedFile', 'deduplicatedLinuxRuntimePrograms'):
                 if name not in group:
                     continue
-                path, record = self.linked(group[name], roots=roots)
+                path, record = self.linked(group[name])
                 require(record['status'] == 'passed' and record['completed'] == record['total']
                         and record['total'] > 0, 'LLVM_COVERAGE_DELTA_EXECUTION')
                 if path not in verified:
@@ -206,8 +201,8 @@ class LlvmCoverage:
             if 'sourceComparison' in group:
                 _, compared = self.linked(group['sourceComparison'])
                 require(compared['status'] == 'compared-before-slg-edit', 'LLVM_COVERAGE_DELTA_COMPARISON')
-        linux = (Path('L:/Artifacts/Sollang/v05-linux-clock-cache-cross-host-20261208').resolve(),)
-        _, recovery = self.linked(clock['latestLinuxCacheCases'], roots=linux)
+        linux = self.root / RETAINED_OUTPUT / 'v05-linux-clock-cache-cross-host-20261208'
+        _, recovery = self.linked(clock['latestLinuxCacheCases'])
         require(recovery['status'] == 'passed' and recovery['inputsStable'] is True
                 and recovery['processesStopped'] is True and recovery['completed'] == recovery['total'] == 4
                 and {(c['side'], c['case']) for c in recovery['cases']}
@@ -217,8 +212,8 @@ class LlvmCoverage:
             require(case['reusedUnits'] == (case['totalUnits'] if case['case'] == 'warm' else 0),
                     'LLVM_COVERAGE_CLOCK_CACHE_RESULT')
             for label in ('buildRecord', 'runRecord'):
-                path = Path(case[label]).resolve()
-                require(path.is_relative_to(linux[0]), 'LLVM_COVERAGE_CLOCK_RECORD_BOUNDARY')
+                path = self.local(case[label])
+                require(path.is_relative_to(linux), 'LLVM_COVERAGE_CLOCK_RECORD_BOUNDARY')
                 self.hashes.hash(path)
                 journal = read(path)
                 require(journal['status'] == 'passed' and journal['exit'] == 0

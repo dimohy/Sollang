@@ -9,7 +9,7 @@ from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[1]
-OUTPUT_DIR = Path(r"C:\Users\dimohy\AppData\Local\Sollang\c527-propagated-result-member-managed-first-20260929-01")
+OUTPUT_DIR = ROOT / "artifacts/complete/l-drive-sollang/c527-propagated-result-member-managed-first-20260929-01"
 OUTPUT = ROOT / "artifacts/scratch/c527-propagated-result-member-managed-first-20260929-01.json"
 CASES = {
     "positive": (ROOT / "scripts/probes/interpolation/c527-propagated-result-member-positive.slg", ""),

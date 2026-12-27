@@ -1,8 +1,9 @@
 """Verify the current-source kind-7 semantic result owner and focused evidence."""
 
 import hashlib
-import json
 from pathlib import Path
+
+from completed_artifact_plan import read_record
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -10,7 +11,7 @@ RECEIPT = ROOT / "artifacts/scratch/c596-index-result-semantic-unit-20260928-01.
 
 
 def read_json(path: Path) -> dict:
-    return json.loads(path.read_text(encoding="utf-8-sig"))
+    return read_record(path)
 
 
 def sha(path: Path) -> str:

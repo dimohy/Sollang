@@ -16,15 +16,6 @@ function Resolve-WindowsStageRecoveryProduct {
     return Join-Path $BuildDirectory 'compiler.exe'
 }
 
-function Get-WindowsStageExternalArtifactRoot {
-    if (-not $env:LOCALAPPDATA) { return }
-    $local = Get-Item -LiteralPath (Join-Path $env:LOCALAPPDATA 'Sollang') -ErrorAction SilentlyContinue
-    if ($local -and ($local.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
-        $local = $local.ResolveLinkTarget($true)
-    }
-    if ($local -is [IO.DirectoryInfo] -and $local.Name -ieq 'Sollang') { return $local.FullName }
-}
-
 function Resolve-WindowsStageExactArtifactRoot {
     param(
         [Parameter(Mandatory)][string]$RepositoryRoot,
@@ -34,15 +25,11 @@ function Resolve-WindowsStageExactArtifactRoot {
 
     if (-not $ExplicitRoot) { return $DefaultRoot }
 
-    $allowedRoots = @(Join-Path $RepositoryRoot 'artifacts')
-    $allowedRoots += @(Get-WindowsStageExternalArtifactRoot)
-
     $fullPath = [IO.Path]::GetFullPath($ExplicitRoot, $RepositoryRoot)
-    $owner = $allowedRoots | Where-Object {
-        $fullPath.StartsWith([IO.Path]::TrimEndingDirectorySeparator($_) + [IO.Path]::DirectorySeparatorChar,
-            [StringComparison]::OrdinalIgnoreCase)
-    } | Select-Object -First 1
-    if (-not $owner) { throw 'Windows Stage exact output must be inside a Sollang artifact root' }
+    if (-not $fullPath.StartsWith((Join-Path $RepositoryRoot 'artifacts') + [IO.Path]::DirectorySeparatorChar,
+            [StringComparison]::OrdinalIgnoreCase)) {
+        throw 'Windows Stage exact output must be inside the repository artifacts folder'
+    }
     for ($path = $fullPath; $path; $path = [IO.Path]::GetDirectoryName($path)) {
         $existing = Get-Item -LiteralPath $path -ErrorAction SilentlyContinue
         if ($existing -and (-not $existing.PSIsContainer -or ($existing.Attributes -band [IO.FileAttributes]::ReparsePoint))) {

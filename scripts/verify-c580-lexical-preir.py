@@ -1,9 +1,10 @@
 """Validate the C580 semantic type receipt against live sources and runs."""
 
 import hashlib
-import json
 import subprocess
 from pathlib import Path
+
+from completed_artifact_plan import read_record
 
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -12,7 +13,7 @@ RECEIPT = ROOT / "artifacts/scratch/c580-lexical-name-preir-unit-20260928-01.jso
 
 def read(path: str) -> dict:
     target = Path(path)
-    return json.loads((target if target.is_absolute() else ROOT / target).read_text(encoding="utf-8-sig"))
+    return read_record(target if target.is_absolute() else ROOT / target)
 
 
 def sha(path: str) -> str:
@@ -20,7 +21,7 @@ def sha(path: str) -> str:
     return hashlib.sha256((target if target.is_absolute() else ROOT / target).read_bytes()).hexdigest().upper()
 
 
-proof = json.loads(RECEIPT.read_text(encoding="utf-8-sig"))
+proof = read_record(RECEIPT)
 comparison = read(proof["sourceComparison"])
 build = read(proof["selfhostBuild"])
 positive = read(proof["positivePair"])

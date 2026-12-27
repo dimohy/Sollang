@@ -9,7 +9,7 @@ from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[1]
-RUN = Path(r"C:\Users\dimohy\AppData\Local\Sollang\c527-struct-literal-nested-managed-first-20260929-01")
+RUN = ROOT / "artifacts/complete/l-drive-sollang/c527-struct-literal-nested-managed-first-20260929-01"
 OUTPUT = ROOT / "artifacts/scratch/c527-struct-literal-nested-managed-first-20260929-01.json"
 
 

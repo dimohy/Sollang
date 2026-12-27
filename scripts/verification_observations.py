@@ -11,6 +11,7 @@ import json
 import os
 from pathlib import Path
 
+from completed_artifact_plan import read_record as read
 from verification_build_stdout import validate_build_stdout
 
 PRODUCER_TOOLS = frozenset({
@@ -22,10 +23,6 @@ PRODUCER_TOOLS = frozenset({
 def require(condition, code):
     if not condition:
         raise ValueError("VERIFICATION_OBSERVATION_" + code)
-
-
-def read(path):
-    return json.loads(Path(path).read_text(encoding="utf-8-sig"))
 
 
 class InputSnapshot:

@@ -16,8 +16,8 @@ PREPARATION = ROOT / "selfhost/llvm/text/context_prepare.slg"
 POSITIVE = ROOT / "examples/regression/2055-indexed-struct-interpolation-type.slg"
 NEGATIVE = ROOT / "scripts/probes/interpolation/c527-indexed-member-display-negative.slg"
 PROBE = ROOT / "artifacts/scratch/c527-indexed-member-preir-probe-20260929-01.slg"
-MANAGED_OUTPUT = Path(r"C:\Users\dimohy\AppData\Local\Sollang\c527-indexed-member-managed-first-20260929-01")
-PROBE_OUTPUT = Path(r"C:\Users\dimohy\AppData\Local\Sollang\c527-indexed-member-preir-probe-20260929-01")
+MANAGED_OUTPUT = ROOT / "artifacts/complete/l-drive-sollang/c527-indexed-member-managed-first-20260929-01"
+PROBE_OUTPUT = ROOT / "artifacts/complete/l-drive-sollang/c527-indexed-member-preir-probe-20260929-01"
 OUTPUT = ROOT / "artifacts/scratch/c527-indexed-member-source-comparison-20260929-01.json"
 EXPECTED_PROBE = (
     "node=0 kind=5 parent=-1 indexed=-1 member=-1 invalid=-1\n"

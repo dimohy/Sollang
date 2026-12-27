@@ -15,7 +15,7 @@ INFERENCE = ROOT / "selfhost/semantic/interpolation_inference.slg"
 PREPARATION = ROOT / "selfhost/llvm/text/context_prepare.slg"
 EMITTER = ROOT / "selfhost/llvm/text/foundation.slg"
 FIRST = ROOT / "artifacts/scratch/c527-struct-literal-expression-managed-first-20260929-01.json"
-BASE = Path(r"C:\Users\dimohy\AppData\Local\Sollang\c527-struct-literal-expression-selfhost-before-20260929-01")
+BASE = ROOT / "artifacts/complete/l-drive-sollang/c527-struct-literal-expression-selfhost-before-20260929-01"
 OUTPUT = ROOT / "artifacts/scratch/c527-struct-literal-expression-source-comparison-20260929-01.json"
 
 

@@ -8,6 +8,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import source_phase_context as module
+from completed_artifact_plan import RETAINED_OUTPUT
 
 
 class SourcePhaseContextTests(unittest.TestCase):
@@ -255,20 +256,26 @@ class SourcePhaseContextTests(unittest.TestCase):
         with self.assertRaises(module.authority.PhaseClosureError):
             module.validate_build(self.root, self.phase, "selfhost", build, self.sources()[1]["selfhost"])
 
-    def test_compiler_in_configured_external_artifact_root(self):
+    def test_compiler_outside_the_repository_rejected(self):
         with tempfile.TemporaryDirectory() as other:
-            local_app_data = Path(other).resolve()
-            artifacts = local_app_data / "Sollang" / "build"
-            artifacts.mkdir(parents=True)
-            outside = local_app_data / "unowned"
-            outside.mkdir()
-            expected = self.sources()[1]["managed"]
-            owned = self.build("managed", artifacts)
-            unowned = self.build("managed", outside)
-            with patch.dict("os.environ", {"LOCALAPPDATA": str(local_app_data)}):
-                module.validate_build(self.root, self.phase, "managed", owned, expected)
-                with self.assertRaisesRegex(module.authority.PhaseClosureError, "outside|leaves"):
-                    module.validate_build(self.root, self.phase, "managed", unowned, expected)
+            unowned = self.build("managed", Path(other).resolve())
+            with self.assertRaisesRegex(module.authority.PhaseClosureError, "outside|leaves"):
+                module.validate_build(self.root, self.phase, "managed", unowned, self.sources()[1]["managed"])
+
+    def test_kept_build_keeps_the_names_of_its_former_folder(self):
+        kept = self.root / RETAINED_OUTPUT
+        (kept / "build").mkdir(parents=True)
+        view = self.build("managed", kept / "build")
+        birth = kept / "build/birth.json"
+
+        def recorded(text):
+            return text.replace(json.dumps(str(kept))[1:-1], json.dumps("L:\\Artifacts\\Sollang")[1:-1])
+
+        original = module.authority.file_hash(birth)
+        birth.write_text(recorded(birth.read_text()))
+        view = json.loads(recorded(json.dumps(view)).replace(original, module.authority.file_hash(birth)))
+        self.assertEqual(view["binary"]["path"], "L:\\Artifacts\\Sollang\\build\\compiler.dll")
+        module.validate_build(self.root, self.phase, "managed", view, self.sources()[1]["managed"])
 
     def test_wrong_build_phase_or_side_rejected(self):
         for field, value in (("phase", "ownership"), ("compilerSide", "managed")):

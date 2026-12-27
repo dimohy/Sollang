@@ -13,7 +13,7 @@ MANAGED = ROOT / "src/Sollang.Compiler/Semantics/SemanticCompiler.cs"
 RESOLVER = ROOT / "selfhost/semantic/expression_type_ids.slg"
 EMITTER = ROOT / "selfhost/llvm/emitter/diagnostics.slg"
 FIRST = ROOT / "artifacts/scratch/c527-struct-literal-unknown-type-managed-first-20260929-01.json"
-BASELINE = Path(r"C:\Users\dimohy\AppData\Local\Sollang\c527-struct-literal-unknown-type-selfhost-before-20260929-01\unknown.stderr.txt")
+BASELINE = ROOT / "artifacts/complete/l-drive-sollang/c527-struct-literal-unknown-type-selfhost-before-20260929-01/unknown.stderr.txt"
 OUTPUT = ROOT / "artifacts/scratch/c527-struct-literal-unknown-type-source-comparison-20260929-01.json"
 
 

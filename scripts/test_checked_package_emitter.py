@@ -323,7 +323,7 @@ class NumericCheckedProducerTests(unittest.TestCase):
                 'src/Sollang.Compiler/Semantics/SemanticCompiler.cs',
                 'scripts/verification_execution.py', 'scripts/verification_step_diagnostics.py',
                 'scripts/verification_json_records.py', 'scripts/verification_async_workers.py',
-                'scripts/verification_llvm_allocation.py',
+                'scripts/verification_llvm_allocation.py', 'scripts/verification_link_output.py',
                 'scripts/verification_observed_sources.py', 'scripts/verification_contract_lease.py',
                 'scripts/verify-checked-package-emitter.py', 'scripts/generate-selection-result-emitter.py',
                 'scripts/contracts/checked-producer-reuse-acceptance.json',
@@ -384,7 +384,9 @@ class NumericCheckedProducerTests(unittest.TestCase):
                               else cases[1]['stdout'])
                 elif prefix.name == 'native-link':
                     Path(command[7]).write_bytes(b'generated artifact')
-                    stdout = json.dumps({'status': 'passed', 'entryPoint': 'sollang_start'})
+                    stdout = json.dumps({'status': 'passed', 'mode': 'link', 'entryPoint': 'sollang_start',
+                                         'compilerAssemblySha256': managed_hash, 'optimization': '-O1',
+                                         'maximumWorkers': 1, 'resolvedWorkerLimit': 1})
                 elif prefix.name in ('assemble', 'audit-link'):
                     Path(command[command.index('-o') + 1]).write_bytes(b'generated artifact')
                 elif prefix.name == 'native-run':

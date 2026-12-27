@@ -12,7 +12,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 ORDER = ROOT / "scripts/probes/interpolation/c527-struct-literal-initializer-source-order.slg"
-MANAGED_RUN = Path(r"C:\Users\dimohy\AppData\Local\Sollang\c527-struct-literal-order-managed-first-20260929-01\order.stderr.txt")
+MANAGED_RUN = ROOT / "artifacts/complete/l-drive-sollang/c527-struct-literal-order-managed-first-20260929-01/order.stderr.txt"
 CASES = {
     "order": (ORDER, "sollang: semantic error at 1:12: [module '<main>'] field 'b' expects Bool, got Int\n"),
     "contextualMissing": (ROOT / "examples/regression/diagnostics/2047-interpolated-contextual-struct-key-missing-field.slg",

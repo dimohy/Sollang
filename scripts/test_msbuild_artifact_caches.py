@@ -27,6 +27,7 @@ class MSBuildCacheTests(unittest.TestCase):
 
     def tearDown(self):
         self.fixture.tearDown()
+        self.fixture.doCleanups()
 
     @staticmethod
     def sha(path):
@@ -73,7 +74,7 @@ class MSBuildCacheTests(unittest.TestCase):
             with self.subTest(processes=processes):
                 self.record['processes'] = processes
                 self.save()
-                self.assertEqual(policy.msbuild_cache_roots(self.repo, self.output), set())
+                self.assertEqual(policy.msbuild_cache_roots(self.repo, self.output, self.record), set())
 
     def test_project_hash_drift_retains_cache(self):
         self.project.write_text('<Changed />', encoding='utf-8')
@@ -133,7 +134,8 @@ class MSBuildCacheTests(unittest.TestCase):
     def test_changed_project_invalidates_existing_plan(self):
         plan = self.fixture.plan()
         self.project.write_text('<Changed />', encoding='utf-8')
-        with self.assertRaisesRegex(ValueError, 'TARGET_NOT_GENERATED'):
+        # The pinned project is checked before classifying any generated cache.
+        with self.assertRaisesRegex(ValueError, 'ARTIFACT_CURRENT_INPUT_CHANGED'):
             policy.validate_plan(plan)
         self.assertTrue(self.cache.exists())
 

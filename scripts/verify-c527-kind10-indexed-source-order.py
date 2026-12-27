@@ -16,8 +16,8 @@ PREPARATION = ROOT / "selfhost/llvm/text/context_prepare.slg"
 POSITIVE = ROOT / "scripts/probes/interpolation/c527-kind10-indexed-positive.slg"
 NEGATIVE = ROOT / "scripts/probes/interpolation/c527-kind10-indexed-negative.slg"
 PROBE = ROOT / "artifacts/scratch/c527-kind10-indexed-shape-probe-20260929-01.slg"
-MANAGED_OUTPUT = Path(r"C:\Users\dimohy\AppData\Local\Sollang\c527-kind10-indexed-managed-first-20260929-01")
-PROBE_OUTPUT = Path(r"C:\Users\dimohy\AppData\Local\Sollang\c527-kind10-indexed-shape-20260929-01")
+MANAGED_OUTPUT = ROOT / "artifacts/complete/l-drive-sollang/c527-kind10-indexed-managed-first-20260929-01"
+PROBE_OUTPUT = ROOT / "artifacts/complete/l-drive-sollang/c527-kind10-indexed-shape-20260929-01"
 OUTPUT = ROOT / "artifacts/scratch/c527-kind10-indexed-source-comparison-20260929-01.json"
 EXPECTED_SHAPE = (
     "node=0 kind=7 parent=-1 operand0=1 indexed=-1 member=-1 callMember=-1 target=-1 invalid=-1\n"

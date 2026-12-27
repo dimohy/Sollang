@@ -13,7 +13,7 @@ MANAGED = ROOT / "src/Sollang.Compiler/Semantics/SemanticCompiler.cs"
 SELFHOST = ROOT / "selfhost/semantic/expression_type_ids.slg"
 EMITTER = ROOT / "selfhost/llvm/emitter/diagnostics.slg"
 MANAGED_PROOF = ROOT / "artifacts/scratch/c527-struct-literal-initializer-managed-first-20260929-01.json"
-BASELINE = Path(r"C:\Users\dimohy\AppData\Local\Sollang\c527-struct-literal-init-selfhost-before-20260929-01")
+BASELINE = ROOT / "artifacts/complete/l-drive-sollang/c527-struct-literal-init-selfhost-before-20260929-01"
 OUTPUT = ROOT / "artifacts/scratch/c527-struct-literal-initializer-source-comparison-20260929-01.json"
 BASELINE_ERRORS = {
     "unknown-field": "sollang: semantic error at 1:2: [module '<main>'] contextual Point literal is missing field 'x'\n",

@@ -9,6 +9,7 @@ import json
 import sys
 from pathlib import Path
 
+from completed_artifact_plan import read_record
 
 spec = importlib.util.spec_from_file_location(
     "phase_authority", Path(__file__).with_name("verify-structural-parity-detail.py"))
@@ -69,7 +70,7 @@ def source_sets(root, phase, inventory):
 def build_evidence(root, reference):
     path = authority.phase_path(root, reference["path"])
     require(authority.file_hash(path).upper() == reference["sha256"], "build evidence drift")
-    return path, read(path)
+    return path, read_record(path, root)
 
 
 def build_input_hashes(root, side, binary, digest, birth_path, birth, evidence):

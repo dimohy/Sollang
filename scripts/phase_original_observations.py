@@ -4,10 +4,10 @@ Original producers remain immutable. This module consumes their complete
 recorded scopes without changing their runtime contracts or inventing new runs.
 """
 import hashlib
-import json
 from pathlib import Path
 
-from verification_observations import InputSnapshot, read, require
+from completed_artifact_plan import parse_record, read_record
+from verification_observations import InputSnapshot, require
 from verification_required_scope import phase_scope_preflight, registered_source_worktree
 
 MODEL = 'required-original-scope-observations-v1'
@@ -22,7 +22,7 @@ class OriginalScopeReview:
         self.manifest_path = self.local(manifest)
         require(self.manifest_path.is_relative_to(self.root), 'ORIGINAL_PHASE_REFERENCE_BOUNDARY')
         self.hashes.hash(self.manifest_path)
-        self.manifest = read(self.manifest_path)
+        self.manifest = read_record(self.manifest_path, self.root)
         require(self.manifest.get('schemaVersion') == 1
                 and self.manifest.get('executionEvidenceModel') == MODEL
                 and self.manifest.get('phase') == 'semantic-analysis', 'ORIGINAL_PHASE_UNKNOWN_MODEL')
@@ -49,7 +49,7 @@ class OriginalScopeReview:
         data = path.read_bytes()
         require(hashlib.sha256(data).hexdigest().upper() == reference['sha256'].upper(),
                 'ORIGINAL_PHASE_REFERENCE_CHANGED')
-        return json.loads(data)
+        return parse_record(data, self.root)
 
     def reference(self, path):
         path = self.local(path)
@@ -165,7 +165,7 @@ class OriginalScopeReview:
             digest = ref['sha256'].upper()
             require(self.hashes.hash(path) == digest and hashlib.sha256(data).hexdigest().upper() == digest,
                     'ORIGINAL_PHASE_REFERENCE_CHANGED')
-            return json.loads(data)
+            return parse_record(data, self.root)
 
         for side in ('managed', 'selfhost'):
             build = current_record(self.manifest['buildViews'][side])
@@ -223,6 +223,18 @@ class OriginalScopeReview:
             plan = self.linked(saved['manifest'])
             self.compiler_reference(plan['compiler'], 'managed')
             actual = sdk_observations(self.local(saved['manifest']['path']), root=proof_root)
+            # Recompute with the current SDK reader. A different original reader must
+            # have its own authenticated bytes in the read-only tool registry.
+            if actual['consumer'] != saved['consumer']:
+                from source_phase_context import authority
+                reader = saved['consumer']
+                require(actual['consumer']['path'] == reader['path']
+                        and self.local(reader['path']) == self.root / 'scripts/verification_sdk_observations.py',
+                        'ORIGINAL_PHASE_PROOF_RESULT_CHANGED')
+                original = authority.phase_input_file(self.root, reader['path'], reader['sha256'])
+                require(self.hashes.hash(original) == reader['sha256'].upper(),
+                        'ORIGINAL_PHASE_PROOF_RESULT_CHANGED')
+                actual['consumer'] = dict(actual['consumer'], sha256=reader['sha256'])
         elif status == 'verified-current-original-sdk-storage':
             from verification_original_projection import verify_original_record
             row = saved['originalProjection']

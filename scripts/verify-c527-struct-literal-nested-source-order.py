@@ -9,7 +9,7 @@ from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[1]
-BASE = Path(r"C:\Users\dimohy\AppData\Local\Sollang")
+BASE = ROOT / "artifacts/complete/l-drive-sollang"
 MANAGED = ROOT / "src/Sollang.Compiler/Semantics/SemanticCompiler.cs"
 MANAGED_EMITTER = ROOT / "src/Sollang.Compiler/CodeGen/LlvmEmitter.Structs.cs"
 LOWERING = ROOT / "selfhost/ir/interpolation.slg"

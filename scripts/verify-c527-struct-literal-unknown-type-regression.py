@@ -9,7 +9,7 @@ from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[1]
-FOCUSED = Path(r"C:\Users\dimohy\AppData\Local\Sollang\c527-struct-literal-unknown-type-focused-20260929-01\result.json")
+FOCUSED = ROOT / "artifacts/complete/l-drive-sollang/c527-struct-literal-unknown-type-focused-20260929-01/result.json"
 SOURCE = ROOT / "scripts/probes/interpolation/c527-struct-literal-unknown-type.slg"
 RETAINED = ROOT / "examples/regression/diagnostics/2106-struct-literal-unknown-type.slg"
 EXPECTED = ROOT / "examples/regression/diagnostics/2106-struct-literal-unknown-type.stderr.contains.txt"

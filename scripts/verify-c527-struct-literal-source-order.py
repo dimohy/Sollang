@@ -9,9 +9,9 @@ from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[1]
-RUN = Path(r"C:\Users\dimohy\AppData\Local\Sollang\c527-struct-literal-field-selfhost-before-20260929-01")
-AST_RUN = Path(r"C:\Users\dimohy\AppData\Local\Sollang\c527-struct-literal-ast-shape-20260929-03")
-LOWERED_RUN = Path(r"C:\Users\dimohy\AppData\Local\Sollang\c527-struct-literal-shape-20260929-01")
+RUN = ROOT / "artifacts/complete/l-drive-sollang/c527-struct-literal-field-selfhost-before-20260929-01"
+AST_RUN = ROOT / "artifacts/complete/l-drive-sollang/c527-struct-literal-ast-shape-20260929-03"
+LOWERED_RUN = ROOT / "artifacts/complete/l-drive-sollang/c527-struct-literal-shape-20260929-01"
 OUTPUT = ROOT / "artifacts/scratch/c527-struct-literal-source-comparison-20260929-01.json"
 FILES = [
     ROOT / "src/Sollang.Compiler/Semantics/SemanticCompiler.cs",

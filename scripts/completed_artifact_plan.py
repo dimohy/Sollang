@@ -15,15 +15,30 @@ import subprocess
 import shutil
 import time
 
+ROOT = Path(__file__).resolve().parent.parent
+# Only tests set this: the cleanup of their fixture repository runs with the tools of this one.
+FIXTURE_REPOSITORY = 'SOLLANG_ARTIFACT_FIXTURE_REPOSITORY'
 POLICY = Path(__file__).parent / 'contracts/artifact-lifecycle.json'
 GENERATED = re.compile(r'\.(?:ll|bc\d*|obj|o|exe|elf|dll|pdb|lib|a|wasm)$', re.I)
+# Runs of the former output folders on C: and L: were moved here unchanged.
+# Their records keep the paths of that time, also as /mnt/<drive>/... of Linux
+# runs. The former workspace P:\MyWorks\Sollang is this repository. The same rules
+# are in verification-artifact-identity.ps1; contracts/fixtures/former-names.json
+# holds the names that both have to answer alike.
+RETAINED_OUTPUT = 'artifacts/complete/l-drive-sollang'
+FORMER_NAME = re.compile(
+    r'(?<![a-z0-9])(?:(?:p:|{mount}p)(?P<workspace>{sep})myworks'
+    r'|(?:[a-z]:|{mount}[a-z]){sep}users{sep}[^\\/"]+{sep}appdata{sep}local|(?:l:|{mount}l){sep}artifacts)'
+    r'(?P<separator>{sep})sollang(?=[\\/"\']|$)'.format(
+        sep=r'[\\/]+', mount=r'(?<![\w.\\/-])(?<!\b[a-z]:)[\\/]+mnt[\\/]+'), re.I)
+PARENT_FOLDER = re.compile(r'[\\/]\.\.(?=[\\/"\'\s]|$)')
 
 
 def load_policy() -> dict:
     policy = json.loads(POLICY.read_text(encoding='utf-8'))
     if policy['schemaVersion'] != 1 or policy['maximumReusableCompilers'] != 3:
         raise ValueError('ARTIFACT_POLICY_INVALID')
-    if policy.get('externalOutputRoot') != 'LOCALAPPDATA/Sollang' or len(policy.get('reusableCompilers', [])) > 3:
+    if policy.get('compilerOutputRoot') != 'artifacts/active/compilers' or len(policy.get('reusableCompilers', [])) > 3:
         raise ValueError('ARTIFACT_POLICY_INVALID')
     if policy.get('ownedGeneratedDirectoryKinds') != ['private-cache', 'partition-temporary']:
         raise ValueError('ARTIFACT_POLICY_INVALID')
@@ -32,13 +47,20 @@ def load_policy() -> dict:
 
 def initialize_output(repo: Path, output: Path, *, reusable_directories: list[Path] | None = None) -> None:
     load_policy()
-    assert_artifact_path(repo, output)
+    output = assert_cleanup_path(repo, output)
     declared = default_reusable_directories(repo) if reusable_directories is None else reusable_directories
-    if len({str(assert_artifact_path(repo, Path(p))) for p in declared}) > load_policy()['maximumReusableCompilers']:
-        raise ValueError('ARTIFACT_REUSABLE_COMPILER_LIMIT_EXCEEDED')
+    declared = [assert_artifact_path(repo, Path(p)) for p in declared]
+    assert_reusable_limit(declared)
     if shutil.which('pwsh') is None or not (Path(__file__).parent / 'Invoke-CompletedArtifactCleanup.ps1').is_file():
         raise ValueError('ARTIFACT_CLEANUP_EXECUTOR_MISSING')
     ensure_compiler_capacity(repo, output, declared)
+
+
+def assert_reusable_limit(compilers) -> None:
+    """Each folder may keep this many: a seed in another folder takes no place in this one."""
+    folders = collections.Counter(path.parent for path in set(compilers))
+    if max(folders.values(), default=0) > load_policy()['maximumReusableCompilers']:
+        raise ValueError('ARTIFACT_REUSABLE_COMPILER_LIMIT_EXCEEDED')
 
 
 def assert_build_space(output: Path) -> None:
@@ -50,6 +72,14 @@ def assert_build_space(output: Path) -> None:
         raise ValueError('ARTIFACT_BUILD_SPACE_INSUFFICIENT')
 
 
+def capacity_refusal(subject: Path) -> ValueError:
+    return ValueError(
+        f'ARTIFACT_CAPACITY_PROTECTED_OR_UNVERIFIED: {subject}: {load_policy()["compilerOutputRoot"]} holds at most '
+        f'{load_policy()["maximumReusableCompilers"]} reusable compilers. When the tests of an old one have ended, release it with '
+        'Close-CompilerArtifactConsumers -OutputDirectory <old> -ConsumerResult <result.json of its tests> '
+        '-ReplacementBuild <newer> (scripts/ArtifactLifecycle.ps1). An output that runs or has no final result.json stays protected.')
+
+
 def compiler_capacity_inventory(repo: Path, root: Path, output: Path, reusable: list[Path],
                                 *, active: set[str] | None = None) -> list[dict]:
     """Count verified reusable products; retained failures are protected, not reusable."""
@@ -59,22 +89,21 @@ def compiler_capacity_inventory(repo: Path, root: Path, output: Path, reusable: 
     declared = {str(assert_artifact_path(repo, path)).casefold() for path in reusable}
     rows = []
     products = [path for path in sorted(root.iterdir()) if (path / 'compiler.exe').exists()]
-    product_paths = {str(path).casefold() for path in products}
     for path in reusable:
-        if str(path).casefold() not in product_paths and path != output:
+        if path != output and not (path / 'compiler.exe').is_file():
             raise ValueError('ARTIFACT_CAPACITY_DECLARED_PRODUCT_MISSING: ' + str(path))
     for directory in products:
         directory = assert_artifact_path(repo, directory)
         binary = assert_artifact_path(repo, directory / 'compiler.exe')
         record_path = assert_artifact_path(repo, directory / 'result.json')
         if not binary.is_file() or not record_path.is_file():
-            raise ValueError('ARTIFACT_CAPACITY_PROTECTED_OR_UNVERIFIED: ' + str(directory))
+            raise capacity_refusal(directory)
         try:
             record = json.loads(record_path.read_text(encoding='utf-8-sig'))
         except (OSError, ValueError) as error:
-            raise ValueError('ARTIFACT_CAPACITY_PROTECTED_OR_UNVERIFIED: ' + str(directory)) from error
+            raise capacity_refusal(directory) from error
         if not isinstance(record, dict) or active_record(record) or str(directory).casefold() in active:
-            raise ValueError('ARTIFACT_CAPACITY_PROTECTED_OR_UNVERIFIED: ' + str(directory))
+            raise capacity_refusal(directory)
         expected = record.get('compilerSha256')
         if expected is None:
             artifacts = record.get('generatedArtifactHashes', [])
@@ -100,36 +129,45 @@ def compiler_capacity_inventory(repo: Path, root: Path, output: Path, reusable: 
                 raise ValueError('ARTIFACT_CAPACITY_RETAINED_NOT_REUSABLE: ' + str(directory))
             category = 'terminal-retained'
         else:
-            raise ValueError('ARTIFACT_CAPACITY_PROTECTED_OR_UNVERIFIED: ' + str(directory))
+            raise capacity_refusal(directory)
         rows.append({'output': str(directory), 'category': category, 'recordStatus': record['status'],
                      'recordSha256': hashlib.sha256(record_path.read_bytes()).hexdigest(),
                      'compilerSha256': expected.casefold()})
     return rows
 
 
+def reusable_products(repo: Path, root: Path, output: Path, reusable: list[Path]) -> set[Path]:
+    return {Path(row['output']) for row in compiler_capacity_inventory(repo, root, output, reusable)
+            if row['category'] == 'reusable'}
+
+
 def ensure_compiler_capacity(repo: Path, output: Path, reusable: list[Path]) -> None:
-    root = external_artifact_root()
-    if root is None:
+    root = compiler_output_root(repo)
+    if output.parent != root or output not in reusable:
         return
-    if output.parent != root or output not in reusable or not root.is_dir():
+    if not root.is_dir():
+        assert_build_space(root)
         return
-    inventory = compiler_capacity_inventory(repo, root, output, reusable)
-    products = [Path(row['output']) for row in inventory if row['category'] == 'reusable']
-    reserved = {str(p).casefold() for p in reusable}
-    if len({str(p).casefold() for p in products} | reserved) > load_policy()['maximumReusableCompilers']:
+    # A reusable compiler in another folder is protected, but only this folder is counted.
+    reserved = {path for path in reusable if path.parent == root}
+    products = reusable_products(repo, root, output, reusable)
+    surplus = len(products | reserved) - load_policy()['maximumReusableCompilers']
+    if surplus > 0:
         plan = create_plan(repo, root, 0, reusable_directories=reusable, retention_terminal=True)
+        planned = {Path(row['path']) for row in plan['targets']}
+        finished = sorted((path for path in products if path / 'compiler.exe' in planned),
+                          key=lambda path: ((path / 'result.json').stat().st_mtime_ns, str(path)))
+        retired = set(finished[:surplus])
+        if len(retired) == surplus:
+            plan = plan_for_outputs(plan, retired)
         plan_path = Path(repo) / 'artifacts/scratch' / ('artifact-capacity-' + str(time.time_ns()) + '.json')
         plan_path.parent.mkdir(parents=True, exist_ok=True)
         plan_path.write_text(json.dumps(plan, indent=2)+'\n', encoding='utf-8')
-        deleted = {str(Path(row['path'])).casefold() for row in plan['targets']}
-        remaining = {str(p).casefold() for p in products if str(p / 'compiler.exe').casefold() not in deleted}
-        if len(remaining | reserved) > load_policy()['maximumReusableCompilers']:
-            raise ValueError('ARTIFACT_CAPACITY_PROTECTED_OR_UNVERIFIED: ' + str(plan_path))
+        if len(retired) < surplus:
+            raise capacity_refusal(plan_path)
         validate_plan(plan)
         subprocess.run([shutil.which('pwsh'), '-NoProfile', '-File', str(Path(__file__).parent / 'Invoke-CompletedArtifactCleanup.ps1'), '-Plan', str(plan_path), '-Execute'], check=True)
-        actual = {row['output'].casefold() for row in compiler_capacity_inventory(repo, root, output, reusable)
-                  if row['category'] == 'reusable'}
-        if len(actual | reserved) > load_policy()['maximumReusableCompilers']:
+        if len(reusable_products(repo, root, output, reusable) | reserved) > load_policy()['maximumReusableCompilers']:
             raise ValueError('ARTIFACT_CAPACITY_NOT_ESTABLISHED')
     assert_build_space(root)
 
@@ -159,6 +197,14 @@ def prepare_output(repo: Path, output: Path, *, keep_compiler: bool = False,
     return plan_path
 
 
+def plan_for_outputs(plan: dict, outputs: set[Path]) -> dict:
+    """Limit a plan to some of its outputs."""
+    rows = {key: [row for row in plan[key] if Path(row['output']) in outputs]
+            for key in ('completionRecords', 'targets', 'directoryTargets')}
+    return {**plan, **rows, 'files': len(rows['targets']), 'directories': len(rows['directoryTargets']),
+            'logicalBytes': sum(row['bytes'] for row in rows['targets'])}
+
+
 def cleanup_output(repo: Path, output: Path, *, execute: bool = True, **options) -> Path:
     plan_path = prepare_output(repo, output, **options)
     command = [shutil.which('pwsh'), '-NoProfile', '-File', str(Path(__file__).parent / 'Invoke-CompletedArtifactCleanup.ps1'), '-Plan', str(plan_path)]
@@ -168,33 +214,85 @@ def cleanup_output(repo: Path, output: Path, *, execute: bool = True, **options)
     return plan_path
 
 
-def external_artifact_root() -> Path | None:
-    if os.name != 'nt' or not os.environ.get('LOCALAPPDATA'):
+def compiler_output_root(repo: Path) -> Path:
+    """Return the folder in which complete compiler builds are counted and limited."""
+    return Path(os.path.abspath(repo)) / load_policy()['compilerOutputRoot']
+
+
+def former_place(repo: Path, former: re.Match) -> Path:
+    repo = Path(os.path.abspath(repo))
+    return repo if former['workspace'] else repo / RETAINED_OUTPUT
+
+
+def retained_output(repo: Path, name: str | Path) -> Path | None:
+    """Return where a file recorded under a former name is kept now, None for any other name."""
+    name = str(name)
+    former = FORMER_NAME.match(name)
+    if former is None or name[former.end():][:1] not in ('', '\\', '/'):
         return None
-    configured = Path(os.path.abspath(os.environ['LOCALAPPDATA'])) / 'Sollang'
-    if not configured.is_dir():
-        return configured
-    physical = configured.resolve(strict=True)
-    if physical.name.casefold() != configured.name.casefold():
-        return configured
-    return physical
+    parts = [part for part in re.split(r'[\\/]+', name[former.end():]) if part not in ('', '.')]
+    # A parent folder, a second drive or a stream in the rest would lead out of the kept folder.
+    if '..' in parts or any(':' in part for part in parts):
+        raise ValueError('ARTIFACT_HISTORICAL_PATH_INVALID: ' + name)
+    return former_place(repo, former).joinpath(*parts)
 
 
-def allowed_roots(repo: Path) -> list[Path]:
-    load_policy()
-    roots = [Path(os.path.abspath(repo)) / 'artifacts']
-    external = external_artifact_root()
-    if external is not None:
-        roots.append(external)
-    return roots
+def current_names(repo: Path, text: str) -> str:
+    """Replace each former name in a recorded string: one path, or text such as --proof=<path> or <path>:12:5.
+
+    A name that would lead out of its folder stays as it is. Nothing is left at the former places, so
+    whoever opens it fails there, and the rest of the record stays readable.
+    """
+    former = FORMER_NAME.match(text)
+    if former and not re.search(r'[\s"\'<>|*?;,]|:\d', text[former.end():]):
+        try:
+            path = retained_output(repo, text)
+        except ValueError:
+            return text
+        return str(path) if '\\' in text else path.as_posix()
+
+    def moved(former: re.Match) -> str:
+        name = text[former.end():]
+        quote = text[max(former.start() - 1, 0):former.start()]
+        if quote in ('"', "'"):
+            name = name.partition(quote)[0]
+        if PARENT_FOLDER.search(name):
+            return former.group()
+        # Quoted text may write each separator twice.
+        return str(former_place(repo, former)).replace('\\', former['separator'])
+
+    return FORMER_NAME.sub(moved, text)
+
+
+def parse_record(data: bytes | str, repo: Path = ROOT) -> dict | list:
+    """Parse JSON and turn each former name into the place of that file now."""
+    def current(value):
+        if isinstance(value, str):
+            return current_names(repo, value)
+        return [current(item) for item in value] if isinstance(value, list) else value
+
+    def fields(pairs):
+        result = {}
+        renamed = False
+        for name, value in pairs:
+            key = current_names(repo, name)
+            renamed = renamed or key != name
+            if renamed and key in result:
+                raise ValueError('ARTIFACT_RELOCATED_KEY_COLLISION: ' + key)
+            result[key] = current(value)
+        return result
+
+    text = data.decode('utf-8-sig') if isinstance(data, bytes) else data
+    return current(json.loads(text, object_pairs_hook=fields))
+
+
+def read_record(path: Path, repo: Path = ROOT) -> dict | list:
+    return parse_record(Path(path).read_bytes(), repo)
 
 
 def default_reusable_directories(repo: Path) -> list[Path]:
-    policy = load_policy()
-    root = external_artifact_root()
-    if root is None:
-        return []
-    return [root / row['directory'] for row in policy.get('reusableCompilers', [])]
+    root = compiler_output_root(repo)
+    return [root / row['directory'] for row in load_policy().get('reusableCompilers', [])]
 
 
 def reparse(path: Path) -> bool:
@@ -204,13 +302,31 @@ def reparse(path: Path) -> bool:
 def assert_artifact_path(repo: Path, path: Path, *, allow_root: bool = False) -> Path:
     repo = Path(os.path.abspath(repo))
     path = Path(os.path.abspath(path))
-    if not any(root in path.parents or (allow_root and path == root) for root in allowed_roots(repo)):
+    root = repo / 'artifacts'
+    if root not in path.parents and not (allow_root and path == root):
         raise ValueError('ARTIFACT_PATH_OUTSIDE_ROOT')
     for parent in (path, *path.parents):
         if parent.exists() and reparse(parent):
             raise ValueError('ARTIFACT_REPARSE_POINT')
         if parent == repo:
             break
+    return path
+
+
+def touches_retained_output(repo: Path, path: Path) -> bool:
+    """An output in the kept folder, or one that contains it."""
+    path = path.resolve()
+    kept = (Path(os.path.abspath(repo)) / RETAINED_OUTPUT).resolve()
+    return path == kept or kept in path.parents or path in kept.parents
+
+
+def assert_cleanup_path(repo: Path, path: Path, *, allow_root: bool = False) -> Path:
+    """RETAINED_OUTPUT is only read: it takes no new output and no cleanup."""
+    path = assert_artifact_path(repo, path, allow_root=allow_root)
+    kept = (Path(os.path.abspath(repo)) / RETAINED_OUTPUT).resolve()
+    # A cleanup root may contain the folder, because create_plan leaves it out.
+    if touches_retained_output(repo, path) and not (allow_root and path.resolve() in kept.parents):
+        raise ValueError('ARTIFACT_RETAINED_OUTPUT_READ_ONLY: ' + str(path))
     return path
 
 
@@ -451,7 +567,15 @@ def windows_active_directories(root: Path) -> set[str]:
     while cursor in parents and parents[cursor] not in excluded:
         cursor = parents[cursor]
         excluded.add(cursor)
-    pattern = re.compile(re.escape(str(root).replace('/', '\\').rstrip('\\')) + r'\\([^\\\s\"\x27;]+)', re.I)
+    folder = str(root).replace('/', '\\').rstrip('\\')
+    names = [re.escape(folder)]
+    # Linux commands name /mnt/<drive>/..., and commands started in the repository artifacts/...
+    if folder[1:3] == ':\\':
+        names.append(re.escape('\\mnt\\' + folder[0] + folder[2:]))
+    start = (folder.casefold() + '\\').rfind('\\artifacts\\')
+    if start >= 0:
+        names.append(r'(?<![\w\\.-])(?:\.\\)?' + re.escape(folder[start + 1:]))
+    pattern = re.compile('(?:' + '|'.join(names) + r')\\([^\\\s\"\x27;]+)', re.I)
     active = set()
     for process in processes:
         if process['ProcessId'] in excluded:
@@ -476,28 +600,23 @@ def has_nested_output_owner(path: Path, output: Path) -> bool:
     return False
 
 
-def declared_input_paths(output: Path) -> set[str]:
+def declared_input_paths(repo: Path, record: dict, *, read_back: bool = False) -> set[str]:
     """Pinned initial inputs remain fixtures even when their extension is LLVM."""
-    record_path = output / 'result.json'
-    if not record_path.is_file():
-        return set()
-    record = json.loads(record_path.read_text(encoding='utf-8-sig'))
     paths = set()
-    for key in ('inputHashes', 'inputHashesStart'):
+    # Cleanups that are only read back were planned before inputSha256 and relative names counted here.
+    for key in ('inputHashes', 'inputHashesStart') + (() if read_back else ('inputSha256',)):
         hashes = record.get(key)
-        if isinstance(hashes, dict):
-            paths.update(str(Path(path).resolve()).casefold() for path in hashes
-                         if Path(path).is_absolute())
+        for name in hashes if isinstance(hashes, dict) else ():
+            # A former name protects the file too, although the planner does not follow it.
+            path = retained_output(repo, name) or Path(name)
+            if path.is_absolute() or not read_back:
+                paths.add(str((repo / path).resolve()).casefold())
     return paths
 
 
-def msbuild_cache_roots(repo: Path, output: Path) -> set[Path]:
+def msbuild_cache_roots(repo: Path, output: Path, record: dict) -> set[Path]:
     """Attribute obj caches to a completed build of a pinned project input."""
-    record_path = output / 'result.json'
-    if not record_path.is_file():
-        return set()
-    record = json.loads(record_path.read_text(encoding='utf-8-sig'))
-    if not isinstance(record, dict) or not completed(record) or record.get('processesStopped') is not True:
+    if not completed(record) or record.get('processesStopped') is not True:
         return set()
     processes = record.get('processes', [])
     if not isinstance(processes, list):
@@ -542,13 +661,10 @@ def is_msbuild_cache(path: Path, roots: set[Path]) -> bool:
     return path.suffix.casefold() == '.cache' and any(path.resolve().is_relative_to(root) for root in roots)
 
 
-def linux_example_outputs(output: Path) -> set[Path]:
+def linux_example_outputs(output: Path, record: dict) -> set[Path]:
     """Only ExampleTests owns the .linux executables it explicitly compiled."""
     folder = output / 'compiler-artifacts/linux-x64'
-    if not folder.is_dir() or not (output / 'result.json').is_file():
-        return set()
-    record = json.loads((output / 'result.json').read_text(encoding='utf-8-sig'))
-    if (record.get('target') != 'linux-x64' or record.get('outputDirectory') != str(output)
+    if (not folder.is_dir() or record.get('target') != 'linux-x64' or record.get('outputDirectory') != str(output)
             or record.get('status') != 'passed' or not isinstance(record.get('processes'), list)
             or not isinstance(record.get('cases'), list)):
         return set()
@@ -581,11 +697,11 @@ def generated_file(path: Path, linux_outputs: set[Path]) -> bool:
         path.suffix.casefold() == '.def' and path.parent.name.endswith('.slg-tmp'))
 
 
-def generated_targets(repo: Path, directory: Path, preserve_compiler: bool) -> list[dict]:
+def generated_targets(repo: Path, directory: Path, record: dict, preserve_compiler: bool) -> list[dict]:
     targets = []
-    inputs = declared_input_paths(directory)
-    linux_outputs = linux_example_outputs(directory)
-    msbuild_roots = msbuild_cache_roots(repo, directory)
+    inputs = declared_input_paths(repo, record)
+    linux_outputs = linux_example_outputs(directory, record)
+    msbuild_roots = msbuild_cache_roots(repo, directory, record)
     stack = [directory]
     while stack:
         parent = stack.pop()
@@ -2146,7 +2262,8 @@ def verified_consumer_closure(repo: Path, output: Path, *, allow_missing_product
 def sealed_verification_tool(repo: Path, path: Path, expected: str) -> Path | None:
     """Resolve the pinned version of a prior verification or cleanup tool."""
     tools = {'scripts/completed_artifact_plan.py', 'scripts/verification_stdlib_source_preflight.py',
-             'scripts/verify-c385-preir-call-numeric.py', 'scripts/verification_source_proof.py'}
+             'scripts/verify-c385-preir-call-numeric.py', 'scripts/verification_source_proof.py',
+             'scripts/contracts/artifact-lifecycle.json'}
     if path.resolve() not in {repo / name for name in tools}:
         return None
     from source_phase_context import authority
@@ -2156,7 +2273,7 @@ def sealed_verification_tool(repo: Path, path: Path, expected: str) -> Path | No
         return None
 
 
-def current_input_failure(repo: Path, record: dict, *, archived_inputs=None) -> str | None:
+def current_input_failure(repo: Path, record: dict, *, archived_inputs=None, read_back=False) -> str | None:
     """A historical stable flag does not prove that its inputs still match."""
     snapshots = [record[key] for key in ('inputHashes', 'inputSha256', 'inputHashesStart') if key in record]
     if not snapshots or any(not isinstance(pins, dict) or not pins for pins in snapshots):
@@ -2178,7 +2295,7 @@ def current_input_failure(repo: Path, record: dict, *, archived_inputs=None) -> 
                     return 'ARTIFACT_CURRENT_INPUT_CHANGED'
                 if hashlib.sha256(path.read_bytes()).hexdigest().casefold() == expected.casefold():
                     continue
-                if archived is None and sealed_verification_tool(repo, path, expected) is not None:
+                if read_back and archived is None and sealed_verification_tool(repo, path, expected) is not None:
                     continue
                 return 'ARTIFACT_CURRENT_INPUT_CHANGED'
             except OSError:
@@ -2189,7 +2306,7 @@ def current_input_failure(repo: Path, record: dict, *, archived_inputs=None) -> 
 def create_plan(repo: Path, root: Path, minimum_age_hours: float = 1, active: set[str] | None = None, preserve_all_compilers: bool = False, selected_outputs: set[str] | None = None,
                 reusable_directories: list[Path] | None = None, retention_terminal: bool = False, temporary_only: bool = False, linked_evidence_paths: list[Path] | None = None) -> dict:
     policy = load_policy()
-    root = assert_artifact_path(repo, root, allow_root=True)
+    root = assert_cleanup_path(repo, root, allow_root=True)
     active = windows_active_directories(root) if active is None else active
     eligible = []
     inventory = []
@@ -2198,6 +2315,9 @@ def create_plan(repo: Path, root: Path, minimum_age_hours: float = 1, active: se
         if selected_outputs is not None and str(directory) not in selected_outputs:
             continue
         if not directory.is_dir():
+            continue
+        if touches_retained_output(repo, directory):
+            excluded['retained-output'] += 1
             continue
         if unverified_consumer_protected(directory):
             excluded['unverified-consumer'] += 1
@@ -2253,18 +2373,17 @@ def create_plan(repo: Path, root: Path, minimum_age_hours: float = 1, active: se
         eligible.append((directory, record_path, record))
         inventory.append({'output': str(directory), 'category': 'consumer-retired' if record.get('_consumerClosureEvidence') else ('terminal-retention' if terminal_retention else 'verified-complete'), 'recordStatus': record.get('status')})
     declared = default_reusable_directories(repo) if reusable_directories is None else reusable_directories
-    protected = {str(assert_artifact_path(repo, Path(path))) for path in declared}
-    if any(str(directory) in protected and record.get('status') in policy['terminalRetentionStatuses']
+    protected = {assert_artifact_path(repo, Path(path)) for path in declared}
+    if any(directory in protected and record.get('status') in policy['terminalRetentionStatuses']
            for directory, _, record in eligible):
         raise ValueError('ARTIFACT_CAPACITY_RETAINED_NOT_REUSABLE')
     for directory, _, record in eligible:
         if record.get('_consumerClosureEvidence'):
             closure = json.loads((directory / 'consumer-closure.json').read_text(encoding='utf-8-sig'))
-            protected.add(str(Path(closure['replacementBuild']['compilerPath']).parent))
+            protected.add(Path(closure['replacementBuild']['compilerPath']).parent)
     if preserve_all_compilers:
-        protected.update(str(row[0]) for row in eligible if completed(row[2]) and (row[0] / 'compiler.exe').is_file())
-    if len(protected) > policy['maximumReusableCompilers']:
-        raise ValueError('ARTIFACT_REUSABLE_COMPILER_LIMIT_EXCEEDED')
+        protected.update(row[0] for row in eligible if completed(row[2]) and (row[0] / 'compiler.exe').is_file())
+    assert_reusable_limit(protected)
     targets = []
     directory_targets = []
     records = []
@@ -2275,7 +2394,7 @@ def create_plan(repo: Path, root: Path, minimum_age_hours: float = 1, active: se
             # verified consumer closure authorizes product retirement.
             retained = record.get('status') in policy['terminalRetentionStatuses'] or bool(record.get('_linkedRetentionEvidence')
                                                    and not completed(record))
-            generated = [] if retained else generated_targets(repo, directory, str(directory) in protected)
+            generated = [] if retained else generated_targets(repo, directory, record, directory in protected)
             if temporary_only or record.get('pendingConsumerProtection') and not record.get('_consumerClosureEvidence'):
                 generated = [r for r in generated if any(part.endswith('.slg-tmp') for part in Path(r['path']).parts)]
         except ValueError:
@@ -2287,12 +2406,12 @@ def create_plan(repo: Path, root: Path, minimum_age_hours: float = 1, active: se
             continue
         targets.extend(generated)
         if not retained:
-            directory_targets.extend(owned_directory_targets(repo, directory, generated, str(directory) in protected, temporary_only or bool(record.get('pendingConsumerProtection') and not record.get('_consumerClosureEvidence'))))
+            directory_targets.extend(owned_directory_targets(repo, directory, generated, directory in protected, temporary_only or bool(record.get('pendingConsumerProtection') and not record.get('_consumerClosureEvidence'))))
         records.append({'path': str(record_path), 'sha256': hashlib.sha256(record_path.read_bytes()).hexdigest(), 'output': str(directory),
                         'disposition': 'consumer-retired' if record.get('_consumerClosureEvidence') else ('linked-retention' if record.get('_linkedRetentionEvidence') else ('verified-complete' if completed(record) else 'terminal-retention')), 'consumerClosure': record.get('_consumerClosureEvidence'), 'linkedEvidence': record.get('_linkedRetentionEvidence'), 'recordStatus': record.get('status'), 'pendingConsumerProtection': bool(record.get('pendingConsumerProtection'))})
     return {'schemaVersion': 1, 'status': 'prepared', 'repoRoot': str(repo), 'root': str(root),
             'createdAt': dt.datetime.now().astimezone().isoformat(), 'completionRecords': records,
-            'protectedCompilerDirectories': sorted(protected), 'excluded': dict(excluded), 'outputInventory': inventory,
+            'protectedCompilerDirectories': sorted(map(str, protected)), 'excluded': dict(excluded), 'outputInventory': inventory,
             'maximumReusableCompilers': policy['maximumReusableCompilers'], 'policySha256': hashlib.sha256(POLICY.read_bytes()).hexdigest(),
             'directories': len(directory_targets), 'directoryTargets': directory_targets, 'files': len(targets), 'logicalBytes': sum(row['bytes'] for row in targets), 'targets': targets}
 
@@ -2300,21 +2419,25 @@ def create_plan(repo: Path, root: Path, minimum_age_hours: float = 1, active: se
 def validate_plan(plan: dict, *, archived_inputs=None, completed_execution=None) -> None:
     if plan.get('schemaVersion') != 1 or plan.get('status') != 'prepared':
         raise ValueError('ARTIFACT_PLAN_INVALID')
-    if plan.get('policySha256') != hashlib.sha256(POLICY.read_bytes()).hexdigest():
+    repo = Path(plan['repoRoot'])
+    earlier_policy = plan.get('policySha256') != hashlib.sha256(POLICY.read_bytes()).hexdigest()
+    if earlier_policy and (completed_execution is None or sealed_verification_tool(
+            repo, repo / 'scripts/contracts/artifact-lifecycle.json', str(plan.get('policySha256'))) is None):
         raise ValueError('ARTIFACT_POLICY_CHANGED')
-    if archived_inputs is not None:
-        # Archived inputs can only be used to read back a completed cleanup.
+    if completed_execution is not None or archived_inputs is not None:
+        # An earlier policy and archived inputs can only be used to read back a completed cleanup.
         # They never make a plan with remaining targets eligible for execution.
         require_closed_cleanup(plan, completed_execution)
-    repo = Path(plan['repoRoot'])
-    root = assert_artifact_path(repo, Path(plan['root']), allow_root=True)
-    protected = {str(assert_artifact_path(repo, Path(p))) for p in plan['protectedCompilerDirectories']}
-    if len(protected) > load_policy()['maximumReusableCompilers']:
-        raise ValueError('ARTIFACT_REUSABLE_COMPILER_LIMIT_EXCEEDED')
+    # A cleanup of the kept folder itself can also only be read back.
+    owned_path = assert_cleanup_path if completed_execution is None else assert_artifact_path
+    root = owned_path(repo, Path(plan['root']), allow_root=True)
+    protected = {assert_artifact_path(repo, Path(p)) for p in plan['protectedCompilerDirectories']}
+    assert_reusable_limit(protected)
     outputs = {}
+    parsed = {}
     active = windows_active_directories(root)
     for receipt in plan['completionRecords']:
-        output = assert_artifact_path(repo, Path(receipt['output']))
+        output = owned_path(repo, Path(receipt['output']))
         if unverified_consumer_protected(output):
             raise ValueError('ARTIFACT_UNVERIFIED_CONSUMER_PROTECTED')
         path = assert_artifact_path(repo, Path(receipt['path']))
@@ -2322,14 +2445,16 @@ def validate_plan(plan: dict, *, archived_inputs=None, completed_execution=None)
             raise ValueError('ARTIFACT_OUTPUT_OWNERSHIP_OR_ACTIVE')
         if hashlib.sha256(path.read_bytes()).hexdigest() != receipt['sha256']:
             raise ValueError('ARTIFACT_COMPLETION_RECORD_CHANGED')
-        record = json.loads(path.read_text(encoding='utf-8-sig'))
+        # Only the read-back of a completed cleanup follows former names; the planner does not.
+        record = read_record(path, repo) if completed_execution is not None else json.loads(path.read_text(encoding='utf-8-sig'))
         if receipt['disposition'] == 'consumer-retired':
             if not record.get('pendingConsumerProtection') or verified_consumer_closure(repo, output, allow_missing_product=True) != receipt.get('consumerClosure'):
                 raise ValueError('ARTIFACT_CONSUMER_CLOSURE_INVALID')
         elif receipt['disposition'] == 'verified-complete':
             if not completed(record):
                 raise ValueError('ARTIFACT_NOT_COMPLETED')
-            input_failure = current_input_failure(repo, record, archived_inputs=archived_inputs)
+            input_failure = current_input_failure(repo, record, archived_inputs=archived_inputs,
+                                                  read_back=completed_execution is not None)
             if input_failure:
                 raise ValueError(input_failure)
         elif receipt['disposition'] == 'linked-retention':
@@ -2343,11 +2468,13 @@ def validate_plan(plan: dict, *, archived_inputs=None, completed_execution=None)
         else:
             raise ValueError('ARTIFACT_DISPOSITION_INVALID')
         outputs[str(output)] = output
+        parsed[str(output)] = record
     if plan['files'] != len(plan['targets']) or plan['logicalBytes'] != sum(x['bytes'] for x in plan['targets']):
         raise ValueError('ARTIFACT_PLAN_COUNTS_INVALID')
-    input_fixtures = {name: declared_input_paths(output) for name, output in outputs.items()}
-    linux_outputs = {name: linux_example_outputs(output) for name, output in outputs.items()}
-    msbuild_roots = {name: msbuild_cache_roots(repo, output) for name, output in outputs.items()}
+    input_fixtures = {name: declared_input_paths(repo, record, read_back=completed_execution is not None)
+                      for name, record in parsed.items()}
+    linux_outputs = {name: linux_example_outputs(output, parsed[name]) for name, output in outputs.items()}
+    msbuild_roots = {name: msbuild_cache_roots(repo, output, parsed[name]) for name, output in outputs.items()}
     for target in plan['targets']:
         path = assert_artifact_path(repo, Path(target['path']))
         output = outputs.get(target['output'])
@@ -2359,13 +2486,13 @@ def validate_plan(plan: dict, *, archived_inputs=None, completed_execution=None)
             raise ValueError('ARTIFACT_TARGET_NESTED_OUTPUT_OWNER')
         if any(row['output'] == str(output) and row['disposition'] in ('terminal-retention', 'linked-retention') for row in plan['completionRecords']):
             raise ValueError('ARTIFACT_TERMINAL_OUTPUT_PROTECTED')
-        if json.loads((output / 'result.json').read_text(encoding='utf-8-sig')).get('pendingConsumerProtection') and not any(part.endswith('.slg-tmp') for part in path.parts) and not any(row['output'] == str(output) and row['disposition'] == 'consumer-retired' for row in plan['completionRecords']):
+        if parsed[str(output)].get('pendingConsumerProtection') and not any(part.endswith('.slg-tmp') for part in path.parts) and not any(row['output'] == str(output) and row['disposition'] == 'consumer-retired' for row in plan['completionRecords']):
             raise ValueError('ARTIFACT_PENDING_CONSUMER_PROTECTED')
         in_cache = '.sollang-cache' in path.parts or is_msbuild_cache(path, msbuild_roots[str(output)])
         if path.suffix.lower() in load_policy()['preservedExtensions'] or (
                 not in_cache and not generated_file(path, linux_outputs[str(output)])):
             raise ValueError('ARTIFACT_TARGET_NOT_GENERATED')
-        if str(output) in protected and (path == output / 'compiler.exe' or in_cache):
+        if output in protected and (path == output / 'compiler.exe' or in_cache):
             raise ValueError('ARTIFACT_TARGET_REUSABLE_PROTECTED')
         if not path.exists():
             continue  # Idempotent resume retains the original hashes in the immutable plan.
@@ -2394,10 +2521,9 @@ def validate_plan(plan: dict, *, archived_inputs=None, completed_execution=None)
         in_temporary = any(part.endswith('.slg-tmp') for part in relative.parts)
         if not (in_cache or in_temporary) or target.get('kind') not in load_policy()['ownedGeneratedDirectoryKinds'] or target.get('kind') != ('private-cache' if in_cache else 'partition-temporary'):
             raise ValueError('ARTIFACT_DIRECTORY_NOT_PRIVATE_GENERATED')
-        if str(output) in protected and in_cache:
+        if output in protected and in_cache:
             raise ValueError('ARTIFACT_DIRECTORY_REUSABLE_PROTECTED')
-        record = json.loads((output / 'result.json').read_text(encoding='utf-8-sig'))
-        if record.get('pendingConsumerProtection') and not in_temporary and not any(row['output'] == str(output) and row['disposition'] == 'consumer-retired' for row in plan['completionRecords']):
+        if parsed[str(output)].get('pendingConsumerProtection') and not in_temporary and not any(row['output'] == str(output) and row['disposition'] == 'consumer-retired' for row in plan['completionRecords']):
             raise ValueError('ARTIFACT_PENDING_CONSUMER_PROTECTED')
         if not path.exists():
             continue
@@ -2421,7 +2547,7 @@ def require_closed_cleanup(plan: dict, execution: dict | None) -> None:
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument('--repo', type=Path, default=Path(__file__).resolve().parents[1])
+    parser.add_argument('--repo', type=Path)
     parser.add_argument('--root', type=Path)
     parser.add_argument('--output-directory', type=Path)
     parser.add_argument('--plan', type=Path)
@@ -2440,7 +2566,8 @@ def main() -> int:
     parser.add_argument('--legacy-terminal-consumers', action='store_true')
     parser.add_argument('--validate-consumer-closure', type=Path)
     args = parser.parse_args()
-    repo = Path(os.path.abspath(args.repo))
+    fixture = os.environ.get(FIXTURE_REPOSITORY) if args.validate_plan else None
+    repo = Path(os.path.abspath(args.repo or fixture or ROOT))
     if args.legacy_terminal_consumers and not args.close_consumers:
         parser.error('--legacy-terminal-consumers requires --close-consumers')
     if args.validate_consumer_closure:
@@ -2453,7 +2580,11 @@ def main() -> int:
                                       legacy_terminal=args.legacy_terminal_consumers))
         return 0
     if args.validate_plan:
-        validate_plan(json.loads(args.validate_plan.read_text(encoding='utf-8-sig')))
+        plan = json.loads(args.validate_plan.read_text(encoding='utf-8-sig'))
+        # A plan does not choose the repository that it cleans.
+        if os.path.normcase(os.path.abspath(plan['repoRoot'])) != os.path.normcase(repo):
+            raise ValueError('ARTIFACT_PLAN_OF_OTHER_REPOSITORY: ' + plan['repoRoot'])
+        validate_plan(plan)
         print('ARTIFACT_PLAN_VALIDATED')
         return 0
     if args.validate_output:
@@ -2469,12 +2600,7 @@ def main() -> int:
                 args.reusable_directory.append(output)
         plan = create_plan(repo, output.parent, 0, preserve_all_compilers=args.preserve_all_compilers, selected_outputs={str(output)},
                            reusable_directories=args.reusable_directory, retention_terminal=args.retention_terminal, linked_evidence_paths=args.linked_evidence)
-        plan['completionRecords'] = [r for r in plan['completionRecords'] if Path(r['output']) == output]
-        plan['targets'] = [r for r in plan['targets'] if output in Path(r['path']).parents]
-        plan['directoryTargets'] = [r for r in plan['directoryTargets'] if output in Path(r['path']).parents]
-        plan['directories'] = len(plan['directoryTargets'])
-        plan['files'] = len(plan['targets'])
-        plan['logicalBytes'] = sum(r['bytes'] for r in plan['targets'])
+        plan = plan_for_outputs(plan, {output})
     else:
         plan = create_plan(repo, args.root or repo / 'artifacts/scratch', args.minimum_age_hours,
                            preserve_all_compilers=args.preserve_all_compilers, reusable_directories=args.reusable_directory,

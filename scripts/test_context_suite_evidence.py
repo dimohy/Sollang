@@ -2,12 +2,12 @@
 import copy
 import importlib.util
 import json
-import os
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from completed_artifact_plan import RETAINED_OUTPUT
 from context_suite_evidence import FIXTURES, SUITE, sha, validate_focused_suite
 
 _refresh_spec = importlib.util.spec_from_file_location(
@@ -85,35 +85,37 @@ class ContextSuiteEvidence(unittest.TestCase):
         self.paths['build'] = directory / 'result.json'
         self.records['paired']['processes'][0]['command'][0] = str(self.compiler)
 
-    @unittest.skipUnless(os.name == 'nt', 'External lifecycle root is Windows-specific')
-    def test_lifecycle_external_build(self):
-        local = self.root / 'local-appdata'
-        self.move_build(local / 'Sollang' / 'candidate' / 'compiler-build01')
-        with patch.dict(os.environ, {'LOCALAPPDATA': str(local)}):
-            self.assertEqual(self.verify()['fixtures'], list(FIXTURES))
+    def test_retained_build_is_found_by_its_former_name(self):
+        self.move_build(self.root / RETAINED_OUTPUT / 'candidate/compiler-build01')
+        references = self.references()
+        kept = json.dumps(str(self.root / RETAINED_OUTPUT))[1:-1]
+        former = json.dumps(r'C:\Users\someone\AppData\Local\Sollang')[1:-1]
+        paired = self.paths['paired'].read_text()
+        self.assertEqual(paired.count(kept), 3)
+        self.paths['paired'].write_text(paired.replace(kept, former))
+        references['paired']['sha256'] = sha(self.paths['paired'])
+        self.assertEqual(self.verify(references)['fixtures'], list(FIXTURES))
 
     def test_build_outside_lifecycle_roots(self):
         self.move_build(self.root / 'unowned-build')
         with self.assertRaisesRegex(ValueError, 'RECORD_PATH'):
             self.verify()
 
-    @unittest.skipUnless(os.name == 'nt', 'External lifecycle root is Windows-specific')
-    def test_refresh_external_build_reference(self):
-        local = self.root / 'local-appdata'
-        self.move_build(local / 'Sollang' / 'candidate' / 'compiler-build01')
+    def test_refresh_build_reference(self):
+        self.move_build(self.root / 'artifacts/active/compilers/candidate')
         self.paths['build'].write_text(json.dumps(self.records['build']))
-        with patch.object(refresh, 'ROOT', self.root), patch.dict(
-                os.environ, {'LOCALAPPDATA': str(local)}):
+        with patch.object(refresh, 'ROOT', self.root):
             reference = refresh.focused_record_reference('build', str(self.paths['build']))
-            self.assertEqual(reference['sha256'], sha(self.paths['build']))
-            with self.assertRaisesRegex(ValueError, 'external repository input'):
-                refresh.focused_record_reference('managed', str(self.paths['build']))
+        self.assertEqual(reference['sha256'], sha(self.paths['build']))
 
     def test_refresh_rejects_unowned_build_reference(self):
         self.move_build(self.root / 'unowned-build')
         self.paths['build'].write_text(json.dumps(self.records['build']))
-        with patch.object(refresh, 'ROOT', self.root), self.assertRaises(ValueError):
-            refresh.focused_record_reference('build', str(self.paths['build']))
+        with patch.object(refresh, 'ROOT', self.root):
+            with self.assertRaisesRegex(ValueError, 'OUTSIDE_ROOT'):
+                refresh.focused_record_reference('build', str(self.paths['build']))
+            with self.assertRaisesRegex(ValueError, 'external repository input'):
+                refresh.focused_record_reference('managed', str(self.paths['build']))
 
     def test_managed_record_outside_repository_artifacts(self):
         self.paths['managed'] = self.root / 'managed.json'

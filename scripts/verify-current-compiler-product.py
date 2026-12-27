@@ -4,6 +4,7 @@ import hashlib
 import json
 from pathlib import Path
 
+from completed_artifact_plan import read_record
 from verification_source_proof import current_build_inputs
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -12,7 +13,7 @@ ROOT = Path(__file__).resolve().parents[1]
 def validate(root, directory):
     directory = directory.resolve()
     result = directory / 'result.json'
-    record = json.loads(result.read_text(encoding='utf-8-sig'))
+    record = read_record(result, root)
     inputs = current_build_inputs(root, record)
     if any(record.get('steps', {}).get(key) != 0
            for key in ('semanticPreflight', 'build', 'llvmAs', 'v004')):

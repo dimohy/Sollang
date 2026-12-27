@@ -14,7 +14,7 @@ from verification_observations import InputSnapshot, require
 from verification_source_proof import current_build_inputs
 
 
-def _closed_build(root, build, binary, before):
+def _closed_build(root, build, recorded, binary, before):
     pins = build.get('inputHashes')
     require(build.get('status') == 'passed' and build.get('inputsStable') is True
             and build.get('processesStopped') is True and type(build.get('exit')) is int and build['exit'] == 0
@@ -24,7 +24,8 @@ def _closed_build(root, build, binary, before):
             and isinstance(pins, dict) and pins == build.get('inputHashesStart') == build.get('inputHashesEnd')
             and pins.get(str(root / authority.COMPILER_PREFLIGHT)) == before['sha256'],
             'COMPILER_PREFLIGHT_BUILD')
-    data = dict(inputs=pins, optimization=build['optimization'], jobs=build['jobs'], target='windows-x64')
+    # The fingerprint covers the names as they were recorded, not the places the files have now.
+    data = dict(inputs=recorded['inputHashes'], optimization=build['optimization'], jobs=build['jobs'], target='windows-x64')
     fingerprint = hashlib.sha256(json.dumps(data, sort_keys=True, separators=(',', ':')).encode()).hexdigest().upper()
     require(build.get('inputFingerprintKind') == 'sha256-canonical-input-json-v1'
             and build.get('inputFingerprint') == build.get('finalInputFingerprint') == fingerprint,
@@ -66,7 +67,8 @@ class CompilerPreflight:
                 and b'[selfhost compiler static assertions] PASS ' in reader.local(run['log']['path']).read_bytes(),
                 'COMPILER_PREFLIGHT_RECHECK')
         self.build = reader.linked(build_ref)
-        _closed_build(reader.root, self.build, binary, origin['before'])
+        recorded = json.loads(reader.local(build_ref['path']).read_bytes())
+        _closed_build(reader.root, self.build, recorded, binary, origin['before'])
         self.current = reader.local(name)
         self.previous = guard['previous']['sha256']
         self.live = reader.hashes

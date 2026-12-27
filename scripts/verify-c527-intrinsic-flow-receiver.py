@@ -14,7 +14,7 @@ ROOT = Path(__file__).resolve().parents[1]
 COMPARISON = ROOT / "artifacts/scratch/c527-intrinsic-flow-receiver-source-comparison-20260929-01.json"
 POSITIVE = ROOT / "scripts/probes/interpolation/c527-intrinsic-flow-result-receiver-positive.slg"
 ARITY = ROOT / "scripts/probes/interpolation/c527-intrinsic-flow-result-receiver-arity.slg"
-MANAGED_OUTPUT = Path(r"C:\Users\dimohy\AppData\Local\Sollang\c527-intrinsic-flow-receiver-managed-first-20260929-01")
+MANAGED_OUTPUT = ROOT / "artifacts/complete/l-drive-sollang/c527-intrinsic-flow-receiver-managed-first-20260929-01"
 EXPECTED_ARITY = "sollang: semantic error at 1:46: [module '<main>'] len does not accept arguments\n"
 
 

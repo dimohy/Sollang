@@ -11,7 +11,7 @@ from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[1]
-MANAGED_OUTPUT = Path(r"C:\Users\dimohy\AppData\Local\Sollang\c527-propagated-member-status-managed-first-20260929-01")
+MANAGED_OUTPUT = ROOT / "artifacts/complete/l-drive-sollang/c527-propagated-member-status-managed-first-20260929-01"
 CASES = {
     "outside-result": (ROOT / "scripts/probes/interpolation/c527-propagated-member-outside-result.slg",
                        "sollang: semantic error at 1:13: [module '<main>'] '?' can only be used inside a function returning Result<T, E>\n"),

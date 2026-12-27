@@ -355,56 +355,23 @@ function Publish-NativeExactFixtureReceipt {
 
 # Optional phase evidence consumes reviewed authority. It never manufactures a
 # source comparison, compiler build, or successful execution from a mode name.
-function Get-NativeExactPhasePathRoot {
+function Test-NativeExactPhaseRepositoryPath {
     param([string]$RepositoryRoot, [string]$FullPath)
     $root = [IO.Path]::TrimEndingDirectorySeparator([IO.Path]::GetFullPath($RepositoryRoot))
-    if ($FullPath.StartsWith($root + [IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase)) { return $root }
-    $policy = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'contracts/artifact-lifecycle.json') -Raw | ConvertFrom-Json
-    if ($policy.externalOutputRoot -cne 'LOCALAPPDATA/Sollang') { throw 'PHASE_EXECUTION_ARTIFACT_POLICY_INVALID' }
-    if ($IsWindows -and -not [string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) {
-        $external = [IO.Path]::TrimEndingDirectorySeparator([IO.Path]::GetFullPath((Join-Path $env:LOCALAPPDATA 'Sollang')))
-        if ($FullPath.StartsWith($external + [IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase)) { return $external }
-        $externalItem = Get-Item -LiteralPath $external -Force -ErrorAction SilentlyContinue
-        if ($null -ne $externalItem -and ($externalItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -and
-            (Test-NativeExactPhaseArtifactRootLink $externalItem)) {
-            $target = $externalItem.ResolveLinkTarget($true)
-            $physicalRoot = [IO.Path]::TrimEndingDirectorySeparator($target.FullName)
-            if ($target.Name.Equals($externalItem.Name, [StringComparison]::OrdinalIgnoreCase) -and
-                $FullPath.StartsWith($physicalRoot + [IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase)) {
-                return $physicalRoot
-            }
-        }
-    }
-    return ''
-}
-
-function Test-NativeExactPhaseArtifactRootLink {
-    param([IO.FileSystemInfo]$Item)
-    if (-not $IsWindows -or $Item -isnot [IO.DirectoryInfo] -or [string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) { return $false }
-    $external = [IO.Path]::TrimEndingDirectorySeparator([IO.Path]::GetFullPath((Join-Path $env:LOCALAPPDATA 'Sollang')))
-    if (-not $Item.FullName.Equals($external, [StringComparison]::OrdinalIgnoreCase)) { return $false }
-    $policy = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'contracts/artifact-lifecycle.json') -Raw | ConvertFrom-Json
-    if ($policy.externalOutputRoot -cne 'LOCALAPPDATA/Sollang') { throw 'PHASE_EXECUTION_ARTIFACT_POLICY_INVALID' }
-    $target = $Item.ResolveLinkTarget($true)
-    if ($null -eq $target -or $target -isnot [IO.DirectoryInfo] -or -not $target.Exists) { throw 'PHASE_EXECUTION_ARTIFACT_ROOT_TARGET_INVALID' }
-    # The artifact policy owns this exact root, including its configured link.
-    # Every descendant and every other ancestor still rejects reparse points.
-    return $true
+    return $FullPath.StartsWith($root + [IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase)
 }
 
 function Get-NativeExactPhaseFile {
     param([string]$RepositoryRoot, [string]$Path)
     $root = [IO.Path]::GetFullPath($RepositoryRoot)
     $full = [IO.Path]::GetFullPath($Path, $root)
-    $allowedRoot = Get-NativeExactPhasePathRoot $root $full
-    if ([string]::IsNullOrWhiteSpace($allowedRoot) -or
+    if (-not (Test-NativeExactPhaseRepositoryPath $root $full) -or
         -not (Test-Path -LiteralPath $full -PathType Leaf)) {
         throw "PHASE_EXECUTION_FILE_BOUNDARY: $Path"
     }
     $ancestor = Get-Item -LiteralPath $full
     while ($null -ne $ancestor) {
-        if (($ancestor.Attributes -band [IO.FileAttributes]::ReparsePoint) -and
-            -not (Test-NativeExactPhaseArtifactRootLink $ancestor)) { throw "PHASE_EXECUTION_REPARSE_POINT: $Path" }
+        if ($ancestor.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "PHASE_EXECUTION_REPARSE_POINT: $Path" }
         $ancestor = if ($ancestor -is [IO.DirectoryInfo]) { $ancestor.Parent } else { $ancestor.Directory }
     }
     return $full
@@ -413,10 +380,7 @@ function Get-NativeExactPhaseFile {
 function Get-NativeExactPhaseReference {
     param([string]$RepositoryRoot, [string]$Path)
     $full = Get-NativeExactPhaseFile $RepositoryRoot $Path
-    $referencePath = if ($full.StartsWith([IO.Path]::TrimEndingDirectorySeparator([IO.Path]::GetFullPath($RepositoryRoot)) + [IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase)) {
-        [IO.Path]::GetRelativePath($RepositoryRoot, $full)
-    } else { $full }
-    return [ordered]@{ path = $referencePath.Replace('\', '/');
+    return [ordered]@{ path = [IO.Path]::GetRelativePath($RepositoryRoot, $full).Replace('\', '/');
         sha256 = (Get-FileHash -LiteralPath $full -Algorithm SHA256).Hash.ToLowerInvariant() }
 }
 
@@ -424,15 +388,14 @@ function Assert-NativeExactPhaseOutputPath {
     param([string]$RepositoryRoot, [string]$Path)
     $root = [IO.Path]::TrimEndingDirectorySeparator([IO.Path]::GetFullPath($RepositoryRoot))
     $full = [IO.Path]::GetFullPath($Path, $root)
-    if ([string]::IsNullOrWhiteSpace((Get-NativeExactPhasePathRoot $root $full))) {
+    if (-not (Test-NativeExactPhaseRepositoryPath $root $full)) {
         throw 'PHASE_EXECUTION_OUTPUT_BOUNDARY'
     }
     $ancestor = $full
     while ($ancestor) {
         if (Test-Path -LiteralPath $ancestor) {
             $item = Get-Item -LiteralPath $ancestor -Force
-            if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -and
-                -not (Test-NativeExactPhaseArtifactRootLink $item)) {
+            if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
                 throw 'PHASE_EXECUTION_OUTPUT_REPARSE_POINT'
             }
         }

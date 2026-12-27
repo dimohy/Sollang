@@ -1,4 +1,5 @@
 """Behavioral contract for cleanup; uses only fresh isolated fixture repositories."""
+import contextlib
 import copy
 import hashlib
 import json
@@ -21,6 +22,9 @@ class ArtifactLifecycleTests(unittest.TestCase):
         self.repo = Path(self.temp.name)
         self.root = self.repo / 'artifacts/scratch'
         self.root.mkdir(parents=True)
+        fixture = patch.dict(os.environ, {policy.FIXTURE_REPOSITORY: str(self.repo)})
+        fixture.start()
+        self.addCleanup(fixture.stop)
 
     def tearDown(self):
         self.temp.cleanup()
@@ -261,6 +265,33 @@ class ArtifactLifecycleTests(unittest.TestCase):
             child.kill()
             child.wait(timeout=10)
 
+    @unittest.skipUnless(os.name == 'nt', 'Windows process command lines')
+    def test_active_command_may_name_an_output_from_the_repository_or_from_linux(self):
+        names = ['artifacts/scratch/a/compiler.exe', '.\\artifacts\\scratch\\b\\compiler.exe',
+                 '/mnt/' + str(self.root)[0].lower() + str(self.root).replace('\\', '/')[2:] + '/c/compiler.exe',
+                 'other/artifacts/scratch/d/compiler.exe']
+        run = SimpleNamespace(stdout=json.dumps([
+            {'ProcessId': 10_000_001 + i, 'ParentProcessId': 0, 'CommandLine': 'run ' + name} for i, name in enumerate(names)]))
+        with patch.object(policy.subprocess, 'run', return_value=run):
+            active = policy.windows_active_directories(self.root)
+        self.assertEqual(active, {str(self.root / name).casefold() for name in 'abc'})
+
+    def test_every_pinned_input_is_protected(self):
+        for name, key in (('digest', 'inputSha256'), ('relative', 'inputHashesStart')):
+            with self.subTest(key=key):
+                output = self.output(name)
+                kept = output / 'compiler.ll'
+                record = json.loads((output / 'result.json').read_text(encoding='utf-8'))
+                pin = str(kept.relative_to(self.repo)) if name == 'relative' else str(kept)
+                for pins in (key, 'inputHashesEnd') if key == 'inputHashesStart' else (key,):
+                    record.setdefault(pins, {})[pin] = hashlib.sha256(kept.read_bytes()).hexdigest()
+                stamp = (output / 'result.json').stat().st_mtime_ns
+                (output / 'result.json').write_text(json.dumps(record), encoding='utf-8')
+                os.utime(output / 'result.json', ns=(stamp, stamp))
+                planned = {row['path'] for row in self.plan(selected_outputs={str(output)})['targets']}
+                self.assertNotIn(str(kept), planned)
+                self.assertIn(str(output / 'compiler.exe'), planned)
+
     def test_cancelled_output(self):
         self.output(record={'status': 'cancelled'})
         self.assertEqual(self.plan()['files'], 0)
@@ -303,39 +334,188 @@ class ArtifactLifecycleTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'OUTSIDE_ROOT'):
             policy.assert_artifact_path(self.repo, self.repo / 'sources')
 
-    @unittest.skipUnless(os.name == 'nt', 'Windows external artifact root')
-    def test_configured_external_root_resolves_without_allowing_nested_junctions(self):
-        configured = self.repo / 'configured'
-        configured.mkdir()
-        self.root = self.repo / 'physical' / 'Sollang'
-        self.root.mkdir(parents=True)
-        alias = configured / 'Sollang'
-        nested = self.root / 'nested'
-        outside = self.repo / 'physical' / 'outside'
-        outside.mkdir()
+    def test_former_names_have_one_answer(self):
+        names = json.loads((Path(__file__).parent / 'contracts/fixtures/former-names.json').read_text(encoding='utf-8'))
+        kept = self.repo / policy.RETAINED_OUTPUT / 'run/compiler.exe'
+        self.assertEqual(policy.assert_artifact_path(self.repo, kept), kept)
 
-        def junction(source, target):
-            subprocess.run(
-                ['pwsh', '-NoProfile', '-Command',
-                 f"New-Item -ItemType Junction -Path '{source}' -Target '{target}' | Out-Null"],
-                check=True, capture_output=True)
-            self.addCleanup(lambda: source.is_dir() and os.rmdir(source))
+        def recorded(name):
+            return next(iter(policy.parse_record(json.dumps({'files': {name: name}}), self.repo)['files'].items()))
 
-        junction(alias, self.root)
-        junction(nested, outside)
+        for name, place in names['moved'].items():
+            with self.subTest(name=name):
+                self.assertEqual(policy.retained_output(self.repo, name), self.repo / place)
+                self.assertEqual([Path(text) for text in recorded(name)], [self.repo / place] * 2)
+                with self.assertRaisesRegex(ValueError, 'OUTSIDE_ROOT'):
+                    policy.assert_artifact_path(self.repo, Path(name))
+        for name in [*names['other'], str(kept)]:
+            with self.subTest(name=name):
+                self.assertIsNone(policy.retained_output(self.repo, name))
+                self.assertEqual(recorded(name), (name, name))
+        for name in names['refused']:
+            with self.subTest(name=name):
+                with self.assertRaisesRegex(ValueError, 'ARTIFACT_HISTORICAL_PATH_INVALID'):
+                    policy.retained_output(self.repo, name)
+                # A record stays readable. The name keeps its former place, where nothing is left.
+                self.assertEqual(recorded(name), (name, name))
+                if '..' in name:
+                    self.assertEqual(recorded('--proof=' + name)[1], '--proof=' + name)
+        for ending in ("it's\\..\\..\\..\\scratch\\x", 'a b/../../../scratch/x', 'a?\\..\\x', 'a\n/..', 'a"/../x', 'a W:/../../x'):
+            with self.subTest(ending=ending):
+                name = 'L:\\Artifacts\\Sollang\\' + ending
+                self.assertEqual(recorded(name), (name, name))
+
+    def test_former_names_inside_recorded_text(self):
+        kept = str(self.repo / policy.RETAINED_OUTPUT)
+        slashed = kept.replace('\\', '/')
+        for text, expected in {
+                'stderr\nL:\\Artifacts\\Sollang\\run\\a.slg:12:5: error: unknown name':
+                    f'stderr\n{kept}\\run\\a.slg:12:5: error: unknown name',
+                'L:\\Artifacts\\Sollang\\run\\a.slg:12:5': kept + '\\run\\a.slg:12:5',
+                "& 'L:\\Artifacts\\Sollang\\run\\a.exe' '..\\..\\b'": f"& '{kept}\\run\\a.exe' '..\\..\\b'",
+                # Message of a linker: no path, but it must not make its record unreadable.
+                'L:\\Artifacts\\Sollang\\run\\program.obj:(spawn)': 'L:\\Artifacts\\Sollang\\run\\program.obj:(spawn)',
+                "['L:\\\\Artifacts\\\\Sollang\\\\run\\\\a.exe']": "['" + kept.replace('\\', '\\\\') + "\\\\run\\\\a.exe']",
+                '/mnt/l/Artifacts/Sollang/run:/usr/bin L:/Artifacts/Sollang/b': f'{slashed}/run:/usr/bin {slashed}/b'}.items():
+            for data in (json.dumps([text]), json.dumps([text]).replace("'", '\\u0027')):
+                with self.subTest(text=text):
+                    self.assertEqual(policy.parse_record(data, self.repo), [expected])
+
+    def test_record_names_follow_the_retained_output(self):
+        kept = self.repo / policy.RETAINED_OUTPUT / 'run'
+        former = 'C:\\Users\\someone\\AppData\\Local\\Sollang\\run\\compiler.exe'
+        other = 'L:/Artifacts/Sollang-other/compiler.exe'
+        path = self.repo / 'record.json'
+        path.write_text(json.dumps({'inputHashes': {former: 'A', other: 'B'}, 'command': ['--proof=' + former],
+                                    'link': 'L:/Artifacts/Sollang/run/result.json',
+                                    'root': 'L:\\Artifacts\\Sollang'}), encoding='utf-8-sig')
+        original = path.read_bytes()
+        record = policy.read_record(path, self.repo)
+        self.assertEqual(record['inputHashes'], {str(kept / 'compiler.exe'): 'A', other: 'B'})
+        self.assertEqual(record['command'], ['--proof=' + str(kept / 'compiler.exe')])
+        self.assertEqual(Path(record['link']), kept / 'result.json')
+        self.assertEqual(record['root'], str(kept.parent))
+        self.assertEqual(policy.parse_record(original, self.repo), record)
+        self.assertEqual(path.read_bytes(), original)
+
+    def test_former_and_current_names_cannot_silently_merge_distinct_pins(self):
+        current = str(self.repo / policy.RETAINED_OUTPUT / 'run/compiler.exe')
+        pins = {r'L:\Artifacts\Sollang\run\compiler.exe': 'A', current: 'B'}
+        with self.assertRaisesRegex(ValueError, 'ARTIFACT_RELOCATED_KEY_COLLISION'):
+            policy.parse_record(json.dumps(dict(inputHashes=pins)), self.repo)
+
+    def test_old_tool_cannot_authorize_live_cleanup_after_input_change(self):
         output = self.output()
-        with patch.dict(os.environ, {'LOCALAPPDATA': str(configured)}):
-            self.assertEqual(policy.external_artifact_root(), self.root)
-            self.assertEqual(policy.assert_artifact_path(self.repo, output), output)
-            with self.assertRaisesRegex(ValueError, 'OUTSIDE_ROOT'):
-                policy.assert_artifact_path(self.repo, outside / 'foreign')
-            with self.assertRaisesRegex(ValueError, 'REPARSE_POINT'):
-                policy.assert_artifact_path(self.repo, nested / 'foreign')
-            plan = self.plan(selected_outputs={str(output)})
+        plan = self.plan()
+        (output / 'source.slg').write_text('changed after planning')
+        with patch.object(policy, 'sealed_verification_tool', return_value=output / 'old') as sealed:
+            self.assertFalse(self.plan()['targets'])
+            with self.assertRaisesRegex(ValueError, 'ARTIFACT_CURRENT_INPUT_CHANGED'):
+                policy.validate_plan(plan)
+            sealed.assert_not_called()
+        self.assertTrue((output / 'compiler.exe').is_file())
+
+    @patch.object(policy, 'windows_active_directories', new=lambda _: set())
+    def test_input_pinned_under_a_former_name_is_protected(self):
+        output = self.output()
+        fixture = output / 'input.ll'
+        fixture.write_text('fixture input', encoding='utf-8')
+        result = output / 'result.json'
+        stamp = fixture.stat().st_mtime_ns + 1000
+        os.utime(result, ns=(stamp, stamp))
+        digest = hashlib.sha256(fixture.read_bytes()).hexdigest()
+        kept = self.repo / 'kept.ll'
+        kept.write_bytes(fixture.read_bytes())
+        plan = self.plan()
+        self.assertIn(str(fixture), {row['path'] for row in plan['targets']})
+        for name in (str(fixture), 'P:\\MyWorks\\Sollang\\artifacts\\scratch\\case\\input.ll'):
+            with self.subTest(name=name):
+                record = json.loads(result.read_text(encoding='utf-8'))
+                for key in ('inputHashesStart', 'inputHashesEnd'):
+                    record[key] = {str(output / 'source.slg'): record[key][str(output / 'source.slg')], name: digest}
+                result.write_text(json.dumps(record), encoding='utf-8')
+                plan['completionRecords'][0]['sha256'] = hashlib.sha256(result.read_bytes()).hexdigest()
+                self.assertNotIn(str(fixture), {row['path'] for row in policy.generated_targets(self.repo, output, record, False)})
+                for row in plan['targets']:
+                    Path(row['path']).unlink(missing_ok=True)
+                for row in plan['directoryTargets']:
+                    Path(row['path']).is_dir() and os.rmdir(row['path'])
+                execution = {'schemaVersion': 1, 'status': 'completed', 'plannedFiles': plan['files'],
+                             'plannedDirectories': plan['directories'], 'logicalBytes': plan['logicalBytes']}
+                with self.assertRaisesRegex(ValueError, 'ARTIFACT_INPUT_FIXTURE_PROTECTED'):
+                    policy.validate_plan(plan, completed_execution=execution,
+                                         archived_inputs={str(fixture.resolve()): {'path': str(kept), 'sha256': digest}})
+
+    @patch.object(policy, 'windows_active_directories', new=lambda _: set())
+    def test_kept_output_is_no_place_for_output_or_cleanup(self):
+        kept = self.repo / policy.RETAINED_OUTPUT
+        kept.mkdir(parents=True)
+        with patch.object(self, 'root', kept):
+            output = self.output('run')
+        for root in (kept, output):
+            with self.subTest(root=root), self.assertRaisesRegex(ValueError, 'ARTIFACT_RETAINED_OUTPUT_READ_ONLY'):
+                policy.create_plan(self.repo, root, 0, reusable_directories=[])
+        for place in (kept, output, kept / 'new', kept.parent):
+            with self.subTest(output=place), self.assertRaisesRegex(ValueError, 'ARTIFACT_RETAINED_OUTPUT_READ_ONLY'):
+                policy.initialize_output(self.repo, place, reusable_directories=[])
+        # A folder that holds the kept output can be cleaned, but not the kept output with it.
+        (kept / 'result.json').write_bytes((output / 'result.json').read_bytes())
+        plan = policy.create_plan(self.repo, kept.parent, 0, reusable_directories=[])
+        self.assertEqual((plan['targets'], plan['excluded']), ([], {'retained-output': 1}))
+        with patch.object(policy, 'touches_retained_output', return_value=False):
+            plan = policy.create_plan(self.repo, kept, 0, reusable_directories=[])
+        self.assertTrue(plan['targets'])
+        with self.assertRaisesRegex(ValueError, 'ARTIFACT_RETAINED_OUTPUT_READ_ONLY'):
+            policy.validate_plan(plan)
+        plan['root'] = str(kept.parent)
+        with self.assertRaisesRegex(ValueError, 'ARTIFACT_RETAINED_OUTPUT_READ_ONLY'):
+            policy.validate_plan(plan)
+        self.assertTrue((output / 'compiler.exe').exists())
+
+    def test_plan_cannot_name_the_repository_of_its_cleanup(self):
+        output = self.output()
+        plan = self.plan()
+        with patch.dict(os.environ):
+            del os.environ[policy.FIXTURE_REPOSITORY]
             result = self.execute(plan)
-            self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertFalse((output / 'compiler.ll').exists())
-            self.assertTrue((output / 'source.slg').exists())
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('ARTIFACT_PLAN_OF_OTHER_REPOSITORY', result.stderr)
+        self.assertTrue((output / 'compiler.exe').exists())
+        with tempfile.TemporaryDirectory() as other, patch.dict(os.environ, {policy.FIXTURE_REPOSITORY: other}):
+            result = self.execute(plan)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('ARTIFACT_PLAN_OF_OTHER_REPOSITORY', result.stderr)
+        self.assertTrue((output / 'compiler.exe').exists())
+        self.assertEqual(self.execute(plan).returncode, 0)
+        self.assertFalse((output / 'compiler.exe').exists())
+
+    def test_plan_to_execute_does_not_follow_former_names(self):
+        kept = self.repo / policy.RETAINED_OUTPUT / 'inputs/source.slg'
+        kept.parent.mkdir(parents=True)
+        kept.write_text('fixture', encoding='utf-8')
+        pins = {'L:\\Artifacts\\Sollang\\inputs\\source.slg': hashlib.sha256(kept.read_bytes()).hexdigest()}
+        result = self.output() / 'result.json'
+        plan = self.plan()
+        self.assertTrue(plan['targets'])
+        record = json.loads(result.read_text(encoding='utf-8'))
+        record.update(inputHashesStart=pins, inputHashesEnd=pins)
+        result.write_text(json.dumps(record), encoding='utf-8')
+        plan['completionRecords'][0]['sha256'] = hashlib.sha256(result.read_bytes()).hexdigest()
+        self.assertEqual(self.plan()['targets'], [])
+        with self.assertRaisesRegex(ValueError, 'ARTIFACT_CURRENT_INPUT_CHANGED'):
+            policy.validate_plan(plan)
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows junction')
+    def test_nested_junction_is_rejected(self):
+        outside = self.repo / 'outside'
+        outside.mkdir()
+        nested = self.root / 'nested'
+        subprocess.run(['pwsh', '-NoProfile', '-Command',
+                        f"New-Item -ItemType Junction -Path '{nested}' -Target '{outside}' | Out-Null"],
+                       check=True, capture_output=True)
+        self.addCleanup(lambda: nested.is_dir() and os.rmdir(nested))
+        with self.assertRaisesRegex(ValueError, 'REPARSE_POINT'):
+            policy.assert_artifact_path(self.repo, nested / 'foreign')
 
     def test_preserve_source_and_record(self):
         output = self.output()
@@ -603,30 +783,27 @@ class ArtifactLifecycleTests(unittest.TestCase):
 
     @patch.object(policy.shutil, 'disk_usage', new=lambda _: SimpleNamespace(free=1024 ** 3))
     def test_capacity_automatic_cleanup_of_isolated_outputs(self):
-        from unittest.mock import patch
-        with patch.dict(os.environ, {'LOCALAPPDATA': str(self.repo)}):
-            self.root = self.repo / 'Sollang'
-            self.root.mkdir()
-            a = self.output('a'); b = self.output('b'); self.output('old')
-            next_output = self.root / 'next'
-            policy.initialize_output(self.repo, next_output, reusable_directories=[a,b,next_output])
-            self.assertFalse((self.root / 'old/compiler.exe').exists())
-            self.assertTrue((a / 'compiler.exe').exists())
+        self.compiler_root()
+        a = self.output('a'); b = self.output('b'); self.output('old')
+        next_output = self.root / 'next'
+        policy.initialize_output(self.repo, next_output, reusable_directories=[a,b,next_output])
+        self.assertFalse((self.root / 'old/compiler.exe').exists())
+        self.assertTrue((a / 'compiler.exe').exists())
 
     def test_capacity_unverified_products_fail_before_build(self):
-        from unittest.mock import patch
-        with patch.dict(os.environ, {'LOCALAPPDATA': str(self.repo)}):
-            self.root = self.repo / 'Sollang'
-            self.root.mkdir()
-            a = self.output('a'); b = self.output('b'); self.output('old', {'status': 'running'})
-            next_output = self.root / 'next'
-            with self.assertRaisesRegex(ValueError, 'CAPACITY_PROTECTED_OR_UNVERIFIED'):
-                policy.initialize_output(self.repo, next_output, reusable_directories=[a,b,next_output])
-            self.assertTrue((self.root / 'old/compiler.exe').exists())
+        self.compiler_root()
+        a = self.output('a'); b = self.output('b'); self.output('old', {'status': 'running'})
+        next_output = self.root / 'next'
+        with self.assertRaisesRegex(ValueError, 'CAPACITY_PROTECTED_OR_UNVERIFIED'):
+            policy.initialize_output(self.repo, next_output, reusable_directories=[a,b,next_output])
+        self.assertTrue((self.root / 'old/compiler.exe').exists())
+
+    def compiler_root(self, name=''):
+        self.root = self.repo / 'artifacts/active/compilers' / name
+        self.root.mkdir(parents=True)
 
     def capacity_fixture(self):
-        self.root = self.repo / 'Sollang'
-        self.root.mkdir()
+        self.compiler_root()
         first = self.output('first')
         second = self.output('second')
         output = self.root / 'next'
@@ -634,50 +811,71 @@ class ArtifactLifecycleTests(unittest.TestCase):
 
     @patch.object(policy.shutil, 'disk_usage', new=lambda _: SimpleNamespace(free=1024 ** 3))
     def test_capacity_three_reusable_allowed_without_cleanup(self):
-        from unittest.mock import patch
-        with patch.dict(os.environ, {'LOCALAPPDATA': str(self.repo)}):
-            output, reusable = self.capacity_fixture()
-            with patch.object(policy.subprocess, 'run') as execute, patch.object(policy, 'windows_active_directories', return_value=set()):
-                policy.ensure_compiler_capacity(self.repo, output, reusable)
-            execute.assert_not_called()
+        output, reusable = self.capacity_fixture()
+        with patch.object(policy.subprocess, 'run') as execute, patch.object(policy, 'windows_active_directories', return_value=set()):
+            policy.ensure_compiler_capacity(self.repo, output, reusable)
+        execute.assert_not_called()
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows names ignore letter case')
+    @patch.object(policy.shutil, 'disk_usage', new=lambda _: SimpleNamespace(free=1024 ** 3))
+    def test_capacity_cleanup_keeps_declared_compilers_in_any_letter_case(self):
+        output, reusable = self.capacity_fixture()
+        old = self.output('old')
+        declared = [Path(str(path).lower()) for path in reusable] + reusable[:1]
+        policy.initialize_output(self.repo, output, reusable_directories=declared)
+        self.assertEqual([(path / 'compiler.exe').exists() for path in (*reusable[:2], old)], [True, True, False])
+
+    def test_capacity_counts_products_for_a_relative_output_name(self):
+        self.capacity_fixture()
+        self.output('unfinished', {'status': 'running'})
+        names = [Path('artifacts/active/compilers') / name for name in ('first', 'second', 'next')]
+        with contextlib.chdir(self.repo), self.assertRaisesRegex(ValueError, 'CAPACITY_PROTECTED_OR_UNVERIFIED'):
+            policy.initialize_output(self.repo, names[-1], reusable_directories=names)
+
+    @patch.object(policy.shutil, 'disk_usage', new=lambda _: SimpleNamespace(free=0))
+    @patch.object(policy, 'windows_active_directories', new=lambda _: set())
+    def test_first_counted_build_requires_free_space(self):
+        output = self.repo / 'artifacts/active/compilers/first'
+        with self.assertRaisesRegex(ValueError, 'BUILD_SPACE_INSUFFICIENT'):
+            policy.initialize_output(self.repo, output, reusable_directories=[output])
+
+    def test_reusable_limit_counts_each_folder(self):
+        here = [self.root / name for name in 'abc']
+        policy.assert_reusable_limit([*here, here[0], self.repo / 'artifacts/active/compilers/seed'])
+        with self.assertRaisesRegex(ValueError, 'REUSABLE_COMPILER_LIMIT_EXCEEDED'):
+            policy.assert_reusable_limit([*here, self.root / 'd'])
 
     def test_capacity_four_declared_reusable_rejected(self):
-        from unittest.mock import patch
-        with patch.dict(os.environ, {'LOCALAPPDATA': str(self.repo)}):
-            output, reusable = self.capacity_fixture()
-            third = self.output('third')
-            with patch.object(policy.subprocess, 'run') as execute:
-                with self.assertRaisesRegex(ValueError, 'REUSABLE_COMPILER_LIMIT_EXCEEDED'):
-                    policy.initialize_output(self.repo, output, reusable_directories=[*reusable, third])
-            execute.assert_not_called()
+        output, reusable = self.capacity_fixture()
+        third = self.output('third')
+        with patch.object(policy.subprocess, 'run') as execute:
+            with self.assertRaisesRegex(ValueError, 'REUSABLE_COMPILER_LIMIT_EXCEEDED'):
+                policy.initialize_output(self.repo, output, reusable_directories=[*reusable, third])
+        execute.assert_not_called()
 
     @patch.object(policy.shutil, 'disk_usage', new=lambda _: SimpleNamespace(free=1024 ** 3))
     def test_capacity_failed_and_cancelled_preserved_with_three_reusable(self):
-        from unittest.mock import patch
-        with patch.dict(os.environ, {'LOCALAPPDATA': str(self.repo)}):
-            output, reusable = self.capacity_fixture()
-            for status in ('failed', 'cancelled', 'canceled'):
-                self.output(status, {'status': status, 'inputsStable': False})
-            before = {str(path): path.read_bytes() for path in self.root.rglob('*') if path.is_file()}
-            with patch.object(policy.subprocess, 'run') as execute, patch.object(policy, 'windows_active_directories', return_value=set()):
-                policy.ensure_compiler_capacity(self.repo, output, reusable)
-                inventory = policy.compiler_capacity_inventory(self.repo, self.root, output, reusable)
-            execute.assert_not_called()
-            self.assertEqual(3, sum(row['category'] == 'terminal-retained' for row in inventory))
-            self.assertEqual(before, {str(path): path.read_bytes() for path in self.root.rglob('*') if path.is_file()})
+        output, reusable = self.capacity_fixture()
+        for status in ('failed', 'cancelled', 'canceled'):
+            self.output(status, {'status': status, 'inputsStable': False})
+        before = {str(path): path.read_bytes() for path in self.root.rglob('*') if path.is_file()}
+        with patch.object(policy.subprocess, 'run') as execute, patch.object(policy, 'windows_active_directories', return_value=set()):
+            policy.ensure_compiler_capacity(self.repo, output, reusable)
+            inventory = policy.compiler_capacity_inventory(self.repo, self.root, output, reusable)
+        execute.assert_not_called()
+        self.assertEqual(3, sum(row['category'] == 'terminal-retained' for row in inventory))
+        self.assertEqual(before, {str(path): path.read_bytes() for path in self.root.rglob('*') if path.is_file()})
 
     def test_capacity_recovered_failed_hash_receipt_is_not_reusable(self):
-        from unittest.mock import patch
-        with patch.dict(os.environ, {'LOCALAPPDATA': str(self.repo)}):
-            output, reusable = self.capacity_fixture()
-            failed = self.output('failed', {'status': 'failed', 'inputsStable': False, 'compilerSha256': None,
-                'generatedArtifactHashes': [{'path': str(self.root / 'failed/compiler.exe'),
-                                            'sha256': hashlib.sha256(b'fixture').hexdigest()}]})
-            with patch.object(policy, 'windows_active_directories', return_value=set()):
-                inventory = policy.compiler_capacity_inventory(self.repo, self.root, output, reusable)
-                self.assertEqual('terminal-retained', next(row['category'] for row in inventory if row['output'] == str(failed)))
-                with self.assertRaisesRegex(ValueError, 'RETAINED_NOT_REUSABLE'):
-                    policy.compiler_capacity_inventory(self.repo, self.root, output, [failed, output])
+        output, reusable = self.capacity_fixture()
+        failed = self.output('failed', {'status': 'failed', 'inputsStable': False, 'compilerSha256': None,
+            'generatedArtifactHashes': [{'path': str(self.root / 'failed/compiler.exe'),
+                                        'sha256': hashlib.sha256(b'fixture').hexdigest()}]})
+        with patch.object(policy, 'windows_active_directories', return_value=set()):
+            inventory = policy.compiler_capacity_inventory(self.repo, self.root, output, reusable)
+            self.assertEqual('terminal-retained', next(row['category'] for row in inventory if row['output'] == str(failed)))
+            with self.assertRaisesRegex(ValueError, 'RETAINED_NOT_REUSABLE'):
+                policy.compiler_capacity_inventory(self.repo, self.root, output, [failed, output])
 
     def test_capacity_bad_product_proofs_fail_before_cleanup(self):
         from unittest.mock import patch
@@ -688,8 +886,8 @@ class ArtifactLifecycleTests(unittest.TestCase):
                                   ('shutdown', 'SHUTDOWN_UNCONFIRMED')]:
             with self.subTest(mutation=mutation), tempfile.TemporaryDirectory() as temp:
                 repo = Path(temp)
-                root = repo / 'Sollang'
-                root.mkdir()
+                root = repo / 'artifacts/active/compilers'
+                root.mkdir(parents=True)
                 old_root = self.root
                 self.root = root
                 try:
@@ -714,41 +912,77 @@ class ArtifactLifecycleTests(unittest.TestCase):
                                    'live': {'activeProcessIds': [123]}, 'shutdown': {'processesStopped': False}}[mutation])
                     record_path.write_text(json.dumps(record))
                 active = {str(failed).casefold()} if mutation == 'physical-live' else set()
-                with patch.dict(os.environ, {'LOCALAPPDATA': str(repo)}), patch.object(policy.subprocess, 'run') as execute, patch.object(policy, 'windows_active_directories', return_value=active):
+                with patch.object(policy.subprocess, 'run') as execute, patch.object(policy, 'windows_active_directories', return_value=active):
                     with self.assertRaisesRegex(ValueError, failure):
                         policy.ensure_compiler_capacity(repo, root / 'next', [root / 'next'])
                 execute.assert_not_called()
                 self.assertTrue((failed / 'compiler.exe').exists())
 
     def test_capacity_missing_declared_product_rejected(self):
-        from unittest.mock import patch
-        with patch.dict(os.environ, {'LOCALAPPDATA': str(self.repo)}):
-            output, reusable = self.capacity_fixture()
-            with self.assertRaisesRegex(ValueError, 'DECLARED_PRODUCT_MISSING'):
-                policy.compiler_capacity_inventory(self.repo, self.root, output, [*reusable, self.root / 'missing'], active=set())
+        output, reusable = self.capacity_fixture()
+        with self.assertRaisesRegex(ValueError, 'DECLARED_PRODUCT_MISSING'):
+            policy.compiler_capacity_inventory(self.repo, self.root, output, [*reusable, self.root / 'missing'], active=set())
+
+    @patch.object(policy.shutil, 'disk_usage', new=lambda _: SimpleNamespace(free=1024 ** 3))
+    @patch.object(policy, 'windows_active_directories', new=lambda _: set())
+    def test_capacity_seed_in_another_folder_is_protected_but_not_counted(self):
+        seed = self.output('seed')
+        self.compiler_root()
+        for name in ('first', 'second', 'third'):
+            output = self.root / name
+            policy.initialize_output(self.repo, output, reusable_directories=[output, seed])
+            self.output(name)
+        fourth = self.root / 'fourth'
+        policy.initialize_output(self.repo, fourth, reusable_directories=[fourth, seed])
+        self.assertEqual([(self.root / name / 'compiler.exe').exists() for name in ('first', 'second', 'third')],
+                         [False, True, True])
+        self.assertTrue((seed / 'compiler.exe').exists())
+        (seed / 'compiler.exe').unlink()
+        with self.assertRaisesRegex(ValueError, 'DECLARED_PRODUCT_MISSING'):
+            policy.initialize_output(self.repo, fourth, reusable_directories=[fourth, seed])
+
+    @patch.object(policy.shutil, 'disk_usage', new=lambda _: SimpleNamespace(free=1024 ** 3))
+    @patch.object(policy, 'windows_active_directories', new=lambda _: set())
+    def test_capacity_retires_only_the_oldest_finished_products(self):
+        self.compiler_root()
+        products = [self.output(name) for name in ('d', 'c', 'b', 'a')]
+        for age, product in enumerate(products):
+            stamp = (product / 'result.json').stat().st_mtime_ns + (age + 1) * 10**9
+            os.utime(product / 'result.json', ns=(stamp, stamp))
+        before = {str(path): path.read_bytes() for product in products[2:] for path in product.rglob('*') if path.is_file()}
+        policy.initialize_output(self.repo, self.root / 'next', reusable_directories=[self.root / 'next'])
+        self.assertEqual([(product / 'compiler.exe').exists() for product in products], [False, False, True, True])
+        self.assertEqual(before, {str(path): path.read_bytes() for product in products[2:]
+                                  for path in product.rglob('*') if path.is_file()})
+
+    @patch.object(policy, 'windows_active_directories', new=lambda _: set())
+    def test_capacity_refusal_names_the_command_that_releases_a_compiler(self):
+        self.compiler_root()
+        for name in ('a', 'b', 'c'):
+            self.output(name, {'pendingConsumerProtection': True})
+        with self.assertRaisesRegex(ValueError, 'CAPACITY_PROTECTED_OR_UNVERIFIED.*Close-CompilerArtifactConsumers'):
+            policy.initialize_output(self.repo, self.root / 'next', reusable_directories=[self.root / 'next'])
+        self.assertTrue(all((self.root / name / 'compiler.exe').exists() for name in ('a', 'b', 'c')))
 
     @patch.object(policy.shutil, 'disk_usage', new=lambda _: SimpleNamespace(free=1024 ** 3))
     def test_capacity_automatic_cleanup_never_deletes_failed_output(self):
-        from unittest.mock import patch
-        with patch.dict(os.environ, {'LOCALAPPDATA': str(self.repo)}):
-            output, reusable = self.capacity_fixture()
-            old = self.output('old')
-            failed = self.output('failed', {'status': 'failed', 'inputsStable': False})
-            before = {str(path): path.read_bytes() for path in failed.rglob('*') if path.is_file()}
-            with patch.object(policy, 'windows_active_directories', return_value=set()):
-                policy.ensure_compiler_capacity(self.repo, output, reusable)
-            self.assertFalse((old / 'compiler.exe').exists())
-            self.assertEqual(before, {str(path): path.read_bytes() for path in failed.rglob('*') if path.is_file()})
+        output, reusable = self.capacity_fixture()
+        old = self.output('old')
+        failed = self.output('failed', {'status': 'failed', 'inputsStable': False})
+        before = {str(path): path.read_bytes() for path in failed.rglob('*') if path.is_file()}
+        with patch.object(policy, 'windows_active_directories', return_value=set()):
+            policy.ensure_compiler_capacity(self.repo, output, reusable)
+        self.assertFalse((old / 'compiler.exe').exists())
+        self.assertEqual(before, {str(path): path.read_bytes() for path in failed.rglob('*') if path.is_file()})
 
     def test_capacity_insufficient_space_rejected_without_cleanup(self):
-        with patch.dict(os.environ, {'LOCALAPPDATA': str(self.repo)}):
-            output, reusable = self.capacity_fixture()
-            with patch.object(policy.shutil, 'disk_usage', return_value=SimpleNamespace(free=0)), \
-                    patch.object(policy, 'windows_active_directories', return_value=set()), \
-                    patch.object(policy.subprocess, 'run') as execute:
-                with self.assertRaisesRegex(ValueError, 'ARTIFACT_BUILD_SPACE_INSUFFICIENT'):
-                    policy.ensure_compiler_capacity(self.repo, output, reusable)
-            execute.assert_not_called()
+        output, reusable = self.capacity_fixture()
+        with patch.object(policy.shutil, 'disk_usage', return_value=SimpleNamespace(free=0)), \
+                patch.object(policy, 'windows_active_directories', return_value=set()), \
+                patch.object(policy.subprocess, 'run') as execute:
+            with self.assertRaisesRegex(ValueError, 'ARTIFACT_BUILD_SPACE_INSUFFICIENT'):
+                policy.ensure_compiler_capacity(self.repo, output, reusable)
+        execute.assert_not_called()
 
     def test_build_space_checks_uncreated_output_volume_without_creating_it(self):
         output = self.root / 'uncreated' / 'nested'
@@ -765,7 +999,7 @@ class ArtifactLifecycleTests(unittest.TestCase):
         plan = self.plan(retention_terminal=True)
         self.assertEqual(0, plan['files'])
         self.assertEqual(0, plan['directories'])
-        plan['targets'] = policy.generated_targets(self.repo, output, False)
+        plan['targets'] = policy.generated_targets(self.repo, output, json.loads((output / 'result.json').read_text()), False)
         plan['files'] = len(plan['targets'])
         plan['logicalBytes'] = sum(row['bytes'] for row in plan['targets'])
         with self.assertRaisesRegex(ValueError, 'TERMINAL_OUTPUT_PROTECTED'):
@@ -866,6 +1100,19 @@ class ArtifactLifecycleTests(unittest.TestCase):
         self.assertEqual(plan['directories'], 0)
         self.assertEqual(self.execute(plan).returncode, 0)
         self.assertTrue((output / '.sollang-cache').exists())
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows names ignore letter case')
+    def test_explicit_reuse_ignores_letter_case(self):
+        output = self.output()
+        other_case = Path(str(output).swapcase())
+        plan = self.plan(reusable_directories=[other_case])
+        self.assertNotIn(output / 'compiler.exe', [Path(row['path']) for row in plan['targets']])
+        self.assertEqual(plan['directories'], 0)
+        unprotected = self.plan()
+        self.assertIn(output / 'compiler.exe', [Path(row['path']) for row in unprotected['targets']])
+        unprotected['protectedCompilerDirectories'] = [str(other_case)]
+        with self.assertRaisesRegex(ValueError, 'ARTIFACT_TARGET_REUSABLE_PROTECTED'):
+            policy.validate_plan(unprotected)
 
     def test_directory_path_escape_is_rejected(self):
         output = self.output()
@@ -1045,37 +1292,28 @@ class ArtifactLifecycleTests(unittest.TestCase):
         return subprocess.run(command, capture_output=True, text=True, encoding='utf-8')
 
     def test_absolute_nested_output_supervisor_is_not_active_consumer(self):
-        from unittest.mock import patch
-        with patch.dict(os.environ, {'LOCALAPPDATA': str(self.repo)}):
-            self.root = self.repo / 'Sollang/candidate'
-            self.root.mkdir(parents=True)
-            output = self.output('semantic-preflight')
-            run = self.run_absolute_cleanup_supervisor(output)
-            self.assertEqual(run.returncode, 0, run.stderr)
-            self.assertFalse((output / 'compiler.exe').exists())
-            self.assertFalse((output / '.sollang-cache').exists())
-            self.assertTrue((output / 'result.json').exists())
+        self.compiler_root('candidate')
+        output = self.output('semantic-preflight')
+        run = self.run_absolute_cleanup_supervisor(output)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertFalse((output / 'compiler.exe').exists())
+        self.assertFalse((output / '.sollang-cache').exists())
+        self.assertTrue((output / 'result.json').exists())
 
     def test_absolute_supervisor_sibling_consumer_is_protected(self):
-        from unittest.mock import patch
-        with patch.dict(os.environ, {'LOCALAPPDATA': str(self.repo)}):
-            self.root = self.repo / 'Sollang/candidate'
-            self.root.mkdir(parents=True)
-            output = self.output('semantic-preflight')
-            run = self.run_absolute_cleanup_supervisor(output, consumer=True)
-            self.assertNotEqual(run.returncode, 0)
-            self.assertTrue((output / 'compiler.exe').exists())
-            self.assertTrue((output / '.sollang-cache/compiler.cgu').exists())
+        self.compiler_root('candidate')
+        output = self.output('semantic-preflight')
+        run = self.run_absolute_cleanup_supervisor(output, consumer=True)
+        self.assertNotEqual(run.returncode, 0)
+        self.assertTrue((output / 'compiler.exe').exists())
+        self.assertTrue((output / '.sollang-cache/compiler.cgu').exists())
 
     def test_absolute_supervisor_orphan_record_is_protected(self):
-        from unittest.mock import patch
-        with patch.dict(os.environ, {'LOCALAPPDATA': str(self.repo)}):
-            self.root = self.repo / 'Sollang/candidate'
-            self.root.mkdir(parents=True)
-            output = self.output('semantic-preflight', {'orphanProcessIds': [999]})
-            run = self.run_absolute_cleanup_supervisor(output)
-            self.assertNotEqual(run.returncode, 0)
-            self.assertTrue((output / 'compiler.exe').exists())
+        self.compiler_root('candidate')
+        output = self.output('semantic-preflight', {'orphanProcessIds': [999]})
+        run = self.run_absolute_cleanup_supervisor(output)
+        self.assertNotEqual(run.returncode, 0)
+        self.assertTrue((output / 'compiler.exe').exists())
 
 class CompilerConsumerClosureTests(unittest.TestCase):
     setUp = ArtifactLifecycleTests.setUp

@@ -16,9 +16,9 @@ INFERENCE_SOURCE = ROOT / "selfhost/semantic/interpolation_inference.slg"
 PREPARATION_SOURCE = ROOT / "selfhost/llvm/text/context_prepare.slg"
 ARITY_CASE = ROOT / "scripts/probes/interpolation/c527-kind10-method-arity-negative.slg"
 TARGET_PROBE = ROOT / "artifacts/scratch/c527-kind10-target-probe-20260929-01.slg"
-MANAGED_OUTPUT = Path(r"C:\Users\dimohy\AppData\Local\Sollang\c527-kind10-arity-managed-20260929-01")
-SELFHOST_OUTPUT = Path(r"C:\Users\dimohy\AppData\Local\Sollang\c527-kind10-arity-selfhost-baseline-20260929-01")
-PROBE_OUTPUT = Path(r"C:\Users\dimohy\AppData\Local\Sollang\c527-kind10-target-probe-20260929-01")
+MANAGED_OUTPUT = ROOT / "artifacts/complete/l-drive-sollang/c527-kind10-arity-managed-20260929-01"
+SELFHOST_OUTPUT = ROOT / "artifacts/complete/l-drive-sollang/c527-kind10-arity-selfhost-baseline-20260929-01"
+PROBE_OUTPUT = ROOT / "artifacts/complete/l-drive-sollang/c527-kind10-target-probe-20260929-01"
 OUTPUT = ROOT / "artifacts/scratch/c527-kind10-preir-boundary-20260929-01.json"
 EXPECTED_ARITY = (
     "sollang: semantic error at 10:5: [module '<main>'] "

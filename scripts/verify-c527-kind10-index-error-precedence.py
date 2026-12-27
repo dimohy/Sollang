@@ -9,11 +9,13 @@ import json
 import subprocess
 from pathlib import Path
 
+from completed_artifact_plan import read_record
+
 
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE = ROOT / "scripts/probes/interpolation/c527-kind10-indexed-invalid-bool.slg"
 COMPARISON = ROOT / "artifacts/scratch/c527-kind10-index-error-source-comparison-20260929-01.json"
-MANAGED_ERROR = Path(r"C:\Users\dimohy\AppData\Local\Sollang\c527-kind10-invalid-index-managed-first-20260929-01\build.stderr.txt")
+MANAGED_ERROR = ROOT / "artifacts/complete/l-drive-sollang/c527-kind10-invalid-index-managed-first-20260929-01/build.stderr.txt"
 EXPECTED = "sollang: semantic error at 1:24: [module '<main>'] index must be Int\n"
 
 
@@ -32,8 +34,8 @@ def main() -> None:
     output = args.output.resolve()
     if output.exists():
         raise ValueError(f"output already exists: {output}")
-    comparison = json.loads(COMPARISON.read_text(encoding="utf-8"))
-    build_result = json.loads(build_result_path.read_text(encoding="utf-8"))
+    comparison = read_record(COMPARISON)
+    build_result = read_record(build_result_path)
     if (comparison["status"] != "passed" or comparison["inputSha256"][str(SOURCE)] != sha(SOURCE)
             or comparison["inputSha256"][str(MANAGED_ERROR)] != sha(MANAGED_ERROR)
             or MANAGED_ERROR.read_text(encoding="utf-8").replace("\r\n", "\n") != EXPECTED

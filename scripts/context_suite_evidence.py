@@ -2,11 +2,10 @@
 from __future__ import annotations
 
 import hashlib
-import json
 from pathlib import Path
 
 from verification_source_proof import current_build_inputs
-from completed_artifact_plan import assert_artifact_path
+from completed_artifact_plan import assert_artifact_path, read_record
 
 
 SUITE = '1999-selfhost-context-fixture-suite'
@@ -48,8 +47,7 @@ def validate_focused_suite(repo: Path, references: dict, compiler: Path,
         require(isinstance(reference, dict) and set(reference) == {'path', 'sha256'}, 'REFERENCE')
         path = (repo / reference['path']).resolve()
         if role == 'build':
-            # Native products share the lifecycle's configured workspace/external
-            # roots. Execution records remain repository-owned below.
+            # Native products stay below the lifecycle's artifacts folder.
             try:
                 assert_artifact_path(repo, path)
             except ValueError as error:
@@ -59,7 +57,7 @@ def validate_focused_suite(repo: Path, references: dict, compiler: Path,
         require(path.is_file(), 'RECORD_PATH')
         require(sha(path) == reference['sha256'].upper(), 'RECORD_CHANGED')
         paths[role] = path
-        records[role] = json.loads(path.read_text(encoding='utf-8-sig'))
+        records[role] = read_record(path, repo)
     for role in ('managed', 'paired'):
         record = records[role]
         require(record.get('status') == 'passed' and record.get('mode') == role

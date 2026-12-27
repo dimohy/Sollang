@@ -13,7 +13,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 POSITIVE = ROOT / "scripts/probes/interpolation/c527-kind10-indexed-chained-field-positive.slg"
 NEGATIVE = ROOT / "scripts/probes/interpolation/c527-kind10-indexed-chained-field-negative.slg"
-MANAGED_OUTPUT = Path(r"C:\Users\dimohy\AppData\Local\Sollang\c527-kind10-indexed-chain-managed-first-20260929-01")
+MANAGED_OUTPUT = ROOT / "artifacts/complete/l-drive-sollang/c527-kind10-indexed-chain-managed-first-20260929-01"
 EXPECTED_ERROR = "sollang: semantic error at 19:5: [module '<main>'] string interpolation expects Text, Int, or Bool but received Float\n"
 
 

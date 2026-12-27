@@ -9,7 +9,7 @@ from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[1]
-BASE = Path(r"C:\Users\dimohy\AppData\Local\Sollang")
+BASE = ROOT / "artifacts/complete/l-drive-sollang"
 MANAGED_RUN = BASE / "c527-struct-literal-text-managed-first-20260929-01"
 SELFHOST_RUN = BASE / "c527-struct-literal-text-selfhost-before-20260929-01"
 BUILD = BASE / "c527-struct-literal-unknown-type-compiler-o1-20260929-01/result.json"

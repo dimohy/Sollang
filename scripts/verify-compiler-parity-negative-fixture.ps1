@@ -7,7 +7,6 @@ param(
     [Parameter(Mandatory, ParameterSetName = 'Run')][string]$Source,
     [Parameter(Mandatory, ParameterSetName = 'Run')][string]$Expected,
     [Parameter(Mandatory, ParameterSetName = 'Run')][string]$OutputDirectory,
-    [string]$ExternalOutputRoot = '',
     [string]$RepositoryRoot = (Split-Path -Parent $PSScriptRoot),
     [string]$LlvmRoot = '.tools/llvm-22.1.8',
     [string]$StdlibRoot = 'stdlib',
@@ -167,19 +166,7 @@ foreach ($entry in @(
 }
 Assert-UnderRoot $sourcePath $root 'Source'
 Assert-UnderRoot $expectedPath $root 'Expected'
-if ([string]::IsNullOrWhiteSpace($ExternalOutputRoot)) {
-    Assert-UnderRoot $outputPath $scratchPath 'OutputDirectory'
-} else {
-    if (-not [IO.Path]::IsPathRooted($OutputDirectory)) {
-        throw 'External OutputDirectory must be absolute'
-    }
-    $externalRoot = [IO.Path]::GetFullPath($ExternalOutputRoot)
-    if (-not (Test-Path -LiteralPath $externalRoot -PathType Container)) {
-        throw "ExternalOutputRoot does not exist: $externalRoot"
-    }
-    Assert-NoReparseAncestors $externalRoot 'ExternalOutputRoot'
-    Assert-UnderRoot $outputPath $externalRoot 'OutputDirectory'
-}
+Assert-UnderRoot $outputPath $scratchPath 'OutputDirectory'
 if ($managedPath -ceq $selfhostPath) { throw 'Managed and selfhost compilers must be distinct files' }
 if ([IO.Path]::GetExtension($managedPath) -cne '.dll') { throw 'ManagedCompiler must be a .dll' }
 if ([IO.Path]::GetExtension($selfhostPath) -cne '.exe') { throw 'SelfhostCompiler must be a Windows .exe' }

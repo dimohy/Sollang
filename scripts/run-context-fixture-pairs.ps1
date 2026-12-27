@@ -10,6 +10,10 @@ Set-StrictMode -Version Latest
 $root = Split-Path -Parent $PSScriptRoot
 $planFile = (Resolve-Path -LiteralPath (Join-Path $root $PlanPath)).Path
 $plan = Get-Content -LiteralPath $planFile -Raw | ConvertFrom-Json
+. (Join-Path $PSScriptRoot 'verification-artifact-identity.ps1')
+foreach ($name in @('managedFirstResult', 'managedCompiler', 'selfhostCompiler', 'nativeBuildResult')) {
+    $plan.$name = Resolve-CompilerEvidencePath -RepositoryRoot $root -LiteralPath $plan.$name
+}
 if ($plan.schemaVersion -ne 1 -or $plan.fixtures.Count -ne 1 -or
     $plan.fixtures[0] -cne '1999-selfhost-context-fixture-suite' -or
     $plan.caseCount -ne 4 -or
@@ -71,7 +75,8 @@ if ($Check) { Write-Output 'CONTEXT_PAIR_PLAN_VALIDATED'; return }
 if ([string]::IsNullOrWhiteSpace($OutputDirectory)) { throw 'Context fixture output directory is required' }
 if (Test-Path -LiteralPath $OutputDirectory) { throw "Context fixture output already exists: $OutputDirectory" }
 $reusableCompilers = if ($plan.PSObject.Properties.Name -contains 'reusableCompilerDirectories') {
-    @($plan.reusableCompilerDirectories)
+    @($plan.reusableCompilerDirectories | ForEach-Object {
+        Resolve-CompilerEvidencePath -RepositoryRoot $root -LiteralPath $_ })
 } else { @() }
 & (Join-Path $PSScriptRoot 'verify-compiler-paired-native-fixtures.ps1') `
     -ManagedCompiler $plan.managedCompiler -SelfhostCompiler $plan.selfhostCompiler `

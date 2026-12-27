@@ -114,39 +114,34 @@ Assert-Rejected 'empty-llvm-contract-does-not-disable-check' {
     Assert-NativeExactLlvmContracts -LlvmPath $managedLlvm -Contracts $managedProfile
 } 'EXACT_LLVM_EMPTY_REGEX_COUNTS'
 [IO.File]::WriteAllText($managedCounts, "1`t(?m)^; managed-marker$`n")
-$external = Join-Path $env:LOCALAPPDATA "Sollang/verification/phase-path-test-$([guid]::NewGuid().ToString('N'))"
-[void][IO.Directory]::CreateDirectory($external)
-$externalFile = Join-Path $external 'proof.txt'
-[IO.File]::WriteAllText($externalFile, 'owned external evidence')
-$externalReference = Get-NativeExactPhaseReference $repository $externalFile
-if ($externalReference.path -cne [IO.Path]::GetFullPath($externalFile).Replace('\', '/') -or
-    (Assert-NativeExactPhaseOutputPath $repository (Join-Path $external 'next')) -cne (Join-Path $external 'next')) {
-    throw 'TEST_EXTERNAL_PHASE_PATH_IDENTITY'
+# Phase evidence stays in the repository. A former output folder is no longer admitted.
+# Both the test and the caller's temp directory can be under the real repository.
+$fixtureRepository = Join-Path $root 'repository'
+[void][IO.Directory]::CreateDirectory($fixtureRepository)
+Assert-Rejected 'outside-file-rejected' {
+    Get-NativeExactPhaseReference $fixtureRepository $generationPath
+} 'PHASE_EXECUTION_FILE_BOUNDARY'
+foreach ($former in @('C:/Users/test/AppData/Local/Sollang/proof.json', 'L:/Artifacts/Sollang/proof.json')) {
+    Assert-Rejected 'former-output-rejected' { Assert-NativeExactPhaseOutputPath $fixtureRepository $former } 'PHASE_EXECUTION_OUTPUT_BOUNDARY'
 }
-$passed.Add('owned-external-phase-path')
-$externalRoot = Get-Item -LiteralPath (Join-Path $env:LOCALAPPDATA 'Sollang') -Force
-if ($externalRoot.Attributes -band [IO.FileAttributes]::ReparsePoint) { $passed.Add('configured-external-root-junction') }
-$junctionTarget = Join-Path $root 'external-junction-target'
+Assert-Rejected 'sibling-rejected' {
+    Assert-NativeExactPhaseOutputPath $repository ($repository.TrimEnd('\', '/') + '-other/artifacts/proof.json')
+} 'PHASE_EXECUTION_OUTPUT_BOUNDARY'
+Assert-Rejected 'parent-escape-rejected' {
+    Assert-NativeExactPhaseOutputPath $repository (Join-Path $repository 'artifacts/../../escaped.json')
+} 'PHASE_EXECUTION_OUTPUT_BOUNDARY'
+$junctionTarget = Join-Path $root 'junction-target'
 [void][IO.Directory]::CreateDirectory($junctionTarget)
 [IO.File]::WriteAllText((Join-Path $junctionTarget 'proof.txt'), 'descendant links must be rejected')
-$junction = Join-Path $external 'forbidden-child'
-if (-not [IO.Path]::GetFullPath($junction).StartsWith([IO.Path]::GetFullPath($external) + [IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase)) { throw 'TEST_JUNCTION_BOUNDARY' }
+$junction = Join-Path $root 'forbidden-child'
 [void](New-Item -ItemType Junction -Path $junction -Target $junctionTarget)
 try {
-    Assert-Rejected 'external-child-junction-file' { Get-NativeExactPhaseReference $repository (Join-Path $junction 'proof.txt') } 'PHASE_EXECUTION_REPARSE_POINT'
-    Assert-Rejected 'external-child-junction-output' { Assert-NativeExactPhaseOutputPath $repository (Join-Path $junction 'next') } 'PHASE_EXECUTION_OUTPUT_REPARSE_POINT'
+    Assert-Rejected 'child-junction-file' { Get-NativeExactPhaseReference $repository (Join-Path $junction 'proof.txt') } 'PHASE_EXECUTION_REPARSE_POINT'
+    Assert-Rejected 'child-junction-output' { Assert-NativeExactPhaseOutputPath $repository (Join-Path $junction 'next') } 'PHASE_EXECUTION_OUTPUT_REPARSE_POINT'
 } finally {
     # Remove only this test-owned directory link; preserve its target and logs.
     Remove-Item -LiteralPath $junction -Force
 }
-Assert-Rejected 'external-sibling-rejected' {
-    Assert-NativeExactPhaseOutputPath $repository (Join-Path $env:LOCALAPPDATA 'Sollang-other/proof.json')
-} 'PHASE_EXECUTION_OUTPUT_BOUNDARY'
-Assert-Rejected 'external-parent-escape-rejected' {
-    Assert-NativeExactPhaseOutputPath $repository (Join-Path $external '../../../escaped.json')
-} 'PHASE_EXECUTION_OUTPUT_BOUNDARY'
-Remove-Item -LiteralPath $externalFile
-Remove-Item -LiteralPath $external
 # Synthetic authority is isolated here; operational commands below are tiny OS
 # children, never compiler builds or phase promotion of these regression files.
 $fixture = Join-Path $root 'fixture.slg'; [IO.File]::WriteAllText($fixture, 'test source')
@@ -176,43 +171,28 @@ $run = Get-Content "$prefix.run.json" -Raw | ConvertFrom-Json
 if ($run.executableBinary.sha256 -ine (Get-FileHash $binary).Hash -or $run.compilerSide -cne 'managed' -or $run.stage -cne 'run') { throw 'TEST_ACTUAL_LINKAGE_FAILED' }
 $passed.Add('normal-positive')
 
-# Same exact process and input contract, with evidence in the owned external root.
-[void][IO.Directory]::CreateDirectory($external)
-$externalContext = [pscustomobject]@{Root=$repository;CompilerSide='managed';
-    Contract=[pscustomobject]@{phase='test';cases=@($case);evidenceDirectory=$external};
+# Same exact process and input contract, with an absolute evidence directory.
+$absolute = Join-Path $root 'absolute-evidence'
+[void][IO.Directory]::CreateDirectory($absolute)
+$absoluteContext = [pscustomobject]@{Root=$repository;CompilerSide='managed';
+    Contract=[pscustomobject]@{phase='test';cases=@($case);evidenceDirectory=$absolute};
     CompilerBinary=$context.CompilerBinary;InputHashes=$context.InputHashes}
-$externalLink = Join-Path $external 'linked'
-$null = New-Item -ItemType Junction -Path $externalLink -Target $root
-Assert-Rejected 'external-reparse-file-rejected' { Get-NativeExactPhaseFile $repository (Join-Path $externalLink 'fixture.slg') } 'PHASE_EXECUTION_REPARSE_POINT'
-Assert-Rejected 'external-reparse-output-rejected' { Assert-NativeExactPhaseOutputPath $repository (Join-Path $externalLink 'future.json') } 'PHASE_EXECUTION_OUTPUT_REPARSE_POINT'
-if (-not [IO.Path]::GetFullPath($externalLink).StartsWith([IO.Path]::GetFullPath($external) + [IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase)) { throw 'TEST_LINK_CLEANUP_BOUNDARY' }
-Remove-Item -LiteralPath $externalLink
-$externalPrefix = Get-NativeExactPhaseOutcomePrefix $externalContext $case
-$externalBinary = Join-Path $external 'product.exe'
-$externalCompile = Join-Path $external 'compile.execution.json'
-$externalStart = Get-NativeExactPhaseCommandInputs $externalContext @($compileChild)
-$null = Invoke-VerificationProcessCapture -FilePath $pwsh -ArgumentList @('-NoProfile','-File',$compileChild,$externalBinary,$fixture) -Description 'external phase compile child' -TimeoutMilliseconds 10000 -ExecutionRecordPath $externalCompile
-$null = Write-NativeExactPhaseOutcome $externalContext $case compile $externalCompile $externalPrefix $externalBinary -InputHashesStart $externalStart
-$externalRun = Join-Path $external 'run.execution.json'
-$externalStart = Get-NativeExactPhaseCommandInputs $externalContext @($externalBinary)
-$null = Invoke-VerificationProcessCapture -FilePath $externalBinary -ArgumentList @('/d','/c','echo actual') -Description 'external phase run child' -TimeoutMilliseconds 10000 -ExecutionRecordPath $externalRun
-$externalOutcome = Write-NativeExactPhaseOutcome $externalContext $case run $externalRun $externalPrefix $externalBinary -InputHashesStart $externalStart
-$externalReadback = Read-NativeExactPhaseReference $repository ([pscustomobject]$externalOutcome)
-if ($externalReadback.actualStdout -cne "actual`r`n" -or $externalReadback.executableBinary.sha256 -ine (Get-FileHash $externalBinary).Hash) { throw 'TEST_EXTERNAL_PROCESS_LINKAGE' }
-$passed.Add('external-real-process-receipts')
-$artifactRoot = Get-Item -LiteralPath (Join-Path $env:LOCALAPPDATA 'Sollang')
-if ($artifactRoot.Attributes -band [IO.FileAttributes]::ReparsePoint) {
-    $targetRoot = $artifactRoot.ResolveLinkTarget($true)
-    if ($targetRoot.Name.Equals($artifactRoot.Name, [StringComparison]::OrdinalIgnoreCase)) {
-        $relativeReceipt = [IO.Path]::GetRelativePath($artifactRoot.FullName, "$externalPrefix.run.json")
-        $physicalReceipt = Get-NativeExactPhaseReference $repository (Join-Path $targetRoot.FullName $relativeReceipt)
-        if ($physicalReceipt.sha256 -cne $externalOutcome.sha256) { throw 'TEST_EXTERNAL_PHYSICAL_RECEIPT_LINKAGE' }
-        $passed.Add('external-physical-process-receipt')
-    }
-}
-[IO.File]::AppendAllText("$externalPrefix.run.json", ' ')
-Assert-Rejected 'external-evidence-drift-rejected' { Read-NativeExactPhaseReference $repository ([pscustomobject]$externalOutcome) } 'PHASE_EXECUTION_REFERENCE_DRIFT'
-Remove-Item -LiteralPath $externalBinary
+$absolutePrefix = Get-NativeExactPhaseOutcomePrefix $absoluteContext $case
+$absoluteBinary = Join-Path $absolute 'product.exe'
+$absoluteCompile = Join-Path $absolute 'compile.execution.json'
+$absoluteStart = Get-NativeExactPhaseCommandInputs $absoluteContext @($compileChild)
+$null = Invoke-VerificationProcessCapture -FilePath $pwsh -ArgumentList @('-NoProfile','-File',$compileChild,$absoluteBinary,$fixture) -Description 'absolute phase compile child' -TimeoutMilliseconds 10000 -ExecutionRecordPath $absoluteCompile
+$null = Write-NativeExactPhaseOutcome $absoluteContext $case compile $absoluteCompile $absolutePrefix $absoluteBinary -InputHashesStart $absoluteStart
+$absoluteRun = Join-Path $absolute 'run.execution.json'
+$absoluteStart = Get-NativeExactPhaseCommandInputs $absoluteContext @($absoluteBinary)
+$null = Invoke-VerificationProcessCapture -FilePath $absoluteBinary -ArgumentList @('/d','/c','echo actual') -Description 'absolute phase run child' -TimeoutMilliseconds 10000 -ExecutionRecordPath $absoluteRun
+$absoluteOutcome = Write-NativeExactPhaseOutcome $absoluteContext $case run $absoluteRun $absolutePrefix $absoluteBinary -InputHashesStart $absoluteStart
+$absoluteReadback = Read-NativeExactPhaseReference $repository ([pscustomobject]$absoluteOutcome)
+if ($absoluteReadback.actualStdout -cne "actual`r`n" -or $absoluteReadback.executableBinary.sha256 -ine (Get-FileHash $absoluteBinary).Hash -or
+    [IO.Path]::IsPathRooted($absoluteOutcome.path)) { throw 'TEST_ABSOLUTE_PROCESS_LINKAGE' }
+$passed.Add('absolute-real-process-receipts')
+[IO.File]::AppendAllText("$absolutePrefix.run.json", ' ')
+Assert-Rejected 'absolute-evidence-drift-rejected' { Read-NativeExactPhaseReference $repository ([pscustomobject]$absoluteOutcome) } 'PHASE_EXECUTION_REFERENCE_DRIFT'
 
 $negative = [pscustomobject]@{id='negative';fixture=$case.fixture;expectedStages=[pscustomobject]@{compile=[pscustomobject]@{exitCode=1;stdout='';stderr="actual rejection`n"}}}
 $negativeRecord = Join-Path $root 'negative.execution.json'
@@ -512,4 +492,4 @@ $result = @{status='passed';completed=$passed.Count;total=$passed.Count;cases=@(
 Save-Json (Join-Path $root 'test-result.json') $result
 Write-Host "[native exact phase regression] PASS $($passed.Count)/$($passed.Count); $root/test-result.json"
 # Generated test executables have no phase consumers. Retain records/source/logs.
-Remove-Item -LiteralPath $binary,$other
+Remove-Item -LiteralPath $binary,$other,$absoluteBinary

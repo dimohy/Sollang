@@ -9,7 +9,8 @@ from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parent.parent
-FORMATTER = Path.home() / "AppData/Local/Sollang/c92-fixed-array-region-abi-direct-20261001-20/compiler.exe"
+FORMATTER = ROOT / json.loads((ROOT / "scripts/contracts/active-goal-progress.json")
+                              .read_text(encoding="utf-8-sig"))["currentNativeCompiler"]
 
 
 class FormatPreflightTests(unittest.TestCase):

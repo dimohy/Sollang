@@ -38,6 +38,15 @@ class ProductTests(unittest.TestCase):
     def test_current_product_is_reusable(self):
         self.assertEqual(product.validate(self.root, self.build)['compiler'], str(self.compiler))
 
+    def test_kept_build_keeps_the_names_of_its_former_folder(self):
+        kept = self.root / 'artifacts/complete/l-drive-sollang/build'
+        kept.parent.mkdir(parents=True)
+        self.build.rename(kept)
+        self.record['generatedArtifactHashes'][0]['path'] = (
+            'C:\\Users\\someone\\AppData\\Local\\Sollang\\build\\compiler.exe.ll')
+        (kept / 'result.json').write_text(json.dumps(self.record))
+        self.assertEqual(product.validate(self.root, kept)['llvm'], str(kept / 'compiler.exe.ll'))
+
     def test_stale_source_rejects_reuse(self):
         self.source.write_text('changed')
         with self.assertRaisesRegex(ValueError, 'SOURCE_INPUT_DRIFT'):

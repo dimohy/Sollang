@@ -2,9 +2,11 @@
 from pathlib import Path
 import re
 
+from completed_artifact_plan import RETAINED_OUTPUT
 from verification_focused_proof import closed_processes, library_observations
 from verification_observations import read, require
 
+ROOT = Path(__file__).resolve().parent.parent
 
 GENERIC = {'console': 'console', 'windows': 'windows', 'storage': 'storage',
            'parallel-frame': 'parallel-frame', 'runtimeContext': 'runtime-context',
@@ -177,7 +179,7 @@ def original_windows_run(reader, ref, kind, side):
     # The same four historical runs as LlvmCoverage.delta_executions, narrowed
     # to the named result. No current execution can use this location.
     require(kind in ('cache', 'library') and side in ('managed', 'native'), 'REPLAY_WINDOWS_ORIGIN')
-    path = Path.home() / 'AppData/Local/Sollang' / f'v05-resume-llvm-{kind}-{side}' / 'result.json'
+    path = ROOT / RETAINED_OUTPUT / f'v05-resume-llvm-{kind}-{side}' / 'result.json'
     require(Path(ref['path']) == path and reader.hashes.hash(path) == ref['sha256'], 'REPLAY_WINDOWS_ORIGIN')
     return read(path)
 

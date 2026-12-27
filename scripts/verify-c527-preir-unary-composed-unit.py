@@ -12,9 +12,9 @@ from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[1]
-BUILD = Path("C:/Users/dimohy/AppData/Local/Sollang/c527-s001-contextual-float-compiler-o1-20260929-01")
-BEFORE = Path("C:/Users/dimohy/AppData/Local/Sollang/c527-preir-unary-composed-facts-baseline-20260929-01")
-AFTER = Path("C:/Users/dimohy/AppData/Local/Sollang/c527-preir-unary-composed-facts-after-20260929-03")
+BUILD = ROOT / "artifacts/complete/l-drive-sollang/c527-s001-contextual-float-compiler-o1-20260929-01"
+BEFORE = ROOT / "artifacts/complete/l-drive-sollang/c527-preir-unary-composed-facts-baseline-20260929-01"
+AFTER = ROOT / "artifacts/complete/l-drive-sollang/c527-preir-unary-composed-facts-after-20260929-03"
 EVIDENCE = {
     "managed": ROOT / "artifacts/scratch/c527-preir-unary-composed-managed-first-20260929-01/result.json",
     "sourceComparison": ROOT / "artifacts/scratch/c527-preir-unary-composed-source-comparison-20260929-01.json",

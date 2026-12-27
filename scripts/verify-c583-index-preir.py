@@ -2,10 +2,10 @@
 
 import hashlib
 import argparse
-import json
 import subprocess
 from pathlib import Path
 
+from completed_artifact_plan import read_record
 from interpolation_current_source import historical_compiler_hash, validate_sources
 
 
@@ -22,7 +22,7 @@ def path(value: str) -> Path:
 
 
 def read(value: str) -> dict:
-    return json.loads(path(value).read_text(encoding="utf-8-sig"))
+    return read_record(path(value))
 
 
 def sha(value: str) -> str:

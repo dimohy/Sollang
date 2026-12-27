@@ -33,6 +33,14 @@ compiler build is not permission to delete a product needed by its pending
 tests. Its partition temporary files can be removed after build verification;
 the caller closes the rest of the output after its tests finish.
 
+Build a self-hosted compiler that later work reuses in its own directory below
+`artifacts/active/compilers`. That folder holds at most three, because at most
+three reusable compilers of a kind are kept. A seed compiler in another folder
+is protected but not counted. When the tests of a compiler have ended, release
+it with `Close-CompilerArtifactConsumers` from `scripts/ArtifactLifecycle.ps1`.
+A new build that finds the folder full removes only the oldest finished
+compilers it needs to, and stops when too few are finished.
+
 Check changed authoritative SLG source with the existing format verifier
 before a compiler build or frozen sweep. Run the full authoritative formatting
 check before the expensive Stage2 and Stage3 compiler preflight.

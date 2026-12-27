@@ -1,8 +1,9 @@
 """Validate the C591 contextual key source, compiler, and focused pairs."""
 
 import hashlib
-import json
 from pathlib import Path
+
+from completed_artifact_plan import read_record
 
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -22,7 +23,7 @@ def lines(value: str) -> list[str]:
     return path(value).read_text(encoding="utf-8-sig").splitlines()
 
 
-receipt = json.loads(RECEIPT.read_text(encoding="utf-8-sig"))
+receipt = read_record(RECEIPT)
 assert receipt["status"] == "passed"
 assert (receipt["completed"], receipt["total"]) == (6, 6)
 assert [step["status"] for step in receipt["steps"]] == ["complete"] * 6
@@ -44,11 +45,11 @@ assert "ir=6 kind=1 parent=2 operand0=-1 operand1=-1" in ast
 assert lines(receipt["preIrProbe"]["stdout"]) == [
     "literal=2 type=27", "field=3 ordinal=1", "field=5 ordinal=0"
 ]
-build = json.loads(path(receipt["selfhostBuild"]).read_text(encoding="utf-8-sig"))
+build = read_record(path(receipt["selfhostBuild"]))
 assert build["status"] == "passed" and build["inputsStable"]
 assert build["compilerSha256"] == receipt["selfhostCompilerSha256"]
 assert sha256(str(path(receipt["selfhostBuild"]).parent / "compiler.exe")) == receipt["selfhostCompilerSha256"]
-pair = json.loads(path(receipt["positivePair"]).read_text(encoding="utf-8-sig"))
+pair = read_record(path(receipt["positivePair"]))
 assert pair["status"] == "passed" and pair["inputStable"]
 assert pair["completed"] == pair["total"] and pair["total"] >= 2
 assert len(pair["runs"]) == 2 * pair["total"]

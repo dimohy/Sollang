@@ -10,14 +10,14 @@ from pathlib import Path
 from datetime import datetime, timezone
 
 from context_suite_evidence import suite_required_inputs, validate_focused_suite
-from completed_artifact_plan import assert_artifact_path
+from completed_artifact_plan import assert_artifact_path, read_record
 
 
 ROOT = Path(__file__).resolve().parent.parent
 
 
 def read(path: Path) -> dict:
-    return json.loads(path.read_text(encoding="utf-8-sig"))
+    return read_record(path)
 
 
 def sha(path: Path) -> str:

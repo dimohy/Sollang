@@ -227,7 +227,7 @@ class RequiredScope(unittest.TestCase):
         runner_ref = {'path': 'runner.py', 'sha256': self.digest(runner)}
         contract_ref = self.save('contract.json', {})
         self.save('paired.json', {'executionInputs': {'runner': runner_ref, 'contract': contract_ref}})
-        rows = [{'status': 'complete', 'decisionInventory': {
+        rows = [{'phase': 'parsing', 'status': 'complete', 'decisionInventory': {
             'status': 'reviewed', 'decisions': [{'id': 'source'}],
             'managedFirstRecord': 'paired.json', 'pairedRecord': 'paired.json'}}]
         self.assertEqual(authority.preflight_phase_record_inputs(rows, self.root), 2)

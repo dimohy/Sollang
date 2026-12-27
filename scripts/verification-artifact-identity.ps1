@@ -1,6 +1,9 @@
 # Resolve the recorded workspace identity independently of file existence.
-# The historical P workspace was moved to the current repository; it is not
-# a second location to probe and must never require a compatibility alias.
+# The historical P workspace was moved to the current repository, and former
+# output folders outside of it are retained below its artifacts folder. None of
+# them is a second location to probe, and none may require a compatibility
+# alias. The rules are those of retained_output in completed_artifact_plan.py;
+# contracts/fixtures/former-names.json holds the names both have to answer alike.
 function Resolve-CompilerEvidencePath {
     [CmdletBinding()]
     param(
@@ -8,17 +11,18 @@ function Resolve-CompilerEvidencePath {
         [Parameter(Mandatory)][string]$LiteralPath
     )
     $root = [IO.Path]::GetFullPath($RepositoryRoot).TrimEnd('\', '/')
-    $historicalPrefix = 'P:\MyWorks\Sollang\'
-    $recorded = $LiteralPath.Replace('/', '\')
-    if ($recorded.StartsWith($historicalPrefix, [StringComparison]::OrdinalIgnoreCase)) {
-        $relative = $recorded.Substring($historicalPrefix.Length)
-        if ([string]::IsNullOrWhiteSpace($relative) -or
-            @($relative.Split('\') | Where-Object { $_ -in @('.', '..', '') }).Count -ne 0 -or
-            [IO.Path]::IsPathRooted($relative) -or $relative.Contains(':')) {
+    # {0} is a Linux mount folder, {1} one or more separators of either kind.
+    $former = ('^(?:(?:P:|{0}P)(?<workspace>{1})MyWorks|' +
+        '(?:[A-Z]:|{0}[A-Z]){1}Users{1}[^\\/"]+{1}AppData{1}Local|(?:L:|{0}L){1}Artifacts)' +
+        '{1}Sollang(?:{1}(?<relative>.*))?$') -f '[\\/]+mnt[\\/]+', '[\\/]+'
+    if ($LiteralPath -match $former) {
+        $base = if ($Matches.ContainsKey('workspace')) { $root } else { $root + '\artifacts\complete\l-drive-sollang' }
+        $parts = @(([string]$Matches['relative']).Split([char[]]'\/') | Where-Object { $_ -notin @('', '.') })
+        if (@($parts | Where-Object { $_ -eq '..' -or $_.Contains(':') }).Count -ne 0) {
             throw "ARTIFACT_HISTORICAL_PATH_INVALID: $LiteralPath"
         }
-        $path = [IO.Path]::GetFullPath($relative, $root)
-        if (-not $path.StartsWith($root + '\', [StringComparison]::OrdinalIgnoreCase)) {
+        $path = [IO.Path]::GetFullPath((@($base) + $parts) -join '\')
+        if ($path -ne $base -and -not $path.StartsWith($base + '\', [StringComparison]::OrdinalIgnoreCase)) {
             throw "ARTIFACT_HISTORICAL_PATH_INVALID: $LiteralPath"
         }
         return $path
@@ -111,8 +115,7 @@ function Get-CompilerEvidenceHash {
         [IO.Path]::GetFileName($path) -cne 'compiler.exe') {
         throw "ARTIFACT_LIVE_IDENTITY_REQUIRED: $path"
     }
-    # Use the lifecycle's single path authority for both workspace artifacts
-    # and its explicitly configured LOCALAPPDATA/Sollang output root.
+    # Use the lifecycle's single path authority for workspace artifacts.
     $pathValidation = & python -X utf8 -c 'import sys; from pathlib import Path; sys.path.insert(0, sys.argv[1]); from completed_artifact_plan import assert_artifact_path; assert_artifact_path(Path(sys.argv[2]), Path(sys.argv[3]))' `
         $PSScriptRoot $RepositoryRoot $path
     if ($LASTEXITCODE -ne 0) { throw "ARTIFACT_LIVE_IDENTITY_REQUIRED: $path" }

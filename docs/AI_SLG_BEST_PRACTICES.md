@@ -2867,6 +2867,23 @@ call while consumers remain pending. Before executing a plan, reject any target
 inside a retained compiler product family. Declaring a reusable directory alone
 does not establish preservation for every product layout.
 
+Reusable self-hosted compilers belong in `artifacts/active/compilers`, one
+directory each. The folder holds at most three, the number of reusable compilers
+kept of one kind. `build-focused-selfhost-compiler.ps1` checks this before it
+builds. A seed compiler in another folder is protected but not counted. A new
+product stays protected until the tests that use it have ended. Then release it
+and name the results of those tests and the newer build:
+
+```powershell
+. ./scripts/ArtifactLifecycle.ps1
+Close-CompilerArtifactConsumers -OutputDirectory <old> `
+    -ConsumerResult <result.json of its tests> -ReplacementBuild <newer>
+```
+
+When the folder is full, the next build removes the oldest finished products
+until there is one place, and no others. If too few are finished or released, it
+stops with `ARTIFACT_CAPACITY_PROTECTED_OR_UNVERIFIED` and removes nothing.
+
 For dedicated .NET probes, pin the project file and record the exact `dotnet
 build` command, successful exit, and confirmed process shutdown. MSBuild
 `.cache` files qualify for common cleanup only inside that project's owned
@@ -3028,8 +3045,8 @@ or session notes here. Keep those in existing task evidence. Update
 Ordinary implementation work does not require rewriting this guide or a handoff.
 
 Preserve unrelated changes and keep temporary compilation artifacts under
-`artifacts/scratch/` or an OS-created temporary directory. Use focused checks
-and reuse successful evidence until a relevant input or requirement changes.
+`artifacts/scratch/`. Use focused checks and reuse successful evidence until a
+relevant input or requirement changes.
 
 Focused references, when needed: [`PHILOSOPHY.md`](PHILOSOPHY.md),
 [`GETTING_STARTED.md`](GETTING_STARTED.md), [`ARRAYS.md`](ARRAYS.md),

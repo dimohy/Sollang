@@ -1,8 +1,9 @@
 """Verify current-source member result facts and retained index ownership."""
 
 import hashlib
-import json
 from pathlib import Path
+
+from completed_artifact_plan import read_record
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -10,7 +11,7 @@ RECEIPT = ROOT / "artifacts/scratch/c597-member-result-unit-20260928-01.json"
 
 
 def read_json(path: Path) -> dict:
-    return json.loads(path.read_text(encoding="utf-8-sig"))
+    return read_record(path)
 
 
 def sha(path: Path) -> str:

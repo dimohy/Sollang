@@ -2,13 +2,13 @@
 
 import hashlib
 import argparse
-import json
 import re
 import subprocess
 import sys
 import runpy
 from pathlib import Path
 
+from completed_artifact_plan import read_record
 from context_suite_evidence import suite_required_inputs, validate_focused_suite
 
 
@@ -16,7 +16,7 @@ ROOT = Path(__file__).resolve().parent.parent
 
 
 def read(path: Path) -> dict:
-    return json.loads(path.read_text(encoding="utf-8-sig"))
+    return read_record(path)
 
 
 def sha(path: Path) -> str:

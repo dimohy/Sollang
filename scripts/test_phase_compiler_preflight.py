@@ -5,7 +5,9 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
+from completed_artifact_plan import read_record
 from phase_compiler_preflight import CompilerPreflight, projection_build_inputs
 from phase_auxiliary_observations import _retired_llvm_inputs
 from phase_replay_coverage import ReplayCoverage
@@ -34,8 +36,7 @@ class CompilerPreflightTests(unittest.TestCase):
                    self.file('driver.slg', 'compiler source'), self.file('stdlib/base.slg', 'library source')]
         self.before = dict(path=self.name, sha256=self.prior['sha256'])
         pins = {str(self.root / x['path']): x['sha256'] for x in [*sources, self.before]}
-        data = dict(inputs=pins, optimization='O2', jobs=24, target='windows-x64')
-        fingerprint = hashlib.sha256(json.dumps(data, sort_keys=True, separators=(',', ':')).encode()).hexdigest().upper()
+        fingerprint = self.fingerprint(pins)
         self.birth = dict(status='passed', exit=0, completed=1, total=1, inputsStable=True, processesStopped=True,
                           compilerSha256=self.native['sha256'], optimization='O2', jobs=24,
                           generatedOutputHashes={str(self.root / 'compiler.exe'): self.native['sha256']},
@@ -44,7 +45,15 @@ class CompilerPreflightTests(unittest.TestCase):
                           inputFingerprintKind='sha256-canonical-input-json-v1',
                           processes=[dict(exit=0, shutdownConfirmed=True, command=['build-focused-selfhost-compiler.ps1'],
                                           naturalShutdownObservation={'outcome': 'drained'})])
-        self.build = self.save('birth.json', self.birth)
+        self.seal(self.birth)
+
+    def fingerprint(self, pins):
+        data = dict(inputs=pins, optimization='O2', jobs=24, target='windows-x64')
+        return hashlib.sha256(json.dumps(data, sort_keys=True, separators=(',', ':')).encode()).hexdigest().upper()
+
+    def seal(self, birth):
+        reader = self.reader
+        self.build = self.save('birth.json', birth)
         self.origin = dict(native=self.build, before=self.before, archive=self.prior)
         self.run = dict(command=['pwsh', '-NoProfile', '-File', self.name, '-StaticAssertionsOnly',
                                  '-CollectStaticAssertionFailures'], exitCode=0, inputsStable=True,
@@ -85,6 +94,23 @@ class CompilerPreflightTests(unittest.TestCase):
         self.file(self.name, 'changed after review')
         with self.assertRaisesRegex(ValueError, 'INPUT_CHANGED_BEFORE_ACCEPTANCE'):
             self.reader.hashes.finish()
+
+    @patch('phase_requalified_coverage.read')
+    def test_fingerprint_covers_the_recorded_names(self, read):
+        read.side_effect = lambda path: read_record(path, self.root)
+
+        def former(value):
+            return json.loads(json.dumps(value).replace(json.dumps(str(self.root))[1:-1], 'P:\\\\MyWorks\\\\Sollang'))
+
+        birth = former(self.birth)
+        digest = self.fingerprint(birth['inputHashes'])
+        self.assertNotEqual(digest, self.birth['inputFingerprint'])
+        self.seal(dict(birth, inputFingerprint=digest, finalInputFingerprint=digest))
+        self.assertEqual(self.binding().build['inputHashes'], self.birth['inputHashes'])
+        self.reader.hashes = InputSnapshot()
+        self.seal(birth)
+        with self.assertRaisesRegex(ValueError, 'PREFLIGHT_FINGERPRINT'):
+            self.binding()
 
     def test_no_reference_keeps_strict_build_pins(self):
         del self.reader.manifest['compilerPreflight']

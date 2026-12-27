@@ -14,7 +14,7 @@ MANAGED_EMITTER = ROOT / "src/Sollang.Compiler/CodeGen/LlvmEmitter.Structs.cs"
 FACTS = ROOT / "selfhost/semantic/expression_type_ids.slg"
 SELFHOST_EMITTER = ROOT / "selfhost/llvm/text/foundation.slg"
 MANAGED_PROOF = ROOT / "artifacts/scratch/c527-struct-literal-text-managed-first-20260929-01.json"
-SELFHOST_RUN = Path(r"C:\Users\dimohy\AppData\Local\Sollang\c527-struct-literal-text-selfhost-before-20260929-01")
+SELFHOST_RUN = ROOT / "artifacts/complete/l-drive-sollang/c527-struct-literal-text-selfhost-before-20260929-01"
 OUTPUT = ROOT / "artifacts/scratch/c527-struct-literal-text-source-comparison-20260929-01.json"
 
 

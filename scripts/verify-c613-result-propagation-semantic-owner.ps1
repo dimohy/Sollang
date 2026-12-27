@@ -7,6 +7,7 @@ param(
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 $root = [IO.Path]::GetFullPath($RepositoryRoot)
+. (Join-Path $PSScriptRoot 'verification-artifact-identity.ps1')
 function Resolve-C613ExpectedDiagnostic([string]$CurrentRoot, $Negative) {
     $sourceName = [IO.Path]::GetFileName([string]$Negative.source)
     $expectedName = [IO.Path]::ChangeExtension($sourceName, '.stderr.contains.txt')
@@ -245,9 +246,9 @@ if ($currentScope -and $owner.verificationScope -cne 'original12-current-input')
     throw 'C613 current verification scope is unsupported'
 }
 if (-not $currentScope) {
-    $managedFirst = Get-Content -LiteralPath $unit.steps[0].evidence -Raw | ConvertFrom-Json
-    $build = Get-Content -LiteralPath $unit.steps[2].evidence -Raw | ConvertFrom-Json
-    $positive = Get-Content -LiteralPath $focused.positiveEvidence -Raw | ConvertFrom-Json
+    $managedFirst = Get-Content -LiteralPath (Resolve-CompilerEvidencePath -RepositoryRoot $root -LiteralPath $unit.steps[0].evidence) -Raw | ConvertFrom-Json
+    $build = Get-Content -LiteralPath (Resolve-CompilerEvidencePath -RepositoryRoot $root -LiteralPath $unit.steps[2].evidence) -Raw | ConvertFrom-Json
+    $positive = Get-Content -LiteralPath (Resolve-CompilerEvidencePath -RepositoryRoot $root -LiteralPath $focused.positiveEvidence) -Raw | ConvertFrom-Json
 }
 if ($owner.status -cne 'canonical-single-result-owner-focused-verified') {
     throw 'Current pre-IR Result owner has not completed its focused runtime verification'
@@ -312,7 +313,8 @@ if ($currentScope) {
     Write-Host '[C613 Result propagation semantic owner] PASS current original12 on both compilers, original negative4 before LLVM, and current single pre-IR owner. Historical user-profile receipts are not relabeled as replayed; whole source/Stage gates remain separate.'
     return
 }
-foreach ($path in $focused.negativeEvidence) {
+foreach ($recorded in $focused.negativeEvidence) {
+    $path = Resolve-CompilerEvidencePath -RepositoryRoot $root -LiteralPath $recorded
     $negative = Get-Content -LiteralPath $path -Raw | ConvertFrom-Json
     $directory = Split-Path -Parent $path
     $managedStderr = [IO.File]::ReadAllText((Join-Path $directory 'managed.stderr.txt')).Replace("`r`n", "`n")

@@ -7,9 +7,11 @@ import hashlib
 import json
 from pathlib import Path
 
+from completed_artifact_plan import read_record
+
 
 ROOT = Path(__file__).resolve().parents[1]
-BASE = Path(r"C:\Users\dimohy\AppData\Local\Sollang")
+BASE = ROOT / "artifacts/complete/l-drive-sollang"
 COMPILER = BASE / "c527-struct-literal-expression-compiler-o1-20260929-01/compiler.exe"
 BUILD = BASE / "c527-struct-literal-expression-compiler-o1-20260929-01/result.json"
 RESULTS = {
@@ -33,7 +35,7 @@ def read(path: Path) -> str:
 def main() -> None:
     if OUTPUT.exists():
         raise ValueError(f"output already exists: {OUTPUT}")
-    build = json.loads(read(BUILD))
+    build = read_record(BUILD)
     compiler_hash = sha(COMPILER)
     if build["status"] != "passed" or not build["inputsStable"] or build["compilerSha256"] != compiler_hash:
         raise ValueError("current compiler build is invalid")
@@ -44,7 +46,7 @@ def main() -> None:
               TEXT_RUN / "text.build.stdout.txt", TEXT_RUN / "text.build.stderr.txt",
               TEXT_RUN / "text.native.stdout.txt", TEXT_RUN / "text.native.stderr.txt", Path(__file__).resolve()]
     for name, path in RESULTS.items():
-        result = json.loads(read(path))
+        result = read_record(path)
         if (result["status"] != "passed" or not result["inputsStable"]
                 or result["inputSha256"][str(COMPILER)] != compiler_hash):
             raise ValueError(f"retained control failed: {name}")

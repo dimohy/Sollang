@@ -184,7 +184,7 @@ $inputs = @($seed, $formatter, $manifest, $llvmAs, $clang, $closure, $parallelCl
     (Join-Path $PSScriptRoot 'contracts/artifact-lifecycle.json')) + $astKindInputs + $managedDependencies + $semanticPreflightInputs + $sources + $stdlibSources + $cacheSeedPaths + $managedProofPaths + $slgEmissionProofPaths + @($managedProofInputHashes.Keys)
 $inputs = @($inputs | Select-Object -Unique)
 $protectedCompilerDirectories = @(Get-FocusedSelfhostProtectedCompilerDirectories -Directories $protectedCompilerDirectories `
-    -InputPaths $inputs -ExternalOutputRoot (Join-Path $env:LOCALAPPDATA 'Sollang') -MaximumReusableCompilers 3)
+    -InputPaths $inputs -ExternalOutputRoot (Join-Path $root 'artifacts/active/compilers') -MaximumReusableCompilers 3)
 foreach ($path in $inputs) {
     if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
         throw "Focused self-host build input missing: $path"

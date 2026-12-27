@@ -1,8 +1,9 @@
 """Verify the current-source C585 owner diagnostics and retained positives."""
 
 import hashlib
-import json
 from pathlib import Path
+
+from completed_artifact_plan import read_record
 
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -11,7 +12,7 @@ RECEIPT = ROOT / "artifacts/scratch/c585-materialize-owner-unit-20260928-01.json
 
 def read(value: str) -> dict:
     path = Path(value)
-    return json.loads((path if path.is_absolute() else ROOT / path).read_text(encoding="utf-8-sig"))
+    return read_record(path if path.is_absolute() else ROOT / path)
 
 
 unit = read(str(RECEIPT))

@@ -7,6 +7,8 @@ import hashlib
 import json
 from pathlib import Path
 
+from completed_artifact_plan import read_record
+
 
 ROOT = Path(__file__).resolve().parents[1]
 PREVIOUS = ROOT / "artifacts/scratch/c527-preir-receiver-inventory-20260929-01.json"
@@ -15,11 +17,11 @@ FACTS = ROOT / "selfhost/semantic/expression_type_ids.slg"
 INFERENCE = ROOT / "selfhost/semantic/interpolation_inference.slg"
 PREPARATION = ROOT / "selfhost/llvm/text/context_prepare.slg"
 MANAGED = ROOT / "src/Sollang.Compiler/Semantics/SemanticCompiler.cs"
-COMPILER = Path(r"C:\Users\dimohy\AppData\Local\Sollang\c527-propagated-member-compiler-o1-20260929-01\compiler.exe")
+COMPILER = ROOT / "artifacts/complete/l-drive-sollang/c527-propagated-member-compiler-o1-20260929-01/compiler.exe"
 PROOFS = {
-    "instanceMethodResult": Path(r"C:\Users\dimohy\AppData\Local\Sollang\c527-propagated-member-kind10-retained-20260929-01\result.json"),
-    "intrinsicFlowResult": Path(r"C:\Users\dimohy\AppData\Local\Sollang\c527-propagated-member-intrinsic-retained-20260929-01\result.json"),
-    "resultPropagation": Path(r"C:\Users\dimohy\AppData\Local\Sollang\c527-propagated-member-focused-20260929-01\result.json"),
+    "instanceMethodResult": ROOT / "artifacts/complete/l-drive-sollang/c527-propagated-member-kind10-retained-20260929-01/result.json",
+    "intrinsicFlowResult": ROOT / "artifacts/complete/l-drive-sollang/c527-propagated-member-intrinsic-retained-20260929-01/result.json",
+    "resultPropagation": ROOT / "artifacts/complete/l-drive-sollang/c527-propagated-member-focused-20260929-01/result.json",
 }
 OUTPUT = ROOT / "artifacts/scratch/c527-receiver-phase-inventory-20260929-01.json"
 
@@ -39,7 +41,7 @@ def main() -> None:
     inputs = [PREVIOUS, LOWERING, FACTS, INFERENCE, PREPARATION, MANAGED,
               COMPILER, *PROOFS.values(), Path(__file__).resolve()]
     start = {str(path): sha(path) for path in inputs}
-    previous = json.loads(PREVIOUS.read_text(encoding="utf-8"))
+    previous = read_record(PREVIOUS)
     if (previous["status"] != "passed" or previous["mappedKinds"] != 14
             or previous["inputSha256"][str(LOWERING)] != sha(LOWERING)):
         raise ValueError("lowering syntax inventory changed")
@@ -68,7 +70,7 @@ def main() -> None:
     compiler_hash = sha(COMPILER)
     proof_status = {}
     for name, path in PROOFS.items():
-        proof = json.loads(path.read_text(encoding="utf-8"))
+        proof = read_record(path)
         if (proof["status"] != "passed" or not proof["inputsStable"]
                 or proof["inputSha256"][str(COMPILER)] != compiler_hash
                 or proof["inputSha256"][str(INFERENCE)] != sha(INFERENCE)

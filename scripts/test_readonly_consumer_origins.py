@@ -19,8 +19,8 @@ class SealedReadOnlyConsumerTests(unittest.TestCase):
         self.snapshot.parent.mkdir(parents=True)
         self.snapshot.write_bytes(b'original read-only reader')
         self.expected = authority.file_hash(self.snapshot)
-        self.registry = {'schemaVersion': 1, 'tools': {self.name: [
-            {'path': self.snapshot.relative_to(self.root).as_posix(), 'sha256': self.expected}]}}
+        self.registry = {'schemaVersion': 1, 'tools': {**dict.fromkeys(authority.READONLY_CONSUMERS, []),
+            self.name: [{'path': self.snapshot.relative_to(self.root).as_posix(), 'sha256': self.expected}]}}
 
     def save(self):
         (self.root/'artifacts/verification/snapshots/readonly-consumer-origins.json').write_text(

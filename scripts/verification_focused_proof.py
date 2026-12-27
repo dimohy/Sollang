@@ -5,15 +5,13 @@ import importlib.util
 from functools import cache
 from pathlib import Path
 
+from completed_artifact_plan import read_record as read
+
 ROOT = Path(__file__).resolve().parent.parent
 
 
 def sha(path):
     return hashlib.sha256(path.read_bytes()).hexdigest().upper()
-
-
-def read(path):
-    return json.loads(path.read_text(encoding='utf-8-sig'))
 
 
 def normalized_references(value, pointer=''):
@@ -417,7 +415,7 @@ def registry_observations(path, *, root=ROOT):
     path = Path(path).resolve()
     require(path.is_relative_to(root), 'REGISTRY_REFERENCE_CHANGED')
     hashes.hash(path)
-    qualified = json.loads(path.read_bytes())
+    qualified = read(path)
     require(qualified.get('status') == 'passed-original-prepared-registry3-current'
             and qualified.get('completed') == qualified.get('total') == 3,
             'REGISTRY_QUALIFICATION_SCOPE')
@@ -426,7 +424,7 @@ def registry_observations(path, *, root=ROOT):
         p = (root / reference['path']).resolve()
         require(p.is_relative_to(root) and hashes.hash(p) == reference['sha256'].upper(),
                 'REGISTRY_REFERENCE_CHANGED')
-        return p, json.loads(p.read_bytes())
+        return p, read(p)
 
     managed_path, managed = linked(qualified['managedResult'])
     producer_path, producer = linked(qualified['sourceObserverBuild'])
@@ -460,7 +458,7 @@ def registry_observations(path, *, root=ROOT):
     require(run is not None and run['command'][0] == 'dotnet'
             and run['command'][-1] == 'registered-type-universe-named-vectors',
             'REGISTRY_MANAGED_COMMAND_CHANGED')
-    observation = json.loads(Path(run['stdoutPath']).read_bytes())
+    observation = read(Path(run['stdoutPath']))
     require(observation == managed['cases'][0]['observation'], 'REGISTRY_MANAGED_GRAPH_CHANGED')
     compiler = Path(run['command'][2]).resolve()
     require(managed['inputHashes'].get(str(compiler), '').upper() == hashes.hash(compiler),

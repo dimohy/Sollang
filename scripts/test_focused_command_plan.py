@@ -67,39 +67,31 @@ class PlanTests(unittest.TestCase):
             self.check()
 
     def test_output_boundary_before_child(self):
-        self.plan['output'] = str(ROOT / 'src' / 'unowned-output')
-        with self.assertRaisesRegex(ValueError, 'OUTPUT_BOUNDARY'):
-            self.check()
+        for output in (ROOT / 'src' / 'unowned-output', ROOT.parent / 'unowned-output'):
+            self.plan['output'] = str(output)
+            with self.subTest(output=output), self.assertRaisesRegex(ValueError, 'OUTPUT_BOUNDARY'):
+                self.check()
 
-    def test_approved_external_output_uses_existing_execution_guards(self):
-        import completed_artifact_plan as artifacts
+    def test_output_below_artifacts_uses_existing_execution_guards(self):
         from verification_focused_proof import command_plan_observations
 
-        base = Path(tempfile.gettempdir()).resolve()
-        with tempfile.TemporaryDirectory(prefix='focused-plan-external-', dir=base) as temporary:
-            allowed = Path(temporary).resolve()
-            self.assertTrue(allowed.is_relative_to(base))
-            self.assertFalse(allowed.is_relative_to(ROOT / 'artifacts'))
-            output = allowed / 'result'
-            self.plan['output'] = str(output)
-            step = self.plan['cases'][0]['steps'][0]
-            step['command'] = [sys.executable, '-c', 'import sys; sys.stderr.write("expected error"); sys.exit(1)']
-            self.plan_path.write_text(json.dumps(self.plan), encoding='utf-8')
-
-            with patch.object(artifacts, 'external_artifact_root', return_value=allowed):
-                self.assertEqual(runner.execute(self.plan_path), 0)
-                result = json.loads((output / 'result.json').read_bytes())
-                self.assertEqual(result['status'], 'passed')
-                self.assertTrue(result['inputsStable'] and result['processesStopped'])
-                with patch('subprocess.Popen', side_effect=AssertionError('READ_ONLY_MUST_NOT_EXECUTE')):
-                    observed = command_plan_observations(output / 'result.json', self.plan_path)
-                    self.assertEqual(observed['completed'], 1)
-                    self.assertEqual(observed['record']['path'], (output / 'result.json').as_posix())
-                    self.golden.write_text('changed oracle', encoding='utf-8')
-                    with self.assertRaisesRegex(ValueError, 'COMMAND_PLAN_INPUT_CHANGED'):
-                        command_plan_observations(output / 'result.json', self.plan_path)
-                with self.assertRaisesRegex(ValueError, 'OUTPUT_BOUNDARY'):
-                    self.check()
+        output = self.folder / 'output'
+        step = self.plan['cases'][0]['steps'][0]
+        step['command'] = [sys.executable, '-c', 'import sys; sys.stderr.write("expected error"); sys.exit(1)']
+        self.plan_path.write_text(json.dumps(self.plan), encoding='utf-8')
+        self.assertEqual(runner.execute(self.plan_path), 0)
+        result = json.loads((output / 'result.json').read_bytes())
+        self.assertEqual(result['status'], 'passed')
+        self.assertTrue(result['inputsStable'] and result['processesStopped'])
+        with patch('subprocess.Popen', side_effect=AssertionError('READ_ONLY_MUST_NOT_EXECUTE')):
+            observed = command_plan_observations(output / 'result.json', self.plan_path)
+            self.assertEqual(observed['completed'], 1)
+            self.assertEqual(observed['record']['path'], (output / 'result.json').relative_to(ROOT).as_posix())
+            self.golden.write_text('changed oracle', encoding='utf-8')
+            with self.assertRaisesRegex(ValueError, 'COMMAND_PLAN_INPUT_CHANGED'):
+                command_plan_observations(output / 'result.json', self.plan_path)
+        with self.assertRaisesRegex(ValueError, 'OUTPUT_BOUNDARY'):
+            self.check()
 
     def test_duplicate_case_before_child(self):
         self.plan['cases'].append(copy.deepcopy(self.plan['cases'][0]))

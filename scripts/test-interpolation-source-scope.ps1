@@ -14,6 +14,7 @@ $comparison = Get-Content -LiteralPath (Resolve-CompilerEvidencePath $root $refe
 $paired = Get-Content -LiteralPath (Resolve-CompilerEvidencePath $root $reference.paired) -Raw | ConvertFrom-Json
 function Copy-Record($Record) { $Record | ConvertTo-Json -Depth 50 | ConvertFrom-Json }
 function Invoke-SourceGuard($Comparison, $Paired) {
+    $currentUnknown = $reference
     $unknownScopeComparison = $Comparison
     $unknownScopePaired = $Paired
     & $guard
