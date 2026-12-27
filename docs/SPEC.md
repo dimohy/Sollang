@@ -3946,8 +3946,15 @@ secret to v1/v2 Handshake long-header packets. `std.net.quic.application_engine`
 applies the application traffic secret to 1-RTT short-header packets, validates
 the destination connection ID and reserved bits, carries STREAM and DATAGRAM
 frames, and advances the receive key phase only after authentication succeeds
-with the next `traffic upd` secret. CONNECTION_CLOSE transport/application
-forms and HANDSHAKE_DONE have their RFC wire values and strict length checks.
+with the next secret, which has the label `quic ku`, or `quicv2 ku` in version 2.
+A key update replaces the packet protection key and the IV and keeps the header
+protection key. A connection answers an update of its peer with an own one before
+it sends again. It starts none itself, so sending fails with AEAD_LIMIT_REACHED
+after 2^23 packets. The packet number is taken before a packet is protected and
+is not used again, also when protecting or sending fails. An all-zero X25519
+result ends the handshake, and a listener ignores a ClientHello with a legacy
+session ID. CONNECTION_CLOSE transport/application forms and HANDSHAKE_DONE have
+their RFC wire values and strict length checks.
 MAX_DATA, MAX_STREAM_DATA, MAX_STREAMS, DATA_BLOCKED, STREAM_DATA_BLOCKED, and
 STREAMS_BLOCKED share the same varint codec and preserve the bidirectional or
 unidirectional stream-limit bit in their nominal values.
@@ -3995,14 +4002,13 @@ service that delivered the record.
 After authentication, `openProtocol`/`acceptProtocol` negotiate an exact
 application protocol byte string. `sendMessage` and `receiveMessage` use
 length-prefixed messages on the authenticated channel, `finish` closes the
-application direction, and `close` closes the QUIC connection. The present
-connection implementation exposes one bidirectional stream, so authentication,
-protocol negotiation, and messages currently reuse stream zero. This is a
-bounded P2P-channel implementation limit, not permission for repeated
-`Connection.openBi`/`acceptBi` calls to manufacture separate owners with the
-same wire ID. Connection-local non-reusing stream identities are required
-before multiplexed or unidirectional public APIs. Protocol names are limited
-to 1,024 bytes and messages to 60,000 bytes.
+application direction, and `close` closes the QUIC connection. A session uses
+one bidirectional stream of its connection: authentication, protocol
+negotiation, and messages share it, and a second channel needs a second
+connection. This is a limit of the P2P channel and not of
+`std.net.quic.Connection`, whose `openBi` and `acceptBi` return streams with
+different IDs. Protocol names are limited to 1,024 bytes and messages to
+60,000 bytes.
 
 This is direct P2P for peers whose advertised UDP endpoint is reachable, such
 as a LAN peer or a public/forwarded address. A `PeerRecord` is suitable for a
@@ -4895,6 +4901,136 @@ response is incomplete. `Server.shutdown(deadline)` stops accepting and returns 
 `Drain` that finishes started responses as in the plain server. After its response a
 client gets a tenth of the time that is left to close, so the other responses keep
 theirs.
+
+## QUIC Server
+
+`std.net.quic.server` accepts QUIC version 1 and 2 connections (RFC 9000, RFC
+9001, RFC 9002, RFC 9369) on one UDP socket. `options(endpoint, identity,
+protocols)` returns `Options` with the usual limits of web servers, and
+`Options.listen()` binds the socket. The identity is a `std.net.tls.server`
+identity. A client has to offer one of `protocols` with ALPN. There is no 0-RTT
+data, session resumption, preferred address, DATAGRAM frame or ECN mark, and the
+server sends datagrams of at most 1,200 bytes. It protects packets only with
+AES-128-GCM, which every implementation of TLS 1.3 has.
+
+One thread serves all connections. `Server.next(control)` sends, receives, repeats
+packets and runs timers until something has happened, and returns it as an `Event`.
+No other call waits, so a program that works for a long time between two calls of
+`next` delays all of its clients. A deadline in the past makes one round without
+waiting. `TimedOut`, `Cancelled` and a socket error leave the server usable.
+`flush()` sends what can leave at once, for a program that has to work before its
+next call.
+
+A `Peer` names one connection and a `StreamId` one of its streams. A name may outlive
+its connection: `read` then returns `Unknown`, `write` returns `Closed`, and the other
+calls do nothing. `Peer.place()` is below `maxConnections` and different for all
+connections of the moment, so a program can keep its own state in an array.
+`Established` is the first event of a connection and `Closed` the last one. After
+`Readable` the program calls `read(from, output, maxBytes)` until it returns something
+else than `Data`, because the event comes again only after more has arrived. What had
+arrived before the client or the idle timeout ended the connection makes its `Readable`
+events before `Closed`; what the program has not read when `next` returns `Closed` is
+gone. `write(to, bytes, start, length)` takes what the send buffers have room for, and a
+`Writable` event follows when it did not take everything. `openStream` returns `None`
+while the client allows no more streams, and an `Openable` event follows when it does.
+`finish`, `reset` and `stopSending` end a direction. `awaitDelivery` asks for a
+`Delivered` event once the client has acknowledged everything that was written until
+then. The kinds of events of one connection take turns, so a client that never stops
+sending keeps none from the program.
+
+`findStalled(peer, limit, least, output)` serves a time limit for clients that take
+nothing. Each call is a round for every stream with bytes that the client has not
+acknowledged, unless they only wait for their turn: a stream that has not used up its
+own credit has no round when the client has let all streams together go on by at least
+`least` bytes, with acknowledgments or with credit for the connection. Smaller steps add
+up over the calls. The count of a stream begins again whenever there is no round for it,
+and with new credit for it. The streams that have waited for more than `limit` rounds
+are appended to `output`. For a limit on clients that send nothing,
+`received(peer, bidirectional)` is the number of bytes that have arrived on all streams
+of one kind, without those behind a gap and those of streams that the program has asked
+to stop. `isWindowFull(peer)` tells that the client can send nothing before the program
+reads: bytes that the program can read have used up the credit of the connection. When
+bytes behind a gap have a part in that, the client itself has to go on.
+
+`streams.Limits` fixes the receive windows and send buffers. They do not grow by
+themselves. A client can upload at most `streamWindow` bytes in one round trip, which
+with the default of 262,144 bytes is 2.6 MB per second for a round trip of a tenth of a
+second. `connectionSendBuffer` holds what the client has not acknowledged yet on all
+streams, so it limits how much can be under way: with the default of 1,048,576 bytes 10
+MB per second for the same round trip. `streamSendBuffer` limits only what waits in one
+stream and was not sent yet. Larger values cost memory, because one client can make the
+server use up to four times `connectionWindow` for what it sends and
+`connectionSendBuffer` for what it does not take, together 5 MiB with the defaults. The
+other state of a connection has fixed limits, whatever the client sends.
+
+Until a client has proven its address, at most three times the bytes that came from it
+go to it. With `retryAfter` unfinished handshakes a new client first has to prove its
+address with a Retry packet. With `maxHandshakes` of them a client that has done so
+takes the place of the one that began first, and with `maxConnections` connections new
+clients are refused. `handshakeTimeout` ends a handshake for which the client has sent
+nothing for so long, or that is not complete after three times as long. A connection
+survives a change of the client's address once the client has answered at the new one
+(RFC 9000 section 9). The loss detection, the NewReno congestion control and the pacing
+follow RFC 9002. On a path that changes the order of packets, the limits after which a
+packet counts as lost grow up to 128 later packets and two round trips, and a reduction
+of the window is taken back when all packets that seemed lost have arrived. The keys are
+updated after `keyUpdateAfter` packets. When no update is possible, the connection ends
+with AEAD_LIMIT_REACHED before one key has protected more than 8,388,608 packets.
+
+The answers of a server that is bound to `0.0.0.0` or `[::]` leave from the address
+that the system chooses. A machine with several addresses therefore needs one server
+for each of them. The server asks for a receive buffer of 4 MiB and forbids the
+system to divide its datagrams.
+
+`refuseClients()` refuses new connections, and `next` returns `Stopped` when the last
+one is over. `closeConnection(peer, code)` ends a connection at once, and
+`close(code)` tells the same to all clients and closes the socket. Data that a client
+has not acknowledged can be lost with either. A client of an earlier run of the server
+is told that its connection is gone when `secret` is the same in both runs.
+
+The parts without input or output are modules of their own. `std.net.quic.core` joins
+them to one connection for either side. None of them has a clock; calls take the time in
+microseconds, and the largest `UInt64` means never. No received byte stops the program
+in any of them.
+
+`std.net.quic.protector` finds the packets of a datagram and protects and opens them. It
+keeps the previous key for late packets after an update and counts the packets of one
+key against the limits of RFC 9001 section 6.6. `frame_reader` reads the frames of a
+payload as positions in it. `parameters` reads and writes the transport parameters of
+either side. `retry` makes and checks address tokens and writes Retry, version
+negotiation and stateless reset packets. `identifiers` holds the connection IDs of both
+sides, and `paths` the addresses of the client.
+
+`std.net.quic.streams` holds the streams of one connection: their data, flow control and
+stream limits (RFC 9000 sections 2 to 4, 13.3 and 19). Frames of the peer go to the `on`
+functions, which return a transport error code when the connection has to end.
+`appendFrames` writes frames up to a length and lists what they carry, and
+`onAcknowledged` and `onLost` report what became of them. `create` refuses a connection
+window above 2^62 - 1, a stream window or send buffer above 2^30 and more than 65,536
+open streams of one type with INTERNAL_ERROR. A stream keeps at most 1,024 separate
+pieces behind missing bytes. MAX_STREAM_DATA follows after an eighth of the window, and
+so does MAX_DATA. When the peer has less than that left, MAX_DATA follows as soon as it
+allows as much again, but not for a few bytes at a time. So unread streams do not stop
+the others while they leave a part of the window. A BLOCKED frame is sent once for each
+value of a limit. A peer that has acknowledged new credit for a stream after it had used
+up the old one, and has sent nothing on any stream since, gets one PING, because a
+blocked `SSL_write` of OpenSSL can miss the credit and goes on only with the next packet.
+A stream leaves the table when both directions are finished; one that
+the peer has stopped before the program finished it stays until `write`, `finish` or
+`reset` is called for it. `receive_buffer` and `send_buffer` hold the bytes of one
+direction in a ring that grows with use and shrinks again.
+
+`std.net.quic.recovery` keeps the packet numbers, received ranges, loss detection,
+congestion window and pacing of one side of a connection (RFC 9002, RFC 9000 sections
+12.3 and 13.2). Calls name the packet number space: 0 for Initial, 1 for Handshake and 2
+for application data. `onReceived` notes a packet after its frames were processed, and
+`mustAcknowledge`, `canAcknowledge` and `appendAck` produce ACK frames of at most 32
+ranges. `onSent` keeps the `sent.Content` values of a packet, and `onAck` and
+`onDeadline` return them as acknowledged or lost. `allowance` is 0 or enough for one
+full datagram. The owner calls `onDeadline` once `deadline` has passed and repeats the
+call while it lies in the past. `Probe.Space` asks for one or two packets that have to
+be acknowledged, whatever the allowance is. An ACK of a number that was never sent is
+PROTOCOL_VIOLATION.
 
 
 ## HTTP/1.1 Client Connection Pool

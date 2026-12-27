@@ -1,6 +1,5 @@
 namespace std.net.quic.application_engine
 
-import std.crypto.tls13_keys as tls13
 import std.net.quic.error as errors
 import std.net.quic.frame as frames
 import std.net.quic.packet
@@ -109,11 +108,17 @@ openManyWithKeys keys: ref traffic_keys.Keys, datagram: [UInt8], destinationConn
 # packet-protection keys first, then exactly one RFC 9001 next-secret step.
 impl KeyState {
     public update: mut self -> Unit {
-        self.secret -> tls13.updateTrafficSecret => nextSecret
-        traffic_keys.derive(self.version, nextSecret) => nextKeys
+        self.secret -> traffic_keys.nextSecret(self.version) => nextSecret
+        self.keys -> deriveNext(self.version, nextSecret) => nextKeys
         nextSecret => self.secret
         nextKeys => self.keys
         not self.phase => self.phase
+    }
+
+    # Follows a key update of the peer, which expects the answer under the next
+    # keys as well (RFC 9001 6.2).
+    public follow: mut self, peerPhase: Bool -> Unit {
+        sameBool(self.phase, peerPhase) -> unless { self -> update }
     }
 
     public encode: self, destinationConnectionId: [UInt8], packetNumber: UInt64, value: move frames.Value -> Result<[UInt8; ~], errors.Error> {
@@ -148,8 +153,8 @@ impl KeyState {
                 isUnauthenticated(currentError) -> unless {
                     Result<Opened, errors.Error>.Err(currentError) -> return
                 }
-                self.secret -> tls13.updateTrafficSecret => nextSecret
-                traffic_keys.derive(self.version, nextSecret) => nextKeys
+                self.secret -> traffic_keys.nextSecret(self.version) => nextSecret
+                self.keys -> deriveNext(self.version, nextSecret) => nextKeys
                 not self.phase => nextPhase
                 openWithKeys(
                 nextKeys,
@@ -181,8 +186,8 @@ impl KeyState {
                 isUnauthenticated(currentError) -> unless {
                     Result<OpenedMany, errors.Error>.Err(currentError) -> return
                 }
-                self.secret -> tls13.updateTrafficSecret => nextSecret
-                traffic_keys.derive(self.version, nextSecret) => nextKeys
+                self.secret -> traffic_keys.nextSecret(self.version) => nextSecret
+                self.keys -> deriveNext(self.version, nextSecret) => nextKeys
                 not self.phase => nextPhase
                 openManyWithKeys(
                 nextKeys,

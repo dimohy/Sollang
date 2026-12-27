@@ -1,0 +1,928 @@
+import std.crypto.sha256
+import std.net.quic.protector
+
+# Packets of std.net.quic.protector against model.py, an independent program that
+# also writes the expected output. Both draw the same random numbers and digest
+# every packet and every decision, so equal lines mean equal bytes and results.
+
+version2: -> UInt32 => 1_798_521_807
+
+struct Random {
+    state: Long
+}
+
+impl Random {
+    below: mut self, limit: Int -> Int {
+        (self.state * 48_271) % 2_147_483_647 => next
+        next => self.state
+        Int(next % Long(limit))
+    }
+
+    bytes: mut self, count: Int -> [UInt8; ~] {
+        [UInt8; ~] => result!
+        (result! -> len) < count -> while {
+            self -> below(256) => value
+            result! -> push(UInt8(value))
+        }
+        result!
+    }
+}
+
+note hasher: mut sha256.Hasher, value: UInt64 -> Unit {
+    [UInt8(0); 8] => bytes!
+    value => rest!
+    8 => index!
+    index! > 0 -> while {
+        index! - 1 => index!
+        UInt8(rest! % 256) => bytes![index!]
+        rest! / 256 => rest!
+    }
+    hasher -> update(bytes!)
+}
+
+place hasher: mut sha256.Hasher, value: Int -> Unit => note(hasher, UInt64(value))
+
+noteBytes hasher: mut sha256.Hasher, bytes: [UInt8] -> Unit {
+    place(hasher, bytes -> len)
+    hasher -> update(bytes)
+}
+
+printHex bytes: [UInt8] -> Unit uses Console {
+    "0123456789abcdef" => digits
+    0 => index!
+    index! < (bytes -> len) -> while {
+        Int(bytes[index!]) => value
+        "$(digits -> slice(UIntSize(value / 16), 1))$(digits -> slice(UIntSize(value % 16), 1))" -> print
+        index! + 1 => index!
+    }
+    "" -> println
+}
+
+digit byte: UInt8 -> Int {
+    byte >= 'a' -> if { Int(byte - 'a') + 10 } else { Int(byte - '0') }
+}
+
+parseHex text: Text -> [UInt8; ~] {
+    [UInt8; ~] => bytes!
+    UIntSize(0) => index!
+    index! < (text -> len) -> while {
+        digit(text -> byte(index!)) * 16 + digit(text -> byte(index! + 1)) => value
+        bytes! -> push(UInt8(value))
+        index! + 2 => index!
+    }
+    bytes!
+}
+
+append output: mut [UInt8; ~], source: [UInt8] -> Unit {
+    0 => index!
+    index! < (source -> len) -> while {
+        output -> push(source[index!])
+        index! + 1 => index!
+    }
+}
+
+# `length` bytes that count up from `first`.
+counting first: Int, length: Int -> [UInt8; ~] {
+    [UInt8; ~] => bytes!
+    (bytes! -> len) < length -> while { bytes! -> push(UInt8(first + (bytes! -> len))) }
+    bytes!
+}
+
+prefix source: [UInt8], length: Int -> [UInt8; ~] {
+    [UInt8; ~] => bytes!
+    (bytes! -> len) < length -> while { bytes! -> push(source[bytes! -> len]) }
+    bytes!
+}
+
+kindNumber kind: protector.Kind -> Int {
+    kind -> when {
+        Initial { 0 }
+        ZeroRtt { 1 }
+        Handshake { 2 }
+        Retry { 3 }
+        VersionNegotiation { 4 }
+        OneRtt { 5 }
+        Unsupported { 6 }
+    }
+}
+
+notePacket hasher: mut sha256.Hasher, packet: protector.Packet -> Unit {
+    kindNumber(packet.kind) => kind
+    place(hasher, kind)
+    note(hasher, UInt64(packet.version))
+    place(hasher, packet.start)
+    place(hasher, packet.destinationStart)
+    place(hasher, packet.destinationLength)
+    kind != 5 -> if {
+        place(hasher, packet.sourceStart)
+        place(hasher, packet.sourceLength)
+    }
+    kind == 0 or kind == 3 or kind == 4 -> if {
+        place(hasher, packet.tokenStart)
+        place(hasher, packet.tokenLength)
+    }
+    place(hasher, packet.numberStart)
+    place(hasher, packet.end)
+}
+
+# The receiver of a datagram: the keys that open its packets.
+struct Session {
+    version: UInt32
+    fromServer: Bool
+    initial: protector.KeyPair
+    traffic: protector.Keys
+    application: protector.ReceiveKeys
+    local: Int
+}
+
+initialPair version: UInt32, id: [UInt8] -> protector.KeyPair {
+    protector.initialKeys(version, id) -> when {
+        Some(pair) { pair }
+        None { initialPair(1, id) }
+    }
+}
+
+session version: UInt32, id: [UInt8], fromServer: Bool, traffic: [UInt8], application: [UInt8], local: Int -> Session {
+    Session {
+        version: version
+        fromServer: fromServer
+        initial: initialPair(version, id)
+        traffic: protector.trafficKeys(version, traffic)
+        application: protector.receiveKeys(version, application)
+        local: local
+    }
+}
+
+noteContent hasher: mut sha256.Hasher, opened: protector.Opened -> Unit {
+    note(hasher, 1)
+    note(hasher, opened.number)
+    opened.reservedBits -> if { note(hasher, 1) } else { note(hasher, 0) }
+    noteBytes(hasher, opened.payload)
+}
+
+noteOption hasher: mut sha256.Hasher, result: Option<protector.Opened> -> Bool {
+    result -> when {
+        Some(opened) {
+            noteContent(hasher, opened)
+            true
+        }
+        None {
+            note(hasher, 0)
+            false
+        }
+    }
+}
+
+openInitial session: ref Session, datagram: [UInt8], packet: protector.Packet, expected: UInt64 -> Option<protector.Opened> {
+    session.fromServer -> if {
+        session.initial.server -> open(datagram, packet, expected)
+    } else { session.initial.client -> open(datagram, packet, expected) }
+}
+
+tryOpen session: mut Session, datagram: [UInt8], packet: protector.Packet, expected: UInt64, hasher: mut sha256.Hasher -> Bool {
+    packet.kind -> when {
+        Initial {
+            openInitial(session, datagram, packet, expected) => result
+            noteOption(hasher, result)
+        }
+        ZeroRtt {
+            session.traffic -> open(datagram, packet, expected) => result
+            noteOption(hasher, result)
+        }
+        Handshake {
+            session.traffic -> open(datagram, packet, expected) => result
+            noteOption(hasher, result)
+        }
+        OneRtt {
+            session.application -> open(datagram, packet, expected, 0) -> when {
+                Opened(opened) {
+                    noteContent(hasher, opened)
+                    true
+                }
+                OpenedAfterUpdate(_) {
+                    note(hasher, 77)
+                    true
+                }
+                Rejected {
+                    note(hasher, 0)
+                    false
+                }
+            }
+        }
+        else { false }
+    }
+}
+
+# Notes every packet of a datagram and counts those that were opened.
+walk session: mut Session, datagram: [UInt8], expected: [UInt64], hasher: mut sha256.Hasher -> Int {
+    0 => opened!
+    0 => index!
+    0 => position!
+    position! < (datagram -> len) -> while {
+        protector.parse(datagram, position!, session.local) -> when {
+            Some(packet) {
+                notePacket(hasher, packet)
+                index! < (expected -> len)
+                    -> if { expected[index!] } else { UInt64(0) } => guess
+                tryOpen(session, datagram, packet, guess, hasher) => success
+                success -> if { opened! + 1 => opened! }
+                packet.end => position!
+                index! + 1 => index!
+            }
+            None {
+                note(hasher, 99)
+                datagram -> len => position!
+            }
+        }
+    }
+    opened!
+}
+
+sealInitial session: ref Session, output: mut [UInt8; ~], destination: [UInt8], source: [UInt8], token: [UInt8], number: UInt64, size: Int, payload: [UInt8] -> Unit {
+    session.fromServer -> if {
+        session.initial.server -> sealLong(output, protector.Kind.Initial, session.version, destination, source, token, number, size, payload)
+    } else {
+        session.initial.client -> sealLong(output, protector.Kind.Initial, session.version, destination, source, token, number, size, payload)
+    }
+}
+
+# RFC 9001 A.2 and A.3, RFC 9369 A.2 and A.3.
+example version: UInt32, fromServer: Bool, destination: [UInt8], source: [UInt8], number: UInt64, size: Int, payload: [UInt8] -> Unit uses Console {
+    parseHex("8394c8f03e515708") => id
+    session(version, id, fromServer, [0; 32], [0; 32], 0) => receiver!
+    [UInt8; ~] => packet!
+    sealInitial(receiver!, packet!, destination, source, [], number, size, payload)
+    printHex(packet!)
+    sha256.create() => hasher!
+    walk(receiver!, packet!, [0], hasher!) => opened
+    hasher! -> finish => digest
+    "opened $opened " -> print
+    printHex(digest)
+}
+
+examples: -> Unit uses Console {
+    parseHex("060040f1010000ed0303ebf8fa56f12939b9584a3896472ec40bb863cfd3e86804fe3a47f06a2b69484c00000413011302010000c000000010000e00000b6578616d706c652e636f6dff01000100000a00080006001d0017001800100007000504616c706e000500050100000000003300260024001d00209370b2c9caa47fbabaf4559fedba753de171fa71f50f1ce15d43e994ec74d748002b0003020304000d0010000e0403050306030203080408050806002d00020101001c00024001003900320408ffffffffffffffff05048000ffff07048000ffff0801100104800075300901100f088394c8f03e51570806048000ffff") => client!
+    (client! -> len) < 1_162 -> while { client! -> push(0) }
+    parseHex("02000000000600405a020000560303eefce7f7b37ba1d1632e96677825ddf73988cfc79825df566dc5430b9a045a1200130100002e00330024001d00209d3c940d89690b84d08a60993c144eca684d1081287c834d5311bcf32bb9da1a002b00020304") => server
+    parseHex("8394c8f03e515708") => destination
+    parseHex("f067a5502a4262b5") => source
+    example(1, false, destination, [], 2, 4, client!)
+    example(1, true, [], source, 1, 2, server)
+    example(version2(), false, destination, [], 2, 4, client!)
+    example(version2(), true, [], source, 1, 2, server)
+}
+
+# Nothing is appended for a packet that cannot exist. The largest one is.
+limits: -> Unit uses Console {
+    protector.trafficKeys(1, [0; 32]) => keys
+    protector.sendKeys(1, [0; 32]) => short!
+    counting(0, 21) => long
+    [UInt8; ~] => output!
+    keys -> sealLong(output!, protector.Kind.Retry, 1, [], [], [], 0, 1, [0])
+    keys -> sealLong(output!, protector.Kind.OneRtt, 1, [], [], [], 0, 1, [0])
+    keys -> sealLong(output!, protector.Kind.VersionNegotiation, 0, [], [], [], 0, 1, [0])
+    keys -> sealLong(output!, protector.Kind.Unsupported, 1, [], [], [], 0, 1, [0])
+    keys -> sealLong(output!, protector.Kind.Handshake, 2, [], [], [], 0, 1, [0])
+    keys -> sealLong(output!, protector.Kind.Handshake, 1, long, [], [], 0, 1, [0])
+    keys -> sealLong(output!, protector.Kind.Handshake, 1, [], long, [], 0, 1, [0])
+    keys -> sealLong(output!, protector.Kind.Handshake, 1, [], [], [], 4_611_686_018_427_387_904, 1, [0])
+    keys -> sealLong(output!, protector.Kind.Handshake, 1, [], [], [], 0, 0, [0])
+    keys -> sealLong(output!, protector.Kind.Handshake, 1, [], [], [], 0, 5, [0])
+    keys -> sealLong(output!, protector.Kind.Handshake, 1, [], [], [], 0, 1, [0; 16_367])
+    short! -> sealShort(output!, long, 0, 1, [0])
+    short! -> sealShort(output!, [], 4_611_686_018_427_387_904, 1, [0])
+    short! -> sealShort(output!, [], 0, 0, [0])
+    short! -> sealShort(output!, [], 0, 5, [0])
+    "impossible $(output! -> len) bytes, " -> print
+    keys -> sealLong(output!, protector.Kind.Handshake, 1, [], [], [], 0, 1, [0; 16_366])
+    sha256.create() => hasher!
+    hasher! -> update(output!)
+    hasher! -> finish => digest
+    "largest $(output! -> len) " -> print
+    printHex(digest)
+    "limits $(protector.confidentialityLimit()) $(protector.integrityLimit())" -> println
+    "overheads $(initialOverhead(0)) $(initialOverhead(63)) $(initialOverhead(64))" -> print
+    " $(initialOverhead(16_383)) $(initialOverhead(16_384))" -> println
+}
+
+initialOverhead tokenLength: Int -> Int => protector.Kind.Initial -> overhead(0, 0, tokenLength, 1)
+
+randomNumber random: mut Random -> UInt64 {
+    random -> below(5) -> when {
+        == 0 { UInt64(random -> below(4)) }
+        == 1 { UInt64(random -> below(70_000)) }
+        == 2 { UInt64(random -> below(2_147_483_646)) }
+        == 3 { 4_611_686_018_427_387_903 - UInt64(random -> below(300)) }
+        else {
+            UInt64(random -> below(2_147_483_646)) => high
+            UInt64(random -> below(2_147_483_646)) => low
+            high * 2_147_483_648 + low
+        }
+    }
+}
+
+smaller left: UInt64, right: UInt64 -> UInt64 {
+    left < right -> if { left } else { right }
+}
+
+# The number itself, or the smallest or largest value that still restores it.
+randomExpected random: mut Random, number: UInt64, size: Int -> UInt64 {
+    size -> when {
+        == 1 { UInt64(128) }
+        == 2 { UInt64(32_768) }
+        == 3 { UInt64(8_388_608) }
+        else { UInt64(2_147_483_648) }
+    } => half
+    random -> below(3) -> when {
+        == 0 { number }
+        == 1 { number - smaller(number, half) }
+        else { smaller(number + half - 1, 4_611_686_018_427_387_904) }
+    }
+}
+
+randomLength random: mut Random -> Int {
+    random -> below(6) -> when {
+        == 0 { random -> below(4) }
+        == 1 { (random -> below(400)) + 1_000 }
+        else { random -> below(70) }
+    }
+}
+
+struct Datagram {
+    bytes: [UInt8; ~]
+    expected: [UInt64; ~]
+    # Whether the overhead functions predicted the size of every packet.
+    predicted: Bool
+}
+
+# Appends a packet of kind 0 to 2 and returns the overhead that was announced.
+sealKind session: ref Session, output: mut [UInt8; ~], kind: Int, destination: [UInt8], source: [UInt8], token: [UInt8], number: UInt64, size: Int, payload: [UInt8] -> Int {
+    kind == 0 -> if {
+        sealInitial(session, output, destination, source, token, number, size, payload)
+        protector.Kind.Initial -> overhead(destination -> len, source -> len, token -> len, size) -> return
+    }
+    kind == 1 -> if {
+        session.traffic -> sealLong(output, protector.Kind.ZeroRtt, session.version, destination, source, token, number, size, payload)
+        protector.Kind.ZeroRtt -> overhead(destination -> len, source -> len, token -> len, size) -> return
+    }
+    session.traffic -> sealLong(output, protector.Kind.Handshake, session.version, destination, source, token, number, size, payload)
+    protector.Kind.Handshake -> overhead(destination -> len, source -> len, token -> len, size)
+}
+
+randomDatagram random: mut Random, session: ref Session, secret: [UInt8] -> Datagram {
+    random -> bytes(session.local) => destination
+    random -> below(21) => sourceLength
+    random -> bytes(sourceLength) => source
+    protector.sendKeys(session.version, secret) => short!
+    [UInt8; ~] => bytes!
+    [UInt64; ~] => expected!
+    true => predicted!
+    random -> below(4) => last
+    0 => count!
+    count! <= last -> while {
+        random -> below(4) => kind
+        randomNumber(random) => number
+        (random -> below(4)) + 1 => size
+        randomExpected(random, number, size) => guess
+        expected! -> push(guess)
+        randomLength(random) => length
+        random -> bytes(length) => payload
+        bytes! -> len => before
+        kind == 3 -> if {
+            short! -> sealShort(bytes!, destination, number, size, payload)
+            last => count!
+            protector.Kind.OneRtt -> overhead(destination -> len, 0, 0, size)
+        } else {
+            random -> below(5) -> when {
+                == 0 { 0 }
+                == 1 { 3 }
+                == 2 { 63 }
+                == 3 { 64 }
+                else { 300 }
+            } => tokenLength
+            random -> bytes(tokenLength) => token
+            sealKind(session, bytes!, kind, destination, source, token, number, size, payload)
+        } => overhead
+        length + size < 4 -> if { 4 - size } else { length } => carried
+        (bytes! -> len) - before == overhead + carried
+            -> unless { false => predicted! }
+        count! + 1 => count!
+    }
+    Datagram { bytes: bytes!, expected: expected!, predicted: predicted! }
+}
+
+coalesced rounds: Int -> Unit uses Console {
+    Random { state: 9_001 } => random!
+    sha256.create() => hasher!
+    0 => packets!
+    0 => size!
+    0 => round!
+    round! < rounds -> while {
+        random! -> below(2) == 0
+            -> if { UInt32(1) } else { version2() } => version
+        random! -> below(21) => idLength
+        random! -> bytes(idLength) => id
+        random! -> below(2) => side
+        random! -> bytes(32) => traffic
+        random! -> bytes(32) => application
+        random! -> below(21) => local
+        session(version, id, side == 1, traffic, application, local) => receiver!
+        randomDatagram(random!, receiver!, application) => datagram
+        noteBytes(hasher!, datagram.bytes)
+        walk(receiver!, datagram.bytes, datagram.expected, hasher!) => opened
+        opened == (datagram.expected -> len) and datagram.predicted
+            -> unless { "round $(round!): opened $opened of $(datagram.expected -> len)" -> println }
+        packets! + opened => packets!
+        size! + (datagram.bytes -> len) => size!
+        round! + 1 => round!
+    }
+    hasher! -> finish => digest
+    "coalesced $(packets!) packets $(size!) bytes " -> print
+    printHex(digest)
+}
+
+# Authentic packets with reserved bits, which model.py --packets prints.
+reserved version: UInt32, bits: Int, packets: Text -> Unit uses Console {
+    counting(0, 32) => secret
+    session(version, [], false, secret, secret, 2) => receiver!
+    sha256.create() => hasher!
+    walk(receiver!, parseHex(packets), [5, 6], hasher!) => opened
+    opened == 2 -> unless { "opened $opened" -> println }
+    hasher! -> finish => digest
+    "reserved bits $bits " -> print
+    printHex(digest)
+}
+
+# Every truncation of a datagram and every change of one byte.
+hostile version: UInt32, local: Int -> Unit uses Console {
+    [UInt8(1); 32] => traffic
+    [UInt8(2); 32] => application
+    session(version, counting(0, 8), false, traffic, application, local) => receiver!
+    protector.sendKeys(version, application) => short!
+    counting(10, local) => destination
+    [UInt8; ~] => datagram!
+    [UInt64; ~] => expected!
+    local > 0 -> if {
+        sealKind(receiver!, datagram!, 0, destination, [7, 7, 7], [5, 6], 7, 1, counting(0, 8)) => first
+        sealKind(receiver!, datagram!, 2, destination, [7, 7, 7], [], 300, 2, counting(0, 5)) => second
+        expected! -> push(7)
+        expected! -> push(300)
+    } else {
+        sealKind(receiver!, datagram!, 1, destination, [7, 7, 7], [], 70_000, 3, counting(0, 9)) => first
+        expected! -> push(70_000)
+    }
+    expected! -> push(90_000)
+    short! -> sealShort(datagram!, destination, 90_000, 2, counting(0, 6))
+    sha256.create() => hasher!
+    0 => cases!
+    0 => accepted!
+    cases! < (datagram! -> len) -> while {
+        prefix(datagram!, cases!) => shorter
+        walk(receiver!, shorter, expected!, hasher!) => opened
+        accepted! + opened => accepted!
+        cases! + 1 => cases!
+    }
+    0 => position!
+    position! < (datagram! -> len) -> while {
+        Int(datagram![position!]) => original
+        1 => change!
+        change! < 256 -> while {
+            changed(original, change!) => datagram![position!]
+            walk(receiver!, datagram!, expected!, hasher!) => opened
+            accepted! + opened => accepted!
+            cases! + 1 => cases!
+            change! + 1 => change!
+        }
+        UInt8(original) => datagram![position!]
+        position! + 1 => position!
+    }
+    hasher! -> finish => digest
+    "hostile $(datagram! -> len) bytes $(cases!) cases $(accepted!) opened " -> print
+    printHex(digest)
+}
+
+# Exclusive or of two bytes.
+changed value: Int, change: Int -> UInt8 {
+    0 => result!
+    128 => bit!
+    bit! > 0 -> while {
+        value / bit! % 2 != change / bit! % 2 -> if { result! + bit! => result! }
+        bit! / 2 => bit!
+    }
+    UInt8(result!)
+}
+
+# A variable-length integer in an encoding of `size` bytes.
+appendInteger output: mut [UInt8; ~], value: UInt64, size: Int -> Unit {
+    size -> when {
+        == 1 { value }
+        == 2 { value + 16_384 }
+        == 4 { value + 2_147_483_648 }
+        else { value + 13_835_058_055_282_163_712 }
+    } => encoded
+    UInt64(1) => place!
+    1 => count!
+    count! < size -> while {
+        place! * 256 => place!
+        count! + 1 => count!
+    }
+    place! > 0 -> while {
+        output -> push(UInt8(encoded / place! % 256))
+        place! / 256 => place!
+    }
+}
+
+# A length in any encoding, often outside every datagram.
+appendField random: mut Random, output: mut [UInt8; ~] -> UInt64 {
+    random -> below(7) -> when {
+        == 0 { UInt64(0) }
+        == 1 { 4_611_686_018_427_387_903 - UInt64(random -> below(3)) }
+        == 2 { UInt64(random -> below(5)) + 2_147_483_646 }
+        == 3 { UInt64(random -> below(20)) + 4_294_967_296 }
+        else { UInt64(random -> below(30)) }
+    } => value
+    value < 64 -> if { 0 } else { 3 } => smallest
+    smallest + (random -> below(4 - smallest)) -> when {
+        == 0 { 1 }
+        == 1 { 2 }
+        == 2 { 4 }
+        else { 8 }
+    } => size
+    appendInteger(output, value, size)
+    value
+}
+
+appendIdentifier random: mut Random, output: mut [UInt8; ~] -> Unit {
+    random -> below(12) -> when {
+        == 0 { 21 }
+        == 1 { (random -> below(234)) + 22 }
+        else { random -> below(21) }
+    } => length
+    random -> below(12) => shortened
+    shortened == 0 -> if { random -> below(length + 1) } else { length } => present
+    output -> push(UInt8(length))
+    random -> bytes(present) => id
+    append(output, id)
+}
+
+randomHeader random: mut Random -> [UInt8; ~] {
+    random -> below(256) => first!
+    random -> below(8) => choice
+    UInt32(0) => version!
+    choice == 1 -> if {
+        UInt32(random -> below(65_536)) => high
+        UInt32(random -> below(65_536)) => low
+        high * 65_536 + low => version!
+    }
+    choice > 1 -> if {
+        choice < 5 -> if { UInt32(1) } else { version2() } => version!
+        random -> below(16) => marked
+        marked != 0 -> if { 192 + first! % 64 => first! }
+    }
+    [UInt8; ~] => bytes!
+    bytes! -> push(UInt8(first!))
+    bytes! -> push(UInt8(version! / 16_777_216))
+    bytes! -> push(UInt8(version! / 65_536 % 256))
+    bytes! -> push(UInt8(version! / 256 % 256))
+    bytes! -> push(UInt8(version! % 256))
+    appendIdentifier(random, bytes!)
+    appendIdentifier(random, bytes!)
+    random -> below(3) => fields!
+    fields! > 0 -> while {
+        appendField(random, bytes!) => value
+        false => complete!
+        value < 30 -> if { random -> below(8) != 0 => complete! }
+        complete! -> if { Int(value) } else { random -> below(8) } => length
+        random -> bytes(length) => content
+        append(bytes!, content)
+        fields! - 1 => fields!
+    }
+    random -> below(24) => tailLength
+    random -> bytes(tailLength) => tail
+    append(bytes!, tail)
+    random -> below(6) => shortened
+    shortened == 0
+        -> if { random -> below((bytes! -> len) + 1) } else { bytes! -> len } => kept
+    prefix(bytes!, kept)
+}
+
+# Headers with lengths that point outside the datagram, long connection IDs, other
+# versions and integers in every encoding.
+headers rounds: Int -> Unit uses Console {
+    Random { state: 8_999 } => random!
+    sha256.create() => hasher!
+    [0; 8] => found!
+    0 => round!
+    round! < rounds -> while {
+        randomHeader(random!) => datagram
+        (random! -> below(23)) - 1 => local
+        0 => position!
+        position! >= 0 -> while {
+            protector.parse(datagram, position!, local) -> when {
+                Some(packet) {
+                    notePacket(hasher!, packet)
+                    kindNumber(packet.kind) => kind
+                    found![kind] + 1 => found![kind]
+                    packet.end => position!
+                }
+                None {
+                    note(hasher!, 99)
+                    found![7] + 1 => found![7]
+                    -1 => position!
+                }
+            }
+        }
+        round! + 1 => round!
+    }
+    hasher! -> finish => digest
+    "headers " -> print
+    0 => index!
+    index! < 8 -> while {
+        "$(found![index!]) " -> print
+        index! + 1 => index!
+    }
+    printHex(digest)
+}
+
+# Random bytes, half of them with the start of a long header.
+noise rounds: Int -> Unit uses Console {
+    Random { state: 4_242 } => random!
+    [UInt8(1); 32] => traffic
+    [UInt8(2); 32] => application
+    session(1, counting(0, 8), false, traffic, application, 6) => receiver!
+    sha256.create() => hasher!
+    0 => accepted!
+    0 => round!
+    round! < rounds -> while {
+        random! -> below(90) => length
+        random! -> bytes(length) => datagram!
+        false => long!
+        length > 7 -> if { random! -> below(2) == 0 => long! }
+        long! -> if {
+            192 + datagram![0] % 64 => datagram![0]
+            0 => datagram![1]
+            0 => datagram![2]
+            0 => datagram![3]
+            1 => datagram![4]
+            datagram![5] % 9 => datagram![5]
+        }
+        walk(receiver!, datagram!, [0, 0], hasher!) => opened
+        accepted! + opened => accepted!
+        round! + 1 => round!
+    }
+    accepted! == 0 -> unless { "opened $(accepted!)" -> println }
+    hasher! -> finish => digest
+    "noise $rounds datagrams " -> print
+    printHex(digest)
+}
+
+# A packet on its way.
+struct Flying {
+    bytes: [UInt8; ~]
+}
+
+# One endpoint of a connection with key updates in both directions.
+struct Side {
+    send: protector.SendKeys
+    receive: protector.ReceiveKeys
+    sendPhase: Int
+    receivePhase: Int
+    # A packet of the current sending phase has been acknowledged.
+    acknowledged: Bool
+    number: UInt64
+    expected: UInt64
+    flight: [Flying; ~]
+}
+
+side version: UInt32, own: [UInt8], other: [UInt8] -> Side {
+    protector.receiveKeys(version, other) => receive!
+    receive! -> retainFor(30_000)
+    [Flying; ~] => flight
+    Side {
+        send: protector.sendKeys(version, own)
+        receive: receive!
+        sendPhase: 0
+        receivePhase: 0
+        acknowledged: false
+        number: 0
+        expected: 0
+        flight: flight
+    }
+}
+
+updateKeys side: mut Side -> Unit {
+    side.send -> update
+    side.sendPhase + 1 => side.sendPhase
+    false => side.acknowledged
+}
+
+bit value: Bool -> Int => value -> if { 1 } else { 0 }
+
+sendPacket side: mut Side, peer: mut Side, random: mut Random, hasher: mut sha256.Hasher -> Unit {
+    (random -> below(3)) + 2 => size
+    random -> below(30) => length
+    random -> bytes(length) => content
+    [UInt8; ~] => payload!
+    payload! -> push(UInt8(side.receivePhase % 256))
+    append(payload!, content)
+    [UInt8; ~] => packet!
+    side.send -> sealShort(packet!, [4, 4, 4, 4], side.number, size, payload!)
+    noteBytes(hasher, packet!)
+    peer.flight -> push(Flying { bytes: packet! })
+    side.number + UInt64(random -> below(3)) + 1 => side.number
+}
+
+struct Received {
+    result: Int
+    phase: Int
+}
+
+receivePacket side: mut Side, datagram: [UInt8], now: UInt64, hasher: mut sha256.Hasher -> Received {
+    protector.parse(datagram, 0, 4) -> when {
+        Some(packet) {
+            kindNumber(packet.kind) == 5
+                -> unless { Received { result: 3, phase: -1 } -> return }
+            side.receive -> open(datagram, packet, side.expected, now) -> when {
+                Opened(opened) { content(hasher, side, opened, 0) }
+                OpenedAfterUpdate(opened) { content(hasher, side, opened, 1) }
+                Rejected { Received { result: 2, phase: -1 } }
+            }
+        }
+        None { Received { result: 3, phase: -1 } }
+    }
+}
+
+# Notes an opened packet. Its first byte is the phase that the peer has received.
+content hasher: mut sha256.Hasher, side: mut Side, opened: protector.Opened, result: Int -> Received {
+    note(hasher, opened.number)
+    noteBytes(hasher, opened.payload)
+    opened.number >= side.expected -> if { opened.number + 1 => side.expected }
+    Received { result: result, phase: Int(opened.payload[0]) }
+}
+
+damage bytes: mut [UInt8; ~], position: Int, change: Int -> Unit {
+    changed(Int(bytes[position]), change) => bytes[position]
+}
+
+shorten bytes: mut [UInt8; ~], length: Int -> Unit {
+    (bytes -> len) > length
+        -> while { bytes -> take((bytes -> len) - 1) => dropped }
+}
+
+deliver side: mut Side, random: mut Random, now: UInt64, hasher: mut sha256.Hasher -> Int {
+    (side.flight -> len) - 1 => last
+    random -> below(last + 1) => chosen
+    side.flight -> exchange(chosen, last)
+    side.flight -> take(last) => packet!
+    random -> below(12) == 0 => damaged
+    random -> below(packet!.bytes -> len) => position!
+    (random -> below(255)) + 1 => change!
+    damaged -> if {
+        random -> below(3) => form
+        form == 0 -> if {
+            # The protected Key Phase bit.
+            0 => position!
+            4 => change!
+        }
+        form == 2
+            -> if { shorten(packet!.bytes, position!) } else { damage(packet!.bytes, position!, change!) }
+    }
+    receivePacket(side, packet!.bytes, now, hasher) => received
+    received.phase == side.sendPhase % 256
+        -> if { true => side.acknowledged }
+    received.result == 1 -> if {
+        side.receivePhase + 1 => side.receivePhase
+        bit(side.receive -> phase) != bit(side.send -> phase)
+            -> if { updateKeys(side) }
+    }
+    place(hasher, received.result)
+    place(hasher, bit(side.receive -> phase))
+    note(hasher, side.receive -> rejected)
+    received.result
+}
+
+# One step of an endpoint. Returns what became of a delivered packet, 4 without a
+# delivery and 5 when nothing was in flight.
+step side: mut Side, peer: mut Side, random: mut Random, now: UInt64, hasher: mut sha256.Hasher -> Int {
+    random -> below(20) => action
+    4 => result!
+    action < 9 -> if { sendPacket(side, peer, random, hasher) }
+    action >= 9 and action < 18 -> if {
+        (side.flight -> len) == 0 -> if { 5 -> return }
+        deliver(side, random, now, hasher) => result!
+    }
+    action == 18 -> if {
+        random -> below(8) => chance
+        chance == 0 and side.acknowledged -> if { updateKeys(side) }
+    }
+    place(hasher, bit(side.send -> phase))
+    note(hasher, side.send -> sealed)
+    result!
+}
+
+# Packets are reordered, lost for a long time and damaged while both endpoints
+# update their keys.
+updates version: UInt32, rounds: Int, seed: Long -> Unit uses Console {
+    Random { state: seed } => random!
+    sha256.create() => hasher!
+    random! -> bytes(32) => first
+    random! -> bytes(32) => second
+    side(version, first, second) => left!
+    side(version, second, first) => right!
+    [0; 6] => results!
+    UInt64(0) => now!
+    0 => round!
+    round! < rounds -> while {
+        now! + UInt64(random! -> below(400)) => now!
+        random! -> below(2) == 0 -> if {
+            step(left!, right!, random!, now!, hasher!)
+        } else { step(right!, left!, random!, now!, hasher!) } => result
+        results![result] + 1 => results![result]
+        round! + 1 => round!
+    }
+    hasher! -> finish => digest
+    "updates $(left!.sendPhase) $(right!.sendPhase) phases $(results![0]) $(results![1]) $(results![2]) $(results![3]) " -> print
+    printHex(digest)
+}
+
+# What becomes of the packet `number` of the old phase that arrives `arrival` after
+# an update at `start` with packet 6, when the caller drops old keys at `expired`.
+# An `allowed` time of 0 leaves the default.
+afterUpdate number: UInt64, start: UInt64, allowed: UInt64, expired: UInt64, arrival: UInt64 -> Int {
+    protector.sendKeys(1, [7; 32]) => send!
+    protector.receiveKeys(1, [7; 32]) => receive!
+    allowed > 0 -> if { receive! -> retainFor(allowed) }
+    [UInt8; ~] => old!
+    [UInt8; ~] => new!
+    send! -> sealShort(old!, [], number, 1, [1, 2, 3])
+    send! -> update
+    send! -> sealShort(new!, [], 6, 1, [1, 2, 3])
+    openedAt(receive!, new!, start) == 1 -> unless { -1 -> return }
+    receive! -> expire(start + expired)
+    openedAt(receive!, old!, start + arrival)
+}
+
+openedAt receive: mut protector.ReceiveKeys, datagram: [UInt8], now: UInt64 -> Int {
+    protector.parse(datagram, 0, 0) -> when {
+        Some(packet) {
+            receive -> open(datagram, packet, 6, now) -> when {
+                Opened(_) { 0 }
+                OpenedAfterUpdate(_) { 1 }
+                Rejected { 2 }
+            }
+        }
+        None { 3 }
+    }
+}
+
+retention: -> Unit uses Console {
+    UInt64(18_446_744_073_709_551_612) => late
+    "retention $(afterUpdate(5, 100, 0, 0, 2_999_999)) $(afterUpdate(5, 100, 0, 0, 3_000_000))" -> print
+    " $(afterUpdate(5, 100, 5, 0, 4)) $(afterUpdate(5, 100, 5, 0, 5))" -> print
+    " $(afterUpdate(5, 100, 5, 4, 4)) $(afterUpdate(5, 100, 5, 5, 4))" -> print
+    " $(afterUpdate(5, late, 5, 0, 2)) $(afterUpdate(5, late, 5, 0, 3))" -> print
+    " $(afterUpdate(6, 100, 5, 0, 4)) $(afterUpdate(7, 100, 5, 0, 4))" -> println
+}
+
+# Many packets in one array. The array has to grow by a factor, because an exact
+# size for every packet moves all earlier ones each time.
+gathered count: Int -> Unit uses Console {
+    protector.trafficKeys(1, [7; 32]) => keys
+    [UInt8; ~] => output!
+    0 => moves!
+    0 => number!
+    number! < count -> while {
+        output! -> capacity => before
+        keys -> sealLong(output!, protector.Kind.Handshake, 1, [1, 2], [], [], UInt64(number!), 2, [1, 2, 3, 4])
+        (output! -> capacity) == before -> unless { moves! + 1 => moves! }
+        number! + 1 => number!
+    }
+    sha256.create() => hasher!
+    hasher! -> update(output!)
+    hasher! -> finish => digest
+    "gathered $count packets $(output! -> len) bytes " -> print
+    moves! < 20 -> unless { "in $(moves!) MOVES " -> print }
+    printHex(digest)
+}
+
+main {
+    examples()
+    limits()
+    coalesced(2_000)
+    gathered(3_000)
+    reserved(1, 1, "ee000000010201020040159babb0279a8e4e581adf34a55c6508ad4b2d32d4934d0102050575931910a734fe779646a245c9723500da6af0cd")
+    reserved(1, 2, "ea0000000102010200401550abb0279a72c3bead9dfb4a142453c625d35b09655b0102f99a759319109c2f331913d97cd54bc4e3dd26b94b20")
+    reserved(1, 3, "e30000000102010200401567abb0279a26b8e33f5c41ef2c1b651f00797c42374e010270067593191034d9883c90ac36a535a9519672f7dd84")
+    reserved(version2(), 1, "f76b3343cf02010200401547e270f0e4b7c15e06c05fc716cacd17d76550896e480102623dbb23ee0878f61753cca2a8bd2aa18dfa1eb32f65")
+    reserved(version2(), 2, "f26b3343cf020102004015d1e270f0e4ec661897fe54789fd5f7c439ea6901d4530102ce73bb23ee08cfb89a71b0b5d7af14d42a2700c03e11")
+    reserved(version2(), 3, "fd6b3343cf0201020040156ce270f0e4dafb2518ebad1218df1e7563908186424401023f71bb23ee08a282e16f9b4702a101074893f511313d")
+    hostile(1, 6)
+    hostile(1, 0)
+    hostile(version2(), 6)
+    hostile(version2(), 0)
+    headers(60_000)
+    noise(20_000)
+    updates(1, 12_000, 61)
+    updates(version2(), 12_000, 62)
+    retention()
+}

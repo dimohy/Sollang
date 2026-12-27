@@ -1,0 +1,641 @@
+import std.crypto.sha256
+import std.net.quic.parameters
+import std.net.quic.version_negotiation as versions
+
+# Transport parameters of std.net.quic.parameters against model.py, an
+# independent program that also writes the expected output. Both draw the same
+# random numbers and digest every decision, so equal lines mean equal results.
+
+highest: -> UInt64 => 4_611_686_018_427_387_903
+streams: -> UInt64 => 1_152_921_504_606_846_976
+
+struct Random {
+    state: Long
+}
+
+impl Random {
+    below: mut self, limit: Int -> Int {
+        (self.state * 48_271) % 2_147_483_647 => next
+        next => self.state
+        Int(next % Long(limit))
+    }
+
+    bytes: mut self, count: Int -> [UInt8; ~] {
+        [UInt8; ~] => result!
+        (result! -> len) < count -> while {
+            self -> below(256) => value
+            result! -> push(UInt8(value))
+        }
+        result!
+    }
+
+    # Small, spread over all sizes, or close to a limit.
+    value: mut self -> UInt64 {
+        self -> below(8) => choice
+        choice == 4 -> if {
+            UInt64(self -> below(1_073_741_824)) => high
+            UInt64(self -> below(1_073_741_824)) => middle
+            high * 4_294_967_296 + middle * 4 + UInt64(self -> below(4)) -> return
+        }
+        choice == 5 -> if { highest() - UInt64(self -> below(3)) -> return }
+        choice == 6 -> if { streams() - 1 + UInt64(self -> below(3)) -> return }
+        choice -> when {
+            == 0 { 4 }
+            == 2 { 16_384 }
+            == 3 { 1_073_741_824 }
+            else { 64 }
+        } => limit
+        UInt64(self -> below(limit))
+    }
+}
+
+note hasher: mut sha256.Hasher, value: UInt64 -> Unit {
+    [UInt8(0); 8] => bytes!
+    value => rest!
+    8 => index!
+    index! > 0 -> while {
+        index! - 1 => index!
+        UInt8(rest! % 256) => bytes![index!]
+        rest! / 256 => rest!
+    }
+    hasher -> update(bytes!)
+}
+
+place hasher: mut sha256.Hasher, value: Int -> Unit => note(hasher, UInt64(value))
+
+noteBytes hasher: mut sha256.Hasher, bytes: [UInt8] -> Unit {
+    place(hasher, bytes -> len)
+    hasher -> update(bytes)
+}
+
+# The chosen version and the available ones, or nothing.
+versionList values: parameters.Parameters -> [UInt32; ~] {
+    [UInt32; ~] => list!
+    values.versionInformation -> when {
+        Some(information) {
+            list! -> push(information.chosen)
+            0 => index!
+            index! < (information.available -> len) -> while {
+                list! -> push(information.available[index!])
+                index! + 1 => index!
+            }
+        }
+        None {}
+    }
+    list!
+}
+
+# Digests what parameters contain, or that they are refused.
+struct Journal {
+    hasher: sha256.Hasher
+    accepted: Int
+    refused: Int
+}
+
+journal: -> Journal {
+    Journal { hasher: sha256.create(), accepted: 0, refused: 0 }
+}
+
+noteParameters hasher: mut sha256.Hasher, values: parameters.Parameters -> Unit {
+    note(hasher, values.maxIdleTimeout)
+    note(hasher, values.maxUdpPayloadSize)
+    note(hasher, values.maxData)
+    note(hasher, values.streamDataBidirectionalLocal)
+    note(hasher, values.streamDataBidirectionalRemote)
+    note(hasher, values.streamDataUnidirectional)
+    note(hasher, values.streamsBidirectional)
+    note(hasher, values.streamsUnidirectional)
+    note(hasher, values.ackDelayExponent)
+    note(hasher, values.maxAckDelay)
+    values.disableActiveMigration -> if { note(hasher, 1) } else { note(hasher, 0) }
+    note(hasher, values.activeConnectionIdLimit)
+    noteBytes(hasher, values.initialSourceConnectionId)
+    versionList(values) => list
+    place(hasher, list -> len)
+    0 => index!
+    index! < (list -> len) -> while {
+        note(hasher, UInt64(list[index!]))
+        index! + 1 => index!
+    }
+    note(hasher, values.maxDatagramFrameSize)
+}
+
+impl Journal {
+    decide: mut self, data: [UInt8] -> Unit {
+        parameters.decodeClient(data) -> when {
+            Ok(values) {
+                noteParameters(self.hasher, values)
+                self.accepted + 1 => self.accepted
+            }
+            Err(code) {
+                note(self.hasher, code)
+                self.refused + 1 => self.refused
+            }
+        }
+    }
+
+    show: move self, name: Text -> Unit uses Console {
+        "$name $(self.accepted) $(self.refused) " -> print
+        self.hasher -> finish => digest
+        printHex(digest)
+        "" -> println
+    }
+}
+
+printHex bytes: [UInt8] -> Unit uses Console {
+    "0123456789abcdef" => digits
+    0 => index!
+    index! < (bytes -> len) -> while {
+        Int(bytes[index!]) => value
+        "$(digits -> slice(UIntSize(value / 16), 1))$(digits -> slice(UIntSize(value % 16), 1))" -> print
+        index! + 1 => index!
+    }
+}
+
+digit byte: UInt8 -> Int {
+    byte >= 'a' -> if { Int(byte - 'a') + 10 } else { Int(byte - '0') }
+}
+
+parseHex text: Text -> [UInt8; ~] {
+    [UInt8; ~] => bytes!
+    UIntSize(0) => index!
+    index! < (text -> len) -> while {
+        digit(text -> byte(index!)) * 16 + digit(text -> byte(index! + 1)) => value
+        bytes! -> push(UInt8(value))
+        index! + 2 => index!
+    }
+    bytes!
+}
+
+append output: mut [UInt8; ~], source: [UInt8] -> Unit {
+    0 => index!
+    index! < (source -> len) -> while {
+        output -> push(source[index!])
+        index! + 1 => index!
+    }
+}
+
+# The bytes that the shortest encoding of a variable-length integer needs.
+least value: UInt64 -> Int {
+    value -> when {
+        < 64 { 1 }
+        < 16_384 { 2 }
+        < 1_073_741_824 { 4 }
+        else { 8 }
+    }
+}
+
+integer output: mut [UInt8; ~], value: UInt64, size: Int -> Unit {
+    size -> when {
+        == 1 { UInt64(0) }
+        == 2 { UInt64(64) }
+        == 4 { UInt64(128) }
+        else { UInt64(192) }
+    } => prefix!
+    UInt64(1) => unit!
+    1 => count!
+    count! < size -> while {
+        unit! * 256 => unit!
+        count! + 1 => count!
+    }
+    unit! > 0 -> while {
+        output -> push(UInt8(value / unit! % 256 + prefix!))
+        0 => prefix!
+        unit! / 256 => unit!
+    }
+}
+
+# An integer in its shortest encoding or in a longer one.
+spread output: mut [UInt8; ~], random: mut Random, value: UInt64 -> Unit {
+    least(value) => size!
+    size! < 8 and (random -> below(4)) == 0 -> while { size! * 2 => size! }
+    integer(output, value, size!)
+}
+
+edge text: Text -> Unit uses Console {
+    parseHex(text) => data
+    "$text " -> print
+    parameters.decodeClient(data) -> when {
+        Ok(values) {
+            values.disableActiveMigration -> if { 1 } else { 0 } => migration
+            "$(values.maxIdleTimeout) $(values.maxUdpPayloadSize) $(values.maxData) " -> print
+            "$(values.streamDataBidirectionalLocal) $(values.streamDataBidirectionalRemote) " -> print
+            "$(values.streamDataUnidirectional) $(values.streamsBidirectional) " -> print
+            "$(values.streamsUnidirectional) $(values.ackDelayExponent) $(values.maxAckDelay) " -> print
+            "$migration $(values.activeConnectionIdLimit) " -> print
+            (values.initialSourceConnectionId -> len) == 0
+                -> if { "-" -> print } else { printHex(values.initialSourceConnectionId) }
+            versionList(values) => list
+            " " -> print
+            (list -> len) == 0 -> if { "-" -> print }
+            0 => index!
+            index! < (list -> len) -> while {
+                index! > 0 -> if { "," -> print }
+                "$(list[index!])" -> print
+                index! + 1 => index!
+            }
+            " $(values.maxDatagramFrameSize)" -> println
+        }
+        Err(code) { "error $code" -> println }
+    }
+}
+
+# Both sides of every limit. All but the first ones contain a source connection ID.
+edges: -> Unit uses Console {
+    # The source connection ID has to be there, with at most 20 bytes.
+    "- " -> print
+    parameters.decodeClient([]) -> when {
+        Ok(_) { "accepted" -> println }
+        Err(code) { "error $code" -> println }
+    }
+    edge("0f00")
+    edge("0f14000102030405060708090a0b0c0d0e0f10111213")
+    edge("0f15000102030405060708090a0b0c0d0e0f1011121314")
+    edge("0f")
+    edge("0f01")
+    edge("0fffffffffffffffff")
+    # What only a server sends.
+    edge("0f000000")
+    edge("0f000001aa")
+    edge("0f000210000102030405060708090a0b0c0d0e0f")
+    edge("0f000d00")
+    edge("0f001000")
+    # max_idle_timeout: none for 0 and for more microseconds than there are.
+    edge("0f00010100")
+    edge("0f00010101")
+    edge("0f000108c04189374bc6a7ef")
+    edge("0f000108c04189374bc6a7f0")
+    edge("0f000108ffffffffffffffff")
+    # max_udp_payload_size from 1,200, ack_delay_exponent to 20, max_ack_delay below 2^14.
+    edge("0f00030244af")
+    edge("0f00030244b0")
+    edge("0f0003048000fff8")
+    edge("0f000308ffffffffffffffff")
+    edge("0f000a0114")
+    edge("0f000a0115")
+    edge("0f000b0100")
+    edge("0f000b027fff")
+    edge("0f000b0480004000")
+    # Flow control has no limit, streams end at 2^60.
+    edge("0f000408ffffffffffffffff")
+    edge("0f000508ffffffffffffffff")
+    edge("0f000608ffffffffffffffff")
+    edge("0f000708ffffffffffffffff")
+    edge("0f000808d000000000000000")
+    edge("0f000808d000000000000001")
+    edge("0f000908d000000000000000")
+    edge("0f000908d000000000000001")
+    # disable_active_migration is empty, active_connection_id_limit at least 2.
+    edge("0f000c00")
+    edge("0f000c0100")
+    edge("0f000e0101")
+    edge("0f000e0102")
+    edge("0f000e08ffffffffffffffff")
+    edge("0f0020048000ffff")
+    edge("0f002008ffffffffffffffff")
+    # Version information: whole versions, none of them 0, the chosen one among the others.
+    edge("0f001100")
+    edge("0f00110400000001")
+    edge("0f001108000000016b3343cf")
+    edge("0f00110c000000016b3343cf00000001")
+    edge("0f001110000000016b3343cf000000011a2a3a4a")
+    edge("0f00110e000000016b3343cf000000011a2a")
+    edge("0f0011080000000000000000")
+    edge("0f00110c000000010000000000000001")
+    # An integer fills its parameter exactly, in any encoding.
+    edge("0f000400")
+    edge("0f0004020500")
+    edge("0f0004014005")
+    edge("0f000408c000000000000005")
+    edge("0f00040205")
+    # No parameter twice, known or not, and unknown ones are ignored.
+    edge("0f000f00")
+    edge("0f00040105040105")
+    edge("0f0004010540040106")
+    edge("0f001b00")
+    edge("0f001b03aabbcc1b00")
+    edge("0f006ab200ffffffffffffffff01aa")
+}
+
+someVersion random: mut Random -> UInt32 {
+    random -> below(64) => choice
+    choice < 2 -> if { UInt32(choice * 4_096) -> return }
+    choice < 20 -> if { 1 + UInt32(random -> below(1_073_741_824)) -> return }
+    choice < 42 -> if { 1 } else { 1_798_521_807 }
+}
+
+appendVersion output: mut [UInt8; ~], version: UInt32 -> Unit {
+    output -> push(UInt8(version / 16_777_216))
+    output -> push(UInt8(version / 65_536 % 256))
+    output -> push(UInt8(version / 256 % 256))
+    output -> push(UInt8(version % 256))
+}
+
+# The chosen version and up to four available ones, which include it most of the
+# time.
+randomVersions random: mut Random -> [UInt8; ~] {
+    1 + (random -> below(5)) => count!
+    someVersion(random) => chosen
+    [UInt8; ~] => data!
+    appendVersion(data!, chosen)
+    count! > 1 -> while {
+        someVersion(random) => version
+        appendVersion(data!, version)
+        count! - 1 => count!
+    }
+    random -> below(8) > 0 -> if { appendVersion(data!, chosen) }
+    random -> below(32) == 0
+        -> if { data! -> take((data! -> len) - 1) => dropped }
+    data!
+}
+
+isInteger id: UInt64 -> Bool {
+    id == 1 or (id > 2 and id < 12) or id == 14 or id == 32
+}
+
+# The lowest value that is allowed for an integer.
+lowest id: UInt64 -> UInt64 {
+    id -> when {
+        == 3 { 1_200 }
+        == 14 { 2 }
+        else { 0 }
+    }
+}
+
+# The highest value that is allowed for an integer.
+most id: UInt64 -> UInt64 {
+    id -> when {
+        == 8 { streams() }
+        == 9 { streams() }
+        == 10 { 20 }
+        == 11 { 16_383 }
+        else { highest() }
+    }
+}
+
+randomInteger random: mut Random, id: UInt64 -> [UInt8; ~] {
+    random -> value => value!
+    random -> below(16) > 0 -> if {
+        value! < lowest(id) -> if { lowest(id) => value! }
+        value! > most(id) -> if { most(id) => value! }
+    }
+    [UInt8; ~] => data!
+    spread(data!, random, value!)
+    data!
+}
+
+randomData random: mut Random, id: UInt64 -> [UInt8; ~] {
+    isInteger(id) -> if { randomInteger(random, id) -> return }
+    id == 17 -> if { randomVersions(random) -> return }
+    id -> when {
+        == 15 {
+            random -> below(16) > 0 -> if { 21 } else { 24 } => limit
+            random -> below(limit)
+        }
+        == 12 { random -> below(32) == 0 -> if { 1 } else { 0 } }
+        else { random -> below(20) }
+    } => length
+    id == 12 -> if {
+        [UInt8; ~] => data!
+        length == 1 -> if { data! -> push(0) }
+        data! -> return
+    }
+    random -> bytes(length)
+}
+
+# A parameter, most of the time with a value that is allowed.
+appendEntry output: mut [UInt8; ~], random: mut Random, id: UInt64 -> Unit {
+    randomData(random, id) => data
+    random -> below(128) == 0
+        -> if { random -> value } else { UInt64(data -> len) } => length
+    spread(output, random, id)
+    spread(output, random, length)
+    append(output, data)
+}
+
+known: -> [UInt64; 16] => [1, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 14, 15, 17, 32, 27]
+
+# About half of the known parameters in some order, rarely one that must not be
+# there.
+randomParameters random: mut Random -> [UInt8; ~] {
+    known() => ids
+    [0, 2, 13, 16] => serverOnly
+    random -> below(16) => start
+    [UInt8; ~] => data!
+    0 => step!
+    step! < 16 -> while {
+        ids[(start + 7 * step!) % 16] => id
+        id == 15 -> if { 31 } else { 16 } => chance
+        random -> below(32) < chance -> if { appendEntry(data!, random, id) }
+        step! + 1 => step!
+    }
+    random -> below(4) == 0 -> if {
+        31 * (1 + UInt64(random -> below(1_048_576))) + 27 => id
+        appendEntry(data!, random, id)
+    }
+    random -> below(24) == 0 -> if {
+        UInt64(serverOnly[random -> below(4)]) => id
+        appendEntry(data!, random, id)
+    }
+    random -> below(24) == 0 -> if {
+        ids[random -> below(16)] => id
+        appendEntry(data!, random, id)
+    }
+    data!
+}
+
+valid count: Int -> Unit uses Console {
+    Random { state: 11 } => random!
+    journal() => journal!
+    count => left!
+    left! > 0 -> while {
+        randomParameters(random!) => data
+        journal! -> decide(data)
+        left! - 1 => left!
+    }
+    journal! -> show("parameters")
+}
+
+xorByte byte: UInt8, change: Int -> UInt8 {
+    Int(byte) => left!
+    change => right!
+    0 => result!
+    1 => bit!
+    bit! < 256 -> while {
+        left! % 2 != right! % 2 -> if { result! + bit! => result! }
+        left! / 2 => left!
+        right! / 2 => right!
+        bit! * 2 => bit!
+    }
+    UInt8(result!)
+}
+
+# Every beginning, and a change of every byte.
+damaged count: Int -> Unit uses Console {
+    Random { state: 12 } => random!
+    journal() => journal!
+    count => left!
+    left! > 0 -> while {
+        randomParameters(random!) => data!
+        [UInt8; ~] => beginning!
+        0 => position!
+        position! < (data! -> len) -> while {
+            journal! -> decide(beginning!)
+            beginning! -> push(data![position!])
+            position! + 1 => position!
+        }
+        0 => index!
+        index! < (data! -> len) -> while {
+            data![index!] => original
+            xorByte(original, 1 + (random! -> below(255))) => data![index!]
+            journal! -> decide(data!)
+            original => data![index!]
+            index! + 1 => index!
+        }
+        left! - 1 => left!
+    }
+    journal! -> show("damaged")
+}
+
+# Random bytes behind a source connection ID, most of them small.
+noise count: Int -> Unit uses Console {
+    Random { state: 13 } => random!
+    journal() => journal!
+    [4, 18, 64, 256] => limits
+    count => left!
+    left! > 0 -> while {
+        2 + (random! -> below(16)) => length
+        [UInt8; ~] => data!
+        data! -> push(15)
+        data! -> push(0)
+        (data! -> len) < length -> while {
+            random! -> below(4) => choice
+            random! -> below(limits[choice]) => byte
+            data! -> push(UInt8(byte))
+        }
+        journal! -> decide(data!)
+        left! - 1 => left!
+    }
+    journal! -> show("noise")
+}
+
+single name: Text, data: [UInt8] -> Unit uses Console {
+    journal() => journal!
+    journal! -> decide(data)
+    "$(data -> len) bytes, " -> print
+    journal! -> show(name)
+}
+
+# As many unknown parameters as fit, and the same with one of them repeated.
+many count: Int -> Unit uses Console {
+    [UInt8; ~] => data!
+    data! -> push(15)
+    data! -> push(0)
+    0 => index!
+    index! < count -> while {
+        integer(data!, 1_048_576 + UInt64(index! * 7_919 % 16_384), 4)
+        data! -> push(0)
+        index! + 1 => index!
+    }
+    single("many", data!)
+    integer(data!, 1_048_576, 4)
+    data! -> push(0)
+    single("repeated", data!)
+}
+
+# A value for one of the integers, or None to leave it as it is.
+choose random: mut Random -> Option<UInt64> {
+    random -> below(4) == 0 -> if { Option<UInt64>.None -> return }
+    random -> value => value
+    Option<UInt64>.Some(value)
+}
+
+otherwise value: Option<UInt64>, absent: UInt64 -> UInt64 {
+    value -> when {
+        Some(given) { given }
+        None { absent }
+    }
+}
+
+randomInformation random: mut Random -> versions.Information {
+    random -> below(2) == 1 -> if {
+        versions.Information { chosen: 1_798_521_807, available: [1, 1_798_521_807] }
+    } else { versions.Information { chosen: 1, available: [1_798_521_807, 1] } }
+}
+
+randomServer random: mut Random -> parameters.Parameters {
+    parameters.defaults() => values!
+    random -> below(2) == 1 => values!.disableActiveMigration
+    otherwise(choose(random), values!.maxIdleTimeout) => values!.maxIdleTimeout
+    choose(random) -> when {
+        Some(size) { 1_200 + size % 64_400 => values!.maxUdpPayloadSize }
+        None {}
+    }
+    choose(random) -> when {
+        Some(maximum) {
+            random -> below(16) == 0
+                -> if { 18_446_744_073_709_551_615 } else { maximum } => values!.maxData
+        }
+        None {}
+    }
+    otherwise(choose(random), 0) => values!.streamDataBidirectionalLocal
+    otherwise(choose(random), 0) => values!.streamDataBidirectionalRemote
+    otherwise(choose(random), 0) => values!.streamDataUnidirectional
+    otherwise(choose(random), 0) => values!.streamsBidirectional
+    otherwise(choose(random), 0) => values!.streamsUnidirectional
+    otherwise(choose(random), 3) % 21 => values!.ackDelayExponent
+    otherwise(choose(random), 25_000) % 16_383_001 => values!.maxAckDelay
+    otherwise(choose(random), 2) => identifiers
+    identifiers < 2 -> if { 2 } else { identifiers } => values!.activeConnectionIdLimit
+    otherwise(choose(random), 0) => values!.maxDatagramFrameSize
+    values!
+}
+
+# Encodings of random server parameters, the first ones in full.
+server count: Int -> Unit uses Console {
+    Random { state: 14 } => random!
+    sha256.create() => hasher!
+    0 => index!
+    index! < count -> while {
+        randomServer(random!) => values!
+        random! -> below(21) => sourceLength
+        random! -> bytes(sourceLength) => values!.initialSourceConnectionId
+        random! -> below(21) => originalLength
+        random! -> bytes(originalLength) => original
+        random! -> below(2) => retried
+        random! -> below(20) => retryLength
+        random! -> bytes(retried * (1 + retryLength)) => retry
+        random! -> below(2) == 1 -> if {
+            randomInformation(random!) => information
+            Option<versions.Information>.Some(information) => values!.versionInformation
+        }
+        [UInt8(0); 16] => token!
+        0 => position!
+        position! < 16 -> while {
+            random! -> below(256) => byte
+            UInt8(byte) => token![position!]
+            position! + 1 => position!
+        }
+        values! -> encodeServer(original, retry, token!) => data
+        index! < 3 -> if {
+            "server " -> print
+            printHex(data)
+            "" -> println
+        }
+        noteBytes(hasher!, data)
+        index! + 1 => index!
+    }
+    hasher! -> finish => digest
+    "server $count " -> print
+    printHex(digest)
+    "" -> println
+}
+
+main {
+    edges()
+    valid(40_000)
+    damaged(400)
+    noise(40_000)
+    many(12_999)
+    server(20_000)
+}

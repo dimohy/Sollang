@@ -1,0 +1,696 @@
+namespace std.net.quic.protector
+
+import std.crypto.bits
+import std.crypto.tls13_hkdf as hkdf
+import std.net.quic.error as errors
+import std.net.quic.keys as initial
+import std.net.quic.packet_number as packetNumber
+import std.net.quic.protection
+import std.net.quic.varint
+
+# Packet headers and packet protection of QUIC version 1 (RFC 9000, RFC 9001)
+# and version 2 (RFC 9369) with AES-128-GCM, without input or output. No received
+# byte stops the program: what is malformed, cut off or not authentic is refused.
+
+public enum Kind {
+    Initial
+    ZeroRtt
+    Handshake
+    Retry
+    VersionNegotiation
+    OneRtt
+    # A long header of any other version.
+    Unsupported
+}
+
+# Where the parts of one packet lie in its datagram. `parse` creates it, and all
+# of its ranges are inside that datagram.
+public struct Packet {
+    public kind: Kind
+    # The version of a long header, 0 for OneRtt and VersionNegotiation.
+    public version: UInt32
+    public start: Int
+    # Connection IDs have at most 20 bytes in versions 1 and 2, otherwise 255.
+    public destinationStart: Int
+    public destinationLength: Int
+    public sourceStart: Int
+    public sourceLength: Int
+    # The token of an Initial or Retry packet, or the versions that a
+    # VersionNegotiation packet lists.
+    public tokenStart: Int
+    public tokenLength: Int
+    # The packet number, still protected. The same as `end` without a number.
+    public numberStart: Int
+    public end: Int
+}
+
+# Where bytes with a length in front of them lie.
+struct Span {
+    start: Int
+    end: Int
+}
+
+# The packet and header protection keys of one direction.
+public struct Keys {
+    header: protection.HeaderKey
+    packet: protection.PreparedPacketKey
+}
+
+public struct KeyPair {
+    public client: Keys
+    public server: Keys
+}
+
+public struct Opened {
+    public number: UInt64
+    # A reserved header bit was set, which is a PROTOCOL_VIOLATION of the peer
+    # (RFC 9000 17.2, 17.3.1). It is reported only for authentic packets.
+    public reservedBits: Bool
+    public payload: [UInt8; ~]
+}
+
+public enum OpenResult {
+    # Opened with the current keys or with the previous ones.
+    Opened(Opened)
+    # The peer has updated its keys. The sender must follow before it
+    # acknowledges the packet when its phase differs (RFC 9001 6.2). The first
+    # packet under new keys has a higher number than all packets before it,
+    # otherwise the peer made a KEY_UPDATE_ERROR (RFC 9001 6.4).
+    OpenedAfterUpdate(Opened)
+    Rejected
+}
+
+# A header without its protection.
+struct Header {
+    # Everything up to the end of the packet number, as it is authenticated.
+    bytes: [UInt8; ~]
+    number: UInt64
+    numberLength: Int
+}
+
+impl UInt32 {
+    public isSupported: self -> Bool {
+        self == initial.version1() or self == initial.version2()
+    }
+}
+
+# Packets that one key may protect, and packets that may fail to open during a
+# connection, with AES-128-GCM (RFC 9001 6.6).
+public confidentialityLimit: -> UInt64 => 8_388_608
+public integrityLimit: -> UInt64 => 4_503_599_627_370_496
+
+appendRange output: mut [UInt8; ~], source: [UInt8], start: Int, end: Int -> Unit {
+    start => index!
+    index! < end -> while {
+        output -> push(source[index!])
+        index! + 1 => index!
+    }
+}
+
+xorByte left: UInt8, right: UInt8 -> UInt8 {
+    UInt8(UInt32(left) -> bits.xor(UInt32(right)))
+}
+
+refused code: UInt64 -> errors.Error {
+    errors.Error { kind: errors.Kind.Encoding, code: code }
+}
+
+readVersion datagram: [UInt8], offset: Int -> UInt32 {
+    UInt32(datagram[offset]) * 16_777_216 + UInt32(datagram[offset + 1]) * 65_536 + UInt32(datagram[offset + 2]) * 256 + UInt32(datagram[offset + 3])
+}
+
+# A variable-length integer and as many bytes after it as it says.
+counted datagram: [UInt8], offset: Int -> Result<Span, errors.Error> {
+    varint.decode(datagram, UIntSize(offset))? => length
+    Int(length.nextOffset) => start
+    length.value <= UInt64((datagram -> len) - start)
+        -> unless {
+            Result<Span, errors.Error>.Err(refused(length.value)) -> return
+        }
+    Result<Span, errors.Error>.Ok(Span { start: start, end: start + Int(length.value) })
+}
+
+# The part of a long header that all versions share (RFC 8999 5.1). `numberStart`
+# and `end` are the end of the datagram, `tokenStart` follows the connection IDs.
+parseInvariant datagram: [UInt8], start: Int -> Result<Packet, errors.Error> {
+    datagram -> len => limit
+    limit - start >= 7 -> unless { Result<Packet, errors.Error>.Err(refused(0)) -> return }
+    Int(datagram[start + 5]) => destinationLength
+    start + 6 + destinationLength => sourceField
+    sourceField < limit -> unless { Result<Packet, errors.Error>.Err(refused(5)) -> return }
+    Int(datagram[sourceField]) => sourceLength
+    sourceField + 1 + sourceLength => rest
+    rest <= limit -> unless { Result<Packet, errors.Error>.Err(refused(6)) -> return }
+    Result<Packet, errors.Error>.Ok(Packet {
+        kind: Kind.Unsupported
+        version: readVersion(datagram, start + 1)
+        start: start
+        destinationStart: start + 6
+        destinationLength: destinationLength
+        sourceStart: sourceField + 1
+        sourceLength: sourceLength
+        tokenStart: rest
+        tokenLength: 0
+        numberStart: limit
+        end: limit
+    })
+}
+
+parseLong datagram: [UInt8], start: Int -> Result<Packet, errors.Error> {
+    parseInvariant(datagram, start)? => packet!
+    packet!.end - packet!.tokenStart => remaining
+    packet!.version == 0 -> if {
+        remaining > 0 and remaining % 4 == 0
+            -> unless { Result<Packet, errors.Error>.Err(refused(1)) -> return }
+        Kind.VersionNegotiation => packet!.kind
+        remaining => packet!.tokenLength
+        Result<Packet, errors.Error>.Ok(packet!) -> return
+    }
+    packet!.version -> isSupported
+        -> unless { Result<Packet, errors.Error>.Ok(packet!) -> return }
+    datagram[start] >= 192
+        and packet!.destinationLength <= 20
+        and packet!.sourceLength <= 20 -> unless {
+            Result<Packet, errors.Error>.Err(refused(2)) -> return
+        }
+    longKind(packet!.version, Int(datagram[start]) / 16 % 4) => kind
+    kind => packet!.kind
+    kind -> when {
+        Retry {
+            # Without a token the packet must be ignored (RFC 9000 17.2.5.2).
+            remaining > 16 -> unless { Result<Packet, errors.Error>.Err(refused(3)) -> return }
+            remaining - 16 => packet!.tokenLength
+        }
+        Initial {
+            counted(datagram, packet!.tokenStart)? => token
+            token.start => packet!.tokenStart
+            token.end - token.start => packet!.tokenLength
+            counted(datagram, token.end)? => protected
+            protected.start => packet!.numberStart
+            protected.end => packet!.end
+        }
+        else {
+            counted(datagram, packet!.tokenStart)? => protected
+            protected.start => packet!.numberStart
+            protected.end => packet!.end
+        }
+    }
+    Result<Packet, errors.Error>.Ok(packet!)
+}
+
+parseShort datagram: [UInt8], start: Int, localIdLength: Int -> Result<Packet, errors.Error> {
+    datagram -> len => limit
+    # At least one byte of the packet number has to follow the connection ID.
+    datagram[start] >= 64
+        and localIdLength >= 0
+        and localIdLength < limit - start - 1 -> unless {
+            Result<Packet, errors.Error>.Err(refused(4)) -> return
+        }
+    start + 1 + localIdLength => numberStart
+    Result<Packet, errors.Error>.Ok(Packet {
+        kind: Kind.OneRtt
+        version: 0
+        start: start
+        destinationStart: start + 1
+        destinationLength: localIdLength
+        sourceStart: numberStart
+        sourceLength: 0
+        tokenStart: numberStart
+        tokenLength: 0
+        numberStart: numberStart
+        end: limit
+    })
+}
+
+# Finds the packet that begins at `start`. The connection IDs in short headers
+# have `localIdLength` bytes. None means that the rest of the datagram is not a
+# packet and has to be ignored. `end` is always greater than `start`, so that a
+# walk over a datagram ends. A packet that is found can still be too short to be
+# opened, which does not concern the packets after it (RFC 9000 12.2).
+public parse datagram: [UInt8], start: Int, localIdLength: Int -> Option<Packet> {
+    start >= 0 and start < (datagram -> len)
+        -> unless { Option<Packet>.None -> return }
+    datagram[start] >= 128
+        -> if { parseLong(datagram, start) } else { parseShort(datagram, start, localIdLength) } => parsed
+    parsed -> when {
+        Ok(packet) { Option<Packet>.Some(packet) }
+        Err(_) { Option<Packet>.None }
+    }
+}
+
+# Version 2 gives the four types other numbers (RFC 9369 3.2).
+longKind version: UInt32, bits: Int -> Kind {
+    version == initial.version2() -> if { (bits + 3) % 4 } else { bits } => number
+    number -> when {
+        == 0 { Kind.Initial }
+        == 1 { Kind.ZeroRtt }
+        == 2 { Kind.Handshake }
+        else { Kind.Retry }
+    }
+}
+
+# The type bits of a packet with a number and a long header, otherwise -1.
+longBits version: UInt32, kind: Kind -> Int {
+    kind -> when {
+        Initial { 0 }
+        ZeroRtt { 1 }
+        Handshake { 2 }
+        else { -1 }
+    } => number
+    number >= 0 and version == initial.version2()
+        -> if { number + 1 } else { number }
+}
+
+headerKey version: UInt32, secret: [UInt8] -> protection.HeaderKey {
+    version == initial.version2() -> if { "quicv2 hp" } else { "quic hp" } => label
+    secret -> hkdf.expandLabel16(label, []) => key
+    protection.prepareHeader(key)
+}
+
+packetKey version: UInt32, secret: [UInt8] -> protection.PreparedPacketKey {
+    version == initial.version2() -> if { "quicv2 key" } else { "quic key" } => keyLabel
+    version == initial.version2() -> if { "quicv2 iv" } else { "quic iv" } => ivLabel
+    secret -> hkdf.expandLabel16(keyLabel, []) => key
+    secret -> hkdf.expandLabel12(ivLabel, []) => iv
+    protection.preparePacket(key, iv)
+}
+
+# The secret of the next key phase (RFC 9001 6.1).
+updatedSecret version: UInt32, secret: [UInt8] -> [UInt8; 32] {
+    version == initial.version2() -> if { "quicv2 ku" } else { "quic ku" } => label
+    secret -> hkdf.expandLabel32(label, [])
+}
+
+# The keys of Initial packets, which follow from the destination connection ID of
+# the first Initial packet of the client. None for an unknown version.
+public initialKeys version: UInt32, destinationConnectionId: [UInt8] -> Option<KeyPair> {
+    version -> isSupported -> unless { Option<KeyPair>.None -> return }
+    initial.deriveInitial(version, destinationConnectionId) => derived
+    Keys {
+        header: protection.prepareHeader(derived.clientHeaderProtection)
+        packet: protection.preparePacket(derived.clientKey, derived.clientIv)
+    } => client
+    Keys {
+        header: protection.prepareHeader(derived.serverHeaderProtection)
+        packet: protection.preparePacket(derived.serverKey, derived.serverIv)
+    } => server
+    KeyPair { client: client, server: server } => pair
+    Option<KeyPair>.Some(pair)
+}
+
+# The keys of one direction from a TLS traffic secret of 32 bytes.
+public trafficKeys version: UInt32, secret: [UInt8] -> Keys {
+    Keys {
+        header: headerKey(version, secret)
+        packet: packetKey(version, secret)
+    }
+}
+
+# Copies 16 bytes, a header sample or a tag, that begin at `start`.
+fillBlock target: mut [UInt8; 16], source: [UInt8], start: Int -> Unit {
+    0 => index!
+    index! < 16 -> while {
+        source[start + index!] => target[index!]
+        index! + 1 => index!
+    }
+}
+
+# Removes the header protection. None when the packet is too short for a header
+# sample or when its number does not exist.
+unprotect key: ref protection.HeaderKey, datagram: [UInt8], packet: Packet, expected: UInt64 -> Option<Header> {
+    packet.numberStart + 20 <= packet.end -> unless { Option<Header>.None -> return }
+    [UInt8(0); 16] => sample!
+    fillBlock(sample!, datagram, packet.numberStart + 4)
+    key -> mask(sample!) => mask
+    datagram[packet.start] => protected
+    protected >= 128 -> if { mask[0] % 16 } else { mask[0] % 32 } => firstMask
+    xorByte(protected, firstMask) => first
+    Int(first % 4) + 1 => numberLength
+    [UInt8; ~] => bytes!
+    bytes! -> push(first)
+    bytes! -> appendRange(datagram, packet.start + 1, packet.numberStart)
+    UInt32(0) => truncated!
+    0 => index!
+    index! < numberLength -> while {
+        xorByte(datagram[packet.numberStart + index!], mask[index! + 1]) => numberByte
+        bytes! -> push(numberByte)
+        truncated! * 256 + UInt32(numberByte) => truncated!
+        index! + 1 => index!
+    }
+    expected -> packetNumber.restore(truncated!, UIntSize(numberLength)) -> when {
+        Ok(number) {
+            Option<Header>.Some(Header { bytes: bytes!, number: number, numberLength: numberLength })
+        }
+        Err(_) { Option<Header>.None }
+    }
+}
+
+# Checks and decrypts the payload. None when the packet is not authentic.
+decrypt key: ref protection.PreparedPacketKey, datagram: [UInt8], packet: Packet, header: ref Header -> Option<Opened> {
+    packet.end - 16 => tagStart
+    [UInt8; ~] => ciphertext!
+    ciphertext! -> appendRange(datagram, packet.numberStart + header.numberLength, tagStart)
+    [UInt8(0); 16] => tag!
+    fillBlock(tag!, datagram, tagStart)
+    header.bytes[0] => first
+    first >= 128 -> if { first / 4 % 4 } else { first / 8 % 4 } => reserved
+    key -> open(header.number, header.bytes, ciphertext!, tag!) -> when {
+        Plaintext(payload) {
+            Option<Opened>.Some(Opened { number: header.number, reservedBits: reserved != 0, payload: payload })
+        }
+        InvalidTag(_) { Option<Opened>.None }
+    }
+}
+
+# Whether a packet can carry `number` in `numberLength` bytes.
+isNumber number: UInt64, numberLength: Int -> Bool {
+    number < 4_611_686_018_427_387_904 and numberLength >= 1 and numberLength <= 4
+}
+
+appendNumber output: mut [UInt8; ~], number: UInt64, numberLength: Int -> Unit {
+    UInt64(1) => place!
+    1 => count!
+    count! < numberLength -> while {
+        place! * 256 => place!
+        count! + 1 => count!
+    }
+    place! > 0 -> while {
+        output -> push(UInt8(number / place! % 256))
+        place! / 256 => place!
+    }
+}
+
+# The header sample begins four bytes after the packet number, so number and
+# payload need four bytes together (RFC 9001 5.4.2). PADDING fills what is missing.
+paddedLength length: Int, numberLength: Int -> Int {
+    length + numberLength < 4 -> if { 4 - numberLength } else { length }
+}
+
+padded payload: [UInt8], length: Int -> [UInt8; ~] {
+    [UInt8; ~] => bytes!
+    bytes! -> appendRange(payload, 0, payload -> len)
+    (bytes! -> len) < length -> while { bytes! -> push(0) }
+    bytes!
+}
+
+mask output: mut [UInt8; ~], index: Int, value: UInt8 -> Unit {
+    xorByte(output[index], value) => output[index]
+}
+
+# Appends the packet with this header, which ends with the packet number.
+appendPacket output: mut [UInt8; ~], keys: ref Keys, header: [UInt8], number: UInt64, numberLength: Int, payload: [UInt8] -> Unit {
+    paddedLength(payload -> len, numberLength) => length
+    length == (payload -> len) -> if {
+        keys.packet -> seal(number, header, payload)
+    } else {
+        padded(payload, length) => extended
+        keys.packet -> seal(number, header, extended)
+    } => sealed
+    output -> len => start
+    start + (header -> len) - numberLength => numberStart
+    # Exact room for the first packet only. For later ones the array grows by a
+    # factor, since an exact size each time would move all earlier packets again.
+    start == 0 -> if { output -> reserve((header -> len) + length + 16) }
+    output -> appendRange(header, 0, header -> len)
+    output -> appendRange(sealed.ciphertext, 0, length)
+    output -> appendRange(sealed.tag, 0, 16)
+    [UInt8(0); 16] => sample!
+    fillBlock(sample!, output, numberStart + 4)
+    keys.header -> mask(sample!) => bits
+    header[0] >= 128 -> if { bits[0] % 16 } else { bits[0] % 32 } => firstMask
+    mask(output, start, firstMask)
+    0 => index!
+    index! < numberLength -> while {
+        mask(output, numberStart + index!, bits[index! + 1])
+        index! + 1 => index!
+    }
+}
+
+appendVersion output: mut [UInt8; ~], version: UInt32 -> Unit {
+    output -> push(UInt8(version / 16_777_216))
+    output -> push(UInt8(version / 65_536 % 256))
+    output -> push(UInt8(version / 256 % 256))
+    output -> push(UInt8(version % 256))
+}
+
+appendId output: mut [UInt8; ~], id: [UInt8] -> Unit {
+    output -> push(UInt8(id -> len))
+    output -> appendRange(id, 0, id -> len)
+}
+
+# The bytes of the token length of an Initial packet.
+tokenLengthSize tokenLength: Int -> Int {
+    tokenLength -> when {
+        < 64 { 1 }
+        < 16_384 { 2 }
+        else { 4 }
+    }
+}
+
+appendToken output: mut [UInt8; ~], token: [UInt8] -> Unit {
+    UInt64(token -> len) -> varint.encode -> when {
+        Ok(length) { output -> appendRange(length, 0, length -> len) }
+        Err(_) {}
+    }
+    output -> appendRange(token, 0, token -> len)
+}
+
+impl Kind {
+    # The bytes that a packet of this kind has beside its payload: header, packet
+    # number and tag. `sealShort` makes OneRtt packets and `sealLong` the others. A
+    # OneRtt packet has no source ID, and only an Initial packet has a token.
+    public overhead: self, destinationLength: Int, sourceLength: Int, tokenLength: Int, numberLength: Int -> Int {
+        # The first byte, the version, two ID lengths, the Length field and the tag.
+        25 + destinationLength + sourceLength + numberLength => common
+        self -> when {
+            Initial { common + tokenLengthSize(tokenLength) + tokenLength }
+            OneRtt { 17 + destinationLength + numberLength }
+            else { common }
+        }
+    }
+}
+
+impl Keys {
+    # Opens an Initial, 0-RTT or Handshake packet of this datagram. `expected` is
+    # the largest number received in its number space plus one. None when the
+    # packet is too short or not authentic; it then has to be dropped.
+    public open: self, datagram: [UInt8], packet: Packet, expected: UInt64 -> Option<Opened> {
+        unprotect(self.header, datagram, packet, expected) -> when {
+            Some(header) { decrypt(self.packet, datagram, packet, header) }
+            None { Option<Opened>.None }
+        }
+    }
+
+    # Appends an Initial, 0-RTT or Handshake packet. Only Initial packets carry the
+    # token. A payload of fewer than 4 - numberLength bytes is extended with
+    # PADDING. Nothing is appended when no such packet exists: another kind or
+    # version, an ID over 20 bytes, a number of 2^62 or more, a number length
+    # outside 1 to 4, or more than 16,383 bytes of number, payload and tag.
+    public sealLong: self, output: mut [UInt8; ~], kind: Kind, version: UInt32, destination: [UInt8], source: [UInt8], token: [UInt8], number: UInt64, numberLength: Int, payload: [UInt8] -> Unit {
+        longBits(version, kind) => type
+        paddedLength(payload -> len, numberLength) + numberLength + 16 => length
+        type >= 0
+            and (version -> isSupported)
+            and (destination -> len) <= 20
+            and (source -> len) <= 20
+            and isNumber(number, numberLength)
+            and length < 16_384 -> unless { return }
+        [UInt8; ~] => header!
+        header! -> push(UInt8(191 + type * 16 + numberLength))
+        header! -> appendVersion(version)
+        header! -> appendId(destination)
+        header! -> appendId(source)
+        kind -> when {
+            Initial { header! -> appendToken(token) }
+            else {}
+        }
+        # Two bytes for the length whatever it is, so that the overhead is known
+        # before the payload.
+        header! -> push(UInt8(64 + length / 256))
+        header! -> push(UInt8(length % 256))
+        header! -> appendNumber(number, numberLength)
+        output -> appendPacket(self, header!, number, numberLength, payload)
+    }
+}
+
+# The keys for sending 1-RTT packets.
+public struct SendKeys {
+    version: UInt32
+    keys: Keys
+    # The secret of the next phase.
+    secret: [UInt8; 32]
+    phaseBit: Int
+    count: UInt64
+}
+
+replacePacketKey keys: mut Keys, packet: move protection.PreparedPacketKey -> Unit {
+    packet => keys.packet
+}
+
+# `secret` is the first application traffic secret of this side.
+public sendKeys version: UInt32, secret: [UInt8] -> SendKeys {
+    SendKeys {
+        version: version
+        keys: trafficKeys(version, secret)
+        secret: updatedSecret(version, secret)
+        phaseBit: 0
+        count: 0
+    }
+}
+
+impl SendKeys {
+    # The value of the Key Phase bit.
+    public phase: self -> Bool => self.phaseBit == 1
+
+    # Packets sealed under the current key; see `confidentialityLimit`.
+    public sealed: self -> UInt64 => self.count
+
+    # Appends a 1-RTT packet, which has to be the last one of its datagram. A
+    # payload of fewer than 4 - numberLength bytes is extended with PADDING.
+    # Nothing is appended for an ID over 20 bytes, a number of 2^62 or more or a
+    # number length outside 1 to 4. The spin bit is always 0.
+    public sealShort: mut self, output: mut [UInt8; ~], destination: [UInt8], number: UInt64, numberLength: Int, payload: [UInt8] -> Unit {
+        (destination -> len) <= 20 and isNumber(number, numberLength)
+            -> unless { return }
+        [UInt8; ~] => header!
+        header! -> push(UInt8(63 + self.phaseBit * 4 + numberLength))
+        header! -> appendRange(destination, 0, destination -> len)
+        header! -> appendNumber(number, numberLength)
+        output -> appendPacket(self.keys, header!, number, numberLength, payload)
+        self.count + 1 => self.count
+    }
+
+    # Switches to the keys of the next phase. The caller keeps the rules of
+    # RFC 9001 6.1 and 6.2: not before the handshake is confirmed, not again before
+    # a packet of the current phase was acknowledged, and at once when the peer
+    # has updated. The header protection key stays.
+    public update: mut self -> Unit {
+        packetKey(self.version, self.secret) => packet
+        updatedSecret(self.version, self.secret) => secret
+        replacePacketKey(self.keys, packet)
+        secret => self.secret
+        1 - self.phaseBit => self.phaseBit
+        0 => self.count
+    }
+}
+
+# The keys for receiving 1-RTT packets: of the current phase, of the next one, and
+# of the previous one for a limited time.
+public struct ReceiveKeys {
+    version: UInt32
+    header: protection.HeaderKey
+    # Current, next and, while it is retained, previous.
+    packets: [protection.PreparedPacketKey; ~]
+    # The secret of the phase after the next one.
+    secret: [UInt8; 32]
+    phaseBit: Int
+    # The lowest number that was opened in the current phase.
+    lowest: UInt64
+    retention: UInt64
+    previousUntil: UInt64
+    failures: UInt64
+}
+
+never: -> UInt64 => 18_446_744_073_709_551_615
+
+# `secret` is the first application traffic secret of the peer. Previous keys are
+# retained for three seconds, which is three probe timeouts of a connection
+# without a round trip measurement; see `retainFor`.
+public receiveKeys version: UInt32, secret: [UInt8] -> ReceiveKeys {
+    updatedSecret(version, secret) => next
+    [protection.PreparedPacketKey; ~] => packets!
+    packets! -> push(packetKey(version, secret))
+    packets! -> push(packetKey(version, next))
+    ReceiveKeys {
+        version: version
+        header: headerKey(version, secret)
+        packets: packets!
+        secret: updatedSecret(version, next)
+        phaseBit: 0
+        lowest: never()
+        retention: 3_000_000
+        previousUntil: 0
+        failures: 0
+    }
+}
+
+impl ReceiveKeys {
+    # The value of the Key Phase bit of the current keys.
+    public phase: self -> Bool => self.phaseBit == 1
+
+    # Packets that could not be opened; see `integrityLimit`.
+    public rejected: self -> UInt64 => self.failures
+
+    # The lowest number that was opened under the current keys, the `UInt64` maximum
+    # without one.
+    public lowestNumber: self -> UInt64 => self.lowest
+
+    # How long the next key update retains the keys it replaces, in microseconds.
+    # RFC 9001 6.5 allows at most three times the probe timeout.
+    public retainFor: mut self, duration: UInt64 -> Unit {
+        duration => self.retention
+    }
+
+    # Drops the previous keys when their time is over.
+    public expire: mut self, now: UInt64 -> Unit {
+        (self.packets -> len) > 2 and now >= self.previousUntil
+            -> if { self.packets -> take(2) => dropped }
+    }
+
+    # The keys for a packet: the current ones for the same phase, otherwise the
+    # previous ones for numbers below the current phase and the next ones for all
+    # others (RFC 9001 6.5). So the previous keys never open a packet with a higher
+    # number than one under the current keys (RFC 9001 5.5).
+    select: self, header: ref Header -> Int {
+        Int(header.bytes[0]) / 4 % 2 == self.phaseBit
+            -> if { 0 -> return }
+        header.number < self.lowest and (self.packets -> len) > 2
+            -> if { 2 } else { 1 }
+    }
+
+    # Makes the next keys the current ones and derives those that follow, so that
+    # an update never waits for a key derivation (RFC 9001 6.3).
+    advance: mut self, now: UInt64 -> Unit {
+        (self.packets -> len) > 2 -> if { self.packets -> take(2) => dropped }
+        packetKey(self.version, self.secret) => following
+        updatedSecret(self.version, self.secret) => secret
+        self.packets -> push(following)
+        self.packets -> exchange(0, 1)
+        self.packets -> exchange(1, 2)
+        secret => self.secret
+        1 - self.phaseBit => self.phaseBit
+        never() => self.lowest
+        now > never() - self.retention
+            -> if { never() } else { now + self.retention } => self.previousUntil
+    }
+
+    # Opens a 1-RTT packet of this datagram. `expected` is the largest number
+    # received in the application space plus one.
+    public open: mut self, datagram: [UInt8], packet: Packet, expected: UInt64, now: UInt64 -> OpenResult {
+        self -> expire(now)
+        unprotect(self.header, datagram, packet, expected) -> when {
+            Some(header) { self -> openWith(datagram, packet, header, now) }
+            None {
+                self.failures + 1 => self.failures
+                OpenResult.Rejected
+            }
+        }
+    }
+
+    openWith: mut self, datagram: [UInt8], packet: Packet, header: ref Header, now: UInt64 -> OpenResult {
+        self -> select(header) => index
+        decrypt(self.packets[index], datagram, packet, header) -> when {
+            Some(opened) {
+                index == 1 -> if { self -> advance(now) }
+                index < 2 and header.number < self.lowest
+                    -> if { header.number => self.lowest }
+                index == 1
+                    -> if { OpenResult.OpenedAfterUpdate(opened) } else { OpenResult.Opened(opened) }
+            }
+            None {
+                self.failures + 1 => self.failures
+                OpenResult.Rejected
+            }
+        }
+    }
+}

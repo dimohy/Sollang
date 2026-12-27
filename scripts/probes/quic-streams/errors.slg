@@ -1,0 +1,920 @@
+import std.net.quic.sent as sent
+import std.net.quic.streams as streams
+
+# The transport error code for every rule that a peer can break, 0 where the frame
+# is allowed, and the frames that answer resets, STOP_SENDING and finished
+# streams. The codes are those of RFC 9000 20.1: 1 INTERNAL_ERROR,
+# 3 FLOW_CONTROL_ERROR, 4 STREAM_LIMIT_ERROR, 5 STREAM_STATE_ERROR,
+# 6 FINAL_SIZE_ERROR, 7 FRAME_ENCODING_ERROR and 10 PROTOCOL_VIOLATION.
+limits connectionWindow: UInt64, streamWindow: UInt64 -> streams.Limits {
+    streams.Limits {
+        connectionWindow: connectionWindow
+        streamWindow: streamWindow
+        bidirectionalStreams: 3
+        unidirectionalStreams: 2
+        streamSendBuffer: 100
+        connectionSendBuffer: 200
+    }
+}
+
+create limits: streams.Limits -> Result<streams.Streams, UInt64> {
+    streams.create(true, limits)? => table!
+    table! -> setPeerLimits(streams.PeerLimits {
+        maxData: 1_000
+        streamDataBidirectionalLocal: 400
+        streamDataBidirectionalRemote: 300
+        streamDataUnidirectional: 200
+        streamsBidirectional: 2
+        streamsUnidirectional: 1
+    })
+    Result<streams.Streams, UInt64>.Ok(table!)
+}
+
+# A server that grants 1,000 bytes, 400 on each stream, 3 bidirectional and 2
+# unidirectional streams.
+server: -> Result<streams.Streams, UInt64> => create(limits(1_000, 400))
+
+codeOf result: Result<Unit, UInt64> -> UInt64 {
+    result -> when {
+        Ok { UInt64(0) }
+        Err(code) { code }
+    }
+}
+
+show name: Text, result: Result<Unit, UInt64> -> Unit uses Console {
+    "$name: $(codeOf(result))" -> println
+}
+
+# A STREAM frame of `length` bytes with the value 7.
+give table: mut streams.Streams, id: UInt64, offset: UInt64, length: Int, fin: Bool -> Result<Unit, UInt64> {
+    giveValue(table, id, offset, length, fin, 7)
+}
+
+giveValue table: mut streams.Streams, id: UInt64, offset: UInt64, length: Int, fin: Bool, value: UInt8 -> Result<Unit, UInt64> {
+    [UInt8; ~] => bytes!
+    (bytes! -> len) < length + 2 -> while { bytes! -> push(value) }
+    table -> onStream(id, offset, bytes!, 1, length, fin)
+}
+
+showId name: Text, found: Option<UInt64> -> Unit uses Console {
+    found -> when {
+        Some(id) { "$name: $id" -> println }
+        None { "$name: none" -> println }
+    }
+}
+
+# Asks `times` times for the next stream.
+showReadable table: mut streams.Streams, times: Int -> Unit uses Console {
+    0 => index!
+    index! < times -> while {
+        showId("readable", table -> nextReadable)
+        index! + 1 => index!
+    }
+}
+
+showWritable table: mut streams.Streams, times: Int -> Unit uses Console {
+    0 => index!
+    index! < times -> while {
+        showId("writable", table -> nextWritable)
+        index! + 1 => index!
+    }
+}
+
+# Opens `times` streams.
+showOpen table: mut streams.Streams, bidirectional: Bool, times: Int -> Unit uses Console {
+    0 => index!
+    index! < times -> while {
+        showId("opened", table -> openStream(bidirectional))
+        index! + 1 => index!
+    }
+}
+
+# Reads up to 1,000 bytes.
+showRead table: mut streams.Streams, id: UInt64 -> Unit uses Console {
+    [UInt8; ~] => output!
+    table -> read(id, output!, 1_000) -> when {
+        Data(count) { "read $id: $count bytes" -> println }
+        Waiting { "read $id: waiting" -> println }
+        End { "read $id: end" -> println }
+        Reset(code) { "read $id: reset $code" -> println }
+        Unknown { "read $id: unknown" -> println }
+    }
+}
+
+showWrite table: mut streams.Streams, id: UInt64, length: Int -> Unit uses Console {
+    [UInt8; ~] => bytes!
+    (bytes! -> len) < length -> while { bytes! -> push(9) }
+    table -> write(id, bytes!, 0, length) -> when {
+        Accepted(count) { "write $id: $count of $length accepted" -> println }
+        Stopped(code) { "write $id: stopped $code" -> println }
+        Closed { "write $id: closed" -> println }
+    }
+}
+
+showFinish table: mut streams.Streams, id: UInt64 -> Unit uses Console {
+    table -> finish(id) => isTaken
+    "finish $id: $isTaken" -> println
+}
+
+showNews table: ref streams.Streams, id: UInt64 -> Unit uses Console {
+    table -> isReadable(id) => isReadable
+    "news of $id: $isReadable" -> println
+}
+
+# Counts one round and shows the streams that have waited for more than two.
+showStalled name: Text, table: mut streams.Streams -> Unit uses Console {
+    showSlow(name, table, 1)
+}
+
+# The same when the peer has to let all streams together go on by `least` bytes.
+showSlow name: Text, table: mut streams.Streams, least: UInt64 -> Unit uses Console {
+    [UInt64; ~] => stalled!
+    table -> findStalled(2, least, stalled!)
+    "$name:" -> print
+    0 => index!
+    index! < (stalled! -> len) -> while {
+        " $(stalled![index!])" -> print
+        index! + 1 => index!
+    }
+    "" -> println
+}
+
+# Whether something was and is waiting to be sent, the number of the frames that
+# are sent now, and their bytes.
+showFrames name: Text, table: mut streams.Streams, contents: mut [sent.Content; ~] -> Unit uses Console {
+    showPacket(name, table, 1_200, contents)
+}
+
+showPacket name: Text, table: mut streams.Streams, limit: Int, contents: mut [sent.Content; ~] -> Unit uses Console {
+    [UInt8; ~] => output!
+    contents -> len => before
+    table -> hasPending => hadPending
+    table -> appendFrames(output!, limit, contents)
+    table -> hasPending => hasPending
+    "$name: pending $hadPending $hasPending, frames $((contents -> len) - before)," -> print
+    0 => index!
+    index! < (output! -> len) -> while {
+        # The programs write nothing but nines, which are counted.
+        0 => run!
+        index! + run! < (output! -> len) and output![index! + run!] == 9
+            -> while { run! + 1 => run! }
+        run! > 1 -> if { " $(run!) nines" -> print } else { " $(output![index!])" -> print }
+        run! > 1 -> if { index! + run! => index! } else { index! + 1 => index! }
+    }
+    "" -> println
+}
+
+flowControl: -> Result<Unit, UInt64> uses Console {
+    server()? => first!
+    show("all credit of a stream", give(first!, 0, 0, 400, false))
+    show("one byte more", give(first!, 0, 400, 1, false))
+    server()? => second!
+    show("the last byte of the credit", give(second!, 0, 399, 1, false))
+    show("an empty frame at the end", give(second!, 0, 400, 0, false))
+    show("an empty frame beyond the credit", give(second!, 0, 401, 0, false))
+    server()? => third!
+    show("a second stream", give(third!, 0, 0, 400, false))
+    show("a third stream", give(third!, 4, 0, 400, false))
+    show("the rest of the connection", give(third!, 8, 0, 200, false))
+    show("one byte beyond the connection", give(third!, 8, 200, 1, false))
+    server()? => fourth!
+    show("a reset with all credit", fourth! -> onReset(0, 9, 400))
+    show("a reset beyond the stream", fourth! -> onReset(4, 9, 401))
+    server()? => fifth!
+    show("bytes on two streams", give(fifth!, 0, 390, 10, false))
+    show("and", give(fifth!, 4, 390, 10, false))
+    show("a reset with the rest", fifth! -> onReset(8, 9, 200))
+    show("a reset beyond the connection", fifth! -> onReset(2, 9, 1))
+    Result<Unit, UInt64>.Ok
+}
+
+finalSizes: -> Result<Unit, UInt64> uses Console {
+    server()? => first!
+    show("ten bytes and the end", give(first!, 0, 0, 10, true))
+    show("the same again", give(first!, 0, 0, 10, true))
+    show("a part of it", give(first!, 0, 3, 7, false))
+    show("the end alone", give(first!, 0, 10, 0, true))
+    show("a byte behind the end", give(first!, 0, 10, 1, false))
+    show("an empty frame behind the end", give(first!, 0, 11, 0, false))
+    show("a lower end", give(first!, 0, 0, 9, true))
+    show("a higher end", give(first!, 0, 0, 11, true))
+    show("a reset with a lower size", first! -> onReset(0, 9, 9))
+    show("a reset with a higher size", first! -> onReset(0, 9, 11))
+    show("a reset with the same size", first! -> onReset(0, 9, 10))
+    showRead(first!, 0)
+    showRead(first!, 0)
+    showRead(first!, 0)
+    # A stream that was read to its end is not announced any more.
+    showReadable(first!, 1)
+    show("another end after everything was read", give(first!, 0, 0, 11, true))
+    server()? => second!
+    show("twenty bytes", give(second!, 0, 0, 20, false))
+    show("an end below them", give(second!, 0, 0, 10, true))
+    show("a reset below them", second! -> onReset(0, 9, 19))
+    show("a reset behind them", second! -> onReset(0, 9, 30))
+    show("the reset again", second! -> onReset(0, 9, 30))
+    show("a reset with another size", second! -> onReset(0, 9, 31))
+    show("late bytes", give(second!, 0, 20, 10, true))
+    show("late bytes behind the size", give(second!, 0, 20, 11, false))
+    showRead(second!, 0)
+    showReadable(second!, 1)
+    Result<Unit, UInt64>.Ok
+}
+
+# The rules for the existence and the direction of a stream.
+streamStates: -> Result<Unit, UInt64> uses Console {
+    server()? => table!
+    show("STREAM for a stream not opened", give(table!, 1, 0, 1, false))
+    show("RESET_STREAM", table! -> onReset(1, 9, 0))
+    show("STOP_SENDING", table! -> onStopSending(1, 9))
+    show("MAX_STREAM_DATA", table! -> onMaxStreamData(1, 9))
+    show("STREAM_DATA_BLOCKED", table! -> onStreamDataBlocked(1))
+    showOpen(table!, true, 1)
+    show("STREAM for an opened stream", give(table!, 1, 0, 1, false))
+    show("STREAM for the next one", give(table!, 5, 0, 1, false))
+    showOpen(table!, false, 1)
+    show("STREAM for a stream that only sends", give(table!, 3, 0, 1, false))
+    show("RESET_STREAM", table! -> onReset(3, 9, 0))
+    show("STREAM_DATA_BLOCKED", table! -> onStreamDataBlocked(3))
+    show("STOP_SENDING", table! -> onStopSending(3, 9))
+    show("STOP_SENDING for a stream that only receives", table! -> onStopSending(2, 9))
+    show("MAX_STREAM_DATA", table! -> onMaxStreamData(2, 9))
+    show("STREAM", give(table!, 2, 0, 1, false))
+    show("MAX_STREAM_DATA after it", table! -> onMaxStreamData(2, 9))
+    Result<Unit, UInt64>.Ok
+}
+
+streamLimits: -> Result<Unit, UInt64> uses Console {
+    server()? => table!
+    show("the third bidirectional stream", give(table!, 8, 0, 1, false))
+    show("the fourth", give(table!, 12, 0, 1, false))
+    show("RESET_STREAM for it", table! -> onReset(12, 9, 0))
+    show("STOP_SENDING for it", table! -> onStopSending(12, 9))
+    show("MAX_STREAM_DATA for it", table! -> onMaxStreamData(12, 9))
+    show("STREAM_DATA_BLOCKED for it", table! -> onStreamDataBlocked(12))
+    show("the second unidirectional stream", give(table!, 6, 0, 1, false))
+    show("the third", give(table!, 10, 0, 1, false))
+    show("the highest ID of the peer", give(table!, 4_611_686_018_427_387_900, 0, 1, false))
+    show("the highest value", give(table!, 18_446_744_073_709_551_612, 0, 1, false))
+    show("MAX_STREAMS of 2^60", table! -> onMaxStreams(true, 1_152_921_504_606_846_976))
+    show("MAX_STREAMS above it", table! -> onMaxStreams(true, 1_152_921_504_606_846_977))
+    show("MAX_STREAMS above it", table! -> onMaxStreams(false, 18_446_744_073_709_551_615))
+    Result<Unit, UInt64>.Ok
+}
+
+# Offsets around 2^62, bytes that change, and too many pieces.
+values: -> Result<Unit, UInt64> uses Console {
+    server()? => table!
+    show("an end at 2^62 - 1", give(table!, 0, 4_611_686_018_427_387_902, 1, false))
+    show("an end at 2^62", give(table!, 0, 4_611_686_018_427_387_903, 1, false))
+    show("an offset of 2^62", give(table!, 0, 4_611_686_018_427_387_904, 0, false))
+    show("the highest offset", give(table!, 0, 18_446_744_073_709_551_615, 1, false))
+    show("a reset at 2^62 - 1", table! -> onReset(0, 9, 4_611_686_018_427_387_903))
+    show("a reset at the highest value", table! -> onReset(0, 9, 18_446_744_073_709_551_615))
+    show("ten bytes", giveValue(table!, 0, 5, 10, false, 7))
+    show("other bytes there", giveValue(table!, 0, 14, 2, false, 8))
+    create(limits(100_000, 10_000))? => pieces!
+    0 => index!
+    UInt64(0) => failed!
+    index! < 1_100 and failed! == 0 -> while {
+        codeOf(give(pieces!, 0, UInt64(index! * 3 + 1), 1, false)) => failed!
+        index! + 1 => index!
+    }
+    "separate piece $(index!): $(failed!)" -> println
+    Result<Unit, UInt64>.Ok
+}
+
+creations: -> Unit uses Console {
+    UInt64(4_611_686_018_427_387_903) => highest
+    1_073_741_824 => largest
+    show("nothing", make(0, 0, 0, 0, 0, 0))
+    show("the highest limits", make(highest, 1_073_741_824, 65_536, 65_536, largest, largest))
+    show("a connection window of 2^62", make(highest + 1, 1, 1, 1, 1, 1))
+    show("a stream window above 2^30", make(highest, 1_073_741_825, 1, 1, 1, 1))
+    show("65,537 bidirectional streams", make(1, 1, 65_537, 1, 1, 1))
+    show("2^60 unidirectional streams", make(1, 1, 1, 1_152_921_504_606_846_976, 1, 1))
+    show("a negative stream buffer", make(1, 1, 1, 1, -1, 1))
+    show("a connection buffer above 2^30", make(1, 1, 1, 1, 1, largest + 1))
+}
+
+make connectionWindow: UInt64, streamWindow: UInt64, bidirectional: UInt64, unidirectional: UInt64, streamBuffer: Int, connectionBuffer: Int -> Result<Unit, UInt64> {
+    streams.create(true, streams.Limits {
+        connectionWindow: connectionWindow
+        streamWindow: streamWindow
+        bidirectionalStreams: bidirectional
+        unidirectionalStreams: unidirectional
+        streamSendBuffer: streamBuffer
+        connectionSendBuffer: connectionBuffer
+    })? => table
+    Result<Unit, UInt64>.Ok
+}
+
+# Which streams appear, and what happens to frames for streams that are gone.
+lifetimes: -> Result<Unit, UInt64> uses Console {
+    [sent.Content; ~] => contents!
+    server()? => table!
+    showNews(table!, 8)
+    show("the third stream first", give(table!, 8, 0, 5, true))
+    showNews(table!, 8)
+    showNews(table!, 4)
+    showReadable(table!, 4)
+    "count $(table! -> count)" -> println
+    showRead(table!, 0)
+    showRead(table!, 8)
+    showNews(table!, 8)
+    showRead(table!, 8)
+    showRead(table!, 12)
+    showWrite(table!, 8, 5)
+    showFinish(table!, 8)
+    showFinish(table!, 8)
+    showWrite(table!, 8, 5)
+    showFrames("bytes and end", table!, contents!)
+    table! -> onAcknowledged(contents![0])
+    "count $(table! -> count)" -> println
+    showNews(table!, 8)
+    showRead(table!, 8)
+    showWrite(table!, 8, 5)
+    showFinish(table!, 8)
+    show("STREAM for it", give(table!, 8, 0, 50, true))
+    show("RESET_STREAM for it", table! -> onReset(8, 9, 4_000))
+    show("STOP_SENDING for it", table! -> onStopSending(8, 9))
+    show("MAX_STREAM_DATA for it", table! -> onMaxStreamData(8, 9))
+    show("STREAM_DATA_BLOCKED for it", table! -> onStreamDataBlocked(8))
+    show("the fourth stream", give(table!, 12, 0, 1, false))
+    showFrames("a new limit", table!, contents!)
+    show("the fourth stream", give(table!, 12, 0, 1, false))
+    table! -> onLost(contents![0])
+    table! -> onLost(contents![1])
+    showFrames("the limit was lost", table!, contents!)
+    table! -> onLost(contents![1])
+    showFrames("the limit was lost twice", table!, contents!)
+    Result<Unit, UInt64>.Ok
+}
+
+# RESET_STREAM and STOP_SENDING in both directions.
+resets: -> Result<Unit, UInt64> uses Console {
+    [sent.Content; ~] => contents!
+    server()? => table!
+    show("STOP_SENDING opens a stream", table! -> onStopSending(4, 300))
+    showReadable(table!, 3)
+    showWritable(table!, 2)
+    showWrite(table!, 4, 5)
+    showFinish(table!, 4)
+    showFrames("the answer", table!, contents!)
+    show("STOP_SENDING again", table! -> onStopSending(4, 301))
+    showFrames("nothing more", table!, contents!)
+    table! -> onLost(contents![0])
+    showFrames("the answer was lost", table!, contents!)
+    showWrite(table!, 0, 60)
+    showFrames("sixty bytes", table!, contents!)
+    showWrite(table!, 0, 30)
+    table! -> reset(0, 1_000_000)
+    table! -> reset(0, 5)
+    showWrite(table!, 0, 1)
+    showFinish(table!, 0)
+    showFrames("a reset by the program", table!, contents!)
+    table! -> onLost(contents![2])
+    showFrames("lost bytes are not repeated", table!, contents!)
+    show("bytes that nobody wants", give(table!, 0, 0, 350, false))
+    table! -> stopSending(0, 16_384)
+    table! -> stopSending(0, 5)
+    showRead(table!, 0)
+    showFrames("a stop by the program", table!, contents!)
+    show("more bytes", give(table!, 0, 350, 50, false))
+    show("bytes on another stream", give(table!, 4, 0, 150, false))
+    showRead(table!, 4)
+    showRead(table!, 4)
+    showFrames("credit returns", table!, contents!)
+    table! -> stopSending(4, 1)
+    show("a reset before the stop", table! -> onReset(4, 7, 150))
+    showFrames("no stop is needed", table!, contents!)
+    # The bytes that were reset do not take room any more.
+    showOpen(table!, true, 2)
+    showWrite(table!, 1, 100)
+    showWrite(table!, 5, 100)
+    Result<Unit, UInt64>.Ok
+}
+
+# The peer stops streams and has the answers before the program uses them again.
+# They stay in the table until then, whichever call it is.
+stops: -> Result<Unit, UInt64> uses Console {
+    [sent.Content; ~] => contents!
+    server()? => table!
+    show("more streams", table! -> onMaxStreams(false, 5))
+    showOpen(table!, false, 5)
+    showWrite(table!, 3, 150)
+    showWrite(table!, 7, 20)
+    showFinish(table!, 19)
+    UInt64(3) => id!
+    id! < 20 -> while {
+        show("STOP_SENDING for $(id!)", table! -> onStopSending(id!, id! + 5))
+        id! + 4 => id!
+    }
+    show("a request", give(table!, 0, 0, 30, true))
+    showRead(table!, 0)
+    showRead(table!, 0)
+    show("STOP_SENDING for the response", table! -> onStopSending(0, 8))
+    showWritable(table!, 1)
+    showFrames("the answers", table!, contents!)
+    0 => index!
+    index! < (contents! -> len) -> while {
+        table! -> onAcknowledged(contents![index!])
+        index! + 1 => index!
+    }
+    # The stream that the program had finished is gone.
+    "count $(table! -> count)" -> println
+    showWritable(table!, 1)
+    "count $(table! -> count)" -> println
+    showWrite(table!, 3, 50)
+    showWrite(table!, 7, 1)
+    showFinish(table!, 11)
+    table! -> reset(15, 1)
+    "count $(table! -> count)" -> println
+    showWritable(table!, 2)
+    showWrite(table!, 0, 1)
+    showWrite(table!, 0, 1)
+    "count $(table! -> count)" -> println
+    showFrames("nothing more", table!, contents!)
+    show("the highest code", table! -> onStopSending(4, 18_446_744_073_709_551_615))
+    # A program that knows it already is not told again.
+    showWrite(table!, 4, 1)
+    showWritable(table!, 1)
+    showFrames("the answer", table!, contents!)
+    Result<Unit, UInt64>.Ok
+}
+
+# Streams that this side opens, and what it does without credit.
+ownStreams: -> Result<Unit, UInt64> uses Console {
+    [sent.Content; ~] => contents!
+    server()? => table!
+    showOpen(table!, true, 3)
+    showOpen(table!, false, 2)
+    showFrames("limits reached", table!, contents!)
+    showOpen(table!, true, 1)
+    showFrames("told once", table!, contents!)
+    show("a lower limit", table! -> onMaxStreams(true, 1))
+    showOpen(table!, true, 1)
+    show("a higher limit", table! -> onMaxStreams(true, 3))
+    showOpen(table!, true, 2)
+    showFrames("told again", table!, contents!)
+    showWrite(table!, 3, 100)
+    showWrite(table!, 3, 1)
+    showWritable(table!, 1)
+    showFrames("half of the credit", table!, contents!)
+    table! -> onAcknowledged(contents![(contents! -> len) - 1])
+    showWritable(table!, 2)
+    showWrite(table!, 3, 100)
+    showWrite(table!, 3, 1)
+    showFrames("the other half", table!, contents!)
+    table! -> onAcknowledged(contents![(contents! -> len) - 2])
+    showWritable(table!, 1)
+    # Bytes beyond the credit of a stream fill at most half of the shared buffer.
+    showWrite(table!, 3, 70)
+    showWrite(table!, 1, 50)
+    showWrite(table!, 5, 100)
+    showWrite(table!, 9, 70)
+    showWrite(table!, 9, 1)
+    show("credit for ten bytes", table! -> onMaxStreamData(3, 210))
+    show("less credit", table! -> onMaxStreamData(3, 100))
+    showFrames("all bytes within the credit", table!, contents!)
+    Result<Unit, UInt64>.Ok
+}
+
+# Streams share the packets in turn, and lost bytes go before new ones.
+turns: -> Result<Unit, UInt64> uses Console {
+    [sent.Content; ~] => contents!
+    server()? => table!
+    showOpen(table!, true, 2)
+    showWrite(table!, 1, 100)
+    showWrite(table!, 5, 100)
+    showPacket("no room for a byte", table!, 4, contents!)
+    showPacket("the first stream", table!, 40, contents!)
+    showPacket("the second one", table!, 40, contents!)
+    showPacket("the first one again", table!, 40, contents!)
+    table! -> onLost(contents![0])
+    table! -> onLost(contents![2])
+    showPacket("its lost bytes", table!, 40, contents!)
+    showPacket("the rest of them", table!, 40, contents!)
+    showFrames("all other bytes", table!, contents!)
+    Result<Unit, UInt64>.Ok
+}
+
+# Streams without credit take at most half of the shared buffer.
+stalled: -> Result<Unit, UInt64> uses Console {
+    [sent.Content; ~] => contents!
+    limits(1_000, 400) => given!
+    120 => given!.connectionSendBuffer
+    streams.create(true, given!)? => table!
+    table! -> setPeerLimits(streams.PeerLimits {
+        maxData: 1_000
+        streamDataBidirectionalLocal: 0
+        streamDataBidirectionalRemote: 0
+        streamDataUnidirectional: 200
+        streamsBidirectional: 2
+        streamsUnidirectional: 1
+    })
+    showOpen(table!, true, 2)
+    showOpen(table!, false, 1)
+    showWrite(table!, 1, 100)
+    showWrite(table!, 5, 100)
+    showWrite(table!, 3, 100)
+    showWritable(table!, 1)
+    showFrames("the stream with credit", table!, contents!)
+    table! -> onAcknowledged(contents![(contents! -> len) - 1])
+    showWritable(table!, 2)
+    showWrite(table!, 3, 40)
+    show("credit for a stalled stream", table! -> onMaxStreamData(1, 60))
+    showFrames("its bytes", table!, contents!)
+    table! -> onAcknowledged(contents![(contents! -> len) - 2])
+    showWritable(table!, 3)
+    Result<Unit, UInt64>.Ok
+}
+
+# Credit while other streams are not read, and streams whose end is known.
+credit: -> Result<Unit, UInt64> uses Console {
+    [sent.Content; ~] => contents!
+    server()? => table!
+    show("a stream that nobody reads", give(table!, 0, 0, 400, false))
+    show("another one", give(table!, 4, 0, 400, false))
+    show("the rest of the connection", give(table!, 8, 0, 200, false))
+    showFrames("nothing was read", table!, contents!)
+    showRead(table!, 8)
+    showFrames("credit for the others", table!, contents!)
+    show("the credit is used", give(table!, 8, 200, 200, true))
+    showRead(table!, 8)
+    showFrames("no credit for an ended stream", table!, contents!)
+    # The stop is the last thing that stream 2 has to do, so another one may follow.
+    show("an end behind a gap", give(table!, 2, 50, 10, true))
+    show("the last stream that is allowed", give(table!, 6, 0, 1, false))
+    showRead(table!, 2)
+    table! -> stopSending(2, 8)
+    "count $(table! -> count)" -> println
+    showFrames("a stop although the end is known", table!, contents!)
+    "count $(table! -> count)" -> println
+    table! -> onLost(contents![(contents! -> len) - 1])
+    showFrames("it is not repeated", table!, contents!)
+    showWrite(table!, 0, 100)
+    showWrite(table!, 4, 100)
+    showFrames("two hundred bytes", table!, contents!)
+    Result<Unit, UInt64>.Ok
+}
+
+# How many frames a program causes that reads 100 bytes at a time while the peer
+# has used all of its credit.
+slowReader: -> Result<Unit, UInt64> uses Console {
+    [sent.Content; ~] => contents!
+    create(limits(10_000, 10_000))? => table!
+    show("ten thousand bytes", give(table!, 0, 0, 10_000, false))
+    [UInt8; ~] => output!
+    0 => reads!
+    reads! < 100 -> while {
+        table! -> read(0, output!, 100) => result
+        table! -> hasPending -> if {
+            "after $(output! -> len) bytes" -> println
+            showFrames("credit", table!, contents!)
+        }
+        reads! + 1 => reads!
+    }
+    Result<Unit, UInt64>.Ok
+}
+
+# Calls for streams that do not allow them, and slices outside of the bytes.
+misuse: -> Result<Unit, UInt64> uses Console {
+    [sent.Content; ~] => contents!
+    server()? => table!
+    showOpen(table!, false, 1)
+    show("a stream that only receives", give(table!, 2, 0, 5, false))
+    showRead(table!, 3)
+    showRead(table!, 1)
+    showWrite(table!, 2, 5)
+    showWrite(table!, 6, 5)
+    showFinish(table!, 2)
+    table! -> reset(2, 1)
+    table! -> stopSending(3, 1)
+    table! -> reset(6, 1)
+    table! -> stopSending(6, 1)
+    showFrames("nothing to send", table!, contents!)
+    showSlices(table!)
+    [UInt8; ~] => output!
+    readCount(table! -> read(2, output!, 0)) => none
+    readCount(table! -> read(2, output!, -1)) => negative
+    "reads of 0 and -1 bytes: $none $negative $(output! -> len)" -> println
+    showRead(table!, 2)
+    # Reports about frames that this module did not write.
+    0 => kind!
+    kind! < 256 -> while {
+        sent.Content { kind: UInt8(kind!), id: 50, start: 5, end: 3, fin: true } => foreign
+        table! -> onAcknowledged(foreign)
+        table! -> onLost(foreign)
+        kind! + 1 => kind!
+    }
+    showFrames("foreign frames", table!, contents!)
+    Result<Unit, UInt64>.Ok
+}
+
+readCount result: streams.ReadResult -> Int {
+    result -> when {
+        Data(count) { count }
+        else { -1 }
+    }
+}
+
+showSlices table: mut streams.Streams -> Unit uses Console {
+    [UInt8(9); 10] => bytes
+    # Pairs of a start and a length.
+    [5, 6, -1, 5, 0, -1, 11, 0, 10, 1, 2_147_483_647, 2_147_483_647] => slices
+    0 => index!
+    index! < (slices -> len) -> while {
+        slices[index!] => start
+        slices[index! + 1] => length
+        table -> write(3, bytes, start, length) -> when {
+            Accepted(count) { "write from $start, $length bytes: $count" -> println }
+            else { "write from $start, $length bytes: refused" -> println }
+        }
+        show("STREAM from $start, $length bytes", table -> onStream(4, 0, bytes, start, length, false))
+        index! + 2 => index!
+    }
+}
+
+# The highest credit in both directions needs no frame.
+unlimited: -> Result<Unit, UInt64> uses Console {
+    [sent.Content; ~] => contents!
+    create(limits(4_611_686_018_427_387_903, 1_073_741_824))? => table!
+    table! -> onMaxData(18_446_744_073_709_551_615)
+    show("MAX_STREAM_DATA", table! -> onMaxStreamData(0, 18_446_744_073_709_551_615))
+    show("ten bytes", give(table!, 0, 0, 10, false))
+    showRead(table!, 0)
+    showWrite(table!, 0, 10)
+    showFrames("only bytes", table!, contents!)
+    table! -> reset(0, 18_446_744_073_709_551_615)
+    showFrames("the highest code", table!, contents!)
+    Result<Unit, UInt64>.Ok
+}
+
+# A peer that allows 150 bytes on all streams.
+connectionCredit: -> Result<Unit, UInt64> uses Console {
+    [sent.Content; ~] => contents!
+    streams.create(true, limits(1_000, 400))? => table!
+    table! -> setPeerLimits(streams.PeerLimits {
+        maxData: 150
+        streamDataBidirectionalLocal: 0
+        streamDataBidirectionalRemote: 100
+        streamDataUnidirectional: 100
+        streamsBidirectional: 4
+        streamsUnidirectional: 4
+    })
+    showOpen(table!, true, 1)
+    showOpen(table!, false, 1)
+    showWrite(table!, 1, 100)
+    showWrite(table!, 3, 100)
+    showFinish(table!, 3)
+    showFrames("the credit of the connection", table!, contents!)
+    table! -> onLost(contents![0])
+    showFrames("lost bytes need no credit", table!, contents!)
+    table! -> onMaxData(120)
+    showFrames("less credit", table!, contents!)
+    table! -> onMaxData(170)
+    showFrames("credit for a part", table!, contents!)
+    table! -> onMaxData(200)
+    showFrames("more credit", table!, contents!)
+    Result<Unit, UInt64>.Ok
+}
+
+section name: Text, result: Result<Unit, UInt64> -> Unit uses Console {
+    codeOf(result) == 0 -> unless { "$name stopped" -> println }
+}
+
+# Rounds in which the peer acknowledges nothing at all.
+rounds: -> Result<Unit, UInt64> uses Console {
+    [sent.Content; ~] => contents!
+    server()? => table!
+    show("a stream", give(table!, 0, 0, 1, false))
+    show("a second one", give(table!, 4, 0, 1, false))
+    showStalled("nothing waits", table!)
+    showWrite(table!, 0, 60)
+    showWrite(table!, 4, 40)
+    showStalled("round 1", table!)
+    showStalled("round 2", table!)
+    showFrames("a hundred bytes", table!, contents!)
+    contents![0] => first
+    contents![1] => second
+    # The bytes do not count as acknowledged as long as those before them are missing.
+    showWrite(table!, 4, 10)
+    showFrames("ten more", table!, contents!)
+    table! -> onAcknowledged(contents![2])
+    showStalled("round 3 after the end of the second stream arrived", table!)
+    showStalled("round 4", table!)
+    table! -> onAcknowledged(second)
+    showStalled("round 5 after all of the second stream arrived", table!)
+    showStalled("round 6", table!)
+    table! -> onAcknowledged(first)
+    showStalled("round 7 after everything arrived", table!)
+    # The end alone is not waited for.
+    showFinish(table!, 0)
+    showStalled("round 8", table!)
+    showStalled("round 9", table!)
+    showStalled("round 10", table!)
+    showStalled("round 11", table!)
+    Result<Unit, UInt64>.Ok
+}
+
+# Reports that the frames from this one on have arrived.
+arrive table: mut streams.Streams, contents: ref [sent.Content; ~], start: Int -> Unit {
+    start => index!
+    index! < (contents -> len) -> while {
+        table -> onAcknowledged(contents[index!])
+        index! + 1 => index!
+    }
+}
+
+# Rounds in which only bytes of the last stream arrive, five in each.
+turnsOfOthers least: UInt64 -> Result<Unit, UInt64> uses Console {
+    "at least $least bytes" -> println
+    [sent.Content; ~] => contents!
+    server()? => table!
+    table! -> setPeerLimits(streams.PeerLimits {
+        maxData: 1_000
+        streamDataBidirectionalLocal: 60
+        streamDataBidirectionalRemote: 60
+        streamDataUnidirectional: 60
+        streamsBidirectional: 2
+        streamsUnidirectional: 1
+    })
+    show("a stream", give(table!, 0, 0, 1, false))
+    show("a second one", give(table!, 4, 0, 1, false))
+    show("a third one", give(table!, 8, 0, 1, false))
+    # The peer has taken all of the second stream that its credit allows.
+    showWrite(table!, 4, 70)
+    showFrames("sixty bytes", table!, contents!)
+    arrive(table!, contents!, 0)
+    showWrite(table!, 0, 20)
+    showFrames("twenty bytes that stay on their way", table!, contents!)
+    1 => round!
+    round! <= 5 -> while {
+        contents! -> len => before
+        showWrite(table!, 8, 5)
+        showFrames("five bytes", table!, contents!)
+        arrive(table!, contents!, before)
+        showSlow("round $(round!) with bytes of the third stream", table!, least)
+        round! + 1 => round!
+    }
+    showSlow("quiet round 1", table!, least)
+    showSlow("quiet round 2", table!, least)
+    showSlow("quiet round 3", table!, least)
+    show("credit for the second stream", table! -> onMaxStreamData(4, 100))
+    showSlow("quiet round 4", table!, least)
+    Result<Unit, UInt64>.Ok
+}
+
+showQuestions name: Text, table: ref streams.Streams, id: UInt64 -> Unit uses Console {
+    table -> hasLeft(id) => hasLeft
+    table -> isAcknowledged(id) => isAcknowledged
+    "$name: left $hasLeft, acknowledged $isAcknowledged," -> print
+    showArrived("", table)
+}
+
+# The bytes that have arrived on bidirectional and on unidirectional streams.
+showArrived name: Text, table: ref streams.Streams -> Unit uses Console {
+    table -> received(true) => both
+    table -> received(false) => oneWay
+    table -> isWindowFull => isFull
+    "$name received $both $oneWay, full $isFull" -> println
+}
+
+# Bytes behind a gap fill the window, but nobody can read them.
+gaps: -> Result<Unit, UInt64> uses Console {
+    [sent.Content; ~] => contents!
+    create(limits(100, 60))? => table!
+    show("the last byte of a stream", give(table!, 0, 59, 1, false))
+    showArrived("one gap:", table!)
+    show("the last byte of the window", give(table!, 4, 39, 1, false))
+    showArrived("two gaps:", table!)
+    show("the start of the second stream", give(table!, 4, 0, 39, false))
+    showArrived("the first gap again:", table!)
+    show("a part of the first stream", give(table!, 0, 0, 58, false))
+    showArrived("a gap of one byte:", table!)
+    show("the missing byte", give(table!, 0, 58, 1, false))
+    showArrived("no gap:", table!)
+    showRead(table!, 4)
+    showArrived("one stream was read:", table!)
+    showFrames("credit", table!, contents!)
+    showArrived("the peer knows of the room:", table!)
+    # Nobody waits for what comes on a stream after STOP_SENDING.
+    show("a unidirectional stream", give(table!, 2, 0, 10, false))
+    showArrived("ten bytes:", table!)
+    table! -> stopSending(2, 5)
+    showArrived("a stop:", table!)
+    show("ten more", give(table!, 2, 10, 10, false))
+    showArrived("after the stop:", table!)
+    table! -> stopSending(0, 5)
+    showArrived("a stop of the first stream:", table!)
+    Result<Unit, UInt64>.Ok
+}
+
+# What the owner of a table asks for its own time limits.
+questions: -> Result<Unit, UInt64> uses Console {
+    [sent.Content; ~] => contents!
+    create(limits(100, 60))? => table!
+    showOpen(table!, true, 2)
+    showQuestions("a new stream", table!, 1)
+    showWrite(table!, 1, 10)
+    showQuestions("ten bytes that wait", table!, 1)
+    showFrames("ten bytes", table!, contents!)
+    showQuestions("ten bytes on their way", table!, 1)
+    arrive(table!, contents!, 0)
+    showQuestions("ten bytes that have arrived", table!, 1)
+    showFinish(table!, 1)
+    showQuestions("the end", table!, 1)
+    table! -> reset(5, 7)
+    showQuestions("a reset", table!, 5)
+    showQuestions("an unknown stream", table!, 50)
+    show("sixty bytes", give(table!, 0, 0, 60, false))
+    showQuestions("a part of the window", table!, 0)
+    show("forty bytes", give(table!, 4, 0, 40, false))
+    showQuestions("the whole window", table!, 0)
+    showRead(table!, 0)
+    showQuestions("room that the peer does not know", table!, 0)
+    showFrames("credit", table!, contents!)
+    showQuestions("room that it knows", table!, 0)
+    streams.create(true, limits(100, 60))? => strict!
+    strict! -> setPeerLimits(streams.PeerLimits {
+        maxData: 1_000
+        streamDataBidirectionalLocal: 0
+        streamDataBidirectionalRemote: 0
+        streamDataUnidirectional: 0
+        streamsBidirectional: 2
+        streamsUnidirectional: 1
+    })
+    showOpen(strict!, true, 1)
+    showWrite(strict!, 1, 10)
+    showFrames("a frame that asks for credit", strict!, contents!)
+    showQuestions("ten bytes without credit", strict!, 1)
+    Result<Unit, UInt64>.Ok
+}
+
+showNudge name: Text, table: mut streams.Streams -> Unit uses Console {
+    table -> awaitsNudge => isDue
+    table -> takeNudge => isTaken
+    "$name: $isDue $isTaken" -> println
+}
+
+# A peer that has used up the credit of a stream gets a PING when it knows of more.
+nudges: -> Result<Unit, UInt64> uses Console {
+    [sent.Content; ~] => contents!
+    create(limits(1_000, 100))? => table!
+    show("a part of the credit", give(table!, 0, 0, 50, false))
+    showRead(table!, 0)
+    showFrames("early credit", table!, contents!)
+    arrive(table!, contents!, 0)
+    showNudge("a peer that has credit", table!)
+    contents! -> len => second
+    show("all of the credit", give(table!, 0, 50, 100, false))
+    showNudge("before the credit", table!)
+    showRead(table!, 0)
+    showFrames("credit", table!, contents!)
+    showNudge("credit on its way", table!)
+    arrive(table!, contents!, second)
+    showNudge("credit that has arrived", table!)
+    showNudge("once more", table!)
+    contents! -> len => third
+    show("all of the new credit", give(table!, 0, 150, 100, false))
+    showRead(table!, 0)
+    showFrames("more credit", table!, contents!)
+    arrive(table!, contents!, third)
+    show("the peer goes on by itself", give(table!, 0, 250, 1, false))
+    showNudge("nothing to do", table!)
+    contents! -> len => fourth
+    show("the end with all of the credit", give(table!, 0, 251, 99, true))
+    showRead(table!, 0)
+    showFrames("credit for others", table!, contents!)
+    arrive(table!, contents!, fourth)
+    showNudge("a stream that has ended", table!)
+    Result<Unit, UInt64>.Ok
+}
+
+main {
+    section("flow control", flowControl())
+    section("final sizes", finalSizes())
+    section("stream states", streamStates())
+    section("stream limits", streamLimits())
+    section("values", values())
+    creations()
+    section("lifetimes", lifetimes())
+    section("resets", resets())
+    section("stops", stops())
+    section("own streams", ownStreams())
+    section("turns", turns())
+    section("stalled", stalled())
+    section("rounds", rounds())
+    section("turns of others", turnsOfOthers(1))
+    section("turns that are too slow", turnsOfOthers(12))
+    section("turns that never count", turnsOfOthers(100))
+    section("questions", questions())
+    section("gaps", gaps())
+    section("nudges", nudges())
+    section("credit", credit())
+    section("connection credit", connectionCredit())
+    section("slow reader", slowReader())
+    section("misuse", misuse())
+    section("unlimited", unlimited())
+}

@@ -1,0 +1,1325 @@
+namespace std.net.quic.server
+
+import std.crypto.bits
+import std.crypto.hmac_sha256 as hmac
+import std.crypto.random
+import std.io.async as asyncio
+import std.net
+import std.net.quic.core
+import std.net.quic.error as errors
+import std.net.quic.identifiers
+import std.net.quic.paths
+import std.net.quic.protection
+import std.net.quic.protector
+import std.net.quic.retry
+import std.net.quic.server as model
+import std.net.quic.streams
+import std.net.socket
+import std.net.tls.hello as hello
+import std.net.tls.server as tls
+import std.time
+
+# A QUIC server for versions 1 and 2 on one UDP socket (RFC 9000, RFC 9001,
+# RFC 9002, RFC 9369). The program calls `next` in a loop. This call receives,
+# answers and repeats packets for all connections and returns what happened. No
+# other call waits, so a program that works for a long time between two calls of
+# `next` delays all of its clients.
+
+public struct Options {
+    # Where the server receives. On a machine with several addresses give one of them:
+    # a server on all addresses (0.0.0.0 or [::]) answers from the address that the
+    # system chooses, and a client that has asked another one drops such an answer
+    # (RFC 9000 9). Whether [::] also serves IPv4 clients depends on the system.
+    public endpoint: net.Endpoint
+    public identity: tls.Identity
+    # The application protocols in the order of preference. A client has to offer
+    # one of them.
+    public protocols: hello.Protocols
+    public limits: streams.Limits
+    # Ends a connection without packets. Zero means no limit from this side.
+    public idleTimeout: time.Duration
+    # Ends a handshake for which the client has sent nothing for so long, or that is
+    # not complete after three times as long.
+    public handshakeTimeout: time.Duration
+    # More clients are refused.
+    public maxConnections: Int
+    # Unfinished handshakes. When there are more, a client that has proven its address
+    # takes the place of the one that began first.
+    public maxHandshakes: Int
+    # With this many unfinished handshakes a new client first has to prove its
+    # address with a Retry packet, which costs it a round trip. 0 for always.
+    public retryAfter: Int
+    # Packets under one key before the server updates its keys.
+    public keyUpdateAfter: UInt64
+    # Protects address tokens and stateless resets. Only with the same secret as
+    # before can a server end the connections of its earlier run. None for a
+    # random secret.
+    public secret: Option<[UInt8; 32]>
+}
+
+public struct Control {
+    public deadline: time.Deadline
+    public cancellation: asyncio.Cancellation
+}
+
+public enum Error {
+    InvalidOptions
+    # The operating system has no random bytes.
+    Random
+    Socket(socket.SocketError)
+    Deadline(time.Error)
+    TimedOut
+    Cancelled
+}
+
+# Names one connection for the time of the server. A name outlives its connection
+# and does no harm then.
+public struct Peer {
+    slot: Int
+    # Counts the connections from 1.
+    number: UInt64
+}
+
+public struct StreamId {
+    public peer: Peer
+    # The stream ID of RFC 9000 2.1.
+    public id: UInt64
+}
+
+public struct Closure {
+    public peer: Peer
+    public ending: core.Ending
+}
+
+public enum Event {
+    # The handshake of a client is complete.
+    Established(Peer)
+    # A stream has data, its end or a reset to read; for a stream of the client
+    # this can be the first sign of it. The program calls `read` until it returns
+    # something else than data, because the end that came with the last data makes no
+    # event of its own. The event returns after more has arrived. Sometimes there is
+    # nothing to read: the client has only used a stream with a higher number, or the
+    # program has read everything already.
+    Readable(StreamId)
+    # The stream takes data again after a write that was not taken completely, or
+    # the client has asked to stop it.
+    Writable(StreamId)
+    # The client allows more streams after `openStream` has returned None.
+    Openable(Peer)
+    # What `awaitDelivery` has asked for.
+    Delivered(Peer)
+    # The connection has ended, whoever ended it. No event of it follows.
+    Closed(Closure)
+    # No connection is left after `refuseClients`.
+    Stopped
+}
+
+# A slot of the table, empty or with one connection.
+struct Held {
+    connection: [core.Connection; ~]
+}
+
+# What the server notes about a slot.
+struct Entry {
+    # 0 for a free slot.
+    number: UInt64
+    peer: net.Endpoint
+    deadline: UInt64
+    # The handshake was never complete.
+    isUnfinished: Bool
+    # The slot is in `sending`, in `changed`, and in `waiting`.
+    isSending: Bool
+    isChanged: Bool
+    isWaiting: Bool
+}
+
+public struct Server {
+    socket: socket.UdpSocket
+    settings: core.Settings
+    maxConnections: Int
+    maxHandshakes: Int
+    retryAfter: Int
+    # Whether new clients are refused.
+    isLeaving: Bool
+    start: time.MonotonicInstant
+    resetKey: [UInt8; 32]
+    tokenKey: [UInt8; 32]
+    # Hides the slot numbers in connection IDs.
+    slotKey: protection.HeaderKey
+    table: [Held; ~]
+    entries: [Entry; ~]
+    unfinished: Int
+    accepted: UInt64
+    # Slots that may have datagrams to send, in turn.
+    sending: [Int; ~]
+    # Slots that may have events for the program, in turn.
+    changed: [Int; ~]
+    # Slots with a ClientHello that was not answered yet, in turn.
+    waiting: [Int; ~]
+    # At most one datagram that the socket did not take yet.
+    blocked: [core.Datagram; ~]
+    # When datagrams were sent last, and when the last round of `serve` ended.
+    transmittedAt: UInt64
+    servedAt: UInt64
+    # The latest rounds in a row after which more datagrams may wait in the socket.
+    fullRounds: Int
+    # How much later than asked for the system ends a wait: up to a tick of its
+    # clock, which is 16 milliseconds for some.
+    lateness: UInt64
+    # Answers without a connection since `answersFrom`.
+    answers: Int
+    answersFrom: UInt64
+}
+
+never: -> UInt64 => 18_446_744_073_709_551_615
+
+# Datagrams that are received, or sent, before the other gets its turn.
+roundLimit: -> Int => 64
+
+# Datagrams that one connection sends before the next one gets its turn.
+turnLimit: -> Int => 8
+
+# Rounds with as many datagrams as a round can have before the timers run
+# nevertheless.
+patientRounds: -> Int => 16
+
+# Milliseconds that `close` waits at most until a full socket takes datagrams again.
+closingPatience: -> Long => 100
+
+# How long the program can handle events before datagrams are received again.
+eventTime: -> UInt64 => 5_000
+
+# Answers in one second to datagrams that belong to no connection, other than Retry
+# packets.
+answerLimit: -> Int => 1_000
+
+# Bytes of datagrams that may wait in the socket. All clients share it, and one alone
+# can send its whole window at once while the program works.
+waitingBytes: -> Int => 4_194_304
+
+# A server on `endpoint` that offers the usual limits of web servers.
+public options endpoint: net.Endpoint, identity: move tls.Identity, protocols: move hello.Protocols -> Options {
+    Options {
+        endpoint: endpoint
+        identity: identity
+        protocols: protocols
+        limits: streams.Limits {
+            connectionWindow: 1_048_576
+            streamWindow: 262_144
+            bidirectionalStreams: 100
+            unidirectionalStreams: 100
+            streamSendBuffer: 262_144
+            connectionSendBuffer: 1_048_576
+        }
+        idleTimeout: duration(30_000)
+        handshakeTimeout: duration(10_000)
+        maxConnections: 256
+        maxHandshakes: 128
+        retryAfter: 32
+        keyUpdateAfter: 4_194_304
+        secret: Option<[UInt8; 32]>.None
+    }
+}
+
+duration milliseconds: Long -> time.Duration {
+    time.milliseconds(milliseconds) -> when {
+        Ok(value) { value }
+        Err(_) { duration(0) }
+    }
+}
+
+# Times that are too long for the clock last for ever.
+microseconds value: time.Duration -> UInt64 {
+    UInt64(value -> asMilliseconds) => count
+    count < never() / 1_000 -> if { count * 1_000 } else { never() }
+}
+
+smaller left: UInt64, right: UInt64 -> UInt64 {
+    left < right -> if { left } else { right }
+}
+
+larger left: UInt64, right: UInt64 -> UInt64 {
+    left > right -> if { left } else { right }
+}
+
+failed error: Error -> Result<Server, Error> => Result<Server, Error>.Err(error)
+
+randomBytes count: Int -> Result<[UInt8; ~], Error> uses Random {
+    random.secure() -> bytes(UIntSize(count)) -> when {
+        Ok(bytes) { Result<[UInt8; ~], Error>.Ok(bytes) }
+        Err(_) { Result<[UInt8; ~], Error>.Err(Error.Random) }
+    }
+}
+
+# A key for one purpose.
+derive secret: [UInt8; 32], purpose: UInt8 -> [UInt8; 32] {
+    hmac.create(secret) => hasher!
+    hasher! -> update([purpose, 113, 117, 105, 99])
+    hasher! -> finish
+}
+
+fixedKey bytes: [UInt8] -> [UInt8; 32] {
+    [UInt8(0); 32] => key!
+    0 => index!
+    index! < 32 -> while {
+        bytes[index!] => key![index!]
+        index! + 1 => index!
+    }
+    key!
+}
+
+givenOrRandom secret: move Option<[UInt8; 32]> -> Result<[UInt8; 32], Error> uses Random {
+    secret -> when {
+        Some(value) { Result<[UInt8; 32], Error>.Ok(value) }
+        None { Result<[UInt8; 32], Error>.Ok(fixedKey(randomBytes(32)?)) }
+    }
+}
+
+slotKeyOf secret: [UInt8; 32] -> protection.HeaderKey {
+    [UInt8(0); 16] => key!
+    0 => index!
+    index! < 16 -> while {
+        secret[index!] => key![index!]
+        index! + 1 => index!
+    }
+    protection.prepareHeader(key!)
+}
+
+storeEntry entries: mut [Entry; ~], slot: Int, entry: Entry -> Unit {
+    entry => entries[slot]
+}
+
+emptyEntry: -> Entry {
+    net.Ipv4Endpoint { address: net.Ipv4Address { a: 0, b: 0, c: 0, d: 0 }, port: 0 } => nobody
+    Entry {
+        number: 0
+        peer: net.Endpoint.V4(nobody)
+        deadline: never()
+        isUnfinished: false
+        isSending: false
+        isChanged: false
+        isWaiting: false
+    }
+}
+
+removeSlot queue: mut [Int; ~], slot: Int -> Unit {
+    0 => index!
+    index! < (queue -> len) -> while {
+        queue[index!] == slot -> if {
+            queue -> take(index!) => removed
+            return
+        }
+        index! + 1 => index!
+    }
+}
+
+# Errors of Windows that concern the last destination and not the socket:
+# WSAENETRESET, WSAEMSGSIZE, WSAEHOSTUNREACH and WSAENETUNREACH.
+isAboutOnePeer code: Int32 -> Bool {
+    code == 10_052 or code == 10_040 or code == 10_065 or code == 10_051
+}
+
+# Asks for more room than the usual 64 or 208 KiB, and that nobody on the way divides
+# a datagram (RFC 9000 14). A system that refuses one of them does no harm.
+prepare bound: ref socket.UdpSocket -> Bool uses Network {
+    bound -> setReceiveBuffer(waitingBytes()) -> when {
+        Ok(_) { true }
+        Err(_) { false }
+    } => hasRoom
+    bound -> setDontFragment(true) -> when {
+        Ok(_) { hasRoom }
+        Err(_) { false }
+    }
+}
+
+impl Options {
+    # Binds the socket, which never blocks from then on.
+    public listen: move self -> Result<Server, Error> uses Network, Random, Clock {
+        self -> isValid
+            -> unless { failed(Error.InvalidOptions) -> return }
+        socket.DatagramBindOptions { endpoint: self.endpoint, reuseAddress: false } => binding
+        self.limits => limits
+        microseconds(self.idleTimeout) => idleTimeout
+        microseconds(self.handshakeTimeout) => handshakeTimeout
+        self.keyUpdateAfter => keyUpdateAfter
+        self.maxConnections => maxConnections
+        self.maxHandshakes => maxHandshakes
+        self.retryAfter => retryAfter
+        core.Settings {
+            identity: self.identity
+            protocols: self.protocols
+            limits: limits
+            idleTimeout: idleTimeout
+            handshakeTimeout: handshakeTimeout
+            keyUpdateAfter: keyUpdateAfter
+        } => settings
+        givenOrRandom(self.secret)? => secret
+        binding -> bind -> when {
+            Ok(value) { value }
+            Err(error) { failed(Error.Socket(error)) -> return }
+        } => bound
+        bound -> setNonblocking(true) -> when {
+            Ok(_) {}
+            Err(error) { failed(Error.Socket(error)) -> return }
+        }
+        prepare(bound) => hasEverything
+        [Held; ~] => table
+        [Entry; ~] => entries
+        [Int; ~] => sending
+        [Int; ~] => changed
+        [Int; ~] => waiting
+        [core.Datagram; ~] => blocked
+        Result<Server, Error>.Ok(Server {
+            socket: bound
+            settings: settings
+            maxConnections: maxConnections
+            maxHandshakes: maxHandshakes
+            retryAfter: retryAfter
+            isLeaving: false
+            start: time.monotonicClock() -> now
+            resetKey: derive(secret, 1)
+            tokenKey: derive(secret, 2)
+            slotKey: slotKeyOf(derive(secret, 3))
+            table: table
+            entries: entries
+            unfinished: 0
+            accepted: 0
+            sending: sending
+            changed: changed
+            waiting: waiting
+            blocked: blocked
+            transmittedAt: 0
+            servedAt: 0
+            fullRounds: 0
+            lateness: 16_000
+            answers: 0
+            answersFrom: 0
+        })
+    }
+
+    isValid: self -> Bool {
+        self.maxConnections >= 1
+            and self.maxConnections <= 65_536
+            and self.maxHandshakes >= 1
+            and self.retryAfter >= 0
+            and self.keyUpdateAfter >= 1
+            and self.limits.streamSendBuffer >= 1
+            and self.limits.connectionSendBuffer >= 1
+            and not (self.handshakeTimeout -> isZero)
+            -> unless { false -> return }
+        streams.create(true, self.limits) -> when {
+            Ok(_) { true }
+            Err(_) { false }
+        }
+    }
+}
+
+impl Peer {
+    # A number that no other connection of the server gets.
+    public id: self -> UInt64 => self.number
+
+    # Its place in the table of connections. It is below `maxConnections`, and two
+    # connections never have the same place at the same time.
+    public place: self -> Int => self.slot
+
+    public isSame: self, other: Peer -> Bool => self.number == other.number
+}
+
+impl Server {
+    public localEndpoint: self -> Result<net.Endpoint, Error> uses Network {
+        self.socket -> localEndpoint -> when {
+            Ok(value) { Result<net.Endpoint, Error>.Ok(value) }
+            Err(error) { Result<net.Endpoint, Error>.Err(Error.Socket(error)) }
+        }
+    }
+
+    # Microseconds since the start of the server.
+    clock: self -> UInt64 uses Clock {
+        time.monotonicClock() -> now -> durationSince(self.start) -> when {
+            Ok(value) { microseconds(value) + 1_000 }
+            Err(_) { 1_000 }
+        }
+    }
+
+    # ---- The table of connections
+
+    # Takes a connection out of its slot, so that it can be changed. `putBack` has to
+    # follow.
+    takeOut: mut self, slot: Int -> core.Connection {
+        (self.table -> len) - 1 => last
+        slot < last -> if { self.table -> exchange(slot, last) }
+        self.table -> take(last) => held!
+        held!.connection -> take(0) => connection!
+        self.table -> push(held!)
+        slot < last -> if { self.table -> exchange(slot, last) }
+        connection! -> setLateness(self.lateness)
+        connection!
+    }
+
+    fill: mut self, slot: Int, connection: move core.Connection -> Unit {
+        (self.table -> len) - 1 => last
+        slot < last -> if { self.table -> exchange(slot, last) }
+        self.table -> take(last) => held!
+        held!.connection -> push(connection)
+        self.table -> push(held!)
+        slot < last -> if { self.table -> exchange(slot, last) }
+    }
+
+    # Puts a changed connection back. `isSending` tells whether it may have a
+    # datagram to send, `isChanged` whether something may have happened that the
+    # program has to know.
+    putBack: mut self, slot: Int, connection: move core.Connection, isSending: Bool, isChanged: Bool -> Unit {
+        self.entries[slot] => entry!
+        connection -> deadline => entry!.deadline
+        connection -> address => entry!.peer
+        entry!.isUnfinished and (connection -> hasOpened)
+            -> if {
+                false => entry!.isUnfinished
+                self.unfinished - 1 => self.unfinished
+            }
+        isSending and not entry!.isSending
+            -> if {
+                true => entry!.isSending
+                self.sending -> push(slot)
+            }
+        isChanged and not entry!.isChanged
+            -> if {
+                true => entry!.isChanged
+                self.changed -> push(slot)
+            }
+        connection -> awaitsAnswer and not entry!.isWaiting
+            -> if {
+                true => entry!.isWaiting
+                self.waiting -> push(slot)
+            }
+        storeEntry(self.entries, slot, entry!)
+        self -> fill(slot, connection)
+    }
+
+    # Puts a connection back, or frees its slot once nothing is left to do for it.
+    putBackOrFree: mut self, slot: Int, connection: move core.Connection, isSending: Bool, isChanged: Bool -> Unit {
+        connection -> isClosed
+            -> if { self -> free(slot, connection) } else { self -> putBack(slot, connection, isSending, isChanged) }
+    }
+
+    # Frees the slot of a connection that is over.
+    free: mut self, slot: Int, connection: move core.Connection -> Unit {
+        self.entries[slot] => entry!
+        entry!.isUnfinished -> if { self.unfinished - 1 => self.unfinished }
+        entry!.isWaiting -> if { removeSlot(self.waiting, slot) }
+        0 => entry!.number
+        never() => entry!.deadline
+        false => entry!.isUnfinished
+        false => entry!.isWaiting
+        storeEntry(self.entries, slot, entry!)
+    }
+
+    # A free slot, one whose connection has ended, or -1 when the server is full.
+    slotForNew: mut self -> Int {
+        0 => slot!
+        slot! < (self.entries -> len) -> while {
+            self.entries[slot!].number == 0
+                and not self.entries[slot!].isSending
+                and not self.entries[slot!].isChanged
+                -> if { slot! -> return }
+            slot! + 1 => slot!
+        }
+        slot! < self.maxConnections -> unless { self -> lingeringSlot -> return }
+        [core.Connection; ~] => none
+        self.table -> push(Held { connection: none })
+        self.entries -> push(emptyEntry())
+        slot!
+    }
+
+    # The slot of the ended connection that would forget its client first, or -1.
+    lingeringSlot: self -> Int {
+        -1 => found!
+        0 => slot!
+        slot! < (self.entries -> len) -> while {
+            not self.entries[slot!].isSending
+                and not self.entries[slot!].isChanged
+                and (self.table[slot!].connection[0] -> isLingering)
+                and (found! < 0 or self.entries[slot!].deadline < self.entries[found!].deadline)
+                -> if { slot! => found! }
+            slot! + 1 => slot!
+        }
+        found!
+    }
+
+    # Forgets a connection.
+    discard: mut self, slot: Int -> Unit {
+        self -> takeOut(slot) => connection
+        self -> free(slot, connection)
+    }
+
+    # The slot of the connection that began first among those whose handshake is not
+    # complete, or -1.
+    oldestUnfinished: self -> Int {
+        -1 => oldest!
+        0 => slot!
+        slot! < (self.entries -> len) -> while {
+            self.entries[slot!].isUnfinished
+                and (oldest! < 0 or self.entries[slot!].number < self.entries[oldest!].number)
+                -> if { slot! => oldest! }
+            slot! + 1 => slot!
+        }
+        oldest!
+    }
+
+    # ---- Connection IDs: 8 random bytes and the number of the slot, hidden behind
+    # a keyed function of these bytes, so that nobody else can tell which IDs belong
+    # to the same connection.
+
+    slotMask: self, bytes: [UInt8], start: Int -> UInt32 {
+        [UInt8(0); 16] => sample!
+        0 => index!
+        index! < 8 -> while {
+            bytes[start + index!] => sample![index!]
+            index! + 1 => index!
+        }
+        self.slotKey -> mask(sample!) => mask
+        UInt32(mask[0]) * 16_777_216 + UInt32(mask[1]) * 65_536 + UInt32(mask[2]) * 256 + UInt32(mask[3])
+    }
+
+    createId: self, slot: Int -> Result<[UInt8; 12], Error> uses Random {
+        randomBytes(8)? => bytes
+        [UInt8(0); 12] => id!
+        0 => index!
+        index! < 8 -> while {
+            bytes[index!] => id![index!]
+            index! + 1 => index!
+        }
+        UInt32(slot) -> bits.xor(self -> slotMask(bytes, 0)) => hidden
+        UInt8(hidden / 16_777_216) => id![8]
+        UInt8(hidden / 65_536 % 256) => id![9]
+        UInt8(hidden / 256 % 256) => id![10]
+        UInt8(hidden % 256) => id![11]
+        Result<[UInt8; 12], Error>.Ok(id!)
+    }
+
+    # The slot of the connection that the ID of a packet names, or -1.
+    namedSlot: self, datagram: [UInt8], packet: protector.Packet -> Int {
+        packet.destinationLength == identifiers.localLength()
+            -> unless { -1 -> return }
+        packet.destinationStart + 8 => at
+        UInt32(datagram[at]) * 16_777_216 + UInt32(datagram[at + 1]) * 65_536 + UInt32(datagram[at + 2]) * 256 + UInt32(datagram[at + 3]) => hidden
+        hidden -> bits.xor(self -> slotMask(datagram, packet.destinationStart)) => found
+        found < UInt32(self.entries -> len) -> unless { -1 -> return }
+        Int(found) => slot
+        self.entries[slot].number > 0 -> if { slot } else { -1 }
+    }
+
+    # The slot of the connection that a packet is addressed to, or -1.
+    slotOf: self, datagram: [UInt8], packet: protector.Packet -> Int {
+        self -> namedSlot(datagram, packet) => slot
+        slot >= 0 -> unless { -1 -> return }
+        self.table[slot].connection[0] -> owns(datagram, packet)
+            -> if { slot } else { -1 }
+    }
+
+    # The slot of the connection whose client has chosen this connection ID itself, or -1.
+    # Copies of its first packets can come after the handshake.
+    unfinishedSlot: self, datagram: [UInt8], packet: protector.Packet, source: net.Endpoint -> Int {
+        0 => slot!
+        slot! < (self.entries -> len) -> while {
+            self.entries[slot!].number > 0
+                and (self.entries[slot!].peer -> paths.isSame(source))
+                -> if {
+                    self.table[slot!].connection[0] -> owns(datagram, packet)
+                        -> if { slot! -> return }
+                }
+            slot! + 1 => slot!
+        }
+        -1
+    }
+
+    # ---- Datagrams
+
+    # Whether the socket has taken the datagram, or refused it for good, which is
+    # like a loss on the way.
+    send: self, peer: net.Endpoint, bytes: ref [UInt8; ~] -> Bool uses Network {
+        self.socket -> sendTo(peer, bytes) -> when {
+            Ok(_) { true }
+            Err(error) => error.kind -> when {
+                WouldBlock { false }
+                else { true }
+            }
+        }
+    }
+
+    # Sends a datagram as soon as the socket takes it, or drops it at the time `limit`.
+    sendUntil: self, datagram: ref core.Datagram, limit: UInt64 -> Unit uses Network, Clock {
+        self -> send(datagram.address, datagram.bytes) => isSent!
+        self -> clock => now!
+        not isSent! and now! < limit -> while {
+            duration(Long((limit - now! + 999) / 1_000)) => patience
+            self.socket -> poll(socket.PollMode.Write, Option<time.Duration>.Some(patience)) -> when {
+                Ok(isReady) { isReady }
+                Err(_) { false }
+            } => isReady
+            isReady -> if { self -> send(datagram.address, datagram.bytes) => isSent! }
+            self -> clock => now!
+        }
+    }
+
+    # Sends an answer that belongs to no connection, or drops it.
+    answer: self, peer: net.Endpoint, bytes: ref [UInt8; ~] -> Unit uses Network {
+        (self.blocked -> len) == 0 -> if { self -> send(peer, bytes) => isSent }
+    }
+
+    # Whether another answer without a connection may leave in this second.
+    mayAnswer: mut self, now: UInt64 -> Bool {
+        now - self.answersFrom >= 1_000_000 -> if {
+            now => self.answersFrom
+            0 => self.answers
+        }
+        self.answers + 1 => self.answers
+        self.answers <= answerLimit()
+    }
+
+    # Sends datagrams of all connections in turn, at most `roundLimit`.
+    transmit: mut self, now: UInt64 -> Unit uses Network {
+        now => self.transmittedAt
+        self -> sendBlocked -> unless { return }
+        0 => count!
+        (self.sending -> len) > 0 and count! < roundLimit()
+            -> while {
+                self.sending -> take(0) => slot
+                self.entries[slot] => entry!
+                false => entry!.isSending
+                storeEntry(self.entries, slot, entry!)
+                entry!.number > 0 -> if {
+                    self -> sendTurn(slot, now) => sent
+                    sent >= 0 -> unless { return }
+                    count! + sent => count!
+                }
+            }
+    }
+
+    # Whether no datagram waits for the socket any more.
+    sendBlocked: mut self -> Bool uses Network {
+        (self.blocked -> len) > 0 -> unless { true -> return }
+        self.blocked -> take(0) => waiting
+        self -> send(waiting.address, waiting.bytes) -> if { true -> return }
+        self.blocked -> push(waiting)
+        false
+    }
+
+    # Sends a few datagrams of one connection. Returns their number, or -1 when the
+    # socket takes no more.
+    sendTurn: mut self, slot: Int, now: UInt64 -> Int uses Network {
+        self -> takeOut(slot) => connection!
+        0 => count!
+        true => hasMore!
+        false => isBlocked!
+        hasMore! and count! < turnLimit() -> while {
+            connection! -> nextDatagram(now) -> when {
+                Some(datagram) {
+                    count! + 1 => count!
+                    self -> send(datagram.address, datagram.bytes)
+                        -> unless {
+                            self.blocked -> push(datagram)
+                            true => isBlocked!
+                            count! + turnLimit() => count!
+                        }
+                }
+                None { false => hasMore! }
+            }
+        }
+        self -> putBackOrFree(slot, connection!, hasMore!, true)
+        isBlocked! -> if { -1 } else { count! }
+    }
+
+    # Receives at most `roundLimit` datagrams and returns their number.
+    receiveAll: mut self, now: UInt64 -> Result<Int, Error> uses Network, Random {
+        [UInt8; ~] => datagram!
+        datagram! -> reserve(core.datagramLimit())
+        0 => count!
+        count! < roundLimit() -> while {
+            self.socket -> receiveFromInto(datagram!) -> when {
+                Ok(receipt) {
+                    receipt.truncated -> unless { self -> route(datagram!, receipt.source, now) }
+                }
+                Err(error) => error.kind -> when {
+                    WouldBlock { Result<Int, Error>.Ok(count!) -> return }
+                    # Earlier datagrams did not reach their destination.
+                    ConnectionReset {}
+                    ConnectionRefused {}
+                    Interrupted {}
+                    TimedOut {}
+                    else {
+                        isAboutOnePeer(error.code)
+                            -> unless { Result<Int, Error>.Err(Error.Socket(error)) -> return }
+                    }
+                }
+            }
+            count! + 1 => count!
+        }
+        Result<Int, Error>.Ok(count!)
+    }
+
+    # Hands a datagram to its connection or answers it.
+    route: mut self, datagram: [UInt8], source: net.Endpoint, now: UInt64 -> Unit uses Network, Random {
+        protector.parse(datagram, 0, identifiers.localLength()) -> when {
+            Some(packet) { packet }
+            None {
+                self -> takeReset(datagram, source, now) => isReset
+                return
+            }
+        } => packet
+        self -> slotOf(datagram, packet) => slot
+        slot >= 0 -> if {
+            self -> deliver(slot, datagram, source, now)
+            return
+        }
+        # A packet of any form can be a stateless reset (RFC 9000 10.3).
+        self -> takeReset(datagram, source, now) -> if { return }
+        packet.kind -> when {
+            Initial { self -> admit(datagram, packet, source, now) }
+            OneRtt { self -> answerUnknown(datagram, packet, source, now) }
+            Unsupported { self -> negotiate(datagram, packet, source, now) }
+            else {}
+        }
+    }
+
+    deliver: mut self, slot: Int, datagram: [UInt8], source: net.Endpoint, now: UInt64 -> Unit uses Random {
+        self -> takeOut(slot) => connection!
+        connection! -> receive(datagram, source, self.settings, now)
+        connection! -> missingIds => missing!
+        missing! > 0 -> while {
+            missing! - 1 => missing!
+            self -> createId(slot) -> when {
+                Ok(id) {
+                    self.resetKey -> retry.resetToken(id) => token
+                    connection! -> addId(id, token)
+                }
+                Err(_) { 0 => missing! }
+            }
+        }
+        self -> putBack(slot, connection!, true, true)
+    }
+
+    # Takes the first packet of a client.
+    admit: mut self, datagram: [UInt8], packet: protector.Packet, source: net.Endpoint, now: UInt64 -> Unit uses Network, Random {
+        # RFC 9000 14.1 and 7.2.
+        (datagram -> len) >= core.datagramSize()
+            and packet.destinationLength >= 8
+            -> unless { return }
+        self -> unfinishedSlot(datagram, packet, source) => known
+        known >= 0 -> if {
+            self -> deliver(known, datagram, source, now)
+            return
+        }
+        self.tokenKey -> retry.checkToken(source, datagram, packet, now) -> when {
+            Valid(original) { original }
+            Invalid {
+                self -> refuse(datagram, packet, source, errors.invalidToken(), now)
+                return
+            }
+            Foreign { [UInt8; ~] }
+        } => original
+        self.isLeaving -> if {
+            self -> refuse(datagram, packet, source, errors.connectionRefused(), now)
+            return
+        }
+        self.unfinished >= self.maxHandshakes
+            -> if { -1 } else { self -> slotForNew } => unused
+        # Without room only a client with a proven address takes the place of another
+        # one, whose handshake is not complete.
+        (original -> len) == 0
+            and (self.unfinished >= self.retryAfter or unused < 0 and self.unfinished > 0)
+            -> if {
+                self -> demandAddress(datagram, packet, source, now)
+                return
+            }
+        unused >= 0 -> if { unused } else { self -> oldestUnfinished } => slot
+        slot >= 0 -> unless {
+            self -> refuse(datagram, packet, source, errors.connectionRefused(), now)
+            return
+        }
+        self -> createId(slot) -> when {
+            Ok(value) { value }
+            Err(_) { return }
+        } => id
+        self.resetKey -> retry.resetToken(id) => token
+        core.accept(self.settings, datagram, packet, source, original, id, token, now) -> when {
+            Some(value) { value }
+            None { return }
+        } => connection!
+        connection! -> receive(datagram, source, self.settings, now)
+        # Anything can look like a first packet until it was opened.
+        connection! -> isGenuine -> unless { return }
+        # A connection that has ended does not keep a new one out. Late packets of its
+        # client get a stateless reset then. And a client that goes on with its
+        # handshake does not have the oldest one for long.
+        self.entries[slot].number > 0 -> if { self -> discard(slot) }
+        self.accepted + 1 => self.accepted
+        self.unfinished + 1 => self.unfinished
+        # The slot can still be in the queues of the connection before.
+        self.entries[slot] => entry!
+        self.accepted => entry!.number
+        source => entry!.peer
+        true => entry!.isUnfinished
+        storeEntry(self.entries, slot, entry!)
+        self -> putBack(slot, connection!, true, false)
+    }
+
+    # Ends a connection before it begins.
+    refuse: mut self, datagram: [UInt8], packet: protector.Packet, source: net.Endpoint, code: UInt64, now: UInt64 -> Unit uses Network, Random {
+        self -> mayAnswer(now) -> unless { return }
+        randomBytes(identifiers.localLength()) -> when {
+            Ok(id) {
+                core.refuse(datagram, packet, id, code) -> when {
+                    Some(bytes) { self -> answer(source, bytes) }
+                    None {}
+                }
+            }
+            Err(_) {}
+        }
+    }
+
+    # Answers with a Retry packet (RFC 9000 8.1.2).
+    demandAddress: self, datagram: [UInt8], packet: protector.Packet, source: net.Endpoint, now: UInt64 -> Unit uses Network, Random {
+        randomBytes(identifiers.localLength()) -> when {
+            Ok(id) {
+                self.tokenKey -> retry.issueToken(source, datagram, packet, id, now) => token
+                [UInt8; ~] => output!
+                output! -> retry.appendRetry(datagram, packet, id, token)
+                self -> answer(source, output!)
+            }
+            Err(_) {}
+        }
+    }
+
+    # Answers a client with an unknown version (RFC 9000 6.1).
+    negotiate: mut self, datagram: [UInt8], packet: protector.Packet, source: net.Endpoint, now: UInt64 -> Unit uses Network, Random {
+        (datagram -> len) >= core.datagramSize() -> unless { return }
+        self -> mayAnswer(now) -> unless { return }
+        randomBytes(1) -> when {
+            Ok(unused) {
+                [UInt8; ~] => output!
+                output! -> retry.appendVersionNegotiation(datagram, packet, core.versions(), unused[0])
+                self -> answer(source, output!)
+            }
+            Err(_) {}
+        }
+    }
+
+    # Answers a 1-RTT packet of an unknown connection with a stateless reset
+    # (RFC 9000 10.3), unless it is one itself.
+    answerUnknown: mut self, datagram: [UInt8], packet: protector.Packet, source: net.Endpoint, now: UInt64 -> Unit uses Network, Random {
+        # A connection that lives must not be reset (RFC 9000 11).
+        self -> namedSlot(datagram, packet) => slot
+        slot >= 0 -> if {
+            self.table[slot].connection[0] -> hasReturned(datagram, packet)
+                -> if { return }
+        }
+        self -> mayAnswer(now) -> unless { return }
+        randomBytes(26) -> when {
+            Ok(bytes) {
+                [UInt8; ~] => id!
+                0 => index!
+                index! < packet.destinationLength -> while {
+                    id! -> push(datagram[packet.destinationStart + index!])
+                    index! + 1 => index!
+                }
+                self.resetKey -> retry.resetToken(id!) => token
+                [UInt8; ~] => output!
+                output! -> retry.appendReset(token, datagram -> len, bytes)
+                    -> if { self -> answer(source, output!) }
+            }
+            Err(_) {}
+        }
+    }
+
+    # Whether the datagram is a stateless reset for a connection with this client.
+    takeReset: mut self, datagram: [UInt8], source: net.Endpoint, now: UInt64 -> Bool {
+        0 => slot!
+        slot! < (self.entries -> len) -> while {
+            self.entries[slot!].number > 0
+                and (self.entries[slot!].peer -> paths.isSame(source))
+                -> if {
+                    self -> takeOut(slot!) => connection!
+                    connection! -> takeReset(datagram, now) => isReset
+                    self -> putBack(slot!, connection!, false, isReset)
+                    isReset -> if { true -> return }
+                }
+            slot! + 1 => slot!
+        }
+        false
+    }
+
+    # The earliest time at which a connection has to do something.
+    nextDeadline: self -> UInt64 {
+        never() => earliest!
+        0 => slot!
+        slot! < (self.entries -> len) -> while {
+            self.entries[slot!].deadline < earliest!
+                -> if { self.entries[slot!].deadline => earliest! }
+            slot! + 1 => slot!
+        }
+        earliest!
+    }
+
+    # Answers the client that has waited longest for it. The signature and the key
+    # exchange take longer than anything else here, so every round has only one of
+    # them, and the other connections wait for no more.
+    answerNext: mut self, now: UInt64 -> Unit uses Random {
+        (self.waiting -> len) > 0 -> unless { return }
+        self.waiting -> take(0) => slot
+        self.entries[slot] => entry!
+        false => entry!.isWaiting
+        storeEntry(self.entries, slot, entry!)
+        self -> takeOut(slot) => connection!
+        connection! -> answerClient(self.settings, now)
+        self -> putBack(slot, connection!, true, true)
+    }
+
+    runTimers: mut self, now: UInt64 -> Unit {
+        0 => slot!
+        slot! < (self.entries -> len) -> while {
+            self.entries[slot!].deadline <= now -> if {
+                self -> takeOut(slot!) => connection!
+                connection! -> onDeadline(now)
+                self -> putBackOrFree(slot!, connection!, true, true)
+            }
+            slot! + 1 => slot!
+        }
+    }
+
+    # ---- For the program
+
+    # The next event, from every connection in turn. An event is made when the
+    # program gets it, so none tells of a connection that has ended since.
+    takeEvent: mut self -> Option<Event> {
+        (self.changed -> len) > 0 -> while {
+            self.changed -> take(0) => slot
+            self.entries[slot] => entry!
+            false => entry!.isChanged
+            storeEntry(self.entries, slot, entry!)
+            entry!.number > 0 -> if {
+                self -> eventOf(slot) => event
+                event -> when {
+                    Some(value) { Option<Event>.Some(value) -> return }
+                    None {}
+                }
+            }
+        }
+        Option<Event>.None
+    }
+
+    eventOf: mut self, slot: Int -> Option<Event> {
+        Peer { slot: slot, number: self.entries[slot].number } => peer
+        self -> takeOut(slot) => connection!
+        connection! -> takeEvent -> when {
+            Established { Option<Event>.Some(Event.Established(peer)) }
+            Readable(id) { Option<Event>.Some(Event.Readable(StreamId { peer: peer, id: id })) }
+            Writable(id) { Option<Event>.Some(Event.Writable(StreamId { peer: peer, id: id })) }
+            Openable { Option<Event>.Some(Event.Openable(peer)) }
+            Delivered { Option<Event>.Some(Event.Delivered(peer)) }
+            Closed(ending) { Option<Event>.Some(Event.Closed(Closure { peer: peer, ending: ending })) }
+            None { Option<Event>.None }
+        } => event
+        event -> when {
+            Some(_) { true }
+            None { false }
+        } => hasEvent
+        self -> putBackOrFree(slot, connection!, false, hasEvent)
+        event
+    }
+
+    # Serves all connections until something has happened, and returns it. A deadline
+    # in the past makes one round without waiting. The server stays usable after
+    # every error. One of the socket can come again at once.
+    public next: mut self, control: Control -> Result<Event, Error> uses Network, Random, Clock {
+        control.cancellation.requested
+            -> if { Result<Event, Error>.Err(Error.Cancelled) -> return }
+        false => isLast!
+        true -> while {
+            self -> clock => now
+            # What the program wrote waits at most one tick of the clock for more.
+            now > self.transmittedAt -> if { self -> transmit(now) }
+            # Datagrams do not wait until the program has handled every event.
+            now - self.servedAt < eventTime() -> if {
+                self -> takeEvent -> when {
+                    Some(event) { Result<Event, Error>.Ok(event) -> return }
+                    None {}
+                }
+                isLast! -> if { Result<Event, Error>.Err(Error.TimedOut) -> return }
+            }
+            self -> serve(now)? => isBusy
+            self.isLeaving and (self -> isEmpty)
+                -> if { Result<Event, Error>.Ok(Event.Stopped) -> return }
+            self -> remaining(control)? => left
+            left == 0 => isLast!
+            isBusy or isLast! -> unless { self -> wait(left)? }
+        }
+        Result<Event, Error>.Err(Error.TimedOut)
+    }
+
+    # Sends, receives, answers one new client and runs the timers. Returns whether
+    # there is more to do at once.
+    serve: mut self, now: UInt64 -> Result<Bool, Error> uses Network, Random, Clock {
+        self -> transmit(now)
+        self -> receiveAll(now)? => count
+        self -> answerNext(now)
+        # A timer first has to know what has arrived in time, but not for ever.
+        count < roundLimit() or self.fullRounds >= patientRounds() => isDue
+        isDue -> if { 0 } else { self.fullRounds + 1 } => self.fullRounds
+        isDue -> if {
+            self -> clock => later
+            self -> runTimers(later)
+        }
+        self -> clock => servedAt
+        servedAt => self.servedAt
+        (self.sending -> len) > 0 and (self.blocked -> len) == 0 => canSend
+        count > 0 or canSend or (self.changed -> len) > 0 or (self.waiting -> len) > 0
+            => isBusy
+        Result<Bool, Error>.Ok(isBusy)
+    }
+
+    # Milliseconds until the deadline of the caller.
+    remaining: self, control: Control -> Result<Long, Error> uses Clock {
+        control.deadline -> remaining(time.monotonicClock() -> now) -> when {
+            Ok(value) { Result<Long, Error>.Ok(value -> asMilliseconds) }
+            Err(error) { Result<Long, Error>.Err(Error.Deadline(error)) }
+        }
+    }
+
+    # Waits for the socket, at most `left` milliseconds and until the next timer.
+    wait: mut self, left: Long -> Result<Unit, Error> uses Network, Clock {
+        self -> clock => start
+        self -> nextDeadline => deadline
+        deadline > start -> if { (deadline - start + 999) / 1_000 } else { UInt64(0) } => due
+        left < 60_000 -> if { left } else { Long(60_000) } => limit
+        due < UInt64(limit) -> if { Long(due) } else { limit } => delay!
+        socket.PollMode.Read => mode!
+        (self.blocked -> len) > 0 -> if {
+            socket.PollMode.Write => mode!
+            # A timer that is due cannot send now either.
+            delay! == 0 and left > 0 -> if { 1 => delay! }
+        }
+        delay! > 0 -> unless { Result<Unit, Error>.Ok -> return }
+        self.socket -> poll(mode!, Option<time.Duration>.Some(duration(delay!))) -> when {
+            Ok(isReady) {
+                isReady -> unless { self -> noteLateness(start + UInt64(delay!) * 1_000) }
+                Result<Unit, Error>.Ok
+            }
+            Err(error) => error.kind -> when {
+                Interrupted { Result<Unit, Error>.Ok }
+                else { Result<Unit, Error>.Err(Error.Socket(error)) }
+            }
+        }
+    }
+
+    # Learns from a wait that should have ended at `expected`. A single late one
+    # counts for some time.
+    noteLateness: mut self, expected: UInt64 -> Unit uses Clock {
+        self -> clock => now
+        now > expected -> if { now - expected } else { UInt64(0) } => late
+        larger(smaller(late, 100_000), self.lateness - self.lateness / 8) => lateness
+        lateness => self.lateness
+    }
+
+    # Sends what can leave now, without waiting. `next` does this as well.
+    public flush: mut self -> Unit uses Network, Clock {
+        self -> clock => now
+        self -> transmit(now)
+        (self.sending -> len) > 0 and (self.blocked -> len) == 0
+            -> while { self -> transmit(now) }
+    }
+
+    # Whether the name belongs to a connection, and `next` has not reported its end.
+    isCurrent: self, peer: Peer -> Bool {
+        peer.slot >= 0 and peer.slot < (self.entries -> len) and peer.number > 0
+            -> unless { false -> return }
+        self.entries[peer.slot].number == peer.number
+            -> unless { false -> return }
+        self.table[peer.slot].connection[0] -> isLingering => isOver
+        not isOver
+    }
+
+    # The address of the client now. It can change. None after the Closed event.
+    public remoteEndpoint: self, peer: Peer -> Option<net.Endpoint> {
+        self -> isCurrent(peer)
+            -> if { Option<net.Endpoint>.Some(self.entries[peer.slot].peer) } else { Option<net.Endpoint>.None }
+    }
+
+    # Whether the connection uses the application protocol `name`.
+    public protocolIs: self, peer: Peer, name: [UInt8] -> Bool {
+        self -> isCurrent(peer) -> unless { false -> return }
+        self.table[peer.slot].connection[0] -> protocolIs(name)
+    }
+
+    # The QUIC version of the connection, 0 after the Closed event.
+    public version: self, peer: Peer -> UInt32 {
+        self -> isCurrent(peer) -> unless { 0 -> return }
+        self.table[peer.slot].connection[0] -> version
+    }
+
+    # Opens a stream to the client. None when the connection has ended or the client
+    # allows no more streams now. An Openable event tells when it does again.
+    public openStream: mut self, peer: Peer, bidirectional: Bool -> Option<StreamId> {
+        self -> isCurrent(peer) -> unless { Option<StreamId>.None -> return }
+        self -> takeOut(peer.slot) => connection!
+        connection! -> openStream(bidirectional) => id
+        # The client is told when it has to allow more.
+        self -> putBack(peer.slot, connection!, true, false)
+        id -> when {
+            Some(value) { Option<StreamId>.Some(StreamId { peer: peer, id: value }) }
+            None { Option<StreamId>.None }
+        }
+    }
+
+    # Appends at most `maxBytes` bytes of a stream to `output`.
+    public read: mut self, from: StreamId, output: mut [UInt8; ~], maxBytes: Int -> streams.ReadResult {
+        self -> isCurrent(from.peer) -> unless { streams.ReadResult.Unknown -> return }
+        self -> takeOut(from.peer.slot) => connection!
+        connection! -> read(from.id, output, maxBytes) => result
+        self -> putBack(from.peer.slot, connection!, true, true)
+        result
+    }
+
+    # Writes `length` bytes from `start` on to a stream. The result tells how many
+    # were taken; for the others there will be a Writable event.
+    public write: mut self, to: StreamId, bytes: [UInt8], start: Int, length: Int -> streams.WriteResult {
+        self -> isCurrent(to.peer) -> unless { streams.WriteResult.Closed -> return }
+        self -> takeOut(to.peer.slot) => connection!
+        connection! -> write(to.id, bytes, start, length) => result
+        self -> putBack(to.peer.slot, connection!, true, true)
+        result
+    }
+
+    # Ends the direction to the client after what was written.
+    public finish: mut self, to: StreamId -> Bool {
+        self -> isCurrent(to.peer) -> unless { false -> return }
+        self -> takeOut(to.peer.slot) => connection!
+        connection! -> finish(to.id) => isFinished
+        self -> putBack(to.peer.slot, connection!, true, true)
+        isFinished
+    }
+
+    # Gives up the direction to the client with an application code.
+    public reset: mut self, to: StreamId, code: UInt64 -> Unit {
+        self -> isCurrent(to.peer) -> unless { return }
+        self -> takeOut(to.peer.slot) => connection!
+        connection! -> reset(to.id, code)
+        self -> putBack(to.peer.slot, connection!, true, true)
+    }
+
+    # Asks the client to send nothing more on a stream, with an application code.
+    public stopSending: mut self, from: StreamId, code: UInt64 -> Unit {
+        self -> isCurrent(from.peer) -> unless { return }
+        self -> takeOut(from.peer.slot) => connection!
+        connection! -> stopSending(from.id, code)
+        self -> putBack(from.peer.slot, connection!, true, true)
+    }
+
+    # Whether `read` would return something else than Waiting now.
+    public isReadable: self, from: StreamId -> Bool {
+        self -> isCurrent(from.peer) -> unless { true -> return }
+        self.table[from.peer.slot].connection[0] -> isReadable(from.id)
+    }
+
+    # For a time limit on clients that do not take what was written to them. Each call
+    # is a round for every stream of the connection with bytes that the client has not
+    # acknowledged, unless they only wait for their turn: a stream that has not used up its
+    # own credit has no round when the client has let all streams together go on by at
+    # least `least` bytes since the last call for which that was so. It does that with
+    # acknowledgments and with credit for the connection. The count of a stream begins
+    # again whenever there is no round for it, and with new credit for it. Appends the
+    # streams that have waited for more than `limit` rounds.
+    public findStalled: mut self, peer: Peer, limit: Int, least: UInt64, output: mut [StreamId; ~] -> Unit {
+        self -> isCurrent(peer) -> unless { return }
+        [UInt64; ~] => stalled!
+        self -> takeOut(peer.slot) => connection!
+        connection! -> findStalled(limit, least, stalled!)
+        self -> putBack(peer.slot, connection!, false, false)
+        0 => index!
+        index! < (stalled! -> len) -> while {
+            output -> push(StreamId { peer: peer, id: stalled![index!] })
+            index! + 1 => index!
+        }
+    }
+
+    # How many bytes have arrived on all streams of one kind of the connection so far, for
+    # a time limit on a client that sends nothing. While the number grows it is at work, if
+    # only for other streams than the one that waits. Bytes behind a gap count when the gap
+    # is closed, and those of a stream that the server has asked to stop do not count. 0
+    # once the connection has ended.
+    public received: self, peer: Peer, bidirectional: Bool -> UInt64 {
+        self -> isCurrent(peer) -> unless { 0 -> return }
+        self.table[peer.slot].connection[0] -> received(bidirectional)
+    }
+
+    # Whether the client has used up its credit for all streams of the connection together
+    # with bytes that the program can read. It can send nothing then, however long a stream
+    # waits, until the program does that. A client that has left gaps can still send what
+    # is missing.
+    public isWindowFull: self, peer: Peer -> Bool {
+        self -> isCurrent(peer) -> unless { false -> return }
+        self.table[peer.slot].connection[0] -> isWindowFull
+    }
+
+    # Makes a Delivered event once the client has acknowledged everything that was
+    # written to any stream of the connection until then, with the ends and the
+    # resets.
+    public awaitDelivery: mut self, peer: Peer -> Unit {
+        self -> isCurrent(peer) -> unless { return }
+        self -> takeOut(peer.slot) => connection!
+        connection! -> awaitDelivery
+        self -> putBack(peer.slot, connection!, false, true)
+    }
+
+    # Whether the client has acknowledged everything that was written to any stream of
+    # the connection, with the ends and the resets. True once the connection has ended.
+    public isDelivered: self, peer: Peer -> Bool {
+        self -> isCurrent(peer) -> unless { true -> return }
+        self.table[peer.slot].connection[0] -> isDelivered
+    }
+
+    # Refuses new clients from now on. Connections go on, also those whose handshake
+    # is not complete yet. Once all of them are over, `next` returns Stopped.
+    public refuseClients: mut self -> Unit { true => self.isLeaving }
+
+    # Whether there is no connection, not even one that has ended and still answers
+    # late packets (RFC 9000 10.2).
+    isEmpty: self -> Bool {
+        0 => slot!
+        slot! < (self.entries -> len) -> while {
+            self.entries[slot!].number > 0 -> if { false -> return }
+            slot! + 1 => slot!
+        }
+        true
+    }
+
+    # Ends a connection at once with an application code below 2^62. What the client
+    # has not received yet may be lost. The Closed event follows.
+    public closeConnection: mut self, peer: Peer, code: UInt64 -> Unit uses Clock {
+        self -> isCurrent(peer) -> unless { return }
+        self -> clock => now
+        self -> takeOut(peer.slot) => connection!
+        connection! -> close(code, now)
+        self -> putBack(peer.slot, connection!, true, true)
+    }
+
+    # Sends every client the end of its connection with an application code and
+    # closes the socket. Waits for no client, but a moment for a socket that is full.
+    public close: move self, code: UInt64 -> Unit uses Network, Clock {
+        self => server!
+        server! -> clock => now
+        now + UInt64(closingPatience()) * 1_000 => limit
+        0 => slot!
+        slot! < (server!.entries -> len) -> while {
+            server!.entries[slot!].number > 0 -> if {
+                server! -> takeOut(slot!) => connection!
+                connection! -> close(code, now)
+                connection! -> nextDatagram(now) -> when {
+                    Some(datagram) { server! -> sendUntil(datagram, limit) }
+                    None {}
+                }
+            }
+            slot! + 1 => slot!
+        }
+    }
+}

@@ -1,0 +1,312 @@
+namespace std.net.quic.receive_buffer
+
+import std.net.quic.ranges as ranges
+
+# Bytes of one stream or CRYPTO sequence, received in any order and read in
+# order. A buffer keeps bytes up to its capacity beyond the read position and at
+# most `maxGaps` separate pieces behind the readable bytes. The peer can exceed
+# neither, and the storage is at most four times the distance from the read
+# position to the highest byte, or 2,048 bytes.
+public struct ReceiveBuffer {
+    capacity: Int
+    # The offset of the next byte to read. The ring begins with it.
+    origin: UInt64
+    # The offset after the bytes that can be read now.
+    readable: UInt64
+    # Bytes behind the first gap.
+    pieces: ranges.Ranges
+    ring: Ring
+}
+
+public enum Inserted {
+    Added
+    # The bytes reach further beyond the read position than the capacity.
+    TooFar
+    # The bytes would be one separate piece too many.
+    TooManyGaps
+    # A byte that is still buffered has another value in the new bytes.
+    Conflict
+}
+
+# Consecutive bytes in storage that is reused as a ring. A distance counts from
+# the first byte of the ring. The owner knows how many bytes are in use.
+public struct Ring {
+    bytes: [UInt8; ~]
+    # The place of the first byte.
+    head: Int
+}
+
+# The most bytes that one ring can hold.
+public ringLimit: -> Int => 1_073_741_824
+
+public emptyRing: -> Ring {
+    [UInt8; ~] => bytes
+    Ring { bytes: bytes, head: 0 }
+}
+
+# `capacity` is how far beyond the read position bytes are kept, from 0 to
+# `ringLimit`.
+public create capacity: Int, maxGaps: Int -> ReceiveBuffer => createAt(0, capacity, maxGaps)
+
+# A buffer whose next byte to read has the offset `position`.
+public createAt position: UInt64, capacity: Int, maxGaps: Int -> ReceiveBuffer {
+    capacity > ringLimit() -> if { ringLimit() } else { capacity } => atMost
+    atMost < 0 -> if { 0 } else { atMost } => kept
+    ReceiveBuffer {
+        capacity: kept
+        origin: position
+        readable: position
+        pieces: ranges.empty(maxGaps)
+        ring: emptyRing()
+    }
+}
+
+# The highest offset of a stream, RFC 9000 19.8.
+highestOffset: -> UInt64 => 4_611_686_018_427_387_903
+
+smaller left: UInt64, right: UInt64 -> UInt64 => left < right -> if { left } else { right }
+
+larger left: UInt64, right: UInt64 -> UInt64 => left > right -> if { left } else { right }
+
+# The smallest storage size for `count` bytes: a power of two from 256 on.
+storageFor count: Int -> Int {
+    256 => size!
+    size! < count -> while { size! * 2 => size! }
+    size!
+}
+
+# Prepares `output` for `count` more bytes. It grows by at least half of its
+# size, so appending many small parts stays cheap.
+reserveFor output: mut [UInt8; ~], count: Int -> Unit {
+    output -> capacity => capacity
+    (output -> len) + count => needed
+    needed > capacity -> unless { return }
+    capacity + capacity / 2 => grown
+    needed > grown -> if { needed } else { grown } => size
+    output -> reserve(size)
+}
+
+# Appends source[start .. start + length). Whole blocks avoid a capacity check
+# for every byte.
+append output: mut [UInt8; ~], source: [UInt8], start: Int, length: Int -> Unit {
+    [UInt8(0); 64] => block!
+    0 => done!
+    length - done! >= 64 -> while {
+        0 => index!
+        index! < 64 -> while {
+            source[start + done! + index!] => block![index!]
+            index! + 1 => index!
+        }
+        output -> pushAll(block!)
+        done! + 64 => done!
+    }
+    done! < length -> while {
+        output -> push(source[start + done!])
+        done! + 1 => done!
+    }
+}
+
+# Appends zeros until `output` has `size` bytes.
+fill output: mut [UInt8; ~], size: Int -> Unit {
+    [UInt8(0); 64] => zeros
+    size - (output -> len) >= 64 -> while { output -> pushAll(zeros) }
+    (output -> len) < size -> while { output -> push(0) }
+}
+
+# Copies source[start .. start + length) to `target` from `at` on.
+placed target: move [UInt8; ~], at: Int, source: [UInt8], start: Int, length: Int -> [UInt8; ~] {
+    target => bytes!
+    0 => index!
+    index! < length -> while {
+        source[start + index!] => bytes![at + index!]
+        index! + 1 => index!
+    }
+    bytes!
+}
+
+same left: [UInt8], leftStart: Int, right: [UInt8], rightStart: Int, length: Int -> Bool {
+    true => equal!
+    0 => index!
+    index! < length -> while {
+        left[leftStart + index!] != right[rightStart + index!]
+            -> if { false => equal! }
+        index! + 1 => index!
+    }
+    equal!
+}
+
+impl Ring {
+    # The place in the storage for the byte at `distance`.
+    place: self, distance: Int -> Int => (self.head + distance) % (self.bytes -> len)
+
+    # How many of `length` bytes from `place` on lie before the end of the storage.
+    untilEnd: self, place: Int, length: Int -> Int {
+        (self.bytes -> len) - place => room
+        length < room -> if { length } else { room }
+    }
+
+    # Moves the first `used` bytes into new storage of `size` bytes.
+    rebuild: mut self, size: Int, used: Int -> Unit {
+        [UInt8; ~] => bytes!
+        bytes! -> reserve(size)
+        self -> copy(0, used, bytes!)
+        fill(bytes!, size)
+        bytes! => self.bytes
+        0 => self.head
+    }
+
+    # Makes the storage large enough for `needed` bytes and keeps the first
+    # `used` ones. `needed` is at most `ringLimit`.
+    public makeRoom: mut self, needed: Int, used: Int -> Unit {
+        self.bytes -> len => size
+        needed > size -> if { self -> rebuild(storageFor(needed), used) }
+    }
+
+    # Stores source[start .. start + length) from `distance` on. There must be
+    # room for the bytes.
+    public write: mut self, distance: Int, source: [UInt8], start: Int, length: Int -> Unit {
+        length > 0 -> unless { return }
+        self -> place(distance) => at
+        self -> untilEnd(at, length) => first
+        self.bytes => bytes
+        placed(bytes, at, source, start, first) => self.bytes
+        first < length -> if {
+            self.bytes => rest
+            placed(rest, 0, source, start + first, length - first) => self.bytes
+        }
+    }
+
+    # Appends `length` bytes from `distance` on to `output`.
+    public copy: self, distance: Int, length: Int, output: mut [UInt8; ~] -> Unit {
+        length > 0 -> unless { return }
+        self -> place(distance) => at
+        self -> untilEnd(at, length) => first
+        reserveFor(output, length)
+        append(output, self.bytes, at, first)
+        append(output, self.bytes, 0, length - first)
+    }
+
+    # Whether the bytes from `distance` on equal other[start .. start + length).
+    public matches: self, distance: Int, other: [UInt8], start: Int, length: Int -> Bool {
+        length > 0 -> unless { true -> return }
+        self -> place(distance) => at
+        self -> untilEnd(at, length) => first
+        same(self.bytes, at, other, start, first)
+            and same(self.bytes, 0, other, start + first, length - first)
+    }
+
+    # Removes the first `count` of `used` bytes. Storage that is mostly unused
+    # is given back.
+    public drop: mut self, count: Int, used: Int -> Unit {
+        self.bytes -> len => size
+        size > 0 -> unless { return }
+        self -> place(count) => self.head
+        used - count => kept
+        size > 2_048 and kept < size / 4 -> unless { return }
+        kept == 0 -> if { 0 } else { storageFor(kept) * 2 } => smallerSize
+        self -> rebuild(smallerSize, kept)
+    }
+}
+
+impl ReceiveBuffer {
+    # The offset of the next byte to read.
+    public position: self -> UInt64 => self.origin
+
+    # How many bytes can be read now.
+    public available: self -> Int => Int(self.readable - self.origin)
+
+    # Whether bytes behind a gap are buffered.
+    public hasGap: self -> Bool => not (self.pieces -> isEmpty)
+
+    # The offset after the highest byte that is buffered.
+    highest: self -> UInt64 {
+        self.pieces -> count => count
+        count == 0 -> if { self.readable } else { self.pieces -> end(count - 1) }
+    }
+
+    # The index of the first piece that ends after `offset`.
+    firstPiece: self, offset: UInt64 -> Int {
+        0 => low!
+        self.pieces -> count => high!
+        low! < high! -> while {
+            (low! + high!) / 2 => middle
+            (self.pieces -> end(middle)) > offset -> if { middle => high! } else { middle + 1 => low! }
+        }
+        low!
+    }
+
+    # Whether the buffered bytes between `from` and `end` equal those in `bytes`,
+    # where `start` is the place of `from`.
+    agrees: self, from: UInt64, end: UInt64, bytes: [UInt8], start: Int -> Bool {
+        self.origin => origin
+        from < self.readable -> if {
+            Int(smaller(end, self.readable) - from) => length
+            self.ring -> matches(Int(from - origin), bytes, start, length)
+                -> unless { false -> return }
+        }
+        self.pieces -> count => count
+        self -> firstPiece(from) => index!
+        index! < count and (self.pieces -> start(index!)) < end
+            -> while {
+                larger(from, self.pieces -> start(index!)) => first
+                Int(smaller(end, self.pieces -> end(index!)) - first) => length
+                self.ring -> matches(Int(first - origin), bytes, start + Int(first - from), length)
+                    -> unless { false -> return }
+                index! + 1 => index!
+            }
+        true
+    }
+
+    # Adds bytes behind a gap. Returns false and changes nothing when there would
+    # be too many pieces.
+    isolate: mut self, from: UInt64, end: UInt64 -> Bool {
+        self.pieces -> insert(from, end) -> when {
+            Some(_) { true }
+            None { false }
+        }
+    }
+
+    # Records that the bytes between `from` and `end` are here, like `isolate`.
+    register: mut self, from: UInt64, end: UInt64 -> Bool {
+        from > self.readable -> if { self -> isolate(from, end) -> return }
+        # Pieces that the readable bytes now reach become part of them.
+        self.pieces -> contiguousEnd(larger(end, self.readable)) => reached
+        self.pieces -> removeBelow(reached)
+        reached => self.readable
+        true
+    }
+
+    # Takes bytes[start .. start + length) for `offset`. Bytes below the read
+    # position are ignored. Anything but Added changes nothing. A slice that is
+    # not inside `bytes` or ends beyond the highest offset is TooFar.
+    public insert: mut self, offset: UInt64, bytes: [UInt8], start: Int, length: Int -> Inserted {
+        length > 0 -> unless { Inserted.Added -> return }
+        start >= 0 and start <= (bytes -> len) - length and offset <= highestOffset()
+            -> unless { Inserted.TooFar -> return }
+        offset + UInt64(length) => end
+        end > self.origin -> unless { Inserted.Added -> return }
+        end <= highestOffset() and end - self.origin <= UInt64(self.capacity)
+            -> unless { Inserted.TooFar -> return }
+        larger(offset, self.origin) => from
+        start + Int(from - offset) => first
+        self -> agrees(from, end, bytes, first) -> unless { Inserted.Conflict -> return }
+        Int((self -> highest) - self.origin) => used
+        self -> register(from, end) -> unless { Inserted.TooManyGaps -> return }
+        self.ring -> makeRoom(Int(end - self.origin), used)
+        self.ring -> write(Int(from - self.origin), bytes, first, Int(end - from))
+        Inserted.Added
+    }
+
+    # Appends up to `maxBytes` of the readable bytes to `output` and returns how
+    # many there were.
+    public read: mut self, output: mut [UInt8; ~], maxBytes: Int -> Int {
+        self -> available => ready
+        maxBytes < ready -> if { maxBytes } else { ready } => count
+        count > 0 -> unless { 0 -> return }
+        Int((self -> highest) - self.origin) => used
+        self.ring -> copy(0, count, output)
+        self.ring -> drop(count, used)
+        self.origin + UInt64(count) => self.origin
+        count
+    }
+}

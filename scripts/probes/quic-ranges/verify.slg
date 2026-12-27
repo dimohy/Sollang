@@ -1,0 +1,141 @@
+import std.net.quic.ranges as ranges
+
+# Compares random operations with a plain map of 96 values. Every operation is
+# checked for its result, the content, the order and the limit of the set.
+next state: Long -> Long => (state * 48_271) % 2_147_483_647
+
+struct Totals {
+    inserted: Long
+    refused: Int
+    ranges: Int
+}
+
+# How many ranges the map holds.
+runs cells: [Bool; 96] -> Int {
+    0 => count!
+    false => previous!
+    0 => index!
+    index! < 96 -> while {
+        cells[index!] and not previous! -> if { count! + 1 => count! }
+        cells[index!] => previous!
+        index! + 1 => index!
+    }
+    count!
+}
+
+assign target: mut [Bool; 96], source: [Bool; 96] -> Unit {
+    0 => index!
+    index! < 96 -> while {
+        source[index!] => target[index!]
+        index! + 1 => index!
+    }
+}
+
+agrees set: ref ranges.Ranges, cells: [Bool; 96], limit: Int -> Bool {
+    set -> count => count
+    count <= limit and count == (cells -> runs) -> unless { false -> return }
+    0 => index!
+    index! < 96 -> while {
+        set -> contains(UInt64(index!)) => held
+        held and cells[index!] or (not held and not cells[index!])
+            -> unless { false -> return }
+        index! => end!
+        end! < 96 and cells[end!] -> while { end! + 1 => end! }
+        (set -> contiguousEnd(UInt64(index!))) == UInt64(end!)
+            -> unless { false -> return }
+        index! + 1 => index!
+    }
+    0 => position!
+    position! < count -> while {
+        set -> start(position!) => start
+        set -> end(position!) => end
+        start < end -> unless { false -> return }
+        position! == 0 or (set -> end(position! - 1)) < start
+            -> unless { false -> return }
+        position! + 1 => position!
+    }
+    true
+}
+
+run limit: Int, rounds: Int, seed: Long -> Bool uses Console {
+    seed => state!
+    ranges.empty(limit) => set!
+    [false; 96] => cells!
+    [false; 96] => expected!
+    Totals { inserted: 0, refused: 0, ranges: 0 } => totals!
+    0 => round!
+    round! < rounds -> while {
+        next(state!) => state!
+        Int(state! / 7 % 96) => start
+        next(state!) => state!
+        Int(state! / 7 % 24) => length
+        start + length > 96 -> if { 96 } else { start + length } => end
+        next(state!) => state!
+        Int(state! / 7 % 16) => action
+        assign(expected!, cells!)
+        0 => fresh!
+        start => index!
+        index! < end -> while {
+            action < 9 and not expected![index!] -> if { fresh! + 1 => fresh! }
+            action < 9 -> if { true => expected![index!] } else {
+                action < 13 -> if { false => expected![index!] }
+            }
+            index! + 1 => index!
+        }
+        action >= 13 and action < 15 -> if {
+            0 => index!
+            index! < start -> while {
+                false => expected![index!]
+                index! + 1 => index!
+            }
+        }
+        action == 15 -> if {
+            0 => index!
+            index! < 96 and not expected![index!] -> while { index! + 1 => index! }
+            index! < 96 and expected![index!] -> while {
+                false => expected![index!]
+                index! + 1 => index!
+            }
+        }
+        (expected! -> runs) <= limit => fits
+        action < 9 -> if {
+            set! -> insert(UInt64(start), UInt64(end)) -> when {
+                Some(count) {
+                    fits and count == UInt64(fresh!) -> unless { false -> return }
+                    totals!.inserted + Long(fresh!) => totals!.inserted
+                }
+                None { fits -> if { false -> return } }
+            }
+        } else {
+            action < 13 -> if {
+                set! -> remove(UInt64(start), UInt64(end)) => removed
+                removed and fits or (not removed and not fits)
+                    -> unless { false -> return }
+            } else {
+                action < 15 -> if { set! -> removeBelow(UInt64(start)) } else { set! -> removeFirst }
+            }
+        }
+        fits -> if { assign(cells!, expected!) } else { totals!.refused + 1 => totals!.refused }
+        agrees(set!, cells!, limit) -> unless { false -> return }
+        totals!.ranges + (set! -> count) => totals!.ranges
+        round! + 1 => round!
+    }
+    "limit $limit inserted=$(totals!.inserted) refused=$(totals!.refused) ranges=$(totals!.ranges)" -> println
+    true
+}
+
+highest: -> UInt64 => 18_446_744_073_709_551_615
+
+main {
+    run(1, 4_000, 11) -> unless { "limit 1 differs" -> println }
+    run(4, 8_000, 12) -> unless { "limit 4 differs" -> println }
+    run(64, 8_000, 13) -> unless { "limit 64 differs" -> println }
+    ranges.empty(2) => edge!
+    edge! -> insert(highest() - 1, highest()) => first
+    edge! -> insert(0, 1) => second
+    edge! -> insert(5, 6) => third
+    third -> when {
+        Some(_) { "a third range was accepted" -> println }
+        None { "ends $(edge! -> end(0)) $(edge! -> end(1)) of $(edge! -> count)" -> println }
+    }
+}

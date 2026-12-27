@@ -1,0 +1,556 @@
+namespace std.net.quic.identifiers
+
+import std.net.quic.error as errors
+import std.net.quic.ranges
+
+# The connection IDs of a server connection (RFC 9000 5.1, 19.15 and 19.16):
+# those that the server gave to its client and those that the client gave to the
+# server. The peer cannot make either list grow beyond the limits below.
+
+# The length of the connection IDs that a server gives out.
+public localLength: -> Int => 12
+
+# How many IDs a client can have at the same time.
+localLimit: -> Int => 4
+
+# The active_connection_id_limit of the server. It uses one ID and needs others when
+# the client withdraws it or shows up at another address. Some are left when it knows
+# as many addresses as it can.
+public remoteLimit: -> Int => 8
+
+# Retirements that wait for an acknowledgement. A client that withdraws more IDs
+# before it acknowledges anything ends the connection (RFC 9000 5.1.2).
+retirementLimit: -> Int => 16
+
+# Pieces of consecutive sequence numbers. A client raises the number by one for every
+# ID (RFC 9000 5.1.1), so only lost and reordered frames leave gaps.
+pieceLimit: -> Int => 16
+
+# The IDs that a client has given back last, for its late packets.
+returnedLimit: -> Int => 8
+
+# An ID for a NEW_CONNECTION_ID frame.
+public struct Announcement {
+    public sequence: UInt64
+    public id: [UInt8; 12]
+    # The stateless reset token.
+    public token: [UInt8; 16]
+}
+
+# The IDs that the client puts into its packets.
+public struct Local {
+    sequences: [UInt64; ~]
+    # The ID and the reset token of every entry, 28 bytes together.
+    bytes: [UInt8; ~]
+    nextSequence: UInt64
+    # The client knows only IDs with lower numbers.
+    announcedBelow: UInt64
+    # The sequence numbers that have to be announced, for the first time or again.
+    # The client has retired none of them.
+    due: [UInt64; ~]
+    # The active_connection_id_limit of the client.
+    peerLimit: UInt64
+    # The IDs that the client has given back last, 12 bytes each.
+    returned: [UInt8; ~]
+}
+
+# The IDs that the server puts into its packets.
+public struct Remote {
+    sequences: [UInt64; ~]
+    lengths: [Int; ~]
+    # The ID, extended to 20 bytes, and the reset token of every entry.
+    bytes: [UInt8; ~]
+    # The ID in use.
+    public current: [UInt8; ~]
+    currentSequence: UInt64
+    initialReset: Bool
+    # The IDs that belong to other addresses of the client. No ID is used for two of
+    # them, so that nobody else can tell that they are the same client
+    # (RFC 9000 9.5).
+    taken: [UInt64; ~]
+    # The highest Retire Prior To field so far.
+    retiredBelow: UInt64
+    # The sequence numbers from there on that have come. One without an entry was retired
+    # by this side, and its frame can still come again (RFC 9000 19.15).
+    seen: ranges.Ranges
+    # RETIRE_CONNECTION_ID frames to send, and those without an acknowledgement.
+    due: [UInt64; ~]
+    unconfirmed: [UInt64; ~]
+}
+
+contains values: [UInt64], value: UInt64 -> Bool => position(values, value) >= 0
+
+position values: [UInt64], value: UInt64 -> Int {
+    0 => index!
+    index! < (values -> len) -> while {
+        values[index!] == value -> if { index! -> return }
+        index! + 1 => index!
+    }
+    -1
+}
+
+removeValue values: mut [UInt64; ~], value: UInt64 -> Unit {
+    position(values, value) => index
+    index >= 0 -> if { values -> take(index) => removed }
+}
+
+localSize: -> Int => 28
+
+remoteSize: -> Int => 36
+
+append output: mut [UInt8; ~], source: [UInt8], start: Int, length: Int -> Unit {
+    0 => index!
+    index! < length -> while {
+        output -> push(source[start + index!])
+        index! + 1 => index!
+    }
+}
+
+# Removes the `size` bytes of the entry at `index`.
+removeEntry bytes: mut [UInt8; ~], index: Int, size: Int -> Unit {
+    (bytes -> len) - size => kept
+    index * size => at!
+    at! < kept -> while {
+        bytes[at! + size] => bytes[at!]
+        at! + 1 => at!
+    }
+    clearFrom(bytes, kept)
+}
+
+clearFrom bytes: mut [UInt8; ~], length: Int -> Unit {
+    (bytes -> len) > length -> while {
+        (bytes -> len) - 1 => last
+        bytes -> take(last) => dropped
+    }
+}
+
+isSame left: [UInt8], leftStart: Int, right: [UInt8], rightStart: Int, length: Int -> Bool {
+    0 => index!
+    index! < length -> while {
+        left[leftStart + index!] == right[rightStart + index!]
+            -> unless { false -> return }
+        index! + 1 => index!
+    }
+    true
+}
+
+tokenAt bytes: [UInt8], start: Int -> [UInt8; 16] {
+    [UInt8(0); 16] => token!
+    0 => index!
+    index! < 16 -> while {
+        bytes[start + index!] => token![index!]
+        index! + 1 => index!
+    }
+    token!
+}
+
+# `id` is the source connection ID of the handshake packets, which has the
+# sequence number 0. Its reset token is a transport parameter.
+public local id: [UInt8; 12], token: [UInt8; 16] -> Local {
+    [UInt64(0); ~] => sequences
+    [UInt8; ~] => bytes!
+    append(bytes!, id, 0, 12)
+    append(bytes!, token, 0, 16)
+    [UInt64; ~] => due
+    [UInt8; ~] => returned
+    Local {
+        sequences: sequences
+        bytes: bytes!
+        nextSequence: 1
+        announcedBelow: 1
+        due: due
+        peerLimit: 0
+        returned: returned
+    }
+}
+
+impl Local {
+    public setPeerLimit: mut self, limit: UInt64 -> Unit {
+        limit => self.peerLimit
+    }
+
+    # How many more IDs the client should get.
+    public missing: self -> Int {
+        self.peerLimit < UInt64(localLimit()) -> if { Int(self.peerLimit) } else { localLimit() } => wanted
+        wanted - (self.sequences -> len)
+    }
+
+    public add: mut self, id: [UInt8; 12], token: [UInt8; 16] -> Unit {
+        self.nextSequence => sequence
+        self.sequences -> push(sequence)
+        append(self.bytes, id, 0, 12)
+        append(self.bytes, token, 0, 16)
+        self.due -> push(sequence)
+        sequence + 1 => self.nextSequence
+    }
+
+    # The sequence number of the ID that lies in `packet` at `start`.
+    public find: self, packet: [UInt8], start: Int, length: Int -> Option<UInt64> {
+        length == localLength() and length <= (packet -> len) - start
+            -> unless { Option<UInt64>.None -> return }
+        0 => index!
+        index! < (self.sequences -> len) -> while {
+            isSame(packet, start, self.bytes, index! * localSize(), length)
+                -> if { Option<UInt64>.Some(self.sequences[index!]) -> return }
+            index! + 1 => index!
+        }
+        Option<UInt64>.None
+    }
+
+    public hasDue: self -> Bool => (self.due -> len) > 0
+
+    # The next ID to announce. It counts as sent.
+    public takeDue: mut self -> Option<Announcement> {
+        (self.due -> len) > 0
+            -> unless { Option<Announcement>.None -> return }
+        self.due -> take(0) => sequence
+        sequence >= self.announcedBelow
+            -> if { sequence + 1 => self.announcedBelow }
+        position(self.sequences, sequence) => index
+        Option<Announcement>.Some(Announcement {
+            sequence: sequence
+            id: self -> at(index)
+            token: tokenAt(self.bytes, index * localSize() + 12)
+        })
+    }
+
+    # A frame with this ID was lost.
+    public onLost: mut self, sequence: UInt64 -> Unit {
+        contains(self.sequences, sequence) and not contains(self.due, sequence)
+            -> if { self.due -> push(sequence) }
+    }
+
+    # Takes a RETIRE_CONNECTION_ID frame that arrived in a packet for the ID with
+    # the sequence number `used`.
+    public retire: mut self, sequence: UInt64, used: UInt64 -> Result<Unit, UInt64> {
+        sequence < self.announcedBelow and sequence != used
+            -> unless {
+                Result<Unit, UInt64>.Err(errors.protocolViolation()) -> return
+            }
+        position(self.sequences, sequence) => index
+        index >= 0 -> if {
+            self.sequences -> take(index) => retired
+            (self.returned -> len) >= returnedLimit() * localLength()
+                -> if { removeEntry(self.returned, 0, localLength()) }
+            append(self.returned, self.bytes, index * localSize(), localLength())
+            removeEntry(self.bytes, index, localSize())
+            removeValue(self.due, sequence)
+        }
+        Result<Unit, UInt64>.Ok
+    }
+
+    # Whether the client has given back the ID that lies in `packet` at `start`.
+    public wasReturned: self, packet: [UInt8], start: Int, length: Int -> Bool {
+        length == localLength() and length <= (packet -> len) - start
+            -> unless { false -> return }
+        0 => at!
+        at! < (self.returned -> len) -> while {
+            isSame(packet, start, self.returned, at!, length)
+                -> if { true -> return }
+            at! + localLength() => at!
+        }
+        false
+    }
+
+    # How many IDs the client can use.
+    public count: self -> Int => self.sequences -> len
+
+    # The ID at `index`.
+    public at: self, index: Int -> [UInt8; 12] {
+        [UInt8(0); 12] => id!
+        0 => offset!
+        offset! < 12 -> while {
+            self.bytes[index * localSize() + offset!] => id![offset!]
+            offset! + 1 => offset!
+        }
+        id!
+    }
+}
+
+# The ID, extended with zeros to 20 bytes, and its token.
+appendRemote output: mut [UInt8; ~], packet: [UInt8], start: Int, length: Int -> Unit {
+    append(output, packet, start, length)
+    length => size!
+    size! < 20 -> while {
+        output -> push(0)
+        size! + 1 => size!
+    }
+}
+
+# The IDs of the client. The first one is the source connection ID of its
+# packets, the `length` bytes of `packet` at `start`, at most 20.
+public remote packet: [UInt8], start: Int, length: Int -> Remote {
+    [UInt64(0); ~] => sequences
+    [Int; ~] => lengths!
+    lengths! -> push(length)
+    [UInt8; ~] => bytes!
+    appendRemote(bytes!, packet, start, length)
+    # The token of this ID is unknown.
+    append(bytes!, [0; 16], 0, 16)
+    [UInt8; ~] => current!
+    append(current!, packet, start, length)
+    [UInt64; ~] => taken
+    [UInt64; ~] => due
+    [UInt64; ~] => unconfirmed
+    ranges.empty(pieceLimit()) => seen!
+    seen! -> insert(0, 1) => added
+    Remote {
+        sequences: sequences
+        lengths: lengths!
+        bytes: bytes!
+        current: current!
+        currentSequence: 0
+        initialReset: false
+        taken: taken
+        retiredBelow: 0
+        seen: seen!
+        due: due
+        unconfirmed: unconfirmed
+    }
+}
+
+storeReset bytes: mut [UInt8; ~], at: Int, token: [UInt8; 16] -> Unit {
+    0 => index!
+    index! < 16 -> while {
+        token[index!] => bytes[at + index!]
+        index! + 1 => index!
+    }
+}
+
+impl Remote {
+    public length: self -> Int => self.current -> len
+
+    # How many IDs of the client can be used.
+    public count: self -> Int => self.sequences -> len
+
+    # Whether the `length` bytes of `packet` at `start` are the ID in use.
+    public isCurrent: self, packet: [UInt8], start: Int, length: Int -> Bool {
+        length == (self.current -> len)
+            and isSame(packet, start, self.current, 0, length)
+    }
+
+    # A server can supply the token of its first ID in transport parameters.
+    public setInitialReset: mut self, token: [UInt8; 16] -> Unit {
+        position(self.sequences, 0) => slot
+        slot >= 0 and not self.initialReset -> unless { return }
+        storeReset(self.bytes, slot * remoteSize() + 20, token)
+        true => self.initialReset
+    }
+
+    # The stateless reset token of the ID in use.
+    public token: self -> Option<[UInt8; 16]> {
+        position(self.sequences, self.currentSequence) => index
+        (self.currentSequence > 0 or self.initialReset) and index >= 0
+            -> unless { Option<[UInt8; 16]>.None -> return }
+        tokenAt(self.bytes, index * remoteSize() + 20) => token
+        Option<[UInt8; 16]>.Some(token)
+    }
+
+    # Notes that an ID has to be retired. False when too many wait.
+    schedule: mut self, sequence: UInt64 -> Bool {
+        contains(self.due, sequence) => isDue
+        contains(self.unconfirmed, sequence) => isUnconfirmed
+        isDue or isUnconfirmed -> if { true -> return }
+        (self.due -> len) + (self.unconfirmed -> len) => waiting
+        waiting < retirementLimit() -> unless { false -> return }
+        self.due -> push(sequence)
+        true
+    }
+
+    # Retires all IDs below `sequence`.
+    retireBelow: mut self, sequence: UInt64 -> Bool {
+        0 => index!
+        index! < (self.sequences -> len) -> while {
+            self.sequences[index!] => held
+            held < sequence -> if {
+                self.sequences -> take(index!) => retired
+                self.lengths -> take(index!) => length
+                removeEntry(self.bytes, index!, remoteSize())
+                removeValue(self.taken, held)
+                self -> schedule(held) -> unless { false -> return }
+            } else { index! + 1 => index! }
+        }
+        true
+    }
+
+    # The sequence number of the ID in use.
+    public sequence: self -> UInt64 => self.currentSequence
+
+    # The index of the ID with the lowest number that no address uses, or -1.
+    findSpare: self -> Int {
+        -1 => lowest!
+        0 => index!
+        index! < (self.sequences -> len) -> while {
+            self.sequences[index!] => sequence
+            contains(self.taken, sequence) => isTaken
+            isTaken or sequence == self.currentSequence
+                -> unless {
+                    lowest! < 0 or sequence < self.sequences[lowest!]
+                        -> if { index! => lowest! }
+                }
+            index! + 1 => index!
+        }
+        lowest!
+    }
+
+    # Uses another ID when the client has withdrawn the one in use. In the frame
+    # that did so came a new one, so an ID of another address is needed only when
+    # the client does not follow the rules.
+    refresh: mut self -> Unit {
+        self.currentSequence < self.retiredBelow -> unless { return }
+        self -> findSpare => spare
+        spare >= 0 -> if { spare } else { 0 } => index
+        self.sequences[index] => sequence
+        removeValue(self.taken, sequence)
+        self -> select(index)
+    }
+
+    select: mut self, index: Int -> Unit {
+        clearFrom(self.current, 0)
+        self.lengths[index] => length
+        append(self.current, self.bytes, index * remoteSize(), length)
+        self.sequences[index] => self.currentSequence
+    }
+
+    # Whether there is an unused ID for another address of the client.
+    public hasSpare: self -> Bool {
+        (self.current -> len) == 0 or (self -> findSpare) >= 0
+    }
+
+    # Takes an unused ID for another address of the client. None when the client has
+    # to send more of them first. A client without IDs needs none.
+    public takeSpare: mut self -> Option<UInt64> {
+        (self.current -> len) > 0
+            -> unless { Option<UInt64>.Some(self.currentSequence) -> return }
+        self -> findSpare => index
+        index >= 0 -> unless { Option<UInt64>.None -> return }
+        self.sequences[index] => sequence
+        self.taken -> push(sequence)
+        Option<UInt64>.Some(sequence)
+    }
+
+    # Uses the ID `sequence` from now on. The one before stays with its address until
+    # `release`. False when the client has withdrawn the ID.
+    public use: mut self, sequence: UInt64 -> Bool {
+        sequence == self.currentSequence -> if { true -> return }
+        position(self.sequences, sequence) => index
+        index >= 0 -> unless { false -> return }
+        removeValue(self.taken, sequence)
+        contains(self.sequences, self.currentSequence)
+            -> if { self.taken -> push(self.currentSequence) }
+        self -> select(index)
+        true
+    }
+
+    # The ID with this number, None when the client has withdrawn it.
+    public copy: self, sequence: UInt64 -> Option<[UInt8; ~]> {
+        position(self.sequences, sequence) => index
+        index >= 0 -> unless { Option<[UInt8; ~]>.None -> return }
+        [UInt8; ~] => id!
+        append(id!, self.bytes, index * remoteSize(), self.lengths[index])
+        Option<[UInt8; ~]>.Some(id!)
+    }
+
+    # Retires the ID of an address that is not needed any more.
+    public release: mut self, sequence: UInt64 -> Unit {
+        sequence == self.currentSequence -> if { return }
+        removeValue(self.taken, sequence)
+        position(self.sequences, sequence) => index
+        index >= 0 -> unless { return }
+        self -> schedule(sequence) -> unless { return }
+        self.sequences -> take(index) => retired
+        self.lengths -> take(index) => length
+        removeEntry(self.bytes, index, remoteSize())
+    }
+
+    # Whether the entry at `index` has this number or this ID.
+    isRelated: self, index: Int, sequence: UInt64, packet: [UInt8], start: Int, length: Int -> Bool {
+        self.sequences[index] == sequence
+            or (self -> hasId(index, packet, start, length))
+    }
+
+    hasId: self, index: Int, packet: [UInt8], start: Int, length: Int -> Bool {
+        self.lengths[index] == length
+            and isSame(packet, start, self.bytes, index * remoteSize(), length)
+    }
+
+    # Takes a NEW_CONNECTION_ID frame, whose ID lies in `packet` at `start` with
+    # the reset token after it.
+    public add: mut self, sequence: UInt64, retirePriorTo: UInt64, packet: [UInt8], start: Int, length: Int -> Result<Unit, UInt64> {
+        # A client without an ID cannot give out others.
+        self.current -> len => used
+        used > 0 -> unless {
+            Result<Unit, UInt64>.Err(errors.protocolViolation()) -> return
+        }
+        false => isKnown!
+        0 => index!
+        index! < (self.sequences -> len) -> while {
+            self -> isRelated(index!, sequence, packet, start, length)
+                -> if {
+                    # Only compare a first token that the peer supplied.
+                    self.sequences[index!] == sequence
+                        and (self -> hasId(index!, packet, start, length))
+                        and ((sequence == 0 and not self.initialReset) or isSame(packet, start + length, self.bytes, index! * remoteSize() + 20, 16))
+                        -> unless {
+                            Result<Unit, UInt64>.Err(errors.protocolViolation()) -> return
+                        }
+                    true => isKnown!
+                }
+            index! + 1 => index!
+        }
+        retirePriorTo > self.retiredBelow -> if {
+            retirePriorTo => self.retiredBelow
+            self.seen -> removeBelow(retirePriorTo)
+            self -> retireBelow(retirePriorTo) -> unless {
+                Result<Unit, UInt64>.Err(errors.connectionIdLimitError()) -> return
+            }
+        }
+        sequence < self.retiredBelow -> if {
+            self -> schedule(sequence) -> unless {
+                Result<Unit, UInt64>.Err(errors.connectionIdLimitError()) -> return
+            }
+        } else {
+            isKnown! or self.seen -> contains(sequence) => hasCome
+            hasCome -> unless {
+                (self.sequences -> len) < remoteLimit() -> unless {
+                    Result<Unit, UInt64>.Err(errors.connectionIdLimitError()) -> return
+                }
+                self.seen -> insert(sequence, sequence + 1) -> when {
+                    Some(_) {}
+                    None { Result<Unit, UInt64>.Err(errors.protocolViolation()) -> return }
+                }
+                self.sequences -> push(sequence)
+                self.lengths -> push(length)
+                appendRemote(self.bytes, packet, start, length)
+                append(self.bytes, packet, start + length, 16)
+            }
+        }
+        # The peer has withdrawn every ID that this side has not given back.
+        (self.sequences -> len) > 0 -> unless {
+            Result<Unit, UInt64>.Err(errors.protocolViolation()) -> return
+        }
+        self -> refresh
+        Result<Unit, UInt64>.Ok
+    }
+
+    public hasDue: self -> Bool => (self.due -> len) > 0
+
+    # The next sequence number for a RETIRE_CONNECTION_ID frame. It counts as sent.
+    public takeDue: mut self -> Option<UInt64> {
+        (self.due -> len) > 0 -> unless { Option<UInt64>.None -> return }
+        self.due -> take(0) => sequence
+        self.unconfirmed -> push(sequence)
+        Option<UInt64>.Some(sequence)
+    }
+
+    public onAcknowledged: mut self, sequence: UInt64 -> Unit {
+        removeValue(self.unconfirmed, sequence)
+        removeValue(self.due, sequence)
+    }
+
+    public onLost: mut self, sequence: UInt64 -> Unit {
+        contains(self.unconfirmed, sequence) -> unless { return }
+        removeValue(self.unconfirmed, sequence)
+        self.due -> push(sequence)
+    }
+}

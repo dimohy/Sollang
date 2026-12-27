@@ -1,0 +1,561 @@
+namespace std.net.quic.paths
+
+import std.net
+
+# The addresses of the client of one connection (RFC 9000 8 and 9): the one in use,
+# the last valid one before it, and those from which the client only probes. An
+# address is valid once the client has shown that it receives packets there. Until
+# then at most three times the bytes that came from an address go to it.
+#
+# The caller has the connection IDs. It gives every address the sequence number of
+# one and asks with `takeReleased` for those that are not needed any more.
+
+# How often an address is asked, each time with another value.
+public challengeLimit: -> Int => 8
+
+# Addresses besides the one in use, and PATH_RESPONSE frames that wait for one of
+# them. More of either are dropped.
+otherLimit: -> Int => 3
+responseLimit: -> Int => 4
+
+fullSize: -> Int => 1_200
+
+# A packet with one frame of 9 bytes needs at most this: the first byte, a
+# connection ID, the packet number and the tag.
+overhead: -> Int => 41
+frameSize: -> Int => 9
+
+struct Path {
+    address: net.Endpoint
+    # The sequence number of the client's connection ID in packets to the address.
+    id: UInt64
+    # The sequence number of the ID that the client uses in packets from there.
+    used: UInt64
+    isValid: Bool
+    # Whether packets with data went to the address.
+    wasInUse: Bool
+    received: UInt64
+    transmitted: UInt64
+    # The values of PATH_CHALLENGE frames to answer.
+    responses: [UInt64; ~]
+    # The values to ask with. The first ones were sent; `wasFull` tells for each of
+    # these whether its datagram had the full size.
+    values: [UInt64; ~]
+    wasFull: [Bool; ~]
+    # Whether the address is being asked, and whether the next value should leave.
+    isAsking: Bool
+    isDue: Bool
+    interval: UInt64
+    patience: UInt64
+    nextAt: UInt64
+    endsAt: UInt64
+}
+
+# Frames that go to one address in a packet of their own.
+public struct Inquiry {
+    public address: net.Endpoint
+    public id: UInt64
+    public isInUse: Bool
+    # The values of PATH_RESPONSE frames.
+    public responses: [UInt64; ~]
+    # The value of a PATH_CHALLENGE frame.
+    public challenge: Option<UInt64>
+    # The datagram may have this size, and has to have it when it is 1,200.
+    public room: Int
+}
+
+public struct Paths {
+    # The last one is in use.
+    paths: [Path; ~]
+    # Whether a value was ever sent.
+    hasAsked: Bool
+    released: [UInt64; ~]
+}
+
+never: -> UInt64 => 18_446_744_073_709_551_615
+
+after start: UInt64, duration: UInt64 -> UInt64 {
+    duration > never() - start -> if { never() } else { start + duration }
+}
+
+smaller left: UInt64, right: UInt64 -> UInt64 {
+    left < right -> if { left } else { right }
+}
+
+isSameV4 left: net.Ipv4Address, right: net.Ipv4Address -> Bool {
+    left.a == right.a and left.b == right.b and left.c == right.c and left.d == right.d
+}
+
+isSameV6 left: net.Ipv6Address, right: net.Ipv6Address -> Bool {
+    left.a == right.a
+        and left.b == right.b
+        and left.c == right.c
+        and left.d == right.d
+        and left.e == right.e
+        and left.f == right.f
+        and left.g == right.g
+        and left.h == right.h
+}
+
+impl net.Endpoint {
+    # Whether two endpoints differ at most in the port. An IPv6 flow label may
+    # change on the way and does not count.
+    public isSameHost: self, other: net.Endpoint -> Bool => self -> when {
+        V4(a) => other -> when {
+            V4(b) { isSameV4(a.address, b.address) }
+            V6(_) { false }
+        }
+        V6(a) => other -> when {
+            V4(_) { false }
+            V6(b) { a.scopeId == b.scopeId and isSameV6(a.address, b.address) }
+        }
+    }
+
+    # Whether two endpoints have the same host and port.
+    public isSame: self, other: net.Endpoint -> Bool {
+        (self -> port) == (other -> port) and (self -> isSameHost(other))
+    }
+}
+
+createPath address: net.Endpoint, id: UInt64, used: UInt64, isValid: Bool -> Path {
+    [UInt64; ~] => responses
+    [UInt64; ~] => values
+    [Bool; ~] => wasFull
+    Path {
+        address: address
+        id: id
+        used: used
+        isValid: isValid
+        wasInUse: false
+        received: 0
+        transmitted: 0
+        responses: responses
+        values: values
+        wasFull: wasFull
+        isAsking: false
+        isDue: false
+        interval: 0
+        patience: 0
+        nextAt: never()
+        endsAt: never()
+    }
+}
+
+# A connection whose first packet came from `address`. `isValid` tells whether the
+# client has proven the address, as with a Retry packet.
+public create address: net.Endpoint, isValid: Bool -> Paths {
+    createPath(address, 0, 0, isValid) => path!
+    true => path!.wasInUse
+    [Path; ~] => paths!
+    paths! -> push(path!)
+    [UInt64; ~] => released
+    Paths { paths: paths!, hasAsked: false, released: released }
+}
+
+impl Path {
+    # The bytes that may go to the address now, at most a full datagram.
+    room: self -> Int {
+        self.isValid -> if { fullSize() -> return }
+        self.received * 3 => most
+        most > self.transmitted -> unless { 0 -> return }
+        Int(smaller(most - self.transmitted, UInt64(fullSize())))
+    }
+
+    # Begins to ask with the values from `start` on.
+    ask: mut self, values: [UInt64], start: Int, interval: UInt64, patience: UInt64, now: UInt64 -> Unit {
+        [UInt64; ~] => own!
+        0 => index!
+        index! < challengeLimit() -> while {
+            own! -> push(values[start + index!])
+            index! + 1 => index!
+        }
+        own! => self.values
+        [Bool; ~] => wasFull
+        wasFull => self.wasFull
+        interval => self.interval
+        patience => self.patience
+        self -> begin(now)
+    }
+
+    begin: mut self, now: UInt64 -> Unit {
+        true => self.isAsking
+        true => self.isDue
+        after(now, self.interval) => self.nextAt
+        after(now, self.patience) => self.endsAt
+    }
+
+    stop: mut self -> Unit {
+        false => self.isAsking
+        false => self.isDue
+        never() => self.nextAt
+        never() => self.endsAt
+    }
+
+    # Takes an answer of the client. An answer to a small datagram proves the
+    # address, but not that full ones arrive there, so the question comes again
+    # (RFC 9000 8.2.1).
+    confirm: mut self, value: UInt64, now: UInt64 -> Unit {
+        self.isAsking -> unless { return }
+        0 => index!
+        index! < (self.wasFull -> len) and self.values[index!] != value
+            -> while { index! + 1 => index! }
+        index! < (self.wasFull -> len) -> unless { return }
+        true => self.isValid
+        self.wasFull[index!] or (self.wasFull -> len) == (self.values -> len)
+            -> if { self -> stop } else { self -> begin(now) }
+    }
+
+    # Asks again when it is time, each time after twice the interval before.
+    tick: mut self, now: UInt64 -> Unit {
+        self.isAsking and self.nextAt <= now -> unless { return }
+        (self.wasFull -> len) < (self.values -> len) -> if {
+            true => self.isDue
+            after(self.interval, self.interval) => self.interval
+            after(now, self.interval) => self.nextAt
+        } else { never() => self.nextAt }
+    }
+
+    hasExpired: self, now: UInt64 -> Bool => self.isAsking and self.endsAt <= now
+
+    # The frames that may leave now.
+    inquiry: mut self, mayRespond: Bool, isInUse: Bool -> Option<Inquiry> {
+        self -> room => room
+        room < overhead() -> if { 0 } else { (room - overhead()) / frameSize() } => frames!
+        [UInt64; ~] => responses!
+        (self.responses -> len) > 0 and mayRespond and frames! > 0
+            -> while {
+                responses! -> push(self.responses -> take(0))
+                frames! - 1 => frames!
+            }
+        Option<UInt64>.None => challenge!
+        self.isDue and frames! > 0 -> if {
+            Option<UInt64>.Some(self.values[self.wasFull -> len]) => challenge!
+            self.wasFull -> push(room >= fullSize())
+            false => self.isDue
+        } else {
+            (responses! -> len) > 0
+                -> unless { Option<Inquiry>.None -> return }
+        }
+        Option<Inquiry>.Some(Inquiry {
+            address: self.address
+            id: self.id
+            isInUse: isInUse
+            responses: responses!
+            challenge: challenge!
+            room: room
+        })
+    }
+}
+
+impl Paths {
+    last: self -> Int => (self.paths -> len) - 1
+
+    # The address in use.
+    public address: self -> net.Endpoint => self.paths[self -> last].address
+
+    # The connection ID for the address in use.
+    public id: self -> UInt64 => self.paths[self -> last].id
+
+    # The ID that the client uses in packets from the address in use.
+    public used: self -> UInt64 => self.paths[self -> last].used
+
+    public isInUse: self, address: net.Endpoint -> Bool {
+        self.paths[self -> last].address -> isSame(address)
+    }
+
+    # Whether the client has proven the address in use.
+    public isValid: self -> Bool => self.paths[self -> last].isValid
+
+    find: self, address: net.Endpoint -> Int {
+        self.paths -> len => index!
+        index! > 0 -> while {
+            index! - 1 => index!
+            self.paths[index!].address -> isSame(address)
+                -> if { index! -> return }
+        }
+        -1
+    }
+
+    public isKnown: self, address: net.Endpoint -> Bool => (self -> find(address)) >= 0
+
+    # Takes out the path at `index`; `putBack` has to follow.
+    takeOut: mut self, index: Int -> Path {
+        self -> last => last
+        index < last -> if { self.paths -> exchange(index, last) }
+        self.paths -> take(last)
+    }
+
+    putBack: mut self, index: Int, path: move Path -> Unit {
+        self.paths -> push(path)
+        self -> last => last
+        index < last -> if { self.paths -> exchange(index, last) }
+    }
+
+    # The client has proven the address in use during the handshake.
+    public validate: mut self -> Unit {
+        self -> isValid -> if { return }
+        self -> last => index
+        self -> takeOut(index) => path!
+        true => path!.isValid
+        self -> putBack(index, path!)
+    }
+
+    # Counts the bytes of a datagram that came for the connection.
+    public onReceived: mut self, address: net.Endpoint, size: Int -> Unit {
+        self -> find(address) => index
+        index >= 0 and size > 0 -> unless { return }
+        self.paths[index].isValid -> if { return }
+        self -> takeOut(index) => path!
+        path!.received + UInt64(size) => path!.received
+        self -> putBack(index, path!)
+    }
+
+    # Counts the bytes of a datagram that goes to `address`.
+    public onSent: mut self, address: net.Endpoint, size: Int -> Unit {
+        self -> find(address) => index
+        index >= 0 and size > 0 -> unless { return }
+        self.paths[index].isValid -> if { return }
+        self -> takeOut(index) => path!
+        path!.transmitted + UInt64(size) => path!.transmitted
+        self -> putBack(index, path!)
+    }
+
+    # The bytes that may go to the address in use now, at most 1,200.
+    public room: self -> Int => self.paths[self -> last] -> room
+
+    # Notes a new address, from which a datagram of `size` bytes came. The client
+    # wrote to the connection ID `used`; `id` is the one for packets to it.
+    public add: mut self, address: net.Endpoint, id: UInt64, used: UInt64, size: Int -> Unit {
+        (self.paths -> len) > otherLimit() -> if { self -> displace }
+        createPath(address, id, used, false) => path!
+        size > 0 -> if { UInt64(size) => path!.received }
+        self.paths -> push(path!)
+        self -> last => last
+        self.paths -> exchange(last - 1, last)
+    }
+
+    # The last valid address that was in use before the one now, or -1.
+    fallback: self -> Int {
+        self -> last => index!
+        index! > 0 -> while {
+            index! - 1 => index!
+            self.paths[index!].isValid and self.paths[index!].wasInUse
+                -> if { index! -> return }
+        }
+        -1
+    }
+
+    # Forgets the oldest address that is not needed, if there is one.
+    public displace: mut self -> Unit {
+        self -> isValid -> if { -1 } else { self -> fallback } => needed
+        needed == 0 -> if { 1 } else { 0 } => index
+        index < (self -> last) -> if { self -> remove(index) }
+    }
+
+    remove: mut self, index: Int -> Unit {
+        self.paths -> take(index) => path
+        self.released -> push(path.id)
+    }
+
+    # The client has used the connection ID `used` at the address in use.
+    public setUsed: mut self, used: UInt64 -> Unit {
+        (self -> used) == used -> if { return }
+        self -> last => index
+        self -> takeOut(index) => path!
+        used => path!.used
+        self -> putBack(index, path!)
+    }
+
+    # The client has withdrawn the connection ID for the address in use, and this
+    # one replaces it.
+    public setId: mut self, id: UInt64 -> Unit {
+        (self -> id) == id -> if { return }
+        self -> last => index
+        self -> takeOut(index) => path!
+        id => path!.id
+        self -> putBack(index, path!)
+    }
+
+    # The client has withdrawn the connection ID for `address`, a known one, and this one
+    # replaces it.
+    public replaceId: mut self, address: net.Endpoint, id: UInt64 -> Unit {
+        self -> find(address) => index
+        index >= 0 -> unless { return }
+        self -> takeOut(index) => path!
+        id => path!.id
+        self -> putBack(index, path!)
+    }
+
+    # Takes the value of a PATH_CHALLENGE frame from `address`, a known one. The
+    # answer goes to the same address (RFC 9000 8.2.2).
+    public onChallenge: mut self, address: net.Endpoint, value: UInt64 -> Unit {
+        self -> find(address) => index
+        index >= 0 -> unless { return }
+        self -> takeOut(index) => path!
+        (path!.responses -> len) < responseLimit()
+            -> if { path!.responses -> push(value) }
+        self -> putBack(index, path!)
+    }
+
+    # Takes the value of a PATH_RESPONSE frame. It proves the address to which the
+    # value went, wherever the answer comes from. False when nothing was ever asked.
+    public onResponse: mut self, value: UInt64, now: UInt64 -> Bool {
+        self.hasAsked -> unless { false -> return }
+        0 => index!
+        index! < (self.paths -> len) -> while {
+            self -> takeOut(index!) => path!
+            path! -> confirm(value, now)
+            self -> putBack(index!, path!)
+            index! + 1 => index!
+        }
+        self -> prune
+        true
+    }
+
+    # Uses the known address `address`, from which the client has sent its newest
+    # packet (RFC 9000 9.3). A new address has to be proven, and the one before is
+    # asked as well, because somebody may only have forwarded the packet
+    # (RFC 9000 9.3.3). `values` are twice `challengeLimit` random ones. The question to the
+    # new address is repeated after `first`, that to the former one after `interval`, and
+    # both are given up after `patience`.
+    public use: mut self, address: net.Endpoint, values: [UInt64], first: UInt64, interval: UInt64, patience: UInt64, now: UInt64 -> Unit {
+        self -> find(address) => index
+        self -> last => last
+        index >= 0 and index < last -> unless { return }
+        self.paths -> take(last) => former!
+        self.paths -> take(index) => next!
+        true => next!.wasInUse
+        next!.isValid -> unless { next! -> ask(values, 0, first, patience, now) }
+        former! -> ask(values, challengeLimit(), interval, patience, now)
+        self -> forgetEarlier(not former!.isValid)
+        self -> retain(former!)
+        self.paths -> push(next!)
+        self -> prune
+    }
+
+    # Forgets the addresses that were in use before the last one, so that their
+    # connection IDs are free for the next ones. The last valid address stays when
+    # `keepsLast` tells that a failed validation has to return to it.
+    forgetEarlier: mut self, keepsLast: Bool -> Unit {
+        keepsLast => isNeeded!
+        self.paths -> len => index!
+        index! > 0 -> while {
+            index! - 1 => index!
+            self.paths[index!].wasInUse -> if {
+                isNeeded! and self.paths[index!].isValid
+                    -> if { false => isNeeded! } else { self -> remove(index!) }
+            }
+        }
+    }
+
+    # Keeps an address that was in use, provided that it is valid.
+    retain: mut self, path: move Path -> Unit {
+        path.isValid -> unless {
+            self.released -> push(path.id)
+            return
+        }
+        self.paths -> push(path)
+    }
+
+    # Forgets addresses that were in use once the one in use is valid and they are
+    # not asked any more.
+    prune: mut self -> Unit {
+        self -> isValid -> unless { return }
+        0 => index!
+        index! < (self -> last) -> while {
+            self.paths[index!].wasInUse and not self.paths[index!].isAsking
+                -> if { self -> remove(index!) } else { index! + 1 => index! }
+        }
+    }
+
+    # The client has given back its connection ID `used`, so it has left the addresses
+    # from which it only probed with it (RFC 9000 5.1.2).
+    public abandon: mut self, used: UInt64 -> Unit {
+        0 => index!
+        index! < (self -> last) -> while {
+            self.paths[index!].used == used and not self.paths[index!].wasInUse
+                -> if { self -> remove(index!) } else { index! + 1 => index! }
+        }
+    }
+
+    # A connection ID that no address uses any more.
+    public takeReleased: mut self -> Option<UInt64> {
+        (self.released -> len) > 0 -> while {
+            self.released -> take(0) => id
+            self -> needs(id) -> unless { Option<UInt64>.Some(id) -> return }
+        }
+        Option<UInt64>.None
+    }
+
+    needs: self, id: UInt64 -> Bool {
+        0 => index!
+        index! < (self.paths -> len) -> while {
+            self.paths[index!].id == id -> if { true -> return }
+            index! + 1 => index!
+        }
+        false
+    }
+
+    # When `onDeadline` has to be called next, the `UInt64` maximum for never.
+    public deadline: self -> UInt64 {
+        never() => earliest!
+        0 => index!
+        index! < (self.paths -> len) -> while {
+            smaller(earliest!, smaller(self.paths[index!].nextAt, self.paths[index!].endsAt)) => earliest!
+            index! + 1 => index!
+        }
+        earliest!
+    }
+
+    # Asks again, or gives up. Returns whether the address in use has changed
+    # because nobody answers at the new one: then the last valid one is in use again
+    # (RFC 9000 9.3.2).
+    public onDeadline: mut self, now: UInt64 -> Bool {
+        (self -> deadline) <= now -> unless { false -> return }
+        self.paths[self -> last] -> hasExpired(now) => hasExpired
+        hasExpired and not (self -> isValid) => hasFailed
+        0 => index!
+        index! < (self.paths -> len) -> while {
+            self -> takeOut(index!) => path!
+            path! -> hasExpired(now) -> if { path! -> stop } else { path! -> tick(now) }
+            self -> putBack(index!, path!)
+            index! + 1 => index!
+        }
+        # The handshake has proven the first address, so there always is a valid one.
+        hasFailed -> if { self -> fallback } else { -1 } => valid
+        valid >= 0 -> if {
+            self -> remove(self -> last)
+            self -> last => last
+            valid < last -> if { self.paths -> exchange(valid, last) }
+        }
+        self -> prune
+        valid >= 0
+    }
+
+    # The next packet with PATH_CHALLENGE and PATH_RESPONSE frames. Answers wait
+    # while `mayRespond` is false.
+    public next: mut self, mayRespond: Bool -> Option<Inquiry> {
+        self.paths -> len => index!
+        index! > 0 -> while {
+            index! - 1 => index!
+            self.paths[index!].isDue or (self.paths[index!].responses -> len) > 0
+                -> if {
+                    index! == (self -> last) => isInUse
+                    self -> takeOut(index!) => path!
+                    path! -> inquiry(mayRespond, isInUse) => inquiry
+                    self -> putBack(index!, path!)
+                    inquiry -> when {
+                        Some(value) {
+                            value.challenge -> when {
+                                Some(_) { true => self.hasAsked }
+                                None {}
+                            }
+                            Option<Inquiry>.Some(value) -> return
+                        }
+                        None {}
+                    }
+                }
+        }
+        Option<Inquiry>.None
+    }
+}

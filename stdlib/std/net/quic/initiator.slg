@@ -1,0 +1,85 @@
+namespace std.net.quic.initiator
+
+import std.net.tls.client as tls
+import std.net.tls.hello as hello
+import std.net.tls.key_share as share
+import std.net.tls.keys as keys
+
+# The client TLS state is independent of packet numbers and retransmissions.
+# An address Retry reuses the original offer. A TLS HelloRetryRequest changes
+# the offer, and is included in the TLS transcript.
+public struct Handshake {
+    verifier: tls.Verifier
+    offered: [tls.Offer; ~]
+    retried: [tls.RetriedOffer; ~]
+    verifying: [tls.ServerFlight; ~]
+}
+
+public enum Step {
+    Retry([UInt8; ~])
+    Keys(keys.TrafficSecrets)
+}
+
+public start verifier: move tls.Verifier, protocols: hello.Protocols, parameters: move [UInt8; ~] -> Result<Handshake, Int> uses Random {
+    verifier.host -> tls.serverNameFor => name
+    tls.start(name, protocols, share.Group.X25519)? => client
+    client -> forQuic(parameters)? => offer
+    [tls.Offer; ~] => offered!
+    offered! -> push(offer)
+    Result<Handshake, Int>.Ok(Handshake {
+        verifier: verifier
+        offered: offered!
+        retried: [tls.RetriedOffer; ~]
+        verifying: [tls.ServerFlight; ~]
+    })
+}
+
+impl Handshake {
+    # Begins again with a new offer to the same server.
+    public restart: move self, protocols: hello.Protocols, parameters: move [UInt8; ~] -> Result<Handshake, Int> uses Random {
+        start(self.verifier, protocols, parameters)
+    }
+
+    public initial: self -> Result<[UInt8; ~], Int> {
+        (self.offered -> len) == 1 -> unless { Result<[UInt8; ~], Int>.Err(10) -> return }
+        self.offered[0] -> message
+    }
+
+    public serverHello: mut self, body: [UInt8] -> Result<Step, Int> uses Random {
+        (self.offered -> len) == 1 -> if {
+            self.offered -> take(0) => offer
+            body -> hello.decodeServerHello? => server
+            server -> isRetry -> if {
+                offer -> retry(body)? => second
+                second -> message? => message
+                self.retried -> push(second)
+                Result<Step, Int>.Ok(Step.Retry(message)) -> return
+            }
+            offer -> acceptServerHello(body)? => value
+            value
+        } else {
+            (self.retried -> len) == 1 -> unless { Result<Step, Int>.Err(10) -> return }
+            self.retried -> take(0) => second
+            second -> acceptServerHello(body)? => value
+            value
+        } => flight
+        flight -> quicHandshake? => traffic
+        self.verifying -> push(flight)
+        Result<Step, Int>.Ok(Step.Keys(traffic))
+    }
+
+    # Process contiguous CRYPTO bytes in their original order. No application
+    # key or ALPN is returned until the server identity and Finished are valid.
+    public receive: mut self, bytes: [UInt8] -> Result<Option<tls.QuicEstablished>, Int> {
+        (self.verifying -> len) == 1
+            -> unless { Result<Option<tls.QuicEstablished>, Int>.Err(10) -> return }
+        self.verifying -> take(0) => flight!
+        flight! -> receiveQuic(bytes, self.verifier)? => done
+        done -> unless {
+            self.verifying -> push(flight!)
+            Result<Option<tls.QuicEstablished>, Int>.Ok(Option<tls.QuicEstablished>.None) -> return
+        }
+        flight! -> completeQuic? => answer
+        Result<Option<tls.QuicEstablished>, Int>.Ok(Option<tls.QuicEstablished>.Some(answer))
+    }
+}

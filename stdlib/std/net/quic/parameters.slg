@@ -1,0 +1,452 @@
+namespace std.net.quic.parameters
+
+import std.algorithm
+import std.net.quic.error as errors
+import std.net.quic.transport_parameters as transport
+import std.net.quic.varint
+import std.net.quic.version_negotiation as versions
+
+# The transport parameters that both sides can send (RFC 9000 18.2), with the
+# extensions for DATAGRAM frames (RFC 9221) and version information (RFC 9368).
+# All times are microseconds. Local and Remote are meant from the side that sent
+# the parameters. A peer can send values up to 2^62 - 1 where nothing else is said.
+public struct Parameters {
+    # The highest UInt64 value when the sender sets no limit.
+    public maxIdleTimeout: UInt64
+    # At least 1,200. More than 65,527 is no limit.
+    public maxUdpPayloadSize: UInt64
+    public maxData: UInt64
+    public streamDataBidirectionalLocal: UInt64
+    public streamDataBidirectionalRemote: UInt64
+    public streamDataUnidirectional: UInt64
+    # At most 2^60.
+    public streamsBidirectional: UInt64
+    public streamsUnidirectional: UInt64
+    # At most 20.
+    public ackDelayExponent: UInt64
+    # Less than 2^14 milliseconds.
+    public maxAckDelay: UInt64
+    public disableActiveMigration: Bool
+    # At least 2.
+    public activeConnectionIdLimit: UInt64
+    # At most 20 bytes.
+    public initialSourceConnectionId: [UInt8; ~]
+    public versionInformation: Option<versions.Information>
+    # 0 when the sender does not take DATAGRAM frames.
+    public maxDatagramFrameSize: UInt64
+}
+
+struct Entry {
+    id: UInt64
+    start: Int
+    end: Int
+}
+
+struct Field {
+    value: UInt64
+    next: Int
+}
+
+struct ById { }
+
+impl algorithm.Comparison for ById {
+    type Item = UInt64
+    public compare: self, left: ref UInt64, right: ref UInt64 -> Int {
+        left < right -> if { -1 -> return }
+        left > right -> if { 1 } else { 0 }
+    }
+}
+
+never: -> UInt64 => 18_446_744_073_709_551_615
+
+# The values of parameters that are absent, with an empty connection ID.
+public defaults: -> Parameters {
+    [UInt8; ~] => source
+    Parameters {
+        maxIdleTimeout: never()
+        maxUdpPayloadSize: 65_527
+        maxData: 0
+        streamDataBidirectionalLocal: 0
+        streamDataBidirectionalRemote: 0
+        streamDataUnidirectional: 0
+        streamsBidirectional: 0
+        streamsUnidirectional: 0
+        ackDelayExponent: 3
+        maxAckDelay: 25_000
+        disableActiveMigration: false
+        activeConnectionIdLimit: 2
+        initialSourceConnectionId: source
+        versionInformation: Option<versions.Information>.None
+        maxDatagramFrameSize: 0
+    }
+}
+
+copyRange source: [UInt8], start: Int, end: Int -> [UInt8; ~] {
+    [UInt8; ~] => copy!
+    start => index!
+    index! < end -> while {
+        copy! -> push(source[index!])
+        index! + 1 => index!
+    }
+    copy!
+}
+
+field bytes: [UInt8], position: Int -> Result<Field, UInt64> {
+    varint.decode(bytes, UIntSize(position)) -> when {
+        Ok(decoded) { Result<Field, UInt64>.Ok(Field { value: decoded.value, next: Int(decoded.nextOffset) }) }
+        Err(_) { Result<Field, UInt64>.Err(errors.transportParameterError()) }
+    }
+}
+
+# The parameter at `position`: its ID and where its value lies.
+entryAt bytes: [UInt8], position: Int -> Result<Entry, UInt64> {
+    field(bytes, position)? => id
+    field(bytes, id.next)? => length
+    length.value <= UInt64((bytes -> len) - length.next)
+        -> unless {
+            Result<Entry, UInt64>.Err(errors.transportParameterError()) -> return
+        }
+    Result<Entry, UInt64>.Ok(Entry { id: id.value, start: length.next, end: length.next + Int(length.value) })
+}
+
+check valid: Bool -> Result<Unit, UInt64> {
+    valid -> if { Result<Unit, UInt64>.Ok } else { Result<Unit, UInt64>.Err(errors.transportParameterError()) }
+}
+
+isInteger id: UInt64 -> Bool {
+    id == 1 or (id >= 3 and id <= 11) or id == 14 or id == 32
+}
+
+# Stores an integer and tells whether its value is allowed (RFC 9000 18.2, 4.6).
+storeInteger result: mut Parameters, id: UInt64, value: UInt64 -> Bool {
+    id -> when {
+        # max_idle_timeout. Milliseconds that do not fit are as good as no limit.
+        == 1 {
+            value == 0 or value > never() / 1_000
+                -> if { never() } else { value * 1_000 } => result.maxIdleTimeout
+            true
+        }
+        # max_udp_payload_size
+        == 3 {
+            value => result.maxUdpPayloadSize
+            value >= 1_200
+        }
+        # initial_max_data and the three initial_max_stream_data
+        == 4 {
+            value => result.maxData
+            true
+        }
+        == 5 {
+            value => result.streamDataBidirectionalLocal
+            true
+        }
+        == 6 {
+            value => result.streamDataBidirectionalRemote
+            true
+        }
+        == 7 {
+            value => result.streamDataUnidirectional
+            true
+        }
+        # initial_max_streams_bidi and initial_max_streams_uni
+        == 8 {
+            value => result.streamsBidirectional
+            value <= transport.maximumStreamCount()
+        }
+        == 9 {
+            value => result.streamsUnidirectional
+            value <= transport.maximumStreamCount()
+        }
+        # ack_delay_exponent
+        == 10 {
+            value => result.ackDelayExponent
+            value <= 20
+        }
+        # max_ack_delay
+        == 11 {
+            value < 16_384 -> unless { false -> return }
+            value * 1_000 => result.maxAckDelay
+            true
+        }
+        # active_connection_id_limit
+        == 14 {
+            value => result.activeConnectionIdLimit
+            value >= 2
+        }
+        # max_datagram_frame_size
+        else {
+            value => result.maxDatagramFrameSize
+            true
+        }
+    }
+}
+
+# Version information that is cut off or names version 0 is invalid, and so is that
+# of a client that lacks the chosen version among the available ones. A server may
+# leave it out there (RFC 9368 4).
+storeVersions result: mut Parameters, value: [UInt8], server: Bool -> Bool {
+    versions.decode(value) -> when {
+        Ok(information) {
+            server -> unless {
+                information -> validateClient -> when {
+                    Ok(_) {}
+                    Err(_) { false -> return }
+                }
+            }
+            Option<versions.Information>.Some(information) => result.versionInformation
+            true
+        }
+        Err(_) { false }
+    }
+}
+
+# Stores a parameter shared by clients and servers.
+store result: mut Parameters, bytes: [UInt8], entry: Entry, server: Bool -> Bool {
+    entry.end - entry.start => length
+    entry.id -> when {
+        # disable_active_migration
+        == 12 {
+            true => result.disableActiveMigration
+            length == 0
+        }
+        # initial_source_connection_id
+        == 15 {
+            length <= 20 -> unless { false -> return }
+            copyRange(bytes, entry.start, entry.end) => source
+            source => result.initialSourceConnectionId
+            true
+        }
+        # version_information
+        == 17 {
+            copyRange(bytes, entry.start, entry.end) => value
+            storeVersions(result, value, server)
+        }
+        # Unknown parameters are ignored (RFC 9000 7.4.2). grease_quic_bit belongs
+        # to them, because std.net.quic.protector refuses packets without the QUIC
+        # bit.
+        else { true }
+    }
+}
+
+# Whether no ID occurs twice. Sorts the IDs, so that a client cannot cause
+# quadratic work with many unknown parameters.
+areDifferent ids: mut [UInt64; ~] -> Bool {
+    algorithm.Ordering { direction: algorithm.Direction.Ascending } => ordering
+    ordering -> sort(ids, ById {})
+    1 => index!
+    index! < (ids -> len) -> while {
+        ids[index!] == ids[index! - 1] -> if { false -> return }
+        index! + 1 => index!
+    }
+    true
+}
+
+# Reads the quic_transport_parameters extension of a ClientHello. The error is
+# TRANSPORT_PARAMETER_ERROR: for a value that is cut off or not allowed, for a
+# parameter that only a server may send or that occurs twice, and when
+# initial_source_connection_id is absent. The memory for it is at most a few times
+# `bytes`.
+#
+# Left to the caller: that the source connection ID is the one of the first
+# Initial packet (RFC 9000 7.3), and that the chosen version is the version of the
+# connection, otherwise VERSION_NEGOTIATION_ERROR (RFC 9368 4).
+public decodeClient bytes: [UInt8] -> Result<Parameters, UInt64> {
+    decodePeer(bytes, false, [], Option<[UInt8; ~]>.None)? => peer
+    Result<Parameters, UInt64>.Ok(peer.values)
+}
+
+public struct ServerParameters {
+    public values: Parameters
+    # The token that belongs to the first connection ID of the server.
+    public resetToken: Option<[UInt8; 16]>
+    # The connection ID of the preferred address with its reset token after it, or
+    # nothing. It has the sequence number 1 (RFC 9000 5.1.1).
+    public preferredId: [UInt8; ~]
+}
+
+# Reads the quic_transport_parameters extension of EncryptedExtensions. The error is
+# TRANSPORT_PARAMETER_ERROR, also when a connection ID differs from that in the
+# packets (RFC 9000 7.3): `original` is the destination of the first Initial packet,
+# `retry` the source of the Retry packet, if there was one.
+#
+# Left to the caller: that the source connection ID is the one of the first Initial
+# packet, and what RFC 9368 says about the versions.
+public decodeServer bytes: [UInt8], original: [UInt8], retry: Option<[UInt8; ~]> -> Result<ServerParameters, UInt64> {
+    decodePeer(bytes, true, original, retry)
+}
+
+matches bytes: [UInt8], entry: Entry, id: [UInt8] -> Bool {
+    entry.end - entry.start == (id -> len) -> unless { false -> return }
+    0 => index!
+    index! < (id -> len) -> while {
+        bytes[entry.start + index!] == id[index!] -> unless { false -> return }
+        index! + 1 => index!
+    }
+    true
+}
+
+resetAt bytes: [UInt8], start: Int -> Option<[UInt8; 16]> {
+    start >= 0 -> unless { Option<[UInt8; 16]>.None -> return }
+    [UInt8(0); 16] => reset!
+    0 => index!
+    index! < 16 -> while {
+        bytes[start + index!] => reset![index!]
+        index! + 1 => index!
+    }
+    Option<[UInt8; 16]>.Some(reset!)
+}
+
+# Whether the entry names the source connection ID of the Retry packet.
+matchesRetry bytes: [UInt8], entry: Entry, retry: Option<[UInt8; ~]> -> Bool {
+    retry -> when {
+        Some(id) { matches(bytes, entry, id) }
+        None { false }
+    }
+}
+
+decodePeer bytes: [UInt8], server: Bool, original: [UInt8], retry: Option<[UInt8; ~]> -> Result<ServerParameters, UInt64> {
+    retry -> when {
+        Some(_) { true }
+        None { false }
+    } => wasRetried
+    defaults() => result!
+    [UInt64; ~] => ids!
+    false => hasSource!
+    false => hasOriginal!
+    false => hasRetry!
+    0 => preferredAt!
+    0 => preferredEnd!
+    -1 => tokenAt!
+    0 => position!
+    position! < (bytes -> len) -> while {
+        entryAt(bytes, position!)? => entry
+        isInteger(entry.id) -> if {
+            field(bytes, entry.start)? => value
+            value.next == entry.end and storeInteger(result!, entry.id, value.value)
+        } else {
+            entry.id -> when {
+                == 0 {
+                    true => hasOriginal!
+                    server and matches(bytes, entry, original)
+                }
+                == 2 {
+                    check(server and entry.end - entry.start == 16)?
+                    entry.start => tokenAt!
+                    true
+                }
+                == 13 {
+                    # preferred_address: an IPv4 and an IPv6 address with ports, the
+                    # length of a connection ID, the ID and its token.
+                    entry.start + 25 => preferredAt!
+                    entry.end => preferredEnd!
+                    entry.end - entry.start => size
+                    server and size >= 42 and size <= 61 and Int(bytes[entry.start + 24]) == size - 41
+                }
+                == 16 {
+                    true => hasRetry!
+                    server and matchesRetry(bytes, entry, retry)
+                }
+                else { store(result!, bytes, entry, server) }
+            }
+        } => allowed
+        check(allowed)?
+        entry.id == 15 -> if { true => hasSource! }
+        ids! -> push(entry.id)
+        entry.end => position!
+    }
+    areDifferent(ids!) => different
+    check(hasSource! and different)?
+    server -> if { check(hasOriginal!)? }
+    wasRetried -> if { check(hasRetry!)? }
+    # A server without a connection ID cannot have another address, but it can have a
+    # reset token (RFC 9000 18.2).
+    check(preferredEnd! == 0 or (result!.initialSourceConnectionId -> len) > 0)?
+    Result<ServerParameters, UInt64>.Ok(ServerParameters {
+        values: result!
+        resetToken: resetAt(bytes, tokenAt!)
+        preferredId: copyRange(bytes, preferredAt!, preferredEnd!)
+    })
+}
+
+appendParameter output: mut [UInt8; ~], id: UInt64, value: [UInt8] -> Unit {
+    id -> transport.encode(value) -> when {
+        Ok(encoded) {
+            0 => index!
+            index! < (encoded -> len) -> while {
+                output -> push(encoded[index!])
+                index! + 1 => index!
+            }
+        }
+        Err(_) {}
+    }
+}
+
+atMost value: UInt64, highest: UInt64 -> UInt64 {
+    value < highest -> if { value } else { highest }
+}
+
+# Writes an integer unless it is the value of an absent parameter. No integer
+# exceeds 2^62 - 1 on the wire.
+appendInteger output: mut [UInt8; ~], id: UInt64, value: UInt64, absent: UInt64 -> Unit {
+    value != absent -> unless { return }
+    atMost(value, 4_611_686_018_427_387_903) -> varint.encode -> when {
+        Ok(encoded) { appendParameter(output, id, encoded) }
+        Err(_) {}
+    }
+}
+
+# Whole milliseconds, rounded up.
+milliseconds duration: UInt64 -> UInt64 {
+    duration % 1_000 == 0 -> if { duration / 1_000 } else { duration / 1_000 + 1 }
+}
+
+impl Parameters {
+    # Writes the parameters of a server for its EncryptedExtensions message, in the
+    # order of their IDs. The three connection IDs are those of RFC 9000 7.3;
+    # `retrySource` is empty when no Retry packet was sent. Limits over the highest
+    # value of the protocol are sent as that value. The other values have to satisfy
+    # RFC 9000 18.2, otherwise the client ends the connection. Version information
+    # that names version 0 is left out.
+    public encodeServer: self, originalDestination: [UInt8], retrySource: [UInt8], statelessResetToken: [UInt8; 16] -> [UInt8; ~] {
+        self -> encodeValues(true, originalDestination, retrySource, statelessResetToken)
+    }
+
+    public encodeClient: self -> [UInt8; ~] {
+        self -> encodeValues(false, [], [], [0; 16])
+    }
+
+    encodeValues: self, server: Bool, originalDestination: [UInt8], retrySource: [UInt8], statelessResetToken: [UInt8; 16] -> [UInt8; ~] {
+        [UInt8; ~] => output!
+        self.maxIdleTimeout == never()
+            -> if { UInt64(0) } else { milliseconds(self.maxIdleTimeout) } => idle
+        server -> if { appendParameter(output!, transport.originalDestinationConnectionId(), originalDestination) }
+        appendInteger(output!, transport.maxIdleTimeout(), idle, 0)
+        server -> if { appendParameter(output!, transport.statelessResetToken(), statelessResetToken) }
+        appendInteger(output!, transport.maxUdpPayloadSize(), self.maxUdpPayloadSize, 65_527)
+        appendInteger(output!, transport.initialMaxData(), self.maxData, 0)
+        appendInteger(output!, transport.initialMaxStreamDataBidiLocal(), self.streamDataBidirectionalLocal, 0)
+        appendInteger(output!, transport.initialMaxStreamDataBidiRemote(), self.streamDataBidirectionalRemote, 0)
+        appendInteger(output!, transport.initialMaxStreamDataUni(), self.streamDataUnidirectional, 0)
+        appendInteger(output!, transport.initialMaxStreamsBidi(), atMost(self.streamsBidirectional, transport.maximumStreamCount()), 0)
+        appendInteger(output!, transport.initialMaxStreamsUni(), atMost(self.streamsUnidirectional, transport.maximumStreamCount()), 0)
+        appendInteger(output!, transport.ackDelayExponent(), self.ackDelayExponent, 3)
+        appendInteger(output!, transport.maxAckDelay(), milliseconds(self.maxAckDelay), 25)
+        self.disableActiveMigration
+            -> if { appendParameter(output!, transport.disableActiveMigration(), []) }
+        appendInteger(output!, transport.activeConnectionIdLimit(), self.activeConnectionIdLimit, 2)
+        appendParameter(output!, transport.initialSourceConnectionId(), self.initialSourceConnectionId)
+        (retrySource -> len) > 0
+            -> if { appendParameter(output!, transport.retrySourceConnectionId(), retrySource) }
+        self.versionInformation -> when {
+            Some(information) {
+                information -> encode -> when {
+                    Ok(encoded) { appendParameter(output!, transport.versionInformation(), encoded) }
+                    Err(_) {}
+                }
+            }
+            None {}
+        }
+        appendInteger(output!, transport.maxDatagramFrameSize(), self.maxDatagramFrameSize, 0)
+        output!
+    }
+}

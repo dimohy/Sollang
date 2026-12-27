@@ -1,0 +1,583 @@
+import std.net.quic.ranges as ranges
+import std.net.quic.recovery as recovery
+import std.net.quic.sent as sent
+
+# Random sends, receipts, acknowledgements and timer events on one connection.
+# model.py draws the same operations, runs them through an independent model and
+# prints the expected output. The checksum covers everything that can be observed
+# after each operation.
+#
+# Styles 0 and 1 talk to a peer that acknowledges what it received, over a path
+# with delay, reordering, loss and outages; the sender keeps to its allowance.
+# Styles 2 and 3 acknowledge arbitrary ranges. Style 3 uses all three spaces and
+# ignores the allowance.
+struct Trace {
+    state: Long
+    style: Int
+    checksum: Long
+    now: UInt64
+    isOutage: Bool
+    sentCount: Int
+    acknowledged: Int
+    lost: Int
+    violations: Int
+    probes: Int
+    sentEnds: [UInt64; ~]
+    discarded: [Bool; ~]
+    # Packets on their way to an honest peer. `never` marks one that arrived.
+    travelling: [UInt64; ~]
+    arrivals: [UInt64; ~]
+    firstTravelling: Int
+    delivered: ranges.Ranges
+    recovery: recovery.Recovery
+}
+
+never: -> UInt64 => 18_446_744_073_709_551_615
+
+choose style: Int, first: Int, second: Int, third: Int, fourth: Int -> Int {
+    style -> when {
+        == 0 { first }
+        == 1 { second }
+        == 2 { third }
+        else { fourth }
+    }
+}
+
+datagram style: Int -> Int => choose(style, 1200, 1452, 1200, 1200)
+
+start style: Int, seed: Int -> Trace {
+    recovery.Settings {
+        maxDatagramSize: UInt64(datagram(style))
+        ackDelayExponent: UInt64(choose(style, 3, 10, 0, 20))
+        maxAckDelay: UInt64(choose(style, 25_000, 60_000, 1_000, 26_000))
+    } => settings
+    recovery.create(settings) => created
+    ranges.empty(4096) => delivered
+    Trace {
+        state: Long(seed)
+        style: style
+        checksum: 1
+        now: 0
+        isOutage: false
+        sentCount: 0
+        acknowledged: 0
+        lost: 0
+        violations: 0
+        probes: 0
+        sentEnds: [0, 0, 0; ~]
+        discarded: [false, false, false; ~]
+        travelling: [UInt64; ~]
+        arrivals: [UInt64; ~]
+        firstTravelling: 0
+        delivered: delivered
+        recovery: created
+    }
+}
+
+storeNumber values: mut [UInt64; ~], index: Int, value: UInt64 -> Unit {
+    value => values[index]
+}
+
+storeFlag values: mut [Bool; ~], index: Int, value: Bool -> Unit {
+    value => values[index]
+}
+
+impl Trace {
+    pick: mut self, count: Int -> Int {
+        self.state * 48_271 % 2_147_483_647 => state
+        state => self.state
+        Int(state / 7 % Long(count))
+    }
+
+    note: mut self, value: UInt64 -> Unit {
+        (self.checksum * 48_271 + Long(value % 2_147_483_647)) % 2_147_483_647 => checksum
+        checksum => self.checksum
+        value < 2_147_483_647 -> if { return }
+        (checksum * 48_271 + Long(value / 2_147_483_647 % 2_147_483_647)) % 2_147_483_647 => higher
+        higher => self.checksum
+    }
+
+    noteFlag: mut self, flag: Bool -> Unit {
+        flag -> if { self -> note(1) } else { self -> note(0) }
+    }
+
+    noteContents: mut self, contents: [sent.Content] -> Unit {
+        self -> note(UInt64(contents -> len))
+        0 => index!
+        index! < (contents -> len) -> while {
+            contents[index!] => content
+            self -> note(UInt64(content.kind))
+            self -> note(content.id)
+            self -> note(content.start)
+            self -> note(content.end)
+            self -> noteFlag(content.fin)
+            index! + 1 => index!
+        }
+    }
+
+    isHonest: self -> Bool => self.style < 2
+
+    pickSpace: mut self -> Int {
+        self.style == 3 -> unless { 2 -> return }
+        self -> pick(3)
+    }
+
+    # Returns false when the allowance is used up.
+    send: mut self, space: Int, isProbe: Bool -> Bool {
+        self -> pick(choose(self.style, 500, 500, 400, 24)) => hole
+        hole == 0 -> if {
+            self.recovery -> takeNumber(space) => unused
+            self -> note(unused)
+        }
+        datagram(self.style) => size!
+        self -> pick(4) => smallSize
+        smallSize == 0 -> if {
+            self -> pick(1161) => extra
+            40 + extra => size!
+        }
+        isProbe => isEliciting!
+        isProbe -> unless {
+            self -> pick(8) => kind
+            kind > 0 => isEliciting!
+        }
+        self.recovery -> allowance(self.now) => allowance
+        self.style != 3 and not isProbe and isEliciting! and allowance < size!
+            -> if { false -> return }
+        self.recovery -> takeNumber(space) => number
+        self -> note(number)
+        self.recovery -> numberLength(space, number) => length
+        self -> note(UInt64(length))
+        [sent.Content; ~] => contents!
+        self -> pick(3) => withAck
+        self.recovery -> canAcknowledge(space) => canAcknowledge
+        withAck == 0 and canAcknowledge -> if {
+            self -> pick(60) => room
+            self -> writeAck(space, 8 + room, contents!)
+        }
+        isProbe -> if {
+            self -> pick(2) => repeated
+            self.recovery -> unacknowledged(space, 1 + repeated, contents!)
+        }
+        self -> pick(4) => count
+        0 => index!
+        index! < count -> while {
+            self -> pick(8) => kind
+            self -> pick(2) => fin
+            contents! -> push(sent.Content {
+                kind: UInt8(1 + kind)
+                id: number
+                start: UInt64(index! * 100)
+                end: UInt64(index! * 100 + size!)
+                fin: fin == 1
+            })
+            index! + 1 => index!
+        }
+        self.recovery -> onSent(space, number, size!, isEliciting!, contents!, self.now)
+        self -> noteContents(contents!)
+        self.discarded[space] -> unless { storeNumber(self.sentEnds, space, number + 1) }
+        self.sentCount + 1 => self.sentCount
+        self -> isHonest -> if { self -> travel(number) }
+        true
+    }
+
+    travel: mut self, number: UInt64 -> Unit {
+        UInt64(0) => delay!
+        self -> pick(choose(self.style, 50, 2000, 1, 1)) => reordering
+        reordering == 0 -> if {
+            self -> pick(12) => extra
+            UInt64(extra) * 1000 => delay!
+        }
+        self -> pick(choose(self.style, 80, 3000, 1, 1)) => loss
+        loss == 0 or self.isOutage -> if { return }
+        self.travelling -> push(number)
+        self.arrivals -> push(self.now + UInt64(choose(self.style, 30_000, 4_000, 0, 0)) + delay!)
+    }
+
+    writeAck: mut self, space: Int, limit: Int, contents: mut [sent.Content; ~] -> Unit {
+        [UInt8(7); ~] => output!
+        self.recovery -> appendAck(space, self.now, output!, limit, contents) => isAppended
+        self -> noteFlag(isAppended)
+        self -> note(UInt64(output! -> len))
+        0 => index!
+        index! < (output! -> len) -> while {
+            self -> note(UInt64(output![index!]))
+            index! + 1 => index!
+        }
+    }
+
+    receive: mut self -> Unit {
+        self -> pickSpace => space
+        self.recovery -> expected(space) => expected
+        self -> pick(20) => choice
+        self -> pickReceived(choice, expected) => number
+        self.recovery -> isNew(space, number) => isNew
+        self -> noteFlag(isNew)
+        self -> pick(4) => kind
+        self.recovery -> onReceived(space, number, kind > 0, self.now)
+    }
+
+    pickReceived: mut self, choice: Int, expected: UInt64 -> UInt64 {
+        choice < 11 -> if { expected -> return }
+        choice < 14 -> if {
+            self -> pick(4) => gap
+            expected + 1 + UInt64(gap) -> return
+        }
+        choice < 19 -> if {
+            self -> pick(90) => distance
+            expected > UInt64(distance) + 1 -> unless { 0 -> return }
+            expected - 1 - UInt64(distance) -> return
+        }
+        self -> pick(6) => kind
+        kind == 0 -> if {
+            self -> pick(3) => beyond
+            4_611_686_018_427_387_904 + UInt64(beyond) -> return
+        }
+        self -> pick(100) => jump
+        expected + 1000 * UInt64(jump)
+    }
+
+    honestRanges: mut self, output: mut [sent.Range; ~] -> Unit {
+        self.firstTravelling => index!
+        index! < (self.travelling -> len) -> while {
+            self.arrivals[index!] <= self.now -> if {
+                self.travelling[index!] => number
+                self.delivered -> insert(number, number + 1) => ignored
+                storeNumber(self.arrivals, index!, never())
+            }
+            index! + 1 => index!
+        }
+        self.firstTravelling => first!
+        first! < (self.arrivals -> len) and self.arrivals[first!] == never()
+            -> while { first! + 1 => first! }
+        first! => self.firstTravelling
+        self -> pick(6) => more
+        (self.delivered -> count) => total
+        0 => taken!
+        taken! < total and taken! < 1 + more -> while {
+            total - 1 - taken! => position
+            self.delivered -> start(position) => start
+            self.delivered -> end(position) => end
+            output -> push(sent.Range { start: start, end: end })
+            taken! + 1 => taken!
+        }
+    }
+
+    arbitraryRanges: mut self, end: UInt64, output: mut [sent.Range; ~] -> Unit {
+        self -> pick(24) => form
+        form == 7 or form == 8 -> if {
+            self -> pick(Int(end)) => start
+            self -> pick(3) => more
+            UInt64(start + 1 + more) => reach
+            reach < end -> if { reach } else { end } => top
+            output -> push(sent.Range { start: UInt64(start), end: top })
+            return
+        }
+        UInt64(0) => top!
+        form == 0 -> if {
+            self -> pick(3) => beyond
+            end + 1 + UInt64(beyond) => top!
+        } else {
+            form < 5 -> if { 60 } else { 4 } => reach
+            self -> pick(reach) => below
+            end > UInt64(below) + 1 -> if { end - UInt64(below) => top! } else { 1 => top! }
+        }
+        self -> pick(5) => more
+        0 => index!
+        index! < 1 + more -> while {
+            self -> pick(3) => kind
+            kind == 0 -> if { 5 } else { 50 } => longest
+            self -> pick(longest) => extra
+            UInt64(extra) + 1 => length
+            top! > length -> if { top! - length } else { UInt64(0) } => start
+            output -> push(sent.Range { start: start, end: top! })
+            self -> pick(3) => gap
+            start > UInt64(gap) + 1 -> unless { break }
+            start - 1 - UInt64(gap) => top!
+            index! + 1 => index!
+        }
+        form == 5 -> if { reverse(output) }
+        form == 6 -> if {
+            output[0] => first
+            output -> push(sent.Range { start: first.start / 2, end: first.end })
+        }
+    }
+
+    acknowledge: mut self -> Unit {
+        self -> pickSpace => space
+        self.sentEnds[space] => end
+        end == 0 -> if { return }
+        [sent.Range; ~] => frame!
+        self -> isHonest -> if { self -> honestRanges(frame!) } else { self -> arbitraryRanges(end, frame!) }
+        (frame! -> len) == 0 -> if { return }
+        self -> pick(3000) => small
+        UInt64(small) => delay!
+        self -> pick(12) => large
+        large == 0 -> if {
+            self -> pick(2_000_000_000) => left
+            self -> pick(2_000_000_000) => right
+            UInt64(left) * UInt64(right) => delay!
+        }
+        [sent.Content; ~] => acknowledged!
+        [sent.Content; ~] => lost!
+        self.recovery -> onAck(space, frame!, delay!, self.now, acknowledged!, lost!) -> when {
+            Ok { 0 }
+            Err(code) { Int(code) }
+        } => code
+        self -> note(UInt64(code))
+        self -> noteContents(acknowledged!)
+        self -> noteContents(lost!)
+        code != 0 -> if { self.violations + 1 => self.violations }
+        self.acknowledged + (acknowledged! -> len) => self.acknowledged
+        self.lost + (lost! -> len) => self.lost
+    }
+
+    advance: mut self -> Unit {
+        self -> pick(40) => kind
+        kind < 6 -> if { return }
+        kind < 34 => isStep!
+        not isStep! and self -> isHonest -> if {
+            self -> pick(30) => exception
+            exception > 0 => isStep!
+        }
+        isStep! -> if {
+            self -> pick(choose(self.style, 2, 2, 6, 6)) => steps
+            self.now + 1000 * UInt64(1 + steps) => self.now
+            return
+        }
+        kind < 37 -> if {
+            self.recovery -> deadline(true) => due
+            due < never() and due > self.now -> if { due => self.now }
+            return
+        }
+        self -> pick(4) => jump
+        jump == 0 -> unless { return }
+        self -> pick(1500) => milliseconds
+        self.now + 1000 * UInt64(milliseconds) => self.now
+        self -> isHonest -> if { return }
+        self -> pick(12) => hour
+        hour == 0 -> if { self.now + 3_600_000_000 => self.now }
+    }
+
+    passTime: mut self -> Unit {
+        self -> advance
+        self -> pick(8) => blocked
+        0 => round!
+        round! < 6 -> while {
+            self.recovery -> deadline(blocked > 0) => due
+            due > self.now -> if { return }
+            blocked > 0 -> if { self -> writeDueAcks }
+            self -> runDeadline
+            round! + 1 => round!
+        }
+    }
+
+    writeDueAcks: mut self -> Unit {
+        0 => space!
+        space! < 3 -> while {
+            self.recovery -> mustAcknowledge(space!, self.now) => isDue
+            isDue -> if {
+                [sent.Content; ~] => contents!
+                self -> writeAck(space!, 1000, contents!)
+            }
+            space! + 1 => space!
+        }
+    }
+
+    runDeadline: mut self -> Unit {
+        [sent.Content; ~] => lost!
+        self.recovery -> onDeadline(self.now, lost!) -> when {
+            None { 3 }
+            Space(space) { space }
+        } => space
+        self -> noteContents(lost!)
+        self.lost + (lost! -> len) => self.lost
+        self -> note(UInt64(space))
+        space == 3 -> if { return }
+        self.probes + 1 => self.probes
+        self -> pick(4) => answer
+        answer > 0 -> if { self -> send(space, true) => ignored }
+    }
+
+    other: mut self -> Unit {
+        self -> pick(8) => choice
+        self -> pickSpace => space
+        choice -> when {
+            == 0 {
+                self -> pick(10) => chance
+                chance == 0 -> if { self.recovery -> confirmHandshake }
+            }
+            == 1 { space < 2 -> if { self -> mayDiscard(space) } }
+            == 2 {
+                self -> pick(24) => exponent
+                self -> pick(60) => milliseconds
+                self.recovery -> setPeerDelays(UInt64(exponent), 1000 * UInt64(milliseconds))
+            }
+            == 3 {
+                [sent.Content; ~] => contents!
+                self -> pick(5) => packets
+                self.recovery -> unacknowledged(space, packets, contents!)
+                self -> noteContents(contents!)
+            }
+            == 4 {
+                [sent.Content; ~] => contents!
+                self -> pick(80) => limit
+                self -> writeAck(space, limit, contents!)
+                self -> noteContents(contents!)
+            }
+            == 5 {
+                self -> pick(100_000) => factor
+                self.recovery -> numberLength(space, 100_000 * UInt64(factor)) => length
+                self -> note(UInt64(length))
+            }
+            == 6 { self -> noteNews(space) }
+            else {
+                false => isOutage!
+                self -> isHonest -> if {
+                    self -> pick(8) => chance
+                    chance == 0 => isOutage!
+                }
+                isOutage! => self.isOutage
+            }
+        }
+    }
+
+    mayDiscard: mut self, space: Int -> Unit {
+        self -> pick(20) => chance
+        chance == 0 -> unless { return }
+        self.recovery -> discard(space)
+        storeFlag(self.discarded, space, true)
+    }
+
+    noteNews: mut self, space: Int -> Unit {
+        self.recovery -> expected(space) => expected
+        UInt64(0) => distance!
+        distance! < 3 -> while {
+            self.recovery -> isNew(space, expected + distance!) => isNew
+            self -> noteFlag(isNew)
+            distance! + 1 => distance!
+        }
+    }
+
+    observe: mut self -> Unit {
+        self.recovery -> allowance(self.now) => allowance
+        self -> note(UInt64(allowance))
+        self.recovery -> deadline(true) => deadline
+        self -> note(deadline)
+        self.recovery -> deadline(false) => lossDeadline
+        self -> note(lossDeadline)
+        self.recovery -> bytesInFlight => inFlight
+        self -> note(inFlight)
+        self.recovery -> congestionWindow => window
+        self -> note(window)
+        self.recovery -> smoothedRtt => rtt
+        self -> note(rtt)
+        self.recovery -> probeCount => probes
+        self -> note(probes)
+        self.recovery -> probeTimeout => timeout
+        self -> note(timeout)
+        0 => space!
+        space! < 3 -> while {
+            self -> observeSpace(space!)
+            space! + 1 => space!
+        }
+    }
+
+    observeSpace: mut self, space: Int -> Unit {
+        self.recovery -> expected(space) => expected
+        self -> note(expected)
+        self.recovery -> mustAcknowledge(space, self.now) => must
+        self -> noteFlag(must)
+        self.recovery -> canAcknowledge(space) => can
+        self -> noteFlag(can)
+        self.recovery -> acknowledgedEnd(space) => acknowledgedEnd
+        self -> note(acknowledgedEnd)
+    }
+
+    sendBurst: mut self -> Unit {
+        self -> pickSpace => space
+        self -> pick(choose(self.style, 60, 60, 6, 6)) => more
+        0 => index!
+        index! < 1 + more -> while {
+            self -> send(space, false) => isSent
+            isSent -> unless { return }
+            index! + 1 => index!
+        }
+    }
+
+    # Runs the trace from the beginning.
+    run: mut self, steps: Int -> Unit {
+        self -> pick(1000) => milliseconds
+        1000 * UInt64(milliseconds) => self.now
+        self.style == 3 -> unless { self.recovery -> confirmHandshake }
+        0 => index!
+        index! < steps -> while {
+            self -> step
+            index! + 1 => index!
+        }
+    }
+
+    step: mut self -> Unit {
+        self -> pick(100) => action
+        self -> isHonest => isHonest
+        isHonest -> if { 28 } else { 40 } => sending
+        isHonest -> if { 32 } else { 50 } => receiving
+        isHonest -> if { 56 } else { 72 } => acknowledging
+        isHonest -> if { 97 } else { 95 } => waiting
+        action < sending -> if { self -> sendBurst } else {
+            action < receiving -> if { self -> receive } else {
+                action < acknowledging -> if { self -> acknowledge } else {
+                    action < waiting -> if { self -> passTime } else { self -> other }
+                }
+            }
+        }
+        self -> observe
+    }
+}
+
+showTrace style: Int, seed: Int -> Unit uses Console {
+    start(style, seed) => trace!
+    style < 2 -> if { 5000 } else { 2500 } => steps
+    trace! -> run(steps)
+    trace!.recovery -> bytesInFlight => inFlight
+    trace!.recovery -> congestionWindow => window
+    trace!.recovery -> smoothedRtt => rtt
+    "style $style seed $seed: sent=$(trace!.sentCount) acknowledged=$(trace!.acknowledged) lost=$(trace!.lost) probes=$(trace!.probes) violations=$(trace!.violations) flight=$inFlight window=$window rtt=$rtt checksum=$(trace!.checksum)"
+        -> println
+}
+
+# Many short traces, because some rules only matter before the first
+# acknowledgements.
+showShortTraces: -> Unit uses Console {
+    Long(1) => checksum!
+    0 => index!
+    index! < 400 -> while {
+        start(2 + index! % 2, 5000 + index!) => trace!
+        trace! -> run(40)
+        (checksum! * 48_271 + trace!.checksum) % 2_147_483_647 => checksum!
+        index! + 1 => index!
+    }
+    "short traces: checksum=$(checksum!)" -> println
+}
+
+reverse values: mut [sent.Range; ~] -> Unit {
+    0 => low!
+    (values -> len) - 1 => high!
+    low! < high! -> while {
+        values -> exchange(low!, high!)
+        low! + 1 => low!
+        high! - 1 => high!
+    }
+}
+
+main {
+    0 => style!
+    style! < 4 -> while {
+        0 => index!
+        index! < 6 -> while {
+            showTrace(style!, 1000 * style! + 11 * index! + 1)
+            index! + 1 => index!
+        }
+        style! + 1 => style!
+    }
+    showShortTraces()
+}

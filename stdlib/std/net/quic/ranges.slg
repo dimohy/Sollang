@@ -1,0 +1,161 @@
+namespace std.net.quic.ranges
+
+# A set of UInt64 values as sorted, disjoint and non-adjacent half-open ranges.
+# The number of ranges never exceeds the limit given at creation, so a peer that
+# leaves gaps cannot make it grow.
+public struct Ranges {
+    starts: [UInt64; ~]
+    ends: [UInt64; ~]
+    limit: Int
+}
+
+public empty limit: Int -> Ranges {
+    [UInt64; ~] => starts
+    [UInt64; ~] => ends
+    Ranges { starts: starts, ends: ends, limit: limit }
+}
+
+store values: mut [UInt64; ~], index: Int, value: UInt64 -> Unit {
+    value => values[index]
+}
+
+# Inserts one value before `index` and keeps the order of the others.
+insertAt values: mut [UInt64; ~], index: Int, value: UInt64 -> Unit {
+    values -> push(value)
+    (values -> len) - 1 => position!
+    position! > index -> while {
+        values[position! - 1] => values[position!]
+        position! - 1 => position!
+    }
+    value => values[index]
+}
+
+# Removes `count` values from `index` on and keeps the order of the others. The
+# values behind them move once, however many are removed.
+removeAt values: mut [UInt64; ~], index: Int, count: Int -> Unit {
+    count > 0 -> unless { return }
+    (values -> len) - count => kept
+    index => position!
+    position! < kept -> while {
+        values[position! + count] => values[position!]
+        position! + 1 => position!
+    }
+    (values -> len) > kept -> while { values -> take((values -> len) - 1) => removed }
+}
+
+impl Ranges {
+    public count: self -> Int => self.starts -> len
+
+    public isEmpty: self -> Bool => (self.starts -> len) == 0
+
+    # The first value of the range at `index`; ranges are in ascending order.
+    public start: self, index: Int -> UInt64 => self.starts[index]
+
+    # The value after the last one of the range at `index`.
+    public end: self, index: Int -> UInt64 => self.ends[index]
+
+    # The index of the first range that ends after `value`.
+    firstEndingAfter: self, value: UInt64 -> Int {
+        0 => low!
+        self.ends -> len => high!
+        low! < high! -> while {
+            (low! + high!) / 2 => middle
+            self.ends[middle] > value -> if { middle => high! } else { middle + 1 => low! }
+        }
+        low!
+    }
+
+    public contains: self, value: UInt64 -> Bool {
+        self -> firstEndingAfter(value) => index
+        index < (self.starts -> len) and self.starts[index] <= value
+    }
+
+    # The end of the range that holds `value`, or `value` itself when it is absent.
+    public contiguousEnd: self, value: UInt64 -> UInt64 {
+        self -> firstEndingAfter(value) => index
+        index < (self.starts -> len) and self.starts[index] <= value
+            -> if { self.ends[index] } else { value }
+    }
+
+    # Adds the values from `start` up to but not including `end` and returns how
+    # many of them were new. Returns None and changes nothing when the set would
+    # need more ranges than its limit.
+    public insert: mut self, start: UInt64, end: UInt64 -> Option<UInt64> {
+        start < end -> unless { Option<UInt64>.Some(0) -> return }
+        self.starts -> len => total
+        # Ranges that only touch the new one are joined with it as well.
+        start == 0 -> if { 0 } else { self -> firstEndingAfter(start - 1) } => first
+        first => last!
+        start => joinedStart!
+        end => joinedEnd!
+        UInt64(0) => covered!
+        last! < total and self.starts[last!] <= end -> while {
+            self.starts[last!] => from
+            self.ends[last!] => to
+            from < joinedStart! -> if { from => joinedStart! }
+            to > joinedEnd! -> if { to => joinedEnd! }
+            from > start -> if { from } else { start } => overlapStart
+            to < end -> if { to } else { end } => overlapEnd
+            overlapStart < overlapEnd -> if { covered! + (overlapEnd - overlapStart) => covered! }
+            last! + 1 => last!
+        }
+        last! == first -> if {
+            total < self.limit -> unless { Option<UInt64>.None -> return }
+            insertAt(self.starts, first, start)
+            insertAt(self.ends, first, end)
+            Option<UInt64>.Some(end - start) -> return
+        }
+        store(self.starts, first, joinedStart!)
+        store(self.ends, first, joinedEnd!)
+        removeAt(self.starts, first + 1, last! - first - 1)
+        removeAt(self.ends, first + 1, last! - first - 1)
+        Option<UInt64>.Some(end - start - covered!)
+    }
+
+    # Removes every value below `floor`.
+    public removeBelow: mut self, floor: UInt64 -> Unit {
+        self -> firstEndingAfter(floor) => below
+        removeAt(self.starts, 0, below)
+        removeAt(self.ends, 0, below)
+        (self.starts -> len) > 0 and self.starts[0] < floor
+            -> if { store(self.starts, 0, floor) }
+    }
+
+    # Removes the lowest range, which makes room at the cost of its values.
+    public removeFirst: mut self -> Unit {
+        (self.starts -> len) > 0 -> if {
+            removeAt(self.starts, 0, 1)
+            removeAt(self.ends, 0, 1)
+        }
+    }
+
+    # Removes the values from `start` up to but not including `end`. A removal
+    # inside one range splits it. Returns false and changes nothing when the
+    # split would need more ranges than the limit.
+    public remove: mut self, start: UInt64, end: UInt64 -> Bool {
+        start < end -> unless { true -> return }
+        self -> firstEndingAfter(start) => first
+        first < (self.starts -> len) and self.starts[first] < end
+            -> unless { true -> return }
+        self.starts[first] < start and self.ends[first] > end
+            -> if {
+                (self.starts -> len) < self.limit -> unless { false -> return }
+                self.ends[first] => tail
+                store(self.ends, first, start)
+                insertAt(self.starts, first + 1, end)
+                insertAt(self.ends, first + 1, tail)
+                true -> return
+            }
+        first => index!
+        self.starts[index!] < start -> if {
+            store(self.ends, index!, start)
+            index! + 1 => index!
+        }
+        (self -> firstEndingAfter(end)) - index! => inside
+        removeAt(self.starts, index!, inside)
+        removeAt(self.ends, index!, inside)
+        index! < (self.starts -> len) and self.starts[index!] < end
+            -> if { store(self.starts, index!, end) }
+        true
+    }
+}

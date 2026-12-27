@@ -1,0 +1,979 @@
+import std.net.quic.recovery as recovery
+import std.net.quic.sent as sent
+
+# Extreme uses that the rules allow, each on a connection of its own: many packets
+# in flight, many ranges, numbers that were never sent or lie close to 2^62, a
+# clock that stands still or jumps, and the examples of the RFCs. limits.py runs
+# the same cases on the independent model and prints the expected output.
+struct Connection {
+    recovery: recovery.Recovery
+    now: UInt64
+    # The number after the last one that was sent.
+    end: UInt64
+    acknowledged: Total
+    lost: Total
+    # What the last ACK frame returned, 0 for success.
+    code: Int
+    # How many probes the last expired deadlines asked for.
+    probes: Int
+}
+
+# How many contents came back, and the sum of the packet numbers in them.
+struct Total {
+    count: Int
+    sum: UInt64
+}
+
+never: -> UInt64 => 18_446_744_073_709_551_615
+# Packet numbers are below 2^62.
+numberLimit: -> UInt64 => 4_611_686_018_427_387_904
+datagram: -> Int => 1_200
+hour: -> UInt64 => 3_600_000_000
+
+connect peerDelay: UInt64 -> Connection {
+    recovery.Settings { maxDatagramSize: 1_200, ackDelayExponent: 3, maxAckDelay: 25_000 } => settings
+    connectWith(settings, 3, peerDelay)
+}
+
+connectWith settings: recovery.Settings, peerExponent: UInt64, peerDelay: UInt64 -> Connection {
+    recovery.create(settings) => created!
+    created! -> setPeerDelays(peerExponent, peerDelay)
+    created! -> confirmHandshake
+    Connection {
+        recovery: created!
+        now: 1_000_000
+        end: 0
+        acknowledged: Total { count: 0, sum: 0 }
+        lost: Total { count: 0, sum: 0 }
+        code: 0
+        probes: 0
+    }
+}
+
+carrying number: UInt64, count: Int -> [sent.Content; ~] {
+    [sent.Content; ~] => contents!
+    0 => index!
+    index! < count -> while {
+        contents! -> push(sent.Content {
+            kind: sent.streamBytes()
+            id: 0
+            start: number
+            end: number + 1
+            fin: false
+        })
+        index! + 1 => index!
+    }
+    contents!
+}
+
+showNumbers title: Text, values: [UInt64] -> Unit uses Console {
+    "$title:" -> print
+    0 => index!
+    index! < (values -> len) -> while {
+        " $(values[index!])" -> print
+        index! + 1 => index!
+    }
+    "" -> println
+}
+
+impl Total {
+    add: mut self, contents: [sent.Content] -> Unit {
+        self.count + (contents -> len) => self.count
+        0 => index!
+        index! < (contents -> len) -> while {
+            contents[index!] => content
+            self.sum + content.start => self.sum
+            index! + 1 => index!
+        }
+    }
+}
+
+impl Connection {
+    # Sends packets whose contents name their number.
+    sendPackets: mut self, count: Int, size: Int, contentCount: Int -> Unit {
+        0 => index!
+        index! < count -> while {
+            self.recovery -> takeNumber(2) => number
+            carrying(number, contentCount) => contents
+            self.recovery -> onSent(2, number, size, true, contents, self.now)
+            number + 1 => self.end
+            index! + 1 => index!
+        }
+    }
+
+    send: mut self, count: Int -> Unit {
+        self -> sendPackets(count, datagram(), 1)
+    }
+
+    # A packet without ack-eliciting frames.
+    sendPlain: mut self, space: Int -> UInt64 {
+        self.recovery -> takeNumber(space) => number
+        [sent.Content; ~] => none
+        self.recovery -> onSent(space, number, 50, false, none, self.now)
+        number
+    }
+
+    # A full datagram in any space.
+    sendIn: mut self, space: Int -> UInt64 {
+        self.recovery -> takeNumber(space) => number
+        carrying(number, 1) => contents
+        self.recovery -> onSent(space, number, datagram(), true, contents, self.now)
+        number
+    }
+
+    # `delay` is the content of the ACK Delay field.
+    acknowledgeIn: mut self, space: Int, start: UInt64, end: UInt64, delay: UInt64 -> Unit {
+        [sent.Range { start: start, end: end }] => ranges
+        [sent.Content; ~] => acknowledged!
+        [sent.Content; ~] => lost!
+        self.recovery -> onAck(space, ranges, delay, self.now, acknowledged!, lost!) -> when {
+            Ok { 0 }
+            Err(code) { Int(code) }
+        } => code
+        code => self.code
+        self.acknowledged -> add(acknowledged!)
+        self.lost -> add(lost!)
+    }
+
+    acknowledge: mut self, ranges: [sent.Range] -> Unit {
+        [sent.Content; ~] => acknowledged!
+        [sent.Content; ~] => lost!
+        self.recovery -> onAck(2, ranges, 0, self.now, acknowledged!, lost!) -> when {
+            Ok { 0 }
+            Err(code) { Int(code) }
+        } => code
+        code => self.code
+        self.acknowledged -> add(acknowledged!)
+        self.lost -> add(lost!)
+    }
+
+    acknowledgeRange: mut self, start: UInt64, end: UInt64 -> Unit {
+        [sent.Range { start: start, end: end }] => ranges
+        self -> acknowledge(ranges)
+    }
+
+    acknowledgeLast: mut self -> Unit {
+        self -> acknowledgeRange(self.end - 1, self.end)
+    }
+
+    # Handles what is due. After four calls only an acknowledgement may be left.
+    expire: mut self -> Unit {
+        0 => self.probes
+        0 => index!
+        index! < 4 -> while {
+            self.recovery -> deadline(true) => deadline
+            deadline > self.now -> if { return }
+            [sent.Content; ~] => lost!
+            self.recovery -> onDeadline(self.now, lost!) -> when {
+                None { 0 }
+                Space(_) { 1 }
+            } => probes
+            self.probes + probes => self.probes
+            self.lost -> add(lost!)
+            index! + 1 => index!
+        }
+    }
+
+    receive: mut self, numbers: [UInt64] -> Unit {
+        0 => index!
+        index! < (numbers -> len) -> while {
+            self.recovery -> onReceived(2, numbers[index!], true, self.now)
+            index! + 1 => index!
+        }
+    }
+
+    # The time in milliseconds after the start.
+    move: mut self, milliseconds: UInt64 -> Unit {
+        1_000_000 + 1_000 * milliseconds => self.now
+    }
+
+    sendAt: mut self, milliseconds: UInt64, count: Int -> Unit {
+        self -> move(milliseconds)
+        self -> send(count)
+    }
+
+    acknowledgeAt: mut self, milliseconds: UInt64, number: UInt64 -> Unit {
+        self -> move(milliseconds)
+        self -> acknowledgeRange(number, number + 1)
+    }
+
+    frame: mut self, limit: Int -> [UInt8; ~] {
+        [UInt8; ~] => output!
+        [sent.Content; ~] => contents!
+        self.recovery -> appendAck(2, self.now, output!, limit, contents!) => isAppended
+        output!
+    }
+
+    showFrame: mut self, title: Text, limit: Int -> Unit uses Console {
+        self -> frame(limit) => bytes
+        "$title:" -> print
+        0 => index!
+        index! < (bytes -> len) -> while {
+            " $(bytes[index!])" -> print
+            index! + 1 => index!
+        }
+        "" -> println
+    }
+
+    showNews: self, title: Text, numbers: [UInt64] -> Unit uses Console {
+        "$title:" -> print
+        0 => index!
+        index! < (numbers -> len) -> while {
+            self.recovery -> isNew(2, numbers[index!]) => isNew
+            isNew -> if { "new" } else { "known" } => state
+            " $(numbers[index!])=$state" -> print
+            index! + 1 => index!
+        }
+        "" -> println
+    }
+
+    showLengths: self, title: Text, numbers: [UInt64] -> Unit uses Console {
+        "$title:" -> print
+        0 => index!
+        index! < (numbers -> len) -> while {
+            self.recovery -> numberLength(2, numbers[index!]) => length
+            " $length" -> print
+            index! + 1 => index!
+        }
+        "" -> println
+    }
+
+    showAllowance: self, title: Text -> Unit uses Console {
+        self.recovery -> allowance(self.now) => allowance
+        "$title: $allowance" -> println
+    }
+
+    show: self, title: Text -> Unit uses Console {
+        self.recovery -> bytesInFlight => inFlight
+        self.recovery -> congestionWindow => window
+        self.recovery -> smoothedRtt => rtt
+        self.recovery -> probeCount => probes
+        self.recovery -> allowance(self.now) => allowance
+        self.recovery -> deadline(true) => deadline
+        "$title: acknowledged=$(self.acknowledged.count)/$(self.acknowledged.sum) " -> print
+        "lost=$(self.lost.count)/$(self.lost.sum) flight=$inFlight window=$window " -> print
+        "rtt=$rtt probes=$probes allowance=$allowance due=" -> print
+        deadline == never() -> if {
+            "never" -> println
+            return
+        }
+        deadline > self.now -> if { deadline - self.now } else { UInt64(0) } => due
+        "$due" -> println
+    }
+}
+
+# 10,000 packets, ten in each millisecond.
+fill: -> Connection {
+    connect(25_000) => connection!
+    0 => index!
+    index! < 1_000 -> while {
+        connection! -> send(10)
+        connection!.now + 1_000 => connection!.now
+        index! + 1 => index!
+    }
+    connection!
+}
+
+# 256 ranges of one packet each, every second one below `end`.
+everySecond end: UInt64 -> [sent.Range; ~] {
+    [sent.Range; ~] => ranges!
+    UInt64(0) => index!
+    index! < 256 -> while {
+        ranges! -> push(sent.Range { start: end - 1 - 2 * index!, end: end - 2 * index! })
+        index! + 1 => index!
+    }
+    ranges!
+}
+
+manyInFlight: -> Unit uses Console {
+    fill() => connection!
+    connection! -> show("10000 packets in flight")
+    UInt64(0) => end!
+    end! < 10_000 -> while {
+        end! + 512 < 10_000 -> if { end! + 512 } else { UInt64(10_000) } => next
+        next => end!
+        everySecond(next) => ranges
+        connection! -> acknowledge(ranges)
+    }
+    connection! -> show("every second one in frames of 256 ranges")
+    connection!.now + 2_000_000 => connection!.now
+    connection! -> expire
+    connection! -> show("the last one after the loss timer")
+
+    fill() => whole!
+    whole! -> acknowledgeRange(0, 10_000)
+    whole! -> show("all of them in one range")
+
+    fill() => last!
+    last! -> acknowledgeLast
+    last! -> show("only the last one")
+    last! -> acknowledgeRange(0, 10_000)
+    last! -> show("all but the last one too late")
+}
+
+# The allowance ends with the memory of a connection, whatever the window says.
+fullMemory title: Text, count: Int, contentCount: Int -> Unit uses Console {
+    connect(25_000) => connection!
+    0 => round!
+    round! < 9 -> while {
+        connection!.recovery -> allowance(connection!.now) => allowance
+        connection! -> send(allowance / datagram())
+        connection!.now + 1_000 => connection!.now
+        connection! -> acknowledgeRange(0, connection!.end)
+        connection!.now + 1_000 => connection!.now
+        round! + 1 => round!
+    }
+    connection! -> sendPackets(count, 40, contentCount)
+    connection!.now + 1_000 => connection!.now
+    connection! -> showAllowance(title)
+    connection! -> sendPackets(1, 40, contentCount)
+    connection! -> showAllowance("one more")
+    connection! -> acknowledgeRange(0, connection!.end)
+    connection!.now + 1_000 => connection!.now
+    connection! -> showAllowance("none")
+}
+
+# What lost packets carried does not count for ever. A packet that only
+# acknowledges is still open, but nothing is in flight and no timer would run.
+lostContents: -> Unit uses Console {
+    connect(25_000) => connection!
+    connection! -> sendPackets(88, 100, 3_000)
+    connection! -> showAllowance("88 packets with 3000 contents")
+    connection! -> send(1)
+    connection! -> sendPlain(2) => plain
+    connection!.now + 1_000 => connection!.now
+    connection! -> acknowledgeRange(plain - 1, plain)
+    connection!.now + 1_000_000 => connection!.now
+    connection! -> expire
+    connection! -> show("all of them lost")
+}
+
+# Probes need memory beyond the allowance, but not without end: first they have
+# nothing to repeat any more, and beyond 1,024 packets no probe is asked for. The
+# timer goes on, and the first answer makes room. Each step shows the number of
+# probes and of the contents that one packet can repeat.
+probeMemory title: Text, count: Int, contentCount: Int -> Unit uses Console {
+    connect(25_000) => connection!
+    connection! -> sendPackets(count, 40, contentCount)
+    "$title:" -> print
+    0 => index!
+    index! < 5 -> while {
+        connection!.recovery -> deadline(true) => deadline
+        deadline => connection!.now
+        connection! -> expire
+        connection!.probes => probes
+        [sent.Content; ~] => oldest!
+        connection!.recovery -> unacknowledged(2, 1, oldest!)
+        " $probes/$(oldest! -> len)" -> print
+        connection! -> sendPackets(probes, 40, oldest! -> len)
+        index! + 1 => index!
+    }
+    "" -> println
+    connection! -> show("before an answer")
+    connection! -> acknowledgeLast
+    connection! -> show("an answer")
+}
+
+# The window grows up to 1 GiB. A round trip takes a millisecond, so each round
+# sends a whole window.
+largestWindow: -> Unit uses Console {
+    recovery.Settings { maxDatagramSize: 65_527, ackDelayExponent: 3, maxAckDelay: 25_000 } => settings
+    connectWith(settings, 3, 25_000) => connection!
+    0 => round!
+    round! < 16 -> while {
+        round! % 5 == 0 -> if { connection! -> showAllowance("round $(round!)") }
+        connection!.recovery -> allowance(connection!.now) => allowance
+        connection! -> sendPackets(allowance / 65_527, 65_527, 1)
+        connection!.now + 1_000 => connection!.now
+        connection! -> acknowledgeRange(0, connection!.end)
+        round! + 1 => round!
+    }
+    connection! -> show("the largest window")
+}
+
+# Settings and transport parameters outside of their limits count as the limits.
+extremeSettings title: Text, value: UInt64 -> Unit uses Console {
+    recovery.Settings {
+        maxDatagramSize: value
+        ackDelayExponent: value
+        maxAckDelay: value
+    } => settings
+    connectWith(settings, value, value) => connection!
+    connection! -> receive([0])
+    connection! -> show(title)
+    connection!.now + 16_381_000 => connection!.now
+    connection! -> showFrame("a frame after 16381 ms", 100)
+    connection! -> send(1)
+    connection! -> show("one packet")
+    connection!.now + 1_000 => connection!.now
+    connection! -> acknowledgeLast
+    connection! -> send(1)
+    connection!.now + 5_000_000 => connection!.now
+    connection! -> acknowledgeIn(2, 1, 2, 1)
+    connection! -> show("an answer after 5 s, held back for one unit of its delay")
+    never() - 1 => connection!.now
+    connection! -> showFrame("a frame at the end of time", 100)
+}
+
+# The later the caller can be, the earlier an ACK frame is due and the more may leave
+# at once. Times below the granularity and above a second count as these.
+lateCaller lateness: UInt64 -> Unit uses Console {
+    connect(25_000) => connection!
+    connection!.recovery -> setLateness(lateness)
+    0..<4 -> each {
+        connection!.end => start
+        connection!.recovery -> allowance(connection!.now) => allowance
+        connection! -> send(allowance / datagram())
+        connection!.now + 50_000 => connection!.now
+        connection!.end => end
+        connection! -> acknowledgeRange(start, end)
+    }
+    connection! -> receive([0])
+    connection! -> show("a caller $lateness us late")
+}
+
+# An impossible ACK Delay counts as the longest one that the peer announced. Eight
+# microseconds for each unit of it would be 2^64 + 1,000.
+longestDelay: -> Unit uses Console {
+    connect(25_000) => connection!
+    connection! -> send(1)
+    connection! -> acknowledgeAt(40, 0)
+    connection! -> send(1)
+    connection! -> move(180)
+    connection! -> acknowledgeIn(2, 1, 2, 2_305_843_009_213_694_077)
+    connection! -> show("an answer with an impossible delay")
+}
+
+# The ACK frames name number 7, although nothing was received.
+onlyAcknowledgements: -> Unit uses Console {
+    connect(25_000) => connection!
+    [sent.Content { kind: sent.ack(), id: 0, start: 7, end: 8, fin: false }] => contents
+    0 => index!
+    index! < 100_000 -> while {
+        connection!.recovery -> takeNumber(2) => number
+        connection!.recovery -> onSent(2, number, 50, false, contents, connection!.now)
+        index! + 1 => index!
+    }
+    connection! -> show("100000 packets that only acknowledge")
+    connection! -> acknowledgeRange(5, 6)
+    "one of the first: $(connection!.code)" -> println
+    connection! -> acknowledgeRange(99_999, 100_000)
+    "the last: $(connection!.code)" -> println
+    connection! -> show("acknowledged")
+    connection! -> showNews("nothing received", [0, 7])
+}
+
+# Packets with an ACK frame that names number 4.
+sendAcks connection: mut Connection, count: Int -> Unit {
+    [sent.Content { kind: sent.ack(), id: 0, start: 4, end: 5, fin: false }] => contents
+    0 => index!
+    index! < count -> while {
+        connection.recovery -> takeNumber(2) => number
+        connection.recovery -> onSent(2, number, 50, false, contents, connection.now)
+        index! + 1 => index!
+    }
+}
+
+# Beyond 1,024 packets that only acknowledge, each one takes the place of the one
+# before it, but never that of an ack-eliciting one. The acknowledgement of a
+# packet that is still known ends the ranges below number 4; that of a replaced
+# one only counts for the largest acknowledged number.
+replacedPackets: -> Unit uses Console {
+    [UInt64(2_045), 2_046, 3_024, 3_025] => numbers
+    0 => position!
+    position! < 4 -> while {
+        connect(25_000) => connection!
+        connection! -> receive([0, 2, 4])
+        sendAcks(connection!, 1_024)
+        connection! -> send(1)
+        sendAcks(connection!, 1)
+        connection! -> acknowledgeRange(1_024, 1_025)
+        position! == 0 -> if { connection! -> show("an answer behind 1024 packets that only acknowledge") }
+        sendAcks(connection!, 2_000)
+        numbers[position!] => arrived
+        connection! -> acknowledgeRange(arrived, arrived + 1)
+        connection!.recovery -> acknowledgedEnd(2) => acknowledgedEnd
+        connection! -> showNews("acknowledged up to $acknowledgedEnd", [3])
+        position! + 1 => position!
+    }
+}
+
+receivedRanges: -> Unit uses Console {
+    connect(25_000) => connection!
+    UInt64(0) => index!
+    index! < 50 -> while {
+        [2 * index!] => numbers
+        connection! -> receive(numbers)
+        connection!.now + 1_000 => connection!.now
+        index! + 1 => index!
+    }
+    connection! -> showNews("50 ranges received", [0, 35, 36, 37, 97, 98, 99])
+    [1_000, 69, 68, 9, 8, 7, 6] => limits
+    "frame lengths:" -> print
+    0 => position!
+    position! < 7 -> while {
+        connection! -> frame(limits[position!]) => bytes
+        " $(bytes -> len)" -> print
+        position! + 1 => position!
+    }
+    "" -> println
+    connection! -> receive([99, 101, 100])
+    connection! -> showFrame("a frame of 20 bytes", 20)
+
+    connect(25_000) => full!
+    UInt64(10) => number!
+    number! < 74 -> while {
+        [number!] => numbers
+        full! -> receive(numbers)
+        number! + 2 => number!
+    }
+    full! -> showNews("32 ranges received", [9, 10, 11, 72, 73])
+    full! -> receive([11])
+    full! -> showNews("31 ranges received", [8, 9, 10, 11, 12])
+}
+
+neverSent: -> Unit uses Console {
+    connect(25_000) => connection!
+    connection! -> send(10)
+    connection!.recovery -> takeNumber(2) => tenth
+    connection!.recovery -> takeNumber(2) => eleventh
+    connection! -> send(2)
+    connection!.now + 50_000 => connection!.now
+    [UInt64; ~] => codes!
+    [
+    sent.Range { start: 14, end: 15 },
+    sent.Range { start: 13, end: never() },
+    sent.Range { start: 9, end: 13 },
+    sent.Range { start: 0, end: 14 },
+    sent.Range { start: 11, end: 12 },
+    ] => wrong
+    0 => index!
+    index! < 5 -> while {
+        connection! -> acknowledgeRange(wrong[index!].start, wrong[index!].end)
+        codes! -> push(UInt64(connection!.code))
+        index! + 1 => index!
+    }
+    connection! -> acknowledge([sent.Range { start: 12, end: 14 }, sent.Range { start: 10, end: 11 }])
+    codes! -> push(UInt64(connection!.code))
+    connection! -> acknowledge([sent.Range { start: never() - 1, end: never() }, sent.Range { start: 0, end: 5 }])
+    codes! -> push(UInt64(connection!.code))
+    showNumbers("numbers that were never sent", codes!)
+    connection! -> show("nothing changed")
+    connection! -> acknowledgeRange(5, 5)
+    connection!.code => empty
+    connection! -> acknowledgeRange(7, 3)
+    connection!.code => reversed
+    [sent.Range; ~] => none
+    connection! -> acknowledge(none)
+    "empty, reversed and no ranges: $empty $reversed $(connection!.code)" -> println
+    connection! -> show("nothing changed")
+    connection! -> acknowledge([sent.Range { start: 12, end: 14 }, sent.Range { start: 0, end: 10 }])
+    "the numbers that were sent: $(connection!.code)" -> println
+    connection! -> show("acknowledged")
+    connection!.recovery -> takeNumber(2) => unused
+    connection! -> acknowledgeRange(unused, unused + 1)
+    "number $unused, which was only taken: $(connection!.code)" -> println
+    carrying(13, 1) => contents
+    connection!.recovery -> onSent(2, 13, datagram(), true, contents, connection!.now)
+    connection! -> show("number 13 once more")
+    connection! -> sendPackets(1, -1, 0)
+    connection! -> show("a packet with a negative size")
+}
+
+# The packet threshold counts packets, and numbers that were never sent are none:
+# the first packet is lost when the third one after it arrives. The second packet
+# waits for the loss timer.
+missingNumbers: -> Unit uses Console {
+    connect(25_000) => connection!
+    connection! -> send(2)
+    connection!.recovery -> takeNumber(2) => second
+    connection!.recovery -> takeNumber(2) => third
+    connection! -> send(2)
+    connection! -> acknowledgeAt(40, third + 1)
+    connection! -> show("numbers $second and $third are missing")
+    connection! -> acknowledgeLast
+    connection! -> show("the third packet after the first one")
+}
+
+# Only the last 32 ranges of skipped numbers are remembered.
+skippedNumbers: -> Unit uses Console {
+    connect(25_000) => connection!
+    0 => index!
+    index! < 40 -> while {
+        connection!.recovery -> takeNumber(2) => skipped
+        connection! -> send(1)
+        index! + 1 => index!
+    }
+    [UInt64(0), 14, 16, 78] => numbers
+    [UInt64; ~] => codes!
+    0 => position!
+    position! < 4 -> while {
+        numbers[position!] => number
+        connection! -> acknowledgeRange(number, number + 1)
+        codes! -> push(UInt64(connection!.code))
+        position! + 1 => position!
+    }
+    showNumbers("40 skipped numbers", codes!)
+}
+
+showExpected connection: ref Connection -> Unit uses Console {
+    connection.recovery -> expected(2) => expected
+    "expected: $expected" -> println
+}
+
+largestNumbers: -> Unit uses Console {
+    numberLimit() => limit
+    connect(25_000) => connection!
+    connection! -> receive([limit, never()])
+    connection! -> showNews("received beyond the largest number", [limit - 1, limit, never()])
+    showExpected(connection!)
+    connection! -> receive([3, limit - 1])
+    connection!.now + 800 => connection!.now
+    connection! -> showNews("received the largest number", [limit - 1, limit - 2])
+    showExpected(connection!)
+    connection! -> showFrame("a frame of 22 bytes", 100)
+    connection! -> send(1)
+    carrying(1, 1) => contents
+    connection!.recovery -> onSent(2, limit - 4, datagram(), true, contents, connection!.now)
+    connection! -> showLengths("lengths", [limit - 3, never()])
+    connection! -> acknowledgeRange(limit - 4, limit - 3)
+    "sent near the largest number: $(connection!.code)" -> println
+    connection!.recovery -> acknowledgedEnd(2) => acknowledgedEnd
+    "acknowledged up to: $acknowledgedEnd" -> println
+    connection! -> showLengths("lengths", [0, limit - 4, limit - 3, never()])
+    0 => index!
+    index! < 3 -> while {
+        connection!.recovery -> takeNumber(2) => number
+        connection!.recovery -> isExhausted(2) => isExhausted
+        "took $number: exhausted=$isExhausted" -> println
+        index! + 1 => index!
+    }
+    connection!.recovery -> onSent(2, limit, datagram(), true, contents, connection!.now)
+    connection! -> show("sent beyond the largest number")
+}
+
+numberLengths: -> Unit uses Console {
+    connect(25_000) => connection!
+    connection!
+        -> showLengths("lengths without an acknowledgement", [0, 126, 127, 32_766, 32_767, 8_388_606, 8_388_607])
+    # The examples of RFC 9000 A.2: 0xabe8b3 was acknowledged, 0xac5c02 and
+    # 0xace8fe are sent.
+    carrying(1, 0) => contents
+    connection!.recovery -> onSent(2, 11_266_227, datagram(), true, contents, connection!.now)
+    connection! -> acknowledgeRange(11_266_227, 11_266_228)
+    connection! -> showLengths("lengths in RFC 9000 A.2", [11_295_746, 11_331_838])
+}
+
+stillClock: -> Unit uses Console {
+    connect(25_000) => connection!
+    0 => index!
+    index! < 40 -> while {
+        connection!.recovery -> allowance(connection!.now) => allowance
+        connection! -> send(allowance / datagram())
+        connection! -> acknowledgeRange(0, connection!.end)
+        connection! -> expire
+        index! == 9 -> if { connection! -> show("the clock stands still") }
+        index! >= 9 and index! % 5 == 0 -> if { connection!.now + 1_000 => connection!.now }
+        index! + 1 => index!
+    }
+    connection! -> show("the clock moved six times")
+}
+
+# A monotonic clock never does this; it must not stop the program either.
+clockGoingBack: -> Unit uses Console {
+    connect(25_000) => connection!
+    connection! -> send(4)
+    connection! -> receive([0])
+    connection!.now - 500_000 => connection!.now
+    connection! -> showFrame("half a second earlier", 100)
+    connection! -> acknowledgeLast
+    connection! -> expire
+    connection! -> show("acknowledged before it was sent")
+    connection! -> send(1)
+    connection!.now + 1_000 => connection!.now
+    connection! -> acknowledgeLast
+    connection! -> show("1 ms later")
+    connection!.now + 499_000 => connection!.now
+    connection! -> expire
+    connection! -> show("where the clock was")
+}
+
+jumpingClock: -> Unit uses Console {
+    connect(25_000) => connection!
+    connection! -> send(10)
+    connection!.now + hour() => connection!.now
+    connection! -> expire
+    "an hour later: $(connection!.probes)" -> println
+    connection! -> show("probe")
+    connection! -> acknowledgeLast
+    connection! -> show("acknowledged after an hour")
+    connection!.now + hour() => connection!.now
+    connection! -> expire
+    "another hour later: $(connection!.probes)" -> println
+    connection! -> show("lost")
+    0 => index!
+    index! < 3 -> while {
+        connection! -> send(1)
+        connection!.now + 40_000 => connection!.now
+        connection! -> acknowledgeLast
+        index! + 1 => index!
+    }
+    connection! -> show("after three short round trips")
+}
+
+# Prints the times between the probe timeouts of one packet that nobody answers.
+showWaits title: Text, connection: mut Connection, count: Int -> Unit uses Console {
+    "$title:" -> print
+    0 => index!
+    index! < count -> while {
+        connection.recovery -> deadline(true) => deadline
+        deadline == never() -> if { break }
+        " $(deadline - connection.now)" -> print
+        deadline => connection.now
+        connection -> expire
+        index! + 1 => index!
+    }
+    "" -> println
+}
+
+probes: -> Unit uses Console {
+    connect(25_000) => late!
+    never() - 39_999_999 => late!.now
+    late! -> send(1)
+    showWaits("probes until the end of time", late!, 40)
+    connect(25_000) => connection!
+    connection! -> send(1)
+    showWaits("probes without an answer", connection!, 34)
+    connection! -> acknowledgeLast
+    connection! -> show("an answer after all")
+}
+
+# The example of RFC 9002 7.6.3, except that the first round-trip time is known
+# before packet #2 leaves, as 7.6.2 demands. Persistent congestion takes more than
+# 6 seconds. Packet `arrived` is acknowledged on its own.
+persistent title: Text, last: UInt64, arrived: UInt64 -> Unit uses Console {
+    connect(1_500_000) => connection!
+    connection! -> sendAt(0, 1)
+    connection! -> acknowledgeAt(200, 0)
+    UInt64(1) => second!
+    second! < 7 -> while {
+        connection! -> sendAt(1_000 * second!, 1)
+        second! + 1 => second!
+    }
+    arrived > 0 -> if { connection! -> acknowledgeAt(6_200, arrived) }
+    connection! -> sendAt(last, 1)
+    connection! -> sendAt(12_000, 1)
+    connection! -> acknowledgeAt(12_200, 8)
+    connection! -> show(title)
+}
+
+withoutSample: -> Unit uses Console {
+    connect(1_500_000) => connection!
+    UInt64(1) => second!
+    second! < 9 -> while {
+        connection! -> sendAt(1_000 * second!, 1)
+        second! + 1 => second!
+    }
+    connection! -> sendAt(12_000, 1)
+    connection! -> acknowledgeAt(12_200, 8)
+    connection! -> show("7 seconds before the first round-trip time")
+}
+
+# Packets that were sent until the loss was seen belong to the recovery period.
+# Those sent a microsecond later let the window grow.
+recoveryPeriod: -> Unit uses Console {
+    connect(25_000) => connection!
+    connection! -> send(10)
+    connection! -> acknowledgeAt(100, 3)
+    connection! -> acknowledgeRange(1, 10)
+    connection! -> send(5)
+    connection!.now + 1 => connection!.now
+    connection! -> send(5)
+    connection! -> move(200)
+    connection! -> acknowledgeRange(10, 15)
+    connection! -> show("sent when the loss was seen")
+    connection! -> acknowledgeRange(15, 20)
+    connection! -> show("sent a microsecond later")
+}
+
+# The first `count` packets count as lost when the last one arrives, and those
+# before it at their deadline. After a late acknowledgement in between, only
+# packets that are lost later can show persistent congestion.
+lateArrival title: Text, count: Int, isLate: Bool -> Unit uses Console {
+    connect(750_000) => connection!
+    connection! -> sendAt(0, 1)
+    connection! -> acknowledgeAt(500, 0)
+    connection! -> sendAt(1_000, count)
+    connection! -> sendAt(8_200, 3)
+    connection! -> acknowledgeAt(8_700, UInt64(count + 3))
+    isLate -> if { connection! -> acknowledgeAt(8_750, 1) }
+    connection! -> move(8_763)
+    connection! -> expire
+    connection! -> show(title)
+}
+
+# Prints the spaces of the next probes. Each probe sends one packet.
+showProbes title: Text, connection: mut Connection, count: Int -> Unit uses Console {
+    "$title:" -> print
+    0 => index!
+    index! < count -> while {
+        connection.recovery -> deadline(true) => deadline
+        deadline => connection.now
+        [sent.Content; ~] => lost!
+        connection.recovery -> onDeadline(deadline, lost!) -> when {
+            None { -1 }
+            Space(space) { space }
+        } => space
+        " $space" -> print
+        space >= 0 -> if { connection -> sendIn(space) => number }
+        index! + 1 => index!
+    }
+    "" -> println
+}
+
+# Two Initial packets with the ServerHello are lost while Handshake packets fill the
+# window. The peer cannot read those without the ServerHello, so the Initial space
+# needs probes as well. The arrival of three of them does not end that, because the
+# rest of the ServerHello may still wait.
+lostHello: -> Unit uses Console {
+    connect(25_000) => connection!
+    connection! -> sendIn(0) => first
+    connection! -> sendIn(0) => second
+    0 => index!
+    index! < 8 -> while {
+        connection! -> sendIn(1) => number
+        index! + 1 => index!
+    }
+    connection!.now + 400_000 => connection!.now
+    connection! -> sendPlain(0) => plain
+    connection!.now + 40_000 => connection!.now
+    connection! -> acknowledgeIn(0, plain, plain + 1, 0)
+    connection! -> show("ServerHello lost, window full")
+    showProbes("spaces of the probes", connection!, 6)
+    connection!.now + 40_000 => connection!.now
+    connection! -> acknowledgeIn(0, plain + 1, plain + 4, 0)
+    connection! -> show("the Initial probes arrived")
+    showProbes("spaces of the probes", connection!, 6)
+    connection!.recovery -> discard(0)
+    showProbes("without the Initial space", connection!, 3)
+}
+
+# Probe timeouts that end together serve the lower space first.
+tiedProbes: -> Unit uses Console {
+    connect(0) => connection!
+    0 => space!
+    space! < 3 -> while {
+        connection! -> sendIn(space!) => number
+        space! + 1 => space!
+    }
+    showProbes("three spaces at the same time", connection!, 6)
+}
+
+# A space ends while two packets behind an acknowledged one wait for the loss
+# timer. Neither the timer nor their bytes stay, and ending it again changes
+# nothing.
+discardedLosses: -> Unit uses Console {
+    connect(25_000) => connection!
+    0 => index!
+    index! < 3 -> while {
+        connection! -> sendIn(0) => number
+        index! + 1 => index!
+    }
+    connection!.now + 1_000 => connection!.now
+    connection! -> acknowledgeIn(0, 2, 3, 0)
+    connection! -> show("two packets wait for the loss timer")
+    connection!.recovery -> discard(0)
+    connection! -> show("their space ended")
+    connection! -> sendIn(1) => number
+    showProbes("spaces of the probes", connection!, 2)
+    connection!.recovery -> discard(0)
+    connection! -> show("it ended again")
+}
+
+# Two packets sent and received in each space, then the first two spaces end.
+discardedSpaces: -> Unit uses Console {
+    connect(25_000) => connection!
+    0 => index!
+    index! < 6 -> while {
+        index! / 2 => space
+        connection!.recovery -> takeNumber(space) => number
+        carrying(number, 1) => contents
+        connection!.recovery -> onSent(space, number, 1_000, true, contents, connection!.now)
+        connection!.recovery -> onReceived(space, number, true, connection!.now)
+        index! + 1 => index!
+    }
+    connection!.now + 5_000_000 => connection!.now
+    connection! -> expire
+    connection! -> show("three spaces")
+    showDiscarded(connection!, 0)
+    showDiscarded(connection!, 1)
+}
+
+# Later calls for a discarded space change nothing.
+showDiscarded connection: mut Connection, space: Int -> Unit uses Console {
+    connection.now => now
+    connection.recovery -> discard(space)
+    connection.recovery -> onReceived(space, 7, true, now)
+    carrying(7, 0) => contents
+    connection.recovery -> onSent(space, 7, 1_000, true, contents, now)
+    connection.recovery -> isNew(space, 7) => isNew
+    connection.recovery -> mustAcknowledge(space, now) => must
+    connection.recovery -> canAcknowledge(space) => can
+    [UInt8; ~] => output!
+    [sent.Content; ~] => carried!
+    connection.recovery -> appendAck(space, now, output!, 100, carried!) => isAppended
+    [sent.Range { start: 0, end: 1 }] => ranges
+    [sent.Content; ~] => lost!
+    connection.recovery -> onAck(space, ranges, 0, now, carried!, lost!) -> when {
+        Ok { 0 }
+        Err(code) { Int(code) }
+    } => code
+    "space $space is gone: $code $isNew $must $can $isAppended $(output! -> len)" -> println
+    connection -> show("the others")
+}
+
+main {
+    manyInFlight()
+    fullMemory("65535 packets in flight", 65_535, 1)
+    fullMemory("2621 packets with 100 contents", 2_621, 100)
+    lostContents()
+    probeMemory("probes after 66558 packets", 66_558, 1)
+    probeMemory("probes after 5241 packets with 100 contents", 5_241, 100)
+    largestWindow()
+    extremeSettings("settings above the limits", never())
+    extremeSettings("settings below the limits", 0)
+    extremeSettings("datagrams of 1500 bytes", 1_500)
+    lateCaller(0)
+    lateCaller(2_001)
+    lateCaller(10_000)
+    lateCaller(24_999)
+    lateCaller(25_000)
+    lateCaller(1_000_000)
+    lateCaller(never())
+    longestDelay()
+    onlyAcknowledgements()
+    replacedPackets()
+    receivedRanges()
+    neverSent()
+    missingNumbers()
+    skippedNumbers()
+    largestNumbers()
+    numberLengths()
+    stillClock()
+    clockGoingBack()
+    jumpingClock()
+    probes()
+    persistent("7 seconds between lost packets", 8_000, 0)
+    persistent("6 seconds", 7_000, 0)
+    persistent("6 seconds and 1 ms", 7_001, 0)
+    persistent("7 seconds with an arrival between them", 8_000, 4)
+    withoutSample()
+    recoveryPeriod()
+    lateArrival("7 seconds, the last one by time", 1, false)
+    lateArrival("the first one was only late", 1, true)
+    lateArrival("one of the first two was only late", 2, true)
+    lostHello()
+    tiedProbes()
+    discardedLosses()
+    discardedSpaces()
+}

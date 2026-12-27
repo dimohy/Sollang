@@ -1,0 +1,613 @@
+import std.crypto.sha256
+import std.net.quic.error as errors
+import std.net.quic.frame_reader
+import std.net.quic.protector
+import std.net.quic.sent
+
+# Frames of std.net.quic.frame_reader against model.py, an independent program
+# that also writes the expected output. Both draw the same random numbers and
+# digest every frame and every refusal, so equal lines mean equal decisions.
+
+highest: -> UInt64 => 4_611_686_018_427_387_903
+streams: -> UInt64 => 1_152_921_504_606_846_976
+
+struct Random {
+    state: Long
+}
+
+impl Random {
+    below: mut self, limit: Int -> Int {
+        (self.state * 48_271) % 2_147_483_647 => next
+        next => self.state
+        Int(next % Long(limit))
+    }
+
+    # Small, spread over all sizes, or close to a limit.
+    value: mut self -> UInt64 {
+        self -> below(8) => choice
+        choice == 4 -> if {
+            UInt64(self -> below(1_073_741_824)) => high
+            UInt64(self -> below(1_073_741_824)) => middle
+            high * 4_294_967_296 + middle * 4 + UInt64(self -> below(4)) -> return
+        }
+        choice == 5 -> if { highest() - UInt64(self -> below(3)) -> return }
+        choice == 6 -> if { streams() - 1 + UInt64(self -> below(3)) -> return }
+        choice -> when {
+            == 0 { 4 }
+            == 2 { 16_384 }
+            == 3 { 1_073_741_824 }
+            else { 64 }
+        } => limit
+        UInt64(self -> below(limit))
+    }
+}
+
+note hasher: mut sha256.Hasher, value: UInt64 -> Unit {
+    [UInt8(0); 8] => bytes!
+    value => rest!
+    8 => index!
+    index! > 0 -> while {
+        index! - 1 => index!
+        UInt8(rest! % 256) => bytes![index!]
+        rest! / 256 => rest!
+    }
+    hasher -> update(bytes!)
+}
+
+place hasher: mut sha256.Hasher, value: Int -> Unit => note(hasher, UInt64(value))
+
+# Digests what payloads contain up to their end or to the first refusal.
+struct Tally {
+    hasher: sha256.Hasher
+    payloads: Int
+    frames: Int
+    malformed: Int
+    violations: Int
+}
+
+tally: -> Tally {
+    Tally { hasher: sha256.create(), payloads: 0, frames: 0, malformed: 0, violations: 0 }
+}
+
+rangesOf payload: [UInt8], frame: frame_reader.Frame -> [sent.Range; ~] {
+    [sent.Range; ~] => ranges!
+    frame.kind == 2 or frame.kind == 3 -> if {
+        frame -> acknowledgedRanges(payload, ranges!) -> when {
+            Ok(_) {}
+            Err(code) { ranges! -> push(sent.Range { start: code, end: 0 }) }
+        }
+    }
+    ranges!
+}
+
+noteFrame hasher: mut sha256.Hasher, payload: [UInt8], frame: frame_reader.Frame -> Unit {
+    note(hasher, frame.kind)
+    note(hasher, frame.id)
+    note(hasher, frame.offset)
+    note(hasher, frame.value)
+    note(hasher, frame.delay)
+    place(hasher, frame.dataStart)
+    place(hasher, frame.dataLength)
+    frame.fin -> if { note(hasher, 1) } else { note(hasher, 0) }
+    place(hasher, frame.next)
+    rangesOf(payload, frame) => ranges
+    0 => index!
+    index! < (ranges -> len) -> while {
+        note(hasher, ranges[index!].start)
+        note(hasher, ranges[index!].end)
+        index! + 1 => index!
+    }
+}
+
+impl Tally {
+    decide: mut self, payload: [UInt8] -> Unit {
+        self.payloads + 1 => self.payloads
+        0 => position!
+        position! < (payload -> len) -> while {
+            payload -> frame_reader.next(position!) -> when {
+                Ok(frame) {
+                    noteFrame(self.hasher, payload, frame)
+                    self.frames + 1 => self.frames
+                    frame.next => position!
+                }
+                Err(code) {
+                    note(self.hasher, code)
+                    code == 10 -> if {
+                        self.violations + 1 => self.violations
+                    } else { self.malformed + 1 => self.malformed }
+                    payload -> len => position!
+                }
+            }
+        }
+    }
+
+    show: move self, name: Text -> Unit uses Console {
+        "$name $(self.payloads) payloads $(self.frames) $(self.malformed) $(self.violations) " -> print
+        self.hasher -> finish => digest
+        printHex(digest)
+        "" -> println
+    }
+}
+
+printHex bytes: [UInt8] -> Unit uses Console {
+    "0123456789abcdef" => digits
+    0 => index!
+    index! < (bytes -> len) -> while {
+        Int(bytes[index!]) => value
+        "$(digits -> slice(UIntSize(value / 16), 1))$(digits -> slice(UIntSize(value % 16), 1))" -> print
+        index! + 1 => index!
+    }
+}
+
+digit byte: UInt8 -> Int {
+    byte >= 'a' -> if { Int(byte - 'a') + 10 } else { Int(byte - '0') }
+}
+
+parseHex text: Text -> [UInt8; ~] {
+    [UInt8; ~] => bytes!
+    UIntSize(0) => index!
+    index! < (text -> len) -> while {
+        digit(text -> byte(index!)) * 16 + digit(text -> byte(index! + 1)) => value
+        bytes! -> push(UInt8(value))
+        index! + 2 => index!
+    }
+    bytes!
+}
+
+append output: mut [UInt8; ~], source: [UInt8] -> Unit {
+    0 => index!
+    index! < (source -> len) -> while {
+        output -> push(source[index!])
+        index! + 1 => index!
+    }
+}
+
+appendRandom output: mut [UInt8; ~], random: mut Random, count: Int -> Unit {
+    count => left!
+    left! > 0 -> while {
+        random -> below(256) => byte
+        output -> push(UInt8(byte))
+        left! - 1 => left!
+    }
+}
+
+# `count` times the same byte.
+appendRun output: mut [UInt8; ~], byte: UInt8, count: Int -> Unit {
+    count => left!
+    left! > 0 -> while {
+        output -> push(byte)
+        left! - 1 => left!
+    }
+}
+
+# The bytes that the shortest encoding of a variable-length integer needs.
+least value: UInt64 -> Int {
+    value -> when {
+        < 64 { 1 }
+        < 16_384 { 2 }
+        < 1_073_741_824 { 4 }
+        else { 8 }
+    }
+}
+
+integer output: mut [UInt8; ~], value: UInt64, size: Int -> Unit {
+    size -> when {
+        == 1 { UInt64(0) }
+        == 2 { UInt64(64) }
+        == 4 { UInt64(128) }
+        else { UInt64(192) }
+    } => prefix!
+    UInt64(1) => unit!
+    1 => count!
+    count! < size -> while {
+        unit! * 256 => unit!
+        count! + 1 => count!
+    }
+    unit! > 0 -> while {
+        output -> push(UInt8(value / unit! % 256 + prefix!))
+        0 => prefix!
+        unit! / 256 => unit!
+    }
+}
+
+# An integer in its shortest encoding or in a longer one.
+spread output: mut [UInt8; ~], random: mut Random, value: UInt64 -> Unit {
+    least(value) => size!
+    size! < 8 and (random -> below(4)) == 0 -> while { size! * 2 => size! }
+    integer(output, value, size!)
+}
+
+spreadValue output: mut [UInt8; ~], random: mut Random -> Unit {
+    random -> value => value
+    spread(output, random, value)
+}
+
+acknowledgement output: mut [UInt8; ~], random: mut Random, kind: Int -> Unit {
+    spreadValue(output, random)
+    spreadValue(output, random)
+    random -> below(6) => count
+    random -> below(16) == 0
+        -> if { random -> value } else { UInt64(count) } => claimed
+    spread(output, random, claimed)
+    2 * count + 1 => left!
+    left! > 0 -> while {
+        random -> below(8) == 0
+            -> if { random -> value } else { UInt64(random -> below(4)) } => length
+        spread(output, random, length)
+        left! - 1 => left!
+    }
+    kind == 3 -> if {
+        spreadValue(output, random)
+        spreadValue(output, random)
+        spreadValue(output, random)
+    }
+}
+
+connectionId output: mut [UInt8; ~], random: mut Random -> Unit {
+    random -> value => sequence
+    random -> value => retire!
+    retire! > sequence and (random -> below(4)) > 0
+        -> if { sequence => retire! }
+    spread(output, random, sequence)
+    spread(output, random, retire!)
+    random -> below(8) == 0
+        -> if { random -> below(256) } else { 1 + (random -> below(20)) } => length
+    output -> push(UInt8(length))
+    length < 22 -> if { length } else { 22 } => present
+    appendRandom(output, random, present + 16)
+}
+
+randomKind random: mut Random -> Int {
+    random -> below(40) => choice
+    choice -> when {
+        < 31 { choice }
+        < 35 { 48 + choice % 2 }
+        == 35 { 2 }
+        == 36 { 3 }
+        == 37 { 24 }
+        == 38 { 31 + (random -> below(17)) }
+        else { 50 + (random -> below(100)) }
+    }
+}
+
+# The integers of the frames that consist of integers only, otherwise 0.
+integerCount kind: Int -> Int {
+    kind -> when {
+        == 4 { 3 }
+        == 5 { 2 }
+        == 16 { 1 }
+        == 17 { 2 }
+        < 16 { 0 }
+        < 21 { 1 }
+        == 21 { 2 }
+        < 24 { 1 }
+        == 25 { 1 }
+        else { 0 }
+    }
+}
+
+hasLength kind: Int -> Bool {
+    kind == 6 or kind == 7 or kind == 10 or kind == 11 or kind == 14 or kind == 15 or kind == 28 or kind == 29 or kind == 49
+}
+
+# Frames whose last field is data, and unknown types.
+dataFrame output: mut [UInt8; ~], random: mut Random, kind: Int -> Unit {
+    kind == 6 or kind == 29 or (kind > 7 and kind < 16)
+        -> if { spreadValue(output, random) }
+    kind == 28 or (kind > 11 and kind < 16)
+        -> if { spreadValue(output, random) }
+    kind == 28 -> if { spreadValue(output, random) }
+    random -> below(12) => length
+    [UInt8; ~] => data!
+    appendRandom(data!, random, length)
+    hasLength(kind) -> if {
+        random -> below(16) == 0
+            -> if { random -> value } else { UInt64(length) } => claimed
+        spread(output, random, claimed)
+    }
+    append(output, data!)
+}
+
+frame output: mut [UInt8; ~], random: mut Random -> Unit {
+    randomKind(random) => kind
+    least(UInt64(kind)) => size!
+    random -> below(32) == 0 -> if {
+        random -> below(3) -> when {
+            == 0 { 2 }
+            == 1 { 4 }
+            else { 8 }
+        } => size!
+    }
+    integer(output, UInt64(kind), size!)
+    integerCount(kind) => integers!
+    integers! > 0 -> if {
+        integers! > 0 -> while {
+            spreadValue(output, random)
+            integers! - 1 => integers!
+        }
+        return
+    }
+    kind -> when {
+        == 0 { random -> below(20) => count
+            appendRun(output, 0, count) }
+        == 1 {}
+        == 2 { acknowledgement(output, random, kind) }
+        == 3 { acknowledgement(output, random, kind) }
+        == 24 { connectionId(output, random) }
+        == 26 { appendRandom(output, random, 8) }
+        == 27 { appendRandom(output, random, 8) }
+        == 30 {}
+        else { dataFrame(output, random, kind) }
+    }
+}
+
+# Payloads of one to four frames.
+valid count: Int -> Unit uses Console {
+    Random { state: 5 } => random!
+    tally() => tally!
+    count => left!
+    left! > 0 -> while {
+        [UInt8; ~] => payload!
+        1 + (random! -> below(4)) => frames!
+        frames! > 0 -> while {
+            frame(payload!, random!)
+            frames! - 1 => frames!
+        }
+        tally! -> decide(payload!)
+        left! - 1 => left!
+    }
+    tally! -> show("frames")
+}
+
+xorByte byte: UInt8, change: Int -> UInt8 {
+    Int(byte) => left!
+    change => right!
+    0 => result!
+    1 => bit!
+    bit! < 256 -> while {
+        left! % 2 != right! % 2 -> if { result! + bit! => result! }
+        left! / 2 => left!
+        right! / 2 => right!
+        bit! * 2 => bit!
+    }
+    UInt8(result!)
+}
+
+# Every beginning of a payload of one frame, and two changes of every byte.
+damaged count: Int -> Unit uses Console {
+    Random { state: 6 } => random!
+    tally() => tally!
+    count => left!
+    left! > 0 -> while {
+        [UInt8; ~] => payload!
+        frame(payload!, random!)
+        [UInt8; ~] => beginning!
+        0 => position!
+        position! < (payload! -> len) -> while {
+            tally! -> decide(beginning!)
+            beginning! -> push(payload![position!])
+            position! + 1 => position!
+        }
+        0 => change!
+        change! < 2 * (payload! -> len) -> while {
+            change! / 2 => index
+            payload![index] => original
+            xorByte(original, 1 + (random! -> below(255))) => payload![index]
+            tally! -> decide(payload!)
+            original => payload![index]
+            change! + 1 => change!
+        }
+        left! - 1 => left!
+    }
+    tally! -> show("damaged")
+}
+
+# Random bytes, most of them small so that they often mean something.
+noise count: Int -> Unit uses Console {
+    Random { state: 7 } => random!
+    tally() => tally!
+    [4, 64, 50, 256] => limits
+    count => left!
+    left! > 0 -> while {
+        random! -> below(40) => length
+        [UInt8; ~] => payload!
+        (payload! -> len) < length -> while {
+            random! -> below(4) => choice
+            random! -> below(limits[choice]) => byte
+            payload! -> push(UInt8(byte))
+        }
+        tally! -> decide(payload!)
+        left! - 1 => left!
+    }
+    tally! -> show("noise")
+}
+
+# An ACK frame of 65,000 bytes with the smallest ranges that says it has `count`.
+manyRanges count: UInt64 -> [UInt8; ~] {
+    [UInt8; ~] => payload!
+    integer(payload!, 2, 1)
+    integer(payload!, highest(), 8)
+    integer(payload!, 0, 2)
+    integer(payload!, count, least(count))
+    appendRun(payload!, 0, 65_000 - (payload! -> len))
+    payload!
+}
+
+single payload: [UInt8], name: Text -> Unit uses Console {
+    tally() => tally!
+    tally! -> decide(payload)
+    tally! -> show(name)
+}
+
+# The payloads that ask for most work within 65,000 bytes.
+large: -> Unit uses Console {
+    [UInt8; ~] => padding!
+    appendRun(padding!, 0, 65_000)
+    single(padding!, "padding")
+    [UInt8; ~] => pings!
+    appendRun(pings!, 1, 65_000)
+    single(pings!, "pings")
+    single(manyRanges(32_492), "ranges")
+    single(manyRanges(highest()), "endless")
+}
+
+edge text: Text -> Unit uses Console {
+    parseHex(text) => payload
+    "$text " -> print
+    payload -> frame_reader.next(0) -> when {
+        Ok(frame) {
+            frame.fin -> if { 1 } else { 0 } => fin
+            "$(frame.kind) $(frame.id) $(frame.offset) $(frame.value) $(frame.delay) " -> print
+            "$(frame.dataStart) $(frame.dataLength) $fin $(frame.next)" -> print
+            rangesOf(payload, frame) => ranges
+            0 => index!
+            index! < (ranges -> len) -> while {
+                " $(ranges[index!].start)-$(ranges[index!].end)" -> print
+                index! + 1 => index!
+            }
+            "" -> println
+        }
+        Err(code) { "error $code" -> println }
+    }
+}
+
+# Both sides of every limit.
+edges: -> Unit uses Console {
+    # Types: the shortest encoding only, and no unknown ones.
+    edge("01")
+    edge("4001")
+    edge("80000001")
+    edge("c000000000000001")
+    edge("1f")
+    edge("2f")
+    edge("32")
+    edge("4040")
+    edge("c000000000000040")
+    edge("40")
+    edge("ffffffffffffffff")
+    edge("1e")
+    edge("000000")
+    edge("00000001")
+    # ACK: ranges end at packet 0, and the count is that of the ranges.
+    edge("0205000005")
+    edge("0205000006")
+    edge("02050001000300")
+    edge("02050001000400")
+    edge("02050001000301")
+    edge("02050001050000")
+    edge("02050002000000")
+    edge("020500010000")
+    edge("02050000")
+    edge("02ffffffffffffffff0000ffffffffffffffff")
+    edge("02ffffffffffffffffffffffffffffffff0000")
+    edge("02ffffffffffffffff000100ffffffffffffffff00")
+    edge("02ffffffffffffffff00010000ffffffffffffffff")
+    edge("020500ffffffffffffffff000000")
+    edge("0305000000010203")
+    edge("03050000000102")
+    # Data ends below 2^62 and inside the payload.
+    edge("06ffffffffffffffff00")
+    edge("06ffffffffffffffff01aa")
+    edge("06fffffffffffffffe01aa")
+    edge("060002aa")
+    edge("0600ffffffffffffffff")
+    edge("0804")
+    edge("0904aabb")
+    edge("0a0401aabb")
+    edge("0a0402aa")
+    edge("0b0400")
+    edge("0c04ffffffffffffffff")
+    edge("0c04ffffffffffffffffaa")
+    edge("0f04ffffffffffffffff00")
+    edge("0e04ffffffffffffffff01aa")
+    edge("0f04fffffffffffffffe01aa")
+    edge("30")
+    edge("30aabb")
+    edge("3101aabb")
+    edge("3103aabb")
+    # At least one byte of token, at most 2^60 streams.
+    edge("0700")
+    edge("0701aa")
+    edge("10ffffffffffffffff")
+    edge("12d000000000000000")
+    edge("12d000000000000001")
+    edge("13d000000000000000")
+    edge("13d000000000000001")
+    edge("16d000000000000000")
+    edge("16d000000000000001")
+    edge("17d000000000000000")
+    edge("17d000000000000001")
+    edge("14ffffffffffffffff")
+    edge("1104ffffffffffffffff")
+    edge("1504ffffffffffffffff")
+    edge("04010203")
+    edge("050102")
+    # Connection IDs of 1 to 20 bytes, and nothing newer than itself retired.
+    edge("18050501aa000102030405060708090a0b0c0d0e0f")
+    edge("18050601aa000102030405060708090a0b0c0d0e0f")
+    edge("18050000000102030405060708090a0b0c0d0e0f")
+    edge("180500140000000000000000000000000000000000000000000102030405060708090a0b0c0d0e0f")
+    edge("18050015000000000000000000000000000000000000000000000102030405060708090a0b0c0d0e0f")
+    edge("18050001aa0102030405060708090a0b0c0d0e0f")
+    edge("180500")
+    edge("19ffffffffffffffff")
+    edge("1a0001020304050607")
+    edge("1a00010203040506")
+    edge("1b0001020304050607")
+    edge("1c0718026e6f")
+    edge("1c0718036e6f")
+    edge("1d07026e6f")
+    edge("1d07")
+}
+
+permission name: Text, kind: protector.Kind -> Unit uses Console {
+    "$name " -> print
+    UInt64(0) => type!
+    type! < 64 -> while {
+        type! -> frame_reader.allowedIn(kind)
+            -> if { "1" -> print } else { "0" -> print }
+        type! + 1 => type!
+    }
+    "" -> println
+}
+
+# For the types 0 to 63: the packet kinds that may carry them, and which are
+# ack-eliciting.
+permissions: -> Unit uses Console {
+    permission("I", protector.Kind.Initial)
+    permission("0", protector.Kind.ZeroRtt)
+    permission("H", protector.Kind.Handshake)
+    permission(".", protector.Kind.Retry)
+    permission(".", protector.Kind.VersionNegotiation)
+    permission("1", protector.Kind.OneRtt)
+    permission(".", protector.Kind.Unsupported)
+    "E " -> print
+    UInt64(0) => type!
+    type! < 64 -> while {
+        type! -> frame_reader.isAckEliciting
+            -> if { "1" -> print } else { "0" -> print }
+        type! + 1 => type!
+    }
+    "" -> println
+}
+
+# The error codes in the order of RFC 9000 20.1.
+codes: -> Unit uses Console {
+    "codes $(errors.noError()) $(errors.internalError()) $(errors.connectionRefused())" -> print
+    " $(errors.flowControlError()) $(errors.streamLimitError()) $(errors.streamStateError())" -> print
+    " $(errors.finalSizeError()) $(errors.frameEncodingError()) $(errors.transportParameterError())" -> print
+    " $(errors.connectionIdLimitError()) $(errors.protocolViolation()) $(errors.invalidToken())" -> print
+    " $(errors.applicationError()) $(errors.cryptoBufferExceeded()) $(errors.keyUpdateError())" -> print
+    " $(errors.aeadLimitReached()) $(errors.noViablePath()) $(errors.versionNegotiationError())" -> print
+    " $(errors.cryptoError(0)) $(errors.cryptoError(255))" -> println
+}
+
+main {
+    codes()
+    edges()
+    permissions()
+    valid(60_000)
+    damaged(3_000)
+    noise(60_000)
+    large()
+}

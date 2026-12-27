@@ -1,0 +1,44 @@
+namespace std.net.quic.sent
+
+# What a sent packet carried. Loss recovery keeps these values for every packet
+# that is still unacknowledged and returns them when the packet is acknowledged
+# or lost. They hold no payload, so a lost range is read again from its owner.
+public struct Content {
+    # One of the kinds below. It decides what the other fields mean.
+    public kind: UInt8
+    # The stream ID, a connection ID sequence or a frame-specific value.
+    public id: UInt64
+    # The first offset, or the value the frame carried.
+    public start: UInt64
+    # The offset after the last byte.
+    public end: UInt64
+    # Whether a STREAM frame carried the end of the stream.
+    public fin: Bool
+}
+
+# Acknowledged packet numbers from `start` up to but not including `end`.
+public struct Range {
+    public start: UInt64
+    public end: UInt64
+}
+
+# STREAM bytes from `start` to `end`.
+public streamBytes: -> UInt8 => 1
+# RESET_STREAM and STOP_SENDING for the stream `id`.
+public resetStream: -> UInt8 => 2
+public stopSending: -> UInt8 => 3
+# Credit frames. `start` is the advertised maximum.
+public maxData: -> UInt8 => 4
+public maxStreamData: -> UInt8 => 5
+public maxStreamsBidirectional: -> UInt8 => 6
+public maxStreamsUnidirectional: -> UInt8 => 7
+# DATA_BLOCKED, STREAM_DATA_BLOCKED and STREAMS_BLOCKED are never repeated.
+public blocked: -> UInt8 => 8
+# CRYPTO bytes from `start` to `end`.
+public cryptoBytes: -> UInt8 => 16
+public handshakeDone: -> UInt8 => 17
+# NEW_CONNECTION_ID and RETIRE_CONNECTION_ID for the sequence `id`.
+public newConnectionId: -> UInt8 => 18
+public retireConnectionId: -> UInt8 => 19
+# An ACK frame whose largest acknowledged packet is `start`.
+public ack: -> UInt8 => 20

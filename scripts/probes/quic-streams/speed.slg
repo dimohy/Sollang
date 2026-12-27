@@ -1,0 +1,216 @@
+import std.net.quic.sent as sent
+import std.net.quic.streams as streams
+import std.time
+
+# Measures how fast bytes pass through write, appendFrames, onStream and read with
+# packets of 1,200 bytes and an acknowledgement after 64 packets. The numbers
+# differ from run to run, so there is no expected output.
+window: -> UInt64 => 1_048_576
+
+struct Packet {
+    bytes: [UInt8; ~]
+    contents: [sent.Content; ~]
+}
+
+create isServer: Bool, count: UInt64 -> Result<streams.Streams, UInt64> {
+    streams.create(isServer, streams.Limits {
+        connectionWindow: 4 * window()
+        streamWindow: window()
+        bidirectionalStreams: count
+        unidirectionalStreams: count
+        streamSendBuffer: 262_144
+        connectionSendBuffer: 1_048_576
+    })? => table!
+    table! -> setPeerLimits(streams.PeerLimits {
+        maxData: 4 * window()
+        streamDataBidirectionalLocal: window()
+        streamDataBidirectionalRemote: window()
+        streamDataUnidirectional: window()
+        streamsBidirectional: count
+        streamsUnidirectional: count
+    })
+    Result<streams.Streams, UInt64>.Ok(table!)
+}
+
+struct Integer {
+    value: UInt64
+    next: Int
+}
+
+integer bytes: [UInt8], position: Int -> Integer {
+    UInt64(bytes[position]) => first
+    first / 64 -> when {
+        == 0 { 1 }
+        == 1 { 2 }
+        == 2 { 4 }
+        else { 8 }
+    } => length
+    first % 64 => value!
+    1 => index!
+    index! < length -> while {
+        value! * 256 + UInt64(bytes[position + index!]) => value!
+        index! + 1 => index!
+    }
+    Integer { value: value!, next: position + length }
+}
+
+# Gives the frames of a packet to the other side. STREAM frames have a length;
+# apart from them only the limits and the notes about a used limit occur.
+deliver table: mut streams.Streams, bytes: [UInt8] -> Result<Unit, UInt64> {
+    0 => position!
+    position! < (bytes -> len) -> while {
+        Int(bytes[position!]) => type
+        type < 16 -> if { deliverBytes(table, bytes, position!, type) } else { deliverLimit(table, bytes, position!, type) } => next
+        next? => position!
+    }
+    Result<Unit, UInt64>.Ok
+}
+
+# A STREAM frame. Returns the position behind it.
+deliverBytes table: mut streams.Streams, bytes: [UInt8], position: Int, type: Int -> Result<Int, UInt64> {
+    integer(bytes, position + 1) => id
+    Integer { value: 0, next: id.next } => offset!
+    type >= 12 -> if {
+        integer(bytes, id.next) => given
+        given => offset!
+    }
+    integer(bytes, offset!.next) => length
+    Int(length.value) => count
+    table -> onStream(id.value, offset!.value, bytes, length.next, count, type % 2 == 1)?
+    Result<Int, UInt64>.Ok(length.next + count)
+}
+
+deliverLimit table: mut streams.Streams, bytes: [UInt8], position: Int, type: Int -> Result<Int, UInt64> {
+    integer(bytes, position + 1) => first
+    type == 17 or type == 21 -> unless {
+        type == 16 -> if { table -> onMaxData(first.value) }
+        Result<Int, UInt64>.Ok(first.next) -> return
+    }
+    integer(bytes, first.next) => second
+    type == 17 -> if { table -> onMaxStreamData(first.value, second.value)? }
+    Result<Int, UInt64>.Ok(second.next)
+}
+
+send table: mut streams.Streams, other: mut streams.Streams, flight: mut [Packet; ~] -> Result<Bool, UInt64> {
+    table -> hasPending -> unless { Result<Bool, UInt64>.Ok(false) -> return }
+    [UInt8; ~] => bytes!
+    bytes! -> reserve(1_200)
+    [sent.Content; ~] => contents!
+    table -> appendFrames(bytes!, 1_200, contents!)
+    deliver(other, bytes!)?
+    flight -> push(Packet { bytes: bytes!, contents: contents! })
+    Result<Bool, UInt64>.Ok(true)
+}
+
+acknowledge table: mut streams.Streams, flight: mut [Packet; ~] -> Unit {
+    0 => index!
+    index! < (flight -> len) -> while {
+        0 => place!
+        place! < (flight[index!].contents -> len) -> while {
+            table -> onAcknowledged(flight[index!].contents[place!])
+            place! + 1 => place!
+        }
+        index! + 1 => index!
+    }
+    (flight -> len) > 0 -> while { flight -> take((flight -> len) - 1) => done }
+}
+
+# Writes to all streams in turn what they take.
+fill table: mut streams.Streams, ids: [UInt64], source: [UInt8], left: mut [Int; ~] -> Unit {
+    0 => index!
+    index! < (ids -> len) -> while {
+        left[index!] => remaining
+        remaining > (source -> len) -> if { source -> len } else { remaining } => length
+        length > 0 -> if {
+            table -> write(ids[index!], source, 0, length) -> when {
+                Accepted(count) { remaining - count => left[index!] }
+                Stopped(_) {}
+                Closed {}
+            }
+            left[index!] == 0 -> if { table -> finish(ids[index!]) => isFinished }
+        }
+        index! + 1 => index!
+    }
+}
+
+# Reads what has arrived and returns how many bytes that were.
+drain table: mut streams.Streams -> Int {
+    0 => total!
+    true => hasMore!
+    hasMore! -> while {
+        table -> nextReadable -> when {
+            Some(id) { total! + readAll(table, id) => total! }
+            None { false => hasMore! }
+        }
+    }
+    total!
+}
+
+readAll table: mut streams.Streams, id: UInt64 -> Int {
+    [UInt8; ~] => output!
+    true => hasMore!
+    hasMore! -> while {
+        table -> read(id, output!, 65_536) -> when {
+            Data(_) {}
+            else { false => hasMore! }
+        }
+    }
+    output! -> len
+}
+
+run count: Int, bytesEach: Int -> Result<Unit, UInt64> uses Console, Clock {
+    create(false, UInt64(count))? => client!
+    create(true, UInt64(count))? => server!
+    [UInt8; ~] => source!
+    (source! -> len) < 16_384 -> while { source! -> push(UInt8((source! -> len) % 251)) }
+    [UInt64; ~] => ids!
+    [Int; ~] => left!
+    (ids! -> len) < count -> while {
+        server! -> openStream(false) -> when {
+            Some(id) { ids! -> push(id) }
+            None { Result<Unit, UInt64>.Err(0) -> return }
+        }
+        left! -> push(bytesEach)
+    }
+    [Packet; ~] => flight!
+    [Packet; ~] => answers!
+    0 => packets!
+    Long(0) => received!
+    Long(count) * Long(bytesEach) => expected
+    time.monotonicClock() -> now => started
+    received! < expected -> while {
+        fill(server!, ids!, source!, left!)
+        true => isSent!
+        isSent! and (flight! -> len) < 64 -> while {
+            send(server!, client!, flight!)? => isPacket
+            isPacket => isSent!
+            isPacket -> if { packets! + 1 => packets! }
+        }
+        received! + Long(drain(client!)) => received!
+        send(client!, server!, answers!)? => isAnswer
+        acknowledge(server!, flight!)
+        acknowledge(client!, answers!)
+    }
+    time.monotonicClock() -> now -> durationSince(started) -> when {
+        Ok(taken) {
+            taken -> asMilliseconds => millis
+            millis + 1 => divisor
+            expected / 1_000 / divisor => speed
+            Long(packets!) / divisor => rate
+            "$count streams: $expected bytes in $(packets!) packets and $millis ms, $speed MB/s, $rate thousand packets/s, left $(server! -> count) and $(client! -> count)" -> println
+        }
+        Err(_) { "no clock" -> println }
+    }
+    Result<Unit, UInt64>.Ok
+}
+
+main {
+    run(1, 400_000_000) -> when {
+        Ok {}
+        Err(code) { "stopped by $code" -> println }
+    }
+    run(100, 4_000_000) -> when {
+        Ok {}
+        Err(code) { "stopped by $code" -> println }
+    }
+}

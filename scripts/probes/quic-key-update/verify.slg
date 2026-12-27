@@ -1,0 +1,168 @@
+import std.net.quic.application_engine as application
+import std.net.quic.error as errors
+import std.net.quic.frame as frames
+import std.net.quic.keys
+import std.net.quic.traffic_keys
+
+# Six 1-RTT packets of 36 bytes for each QUIC version, in the key phases
+# 0, 0, 1, 1, 2 and 3. They were made with the Python package `cryptography` from
+# the secret of 32 bytes 68, the connection ID 1 to 8 and the packet numbers 0 to
+# 5. Each carries one DATAGRAM frame, `hell0` to `hell5`. The header protection
+# key is the same in all phases, and the secrets follow with the labels
+# `quic ku` and `quicv2 ku`.
+packets1: -> [UInt8] => [
+73, 1, 2, 3, 4, 5, 6, 7, 8, 235, 116, 253, 21, 185, 41, 218, 31, 119, 24, 202, 210, 9, 220, 35, 86, 127, 131, 2, 236, 83, 202, 68, 162, 234, 37, 137,
+90, 1, 2, 3, 4, 5, 6, 7, 8, 186, 184, 61, 109, 243, 208, 195, 150, 84, 39, 204, 112, 223, 16, 141, 175, 68, 66, 190, 106, 69, 40, 90, 2, 170, 33, 243,
+83, 1, 2, 3, 4, 5, 6, 7, 8, 31, 233, 156, 176, 15, 160, 238, 116, 243, 232, 216, 47, 118, 66, 19, 134, 102, 179, 51, 228, 117, 176, 19, 13, 242, 107, 14,
+69, 1, 2, 3, 4, 5, 6, 7, 8, 176, 40, 243, 133, 38, 26, 140, 140, 171, 197, 56, 22, 106, 150, 167, 117, 151, 109, 94, 21, 183, 85, 185, 110, 66, 9, 146,
+84, 1, 2, 3, 4, 5, 6, 7, 8, 186, 81, 154, 254, 112, 116, 231, 108, 39, 97, 187, 5, 147, 100, 250, 37, 17, 137, 37, 197, 67, 187, 76, 9, 95, 193, 34,
+84, 1, 2, 3, 4, 5, 6, 7, 8, 45, 4, 71, 251, 25, 117, 96, 213, 78, 49, 252, 26, 109, 137, 157, 159, 97, 97, 118, 47, 154, 28, 124, 14, 253, 108, 115]
+
+packets2: -> [UInt8] => [
+88, 1, 2, 3, 4, 5, 6, 7, 8, 39, 120, 94, 236, 57, 139, 66, 72, 36, 128, 207, 251, 15, 121, 21, 31, 166, 161, 35, 231, 218, 131, 115, 191, 60, 215, 21,
+93, 1, 2, 3, 4, 5, 6, 7, 8, 204, 196, 88, 121, 120, 243, 90, 184, 137, 1, 20, 84, 28, 118, 142, 24, 137, 67, 51, 9, 11, 171, 237, 184, 126, 200, 27,
+90, 1, 2, 3, 4, 5, 6, 7, 8, 137, 36, 34, 170, 60, 27, 242, 145, 17, 145, 32, 206, 118, 179, 7, 243, 196, 180, 47, 106, 123, 251, 199, 59, 138, 56, 147,
+79, 1, 2, 3, 4, 5, 6, 7, 8, 84, 198, 141, 95, 170, 101, 113, 241, 168, 69, 90, 126, 19, 21, 75, 252, 69, 43, 58, 246, 170, 110, 100, 34, 228, 191, 218,
+79, 1, 2, 3, 4, 5, 6, 7, 8, 33, 162, 50, 4, 48, 45, 252, 54, 133, 191, 40, 181, 141, 126, 217, 167, 25, 59, 158, 227, 89, 252, 26, 214, 218, 17, 117,
+86, 1, 2, 3, 4, 5, 6, 7, 8, 33, 246, 28, 186, 26, 38, 236, 7, 234, 248, 38, 70, 167, 163, 115, 211, 91, 215, 115, 6, 187, 175, 234, 252, 79, 228, 126]
+
+secret: -> [UInt8; 32] => [68; 32]
+connectionId: -> [UInt8; 8] => [1, 2, 3, 4, 5, 6, 7, 8]
+
+# RFC 9001 and RFC 9369, both appendix A.5.
+sample: -> [UInt8; 32] => [
+154, 195, 18, 167, 248, 119, 70, 142, 190, 105, 66, 39, 72, 173, 0, 161,
+84, 67, 241, 130, 3, 160, 125, 96, 96, 246, 136, 243, 15, 33, 99, 43]
+
+hexadecimal bytes: [UInt8] -> Unit uses Console {
+    "0123456789abcdef" => digits
+    0 => index!
+    index! < (bytes -> len) -> while {
+        Int(bytes[index!]) => value
+        "$(digits -> slice(UIntSize(value / 16), 1))$(digits -> slice(UIntSize(value % 16), 1))" -> print
+        index! + 1 => index!
+    }
+    "" -> println
+}
+
+packetAt packets: [UInt8], number: Int -> [UInt8; ~] {
+    [UInt8; ~] => copied!
+    0 => index!
+    index! < 36 -> while {
+        copied! -> push(packets[number * 36 + index!])
+        index! + 1 => index!
+    }
+    copied!
+}
+
+phaseOf number: Int -> Int => number -> when {
+    < 2 => 0
+    < 4 => 1
+    else => number - 2
+}
+
+datagramText frame: ref frames.Value -> Unit uses Console {
+    frame -> when {
+        Datagram(datagram) {
+            0 => index!
+            index! < (datagram.data -> len) -> while {
+                " $(datagram.data[index!])" -> print
+                index! + 1 => index!
+            }
+        }
+        Padding(count) {}
+        Ping {}
+        Ack(ack) {}
+        ResetStream(value) {}
+        StopSending(value) {}
+        Crypto(crypto) {}
+        Stream(streamFrame) {}
+        MaxData(maximum) {}
+        MaxStreamData(limit) {}
+        MaxStreams(limit) {}
+        DataBlocked(limit) {}
+        StreamDataBlocked(blocked) {}
+        StreamsBlocked(blocked) {}
+        ConnectionClose(close) {}
+        HandshakeDone {}
+        NewConnectionId(value) {}
+        RetireConnectionId(sequence) {}
+    }
+}
+
+received version: UInt32, packets: [UInt8] -> Result<Unit, errors.Error> uses Console {
+    application.create(version, secret()) => state!
+    0 => index!
+    index! < 6 -> while {
+        "opened $(index!)" -> print
+        state! -> open(packetAt(packets, index!), connectionId(), UInt64(index!))? => opened
+        datagramText(opened.frame)
+        " phase=$(opened.keyPhase)" -> println
+        index! + 1 => index!
+    }
+    # A packet from a key phase that is over proves nothing any more.
+    state! -> open(packetAt(packets, 0), connectionId(), 6) -> when {
+        Ok(_) { "old packet accepted" -> println }
+        Err(error) {
+            error.kind -> when {
+                Crypto { "old packet refused" -> println }
+                else { "old packet ended the connection" -> println }
+            }
+        }
+    }
+    Result<Unit, errors.Error>.Ok
+}
+
+sent version: UInt32, packets: [UInt8] -> Result<Int, errors.Error> {
+    application.create(version, secret()) => state!
+    0 => equal!
+    0 => index!
+    index! < 6 -> while {
+        phaseOf(index!) > (index! > 0 -> if { phaseOf(index! - 1) } else { 0 })
+            -> if { state! -> update }
+        [UInt8(104), 101, 108, 108, UInt8(48 + index!); ~] => data
+        state! -> encode(
+        connectionId(),
+        UInt64(index!),
+        frames.Value.Datagram(frames.Datagram { data: data }))? => packet
+        true => same!
+        (packet -> len) == 36 -> unless { false => same! }
+        0 => offset!
+        same! and offset! < 36 -> while {
+            packet[offset!] == packets[index! * 36 + offset!] => same!
+            offset! + 1 => offset!
+        }
+        same! -> if { equal! + 1 => equal! }
+        index! + 1 => index!
+    }
+    Result<Int, errors.Error>.Ok(equal!)
+}
+
+show version: UInt32, packets: [UInt8] -> Unit uses Console {
+    received(version, packets) -> when {
+        Ok(_) {}
+        Err(error) { " failed with $(error.code)" -> println }
+    }
+    sent(version, packets) -> when {
+        Ok(count) { "sent as the reference: $count of 6" -> println }
+        Err(error) { "sending failed with $(error.code)" -> println }
+    }
+}
+
+followed: -> Unit uses Console {
+    application.create(keys.version1(), secret()) => sending!
+    sending! -> follow(false)
+    "$(sending!.phase) $(sending!.secret[0])" -> println
+    sending! -> follow(true)
+    sending!.secret[0] => next
+    sending! -> follow(true)
+    "$(sending!.phase) $(sending!.secret[0] == next)" -> println
+}
+
+main {
+    hexadecimal(sample() -> traffic_keys.nextSecret(keys.version1()))
+    hexadecimal(sample() -> traffic_keys.nextSecret(keys.version2()))
+    show(keys.version1(), packets1())
+    show(keys.version2(), packets2())
+    followed()
+}

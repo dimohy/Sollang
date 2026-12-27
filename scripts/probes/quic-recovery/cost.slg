@@ -1,0 +1,134 @@
+import std.net.quic.recovery as recovery
+import std.net.quic.sent as sent
+import sys.runtime as runtime
+
+# A million packets for each way of use. The output tells what came back; the
+# milliseconds go to standard error, because they differ from run to run. Time per
+# packet must not depend on how many packets are in flight.
+
+packets: -> UInt64 => 1_000_000
+# 100 packets in each millisecond.
+timeOf number: UInt64 -> UInt64 => 1_000 * (number / 100)
+
+create: -> recovery.Recovery {
+    recovery.Settings { maxDatagramSize: 1_200, ackDelayExponent: 3, maxAckDelay: 25_000 } => settings
+    recovery.create(settings) => connection!
+    connection! -> confirmHandshake
+    connection!
+}
+
+# The numbers below `end` that arrived, the newest range first, down to 2,000
+# numbers. Every 100th packet is lost when `hasLoss` is set.
+arrived end: UInt64, hasLoss: Bool, output: mut [sent.Range; ~] -> Unit {
+    end > 2_000 -> if { end - 2_000 } else { UInt64(0) } => lowest
+    hasLoss -> unless {
+        output -> push(sent.Range { start: lowest, end: end })
+        return
+    }
+    end => top!
+    top! > lowest -> while {
+        # The largest lost number below `top!` ends in 50.
+        top! > 50 -> if { (top! - 51) / 100 * 100 + 51 } else { UInt64(0) } => next
+        next > lowest -> if { next } else { lowest } => start
+        start < top! -> if { output -> push(sent.Range { start: start, end: top! }) }
+        start > 0 -> if { start - 1 } else { UInt64(0) } => top!
+    }
+}
+
+# Sends with `inFlight` packets on their way and an ACK frame for each second one.
+sendMany title: Text, inFlight: UInt64, hasLoss: Bool -> Unit uses Console {
+    create() => connection!
+    0 => acknowledgedCount!
+    0 => lostCount!
+    0 => bytes!
+    # Refused ACK frames, and times without an allowance or a later deadline.
+    0 => unexpected!
+    UInt64(0) => index!
+    index! < packets() -> while {
+        timeOf(index!) => now
+        connection! -> takeNumber(2) => number
+        connection! -> numberLength(2, number) => length
+        bytes! + length => bytes!
+        [sent.Content {
+            kind: sent.streamBytes()
+            id: 0
+            start: number
+            end: number + 1
+            fin: false
+        }] => contents
+        connection! -> onSent(2, number, 1_200, true, contents, now)
+        index! % 2 == 1 and index! >= inFlight -> if {
+            [sent.Range; ~] => ranges!
+            arrived(index! + 1 - inFlight, hasLoss, ranges!)
+            [sent.Content; ~] => acknowledged!
+            [sent.Content; ~] => lost!
+            connection! -> onAck(2, ranges!, 0, now, acknowledged!, lost!) -> when {
+                Ok { 0 }
+                Err(_) { 1 }
+            } => refused
+            unexpected! + refused => unexpected!
+            acknowledged! -> len => acknowledgedNow
+            acknowledgedCount! + acknowledgedNow => acknowledgedCount!
+            lost! -> len => lostNow
+            lostCount! + lostNow => lostCount!
+        }
+        connection! -> allowance(now) => allowance
+        connection! -> deadline(true) => deadline
+        allowance == 0 and deadline <= now -> if { unexpected! + 1 => unexpected! }
+        index! + 1 => index!
+    }
+    connection! -> bytesInFlight => flight
+    "$title: acknowledged=$(acknowledgedCount!) lost=$(lostCount!) flight=$flight " -> print
+    "number bytes=$(bytes!) unexpected=$(unexpected!)" -> println
+}
+
+# Receives, of 100 packets all but one, and writes an ACK frame for each second
+# one. The peer acknowledges one of these frames in each millisecond.
+receiveMany title: Text -> Unit uses Console {
+    create() => connection!
+    0 => frames!
+    0 => bytes!
+    UInt64(0) => index!
+    index! < packets() -> while {
+        timeOf(index!) => now
+        connection! -> isNew(2, index!) => isNew
+        isNew and index! % 100 != 50 -> if {
+            connection! -> onReceived(2, index!, index! % 2 == 1, now)
+        }
+        connection! -> canAcknowledge(2) => canAcknowledge
+        index! % 2 == 1 and canAcknowledge -> if {
+            [UInt8; ~] => output!
+            [sent.Content; ~] => contents!
+            connection! -> appendAck(2, now, output!, 1_000, contents!) => isAppended
+            isAppended -> if { frames! + 1 => frames! }
+            bytes! + (output! -> len) => bytes!
+            connection! -> takeNumber(2) => number
+            connection! -> onSent(2, number, 50, false, contents!, now)
+            index! % 100 == 99 -> if {
+                [sent.Range { start: number, end: number + 1 }] => ranges
+                [sent.Content; ~] => acknowledged!
+                [sent.Content; ~] => lost!
+                connection! -> onAck(2, ranges, 0, now, acknowledged!, lost!) => ignored
+            }
+        }
+        index! + 1 => index!
+    }
+    connection! -> expected(2) => expected
+    "$title: frames=$(frames!) bytes=$(bytes!) expected=$expected" -> println
+}
+
+main {
+    runtime.nowMillis() => start
+    sendMany("1000 in flight", 1_000, false)
+    runtime.nowMillis() => first
+    sendMany("10000 in flight", 10_000, false)
+    runtime.nowMillis() => second
+    sendMany("1000 in flight, 1 percent lost", 1_000, true)
+    runtime.nowMillis() => third
+    sendMany("10000 in flight, 1 percent lost", 10_000, true)
+    runtime.nowMillis() => fourth
+    receiveMany("received, 1 percent missing")
+    runtime.nowMillis() => last
+    "milliseconds: $(first - start) $(second - first) $(third - second) $(fourth - third) $(last - fourth)"
+        -> runtime.eprintln
+}

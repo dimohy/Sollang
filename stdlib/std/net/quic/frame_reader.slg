@@ -1,0 +1,394 @@
+namespace std.net.quic.frame_reader
+
+import std.net.quic.error as errors
+import std.net.quic.protector
+import std.net.quic.sent
+import std.net.quic.varint
+
+# Reads the frames of a decrypted payload one after another (RFC 9000 19 and
+# RFC 9221). A frame names positions in the payload and copies nothing. Whatever
+# the bytes are, the result is a frame inside the payload or an error code.
+
+# One frame. Fields that its type does not have are 0.
+public struct Frame {
+    # The type as received, with the flag bits of ACK, STREAM and DATAGRAM.
+    public kind: UInt64
+    # The stream ID, the sequence number of a connection ID, or the type of the
+    # frame that caused a CONNECTION_CLOSE.
+    public id: UInt64
+    # Where STREAM and CRYPTO data begin, or the final size of RESET_STREAM.
+    public offset: UInt64
+    # The error code, the limit of MAX_ and _BLOCKED frames, the largest number of
+    # an ACK, or the Retire Prior To field.
+    public value: UInt64
+    # The ACK Delay field, not multiplied by the exponent of the peer.
+    public delay: UInt64
+    # Data, token, reason phrase, connection ID, the 8 bytes of PATH frames, the
+    # encoded ranges of an ACK, or the run of PADDING. The stateless reset token
+    # of 16 bytes follows the connection ID, and the three ECN counts of an ACK of
+    # type 3 follow its ranges.
+    public dataStart: Int
+    public dataLength: Int
+    # The end of the stream.
+    public fin: Bool
+    # The position after the frame.
+    public next: Int
+}
+
+struct Field {
+    value: UInt64
+    next: Int
+}
+
+struct Data {
+    start: Int
+    length: Int
+}
+
+# One range of an ACK frame, both numbers included.
+struct Acknowledged {
+    smallest: UInt64
+    largest: UInt64
+    next: Int
+}
+
+# The highest offset that a stream can reach.
+highestOffset: -> UInt64 => 4_611_686_018_427_387_903
+
+highestStreamCount: -> UInt64 => 1_152_921_504_606_846_976
+
+malformed: -> Result<Frame, UInt64> => Result<Frame, UInt64>.Err(errors.frameEncodingError())
+
+# A variable-length integer in any of its encodings (RFC 9000 16).
+field payload: [UInt8], position: Int -> Result<Field, UInt64> {
+    varint.decode(payload, UIntSize(position)) -> when {
+        Ok(decoded) { Result<Field, UInt64>.Ok(Field { value: decoded.value, next: Int(decoded.nextOffset) }) }
+        Err(_) { Result<Field, UInt64>.Err(errors.frameEncodingError()) }
+    }
+}
+
+impl [UInt8] {
+    # The type of the frame at `position` of a payload, 0 when it cannot be read
+    # (RFC 9000 19.19).
+    public typeAt: self, position: Int -> UInt64 {
+        field(self, position) -> when {
+            Ok(type) { type.value }
+            Err(_) { UInt64(0) }
+        }
+    }
+}
+
+# As many bytes from `position` as a length field says.
+counted payload: [UInt8], position: Int -> Result<Data, UInt64> {
+    field(payload, position)? => length
+    length.value <= UInt64((payload -> len) - length.next)
+        -> unless {
+            Result<Data, UInt64>.Err(errors.frameEncodingError()) -> return
+        }
+    Result<Data, UInt64>.Ok(Data { start: length.next, length: Int(length.value) })
+}
+
+# All bytes from `position` to the end.
+remaining payload: [UInt8], position: Int -> Data {
+    Data { start: position, length: (payload -> len) - position }
+}
+
+blank type: Field -> Frame {
+    Frame {
+        kind: type.value
+        id: 0
+        offset: 0
+        value: 0
+        delay: 0
+        dataStart: 0
+        dataLength: 0
+        fin: false
+        next: type.next
+    }
+}
+
+withData frame: Frame, data: Data -> Frame {
+    frame => result!
+    data.start => result!.dataStart
+    data.length => result!.dataLength
+    data.start + data.length => result!.next
+    result!
+}
+
+padding payload: [UInt8], type: Field -> Frame {
+    type.next => position!
+    position! < (payload -> len) and payload[position!] == 0
+        -> while { position! + 1 => position! }
+    blank(type) => frame
+    withData(frame, Data { start: type.next - 1, length: position! - type.next + 1 })
+}
+
+# A frame of one integer that must not exceed `highest`.
+single payload: [UInt8], type: Field, highest: UInt64 -> Result<Frame, UInt64> {
+    field(payload, type.next)? => value
+    value.value <= highest -> unless { malformed() -> return }
+    blank(type) => frame!
+    value.value => frame!.value
+    value.next => frame!.next
+    Result<Frame, UInt64>.Ok(frame!)
+}
+
+retireConnectionId payload: [UInt8], type: Field -> Result<Frame, UInt64> {
+    field(payload, type.next)? => sequence
+    blank(type) => frame!
+    sequence.value => frame!.id
+    sequence.next => frame!.next
+    Result<Frame, UInt64>.Ok(frame!)
+}
+
+# A stream ID and one integer: STOP_SENDING, MAX_STREAM_DATA and
+# STREAM_DATA_BLOCKED, and the first part of RESET_STREAM.
+streamValue payload: [UInt8], type: Field -> Result<Frame, UInt64> {
+    field(payload, type.next)? => id
+    field(payload, id.next)? => value
+    blank(type) => frame!
+    id.value => frame!.id
+    value.value => frame!.value
+    value.next => frame!.next
+    Result<Frame, UInt64>.Ok(frame!)
+}
+
+resetStream payload: [UInt8], type: Field -> Result<Frame, UInt64> {
+    streamValue(payload, type)? => frame!
+    field(payload, frame!.next)? => finalSize
+    finalSize.value => frame!.offset
+    finalSize.next => frame!.next
+    Result<Frame, UInt64>.Ok(frame!)
+}
+
+# Data at an offset must end below 2^62 (RFC 9000 19.6, 19.8).
+atOffset frame: Frame, offset: UInt64, data: Data -> Result<Frame, UInt64> {
+    UInt64(data.length) <= highestOffset() - offset
+        -> unless { malformed() -> return }
+    withData(frame, data) => result!
+    offset => result!.offset
+    Result<Frame, UInt64>.Ok(result!)
+}
+
+crypto payload: [UInt8], type: Field -> Result<Frame, UInt64> {
+    field(payload, type.next)? => offset
+    counted(payload, offset.next)? => data
+    blank(type) => frame
+    atOffset(frame, offset.value, data)
+}
+
+newToken payload: [UInt8], type: Field -> Result<Frame, UInt64> {
+    counted(payload, type.next)? => token
+    token.length > 0 -> unless { malformed() -> return }
+    blank(type) => frame
+    Result<Frame, UInt64>.Ok(withData(frame, token))
+}
+
+streamData payload: [UInt8], type: Field -> Result<Frame, UInt64> {
+    field(payload, type.next)? => id
+    Field { value: 0, next: id.next } => offset!
+    type.value / 4 % 2 == 1 -> if {
+        field(payload, id.next)? => given
+        given => offset!
+    }
+    remaining(payload, offset!.next) => data!
+    type.value / 2 % 2 == 1 -> if {
+        counted(payload, offset!.next)? => given
+        given => data!
+    }
+    blank(type) => frame!
+    id.value => frame!.id
+    type.value % 2 == 1 => frame!.fin
+    atOffset(frame!, offset!.value, data!)
+}
+
+datagram payload: [UInt8], type: Field -> Result<Frame, UInt64> {
+    remaining(payload, type.next) => data!
+    type.value == 49 -> if {
+        counted(payload, type.next)? => given
+        given => data!
+    }
+    blank(type) => frame
+    Result<Frame, UInt64>.Ok(withData(frame, data!))
+}
+
+newConnectionId payload: [UInt8], type: Field -> Result<Frame, UInt64> {
+    streamValue(payload, type)? => frame!
+    frame!.value <= frame!.id and frame!.next < (payload -> len)
+        -> unless { malformed() -> return }
+    Int(payload[frame!.next]) => length
+    frame!.next + 1 => start
+    length >= 1 and length <= 20 and length + 16 <= (payload -> len) - start
+        -> unless { malformed() -> return }
+    start => frame!.dataStart
+    length => frame!.dataLength
+    start + length + 16 => frame!.next
+    Result<Frame, UInt64>.Ok(frame!)
+}
+
+pathData payload: [UInt8], type: Field -> Result<Frame, UInt64> {
+    (payload -> len) - type.next >= 8 -> unless { malformed() -> return }
+    blank(type) => frame
+    Result<Frame, UInt64>.Ok(withData(frame, Data { start: type.next, length: 8 }))
+}
+
+connectionClose payload: [UInt8], type: Field -> Result<Frame, UInt64> {
+    field(payload, type.next)? => code
+    Field { value: 0, next: code.next } => cause!
+    type.value == 28 -> if {
+        field(payload, code.next)? => given
+        given => cause!
+    }
+    counted(payload, cause!.next)? => reason
+    blank(type) => frame!
+    code.value => frame!.value
+    cause!.value => frame!.id
+    Result<Frame, UInt64>.Ok(withData(frame!, reason))
+}
+
+# The range that ends with the number `largest`. Its length field is at `position`.
+rangeBelow payload: [UInt8], position: Int, largest: UInt64 -> Result<Acknowledged, UInt64> {
+    field(payload, position)? => length
+    length.value <= largest -> unless {
+        Result<Acknowledged, UInt64>.Err(errors.frameEncodingError()) -> return
+    }
+    Result<Acknowledged, UInt64>.Ok(Acknowledged {
+        smallest: largest - length.value
+        largest: largest
+        next: length.next
+    })
+}
+
+# The range after another one (RFC 9000 19.3.1).
+rangeAfter payload: [UInt8], previous: Acknowledged -> Result<Acknowledged, UInt64> {
+    field(payload, previous.next)? => gap
+    gap.value + 2 <= previous.smallest -> unless {
+        Result<Acknowledged, UInt64>.Err(errors.frameEncodingError()) -> return
+    }
+    rangeBelow(payload, gap.next, previous.smallest - gap.value - 2)
+}
+
+# Every range takes at least two bytes, so the payload limits the work whatever
+# the range count says.
+acknowledgement payload: [UInt8], type: Field -> Result<Frame, UInt64> {
+    field(payload, type.next)? => largest
+    field(payload, largest.next)? => delay
+    field(payload, delay.next)? => count
+    rangeBelow(payload, count.next, largest.value)? => range!
+    count.value => more!
+    more! > 0 -> while {
+        rangeAfter(payload, range!)? => following
+        following => range!
+        more! - 1 => more!
+    }
+    blank(type) => frame!
+    largest.value => frame!.value
+    delay.value => frame!.delay
+    count.next => frame!.dataStart
+    range!.next - count.next => frame!.dataLength
+    range!.next => frame!.next
+    type.value == 3 -> if {
+        field(payload, range!.next)? => ect0
+        field(payload, ect0.next)? => ect1
+        field(payload, ect1.next)? => congestion
+        congestion.next => frame!.next
+    }
+    Result<Frame, UInt64>.Ok(frame!)
+}
+
+impl [UInt8] {
+    # The frame at `position`, which must be inside the payload. The error is
+    # FRAME_ENCODING_ERROR, or PROTOCOL_VIOLATION for a type that is not in its
+    # shortest encoding. The frames of a payload end when `next` of a frame is its
+    # length; a payload without any frame is a PROTOCOL_VIOLATION (RFC 9000 12.4).
+    #
+    # Left to the caller: whether the packet may carry the type (`allowedIn`), that
+    # a client must not send NEW_TOKEN and HANDSHAKE_DONE, and that DATAGRAM frames
+    # need the max_datagram_frame_size parameter (RFC 9221 3).
+    public next: self, position: Int -> Result<Frame, UInt64> {
+        field(self, position)? => type
+        type.value < 64 and type.next > position + 1 -> if {
+            Result<Frame, UInt64>.Err(errors.protocolViolation()) -> return
+        }
+        type.value -> when {
+            == 0 { Result<Frame, UInt64>.Ok(padding(self, type)) }
+            == 1 { Result<Frame, UInt64>.Ok(blank(type)) }
+            < 4 { acknowledgement(self, type) }
+            == 4 { resetStream(self, type) }
+            == 5 { streamValue(self, type) }
+            == 6 { crypto(self, type) }
+            == 7 { newToken(self, type) }
+            < 16 { streamData(self, type) }
+            == 16 { single(self, type, highestOffset()) }
+            == 17 { streamValue(self, type) }
+            < 20 { single(self, type, highestStreamCount()) }
+            == 20 { single(self, type, highestOffset()) }
+            == 21 { streamValue(self, type) }
+            < 24 { single(self, type, highestStreamCount()) }
+            == 24 { newConnectionId(self, type) }
+            == 25 { retireConnectionId(self, type) }
+            < 28 { pathData(self, type) }
+            < 30 { connectionClose(self, type) }
+            == 30 { Result<Frame, UInt64>.Ok(blank(type)) }
+            == 48 { datagram(self, type) }
+            == 49 { datagram(self, type) }
+            else { malformed() }
+        }
+    }
+}
+
+impl Frame {
+    # Appends the packet numbers that this ACK frame of `payload` names, highest
+    # range first. The ranges are disjoint and do not touch each other. Their number
+    # is at most half the bytes of the frame. The frame has been checked when it was
+    # read, so an error means that it belongs to another payload.
+    public acknowledgedRanges: self, payload: [UInt8], output: mut [sent.Range; ~] -> Result<Unit, UInt64> {
+        self.dataStart + self.dataLength => end
+        rangeBelow(payload, self.dataStart, self.value)? => range!
+        output -> push(sent.Range { start: range!.smallest, end: range!.largest + 1 })
+        range!.next < end -> while {
+            rangeAfter(payload, range!)? => following
+            following => range!
+            output -> push(sent.Range { start: range!.smallest, end: range!.largest + 1 })
+        }
+        Result<Unit, UInt64>.Ok
+    }
+}
+
+isDatagram kind: UInt64 -> Bool => kind == 48 or kind == 49
+
+# Initial and Handshake packets: PADDING, PING, ACK, CRYPTO and the
+# CONNECTION_CLOSE of the transport.
+allowedInHandshake kind: UInt64 -> Bool => kind < 4 or kind == 6 or kind == 28
+
+# 0-RTT packets: everything but ACK, CRYPTO, NEW_TOKEN, PATH_RESPONSE and
+# HANDSHAKE_DONE. No client has a reason to send RETIRE_CONNECTION_ID in them
+# (RFC 9000 12.5), but table 3 permits it.
+allowedInZeroRtt kind: UInt64 -> Bool {
+    kind < 2
+        or (kind > 3 and kind < 6)
+        or (kind > 7 and kind < 27)
+        or kind == 28
+        or kind == 29
+        or isDatagram(kind)
+}
+
+impl UInt64 {
+    # Whether a packet may carry a frame of this type (RFC 9000 12.4 table 3 and RFC
+    # 9221 4). If not, the frame is a PROTOCOL_VIOLATION.
+    public allowedIn: self, packetKind: protector.Kind -> Bool {
+        packetKind -> when {
+            Initial { allowedInHandshake(self) }
+            Handshake { allowedInHandshake(self) }
+            ZeroRtt { allowedInZeroRtt(self) }
+            OneRtt { self < 31 or isDatagram(self) }
+            else { false }
+        }
+    }
+
+    # Whether a frame of this type has to be acknowledged: every frame but PADDING,
+    # ACK and CONNECTION_CLOSE (RFC 9000 13.2).
+    public isAckEliciting: self -> Bool {
+        not (self == 0 or self == 2 or self == 3 or self == 28 or self == 29)
+    }
+}

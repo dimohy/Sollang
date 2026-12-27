@@ -1,0 +1,394 @@
+import std.net.quic.sent as sent
+import std.net.quic.streams as streams
+
+# Frames of a peer in any order, mixed with random calls of the program and with
+# reports about frames that nobody wrote. Most frames are possible, so that
+# connections last, and some have impossible streams, offsets and limits. Nothing
+# may stop the program, every refused frame has one of the error codes that the
+# rules name, no packet is longer than allowed, and `hasPending` tells the truth.
+# After an error a new connection begins. The checksum covers all results and all
+# written bytes.
+struct Random {
+    state: Long
+}
+
+impl Random {
+    # A number from 0 to `limit` - 1.
+    below: mut self, limit: Int -> Int {
+        (self.state * 48_271) % 2_147_483_647 => state
+        state => self.state
+        Int(state / 7 % Long(limit))
+    }
+
+    # True in one of `count` cases.
+    once: mut self, count: Int -> Bool => (self -> below(count)) == 0
+
+    # Any number of 64 bits.
+    any: mut self -> UInt64 {
+        UInt64(self -> below(65_536)) => high
+        UInt64(self -> below(16_777_216)) => middle
+        UInt64(self -> below(16_777_216)) => low
+        high * 281_474_976_710_656 + middle * 16_777_216 + low
+    }
+
+    # Mostly a small number, sometimes one around 2^60, 2^62 or 2^64.
+    value: mut self -> UInt64 {
+        self -> below(20) => kind
+        UInt64(self -> below(6)) => near
+        kind -> when {
+            < 14 { UInt64(self -> below(900)) }
+            == 14 { 1_152_921_504_606_846_973 + near }
+            == 15 { 4_611_686_018_427_387_900 + near }
+            == 16 { 18_446_744_073_709_551_615 - near }
+            == 17 { self -> any }
+            else { UInt64(self -> below(5_000)) }
+        }
+    }
+}
+
+# What the peer of a connection knows. Bidirectional streams are at 0 and
+# unidirectional ones at 1.
+struct Peer {
+    # The lowest bit of the streams that the peer opens.
+    side: Int
+    # How many streams it may open in total, and at the same time.
+    limits: [Int; ~]
+    atOnce: [Int; ~]
+    # How many the program has opened.
+    opened: [Int; ~]
+}
+
+struct Totals {
+    calls: Int
+    connections: Int
+    # How many streams the peer was allowed to open in total.
+    streams: Int
+    frames: Int
+    packets: Int
+    read: Int
+    checksum: UInt64
+    failures: Int
+    # The number of errors by their code.
+    errors: [Int; ~]
+}
+
+setInt values: mut [Int; ~], index: Int, value: Int -> Unit {
+    value => values[index]
+}
+
+impl Totals {
+    # Mixes a number into the checksum, which stays below 2^32.
+    mix: mut self, number: UInt64 -> Unit {
+        (self.checksum * 31 + number % 1_000_003) % 4_294_967_291 => self.checksum
+    }
+
+    mixAll: mut self, bytes: [UInt8] -> Unit {
+        0 => index!
+        index! < (bytes -> len) -> while {
+            self -> mix(UInt64(bytes[index!]))
+            index! + 1 => index!
+        }
+    }
+}
+
+codeOf result: Result<Unit, UInt64> -> UInt64 {
+    result -> when {
+        Ok { UInt64(0) }
+        Err(code) { code }
+    }
+}
+
+fail totals: mut Totals, what: Text -> Unit uses Console {
+    totals.failures < 5 -> if { "$what in call $(totals.calls)" -> println }
+    totals.failures + 1 => totals.failures
+}
+
+# Every stream has its own final size, below 300.
+sizeOf id: UInt64 -> Int => Int(id % 997) * 37 % 300
+
+# A stream of the peer or, in the other direction, of the program. The highest
+# ones that are allowed come most often.
+pickStream peer: ref Peer, random: mut Random, isOwn: Bool, kind: Int -> UInt64 {
+    isOwn -> if { peer.opened[kind] } else { peer.limits[kind] } => count
+    count - 1 - (random -> below(peer.atOnce[kind] + 3)) => wanted
+    wanted < 0 -> if { 0 } else { wanted } => number
+    isOwn -> if { 1 - peer.side } else { peer.side } => side
+    UInt64(number) * 4 + UInt64(kind * 2 + side)
+}
+
+# A stream on which the peer sends, or one on which it receives.
+pickDirection peer: ref Peer, random: mut Random, toPeer: Bool -> UInt64 {
+    random -> once(3) => isSingle
+    isSingle -> if { pickStream(peer, random, toPeer, 1) -> return }
+    peer.opened[0] > 0 and (random -> once(3)) => isOwn
+    pickStream(peer, random, isOwn, 0)
+}
+
+receiveBytes table: mut streams.Streams, random: mut Random, id: UInt64, bytes: [UInt8] -> Result<Unit, UInt64> {
+    sizeOf(id) => size
+    random -> below(size + 1) => offset
+    (random -> below(120)) + 1 => most
+    size - offset < most -> if { size - offset } else { most } => length
+    offset + length == size => fin
+    table -> onStream(id, UInt64(offset), bytes, offset % 251, length, fin)
+}
+
+# A frame with values that no honest peer sends.
+receiveImpossible table: mut streams.Streams, random: mut Random, bytes: [UInt8] -> Result<Unit, UInt64> {
+    random -> value => id
+    random -> value => value
+    random -> below(6) -> when {
+        == 0 { table -> onReset(id % 40, random -> value, value) }
+        == 1 { table -> onStopSending(id, value) }
+        == 2 { table -> onMaxStreamData(id, value) }
+        == 3 { table -> onMaxStreams(random -> once(2), value) }
+        == 4 { table -> onStreamDataBlocked(id) }
+        else {
+            # Sometimes with other bytes than before, or a slice outside of them.
+            random -> below(420) => start
+            table -> onStream(id % 60, value, bytes, start, random -> below(60), random -> once(2))
+        }
+    }
+}
+
+receiveOne table: mut streams.Streams, peer: ref Peer, random: mut Random, bytes: [UInt8] -> Result<Unit, UInt64> {
+    random -> once(400) -> if { receiveImpossible(table, random, bytes) -> return }
+    pickDirection(peer, random, false) => incoming
+    pickDirection(peer, random, true) => outgoing
+    # The peer cannot name a stream that the program has not opened.
+    outgoing % 4 == UInt64(3 - peer.side) and peer.opened[1] == 0 => isMissing
+    random -> below(16) => kind
+    kind -> when {
+        < 10 { receiveBytes(table, random, incoming, bytes) }
+        == 10 { table -> onReset(incoming, random -> value, UInt64(sizeOf(incoming))) }
+        == 11 { table -> onStreamDataBlocked(incoming) }
+        == 12 {
+            table -> onMaxData(random -> value)
+            Result<Unit, UInt64>.Ok
+        }
+        == 13 { table -> onMaxStreams(random -> once(2), UInt64(random -> below(40))) }
+        else {
+            isMissing -> if { Result<Unit, UInt64>.Ok -> return }
+            kind == 14 -> if { table -> onStopSending(outgoing, random -> value) } else { table -> onMaxStreamData(outgoing, random -> value) }
+        }
+    }
+}
+
+openOne table: mut streams.Streams, peer: mut Peer, random: mut Random, totals: mut Totals -> Unit {
+    random -> below(2) => kind
+    peer.opened[kind] < 200 -> unless { return }
+    table -> openStream(kind == 0) -> when {
+        Some(id) {
+            peer.opened[kind] => count
+            setInt(peer.opened, kind, count + 1)
+            totals -> mix(id)
+        }
+        None {}
+    }
+}
+
+writeOne table: mut streams.Streams, random: mut Random, id: UInt64, bytes: [UInt8], totals: mut Totals -> Unit uses Console {
+    (random -> below(300)) - 3 => length
+    table -> write(id, bytes, (random -> below(120)) - 1, length) -> when {
+        Accepted(count) {
+            count < 0 or (count > 0 and count > length)
+                -> if { fail(totals, "a wrong number of bytes was taken") }
+            totals -> mix(UInt64(count))
+        }
+        Stopped(code) { totals -> mix(code) }
+        Closed { totals -> mix(1) }
+    }
+}
+
+# Reads the next readable stream, or another one.
+readOne table: mut streams.Streams, random: mut Random, asked: UInt64, totals: mut Totals -> Unit uses Console {
+    table -> nextReadable -> when {
+        Some(ready) { ready }
+        None { asked }
+    } => id
+    [UInt8; ~] => output!
+    (random -> below(400)) - 2 => most
+    table -> read(id, output!, most) -> when {
+        Data(count) {
+            count == (output! -> len) and count <= 400
+                -> unless { fail(totals, "a read has a wrong length") }
+            totals.read + count => totals.read
+        }
+        Reset(code) { totals -> mix(code) }
+        else {}
+    }
+    totals -> mixAll(output!)
+}
+
+# One call of the program, mostly for a stream that exists.
+callOne table: mut streams.Streams, peer: mut Peer, random: mut Random, bytes: [UInt8], totals: mut Totals -> Unit uses Console {
+    pickDirection(peer, random, random -> once(2)) => usual
+    random -> once(50) -> if { random -> value } else { usual } => id
+    random -> below(20) -> when {
+        < 2 { openOne(table, peer, random, totals) }
+        < 8 { writeOne(table, random, id, bytes, totals) }
+        == 8 { table -> finish(id) => isTaken }
+        == 9 { table -> reset(id, random -> value) }
+        == 10 { table -> stopSending(id, random -> value) }
+        == 11 {
+            table -> nextWritable -> when {
+                Some(ready) { totals -> mix(ready) }
+                None {}
+            }
+        }
+        else { readOne(table, random, id, totals) }
+    }
+}
+
+# Remembers the stream limits that a packet carries.
+noteLimits peer: mut Peer, contents: [sent.Content], from: Int -> Unit {
+    from => index!
+    index! < (contents -> len) -> while {
+        contents[index!] => content
+        content.kind == sent.maxStreamsBidirectional()
+            -> if { setInt(peer.limits, 0, Int(content.start)) }
+        content.kind == sent.maxStreamsUnidirectional()
+            -> if { setInt(peer.limits, 1, Int(content.start)) }
+        index! + 1 => index!
+    }
+}
+
+sendOne table: mut streams.Streams, peer: mut Peer, random: mut Random, contents: mut [sent.Content; ~], totals: mut Totals -> Unit uses Console {
+    random -> once(6) -> if { random -> below(12) } else { 60 + (random -> below(1_200)) } => limit
+    [UInt8; ~] => output!
+    contents -> len => before
+    table -> hasPending => hadPending
+    table -> appendFrames(output!, limit, contents)
+    (output! -> len) > 0 => isUsed
+    (output! -> len) <= limit -> unless { fail(totals, "a packet is too long") }
+    isUsed and not hadPending -> if { fail(totals, "a frame was not announced") }
+    # Every frame fits into a packet of this size.
+    hadPending and not isUsed and limit >= 60 -> if { fail(totals, "an announced frame is missing") }
+    (contents -> len) > before and isUsed or ((contents -> len) == before and not isUsed)
+        -> unless { fail(totals, "a frame has no content") }
+    isUsed -> if { totals.packets + 1 => totals.packets }
+    noteLimits(peer, contents, before)
+    totals -> mixAll(output!)
+}
+
+# Reports a frame that was written or, now and then, one that was not.
+reportOne table: mut streams.Streams, peer: ref Peer, random: mut Random, contents: mut [sent.Content; ~] -> Unit {
+    contents -> len => count
+    random -> once(20) or count == 0 -> if {
+        sent.Content {
+            kind: UInt8(random -> below(22))
+            id: pickDirection(peer, random, true)
+            start: random -> value
+            end: random -> value
+            fin: random -> once(2)
+        } => foreign
+        random -> once(2) -> if { table -> onLost(foreign) } else { table -> onAcknowledged(foreign) }
+        return
+    }
+    random -> below(count) => index
+    contents[index] => content
+    random -> once(3) -> if { table -> onLost(content) } else { table -> onAcknowledged(content) }
+    # Some frames are reported more than once.
+    random -> once(5) -> if { return }
+    contents -> exchange(index, count - 1)
+    contents -> take(count - 1) => reported
+}
+
+pair first: Int, second: Int -> [Int; ~] {
+    [Int; ~] => values!
+    values! -> push(first)
+    values! -> push(second)
+    values!
+}
+
+create peer: ref Peer, random: mut Random -> Result<streams.Streams, UInt64> {
+    # Enough credit for all streams that may be open, unless it is a small one.
+    random -> once(5) -> if { random -> below(300) } else { 300 + (random -> below(300)) } => streamWindow
+    random -> once(5) -> if { random -> below(1_000) } else { 3_000 + (random -> below(3_000)) } => connectionWindow
+    streams.create(peer.side == 0, streams.Limits {
+        connectionWindow: UInt64(connectionWindow)
+        streamWindow: UInt64(streamWindow)
+        bidirectionalStreams: UInt64(peer.atOnce[0])
+        unidirectionalStreams: UInt64(peer.atOnce[1])
+        streamSendBuffer: random -> below(500)
+        connectionSendBuffer: random -> below(1_500)
+    })? => table!
+    table! -> setPeerLimits(streams.PeerLimits {
+        maxData: random -> value
+        streamDataBidirectionalLocal: random -> value
+        streamDataBidirectionalRemote: random -> value
+        streamDataUnidirectional: random -> value
+        streamsBidirectional: UInt64(random -> below(6))
+        streamsUnidirectional: UInt64(random -> below(6))
+    })
+    Result<streams.Streams, UInt64>.Ok(table!)
+}
+
+isKnown code: UInt64 -> Bool => code > 0 and code < 11 and code != 2 and code != 8 and code != 9
+
+# One connection, until a frame is refused or 20,000 calls are done.
+connect random: mut Random, bytes: [UInt8], totals: mut Totals -> Result<Unit, UInt64> uses Console {
+    1 + (random -> below(5)) => bidirectional
+    1 + (random -> below(5)) => unidirectional
+    Peer {
+        side: random -> below(2)
+        limits: pair(bidirectional, unidirectional)
+        atOnce: pair(bidirectional, unidirectional)
+        opened: pair(0, 0)
+    } => peer!
+    create(peer!, random)? => table!
+    [sent.Content; ~] => contents!
+    totals.connections + 1 => totals.connections
+    0 => done!
+    UInt64(0) => failed!
+    done! < 20_000 and failed! == 0 -> while {
+        totals.calls + 1 => totals.calls
+        random -> below(10) -> when {
+            < 3 {
+                receiveOne(table!, peer!, random, bytes) -> codeOf => failed!
+                totals.frames + 1 => totals.frames
+            }
+            < 7 { callOne(table!, peer!, random, bytes, totals) }
+            == 7 { sendOne(table!, peer!, random, contents!, totals) }
+            else { reportOne(table!, peer!, random, contents!) }
+        }
+        (table! -> count) > bidirectional + unidirectional + peer!.opened[0] + peer!.opened[1]
+            -> if { fail(totals, "too many streams are open") }
+        done! + 1 => done!
+    }
+    totals.streams + peer!.limits[0] + peer!.limits[1] => totals.streams
+    failed! == 0 -> if { Result<Unit, UInt64>.Ok -> return }
+    isKnown(failed!) -> unless { fail(totals, "an unknown error code") }
+    Int(failed! % 16) => place
+    totals.errors[place] => count
+    setInt(totals.errors, place, count + 1)
+    totals -> mix(failed!)
+    Result<Unit, UInt64>.Ok
+}
+
+# Bytes whose values repeat after 251 of them, like the offsets.
+pattern: -> [UInt8; ~] {
+    [UInt8; ~] => bytes!
+    (bytes! -> len) < 460 -> while { bytes! -> push(UInt8((bytes! -> len) % 251)) }
+    bytes!
+}
+
+main {
+    Random { state: 20_261 } => random!
+    pattern() => bytes
+    [Int; ~] => errors!
+    (errors! -> len) < 16 -> while { errors! -> push(0) }
+    Totals { calls: 0, connections: 0, streams: 0, frames: 0, packets: 0, read: 0, checksum: 1, failures: 0, errors: errors! } => totals!
+    totals!.calls < 2_000_000 and totals!.failures == 0
+        -> while {
+            connect(random!, bytes, totals!) -> codeOf => code
+            code == 0 -> unless { fail(totals!, "a connection was refused") }
+        }
+    "calls=$(totals!.calls) connections=$(totals!.connections) streams=$(totals!.streams) frames=$(totals!.frames) packets=$(totals!.packets) read=$(totals!.read) checksum=$(totals!.checksum) failures=$(totals!.failures)" -> println
+    0 => index!
+    index! < 16 -> while {
+        totals!.errors[index!] => count
+        count > 0 -> if { "error $(index!): $count" -> println }
+        index! + 1 => index!
+    }
+}

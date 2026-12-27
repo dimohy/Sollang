@@ -22,3 +22,27 @@ public derive version: UInt32, secret: [UInt8; 32] -> Keys {
         protector: protector
     }
 }
+
+impl [UInt8; 32] {
+    # The secret of the next phase behind this traffic secret. QUIC has a label of
+    # its own for it, unlike a TLS KeyUpdate (RFC 9001 6.1, RFC 9369 3.3.2).
+    public nextSecret: self, version: UInt32 -> [UInt8; 32] {
+        version == versions.version2() -> if { "quicv2 ku" } else { "quic ku" } => label
+        self -> hkdf.expandLabel32(label, empty())
+    }
+}
+
+impl Keys {
+    # The keys of the next phase, whose secret is `secret`. A key update replaces
+    # the packet protection key and the IV only (RFC 9001 6.1).
+    public deriveNext: self, version: UInt32, secret: [UInt8; 32] -> Keys {
+        version == versions.version2() -> if { "quicv2 key" } else { "quic key" } => keyLabel
+        version == versions.version2() -> if { "quicv2 iv" } else { "quic iv" } => ivLabel
+        secret -> hkdf.expandLabel16(keyLabel, empty()) => key
+        secret -> hkdf.expandLabel12(ivLabel, empty()) => iv
+        self.protector -> withPacketKey(key, iv) => protector
+        Keys {
+            protector: protector
+        }
+    }
+}

@@ -1,0 +1,497 @@
+import std.crypto.sha256
+import std.net
+import std.net.quic.protector
+import std.net.quic.retry
+
+# Retry packets, address tokens, version negotiation and stateless resets of
+# std.net.quic.retry against model.py, an independent program that also writes
+# the expected output. Both draw the same random numbers and digest every packet
+# and every decision, so equal lines mean equal bytes and results.
+
+version2: -> UInt32 => 1_798_521_807
+
+never: -> UInt64 => 18_446_744_073_709_551_615
+
+struct Random {
+    state: Long
+}
+
+impl Random {
+    below: mut self, limit: Int -> Int {
+        (self.state * 48_271) % 2_147_483_647 => next
+        next => self.state
+        Int(next % Long(limit))
+    }
+
+    bytes: mut self, count: Int -> [UInt8; ~] {
+        [UInt8; ~] => result!
+        (result! -> len) < count -> while {
+            self -> below(256) => value
+            result! -> push(UInt8(value))
+        }
+        result!
+    }
+}
+
+note hasher: mut sha256.Hasher, value: UInt64 -> Unit {
+    [UInt8(0); 8] => bytes!
+    value => rest!
+    8 => index!
+    index! > 0 -> while {
+        index! - 1 => index!
+        UInt8(rest! % 256) => bytes![index!]
+        rest! / 256 => rest!
+    }
+    hasher -> update(bytes!)
+}
+
+place hasher: mut sha256.Hasher, value: Int -> Unit => note(hasher, UInt64(value))
+
+noteBytes hasher: mut sha256.Hasher, bytes: [UInt8] -> Unit {
+    place(hasher, bytes -> len)
+    hasher -> update(bytes)
+}
+
+printHex bytes: [UInt8] -> Unit uses Console {
+    "0123456789abcdef" => digits
+    0 => index!
+    index! < (bytes -> len) -> while {
+        Int(bytes[index!]) => value
+        "$(digits -> slice(UIntSize(value / 16), 1))$(digits -> slice(UIntSize(value % 16), 1))" -> print
+        index! + 1 => index!
+    }
+}
+
+digit byte: UInt8 -> Int {
+    byte >= 'a' -> if { Int(byte - 'a') + 10 } else { Int(byte - '0') }
+}
+
+parseHex text: Text -> [UInt8; ~] {
+    [UInt8; ~] => bytes!
+    UIntSize(0) => index!
+    index! < (text -> len) -> while {
+        digit(text -> byte(index!)) * 16 + digit(text -> byte(index! + 1)) => value
+        bytes! -> push(UInt8(value))
+        index! + 2 => index!
+    }
+    bytes!
+}
+
+append output: mut [UInt8; ~], source: [UInt8] -> Unit {
+    0 => index!
+    index! < (source -> len) -> while {
+        output -> push(source[index!])
+        index! + 1 => index!
+    }
+}
+
+appendVersion output: mut [UInt8; ~], version: UInt32 -> Unit {
+    output -> push(UInt8(version / 16_777_216))
+    output -> push(UInt8(version / 65_536 % 256))
+    output -> push(UInt8(version / 256 % 256))
+    output -> push(UInt8(version % 256))
+}
+
+appendId output: mut [UInt8; ~], id: [UInt8] -> Unit {
+    output -> push(UInt8(id -> len))
+    append(output, id)
+}
+
+# `length` bytes that count up from `first`.
+counting first: Int, length: Int -> [UInt8; ~] {
+    [UInt8; ~] => bytes!
+    (bytes! -> len) < length -> while { bytes! -> push(UInt8(first + (bytes! -> len))) }
+    bytes!
+}
+
+prefix source: [UInt8], length: Int -> [UInt8; ~] {
+    [UInt8; ~] => bytes!
+    (bytes! -> len) < length -> while { bytes! -> push(source[bytes! -> len]) }
+    bytes!
+}
+
+# The smallest datagram that has the form of an Initial packet.
+initialDatagram version: UInt32, destination: [UInt8], source: [UInt8], token: [UInt8] -> [UInt8; ~] {
+    [UInt8; ~] => datagram!
+    version == 1 -> if { UInt8(192) } else { UInt8(208) } => first
+    datagram! -> push(first)
+    appendVersion(datagram!, version)
+    appendId(datagram!, destination)
+    appendId(datagram!, source)
+    appendId(datagram!, token)
+    datagram! -> push(0)
+    datagram!
+}
+
+# The first packet of a datagram that is known to have one.
+firstPacket datagram: [UInt8] -> protector.Packet {
+    protector.parse(datagram, 0, 0) -> when {
+        Some(packet) { packet }
+        None { firstPacket([127, 0]) }
+    }
+}
+
+checked secret: [UInt8], client: net.Endpoint, version: UInt32, source: [UInt8], token: [UInt8], now: UInt64 -> retry.TokenCheck {
+    initialDatagram(version, source, [], token) => datagram
+    secret -> retry.checkToken(client, datagram, firstPacket(datagram), now)
+}
+
+v4 address: net.Ipv4Address, port: UInt16 -> net.Endpoint {
+    net.Endpoint.V4(net.Ipv4Endpoint { address: address, port: port })
+}
+
+show name: Text, result: retry.TokenCheck -> Unit uses Console {
+    "$name " -> print
+    result -> when {
+        Valid(original) {
+            "Valid " -> print
+            printHex(original)
+        }
+        Invalid { "Invalid" -> print }
+        Foreign { "Foreign" -> print }
+    }
+    "" -> println
+}
+
+# RFC 9001 A.4 and RFC 9369 A.4, and a token with its limits.
+examples: -> Unit uses Console {
+    parseHex("8394c8f03e515708") => original
+    parseHex("f067a5502a4262b5") => source
+    # The token is the word "token".
+    parseHex("746f6b656e") => word
+    [UInt32(1), version2()] => versions
+    0 => index!
+    index! < 2 -> while {
+        initialDatagram(versions[index!], original, [], []) => datagram
+        [UInt8; ~] => output!
+        output! -> retry.appendRetry(datagram, firstPacket(datagram), source, word)
+        printHex(output!)
+        "" -> println
+        index! + 1 => index!
+    }
+    counting(0, 32) => secret
+    v4(net.Ipv4Address { a: 192, b: 0, c: 2, d: 1 }, 4_433) => client
+    initialDatagram(1, original, [], []) => datagram
+    secret -> retry.issueToken(client, datagram, firstPacket(datagram), source, 1_000_000) => token
+    printHex(token)
+    "" -> println
+    show("now", checked(secret, client, 1, source, token, 1_000_000))
+    show("last", checked(secret, client, 1, source, token, 1_000_000 + retry.tokenLifetime()))
+    show("late", checked(secret, client, 1, source, token, 1_000_001 + retry.tokenLifetime()))
+    show("early", checked(secret, client, 1, source, token, 999_999))
+}
+
+randomByte random: mut Random -> UInt8 {
+    random -> below(256) => value
+    UInt8(value)
+}
+
+randomWord random: mut Random -> UInt16 {
+    random -> below(65_536) => value
+    UInt16(value)
+}
+
+randomClient random: mut Random -> net.Endpoint {
+    random -> below(2) == 0 -> if {
+        randomByte(random) => a
+        randomByte(random) => b
+        randomByte(random) => c
+        randomByte(random) => d
+        randomWord(random) => port
+        v4(net.Ipv4Address { a: a, b: b, c: c, d: d }, port) -> return
+    }
+    randomWord(random) => a
+    randomWord(random) => b
+    randomWord(random) => c
+    randomWord(random) => d
+    randomWord(random) => e
+    randomWord(random) => f
+    randomWord(random) => g
+    randomWord(random) => h
+    randomWord(random) => port
+    UInt32(random -> below(1_073_741_824)) => other
+    net.Ipv6Address { a: a, b: b, c: c, d: d, e: e, f: f, g: g, h: h } => address
+    net.Endpoint.V6(net.Ipv6Endpoint { address: address, port: port, flowInfo: other, scopeId: other / 7 })
+}
+
+nextWord value: UInt16 -> UInt16 => UInt16((UInt32(value) + 1) % 65_536)
+
+nextByte value: UInt8 -> UInt8 => UInt8((UInt32(value) + 1) % 256)
+
+# The client with the next address or the next port. The flow and the scope of an
+# IPv6 address always change, because they must not matter.
+moved client: net.Endpoint, address: Bool, port: Bool -> net.Endpoint {
+    client -> when {
+        V4(endpoint) {
+            endpoint.address => old
+            address -> if { nextByte(old.d) } else { old.d } => last
+            port -> if { nextWord(endpoint.port) } else { endpoint.port } => number
+            v4(net.Ipv4Address { a: old.a, b: old.b, c: old.c, d: last }, number)
+        }
+        V6(endpoint) {
+            endpoint.address => old
+            address -> if { nextWord(old.h) } else { old.h } => last
+            port -> if { nextWord(endpoint.port) } else { endpoint.port } => number
+            net.Endpoint.V6(net.Ipv6Endpoint {
+                address: net.Ipv6Address { a: old.a, b: old.b, c: old.c, d: old.d, e: old.e, f: old.f, g: old.g, h: last }
+                port: number
+                flowInfo: endpoint.flowInfo / 2
+                scopeId: endpoint.scopeId + 1
+            })
+        }
+    }
+}
+
+randomTime random: mut Random -> UInt64 {
+    random -> below(3) -> when {
+        == 0 { UInt64(random -> below(1_000)) }
+        == 1 {
+            UInt64(random -> below(1_073_741_824)) => high
+            high * 4_294_967_296 + UInt64(random -> below(1_073_741_824))
+        }
+        else { never() - UInt64(random -> below(20_000_000)) }
+    }
+}
+
+# The time when the token comes back, not after the end of time.
+later random: mut Random, now: UInt64 -> UInt64 {
+    random -> below(12) => choice
+    choice == 5 -> if {
+        now == 0 -> if { now } else { now - 1 } => before
+        before -> return
+    }
+    choice -> when {
+        == 0 { UInt64(0) }
+        == 1 { UInt64(1) }
+        == 2 { retry.tokenLifetime() - 1 }
+        == 3 { retry.tokenLifetime() }
+        == 4 { retry.tokenLifetime() + 1 }
+        else { UInt64(random -> below(10_000_000)) }
+    } => delay
+    now > never() - delay -> if { never() } else { now + delay }
+}
+
+flipBit bytes: mut [UInt8; ~], position: Int, bit: Int -> Unit {
+    1 => weight!
+    bit => left!
+    left! > 0 -> while {
+        weight! * 2 => weight!
+        left! - 1 => left!
+    }
+    Int(bytes[position]) => value
+    value / weight! % 2 == 1
+        -> if { value - weight! } else { value + weight! } => changed
+    UInt8(changed) => bytes[position]
+}
+
+bump bytes: mut [UInt8; ~], position: Int -> Unit {
+    nextByte(bytes[position]) => bytes[position]
+}
+
+shorten bytes: mut [UInt8; ~], length: Int -> Unit {
+    (bytes -> len) > length
+        -> while { bytes -> take((bytes -> len) - 1) => dropped }
+}
+
+# A token that this server did not write, although it may begin like one.
+replaceToken token: mut [UInt8; ~], random: mut Random -> Unit {
+    shorten(token, 0)
+    random -> below(60) => length
+    random -> bytes(length) => bytes
+    append(token, bytes)
+    length > 0 and (random -> below(2)) == 0 -> if { 82 => token[0] }
+}
+
+# Initial packet, Retry packet, and the next Initial packet with something changed
+# in most cases.
+flows count: Int -> Unit uses Console {
+    Random { state: 21 } => random!
+    sha256.create() => hasher!
+    [0, 0, 0] => results!
+    count => left!
+    left! > 0 -> while {
+        random! -> below(2) => secretNumber
+        counting(100 * secretNumber, 32) => secret!
+        randomClient(random!) => client
+        random! -> below(2) == 0 -> if { UInt32(1) } else { version2() } => version!
+        random! -> below(21) => originalLength
+        random! -> bytes(originalLength) => original
+        random! -> below(21) => localLength
+        random! -> bytes(localLength) => local
+        1 + (random! -> below(20)) => sourceLength
+        random! -> bytes(sourceLength) => source!
+        randomTime(random!) => issued
+        initialDatagram(version!, original, local, []) => datagram
+        firstPacket(datagram) => packet
+        secret! -> retry.issueToken(client, datagram, packet, source!, issued) => token!
+        [UInt8; ~] => output!
+        output! -> retry.appendRetry(datagram, packet, source!, token!)
+        noteBytes(hasher!, output!)
+        later(random!, issued) => now
+        random! -> below(16) => change
+        change == 6 -> if {
+            random! -> below(token! -> len) => position
+            random! -> below(8) => bit
+            flipBit(token!, position, bit)
+        }
+        change == 7 -> if {
+            random! -> below(token! -> len) => length
+            shorten(token!, length)
+        }
+        change == 8 -> if {
+            randomByte(random!) => added
+            token! -> push(added)
+        }
+        change == 9 -> if { bump(secret!, 31) }
+        change == 12
+            -> if { version! == 1 -> if { version2() } else { UInt32(1) } => version! }
+        change == 13 -> if { bump(source!, (source! -> len) - 1) }
+        change == 14 -> if { shorten(source!, (source! -> len) - 1) }
+        change == 15 -> if { replaceToken(token!, random!) }
+        moved(client, change == 10, change == 11) => returning
+        checked(secret!, returning, version!, source!, token!, now) -> when {
+            Valid(identifier) {
+                results![0] + 1 => results![0]
+                note(hasher!, 0)
+                noteBytes(hasher!, identifier)
+            }
+            Invalid {
+                results![1] + 1 => results![1]
+                note(hasher!, 1)
+                note(hasher!, 0)
+            }
+            Foreign {
+                results![2] + 1 => results![2]
+                note(hasher!, 2)
+                note(hasher!, 0)
+            }
+        }
+        left! - 1 => left!
+    }
+    hasher! -> finish => digest
+    "flows $count $(results![0]) $(results![1]) $(results![2]) " -> print
+    printHex(digest)
+    "" -> println
+}
+
+# Answers to other versions, whose connection IDs can have up to 255 bytes.
+negotiations count: Int -> Unit uses Console {
+    Random { state: 22 } => random!
+    sha256.create() => hasher!
+    count => left!
+    left! > 0 -> while {
+        random! -> below(2) == 0 -> if { 21 } else { 256 } => limit
+        random! -> below(limit) => destinationLength
+        random! -> bytes(destinationLength) => destination
+        random! -> below(limit) => sourceLength
+        random! -> bytes(sourceLength) => source
+        random! -> below(6) => versionCount
+        [UInt32; ~] => versions!
+        (versions! -> len) < versionCount -> while {
+            random! -> below(4) == 0 -> if {
+                # A draft of version 1.
+                UInt32(random! -> below(40)) + 4_278_190_080
+            } else { UInt32(random! -> below(1_073_741_824)) + 1 } => version
+            versions! -> push(version)
+        }
+        randomByte(random!) => unused
+        # A long header of version 1a2b3c4d.
+        [UInt8; ~] => datagram!
+        datagram! -> push(192)
+        appendVersion(datagram!, 439_041_101)
+        appendId(datagram!, destination)
+        appendId(datagram!, source)
+        [UInt8; ~] => output!
+        output! -> retry.appendVersionNegotiation(datagram!, firstPacket(datagram!), versions!, unused)
+        noteBytes(hasher!, output!)
+        left! - 1 => left!
+    }
+    hasher! -> finish => digest
+    "negotiations $count " -> print
+    printHex(digest)
+    "" -> println
+}
+
+array16 bytes: [UInt8] -> [UInt8; 16] {
+    [UInt8(0); 16] => result!
+    0 => index!
+    index! < 16 -> while {
+        bytes[index!] => result![index!]
+        index! + 1 => index!
+    }
+    result!
+}
+
+detected token: [UInt8; 16] -> Unit uses Console {
+    "detected " -> print
+    16 => length!
+    length! < 26 -> while {
+        counting(0, length! - 16) => datagram!
+        append(datagram!, token)
+        datagram! -> retry.isReset(token)
+            -> if { "1" -> print } else { "0" -> print }
+        length! + 1 => length!
+    }
+    " " -> print
+    0 => index!
+    index! < 16 -> while {
+        counting(0, 24) => datagram!
+        append(datagram!, token)
+        flipBit(datagram!, 24 + index!, index! % 8)
+        datagram! -> retry.isReset(token)
+            -> if { "1" -> print } else { "0" -> print }
+        index! + 1 => index!
+    }
+    "" -> println
+}
+
+resets: -> Unit uses Console {
+    sha256.create() => hasher!
+    counting(0, 32) => key
+    "token " -> print
+    printHex(key -> retry.resetToken(counting(200, 12)))
+    "" -> println
+    Random { state: 23 } => random!
+    0 => length!
+    length! < 21 -> while {
+        random! -> bytes(length!) => identifier
+        noteBytes(hasher!, key -> retry.resetToken(identifier))
+        length! + 1 => length!
+    }
+    random! -> bytes(16) => tokenBytes
+    array16(tokenBytes) => token
+    [26, 25, 5, 4, 0] => available
+    "sizes" -> print
+    0 => index!
+    index! < 50 -> while {
+        index! -> when {
+            < 48 { index! }
+            == 48 { 1_200 }
+            else { 65_527 }
+        } => received
+        random! -> bytes(26) => unpredictable
+        0 => choice!
+        choice! < 5 -> while {
+            [UInt8; ~] => output!
+            output! -> retry.appendReset(token, received, prefix(unpredictable, available[choice!])) => sent
+            sent -> if { note(hasher!, 1) } else { note(hasher!, 0) }
+            choice! == 0 -> if { " $(output! -> len)" -> print }
+            noteBytes(hasher!, output!)
+            choice! + 1 => choice!
+        }
+        index! + 1 => index!
+    }
+    "" -> println
+    hasher! -> finish => digest
+    "resets " -> print
+    printHex(digest)
+    "" -> println
+    detected(token)
+}
+
+main {
+    examples()
+    flows(20_000)
+    negotiations(5_000)
+    resets()
+}

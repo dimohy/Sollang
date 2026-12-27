@@ -1,0 +1,211 @@
+namespace std.net.quic.send_buffer
+
+import std.net.quic.ranges as ranges
+import std.net.quic.receive_buffer as storage
+
+# Bytes written by the program until the peer has acknowledged them. The writer
+# decides how many bytes are held; a buffer refuses more than 2^30. Parts that
+# are acknowledged out of order or lost are remembered as at most 1,024 ranges
+# each. Beyond that a buffer sends some bytes again although the peer has them.
+public struct SendBuffer {
+    ring: storage.Ring
+    # Every byte below was acknowledged. The ring begins with this offset.
+    origin: UInt64
+    # The first offset that was never sent.
+    unsent: UInt64
+    # The offset after the last byte written.
+    end: UInt64
+    # Acknowledged bytes behind a gap.
+    acknowledged: ranges.Ranges
+    # Bytes to send again.
+    lost: ranges.Ranges
+    # Whether `finish` was called, so the stream ends at `end`.
+    isFinished: Bool
+    # Whether the end has to be sent, for the first time or again.
+    isEndDue: Bool
+    isEndAcknowledged: Bool
+}
+
+# Bytes from `start` up to but not including `end` for one frame.
+public struct Part {
+    public start: UInt64
+    public end: UInt64
+    # Whether the stream ends at `end`. Such a part may be empty.
+    public fin: Bool
+    # How many of the bytes are sent for the first time. Only those count for
+    # flow control.
+    public fresh: Int
+}
+
+public create: -> SendBuffer => createAt(0)
+
+# A buffer whose first byte has the offset `position`.
+public createAt position: UInt64 -> SendBuffer {
+    SendBuffer {
+        ring: storage.emptyRing()
+        origin: position
+        unsent: position
+        end: position
+        acknowledged: ranges.empty(rangeLimit())
+        lost: ranges.empty(rangeLimit())
+        isFinished: false
+        isEndDue: false
+        isEndAcknowledged: false
+    }
+}
+
+rangeLimit: -> Int => 1_024
+
+smaller left: UInt64, right: UInt64 -> UInt64 => left < right -> if { left } else { right }
+
+larger left: UInt64, right: UInt64 -> UInt64 => left > right -> if { left } else { right }
+
+impl SendBuffer {
+    # Adds bytes[start .. start + length). Nothing is added after `finish`, from
+    # outside of `bytes` or when more than 2^30 bytes would be held.
+    public append: mut self, bytes: [UInt8], start: Int, length: Int -> Unit {
+        self -> held => held
+        length > 0 and start >= 0 and start <= (bytes -> len) - length
+            and length <= storage.ringLimit() - held and not self.isFinished
+            -> unless { return }
+        self.ring -> makeRoom(held + length, held)
+        self.ring -> write(held, bytes, start, length)
+        self.end + UInt64(length) => self.end
+    }
+
+    # No more bytes follow.
+    public finish: mut self -> Unit {
+        self.isFinished -> unless {
+            true => self.isFinished
+            true => self.isEndDue
+        }
+    }
+
+    # How many bytes are kept, sent or not. A byte is kept until it and all bytes
+    # before it are acknowledged.
+    public held: self -> Int => Int(self.end - self.origin)
+
+    # The offset after the last byte written.
+    public written: self -> UInt64 => self.end
+
+    # The offset after the last byte that was sent at least once.
+    public sent: self -> UInt64 => self.unsent
+
+    # The offset up to which every byte was acknowledged.
+    public acknowledgedEnd: self -> UInt64 => self.origin
+
+    # How many bytes were never sent.
+    public waiting: self -> Int => Int(self.end - self.unsent)
+
+    # The end of the bytes that may be sent when new ones must stay below `maximum`.
+    sendable: self, maximum: UInt64 -> UInt64 => larger(self.unsent, smaller(self.end, maximum))
+
+    # Whether something can be sent when new bytes must stay below `maximum`.
+    public hasPart: self, maximum: UInt64 -> Bool {
+        not (self.lost -> isEmpty) or (self -> sendable(maximum)) > self.unsent
+            or (self.isEndDue and self.unsent == self.end)
+    }
+
+    # The next part of at most `maxBytes`, lost bytes before new ones. New bytes
+    # stay below `maximum`. The part counts as sent.
+    public next: mut self, maxBytes: Int, maximum: UInt64 -> Option<Part> {
+        self.lost -> isEmpty => isNew
+        isNew -> if { self.unsent } else { self.lost -> start(0) } => start
+        isNew -> if { self.unsent } else { self.lost -> end(0) } => known
+        # New bytes continue a lost part that ends where they begin.
+        known == self.unsent -> if { self -> sendable(maximum) } else { known } => limit
+        maxBytes < 1 -> if { UInt64(0) } else { UInt64(maxBytes) } => room
+        smaller(limit, start + room) => end
+        self.isFinished and end == self.end => fin
+        start < end or (fin and self.isEndDue) -> unless { Option<Part>.None -> return }
+        self.lost -> removeBelow(end)
+        larger(end, self.unsent) - self.unsent => fresh
+        self.unsent + fresh => self.unsent
+        fin -> if { false => self.isEndDue }
+        Option<Part>.Some(Part { start: start, end: end, fin: fin, fresh: Int(fresh) })
+    }
+
+    # Appends the bytes from `start` up to but not including `end` to `output`.
+    # They must be held; otherwise nothing is appended.
+    public copy: self, start: UInt64, end: UInt64, output: mut [UInt8; ~] -> Unit {
+        start >= self.origin and start < end and end <= self.end
+            -> unless { return }
+        self.ring -> copy(Int(start - self.origin), Int(end - start), output)
+    }
+
+    # A part that was sent arrived. Reports may come in any order and repeatedly,
+    # and an acknowledged byte never becomes lost.
+    public onAcknowledged: mut self, start: UInt64, end: UInt64, fin: Bool -> Unit {
+        fin and self.isFinished -> if {
+            true => self.isEndAcknowledged
+            false => self.isEndDue
+        }
+        smaller(end, self.unsent) => last
+        start < last -> unless { return }
+        start <= self.origin -> if {
+            self -> release(last)
+            return
+        }
+        self.acknowledged -> insert(start, last) -> when {
+            Some(_) { true }
+            None { false }
+        } -> if { self.lost -> remove(start, last) => removed } else { self -> repeat(start, last) }
+    }
+
+    # A part that was sent did not arrive.
+    public onLost: mut self, start: UInt64, end: UInt64, fin: Bool -> Unit {
+        fin and self.isFinished and not self.isEndAcknowledged
+            -> if { true => self.isEndDue }
+        smaller(end, self.unsent) => last
+        larger(start, self.origin) => position!
+        position! < last -> while {
+            self.acknowledged -> contiguousEnd(position!) => from
+            self -> nextAcknowledged(from, last) => to
+            from < to -> if { self -> repeat(from, to) }
+            to => position!
+        }
+    }
+
+    # Whether the end and every byte before it were acknowledged.
+    public isComplete: self -> Bool => self.isEndAcknowledged and self.origin == self.end
+
+    # Forgets the bytes below `end` and the acknowledged ones that follow them.
+    release: mut self, end: UInt64 -> Unit {
+        end > self.origin -> unless { return }
+        self -> held => held
+        self.acknowledged -> contiguousEnd(end) => reached
+        self.acknowledged -> removeBelow(reached)
+        self.lost -> removeBelow(reached)
+        self.ring -> drop(Int(reached - self.origin), held)
+        reached => self.origin
+    }
+
+    # Where the first acknowledged range after `from` begins, but at most `limit`.
+    nextAcknowledged: self, from: UInt64, limit: UInt64 -> UInt64 {
+        self.acknowledged -> count => count
+        0 => low!
+        count => high!
+        low! < high! -> while {
+            (low! + high!) / 2 => middle
+            (self.acknowledged -> start(middle)) > from
+                -> if { middle => high! } else { middle + 1 => low! }
+        }
+        low! < count -> if { smaller(self.acknowledged -> start(low!), limit) } else { limit }
+    }
+
+    # Marks bytes to be sent again. When there are too many separate parts, the
+    # bytes up to the next or from the previous one are sent again as well.
+    repeat: mut self, start: UInt64, end: UInt64 -> Unit {
+        self.lost -> insert(start, end) -> when {
+            Some(_) { return }
+            None {}
+        }
+        self.lost -> count => count
+        0 => index!
+        index! < count and (self.lost -> start(index!)) < start
+            -> while { index! + 1 => index! }
+        index! < count -> if { start } else { self.lost -> end(count - 1) } => from
+        index! < count -> if { self.lost -> start(index!) } else { end } => to
+        self.lost -> insert(from, to) => joined
+    }
+}

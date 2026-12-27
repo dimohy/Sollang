@@ -1,0 +1,283 @@
+import std.net.quic.receive_buffer as receive_buffer
+
+# Compares random operations with a model that has one entry for every byte of
+# the run. Every insertion is checked for its result, every read for its bytes,
+# and the position and the readable bytes after each step.
+struct Random {
+    state: Long
+}
+
+impl Random {
+    # A number from 0 to `limit` - 1.
+    below: mut self, limit: Int -> Int {
+        (self.state * 48_271) % 2_147_483_647 => state
+        state => self.state
+        Int(state / 7 % Long(limit))
+    }
+}
+
+struct Setup {
+    # The offset of the first byte of the run.
+    base: UInt64
+    # The most bytes of the run. The buffer accepts nothing behind them only when
+    # they end at the highest offset, so other runs need more than they read.
+    total: Int
+    capacity: Int
+    gaps: Int
+    # The longest piece that is inserted and the longest one that is read.
+    longest: Int
+    rounds: Int
+    seed: Long
+}
+
+struct Totals {
+    added: Int
+    tooFar: Int
+    tooManyGaps: Int
+    conflicts: Int
+    read: Int
+}
+
+# Offsets count from the beginning of the run.
+struct Model {
+    held: [Bool; ~]
+    values: [UInt8; ~]
+    position: Int
+    capacity: Int
+    gaps: Int
+}
+
+setFlag flags: mut [Bool; ~], index: Int -> Unit {
+    true => flags[index]
+}
+
+setByte bytes: mut [UInt8; ~], index: Int, value: UInt8 -> Unit {
+    value => bytes[index]
+}
+
+createModel setup: Setup -> Model {
+    [Bool; ~] => held!
+    [UInt8; ~] => values!
+    0 => index!
+    index! < setup.total -> while {
+        held! -> push(false)
+        values! -> push(0)
+        index! + 1 => index!
+    }
+    Model { held: held!, values: values!, position: 0, capacity: setup.capacity, gaps: setup.gaps }
+}
+
+impl Model {
+    total: self -> Int => self.held -> len
+
+    readable: self -> Int {
+        self.position => end!
+        end! < (self -> total) and self.held[end!]
+            -> while { end! + 1 => end! }
+        end! - self.position
+    }
+
+    # How many separate pieces lie behind the readable bytes when the bytes from
+    # `from` to `end` are added.
+    pieces: self, from: Int, end: Int -> Int {
+        0 => count!
+        true => previous!
+        self.position => index!
+        self.position + self.capacity => limit
+        index! < limit and index! < (self -> total) -> while {
+            self.held[index!] or (index! >= from and index! < end) => isHeld
+            isHeld and not previous! -> if { count! + 1 => count! }
+            isHeld => previous!
+            index! + 1 => index!
+        }
+        count!
+    }
+
+    differs: self, from: Int, end: Int, bytes: [UInt8], first: Int -> Bool {
+        false => found!
+        from => index!
+        index! < end -> while {
+            self.held[index!] and self.values[index!] != bytes[first + index! - from]
+                -> if { true => found! }
+            index! + 1 => index!
+        }
+        found!
+    }
+
+    # The result that the buffer has to return: 0 for Added, 1 for TooFar, 2 for
+    # TooManyGaps and 3 for Conflict. Only accepted bytes enter the model.
+    insert: mut self, offset: Int, bytes: [UInt8], start: Int, length: Int -> Int {
+        offset + length => end
+        length < 1 or end <= self.position -> if { 0 -> return }
+        end > self.position + self.capacity or end > (self -> total)
+            -> if { 1 -> return }
+        offset < self.position -> if { self.position } else { offset } => from
+        start + from - offset => first
+        self -> differs(from, end, bytes, first) -> if { 3 -> return }
+        (self -> pieces(from, end)) > self.gaps -> if { 2 -> return }
+        from => index!
+        index! < end -> while {
+            setFlag(self.held, index!)
+            setByte(self.values, index!, bytes[first + index! - from])
+            index! + 1 => index!
+        }
+        0
+    }
+
+    # Whether `output` begins with the next `count` bytes, which are then read.
+    read: mut self, count: Int, output: [UInt8] -> Bool {
+        (output -> len) == count -> unless { false -> return }
+        0 => index!
+        index! < count -> while {
+            output[index!] == self.values[self.position + index!]
+                -> unless { false -> return }
+            index! + 1 => index!
+        }
+        self.position + count => self.position
+        true
+    }
+}
+
+code result: receive_buffer.Inserted -> Int {
+    result -> when {
+        Added { 0 }
+        TooFar { 1 }
+        TooManyGaps { 2 }
+        Conflict { 3 }
+    }
+}
+
+impl Totals {
+    note: mut self, code: Int -> Unit {
+        code -> when {
+            == 0 { self.added + 1 => self.added }
+            == 1 { self.tooFar + 1 => self.tooFar }
+            == 2 { self.tooManyGaps + 1 => self.tooManyGaps }
+            else { self.conflicts + 1 => self.conflicts }
+        }
+    }
+}
+
+# Bytes that agree with the model except for one of them now and then. Some
+# unrelated bytes surround them.
+piece model: ref Model, random: mut Random, offset: Int, before: Int, length: Int -> [UInt8; ~] {
+    [UInt8; ~] => bytes!
+    0 => index!
+    index! < before + length + 2 -> while {
+        offset + index! - before => place
+        place >= model.position and place < (model -> total) => isInside
+        random -> below(256) => value
+        isInside and model.held[place]
+            -> if { bytes! -> push(model.values[place]) } else { bytes! -> push(UInt8(value)) }
+        index! + 1 => index!
+    }
+    length > 0 and (random -> below(8)) == 0 -> if {
+        before + (random -> below(length)) => changed
+        bytes![changed] == 0 -> if { UInt8(1) } else { bytes![changed] - 1 } => value
+        setByte(bytes!, changed, value)
+    }
+    bytes!
+}
+
+insertOne buffer: mut receive_buffer.ReceiveBuffer, model: mut Model, random: mut Random, setup: Setup, totals: mut Totals -> Bool {
+    # Most pieces begin near the read position, so that the run advances.
+    (random -> below(3)) == 0
+        -> if { setup.capacity + 40 } else { setup.longest * 2 } => spread
+    model.position + (random -> below(spread)) - (random -> below(setup.longest)) => wanted
+    wanted < 0 -> if { 0 } else { wanted } => offset
+    random -> below(setup.longest + 1) => length
+    random -> below(4) => before
+    piece(model, random, offset, before, length) => bytes
+    model -> insert(offset, bytes, before, length) => expected
+    buffer -> insert(setup.base + UInt64(offset), bytes, before, length) -> code => actual
+    totals -> note(actual)
+    actual == expected
+}
+
+readOne buffer: mut receive_buffer.ReceiveBuffer, model: mut Model, random: mut Random, setup: Setup, totals: mut Totals -> Bool {
+    (random -> below(setup.longest * 3)) - 2 => most
+    model -> readable => readable
+    most < readable -> if { most } else { readable } => limited
+    limited < 0 -> if { 0 } else { limited } => expected
+    [UInt8; ~] => output!
+    buffer -> read(output!, most) => count
+    totals.read + count => totals.read
+    count == expected and (model -> read(count, output!))
+}
+
+run setup: Setup -> Bool uses Console {
+    Random { state: setup.seed } => random!
+    createModel(setup) => model!
+    receive_buffer.createAt(setup.base, setup.capacity, setup.gaps) => buffer!
+    Totals { added: 0, tooFar: 0, tooManyGaps: 0, conflicts: 0, read: 0 } => totals!
+    0 => round!
+    round! < setup.rounds -> while {
+        (random! -> below(4)) == 0
+            -> if { readOne(buffer!, model!, random!, setup, totals!) } else { insertOne(buffer!, model!, random!, setup, totals!) } => isSame
+        isSame and (buffer! -> available) == (model! -> readable)
+            and (buffer! -> position) == setup.base + UInt64(model!.position)
+            -> unless {
+                "round $(round!) differs" -> println
+                false -> return
+            }
+        round! + 1 => round!
+    }
+    "capacity $(setup.capacity) gaps $(setup.gaps) added=$(totals!.added) far=$(totals!.tooFar) refused=$(totals!.tooManyGaps) conflicts=$(totals!.conflicts) read=$(totals!.read)" -> println
+    true
+}
+
+# The highest offset of a stream.
+highest: -> UInt64 => 4_611_686_018_427_387_903
+
+check name: Text, holds: Bool -> Unit uses Console {
+    holds -> unless { "$name differs" -> println }
+}
+
+# Slices and offsets that no frame can have, and a buffer that keeps nothing.
+edges: -> Unit uses Console {
+    [1, 2, 3, 4] => numbers
+    [UInt8; ~] => bytes!
+    0 => index!
+    index! < 4 -> while {
+        bytes! -> push(UInt8(numbers[index!]))
+        index! + 1 => index!
+    }
+    receive_buffer.create(100, 4) => buffer!
+    check("negative start", (buffer! -> insert(0, bytes!, -1, 2) -> code) == 1)
+    check("slice beyond the end", (buffer! -> insert(0, bytes!, 2, 3) -> code) == 1)
+    check("longest slice", (buffer! -> insert(0, bytes!, 2_147_483_647, 2_147_483_647) -> code) == 1)
+    check("negative length", (buffer! -> insert(0, bytes!, 0, -1) -> code) == 0)
+    check("largest offset", (buffer! -> insert(18_446_744_073_709_551_615, bytes!, 0, 4) -> code) == 1)
+    check("nothing was added", (buffer! -> available) == 0)
+    check("whole slice", (buffer! -> insert(0, bytes!, 0, 4) -> code) == 0)
+    check("four bytes", (buffer! -> available) == 4)
+    receive_buffer.create(-5, -5) => closed!
+    check("no capacity", (closed! -> insert(0, bytes!, 0, 1) -> code) == 1)
+    receive_buffer.create(10, 0) => ordered!
+    check("no gaps", (ordered! -> insert(1, bytes!, 1, 1) -> code) == 2)
+    check("in order", (ordered! -> insert(0, bytes!, 0, 1) -> code) == 0)
+    receive_buffer.createAt(highest() - 2, 100, 4) => last!
+    check("beyond the highest offset", (last! -> insert(highest() - 2, bytes!, 0, 3) -> code) == 1)
+    check("up to the highest offset", (last! -> insert(highest() - 2, bytes!, 0, 2) -> code) == 0)
+    [UInt8; ~] => output!
+    check("last bytes", (last! -> read(output!, 5)) == 2 and (last! -> position) == highest())
+    check("after the last bytes", (last! -> insert(highest(), bytes!, 0, 1) -> code) == 1)
+}
+
+main {
+    [
+    Setup { base: 0, total: 100_000, capacity: 1, gaps: 1, longest: 3, rounds: 20_000, seed: 1 },
+    Setup { base: 0, total: 200_000, capacity: 64, gaps: 1, longest: 12, rounds: 20_000, seed: 2 },
+    Setup { base: 7, total: 400_000, capacity: 300, gaps: 4, longest: 40, rounds: 20_000, seed: 3 },
+    Setup { base: 1_073_741_000, total: 400_000, capacity: 1_000, gaps: 12, longest: 30, rounds: 20_000, seed: 4 },
+    Setup { base: highest() - 60_000, total: 60_000, capacity: 700, gaps: 8, longest: 50, rounds: 20_000, seed: 5 },
+    Setup { base: 0, total: 4_000_000, capacity: 9_000, gaps: 16, longest: 1_200, rounds: 5_000, seed: 6 },
+    ] => setups
+    0 => index!
+    index! < 6 -> while {
+        run(setups[index!]) -> unless { "setup $(index!) differs" -> println }
+        index! + 1 => index!
+    }
+    edges()
+    "done" -> println
+}

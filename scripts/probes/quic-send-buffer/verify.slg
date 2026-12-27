@@ -1,0 +1,451 @@
+import std.net.quic.send_buffer as send_buffer
+
+# Compares random operations with a model that has one entry for every byte of
+# the run. Every part is checked for its place, its flags and its bytes, and the
+# held bytes and the end after each step.
+struct Random {
+    state: Long
+}
+
+impl Random {
+    # A number from 0 to `limit` - 1.
+    below: mut self, limit: Int -> Int {
+        (self.state * 48_271) % 2_147_483_647 => state
+        state => self.state
+        Int(state / 7 % Long(limit))
+    }
+}
+
+struct Setup {
+    # The offset of the first byte.
+    base: UInt64
+    total: Int
+    # The longest write and the longest part.
+    longest: Int
+    # The most bytes that the program keeps in the buffer.
+    window: Int
+    seed: Long
+}
+
+struct Totals {
+    rounds: Int
+    parts: Int
+    # Bytes that were sent more than once.
+    repeated: Int
+}
+
+# Offsets count from the beginning of the run.
+struct Model {
+    # 0: written, 1: sent, 2: lost, 3: acknowledged
+    states: [Int; ~]
+    values: [UInt8; ~]
+    sent: Int
+    # The first byte that is not acknowledged.
+    origin: Int
+    isFinished: Bool
+    isEndDue: Bool
+    isEndAcknowledged: Bool
+}
+
+struct Expected {
+    exists: Bool
+    start: Int
+    end: Int
+    fin: Bool
+    fresh: Int
+}
+
+# A part in flight.
+struct Flight {
+    start: Int
+    end: Int
+    fin: Bool
+}
+
+setState states: mut [Int; ~], index: Int, state: Int -> Unit {
+    state => states[index]
+}
+
+createModel: -> Model {
+    [Int; ~] => states
+    [UInt8; ~] => values
+    Model {
+        states: states
+        values: values
+        sent: 0
+        origin: 0
+        isFinished: false
+        isEndDue: false
+        isEndAcknowledged: false
+    }
+}
+
+impl Model {
+    written: self -> Int => self.states -> len
+
+    append: mut self, bytes: [UInt8], start: Int, length: Int -> Unit {
+        0 => index!
+        index! < length -> while {
+            self.states -> push(0)
+            self.values -> push(bytes[start + index!])
+            index! + 1 => index!
+        }
+    }
+
+    finish: mut self -> Unit {
+        self.isFinished -> unless { true => self.isEndDue }
+        true => self.isFinished
+    }
+
+    firstLost: self -> Int {
+        self.origin => index!
+        index! < self.sent and self.states[index!] != 2
+            -> while { index! + 1 => index! }
+        index!
+    }
+
+    expected: self, maxBytes: Int, maximum: Int -> Expected {
+        self -> firstLost => start
+        start => end!
+        end! < (self -> written) and end! - start < maxBytes
+            and (self.states[end!] == 2 or (self.states[end!] == 0 and end! < maximum))
+            -> while { end! + 1 => end! }
+        self.isFinished and end! == (self -> written) => fin
+        start > self.sent -> if { start } else { self.sent } => known
+        end! > known -> if { end! - known } else { 0 } => fresh
+        end! > start or (fin and self.isEndDue) => exists
+        Expected { exists: exists, start: start, end: end!, fin: fin, fresh: fresh }
+    }
+
+    onSent: mut self, part: Expected -> Unit {
+        part.start => index!
+        index! < part.end -> while {
+            setState(self.states, index!, 1)
+            index! + 1 => index!
+        }
+        part.end > self.sent -> if { part.end => self.sent }
+        part.fin -> if { false => self.isEndDue }
+    }
+
+    onAcknowledged: mut self, start: Int, end: Int, fin: Bool -> Unit {
+        start => index!
+        index! < end and index! < self.sent -> while {
+            setState(self.states, index!, 3)
+            index! + 1 => index!
+        }
+        fin and self.isFinished -> if {
+            true => self.isEndAcknowledged
+            false => self.isEndDue
+        }
+        self.origin => origin!
+        origin! < (self -> written) and self.states[origin!] == 3
+            -> while { origin! + 1 => origin! }
+        origin! => self.origin
+    }
+
+    onLost: mut self, start: Int, end: Int, fin: Bool -> Unit {
+        start => index!
+        index! < end and index! < self.sent -> while {
+            self.states[index!] == 1 -> if { setState(self.states, index!, 2) }
+            index! + 1 => index!
+        }
+        fin and self.isFinished and not self.isEndAcknowledged
+            -> if { true => self.isEndDue }
+    }
+
+    isComplete: self -> Bool => self.isEndAcknowledged and self.origin == (self -> written)
+
+    # Whether `output` is the part from `start` to `end`.
+    hasBytes: self, start: Int, end: Int, output: [UInt8] -> Bool {
+        (output -> len) == end - start -> unless { false -> return }
+        start => index!
+        index! < end -> while {
+            output[index! - start] == self.values[index!]
+                -> unless { false -> return }
+            index! + 1 => index!
+        }
+        true
+    }
+}
+
+randomBytes random: mut Random, length: Int -> [UInt8; ~] {
+    [UInt8; ~] => bytes!
+    0 => index!
+    index! < length -> while {
+        random -> below(256) => value
+        bytes! -> push(UInt8(value))
+        index! + 1 => index!
+    }
+    bytes!
+}
+
+writeSome buffer: mut send_buffer.SendBuffer, model: mut Model, random: mut Random, setup: Setup -> Unit {
+    (random -> below(setup.longest)) + 1 => wanted
+    setup.window - (buffer -> held) => room
+    setup.total - (model -> written) => left
+    wanted < room -> if { wanted } else { room } => fitting
+    fitting < left -> if { fitting } else { left } => length
+    random -> below(3) => before
+    randomBytes(random, before + length + 2) => bytes
+    buffer -> append(bytes, before, length)
+    model.isFinished -> unless { model -> append(bytes, before, length) }
+    left == length and (random -> below(4)) == 0 -> if {
+        buffer -> finish
+        model -> finish
+    }
+}
+
+same part: send_buffer.Part, expected: Expected, base: UInt64 -> Bool {
+    part.fin and expected.fin or (not part.fin and not expected.fin) => hasSameEnd
+    expected.exists and hasSameEnd and part.start == base + UInt64(expected.start)
+        and part.end == base + UInt64(expected.end) and part.fresh == expected.fresh
+}
+
+sendOne buffer: mut send_buffer.SendBuffer, model: mut Model, flights: mut [Flight; ~], maxBytes: Int, maximum: Int, base: UInt64, totals: mut Totals -> Bool {
+    base + UInt64(maximum) => limit
+    model -> expected(maxBytes, maximum) => expected
+    model -> expected(1, maximum) => any
+    buffer -> hasPart(limit) => hasPart
+    hasPart and any.exists or (not hasPart and not any.exists)
+        -> unless { false -> return }
+    buffer -> next(maxBytes, limit) -> when {
+        Some(value) { value }
+        None { not expected.exists -> return }
+    } => part
+    same(part, expected, base) -> unless { false -> return }
+    [UInt8; ~] => output!
+    buffer -> copy(part.start, part.end, output!)
+    model -> onSent(expected)
+    flights -> push(Flight { start: expected.start, end: expected.end, fin: expected.fin })
+    totals.parts + 1 => totals.parts
+    totals.repeated + expected.end - expected.start - expected.fresh => totals.repeated
+    model -> hasBytes(expected.start, expected.end, output!)
+}
+
+# Reports a random part in flight, or bytes that no part had like that.
+reportOne buffer: mut send_buffer.SendBuffer, model: mut Model, flights: mut [Flight; ~], random: mut Random, base: UInt64 -> Unit {
+    random -> below(8) => action
+    flights -> len => count
+    action == 0 and model.sent > 0 -> if {
+        random -> below(model.sent) => start
+        start + (random -> below(200)) => end
+        (random -> below(2)) == 0 -> if {
+            buffer -> onAcknowledged(base + UInt64(start), base + UInt64(end), false)
+            model -> onAcknowledged(start, end, false)
+        } else {
+            buffer -> onLost(base + UInt64(start), base + UInt64(end), false)
+            model -> onLost(start, end, false)
+        }
+        return
+    }
+    count > 0 -> unless { return }
+    random -> below(count) => index
+    flights[index] => flight
+    base + UInt64(flight.start) => start
+    base + UInt64(flight.end) => end
+    action < 4 -> if {
+        buffer -> onLost(start, end, flight.fin)
+        model -> onLost(flight.start, flight.end, flight.fin)
+    } else {
+        buffer -> onAcknowledged(start, end, flight.fin)
+        model -> onAcknowledged(flight.start, flight.end, flight.fin)
+    }
+    # Some parts stay, so that they are reported once more.
+    action == 7 -> unless {
+        flights -> exchange(index, count - 1)
+        flights -> take(count - 1) => reported
+    }
+}
+
+agrees buffer: ref send_buffer.SendBuffer, model: ref Model, base: UInt64 -> Bool {
+    buffer -> isComplete => isComplete
+    model -> isComplete => expected
+    isComplete and expected or (not isComplete and not expected) => hasSameEnd
+    hasSameEnd and (buffer -> held) == (model -> written) - model.origin
+        and (buffer -> written) == base + UInt64(model -> written)
+        and (buffer -> sent) == base + UInt64(model.sent)
+}
+
+run setup: Setup -> Bool uses Console {
+    Random { state: setup.seed } => random!
+    createModel() => model!
+    send_buffer.createAt(setup.base) => buffer!
+    [Flight; ~] => flights!
+    Totals { rounds: 0, parts: 0, repeated: 0 } => totals!
+    model! -> isComplete => isComplete!
+    not isComplete! and totals!.rounds < 400_000 -> while {
+        random! -> below(10) => action
+        action < 3 -> if { writeSome(buffer!, model!, random!, setup) }
+        action >= 3 and action < 7 -> if {
+            (random! -> below(setup.longest + 2)) - 1 => maxBytes
+            model!.sent + (random! -> below(setup.longest * 2)) => maximum
+            sendOne(buffer!, model!, flights!, maxBytes, maximum, setup.base, totals!)
+                -> unless {
+                    "a part in round $(totals!.rounds) differs" -> println
+                    false -> return
+                }
+        }
+        action >= 7 -> if { reportOne(buffer!, model!, flights!, random!, setup.base) }
+        agrees(buffer!, model!, setup.base) -> unless {
+            "round $(totals!.rounds) differs" -> println
+            false -> return
+        }
+        totals!.rounds + 1 => totals!.rounds
+        model! -> isComplete => isComplete!
+    }
+    "window $(setup.window) rounds=$(totals!.rounds) parts=$(totals!.parts) repeated=$(totals!.repeated)" -> println
+    isComplete! and (buffer! -> held) == 0
+}
+
+# The highest offset of a stream.
+highest: -> UInt64 => 4_611_686_018_427_387_903
+
+check name: Text, holds: Bool -> Unit uses Console {
+    holds -> unless { "$name differs" -> println }
+}
+
+# Sends 6,000 single bytes and acknowledges every other one, so that far more
+# separate ranges arise than a buffer remembers. All bytes still arrive.
+manyRanges: -> Unit uses Console {
+    Random { state: 77 } => random!
+    randomBytes(random!, 6_000) => bytes
+    send_buffer.create() => buffer!
+    buffer! -> append(bytes, 0, 6_000)
+    buffer! -> finish
+    [Bool; ~] => arrived!
+    0 => index!
+    index! < 6_000 -> while {
+        arrived! -> push(false)
+        buffer! -> next(1, 6_000) => part
+        index! + 1 => index!
+    }
+    0 => offset!
+    offset! < 6_000 -> while {
+        UInt64(offset!) => start
+        offset! % 2 == 1 -> if {
+            buffer! -> onAcknowledged(start, start + 1, start == 5_999)
+            markArrived(arrived!, offset!)
+        } else { buffer! -> onLost(start, start + 1, false) }
+        offset! + 1 => offset!
+    }
+    0 => parts!
+    buffer! -> isComplete => isComplete!
+    not isComplete! and parts! < 6_000 -> while {
+        buffer! -> next(1_000, 6_000) => sent
+        resend(buffer!, sent, bytes, arrived!) -> unless { "a repeated part differs" -> println }
+        parts! + 1 => parts!
+        buffer! -> isComplete => isComplete!
+    }
+    0 => missing!
+    0 => index!
+    index! < 6_000 -> while {
+        arrived![index!] -> unless { missing! + 1 => missing! }
+        index! + 1 => index!
+    }
+    "6000 ranges: complete=$(isComplete!) missing=$(missing!) repeated parts=$(parts!)" -> println
+}
+
+markArrived arrived: mut [Bool; ~], index: Int -> Unit {
+    true => arrived[index]
+}
+
+resend buffer: mut send_buffer.SendBuffer, sent: Option<send_buffer.Part>, bytes: [UInt8], arrived: mut [Bool; ~] -> Bool {
+    sent -> when {
+        Some(value) { value }
+        None { false -> return }
+    } => part
+    [UInt8; ~] => output!
+    buffer -> copy(part.start, part.end, output!)
+    true => isSame!
+    Int(part.start) => first
+    0 => index!
+    index! < (output! -> len) -> while {
+        output![index!] == bytes[first + index!] -> unless { false => isSame! }
+        markArrived(arrived, first + index!)
+        index! + 1 => index!
+    }
+    buffer -> onAcknowledged(part.start, part.end, part.fin)
+    isSame!
+}
+
+hasPart part: Option<send_buffer.Part>, start: UInt64, end: UInt64, fin: Bool -> Bool {
+    part -> when {
+        Some(value) { value.start == start and value.end == end and (value.fin and fin or (not value.fin and not fin)) }
+        None { false }
+    }
+}
+
+isNone part: Option<send_buffer.Part> -> Bool {
+    part -> when {
+        Some(_) { false }
+        None { true }
+    }
+}
+
+# Writes that are refused, an end without bytes, and bytes up to the highest
+# offset.
+edges: -> Unit uses Console {
+    Random { state: 5 } => random!
+    randomBytes(random!, 10) => bytes
+    send_buffer.create() => buffer!
+    buffer! -> append(bytes, -1, 4)
+    buffer! -> append(bytes, 8, 3)
+    buffer! -> append(bytes, 0, -1)
+    buffer! -> append(bytes, 2_147_483_647, 2_147_483_647)
+    check("refused writes", (buffer! -> written) == 0 and not (buffer! -> hasPart(100)))
+    buffer! -> append(bytes, 0, 10)
+    check("no credit", isNone(buffer! -> next(100, 0)) and not (buffer! -> hasPart(0)))
+    check("no room", isNone(buffer! -> next(0, 100)) and isNone(buffer! -> next(-1, 100)))
+    check("credit for four", hasPart(buffer! -> next(100, 4), 0, 4, false))
+    check("credit used", not (buffer! -> hasPart(4)))
+    check("credit below the sent bytes", isNone(buffer! -> next(100, 2)))
+    [UInt8; ~] => output!
+    buffer! -> copy(3, 11, output!)
+    buffer! -> copy(5, 5, output!)
+    buffer! -> copy(6, 5, output!)
+    check("copies outside of the buffer", (output! -> len) == 0)
+    buffer! -> onLost(2, 4, false)
+    check("a lost part continues", hasPart(buffer! -> next(100, 8), 2, 8, false))
+    buffer! -> finish
+    buffer! -> append(bytes, 0, 10)
+    buffer! -> finish
+    check("the end", hasPart(buffer! -> next(100, 100), 8, 10, true))
+    check("nothing left", isNone(buffer! -> next(100, 100)))
+    buffer! -> onLost(8, 10, true)
+    buffer! -> onAcknowledged(0, 10, false)
+    check("only the end is left", hasPart(buffer! -> next(0, 0), 10, 10, true))
+    check("not complete", not (buffer! -> isComplete))
+    buffer! -> onAcknowledged(10, 10, true)
+    buffer! -> onLost(10, 10, true)
+    check("complete", (buffer! -> isComplete) and not (buffer! -> hasPart(100)))
+
+    send_buffer.create() => empty!
+    check("an unfinished stream has nothing", not (empty! -> hasPart(100)))
+    empty! -> finish
+    check("an empty stream", hasPart(empty! -> next(100, 0), 0, 0, true))
+
+    send_buffer.createAt(highest() - 10) => last!
+    last! -> append(bytes, 0, 10)
+    last! -> finish
+    check("the highest offset", hasPart(last! -> next(100, highest()), highest() - 10, highest(), true))
+    last! -> onAcknowledged(highest() - 10, highest(), true)
+    check("all acknowledged", last! -> isComplete)
+}
+
+main {
+    [
+    Setup { base: 0, total: 30_000, longest: 3, window: 40, seed: 1 },
+    Setup { base: 1_000, total: 60_000, longest: 20, window: 300, seed: 2 },
+    Setup { base: 1_073_741_000, total: 100_000, longest: 60, window: 1_000, seed: 3 },
+    Setup { base: highest() - 100_000, total: 100_000, longest: 70, window: 700, seed: 4 },
+    Setup { base: 63, total: 1_000_000, longest: 1_500, window: 20_000, seed: 5 },
+    ] => setups
+    0 => index!
+    index! < 5 -> while {
+        run(setups[index!]) -> unless { "setup $(index!) differs" -> println }
+        index! + 1 => index!
+    }
+    manyRanges()
+    edges()
+    "done" -> println
+}

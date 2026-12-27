@@ -1,0 +1,1510 @@
+namespace std.net.quic.recovery
+
+import std.crypto.bits as bits
+import std.net.quic.error as errors
+import std.net.quic.packet_number as packetNumber
+import std.net.quic.ranges as rangeSet
+import std.net.quic.sent as sent
+
+# Packet numbers, acknowledgements, loss detection, congestion control and
+# pacing for one side of a connection (RFC 9002, RFC 9000 12.3 and 13.2). The
+# module has no clock and sends nothing: calls take the current time
+# in microseconds, and `deadline` tells when to call again. The largest UInt64
+# means "never". Packet number spaces are 0 (Initial), 1 (Handshake) and
+# 2 (application data).
+#
+# No packet number, acknowledgement or time stops the program, and a peer cannot
+# make the memory grow beyond these limits: 32 ranges of received numbers in each
+# space, 65,536 packets and 262,144 contents in flight, 1,024 packets more for
+# probes, which repeat contents only while less than 524,288 are kept, 1,024
+# packets without ack-eliciting frames besides those that follow a packet in
+# flight, and 128 settled packets in each space.
+public struct Settings {
+    # The largest datagram this side sends, from 1,200 to 65,527 bytes.
+    public maxDatagramSize: UInt64
+    # What the transport parameters of this side announce, the delay in
+    # microseconds.
+    public ackDelayExponent: UInt64
+    public maxAckDelay: UInt64
+}
+
+# What an expired deadline asks for.
+public enum Probe {
+    None
+    # This space needs one or two packets with ack-eliciting frames now, whatever
+    # `allowance` says: with what waits to be sent in it, else with what
+    # `unacknowledged` lists, else with a PING.
+    Space(Int)
+}
+
+never: -> UInt64 => 18_446_744_073_709_551_615
+# Packet numbers are below 2^62.
+numberLimit: -> UInt64 => 4_611_686_018_427_387_904
+# The clock advances in steps of one millisecond, so the difference of two times
+# is exact to two steps at best.
+granularity: -> UInt64 => 2_000
+# Round-trip times count as at most 2^32 - 1 microseconds and the window grows to
+# at most 2^30 bytes. No product of the calculations below exceeds 2^63 then.
+maximumRtt: -> UInt64 => 4_294_967_295
+maximumWindow: -> UInt64 => 1_073_741_824
+maximumRanges: -> Int => 32
+maximumInFlight: -> Int => 65_536
+maximumContents: -> Int => 262_144
+# How many packets probes may add. A full journal needs them after an outage, and
+# the first answer settles what was sent before it. With the growing time between
+# them, only a peer that avoids that on purpose uses them up.
+maximumProbes: -> Int => 1_024
+maximumAckOnly: -> Int => 1_024
+maximumSettled: -> Int => 128
+# How far a path that changes the order of packets moves the limits of RFC 9002 6.1:
+# to as many packets as are known after they were lost, and to two round trips.
+maximumPacketThreshold: -> UInt64 => 128
+maximumTimeThreshold: -> UInt64 => 8
+
+smaller left: UInt64, right: UInt64 -> UInt64 {
+    left < right -> if { left } else { right }
+}
+
+larger left: UInt64, right: UInt64 -> UInt64 {
+    left > right -> if { left } else { right }
+}
+
+elapsed start: UInt64, now: UInt64 -> UInt64 {
+    now > start -> if { now - start } else { 0 }
+}
+
+after time: UInt64, delay: UInt64 -> UInt64 {
+    never() - time > delay -> if { time + delay } else { never() }
+}
+
+# The path to the peer: round-trip time (RFC 9002 section 5), congestion window
+# (section 7, NewReno) and pacing (section 7.7).
+struct Path {
+    hasSample: Bool
+    firstSample: UInt64
+    latest: UInt64
+    minimum: UInt64
+    smoothed: UInt64
+    variation: UInt64
+    # How long the peer may hold an acknowledgement back.
+    peerDelay: UInt64
+    datagram: UInt64
+    initialWindow: UInt64
+    window: UInt64
+    # Slow start ends at this window.
+    threshold: UInt64
+    # What the last growth in congestion avoidance left over, below the window.
+    remainder: UInt64
+    inFlight: UInt64
+    # Packets sent before this time belong to the last reduction of the window.
+    reducedBefore: UInt64
+    # What the last reduction has replaced, with 0 for the window when it cannot be
+    # taken back, and how many of the packets that were lost since then have not been
+    # acknowledged after all.
+    formerWindow: UInt64
+    formerThreshold: UInt64
+    formerBefore: UInt64
+    missing: UInt64
+    # A packet is lost when one with a number that is this much higher was acknowledged,
+    # or after one round trip and this many eighths of one.
+    packetThreshold: UInt64
+    timeThreshold: UInt64
+    # Packets sent before this time were in flight while the window was used up.
+    usedBefore: UInt64
+    # The bytes that pacing allowed at `creditTime`.
+    credit: UInt64
+    creditTime: UInt64
+    # How late the caller can be for a deadline, at least `granularity`.
+    lateness: UInt64
+}
+
+createPath datagram: UInt64, lateness: UInt64 -> Path {
+    smaller(10 * datagram, larger(14_720, 2 * datagram)) => window
+    Path {
+        hasSample: false
+        firstSample: 0
+        latest: 0
+        minimum: 0
+        smoothed: 333_000
+        variation: 166_500
+        peerDelay: 25_000
+        datagram: datagram
+        initialWindow: window
+        window: window
+        threshold: never()
+        remainder: 0
+        inFlight: 0
+        reducedBefore: 0
+        formerWindow: 0
+        formerThreshold: 0
+        formerBefore: 0
+        missing: 0
+        packetThreshold: 3
+        timeThreshold: 1
+        usedBefore: 0
+        credit: window
+        creditTime: 0
+        lateness: lateness
+    }
+}
+
+impl Path {
+    # Takes a round-trip time in which the peer held the acknowledgement back for
+    # `ackDelay` (RFC 9002 5.3).
+    sample: mut self, measured: UInt64, ackDelay: UInt64, now: UInt64 -> Unit {
+        smaller(measured, maximumRtt()) => latest
+        latest => self.latest
+        self.hasSample -> unless {
+            true => self.hasSample
+            now => self.firstSample
+            latest => self.minimum
+            latest => self.smoothed
+            latest / 2 => self.variation
+            return
+        }
+        latest < self.minimum -> if { latest => self.minimum }
+        latest - self.minimum >= ackDelay -> if { latest - ackDelay } else { latest } => adjusted
+        self.smoothed => smoothed
+        adjusted > smoothed -> if { adjusted - smoothed } else { smoothed - adjusted } => deviation
+        (3 * self.variation + deviation) / 4 => self.variation
+        (7 * smoothed + adjusted) / 8 => self.smoothed
+    }
+
+    # The time after which a packet that was overtaken counts as lost
+    # (RFC 9002 6.1.2).
+    lossDelay: self -> UInt64 {
+        larger(self.latest, self.smoothed) => rtt
+        larger(rtt + rtt * self.timeThreshold / 8, granularity())
+    }
+
+    # The probe timeout without the delay of the peer and without backoff
+    # (RFC 9002 6.2.1).
+    probeTimeout: self -> UInt64 {
+        self.smoothed + larger(4 * self.variation, granularity())
+    }
+
+    setPeerDelay: mut self, delay: UInt64 -> Unit {
+        delay => self.peerDelay
+    }
+
+    setLateness: mut self, lateness: UInt64 -> Unit {
+        lateness => self.lateness
+    }
+
+    # RFC 9002 7.6.1
+    persistentTime: self -> UInt64 {
+        self -> probeTimeout => timeout
+        3 * (timeout + self.peerDelay)
+    }
+
+    hasRoom: self -> Bool => self.inFlight + self.datagram <= self.window
+
+    # The most that may leave at once: the initial window, or what the pacing rate
+    # allows until a late caller comes when that is more. Packets cannot be spaced
+    # more finely than that, so a smaller limit would hold a fast path below its
+    # rate.
+    burst: self -> UInt64 {
+        5 * self.window * self.lateness / (4 * larger(self.smoothed, 1)) => rated
+        larger(self.initialWindow, smaller(rated, self.window))
+    }
+
+    # The time in which pacing allows `bytes` more, at 5/4 of the window for each
+    # round trip.
+    pacingTime: self, bytes: UInt64 -> UInt64 {
+        5 * self.window => rate
+        (bytes * 4 * larger(self.smoothed, 1) + rate - 1) / rate
+    }
+
+    creditAt: self, now: UInt64 -> UInt64 {
+        self -> burst => most
+        self.credit < most -> unless { most -> return }
+        elapsed(self.creditTime, now) => time
+        self -> pacingTime(most - self.credit) => needed
+        time < needed -> unless { most -> return }
+        self.credit + time * 5 * self.window / (4 * larger(self.smoothed, 1))
+    }
+
+    refill: mut self, now: UInt64 -> Unit {
+        self -> creditAt(now) => credit
+        credit => self.credit
+        now => self.creditTime
+    }
+
+    # When pacing allows the next full datagram; `never` when it does already or
+    # when the window is what prevents it.
+    pacingDeadline: self -> UInt64 {
+        self -> hasRoom => hasRoom
+        hasRoom and self.credit < self.datagram -> unless { never() -> return }
+        self -> pacingTime(self.datagram - self.credit) => needed
+        after(self.creditTime, needed)
+    }
+
+    # Takes over the credit once it reaches a full datagram. Doing so more often
+    # would lose the fractions of a slow rate.
+    refresh: mut self, now: UInt64 -> Unit {
+        self -> pacingDeadline => pacingDeadline
+        pacingDeadline <= now -> if { self -> refill(now) }
+    }
+
+    allowance: self, now: UInt64 -> UInt64 {
+        self -> hasRoom -> unless { 0 -> return }
+        self -> creditAt(now) => credit
+        credit < self.datagram -> if { 0 -> return }
+        smaller(credit, self.window - self.inFlight)
+    }
+
+    onSent: mut self, size: UInt64, now: UInt64 -> Unit {
+        self -> refill(now)
+        self.credit > size -> if { self.credit - size } else { UInt64(0) } => credit
+        credit => self.credit
+        self.inFlight + size => self.inFlight
+        self -> isUsedUp -> if { after(now, 1) => self.usedBefore }
+    }
+
+    # Whether congestion control keeps another datagram from leaving (RFC 9002
+    # 7.8). An empty credit alone does not tell: a short burst into a large window
+    # empties it as well.
+    isUsedUp: self -> Bool {
+        self -> hasRoom -> unless { true -> return }
+        self.credit < self.datagram and self.inFlight >= self.window / 2
+    }
+
+    # Takes a lost packet that was sent at `time`. Starts a recovery period unless the
+    # packet belongs to the last one (RFC 9002 7.3.2).
+    lose: mut self, time: UInt64, now: UInt64 -> Unit {
+        time < self.reducedBefore -> if {
+            self.missing + 1 => self.missing
+            return
+        }
+        self.window => self.formerWindow
+        self.threshold => self.formerThreshold
+        larger(self.reducedBefore, self.formerBefore) => formerBefore
+        formerBefore => self.formerBefore
+        1 => self.missing
+        after(now, 1) => self.reducedBefore
+        self.window / 2 => half
+        half => self.threshold
+        larger(half, 2 * self.datagram) => window
+        window => self.window
+        0 => self.remainder
+    }
+
+    # Takes back that a packet that was sent at `time` was lost, because it was
+    # acknowledged now. With the packet threshold `enough` it would not have been. The
+    # path changes the order of packets, so both thresholds grow (RFC 9002 6.1.1 and
+    # 6.1.2).
+    find: mut self, time: UInt64, enough: UInt64, now: UInt64 -> Unit {
+        smaller(enough, maximumPacketThreshold()) => threshold
+        larger(self.packetThreshold, threshold) => packetThreshold
+        packetThreshold => self.packetThreshold
+        elapsed(time, now) => waited
+        self.timeThreshold < maximumTimeThreshold() and (self -> lossDelay) < waited
+            -> while { self.timeThreshold + 1 => self.timeThreshold }
+        self.missing > 0 and time >= self.formerBefore
+            -> if { self.missing - 1 => self.missing }
+    }
+
+    # Takes back the last reduction once all packets that were lost since then have
+    # arrived, because then there was no congestion. Returns whether it did.
+    recover: mut self -> Bool {
+        self.formerWindow > 0 and self.missing == 0
+            -> unless { false -> return }
+        self.formerThreshold => self.threshold
+        self.formerBefore => self.reducedBefore
+        self.window < self.formerWindow -> if {
+            self.formerWindow => self.window
+            0 => self.remainder
+        }
+        0 => self.formerWindow
+        true
+    }
+
+    # Persistent congestion (RFC 9002 7.6.2 and 5.2). It stays, whatever arrives later.
+    collapse: mut self -> Unit {
+        self.reducedBefore => self.formerBefore
+        0 => self.formerWindow
+        0 => self.reducedBefore
+        2 * self.datagram => self.window
+        0 => self.remainder
+        self.latest => self.minimum
+    }
+
+    # Slow start up to the threshold, beyond it one datagram for each window of
+    # acknowledged bytes, in small steps (RFC 9002 7.3.1, 7.3.3 and B.5).
+    grow: mut self, acknowledged: UInt64 -> Unit {
+        self.window < self.threshold
+            -> if { smaller(acknowledged, self.threshold - self.window) } else { UInt64(0) } => started
+        self.window + started => window
+        smaller(acknowledged - started, maximumWindow()) => rest
+        rest * self.datagram + self.remainder => earned
+        smaller(window + earned / window, maximumWindow()) => grown
+        grown => self.window
+        earned % window => self.remainder
+    }
+}
+
+struct Entry {
+    content: sent.Content
+    next: Int
+}
+
+# What the packets of all spaces carried. The contents of one packet are a chain
+# of entries, and freed entries are used again.
+struct Contents {
+    entries: [Entry; ~]
+    # The first free entry, -1 for none.
+    free: Int
+    used: Int
+}
+
+storeEntry entries: mut [Entry; ~], index: Int, entry: Entry -> Unit {
+    entry => entries[index]
+}
+
+impl Contents {
+    # Keeps everything but ACK frames and returns the first entry of the chain, -1
+    # for an empty one.
+    add: mut self, contents: [sent.Content] -> Int {
+        -1 => first!
+        contents -> len => index!
+        index! > 0 -> while {
+            index! - 1 => index!
+            contents[index!] => content
+            content.kind == sent.ack() -> unless {
+                self -> place(Entry { content: content, next: first! }) => position
+                position => first!
+            }
+        }
+        first!
+    }
+
+    place: mut self, entry: Entry -> Int {
+        self.used + 1 => self.used
+        self.free => index
+        index < 0 -> if {
+            self.entries -> push(entry)
+            (self.entries -> len) - 1 -> return
+        }
+        self.entries[index] => unused
+        unused.next => self.free
+        storeEntry(self.entries, index, entry)
+        index
+    }
+
+    copy: self, first: Int, output: mut [sent.Content; ~] -> Unit {
+        first => index!
+        index! >= 0 -> while {
+            self.entries[index!] => entry
+            output -> push(entry.content)
+            entry.next => index!
+        }
+    }
+
+    release: mut self, first: Int -> Unit {
+        first => index!
+        index! >= 0 -> while {
+            self.entries[index!] => entry
+            Entry { content: entry.content, next: self.free } => unused
+            storeEntry(self.entries, index!, unused)
+            index! => self.free
+            self.used - 1 => self.used
+            entry.next => index!
+        }
+        self.used == 0 and (self.entries -> len) > 64
+            -> if {
+                [Entry; ~] => self.entries
+                -1 => self.free
+            }
+    }
+}
+
+struct Packet {
+    number: UInt64
+    time: UInt64
+    size: UInt64
+    isEliciting: Bool
+    isAcknowledged: Bool
+    # The end of the numbers that an ACK frame in this packet covered, 0 without
+    # one.
+    ackEnd: UInt64
+    # The first entry in `Contents`, -1 for none.
+    first: Int
+}
+
+# Sent packets in the order of their numbers, kept in a ring. The first `settled`
+# packets are acknowledged or lost. They stay for a while, so that a late
+# acknowledgement of a lost packet still finds what it carried.
+struct Journal {
+    slots: [Packet; ~]
+    head: Int
+    count: Int
+    settled: Int
+}
+
+storePacket slots: mut [Packet; ~], index: Int, packet: Packet -> Unit {
+    packet => slots[index]
+}
+
+impl Journal {
+    slot: self, index: Int -> Int {
+        self.head + index => position
+        self.slots -> len => length
+        position < length -> if { position } else { position - length }
+    }
+
+    at: self, index: Int -> Packet {
+        self -> slot(index) => position
+        self.slots[position]
+    }
+
+    put: mut self, index: Int, packet: Packet -> Unit {
+        self -> slot(index) => position
+        storePacket(self.slots, position, packet)
+    }
+
+    append: mut self, packet: Packet -> Unit {
+        self.count == (self.slots -> len) -> if { self -> enlarge(packet) }
+        self.count + 1 => self.count
+        self -> put(self.count - 1, packet)
+    }
+
+    # Doubles a full ring. The slots before `head` hold the newest packets; their
+    # copies behind the old end continue the order.
+    enlarge: mut self, filler: Packet -> Unit {
+        self.slots -> len => length
+        length == 0 -> if { self.slots -> push(filler) }
+        0 => index!
+        index! < length -> while {
+            self.slots[index!] => packet
+            self.slots -> push(packet)
+            index! + 1 => index!
+        }
+    }
+
+    settle: mut self -> Unit {
+        self.settled + 1 => self.settled
+    }
+
+    removeFirst: mut self -> Unit {
+        self -> slot(1) => head
+        head => self.head
+        self.count - 1 => self.count
+        self.settled - 1 => self.settled
+    }
+
+    removeLast: mut self -> Unit {
+        self.count - 1 => self.count
+    }
+
+    clear: mut self -> Unit {
+        0 => self.head
+        0 => self.count
+        0 => self.settled
+        (self.slots -> len) > 64 -> if { [Packet; ~] => self.slots }
+    }
+
+    # The index of the first packet that has `number` or a higher one. Numbers
+    # increase from packet to packet, so the distance to the first number is the
+    # highest possible index, and the right one unless numbers are missing.
+    find: self, number: UInt64 -> Int {
+        self.count == 0 -> if { 0 -> return }
+        self -> at(0) => front
+        number > front.number -> unless { 0 -> return }
+        number - front.number => distance
+        distance < UInt64(self.count) -> if { Int(distance) } else { self.count } => guess
+        guess < self.count -> if {
+            self -> at(guess) => packet
+            packet.number == number -> if { guess -> return }
+        }
+        0 => low!
+        guess => high!
+        low! < high! -> while {
+            (low! + high!) / 2 => middle
+            self -> at(middle) => packet
+            packet.number < number -> if { middle + 1 => low! } else { middle => high! }
+        }
+        low!
+    }
+}
+
+# What one ACK frame acknowledged for the first time.
+struct Tally {
+    # The end of the largest range.
+    end: UInt64
+    isNew: Bool
+    isEliciting: Bool
+    hasLargest: Bool
+    largestSent: UInt64
+    # Bytes of packets that were in flight while the window was used up, and those
+    # among them that were sent after the last reduction and after the one before it.
+    used: UInt64
+    fresh: UInt64
+    former: UInt64
+}
+
+struct Losses { isPersistent: Bool }
+
+encodedLength value: UInt64 -> Int {
+    value -> when {
+        < 64 { 1 }
+        < 16_384 { 2 }
+        < 1_073_741_824 { 4 }
+        else { 8 }
+    }
+}
+
+appendFourBytes output: mut [UInt8; ~], value: UInt64 -> Unit {
+    output -> push(UInt8(value / 16_777_216 % 256))
+    output -> push(UInt8(value / 65_536 % 256))
+    output -> push(UInt8(value / 256 % 256))
+    output -> push(UInt8(value % 256))
+}
+
+# Appends a variable-length integer; `value` is below 2^62.
+appendVariable output: mut [UInt8; ~], value: UInt64 -> Unit {
+    encodedLength(value) -> when {
+        == 1 { output -> push(UInt8(value)) }
+        == 2 {
+            output -> push(UInt8(value / 256 + 64))
+            output -> push(UInt8(value % 256))
+        }
+        == 4 { appendFourBytes(output, value + 2_147_483_648) }
+        else {
+            appendFourBytes(output, value / 4_294_967_296 + 3_221_225_472)
+            appendFourBytes(output, value % 4_294_967_296)
+        }
+    }
+}
+
+largestEnd acknowledged: [sent.Range] -> UInt64 {
+    UInt64(0) => end!
+    0 => index!
+    index! < (acknowledged -> len) -> while {
+        acknowledged[index!] => range
+        range.start < range.end and range.end > end! -> if { range.end => end! }
+        index! + 1 => index!
+    }
+    end!
+}
+
+# The end of the numbers that an ACK frame among the contents covers, 0 without
+# one.
+ackEndOf contents: [sent.Content] -> UInt64 {
+    UInt64(0) => end!
+    0 => index!
+    index! < (contents -> len) -> while {
+        contents[index!] => content
+        content.kind == sent.ack() -> if { smaller(content.start, numberLimit()) + 1 => end! }
+        index! + 1 => index!
+    }
+    end!
+}
+
+# Adds `start` up to `end` to a set. The lowest range makes room when the set
+# would need more ranges than its limit.
+include set: mut rangeSet.Ranges, start: UInt64, end: UInt64 -> Unit {
+    set -> insert(start, end) -> when {
+        Some(_) { true }
+        None { false }
+    } => isIncluded
+    isIncluded -> if { return }
+    set -> removeFirst
+    set -> insert(start, end) => ignored
+}
+
+struct NumberSpace {
+    isDiscarded: Bool
+    # The numbers of all packets that arrived, to recognize a copy. Those below
+    # `floor` count as received, because the set has a limit.
+    seen: rangeSet.Ranges
+    floor: UInt64
+    # The numbers that ACK frames still have to name, and the lowest one of them that
+    # none has named yet.
+    received: rangeSet.Ranges
+    unreported: UInt64
+    # The largest received number + 1 and when that packet arrived.
+    receivedEnd: UInt64
+    largestTime: UInt64
+    # The largest number + 1 of a received ack-eliciting packet.
+    elicitedEnd: UInt64
+    # Whether a packet arrived after the last ACK frame.
+    isPending: Bool
+    # When an ACK frame is due; 0 means at once.
+    ackTime: UInt64
+    nextNumber: UInt64
+    # The largest sent number + 1.
+    sentEnd: UInt64
+    # Numbers that were taken but never sent.
+    skipped: rangeSet.Ranges
+    # The largest acknowledged number + 1.
+    acknowledgedEnd: UInt64
+    journal: Journal
+    # The packets in the journal without ack-eliciting frames.
+    ackOnly: Int
+    # The ack-eliciting packets in flight and when the last one was sent.
+    eliciting: Int
+    lastEliciting: UInt64
+    # Whether an ack-eliciting packet was lost, so that contents may wait for room
+    # in the window.
+    hasLosses: Bool
+    lossTime: UInt64
+    # When the first of an unbroken row of lost ack-eliciting packets was sent.
+    hasRow: Bool
+    rowStart: UInt64
+    # Packets with lower numbers took another path. They say nothing about this one.
+    pathStart: UInt64
+}
+
+createSpace: -> NumberSpace {
+    rangeSet.empty(maximumRanges()) => seen
+    rangeSet.empty(maximumRanges()) => received
+    rangeSet.empty(maximumRanges()) => skipped
+    NumberSpace {
+        isDiscarded: false
+        seen: seen
+        floor: 0
+        received: received
+        unreported: never()
+        receivedEnd: 0
+        largestTime: 0
+        elicitedEnd: 0
+        isPending: false
+        ackTime: never()
+        nextNumber: 0
+        sentEnd: 0
+        skipped: skipped
+        acknowledgedEnd: 0
+        journal: Journal { slots: [Packet; ~], head: 0, count: 0, settled: 0 }
+        ackOnly: 0
+        eliciting: 0
+        lastEliciting: 0
+        hasLosses: false
+        lossTime: never()
+        hasRow: false
+        rowStart: 0
+        pathStart: 0
+    }
+}
+
+impl NumberSpace {
+    isNew: self, number: UInt64 -> Bool {
+        self.isDiscarded or number < self.floor or number >= numberLimit()
+            -> if { false -> return }
+        self.seen -> contains(number) => isKnown
+        not isKnown
+    }
+
+    # `ackDelay` is how long the acknowledgement may wait.
+    onReceived: mut self, number: UInt64, ackEliciting: Bool, now: UInt64, ackDelay: UInt64 -> Unit {
+        self -> isNew(number) -> unless { return }
+        include(self.seen, number, number + 1)
+        (self.seen -> count) == maximumRanges() -> if {
+            self.seen -> start(0) => floor
+            floor => self.floor
+        }
+        include(self.received, number, number + 1)
+        smaller(self.unreported, number) => unreported
+        unreported => self.unreported
+        number >= self.receivedEnd -> if {
+            number + 1 => self.receivedEnd
+            now => self.largestTime
+        }
+        true => self.isPending
+        ackEliciting -> if { self -> scheduleAck(number, now, ackDelay) }
+    }
+
+    # The first ack-eliciting packet may wait. The second one, one that is out of
+    # order and one behind a gap ask for an ACK frame at once (RFC 9000 13.2.1 and
+    # 13.2.2).
+    scheduleAck: mut self, number: UInt64, now: UInt64, ackDelay: UInt64 -> Unit {
+        larger(self.elicitedEnd, self.floor) => expected
+        self.seen -> contiguousEnd(expected) => contiguousEnd
+        number >= expected and contiguousEnd > number => isInOrder
+        larger(self.elicitedEnd, number + 1) => elicitedEnd
+        elicitedEnd => self.elicitedEnd
+        isInOrder and ackDelay > 0 and self.ackTime == never() => mayWait
+        mayWait -> if { after(now, ackDelay) } else { UInt64(0) } => ackTime
+        ackTime => self.ackTime
+    }
+
+    # The encoded size of the range at `index` and of the gap above it.
+    rangeLength: self, index: Int -> Int {
+        self.received -> start(index + 1) => above
+        self.received -> end(index) => end
+        self.received -> start(index) => start
+        encodedLength(above - end - 1) + encodedLength(end - start - 1)
+    }
+
+    # The lowest range that fits when the output has `length` bytes without the
+    # ranges below the largest one.
+    lowestFitting: self, length: Int, limit: Int -> Int {
+        length => total!
+        (self.received -> count) - 1 => index!
+        index! > 0 -> while {
+            self -> rangeLength(index! - 1) => added
+            total! + added => total!
+            total! > limit -> if { index! -> return }
+            index! - 1 => index!
+        }
+        0
+    }
+
+    # `delay` is the content of the ACK Delay field.
+    appendAck: mut self, delay: UInt64, output: mut [UInt8; ~], limit: Int -> Bool {
+        (self.received -> count) - 1 => top
+        top < 0 -> if { false -> return }
+        self.receivedEnd - 1 => largest
+        self.received -> start(top) => topStart
+        # The frame type and the number of further ranges take one byte each.
+        2 + encodedLength(largest) + encodedLength(delay) + encodedLength(largest - topStart) => fixed
+        (output -> len) + fixed => length
+        length > limit -> if { false -> return }
+        self -> lowestFitting(length, limit) => lowest
+        output -> push(2)
+        appendVariable(output, largest)
+        appendVariable(output, delay)
+        appendVariable(output, UInt64(top - lowest))
+        appendVariable(output, largest - topStart)
+        top => index!
+        index! > lowest -> while {
+            self.received -> start(index!) => above
+            index! - 1 => index!
+            self.received -> end(index!) => end
+            self.received -> start(index!) => start
+            appendVariable(output, above - end - 1)
+            appendVariable(output, end - start - 1)
+        }
+        false => self.isPending
+        never() => self.ackTime
+        self.unreported >= (self.received -> start(lowest))
+            -> if { never() => self.unreported }
+        true
+    }
+
+    # The peer saw an ACK frame that covered the numbers below `end`, so they need
+    # no other one (RFC 9000 13.2.4). The largest of them stays, because every ACK
+    # frame starts with the largest received number, and so do those that arrived
+    # after the last ACK frame. A packet that is even later stays a new one.
+    forget: mut self, end: UInt64 -> Unit {
+        end > 0 and end <= self.receivedEnd -> unless { return }
+        self.received -> removeBelow(smaller(end - 1, self.unreported))
+    }
+
+    onSent: mut self, packet: Packet, contents: [sent.Content], store: mut Contents, path: mut Path -> Unit {
+        self.isDiscarded or packet.number < self.sentEnd or packet.number >= numberLimit()
+            -> if { return }
+        packet.number > self.sentEnd -> if { include(self.skipped, self.sentEnd, packet.number) }
+        packet.number + 1 => self.sentEnd
+        larger(self.nextNumber, self.sentEnd) => nextNumber
+        nextNumber => self.nextNumber
+        packet.isEliciting -> if {
+            self.eliciting + 1 => self.eliciting
+            packet.time => self.lastEliciting
+            path -> onSent(packet.size, packet.time)
+        } else { self -> makeRoom(store) }
+        packet => entry!
+        store -> add(contents) => first
+        first => entry!.first
+        ackEndOf(contents) => ackEnd
+        ackEnd => entry!.ackEnd
+        self.journal -> append(entry!)
+    }
+
+    # A peer that acknowledges nothing receives ACK frames without end. Beyond the
+    # limit, a packet without ack-eliciting frames replaces the one before it.
+    makeRoom: mut self, store: mut Contents -> Unit {
+        self.ackOnly < maximumAckOnly() -> if {
+            self.ackOnly + 1 => self.ackOnly
+            return
+        }
+        self.journal -> at(self.journal.count - 1) => last
+        last.isEliciting -> if {
+            self.ackOnly + 1 => self.ackOnly
+            return
+        }
+        store -> release(last.first)
+        self.journal -> removeLast
+    }
+
+    takeNumber: mut self -> UInt64 {
+        self.nextNumber => number
+        number + 1 => self.nextNumber
+        number
+    }
+
+    # Whether an acknowledged range includes a number that was never sent.
+    isUnsent: self, range: sent.Range -> Bool {
+        range.end > self.sentEnd -> if { true -> return }
+        self.skipped -> count => index!
+        index! > 0 -> while {
+            index! - 1 => index!
+            self.skipped -> end(index!) => end
+            end <= range.start -> if { false -> return }
+            self.skipped -> start(index!) => start
+            start < range.end -> if { true -> return }
+        }
+        false
+    }
+
+    # Takes the ranges of an ACK frame and the delay that the peer reported in
+    # microseconds (RFC 9002 A.7). Returns whether it acknowledged anything for
+    # the first time.
+    onAck: mut self, ranges: [sent.Range], delay: UInt64, now: UInt64, store: mut Contents, path: mut Path, acknowledged: mut [sent.Content; ~], lost: mut [sent.Content; ~] -> Result<Bool, UInt64> {
+        self.isDiscarded -> if { Result<Bool, UInt64>.Ok(false) -> return }
+        0 => checked!
+        checked! < (ranges -> len) -> while {
+            self -> isUnsent(ranges[checked!]) -> if { Result<Bool, UInt64>.Err(errors.protocolViolation()) -> return }
+            checked! + 1 => checked!
+        }
+        largestEnd(ranges) => end
+        Tally {
+            end: end
+            isNew: end > self.acknowledgedEnd
+            isEliciting: false
+            hasLargest: false
+            largestSent: 0
+            used: 0
+            fresh: 0
+            former: 0
+        } => tally!
+        0 => index!
+        index! < (ranges -> len) -> while {
+            self -> acknowledge(ranges[index!], now, store, path, tally!, acknowledged)
+            index! + 1 => index!
+        }
+        path -> recover -> if { tally!.former => tally!.fresh }
+        tally!.isNew -> unless { Result<Bool, UInt64>.Ok(false) -> return }
+        larger(self.acknowledgedEnd, end) => acknowledgedEnd
+        acknowledgedEnd => self.acknowledgedEnd
+        tally!.hasLargest and tally!.isEliciting
+            -> if { path -> sample(elapsed(tally!.largestSent, now), delay, now) }
+        path.reducedBefore => reducedBefore
+        self -> detectLosses(now, store, path, lost)
+        # A reduction covers every packet sent until now, and persistent congestion
+        # ends the recovery period.
+        path.reducedBefore == 0 -> if { tally!.used } else { tally!.fresh } => delivered
+        path.reducedBefore > reducedBefore -> if { UInt64(0) } else { delivered } => growth
+        path -> grow(growth)
+        Result<Bool, UInt64>.Ok(true)
+    }
+
+    # Marks the packets of one range and hands out what they carried.
+    acknowledge: mut self, range: sent.Range, now: UInt64, store: mut Contents, path: mut Path, tally: mut Tally, acknowledged: mut [sent.Content; ~] -> Unit {
+        self.journal -> find(range.start) => index!
+        index! < self.journal.count -> while {
+            self.journal -> at(index!) => packet
+            packet.number < range.end -> unless { return }
+            packet.isAcknowledged -> unless {
+                index! < self.journal.settled
+                    -> if { self -> countFound(packet, tally.end, now, path) } else { self -> countDelivered(packet, path, tally) }
+                store -> copy(packet.first, acknowledged)
+                store -> release(packet.first)
+                packet => entry!
+                true => entry!.isAcknowledged
+                -1 => entry!.first
+                self.journal -> put(index!, entry!)
+                packet.ackEnd > 0 -> if { self -> forget(packet.ackEnd) }
+            }
+            index! + 1 => index!
+        }
+    }
+
+    # The late acknowledgement of a lost packet shows that the path works, so the row of
+    # lost packets starts anew. `end` is the end of the numbers in the ACK frame.
+    countFound: mut self, packet: Packet, end: UInt64, now: UInt64, path: mut Path -> Unit {
+        false => self.hasRow
+        packet.isEliciting and packet.number >= self.pathStart
+            -> unless { return }
+        path -> find(packet.time, larger(self.acknowledgedEnd, end) - packet.number, now)
+    }
+
+    countDelivered: mut self, packet: Packet, path: mut Path, tally: mut Tally -> Unit {
+        true => tally.isNew
+        packet.isEliciting -> if { self.eliciting - 1 => self.eliciting }
+        packet.number >= self.pathStart -> unless { return }
+        packet.number + 1 == tally.end -> if {
+            true => tally.hasLargest
+            packet.time => tally.largestSent
+        }
+        packet.isEliciting -> unless { return }
+        true => tally.isEliciting
+        path.inFlight - packet.size => path.inFlight
+        packet.time < path.usedBefore -> unless { return }
+        tally.used + packet.size => tally.used
+        packet.time >= path.reducedBefore -> if { tally.fresh + packet.size => tally.fresh }
+        packet.time >= path.formerBefore -> if { tally.former + packet.size => tally.former }
+    }
+
+    # RFC 9002 A.10 and B.8. All packets that were sent `packetThreshold` packets or
+    # more before an acknowledged one are settled afterwards, so not more than that can
+    # wait for the loss timer, and the work is proportional to the packets that leave.
+    detectLosses: mut self, now: UInt64, store: mut Contents, path: mut Path, lost: mut [sent.Content; ~] -> Unit {
+        path -> lossDelay => delay
+        Losses { isPersistent: false } => losses!
+        true => isSettled!
+        isSettled! -> while {
+            self -> settleNext(now, delay, store, path, losses!, lost) => isSettled!
+        }
+        losses!.isPersistent -> if { path -> collapse }
+        self -> armLossTimer(delay)
+        self -> trim(store)
+    }
+
+    # Settles the oldest open packet when it is acknowledged or lost.
+    settleNext: mut self, now: UInt64, delay: UInt64, store: mut Contents, path: mut Path, losses: mut Losses, lost: mut [sent.Content; ~] -> Bool {
+        self.journal.settled < self.journal.count -> unless { false -> return }
+        self.journal -> at(self.journal.settled) => packet
+        packet.isAcknowledged -> if {
+            self.journal -> settle
+            false => self.hasRow
+            true -> return
+        }
+        packet.number < self.acknowledgedEnd -> unless { false -> return }
+        self -> isOvertaken(Int(path.packetThreshold)) => isOvertaken
+        isOvertaken or elapsed(packet.time, now) >= delay
+            -> unless { false -> return }
+        self.journal -> settle
+        store -> copy(packet.first, lost)
+        packet.isEliciting -> if { self -> countLost(packet, now, path, losses) }
+        true
+    }
+
+    # Whether the oldest open packet was sent `limit` packets or more before an
+    # acknowledged one (RFC 9002 6.1.1). Numbers that were never sent do not count.
+    isOvertaken: self, limit: Int -> Bool {
+        self.journal.settled + limit => later
+        later < self.journal.count -> unless { false -> return }
+        self.journal -> at(later) => packet
+        packet.number < self.acknowledgedEnd
+    }
+
+    # Persistent congestion needs two lost ack-eliciting packets with no
+    # acknowledged packet between them, both sent after the first round-trip
+    # sample. Only packets of the same space are compared, which RFC 9002 7.6.2
+    # allows.
+    countLost: mut self, packet: Packet, now: UInt64, path: mut Path, losses: mut Losses -> Unit {
+        self.eliciting - 1 => self.eliciting
+        true => self.hasLosses
+        packet.number >= self.pathStart -> unless { return }
+        path.inFlight - packet.size => path.inFlight
+        path -> lose(packet.time, now)
+        path.hasSample and packet.time > path.firstSample
+            -> unless { return }
+        self.hasRow -> unless {
+            true => self.hasRow
+            packet.time => self.rowStart
+            return
+        }
+        path -> persistentTime => persistentTime
+        elapsed(self.rowStart, packet.time) > persistentTime
+            -> unless { return }
+        true => losses.isPersistent
+        packet.time => self.rowStart
+    }
+
+    armLossTimer: mut self, delay: UInt64 -> Unit {
+        never() => self.lossTime
+        self.journal.settled => index!
+        index! < self.journal.count -> while {
+            self.journal -> at(index!) => packet
+            packet.number < self.acknowledgedEnd -> unless { return }
+            packet.isEliciting and not packet.isAcknowledged
+                -> if {
+                    after(packet.time, delay) => lossTime
+                    lossTime => self.lossTime
+                    return
+                }
+            index! + 1 => index!
+        }
+    }
+
+    # Forgets settled packets beyond the limit, and all of them once nothing
+    # ack-eliciting is in flight: what they carried counts towards the limit of
+    # `allowance`, and then no timer would be left to end the wait.
+    trim: mut self, store: mut Contents -> Unit {
+        self.eliciting == 0 -> if { 0 } else { maximumSettled() } => kept
+        self.journal.settled > kept -> while {
+            self.journal -> at(0) => packet
+            store -> release(packet.first)
+            packet.isEliciting -> unless { self.ackOnly - 1 => self.ackOnly }
+            self.journal -> removeFirst
+        }
+        self.journal.count == 0 -> if { self.journal -> clear }
+    }
+
+    onLossTimer: mut self, now: UInt64, store: mut Contents, path: mut Path, lost: mut [sent.Content; ~] -> Unit {
+        self.lossTime <= now -> if { self -> detectLosses(now, store, path, lost) }
+    }
+
+    # Without room in the window, contents that were lost need a probe like a packet
+    # in flight. The packets of a later space can fill the window, and a peer that
+    # misses these contents may be unable to read and acknowledge them.
+    probeTime: self, timeout: UInt64, hasRoom: Bool -> UInt64 {
+        self.eliciting > 0 or (self.hasLosses and not hasRoom)
+            -> if { after(self.lastEliciting, timeout) } else { never() }
+    }
+
+    onProbe: mut self, now: UInt64 -> Unit {
+        now => self.lastEliciting
+    }
+
+    # What the oldest `packets` ack-eliciting packets in flight carried.
+    unacknowledged: self, packets: Int, store: ref Contents, contents: mut [sent.Content; ~] -> Unit {
+        packets => missing!
+        self.journal.settled => index!
+        missing! > 0 and index! < self.journal.count -> while {
+            self.journal -> at(index!) => packet
+            packet.isEliciting and not packet.isAcknowledged
+                -> if {
+                    store -> copy(packet.first, contents)
+                    missing! - 1 => missing!
+                }
+            index! + 1 => index!
+        }
+    }
+
+    beginPath: mut self -> Unit {
+        self.sentEnd => self.pathStart
+        false => self.hasRow
+    }
+
+    # Removes the packets of this space from the bytes in flight without a sign of
+    # congestion (RFC 9002 6.4). Returns false when that happened before.
+    discard: mut self, store: mut Contents, path: mut Path -> Bool {
+        self.isDiscarded -> if { false -> return }
+        true => self.isDiscarded
+        false => self.isPending
+        never() => self.ackTime
+        never() => self.lossTime
+        0 => self.eliciting
+        false => self.hasLosses
+        0 => self.ackOnly
+        self.seen -> removeBelow(numberLimit())
+        self.received -> removeBelow(numberLimit())
+        0 => index!
+        index! < self.journal.count -> while {
+            self.journal -> at(index!) => packet
+            store -> release(packet.first)
+            packet.isAcknowledged or index! < self.journal.settled or packet.number < self.pathStart => isGone
+            packet.isEliciting and not isGone -> if { path.inFlight - packet.size => path.inFlight }
+            index! + 1 => index!
+        }
+        self.journal -> clear
+        true
+    }
+}
+
+struct Due {
+    space: Int
+    time: UInt64
+}
+
+public struct Recovery {
+    ackDelayExponent: UInt64
+    # What the peer was told about how long an ACK frame for application data waits.
+    maxAckDelay: UInt64
+    peerAckDelayExponent: UInt64
+    isConfirmed: Bool
+    # Whether this is a client that does not know yet whether the server has validated
+    # its address, and when it last heard or did something that begins its wait again.
+    isUnsure: Bool
+    quietSince: UInt64
+    # Probe timeouts since the last acknowledgement.
+    probes: UInt64
+    path: Path
+    store: Contents
+    initial: NumberSpace
+    handshake: NumberSpace
+    application: NumberSpace
+}
+
+public create settings: Settings -> Recovery {
+    larger(1_200, smaller(settings.maxDatagramSize, 65_527)) => datagram
+    Contents { entries: [Entry; ~], free: -1, used: 0 } => store
+    createSpace() => initial
+    createSpace() => handshake
+    createSpace() => application
+    Recovery {
+        ackDelayExponent: smaller(settings.ackDelayExponent, 20)
+        maxAckDelay: smaller(settings.maxAckDelay, 16_383_000)
+        peerAckDelayExponent: 3
+        isConfirmed: false
+        isUnsure: false
+        quietSince: 0
+        probes: 0
+        path: createPath(datagram, granularity())
+        store: store
+        initial: initial
+        handshake: handshake
+        application: application
+    }
+}
+
+impl Recovery {
+    # Makes this the client side. A server that may not send more until it has heard
+    # from the client again cannot repeat what was lost. So a client that waits for
+    # it without a packet in flight sends probes as well, until the server has
+    # acknowledged a Handshake packet or the handshake is confirmed
+    # (RFC 9002 6.2.2.1).
+    public becomeClient: mut self, now: UInt64 -> Unit {
+        true => self.isUnsure
+        now => self.quietSince
+    }
+
+    # A Retry starts fresh recovery accounting but must never restart packet
+    # numbering (RFC 9000 17.2.5.3, RFC 9002 6.3). No 0-RTT data is sent.
+    public afterRetry: self, now: UInt64 -> Recovery {
+        create(Settings {
+            maxDatagramSize: self.path.datagram
+            ackDelayExponent: self.ackDelayExponent
+            maxAckDelay: self.maxAckDelay
+        }) => fresh!
+        createSpace() => initial!
+        self.initial.nextNumber => initial!.nextNumber
+        initial! => fresh!.initial
+        self.isUnsure -> if { fresh! -> becomeClient(now) }
+        fresh!
+    }
+
+    # The transport parameters of the peer, the delay in microseconds. Before this
+    # call the defaults of RFC 9000 18.2 count.
+    public setPeerDelays: mut self, ackDelayExponent: UInt64, maxAckDelay: UInt64 -> Unit {
+        smaller(ackDelayExponent, 20) => exponent
+        exponent => self.peerAckDelayExponent
+        self.path -> setPeerDelay(smaller(maxAckDelay, 16_383_000))
+    }
+
+    # How late the caller can be for the time that `deadline` returns, at most one
+    # second. ACK frames are due earlier by this time, and more packets may leave at
+    # once.
+    public setLateness: mut self, lateness: UInt64 -> Unit {
+        self.path -> setLateness(larger(granularity(), smaller(lateness, 1_000_000)))
+    }
+
+    # From now on application data has a probe timeout, and the peer has to keep to
+    # its maximum acknowledgement delay.
+    public confirmHandshake: mut self -> Unit {
+        true => self.isConfirmed
+        false => self.isUnsure
+    }
+
+    # From now on packets take another path to the peer. Its round-trip time and
+    # capacity are unknown, and what happens to earlier packets says nothing about
+    # them (RFC 9000 9.4).
+    public changePath: mut self -> Unit {
+        self.path.peerDelay => peerDelay
+        createPath(self.path.datagram, self.path.lateness) => self.path
+        self.path -> setPeerDelay(peerDelay)
+        self.initial -> beginPath
+        self.handshake -> beginPath
+        self.application -> beginPath
+        0 => self.probes
+    }
+
+    # Whether a packet with this number was not processed before. False also for
+    # numbers that are too old to tell and for a discarded space.
+    public isNew: self, space: Int, number: UInt64 -> Bool {
+        space -> when {
+            == 0 { self.initial -> isNew(number) }
+            == 1 { self.handshake -> isNew(number) }
+            else { self.application -> isNew(number) }
+        }
+    }
+
+    # The largest received number + 1, from which the number of the next packet is
+    # decoded.
+    public expected: self, space: Int -> UInt64 {
+        space -> when {
+            == 0 { self.initial.receivedEnd }
+            == 1 { self.handshake.receivedEnd }
+            else { self.application.receivedEnd }
+        }
+    }
+
+    # Notes a packet after its frames were processed. A number that is not new
+    # changes nothing.
+    public onReceived: mut self, space: Int, number: UInt64, ackEliciting: Bool, now: UInt64 -> Unit {
+        space -> when {
+            == 0 { self.initial -> onReceived(number, ackEliciting, now, 0) }
+            == 1 { self.handshake -> onReceived(number, ackEliciting, now, 0) }
+            else {
+                elapsed(self.path.lateness, self.maxAckDelay) => ackDelay
+                self.application -> onReceived(number, ackEliciting, now, ackDelay)
+            }
+        }
+    }
+
+    ackTime: self, space: Int -> UInt64 {
+        space -> when {
+            == 0 { self.initial.ackTime }
+            == 1 { self.handshake.ackTime }
+            else { self.application.ackTime }
+        }
+    }
+
+    # Whether an ACK frame has to leave now, alone if there is nothing else.
+    public mustAcknowledge: self, space: Int, now: UInt64 -> Bool {
+        self -> ackTime(space) => ackTime
+        ackTime <= now
+    }
+
+    # Whether a packet arrived since the last ACK frame, so that one is worth its
+    # bytes in a packet that is sent anyway.
+    public canAcknowledge: self, space: Int -> Bool {
+        space -> when {
+            == 0 { self.initial.isPending }
+            == 1 { self.handshake.isPending }
+            else { self.application.isPending }
+        }
+    }
+
+    # Appends an ACK frame with as many ranges as fit, the newest first, as long as
+    # `output` holds at most `limit` bytes. Returns false and appends nothing when
+    # no packet was received or the frame does not fit. Its content belongs to the
+    # contents of the packet like any other.
+    public appendAck: mut self, space: Int, now: UInt64, output: mut [UInt8; ~], limit: Int, contents: mut [sent.Content; ~] -> Bool {
+        self -> largestTime(space) => largestTime
+        self.ackDelayExponent -> bits.powerOfTwo64 => unit
+        smaller(elapsed(largestTime, now) / unit, numberLimit() - 1) => delay
+        space -> when {
+            == 0 { self.initial -> appendAck(delay, output, limit) }
+            == 1 { self.handshake -> appendAck(delay, output, limit) }
+            else { self.application -> appendAck(delay, output, limit) }
+        } => isAppended
+        isAppended -> unless { false -> return }
+        self -> expected(space) => end
+        contents -> push(sent.Content { kind: sent.ack(), id: 0, start: end - 1, end: end, fin: false })
+        true
+    }
+
+    largestTime: self, space: Int -> UInt64 {
+        space -> when {
+            == 0 { self.initial.largestTime }
+            == 1 { self.handshake.largestTime }
+            else { self.application.largestTime }
+        }
+    }
+
+    # The number for the next packet. No number is returned twice; one that is not
+    # passed to `onSent` counts as never sent.
+    public takeNumber: mut self, space: Int -> UInt64 {
+        space -> when {
+            == 0 { self.initial -> takeNumber }
+            == 1 { self.handshake -> takeNumber }
+            else { self.application -> takeNumber }
+        }
+    }
+
+    # Whether all packet numbers are used. The connection must end then without
+    # another packet (RFC 9000 12.3).
+    public isExhausted: self, space: Int -> Bool {
+        space -> when {
+            == 0 { self.initial.nextNumber }
+            == 1 { self.handshake.nextNumber }
+            else { self.application.nextNumber }
+        } => number
+        number >= numberLimit() - 1
+    }
+
+    # The largest acknowledged number + 1, 0 before the first acknowledgement.
+    public acknowledgedEnd: self, space: Int -> UInt64 {
+        space -> when {
+            == 0 { self.initial.acknowledgedEnd }
+            == 1 { self.handshake.acknowledgedEnd }
+            else { self.application.acknowledgedEnd }
+        }
+    }
+
+    # The bytes a packet number needs, 1 to 4 (RFC 9000 17.1 and A.2). They depend
+    # on the distance to the largest acknowledged number, or to -1 without one,
+    # which is also the distance between the ends of both numbers.
+    public numberLength: self, space: Int, number: UInt64 -> Int {
+        self -> acknowledgedEnd(space) => end
+        smaller(number, numberLimit()) + 1 -> packetNumber.selectLength(true, end) => length
+        Int(length)
+    }
+
+    # Notes a sent packet. Numbers have to come in the order in which they were
+    # taken; others are ignored. An ack-eliciting packet counts as in flight, so
+    # PADDING needs an ack-eliciting frame next to it. `contents` is returned by
+    # `onAck` or `onDeadline`, except for ACK frames, which matter only here.
+    public onSent: mut self, space: Int, number: UInt64, size: Int, ackEliciting: Bool, contents: [sent.Content], now: UInt64 -> Unit {
+        size > 0 -> if { UInt64(size) } else { UInt64(0) } => bytes
+        Packet {
+            number: number
+            time: now
+            size: bytes
+            isEliciting: ackEliciting
+            isAcknowledged: false
+            ackEnd: 0
+            first: -1
+        } => packet
+        space -> when {
+            == 0 { self.initial -> onSent(packet, contents, self.store, self.path) }
+            == 1 { self.handshake -> onSent(packet, contents, self.store, self.path) }
+            else { self.application -> onSent(packet, contents, self.store, self.path) }
+        }
+    }
+
+    # The bytes that congestion control and pacing allow now: 0, or enough for at
+    # least one full datagram. Packets that only acknowledge and probes do not need
+    # it.
+    public allowance: self, now: UInt64 -> Int {
+        self -> packetsInFlight => packets
+        packets >= maximumInFlight() or self.store.used >= maximumContents()
+            -> if { 0 -> return }
+        self.path -> allowance(now) => bytes
+        Int(bytes)
+    }
+
+    packetsInFlight: self -> Int {
+        self.initial.eliciting + self.handshake.eliciting + self.application.eliciting
+    }
+
+    # The acknowledgement delay in microseconds as far as it counts (RFC 9002 5.3).
+    # Initial packets are never held back on purpose.
+    reportedDelay: self, space: Int, field: UInt64 -> UInt64 {
+        space == 0 -> if { 0 -> return }
+        self.peerAckDelayExponent -> bits.powerOfTwo64 => unit
+        smaller(field, maximumRtt() + 1) * unit => delay
+        self.isConfirmed -> if { smaller(delay, self.path.peerDelay) } else { delay }
+    }
+
+    # Takes an ACK frame: its ranges, the highest first, and the content of its ACK
+    # Delay field. What the newly acknowledged packets carried is appended to
+    # `acknowledged`, also when they counted as lost before, and what is lost now to
+    # `lost`. PROTOCOL_VIOLATION for a number that was never sent; nothing changes
+    # in that case.
+    public onAck: mut self, space: Int, ranges: [sent.Range], ackDelay: UInt64, now: UInt64, acknowledged: mut [sent.Content; ~], lost: mut [sent.Content; ~] -> Result<Unit, UInt64> {
+        self -> reportedDelay(space, ackDelay) => delay
+        space -> when {
+            == 0 { self.initial -> onAck(ranges, delay, now, self.store, self.path, acknowledged, lost) }
+            == 1 { self.handshake -> onAck(ranges, delay, now, self.store, self.path, acknowledged, lost) }
+            else { self.application -> onAck(ranges, delay, now, self.store, self.path, acknowledged, lost) }
+        } => result
+        result -> when {
+            Ok(isNew) {
+                isNew and space == 1 -> if { false => self.isUnsure }
+                # Until then the acknowledged packets can have been the last ones that
+                # the server could answer.
+                isNew and not self.isUnsure -> if { 0 => self.probes }
+                isNew -> if { now => self.quietSince }
+                self.path -> refresh(now)
+                Result<Unit, UInt64>.Ok
+            }
+            Err(code) { Result<Unit, UInt64>.Err(code) }
+        }
+    }
+
+    lossTime: self -> UInt64 {
+        smaller(self.initial.lossTime, smaller(self.handshake.lossTime, self.application.lossTime))
+    }
+
+    # When a client has to send a probe although no packet is in flight.
+    nextUnsureProbe: self, timeout: UInt64 -> Due {
+        larger(self.initial.lastEliciting, self.handshake.lastEliciting) => lastSent
+        self.initial.isDiscarded -> if { 1 } else { 0 } => space
+        Due { space: space, time: after(larger(self.quietSince, lastSent), timeout) }
+    }
+
+    # The space whose probe timeout ends first (RFC 9002 A.8).
+    nextProbe: self -> Due {
+        self.path -> probeTimeout => timeout
+        smaller(self.probes, 28) -> bits.powerOfTwo64 => backoff
+        self.isUnsure and (self -> packetsInFlight) == 0
+            -> if { self -> nextUnsureProbe(timeout * backoff) -> return }
+        self.path -> hasRoom => hasRoom
+        self.initial -> probeTime(timeout * backoff, hasRoom) => initial
+        self.handshake -> probeTime(timeout * backoff, hasRoom) => handshake
+        self.application -> probeTime((timeout + self.path.peerDelay) * backoff, hasRoom) => applicationTime
+        self.isConfirmed -> if { applicationTime } else { never() } => application
+        initial <= handshake and initial <= application
+            -> if { Due { space: 0, time: initial } -> return }
+        handshake <= application -> if { Due { space: 1, time: handshake } -> return }
+        Due { space: 2, time: application }
+    }
+
+    # When to call `onDeadline`: the earliest time of an acknowledgement, a loss, a
+    # probe or the next paced datagram. A time that has passed already asks for the
+    # call at once. `canSend` is false while address validation forbids every
+    # packet; only losses count then.
+    public deadline: self, canSend: Bool -> UInt64 {
+        self -> lossTime => lossTime
+        canSend -> unless { lossTime -> return }
+        smaller(self.initial.ackTime, smaller(self.handshake.ackTime, self.application.ackTime)) => ackTime
+        self.path -> pacingDeadline => pacingDeadline
+        smaller(ackTime, pacingDeadline) => due
+        lossTime < never() -> if { smaller(due, lossTime) -> return }
+        self -> nextProbe => probe
+        smaller(due, probe.time)
+    }
+
+    # Call it once `deadline` has passed, and again as long as `deadline` still lies
+    # in the past: a probe can be due right after a loss, and each space can need
+    # one. After at most four calls only an acknowledgement can be due, which lasts
+    # until `appendAck` writes it. Contents of packets that are lost now are
+    # appended to `lost`. No probe is asked for while probes have added their 1,024
+    # packets; the time until the next one grows all the same.
+    public onDeadline: mut self, now: UInt64, lost: mut [sent.Content; ~] -> Probe {
+        self.path -> refresh(now)
+        self -> lossTime => lossTime
+        lossTime < never() -> if {
+            self.initial -> onLossTimer(now, self.store, self.path, lost)
+            self.handshake -> onLossTimer(now, self.store, self.path, lost)
+            self.application -> onLossTimer(now, self.store, self.path, lost)
+            Probe.None -> return
+        }
+        self -> nextProbe => probe
+        probe.time <= now -> unless { Probe.None -> return }
+        self.probes + 1 => self.probes
+        now => self.quietSince
+        probe.space -> when {
+            == 0 { self.initial -> onProbe(now) }
+            == 1 { self.handshake -> onProbe(now) }
+            else { self.application -> onProbe(now) }
+        }
+        self -> packetsInFlight => packets
+        packets >= maximumInFlight() + maximumProbes()
+            -> if { Probe.None -> return }
+        Probe.Space(probe.space)
+    }
+
+    # Appends what the oldest `packets` ack-eliciting packets in flight carried, so
+    # that a probe can repeat it (RFC 9002 6.2.4). The packets stay in flight.
+    # Appends nothing while 524,288 contents are kept; a PING has to do then.
+    public unacknowledged: self, space: Int, packets: Int, contents: mut [sent.Content; ~] -> Unit {
+        self.store.used >= 2 * maximumContents() -> if { return }
+        space -> when {
+            == 0 { self.initial -> unacknowledged(packets, self.store, contents) }
+            == 1 { self.handshake -> unacknowledged(packets, self.store, contents) }
+            else { self.application -> unacknowledged(packets, self.store, contents) }
+        }
+    }
+
+    # The keys of a space were dropped: its packets are neither acknowledged nor
+    # lost, and later calls for it change nothing.
+    public discard: mut self, space: Int -> Unit {
+        space -> when {
+            == 0 { self.initial -> discard(self.store, self.path) }
+            == 1 { self.handshake -> discard(self.store, self.path) }
+            else { self.application -> discard(self.store, self.path) }
+        } => isChanged
+        isChanged -> if { 0 => self.probes }
+    }
+
+    public bytesInFlight: self -> UInt64 => self.path.inFlight
+
+    public congestionWindow: self -> UInt64 => self.path.window
+
+    public smoothedRtt: self -> UInt64 => self.path.smoothed
+
+    # Probe timeouts since the last acknowledgement.
+    public probeCount: self -> UInt64 => self.probes
+
+    # The probe timeout of application data without backoff (RFC 9002 6.2.1), the
+    # unit of the idle, closing and draining periods.
+    public probeTimeout: self -> UInt64 {
+        self.path -> probeTimeout => timeout
+        timeout + self.path.peerDelay
+    }
+}

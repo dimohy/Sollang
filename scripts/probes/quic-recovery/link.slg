@@ -1,0 +1,537 @@
+import std.net.quic.ranges as ranges
+import std.net.quic.recovery as recovery
+import std.net.quic.sent as sent
+
+# Two connections exchange data over a simulated path with a rate, a delay, a
+# queue, random loss and silent periods. The clock has steps of one millisecond,
+# like the one of a server, and moves on to the next arrival or deadline, so a
+# deadline that is missing shows as a transfer that never ends. link.py runs the
+# same transfers on the independent model and prints the expected output.
+#
+# A line tells how long the transfers took until both sides knew that everything
+# had arrived, and what they needed for that. `faults` counts broken rules: more
+# bytes in flight than the congestion window after a packet that is no probe,
+# refused ACK frames, time that passes although something is due, and bytes that
+# stay in flight for ever.
+
+never: -> UInt64 => 18_446_744_073_709_551_615
+# Every transfer starts at this time, and none needs more than an hour.
+start: -> UInt64 => 1_000_000
+longest: -> UInt64 => 3_600_000_000
+datagramSize: -> Int => 1_200
+# The most stream bytes in a datagram, the bytes around them, and the room for an
+# ACK frame.
+payload: -> UInt64 => 1_100
+overhead: -> Int => 40
+acknowledgementRoom: -> Int => 60
+
+smaller left: UInt64, right: UInt64 -> UInt64 {
+    left < right -> if { left } else { right }
+}
+
+larger left: UInt64, right: UInt64 -> UInt64 {
+    left > right -> if { left } else { right }
+}
+
+struct Datagram {
+    number: UInt64
+    arrival: UInt64
+    isEliciting: Bool
+    # Its stream bytes, and its ACK frame among the frames of the sender.
+    start: UInt64
+    end: UInt64
+    frameStart: Int
+    frameEnd: Int
+}
+
+# What happens to datagrams in one direction. Times are microseconds.
+struct Path {
+    # Bytes in a millisecond.
+    rate: UInt64
+    delay: UInt64
+    # Bytes that wait for the rate; a datagram that does not fit is lost.
+    queue: UInt64
+    # Of 1,000 datagrams, so many are lost by chance.
+    loss: Int
+    # Everything sent between these times is lost.
+    silentFrom: UInt64
+    silentUntil: UInt64
+}
+
+struct Line {
+    path: Path
+    state: Long
+    # When the queue is empty, in nanoseconds.
+    emptyAt: UInt64
+    datagrams: [Datagram; ~]
+    # The first datagram that has not arrived.
+    next: Int
+}
+
+createLine path: Path, seed: Int -> Line {
+    Line {
+        path: path
+        state: Long(seed)
+        emptyAt: 0
+        datagrams: [Datagram; ~]
+        next: 0
+    }
+}
+
+impl Line {
+    isLost: mut self, now: UInt64 -> Bool {
+        self.state * 48_271 % 2_147_483_647 => state
+        state => self.state
+        Int(state / 7 % 1000) < self.path.loss => isUnlucky
+        isUnlucky or (now >= self.path.silentFrom and now < self.path.silentUntil)
+    }
+
+    carry: mut self, datagram: Datagram, size: UInt64, now: UInt64 -> Unit {
+        self -> isLost(now) -> if { return }
+        1_000 * now => instant
+        larger(self.emptyAt, instant) => begin
+        (begin - instant) * self.path.rate / 1_000_000 => waiting
+        waiting + size > self.path.queue -> if { return }
+        begin + size * 1_000_000 / self.path.rate => emptyAt
+        emptyAt => self.emptyAt
+        datagram => entry!
+        (emptyAt + 999) / 1_000 + self.path.delay => entry!.arrival
+        self.datagrams -> push(entry!)
+    }
+
+    nextArrival: self -> UInt64 {
+        self.next < (self.datagrams -> len) -> unless { never() -> return }
+        self.datagrams[self.next] => datagram
+        datagram.arrival
+    }
+
+    takeArrived: mut self -> Datagram {
+        self.datagrams[self.next] => datagram
+        self.next + 1 => self.next
+        datagram
+    }
+}
+
+struct Number {
+    value: UInt64
+    next: Int
+}
+
+readNumber bytes: [UInt8], position: Int -> Number {
+    UInt64(bytes[position]) => first
+    first / 64 -> when {
+        == 0 { 1 }
+        == 1 { 2 }
+        == 2 { 4 }
+        else { 8 }
+    } => length
+    first % 64 => value!
+    1 => index!
+    index! < length -> while {
+        value! * 256 + UInt64(bytes[position + index!]) => value!
+        index! + 1 => index!
+    }
+    Number { value: value!, next: position + length }
+}
+
+# Reads the ACK frame at `position` and returns its ACK Delay field.
+readAcknowledgement bytes: [UInt8], position: Int, output: mut [sent.Range; ~] -> UInt64 {
+    readNumber(bytes, position + 1) => largest
+    readNumber(bytes, largest.next) => delay
+    readNumber(bytes, delay.next) => count
+    readNumber(bytes, count.next) => length
+    largest.value - length.value => start!
+    output -> push(sent.Range { start: start!, end: largest.value + 1 })
+    length.next => next!
+    UInt64(0) => index!
+    index! < count.value -> while {
+        readNumber(bytes, next!) => gap
+        readNumber(bytes, gap.next) => further
+        start! - gap.value - 1 => end
+        end - 1 - further.value => start!
+        output -> push(sent.Range { start: start!, end: end })
+        further.next => next!
+        index! + 1 => index!
+    }
+    delay.value
+}
+
+# One end of the connection, which sends the first `total` bytes of a transfer
+# and receives those of the other one.
+struct Side {
+    recovery: recovery.Recovery
+    total: UInt64
+    # Bytes from here on were never sent.
+    next: UInt64
+    # Bytes that have to be sent again.
+    missing: ranges.Ranges
+    acknowledged: ranges.Ranges
+    received: ranges.Ranges
+    # The ACK frames of all datagrams.
+    frames: [UInt8; ~]
+    datagrams: Int
+    probes: Int
+    repeated: UInt64
+    # The most bytes that left at the same time.
+    burst: UInt64
+    faults: Int
+}
+
+createSide total: UInt64 -> Side {
+    recovery.Settings { maxDatagramSize: 1_200, ackDelayExponent: 3, maxAckDelay: 25_000 } => settings
+    recovery.create(settings) => created!
+    created! -> confirmHandshake
+    ranges.empty(4_096) => missing
+    ranges.empty(4_096) => acknowledged
+    ranges.empty(4_096) => received
+    Side {
+        recovery: created!
+        total: total
+        next: 0
+        missing: missing
+        acknowledged: acknowledged
+        received: received
+        frames: [UInt8; ~]
+        datagrams: 0
+        probes: 0
+        repeated: 0
+        burst: 0
+        faults: 0
+    }
+}
+
+# Returns false when the set is full, which does not happen in these transfers.
+include set: mut ranges.Ranges, start: UInt64, end: UInt64 -> Bool {
+    set -> insert(start, end) -> when {
+        Some(_) { true }
+        None { false }
+    }
+}
+
+impl Side {
+    check: mut self, isRight: Bool -> Unit {
+        isRight -> unless { self.faults + 1 => self.faults }
+    }
+
+    receive: mut self, datagram: Datagram, frames: [UInt8], now: UInt64 -> Unit {
+        self.recovery -> isNew(2, datagram.number) => isNew
+        self -> check(isNew)
+        datagram.frameStart < datagram.frameEnd
+            -> if { self -> takeAcknowledgement(frames, datagram.frameStart, now) }
+        include(self.received, datagram.start, datagram.end) => isIncluded
+        self -> check(isIncluded)
+        self.recovery -> onReceived(2, datagram.number, datagram.isEliciting, now)
+    }
+
+    takeAcknowledgement: mut self, frames: [UInt8], position: Int, now: UInt64 -> Unit {
+        [sent.Range; ~] => numbers!
+        readAcknowledgement(frames, position, numbers!) => delay
+        [sent.Content; ~] => acknowledged!
+        [sent.Content; ~] => lost!
+        self.recovery -> onAck(2, numbers!, delay, now, acknowledged!, lost!) -> when {
+            Ok { true }
+            Err(_) { false }
+        } => isTaken
+        self -> check(isTaken)
+        self -> settle(acknowledged!)
+        self -> repeat(lost!)
+    }
+
+    settle: mut self, contents: [sent.Content] -> Unit {
+        0 => index!
+        index! < (contents -> len) -> while {
+            contents[index!] => content
+            include(self.acknowledged, content.start, content.end) => isIncluded
+            self.missing -> remove(content.start, content.end) => isRemoved
+            self -> check(isIncluded and isRemoved)
+            index! + 1 => index!
+        }
+    }
+
+    repeat: mut self, contents: [sent.Content] -> Unit {
+        0 => index!
+        index! < (contents -> len) -> while {
+            contents[index!] => content
+            self.acknowledged -> contiguousEnd(content.start) => start
+            include(self.missing, start, content.end) => isIncluded
+            self -> check(isIncluded)
+            index! + 1 => index!
+        }
+    }
+
+    hasData: self -> Bool {
+        self.missing -> isEmpty => isEmpty
+        not isEmpty or self.next < self.total
+    }
+
+    # The next bytes to send, lost ones first; an empty range when there are none.
+    takePart: mut self -> sent.Range {
+        self.missing -> isEmpty -> unless {
+            self.missing -> start(0) => start
+            self.missing -> end(0) => missingEnd
+            smaller(missingEnd, start + payload()) => end
+            self.missing -> removeBelow(end)
+            self.repeated + end - start => self.repeated
+            sent.Range { start: start, end: end } -> return
+        }
+        self.next => start
+        smaller(self.total, start + payload()) => end
+        end => self.next
+        sent.Range { start: start, end: end }
+    }
+
+    # Sends one datagram, with an ACK frame if there is something to acknowledge.
+    transmit: mut self, part: sent.Range, isEliciting: Bool, line: mut Line, now: UInt64 -> Unit {
+        self.frames -> len => frameStart
+        [sent.Content; ~] => contents!
+        self.recovery -> canAcknowledge(2) => hasNews
+        hasNews -> if {
+            self.recovery -> appendAck(2, now, self.frames, frameStart + acknowledgementRoom(), contents!) => isAppended
+            self -> check(isAppended)
+        }
+        self.frames -> len => frameEnd
+        part.start < part.end -> if {
+            contents! -> push(sent.Content {
+                kind: sent.streamBytes()
+                id: 0
+                start: part.start
+                end: part.end
+                fin: part.end == self.total
+            })
+        }
+        overhead() + frameEnd - frameStart + Int(part.end - part.start) => size
+        self.recovery -> takeNumber(2) => number
+        self.recovery -> onSent(2, number, size, isEliciting, contents!, now)
+        self.datagrams + 1 => self.datagrams
+        Datagram {
+            number: number
+            arrival: 0
+            isEliciting: isEliciting
+            start: part.start
+            end: part.end
+            frameStart: frameStart
+            frameEnd: frameEnd
+        } => datagram
+        line -> carry(datagram, UInt64(size), now)
+    }
+
+    # Handles the deadlines that have passed.
+    expire: mut self, line: mut Line, now: UInt64 -> Unit {
+        0 => index!
+        index! < 4 -> while {
+            self.recovery -> deadline(true) => deadline
+            deadline > now -> if { return }
+            [sent.Content; ~] => lost!
+            self.recovery -> onDeadline(now, lost!) -> when {
+                None { false }
+                Space(_) { true }
+            } => isProbe
+            self -> repeat(lost!)
+            isProbe -> if { self -> probe(line, now) }
+            index! + 1 => index!
+        }
+    }
+
+    # Two datagrams with data that waits, or else with the oldest data in flight.
+    probe: mut self, line: mut Line, now: UInt64 -> Unit {
+        [sent.Content; ~] => oldest!
+        self.recovery -> unacknowledged(2, 2, oldest!)
+        self.probes + 1 => self.probes
+        0 => index!
+        index! < 2 -> while {
+            self -> takePart => part!
+            part!.start == part!.end and index! < (oldest! -> len)
+                -> if {
+                    oldest![index!] => content
+                    content.start => part!.start
+                    smaller(content.end, content.start + payload()) => end
+                    end => part!.end
+                }
+            self -> transmit(part!, true, line, now)
+            index! + 1 => index!
+        }
+    }
+
+    sendData: mut self, line: mut Line, now: UInt64 -> Unit {
+        UInt64(0) => burst!
+        true => isSending!
+        isSending! -> while {
+            self -> hasData => hasData
+            self.recovery -> allowance(now) => allowance
+            hasData and allowance >= datagramSize() => isSending!
+            isSending! -> if {
+                self.recovery -> bytesInFlight => before
+                self -> takePart => part
+                self -> transmit(part, true, line, now)
+                self.recovery -> bytesInFlight => inFlight
+                self.recovery -> congestionWindow => window
+                self -> check(inFlight <= window)
+                burst! + inFlight - before => burst!
+            }
+        }
+        larger(self.burst, burst!) => burst
+        burst => self.burst
+    }
+
+    # Does everything that is possible at this time.
+    work: mut self, line: mut Line, now: UInt64 -> Unit {
+        self -> expire(line, now)
+        self -> sendData(line, now)
+        self.recovery -> mustAcknowledge(2, now) => isDue
+        isDue -> if { self -> transmit(sent.Range { start: 0, end: 0 }, false, line, now) }
+        self.recovery -> deadline(true) => deadline
+        self -> check(deadline > now)
+    }
+
+    isFinished: self -> Bool {
+        self.acknowledged -> contiguousEnd(0) => end
+        end == self.total
+    }
+}
+
+deliver line: mut Line, side: mut Side, frames: [UInt8], now: UInt64 -> Unit {
+    line -> nextArrival => arrival!
+    arrival! <= now -> while {
+        line -> takeArrived => datagram
+        side -> receive(datagram, frames, now)
+        line -> nextArrival => next
+        next => arrival!
+    }
+}
+
+# The time of the next deadline or arrival, `never` when all is quiet.
+nextEvent left: ref Side, right: ref Side, forward: ref Line, backward: ref Line -> UInt64 {
+    left.recovery -> deadline(true) => leftDeadline
+    right.recovery -> deadline(true) => rightDeadline
+    forward -> nextArrival => forwardArrival
+    backward -> nextArrival => backwardArrival
+    smaller(smaller(leftDeadline, rightDeadline), smaller(forwardArrival, backwardArrival))
+}
+
+# What several transfers needed together.
+struct Outcome {
+    time: UInt64
+    datagrams: Int
+    probes: Int
+    repeated: UInt64
+    burst: UInt64
+    faults: Int
+    unfinished: Int
+}
+
+impl Outcome {
+    add: mut self, side: ref Side -> Unit {
+        self.datagrams + side.datagrams => self.datagrams
+        self.probes + side.probes => self.probes
+        self.repeated + side.repeated => self.repeated
+        larger(self.burst, side.burst) => burst
+        burst => self.burst
+        self.faults + side.faults => self.faults
+        side.recovery -> bytesInFlight => inFlight
+        inFlight > 0 -> if { self.faults + 1 => self.faults }
+    }
+}
+
+# The left side sends `first` bytes over the path `there`, the right one `second`
+# bytes over the path `back`. The simulation goes on until nothing is due.
+transfer first: UInt64, second: UInt64, there: Path, back: Path, seed: Int, outcome: mut Outcome -> Unit {
+    createSide(first) => left!
+    createSide(second) => right!
+    createLine(there, seed) => forward!
+    createLine(back, seed + 1) => backward!
+    start() => now!
+    UInt64(0) => finishedAt!
+    now! < start() + longest() -> while {
+        deliver(forward!, right!, left!.frames, now!)
+        deliver(backward!, left!, right!.frames, now!)
+        left! -> work(forward!, now!)
+        right! -> work(backward!, now!)
+        left! -> isFinished => isLeftFinished
+        right! -> isFinished => isRightFinished
+        finishedAt! == 0 and isLeftFinished and isRightFinished
+            -> if { now! => finishedAt! }
+        nextEvent(left!, right!, forward!, backward!) => next
+        next == never() -> if { break }
+        larger(now! + 1_000, (next + 999) / 1_000 * 1_000) => now!
+    }
+    finishedAt! == 0 -> if {
+        outcome.unfinished + 1 => outcome.unfinished
+    } else {
+        outcome.time + finishedAt! - start() => outcome.time
+    }
+    outcome -> add(left!)
+    outcome -> add(right!)
+}
+
+# Repeats a transfer with other random numbers.
+show title: Text, first: UInt64, second: UInt64, there: Path, back: Path, rounds: Int -> Unit uses Console {
+    Outcome {
+        time: 0
+        datagrams: 0
+        probes: 0
+        repeated: 0
+        burst: 0
+        faults: 0
+        unfinished: 0
+    } => outcome!
+    0 => round!
+    round! < rounds -> while {
+        transfer(first, second, there, back, 100 * round! + 1, outcome!)
+        round! + 1 => round!
+    }
+    outcome!.time / 1_000 => milliseconds
+    (first + second) * UInt64(rounds) / larger(milliseconds, 1) => rate
+    "$title: $milliseconds ms, $rate bytes/ms, datagrams=$(outcome!.datagrams) " -> print
+    "probes=$(outcome!.probes) repeated=$(outcome!.repeated) burst=$(outcome!.burst) " -> print
+    "faults=$(outcome!.faults) unfinished=$(outcome!.unfinished)" -> println
+}
+
+path rate: UInt64, delay: UInt64, queue: UInt64, loss: Int -> Path {
+    Path {
+        rate: rate
+        delay: delay
+        queue: queue
+        loss: loss
+        silentFrom: 0
+        silentUntil: 0
+    }
+}
+
+silent path: Path, from: UInt64, until: UInt64 -> Path {
+    path => silent!
+    start() + from => silent!.silentFrom
+    start() + until => silent!.silentUntil
+    silent!
+}
+
+main {
+    # 20 Mbit/s with a round trip of 40 ms and a queue for as much again
+    path(2_500, 20_000, 100_000, 0) => usual
+    show("no loss", 10_000_000, 0, usual, usual, 3)
+    path(2_500, 20_000, 100_000, 10) => onePercent
+    show("1 percent loss", 10_000_000, 0, onePercent, onePercent, 3)
+    path(2_500, 20_000, 100_000, 50) => fivePercent
+    show("5 percent loss", 10_000_000, 0, fivePercent, fivePercent, 3)
+    path(2_500, 20_000, 100_000, 200) => twentyPercent
+    show("20 percent loss", 10_000_000, 0, twentyPercent, twentyPercent, 3)
+    show("both directions, 5 percent loss", 5_000_000, 5_000_000, fivePercent, fivePercent, 3)
+
+    # 1 Gbit/s without a delay, as between two programs of a network
+    path(125_000, 0, 1_000_000, 0) => local
+    show("a fast network", 100_000_000, 0, local, local, 1)
+    # 50 Mbit/s with a round trip of 300 ms
+    path(6_250, 150_000, 1_875_000, 0) => distant
+    show("a long way", 50_000_000, 0, distant, distant, 1)
+    path(2_500, 20_000, 12_000, 0) => shallow
+    show("a queue of ten datagrams", 10_000_000, 0, shallow, shallow, 1)
+
+    # Silent periods in the middle and at the beginning
+    silent(usual, 1_000_000, 4_000_000) => interrupted
+    show("no ACK frame arrives for 3 seconds", 10_000_000, 0, usual, interrupted, 1)
+    show("nothing arrives for 3 seconds", 10_000_000, 0, interrupted, interrupted, 1)
+    silent(usual, 0, 5_000_000) => late
+    show("nothing arrives in the first 5 seconds", 1_000_000, 1_000_000, late, late, 1)
+
+    path(2_500, 20_000, 100_000, 400) => awful
+    show("small transfers, 40 percent loss", 20_000, 20_000, awful, awful, 1_000)
+}

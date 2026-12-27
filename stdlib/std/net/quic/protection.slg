@@ -48,6 +48,16 @@ public preparePacket key: [UInt8; 16], iv: [UInt8; 12] -> PreparedPacketKey {
 }
 
 impl HeaderKey {
+    public copy: self -> HeaderKey {
+        [UInt8; ~] => expanded!
+        0 => index!
+        index! < (self.cipher.expanded -> len) -> while {
+            expanded! -> push(self.cipher.expanded[index!])
+            index! + 1 => index!
+        }
+        HeaderKey { cipher: aes128.Key { expanded: expanded! } }
+    }
+
     public mask: self, sample: [UInt8; 16] -> [UInt8; 5] {
         self.cipher -> encryptBlock(sample) => encrypted
         MaskValue { bytes: [0; 5] }.bytes => mask!

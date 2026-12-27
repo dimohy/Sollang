@@ -1,0 +1,2695 @@
+namespace std.net.quic.core
+
+import std.crypto.random
+import std.net
+import std.net.quic.error as errors
+import std.net.quic.frame_reader as frames
+import std.net.quic.identifiers
+import std.net.quic.initiator
+import std.net.quic.parameters
+import std.net.quic.paths
+import std.net.quic.protector
+import std.net.quic.receive_buffer as receiving
+import std.net.quic.recovery
+import std.net.quic.retry
+import std.net.quic.send_buffer as sending
+import std.net.quic.sent
+import std.net.quic.streams
+import std.net.quic.varint
+import std.net.quic.version_negotiation as negotiation
+import std.net.tls.client as client
+import std.net.tls.framing as framing
+import std.net.tls.hello as hello
+import std.net.tls.server as tls
+
+# The state of one QUIC connection, version 1 or 2, without input or output
+# (RFC 9000, RFC 9001, RFC 9002, RFC 9368, RFC 9369). `accept` makes the side of a
+# server and `ClientSettings.start` that of a client. The caller hands over received
+# datagrams and the time, sends what `nextDatagram` returns, and calls
+# `onDeadline` when `deadline` has passed. Times are microseconds since any start.
+# No received byte stops the program. A peer that breaks a rule ends the connection
+# with the error code of the RFC.
+#
+# Where the text below says client it means the peer of a server. Only what names
+# `ClientSettings` or the server belongs to the side of a client.
+#
+# Not supported: 0-RTT data and session tickets, moving to the preferred address of
+# a server, DATAGRAM frames, ECN marks, and sending datagrams above 1,200 bytes.
+
+# What a client asks a server for.
+public struct ClientSettings {
+    # The versions that the client offers, in the order of preference: 1 and that of
+    # RFC 9369, each at most once. It begins with the first one. The server may choose
+    # another one of them, and then the connection has that version.
+    public versions: [UInt32; ~]
+    # The application protocols. The server has to choose one of them.
+    public protocols: hello.Protocols
+    public limits: streams.Limits
+    # Microseconds without a packet until the connection ends, 0 for no limit.
+    public idleTimeout: UInt64
+    # Microseconds that the handshake may wait for the next packet of the server, but
+    # three times as long at most from its start to its end.
+    public handshakeTimeout: UInt64
+    # Packets sent under one key before the connection updates its keys.
+    public keyUpdateAfter: UInt64
+}
+
+# What the connections of one server have in common.
+public struct Settings {
+    public identity: tls.Identity
+    # The application protocols in the order of preference.
+    public protocols: hello.Protocols
+    public limits: streams.Limits
+    # Microseconds without a packet until a connection ends, 0 for no limit.
+    public idleTimeout: UInt64
+    # Microseconds that a handshake may wait for the next packet of the client, but
+    # three times as long at most from its start to its end.
+    public handshakeTimeout: UInt64
+    # Packets sent under one key before the connection updates its keys.
+    public keyUpdateAfter: UInt64
+}
+
+# Who ended a connection, and how.
+public enum Cause {
+    # The client sent CONNECTION_CLOSE with an application code.
+    PeerApplication
+    # The client sent CONNECTION_CLOSE with a transport code.
+    PeerTransport
+    LocalApplication
+    # This side found an error.
+    LocalTransport
+    # The client has lost the connection.
+    PeerReset
+    IdleTimeout
+    HandshakeTimeout
+}
+
+public struct Ending {
+    public cause: Cause
+    # The code of the CONNECTION_CLOSE frame, 0 for the last three causes.
+    public code: UInt64
+}
+
+# What a program has to know about a connection.
+public enum Event {
+    None
+    # The handshake is complete.
+    Established
+    # The stream has data, its end or a reset to read; for a stream of the client this
+    # can be the first sign of it.
+    Readable(UInt64)
+    # The stream takes data again after a write that was not taken completely, or the
+    # client has asked to stop it.
+    Writable(UInt64)
+    # The client allows more streams after `openStream` has returned None.
+    Openable
+    # What `awaitDelivery` has asked for.
+    Delivered
+    # The last event.
+    Closed(Ending)
+}
+
+# A datagram for the client.
+public struct Datagram {
+    public address: net.Endpoint
+    public bytes: [UInt8; ~]
+}
+
+# The state of the Initial or the Handshake packets.
+struct Level {
+    # Both are empty before the keys exist and after they were dropped.
+    receiveKeys: [protector.Keys; ~]
+    sendKeys: [protector.Keys; ~]
+    input: receiving.ReceiveBuffer
+    output: sending.SendBuffer
+    # The bytes of a TLS message that is not complete yet.
+    message: [UInt8; ~]
+}
+
+# The body of a ClientHello.
+struct Offer {
+    bytes: [UInt8; ~]
+}
+
+# A 1-RTT packet that arrived before the handshake was complete.
+struct Early {
+    bytes: [UInt8; ~]
+}
+
+# The payload of a packet under construction.
+struct Draft {
+    payload: [UInt8; ~]
+    contents: [sent.Content; ~]
+    isEliciting: Bool
+}
+
+# TLS messages that a server sends after the handshake.
+struct Tickets {
+    input: receiving.ReceiveBuffer
+    messages: framing.Inbox
+}
+
+# New connection IDs for the first flight of a client: its own one, and the one that
+# the server gets until it chooses another.
+struct FirstIds {
+    own: [UInt8; 12]
+    destination: [UInt8; ~]
+}
+
+public struct Connection {
+    versionCode: UInt32
+    clientSide: Bool
+    handshakeTimeout: UInt64
+    # Only a client has the next ones. What it asks for and its TLS state, each a
+    # single entry until the handshake is complete.
+    settings: [ClientSettings; ~]
+    opening: [initiator.Handshake; ~]
+    # The versions that this attempt offers, first the one that it began with.
+    available: [UInt32; ~]
+    # Whether the server can no longer choose another one of them, and whether a
+    # Version Negotiation packet has led to this attempt.
+    isVersionSettled: Bool
+    wasRefused: Bool
+    # The token of the Retry packet for all later Initial packets.
+    retryToken: [UInt8; ~]
+    tickets: [Tickets; ~]
+    # One of the phases below.
+    phase: Int
+    recovery: recovery.Recovery
+    streams: streams.Streams
+    initial: Level
+    handshake: Level
+    # The keys of 1-RTT packets, each empty or a single entry.
+    receiveKeys: [protector.ReceiveKeys; ~]
+    sendKeys: [protector.SendKeys; ~]
+    # The number after the last 1-RTT packet, and the first one under the current
+    # sending keys.
+    nextNumber: UInt64
+    phaseStart: UInt64
+    keyUpdateAfter: UInt64
+    # The number after the last packet under earlier receiving keys.
+    earlierEnd: UInt64
+    # The next packet number that is left out, and in how many numbers the one after
+    # it lies at most.
+    skippedNumber: UInt64
+    skipPeriod: UInt64
+    # The body of a complete ClientHello until `answerClient` is called, empty or a
+    # single entry.
+    offers: [Offer; ~]
+    # The TLS state after a HelloRetryRequest, and the one until Finished arrives.
+    retried: [tls.MessageRetry; ~]
+    answer: [tls.Answer; ~]
+    # Whether the Finished message of the client was correct.
+    isVerified: Bool
+    protocol: [UInt8; ~]
+    early: [Early; ~]
+    local: identifiers.Local
+    remote: identifiers.Remote
+    resetToken: [UInt8; 16]
+    # The destination of the first Initial packet, which the client uses until it
+    # knows an ID of this side.
+    firstDestination: [UInt8; ~]
+    # The original_destination_connection_id parameter after a Retry packet.
+    originalDestination: [UInt8; ~]
+    paths: paths.Paths
+    # The address and the size of the datagram that is processed, and whether the
+    # packet in it only probes the address (RFC 9000 9.1).
+    source: net.Endpoint
+    sourceSize: Int
+    isProbing: Bool
+    # The number after the newest packet that does more than that.
+    newestNumber: UInt64
+    # Whether an authentic packet has arrived.
+    isAuthentic: Bool
+    # Whether a key has opened a packet of the datagram that is processed.
+    hasReadPacket: Bool
+    isDoneDue: Bool
+    # Datagrams that a probe timeout still allows beyond the congestion window, and
+    # the packet number space that needs them.
+    probes: Int
+    probeSpace: Int
+    # The type of the frame that is processed, for CONNECTION_CLOSE.
+    frameKind: UInt64
+    idleTimeout: UInt64
+    # When the idle period began, and whether an ack-eliciting packet was sent in
+    # it.
+    idleSince: UInt64
+    isIdleExtended: Bool
+    # Whether the first half of the idle period is over and `keepAlive` was called.
+    isHalfOver: Bool
+    # What `setKeepAlive` has asked for, and when a packet that has to be acknowledged
+    # was sent or received last.
+    isKept: Bool
+    elicitedAt: UInt64
+    # The end of the handshake, the closing or the draining period.
+    endsAt: UInt64
+    # The end of the handshake at the latest, however often the client answers.
+    latestEnd: UInt64
+    closing: [UInt8; ~]
+    isCloseDue: Bool
+    # Whether the connection is forgotten as soon as `closing` was sent.
+    isBrief: Bool
+    # Received packets and bytes, and sent bytes, in the closing period.
+    closingPackets: UInt64
+    closingReceived: UInt64
+    closingSent: UInt64
+    ending: Option<Ending>
+    # Whether the streams keep what the peer had sent before the connection ended. Of a
+    # client that has broken a rule the server keeps nothing.
+    hasRest: Bool
+    # Whether the program waits for a Delivered event.
+    awaitsDelivery: Bool
+    # The kind of event that `streamEvent` looks for first the next time.
+    eventTurn: Int
+    # Whether the program has got the first and the last event.
+    isAnnounced: Bool
+    isReported: Bool
+}
+
+never: -> UInt64 => 18_446_744_073_709_551_615
+
+# The size of full datagrams, and the smallest one in which the client may send an
+# Initial packet.
+public datagramSize: -> Int => 1_200
+
+# The largest datagram that the client may send.
+public datagramLimit: -> Int => 1_500
+
+# One TLS message of 16,384 bytes with its header.
+messageLimit: -> Int => 16_384
+cryptoCapacity: -> Int => messageLimit() + 4
+
+# All messages of the server with Handshake packets, of which the one with the
+# certificates can have 131,072 bytes. Any part of them may come first (RFC 9000 7.5).
+flightCapacity: -> Int => 131_072 + cryptoCapacity()
+cryptoGaps: -> Int => 2_048
+
+earlyLimit: -> Int => 8
+
+# The probe timeout of a path without a known round-trip time (RFC 9002 6.2.2).
+initialTimeout: -> UInt64 => 999_000
+
+# With fewer bytes left no further packet joins a datagram.
+smallestRoom: -> Int => 48
+
+# The bytes of the packet numbers in long headers, and the most that any packet
+# number needs.
+numberLength: -> Int => 4
+
+# The largest error code.
+highestCode: -> UInt64 => 4_611_686_018_427_387_903
+
+# The phases of a connection, in this order.
+handshakePhase: -> Int => 0
+establishedPhase: -> Int => 1
+closingPhase: -> Int => 2
+drainingPhase: -> Int => 3
+closedPhase: -> Int => 4
+
+initialSpace: -> Int => 0
+handshakeSpace: -> Int => 1
+applicationSpace: -> Int => 2
+
+smaller left: UInt64, right: UInt64 -> UInt64 {
+    left < right -> if { left } else { right }
+}
+
+larger left: UInt64, right: UInt64 -> UInt64 {
+    left > right -> if { left } else { right }
+}
+
+# `start` + `duration`, at most `never`.
+after start: UInt64, duration: UInt64 -> UInt64 {
+    duration > never() - start -> if { never() } else { start + duration }
+}
+
+failure code: UInt64 -> Result<Unit, UInt64> => Result<Unit, UInt64>.Err(code)
+
+success: -> Result<Unit, UInt64> => Result<Unit, UInt64>.Ok
+
+violation: -> Result<Unit, UInt64> => failure(errors.protocolViolation())
+
+unexpectedMessage: -> Result<Unit, UInt64> => failure(errors.cryptoError(10))
+
+alertCode alert: Int -> UInt64 => errors.cryptoError(UInt8(alert % 256))
+
+append output: mut [UInt8; ~], source: [UInt8], start: Int, end: Int -> Unit {
+    start => index!
+    index! < end -> while {
+        output -> push(source[index!])
+        index! + 1 => index!
+    }
+}
+
+copyRange source: [UInt8], start: Int, end: Int -> [UInt8; ~] {
+    [UInt8; ~] => copy!
+    append(copy!, source, start, end)
+    copy!
+}
+
+isEqual bytes: [UInt8], start: Int, length: Int, other: [UInt8] -> Bool {
+    length == (other -> len) -> unless { false -> return }
+    0 => index!
+    index! < length -> while {
+        bytes[start + index!] == other[index!] -> unless { false -> return }
+        index! + 1 => index!
+    }
+    true
+}
+
+appendInteger output: mut [UInt8; ~], value: UInt64 -> Unit {
+    value -> varint.encode -> when {
+        Ok(encoded) { append(output, encoded, 0, encoded -> len) }
+        Err(_) {}
+    }
+}
+
+appendWord output: mut [UInt8; ~], value: UInt64 -> Unit {
+    UInt64(72_057_594_037_927_936) => unit!
+    unit! > 0 -> while {
+        output -> push(UInt8(value / unit! % 256))
+        unit! / 256 => unit!
+    }
+}
+
+isSame left: Bool, right: Bool -> Bool => left and right or (not left and not right)
+
+# The 8 bytes at `start` as a number.
+wordAt bytes: [UInt8], start: Int -> UInt64 {
+    UInt64(0) => value!
+    0 => index!
+    index! < 8 -> while {
+        value! * 256 + UInt64(bytes[start + index!]) => value!
+        index! + 1 => index!
+    }
+    value!
+}
+
+# Whether two packets of a datagram have the same destination connection ID.
+isSameDestination datagram: [UInt8], left: protector.Packet, right: protector.Packet -> Bool {
+    left.destinationLength == right.destinationLength
+        -> unless { false -> return }
+    0 => index!
+    index! < left.destinationLength -> while {
+        datagram[left.destinationStart + index!] == datagram[right.destinationStart + index!]
+            -> unless { false -> return }
+        index! + 1 => index!
+    }
+    true
+}
+
+# None at all when the operating system has no random bytes.
+randomValues count: Int -> [UInt64; ~] uses Random {
+    [UInt64; ~] => values!
+    random.secure() -> bytes(UIntSize(count * 8)) -> when {
+        Ok(bytes) {
+            0 => index!
+            index! < count -> while {
+                values! -> push(wordAt(bytes, index! * 8))
+                index! + 1 => index!
+            }
+        }
+        Err(_) {}
+    }
+    values!
+}
+
+# Whether a frame only probes a path: PADDING, NEW_CONNECTION_ID, PATH_CHALLENGE and
+# PATH_RESPONSE.
+isProbe kind: UInt64 -> Bool => kind == 0 or kind == 24 or kind == 26 or kind == 27
+
+containsVersion list: [UInt32], version: UInt32 -> Bool {
+    0 => index!
+    index! < (list -> len) -> while {
+        list[index!] == version -> if { true -> return }
+        index! + 1 => index!
+    }
+    false
+}
+
+# None when the operating system has no random bytes.
+firstIds: -> Option<FirstIds> uses Random {
+    random.secure() -> bytes(24) -> when {
+        Ok(values) {
+            [UInt8(0); 12] => own!
+            0 => index!
+            index! < 12 -> while {
+                values[index!] => own![index!]
+                index! + 1 => index!
+            }
+            Option<FirstIds>.Some(FirstIds { own: own!, destination: copyRange(values, 12, 24) })
+        }
+        Err(_) { Option<FirstIds>.None }
+    }
+}
+
+createRecovery: -> recovery.Recovery {
+    recovery.create(recovery.Settings { maxDatagramSize: UInt64(datagramSize()), ackDelayExponent: 3, maxAckDelay: 25_000 })
+}
+
+emptyLevel: -> Level => levelFor(cryptoCapacity())
+
+# A level that keeps `capacity` bytes of the peer behind a gap.
+levelFor capacity: Int -> Level {
+    [protector.Keys; ~] => receiveKeys
+    [protector.Keys; ~] => sendKeys
+    [UInt8; ~] => message
+    Level {
+        receiveKeys: receiveKeys
+        sendKeys: sendKeys
+        input: receiving.create(capacity, cryptoGaps())
+        output: sending.create()
+        message: message
+    }
+}
+
+emptyDraft: -> Draft => createDraft(0)
+
+# A draft with memory for `length` bytes.
+createDraft length: Int -> Draft {
+    [UInt8; ~] => payload!
+    payload! -> reserve(length)
+    [sent.Content; ~] => contents
+    Draft { payload: payload!, contents: contents, isEliciting: false }
+}
+
+noLimits: -> streams.Limits {
+    streams.Limits {
+        connectionWindow: 0
+        streamWindow: 0
+        bidirectionalStreams: 0
+        unidirectionalStreams: 0
+        streamSendBuffer: 0
+        connectionSendBuffer: 0
+    }
+}
+
+# Opens a connection for the Initial packet `packet` of `datagram`, which has to be
+# version 1 or 2 and came from `source`. `original` is the ID from a valid Retry
+# token and empty without one. `id` becomes the source connection ID of this side,
+# `resetToken` belongs to it. The packet itself is not processed: pass the datagram
+# to `receive`, and drop the connection when `isGenuine` is false afterwards,
+# because then anybody can have made the packet.
+public accept settings: Settings, datagram: [UInt8], packet: protector.Packet, source: net.Endpoint, original: [UInt8], id: [UInt8; 12], resetToken: [UInt8; 16], now: UInt64 -> Option<Connection> {
+    copyRange(datagram, packet.destinationStart, packet.destinationStart + packet.destinationLength) => destination
+    createConnection(true, packet.version, settings.limits, settings.idleTimeout, settings.handshakeTimeout, settings.keyUpdateAfter,
+    destination, original, datagram, packet.sourceStart, packet.sourceLength, source, id, resetToken, now)
+}
+
+createConnection server: Bool, version: UInt32, limits: streams.Limits, idle: UInt64, timeout: UInt64, updateAfter: UInt64, destination: move [UInt8; ~], original: [UInt8], packet: [UInt8], remoteStart: Int, remoteLength: Int, source: net.Endpoint, id: [UInt8; 12], resetToken: [UInt8; 16], now: UInt64 -> Option<Connection> {
+    protector.initialKeys(version, destination) -> when {
+        Some(pair) { pair }
+        None { Option<Connection>.None -> return }
+    } => pair
+    streams.create(server, limits) -> when {
+        Ok(value) { value }
+        Err(_) { Option<Connection>.None -> return }
+    } => table
+    emptyLevel() => first!
+    server -> if {
+        first!.receiveKeys -> push(pair.client)
+        first!.sendKeys -> push(pair.server)
+    } else {
+        first!.receiveKeys -> push(pair.server)
+        first!.sendKeys -> push(pair.client)
+    }
+    [protector.ReceiveKeys; ~] => receiveKeys
+    [protector.SendKeys; ~] => sendKeys
+    [Offer; ~] => offers
+    [tls.MessageRetry; ~] => retried
+    [tls.Answer; ~] => answer
+    [UInt8; ~] => protocol
+    [Early; ~] => early
+    [UInt8; ~] => closing
+    server -> if { cryptoCapacity() } else { flightCapacity() } => handshakeCapacity
+    not server or (original -> len) > 0 => isValidated
+    Option<Connection>.Some(Connection {
+        versionCode: version
+        clientSide: not server
+        handshakeTimeout: timeout
+        settings: [ClientSettings; ~]
+        opening: [initiator.Handshake; ~]
+        available: [UInt32; ~]
+        isVersionSettled: server
+        wasRefused: false
+        retryToken: [UInt8; ~]
+        tickets: [Tickets; ~]
+        phase: handshakePhase()
+        recovery: createRecovery()
+        streams: table
+        initial: first!
+        handshake: levelFor(handshakeCapacity)
+        receiveKeys: receiveKeys
+        sendKeys: sendKeys
+        nextNumber: 0
+        phaseStart: 0
+        keyUpdateAfter: smaller(updateAfter, protector.confidentialityLimit())
+        earlierEnd: 0
+        skippedNumber: never()
+        skipPeriod: 64
+        offers: offers
+        retried: retried
+        answer: answer
+        isVerified: false
+        protocol: protocol
+        early: early
+        local: identifiers.local(id, resetToken)
+        remote: identifiers.remote(packet, remoteStart, remoteLength)
+        resetToken: resetToken
+        firstDestination: destination
+        originalDestination: copyRange(original, 0, original -> len)
+        paths: paths.create(source, isValidated)
+        source: source
+        sourceSize: 0
+        isProbing: false
+        newestNumber: 0
+        isAuthentic: false
+        hasReadPacket: false
+        isDoneDue: false
+        probes: 0
+        probeSpace: 0
+        frameKind: 0
+        idleTimeout: idle > 0 -> if { idle } else { never() }
+        idleSince: now
+        isIdleExtended: false
+        isHalfOver: false
+        isKept: false
+        elicitedAt: now
+        endsAt: after(now, timeout)
+        latestEnd: after(after(after(now, timeout), timeout), timeout)
+        closing: closing
+        isCloseDue: false
+        isBrief: false
+        closingPackets: 0
+        closingReceived: 0
+        closingSent: 0
+        ending: Option<Ending>.None
+        hasRest: false
+        awaitsDelivery: false
+        eventTurn: 0
+        isAnnounced: false
+        isReported: false
+    })
+}
+
+impl ClientSettings {
+    # Whether `start` can work with these values.
+    public isUsable: self -> Bool {
+        self.versions -> len => count
+        count == 1 or (count == 2 and self.versions[0] != self.versions[1])
+            -> unless { false -> return }
+        (self.versions[0] -> protector.isSupported)
+            and (self.versions[count - 1] -> protector.isSupported)
+            and self.limits.streamSendBuffer >= 1
+            and self.limits.connectionSendBuffer >= 1
+            and self.handshakeTimeout > 0
+            and self.keyUpdateAfter > 0
+            and not (self.protocols -> isEmpty)
+            -> unless { false -> return }
+        streams.create(false, self.limits) -> when {
+            Ok(_) { true }
+            Err(_) { false }
+        }
+    }
+
+    # The side of a client that wants to reach the server at `peer`, which has to show
+    # a certificate that `verifier` accepts. The first datagrams of `nextDatagram`
+    # carry the ClientHello. INTERNAL_ERROR for settings that are not allowed or
+    # without random bytes from the operating system.
+    public start: move self, peer: net.Endpoint, verifier: move client.Verifier, now: UInt64 -> Result<Connection, UInt64> uses Random {
+        self -> isUsable
+            -> unless { Result<Connection, UInt64>.Err(errors.internalError()) -> return }
+        firstIds() -> when {
+            Some(value) { value }
+            None { Result<Connection, UInt64>.Err(errors.internalError()) -> return }
+        } => ids
+        ids.destination -> len => length
+        createConnection(false, self.versions[0], self.limits, self.idleTimeout, self.handshakeTimeout, self.keyUpdateAfter,
+        copyRange(ids.destination, 0, length), [], ids.destination, 0, length, peer, ids.own, [0; 16], now) -> when {
+            Some(value) { value }
+            None { Result<Connection, UInt64>.Err(errors.internalError()) -> return }
+        } => connection!
+        connection!.recovery -> becomeClient(now)
+        0 => index!
+        index! < (self.versions -> len) -> while {
+            connection!.available -> push(self.versions[index!])
+            index! + 1 => index!
+        }
+        connection! -> localParameters(self.limits, self.idleTimeout) => local
+        local -> encodeClient => parameters
+        initiator.start(verifier, self.protocols, parameters) -> when {
+            Ok(value) { value }
+            Err(alert) { Result<Connection, UInt64>.Err(alertCode(alert)) -> return }
+        } => opening
+        opening -> initial -> when {
+            Ok(message) { connection!.initial -> send(message) }
+            Err(alert) { Result<Connection, UInt64>.Err(alertCode(alert)) -> return }
+        }
+        connection!.opening -> push(opening)
+        connection!.settings -> push(self)
+        Result<Connection, UInt64>.Ok(connection!)
+    }
+}
+
+# The versions that this side speaks.
+public versions: -> [UInt32; 2] => [1, 1_798_521_807]
+
+# An Initial packet that ends the attempt of a client, whose packet is `packet`,
+# without a connection. `id` is the source connection ID of the answer.
+public refuse datagram: [UInt8], packet: protector.Packet, id: [UInt8], code: UInt64 -> Option<[UInt8; ~]> {
+    copyRange(datagram, packet.destinationStart, packet.destinationStart + packet.destinationLength) => destination
+    protector.initialKeys(packet.version, destination) -> when {
+        Some(pair) { pair }
+        None { Option<[UInt8; ~]>.None -> return }
+    } => pair
+    copyRange(datagram, packet.sourceStart, packet.sourceStart + packet.sourceLength) => client
+    [UInt8; ~] => payload!
+    appendClose(payload!, code, 0)
+    [UInt8; ~] => token
+    [UInt8; ~] => output!
+    pair.server -> sealLong(output!, protector.Kind.Initial, packet.version, client, id, token, 0, numberLength(), payload!)
+    Option<[UInt8; ~]>.Some(output!)
+}
+
+# The least payload of a 1-RTT packet. A packet that is at least 22 bytes longer than
+# the connection IDs of this side cannot be told from a stateless reset, which the
+# client may send in place of one (RFC 9000 10.3).
+shortestPayload destinationLength: Int, numberLength: Int -> Int {
+    protector.Kind.OneRtt -> overhead(destinationLength, 0, 0, numberLength) => overhead
+    22 + identifiers.localLength() - overhead
+}
+
+# CONNECTION_CLOSE with a transport code, for an error that `frame`, a frame type or
+# 0, has caused.
+appendClose payload: mut [UInt8; ~], code: UInt64, frame: UInt64 -> Unit {
+    payload -> push(28)
+    appendInteger(payload, code)
+    appendInteger(payload, frame)
+    payload -> push(0)
+}
+
+impl Draft {
+    isEmpty: self -> Bool => (self.payload -> len) == 0
+
+    # Adds PADDING until the payload has `length` bytes.
+    pad: mut self, length: Int -> Unit {
+        (self.payload -> len) < length -> while { self.payload -> push(0) }
+    }
+
+    # Notes a frame that has to be acknowledged.
+    note: mut self, kind: UInt8, id: UInt64 -> Unit {
+        self.contents -> push(sent.Content { kind: kind, id: id, start: 0, end: 0, fin: false })
+        true => self.isEliciting
+    }
+}
+
+impl Level {
+    canRead: self -> Bool => (self.receiveKeys -> len) > 0
+
+    canWrite: self -> Bool => (self.sendKeys -> len) > 0
+
+    # Opens a packet. None before the keys exist and after they were dropped.
+    unseal: self, datagram: [UInt8], packet: protector.Packet, expected: UInt64 -> Option<protector.Opened> {
+        self -> canRead -> unless { Option<protector.Opened>.None -> return }
+        self.receiveKeys[0] -> open(datagram, packet, expected)
+    }
+
+    # Uses other keys from now on. What is buffered stays.
+    exchangeKeys: mut self, receiveKeys: move protector.Keys, sendKeys: move protector.Keys -> Unit {
+        self.receiveKeys -> take(0) => formerReceive
+        self.receiveKeys -> push(receiveKeys)
+        self.sendKeys -> take(0) => formerSend
+        self.sendKeys -> push(sendKeys)
+    }
+
+    install: mut self, version: UInt32, client: [UInt8], server: [UInt8] -> Unit {
+        self.receiveKeys -> push(protector.trafficKeys(version, client))
+        self.sendKeys -> push(protector.trafficKeys(version, server))
+    }
+
+    # Drops the keys and everything that is buffered.
+    clear: mut self -> Unit {
+        self -> canRead -> if { self.receiveKeys -> take(0) => receiveKeys }
+        self -> canWrite -> if { self.sendKeys -> take(0) => sendKeys }
+        [UInt8; ~] => message
+        message => self.message
+        receiving.create(0, 0) => input
+        input => self.input
+        sending.create() => output
+        output => self.output
+    }
+
+    # Adds the data of a CRYPTO frame.
+    insert: mut self, payload: [UInt8], frame: frames.Frame -> Result<Unit, UInt64> {
+        self.input -> insert(frame.offset, payload, frame.dataStart, frame.dataLength) -> when {
+            Added { success() }
+            TooFar { failure(errors.cryptoBufferExceeded()) }
+            TooManyGaps { failure(errors.cryptoBufferExceeded()) }
+            Conflict { violation() }
+        }
+    }
+
+    # Moves readable bytes into `message`. True once it holds a whole message of
+    # the type `expected`, the only one that may come at this point.
+    collect: mut self, expected: UInt8 -> Result<Bool, UInt64> {
+        self.input -> read(self.message, cryptoCapacity()) => added
+        self.message -> len => count
+        count > 0 -> unless { Result<Bool, UInt64>.Ok(false) -> return }
+        self.message[0] == expected -> unless {
+            Result<Bool, UInt64>.Err(errors.cryptoError(10)) -> return
+        }
+        count >= 4 -> unless { Result<Bool, UInt64>.Ok(false) -> return }
+        Int(self.message[1]) * 65_536 + Int(self.message[2]) * 256 + Int(self.message[3]) => length
+        length <= messageLimit() -> unless {
+            Result<Bool, UInt64>.Err(errors.cryptoBufferExceeded()) -> return
+        }
+        # Data beyond the message cannot belong to this level (RFC 9001 4.1.3).
+        count <= length + 4 -> unless {
+            Result<Bool, UInt64>.Err(errors.protocolViolation()) -> return
+        }
+        Result<Bool, UInt64>.Ok(count == length + 4)
+    }
+
+    # The body of the message that `collect` has completed.
+    takeBody: mut self -> [UInt8; ~] {
+        copyRange(self.message, 4, self.message -> len) => body
+        [UInt8; ~] => message
+        message => self.message
+        body
+    }
+
+    # The offset after the last byte that `collect` has read.
+    position: self -> UInt64 => self.input -> position
+
+    send: mut self, message: [UInt8] -> Unit {
+        self.output -> append(message, 0, message -> len)
+    }
+
+    # The client has received `content`, a part of the output.
+    settle: mut self, content: sent.Content -> Unit {
+        self.output -> onAcknowledged(content.start, content.end, false)
+    }
+
+    # Sends `content` again.
+    repeat: mut self, content: sent.Content -> Unit {
+        self.output -> onLost(content.start, content.end, false)
+    }
+
+    # Drafts the next packet with at most `limit` bytes of payload. `mayCarry` is
+    # false when only an ACK frame may be sent, and `isProbe` asks for a frame that
+    # has to be acknowledged.
+    draft: mut self, space: Int, tracker: mut recovery.Recovery, limit: Int, mayCarry: Bool, isProbe: Bool, now: UInt64, draft: mut Draft -> Unit {
+        mayCarry and (self.output -> hasPart(never())) => hasData
+        tracker -> mustAcknowledge(space, now) => mustAcknowledge
+        tracker -> canAcknowledge(space) => canAcknowledge
+        mustAcknowledge or (canAcknowledge and (hasData or isProbe))
+            -> if { tracker -> appendAck(space, now, draft.payload, limit, draft.contents) => isAdded }
+        hasData -> if { self -> appendCrypto(space, limit, draft) }
+        isProbe and not draft.isEliciting
+            -> if {
+                draft.payload -> push(1)
+                true => draft.isEliciting
+            }
+    }
+
+    # Appends CRYPTO frames while the payload has room.
+    appendCrypto: mut self, space: Int, limit: Int, draft: mut Draft -> Unit {
+        # The type, an offset and a length below 2^30 need at most 9 bytes.
+        limit - (draft.payload -> len) - 9 => room!
+        room! > 0 and (self.output -> hasPart(never()))
+            -> while {
+                self.output -> next(room!, never()) -> when {
+                    Some(part) { part }
+                    None { return }
+                } => part
+                draft.payload -> push(6)
+                appendInteger(draft.payload, part.start)
+                appendInteger(draft.payload, part.end - part.start)
+                self.output -> copy(part.start, part.end, draft.payload)
+                draft.contents -> push(sent.Content { kind: sent.cryptoBytes(), id: UInt64(space), start: part.start, end: part.end, fin: false })
+                true => draft.isEliciting
+                limit - (draft.payload -> len) - 9 => room!
+            }
+    }
+}
+
+# Whether a CRYPTO frame only repeats bytes below `position`.
+onlyRepeats frame: frames.Frame, position: UInt64 -> Result<Unit, UInt64> {
+    frame.offset + UInt64(frame.dataLength) <= position
+        -> if { success() } else { violation() }
+}
+
+# The error for CRYPTO data after the handshake.
+refuseCrypto frame: frames.Frame -> Result<Unit, UInt64> {
+    frame.offset + UInt64(frame.dataLength) > UInt64(cryptoCapacity())
+        -> if { failure(errors.cryptoBufferExceeded()) } else { unexpectedMessage() }
+}
+
+# The transport parameters in a ClientHello.
+parametersOf offer: hello.ClientHello -> Result<parameters.Parameters, UInt64> {
+    0 => index!
+    index! < (offer.extensions -> len) -> while {
+        offer.extensions[index!].kind == 57 -> if {
+            parameters.decodeClient(offer.extensions[index!].data) -> return
+        }
+        index! + 1 => index!
+    }
+    # RFC 9001 8.2.
+    Result<parameters.Parameters, UInt64>.Err(errors.cryptoError(109))
+}
+
+impl Connection {
+    # Whether an authentic packet of the client has arrived.
+    public isGenuine: self -> Bool => self.isAuthentic
+
+    # Whether the handshake is still going on.
+    public isOpening: self -> Bool => self.phase == handshakePhase()
+
+    # Whether the handshake is complete and the connection has not ended.
+    public isEstablished: self -> Bool => self.phase == establishedPhase()
+
+    # Whether this side has ended the connection and tells the peer.
+    public isClosing: self -> Bool => self.phase == closingPhase()
+
+    # Whether the connection has ended, the program knows that, and only late packets
+    # may still get an answer.
+    public isLingering: self -> Bool {
+        self.phase >= closingPhase() and (self.isReported or not (self -> hasOpened))
+    }
+
+    # Whether nothing is left to do or to tell, so that the connection can be
+    # forgotten.
+    public isClosed: self -> Bool {
+        self.phase == closedPhase() and (self.isReported or not (self -> hasOpened))
+    }
+
+    # The next event. A server hears nothing of a client that never completed the
+    # handshake. Before the end the program hears of everything that had arrived, because
+    # the peer was told that this side has it, unless the program has called `close` or
+    # the client of a server has broken a rule.
+    public takeEvent: mut self -> Event {
+        self -> hasOpened -> unless {
+            self.clientSide and not self.isReported -> if {
+                self.ending -> when {
+                    Some(ending) {
+                        true => self.isReported
+                        Event.Closed(ending) -> return
+                    }
+                    None {}
+                }
+            }
+            Event.None -> return
+        }
+        self.isAnnounced -> unless {
+            true => self.isAnnounced
+            Event.Established -> return
+        }
+        self -> isEstablished -> if { self -> streamEvent -> return }
+        self.isReported -> if { Event.None -> return }
+        self.hasRest -> if {
+            self.streams -> nextReadable -> when {
+                Some(id) { Event.Readable(id) -> return }
+                None {}
+            }
+        }
+        self.ending -> when {
+            Some(ending) {
+                true => self.isReported
+                # The program of a server cannot name the connection any more.
+                self.clientSide -> unless { self -> dropRest }
+                Event.Closed(ending)
+            }
+            None { Event.None }
+        }
+    }
+
+    # The four kinds of events take turns. A peer that never stops sending would
+    # otherwise keep the others from a program that is slower than its data.
+    streamEvent: mut self -> Event {
+        0 => tries!
+        tries! < 4 -> while {
+            self.eventTurn => kind
+            (kind + 1) % 4 => self.eventTurn
+            self -> eventOfKind(kind) => event
+            event -> when {
+                None {}
+                else { event -> return }
+            }
+            tries! + 1 => tries!
+        }
+        Event.None
+    }
+
+    eventOfKind: mut self, kind: Int -> Event {
+        kind -> when {
+            == 0 {
+                self.streams -> nextReadable -> when {
+                    Some(id) { Event.Readable(id) }
+                    None { Event.None }
+                }
+            }
+            == 1 {
+                self.streams -> nextWritable -> when {
+                    Some(id) { Event.Writable(id) }
+                    None { Event.None }
+                }
+            }
+            == 2 { self.streams -> takeOpening -> if { Event.Openable } else { Event.None } }
+            else {
+                self.awaitsDelivery and (self.streams -> isAllDelivered)
+                    -> unless { Event.None -> return }
+                false => self.awaitsDelivery
+                Event.Delivered
+            }
+        }
+    }
+
+    # Whether the handshake was completed, also when the connection has ended since.
+    public hasOpened: self -> Bool => self.isVerified and self.phase > handshakePhase()
+
+    # The QUIC version, 1 or that of RFC 9369.
+    public version: self -> UInt32 => self.versionCode
+
+    # Whether the client has chosen the application protocol `name`.
+    public protocolIs: self, name: [UInt8] -> Bool => isEqual(name, 0, name -> len, self.protocol)
+
+    # How many more streams the peer allows this side to open now.
+    public openableStreams: self, bidirectional: Bool -> UInt64 {
+        self -> isEstablished -> if { self.streams -> openable(bidirectional) } else { 0 }
+    }
+
+    # Whether a packet of `datagram` is addressed to this connection.
+    public owns: self, datagram: [UInt8], packet: protector.Packet -> Bool {
+        packet.kind -> when {
+            Initial { true }
+            ZeroRtt { true }
+            else { false }
+        } => isFirst
+        not self.clientSide and isFirst and isEqual(datagram, packet.destinationStart, packet.destinationLength, self.firstDestination)
+            -> if { true -> return }
+        self.local -> find(datagram, packet.destinationStart, packet.destinationLength) -> when {
+            Some(_) { true }
+            None { false }
+        }
+    }
+
+    # Whether the client has given back the connection ID of the packet, which it can still
+    # have sent before (RFC 9000 5.1.2).
+    public hasReturned: self, datagram: [UInt8], packet: protector.Packet -> Bool {
+        self.local -> wasReturned(datagram, packet.destinationStart, packet.destinationLength)
+    }
+
+    # How many connection IDs the caller should add with `addId`.
+    public missingIds: self -> Int {
+        self -> isEstablished -> if { self.local -> missing } else { 0 }
+    }
+
+    # Gives the client another connection ID, with its stateless reset token.
+    public addId: mut self, id: [UInt8; 12], token: [UInt8; 16] -> Unit {
+        self.local -> add(id, token)
+    }
+
+    # How late the caller can be for `deadline`, in microseconds.
+    public setLateness: mut self, lateness: UInt64 -> Unit {
+        self.recovery -> setLateness(lateness)
+    }
+
+    # The address of the client.
+    public address: self -> net.Endpoint => self.paths -> address
+
+    # Whether a full datagram may go to the address of the client, which it has
+    # perhaps not proven to be its own (RFC 9000 8.1).
+    mayTransmit: self -> Bool => (self.paths -> room) >= datagramSize()
+
+    # Takes one datagram that arrived for this connection from `source`.
+    public receive: mut self, datagram: [UInt8], source: net.Endpoint, settings: Settings, now: UInt64 -> Unit uses Random {
+        self.clientSide -> if { return }
+        settings.handshakeTimeout => self.handshakeTimeout
+        self -> receivePacketSet(datagram, source, now)
+    }
+
+    # The same for the side of a client. Datagrams from another address than that of
+    # the server are dropped (RFC 9000 9).
+    public receiveFromServer: mut self, datagram: [UInt8], source: net.Endpoint, now: UInt64 -> Unit uses Random {
+        self.clientSide and (self.paths -> isInUse(source)) and (datagram -> len) <= datagramLimit()
+            -> if { self -> receivePacketSet(datagram, source, now) }
+    }
+
+    receivePacketSet: mut self, datagram: [UInt8], source: net.Endpoint, now: UInt64 -> Unit uses Random {
+        self.paths -> isInUse(source) => isInUse
+        self.phase == closingPhase() and isInUse
+            -> if { self -> repeatClose(datagram -> len) }
+        self.phase < closingPhase() -> unless { return }
+        # The client keeps its address until the handshake is complete (RFC 9000 9).
+        self -> isOpening and not isInUse -> if { return }
+        source => self.source
+        datagram -> len => self.sourceSize
+        self.paths -> onReceived(source, datagram -> len)
+        false => self.hasReadPacket
+        self -> walk(datagram, now)
+        # Otherwise it can be a stateless reset (RFC 9000 10.3.1).
+        self.hasReadPacket or not isInUse
+            -> unless { self -> takeReset(datagram, now) => isReset }
+        self -> openEarly(now)
+    }
+
+    # Answers packets in the closing period at a falling rate, and with at most three
+    # times their bytes, because they are not opened any more (RFC 9000 10.2.1).
+    repeatClose: mut self, size: Int -> Unit {
+        self.closingReceived + UInt64(size) => self.closingReceived
+        self.closingPackets + 1 => self.closingPackets
+        self.closingPackets => count!
+        count! % 2 == 0 -> while { count! / 2 => count! }
+        count! == 1 -> if { true => self.isCloseDue }
+    }
+
+    # Processes the packets of a datagram. All of them have the destination of the
+    # first one (RFC 9000 12.2).
+    walk: mut self, datagram: [UInt8], now: UInt64 -> Unit uses Random {
+        Option<protector.Packet>.None => first!
+        0 => position!
+        position! < (datagram -> len) and self.phase < closingPhase()
+            -> while {
+                protector.parse(datagram, position!, identifiers.localLength()) -> when {
+                    Some(packet) { packet }
+                    None { return }
+                } => packet
+                first! -> when {
+                    Some(value) { isSameDestination(datagram, value, packet) }
+                    None {
+                        Option<protector.Packet>.Some(packet) => first!
+                        self -> owns(datagram, packet)
+                    }
+                } -> unless { return }
+                self -> receivePacket(datagram, packet, now)
+                packet.end => position!
+            }
+    }
+
+    # Packets of other kinds, such as 0-RTT, are dropped.
+    receivePacket: mut self, datagram: [UInt8], packet: protector.Packet, now: UInt64 -> Unit uses Random {
+        packet.kind -> when {
+            Initial {
+                # RFC 9000 14.1.
+                self.clientSide or (datagram -> len) >= datagramSize()
+                    -> if { self -> receiveLong(initialSpace(), datagram, packet, now) }
+            }
+            Handshake { self -> receiveLong(handshakeSpace(), datagram, packet, now) }
+            OneRtt { self -> receiveShort(datagram, packet, now) }
+            Retry { self -> retryInitial(datagram, packet, now) }
+            VersionNegotiation { self -> negotiate(datagram, packet, now) }
+            else {}
+        }
+    }
+
+    # Whether a Retry packet was accepted.
+    wasRetried: self -> Bool => self.clientSide and (self.originalDestination -> len) > 0
+
+    # Accepts one Retry packet before any other answer of the server. The same
+    # ClientHello leaves again with the token, and the packet numbers go on
+    # (RFC 9000 17.2.5).
+    retryInitial: mut self, datagram: [UInt8], packet: protector.Packet, now: UInt64 -> Unit {
+        self.clientSide and not self.isAuthentic and packet.version == self.versionCode
+            and not (self -> wasRetried)
+            and not (self.remote -> isCurrent(datagram, packet.sourceStart, packet.sourceLength))
+            and packet.tokenLength <= datagramSize() - 128
+            and (self.firstDestination -> retry.acceptsRetry(datagram, packet))
+            -> unless { return }
+        self.opening[0] -> initial -> when {
+            Ok(message) {
+                copyRange(datagram, packet.sourceStart, packet.sourceStart + packet.sourceLength) => destination
+                protector.initialKeys(self.versionCode, destination) -> when {
+                    Some(pair) {
+                        emptyLevel() => first!
+                        first!.receiveKeys -> push(pair.server)
+                        first!.sendKeys -> push(pair.client)
+                        first! -> send(message)
+                        first! => self.initial
+                    }
+                    None { return }
+                }
+                copyRange(self.firstDestination, 0, self.firstDestination -> len) => original
+                original => self.originalDestination
+                destination => self.firstDestination
+                identifiers.remote(datagram, packet.sourceStart, packet.sourceLength) => self.remote
+                copyRange(datagram, packet.tokenStart, packet.tokenStart + packet.tokenLength) => token
+                token => self.retryToken
+                self.recovery -> afterRetry(now) => fresh
+                fresh => self.recovery
+                0 => self.probes
+                smaller(self.latestEnd, after(now, self.handshakeTimeout)) => self.endsAt
+            }
+            Err(code) { self -> fail(alertCode(code), 6, now) }
+        }
+    }
+
+    # Takes a Version Negotiation packet, which nothing protects, only as the first
+    # answer of the server and once. One with the version of this attempt is false
+    # (RFC 9000 6.2, RFC 9368 4). Goes on in the version of the list that the program
+    # prefers.
+    negotiate: mut self, datagram: [UInt8], packet: protector.Packet, now: UInt64 -> Unit uses Random {
+        self.clientSide and not self.isAuthentic and not self.wasRefused and not (self -> wasRetried)
+            and packet.start == 0 and (self.remote -> isCurrent(datagram, packet.sourceStart, packet.sourceLength))
+            and packet.tokenLength > 0 and packet.tokenLength % 4 == 0
+            -> unless { return }
+        [UInt32; ~] => listed!
+        packet.tokenStart => index!
+        index! < packet.end -> while {
+            UInt32(datagram[index!]) * 16_777_216 + UInt32(datagram[index! + 1]) * 65_536 + UInt32(datagram[index! + 2]) * 256 + UInt32(datagram[index! + 3]) => version
+            listed! -> push(version)
+            index! + 4 => index!
+        }
+        containsVersion(listed!, self.versionCode) -> if { return }
+        self.settings[0].versions -> negotiation.choose(listed!) -> when {
+            Ok(version) { self -> restart(version, now) }
+            Err(_) { self -> abandon(errors.versionNegotiationError(), now) }
+        }
+    }
+
+    # Ends an attempt without telling the server, which has no connection.
+    abandon: mut self, code: UInt64, now: UInt64 -> Unit {
+        self -> end(Cause.LocalTransport, code)
+        self -> leave(closedPhase(), now)
+        never() => self.endsAt
+    }
+
+    # Begins again in another version, with new connection IDs and a new ClientHello, as
+    # if nothing had been sent before.
+    restart: mut self, version: UInt32, now: UInt64 -> Unit uses Random {
+        firstIds() -> when {
+            Some(value) { value }
+            None {
+                self -> abandon(errors.internalError(), now)
+                return
+            }
+        } => ids
+        protector.initialKeys(version, ids.destination) -> when {
+            Some(pair) { pair }
+            None {
+                self -> abandon(errors.internalError(), now)
+                return
+            }
+        } => pair
+        version => self.versionCode
+        [version,; ~] => self.available
+        true => self.wasRefused
+        emptyLevel() => first!
+        first!.receiveKeys -> push(pair.server)
+        first!.sendKeys -> push(pair.client)
+        first! => self.initial
+        createRecovery() => recovery!
+        recovery! -> becomeClient(now)
+        recovery! => self.recovery
+        0 => self.probes
+        identifiers.local(ids.own, [0; 16]) => local
+        local => self.local
+        ids.destination -> len => length
+        identifiers.remote(ids.destination, 0, length) => remote
+        remote => self.remote
+        copyRange(ids.destination, 0, length) => destination
+        destination => self.firstDestination
+        after(now, self.handshakeTimeout) => self.endsAt
+        after(after(self.endsAt, self.handshakeTimeout), self.handshakeTimeout) => self.latestEnd
+        self -> offerAgain -> when {
+            Ok {}
+            Err(code) { self -> abandon(code, now) }
+        }
+    }
+
+    # Sends another ClientHello, for the connection IDs and the version of now.
+    offerAgain: mut self -> Result<Unit, UInt64> uses Random {
+        self -> localParameters(self.settings[0].limits, self.settings[0].idleTimeout) => local
+        local -> encodeClient => parameters
+        self.opening -> take(0) => former
+        former -> restart(self.settings[0].protocols, parameters) -> when {
+            Ok(value) { value }
+            Err(alert) { failure(alertCode(alert)) -> return }
+        } => opening
+        opening -> initial -> when {
+            Ok(message) { self.initial -> send(message) }
+            Err(alert) { failure(alertCode(alert)) -> return }
+        }
+        self.opening -> push(opening)
+        success()
+    }
+
+    receiveLong: mut self, space: Int, datagram: [UInt8], packet: protector.Packet, now: UInt64 -> Unit uses Random {
+        # The client keeps its ID during the handshake (RFC 9000 7.2).
+        self.remote -> isCurrent(datagram, packet.sourceStart, packet.sourceLength) => isSameSource
+        self.clientSide and not self.isAuthentic and space == initialSpace() => firstResponse
+        isSameSource or firstResponse -> unless { return }
+        # A server sends no token (RFC 9000 17.2.2).
+        self.clientSide and space == initialSpace() and packet.tokenLength > 0
+            -> if { return }
+        self.recovery -> expected(space) => expected
+        packet.version == self.versionCode -> if {
+            space == initialSpace() -> if {
+                self.initial -> unseal(datagram, packet, expected)
+            } else { self.handshake -> unseal(datagram, packet, expected) }
+        } else { self -> unsealOther(space, datagram, packet, expected) } => opened
+        opened -> when {
+            Some(value) {
+                firstResponse -> if {
+                    identifiers.remote(datagram, packet.sourceStart, packet.sourceLength) => self.remote
+                }
+                self -> process(space, packet.kind, value, 0, now)
+            }
+            None {}
+        }
+    }
+
+    # Opens a packet in another version than the one in use. The first Initial packet
+    # of the server in another version of the offer tells its choice, which counts
+    # from then on (RFC 9369 4.1).
+    unsealOther: mut self, space: Int, datagram: [UInt8], packet: protector.Packet, expected: UInt64 -> Option<protector.Opened> {
+        space == initialSpace() and not self.isVersionSettled and (self.initial -> canRead)
+            and containsVersion(self.available, packet.version)
+            -> unless { Option<protector.Opened>.None -> return }
+        protector.initialKeys(packet.version, self.firstDestination) -> when {
+            Some(pair) { pair }
+            None { Option<protector.Opened>.None -> return }
+        } => pair
+        pair.server -> open(datagram, packet, expected) => opened
+        opened -> when {
+            Some(_) { true }
+            None { false }
+        } => isGenuine
+        isGenuine -> unless { Option<protector.Opened>.None -> return }
+        pair.server => receiveKeys
+        pair.client => sendKeys
+        self.initial -> exchangeKeys(receiveKeys, sendKeys)
+        packet.version => self.versionCode
+        true => self.isVersionSettled
+        opened
+    }
+
+    receiveShort: mut self, datagram: [UInt8], packet: protector.Packet, now: UInt64 -> Unit uses Random {
+        # 1-RTT packets must not be opened before the handshake is complete
+        # (RFC 9001 5.7).
+        self -> isEstablished -> unless {
+            self -> keepEarly(datagram, packet)
+            return
+        }
+        self.local -> find(datagram, packet.destinationStart, packet.destinationLength) -> when {
+            Some(sequence) { sequence }
+            None { return }
+        } => used
+        self.recovery -> expected(applicationSpace()) => expected
+        self.receiveKeys -> take(0) => keys!
+        keys! -> retainFor((self.recovery -> probeTimeout) * 3)
+        keys! -> open(datagram, packet, expected, now) => result
+        keys! -> phase => peerPhase
+        keys! -> rejected => rejected
+        keys! -> lowestNumber => lowest
+        self.receiveKeys -> push(keys!)
+        result -> when {
+            Opened(value) { self -> processShort(value, lowest, used, now) }
+            OpenedAfterUpdate(value) {
+                expected => self.earlierEnd
+                self -> followUpdate(peerPhase)
+                self -> processShort(value, lowest, used, now)
+            }
+            Rejected {
+                rejected >= protector.integrityLimit()
+                    -> if { self -> fail(errors.aeadLimitReached(), 0, now) }
+            }
+        }
+    }
+
+    # Processes a 1-RTT packet. `lowest` is the lowest packet number under the newest
+    # keys. Every packet under earlier keys has to have a lower one (RFC 9001 6.4).
+    processShort: mut self, opened: ref protector.Opened, lowest: UInt64, used: UInt64, now: UInt64 -> Unit uses Random {
+        lowest < never() and lowest + 1 < self.earlierEnd
+            -> if {
+                self -> fail(errors.keyUpdateError(), 0, now)
+                return
+            }
+        self -> process(applicationSpace(), protector.Kind.OneRtt, opened, used, now)
+    }
+
+    # Keeps a 1-RTT packet until the Finished message arrives.
+    keepEarly: mut self, datagram: [UInt8], packet: protector.Packet -> Unit {
+        ((self.answer -> len) > 0 or self.clientSide and (self.handshake -> canRead)) and (self.early -> len) < earlyLimit()
+            -> if {
+                copyRange(datagram, packet.start, packet.end) => bytes
+                self.early -> push(Early { bytes: bytes })
+            }
+    }
+
+    openEarly: mut self, now: UInt64 -> Unit uses Random {
+        self -> isEstablished -> unless { return }
+        (self.early -> len) > 0 -> while {
+            self.early -> take(0) => held
+            protector.parse(held.bytes, 0, identifiers.localLength()) -> when {
+                Some(packet) { self -> receiveShort(held.bytes, packet, now) }
+                None {}
+            }
+        }
+    }
+
+    # Switches the sending keys when the client has started a key update
+    # (RFC 9001 6.2). The update can also be the answer to one of this side.
+    followUpdate: mut self, peerPhase: Bool -> Unit {
+        self.sendKeys[0] -> phase => ownPhase
+        isSame(ownPhase, peerPhase) -> unless { self -> updateKeys }
+    }
+
+    updateKeys: mut self -> Unit {
+        self.sendKeys -> take(0) => keys!
+        keys! -> update
+        self.sendKeys -> push(keys!)
+        self.nextNumber => self.phaseStart
+    }
+
+    # Processes an authentic packet. `used` is the sequence number of the
+    # connection ID in a 1-RTT packet.
+    process: mut self, space: Int, kind: protector.Kind, opened: ref protector.Opened, used: UInt64, now: UInt64 -> Unit uses Random {
+        true => self.hasReadPacket
+        self.recovery -> isNew(space, opened.number) -> unless { return }
+        true => self.isAuthentic
+        now => self.idleSince
+        false => self.isIdleExtended
+        false => self.isHalfOver
+        # A client that sends Handshake packets has received some at its address,
+        # and needs no Initial packets any more (RFC 9000 8.1, RFC 9001 4.9.1).
+        space == handshakeSpace() and not self.clientSide
+            -> if {
+                self.paths -> validate
+                self -> dropInitial
+            }
+        # The client is there. What it still lacks, or its Finished message, can come
+        # long after a loss, because the times between its packets double.
+        self -> isOpening
+            -> if { smaller(self.latestEnd, after(now, self.handshakeTimeout)) => self.endsAt }
+        0 => self.frameKind
+        true => self.isProbing
+        opened.reservedBits -> if {
+            self -> fail(errors.protocolViolation(), 0, now)
+            return
+        }
+        self -> processFrames(space, kind, opened.payload, used, now) -> when {
+            Ok(isEliciting) {
+                self.recovery -> onReceived(space, opened.number, isEliciting, now)
+                isEliciting -> if { now => self.elicitedAt }
+                space == applicationSpace() and not self.isProbing
+                    -> if { self -> follow(opened.number, used, now) }
+                self.isVerified and self -> isOpening -> if {
+                    self.clientSide -> if {
+                        establishedPhase() => self.phase
+                        never() => self.endsAt
+                    } else { self -> establish }
+                    self -> skipLater
+                }
+                self.skippedNumber < self.nextNumber -> if { self -> skipLater }
+            }
+            Err(code) { self -> fail(code, self.frameKind, now) }
+        }
+    }
+
+    # Chooses the next packet number that is left out. A client that acknowledges it
+    # claims packets that it has not received (RFC 9000 21.4).
+    skipLater: mut self -> Unit uses Random {
+        never() => self.skippedNumber
+        randomValues(1) => values
+        (values -> len) > 0 -> unless { return }
+        self.nextNumber + 1 + values[0] % self.skipPeriod => self.skippedNumber
+        smaller(self.skipPeriod * 2, 65_536) => self.skipPeriod
+    }
+
+    # The number of the next 1-RTT packet.
+    takeNumber: mut self -> UInt64 {
+        self.recovery -> takeNumber(applicationSpace()) => number
+        number == self.skippedNumber -> unless { number -> return }
+        self.recovery -> takeNumber(applicationSpace())
+    }
+
+    # ---- The addresses of the client (RFC 9000 9)
+
+    # Sends to the address of the newest packet from now on.
+    follow: mut self, number: UInt64, used: UInt64, now: UInt64 -> Unit uses Random {
+        number >= self.newestNumber and self -> isEstablished
+            -> unless { return }
+        number + 1 => self.newestNumber
+        self.paths -> isInUse(self.source) -> if {
+            self.paths -> setUsed(used)
+            return
+        }
+        self -> knows(used) -> unless { return }
+        randomValues(paths.challengeLimit() * 2) => values
+        (values -> len) > 0 -> unless { return }
+        self.paths -> address => former
+        self.recovery -> probeTimeout => interval
+        larger(interval, initialTimeout()) => careful
+        # Nothing is known about the way to another host (RFC 9000 9.4).
+        former -> paths.isSameHost(self.source)
+            -> if { interval } else { careful } => first
+        self.paths -> use(self.source, values, first, interval, careful * 3, now)
+        self.paths -> setUsed(used)
+        self -> settleAddress(former)
+    }
+
+    # Whether the address of the datagram that is processed is known, or can be
+    # noted with a connection ID for it. The client keeps the ID in its packets when
+    # only a device on the way has changed the address. Then this side does the same.
+    knows: mut self, used: UInt64 -> Bool {
+        self.paths -> isKnown(self.source) -> if { true -> return }
+        used == (self.paths -> used)
+            -> if { Option<UInt64>.Some(self.paths -> id) } else { self.remote -> takeSpare } -> when {
+                Some(id) { id }
+                None {
+                    self -> keepSpare
+                    false -> return
+                }
+            } => id
+        self.paths -> add(self.source, id, used, self.sourceSize)
+        self -> releaseIds
+        true
+    }
+
+    # Takes over the address in use, which was `former` before.
+    settleAddress: mut self, former: net.Endpoint -> Unit {
+        self -> selectId
+        # What is known about the network belongs to another way unless only the port
+        # has changed (RFC 9000 9.4).
+        self.paths -> address => address
+        former -> paths.isSameHost(address)
+            -> unless { self.recovery -> changePath }
+        self -> releaseIds
+        self -> keepSpare
+    }
+
+    # Gives up another address when no connection ID is left for the next one. The
+    # client gives a new ID for a retired one, but only as long as it is where the
+    # server sends to.
+    keepSpare: mut self -> Unit {
+        self.remote -> hasSpare -> if { return }
+        self.paths -> displace
+        self -> releaseIds
+    }
+
+    # Uses the connection ID of the address in use, or another one when the client has
+    # withdrawn it.
+    selectId: mut self -> Unit {
+        self.remote -> use(self.paths -> id) -> if { return }
+        self.remote -> takeSpare -> when {
+            Some(id) { self.remote -> use(id) => isUsed }
+            None {}
+        }
+        self.paths -> setId(self.remote -> sequence)
+    }
+
+    releaseIds: mut self -> Unit {
+        true => hasMore!
+        hasMore! -> while {
+            self.paths -> takeReleased -> when {
+                Some(id) { self.remote -> release(id) }
+                None { false => hasMore! }
+            }
+        }
+    }
+
+    dropInitial: mut self -> Unit {
+        self.initial -> canRead -> if {
+            self.initial -> clear
+            [UInt8; ~] => token
+            token => self.retryToken
+            self.recovery -> discard(initialSpace())
+        }
+    }
+
+    # Whether the payload contains a frame that has to be acknowledged.
+    processFrames: mut self, space: Int, kind: protector.Kind, payload: [UInt8], used: UInt64, now: UInt64 -> Result<Bool, UInt64> uses Random {
+        (payload -> len) > 0 -> unless {
+            Result<Bool, UInt64>.Err(errors.protocolViolation()) -> return
+        }
+        false => isEliciting!
+        0 => position!
+        position! < (payload -> len) and self.phase < closingPhase()
+            -> while {
+                payload -> frames.typeAt(position!) => self.frameKind
+                payload -> frames.next(position!)? => frame
+                frame.kind -> frames.allowedIn(kind) -> unless {
+                    Result<Bool, UInt64>.Err(errors.protocolViolation()) -> return
+                }
+                isProbe(frame.kind) -> unless { false => self.isProbing }
+                self -> processFrame(space, payload, frame, used, now)?
+                frame.kind -> frames.isAckEliciting -> if { true => isEliciting! }
+                frame.next => position!
+            }
+        Result<Bool, UInt64>.Ok(isEliciting!)
+    }
+
+    processFrame: mut self, space: Int, payload: [UInt8], frame: frames.Frame, used: UInt64, now: UInt64 -> Result<Unit, UInt64> uses Random {
+        frame.kind -> when {
+            # PADDING and PING
+            < 2 { success() }
+            # ACK
+            < 4 { self -> processAck(space, payload, frame, now) }
+            # RESET_STREAM and STOP_SENDING
+            == 4 { self.streams -> onReset(frame.id, frame.value, frame.offset) }
+            == 5 { self.streams -> onStopSending(frame.id, frame.value) }
+            == 6 { self -> processCrypto(space, payload, frame, now) }
+            # NEW_TOKEN
+            == 7 { self.clientSide and frame.dataLength > 0 -> if { success() } else { violation() } }
+            # STREAM
+            < 16 { self.streams -> onStream(frame.id, frame.offset, payload, frame.dataStart, frame.dataLength, frame.fin) }
+            # MAX_DATA, MAX_STREAM_DATA and MAX_STREAMS
+            == 16 {
+                self.streams -> onMaxData(frame.value)
+                success()
+            }
+            == 17 { self.streams -> onMaxStreamData(frame.id, frame.value) }
+            == 18 { self.streams -> onMaxStreams(true, frame.value) }
+            == 19 { self.streams -> onMaxStreams(false, frame.value) }
+            # DATA_BLOCKED, STREAM_DATA_BLOCKED and STREAMS_BLOCKED
+            == 20 { success() }
+            == 21 { self.streams -> onStreamDataBlocked(frame.id) }
+            < 24 { success() }
+            # NEW_CONNECTION_ID and RETIRE_CONNECTION_ID
+            == 24 { self -> addRemoteId(payload, frame) }
+            == 25 {
+                self.local -> retire(frame.id, used)?
+                self.paths -> abandon(frame.id)
+                self -> releaseIds
+                success()
+            }
+            # PATH_CHALLENGE and PATH_RESPONSE
+            == 26 {
+                self -> knows(used)
+                    -> if { self.paths -> onChallenge(self.source, wordAt(payload, frame.dataStart)) }
+                success()
+            }
+            == 27 {
+                self.paths -> onResponse(wordAt(payload, frame.dataStart), now) => wasAsked
+                self -> releaseIds
+                self -> keepSpare
+                wasAsked -> if { success() } else { violation() }
+            }
+            # CONNECTION_CLOSE
+            == 28 {
+                self -> drain(Cause.PeerTransport, frame.value, now)
+                success()
+            }
+            == 29 {
+                self -> drain(Cause.PeerApplication, frame.value, now)
+                success()
+            }
+            == 30 {
+                # The server has to read the Finished message first (RFC 9000 19.20).
+                self -> hasFinished -> unless { violation() -> return }
+                self -> confirm
+                success()
+            }
+            # DATAGRAM without permission.
+            else { violation() }
+        }
+    }
+
+    addRemoteId: mut self, payload: [UInt8], frame: frames.Frame -> Result<Unit, UInt64> {
+        self.remote -> add(frame.id, frame.value, payload, frame.dataStart, frame.dataLength)?
+        # The client can have withdrawn the ID in use.
+        self.paths -> setId(self.remote -> sequence)
+        success()
+    }
+
+    processAck: mut self, space: Int, payload: [UInt8], frame: frames.Frame, now: UInt64 -> Result<Unit, UInt64> {
+        [sent.Range; ~] => ranges!
+        frame -> acknowledgedRanges(payload, ranges!)?
+        [sent.Content; ~] => acknowledged!
+        [sent.Content; ~] => lost!
+        self.recovery -> onAck(space, ranges!, frame.delay, now, acknowledged!, lost!)?
+        # A server that has read a 1-RTT packet has completed the handshake
+        # (RFC 9001 4.1.2).
+        space == applicationSpace() and self -> hasFinished
+            -> if { self -> confirm }
+        0 => index!
+        index! < (acknowledged! -> len) -> while {
+            self -> settle(acknowledged![index!])
+            index! + 1 => index!
+        }
+        self -> repeatAll(lost!)
+        success()
+    }
+
+    # The client has received `content`.
+    settle: mut self, content: sent.Content -> Unit {
+        content.kind < sent.cryptoBytes() -> if {
+            self.streams -> onAcknowledged(content)
+            return
+        }
+        content.kind == sent.cryptoBytes() -> if {
+            content.id == 0
+                -> if { self.initial -> settle(content) } else { self.handshake -> settle(content) }
+            return
+        }
+        content.kind == sent.handshakeDone() -> if { false => self.isDoneDue }
+        content.kind == sent.retireConnectionId()
+            -> if { self.remote -> onAcknowledged(content.id) }
+    }
+
+    repeatAll: mut self, contents: [sent.Content] -> Unit {
+        0 => index!
+        index! < (contents -> len) -> while {
+            self -> repeat(contents[index!])
+            index! + 1 => index!
+        }
+    }
+
+    # Sends `content` again.
+    repeat: mut self, content: sent.Content -> Unit {
+        content.kind < sent.cryptoBytes() -> if {
+            self.streams -> onLost(content)
+            return
+        }
+        content.kind == sent.cryptoBytes() -> if {
+            content.id == 0
+                -> if { self.initial -> repeat(content) } else { self.handshake -> repeat(content) }
+            return
+        }
+        content.kind == sent.handshakeDone() -> if { true => self.isDoneDue }
+        content.kind == sent.newConnectionId()
+            -> if { self.local -> onLost(content.id) }
+        content.kind == sent.retireConnectionId()
+            -> if { self.remote -> onLost(content.id) }
+    }
+
+    processCrypto: mut self, space: Int, payload: [UInt8], frame: frames.Frame, now: UInt64 -> Result<Unit, UInt64> uses Random {
+        frame.dataLength > 0 -> unless { success() -> return }
+        # No TLS message follows the handshake (RFC 9001 6, RFC 8446 4.6).
+        self.clientSide -> if { self -> serverCrypto(space, payload, frame) -> return }
+        space == applicationSpace() -> if { refuseCrypto(frame) -> return }
+        space == initialSpace() -> if {
+            self -> receiveHello(payload, frame)
+        } else { self -> receiveFinished(payload, frame) }
+    }
+
+    # QUIC uses a byte stream of TLS handshake messages per encryption level.
+    # The levels do not share offsets, retransmission state or input buffers.
+    serverCrypto: mut self, space: Int, payload: [UInt8], frame: frames.Frame -> Result<Unit, UInt64> uses Random {
+        space == applicationSpace() -> if { self -> sessionTicket(payload, frame) -> return }
+        space == initialSpace() -> if {
+            # The server sends these only in the version that it has chosen.
+            true => self.isVersionSettled
+            (self.handshake -> canRead) or self.isVerified
+                -> if { onlyRepeats(frame, self.initial -> position) -> return }
+            self.initial -> insert(payload, frame)?
+            self.initial -> collect(2)? => complete
+            complete -> unless { success() -> return }
+            self.initial -> takeBody => body
+            self.opening -> take(0) => opening!
+            opening! -> serverHello(body) -> when {
+                Ok(step) => step -> when {
+                    Retry(message) { self.initial -> send(message) }
+                    Keys(traffic) {
+                        self.initial.input -> hasGap -> if { violation() -> return }
+                        self.handshake -> install(self.versionCode, traffic.server, traffic.client)
+                    }
+                }
+                Err(code) { failure(alertCode(code)) -> return }
+            }
+            self.opening -> push(opening!)
+            success() -> return
+        }
+        self.isVerified -> if { onlyRepeats(frame, self.handshake -> position) -> return }
+        self.handshake -> insert(payload, frame)?
+        [UInt8; ~] => bytes!
+        self.handshake.input -> read(bytes!, flightCapacity()) => count
+        count > 0 -> unless { success() -> return }
+        self.opening -> take(0) => opening!
+        opening! -> receive(bytes!) -> when {
+            Err(code) { failure(alertCode(code)) }
+            Ok(result) => result -> when {
+                None {
+                    self.opening -> push(opening!)
+                    success()
+                }
+                Some(answer) {
+                    self.handshake.input -> hasGap -> if { violation() -> return }
+                    self -> authenticated(answer)
+                }
+            }
+        }
+    }
+
+    authenticated: mut self, answer: ref client.QuicEstablished -> Result<Unit, UInt64> {
+        self -> wasRetried -> if {
+            copyRange(self.firstDestination, 0, self.firstDestination -> len) => source
+            parameters.decodeServer(answer.parameters, self.originalDestination, Option<[UInt8; ~]>.Some(source))
+        } else {
+            parameters.decodeServer(answer.parameters, self.firstDestination, Option<[UInt8; ~]>.None)
+        } -> when {
+            Err(code) { failure(code) -> return }
+            Ok(value) { value }
+        } => peer
+        self -> checkParameters(peer.values)?
+        self -> checkOffer(peer.values)?
+        peer.resetToken -> when {
+            Some(token) { self.remote -> setInitialReset(token) }
+            None {}
+        }
+        # The client stays with the address of the server that it knows. The connection
+        # ID of the other one counts like any later one.
+        peer.preferredId -> len => size
+        size > 0 -> if { self.remote -> add(1, 0, peer.preferredId, 0, size - 16)? }
+        self -> peerLimits(peer.values)
+        self.settings -> take(0) => settings
+        self.handshake -> send(answer.message)
+        append(self.protocol, answer.protocol, 0, answer.protocol -> len)
+        self.receiveKeys -> push(protector.receiveKeys(self.versionCode, answer.application.server))
+        self.sendKeys -> push(protector.sendKeys(self.versionCode, answer.application.client))
+        true => self.isVerified
+        success()
+    }
+
+    # After a Version Negotiation packet, whether the client would have made the same
+    # attempt with the list of versions that is protected now (RFC 9368 4).
+    checkOffer: self, peer: parameters.Parameters -> Result<Unit, UInt64> {
+        self.wasRefused -> unless { success() -> return }
+        [UInt32; ~] => known!
+        peer.versionInformation -> when {
+            Some(information) {
+                0 => index!
+                index! < (information.available -> len) -> while {
+                    known! -> push(information.available[index!])
+                    index! + 1 => index!
+                }
+            }
+            None {}
+        }
+        (known! -> len) > 0
+            -> unless { failure(errors.versionNegotiationError()) -> return }
+        known! -> push(self.versionCode)
+        self.settings[0].versions -> negotiation.choose(known!) -> when {
+            Ok(version) { version == self.available[0] }
+            Err(_) { false }
+        } => isSameAttempt
+        isSameAttempt -> if { success() } else { failure(errors.versionNegotiationError()) }
+    }
+
+    # Whether a TLS message may follow the handshake: a session ticket. A key update
+    # belongs to TLS over TCP (RFC 9001 6), and a CertificateRequest is an error of
+    # QUIC (RFC 9001 4.4).
+    checkLateMessage: self, kind: UInt8 -> Result<Unit, UInt64> {
+        kind -> when {
+            == 4 { success() }
+            == 13 { violation() }
+            else { unexpectedMessage() }
+        }
+    }
+
+    # Checks session tickets and forgets them.
+    sessionTicket: mut self, payload: [UInt8], frame: frames.Frame -> Result<Unit, UInt64> {
+        (self.tickets -> len) == 0 -> if {
+            framing.handshakes(131_072) -> when {
+                Ok(messages) {
+                    self.tickets -> push(Tickets {
+                        input: receiving.create(cryptoCapacity(), cryptoGaps())
+                        messages: messages
+                    })
+                }
+                Err(_) { failure(errors.internalError()) -> return }
+            }
+        }
+        self.tickets -> take(0) => tickets!
+        tickets!.input -> insert(frame.offset, payload, frame.dataStart, frame.dataLength) -> when {
+            Added {}
+            Conflict { violation() -> return }
+            else { failure(errors.cryptoBufferExceeded()) -> return }
+        }
+        [UInt8; ~] => bytes!
+        tickets!.input -> read(bytes!, cryptoCapacity()) => count
+        count > 0 -> if {
+            tickets!.messages -> push(bytes!) -> when {
+                Ok {}
+                Err(code) { failure(alertCode(code)) -> return }
+            }
+            true => reading!
+            reading! -> while {
+                tickets!.messages -> nextKind -> when {
+                    Some(kind) { self -> checkLateMessage(kind)? }
+                    None {}
+                }
+                tickets!.messages -> take -> when {
+                    Err(code) { failure(alertCode(code)) -> return }
+                    Ok(read) => read -> when {
+                        Pending { false => reading! }
+                        Ready(ticket) {
+                            client.checkQuicTicket(ticket.body) -> when {
+                                Ok(isAllowed) { isAllowed -> unless { violation() -> return } }
+                                Err(alert) { failure(alertCode(alert)) -> return }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        self.tickets -> push(tickets!)
+        success()
+    }
+
+    receiveHello: mut self, payload: [UInt8], frame: frames.Frame -> Result<Unit, UInt64> uses Random {
+        # After the last ClientHello only a repetition can come (RFC 9001 4.1.3), and
+        # nothing follows the first one before it was answered.
+        (self.answer -> len) > 0 or self -> awaitsAnswer
+            -> if { onlyRepeats(frame, self.initial -> position) -> return }
+        self.initial -> insert(payload, frame)?
+        self.initial -> collect(1)? => isComplete
+        isComplete -> unless { success() -> return }
+        self.initial -> takeBody => body
+        self.offers -> push(Offer { bytes: body })
+        success()
+    }
+
+    # Whether a complete ClientHello waits for `answerClient`. Nothing is sent before.
+    public awaitsAnswer: self -> Bool => (self.offers -> len) > 0
+
+    # Answers the ClientHello. That takes most of the time of a handshake, so the
+    # caller decides when.
+    public answerClient: mut self, settings: Settings, now: UInt64 -> Unit uses Random {
+        self -> awaitsAnswer -> unless { return }
+        self.offers -> take(0) => offer
+        self -> answerHello(offer.bytes, settings) -> when {
+            Ok(_) {}
+            Err(code) {
+                self -> fail(code, 6, now)
+                return
+            }
+        }
+        # Nobody will read data behind the last message (RFC 9001 4.1.3).
+        (self.answer -> len) > 0 and (self.initial.input -> hasGap)
+            -> if { self -> fail(errors.protocolViolation(), 6, now) }
+    }
+
+    answerHello: mut self, body: [UInt8], settings: Settings -> Result<Unit, UInt64> uses Random {
+        body -> hello.decodeClientHello -> when {
+            Ok(value) { value }
+            Err(alert) { failure(alertCode(alert)) -> return }
+        } => offer
+        # The compatibility mode of TLS does not exist in QUIC (RFC 9001 8.4).
+        (offer.sessionId -> len) == 0 -> unless { violation() -> return }
+        offer -> offersTls13 -> when {
+            Ok(value) { value }
+            Err(alert) { failure(alertCode(alert)) -> return }
+        } => isModern
+        isModern -> unless { failure(errors.cryptoError(70)) -> return }
+        parametersOf(offer)? => peer
+        self -> checkParameters(peer)?
+        # The packets are protected with AES-128-GCM.
+        offer -> offersSuite(4_865) -> unless { failure(errors.cryptoError(40)) -> return }
+        self -> ownParameters(settings) => own
+        [hello.Extension { kind: 57, data: own }] => extensions
+        (self.retried -> len) > 0 -> if {
+            self.retried -> take(0) => exchange
+            exchange -> resume(settings.identity, settings.protocols, tls.AlpnPolicy.Require, extensions, body) -> when {
+                Ok(answer) { self -> install(answer, peer) }
+                Err(alert) { failure(alertCode(alert)) -> return }
+            }
+            success() -> return
+        }
+        tls.beginMessages(settings.identity, settings.protocols, tls.AlpnPolicy.Require, extensions, body) -> when {
+            Ok(reply) { reply }
+            Err(alert) { failure(alertCode(alert)) -> return }
+        } => reply
+        reply -> when {
+            Retry(exchange) {
+                self.initial -> send(exchange.message)
+                self.retried -> push(exchange)
+            }
+            Flight(answer) { self -> install(answer, peer) }
+        }
+        success()
+    }
+
+    # RFC 9000 7.3 and RFC 9368 4.
+    checkParameters: self, peer: parameters.Parameters -> Result<Unit, UInt64> {
+        peer.initialSourceConnectionId -> len => length
+        self.remote -> isCurrent(peer.initialSourceConnectionId, 0, length)
+            -> unless { failure(errors.transportParameterError()) -> return }
+        peer.versionInformation -> when {
+            Some(information) { information.chosen == self.versionCode }
+            None { true }
+        } => isSameVersion
+        isSameVersion -> if { success() } else { failure(errors.versionNegotiationError()) }
+    }
+
+    localParameters: self, limits: streams.Limits, idle: UInt64 -> parameters.Parameters {
+        parameters.defaults() => own!
+        [UInt8; ~] => source!
+        append(source!, self.local -> at(0), 0, identifiers.localLength())
+        idle > 0 -> if { idle => own!.maxIdleTimeout }
+        UInt64(datagramLimit()) => own!.maxUdpPayloadSize
+        limits.connectionWindow => own!.maxData
+        limits.streamWindow => own!.streamDataBidirectionalLocal
+        limits.streamWindow => own!.streamDataBidirectionalRemote
+        limits.streamWindow => own!.streamDataUnidirectional
+        limits.bidirectionalStreams => own!.streamsBidirectional
+        limits.unidirectionalStreams => own!.streamsUnidirectional
+        UInt64(identifiers.remoteLimit()) => own!.activeConnectionIdLimit
+        source! => own!.initialSourceConnectionId
+        [UInt32; ~] => available!
+        versions() => known
+        self.clientSide -> if { self.available -> len } else { 2 } => count
+        0 => index!
+        index! < count -> while {
+            available! -> push(self.clientSide -> if { self.available[index!] } else { known[index!] })
+            index! + 1 => index!
+        }
+        negotiation.Information { chosen: self.versionCode, available: available! } => information
+        Option<negotiation.Information>.Some(information) => own!.versionInformation
+        own!
+    }
+
+    ownParameters: self, settings: Settings -> [UInt8; ~] {
+        self -> localParameters(settings.limits, settings.idleTimeout) => own
+        [UInt8; ~] => none
+        (self.originalDestination -> len) > 0 -> if {
+            # After a Retry packet the client uses the ID that this side chose.
+            own -> encodeServer(self.originalDestination, self.firstDestination, self.resetToken)
+        } else { own -> encodeServer(self.firstDestination, none, self.resetToken) }
+    }
+
+    # Sends the flight of the server and takes over what the client allows.
+    install: mut self, answer: move tls.Answer, peer: parameters.Parameters -> Unit {
+        self.initial -> send(answer.hello)
+        self.handshake -> install(self.versionCode, answer.handshake.client, answer.handshake.server)
+        self.handshake -> send(answer.flight)
+        answer.protocol -> when {
+            Some(name) { append(self.protocol, name, 0, name -> len) }
+            None {}
+        }
+        self.answer -> push(answer)
+        self -> peerLimits(peer)
+    }
+
+    peerLimits: mut self, peer: parameters.Parameters -> Unit {
+        smaller(self.idleTimeout, peer.maxIdleTimeout) => self.idleTimeout
+        self.recovery -> setPeerDelays(peer.ackDelayExponent, peer.maxAckDelay)
+        self.local -> setPeerLimit(peer.activeConnectionIdLimit)
+        self.streams -> setPeerLimits(streams.PeerLimits {
+            maxData: peer.maxData
+            streamDataBidirectionalLocal: peer.streamDataBidirectionalLocal
+            streamDataBidirectionalRemote: peer.streamDataBidirectionalRemote
+            streamDataUnidirectional: peer.streamDataUnidirectional
+            streamsBidirectional: peer.streamsBidirectional
+            streamsUnidirectional: peer.streamsUnidirectional
+        })
+    }
+
+    receiveFinished: mut self, payload: [UInt8], frame: frames.Frame -> Result<Unit, UInt64> {
+        self.isVerified -> if { onlyRepeats(frame, self.handshake -> position) -> return }
+        self.handshake -> insert(payload, frame)?
+        self.handshake -> collect(20)? => isComplete
+        isComplete -> unless { success() -> return }
+        self.handshake.input -> hasGap -> if { violation() -> return }
+        self.handshake -> takeBody => body
+        self.answer[0] -> verifyFinished(body) -> when {
+            Ok(_) { true => self.isVerified }
+            Err(alert) { failure(alertCode(alert)) -> return }
+        }
+        success()
+    }
+
+    # The handshake is complete, which also confirms it for a server
+    # (RFC 9001 4.1.2).
+    establish: mut self -> Unit {
+        self.answer -> take(0) => answer
+        self.receiveKeys -> push(protector.receiveKeys(self.versionCode, answer.application.client))
+        self.sendKeys -> push(protector.sendKeys(self.versionCode, answer.application.server))
+        establishedPhase() => self.phase
+        never() => self.endsAt
+        0 => self.probes
+        true => self.isDoneDue
+        self -> confirm
+    }
+
+    # Whether this is a client that has sent all of its Finished message at least once,
+    # or has no Handshake packets any more because the server has read it.
+    hasFinished: self -> Bool {
+        self.clientSide and self.isVerified
+            and (self.handshake.output -> sent) == (self.handshake.output -> written)
+    }
+
+    confirm: mut self -> Unit {
+        self.handshake -> canRead -> unless { return }
+        never() => self.endsAt
+        self.recovery -> confirmHandshake
+        self.recovery -> discard(handshakeSpace())
+        self.handshake -> clear
+    }
+
+    # The next datagram to send, at most 1,200 bytes. None when there is nothing to
+    # send now. Call it until then after `receive`, `onDeadline`, `close` and every
+    # use of the streams.
+    public nextDatagram: mut self, now: UInt64 -> Option<Datagram> {
+        # A client can send 1-RTT after its Finished. Continue sending the
+        # Handshake flight (including retransmissions) until HANDSHAKE_DONE.
+        self -> isEstablished -> if { self -> renewKeys(now) }
+        # The keys may have ended the connection.
+        self -> isEstablished -> if {
+            self.clientSide and (self.handshake -> canWrite)
+                -> if {
+                    self -> nextHandshake(now) -> when {
+                        Some(bytes) { Option<Datagram>.Some(Datagram { address: self.paths -> address, bytes: bytes }) -> return }
+                        None {}
+                    }
+                }
+            self -> nextInquiry(now) -> when {
+                Some(datagram) { Option<Datagram>.Some(datagram) -> return }
+                None {}
+            }
+        }
+        self.phase -> when {
+            == 0 {
+                (self -> mayTransmit) and not (self -> awaitsAnswer)
+                    -> if { self -> nextHandshake(now) } else { Option<[UInt8; ~]>.None }
+            }
+            == 1 { self -> mayTransmit -> if { self -> nextApplication(now) } else { Option<[UInt8; ~]>.None } }
+            == 2 { self -> nextClose }
+            else { Option<[UInt8; ~]>.None }
+        } -> when {
+            Some(bytes) { Option<Datagram>.Some(Datagram { address: self.paths -> address, bytes: bytes }) }
+            None { Option<Datagram>.None }
+        }
+    }
+
+    # The connection ID for packets to `address`, which had `id` until now. When the client
+    # has withdrawn that one, a spare one takes its place.
+    idFor: mut self, address: net.Endpoint, id: UInt64 -> Option<[UInt8; ~]> {
+        self.remote -> copy(id) -> when {
+            Some(known) { Option<[UInt8; ~]>.Some(known) -> return }
+            None {}
+        }
+        self.remote -> takeSpare -> when {
+            Some(value) { value }
+            None { Option<[UInt8; ~]>.None -> return }
+        } => spare
+        self.paths -> replaceId(address, spare)
+        self.remote -> copy(spare)
+    }
+
+    # A datagram that asks for the address of the client or answers such a question.
+    # It has the full size if the address may receive that much (RFC 9000 8.2).
+    nextInquiry: mut self, now: UInt64 -> Option<Datagram> {
+        self.paths -> next(self -> mayCarry(now)) -> when {
+            Some(value) { value }
+            None { Option<Datagram>.None -> return }
+        } => inquiry
+        self -> idFor(inquiry.address, inquiry.id) -> when {
+            Some(id) { id }
+            None { Option<Datagram>.None -> return }
+        } => destination
+        emptyDraft() => draft!
+        0 => index!
+        index! < (inquiry.responses -> len) -> while {
+            draft!.payload -> push(27)
+            appendWord(draft!.payload, inquiry.responses[index!])
+            index! + 1 => index!
+        }
+        inquiry.challenge -> when {
+            Some(value) {
+                draft!.payload -> push(26)
+                appendWord(draft!.payload, value)
+            }
+            None {}
+        }
+        protector.Kind.OneRtt -> overhead(destination -> len, 0, 0, numberLength()) => overhead
+        inquiry.room - overhead => limit
+        inquiry.isInUse and (self.recovery -> canAcknowledge(applicationSpace()))
+            -> if { self.recovery -> appendAck(applicationSpace(), now, draft!.payload, limit, draft!.contents) => isAdded }
+        shortestPayload(destination -> len, numberLength()) => shortest
+        draft! -> pad(inquiry.room >= datagramSize() -> if { limit } else { shortest })
+        self -> takeNumber => number
+        [UInt8; ~] => output!
+        self -> sealShort(destination, draft!.payload, number, numberLength(), output!)
+        output! -> len => size
+        # Packets to other addresses do not count for the way in use.
+        self.recovery -> onSent(applicationSpace(), number, size, inquiry.isInUse, draft!.contents, now)
+        self.paths -> onSent(inquiry.address, size)
+        inquiry.isInUse -> if { self -> onEliciting(now) }
+        Option<Datagram>.Some(Datagram { address: inquiry.address, bytes: output! })
+    }
+
+    # Whether frames that count for congestion control may be sent.
+    mayCarry: self, now: UInt64 -> Bool {
+        self.probes > 0 or (self.recovery -> allowance(now)) > 0
+    }
+
+    # Notes that a datagram leaves for the address in use.
+    onTransmitted: mut self, size: Int, isEliciting: Bool, now: UInt64 -> Unit {
+        self.paths -> onSent(self.paths -> address, size)
+        isEliciting -> if {
+            self.probes > 0 -> if { self.probes - 1 => self.probes }
+            self -> onEliciting(now)
+        }
+    }
+
+    # The first packet that the client has to acknowledge begins the idle period
+    # again (RFC 9000 10.1).
+    onEliciting: mut self, now: UInt64 -> Unit {
+        self.isIdleExtended -> unless { now => self.idleSince }
+        true => self.isIdleExtended
+        now => self.elicitedAt
+    }
+
+    # A datagram with Initial and Handshake packets.
+    nextHandshake: mut self, now: UInt64 -> Option<[UInt8; ~]> {
+        self -> mayCarry(now) => mayCarry
+        self.probes > 0 and self.probeSpace == initialSpace() => probesInitial
+        self.probes > 0 and self.probeSpace == handshakeSpace() => probesHandshake
+        self.remote -> length => length
+        protector.Kind.Initial -> overhead(length, identifiers.localLength(), self.retryToken -> len, numberLength()) => initialOverhead
+        protector.Kind.Handshake -> overhead(length, identifiers.localLength(), 0, numberLength()) => overhead
+        datagramSize() => room!
+        emptyDraft() => first!
+        self.initial -> canWrite -> if {
+            self.initial -> draft(initialSpace(), self.recovery, room! - initialOverhead, mayCarry, probesInitial, now, first!)
+        }
+        first! -> isEmpty
+            -> unless { room! - initialOverhead - (first!.payload -> len) => room! }
+        emptyDraft() => second!
+        (self.handshake -> canWrite) and room! - overhead >= smallestRoom()
+            -> if { self.handshake -> draft(handshakeSpace(), self.recovery, room! - overhead, mayCarry, probesHandshake, now, second!) }
+        second! -> isEmpty
+            -> unless { room! - overhead - (second!.payload -> len) => room! }
+        # A datagram with an Initial packet that has to be acknowledged is full
+        # (RFC 9000 14.1).
+        first!.isEliciting or self.clientSide and not (first! -> isEmpty)
+            -> if {
+                (first!.payload -> len) + room! => full
+                first! -> pad(full)
+            }
+        [UInt8; ~] => output!
+        output! -> reserve(datagramSize())
+        first! -> isEmpty -> unless { self -> sealLong(initialSpace(), first!, output!, now) }
+        second! -> isEmpty -> unless {
+            self -> sealLong(handshakeSpace(), second!, output!, now)
+            self.clientSide -> if { self -> dropInitial }
+        }
+        output! -> len => size
+        size > 0 -> unless { Option<[UInt8; ~]>.None -> return }
+        self -> onTransmitted(size, first!.isEliciting or second!.isEliciting, now)
+        Option<[UInt8; ~]>.Some(output!)
+    }
+
+    sealLong: mut self, space: Int, draft: ref Draft, output: mut [UInt8; ~], now: UInt64 -> Unit {
+        output -> len => start
+        self.recovery -> takeNumber(space) => number
+        self -> appendLong(space, draft.payload, number, output)
+        self.recovery -> onSent(space, number, (output -> len) - start, draft.isEliciting, draft.contents, now)
+    }
+
+    # Appends an Initial or Handshake packet.
+    appendLong: self, space: Int, payload: [UInt8], number: UInt64, output: mut [UInt8; ~] -> Unit {
+        self.local -> at(0) => source
+        [UInt8; ~] => token
+        space == initialSpace() -> if {
+            self.initial.sendKeys[0] -> sealLong(output, protector.Kind.Initial, self.versionCode, self.remote.current, source, self.retryToken, number, numberLength(), payload)
+        } else {
+            self.handshake.sendKeys[0] -> sealLong(output, protector.Kind.Handshake, self.versionCode, self.remote.current, source, token, number, numberLength(), payload)
+        }
+    }
+
+    # Whether 1-RTT frames other than ACK wait for a packet.
+    hasFrames: self -> Bool {
+        self.isDoneDue
+            or (self.local -> hasDue)
+            or (self.remote -> hasDue)
+            or (self.streams -> hasPending)
+            or (self.streams -> awaitsNudge)
+    }
+
+    # A datagram with one 1-RTT packet.
+    nextApplication: mut self, now: UInt64 -> Option<[UInt8; ~]> {
+        self.probes > 0 => isProbe
+        (self -> hasFrames) and (self -> mayCarry(now)) => hasFrames
+        self.recovery -> mustAcknowledge(applicationSpace(), now) => mustAcknowledge
+        mustAcknowledge or hasFrames or isProbe
+            -> unless { Option<[UInt8; ~]>.None -> return }
+        self.remote -> length => length
+        protector.Kind.OneRtt -> overhead(length, 0, 0, numberLength()) => overhead
+        datagramSize() - overhead => limit
+        createDraft(limit) => draft!
+        mustAcknowledge or (self.recovery -> canAcknowledge(applicationSpace()))
+            -> if { self.recovery -> appendAck(applicationSpace(), now, draft!.payload, limit, draft!.contents) => isAdded }
+        hasFrames -> if { self -> appendFrames(draft!, limit) }
+        isProbe and not draft!.isEliciting
+            -> if {
+                draft!.payload -> push(1)
+                true => draft!.isEliciting
+            }
+        draft! -> isEmpty -> if { Option<[UInt8; ~]>.None -> return }
+        self -> takeNumber => number
+        self.recovery -> numberLength(applicationSpace(), number) => bytes
+        draft! -> pad(shortestPayload(length, bytes))
+        [UInt8; ~] => output!
+        output! -> reserve(datagramSize())
+        self -> sealShort(self.remote.current, draft!.payload, number, bytes, output!)
+        output! -> len => size
+        self.recovery -> onSent(applicationSpace(), number, size, draft!.isEliciting, draft!.contents, now)
+        self -> onTransmitted(size, draft!.isEliciting, now)
+        Option<[UInt8; ~]>.Some(output!)
+    }
+
+    # Appends a 1-RTT packet.
+    sealShort: mut self, destination: [UInt8], payload: [UInt8], number: UInt64, bytes: Int, output: mut [UInt8; ~] -> Unit {
+        self.sendKeys -> take(0) => keys!
+        keys! -> sealShort(output, destination, number, bytes, payload)
+        self.sendKeys -> push(keys!)
+        number + 1 => self.nextNumber
+    }
+
+    # Appends the frames of a 1-RTT packet that have to be acknowledged.
+    appendFrames: mut self, draft: mut Draft, limit: Int -> Unit {
+        self.isDoneDue and limit - (draft.payload -> len) >= 1
+            -> if {
+                draft.payload -> push(30)
+                draft -> note(sent.handshakeDone(), 0)
+                false => self.isDoneDue
+            }
+        (self.remote -> hasDue) and limit - (draft.payload -> len) >= 9
+            -> while {
+                self.remote -> takeDue -> when {
+                    Some(sequence) {
+                        draft.payload -> push(25)
+                        appendInteger(draft.payload, sequence)
+                        draft -> note(sent.retireConnectionId(), sequence)
+                    }
+                    None {}
+                }
+            }
+        (self.local -> hasDue) and limit - (draft.payload -> len) >= 39
+            -> while {
+                self.local -> takeDue -> when {
+                    Some(entry) {
+                        draft.payload -> push(24)
+                        appendInteger(draft.payload, entry.sequence)
+                        draft.payload -> push(0)
+                        draft.payload -> push(UInt8(identifiers.localLength()))
+                        append(draft.payload, entry.id, 0, identifiers.localLength())
+                        append(draft.payload, entry.token, 0, 16)
+                        draft -> note(sent.newConnectionId(), entry.sequence)
+                    }
+                    None {}
+                }
+            }
+        draft.payload -> len => before
+        self.streams -> appendFrames(draft.payload, limit, draft.contents)
+        self.streams -> takeNudge => needsPing
+        needsPing and (draft.payload -> len) == before and before < limit
+            -> if { draft.payload -> push(1) }
+        (draft.payload -> len) > before -> if { true => draft.isEliciting }
+    }
+
+    # Starts a key update after enough packets, once the handshake is confirmed, the
+    # client has followed the last update and has acknowledged a packet under the
+    # current keys (RFC 9001 6.1). Ends the connection when the keys may not protect
+    # more packets before that is possible (RFC 9001 6.6).
+    renewKeys: mut self, now: UInt64 -> Unit {
+        self.sendKeys[0] -> sealed => sealed
+        # The last packet that the keys may protect carries CONNECTION_CLOSE.
+        sealed >= protector.confidentialityLimit() - 1 => isUsedUp
+        isUsedUp or sealed >= self.keyUpdateAfter -> unless { return }
+        self.sendKeys[0] -> phase => ownPhase
+        self.receiveKeys[0] -> phase => peerPhase
+        (self.recovery -> acknowledgedEnd(applicationSpace())) > self.phaseStart => isAcknowledged
+        isAcknowledged and isSame(ownPhase, peerPhase) and not (self.handshake -> canWrite)
+            -> if {
+                self -> updateKeys
+                return
+            }
+        isUsedUp -> if { self -> fail(errors.aeadLimitReached(), 0, now) }
+    }
+
+    # ---- The end of a connection
+
+    # Ends the connection because of an error that `frame`, a frame type or 0, has
+    # caused.
+    fail: mut self, code: UInt64, frame: UInt64, now: UInt64 -> Unit {
+        self.phase < closingPhase() -> unless { return }
+        # What had arrived before is not worth less because of the error.
+        self.clientSide -> if { self -> keepRest }
+        self -> end(Cause.LocalTransport, code)
+        [UInt8; ~] => payload!
+        appendClose(payload!, code, frame)
+        self -> startClosing(payload!, now)
+    }
+
+    # Ends the connection at once with an application code below 2^62. Data that the
+    # client has not acknowledged may be lost. A client can still read what the server
+    # had sent, but the only event that is left is Closed. Does nothing when the
+    # connection has already ended.
+    public close: mut self, code: UInt64, now: UInt64 -> Unit {
+        self.phase < closingPhase() -> unless { return }
+        smaller(code, highestCode()) => reported
+        self.clientSide -> if {
+            self -> keepRest
+            self -> dropNews
+        }
+        self -> end(Cause.LocalApplication, reported)
+        [UInt8; ~] => payload!
+        self -> isEstablished -> if {
+            payload! -> push(29)
+            appendInteger(payload!, reported)
+            payload! -> push(0)
+        } else {
+            # The code is not for the eyes of others (RFC 9000 10.2.3).
+            appendClose(payload!, errors.applicationError(), 0)
+        }
+        self -> startClosing(payload!, now)
+    }
+
+    # Has to be called before the phase changes.
+    keepRest: mut self -> Unit {
+        self -> isEstablished => self.hasRest
+    }
+
+    # Frees what the peer had sent.
+    dropRest: mut self -> Unit {
+        false => self.hasRest
+        self -> dropStreams
+    }
+
+    dropStreams: mut self -> Unit {
+        streams.create(true, noLimits()) -> when {
+            Ok(table) { table => self.streams }
+            Err(_) {}
+        }
+    }
+
+    # Forgets the Readable events that the program has not fetched, but no data.
+    dropNews: mut self -> Unit {
+        self.hasRest => hasMore!
+        hasMore! -> while {
+            self.streams -> nextReadable -> when {
+                Some(_) {}
+                None { false => hasMore! }
+            }
+        }
+    }
+
+    end: mut self, cause: Cause, code: UInt64 -> Unit {
+        Option<Ending>.Some(Ending { cause: cause, code: code }) => self.ending
+    }
+
+    # Appends an Initial or Handshake packet with the frame `payload` to the datagram
+    # that ends the connection.
+    sealClose: mut self, space: Int, payload: [UInt8], output: mut [UInt8; ~] -> Unit {
+        [UInt8; ~] => content!
+        # An application code is not for the eyes of others (RFC 9000 10.2.3).
+        payload[0] == 29
+            -> if { appendClose(content!, errors.applicationError(), 0) } else { append(content!, payload, 0, payload -> len) }
+        # A server drops an Initial packet in a smaller datagram (RFC 9000 14.1).
+        self.clientSide and space == initialSpace() -> if {
+            protector.Kind.Initial -> overhead(self.remote -> length, identifiers.localLength(), self.retryToken -> len, numberLength()) => overhead
+            (content! -> len) + overhead < datagramSize()
+                -> while { content! -> push(0) }
+        }
+        self.recovery -> takeNumber(space) => number
+        self -> appendLong(space, content!, number, output)
+    }
+
+    # Prepares the datagram that ends the connection. The same one is sent again
+    # for packets that still arrive (RFC 9000 10.2.1).
+    startClosing: mut self, payload: [UInt8], now: UInt64 -> Unit {
+        [UInt8; ~] => datagram!
+        # Without a proven address the client can be anybody. Such a connection is
+        # forgotten at once, and a repeated packet begins another one.
+        self -> isOpening and not (self.paths -> isValid) => self.isBrief
+        self -> isEstablished -> if {
+            # A server that still lacks the end of the handshake cannot read 1-RTT
+            # packets (RFC 9000 10.2.3).
+            self.handshake -> canWrite
+                -> if { self -> sealClose(handshakeSpace(), payload, datagram!) }
+            copyRange(payload, 0, payload -> len) => padded!
+            shortestPayload(self.remote -> length, numberLength()) => shortest
+            (padded! -> len) < shortest -> while { padded! -> push(0) }
+            self -> takeNumber => number
+            self -> sealShort(self.remote.current, padded!, number, numberLength(), datagram!)
+        } else {
+            # The client may not have the Handshake keys yet (RFC 9000 10.2.3). A server
+            # always has them once its client does.
+            self.handshake -> canWrite => hasHandshake
+            (self.initial -> canWrite) and not (self.clientSide and hasHandshake)
+                -> if { self -> sealClose(initialSpace(), payload, datagram!) }
+            hasHandshake -> if { self -> sealClose(handshakeSpace(), payload, datagram!) }
+        }
+        datagram! => self.closing
+        true => self.isCloseDue
+        self -> leave(closingPhase(), now)
+    }
+
+    nextClose: mut self -> Option<[UInt8; ~]> {
+        self.closing -> len => size
+        self.closingPackets == 0
+            -> if { (self.paths -> room) >= size } else { self.closingReceived * 3 >= self.closingSent + UInt64(size) } => isAllowed
+        self.isCloseDue and isAllowed
+            -> unless { Option<[UInt8; ~]>.None -> return }
+        false => self.isCloseDue
+        self.closingPackets > 0 -> if { self.closingSent + UInt64(size) => self.closingSent }
+        self.isBrief -> if { self -> forget }
+        Option<[UInt8; ~]>.Some(copyRange(self.closing, 0, size))
+    }
+
+    # The client has ended the connection (RFC 9000 10.2.2).
+    drain: mut self, cause: Cause, code: UInt64, now: UInt64 -> Unit {
+        self.phase < closingPhase() -> unless { return }
+        self -> keepRest
+        self -> end(cause, code)
+        self -> leave(drainingPhase(), now)
+    }
+
+    # Whether `datagram` is a stateless reset from the client, which ends the
+    # connection (RFC 9000 10.3.1). The caller passes datagrams from the address of
+    # the client that belong to no connection.
+    public takeReset: mut self, datagram: [UInt8], now: UInt64 -> Bool {
+        self -> isEstablished -> unless { false -> return }
+        self.remote -> token -> when {
+            Some(token) { datagram -> retry.isReset(token) }
+            None { false }
+        } => isReset
+        isReset -> if { self -> drain(Cause.PeerReset, 0, now) }
+        isReset
+    }
+
+    # Frees everything but what the closing and draining periods need.
+    leave: mut self, phase: Int, now: UInt64 -> Unit {
+        after(now, (self.recovery -> probeTimeout) * 3) => self.endsAt
+        phase => self.phase
+        self.initial -> clear
+        self.handshake -> clear
+        (self.receiveKeys -> len) > 0 -> if { self.receiveKeys -> take(0) => receiveKeys }
+        (self.sendKeys -> len) > 0 -> if { self.sendKeys -> take(0) => sendKeys }
+        (self.answer -> len) > 0 -> if { self.answer -> take(0) => answer }
+        (self.offers -> len) > 0 -> if { self.offers -> take(0) => offer }
+        (self.retried -> len) > 0 -> if { self.retried -> take(0) => retried }
+        [ClientSettings; ~] => settings
+        settings => self.settings
+        [initiator.Handshake; ~] => opening
+        opening => self.opening
+        [Tickets; ~] => tickets
+        tickets => self.tickets
+        [Early; ~] => early
+        early => self.early
+        createRecovery() => self.recovery
+        self.hasRest -> unless { self -> dropStreams }
+    }
+
+    # ---- Time
+
+    # When `onDeadline` has to be called next, `UInt64` maximum for never.
+    public deadline: self -> UInt64 {
+        self.phase >= closingPhase() or self -> awaitsAnswer
+            -> if { self.endsAt -> return }
+        self.recovery -> deadline(self -> mayTransmit) => due
+        self -> isOpening -> if { smaller(due, self.endsAt) -> return }
+        smaller(due, self.paths -> deadline) => next
+        smaller(next, self.isHalfOver -> if { self -> idleEnd } else { self -> idleMiddle })
+    }
+
+    # The end of the idle period, at least three probe timeouts (RFC 9000 10.1).
+    idleEnd: self -> UInt64 {
+        self.idleTimeout == never() -> if { never() -> return }
+        after(self.idleSince, larger(self.idleTimeout, (self.recovery -> probeTimeout) * 3))
+    }
+
+    # When `keepAlive` is due, not after `idleEnd`. After `setKeepAlive` only packets
+    # that have to be acknowledged count, because the others do not prolong the idle
+    # period of the side that sends them (RFC 9000 10.1).
+    idleMiddle: self -> UInt64 {
+        self.idleTimeout == never() -> if { never() -> return }
+        self.idleTimeout / 2 => half
+        self.isKept -> unless { after(self.idleSince, half) -> return }
+        smaller(self -> idleEnd, after(self.elicitedAt, half))
+    }
+
+    # Lets a PING leave if nothing else does. Data that waits until the client allows
+    # more keeps the connection alive as long as the client answers (RFC 9000 4.1),
+    # and so does the wish of the program (RFC 9000 10.1.2).
+    keepAlive: mut self -> Unit {
+        true => self.isHalfOver
+        self.probes == 0 and (self.isKept or (self.streams -> awaitsCredit))
+            -> if {
+                1 => self.probes
+                applicationSpace() => self.probeSpace
+            }
+    }
+
+    # Whether this side sends a PING when half of the idle timeout has passed without
+    # a packet that has to be acknowledged. The idle timeout then ends the connection
+    # only when the peer does not answer any more. False at first.
+    public setKeepAlive: mut self, isKept: Bool -> Unit {
+        # That time can be over already.
+        isKept and not self.isKept -> if { false => self.isHalfOver }
+        isKept => self.isKept
+    }
+
+    public onDeadline: mut self, now: UInt64 -> Unit {
+        self.phase >= closingPhase() -> if {
+            now >= self.endsAt -> if { self -> forget }
+            return
+        }
+        self -> isOpening -> if {
+            now >= self.endsAt -> if {
+                self -> giveUp(now)
+                return
+            }
+            self -> awaitsAnswer -> if { return }
+        } else {
+            now >= (self -> idleEnd) -> if {
+                self -> expire(Cause.IdleTimeout)
+                return
+            }
+            not self.isHalfOver and now >= (self -> idleMiddle)
+                -> if { self -> keepAlive }
+            self.paths -> address => former
+            self.paths -> onDeadline(now) => hasReturned
+            hasReturned -> if { self -> settleAddress(former) } else { self -> releaseIds }
+        }
+        self -> mayTransmit => canSend
+        # A probe can be due right after a loss, and every space can need one.
+        0 => count!
+        count! < 4 and (self.recovery -> deadline(canSend)) <= now
+            -> while {
+                [sent.Content; ~] => lost!
+                self.recovery -> onDeadline(now, lost!) -> when {
+                    None {}
+                    Space(space) { self -> startProbe(space) }
+                }
+                self -> repeatAll(lost!)
+                count! + 1 => count!
+            }
+    }
+
+    # Lets two datagrams leave that the client has to acknowledge. They repeat what
+    # the oldest packets carried (RFC 9002 6.2.4).
+    startProbe: mut self, space: Int -> Unit {
+        2 => self.probes
+        space => self.probeSpace
+        # A client probes with Handshake packets as soon as it can (RFC 9002 6.2.2.1).
+        self.clientSide and space == initialSpace() and (self.handshake -> canWrite)
+            -> if { handshakeSpace() => self.probeSpace }
+        [sent.Content; ~] => contents!
+        self.recovery -> unacknowledged(space, 2, contents!)
+        space == initialSpace()
+            -> if { self.recovery -> unacknowledged(handshakeSpace(), 2, contents!) }
+        self -> repeatAll(contents!)
+    }
+
+    # The handshake has taken too long. The client is told once it has proven its
+    # address. Before that it can be anybody.
+    giveUp: mut self, now: UInt64 -> Unit {
+        self.paths -> isValid -> unless {
+            self -> expire(Cause.HandshakeTimeout)
+            return
+        }
+        self -> end(Cause.HandshakeTimeout, 0)
+        [UInt8; ~] => payload!
+        appendClose(payload!, errors.noError(), 0)
+        self -> startClosing(payload!, now)
+    }
+
+    expire: mut self, cause: Cause -> Unit {
+        self -> keepRest
+        self -> end(cause, 0)
+        self -> leave(closedPhase(), 0)
+        never() => self.endsAt
+    }
+
+    forget: mut self -> Unit {
+        closedPhase() => self.phase
+        never() => self.endsAt
+    }
+
+    # ---- Streams. Before the handshake is complete and after the connection has
+    # ended there are none, apart from what a client can still read.
+
+    # None when the client does not allow another stream now.
+    public openStream: mut self, bidirectional: Bool -> Option<UInt64> {
+        self -> isEstablished -> unless { Option<UInt64>.None -> return }
+        self.streams -> openStream(bidirectional)
+    }
+
+    public read: mut self, id: UInt64, output: mut [UInt8; ~], maxBytes: Int -> streams.ReadResult {
+        self -> isEstablished or self.hasRest
+            -> unless { streams.ReadResult.Unknown -> return }
+        self.streams -> read(id, output, maxBytes) => result
+        self.isReported -> unless { result -> return }
+        # More will never arrive.
+        result -> when {
+            Waiting { streams.ReadResult.Unknown }
+            else { result }
+        }
+    }
+
+    public write: mut self, id: UInt64, bytes: [UInt8], start: Int, length: Int -> streams.WriteResult {
+        self -> isEstablished -> unless { streams.WriteResult.Closed -> return }
+        self.streams -> write(id, bytes, start, length)
+    }
+
+    public finish: mut self, id: UInt64 -> Bool {
+        self -> isEstablished -> unless { false -> return }
+        self.streams -> finish(id)
+    }
+
+    public reset: mut self, id: UInt64, code: UInt64 -> Unit {
+        self -> isEstablished -> if { self.streams -> reset(id, code) }
+    }
+
+    public stopSending: mut self, id: UInt64, code: UInt64 -> Unit {
+        self -> isEstablished -> if { self.streams -> stopSending(id, code) }
+    }
+
+    # Whether `read` would return something else than Waiting.
+    public isReadable: self, id: UInt64 -> Bool {
+        self -> isEstablished or (self.hasRest and not self.isReported)
+            -> if { self.streams -> isReadable(id) } else { true }
+    }
+
+    # See `streams.Streams.hasLeft`. True once the connection has ended.
+    public hasLeft: self, id: UInt64 -> Bool => not (self -> isEstablished) or (self.streams -> hasLeft(id))
+
+    # See `streams.Streams.findStalled`.
+    public findStalled: mut self, limit: Int, least: UInt64, output: mut [UInt64; ~] -> Unit {
+        self -> isEstablished
+            -> if { self.streams -> findStalled(limit, least, output) }
+    }
+
+    # See `streams.Streams.isAcknowledged`. True once the connection has ended.
+    public isAcknowledged: self, id: UInt64 -> Bool => not (self -> isEstablished) or (self.streams -> isAcknowledged(id))
+
+    # See `streams.Streams.received`.
+    public received: self, bidirectional: Bool -> UInt64 {
+        self -> isEstablished
+            -> if { self.streams -> received(bidirectional) } else { 0 }
+    }
+
+    # See `streams.Streams.isWindowFull`.
+    public isWindowFull: self -> Bool => (self -> isEstablished) and (self.streams -> isWindowFull)
+
+    # Makes a Delivered event once the client has acknowledged everything that was
+    # written to any stream until then, with the ends and the resets.
+    public awaitDelivery: mut self -> Unit { true => self.awaitsDelivery }
+
+    # True once the connection has ended.
+    public isDelivered: self -> Bool => not (self -> isEstablished) or (self.streams -> isAllDelivered)
+}

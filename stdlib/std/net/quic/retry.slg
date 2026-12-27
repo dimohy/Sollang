@@ -1,0 +1,293 @@
+namespace std.net.quic.retry
+
+import std.crypto.aes128_gcm as gcm
+import std.crypto.bits
+import std.crypto.hmac_sha256 as hmac
+import std.net
+import std.net.quic.keys as initial
+import std.net.quic.protector
+
+# What a server answers without keeping a connection: Retry packets and their
+# address tokens (RFC 9000 8.1, RFC 9001 5.8, RFC 9369 3.3.3), version negotiation
+# packets and stateless resets. Every answer is shorter than 1,200 bytes with
+# connection IDs of version 1 or 2, a token of `issueToken` and a few versions.
+
+public enum TokenCheck {
+    # The client has received the Retry packet at its address. Holds the
+    # destination connection ID of its first Initial packet, for the
+    # original_destination_connection_id parameter.
+    Valid([UInt8; ~])
+    # A token of `issueToken` that has expired, was changed, or belongs to another
+    # address, connection ID, version or secret. The client does not accept a
+    # second Retry packet, so the connection ends with INVALID_TOKEN.
+    Invalid
+    # Anything else, which leaves the address of the client unproven.
+    Foreign
+}
+
+# How long a token is accepted, in microseconds. A client returns the token of a
+# Retry packet at once; this leaves time to repeat a lost packet.
+public tokenLifetime: -> UInt64 => 10_000_000
+
+# Marks the tokens of this module. A NEW_TOKEN token must begin differently.
+marker: -> UInt8 => 82
+
+integrityKey1: -> [UInt8; 16] => [190, 12, 105, 11, 159, 102, 87, 90,
+29, 118, 107, 84, 227, 104, 200, 78]
+
+integrityNonce1: -> [UInt8; 12] => [70, 21, 153, 211, 93, 99, 43, 242,
+35, 152, 37, 187]
+
+integrityKey2: -> [UInt8; 16] => [143, 180, 176, 27, 86, 172, 72, 226,
+96, 251, 203, 206, 173, 124, 204, 146]
+
+integrityNonce2: -> [UInt8; 12] => [216, 105, 105, 188, 45, 124, 109, 153,
+144, 239, 176, 74]
+
+appendRange output: mut [UInt8; ~], source: [UInt8], start: Int, length: Int -> Unit {
+    0 => index!
+    index! < length -> while {
+        output -> push(source[start + index!])
+        index! + 1 => index!
+    }
+}
+
+copyRange source: [UInt8], start: Int, length: Int -> [UInt8; ~] {
+    [UInt8; ~] => copy!
+    copy! -> appendRange(source, start, length)
+    copy!
+}
+
+appendUInt16 output: mut [UInt8; ~], value: UInt16 -> Unit {
+    output -> push(UInt8(value / 256))
+    output -> push(UInt8(value % 256))
+}
+
+appendUInt32 output: mut [UInt8; ~], value: UInt32 -> Unit {
+    output -> push(UInt8(value / 16_777_216))
+    output -> push(UInt8(value / 65_536 % 256))
+    output -> push(UInt8(value / 256 % 256))
+    output -> push(UInt8(value % 256))
+}
+
+appendId output: mut [UInt8; ~], source: [UInt8], start: Int, length: Int -> Unit {
+    output -> push(UInt8(length))
+    output -> appendRange(source, start, length)
+}
+
+# The address and port of a client. The flow and scope of an IPv6 socket address
+# are not part of it.
+appendClient output: mut [UInt8; ~], client: net.Endpoint -> Unit {
+    client -> when {
+        V4(endpoint) {
+            output -> push(4)
+            output -> push(endpoint.address.a)
+            output -> push(endpoint.address.b)
+            output -> push(endpoint.address.c)
+            output -> push(endpoint.address.d)
+            output -> appendUInt16(endpoint.port)
+        }
+        V6(endpoint) {
+            output -> push(6)
+            output -> appendUInt16(endpoint.address.a)
+            output -> appendUInt16(endpoint.address.b)
+            output -> appendUInt16(endpoint.address.c)
+            output -> appendUInt16(endpoint.address.d)
+            output -> appendUInt16(endpoint.address.e)
+            output -> appendUInt16(endpoint.address.f)
+            output -> appendUInt16(endpoint.address.g)
+            output -> appendUInt16(endpoint.address.h)
+            output -> appendUInt16(endpoint.port)
+        }
+    }
+}
+
+# Compares 16 bytes in a time that does not depend on where they differ.
+isSame left: [UInt8], leftStart: Int, right: [UInt8] -> Bool {
+    UInt32(0) => difference!
+    0 => index!
+    index! < 16 -> while {
+        UInt32(left[leftStart + index!]) -> bits.xor(UInt32(right[index!])) => different
+        difference! + different => difference!
+        index! + 1 => index!
+    }
+    difference! == 0
+}
+
+# Authenticates the first `length` bytes of a token together with everything that
+# must stay the same until the client returns it.
+authenticate secret: [UInt8], token: [UInt8], length: Int, client: net.Endpoint, version: UInt32, source: [UInt8] -> [UInt8; 32] {
+    [UInt8; ~] => message!
+    message! -> appendRange(token, 0, length)
+    message! -> appendClient(client)
+    message! -> appendUInt32(version)
+    message! -> appendRange(source, 0, source -> len)
+    hmac.create(secret) => hasher!
+    hasher! -> update(message!)
+    hasher! -> finish
+}
+
+impl [UInt8] {
+    # A token for the client that sent the Initial packet `packet` of `datagram`. It
+    # proves the address and port of the client, the destination connection ID and
+    # version of this packet, the connection ID `source` of the Retry packet, and
+    # the time. The receiver is a key of 32 random bytes that stays in the server.
+    # The token is the marker, the time in 8 bytes, the destination connection ID
+    # with its length, and 16 bytes of HMAC-SHA-256.
+    public issueToken: self, client: net.Endpoint, datagram: [UInt8], packet: protector.Packet, source: [UInt8], now: UInt64 -> [UInt8; ~] {
+        [UInt8; ~] => token!
+        token! -> push(marker())
+        token! -> appendUInt32(UInt32(now / 4_294_967_296))
+        token! -> appendUInt32(UInt32(now % 4_294_967_296))
+        token! -> appendId(datagram, packet.destinationStart, packet.destinationLength)
+        authenticate(self, token!, token! -> len, client, packet.version, source) => tag
+        token! -> appendRange(tag, 0, 16)
+        token!
+    }
+}
+
+# Whether the token of an Initial packet has the layout of `issueToken`.
+hasLayout datagram: [UInt8], packet: protector.Packet -> Bool {
+    packet.tokenLength >= 26
+        and packet.tokenLength <= 46
+        and datagram[packet.tokenStart] == marker()
+        and Int(datagram[packet.tokenStart + 9]) == packet.tokenLength - 26
+}
+
+isFresh token: [UInt8], now: UInt64 -> Bool {
+    UInt64(0) => issued!
+    1 => index!
+    index! < 9 -> while {
+        issued! * 256 + UInt64(token[index!]) => issued!
+        index! + 1 => index!
+    }
+    issued! <= now and now - issued! <= tokenLifetime()
+}
+
+impl [UInt8] {
+    # Check a server Retry against the original destination connection ID
+    # before accepting its token or changing the destination (RFC 9001 5.8).
+    public acceptsRetry: self, datagram: [UInt8], packet: protector.Packet -> Bool {
+        packet.kind -> when {
+            Retry {}
+            else { false -> return }
+        }
+        (packet.version -> protector.isSupported) and (self -> len) <= 20
+            and packet.start == 0 and packet.end == (datagram -> len)
+            and packet.end >= 16 and packet.tokenLength > 0
+            -> unless { false -> return }
+        [UInt8; ~] => pseudo!
+        pseudo! -> appendId(self, 0, self -> len)
+        pseudo! -> appendRange(datagram, 0, packet.end - 16)
+        packet.version == initial.version2() => second
+        second -> if { integrityKey2() } else { integrityKey1() } => key
+        second -> if { integrityNonce2() } else { integrityNonce1() } => nonce
+        gcm.prepare(key) => integrity
+        integrity -> seal(nonce, pseudo!, []) => sealed
+        isSame(datagram, packet.end - 16, sealed.tag)
+    }
+
+    # Judges the token of the Initial packet `packet` of `datagram`. The key and the
+    # clock behind `now` have to be those of `issueToken`.
+    public checkToken: self, client: net.Endpoint, datagram: [UInt8], packet: protector.Packet, now: UInt64 -> TokenCheck {
+        hasLayout(datagram, packet) -> unless { TokenCheck.Foreign -> return }
+        copyRange(datagram, packet.tokenStart, packet.tokenLength) => token
+        copyRange(datagram, packet.destinationStart, packet.destinationLength) => source
+        packet.tokenLength - 16 => signed
+        authenticate(self, token, signed, client, packet.version, source) => tag
+        isSame(token, signed, tag) and isFresh(token, now)
+            -> unless { TokenCheck.Invalid -> return }
+        copyRange(token, 10, signed - 10) => original
+        TokenCheck.Valid(original)
+    }
+}
+
+impl [UInt8; ~] {
+    # Appends the Retry packet that answers the Initial packet `packet` of
+    # `datagram`, which has to be version 1 or 2. It is a datagram of its own. The
+    # client then uses `source` as its destination connection ID and returns
+    # `token`, so `source` must differ from the ID in the answered packet (RFC 9000
+    # 17.2.5.1).
+    public appendRetry: mut self, datagram: [UInt8], packet: protector.Packet, source: [UInt8], token: [UInt8] -> Unit {
+        packet.version == initial.version2() => second
+        # The integrity tag also covers the connection ID of the answered packet, which
+        # stands in front of the Retry packet for that purpose.
+        [UInt8; ~] => pseudo!
+        pseudo! -> appendId(datagram, packet.destinationStart, packet.destinationLength)
+        pseudo! -> len => start
+        # The type is 3 in version 1 and 0 in version 2. The unused bits are ones.
+        second -> if { UInt8(207) } else { UInt8(255) } => first
+        pseudo! -> push(first)
+        pseudo! -> appendUInt32(packet.version)
+        pseudo! -> appendId(datagram, packet.sourceStart, packet.sourceLength)
+        pseudo! -> appendId(source, 0, source -> len)
+        pseudo! -> appendRange(token, 0, token -> len)
+        second -> if { integrityKey2() } else { integrityKey1() } => key
+        second -> if { integrityNonce2() } else { integrityNonce1() } => nonce
+        gcm.prepare(key) => integrity
+        integrity -> seal(nonce, pseudo!, []) => sealed
+        self -> appendRange(pseudo!, start, (pseudo! -> len) - start)
+        self -> appendRange(sealed.tag, 0, 16)
+    }
+
+    # Appends the version negotiation packet that answers `packet`, the first packet
+    # of `datagram`, with the versions of this server. It is a datagram of its own.
+    # Only packets of kind Unsupported get one (RFC 9000 6.1), and only in a
+    # datagram of at least 1,200 bytes (RFC 9000 5.2.2, 14.1). `unused` should be
+    # random.
+    public appendVersionNegotiation: mut self, datagram: [UInt8], packet: protector.Packet, versions: [UInt32], unused: UInt8 -> Unit {
+        self -> push(192 + unused % 64)
+        self -> appendUInt32(0)
+        self -> appendId(datagram, packet.sourceStart, packet.sourceLength)
+        self -> appendId(datagram, packet.destinationStart, packet.destinationLength)
+        0 => index!
+        index! < (versions -> len) -> while {
+            self -> appendUInt32(versions[index!])
+            index! + 1 => index!
+        }
+    }
+}
+
+impl [UInt8] {
+    # The stateless reset token of a connection ID that this server gave out (RFC
+    # 9000 10.3.2). The receiver is a key of 32 random bytes. Only a key that
+    # outlives the server lets it end the connections of an earlier run. A
+    # connection ID must never be used again under the same key.
+    public resetToken: self, connectionId: [UInt8] -> [UInt8; 16] {
+        hmac.create(self) => hasher!
+        hasher! -> update(connectionId)
+        hasher! -> finish => digest
+        [UInt8(0); 16] => token!
+        0 => index!
+        index! < 16 -> while {
+            digest[index!] => token![index!]
+            index! + 1 => index!
+        }
+        token!
+    }
+}
+
+impl [UInt8; ~] {
+    # Appends the stateless reset that answers a datagram of `received` bytes. It is
+    # shorter than that datagram, so two endpoints cannot answer each other for
+    # ever, and has 42 bytes at most (RFC 9000 10.3, 10.3.3). `unpredictable`
+    # supplies 26 random bytes. False, with nothing appended, when `received` is
+    # below 22 or random bytes are missing.
+    public appendReset: mut self, token: [UInt8; 16], received: Int, unpredictable: [UInt8] -> Bool {
+        received > 43 -> if { 26 } else { received - 17 } => fill
+        fill >= 5 and (unpredictable -> len) >= fill -> unless { false -> return }
+        # The form of a short header: 0 and 1, then six unpredictable bits.
+        self -> push(64 + unpredictable[0] % 64)
+        self -> appendRange(unpredictable, 1, fill - 1)
+        self -> appendRange(token, 0, 16)
+        true
+    }
+}
+
+impl [UInt8] {
+    # Whether a datagram that no key opens is a stateless reset with a token that
+    # the peer gave for a connection ID in use (RFC 9000 10.3.1).
+    public isReset: self, token: [UInt8; 16] -> Bool {
+        (self -> len) >= 21 and isSame(self, (self -> len) - 16, token)
+    }
+}

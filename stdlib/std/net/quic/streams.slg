@@ -1,0 +1,1885 @@
+namespace std.net.quic.streams
+
+import std.net.quic.error as errors
+import std.net.quic.receive_buffer as receiving
+import std.net.quic.send_buffer as sending
+import std.net.quic.sent as sent
+
+# The streams of one connection: their data, flow control and stream limits
+# (RFC 9000 sections 2 to 4, 13.3 and 19). The module does no input or output and
+# has no clock. The frames of the peer go to the `on` methods, `appendFrames`
+# writes frames for it, and the program reads and writes in between. What became
+# of every written frame is reported with `onAcknowledged` or `onLost`.
+#
+# No frame stops the program. An error code ends the connection. A peer cannot
+# make the memory grow beyond the open streams that `Limits` allow, 1,024 separate
+# pieces behind missing bytes in each stream, and storage of four times the
+# connection window, but at least 2,048 bytes for each stream with data.
+
+# What this side grants to the peer and keeps for the program. All may be 0.
+public struct Limits {
+    # Bytes that the peer may send ahead of the program, on all streams together
+    # and on each one. The first is below 2^62, the second at most 2^30.
+    public connectionWindow: UInt64
+    public streamWindow: UInt64
+    # Streams of the peer that may be open at the same time, at most 65,536 of
+    # each type.
+    public bidirectionalStreams: UInt64
+    public unidirectionalStreams: UInt64
+    # Bytes taken from the program that were not sent yet on each stream, and those
+    # that the peer has not acknowledged yet on all streams together, at most 2^30.
+    # The second number limits how much can be under way at the same time.
+    public streamSendBuffer: Int
+    public connectionSendBuffer: Int
+}
+
+# The limits in the transport parameters of the peer (RFC 9000 18.2). The names
+# are from its side: it opens the local streams, this side the remote ones.
+public struct PeerLimits {
+    public maxData: UInt64
+    public streamDataBidirectionalLocal: UInt64
+    public streamDataBidirectionalRemote: UInt64
+    public streamDataUnidirectional: UInt64
+    public streamsBidirectional: UInt64
+    public streamsUnidirectional: UInt64
+}
+
+public enum ReadResult {
+    # The number of bytes that were appended.
+    Data(Int)
+    # Nothing can be read now. `nextReadable` returns the stream when that changes.
+    Waiting
+    # The program has read everything that the peer sent.
+    End
+    # The peer gave up sending with this application code.
+    Reset(UInt64)
+    # Nothing can be read from a stream with this ID: it was never opened, it only
+    # sends, `stopSending` was called for it, or it is finished and gone.
+    Unknown
+}
+
+public enum WriteResult {
+    # The number of bytes that were taken. When there were more, `nextWritable`
+    # returns the stream once it takes bytes again.
+    Accepted(Int)
+    # The peer does not want more bytes and gave this application code.
+    Stopped(UInt64)
+    # A stream with this ID takes no bytes: it was never opened, it only receives,
+    # it was finished or reset, or it is gone.
+    Closed
+}
+
+# The highest offset of a stream, which is also the largest integer in a frame
+# (RFC 9000 16 and 19.8).
+highestOffset: -> UInt64 => 4_611_686_018_427_387_903
+
+# The most streams of one type during a connection (RFC 9000 4.6).
+highestCount: -> UInt64 => 1_152_921_504_606_846_976
+
+mostOpenStreams: -> UInt64 => 65_536
+
+mostGaps: -> Int => 1_024
+
+smaller left: UInt64, right: UInt64 -> UInt64 => left < right -> if { left } else { right }
+
+larger left: UInt64, right: UInt64 -> UInt64 => left > right -> if { left } else { right }
+
+success: -> Result<Unit, UInt64> => Result<Unit, UInt64>.Ok
+
+failure code: UInt64 -> Result<Unit, UInt64> => Result<Unit, UInt64>.Err(code)
+
+setInt values: mut [Int; ~], index: Int, value: Int -> Unit {
+    value => values[index]
+}
+
+# The length of a variable-length integer (RFC 9000 16).
+integerLength value: UInt64 -> Int {
+    value -> when {
+        < 64 { 1 }
+        < 16_384 { 2 }
+        < 1_073_741_824 { 4 }
+        else { 8 }
+    }
+}
+
+# Appends the lowest `length` bytes of `value`, the highest of them first.
+appendBytes output: mut [UInt8; ~], value: UInt64, length: Int -> Unit {
+    length > 1 -> if { appendBytes(output, value / 256, length - 1) }
+    output -> push(UInt8(value % 256))
+}
+
+# Appends a value below 2^62. The two highest bits of the first byte tell the
+# length.
+appendInteger output: mut [UInt8; ~], value: UInt64 -> Unit {
+    value -> when {
+        < 64 { output -> push(UInt8(value)) }
+        < 16_384 { appendBytes(output, value + 16_384, 2) }
+        < 1_073_741_824 { appendBytes(output, value + 2_147_483_648, 4) }
+        else { appendBytes(output, value + 13_835_058_055_282_163_712, 8) }
+    }
+}
+
+# Appends a frame of a type and integers, unless `output` would hold more than
+# `limit` bytes.
+appendFrame output: mut [UInt8; ~], limit: Int, kind: UInt8, values: [UInt64] -> Bool {
+    1 => length!
+    0 => index!
+    index! < (values -> len) -> while {
+        length! + integerLength(values[index!]) => length!
+        index! + 1 => index!
+    }
+    length! <= limit - (output -> len) -> unless { false -> return }
+    output -> push(kind)
+    0 => index!
+    index! < (values -> len) -> while {
+        appendInteger(output, values[index!])
+        index! + 1 => index!
+    }
+    true
+}
+
+# What a frame without stream bytes carried.
+contentOf kind: UInt8, id: UInt64, value: UInt64 -> sent.Content {
+    sent.Content { kind: kind, id: id, start: value, end: value, fin: false }
+}
+
+# ---- Tables
+
+# Slots that wait for their turn. Each one is in the queue at most once, and every
+# operation takes the same time however many there are.
+struct Queue {
+    first: Int
+    last: Int
+    # The neighbours of each slot, -1 at the ends. `next` is -2 for a slot that is
+    # not in the queue.
+    next: [Int; ~]
+    previous: [Int; ~]
+}
+
+emptyQueue: -> Queue {
+    [Int; ~] => next
+    [Int; ~] => previous
+    Queue { first: -1, last: -1, next: next, previous: previous }
+}
+
+impl Queue {
+    isEmpty: self -> Bool => self.first < 0
+
+    # Makes one more slot known.
+    extend: mut self -> Unit {
+        self.next -> push(-2)
+        self.previous -> push(-1)
+    }
+
+    add: mut self, slot: Int -> Unit {
+        self.next[slot] == -2 -> unless { return }
+        self.last => last
+        setInt(self.next, slot, -1)
+        setInt(self.previous, slot, last)
+        last < 0 -> if { slot => self.first } else { setInt(self.next, last, slot) }
+        slot => self.last
+    }
+
+    remove: mut self, slot: Int -> Unit {
+        self.next[slot] => next
+        next == -2 -> if { return }
+        self.previous[slot] => previous
+        previous < 0 -> if { next => self.first } else { setInt(self.next, previous, next) }
+        next < 0 -> if { previous => self.last } else { setInt(self.previous, next, previous) }
+        setInt(self.next, slot, -2)
+    }
+
+    # Adds or removes a slot. One that stays in the queue keeps its place.
+    update: mut self, slot: Int, isWaiting: Bool -> Unit {
+        isWaiting -> if { self -> add(slot) } else { self -> remove(slot) }
+    }
+
+    # Removes the first slot and returns it, or -1.
+    take: mut self -> Int {
+        self.first => slot
+        slot < 0 -> unless { self -> remove(slot) }
+        slot
+    }
+}
+
+# Finds the slots of the streams of one type by their numbers. Streams are opened
+# in ascending order, so a new entry goes to the end. Entries of streams that are
+# gone stay until they are more than the others.
+struct Lookup {
+    numbers: [UInt64; ~]
+    # -1 for a stream that is gone.
+    slots: [Int; ~]
+    gone: Int
+}
+
+emptyLookup: -> Lookup {
+    [UInt64; ~] => numbers
+    [Int; ~] => slots
+    Lookup { numbers: numbers, slots: slots, gone: 0 }
+}
+
+impl Lookup {
+    # The first entry whose number is not below `number`.
+    place: self, number: UInt64 -> Int {
+        0 => low!
+        self.numbers -> len => high!
+        low! < high! -> while {
+            (low! + high!) / 2 => middle
+            self.numbers[middle] < number -> if { middle + 1 => low! } else { middle => high! }
+        }
+        low!
+    }
+
+    # The slot of a stream, -1 when it is not in the table.
+    find: self, number: UInt64 -> Int {
+        self -> place(number) => index
+        index < (self.numbers -> len) and self.numbers[index] == number
+            -> if { self.slots[index] } else { -1 }
+    }
+
+    add: mut self, number: UInt64, slot: Int -> Unit {
+        self.numbers -> push(number)
+        self.slots -> push(slot)
+    }
+
+    remove: mut self, number: UInt64 -> Unit {
+        self -> place(number) => index
+        setInt(self.slots, index, -1)
+        self.gone + 1 => self.gone
+        self.gone > 32 and self.gone > (self.slots -> len) / 2
+            -> if { self -> compact }
+    }
+
+    compact: mut self -> Unit {
+        [UInt64; ~] => numbers!
+        [Int; ~] => slots!
+        0 => index!
+        index! < (self.slots -> len) -> while {
+            self.slots[index!] >= 0 -> if {
+                numbers! -> push(self.numbers[index!])
+                slots! -> push(self.slots[index!])
+            }
+            index! + 1 => index!
+        }
+        numbers! => self.numbers
+        slots! => self.slots
+        0 => self.gone
+    }
+}
+
+addNumber lookups: mut [Lookup; ~], type: Int, number: UInt64, slot: Int -> Unit {
+    (lookups -> len) - 1 => last
+    lookups -> exchange(type, last)
+    lookups -> take(last) => lookup!
+    lookup! -> add(number, slot)
+    lookups -> push(lookup!)
+    lookups -> exchange(type, last)
+}
+
+removeNumber lookups: mut [Lookup; ~], type: Int, number: UInt64 -> Unit {
+    (lookups -> len) - 1 => last
+    lookups -> exchange(type, last)
+    lookups -> take(last) => lookup!
+    lookup! -> remove(number)
+    lookups -> push(lookup!)
+    lookups -> exchange(type, last)
+}
+
+# ---- Limits
+
+# Flow control credit that this side grants (RFC 9000 4.1).
+struct Credit {
+    window: UInt64
+    # The maximum that the peer was told last.
+    granted: UInt64
+    # Whether the packet that told it was lost.
+    isLost: Bool
+}
+
+createCredit window: UInt64 -> Credit => Credit { window: window, granted: window, isLost: false }
+
+impl Credit {
+    # The maximum when the program has no more use for the first `consumed` bytes.
+    maximum: self, consumed: UInt64 -> UInt64 {
+        consumed < highestOffset() - self.window
+            -> if { consumed + self.window } else { highestOffset() }
+    }
+
+    # Whether the peer needs a new maximum: one that is higher by at least `step`,
+    # or the highest of all.
+    isDue: self, consumed: UInt64, step: UInt64 -> Bool {
+        self.isLost -> if { true -> return }
+        self -> maximum(consumed) => maximum
+        maximum > self.granted -> unless { false -> return }
+        maximum - self.granted >= step or maximum == highestOffset()
+    }
+
+    grant: mut self, maximum: UInt64 -> Unit {
+        maximum => self.granted
+        false => self.isLost
+    }
+
+    # A packet with this maximum was lost. Only the last one still matters.
+    onLost: mut self, maximum: UInt64 -> Unit {
+        maximum == self.granted -> if { true => self.isLost }
+    }
+}
+
+# The credit that makes up for a frame. A peer that sends all the time can use the rest
+# of the window in each round trip, so a small part keeps it busy.
+creditStep window: UInt64 -> UInt64 => (window + 7) / 8
+
+# The streams of one type that this side opens.
+struct OwnStreams {
+    # How many were opened. Their numbers are below.
+    opened: UInt64
+    # How many the peer allows in total.
+    limit: UInt64
+    # Whether the limit kept the program from opening a stream, and whether the
+    # peer was told so.
+    isBlocked: Bool
+    isTold: Bool
+    # Whether the peer has raised the limit since, and the program does not know.
+    isRaised: Bool
+}
+
+# The streams of one type that the peer opens.
+struct PeerStreams {
+    opened: UInt64
+    # How many of them have left the table.
+    finished: UInt64
+    # How many the peer was told that it may open in total.
+    limit: UInt64
+    # How many may be open at the same time.
+    atOnce: UInt64
+    # Whether the packet with the last limit was lost.
+    isLost: Bool
+}
+
+createOwnStreams: -> OwnStreams {
+    OwnStreams { opened: 0, limit: 0, isBlocked: false, isTold: false, isRaised: false }
+}
+
+storeOwn series: mut [OwnStreams; ~], kind: Int, value: OwnStreams -> Unit {
+    value => series[kind]
+}
+
+storePeer series: mut [PeerStreams; ~], kind: Int, value: PeerStreams -> Unit {
+    value => series[kind]
+}
+
+createPeerStreams atOnce: UInt64 -> PeerStreams {
+    PeerStreams { opened: 0, finished: 0, limit: atOnce, atOnce: atOnce, isLost: false }
+}
+
+impl PeerStreams {
+    # The limit that allows as many open streams as at the beginning.
+    nextLimit: self -> UInt64 => smaller(self.finished + self.atOnce, highestCount())
+
+    # Whether the peer needs a new limit. A peer that can still open half of the
+    # streams does not.
+    isDue: self -> Bool {
+        self.isLost -> if { true -> return }
+        (self -> nextLimit) > self.limit
+            and self.limit - self.opened < (self.atOnce + 1) / 2
+    }
+}
+
+# ---- Receiving
+
+# The receiving part of a stream (RFC 9000 3.2) without its bytes.
+struct Receiver {
+    id: UInt64
+    credit: Credit
+    # The offset after the last byte that the peer sent or announced. The bytes
+    # below it count against the credit. It is the final size once that is known.
+    highest: UInt64
+    isSizeKnown: Bool
+    # How many of these bytes the program has read or does not want.
+    consumed: UInt64
+    # Whether the peer has sent nothing since its used-up credit was raised.
+    wasUsedUp: Bool
+    # Whether RESET_STREAM ended the stream before all bytes had arrived.
+    isReset: Bool
+    resetCode: UInt64
+    # Whether the program gave up reading, and whether the peer has to be told.
+    isStopped: Bool
+    isStopDue: Bool
+    stopCode: UInt64
+    # Whether nothing is left to receive or to tell the program. Always true for a
+    # stream that only sends.
+    isDone: Bool
+}
+
+storeReceiver receivers: mut [Receiver; ~], slot: Int, receiver: Receiver -> Unit {
+    receiver => receivers[slot]
+}
+
+impl Receiver {
+    # Whether more bytes are wanted.
+    isGrowing: self -> Bool {
+        not self.isSizeKnown and not self.isStopped and not self.isDone
+    }
+
+    hasFrame: self -> Bool {
+        self.isStopDue -> if { true -> return }
+        self -> isGrowing -> unless { false -> return }
+        self.credit -> isDue(self.consumed, creditStep(self.credit.window))
+    }
+}
+
+# The receiving parts of all streams, in the slots of the table.
+struct Incoming {
+    # The credit of the connection, and the sums of `highest` and `consumed` over
+    # all streams since the beginning.
+    credit: Credit
+    received: UInt64
+    consumed: UInt64
+    # How many bytes have arrived without a gap before them since the beginning, how many
+    # of these on unidirectional streams, and how many the program can read now.
+    arrived: UInt64
+    arrivedOneWay: UInt64
+    unread: UInt64
+    streamWindow: UInt64
+    receivers: [Receiver; ~]
+    buffers: [receiving.ReceiveBuffer; ~]
+    # Streams with STOP_SENDING or MAX_STREAM_DATA to send.
+    control: Queue
+    # Streams that `nextReadable` has to return.
+    readable: Queue
+    # Whether a peer that knows of new credit has to be woken up, see `onCreditKnown`,
+    # and `received` when that was noticed.
+    isNudgeDue: Bool
+    nudgedAt: UInt64
+}
+
+createIncoming limits: Limits -> Incoming {
+    [Receiver; ~] => receivers
+    [receiving.ReceiveBuffer; ~] => buffers
+    Incoming {
+        credit: createCredit(limits.connectionWindow)
+        received: 0
+        consumed: 0
+        arrived: 0
+        arrivedOneWay: 0
+        unread: 0
+        streamWindow: limits.streamWindow
+        receivers: receivers
+        buffers: buffers
+        control: emptyQueue()
+        readable: emptyQueue()
+        isNudgeDue: false
+        nudgedAt: 0
+    }
+}
+
+impl Incoming {
+    createReceiver: self, id: UInt64, isDone: Bool -> Receiver {
+        Receiver {
+            id: id
+            credit: createCredit(self.streamWindow)
+            highest: 0
+            isSizeKnown: false
+            consumed: 0
+            wasUsedUp: false
+            isReset: false
+            resetCode: 0
+            isStopped: false
+            isStopDue: false
+            stopCode: 0
+            isDone: isDone
+        }
+    }
+
+    createBuffer: self -> receiving.ReceiveBuffer => receiving.create(Int(self.streamWindow), mostGaps())
+
+    # Adds a slot without a stream.
+    extend: mut self -> Unit {
+        self.receivers -> push(self -> createReceiver(0, true))
+        self.buffers -> push(self -> createBuffer)
+        self.control -> extend
+        self.readable -> extend
+    }
+
+    # Begins a stream in an unused slot. Its buffer is empty.
+    begin: mut self, slot: Int, id: UInt64, receives: Bool -> Unit {
+        self -> createReceiver(id, not receives) => receiver
+        storeReceiver(self.receivers, slot, receiver)
+    }
+
+    release: mut self, slot: Int -> Unit {
+        self -> clearBuffer(slot)
+        self.control -> remove(slot)
+        self.readable -> remove(slot)
+    }
+
+    # Frees all slots. None of them has a stream.
+    giveBack: mut self -> Unit {
+        [Receiver; ~] => self.receivers
+        [receiving.ReceiveBuffer; ~] => self.buffers
+        emptyQueue() => self.control
+        emptyQueue() => self.readable
+    }
+
+    takeBuffer: mut self, slot: Int -> receiving.ReceiveBuffer {
+        (self.buffers -> len) - 1 => last
+        self.buffers -> exchange(slot, last)
+        self.buffers -> take(last)
+    }
+
+    putBuffer: mut self, slot: Int, buffer: move receiving.ReceiveBuffer -> Unit {
+        self.buffers -> push(buffer)
+        self.buffers -> exchange(slot, (self.buffers -> len) - 1)
+    }
+
+    clearBuffer: mut self, slot: Int -> Unit {
+        self -> takeBuffer(slot) => unused
+        self.unread - UInt64(unused -> available) => self.unread
+        self -> putBuffer(slot, self -> createBuffer)
+    }
+
+    # Whether every byte up to the final size has arrived.
+    isComplete: self, slot: Int -> Bool {
+        self.receivers[slot] => receiver
+        receiver.isSizeKnown -> unless { false -> return }
+        self.buffers[slot] -> available => available
+        receiver.consumed + UInt64(available) == receiver.highest
+    }
+
+    # Makes `nextReadable` return a stream.
+    announce: mut self, slot: Int -> Unit { self.readable -> add(slot) }
+
+    # The next stream that `nextReadable` returns, or -1.
+    nextReadable: mut self -> Int { self.readable -> take }
+
+    # Counts the bytes up to `end` against the credit of the stream and of the
+    # connection.
+    charge: mut self, slot: Int, end: UInt64 -> Result<Unit, UInt64> {
+        self.receivers[slot] => receiver!
+        end > receiver!.highest -> unless { success() -> return }
+        end - receiver!.highest => added
+        end <= receiver!.credit.granted and added <= self.credit.granted - self.received
+            -> unless { failure(errors.flowControlError()) -> return }
+        self.received + added => self.received
+        end => receiver!.highest
+        false => receiver!.wasUsedUp
+        storeReceiver(self.receivers, slot, receiver!)
+        success()
+    }
+
+    # Counts bytes that the program can read from now on.
+    addArrived: mut self, slot: Int, count: Int -> Unit {
+        UInt64(count) => added
+        self.unread + added => self.unread
+        self.arrived + added => self.arrived
+        isUnidirectional(self.receivers[slot].id)
+            -> if { self.arrivedOneWay + added => self.arrivedOneWay }
+    }
+
+    # Whether the peer has no credit left, and all of it is taken by bytes that the program
+    # can read. Bytes behind a gap wait for the peer itself.
+    isFull: self -> Bool {
+        self.received == self.credit.granted and self.unread > 0
+            and self.unread == self.received - self.consumed
+    }
+
+    # Returns the bytes of a stream that the program will not read to the credit of
+    # the connection.
+    discard: mut self, slot: Int -> Unit {
+        self.receivers[slot] => receiver!
+        self.consumed + (receiver!.highest - receiver!.consumed) => self.consumed
+        receiver!.highest => receiver!.consumed
+        storeReceiver(self.receivers, slot, receiver!)
+    }
+
+    # Records the final size. It ends a stream that the program has given up.
+    endAtHighest: mut self, slot: Int -> Unit {
+        self.receivers[slot] => receiver!
+        true => receiver!.isSizeKnown
+        receiver!.isStopped -> if {
+            false => receiver!.isStopDue
+            true => receiver!.isDone
+        }
+        storeReceiver(self.receivers, slot, receiver!)
+        self.control -> update(slot, receiver! -> hasFrame)
+    }
+
+    # A final size never changes, and no byte lies behind it (RFC 9000 4.5).
+    allowsEnd: self, slot: Int, end: UInt64, isFinal: Bool -> Bool {
+        self.receivers[slot] => receiver
+        isFinal and end < receiver.highest -> if { false -> return }
+        receiver.isSizeKnown and end > receiver.highest
+            -> if { false -> return }
+        true
+    }
+
+    onBytes: mut self, slot: Int, offset: UInt64, bytes: [UInt8], start: Int, length: Int, fin: Bool -> Result<Unit, UInt64> {
+        length >= 0 and offset <= highestOffset() -> unless { failure(errors.frameEncodingError()) -> return }
+        offset + UInt64(length) => end
+        self -> allowsEnd(slot, end, fin) -> unless { failure(errors.finalSizeError()) -> return }
+        self -> isComplete(slot) => wasComplete
+        self -> charge(slot, end)?
+        fin -> if { self -> endAtHighest(slot) }
+        self.receivers[slot] => receiver
+        receiver.isStopped or receiver.isReset -> if {
+            self -> discard(slot)
+            success() -> return
+        }
+        wasComplete -> if { success() -> return }
+        self -> takeBuffer(slot) => buffer!
+        buffer! -> available => before
+        buffer! -> insert(offset, bytes, start, length) => inserted
+        buffer! -> available => after
+        self -> putBuffer(slot, buffer!)
+        self -> addArrived(slot, after - before)
+        after > before or (self -> isComplete(slot)) -> if { self.readable -> add(slot) }
+        inserted -> when {
+            Added { success() }
+            Conflict { failure(errors.protocolViolation()) }
+            # More pieces than this side is ready to keep, or a slice outside of
+            # `bytes`. The credit already excludes bytes beyond the capacity.
+            TooManyGaps { failure(errors.internalError()) }
+            TooFar { failure(errors.internalError()) }
+        }
+    }
+
+    onReset: mut self, slot: Int, code: UInt64, finalSize: UInt64 -> Result<Unit, UInt64> {
+        self -> allowsEnd(slot, finalSize, true) -> unless { failure(errors.finalSizeError()) -> return }
+        self -> isComplete(slot) => wasComplete
+        self -> charge(slot, finalSize)?
+        self -> endAtHighest(slot)
+        self -> discardAfterReset(slot, code, wasComplete)
+        success()
+    }
+
+    # Bytes that arrived completely before the reset stay readable (RFC 9000 3.2).
+    discardAfterReset: mut self, slot: Int, code: UInt64, wasComplete: Bool -> Unit {
+        self.receivers[slot] => receiver!
+        wasComplete or receiver!.isReset -> if { return }
+        receiver!.isStopped -> unless {
+            true => receiver!.isReset
+            code => receiver!.resetCode
+            storeReceiver(self.receivers, slot, receiver!)
+            self -> clearBuffer(slot)
+            self.readable -> add(slot)
+        }
+        self -> discard(slot)
+    }
+
+    # Whether `read` would return something else than Waiting.
+    hasNews: self, slot: Int -> Bool {
+        self.receivers[slot] => receiver
+        receiver.isStopped or receiver.isReset -> if { true -> return }
+        (self.buffers[slot] -> available) > 0 or (self -> isComplete(slot))
+    }
+
+    read: mut self, slot: Int, output: mut [UInt8; ~], maxBytes: Int -> ReadResult {
+        self.receivers[slot] => receiver!
+        receiver!.isStopped -> if { ReadResult.Unknown -> return }
+        receiver!.isReset -> if {
+            self -> conclude(slot)
+            ReadResult.Reset(receiver!.resetCode) -> return
+        }
+        self -> takeBuffer(slot) => buffer!
+        buffer! -> read(output, maxBytes) => count
+        buffer! -> available => left
+        self -> putBuffer(slot, buffer!)
+        count > 0 -> if {
+            receiver!.consumed + UInt64(count) => receiver!.consumed
+            storeReceiver(self.receivers, slot, receiver!)
+            self.consumed + UInt64(count) => self.consumed
+            self.unread - UInt64(count) => self.unread
+            self.control -> update(slot, receiver! -> hasFrame)
+            ReadResult.Data(count) -> return
+        }
+        left > 0 -> if { ReadResult.Data(0) -> return }
+        self -> isComplete(slot) -> unless { ReadResult.Waiting -> return }
+        self -> conclude(slot)
+        ReadResult.End
+    }
+
+    # The program has seen the end of the stream.
+    conclude: mut self, slot: Int -> Unit {
+        self.receivers[slot] => receiver!
+        true => receiver!.isDone
+        storeReceiver(self.receivers, slot, receiver!)
+        self.readable -> remove(slot)
+    }
+
+    # Gives up reading. The peer is asked to stop unless all of its bytes or a reset
+    # have arrived (RFC 9000 3.5).
+    stop: mut self, slot: Int, code: UInt64 -> Unit {
+        self -> isComplete(slot) => isComplete
+        self.receivers[slot] => receiver!
+        receiver!.isStopped or receiver!.isDone -> if { return }
+        isComplete or receiver!.isReset => isDone
+        true => receiver!.isStopped
+        not isDone => receiver!.isStopDue
+        code => receiver!.stopCode
+        isDone => receiver!.isDone
+        storeReceiver(self.receivers, slot, receiver!)
+        self -> discard(slot)
+        self -> clearBuffer(slot)
+        self.readable -> remove(slot)
+        self.control -> update(slot, not isDone)
+    }
+
+    # Writes the next STOP_SENDING or MAX_STREAM_DATA frame and returns the slot of
+    # its stream, or -1 when there is none or it does not fit.
+    appendControl: mut self, output: mut [UInt8; ~], limit: Int, contents: mut [sent.Content; ~] -> Int {
+        self.control.first => slot
+        slot < 0 -> if { -1 -> return }
+        self.receivers[slot].isStopDue
+            -> if { self -> appendStop(slot, output, limit, contents) } else { self -> appendCredit(slot, output, limit, contents) } => fits
+        fits -> if { slot } else { -1 }
+    }
+
+    appendStop: mut self, slot: Int, output: mut [UInt8; ~], limit: Int, contents: mut [sent.Content; ~] -> Bool {
+        self.receivers[slot] => receiver!
+        appendFrame(output, limit, 5, [receiver!.id, receiver!.stopCode])
+            -> unless { false -> return }
+        contents -> push(contentOf(sent.stopSending(), receiver!.id, 0))
+        false => receiver!.isStopDue
+        # Nothing more is needed from a peer that has sent everything once.
+        receiver!.isSizeKnown => receiver!.isDone
+        storeReceiver(self.receivers, slot, receiver!)
+        self.control -> remove(slot)
+        true
+    }
+
+    appendCredit: mut self, slot: Int, output: mut [UInt8; ~], limit: Int, contents: mut [sent.Content; ~] -> Bool {
+        self.receivers[slot] => receiver!
+        receiver!.credit -> maximum(receiver!.consumed) => maximum
+        appendFrame(output, limit, 17, [receiver!.id, maximum])
+            -> unless { false -> return }
+        contents -> push(contentOf(sent.maxStreamData(), receiver!.id, maximum))
+        receiver!.highest == receiver!.credit.granted
+            -> if { true => receiver!.wasUsedUp }
+        receiver!.credit -> grant(maximum)
+        storeReceiver(self.receivers, slot, receiver!)
+        self.control -> remove(slot)
+        true
+    }
+
+    # Whether MAX_DATA is due: after an eighth of the window, or when it allows as much
+    # as the peer has left. So streams that nobody reads do not keep the credit from the
+    # others as long as they leave some of the window. A program that reads a few bytes
+    # at a time does not cause a frame each time.
+    isCreditDue: self -> Bool {
+        smaller((self.received - self.consumed) / 8, 1_200) => least
+        self.credit.granted - self.received => left
+        larger(smaller(left, creditStep(self.credit.window)), least) => step
+        self.credit -> isDue(self.consumed, step)
+    }
+
+    appendConnectionCredit: mut self, output: mut [UInt8; ~], limit: Int, contents: mut [sent.Content; ~] -> Unit {
+        self -> isCreditDue -> unless { return }
+        self.credit -> maximum(self.consumed) => maximum
+        appendFrame(output, limit, 16, [maximum]) -> unless { return }
+        contents -> push(contentOf(sent.maxData(), 0, maximum))
+        self.credit -> grant(maximum)
+    }
+
+    onLost: mut self, maximum: UInt64 -> Unit { self.credit -> onLost(maximum) }
+
+    # The peer has acknowledged new credit for a stream whose credit it had used up. The
+    # blocking SSL_write of OpenSSL (3.2 to 4.1) then goes to sleep with data that it may
+    # send, until any packet arrives. A PING wakes it up.
+    onCreditKnown: mut self, slot: Int, maximum: UInt64 -> Unit {
+        self.receivers[slot] => receiver!
+        receiver!.wasUsedUp and maximum == receiver!.credit.granted
+            -> unless { return }
+        false => receiver!.wasUsedUp
+        storeReceiver(self.receivers, slot, receiver!)
+        receiver! -> isGrowing -> unless { return }
+        true => self.isNudgeDue
+        self.received => self.nudgedAt
+    }
+
+    awaitsNudge: self -> Bool => self.isNudgeDue and self.nudgedAt == self.received
+
+    takeNudge: mut self -> Bool {
+        self -> awaitsNudge => isDue
+        false => self.isNudgeDue
+        isDue
+    }
+
+    onStopLost: mut self, slot: Int -> Unit {
+        self.receivers[slot] => receiver!
+        receiver!.isDone -> if { return }
+        true => receiver!.isStopDue
+        storeReceiver(self.receivers, slot, receiver!)
+        self.control -> add(slot)
+    }
+
+    onCreditLost: mut self, slot: Int, maximum: UInt64 -> Unit {
+        self.receivers[slot] => receiver!
+        receiver!.credit -> onLost(maximum)
+        storeReceiver(self.receivers, slot, receiver!)
+        self.control -> update(slot, receiver! -> hasFrame)
+    }
+
+    hasPending: self -> Bool {
+        self.control -> isEmpty -> unless { true -> return }
+        self -> isCreditDue
+    }
+}
+
+# ---- Sending
+
+# The sending part of a stream (RFC 9000 3.1) without its bytes.
+struct Sender {
+    id: UInt64
+    # Whether the program may write.
+    isOpen: Bool
+    # How far the peer allows bytes, and whether it was told that this is not
+    # enough.
+    maximum: UInt64
+    isTold: Bool
+    # Whether RESET_STREAM replaces the bytes, and whether it has to be sent.
+    isReset: Bool
+    isResetDue: Bool
+    resetCode: UInt64
+    finalSize: UInt64
+    # Whether the peer sent STOP_SENDING, and whether the program knows it. A stream
+    # that the program had not finished stays in the table until then.
+    isStopped: Bool
+    isStopKnown: Bool
+    stopCode: UInt64
+    # Whether the last write was not taken completely.
+    isWaiting: Bool
+    # How far the peer had acknowledged the bytes when `countRound` was called last,
+    # and how many calls in a row have found that it keeps the stream waiting.
+    confirmed: UInt64
+    rounds: Int
+    # Whether the peer has acknowledged everything with the end, or the reset.
+    # Always true for a stream that only receives.
+    isDone: Bool
+}
+
+storeSender senders: mut [Sender; ~], slot: Int, sender: Sender -> Unit {
+    sender => senders[slot]
+}
+
+createSender id: UInt64, sends: Bool, maximum: UInt64 -> Sender {
+    Sender {
+        id: id
+        isOpen: sends
+        maximum: maximum
+        isTold: false
+        isReset: false
+        isResetDue: false
+        resetCode: 0
+        finalSize: 0
+        isStopped: false
+        isStopKnown: false
+        stopCode: 0
+        isWaiting: false
+        confirmed: 0
+        rounds: 0
+        isDone: not sends
+    }
+}
+
+# The sending parts of all streams, in the slots of the table.
+struct Outgoing {
+    streamBuffer: Int
+    connectionBuffer: Int
+    # The bytes that all streams hold.
+    held: Int
+    # How many bytes the peer allows on all streams together, how many were sent,
+    # and whether the peer was told that this is not enough.
+    maximum: UInt64
+    sent: UInt64
+    isTold: Bool
+    # Grows when the peer acknowledges bytes of any stream or raises the credit of the
+    # connection, and what it was at the last call of `beginRound` that was not quiet.
+    progress: UInt64
+    counted: UInt64
+    senders: [Sender; ~]
+    buffers: [sending.SendBuffer; ~]
+    # Streams with RESET_STREAM or STREAM_DATA_BLOCKED to send.
+    control: Queue
+    # Streams with lost bytes or with nothing but their end to send. They need no
+    # credit.
+    repairs: Queue
+    # Streams with new bytes that their own credit allows.
+    fresh: Queue
+    # Streams that `nextWritable` has to return: those that take bytes again as
+    # soon as the shared buffer does, with and without credit of their own, and
+    # those that the peer has stopped.
+    writable: Queue
+    ahead: Queue
+    stopped: Queue
+}
+
+createOutgoing limits: Limits -> Outgoing {
+    [Sender; ~] => senders
+    [sending.SendBuffer; ~] => buffers
+    Outgoing {
+        streamBuffer: limits.streamSendBuffer
+        connectionBuffer: limits.connectionSendBuffer
+        held: 0
+        maximum: 0
+        sent: 0
+        isTold: false
+        progress: 0
+        counted: 0
+        senders: senders
+        buffers: buffers
+        control: emptyQueue()
+        repairs: emptyQueue()
+        fresh: emptyQueue()
+        writable: emptyQueue()
+        ahead: emptyQueue()
+        stopped: emptyQueue()
+    }
+}
+
+impl Outgoing {
+    # Adds a slot without a stream.
+    extend: mut self -> Unit {
+        self.senders -> push(createSender(0, false, 0))
+        self.buffers -> push(sending.create())
+        self.control -> extend
+        self.repairs -> extend
+        self.fresh -> extend
+        self.writable -> extend
+        self.ahead -> extend
+        self.stopped -> extend
+    }
+
+    # Begins a stream in an unused slot. Its buffer is empty.
+    begin: mut self, slot: Int, id: UInt64, sends: Bool, maximum: UInt64 -> Unit {
+        createSender(id, sends, maximum) => sender
+        storeSender(self.senders, slot, sender)
+    }
+
+    # Whether nothing is left to send or to tell the program.
+    isDone: self, slot: Int -> Bool {
+        self.senders[slot] => sender
+        sender.isDone and (sender.isStopKnown or not sender.isStopped)
+    }
+
+    # Everything of the stream was acknowledged or given up, so it holds no bytes.
+    release: mut self, slot: Int -> Unit {
+        self -> clearBuffer(slot)
+        self.control -> remove(slot)
+        self.repairs -> remove(slot)
+        self.fresh -> remove(slot)
+        self.writable -> remove(slot)
+        self.ahead -> remove(slot)
+        self.stopped -> remove(slot)
+    }
+
+    # Frees all slots. None of them has a stream.
+    giveBack: mut self -> Unit {
+        [Sender; ~] => self.senders
+        [sending.SendBuffer; ~] => self.buffers
+        emptyQueue() => self.control
+        emptyQueue() => self.repairs
+        emptyQueue() => self.fresh
+        emptyQueue() => self.writable
+        emptyQueue() => self.ahead
+        emptyQueue() => self.stopped
+    }
+
+    takeBuffer: mut self, slot: Int -> sending.SendBuffer {
+        (self.buffers -> len) - 1 => last
+        self.buffers -> exchange(slot, last)
+        self.buffers -> take(last)
+    }
+
+    putBuffer: mut self, slot: Int, buffer: move sending.SendBuffer -> Unit {
+        self.buffers -> push(buffer)
+        self.buffers -> exchange(slot, (self.buffers -> len) - 1)
+    }
+
+    clearBuffer: mut self, slot: Int -> Unit {
+        self -> takeBuffer(slot) => unused
+        self -> putBuffer(slot, sending.create())
+    }
+
+    # Puts the stream into the queues that its state asks for.
+    refresh: mut self, slot: Int -> Unit {
+        self.senders[slot] => sender
+        self.buffers[slot] -> written => written
+        self.buffers[slot] -> sent => sentEnd
+        self.buffers[slot] -> hasPart(0) => hasRepair
+        smaller(written, sender.maximum) > sentEnd => hasFresh
+        written > sender.maximum or sender.isWaiting => wantsMore
+        wantsMore and sentEnd == sender.maximum and not sender.isTold
+            => isBlocked
+        self.repairs -> update(slot, hasRepair)
+        self.fresh -> update(slot, hasFresh)
+        self.control -> update(slot, sender.isResetDue or isBlocked)
+        sender.isWaiting and (self -> hasDrained(slot)) => isWritable
+        written < sender.maximum => hasCredit
+        self.writable -> update(slot, isWritable and hasCredit)
+        self.ahead -> update(slot, isWritable and not hasCredit)
+    }
+
+    # Whether the peer has let the streams go on by fewer than `least` bytes together
+    # since the last call that has returned false.
+    beginRound: mut self, least: UInt64 -> Bool {
+        self.progress - self.counted < least -> if { true -> return }
+        self.progress => self.counted
+        false
+    }
+
+    # Counts a round in which the peer has acknowledged no byte of a stream although
+    # some wait for it. With `isQuiet` it has not let the other streams go on either.
+    # Otherwise the stream may only wait for its turn, and the peer is to blame when the
+    # stream has used up its credit. The count begins again in every other case.
+    countRound: mut self, slot: Int, isQuiet: Bool -> Int {
+        self.buffers[slot] -> acknowledgedEnd => confirmed
+        self.buffers[slot] -> written => written
+        self.senders[slot] => sender!
+        written > sender!.maximum and confirmed == sender!.maximum => isShut
+        (isShut or isQuiet) and confirmed < written and confirmed == sender!.confirmed
+            -> if { sender!.rounds + 1 } else { 0 } => sender!.rounds
+        confirmed => sender!.confirmed
+        storeSender(self.senders, slot, sender!)
+        sender!.rounds
+    }
+
+    # Whether an eighth of the buffer of a stream is free. A stream that was full takes
+    # bytes again from then on.
+    hasDrained: self, slot: Int -> Bool {
+        self.buffers[slot] -> waiting => waiting
+        waiting < self.streamBuffer
+            and waiting <= self.streamBuffer - self.streamBuffer / 8
+    }
+
+    # The most bytes that a write to the stream can take now. Bytes beyond its
+    # credit are taken only while the shared buffer is less than half full. Streams
+    # whose readers have stopped leave the other half to the others then.
+    room: self, slot: Int -> Int {
+        self.streamBuffer - (self.buffers[slot] -> waiting) => own
+        self.connectionBuffer - self.held => shared
+        own < shared -> if { own } else { shared } => free
+        self.buffers[slot] -> written => written
+        self.senders[slot].maximum => maximum
+        maximum > written
+            -> if { maximum - written } else { UInt64(0) } => credit
+        credit >= UInt64(free) -> if { free -> return }
+        self.connectionBuffer / 2 - self.held => spare
+        spare < free -> if { spare } else { free } => ahead
+        ahead > Int(credit) -> if { ahead } else { Int(credit) }
+    }
+
+    write: mut self, slot: Int, bytes: [UInt8], start: Int, length: Int -> WriteResult {
+        self.senders[slot] => sender!
+        sender!.isStopped -> if {
+            self -> learnStop(slot)
+            WriteResult.Stopped(sender!.stopCode) -> return
+        }
+        sender!.isOpen -> unless { WriteResult.Closed -> return }
+        start >= 0 and length > 0 and start <= (bytes -> len) - length
+            -> unless { WriteResult.Accepted(0) -> return }
+        self -> room(slot) => room
+        length < room -> if { length } else { room } => count
+        self -> takeBuffer(slot) => buffer!
+        buffer! -> append(bytes, start, count)
+        self -> putBuffer(slot, buffer!)
+        self.held + count => self.held
+        count < length => sender!.isWaiting
+        storeSender(self.senders, slot, sender!)
+        self -> refresh(slot)
+        WriteResult.Accepted(count)
+    }
+
+    finish: mut self, slot: Int -> Bool {
+        self.senders[slot] => sender!
+        sender!.isOpen -> unless {
+            self -> learnStop(slot)
+            false -> return
+        }
+        false => sender!.isOpen
+        false => sender!.isWaiting
+        storeSender(self.senders, slot, sender!)
+        self -> takeBuffer(slot) => buffer!
+        buffer! -> finish
+        self -> putBuffer(slot, buffer!)
+        self -> refresh(slot)
+        true
+    }
+
+    # Replaces the bytes of a stream with RESET_STREAM (RFC 9000 3.1).
+    reset: mut self, slot: Int, code: UInt64 -> Unit {
+        self.senders[slot] => sender!
+        sender!.isReset or sender!.isDone -> if {
+            self -> learnStop(slot)
+            return
+        }
+        false => sender!.isOpen
+        false => sender!.isWaiting
+        true => sender!.isReset
+        true => sender!.isResetDue
+        code => sender!.resetCode
+        self.buffers[slot] -> sent => sender!.finalSize
+        storeSender(self.senders, slot, sender!)
+        self.held - (self.buffers[slot] -> held) => self.held
+        self -> clearBuffer(slot)
+        self -> refresh(slot)
+    }
+
+    # The program has used a stream that takes no bytes any more, so it knows that
+    # the peer has stopped it.
+    learnStop: mut self, slot: Int -> Unit {
+        self.senders[slot] => sender!
+        true => sender!.isStopKnown
+        storeSender(self.senders, slot, sender!)
+        self.stopped -> remove(slot)
+    }
+
+    # Answers STOP_SENDING with RESET_STREAM and the same code (RFC 9000 3.5).
+    onStopSending: mut self, slot: Int, code: UInt64 -> Unit {
+        self.senders[slot] => sender!
+        sender!.isReset or sender!.isDone -> if { return }
+        true => sender!.isStopped
+        not sender!.isOpen => sender!.isStopKnown
+        code => sender!.stopCode
+        storeSender(self.senders, slot, sender!)
+        sender!.isOpen -> if { self.stopped -> add(slot) }
+        self -> reset(slot, code)
+    }
+
+    onMaxStreamData: mut self, slot: Int, maximum: UInt64 -> Unit {
+        self.senders[slot] => sender!
+        maximum > sender!.maximum -> unless { return }
+        maximum => sender!.maximum
+        false => sender!.isTold
+        0 => sender!.rounds
+        storeSender(self.senders, slot, sender!)
+        self -> refresh(slot)
+    }
+
+    onMaxData: mut self, maximum: UInt64 -> Unit {
+        maximum > self.maximum -> unless { return }
+        self.progress + (maximum - self.maximum) => self.progress
+        maximum => self.maximum
+        false => self.isTold
+    }
+
+    # The next stream that `nextWritable` returns, or -1.
+    nextWritable: mut self -> Int {
+        self.stopped -> take => stopped
+        stopped < 0 -> unless { stopped -> return }
+        self -> takeWritable => slot
+        slot < 0 -> if { -1 -> return }
+        self.senders[slot] => sender!
+        false => sender!.isWaiting
+        storeSender(self.senders, slot, sender!)
+        slot
+    }
+
+    takeWritable: mut self -> Int {
+        # Every acknowledgement frees a little. Waiting for an eighth of the shared
+        # buffer saves the program many small writes.
+        self.held < self.connectionBuffer
+            and self.held <= self.connectionBuffer - self.connectionBuffer / 8
+            -> unless { -1 -> return }
+        self.writable -> isEmpty -> unless { self.writable -> take -> return }
+        self.held < self.connectionBuffer / 2 -> unless { -1 -> return }
+        self.ahead -> take
+    }
+
+    # Whether new bytes wait for nothing but credit of the connection.
+    isBlocked: self -> Bool => self.sent == self.maximum and not (self.fresh -> isEmpty)
+
+    # Whether bytes wait for credit of their stream or of the connection.
+    awaitsCredit: self -> Bool {
+        self -> isBlocked -> if { true -> return }
+        0 => slot!
+        slot! < (self.senders -> len) -> while {
+            (self.buffers[slot!] -> written) > self.senders[slot!].maximum
+                -> if { true -> return }
+            slot! + 1 => slot!
+        }
+        false
+    }
+
+    # Whether the peer has acknowledged every byte, end and reset so far.
+    isAcknowledged: self -> Bool {
+        self.held == 0 -> unless { false -> return }
+        0 => slot!
+        slot! < (self.senders -> len) -> while {
+            self.senders[slot!].isOpen or self.senders[slot!].isDone
+                -> unless { false -> return }
+            slot! + 1 => slot!
+        }
+        true
+    }
+
+    # Whether the peer can have got a byte of the stream, or a reset.
+    hasLeft: self, slot: Int -> Bool {
+        self.senders[slot].isDone or self.senders[slot].isReset
+            or (self.buffers[slot] -> sent) > 0
+    }
+
+    hasPending: self -> Bool {
+        self.control -> isEmpty and self.repairs -> isEmpty
+            -> unless { true -> return }
+        self.fresh -> isEmpty -> if { false -> return }
+        self.sent < self.maximum or not self.isTold
+    }
+
+    # RESET_STREAM and STREAM_DATA_BLOCKED frames as far as they fit.
+    appendControl: mut self, output: mut [UInt8; ~], limit: Int, contents: mut [sent.Content; ~] -> Unit {
+        true => fits!
+        fits! and not (self.control -> isEmpty) -> while {
+            self.control.first => slot
+            self.senders[slot].isResetDue
+                -> if { self -> appendReset(slot, output, limit, contents) } else { self -> appendBlocked(slot, output, limit, contents) } => fits!
+        }
+    }
+
+    appendReset: mut self, slot: Int, output: mut [UInt8; ~], limit: Int, contents: mut [sent.Content; ~] -> Bool {
+        self.senders[slot] => sender!
+        appendFrame(output, limit, 4, [sender!.id, sender!.resetCode, sender!.finalSize])
+            -> unless { false -> return }
+        contents -> push(contentOf(sent.resetStream(), sender!.id, sender!.finalSize))
+        false => sender!.isResetDue
+        storeSender(self.senders, slot, sender!)
+        self.control -> remove(slot)
+        true
+    }
+
+    appendBlocked: mut self, slot: Int, output: mut [UInt8; ~], limit: Int, contents: mut [sent.Content; ~] -> Bool {
+        self.senders[slot] => sender!
+        appendFrame(output, limit, 21, [sender!.id, sender!.maximum])
+            -> unless { false -> return }
+        contents -> push(contentOf(sent.blocked(), sender!.id, sender!.maximum))
+        true => sender!.isTold
+        storeSender(self.senders, slot, sender!)
+        self.control -> remove(slot)
+        true
+    }
+
+    # DATA_BLOCKED, once for each maximum.
+    appendConnectionBlocked: mut self, output: mut [UInt8; ~], limit: Int, contents: mut [sent.Content; ~] -> Unit {
+        (self -> isBlocked) and not self.isTold -> unless { return }
+        appendFrame(output, limit, 20, [self.maximum])
+            -> unless { return }
+        contents -> push(contentOf(sent.blocked(), 0, self.maximum))
+        true => self.isTold
+    }
+
+    # The stream whose turn it is to send bytes, or -1. Lost bytes go first
+    # (RFC 9000 13.3).
+    nextSender: self -> Int {
+        self.repairs -> isEmpty -> unless { self.repairs.first -> return }
+        self.sent < self.maximum -> if { self.fresh.first } else { -1 }
+    }
+
+    # STREAM frames until `output` holds `limit` bytes or nothing may be sent. A
+    # stream fills the rest of the packet and goes to the end of its queue then, so
+    # few streams share a packet and all get their turn.
+    appendParts: mut self, output: mut [UInt8; ~], limit: Int, contents: mut [sent.Content; ~] -> Unit {
+        self -> nextSender => slot!
+        slot! >= 0 -> while {
+            self -> appendPart(slot!, output, limit, contents)
+                -> if { self -> nextSender => slot! } else { -1 => slot! }
+        }
+    }
+
+    appendPart: mut self, slot: Int, output: mut [UInt8; ~], limit: Int, contents: mut [sent.Content; ~] -> Bool {
+        self.senders[slot] => sender
+        self.buffers[slot] -> sent => sentEnd
+        limit - (output -> len) => room
+        room > 0 -> unless { false -> return }
+        # The longest header: type, stream ID, offset and length.
+        1 + integerLength(sender.id) + integerLength(sentEnd) + integerLength(UInt64(room)) => header
+        header <= room -> unless { false -> return }
+        smaller(sender.maximum, sentEnd + (self.maximum - self.sent)) => maximum
+        self -> takeBuffer(slot) => buffer!
+        buffer! -> next(room - header, maximum) => next
+        next -> when {
+            Some(part) {
+                appendPartHeader(output, sender.id, part)
+                buffer! -> copy(part.start, part.end, output)
+                contents -> push(sent.Content {
+                    kind: sent.streamBytes()
+                    id: sender.id
+                    start: part.start
+                    end: part.end
+                    fin: part.fin
+                })
+                self.sent + UInt64(part.fresh) => self.sent
+                true
+            }
+            None { false }
+        } => isAppended
+        self -> putBuffer(slot, buffer!)
+        isAppended -> unless { false -> return }
+        self.repairs -> remove(slot)
+        self.fresh -> remove(slot)
+        self -> refresh(slot)
+        true
+    }
+
+    onAcknowledged: mut self, slot: Int, part: sent.Content -> Unit {
+        self.senders[slot] => sender!
+        sender!.isReset or sender!.isDone -> if { return }
+        self -> takeBuffer(slot) => buffer!
+        buffer! -> held => before
+        buffer! -> onAcknowledged(part.start, part.end, part.fin)
+        buffer! -> held => after
+        buffer! -> isComplete => sender!.isDone
+        self -> putBuffer(slot, buffer!)
+        storeSender(self.senders, slot, sender!)
+        self.held - (before - after) => self.held
+        self.progress + UInt64(before - after) => self.progress
+        self -> refresh(slot)
+    }
+
+    onLost: mut self, slot: Int, part: sent.Content -> Unit {
+        self.senders[slot] => sender
+        sender.isReset or sender.isDone -> if { return }
+        self -> takeBuffer(slot) => buffer!
+        buffer! -> onLost(part.start, part.end, part.fin)
+        self -> putBuffer(slot, buffer!)
+        self -> refresh(slot)
+    }
+
+    onResetAcknowledged: mut self, slot: Int -> Unit {
+        self.senders[slot] => sender!
+        sender!.isReset -> unless { return }
+        false => sender!.isResetDue
+        true => sender!.isDone
+        storeSender(self.senders, slot, sender!)
+        self -> refresh(slot)
+    }
+
+    onResetLost: mut self, slot: Int -> Unit {
+        self.senders[slot] => sender!
+        sender!.isReset and not sender!.isDone -> unless { return }
+        true => sender!.isResetDue
+        storeSender(self.senders, slot, sender!)
+        self -> refresh(slot)
+    }
+}
+
+# A STREAM frame up to its bytes (RFC 9000 19.8). The offset 0 is left out, the
+# length never.
+appendPartHeader output: mut [UInt8; ~], id: UInt64, part: sending.Part -> Unit {
+    part.start > 0 -> if { UInt8(14) } else { UInt8(10) } => kind
+    part.fin -> if { kind + 1 } else { kind } => type
+    output -> push(type)
+    appendInteger(output, id)
+    part.start > 0 -> if { appendInteger(output, part.start) }
+    appendInteger(output, part.end - part.start)
+}
+
+# ---- All streams
+
+public struct Streams {
+    # The lowest bit in the IDs of the streams that this side opens: 1 for a server.
+    side: UInt64
+    peerLimits: PeerLimits
+    # Bidirectional streams at 0, unidirectional ones at 1.
+    own: [OwnStreams; ~]
+    peer: [PeerStreams; ~]
+    # By the two lowest bits of the stream ID.
+    lookups: [Lookup; ~]
+    # Slots without a stream.
+    free: [Int; ~]
+    incoming: Incoming
+    outgoing: Outgoing
+}
+
+isValid limits: Limits -> Bool {
+    limits.connectionWindow <= highestOffset()
+        and limits.streamWindow <= UInt64(receiving.ringLimit())
+        and limits.bidirectionalStreams <= mostOpenStreams()
+        and limits.unidirectionalStreams <= mostOpenStreams()
+        and limits.streamSendBuffer >= 0
+        and limits.streamSendBuffer <= receiving.ringLimit()
+        and limits.connectionSendBuffer >= 0
+        and limits.connectionSendBuffer <= receiving.ringLimit()
+}
+
+# The streams of a new connection. The peer has to be told `limits` in the transport
+# parameters. INTERNAL_ERROR for limits beyond those that `Limits` names.
+public create isServer: Bool, limits: Limits -> Result<Streams, UInt64> {
+    isValid(limits) -> unless { Result<Streams, UInt64>.Err(errors.internalError()) -> return }
+    [OwnStreams; ~] => own!
+    own! -> push(createOwnStreams())
+    own! -> push(createOwnStreams())
+    [PeerStreams; ~] => peer!
+    peer! -> push(createPeerStreams(limits.bidirectionalStreams))
+    peer! -> push(createPeerStreams(limits.unidirectionalStreams))
+    [Lookup; ~] => lookups!
+    (lookups! -> len) < 4 -> while { lookups! -> push(emptyLookup()) }
+    [Int; ~] => free
+    PeerLimits {
+        maxData: 0
+        streamDataBidirectionalLocal: 0
+        streamDataBidirectionalRemote: 0
+        streamDataUnidirectional: 0
+        streamsBidirectional: 0
+        streamsUnidirectional: 0
+    } => peerLimits
+    isServer -> if { UInt64(1) } else { UInt64(0) } => side
+    Result<Streams, UInt64>.Ok(Streams {
+        side: side
+        peerLimits: peerLimits
+        own: own!
+        peer: peer!
+        lookups: lookups!
+        free: free
+        incoming: createIncoming(limits)
+        outgoing: createOutgoing(limits)
+    })
+}
+
+isUnidirectional id: UInt64 -> Bool => id / 2 % 2 == 1
+
+# The place of the stream type in `own` and `peer`.
+kindOf id: UInt64 -> Int => Int(id / 2 % 2)
+
+impl Streams {
+    # Takes the transport parameters of the peer, before any stream is opened.
+    public setPeerLimits: mut self, limits: PeerLimits -> Unit {
+        limits => self.peerLimits
+        self.outgoing -> onMaxData(smaller(limits.maxData, highestOffset()))
+        self -> raiseOwnLimit(0, smaller(limits.streamsBidirectional, highestCount()))
+        self -> raiseOwnLimit(1, smaller(limits.streamsUnidirectional, highestCount()))
+    }
+
+    raiseOwnLimit: mut self, kind: Int, limit: UInt64 -> Unit {
+        self.own[kind] => series!
+        limit > series!.limit -> unless { return }
+        limit => series!.limit
+        series!.isBlocked -> if { true => series!.isRaised }
+        false => series!.isBlocked
+        false => series!.isTold
+        storeOwn(self.own, kind, series!)
+    }
+
+    # How many streams are in the table: opened by either side and not finished in
+    # both directions.
+    public count: self -> Int => (self.incoming.receivers -> len) - (self.free -> len)
+
+    # How many more streams the peer allows this side to open now.
+    public openable: self, bidirectional: Bool -> UInt64 {
+        self.own[bidirectional -> if { 0 } else { 1 }] => series
+        series.limit - series.opened
+    }
+
+    isOwn: self, id: UInt64 -> Bool => id % 2 == self.side
+
+    # The slot of a stream, -1 when it is not in the table.
+    find: self, id: UInt64 -> Int => self.lookups[Int(id % 4)] -> find(id / 4)
+
+    # How many bytes of a new stream the peer allows (RFC 9000 18.2).
+    initialMaximum: self, id: UInt64 -> UInt64 {
+        isUnidirectional(id) -> if { self.peerLimits.streamDataUnidirectional -> return }
+        self -> isOwn(id)
+            -> if { self.peerLimits.streamDataBidirectionalRemote } else { self.peerLimits.streamDataBidirectionalLocal }
+    }
+
+    # Puts a new stream into the table and returns its slot.
+    add: mut self, id: UInt64 -> Int {
+        (self.free -> len) == 0 -> if {
+            self.free -> push(self.incoming.receivers -> len)
+            self.incoming -> extend
+            self.outgoing -> extend
+        }
+        self.free -> take((self.free -> len) - 1) => slot
+        self -> isOwn(id) => isOwn
+        isUnidirectional(id) => isSingle
+        smaller(self -> initialMaximum(id), highestOffset()) => maximum
+        self.incoming -> begin(slot, id, not isSingle or not isOwn)
+        self.outgoing -> begin(slot, id, not isSingle or isOwn, maximum)
+        addNumber(self.lookups, Int(id % 4), id / 4, slot)
+        slot
+    }
+
+    # Removes a stream when both parts are finished.
+    settle: mut self, slot: Int -> Unit {
+        self.incoming.receivers[slot] => receiver
+        receiver.isDone and (self.outgoing -> isDone(slot))
+            -> unless { return }
+        self.incoming -> release(slot)
+        self.outgoing -> release(slot)
+        removeNumber(self.lookups, Int(receiver.id % 4), receiver.id / 4)
+        self.free -> push(slot)
+        self -> isOwn(receiver.id) -> unless { self -> onPeerFinished(kindOf(receiver.id)) }
+        (self -> count) == 0 and (self.free -> len) > 64
+            -> if { self -> giveBack }
+    }
+
+    onPeerFinished: mut self, kind: Int -> Unit {
+        self.peer[kind] => series!
+        series!.finished + 1 => series!.finished
+        storePeer(self.peer, kind, series!)
+    }
+
+    # Frees the slots of a table that has become empty.
+    giveBack: mut self -> Unit {
+        [Int; ~] => self.free
+        self.incoming -> giveBack
+        self.outgoing -> giveBack
+    }
+
+    # Opens all streams of the peer up to this one (RFC 9000 3.2).
+    openThrough: mut self, id: UInt64 -> Unit {
+        kindOf(id) => kind
+        self.peer[kind] => series!
+        series!.opened <= id / 4 -> while {
+            self -> add(series!.opened * 4 + id % 4) => slot
+            self.incoming -> announce(slot)
+            series!.opened + 1 => series!.opened
+        }
+        storePeer(self.peer, kind, series!)
+    }
+
+    # Finds the stream that a frame of the peer names and opens it when it is a new
+    # one. -1 for a stream that has left the table: the frame is late. `toSender`
+    # tells that the frame concerns the sending part of this side, which only some
+    # streams have, like the receiving part.
+    accept: mut self, id: UInt64, toSender: Bool -> Result<Int, UInt64> {
+        self -> isOwn(id) => isOwn
+        toSender -> if { isOwn } else { not isOwn } => hasPart
+        isUnidirectional(id) and not hasPart
+            -> if { Result<Int, UInt64>.Err(errors.streamStateError()) -> return }
+        kindOf(id) => kind
+        isOwn and id / 4 >= self.own[kind].opened
+            -> if { Result<Int, UInt64>.Err(errors.streamStateError()) -> return }
+        not isOwn and id / 4 >= self.peer[kind].limit
+            -> if { Result<Int, UInt64>.Err(errors.streamLimitError()) -> return }
+        isOwn -> unless { self -> openThrough(id) }
+        Result<Int, UInt64>.Ok(self -> find(id))
+    }
+
+    # A STREAM frame with bytes[start .. start + length). FLOW_CONTROL_ERROR beyond
+    # the credit of the stream or the connection, FINAL_SIZE_ERROR for bytes behind
+    # the end or another end, PROTOCOL_VIOLATION for other bytes than before at an
+    # offset, INTERNAL_ERROR for too many separate pieces, and the errors of all
+    # frames for a stream: STREAM_STATE_ERROR when this side has not opened it or it
+    # does not have the direction, STREAM_LIMIT_ERROR beyond the stream limit.
+    public onStream: mut self, id: UInt64, offset: UInt64, bytes: [UInt8], start: Int, length: Int, fin: Bool -> Result<Unit, UInt64> {
+        self -> accept(id, false)? => slot
+        slot < 0 -> if { success() -> return }
+        self.incoming -> onBytes(slot, offset, bytes, start, length, fin)?
+        self -> settle(slot)
+        success()
+    }
+
+    # A RESET_STREAM frame. It counts like bytes up to the final size.
+    public onReset: mut self, id: UInt64, code: UInt64, finalSize: UInt64 -> Result<Unit, UInt64> {
+        self -> accept(id, false)? => slot
+        slot < 0 -> if { success() -> return }
+        self.incoming -> onReset(slot, code, finalSize)?
+        self -> settle(slot)
+        success()
+    }
+
+    public onStopSending: mut self, id: UInt64, code: UInt64 -> Result<Unit, UInt64> {
+        self -> accept(id, true)? => slot
+        slot < 0 -> if { success() -> return }
+        self.outgoing -> onStopSending(slot, smaller(code, highestOffset()))
+        success()
+    }
+
+    public onMaxData: mut self, maximum: UInt64 -> Unit {
+        self.outgoing -> onMaxData(smaller(maximum, highestOffset()))
+    }
+
+    public onMaxStreamData: mut self, id: UInt64, maximum: UInt64 -> Result<Unit, UInt64> {
+        self -> accept(id, true)? => slot
+        slot < 0 -> if { success() -> return }
+        self.outgoing -> onMaxStreamData(slot, smaller(maximum, highestOffset()))
+        success()
+    }
+
+    # FRAME_ENCODING_ERROR for more than 2^60 streams (RFC 9000 19.11).
+    public onMaxStreams: mut self, bidirectional: Bool, maximum: UInt64 -> Result<Unit, UInt64> {
+        maximum <= highestCount() -> unless { failure(errors.frameEncodingError()) -> return }
+        bidirectional -> if { 0 } else { 1 } => kind
+        self -> raiseOwnLimit(kind, maximum)
+        success()
+    }
+
+    # A STREAM_DATA_BLOCKED frame opens a stream like any other frame and changes
+    # nothing else. New credit does not wait for it.
+    public onStreamDataBlocked: mut self, id: UInt64 -> Result<Unit, UInt64> {
+        self -> accept(id, false)? => found
+        success()
+    }
+
+    # The next stream with something to read: new bytes, its end or a reset. Each
+    # one is returned once until something new arrives. Streams of the peer appear
+    # here when they are opened, also those without any byte yet.
+    public nextReadable: mut self -> Option<UInt64> {
+        self.incoming -> nextReadable => slot
+        slot < 0 -> if { Option<UInt64>.None -> return }
+        Option<UInt64>.Some(self.incoming.receivers[slot].id)
+    }
+
+    # The next stream that takes bytes again after a write that it did not take
+    # completely, or that the peer asked to stop before the program had finished it.
+    # A stopped stream stays in the table until `write`, `finish` or `reset` is
+    # called for it, so that `write` can tell the code.
+    public nextWritable: mut self -> Option<UInt64> {
+        self.outgoing -> nextWritable => slot
+        slot < 0 -> if { Option<UInt64>.None -> return }
+        Option<UInt64>.Some(self.outgoing.senders[slot].id)
+    }
+
+    # Opens a stream and returns its ID. None when the peer does not allow another
+    # one now.
+    public openStream: mut self, bidirectional: Bool -> Option<UInt64> {
+        bidirectional -> if { 0 } else { 1 } => kind
+        self.own[kind] => series!
+        series!.opened < series!.limit -> unless {
+            true => series!.isBlocked
+            storeOwn(self.own, kind, series!)
+            Option<UInt64>.None -> return
+        }
+        series!.opened * 4 + UInt64(kind * 2) + self.side => id
+        series!.opened + 1 => series!.opened
+        false => series!.isRaised
+        storeOwn(self.own, kind, series!)
+        self -> add(id) => slot
+        Option<UInt64>.Some(id)
+    }
+
+    # Whether the peer allows more streams of a type since `openStream` has returned
+    # None for it. True once for each time.
+    public takeOpening: mut self -> Bool {
+        self.own[0].isRaised or self.own[1].isRaised
+            -> unless { false -> return }
+        0 => kind!
+        kind! < 2 -> while {
+            self.own[kind!] => series!
+            false => series!.isRaised
+            storeOwn(self.own, kind!, series!)
+            kind! + 1 => kind!
+        }
+        true
+    }
+
+    # Appends at most `maxBytes` of the next bytes to `output`. After all bytes the
+    # result is End, so call it until it is not Data any more.
+    public read: mut self, id: UInt64, output: mut [UInt8; ~], maxBytes: Int -> ReadResult {
+        self -> find(id) => slot
+        slot < 0 or (isUnidirectional(id) and (self -> isOwn(id)))
+            -> if { ReadResult.Unknown -> return }
+        self.incoming -> read(slot, output, maxBytes) => result
+        self -> settle(slot)
+        result
+    }
+
+    # Takes bytes[start .. start + length) as far as there is room.
+    public write: mut self, id: UInt64, bytes: [UInt8], start: Int, length: Int -> WriteResult {
+        self -> find(id) => slot
+        slot < 0 -> if { WriteResult.Closed -> return }
+        self.outgoing -> write(slot, bytes, start, length) => result
+        self -> settle(slot)
+        result
+    }
+
+    # Ends the stream after the bytes written so far. False when it takes no bytes
+    # any more.
+    public finish: mut self, id: UInt64 -> Bool {
+        self -> find(id) => slot
+        slot < 0 -> if { false -> return }
+        self.outgoing -> finish(slot) => isEnded
+        self -> settle(slot)
+        isEnded
+    }
+
+    # Gives up sending. Bytes that were not acknowledged may not arrive.
+    public reset: mut self, id: UInt64, code: UInt64 -> Unit {
+        self -> find(id) => slot
+        slot < 0 -> if { return }
+        self.outgoing -> reset(slot, smaller(code, highestOffset()))
+        self -> settle(slot)
+    }
+
+    # Gives up reading and asks the peer to stop. Bytes that still arrive are
+    # dropped.
+    public stopSending: mut self, id: UInt64, code: UInt64 -> Unit {
+        self -> find(id) => slot
+        slot < 0 -> if { return }
+        self.incoming -> stop(slot, smaller(code, highestOffset()))
+        self -> settle(slot)
+    }
+
+    # Whether `read` would return something else than Waiting now.
+    public isReadable: self, id: UInt64 -> Bool {
+        self -> find(id) => slot
+        slot < 0 or (isUnidirectional(id) and (self -> isOwn(id)))
+            -> if { true } else { self.incoming -> hasNews(slot) }
+    }
+
+    # Whether a byte of a stream has ever left, or a reset. A frame that only tells the
+    # peer that its credit is used up does not count. True for a stream that is over.
+    public hasLeft: self, id: UInt64 -> Bool {
+        self -> find(id) => slot
+        slot < 0 -> if { true } else { self.outgoing -> hasLeft(slot) }
+    }
+
+    # For a time limit on a peer that does not take what was written. Each call is a
+    # round for every stream with bytes that the peer has not acknowledged, unless they
+    # only wait for their turn: a stream that has not used up its own credit has no round
+    # when the peer has let all streams together go on by at least `least` bytes since the
+    # last call for which that was so. It does that with acknowledgments and with credit
+    # for the connection. The count of a stream begins again whenever there is no round
+    # for it, and with new credit for it. Appends the streams that have waited for more
+    # than `limit` rounds, which counts as 0 when it is negative.
+    public findStalled: mut self, limit: Int, least: UInt64, output: mut [UInt64; ~] -> Unit {
+        self.outgoing -> beginRound(least) => isQuiet
+        0 => slot!
+        slot! < (self.outgoing.senders -> len) -> while {
+            self.outgoing -> countRound(slot!, isQuiet) => rounds
+            rounds > 0 and rounds > limit
+                -> if { output -> push(self.outgoing.senders[slot!].id) }
+            slot! + 1 => slot!
+        }
+    }
+
+    # Whether the peer has acknowledged every byte that was written to a stream so far.
+    # Its end does not count. True for a stream that is over.
+    public isAcknowledged: self, id: UInt64 -> Bool {
+        self -> find(id) => slot
+        slot < 0 -> if { true -> return }
+        (self.outgoing.buffers[slot] -> acknowledgedEnd) == (self.outgoing.buffers[slot] -> written)
+    }
+
+    # How many bytes have arrived on all streams of one kind so far, for a time limit on a
+    # peer that sends nothing. While the number grows it is at work, if only for other
+    # streams than the one that waits. Bytes behind a gap count when the gap is closed,
+    # and those of a stream that this side has asked to stop do not count.
+    public received: self, bidirectional: Bool -> UInt64 {
+        bidirectional
+            -> if { self.incoming.arrived - self.incoming.arrivedOneWay } else { self.incoming.arrivedOneWay }
+    }
+
+    # Whether the peer has used up its credit for all streams together with bytes that the
+    # program can read. It can send nothing then, however long a stream waits, until the
+    # program does that. A peer that has left gaps can still send what is missing.
+    public isWindowFull: self -> Bool => self.incoming -> isFull
+
+    # Whether the peer has acknowledged everything that was written to any stream so
+    # far, with the ends and the resets.
+    public isAllDelivered: self -> Bool => self.outgoing -> isAcknowledged
+
+    # Whether bytes wait until the peer allows more. It costs time for every stream.
+    public awaitsCredit: self -> Bool => self.outgoing -> awaitsCredit
+
+    # Whether a PING has to wake the peer up. True once for each time.
+    public takeNudge: mut self -> Bool => self.incoming -> takeNudge
+
+    # Whether `takeNudge` would return true.
+    public awaitsNudge: self -> Bool => self.incoming -> awaitsNudge
+
+    # Whether `appendFrames` has something to write.
+    public hasPending: self -> Bool {
+        (self.outgoing -> hasPending) or (self.incoming -> hasPending)
+            or (self.peer[0] -> isDue) or (self.peer[1] -> isDue)
+            or (self.own[0].isBlocked and not self.own[0].isTold)
+            or (self.own[1].isBlocked and not self.own[1].isTold)
+    }
+
+    # Appends frames until `output` holds `limit` bytes or nothing is left to send
+    # now. What they carry is appended to `contents`; report it with
+    # `onAcknowledged` or `onLost`.
+    public appendFrames: mut self, output: mut [UInt8; ~], limit: Int, contents: mut [sent.Content; ~] -> Unit {
+        self.incoming -> appendConnectionCredit(output, limit, contents)
+        self -> appendReceiverFrames(output, limit, contents)
+        self -> appendLimit(0, output, limit, contents)
+        self -> appendLimit(1, output, limit, contents)
+        self -> appendLimitReached(0, output, limit, contents)
+        self -> appendLimitReached(1, output, limit, contents)
+        self.outgoing -> appendControl(output, limit, contents)
+        self.outgoing -> appendParts(output, limit, contents)
+        # The bytes may have used up a credit.
+        self.outgoing -> appendControl(output, limit, contents)
+        self.outgoing -> appendConnectionBlocked(output, limit, contents)
+    }
+
+    # STOP_SENDING and MAX_STREAM_DATA. The first can be the last thing that a
+    # stream had to do, so the limits for new streams follow.
+    appendReceiverFrames: mut self, output: mut [UInt8; ~], limit: Int, contents: mut [sent.Content; ~] -> Unit {
+        self.incoming -> appendControl(output, limit, contents) => slot!
+        slot! >= 0 -> while {
+            self -> settle(slot!)
+            self.incoming -> appendControl(output, limit, contents) => slot!
+        }
+    }
+
+    # MAX_STREAMS when it is due.
+    appendLimit: mut self, kind: Int, output: mut [UInt8; ~], limit: Int, contents: mut [sent.Content; ~] -> Unit {
+        self.peer[kind] => series!
+        series! -> isDue -> unless { return }
+        series! -> nextLimit => next
+        appendFrame(output, limit, 18 + UInt8(kind), [next])
+            -> unless { return }
+        contents -> push(contentOf(sent.maxStreamsBidirectional() + UInt8(kind), 0, next))
+        next => series!.limit
+        false => series!.isLost
+        storePeer(self.peer, kind, series!)
+    }
+
+    # STREAMS_BLOCKED, once for each limit.
+    appendLimitReached: mut self, kind: Int, output: mut [UInt8; ~], limit: Int, contents: mut [sent.Content; ~] -> Unit {
+        self.own[kind] => series!
+        series!.isBlocked and not series!.isTold -> unless { return }
+        appendFrame(output, limit, 22 + UInt8(kind), [series!.limit])
+            -> unless { return }
+        contents -> push(contentOf(sent.blocked(), 0, series!.limit))
+        true => series!.isTold
+        storeOwn(self.own, kind, series!)
+    }
+
+    # The peer has received what a frame carried.
+    public onAcknowledged: mut self, content: sent.Content -> Unit {
+        content.kind == sent.streamBytes() => hasBytes
+        content.kind == sent.maxStreamData() -> if {
+            self -> find(content.id) => creditSlot
+            creditSlot >= 0
+                -> if { self.incoming -> onCreditKnown(creditSlot, content.start) }
+            return
+        }
+        hasBytes or content.kind == sent.resetStream()
+            -> unless { return }
+        self -> find(content.id) => slot
+        slot < 0 -> if { return }
+        hasBytes -> if { self.outgoing -> onAcknowledged(slot, content) } else { self.outgoing -> onResetAcknowledged(slot) }
+        self -> settle(slot)
+    }
+
+    # What a frame carried has to be sent again as far as it still matters
+    # (RFC 9000 13.3).
+    public onLost: mut self, content: sent.Content -> Unit {
+        content.kind -> when {
+            == sent.maxData() { self.incoming -> onLost(content.start) }
+            == sent.maxStreamsBidirectional() { self -> onLimitLost(0, content.start) }
+            == sent.maxStreamsUnidirectional() { self -> onLimitLost(1, content.start) }
+            else { self -> onStreamLost(content) }
+        }
+    }
+
+    onLimitLost: mut self, kind: Int, limit: UInt64 -> Unit {
+        self.peer[kind] => series!
+        limit == series!.limit -> unless { return }
+        true => series!.isLost
+        storePeer(self.peer, kind, series!)
+    }
+
+    onStreamLost: mut self, content: sent.Content -> Unit {
+        self -> find(content.id) => slot
+        slot < 0 -> if { return }
+        content.kind -> when {
+            == sent.streamBytes() { self.outgoing -> onLost(slot, content) }
+            == sent.resetStream() { self.outgoing -> onResetLost(slot) }
+            == sent.stopSending() { self.incoming -> onStopLost(slot) }
+            == sent.maxStreamData() { self.incoming -> onCreditLost(slot, content.start) }
+            else {}
+        }
+    }
+}

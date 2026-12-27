@@ -1277,6 +1277,13 @@ struct ReceivedClientInitial {
 readClientInitial received: socket.Datagram, options: ConnectionOptions -> Result<ReceivedClientInitial, QuicError> {
     acceptClientInitial(received.bytes)? => accepted
     decodeClientHello(accepted.clientHello)? => decodedClient
+    # TLS compatibility mode has no place in QUIC (RFC 9001 8.4).
+    (decodedClient.legacySessionId -> len) == 0 -> unless {
+        Result<ReceivedClientInitial, QuicError>.Err(QuicError {
+            kind: errors.Kind.ProtocolViolation
+            code: errors.protocolViolation()
+        }) -> return
+    }
     validateTransportParameters(
     decodedClient.transportParameters,
     accepted.version,
@@ -1330,6 +1337,25 @@ acceptImpl listener: mut Listener, endpoint: mut Endpoint -> Result<Connection, 
     Result<Connection, QuicError>.Err(internalFailure())
 }
 
+# The secret that both key shares give. A peer key of small order leads to zero,
+# which every TLS 1.3 endpoint refuses (RFC 8446 7.4.2).
+agreeKeys privateKey: [UInt8; 32], peerKeyShare: [UInt8] -> Result<[UInt8; 32], QuicError> {
+    privateKey -> x25519.scalarMultiply(peerKeyShare) => secret
+    0 => sum!
+    0 => index!
+    index! < 32 -> while {
+        sum! + Int(secret[index!]) => sum!
+        index! + 1 => index!
+    }
+    sum! != 0 -> unless {
+        Result<[UInt8; 32], QuicError>.Err(QuicError {
+            kind: errors.Kind.Tls
+            code: 47
+        }) -> return
+    }
+    Result<[UInt8; 32], QuicError>.Ok(secret)
+}
+
 succeeded outcome: Result<Unit, QuicError> -> Bool => outcome -> when {
     Ok(_) { true }
     Err(_) { false }
@@ -1346,6 +1372,12 @@ openAccepted listener: ref Listener, endpoint: mut Endpoint, received: move Rece
     endpoint -> uniqueConnectionId()? => serverConnectionId
     random32()? => serverRandom
     random32()? => serverPrivateKey
+    agreeKeys(serverPrivateKey, decodedClient.keyShare) -> when {
+        Ok(secret) { secret }
+        Err(_) {
+            Result<Option<Connection>, QuicError>.Ok(Option<Connection>.None) -> return
+        }
+    } => sharedSecret
     serverPrivateKey -> x25519.publicKey => serverPublicKey
     encodeServerHello(serverRandom, serverPublicKey, decodedClient.legacySessionId)? => serverHello
     encodeServerInitial(accepted, serverConnectionId, serverHello)? => initialPacket
@@ -1354,7 +1386,6 @@ openAccepted listener: ref Listener, endpoint: mut Endpoint, received: move Rece
             Result<Option<Connection>, QuicError>.Ok(Option<Connection>.None) -> return
         }
 
-    serverPrivateKey -> x25519.scalarMultiply(decodedClient.keyShare) => sharedSecret
     createServerState(accepted.clientHello)? => handshakeState!
     markServerMessage(handshakeState!, serverHello)?
     handshakeState! -> transcriptHash => helloTranscriptHash
@@ -1559,7 +1590,7 @@ completeClient endpoint: mut Endpoint, connection: mut Connection -> Result<Unit
             code: 47
         }) -> return
     }
-    connection.clientPrivateKey -> x25519.scalarMultiply(decodedServer.keyShare) => sharedSecret
+    agreeKeys(connection.clientPrivateKey, decodedServer.keyShare)? => sharedSecret
     createClientState(connection.clientHello)? => handshakeState!
     acceptClientServerMessage(handshakeState!, openedInitial.serverHello)?
     handshakeState! -> transcriptHash => helloTranscriptHash
@@ -1768,10 +1799,29 @@ appendPendingControlFrames connection: ref Connection, values: mut [frames.Value
     }
 }
 
+# Packets that one AES-128-GCM key may protect (RFC 9001 6.6). A connection does
+# not start a key update of its own, so it cannot send more than these.
+packetsPerKey: -> UInt64 => 8_388_608
+
+# Takes the number of the next packet. It is used once, also when protecting or
+# sending the packet fails: two packets with one number would share a nonce.
+takePacketNumber connection: mut Connection -> Result<UInt64, QuicError> {
+    connection.nextSendPacketNumber => number
+    number < packetsPerKey() -> unless {
+        Result<UInt64, QuicError>.Err(QuicError {
+            kind: errors.Kind.Crypto
+            code: errors.aeadLimitReached()
+        }) -> return
+    }
+    number + 1 => connection.nextSendPacketNumber
+    Result<UInt64, QuicError>.Ok(number)
+}
+
 encodeApplicationFrames connection: mut Connection, values: mut [frames.Value; ~] -> Result<[UInt8; ~], QuicError> {
+    takePacketNumber(connection)? => number
     connection.sendKeys -> encodeMany(
     connection.remoteConnectionId,
-    connection.nextSendPacketNumber,
+    number,
     values) -> when {
         Ok(packet) {
             false => connection.pendingApplicationAck
@@ -1788,10 +1838,7 @@ flushPendingControlFrames endpoint: mut Endpoint, connection: mut Connection -> 
     [frames.Value; ~] => values!
     appendPendingControlFrames(connection, values!)
     encodeApplicationFrames(connection, values!)? => packet
-    UInt64(packet -> len) => packetSize
-    sendPacket(endpoint.socket, connection.peer, packet)?
-    recordApplicationPacket(connection, connection.nextSendPacketNumber, packetSize)
-    connection.nextSendPacketNumber + 1 => connection.nextSendPacketNumber
+    sendApplicationPacket(endpoint, connection, packet)?
     Result<Unit, QuicError>.Ok
 }
 
@@ -1841,6 +1888,7 @@ openPacketMany connection: mut Connection, bytes: [UInt8] -> Result<application.
     connection.localConnectionId,
     connection.nextReceivePacketNumber) -> when {
         Ok(opened) {
+            connection.sendKeys -> follow(connection.receiveKeys.phase)
             true => connection.pendingApplicationAck
             opened -> Result<application.OpenedMany, QuicError>.Ok
         }
@@ -1860,6 +1908,13 @@ recordApplicationPacket connection: mut Connection, packetNumber: UInt64, packet
     true,
     true)
     connection.congestion -> onPacketSent(packetSize, true) => connection.congestion
+}
+
+# Sends the packet that `encodeApplicationFrames` has just protected.
+sendApplicationPacket endpoint: mut Endpoint, connection: mut Connection, packet: ref [UInt8; ~] -> Result<Unit, QuicError> uses Network, Clock {
+    sendPacket(endpoint.socket, connection.peer, packet)?
+    recordApplicationPacket(connection, connection.nextSendPacketNumber - 1, UInt64(packet -> len))
+    Result<Unit, QuicError>.Ok
 }
 
 processApplicationAck connection: mut Connection, ack: ref frames.Ack -> Result<Unit, QuicError> uses Clock {
@@ -2138,12 +2193,9 @@ sendDirectionImpl endpoint: mut Endpoint, connection: mut Connection, streamId: 
     } => nextConnectionFlow
     bytes -> copyBytes => data
     encodeStreamPacket(connection, streamId, state.sendFlow.sent, data, false)? => packet
-    UInt64(packet -> len) => packetSize
-    sendPacket(endpoint.socket, connection.peer, packet)?
-    recordApplicationPacket(connection, connection.nextSendPacketNumber, packetSize)
+    sendApplicationPacket(endpoint, connection, packet)?
     nextStreamFlow => state.sendFlow
     nextConnectionFlow => connection.flow
-    connection.nextSendPacketNumber + 1 => connection.nextSendPacketNumber
     Result<UIntSize, QuicError>.Ok(UIntSize(bytes -> len))
 }
 
@@ -2160,11 +2212,8 @@ finishDirectionImpl endpoint: mut Endpoint, connection: mut Connection, streamId
     } => nextStreamFlow
     [UInt8; ~] => empty
     encodeStreamPacket(connection, streamId, state.sendFlow.sent, empty, true)? => packet
-    UInt64(packet -> len) => packetSize
-    sendPacket(endpoint.socket, connection.peer, packet)?
-    recordApplicationPacket(connection, connection.nextSendPacketNumber, packetSize)
+    sendApplicationPacket(endpoint, connection, packet)?
     nextStreamFlow => state.sendFlow
-    connection.nextSendPacketNumber + 1 => connection.nextSendPacketNumber
     true => state.writeFinished
     Result<Unit, QuicError>.Ok
 }
@@ -2179,11 +2228,8 @@ abortSendDirectionImpl endpoint: mut Endpoint, connection: mut Connection, strea
     streamId,
     applicationErrorCode,
     state.sendFlow.sent)? => packet
-    UInt64(packet -> len) => packetSize
-    sendPacket(endpoint.socket, connection.peer, packet)?
-    recordApplicationPacket(connection, connection.nextSendPacketNumber, packetSize)
+    sendApplicationPacket(endpoint, connection, packet)?
     nextStreamFlow => state.sendFlow
-    connection.nextSendPacketNumber + 1 => connection.nextSendPacketNumber
     true => state.writeFinished
     Result<Unit, QuicError>.Ok
 }
@@ -2194,10 +2240,7 @@ requestStopDirectionImpl endpoint: mut Endpoint, connection: mut Connection, str
         streamDirectionError(errors.Kind.OperationAborted, applicationErrorCode)) -> return
     }
     encodeStopSendingPacket(connection, streamId, applicationErrorCode)? => packet
-    UInt64(packet -> len) => packetSize
-    sendPacket(endpoint.socket, connection.peer, packet)?
-    recordApplicationPacket(connection, connection.nextSendPacketNumber, packetSize)
-    connection.nextSendPacketNumber + 1 => connection.nextSendPacketNumber
+    sendApplicationPacket(endpoint, connection, packet)?
     true => state.localReadStopped
     applicationErrorCode => state.localReadStoppedCode
     true => state.readFinished
@@ -2285,10 +2328,7 @@ sendDatagramImpl endpoint: mut Endpoint, connection: mut Connection, bytes: [UIn
         }
     bytes -> copyBytes => data
     encodeDatagramPacket(connection, data)? => packet
-    UInt64(packet -> len) => packetSize
-    sendPacket(endpoint.socket, connection.peer, packet)?
-    recordApplicationPacket(connection, connection.nextSendPacketNumber, packetSize)
-    connection.nextSendPacketNumber + 1 => connection.nextSendPacketNumber
+    sendApplicationPacket(endpoint, connection, packet)?
     Result<Unit, QuicError>.Ok
 }
 

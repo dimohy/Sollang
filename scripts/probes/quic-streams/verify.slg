@@ -1,0 +1,840 @@
+import std.net.quic.sent as sent
+import std.net.quic.streams as streams
+
+# A client and a server exchange thousands of streams over a channel that loses,
+# repeats and reorders packets. Every lost packet is reported with `onLost` and
+# every delivered one with `onAcknowledged`. The probe decodes all frames itself
+# and keeps its own account of bytes and credit, so it notices bytes that are
+# wrong, missing or repeated, a side that exceeds its credit, credit that does not
+# return, a stream that blocks the others, and streams that stay in the table.
+struct Random {
+    state: Long
+}
+
+impl Random {
+    # A number from 0 to `limit` - 1.
+    below: mut self, limit: Int -> Int {
+        (self.state * 48_271) % 2_147_483_647 => state
+        state => self.state
+        Int(state / 7 % Long(limit))
+    }
+
+    # True in `percent` of 100 cases.
+    chance: mut self, percent: Int -> Bool => (self -> below(100)) < percent
+}
+
+struct Setup {
+    connectionWindow: UInt64
+    streamWindow: UInt64
+    bidirectional: UInt64
+    unidirectional: UInt64
+    streamBuffer: Int
+    connectionBuffer: Int
+    # How many streams each side opens, the longest direction of one, and how many
+    # directions each side reads only after all others are complete.
+    streams: Int
+    longest: Int
+    late: Int
+    # The sizes of packets, and how many of 100 are lost or arrive twice.
+    smallest: Int
+    largest: Int
+    lost: Int
+    repeated: Int
+    seed: Long
+}
+
+# One direction of a stream.
+struct Channel {
+    # The plan: how many bytes follow, whether the writer finishes (0), resets (1)
+    # or does both (2), after how many bytes the reader gives up (-1 for never),
+    # and whether it reads only after all others are complete.
+    length: Int
+    ending: Int
+    stopAt: Int
+    isLate: Bool
+    # The writer.
+    written: Int
+    isKnown: Bool
+    isListedWriter: Bool
+    isWaiting: Bool
+    isFinished: Bool
+    isReset: Bool
+    isWriterDone: Bool
+    # The reader.
+    read: Int
+    isListedReader: Bool
+    isStopped: Bool
+    isReaderDone: Bool
+    # The credit that has arrived at the writer, and the ends of the bytes that
+    # were sent and that have arrived.
+    maximum: Int
+    sentEnd: Int
+    receivedEnd: Int
+}
+
+struct Packet {
+    bytes: [UInt8; ~]
+    contents: [sent.Content; ~]
+    isReportedLost: Bool
+}
+
+# What the probe knows about one side: 0 for the client and 1 for the server.
+struct End {
+    side: Int
+    opened: Int
+    # Streams that can be read and written now, and those that are read late.
+    readers: [UInt64; ~]
+    writers: [UInt64; ~]
+    postponed: [UInt64; ~]
+    flight: [Packet; ~]
+    # The credit of the connection that has arrived here, the bytes sent under it
+    # and the bytes that have arrived.
+    maximum: Int
+    sentBytes: Int
+    receivedBytes: Int
+    # The highest MAX_DATA that this side has written.
+    granted: Int
+}
+
+struct World {
+    # The bytes of the client at twice the stream ID, those of the server behind it.
+    channels: [Channel; ~]
+    # All directions, those that are not complete, and those of them that are read
+    # late.
+    planned: Int
+    incomplete: Int
+    late: Int
+    # How many directions each side reads late.
+    lateReaders: [Int; ~]
+    failures: Int
+    packets: Int
+    lost: Int
+    repeated: Int
+    bytes: Int
+    resets: Int
+    stops: Int
+    blocked: Int
+    # The most streams that were open at the same time.
+    open: Int
+}
+
+struct Frame {
+    kind: Int
+    id: UInt64
+    # The offset, the application code or the limit.
+    first: UInt64
+    # The final size.
+    second: UInt64
+    start: Int
+    length: Int
+    fin: Bool
+    next: Int
+}
+
+struct Integer {
+    value: UInt64
+    next: Int
+}
+
+storeChannel channels: mut [Channel; ~], index: Int, channel: Channel -> Unit {
+    channel => channels[index]
+}
+
+increase counts: mut [Int; ~], index: Int -> Unit {
+    counts[index] + 1 => counts[index]
+}
+
+blankChannel: -> Channel {
+    Channel {
+        length: 0
+        ending: 0
+        stopAt: -1
+        isLate: false
+        written: 0
+        isKnown: false
+        isListedWriter: false
+        isWaiting: false
+        isFinished: false
+        isReset: false
+        isWriterDone: true
+        read: 0
+        isListedReader: false
+        isStopped: false
+        isReaderDone: true
+        maximum: 0
+        sentEnd: 0
+        receivedEnd: 0
+    }
+}
+
+fail world: mut World, what: Text, id: UInt64 -> Unit uses Console {
+    world.failures < 5 -> if { "$what, stream $id" -> println }
+    world.failures + 1 => world.failures
+}
+
+# The byte at an offset of a channel.
+pattern channel: Int, offset: Int -> UInt8 {
+    UInt8((channel % 1_000 * 31 + offset % 65_536 * 7 + offset / 251 % 1_000 * 13) % 256)
+}
+
+resetCode id: UInt64 -> UInt64 => 1_000 + id
+
+stopCode id: UInt64 -> UInt64 => 70_000 + id
+
+# ---- Frames
+
+integer bytes: [UInt8], position: Int -> Integer {
+    UInt64(bytes[position]) => first
+    first / 64 -> when {
+        == 0 { 1 }
+        == 1 { 2 }
+        == 2 { 4 }
+        else { 8 }
+    } => length
+    first % 64 => value!
+    1 => index!
+    index! < length -> while {
+        value! * 256 + UInt64(bytes[position + index!]) => value!
+        index! + 1 => index!
+    }
+    Integer { value: value!, next: position + length }
+}
+
+# Reads the frame at `position`. A type that this module does not write gives the
+# kind 0.
+readFrame bytes: [UInt8], position: Int -> Frame {
+    Int(bytes[position]) => type
+    Frame { kind: type, id: 0, first: 0, second: 0, start: 0, length: 0, fin: false, next: position + 1 } => frame!
+    type >= 10 and type < 16 -> if { readStream(bytes, frame!) -> return }
+    type == 4 or type == 5 or type == 17 or type == 21
+        -> if {
+            integer(bytes, frame!.next) => id
+            id.value => frame!.id
+            id.next => frame!.next
+        }
+    type == 4 or type == 5 or (type >= 16 and type < 24) => isKnown
+    isKnown -> unless {
+        0 => frame!.kind
+        frame! -> return
+    }
+    integer(bytes, frame!.next) => first
+    first.value => frame!.first
+    first.next => frame!.next
+    type == 4 -> if {
+        integer(bytes, frame!.next) => second
+        second.value => frame!.second
+        second.next => frame!.next
+    }
+    frame!
+}
+
+readStream bytes: [UInt8], header: Frame -> Frame {
+    header => frame!
+    header.kind % 2 == 1 => frame!.fin
+    integer(bytes, frame!.next) => id
+    id.value => frame!.id
+    id.next => frame!.next
+    header.kind / 4 % 2 == 1 -> if {
+        integer(bytes, frame!.next) => offset
+        offset.value => frame!.first
+        offset.next => frame!.next
+    }
+    integer(bytes, frame!.next) => length
+    Int(length.value) => frame!.length
+    length.next => frame!.start
+    frame!.start + frame!.length => frame!.next
+    8 => frame!.kind
+    frame!
+}
+
+# Whether the content belongs to the frame.
+describes content: sent.Content, frame: Frame -> Bool {
+    frame.kind >= 20 and content.kind == sent.blocked() => isBlocked
+    frame.kind -> when {
+        == 4 { content.kind == sent.resetStream() and content.id == frame.id }
+        == 5 { content.kind == sent.stopSending() and content.id == frame.id }
+        == 8 {
+            content.fin and frame.fin or (not content.fin and not frame.fin) => hasSameEnd
+            content.kind == sent.streamBytes() and content.id == frame.id and hasSameEnd
+                and content.start == frame.first
+                and content.end == frame.first + UInt64(frame.length)
+        }
+        == 16 { content.kind == sent.maxData() and content.start == frame.first }
+        == 17 { content.kind == sent.maxStreamData() and content.id == frame.id and content.start == frame.first }
+        == 18 { content.kind == sent.maxStreamsBidirectional() and content.start == frame.first }
+        == 19 { content.kind == sent.maxStreamsUnidirectional() and content.start == frame.first }
+        else { isBlocked }
+    }
+}
+
+# ---- The programs on both sides
+
+plan random: mut Random, setup: Setup -> Channel {
+    random -> below(10) => size
+    size -> when {
+        == 0 { 0 }
+        < 5 { random -> below(50) }
+        < 9 { random -> below(setup.longest / 10 + 1) }
+        else { random -> below(setup.longest) }
+    } => length
+    blankChannel() => channel!
+    length => channel!.length
+    random -> below(20) => ending
+    ending < 2 -> if { ending + 1 => channel!.ending }
+    random -> chance(10) -> if { random -> below(length + 1) => channel!.stopAt }
+    false => channel!.isWriterDone
+    false => channel!.isReaderDone
+    Int(setup.streamWindow) => channel!.maximum
+    channel!
+}
+
+addPlan world: mut World, random: mut Random, setup: Setup, index: Int -> Unit {
+    plan(random, setup) => channel!
+    world.planned + 1 => world.planned
+    world.planned % 7 == 0 and world.lateReaders[index % 2] < setup.late
+        -> if {
+            true => channel!.isLate
+            world.late + 1 => world.late
+            increase(world.lateReaders, index % 2)
+        }
+    storeChannel(world.channels, index, channel!)
+    world.incomplete + 1 => world.incomplete
+}
+
+openOne table: mut streams.Streams, end: mut End, world: mut World, random: mut Random, setup: Setup -> Unit {
+    end.opened < setup.streams -> unless { return }
+    random -> chance(60) => isBidirectional
+    table -> openStream(isBidirectional) -> when {
+        Some(value) { value }
+        None { return }
+    } => id
+    end.opened + 1 => end.opened
+    Int(id) * 2 => base
+    (world.channels -> len) < base + 2 -> while { world.channels -> push(blankChannel()) }
+    addPlan(world, random, setup, base + end.side)
+    isBidirectional -> if { addPlan(world, random, setup, base + 1 - end.side) }
+    beginWriting(end, world, id)
+}
+
+# Lists a stream for writing once this side knows it.
+beginWriting end: mut End, world: mut World, id: UInt64 -> Unit {
+    Int(id) * 2 + end.side => index
+    world.channels[index] => channel!
+    channel!.isKnown or channel!.isWriterDone -> if { return }
+    true => channel!.isKnown
+    true => channel!.isListedWriter
+    storeChannel(world.channels, index, channel!)
+    end.writers -> push(id)
+}
+
+removeId ids: mut [UInt64; ~], index: Int -> Unit {
+    ids -> exchange(index, (ids -> len) - 1)
+    ids -> take((ids -> len) - 1) => removed
+}
+
+complete world: mut World, index: Int -> Unit {
+    world.channels[index] => channel
+    channel.isWriterDone and channel.isReaderDone
+        -> unless { return }
+    world.incomplete - 1 => world.incomplete
+    channel.isLate -> if { world.late - 1 => world.late }
+}
+
+endWriting table: mut streams.Streams, channel: Channel, id: UInt64 -> Channel {
+    channel => result!
+    true => result!.isWriterDone
+    result!.ending != 1 -> if {
+        table -> finish(id) => result!.isFinished
+        table -> finish(id) -> if { false => result!.isFinished }
+    }
+    result!.ending > 0 -> if {
+        table -> reset(id, resetCode(id))
+        true => result!.isReset
+    }
+    result!
+}
+
+writeOne table: mut streams.Streams, end: mut End, world: mut World, random: mut Random -> Unit uses Console {
+    end.writers -> len => count
+    count > 0 -> unless { return }
+    random -> below(count) => place
+    end.writers[place] => id
+    Int(id) * 2 + end.side => index
+    world.channels[index] => channel!
+    channel!.written == channel!.length -> if {
+        endWriting(table, channel!, id) => ended
+        ended => channel!
+        # The end is refused only after STOP_SENDING.
+        channel!.ending == 0 and not channel!.isFinished and not channel!.isStopped
+            -> if { fail(world, "the end was refused", id) }
+    } else { writeBytes(table, channel!, index, id, world, random) => channel! }
+    channel!.isWriterDone or channel!.isWaiting -> if {
+        false => channel!.isListedWriter
+        removeId(end.writers, place)
+    }
+    storeChannel(world.channels, index, channel!)
+    channel!.isWriterDone -> if { complete(world, index) }
+}
+
+writeBytes table: mut streams.Streams, channel: Channel, index: Int, id: UInt64, world: mut World, random: mut Random -> Channel uses Console {
+    channel => result!
+    (random -> below(3_000)) + 1 => chunk
+    channel.length - channel.written => left
+    chunk < left -> if { chunk } else { left } => length
+    random -> below(3) => before
+    [UInt8; ~] => bytes!
+    0 => position!
+    position! < before + length + 1 -> while {
+        bytes! -> push(pattern(index, channel.written + position! + 65_536 - before))
+        position! + 1 => position!
+    }
+    table -> write(id, bytes!, before, length) -> when {
+        Accepted(count) {
+            channel.written + count => result!.written
+            count < length => result!.isWaiting
+            count >= 0 and count <= length -> unless { fail(world, "a wrong number of bytes was taken", id) }
+        }
+        Stopped(code) {
+            true => result!.isWriterDone
+            channel.isStopped and code == stopCode(id) -> unless { fail(world, "a write was stopped", id) }
+        }
+        # The writer has not ended the stream, so it has to learn who did.
+        Closed {
+            true => result!.isWriterDone
+            fail(world, "a write was refused", id)
+        }
+    }
+    result!
+}
+
+readOne table: mut streams.Streams, end: mut End, world: mut World, random: mut Random -> Unit uses Console {
+    end.readers -> len => count
+    count > 0 -> unless { return }
+    random -> below(count) => place
+    end.readers[place] => id
+    Int(id) * 2 + 1 - end.side => index
+    world.channels[index] => channel!
+    channel!.stopAt >= 0 and channel!.read >= channel!.stopAt
+        -> if {
+            table -> stopSending(id, stopCode(id))
+            true => channel!.isStopped
+            true => channel!.isReaderDone
+            false => channel!.isListedReader
+        } else { readBytes(table, channel!, index, id, world, random) => channel! }
+    channel!.isListedReader -> unless { removeId(end.readers, place) }
+    storeChannel(world.channels, index, channel!)
+    channel!.isReaderDone -> if { complete(world, index) }
+}
+
+readBytes table: mut streams.Streams, channel: Channel, index: Int, id: UInt64, world: mut World, random: mut Random -> Channel uses Console {
+    channel => result!
+    [UInt8; ~] => output!
+    output! -> push(1)
+    (random -> below(4_000)) + 1 => most
+    table -> read(id, output!, most) -> when {
+        Data(count) {
+            count > 0 and count <= most and count == (output! -> len) - 1
+                -> unless { fail(world, "a read has a wrong length", id) }
+            hasPattern(output!, index, channel.read) -> unless { fail(world, "a read has wrong bytes", id) }
+            channel.read + count => result!.read
+        }
+        Waiting { false => result!.isListedReader }
+        End {
+            channel.isFinished and channel.read == channel.written
+                -> unless { fail(world, "a stream ended early", id) }
+            true => result!.isReaderDone
+        }
+        Reset(code) {
+            channel.isReset and code == resetCode(id) -> unless { fail(world, "a stream was reset", id) }
+            true => result!.isReaderDone
+        }
+        Unknown {
+            fail(world, "a stream is not known", id)
+            true => result!.isReaderDone
+        }
+    }
+    result!.isReaderDone -> if { false => result!.isListedReader }
+    result!
+}
+
+hasPattern output: [UInt8], index: Int, offset: Int -> Bool {
+    1 => position!
+    position! < (output -> len) -> while {
+        output[position!] == pattern(index, offset + position! - 1 + 65_536)
+            -> unless { false -> return }
+        position! + 1 => position!
+    }
+    true
+}
+
+# Takes the streams that can be read or written now.
+takeEvents table: mut streams.Streams, end: mut End, world: mut World -> Unit uses Console {
+    true => hasMore!
+    hasMore! -> while {
+        table -> nextReadable -> when {
+            Some(id) { noteReadable(end, world, id) }
+            None { false => hasMore! }
+        }
+    }
+    true => hasMore!
+    hasMore! -> while {
+        table -> nextWritable -> when {
+            Some(id) { noteWritable(end, world, id) }
+            None { false => hasMore! }
+        }
+    }
+    (table -> count) > world.open -> if { table -> count => world.open }
+}
+
+noteReadable end: mut End, world: mut World, id: UInt64 -> Unit uses Console {
+    beginWriting(end, world, id)
+    Int(id) * 2 + 1 - end.side => index
+    world.channels[index] => channel!
+    channel!.isReaderDone or channel!.isListedReader
+        -> if {
+            channel!.isReaderDone -> if { fail(world, "a finished stream is readable", id) }
+            return
+        }
+    true => channel!.isListedReader
+    storeChannel(world.channels, index, channel!)
+    channel!.isLate -> if { end.postponed -> push(id) } else { end.readers -> push(id) }
+}
+
+noteWritable end: mut End, world: mut World, id: UInt64 -> Unit uses Console {
+    Int(id) * 2 + end.side => index
+    world.channels[index] => channel!
+    channel!.isWriterDone or not (channel!.isWaiting or channel!.isStopped)
+        -> if { fail(world, "a stream is writable without a reason", id) }
+    false => channel!.isWaiting
+    channel!.isListedWriter or channel!.isWriterDone
+        -> unless {
+            true => channel!.isListedWriter
+            end.writers -> push(id)
+        }
+    storeChannel(world.channels, index, channel!)
+}
+
+# Reads the late streams when all others are complete.
+releaseLate end: mut End -> Unit {
+    (end.postponed -> len) > 0 -> while {
+        end.postponed -> take((end.postponed -> len) - 1) => id
+        end.readers -> push(id)
+    }
+}
+
+# ---- Packets
+
+# Accounts for a frame that the side has written, and checks it against the credit
+# that has arrived there.
+noteWritten end: mut End, world: mut World, frame: Frame, setup: Setup -> Unit uses Console {
+    Int(frame.id) * 2 + end.side => index
+    frame.kind -> when {
+        == 4 {
+            world.resets + 1 => world.resets
+            Int(frame.second) == world.channels[index].sentEnd
+                -> unless { fail(world, "a reset has a wrong final size", frame.id) }
+        }
+        == 5 {
+            world.stops + 1 => world.stops
+            world.channels[Int(frame.id) * 2 + 1 - end.side].isStopped and frame.first == stopCode(frame.id)
+                -> unless { fail(world, "an unexpected STOP_SENDING", frame.id) }
+        }
+        == 8 { noteBytes(end, world, frame, index) }
+        == 16 {
+            Int(frame.first) > end.receivedBytes + Int(setup.connectionWindow) or Int(frame.first) < end.granted
+                -> if { fail(world, "a wrong MAX_DATA", 0) }
+            Int(frame.first) => end.granted
+        }
+        == 17 {
+            Int(frame.first) == world.channels[Int(frame.id) * 2 + 1 - end.side].read + Int(setup.streamWindow)
+                -> unless { fail(world, "a wrong MAX_STREAM_DATA", frame.id) }
+        }
+        < 20 {}
+        else { world.blocked + 1 => world.blocked }
+    }
+}
+
+noteBytes end: mut End, world: mut World, frame: Frame, index: Int -> Unit uses Console {
+    world.channels[index] => channel!
+    Int(frame.first) + frame.length => last
+    last <= channel!.maximum and last <= channel!.written
+        -> unless { fail(world, "bytes beyond the credit of the stream", frame.id) }
+    frame.fin and (not channel!.isFinished or last != channel!.written)
+        -> if { fail(world, "a wrong end", frame.id) }
+    last > channel!.sentEnd -> if {
+        end.sentBytes + last - channel!.sentEnd => end.sentBytes
+        last => channel!.sentEnd
+        storeChannel(world.channels, index, channel!)
+        end.sentBytes <= end.maximum
+            -> unless { fail(world, "bytes beyond the credit of the connection", frame.id) }
+    }
+}
+
+# Writes one packet if there is something to send.
+sendOne table: mut streams.Streams, end: mut End, world: mut World, random: mut Random, setup: Setup -> Unit uses Console {
+    (end.flight -> len) < 60 -> unless { return }
+    setup.smallest + (random -> below(setup.largest - setup.smallest + 1)) => limit
+    [UInt8; ~] => bytes!
+    [sent.Content; ~] => contents!
+    table -> hasPending => hadPending
+    table -> appendFrames(bytes!, limit, contents!)
+    (bytes! -> len) > 0 => isUsed
+    isUsed and hadPending or (not isUsed and not hadPending)
+        -> unless { fail(world, "hasPending is wrong", 0) }
+    (bytes! -> len) <= limit -> unless { fail(world, "a packet is too long", 0) }
+    # A packet with room for any frame means that nothing is left.
+    (bytes! -> len) + 40 < limit and (table -> hasPending)
+        -> if { fail(world, "a packet is not filled", 0) }
+    isUsed -> unless { return }
+    0 => position!
+    0 => index!
+    position! < (bytes! -> len) -> while {
+        readFrame(bytes!, position!) => frame
+        noteWritten(end, world, frame, setup)
+        index! < (contents! -> len) and describes(contents![index!], frame)
+            -> unless { fail(world, "a content does not fit its frame", frame.id) }
+        frame.next => position!
+        index! + 1 => index!
+    }
+    index! == (contents! -> len) -> unless { fail(world, "a content without a frame", 0) }
+    world.packets + 1 => world.packets
+    end.flight -> push(Packet { bytes: bytes!, contents: contents!, isReportedLost: false })
+}
+
+isOk result: Result<Unit, UInt64> -> Bool {
+    result -> when {
+        Ok { true }
+        Err(_) { false }
+    }
+}
+
+# Gives one frame to the side that receives it.
+receiveFrame table: mut streams.Streams, end: mut End, world: mut World, bytes: [UInt8], frame: Frame -> Unit uses Console {
+    Int(frame.id) * 2 => base
+    frame.kind -> when {
+        == 4 {
+            noteArrived(end, world, base + 1 - end.side, Int(frame.second))
+            table -> onReset(frame.id, frame.first, frame.second)
+        }
+        == 5 { table -> onStopSending(frame.id, frame.first) }
+        == 8 {
+            noteArrived(end, world, base + 1 - end.side, Int(frame.first) + frame.length)
+            table -> onStream(frame.id, frame.first, bytes, frame.start, frame.length, frame.fin)
+        }
+        == 16 {
+            Int(frame.first) > end.maximum -> if { Int(frame.first) => end.maximum }
+            table -> onMaxData(frame.first)
+            Result<Unit, UInt64>.Ok
+        }
+        == 17 {
+            world.channels[base + end.side] => channel!
+            Int(frame.first) > channel!.maximum -> if { Int(frame.first) => channel!.maximum }
+            storeChannel(world.channels, base + end.side, channel!)
+            table -> onMaxStreamData(frame.id, frame.first)
+        }
+        == 18 { table -> onMaxStreams(true, frame.first) }
+        == 19 { table -> onMaxStreams(false, frame.first) }
+        == 21 { table -> onStreamDataBlocked(frame.id) }
+        == 0 { Result<Unit, UInt64>.Err(0) }
+        else { Result<Unit, UInt64>.Ok }
+    } => result
+    isOk(result) -> unless { fail(world, "a frame was refused", frame.id) }
+}
+
+noteArrived end: mut End, world: mut World, index: Int, last: Int -> Unit {
+    world.channels[index] => channel!
+    last > channel!.receivedEnd -> unless { return }
+    end.receivedBytes + last - channel!.receivedEnd => end.receivedBytes
+    last => channel!.receivedEnd
+    storeChannel(world.channels, index, channel!)
+}
+
+deliver table: mut streams.Streams, end: mut End, world: mut World, packet: ref Packet -> Unit uses Console {
+    0 => position!
+    position! < (packet.bytes -> len) -> while {
+        readFrame(packet.bytes, position!) => frame
+        receiveFrame(table, end, world, packet.bytes, frame)
+        frame.next => position!
+    }
+}
+
+report table: mut streams.Streams, packet: ref Packet, isLost: Bool -> Unit {
+    0 => index!
+    index! < (packet.contents -> len) -> while {
+        isLost -> if { table -> onLost(packet.contents[index!]) } else { table -> onAcknowledged(packet.contents[index!]) }
+        index! + 1 => index!
+    }
+}
+
+# Decides what becomes of one of the packets on the way from `from` to `to`.
+moveOne from: mut streams.Streams, fromEnd: mut End, to: mut streams.Streams, toEnd: mut End, world: mut World, random: mut Random, setup: Setup -> Unit uses Console {
+    fromEnd.flight -> len => count
+    count > 0 -> unless { return }
+    random -> below(count) => index
+    fromEnd.flight -> exchange(index, count - 1)
+    fromEnd.flight -> take(count - 1) => packet!
+    packet!.isReportedLost -> if {
+        # The packet was only late. Its acknowledgement may still come.
+        random -> chance(50) -> if { return }
+        deliver(to, toEnd, world, packet!)
+        random -> chance(50) -> if { report(from, packet!, false) }
+        return
+    }
+    random -> chance(setup.lost) -> if {
+        world.lost + 1 => world.lost
+        report(from, packet!, true)
+        true => packet!.isReportedLost
+        fromEnd.flight -> push(packet!)
+        random -> chance(30) -> unless { fromEnd.flight -> take(count - 1) => dropped }
+        return
+    }
+    deliver(to, toEnd, world, packet!)
+    random -> chance(setup.repeated) -> if {
+        world.repeated + 1 => world.repeated
+        deliver(to, toEnd, world, packet!)
+    }
+    report(from, packet!, false)
+}
+
+# ---- Runs
+
+createEnd side: Int, setup: Setup -> End {
+    [UInt64; ~] => readers
+    [UInt64; ~] => writers
+    [UInt64; ~] => postponed
+    [Packet; ~] => flight
+    End {
+        side: side
+        opened: 0
+        readers: readers
+        writers: writers
+        postponed: postponed
+        flight: flight
+        maximum: Int(setup.connectionWindow)
+        sentBytes: 0
+        receivedBytes: 0
+        granted: Int(setup.connectionWindow)
+    }
+}
+
+createWorld: -> World {
+    [Channel; ~] => channels
+    [Int; ~] => lateReaders!
+    lateReaders! -> push(0)
+    lateReaders! -> push(0)
+    World {
+        channels: channels
+        planned: 0
+        incomplete: 0
+        late: 0
+        lateReaders: lateReaders!
+        failures: 0
+        packets: 0
+        lost: 0
+        repeated: 0
+        bytes: 0
+        resets: 0
+        stops: 0
+        blocked: 0
+        open: 0
+    }
+}
+
+createTable isServer: Bool, setup: Setup -> Result<streams.Streams, UInt64> {
+    streams.create(isServer, streams.Limits {
+        connectionWindow: setup.connectionWindow
+        streamWindow: setup.streamWindow
+        bidirectionalStreams: setup.bidirectional
+        unidirectionalStreams: setup.unidirectional
+        streamSendBuffer: setup.streamBuffer
+        connectionSendBuffer: setup.connectionBuffer
+    })? => table!
+    table! -> setPeerLimits(streams.PeerLimits {
+        maxData: setup.connectionWindow
+        streamDataBidirectionalLocal: setup.streamWindow
+        streamDataBidirectionalRemote: setup.streamWindow
+        streamDataUnidirectional: setup.streamWindow
+        streamsBidirectional: setup.bidirectional
+        streamsUnidirectional: setup.unidirectional
+    })
+    Result<streams.Streams, UInt64>.Ok(table!)
+}
+
+# One step of a side: its program or its transport.
+act table: mut streams.Streams, end: mut End, world: mut World, random: mut Random, setup: Setup -> Unit uses Console {
+    random -> below(10) -> when {
+        < 2 { openOne(table, end, world, random, setup) }
+        < 5 { writeOne(table, end, world, random) }
+        < 8 { readOne(table, end, world, random) }
+        else { sendOne(table, end, world, random, setup) }
+    }
+}
+
+# Whether everything has come to rest.
+isIdle table: ref streams.Streams, end: ref End -> Bool {
+    (table -> count) == 0 and (end.flight -> len) == 0 and not (table -> hasPending)
+}
+
+# At the end all bytes have returned to the credit, except for less than half of a
+# window that the peer does not need to know yet.
+checkCredit end: ref End, other: ref End, world: mut World, setup: Setup -> Unit uses Console {
+    other.maximum - other.sentBytes => left
+    Int(setup.connectionWindow) => window
+    end.receivedBytes == other.sentBytes and left <= window and left >= window / 2
+        -> unless { fail(world, "credit was lost", UInt64(end.side)) }
+}
+
+run setup: Setup -> Result<Unit, UInt64> uses Console {
+    createTable(false, setup)? => client!
+    createTable(true, setup)? => server!
+    createEnd(0, setup) => clientEnd!
+    createEnd(1, setup) => serverEnd!
+    createWorld() => world!
+    Random { state: setup.seed } => random!
+    0 => step!
+    false => isIdle!
+    not isIdle! and step! < 4_000_000 and world!.failures == 0
+        -> while {
+            random! -> below(6) -> when {
+                < 2 { act(client!, clientEnd!, world!, random!, setup) }
+                < 4 { act(server!, serverEnd!, world!, random!, setup) }
+                == 4 { moveOne(client!, clientEnd!, server!, serverEnd!, world!, random!, setup) }
+                else { moveOne(server!, serverEnd!, client!, clientEnd!, world!, random!, setup) }
+            }
+            takeEvents(client!, clientEnd!, world!)
+            takeEvents(server!, serverEnd!, world!)
+            clientEnd!.opened + serverEnd!.opened == 2 * setup.streams => isAllOpen
+            isAllOpen and world!.incomplete == world!.late
+                -> if {
+                    releaseLate(clientEnd!)
+                    releaseLate(serverEnd!)
+                }
+            isAllOpen and world!.incomplete == 0 and isIdle(client!, clientEnd!) and isIdle(server!, serverEnd!)
+                => isIdle!
+            step! + 1 => step!
+        }
+    isIdle! -> unless { "stuck: incomplete=$(world!.incomplete) late=$(world!.late) client=$(client! -> count) server=$(server! -> count)" -> println }
+    checkCredit(serverEnd!, clientEnd!, world!, setup)
+    checkCredit(clientEnd!, serverEnd!, world!, setup)
+    clientEnd!.sentBytes + serverEnd!.sentBytes => bytes
+    "windows $(setup.connectionWindow) $(setup.streamWindow): streams=$(2 * setup.streams) most open=$(world!.open) bytes=$bytes packets=$(world!.packets) lost=$(world!.lost) repeated=$(world!.repeated) resets=$(world!.resets) stops=$(world!.stops) blocked=$(world!.blocked) failures=$(world!.failures)" -> println
+    Result<Unit, UInt64>.Ok
+}
+
+main {
+    [
+    Setup { connectionWindow: 65_536, streamWindow: 16_384, bidirectional: 100, unidirectional: 50, streamBuffer: 32_768, connectionBuffer: 131_072, streams: 2_000, longest: 20_000, late: 3, smallest: 1_200, largest: 1_200, lost: 0, repeated: 0, seed: 1 },
+    Setup { connectionWindow: 20_000, streamWindow: 3_000, bidirectional: 20, unidirectional: 11, streamBuffer: 5_000, connectionBuffer: 30_000, streams: 1_500, longest: 9_000, late: 5, smallest: 50, largest: 1_200, lost: 10, repeated: 5, seed: 2 },
+    Setup { connectionWindow: 3_000, streamWindow: 500, bidirectional: 12, unidirectional: 11, streamBuffer: 700, connectionBuffer: 2_000, streams: 1_000, longest: 4_000, late: 5, smallest: 40, largest: 300, lost: 25, repeated: 10, seed: 3 },
+    # Streams that nobody reads hold seven eighths of the window.
+    Setup { connectionWindow: 80, streamWindow: 10, bidirectional: 15, unidirectional: 15, streamBuffer: 16, connectionBuffer: 20, streams: 300, longest: 200, late: 7, smallest: 40, largest: 60, lost: 40, repeated: 20, seed: 4 },
+    # One stream of each type at a time, and buffers of one byte.
+    Setup { connectionWindow: 1, streamWindow: 1, bidirectional: 1, unidirectional: 1, streamBuffer: 1, connectionBuffer: 1, streams: 100, longest: 40, late: 0, smallest: 40, largest: 40, lost: 30, repeated: 20, seed: 5 },
+    ] => setups
+    0 => index!
+    index! < 5 -> while {
+        run(setups[index!]) -> isOk -> unless { "setup $(index!) was refused" -> println }
+        index! + 1 => index!
+    }
+    "done" -> println
+}
