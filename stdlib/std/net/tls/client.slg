@@ -2,6 +2,7 @@ namespace std.net.tls.client
 
 import std.crypto.random as random
 import std.crypto.x509 as x509
+import std.net as net
 import std.net.tls.auth as auth
 import std.net.tls.framing as framing
 import std.net.tls.hello as hello
@@ -23,6 +24,8 @@ public struct RetriedOffer {
 # The caller's server authentication policy for one handshake.
 public struct Verifier {
     public trust: x509.TrustStore
+    # The name or the IPv4 or IPv6 address that the certificate has to contain, without
+    # the port, and without the brackets that an address has in a URL.
     public host: Text
     public unixSeconds: Long
 }
@@ -40,6 +43,7 @@ public struct ServerFlight {
     requested: Bool
     identity: Option<auth.ServerIdentity>
     protocol: Option<[UInt8; ~]>
+    parameters: [UInt8; ~]
     alert: Int
     failure: Int
 }
@@ -71,9 +75,27 @@ public struct Established {
     public session: Session
 }
 
+# Verified handshake bytes for QUIC CRYPTO streams (RFC 9001).
+public struct QuicEstablished {
+    public message: [UInt8; ~]
+    public application: keys.TrafficSecrets
+    public protocol: [UInt8; ~]
+    public parameters: [UInt8; ~]
+}
+
+struct FinalFlight {
+    message: [UInt8; ~]
+    application: keys.TrafficSecrets
+    protocol: Option<[UInt8; ~]>
+    parameters: [UInt8; ~]
+    messages: framing.Inbox
+}
+
 maxHandshakeMessage: -> Int => 131_072
 
-maxCertificates: -> Int => 8
+# A path has at most eight intermediates, and servers may send more certificates
+# than their path needs.
+maxCertificates: -> Int => 16
 
 freshRandom: -> Result<[UInt8; 32], Int> uses Random {
     random.secure() -> bytes(32) -> when {
@@ -97,6 +119,36 @@ freshKey group: share.Group -> Result<share.Local, Int> uses Random {
     }
 }
 
+# RFC 9001 8.1: QUIC needs an application protocol; without one the alert is
+# no_application_protocol.
+requireProtocol protocol: move Option<[UInt8; ~]> -> Result<[UInt8; ~], Int> {
+    protocol -> when {
+        Some(name) { Result<[UInt8; ~], Int>.Ok(name) }
+        None { Result<[UInt8; ~], Int>.Err(120) }
+    }
+}
+
+# What a client tells the server about `host`, the name in a `Verifier`: the name
+# itself, or nothing for an IPv4 or IPv6 address, which only the certificate has to
+# contain (RFC 6066 section 3). Everything else comes back as it is, and `start`
+# refuses what cannot be a name.
+public serverNameFor host: Text -> Text {
+    # Certificates and `hello` leave out the dot that may end a full name.
+    host -> len => length
+    length >= 2 and (host -> byte(length - 1)) == '.'
+        -> if { host -> slice(0, length - 1) } else { host } => name
+    net.parseIpv4(name) -> when {
+        Ok(_) { "" -> return }
+        Err(_) {}
+    }
+    net.parseIpv6(name) -> when {
+        Ok(_) { "" }
+        Err(_) { host }
+    }
+}
+
+# Begins a handshake. `serverName` goes to the server as it is; `serverNameFor`
+# makes it from the host of a `Verifier`.
 public start serverName: Text, protocols: hello.Protocols, group: share.Group -> Result<Offer, Int> uses Random {
     freshRandom()? => random
     freshKey(group)? => local
@@ -149,30 +201,72 @@ offeredSchemes offer: hello.ClientHello -> [UInt16; ~] {
     schemes!
 }
 
+# Validates the body of a NewSessionTicket message in a QUIC connection. The error is
+# an alert. False for an early_data extension with another value than the one that
+# QUIC allows, which is no error of TLS (RFC 9001 4.6.1).
+public checkQuicTicket body: [UInt8] -> Result<Bool, Int> {
+    extensionsOfTicket(body)? => extensions
+    0 => index!
+    index! < (extensions -> len) -> while {
+        extensions[index!].kind == 42 -> if {
+            0 => at!
+            at! < 4 -> while {
+                extensions[index!].data[at!] == 255
+                    -> unless { Result<Bool, Int>.Ok(false) -> return }
+                at! + 1 => at!
+            }
+        }
+        index! + 1 => index!
+    }
+    Result<Bool, Int>.Ok(true)
+}
+
 # Validates a NewSessionTicket body. The client does not resume sessions,
 # so a valid ticket is discarded.
 checkTicket body: [UInt8] -> Result<Unit, Int> {
+    extensionsOfTicket(body)? => extensions
+    Result<Unit, Int>.Ok
+}
+
+extensionsOfTicket body: [UInt8] -> Result<[hello.Extension; ~], Int> {
     body -> len => size
-    size >= 9 -> unless { Result<Unit, Int>.Err(50) -> return }
+    size >= 9 -> unless { Result<[hello.Extension; ~], Int>.Err(50) -> return }
     Int(body[1]) * 65_536 + Int(body[2]) * 256 + Int(body[3]) => lifetime
     body[0] == 0 and lifetime <= 604_800
-        -> unless { Result<Unit, Int>.Err(47) -> return }
+        -> unless { Result<[hello.Extension; ~], Int>.Err(47) -> return }
     9 + Int(body[8]) => ticketAt
-    size >= ticketAt + 2 -> unless { Result<Unit, Int>.Err(50) -> return }
+    size >= ticketAt + 2 -> unless { Result<[hello.Extension; ~], Int>.Err(50) -> return }
     Int(body[ticketAt]) * 256 + Int(body[ticketAt + 1]) => ticketLength
-    ticketLength >= 1 -> unless { Result<Unit, Int>.Err(50) -> return }
+    ticketLength >= 1 -> unless { Result<[hello.Extension; ~], Int>.Err(50) -> return }
     ticketAt + 2 + ticketLength => extensionsAt
-    size >= extensionsAt -> unless { Result<Unit, Int>.Err(50) -> return }
+    size >= extensionsAt -> unless { Result<[hello.Extension; ~], Int>.Err(50) -> return }
     hello.decodeExtensions(body, extensionsAt, size)? => extensions
     0 => index!
     index! < (extensions -> len) -> while {
         extensions[index!].kind == 42 and (extensions[index!].data -> len) != 4
-            -> if { Result<Unit, Int>.Err(50) -> return }
+            -> if { Result<[hello.Extension; ~], Int>.Err(50) -> return }
         index! + 1 => index!
     }
-    Result<Unit, Int>.Ok
+    Result<[hello.Extension; ~], Int>.Ok(extensions)
 }
+
 impl Offer {
+    # The QUIC packet protector supports TLS_AES_128_GCM_SHA256.
+    public forQuic: move self, parameters: move [UInt8; ~] -> Result<Offer, Int> {
+        self.hello -> offersQuic -> if { Result<Offer, Int>.Err(47) -> return }
+        (parameters -> len) <= 65_535 -> unless { Result<Offer, Int>.Err(47) -> return }
+        self.hello.extensions => extensions!
+        extensions! -> push(hello.Extension { kind: 57, data: parameters })
+        [UInt16(4_865); ~] => suites
+        hello.ClientHello {
+            random: self.hello.random
+            sessionId: self.hello.sessionId
+            suites: suites
+            extensions: extensions!
+        } => initial
+        Result<Offer, Int>.Ok(Offer { hello: initial, local: self.local })
+    }
+
     public message: self -> Result<[UInt8; ~], Int> {
         self.hello -> encode? => body
         UInt8(1) -> framing.encodeHandshake(body)
@@ -238,6 +332,7 @@ impl Offer {
             requested: false
             identity: Option<auth.ServerIdentity>.None
             protocol: Option<[UInt8; ~]>.None
+            parameters: [UInt8; ~]
             alert: -1
             failure: 0
         })
@@ -274,6 +369,7 @@ impl ServerFlight {
     public receiveFor: mut self, header: [UInt8], payload: [UInt8], trust: x509.TrustStore, host: Text, unixSeconds: Long -> Result<Bool, Int> {
         self.alert < 0 -> unless { Result<Bool, Int>.Err(self.alert) -> return }
         self.failure == 0 -> unless { Result<Bool, Int>.Err(self.failure) -> return }
+        self.offer -> offersQuic -> if { Result<Bool, Int>.Err(80) -> return }
         self -> step(header, payload, trust, host, unixSeconds) -> when {
             Ok(verified) { Result<Bool, Int>.Ok(verified) }
             Err(alert) {
@@ -287,9 +383,9 @@ impl ServerFlight {
         self.stage < 4 -> unless { Result<Bool, Int>.Err(10) -> return }
         (header -> len) == 5 -> unless { Result<Bool, Int>.Err(50) -> return }
         header[0] == 20 -> if {
-            # RFC 8446 section 5 drops a compatibility change_cipher_spec.
-            header[1] == 3 and header[2] == 3 and header[3] == 0 and header[4] == 1
-                and (payload -> len) == 1 and payload[0] == 1
+            # RFC 8446 section 5 drops a compatibility change_cipher_spec and
+            # ignores the version of every record.
+            header[3] == 0 and header[4] == 1 and (payload -> len) == 1 and payload[0] == 1
                 -> unless { Result<Bool, Int>.Err(10) -> return }
             Result<Bool, Int>.Ok(false) -> return
         }
@@ -297,37 +393,88 @@ impl ServerFlight {
         self.reader -> open(header, payload)? => inner
         inner.contentType == 21 -> if {
             (inner.content -> len) == 2 -> unless { Result<Bool, Int>.Err(50) -> return }
-            Int(inner.content[1]) => self.alert
-            Result<Bool, Int>.Err(self.alert) -> return
+            Int(inner.content[1]) => description
+            description => self.alert
+            Result<Bool, Int>.Err(description) -> return
         }
         inner.contentType == 22 -> unless { Result<Bool, Int>.Err(10) -> return }
-        self.messages -> push(inner.content)?
+        self -> messagesFrom(inner.content, trust, host, unixSeconds)
+    }
+
+    public quicHandshake: self -> Result<keys.TrafficSecrets, Int> {
+        self.offer -> offersQuic -> unless { Result<keys.TrafficSecrets, Int>.Err(80) -> return }
+        [UInt8; ~] => sending!
+        [UInt8; ~] => receiving!
+        sending! -> append(self.secrets.traffic.client)
+        receiving! -> append(self.secrets.traffic.server)
+        Result<keys.TrafficSecrets, Int>.Ok(keys.TrafficSecrets { client: sending!, server: receiving! })
+    }
+
+    public receiveQuic: mut self, bytes: [UInt8], verifier: Verifier -> Result<Bool, Int> {
+        self.offer -> offersQuic -> unless { Result<Bool, Int>.Err(80) -> return }
+        self.failure == 0 -> unless { Result<Bool, Int>.Err(self.failure) -> return }
+        self -> messagesFrom(bytes, verifier.trust, verifier.host, verifier.unixSeconds) -> when {
+            Ok(verified) { Result<Bool, Int>.Ok(verified) }
+            Err(alert) {
+                alert => self.failure
+                Result<Bool, Int>.Err(alert)
+            }
+        }
+    }
+
+    messagesFrom: mut self, bytes: [UInt8], trust: x509.TrustStore, host: Text, unixSeconds: Long -> Result<Bool, Int> {
+        self.messages -> push(bytes)?
         true => reading!
         reading! -> while {
+            # The order counts before anything else about a message.
+            self.messages -> nextKind -> when {
+                Some(kind) {
+                    self -> expects(kind) -> unless { Result<Bool, Int>.Err(10) -> return }
+                }
+                None {}
+            }
             self.messages -> take? -> when {
                 Pending { false => reading! }
                 Ready(frame) { self -> accept(frame, trust, host, unixSeconds)? }
             }
         }
-        # Handshake messages must not span the change to application keys.
-        self.stage == 4 and (self.messages -> buffered) > 0
-            -> if { Result<Bool, Int>.Err(10) -> return }
         Result<Bool, Int>.Ok(self.stage == 4)
     }
 
+    # Whether a message of this kind may come now. Handshake messages must not
+    # span the change to application keys, so nothing may follow Finished.
+    expects: self, kind: UInt8 -> Bool {
+        self.stage -> when {
+            == 0 { kind == 8 }
+            == 1 { kind == 11 or (kind == 13 and not self.requested) }
+            == 2 { kind == 15 }
+            == 3 { kind == 20 }
+            else { false }
+        }
+    }
+
     accept: mut self, frame: framing.Frame, trust: x509.TrustStore, host: Text, unixSeconds: Long -> Result<Unit, Int> {
-        frame.kind => kind
         self.stage => stage
         stage -> when {
             == 0 {
-                kind == 8 -> unless { Result<Unit, Int>.Err(10) -> return }
                 frame.body -> hello.decodeEncryptedExtensions? => extensions
-                extensions -> validateTcp(self.offer)? => protocol
-                protocol => self.protocol
+                self.offer -> offersQuic -> if {
+                    extensions -> validateQuic(self.offer)? => name
+                    Option<[UInt8; ~]>.Some(name) => self.protocol
+                    0 => index!
+                    index! < (extensions.extensions -> len) -> while {
+                        extensions.extensions[index!].kind == 57
+                            -> if { self.parameters -> append(extensions.extensions[index!].data) }
+                        index! + 1 => index!
+                    }
+                } else {
+                    extensions -> validateTcp(self.offer)? => protocol
+                    protocol => self.protocol
+                }
                 1 => self.stage
             }
             == 1 {
-                kind == 13 and not self.requested -> if {
+                frame.kind == 13 -> if {
                     frame.body -> auth.decodeCertificateRequest? => request
                     (request.requestContext -> len) == 0
                         -> unless { Result<Unit, Int>.Err(47) -> return }
@@ -335,7 +482,6 @@ impl ServerFlight {
                         -> unless { Result<Unit, Int>.Err(109) -> return }
                     true => self.requested
                 } else {
-                    kind == 11 -> unless { Result<Unit, Int>.Err(10) -> return }
                     frame.body -> auth.decodeCertificate(maxCertificates())? => message
                     (message.entries -> len) >= 1 -> unless { Result<Unit, Int>.Err(50) -> return }
                     # The offer requested no certificate extensions.
@@ -351,7 +497,6 @@ impl ServerFlight {
                 }
             }
             == 2 {
-                kind == 15 -> unless { Result<Unit, Int>.Err(10) -> return }
                 frame.body -> auth.decodeCertificateVerify? => message
                 self.transcript -> keys.transcriptHash(self.suite) => hash
                 offeredSchemes(self.offer) => schemes
@@ -362,7 +507,6 @@ impl ServerFlight {
                 3 => self.stage
             }
             == 3 {
-                kind == 20 -> unless { Result<Unit, Int>.Err(10) -> return }
                 self.transcript -> keys.transcriptHash(self.suite) => hash
                 self.secrets.traffic.server -> keys.verifyFinished(self.suite, hash, frame.body) -> when {
                     Ok {}
@@ -387,11 +531,9 @@ impl ServerFlight {
         writer! -> seal(21, alert)
     }
 
-    # Consumes a verified flight. Returns the client's final handshake record,
-    # the negotiated ALPN protocol and the application traffic session.
-    public complete: move self -> Result<Established, Int> {
+    finalMessages: move self -> Result<FinalFlight, Int> {
         self.stage == 4 and self.failure == 0 and self.alert < 0
-            -> unless { Result<Established, Int>.Err(80) -> return }
+            -> unless { Result<FinalFlight, Int>.Err(80) -> return }
         self.transcript => transcript!
         transcript! -> keys.transcriptHash(self.suite) => serverFinishedHash
         [UInt8; ~] => flight!
@@ -405,25 +547,54 @@ impl ServerFlight {
         transcript! -> keys.transcriptHash(self.suite) => hash
         self.secrets.traffic.client -> keys.finished(self.suite, hash) -> when {
             Ok(data) { data }
-            Err(error) { Result<Established, Int>.Err(80) -> return }
+            Err(error) { Result<FinalFlight, Int>.Err(80) -> return }
         } => verifyData
         UInt8(20) -> framing.encodeHandshake(verifyData)? => finished
         flight! -> append(finished)
-        record.protection(self.suite, self.secrets.traffic.client)? => sender!
-        sender! -> seal(22, flight!)? => records
         self.secrets -> application(serverFinishedHash) -> when {
             Ok(traffic) { traffic }
-            Err(error) { Result<Established, Int>.Err(80) -> return }
-        } => traffic
-        record.protection(self.suite, traffic.server)? => reader
-        record.protection(self.suite, traffic.client)? => writer
+            Err(_) { Result<FinalFlight, Int>.Err(80) -> return }
+        } => application
+        Result<FinalFlight, Int>.Ok(FinalFlight {
+            message: flight!
+            application: application
+            protocol: self.protocol
+            parameters: self.parameters
+            messages: self.messages
+        })
+    }
+
+    public completeQuic: move self -> Result<QuicEstablished, Int> {
+        self.offer -> offersQuic -> unless { Result<QuicEstablished, Int>.Err(80) -> return }
+        self -> finalMessages? => outgoing
+        outgoing.protocol => selected
+        requireProtocol(selected)? => protocol
+        Result<QuicEstablished, Int>.Ok(QuicEstablished {
+            message: outgoing.message
+            application: outgoing.application
+            protocol: protocol
+            parameters: outgoing.parameters
+        })
+    }
+
+    # Consumes a verified flight. Returns the client's final handshake record,
+    # the negotiated ALPN protocol and the application traffic session.
+    public complete: move self -> Result<Established, Int> {
+        self.offer -> offersQuic -> if { Result<Established, Int>.Err(80) -> return }
+        self.suite => suite
+        record.protection(suite, self.secrets.traffic.client)? => sender!
+        self -> finalMessages? => outgoing
+        sender! -> seal(22, outgoing.message)? => records
+        outgoing.application => traffic
+        record.protection(suite, traffic.server)? => reader
+        record.protection(suite, traffic.client)? => writer
         Result<Established, Int>.Ok(Established {
             records: records
-            protocol: self.protocol
+            protocol: outgoing.protocol
             session: Session {
                 reader: reader
                 writer: writer
-                messages: self.messages
+                messages: outgoing.messages
                 tickets: true
                 respond: false
                 awaiting: false
@@ -497,7 +668,8 @@ impl Session {
         UInt8(24) -> framing.encodeHandshake(body!)? => message
         self -> sealRecord(22, message)? => sealed
         self.writer -> rekey
-        false => self.respond
+        # A request does not answer the request of the peer.
+        request -> unless { false => self.respond }
         Result<[UInt8; ~], Int>.Ok(sealed)
     }
 
@@ -567,6 +739,12 @@ impl Session {
             self.messages -> push(inner.content)?
             true => reading!
             reading! -> while {
+                self.messages -> nextKind -> when {
+                    Some(kind) {
+                        self -> expects(kind) -> unless { Result<Received, Int>.Err(10) -> return }
+                    }
+                    None {}
+                }
                 self.messages -> take? -> when {
                     Pending { false => reading! }
                     Ready(frame) { self -> accept(frame)? }
@@ -592,9 +770,10 @@ impl Session {
 
     # NewSessionTicket and KeyUpdate are the only post-handshake messages; the
     # offer did not enable post-handshake client authentication.
+    expects: self, kind: UInt8 -> Bool => kind == 24 or (kind == 4 and self.tickets)
+
     accept: mut self, frame: framing.Frame -> Result<Unit, Int> {
-        frame.kind == 4 and self.tickets -> if { checkTicket(frame.body) -> return }
-        frame.kind == 24 -> unless { Result<Unit, Int>.Err(10) -> return }
+        frame.kind == 4 -> if { checkTicket(frame.body) -> return }
         (frame.body -> len) == 1 -> unless { Result<Unit, Int>.Err(50) -> return }
         frame.body[0] <= 1 -> unless { Result<Unit, Int>.Err(47) -> return }
         # A key change must end the record that carries it.

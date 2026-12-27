@@ -33,10 +33,14 @@ public struct ServerIdentity {
     leaf: x509.Certificate
 }
 
+# The alert for a certificate that is needed (RFC 8446 sections 4.4.2.4 and 6.2).
+# `certificate_expired` also stands for one that is not valid yet, and
+# `bad_certificate` for a signature that relies on MD5 or SHA-1.
 certificateAlert error: x509.Error -> Int {
     error -> when {
         UnsupportedAlgorithm { 43 }
         UnsupportedExtension { 43 }
+        NotYetValid { 45 }
         Expired { 45 }
         UnknownIssuer { 48 }
         else { 42 }
@@ -169,20 +173,35 @@ impl [UInt8] {
 }
 
 impl CertificateMessage {
+    # Authenticates `host` with the certificates of the server. The first entry is
+    # the server's own certificate and must decode. The others may be in any order
+    # and may include certificates that no path needs (RFC 8446 section 4.4.2), so
+    # an entry that does not decode is passed over; without an issuer the alert is
+    # then `bad_certificate`, because the missing one may have been that entry. The
+    # search for a path tries every alternative, with at most 8 intermediates, 32
+    # signature checks and 262_144 comparisons of a name with a name constraint,
+    # which bounds what a hostile list can cost.
     public verifyServerIdentity: self, trust: x509.TrustStore, host: Text, unixSeconds: Long -> Result<ServerIdentity, Int> {
         (self.requestContext -> len) == 0 -> unless { Result<ServerIdentity, Int>.Err(47) -> return }
-        (self.entries -> len) >= 1 -> unless { Result<ServerIdentity, Int>.Err(42) -> return }
+        (self.entries -> len) >= 1 -> unless { Result<ServerIdentity, Int>.Err(50) -> return }
         self.entries[0].der -> decodeDer? => leaf
         [x509.Certificate; ~] => intermediates!
+        false => corrupt!
         1 => index!
         index! < (self.entries -> len) -> while {
-            self.entries[index!].der -> decodeDer? => certificate
-            intermediates! -> push(certificate)
+            self.entries[index!].der -> x509.decode -> when {
+                Ok(certificate) { intermediates! -> push(certificate) }
+                Err(error) { true => corrupt! }
+            }
             index! + 1 => index!
         }
         trust -> verify(leaf, intermediates!, host, unixSeconds) -> when {
             Ok { Result<ServerIdentity, Int>.Ok(ServerIdentity { leaf: leaf }) }
-            Err(error) { Result<ServerIdentity, Int>.Err(certificateAlert(error)) }
+            Err(error) {
+                certificateAlert(error) => alert
+                alert == 48 and corrupt! -> if { 42 } else { alert } => reported
+                Result<ServerIdentity, Int>.Err(reported)
+            }
         }
     }
 

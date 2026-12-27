@@ -24,12 +24,14 @@ public enum IdentityError {
     ChainTooLong
     InvalidCertificate
     KeyMismatch
+    # The leaf is no X.509 v3 certificate, or its key usage or extended key
+    # usage excludes TLS server authentication.
+    NotForServers
 }
 
-# A certificate chain with its private key. `certificates` is the encoded
-# Certificate message, which is the same for every client.
+# A certificate chain with its private key.
 public struct Identity {
-    certificates: [UInt8; ~]
+    chain: [auth.CertificateEntry; ~]
     key: SigningKey
 }
 
@@ -48,12 +50,42 @@ public struct Selection {
     public retry: Bool
 }
 
+# One server flight as handshake messages. A transport that protects its packets
+# itself, such as QUIC (RFC 9001), sends them under keys of its own from these
+# secrets.
+public struct Answer {
+    public suite: record.Suite
+    public protocol: Option<[UInt8; ~]>
+    # The ServerHello.
+    public hello: [UInt8; ~]
+    # EncryptedExtensions, Certificate, CertificateVerify and Finished.
+    public flight: [UInt8; ~]
+    public handshake: keys.TrafficSecrets
+    public application: keys.TrafficSecrets
+    flightHash: [UInt8; ~]
+}
+
 # The state between a HelloRetryRequest and the second ClientHello.
-public struct Retry {
+public struct MessageRetry {
     first: hello.ClientHello
     suite: record.Suite
     group: share.Group
     transcript: [UInt8; ~]
+    # The HelloRetryRequest.
+    public message: [UInt8; ~]
+}
+
+public enum MessageReply {
+    Retry(MessageRetry)
+    Flight(Answer)
+}
+
+# A HelloRetryRequest in records.
+public struct Retry {
+    exchange: MessageRetry
+    # Bytes of refused early data that may precede the second ClientHello, or -1
+    # when the client offered none. See `afterEarlyData`.
+    public earlyData: Int
     # Plaintext records that carry the HelloRetryRequest.
     public records: [UInt8; ~]
 }
@@ -67,7 +99,7 @@ public struct Handshake {
     messages: framing.Inbox
     session: client.Session
     protocol: Option<[UInt8; ~]>
-    skippable: Int
+    earlyData: Int
     verified: Bool
     alert: Int
     failure: Int
@@ -87,9 +119,17 @@ public struct Accepted {
 
 maxChain: -> Int => 8
 
-# Bytes of refused early data that are discarded before a record that cannot
-# be opened ends the handshake.
+# Bytes of refused early data that are skipped. More of it ends the handshake.
 public maxEarlyData: -> Int => 16_384
+
+impl Int {
+    # What is left of a budget for early data after a skipped record with a payload
+    # of `length` bytes. The content type and the tag in it do not count (RFC 8446
+    # section 4.6.1). A negative result means that the record may not be skipped.
+    public afterEarlyData: self, length: Int -> Int => length > 17 -> if { self - (length - 17) } else { self }
+}
+
+earlyDataBudget offer: hello.ClientHello -> Int => offer -> offersEarlyData -> if { maxEarlyData() } else { -1 }
 
 append bytes: mut [UInt8; ~], input: [UInt8] -> Unit {
     0 => index!
@@ -114,33 +154,46 @@ copyBytes bytes: [UInt8] -> [UInt8; ~] => copyRange(bytes, 0, bytes -> len)
 
 extension kind: UInt16, bytes: [UInt8] -> hello.Extension => hello.Extension { kind: kind, data: copyBytes(bytes) }
 
-# Builds an identity from DER certificates, leaf first. The chain is not
-# validated against a root, because only the client's trust store decides that.
+# Builds an identity from DER certificates, leaf first. The leaf must hold the
+# public half of `key` and be usable for a TLS server. The other certificates
+# are not examined, because only the client's trust store decides about them.
+# The extensions of an entry, such as an OCSP response in status_request, are
+# sent to the clients that ask for them.
 public identity chain: move [auth.CertificateEntry; ~], key: move SigningKey -> Result<Identity, IdentityError> {
     chain -> len => count
     count >= 1 -> unless { Result<Identity, IdentityError>.Err(IdentityError.EmptyChain) -> return }
     count <= maxChain() -> unless { Result<Identity, IdentityError>.Err(IdentityError.ChainTooLong) -> return }
+    chain[0].der -> x509.decode -> when {
+        Ok(value) { value }
+        Err(_) { Result<Identity, IdentityError>.Err(IdentityError.InvalidCertificate) -> return }
+    } => leaf
     key -> publicKey => expected
-    0 => index!
-    index! < count -> while {
-        chain[index!].der -> x509.decode -> when {
-            Ok(value) { value }
-            Err(_) { Result<Identity, IdentityError>.Err(IdentityError.InvalidCertificate) -> return }
-        } => certificate
-        index! > 0 or certificate -> certifies(expected)
-            -> unless { Result<Identity, IdentityError>.Err(IdentityError.KeyMismatch) -> return }
-        index! + 1 => index!
-    }
+    leaf -> certifies(expected)
+        -> unless { Result<Identity, IdentityError>.Err(IdentityError.KeyMismatch) -> return }
+    leaf -> allowsServer
+        -> unless { Result<Identity, IdentityError>.Err(IdentityError.NotForServers) -> return }
+    # The whole chain with all extensions has to fit into one message.
     auth.CertificateMessage { requestContext: [UInt8; ~], entries: chain } => message
-    message -> encodeMessage -> when {
-        Ok(bytes) { Result<Identity, IdentityError>.Ok(Identity { certificates: bytes, key: key }) }
-        Err(_) { Result<Identity, IdentityError>.Err(IdentityError.InvalidCertificate) }
+    message -> encode -> when {
+        Ok(_) {}
+        Err(_) { Result<Identity, IdentityError>.Err(IdentityError.InvalidCertificate) -> return }
     }
+    Result<Identity, IdentityError>.Ok(Identity { chain: message.entries, key: key })
 }
 
-encodeMessage message: auth.CertificateMessage -> Result<[UInt8; ~], Int> {
-    message -> encode? => body
-    UInt8(11) -> framing.encodeHandshake(body)
+# The extensions of a certificate entry whose kinds are in `requested`.
+requestedOnly extensions: [hello.Extension], requested: [hello.Extension] -> [hello.Extension; ~] {
+    [hello.Extension; ~] => output!
+    0 => index!
+    index! < (extensions -> len) -> while {
+        0 => at!
+        at! < (requested -> len) and requested[at!].kind != extensions[index!].kind
+            -> while { at! + 1 => at! }
+        at! < (requested -> len)
+            -> if { output! -> push(extension(extensions[index!].kind, extensions[index!].data)) }
+        index! + 1 => index!
+    }
+    output!
 }
 
 impl SigningKey {
@@ -169,7 +222,10 @@ impl SigningKey {
             hasher! -> update(message)
             hasher! -> finish => digest
             key -> sign(digest) -> when {
-                Some(value) { Option<[UInt8; ~]>.Some(p256.encodeSignature(value)) }
+                Some(value) {
+                    value -> p256.encodeSignature => encoded
+                    Option<[UInt8; ~]>.Some(encoded)
+                }
                 None { Option<[UInt8; ~]>.None }
             }
         }
@@ -177,8 +233,32 @@ impl SigningKey {
 }
 
 impl Identity {
-    # The encoded Certificate handshake message.
-    public certificate: self -> [UInt8; ~] => copyBytes(self.certificates)
+    # The encoded Certificate handshake message for a client that sent the
+    # `requested` extensions in its hello.
+    certificateFor: self, requested: [hello.Extension] -> Result<[UInt8; ~], Int> {
+        [auth.CertificateEntry; ~] => entries!
+        0 => index!
+        index! < (self.chain -> len) -> while {
+            entries! -> push(auth.CertificateEntry {
+                der: copyBytes(self.chain[index!].der)
+                extensions: requestedOnly(self.chain[index!].extensions, requested)
+            })
+            index! + 1 => index!
+        }
+        auth.CertificateMessage { requestContext: [UInt8; ~], entries: entries! } => message
+        message -> encode? => body
+        UInt8(11) -> framing.encodeHandshake(body)
+    }
+
+    # The encoded Certificate handshake message for a client that asks for no
+    # certificate extensions.
+    public certificate: self -> [UInt8; ~] {
+        [hello.Extension; ~] => none
+        self -> certificateFor(none) -> when {
+            Ok(bytes) { bytes }
+            Err(_) { [UInt8; ~] }
+        }
+    }
 
     # The encoded CertificateVerify handshake message for a transcript hash.
     public certificateVerify: self, suite: record.Suite, transcriptHash: [UInt8] -> Result<[UInt8; ~], Int> {
@@ -293,7 +373,7 @@ serverHello offer: hello.ClientHello, random: [UInt8; 32], suite: record.Suite, 
     UInt8(2) -> framing.encodeHandshake(body)
 }
 
-encryptedExtensions protocol: Option<[UInt8; ~]> -> Result<[UInt8; ~], Int> {
+encryptedExtensions protocol: Option<[UInt8; ~]>, others: [hello.Extension] -> Result<[UInt8; ~], Int> {
     [hello.Extension; ~] => extensions!
     protocol -> when {
         Some(name) {
@@ -306,6 +386,11 @@ encryptedExtensions protocol: Option<[UInt8; ~]> -> Result<[UInt8; ~], Int> {
             extensions! -> push(hello.Extension { kind: 16, data: data! })
         }
         None {}
+    }
+    0 => index!
+    index! < (others -> len) -> while {
+        extensions! -> push(extension(others[index!].kind, others[index!].data))
+        index! + 1 => index!
     }
     hello.EncryptedExtensions { extensions: extensions! } => message
     message -> encode? => body
@@ -320,51 +405,91 @@ openingRecords message: [UInt8], compatible: Bool -> Result<[UInt8; ~], Int> {
     Result<[UInt8; ~], Int>.Ok(records!)
 }
 
-# Answers the first ClientHello body with a flight or one HelloRetryRequest.
-public begin identity: Identity, protocols: hello.Protocols, alpn: AlpnPolicy, body: [UInt8] -> Result<Reply, Int> uses Random {
-    body -> hello.decodeClientHello? => offer
+# Answers a first ClientHello, which `offer` was decoded from.
+reply identity: Identity, protocols: hello.Protocols, alpn: AlpnPolicy, extensions: [hello.Extension], body: [UInt8], offer: move hello.ClientHello -> Result<MessageReply, Int> uses Random {
     identity -> select(offer, protocols, alpn)? => selection
     UInt8(1) -> framing.encodeHandshake(body)? => message
     selection.retry -> unless {
-        respond(identity, offer, selection, message)? => flight
-        Result<Reply, Int>.Ok(Reply.Flight(flight)) -> return
+        respond(identity, offer, selection, extensions, message)? => flight
+        Result<MessageReply, Int>.Ok(MessageReply.Flight(flight)) -> return
     }
     selection.group -> code => code
     [UInt8(code / 256), UInt8(code % 256)] => requested
-    serverHello(offer, hello.retryRandom(), selection.suite, extension(51, requested))? => answer
-    openingRecords(answer, (offer.sessionId -> len) > 0)? => records
+    serverHello(offer, hello.retryRandom(), selection.suite, extension(51, requested))? => request
     message -> keys.retryMessageHash(selection.suite)? => transcript!
-    transcript! -> append(answer)
-    Result<Reply, Int>.Ok(Reply.Retry(Retry {
+    transcript! -> append(request)
+    Result<MessageReply, Int>.Ok(MessageReply.Retry(MessageRetry {
         first: offer
         suite: selection.suite
         group: selection.group
         transcript: transcript!
-        records: records
+        message: request
     }))
 }
 
-impl Retry {
+# Answers the first ClientHello body like `begin`, but with messages instead of
+# records. `extensions` are added to the EncryptedExtensions message.
+public beginMessages identity: Identity, protocols: hello.Protocols, alpn: AlpnPolicy, extensions: [hello.Extension], body: [UInt8] -> Result<MessageReply, Int> uses Random {
+    body -> hello.decodeClientHello? => offer
+    reply(identity, protocols, alpn, extensions, body, offer)
+}
+
+# Answers the first ClientHello body with a flight or one HelloRetryRequest.
+public begin identity: Identity, protocols: hello.Protocols, alpn: AlpnPolicy, body: [UInt8] -> Result<Reply, Int> uses Random {
+    body -> hello.decodeClientHello? => offer
+    # RFC 9001 8.2: transport parameters have no place in TLS over TCP.
+    offer -> offersQuic -> if { Result<Reply, Int>.Err(110) -> return }
+    (offer.sessionId -> len) > 0 => compatible
+    earlyDataBudget(offer) => earlyData
+    [hello.Extension; ~] => none
+    reply(identity, protocols, alpn, none, body, offer)? => answer
+    answer -> when {
+        Retry(exchange) {
+            openingRecords(exchange.message, compatible)? => records
+            Result<Reply, Int>.Ok(Reply.Retry(Retry { exchange: exchange, earlyData: earlyData, records: records }))
+        }
+        Flight(flight) {
+            protect(flight, compatible, earlyData)? => handshake
+            Result<Reply, Int>.Ok(Reply.Flight(handshake))
+        }
+    }
+}
+
+impl MessageRetry {
     # Answers the second ClientHello body, which may differ from the first only
-    # as RFC 8446 section 4.1.2 allows.
-    public resume: move self, identity: Identity, protocols: hello.Protocols, alpn: AlpnPolicy, body: [UInt8] -> Result<Handshake, Int> uses Random {
+    # as RFC 8446 section 4.1.2 allows. `extensions` are those of `beginMessages`.
+    public resume: move self, identity: Identity, protocols: hello.Protocols, alpn: AlpnPolicy, extensions: [hello.Extension], body: [UInt8] -> Result<Answer, Int> uses Random {
         body -> hello.decodeClientHello? => offer
+        offer -> offersTls13? => modern
+        modern -> unless { Result<Answer, Int>.Err(70) -> return }
         offer -> validateRetried(self.first, self.group -> code)?
         identity -> select(offer, protocols, alpn)? => selection
         (selection.suite -> code) == (self.suite -> code)
             and (selection.group -> code) == (self.group -> code)
             and not selection.retry
-            -> unless { Result<Handshake, Int>.Err(47) -> return }
+            -> unless { Result<Answer, Int>.Err(47) -> return }
         self.transcript => transcript!
         UInt8(1) -> framing.encodeHandshake(body)? => message
         transcript! -> append(message)
-        respond(identity, offer, selection, transcript!)
+        respond(identity, offer, selection, extensions, transcript!)
     }
 }
 
-# Produces the whole server flight. `transcript` ends with the ClientHello that
-# `offer` was decoded from.
-respond identity: Identity, offer: hello.ClientHello, selection: move Selection, transcript: move [UInt8; ~] -> Result<Handshake, Int> uses Random {
+impl Retry {
+    # Answers the second ClientHello body like `MessageRetry.resume`.
+    public resume: move self, identity: Identity, protocols: hello.Protocols, alpn: AlpnPolicy, body: [UInt8] -> Result<Handshake, Int> uses Random {
+        self.exchange => exchange
+        (exchange.first.sessionId -> len) > 0 => compatible
+        [hello.Extension; ~] => none
+        exchange -> resume(identity, protocols, alpn, none, body)? => answer
+        # The second ClientHello offers no early data.
+        protect(answer, compatible, -1)
+    }
+}
+
+# Produces the messages of the server flight. `transcript` ends with the
+# ClientHello that `offer` was decoded from.
+respond identity: Identity, offer: hello.ClientHello, selection: move Selection, extensions: [hello.Extension], transcript: move [UInt8; ~] -> Result<Answer, Int> uses Random {
     transcript => messages!
     selection.suite => suite
     offer -> keyShares? => shares
@@ -374,58 +499,83 @@ respond identity: Identity, offer: hello.ClientHello, selection: move Selection,
     agreement.share -> encodeServerShare? => shareExtension
     serverHello(offer, random, suite, shareExtension)? => answer
     messages! -> append(answer)
-    (offer.sessionId -> len) > 0 => compatible
-    openingRecords(answer, compatible)? => records!
     messages! -> keys.transcriptHash(suite) => helloHash
     agreement.secret -> keys.handshake(suite, helloHash) -> when {
         Ok(value) { value }
-        Err(_) { Result<Handshake, Int>.Err(80) -> return }
+        Err(_) { Result<Answer, Int>.Err(80) -> return }
     } => secrets
     messages! -> len => flightStart
-    encryptedExtensions(selection.protocol)? => encrypted
+    encryptedExtensions(selection.protocol, extensions)? => encrypted
     messages! -> append(encrypted)
-    messages! -> append(identity.certificates)
+    identity -> certificateFor(offer.extensions)? => certificate
+    messages! -> append(certificate)
     messages! -> keys.transcriptHash(suite) => certificateHash
     identity -> certificateVerify(suite, certificateHash)? => proof
     messages! -> append(proof)
     messages! -> keys.transcriptHash(suite) => proofHash
     secrets.traffic.server -> keys.finished(suite, proofHash) -> when {
         Ok(value) { value }
-        Err(_) { Result<Handshake, Int>.Err(80) -> return }
+        Err(_) { Result<Answer, Int>.Err(80) -> return }
     } => verifyData
     UInt8(20) -> framing.encodeHandshake(verifyData)? => finished
     messages! -> append(finished)
     messages! -> keys.transcriptHash(suite) => flightHash
-    record.protection(suite, secrets.traffic.server)? => sealer!
-    flightStart => offset!
-    messages! -> len => end
+    copyRange(messages!, flightStart, messages! -> len) => flight
+    keys.TrafficSecrets { client: copyBytes(secrets.traffic.client), server: copyBytes(secrets.traffic.server) } => handshake
+    secrets -> application(flightHash) -> when {
+        Ok(value) { value }
+        Err(_) { Result<Answer, Int>.Err(80) -> return }
+    } => application
+    Result<Answer, Int>.Ok(Answer {
+        suite: suite
+        protocol: selection.protocol
+        hello: answer
+        flight: flight
+        handshake: handshake
+        application: application
+        flightHash: flightHash
+    })
+}
+
+impl Answer {
+    # Checks the body of the client's Finished message.
+    public verifyFinished: self, body: [UInt8] -> Result<Unit, Int> {
+        self.handshake.client -> keys.verifyFinished(self.suite, self.flightHash, body) -> when {
+            Ok(_) { Result<Unit, Int>.Ok }
+            Err(_) { Result<Unit, Int>.Err(51) }
+        }
+    }
+}
+
+# Puts a flight into protected records and prepares the session after it.
+protect answer: move Answer, compatible: Bool, earlyData: Int -> Result<Handshake, Int> {
+    answer.suite => suite
+    openingRecords(answer.hello, compatible)? => records!
+    record.protection(suite, answer.handshake.server)? => sealer!
+    0 => offset!
+    answer.flight -> len => end
     offset! < end -> while {
         end - offset! < 16_384 -> if { end } else { offset! + 16_384 } => next
-        copyRange(messages!, offset!, next) => part
+        copyRange(answer.flight, offset!, next) => part
         sealer! -> seal(22, part)? => sealed
         records! -> append(sealed)
         next => offset!
     }
-    record.protection(suite, secrets.traffic.client)? => opener
-    copyBytes(secrets.traffic.client) => clientSecret
-    secrets -> application(flightHash) -> when {
-        Ok(value) { value }
-        Err(_) { Result<Handshake, Int>.Err(80) -> return }
-    } => traffic
-    record.protection(suite, traffic.client)? => reader
-    record.protection(suite, traffic.server)? => writer
+    record.protection(suite, answer.handshake.client)? => opener
+    copyBytes(answer.handshake.client) => clientSecret
+    record.protection(suite, answer.application.client)? => reader
+    record.protection(suite, answer.application.server)? => writer
     client.serverSession(reader, writer)? => session
     framing.handshakes(256)? => inbox
-    offer -> offersEarlyData -> if { maxEarlyData() } else { 0 } => skippable
     Result<Handshake, Int>.Ok(Handshake {
         suite: suite
         clientSecret: clientSecret
-        flightHash: flightHash
+        flightHash: answer.flightHash
         opener: opener
         messages: inbox
         session: session
-        protocol: selection.protocol
-        skippable: skippable
+        protocol: answer.protocol
+        earlyData: earlyData
         verified: false
         alert: -1
         failure: 0
@@ -456,15 +606,16 @@ impl Handshake {
 
     takeAlert: mut self, content: [UInt8] -> Result<Bool, Int> {
         (content -> len) == 2 -> unless { Result<Bool, Int>.Err(50) -> return }
-        Int(content[1]) => self.alert
-        Result<Bool, Int>.Err(self.alert)
+        Int(content[1]) => description
+        description => self.alert
+        Result<Bool, Int>.Err(description)
     }
 
     step: mut self, header: [UInt8], payload: [UInt8] -> Result<Bool, Int> {
         (header -> len) == 5 -> unless { Result<Bool, Int>.Err(50) -> return }
         (self.messages -> buffered) > 0 => partial
         header[0] == 20 -> if {
-            (payload -> len) == 1 and payload[0] == 1 and not partial
+            (payload -> len) == 1 and payload[0] == 1
                 -> unless { Result<Bool, Int>.Err(10) -> return }
             Result<Bool, Int>.Ok(false) -> return
         }
@@ -474,22 +625,27 @@ impl Handshake {
         opened -> when {
             Ok(value) { value }
             Err(alert) {
-                alert == 20 and self.skippable > 0 and not partial
+                # Refused early data is protected by a key that nobody here has.
+                alert == 20 and self.earlyData >= 0 and not partial
                     -> unless { Result<Bool, Int>.Err(alert) -> return }
-                self.skippable - (payload -> len) => self.skippable
-                self.skippable >= 0 -> unless { Result<Bool, Int>.Err(10) -> return }
+                self.earlyData -> afterEarlyData(payload -> len) => left
+                left => self.earlyData
+                left >= 0 -> unless { Result<Bool, Int>.Err(10) -> return }
                 Result<Bool, Int>.Ok(false) -> return
             }
         } => inner
-        0 => self.skippable
+        -1 => self.earlyData
         inner.contentType == 21 -> if { self -> takeAlert(inner.content) -> return }
         inner.contentType == 22 -> unless { Result<Bool, Int>.Err(10) -> return }
+        # A message starts with its kind, and only Finished may come.
+        partial or inner.content[0] == 20
+            -> unless { Result<Bool, Int>.Err(10) -> return }
         self.messages -> push(inner.content)?
         self.messages -> take? -> when {
             Pending { Result<Bool, Int>.Ok(false) }
             Ready(frame) {
                 # A key change must end the record that carries it.
-                frame.kind == 20 and (self.messages -> buffered) == 0
+                (self.messages -> buffered) == 0
                     -> unless { Result<Bool, Int>.Err(10) -> return }
                 self.clientSecret -> keys.verifyFinished(self.suite, self.flightHash, frame.body) -> when {
                     Ok(_) {}

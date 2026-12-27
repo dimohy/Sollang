@@ -8,10 +8,12 @@ small TLS 1.3 client that can break the protocol. All certificates are created
 for the run and removed with its temporary directory.
 """
 import hashlib, hmac, os, pathlib, shutil, socket, ssl, struct, subprocess, sys, tempfile, time
+from cryptography import x509
 from cryptography.hazmat.primitives import serialization
-from cryptography.hazmat.primitives.asymmetric import ed25519, x25519
+from cryptography.hazmat.primitives.asymmetric import ec, ed25519, x25519
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-from peer import CURRENT, RAW, ROOT, Identity, exactly, free_port, p256, pattern, run
+from cryptography.x509.oid import ExtendedKeyUsageOID
+from peer import CURRENT, RAW, ROOT, Identity, exactly, free_port, p256, pattern, run, version_one
 
 EXE = os.path.abspath(sys.argv[1])
 OPENSSL = (sys.argv[2] if len(sys.argv) > 2 else "") or shutil.which("openssl")
@@ -19,19 +21,23 @@ CLIENT = os.path.abspath(sys.argv[3]) if len(sys.argv) > 3 else None
 ALPN = b"\x08http/1.1"
 IDS = {"p256": Identity("p256", p256, 0), "chain": Identity("chain", p256, 0, True),
        "ed25519": Identity("ed25519", ed25519.Ed25519PrivateKey.generate, 1),
+       "p384": Identity("p384", p256, 0, lambda: ec.generate_private_key(ec.SECP384R1())),
        "long": Identity("long", p256, 0, True, 330)}
+STAPLE = IDS["p256"].staple()
+DAYS = 1_000_000_000
 
 
 class Server:
-    """One run of the probe. alpn: 0 requires, 1 allows absence, 2 names no protocol."""
+    """One run of the probe. alpn: 0 requires, 1 allows absence, 2 names no
+    protocol. `wait` is in milliseconds, or DAYS and a number of days."""
 
-    def __init__(self, name="p256", alpn=0, rekey=1048576, wait=15000, cancelled=0, mode=0, limit=0, chain=None, key=None, kind=None):
+    def __init__(self, name="p256", alpn=0, rekey=1048576, wait=15000, cancelled=0, mode=0, limit=0, chain=None, key=None, kind=None, staple=None):
         identity = IDS[name]
         self.port = free_port()
         folder = pathlib.Path(tempfile.mkdtemp(dir=ROOT))
         kind = identity.kind if kind is None else kind
         (folder / "case.bin").write_bytes(struct.pack("<8I", self.port, kind, alpn, rekey, wait, cancelled, mode, limit))
-        identity.write(folder, chain, key)
+        identity.write(folder, chain, key, staple)
         self.process = subprocess.Popen([EXE], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, cwd=folder)
         CURRENT.server = self
         self.first = self.process.stdout.readline().strip()
@@ -89,24 +95,69 @@ def refused_python(label, result, alpn, policy=0, version=None, name="p256"):
     return run
 
 
-def openssl_case(label, options, name="p256", expect=(), text=b"hello over tls\n", lines=None):
+def s_client(port, name, options, text):
     """On Windows, s_client polls its input once a second and takes everything
     after a command letter as part of the command, so the lines are spaced."""
-    def run():
-        server = Server(name)
-        command = [OPENSSL, "s_client", "-connect", f"127.0.0.1:{server.port}", "-CAfile", str(IDS[name].root), "-servername",
-                   "peer.test", "-verify_return_error", "-alpn", "http/1.1", "-tls1_3", *options]
-        process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-        for line in text.splitlines(True):
-            time.sleep(1.3)
+    command = [OPENSSL, "s_client", "-connect", f"127.0.0.1:{port}", "-CAfile", str(IDS[name].root), "-servername",
+               "peer.test", "-verify_return_error", "-alpn", "http/1.1", "-tls1_3", *options]
+    process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    for line in [*text.splitlines(True), b"Q\n"]:
+        time.sleep(1.3)
+        try:
             process.stdin.write(line)
             process.stdin.flush()
-        time.sleep(1.3)
-        shown, _ = process.communicate(b"Q\n", timeout=20)
+        except OSError:  # It ended early; its output tells why.
+            break
+    return process.communicate(timeout=20)[0]
+
+
+def openssl_case(label, options, name="p256", expect=(), text=b"hello over tls\n", lines=None, **server_options):
+    def run():
+        server = Server(name, **server_options)
+        shown = s_client(server.port, name, options, text)
         output = server.finish()
         ok = all(item.encode() in shown for item in expect) and output[:1] == ["accepted http=true absent=false"]
         ok = ok and (lines(output) if lines else output == ended(len(text)))
         return label, ok, f"{output} {shown[-600:]!r}"
+    return run
+
+
+def openssl_early_data(label, *options, size=16384):
+    """OpenSSL resumes with a ticket of another server that allows 16,384 bytes
+    of early data, which this server refuses."""
+    def run():
+        identity, folder, issuer = IDS["p256"], pathlib.Path(tempfile.mkdtemp(dir=ROOT)), free_port()
+        ticket, content = folder / "ticket.pem", folder / "early.bin"
+        content.write_bytes(b"e" * size)
+        other = subprocess.Popen([OPENSSL, "s_server", "-accept", f"127.0.0.1:{issuer}", "-cert", str(identity.folder / "leaf.pem"), "-key",
+                                  str(identity.folder / "key.pem"), "-www", "-max_early_data", "16384"],
+                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        time.sleep(1)
+        try:
+            shown = s_client(issuer, "p256", ["-sess_out", str(ticket)], b"GET / HTTP/1.0\r\n\r\n")
+        finally:
+            other.kill()
+        if not ticket.exists():
+            return label, False, f"no ticket {shown[-600:]!r}"
+        server = Server()
+        shown = s_client(server.port, "p256", ["-sess_in", str(ticket), "-early_data", str(content), *options], b"after\n")
+        output = server.finish()
+        return label, output == ended(6) and b"Early data was rejected" in shown, f"{output} {shown[-600:]!r}"
+    return run
+
+
+def openssl_encrypted(label, *options):
+    """OpenSSL accepts this server for the outer name of an Encrypted ClientHello
+    and then ends with ech_required, because the inner hello was not used. In the
+    hello after a retry, its extension has other content."""
+    def run():
+        folder = pathlib.Path(tempfile.mkdtemp(dir=ROOT))
+        subprocess.run([OPENSSL, "ech", "-public_name", "peer.test", "-out", "ech.pem"], cwd=folder, check=True, capture_output=True)
+        config = (folder / "ech.pem").read_text().split("-----BEGIN ECHCONFIG-----")[1].split("-----END")[0]
+        server = Server()
+        shown = s_client(server.port, "p256", ["-ech_config_list", "".join(config.split()), *options], b"")
+        output = server.finish()
+        return label, output == ["accept-error=peer 121", "done", ""] and b"ech required" in shown, f"{output} {shown[-600:]!r}"
     return run
 
 
@@ -178,34 +229,34 @@ class Scripted:
         self.transcript = b""
 
     def hello(self, versions=b"\x02\x03\x04", suites=b"\x13\x01", groups=b"\x00\x1d\x00\x17", schemes=b"\x04\x03\x08\x07",
-              shares=None, alpn=ALPN, extra=(), drop=(), last=(), session=None, compression=b"\1\0"):
+              shares=None, alpn=ALPN, extra=(), drop=(), last=(), session=None, compression=b"\1\0", legacy=b"\3\3", block=True):
         shares = extension(29, self.share) if shares is None else shares
         items = [(43, versions), (10, listed(groups)), (13, listed(schemes)), (51, listed(shares)), (16, listed(alpn) if alpn else b"")]
         items = [item for item in items if item[0] not in drop and item[1] != b""] + list(extra) + list(last)
         session = self.session if session is None else session
-        return message(1, b"\x03\x03" + self.random + bytes([len(session)]) + session + listed(suites) + compression
-                       + listed(b"".join(extension(*item) for item in items)))
+        return message(1, legacy + self.random + bytes([len(session)]) + session + listed(suites) + compression
+                       + (listed(b"".join(extension(*item) for item in items)) if block else b""))
 
     def record(self):
         header = exactly(self.raw, 5)
         return header, exactly(self.raw, int.from_bytes(header[3:], "big"))
 
-    def start(self, hello=None, split=0, before=b""):
+    def start(self, hello=None, split=0, before=b"", between=b""):
         hello = hello or self.hello()
         self.transcript += hello
         parts = [hello[at:at + split] for at in range(0, len(hello), split)] if split else [hello]
-        self.raw.sendall(before + b"".join(plain(22, part) for part in parts))
+        self.raw.sendall(before + between.join(plain(22, part) for part in parts))
         header, body = self.record()
         assert header[0] == 22 and body[0] == 2, (header, body[:4])
         return body
 
-    def retried(self, second, before=b"", first=None):
+    def retried(self, second, before=b"", first=None, split=0, between=b""):
         """Expects a retry for X25519 and sends `second`."""
         retry = self.start(first or self.hello(shares=b""))
         assert retry[6:14] == bytes.fromhex("cf21ad74e59a6111") and extension(51, b"\0\x1d") in retry, retry
         self.transcript = message(254, hashlib.sha256(self.transcript).digest()) + retry
         assert self.record() == (b"\x14\3\3\0\1", b"\1")
-        return self.start(second, before=before)
+        return self.start(second, split, before, between)
 
     def keys(self, answer):
         self.transcript += answer
@@ -229,6 +280,7 @@ class Scripted:
             if messages[-1:] == [20]:
                 break
         assert messages == [8, 11, 15, 20] and at == len(flight), messages
+        self.flight = flight
         self.transcript += flight
         master = extract(expand(secret, b"derived", digest(b""), 32), bytes(32))
         self.reader = Keys(expand(master, b"s ap traffic", digest(self.transcript), 32))
@@ -242,12 +294,12 @@ class Scripted:
         self.send(22, self.finished())
         self.writer = self.next
 
-    def seal(self, kind, content):
-        header = bytes([23, 3, 3]) + struct.pack(">H", len(content) + 17)
+    def seal(self, kind, content, version=b"\3\3"):
+        header = b"\x17" + version + struct.pack(">H", len(content) + 17)
         return header + self.writer.aead.encrypt(self.writer.nonce(), content + bytes([kind]), header)
 
-    def send(self, kind, content):
-        self.raw.sendall(self.seal(kind, content))
+    def send(self, kind, content, version=b"\3\3"):
+        self.raw.sendall(self.seal(kind, content, version))
 
     def receive(self):
         header, body = self.record()
@@ -266,7 +318,9 @@ class Scripted:
 
 
 def scripted(label, action, result, alert=None, **options):
-    """`action` returns the last records seen by the client."""
+    """`action` returns the last records seen by the client. What it asserts
+    has to hold, while the server may end the connection at any point. The
+    client must see `alert`, where 0 is close_notify."""
     def run():
         server = Server(**options)
         began = time.monotonic()
@@ -280,7 +334,8 @@ def scripted(label, action, result, alert=None, **options):
             seen += peer.rest()
         peer.raw.close()
         output = server.finish()
-        ok = output == [*result, "done", ""] and (alert is None or (21, bytes([2, alert])) in seen) and time.monotonic() - began < 12
+        ok = output == [*result, "done", ""] and (alert is None or (21, bytes([2 if alert else 1, alert])) in seen) and time.monotonic() - began < 12
+        ok = ok and not isinstance(error, AssertionError)
         return label, ok, f"{output} {seen[-3:]} {error!r}"
     return run
 
@@ -310,13 +365,18 @@ def established(label, act, result, alert=None, **options):
     return scripted(label, action, ["accepted http=true absent=false", *result], alert, **options)
 
 
-def echo_after(prepare):
-    """Completes a handshake that `prepare` shaped, then echoes and closes."""
+def echo_after(prepare, part=99, version=b"\3\3", before=lambda peer: None, between=b""):
+    """Completes a handshake that `prepare` shaped, then echoes and closes.
+    `part` splits the Finished message, `between` follows each part but the last
+    and `before` precedes the data."""
     def action(peer):
         prepare(peer)
-        peer.send(22, peer.finished())
+        finished = peer.finished()
+        for at in range(0, len(finished), part):
+            peer.raw.sendall((between if at else b"") + peer.seal(22, finished[at:at + part], version))
         peer.writer = peer.next
-        peer.send(23, b"ping")
+        before(peer)
+        peer.send(23, b"ping", version)
         assert peer.receive() == (23, b"ping")
         peer.send(21, b"\1\0")
     return action
@@ -325,8 +385,8 @@ def echo_after(prepare):
 OK = ["accepted http=true absent=false", "end received=4", "shutdown"]
 
 
-def retry_then(change=lambda peer: peer.hello(), before=b"", first=lambda peer: peer.hello(shares=b"")):
-    return lambda peer: peer.keys(peer.retried(change(peer), before, first(peer)))
+def retry_then(change=lambda peer: peer.hello(), before=b"", first=lambda peer: peer.hello(shares=b""), split=0, between=b""):
+    return lambda peer: peer.keys(peer.retried(change(peer), before, first(peer), split, between))
 
 
 def refused_retry(label, change, alert=47):
@@ -339,6 +399,106 @@ def refused_retry(label, change, alert=47):
             header, body = failure.args[0]
             return [(header[0], body)]
     return scripted(label, action, [f"accept-error=local {alert}"], alert)
+
+
+def waiting_for_second(label, alert, data, offer=lambda peer: {}):
+    """Sends `data` after a HelloRetryRequest and no complete second hello."""
+    def action(peer):
+        peer.start(peer.hello(shares=b"", **offer(peer)))
+        assert peer.record()[0][0] == 20
+        peer.raw.sendall(data)
+    return scripted(label, action, [f"accept-error=local {alert}"], alert)
+
+
+def short_alerts(size):
+    """An alert record that does not hold exactly one alert, in every state."""
+    data = b"\2\x28\0"[:size]
+    protected = 50 if size else 10
+    session = lambda alert: ["received=0", f"read-error=local {alert}", "shutdown-error=closed"]
+    return [
+        scripted(f"alert of {size} bytes first", lambda peer: peer.raw.sendall(plain(21, data)), ["accept-error=local 50"], 50),
+        after_flight(f"alert of {size} bytes after the hello", 50, lambda peer: peer.raw.sendall(plain(21, data))),
+        waiting_for_second(f"alert of {size} bytes after a retry", 50, plain(21, data)),
+        after_flight(f"protected alert of {size} bytes", protected, lambda peer: peer.send(21, data)),
+        established(f"alert of {size} bytes in the session", lambda peer: peer.raw.sendall(plain(21, data)), session(10), 10),
+        established(f"protected alert of {size} bytes in the session", lambda peer: peer.send(21, data), session(protected), protected),
+    ]
+
+
+def empty(count):
+    """Sends records that hold no application data."""
+    return lambda peer: [peer.send(23, b"") for _ in range(count)] and None
+
+
+def moved_keys(count):
+    """Changes the client's key again and again."""
+    return lambda peer: [(peer.send(22, message(24, b"\0")), peer.writer.update()) for _ in range(count)] and None
+
+
+def owed_answer(peer):
+    """The client asks for new keys. The server's own request, which is due
+    before it sends anything, does not replace its answer."""
+    peer.send(22, message(24, b"\1"))
+    peer.writer.update()
+    for _ in range(8):
+        peer.send(23, b"data")
+    assert peer.receive() == (22, message(24, b"\1"))
+    peer.reader.update()
+    peer.send(21, b"\1\0")
+    assert peer.receive() == (22, message(24, b"\0"))
+    peer.reader.update()
+    assert peer.receive() == (23, b"aaaa")
+
+
+def unread_answer(label, half_closed, end=(), wait=2500, **options):
+    """The server goes on reading while its answer fills the socket buffers, and
+    does not wait for more space, also when the client has already closed its
+    own direction. The first run finds out how many records the buffers take,
+    without the last one that the server could not send in time. Windows may
+    find room for close_notify a moment later; such a run proves nothing and is
+    repeated. Linux takes a different number each time, so there the answer only
+    fills half of that and leaves room for close_notify."""
+    def run():
+        full = os.name == "nt"
+        server = Server(limit=16 << 20, wait=2500, **options)
+        peer, count = Scripted(server.port), 0
+        peer.establish()
+        server.finish()
+        try:
+            while True:
+                kind, _ = peer.receive()
+                count += kind == 23
+                if kind == 22:
+                    peer.reader.update()
+        except (EOFError, OSError):
+            peer.raw.close()
+        complete = lambda end: ["accepted http=true absent=false", "answered", "end received=40000", *end, "done", ""]
+        for _ in range(12):
+            server = Server(limit=(count - 1 if full else count // 2) * 16384, wait=wait, **options)
+            peer = Scripted(server.port)
+            peer.establish()
+            for _ in range(40):
+                peer.send(23, bytes(1000))
+            peer.send(21, b"\1\0")
+            if half_closed:
+                peer.raw.shutdown(socket.SHUT_WR)
+            began = time.monotonic()
+            output = server.finish()
+            seconds = time.monotonic() - began
+            peer.raw.close()
+            if not full or end or output != complete(["shutdown"]):
+                break
+        expected = complete(end or ["shutdown-error=timed-out" if full else "shutdown"])
+        return label, count > 1 and output == expected and seconds < 12, f"{count} {output} {seconds:.1f}s"
+    return run
+
+
+def stapled(offered):
+    """The leaf carries its OCSP response only for a client that asked."""
+    def prepare(peer):
+        peer.keys(peer.start(peer.hello(extra=[(5, b"\1\0\0\0\0")] if offered else [])))
+        assert (extension(5, STAPLE) in peer.flight) == offered and (STAPLE in peer.flight) == offered
+    return prepare
 
 
 def silent(peer):
@@ -399,6 +559,8 @@ def asked_to_rekey(peer):
 def fixed_identity(label, result, **options):
     def run():
         server = Server(**options)
+        if server.first == "listening":
+            server.process.kill()
         server.process.wait(10)
         return label, server.first == f"setup-error={result}", server.first
     return run
@@ -421,10 +583,39 @@ GREASE = [(0x2A2A, b""), (0xFAFA, b"\0")]
 P256_SHARE = lambda: extension(23, p256().public_key().public_bytes(serialization.Encoding.X962, serialization.PublicFormat.UncompressedPoint))
 PSK = (41, listed(listed(b"ticket") + bytes(4)) + listed(b"\x20" + bytes(32)))
 EARLY = plain(23, os.urandom(5000)) + plain(23, os.urandom(5000))
+OFFER = {"extra": [(45, b"\1\1"), (42, b"")], "last": [PSK]}
+
+
+def early(label, *sizes, refused=False):
+    """Early data of these sizes, which the server skips, or refuses when it is
+    too much. Each case runs directly and after a retry."""
+    records = b"".join(plain(23, os.urandom(size + 17)) for size in sizes)
+    if refused:
+        flood = lambda peer: (peer.keys(peer.start(peer.hello(**OFFER))), peer.raw.sendall(records)) and None
+        return [scripted(label, flood, ["accept-error=local 10"]),
+                waiting_for_second(label + " after a retry", 10, records, lambda peer: OFFER)]
+    second = lambda peer: peer.hello(extra=[(45, b"\1\1")], last=[PSK])
+    return [scripted(label, echo_after(lambda peer: (peer.keys(peer.start(peer.hello(**OFFER))), peer.raw.sendall(records))), OK),
+            scripted(label + " after a retry", echo_after(retry_then(second, records, lambda peer: peer.hello(shares=b"", **OFFER))), OK)]
+
+
+def accepts(label, hello, **options):
+    return scripted(label, echo_after(lambda peer: peer.keys(peer.start(hello(peer)))), OK, **options)
+
+
+OLD = {"drop": (43,)}
+CCS = plain(20, b"\1")
+SESSION_REFUSED = ["received=0", "read-error=local 10", "shutdown-error=closed"]
+hidden = lambda peer, content, **options: peer.hello(extra=[(0xFE0D, content)], **options)
+CLIENT_ONLY = x509.ExtendedKeyUsage([ExtendedKeyUsageOID.CLIENT_AUTH])
+AGREEMENT_ONLY = x509.KeyUsage(*[name == "key_agreement" for name in (
+    "digital_signature", "content_commitment", "key_encipherment", "data_encipherment", "key_agreement",
+    "key_cert_sign", "crl_sign", "encipher_only", "decipher_only")])
 
 cases = [
     python_case("python p256"), python_case("python ed25519", "ed25519"), python_case("python intermediate", "chain"),
     python_case("python 24 KiB chain", "long"), python_case("python empty", size=0), python_case("python 2 MiB", size=2 << 20),
+    python_case("python p-384 intermediate", "p384"), python_case("python with a staple", staple=STAPLE),
     python_case("second protocol", alpn=("other",), chosen="other"),
     python_case("server preference", alpn=("other", "http/1.1")),
     python_case("absent alpn allowed", alpn=(), chosen=None, policy=1),
@@ -437,23 +628,48 @@ cases = [
     fixed_identity("empty chain", "empty-chain", chain=[]),
     fixed_identity("nine certificates", "chain-too-long", chain=IDS["p256"].chain * 9),
     fixed_identity("damaged certificate", "invalid-certificate", chain=[IDS["p256"].chain[0][:-9]]),
-    fixed_identity("damaged intermediate", "invalid-certificate", chain=[IDS["p256"].chain[0], b"\x30\x03\1\2\3"]),
+    fixed_identity("empty intermediate", "invalid-certificate", chain=[IDS["p256"].chain[0], b""]),
+    fixed_identity("leaf for clients only", "not-for-servers", chain=[IDS["p256"].other_leaf(CLIENT_ONLY)]),
+    fixed_identity("leaf that may not sign", "not-for-servers", chain=[IDS["p256"].other_leaf(AGREEMENT_ONLY)]),
+    fixed_identity("version 1 leaf", "not-for-servers", chain=[version_one(IDS["p256"].chain[0])]),
     fixed_identity("wrong scalar", "key-mismatch", key=(7).to_bytes(32, "big")),
     fixed_identity("wrong key kind", "key-mismatch", kind=1),
     fixed_identity("ed25519 leaf with p256 key", "key-mismatch", chain=IDS["ed25519"].chain),
     scripted("scripted echo", echo_after(lambda peer: peer.keys(peer.start())), OK),
     scripted("hello split over records", echo_after(lambda peer: peer.keys(peer.start(split=50))), OK),
+    scripted("hello and finished in tiny records", echo_after(lambda peer: peer.keys(peer.start(split=2)), part=1), OK),
+    scripted("second hello in tiny records", echo_after(retry_then(split=2)), OK),
+    scripted("change cipher spec inside the limit", echo_after(
+        lambda peer: (retry_then(before=CCS * 32)(peer), peer.raw.sendall(CCS * 32))), OK),
+    waiting_for_second("33 change cipher specs after a retry", 10, CCS * 33),
+    after_flight("33 change cipher specs before finished", 10, lambda peer: peer.raw.sendall(CCS * 33)),
+    scripted("other record versions", echo_after(lambda peer: (peer.keys(peer.start()), peer.raw.sendall(b"\x14\3\1\0\1\1\x14\0\0\0\1\1")), version=b"\3\1"), OK),
+    accepts("repeated groups", lambda peer: peer.hello(groups=b"\0\x1d\0\x17\0\x1d")),
+    accepts("legacy version 0x0301", lambda peer: peer.hello(legacy=b"\3\1")),
+    accepts("legacy version 0x0304", lambda peer: peer.hello(legacy=b"\3\4")),
+    accepts("chain that only a client judges", lambda peer: peer.hello(), chain=[IDS["p256"].chain[0], b"\x30\x03\1\2\3"]),
+    scripted("staple for a client that asks", echo_after(stapled(True)), OK, staple=STAPLE),
+    scripted("staple for a client that does not ask", echo_after(stapled(False)), OK, staple=STAPLE),
+    scripted("deadline in 100 days", echo_after(lambda peer: peer.keys(peer.start())), OK, wait=DAYS + 100),
     scripted("no session id", echo_after(lambda peer: peer.keys(peer.start(peer.hello(session=b"")))), OK),
     scripted("unknown extensions, suites and groups", echo_after(lambda peer: peer.keys(peer.start(peer.hello(
         versions=b"\x06\x5a\x5a\x03\x04\x03\x03", suites=b"\x1a\x1a\xc0\x2f\x13\x01", groups=b"\xba\xba\x11\xec\0\x1d", extra=GREASE,
         shares=extension(0xBABA, b"\0") + extension(29, peer.share))))), OK),
     scripted("unusable ticket", echo_after(lambda peer: peer.keys(peer.start(peer.hello(extra=[(45, b"\1\1")], last=[PSK])))), OK),
     scripted("change cipher spec before finished", echo_after(lambda peer: (peer.keys(peer.start()), peer.raw.sendall(plain(20, b"\1")))), OK),
+    scripted("change cipher spec inside finished", echo_after(lambda peer: peer.keys(peer.start()), part=9, between=CCS), OK),
+    scripted("change cipher spec inside the second hello", echo_after(retry_then(split=50, between=CCS)), OK),
     scripted("early data refused", echo_after(lambda peer: (peer.keys(peer.start(peer.hello(extra=[(45, b"\1\1"), (42, b"")], last=[PSK]))), peer.raw.sendall(EARLY))), OK),
     scripted("retry", echo_after(retry_then()), OK),
     scripted("retry with early data", echo_after(retry_then(lambda peer: peer.hello(extra=[(45, b"\1\1")], last=[PSK]), EARLY,
                                                              lambda peer: peer.hello(shares=b"", extra=[(45, b"\1\1"), (42, b"")], last=[PSK]))), OK),
     scripted("retry with padding and change cipher spec", echo_after(retry_then(lambda peer: peer.hello(extra=[(21, bytes(40))]), plain(20, b"\1"))), OK),
+    scripted("retry with a new encrypted hello", echo_after(retry_then(
+        lambda peer: hidden(peer, b"second"), first=lambda peer: hidden(peer, b"first", shares=b""))), OK),
+    waiting_for_second("application data after a retry", 10, plain(23, bytes(40))),
+    waiting_for_second("early data inside the second hello", 10, plain(22, b"\1\0") + plain(23, bytes(40)), lambda peer: OFFER),
+    *early("early data in one record", 16384), *early("early data in two records", 8192, 8192),
+    *early("early data in 100 records", *[100] * 100), *early("early data and one byte too much", 16384, 1, refused=True),
     refused_retry("retry without a share", lambda peer: peer.hello(shares=b"")),
     refused_retry("retry with another share", lambda peer: peer.hello(shares=P256_SHARE())),
     refused_retry("retry with two shares", lambda peer: peer.hello(shares=extension(29, peer.share) + P256_SHARE())),
@@ -472,6 +688,17 @@ cases = [
     refuses("missing key shares", 109, lambda peer: peer.hello(drop=(51,))),
     refuses("share for an unlisted group", 47, lambda peer: peer.hello(groups=b"\0\x17")),
     refuses("two shares for one group", 47, lambda peer: peer.hello(shares=extension(29, peer.share) * 2)),
+    refuses("hello without versions", 70, lambda peer: peer.hello(**OLD)),
+    refuses("tls 1.1 hello", 70, lambda peer: peer.hello(**OLD, legacy=b"\3\2")),
+    refuses("tls 1.0 hello without extensions", 70, lambda peer: peer.hello(block=False, legacy=b"\3\1")),
+    refuses("tls 1.2 hello without extensions", 70, lambda peer: peer.hello(block=False)),
+    refuses("tls 1.2 hello with compression", 70, lambda peer: peer.hello(**OLD, compression=b"\2\1\0")),
+    refuses("ssl 3.0 hello", 70, lambda peer: peer.hello(block=False, legacy=b"\3\0")),
+    refuses("ssl 3.0 version with tls 1.3", 70, lambda peer: peer.hello(legacy=b"\3\0")),
+    refuses("other versions only", 70, lambda peer: peer.hello(versions=b"\4\3\3\x7f\x1c", legacy=b"\3\2")),
+    refuses("no compression method", 50, lambda peer: peer.hello(compression=b"\0")),
+    refuses("session id of 33 bytes", 50, lambda peer: peer.hello(session=bytes(33))),
+    refuses("pre-shared key without modes", 109, lambda peer: peer.hello(last=[PSK])),
     refuses("all-zero share", 47, lambda peer: peer.hello(shares=extension(29, bytes(32)))),
     refuses("short share", 47, lambda peer: peer.hello(shares=extension(29, bytes(31)))),
     refuses("point off the curve", 47, lambda peer: peer.hello(groups=b"\0\x17", shares=extension(23, b"\4" + bytes(64)))),
@@ -482,17 +709,21 @@ cases = [
     refuses("malformed alpn", 50, lambda peer: peer.hello(alpn=b"\x09http/1.1")),
     refuses("bytes after the hello", 10, lambda peer: peer.hello() + b"\x14"),
     refuses("not a hello", 10, lambda peer: message(2, bytes(40))),
+    scripted("start of a message that is no hello and too long for one", lambda peer: peer.raw.sendall(plain(22, b"\x0b\1\0\1" + bytes(40))), ["accept-error=local 10"], 10),
     scripted("garbage", lambda peer: peer.raw.sendall(b"GET / HTTP/1.1\r\n\r\n"), ["accept-error=local 10"], None),
     scripted("change cipher spec first", lambda peer: peer.raw.sendall(plain(20, b"\1")), ["accept-error=local 10"], 10),
     scripted("application data first", lambda peer: peer.raw.sendall(plain(23, bytes(30))), ["accept-error=local 10"], 10),
+    scripted("empty application data first", lambda peer: peer.raw.sendall(plain(23, b"") + plain(22, peer.hello())), ["accept-error=local 10"], 10),
+    *[case for size in (0, 1, 3) for case in short_alerts(size)],
     after_flight("wrong finished", 51, lambda peer: peer.send(22, message(20, bytes(32)))),
     after_flight("short finished", 51, lambda peer: peer.send(22, message(20, bytes(31)))),
     after_flight("certificate instead of finished", 10, lambda peer: peer.send(22, message(11, bytes(4)))),
+    after_flight("long certificate instead of finished", 10, lambda peer: peer.send(22, message(11, bytes(1000)))),
+    after_flight("finished with an impossible length", 50, lambda peer: peer.send(22, message(20, bytes(1000)))),
     after_flight("finished with a trailing byte", 10, lambda peer: peer.send(22, peer.finished() + b"\0")),
     after_flight("data before finished", 10, lambda peer: peer.send(23, b"x")),
     after_flight("unreadable record", 20, lambda peer: peer.raw.sendall(plain(23, bytes(60)))),
     after_flight("bad change cipher spec", 10, lambda peer: peer.raw.sendall(plain(20, b"\2"))),
-    after_flight("change cipher spec inside finished", 10, lambda peer: (peer.send(22, peer.finished()[:9]), peer.raw.sendall(plain(20, b"\1")))),
     scripted("too much early data", lambda peer: (peer.keys(peer.start(peer.hello(extra=[(45, b"\1\1"), (42, b"")], last=[PSK]))), peer.raw.sendall(EARLY * 2)) and None, ["accept-error=local 10"], 10),
     scripted("plaintext alert", lambda peer: (peer.start(), peer.raw.sendall(plain(21, b"\2\x2a"))) and None, ["accept-error=peer 42"]),
     scripted("encrypted alert", lambda peer: (peer.keys(peer.start()), peer.send(21, b"\2\x30")) and None, ["accept-error=peer 48"]),
@@ -507,10 +738,21 @@ cases = [
     established("key update", key_update(0), ["end received=4", "shutdown"]),
     established("key update requested", key_update(1), ["end received=4", "shutdown"]),
     established("server asks for new keys", asked_to_rekey, ["end received=48", "shutdown"], rekey=4),
+    established("both sides ask for new keys", owed_answer, ["end received=32", "answered", "shutdown"], rekey=4, mode=3, limit=4),
+    unread_answer("new keys are due while the answer is unread", False, mode=2, rekey=4),
+    unread_answer("new keys are due while a half-closed client reads nothing", True, mode=2, rekey=4),
+    unread_answer("close while a half-closed client reads nothing", True, end=["closing"], wait=15000, mode=4),
+    scripted("32 empty records before data", echo_after(lambda peer: peer.keys(peer.start()), before=empty(32)), OK),
+    scripted("32 key updates before data", echo_after(lambda peer: peer.keys(peer.start()), before=moved_keys(32)), OK),
+    established("33 empty records", empty(33), SESSION_REFUSED, 10),
+    established("33 key updates", moved_keys(33), SESSION_REFUSED, 10),
     established("ticket from a client", lambda peer: peer.send(22, message(4, bytes(9) + b"\0\1x\0\0")), ["received=0", "read-error=local 10", "shutdown-error=closed"], 10),
     established("certificate after the handshake", lambda peer: peer.send(22, message(11, bytes(4))), ["received=0", "read-error=local 10", "shutdown-error=closed"], 10),
+    established("start of a certificate after the handshake, too long for a message", lambda peer: peer.send(22, b"\x0b\3\0\0" + bytes(40)), SESSION_REFUSED, 10),
+    established("key update with an impossible length", lambda peer: peer.send(22, b"\x18\3\0\0" + bytes(40)), ["received=0", "read-error=local 50", "shutdown-error=closed"], 50),
     established("second hello", lambda peer: peer.send(22, peer.hello()), ["received=0", "read-error=local 10", "shutdown-error=closed"], 10),
-    established("truncated by the client", lambda peer: peer.raw.shutdown(socket.SHUT_WR), ["received=0", "read-error=truncated", "shutdown-error=closed"]),
+    established("truncated by the client", lambda peer: peer.raw.shutdown(socket.SHUT_WR), ["received=0", "read-error=truncated", "shutdown-error=closed"], 0),
+    established("deadline while reading", lambda peer: None, ["received=0", "read-error=timed-out", "shutdown-error=closed"], 0, wait=2500),
     established("server closes first", lambda peer: peer.send(23, b"ping") or [peer.receive(), peer.receive()], ["shutdown"], mode=1, limit=4),
 ]
 for suite in ("TLS_AES_128_GCM_SHA256", "TLS_AES_256_GCM_SHA384", "TLS_CHACHA20_POLY1305_SHA256"):
@@ -519,8 +761,15 @@ cases += [
     openssl_case("openssl p-256", ["-groups", "P-256"], expect=("Verify return code: 0",)),
     openssl_case("openssl retry", ["-groups", "P-384:P-256"], expect=("Verify return code: 0",)),
     openssl_case("openssl ed25519", [], "ed25519", expect=("Verify return code: 0", "ed25519")),
+    openssl_case("openssl p-384 intermediate", [], "p384", expect=("Verify return code: 0",)),
+    openssl_case("openssl asks for a staple", ["-status"], expect=("OCSP Response Status: successful", "Verify return code: 0"), staple=STAPLE),
+    openssl_case("openssl does not ask for a staple", [], expect=("Verify return code: 0",), staple=STAPLE),
+    openssl_early_data("openssl early data"),
+    openssl_early_data("openssl early data and a retry", "-groups", "P-384:P-256"),
     openssl_case("openssl key updates", [], text=b"first\nK\nsecond\nk\nthird\n", expect=("KEYUPDATE", "second", "third"), lines=lambda output: output == ended(19)),
 ]
+if subprocess.run([OPENSSL, "ech", "-help"], capture_output=True).returncode == 0:
+    cases += [openssl_encrypted("openssl encrypted hello"), openssl_encrypted("openssl encrypted hello and a retry", "-groups", "P-384:P-256")]
 if shutil.which("node"):
     cases.append(tool("node", lambda port, identity: ["node", "-e", NODE, str(port), str(identity.root)],
                       lambda done, output: b"TLSv1.3 http/1.1 true" in done.stdout and b"echoed 300000" in done.stdout and output == ended(300000)))

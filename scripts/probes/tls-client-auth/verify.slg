@@ -198,7 +198,8 @@ deliver flight: mut client.ServerFlight, wire: [UInt8], policy: client.Verifier,
 
 # Faults: 0 none, 1 order, 2 host, 3 issuer, 4 expiry, 5 signature,
 # 6 scheme, 7 Finished, 8 entry extension, 9 trailing bytes, 10 alert,
-# 11 CertificateRequest, 12 missing Finished.
+# 11 CertificateRequest, 12 missing Finished, 13 alert of one byte,
+# 14 another version in the change_cipher_spec record, which is ignored.
 handshake group: share.Group, suite: record.Suite, fault: Int, chunk: Int -> Result<Int, Int> uses Random {
     hello.protocols() => protocols!
     protocols! -> add([104, 50])?
@@ -244,12 +245,16 @@ handshake group: share.Group, suite: record.Suite, fault: Int, chunk: Int -> Res
 
     record.protection(suite, secrets.traffic.server)? => sender!
     [UInt8; ~] => wire!
-    [UInt8(20), 3, 3, 0, 1, 1] => compatibility
-    wire! -> append(compatibility)
+    [UInt8(20), 3, 3, 0, 1, 1] => compatibility!
+    fault == 14 -> if { 1 => compatibility![2] }
+    wire! -> append(compatibility!)
     sender! -> seal(22, opening!)? => openingRecord
     wire! -> append(openingRecord)
-    fault == 10 -> if {
-        sender! -> seal(21, [2, 40])? => alert
+    fault == 10 or fault == 13 -> if {
+        [UInt8; ~] => description!
+        description! -> append([2])
+        fault == 10 -> if { description! -> append([40]) }
+        sender! -> seal(21, description!)? => alert
         wire! -> append(alert)
     } else {
         sender! -> seal(22, middle!)? => middleRecord
@@ -364,4 +369,6 @@ main {
     check(x25519, aes, 9, 97, 10, "reject handshake bytes after server Finished")
     check(x25519, aes, 10, 97, 40, "surface encrypted handshake_failure alert")
     check(x25519, aes, 12, 97, 80, "refuse completion before server Finished")
+    check(x25519, aes, 13, 97, 50, "reject encrypted alert of one byte")
+    check(x25519, aes, 14, 97, 0, "ignore the version of change_cipher_spec")
 }

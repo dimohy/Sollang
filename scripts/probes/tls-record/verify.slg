@@ -53,6 +53,43 @@ rejectUnauthenticated reader: mut record.Protection -> Bool {
     }
 }
 
+part bytes: [UInt8], start: Int, end: Int -> [UInt8; ~] {
+    [UInt8; ~] => output!
+    start => index!
+    index! < end -> while {
+        output! -> push(bytes[index!])
+        index! + 1 => index!
+    }
+    output!
+}
+
+# The first record of a peer that writes version 0x0301 into its headers. The
+# version is authenticated, so the same record under 0x0303 fails.
+checkVersion: -> Result<Bool, Int> {
+    [UInt8; ~] => encoded!
+    "1703010015d4f51ca5fd07972cb4fd533dfd4c92c3dbf1957c49" => text
+    UIntSize(0) => index!
+    index! < (text -> len) -> while {
+        encoded! -> push(text -> byte(index!))
+        index! + 1 => index!
+    }
+    hex.lower() -> decode(encoded!, 52) -> when {
+        Ok(bytes) { bytes }
+        Err(_) { Result<Bool, Int>.Ok(false) -> return }
+    } => wire
+    [UInt8(0); 32] => secret
+    record.protection(record.Suite.Aes128GcmSha256, secret)? => reader!
+    part(wire, 0, 5) => header
+    part(wire, 5, wire -> len) => payload
+    [UInt8(23), 3, 3, 0, 21] => usual
+    reader! -> open(usual, payload) -> when {
+        Ok(_) { false }
+        Err(alert) { alert == 20 }
+    } => bound
+    reader! -> open(header, payload)? => inner
+    Result<Bool, Int>.Ok(bound and inner.contentType == 23 and (inner.content -> len) == 4 and inner.content[2] == 66)
+}
+
 runSuite suite: record.Suite, label: Text, first: Text, second: Text, updated: Text -> Result<Unit, Int> uses Console {
     [UInt8; ~] => secret!
     0 => index!
@@ -83,6 +120,10 @@ main {
     checkSuite(record.Suite.Aes128GcmSha256, "AES-128-GCM", "1703030015d4f51ca5fd1c435be56196a50c6eb833256c887e16", "17030300155646c67e6d80bf1b931e8d4789ce3912211fddca6a", "1703030015cacfc3bd0ae6d9ecf68ef6b2094064e1c547c4cb2e")
     checkSuite(record.Suite.Aes256GcmSha384, "AES-256-GCM", "17030300154872462b23d17ea4e9713564ec03511568bb7ce4cf", "17030300157678fe5579942922b8556530c8092aa10e45b6ebce", "1703030015c30ffe3f256c6bd623652e875d3401e4bca3ef17b6")
     checkSuite(record.Suite.ChaCha20Poly1305Sha256, "ChaCha20-Poly1305", "17030300155afa7e6207314582ea597c3ce56c60810b76119d32", "1703030015ba4ce87c4f119e3d9010a5b119278bf2e352c682a5", "170303001505906c7175f0c523dc7025c09b035d8eff146e8d98")
+    checkVersion() -> when {
+        Ok(result) { result -> show("Other header version") }
+        Err(alert) { false -> show("Other header version") }
+    }
     [UInt8(0); 32] => shortSecret
     record.protection(record.Suite.Aes256GcmSha384, shortSecret) -> when {
         Ok(protection) { false -> show("Wrong secret length") }

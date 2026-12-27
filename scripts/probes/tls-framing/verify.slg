@@ -45,7 +45,20 @@ records: -> Result<Unit, Int> uses Console {
     UInt8(22) -> framing.encodePlaintext(first)? => wire
     (wire -> len) == 8 and wire[0] == 22 and wire[1] == 3 and wire[2] == 3 and wire[3] == 0 and wire[4] == 3 and wire[5] == 10 and wire[7] == 12 => exact
     exact -> show("plaintext bytes")
+    [UInt8(23), 3, 3, 65, 1] => oversized
+    input! -> push(oversized)?
+    input! -> take -> when {
+        Ok(read) { false -> show("oversized record") }
+        Err(alert) { (alert == 22) -> show("oversized record") }
+    }
     Result<Unit, Int>.Ok
+}
+
+startsWith inbox: ref framing.Inbox, kind: UInt8 -> Bool {
+    inbox -> nextKind -> when {
+        Some(value) { value == kind }
+        None { false }
+    }
 }
 
 handshakes: -> Result<Unit, Int> uses Console {
@@ -54,10 +67,13 @@ handshakes: -> Result<Unit, Int> uses Console {
     [UInt8(53), 20, 0, 0, 0] => suffix
     [UInt8(52), 53] => certificate
     [UInt8; ~] => empty
+    startsWith(input!, 0) => early
     input! -> push(prefix)?
+    (not early and startsWith(input!, 11)) -> show("kind of a fragment")
     checkPending(input!, "handshake body fragment")?
     input! -> push(suffix)?
     checkFrame(input!, 11, 4, certificate, "first handshake")?
+    startsWith(input!, 20) -> show("kind of the next message")
     checkFrame(input!, 20, 4, empty, "second handshake")?
     UInt8(11) -> framing.encodeHandshake(certificate)? => wire
     (wire -> len) == 6 and wire[0] == 11 and wire[1] == 0 and wire[2] == 0 and wire[3] == 2 and wire[4] == 52 and wire[5] == 53 => exact
@@ -66,11 +82,11 @@ handshakes: -> Result<Unit, Int> uses Console {
     input! -> push(oversized)?
     input! -> take -> when {
         Ok(read) { false -> show("oversized handshake") }
-        Err(alert) { (alert == 22) -> show("oversized handshake") }
+        Err(alert) { (alert == 50) -> show("oversized handshake") }
     }
     input! -> push(prefix) -> when {
         Ok { false -> show("terminal failure") }
-        Err(alert) { (alert == 22) -> show("terminal failure") }
+        Err(alert) { (alert == 50) -> show("terminal failure") }
     }
     Result<Unit, Int>.Ok
 }

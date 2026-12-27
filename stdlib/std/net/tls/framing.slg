@@ -87,6 +87,11 @@ impl Inbox {
         self.bytes[(self.head + offset) % self.capacity]
     }
 
+    # The kind of the next frame, as soon as its first byte is there.
+    public nextKind: self -> Option<UInt8> {
+        self.count > 0 -> if { Option<UInt8>.Some(self -> byteAt(0)) } else { Option<UInt8>.None }
+    }
+
     copy: self, offset: Int, length: Int -> [UInt8; ~] {
         [UInt8; ~] => output!
         output! -> reserve(length)
@@ -122,9 +127,12 @@ impl Inbox {
         }
         self.count < self.headerWidth -> if { Result<Read, Int>.Ok(Read.Pending) -> return }
         self -> bodyLength => length
+        # RFC 8446 section 6.2: record_overflow is for records only, and a
+        # message of a wrong length gives decode_error.
         length <= self.maxBody -> unless {
-            22 => self.failure
-            Result<Read, Int>.Err(22) -> return
+            self.headerWidth == 4 -> if { 50 } else { 22 } => alert
+            alert => self.failure
+            Result<Read, Int>.Err(alert) -> return
         }
         self.headerWidth + length => consumed
         self.count < consumed -> if { Result<Read, Int>.Ok(Read.Pending) -> return }

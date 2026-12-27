@@ -2935,7 +2935,8 @@ ChaCha20-Poly1305/SHA-256. `seal(type, content)` emits a full TLSCiphertext
 record with at most 16,384 content bytes. `open(header, payload)` authenticates
 the five-byte header and its declared ciphertext payload before returning
 owned content with padding removed. Both operations return TLS alert
-descriptions on error. Use independent instances for read and write, treat
+descriptions on error. The version in the header has no other meaning than its
+part in the authentication. Use independent instances for read and write, treat
 record errors as fatal to the connection, and consume the old instance via
 `update()` to derive the next traffic secret and reset the record sequence.
 `rekey()` performs the same change in place on a mutable instance.
@@ -2966,25 +2967,41 @@ a caller-supplied entry limit and checks the exact framing and handshake
 body limit. An empty list is structurally valid; the handshake caller
 checks the request context, which peer may send an empty list, and trust.
 `CertificateMessage.verifyServerIdentity` requires an empty request context
-and a nonempty DER chain, and validates the server name and chain against
-the caller's trust store and time. The resulting `ServerIdentity` is not
-proof that the peer holds the key. `ServerIdentity.verifySignature` requires
-an offered scheme and verifies CertificateVerify against the validated
-leaf key and the supplied handshake transcript hash. The handshake caller
-still checks which per-certificate extensions were offered and verifies
-Finished before accepting application data.
+and a nonempty list that starts with the server's own certificate, and
+validates the server name and a chain against the caller's trust store and
+time. The other entries may be in any order and may include certificates that
+the chain does not need; one that does not decode is passed over. A failure is
+an RFC 8446 alert: 47 for a request context, 50 for an empty list, 43 for a
+needed key, signature algorithm, or critical extension that is not supported,
+45 for a certificate that has expired or is not valid yet, 48 for an unknown
+issuer, and 42 for every other refusal, also for a needed signature with MD5 or
+SHA-1 and when the missing issuer may be the entry that does not decode. The
+resulting `ServerIdentity` is not proof that the peer holds the key.
+`ServerIdentity.verifySignature` requires an offered scheme and verifies
+CertificateVerify against the validated leaf key and the supplied handshake
+transcript hash. The handshake caller still checks which per-certificate
+extensions were offered and verifies Finished before accepting application
+data.
 `CertificateRequest` preserves its request context and extension vector;
 `decodeCertificateRequest` checks exact framing and rejects repeated
 extensions, and `encode` writes the same body without the handshake header.
 `std.net.tls.hello` decodes and encodes TLS 1.3 ClientHello and ServerHello
-bodies without the outer handshake header. It checks the legacy version and
-compression fields, session ID length, cipher-suite vector framing, and exact
-extension lengths, rejecting repeated extensions. It preserves suite values
+bodies without the outer handshake header. It checks the session ID length,
+cipher-suite and compression vector framing, and exact extension lengths,
+rejecting repeated extensions. It preserves suite values
 and extension order, including unknown extensions, for the handshake state
 to apply its negotiation rules.
+A hello from before TLS 1.3 decodes as well, with no extensions when it ends
+without them, so that the version checks can tell it apart. In a client hello
+that offers TLS 1.3, and in a server hello with a version extension, compression
+gives alert 47 and a legacy version up to SSL 3.0 alert 70. Every other legacy
+version is ignored.
 `ClientHello.offersTls13` checks the version vector without assuming which
 version is listed first; a missing extension does not offer TLS 1.3.
-`ServerHello.requireTls13` requires an exact TLS 1.3 selection.
+`ServerHello.requireTls13` requires an exact TLS 1.3 selection. A missing
+extension gives alert 70, or 47 when the random value ends with the mark by which
+a server that supports TLS 1.3 reports a downgrade. Another version gives alert
+47.
 `ServerHello.isRetry` recognizes the HelloRetryRequest random, and
 `retryGroup` reads a retry's two-byte selected group if its key-share
 extension is present. The caller still enforces the retry sequence and
@@ -3000,13 +3017,15 @@ against `supported_groups` and validates the selected share.
 profile with the ClientHello sent on that connection. It checks the negotiated
 TLS version, legacy session ID echo, supported and offered cipher suite, and
 whether the selected group was both advertised and sent as a client key share.
-It rejects repeated or unpermitted server extensions. The result carries the
+An extension that the client did not send gives alert 110, and a repeated one or
+one of another message alert 47. The result carries the
 decoded record suite and peer share. The key exchange validates the peer key
 material, and a handshake that received a retry also checks consistency with
 that retry.
 `ServerHello.validateTcpRetry` checks the retry against the original
 ClientHello. A group request must name an advertised group for which the client
-sent no share. A cookie must contain a nonempty, exactly framed opaque value.
+sent no share. A cookie, which the client did not have to offer, must contain a
+nonempty, exactly framed opaque value.
 At least one request must change the next ClientHello. The returned
 `RetrySelection` retains the suite, optional group, and exact cookie
 extension bytes. `ServerHello.validateTcpAfterRetry` checks the cookie echo,
@@ -3026,8 +3045,9 @@ length without changing the existing list. `KeyShare.clientHello` builds the
 certificate-based TCP offer with the supplied 32-byte random, an empty legacy
 session ID, all three record suites, X25519 and P-256, one public share and
 the five implemented CertificateVerify schemes. An empty server name omits
-SNI; a nonempty name must be an ASCII DNS hostname with no trailing dot or
-IP literal. An empty ALPN list omits the extension. The complete extension
+SNI; a nonempty name must be an ASCII DNS hostname and no IP literal. Its labels
+may contain underscores, and one trailing dot is left out of the extension. An
+empty ALPN list omits the extension. The complete extension
 vector must fit its 16-bit length.
 `std.net.tls.client.start(serverName, protocols, group)` generates both
 the random and a fresh private share using the OS random source. `Offer.message`
@@ -3038,7 +3058,8 @@ ClientHello and ServerHello handshake messages determine the handshake traffic
 keys. `ServerFlight.receive(header, payload, verifier)` processes one server
 record against a `Verifier` that holds the trust store, expected host name
 and Unix time. It drops only the exact compatibility change_cipher_spec
-record and otherwise requires protected handshake records. It reassembles
+record, under any record version, and otherwise requires protected handshake
+records. It reassembles
 fragmented or coalesced handshake messages and enforces the order
 EncryptedExtensions, an optional CertificateRequest, Certificate,
 CertificateVerify and Finished. EncryptedExtensions must satisfy
@@ -3048,7 +3069,8 @@ with `verifyServerIdentity`. CertificateVerify must use an offered scheme and
 verify against the leaf key. Finished must match the server handshake traffic
 secret. `receive` returns `true` once Finished verifies; handshake bytes left
 after Finished, an unexpected record or message, and every other failure are
-terminal, and later calls return the same alert. A protected alert record
+terminal, and later calls return the same alert. A message that may not come
+now is refused at its first byte. A protected alert record
 ends the flight with that description, which `peerAlert` reports.
 `ServerFlight.complete` consumes a verified flight. It returns the client's
 final protected handshake record, which contains an empty Certificate when the
@@ -3069,12 +3091,25 @@ framed, and an early_data extension must carry a four-byte limit. KeyUpdate
 needs a one-byte value of 0 or 1 and must end its record; it switches the
 read key, and a request makes the next `seal` return a KeyUpdate record
 before its data. `Session.update(request)` seals a KeyUpdate and switches the
-write key. `Session.close` seals close_notify; later `seal`, `update` and
+write key. A KeyUpdate that is itself a request does not settle the answer that
+this side owes. `Session.close` seals close_notify; later `seal`, `update` and
 `close` calls fail with alert 80 while `open` continues. Any other
 post-handshake message, including CertificateRequest, is unexpected. Any
 other alert is fatal and reported by `peerAlert`. Record, message, alert and
 sealing errors are terminal, and later calls return the same alert. The
 socket is not handled at this layer.
+The host of a `Verifier` is a DNS name or a numeric address without brackets and
+port. `serverNameFor(host)` returns what `start` may tell the server about it: the
+name itself, or nothing for a numeric address, which only the certificate has to
+contain. The same handshake serves QUIC without records (RFC 9001).
+`Offer.forQuic(parameters)` adds the transport parameters to an offer and leaves
+TLS_AES_128_GCM_SHA256 as its only suite. `ServerFlight.quicHandshake` returns the
+handshake traffic secrets, and `receiveQuic(bytes, verifier)` takes the octets of
+CRYPTO frames in the place of records. `completeQuic` returns the last message of
+the client, the application traffic secrets, the ALPN name and the transport
+parameters of the server. It fails with alert 120 when the server has selected no
+name. `checkQuicTicket(body)` checks a NewSessionTicket and returns `false` for an
+early_data limit that QUIC does not allow.
 For a HelloRetryRequest, `Offer.retry` consumes the initial offer and
 returns a `RetriedOffer`. A cookie-only retry retains the private share;
 a group request generates a fresh share in precisely that group. Send
@@ -3099,22 +3134,27 @@ extensions fall outside this profile.
 `std.net.tls.framing` incrementally separates TLS records (five-byte header)
 and handshake messages (four-byte header) across fragmented or coalesced input.
 An `Inbox` returns `Pending` until a frame is available, then returns its
-original header and owned body. The record inbox accepts two maximum-size
+original header and owned body. `nextKind` returns the kind of the next frame as
+soon as its first byte has arrived. The record inbox accepts two maximum-size
 TLSCiphertext records. The handshake inbox is bounded to the configured
 message body limit plus one header and one maximum plaintext fragment.
-Overflow produces a terminal error. Framing does not authenticate records
+Overflow produces a terminal error, which is alert 22 for a record that is too
+long and alert 50 for such a message. Framing does not authenticate records
 or enforce the handshake sequence.
 `std.net.tls.stream` runs the TLS 1.3 client handshake on a connected
 `TcpStream`. `clientOptions(trust, protocols)` offers X25519 first and accepts
-P-256 through HelloRetryRequest; `group` may be changed.
+P-256 through HelloRetryRequest; `group` may be changed. `connect` and `accept`
+switch `TCP_NODELAY` on, because the stream hands whole records to the transport.
 `ClientOptions.connect(transport, host, unixSeconds, control)` consumes the
 transport. The certificate must chain to `trust`, be valid at `unixSeconds`
-and name `host`; a numeric host is checked but never sent as SNI. Nothing falls
-back to an older version or to plain TCP. A server that selects an older version
-fails with `Local(70)`. The resulting `Stream` owns the transport.
+and name `host`, which may end with a dot; a numeric host is checked but never
+sent as SNI. Nothing falls back to an older version or to plain TCP. A server
+that selects an older version fails with `Local(70)`, or with `Local(47)` when
+its hello marks a downgrade. The resulting `Stream` owns the transport.
 A `Control` carries one absolute deadline for a whole call and a copied
 cancellation. Only a cancellation requested before the call is observed; the
-deadline also ends a call that is waiting.
+deadline also ends a call that is waiting. It may be any time in the future, but
+a send that makes no progress for 24 days fails with `TimedOut` before that.
 `Stream.readAppend(output, maxBytes, control)` returns between one byte and
 `maxBytes`, and zero only after close_notify. A transport that ends earlier is
 `Truncated`. `Local(n)` and `Peer(n)` carry the alert that this side found or the
@@ -3123,18 +3163,75 @@ send and handshake error is final, and later calls return `Closed`.
 `sendAll` returns when all bytes were handed to the transport; after an error an
 unknown prefix may have arrived. `shutdown` sends close_notify and leaves reading
 open. `close` never waits: it sends close_notify only when the transport accepts
-it at once, then closes the transport.
+it at once, then closes the transport. A read that was cancelled, reached its
+deadline or found the transport ended does not prevent this close_notify.
 Each direction changes its key after `rekeyAfterRecords` records, by default
-1,048,576. At most one KeyUpdate request is outstanding, and none follows
-close_notify in either direction. At most 32 consecutive records without
-application data are accepted, 32 compatibility records in the server flight,
-and 4,096 records in that flight altogether.
+1,048,576; a number below 1 or above 8,388,608 is `InvalidOptions`. At most one
+KeyUpdate request is outstanding, and none follows
+close_notify in either direction. A request that is due waits until the
+transport accepts it at once, so a peer that does not read cannot stop this side
+from reading. At most 32 consecutive records without application data are
+accepted. Each hello and each encrypted flight may take 4,096 records
+altogether, of which 32 may be compatibility records, also between the parts of
+a message.
 `isIdle` tells whether another request may use the connection. It processes
 tickets and key updates that already arrived and never waits. Unread or
 unrequested data, a partial record or message, the peer's close_notify and an
-expired control return false.
+expired control return false. The stream must then be closed, and `close` still
+sends close_notify unless an alert already reported a failure.
+`hasArrived` tells whether application data or its end has arrived, so that
+`readAppend` returns it without waiting. It processes the tickets and key updates
+in front of it. A record or message of which only a part has arrived is no
+failure here. `sendUntilInput(bytes, start, control)` sends application data from
+the position `start` until the peer sends some, and returns the position up to
+which it was sent. It looks for input before each record and waits at most a
+tenth of a second for room before it looks again. When the transport fails while
+data of the peer can still be read, it returns the position as well, and only a
+later attempt to send fails. `sendFrom` is `sendAll` for the bytes from a position.
+Three calls are for a program that must not wait while it sends. `sendReady(bytes,
+start)` sends as far as the transport takes the bytes now and returns the position up
+to which the stream has taken them. The transport can have taken a part of the last
+record only. Then `hasUnsent` is true, and the next call of `sendReady` sends the rest
+first, also one without new bytes. After a failure of the transport nothing can be
+sent any more, but what the peer has sent can still be read. `awaitReady(interest,
+control)` waits until something of the peer has arrived, until the transport takes
+more, or for either of them. None of its errors ends the stream, so a program can wait
+again after `TimedOut` and `Cancelled`. `isIdle` is false while `hasUnsent` is true.
+`closeAfterPeer(control)` sends close_notify, stops sending and discards what the peer
+still sends until the peer closes, `control` expires or 1 MiB has arrived, because
+closing a socket with unread input can destroy what the peer has not read yet.
+`leave()` does the same in steps that never wait. It returns true when the peer has
+ended its side or the transport has failed, so that `close` loses nothing more. Before
+the next step the program waits with `awaitReady`, for room as well while `hasUnsent`
+is true. After the first step nothing else can be sent or read.
+`refuse(alert)` closes the stream with a fatal alert of the program, such as 120 for a
+protocol that it does not serve. It does not wait, so a peer that is still sending can
+miss the alert.
 `std.net.tls.client.Session` exposes `openedRecords`, `sealedRecords`,
 `awaitingUpdate` and `midMessage` for these decisions.
+`ServerOptions.accept(transport, control)` runs the server side on an accepted
+`TcpStream` and returns the same `Stream` once the client Finished is verified.
+The server prefers AES-128-GCM, then AES-256-GCM, then ChaCha20-Poly1305, and
+X25519 to P-256. It sends one HelloRetryRequest to a client that supports one of
+these groups but sent no share for it. `serverOptions(identity, protocols)`
+selects the first of `protocols` that the client offers. An offer without a
+common protocol fails with alert 120, and `alpn` decides whether a client
+without ALPN is accepted.
+A hello that does not offer TLS 1.3 fails with alert 70, whatever its legacy
+fields say. A second ClientHello must repeat what the server negotiates with;
+padding, pre-shared keys and extensions of other specifications may change.
+The server never resumes a session. It skips up to 16,384 bytes of the early
+data that a client sent with its first hello, counted without the record
+protection, and refuses more with alert 10. The client is not asked for a
+certificate.
+`std.net.tls.server.identity(chain, key)` takes at most eight DER certificates,
+leaf first, and an Ed25519 or P-256 private key. The leaf must hold the public
+half of the key, otherwise the result is `KeyMismatch`. It must be an X.509 v3
+certificate whose key usage and extended key usage, where present, allow TLS
+server authentication, otherwise the result is `NotForServers`. The other
+certificates are sent as they are, because only the client's trust store decides
+about them. An extension of a chain entry, such as an OCSP response in
+`status_request`, is sent only to a client whose hello has that extension.
 `std.net.tls.key_share` supports the X25519 (29) and secp256r1 (23) TLS
 groups. `Group.generate` uses secure randomness; `Local.publicKey` returns
 the wire-format public share, and `Local.agree` consumes the private share

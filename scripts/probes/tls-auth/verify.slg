@@ -121,6 +121,71 @@ decodeFixture text: Text -> Result<[UInt8; ~], Int> {
     }
 }
 
+copied bytes: [UInt8] -> [UInt8; ~] {
+    [UInt8; ~] => output!
+    0 => index!
+    index! < (bytes -> len) -> while {
+        output! -> push(bytes[index!])
+        index! + 1 => index!
+    }
+    output!
+}
+
+# The certificate with its Ed25519 key declared as an Ed448 key, which is not
+# supported.
+withOtherKey der: [UInt8] -> [UInt8; ~] {
+    copied(der) => output!
+    0 => index!
+    index! + 3 < (der -> len) -> while {
+        der[index!] == 112 and der[index! + 1] == 3 and der[index! + 2] == 33 and der[index! + 3] == 0
+            -> if { 113 => output![index!] }
+        index! + 1 => index!
+    }
+    output!
+}
+
+trusting root: [UInt8] -> x509.TrustStore {
+    x509.trustStore() => store!
+    root -> x509.decode -> when {
+        Ok(anchor) { store! -> add(anchor) }
+        Err(error) {}
+    }
+    store!
+}
+
+# The alert for a server that sends these certificates, or 0 when it is accepted.
+# An empty certificate stands for none.
+alertFor leaf: [UInt8], other: [UInt8], trust: x509.TrustStore, unixSeconds: Long -> Int {
+    [auth.CertificateEntry; ~] => entries!
+    (leaf -> len) > 0 -> if { entries! -> push(auth.CertificateEntry { der: copied(leaf), extensions: [hello.Extension; ~] }) }
+    (other -> len) > 0 -> if { entries! -> push(auth.CertificateEntry { der: copied(other), extensions: [hello.Extension; ~] }) }
+    auth.CertificateMessage { requestContext: [UInt8; ~], entries: entries! } => message
+    message -> verifyServerIdentity(trust, "tls.example.invalid", unixSeconds) -> when {
+        Ok(identity) { 0 }
+        Err(alert) { alert }
+    }
+}
+
+checkAlerts root: [UInt8], leaf: [UInt8] -> Unit uses Console {
+    Long(1_767_225_600) => now
+    [UInt8; ~] => none
+    [UInt8(48), 0] => corrupt
+    withOtherKey(root) => unsupported
+    trusting(root) => trust
+    trusting(none) => empty
+    trusting(unsupported) => other
+    (alertFor(leaf, none, trust, now) == 0) -> show("accept the server certificate alone")
+    (alertFor(leaf, corrupt, trust, now) == 0) -> show("pass over an entry that is no certificate")
+    (alertFor(leaf, unsupported, trust, now) == 0) -> show("pass over an entry with an unsupported key")
+    (alertFor(none, none, trust, now) == 50) -> show("reject an empty certificate list")
+    (alertFor(corrupt, leaf, trust, now) == 42) -> show("reject a corrupt server certificate")
+    (alertFor(leaf, corrupt, empty, now) == 42) -> show("reject a corrupt certificate that may be the issuer")
+    (alertFor(leaf, unsupported, other, now) == 43) -> show("reject an issuer with an unsupported key")
+    (alertFor(leaf, none, trust, 1_704_067_199) == 45) -> show("reject a certificate that is not valid yet")
+    (alertFor(leaf, none, trust, 1_893_456_001) == 45) -> show("reject an expired certificate")
+    (alertFor(leaf, none, empty, now) == 48) -> show("reject an unknown issuer")
+}
+
 checkServerIdentity: -> Result<Unit, Int> uses Console {
     "308201063081b9a003020102020101300506032b65703021311f301d06035504030c16536f6c6c616e6720544c532046697874757265204341301e170d3234303130313030303030305a170d3330303130313030303030305a3021311f301d06035504030c16536f6c6c616e6720544c532046697874757265204341302a300506032b6570032100db48478921444c723cef28139d160376b1eec5474606187fbbe6187e4d446ccda316301430120603551d130101ff040830060101ff020100300506032b65700341003addffd67b13ed5c481d4a7cac024431fe56aac633f157a4ed2df13c7fa9597b95f01472bb1d1603b3ff8c96fe57f1fbde556bb68a279b8a872f08382e853d04" -> decodeFixture? => root
     "308201323081e5a003020102020102300506032b65703021311f301d06035504030c16536f6c6c616e6720544c532046697874757265204341301e170d3234303130313030303030305a170d3330303130313030303030305a301e311c301a06035504030c13746c732e6578616d706c652e696e76616c6964302a300506032b6570032100d5051c01f695df12ceed044fd8dba595710933ce27ce4b3649f2322fac7304b9a3453043300c0603551d130101ff04023000301e0603551d11041730158213746c732e6578616d706c652e696e76616c696430130603551d25040c300a06082b06010505070301300506032b6570034100ef78d38c9f81b393d99f31b2bc800bd4d6732ebce77d27a848cd86e608d094fc2e2e636fceb92995322843ed45739e579105e7a465d606c7389d5bac271ab405" -> decodeFixture? => der
@@ -157,6 +222,7 @@ checkServerIdentity: -> Result<Unit, Int> uses Console {
         Ok { false -> show("reject CertificateVerify for wrong transcript") }
         Err(alert) { (alert == 51) -> show("reject CertificateVerify for wrong transcript") }
     }
+    checkAlerts(root, received.entries[0].der)
     Result<Unit, Int>.Ok
 }
 

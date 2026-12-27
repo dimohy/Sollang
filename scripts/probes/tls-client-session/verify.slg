@@ -351,6 +351,25 @@ requestedUpdate group: share.Group, suite: record.Suite -> Result<Bool, Int> use
     Result<Bool, Int>.Ok(received and answered and (after -> len) == 1 and holds(after, 0, 23, ok()))
 }
 
+# The client's own request between the server's request and the next data does
+# not answer the server.
+owedUpdate group: share.Group, suite: record.Suite -> Result<Bool, Int> uses Random {
+    establish(group, suite)? => peer!
+    keyUpdate(1) => request
+    peer! -> toClient(22, request)? => first
+    peer!.writer -> rekey
+    peer!.session -> update(true)? => own
+    peer! -> fromClient(own)? => asked
+    peer!.session -> seal(hi())? => outbound
+    peer! -> fromClient(outbound)? => records
+    keyUpdate(0) => answer
+    peer!.session -> seal(ok())? => later
+    peer! -> fromClient(later)? => after
+    isControl(first) and (asked -> len) == 1 and holds(asked, 0, 22, request) => requested
+    (records -> len) == 2 and holds(records, 0, 22, answer) and holds(records, 1, 23, hi()) => answered
+    Result<Bool, Int>.Ok(requested and answered and (after -> len) == 1 and holds(after, 0, 23, ok()))
+}
+
 clientUpdate group: share.Group, suite: record.Suite -> Result<Bool, Int> uses Random {
     establish(group, suite)? => peer!
     peer!.session -> update(true)? => outbound
@@ -396,7 +415,8 @@ oversizedSeal group: share.Group, suite: record.Suite -> Result<Bool, Int> uses 
 
 # Faults: 1 KeyUpdate with a following message, 2 interleaved data,
 # 3 KeyUpdate value, 4 KeyUpdate length, 5 ticket lifetime,
-# 6 CertificateRequest, 7 fatal alert, 8 tampered record, 9 stale key.
+# 6 CertificateRequest, 7 fatal alert, 8 tampered record, 9 stale key,
+# 10 alert of one byte, 11 alert of three bytes.
 reject group: share.Group, suite: record.Suite, fault: Int -> Result<Int, Int> uses Random {
     establish(group, suite)? => peer!
     [UInt8; ~] => content!
@@ -449,6 +469,11 @@ reject group: share.Group, suite: record.Suite, fault: Int -> Result<Int, Int> u
         content! -> append(ok())
         23 => contentType!
     }
+    fault >= 10 -> if {
+        content! -> append([2])
+        fault == 11 -> if { content! -> append([40, 0]) }
+        21 => contentType!
+    }
     peer! -> toClient(contentType!, content!) => result
     result -> when {
         Ok(received) { Result<Int, Int>.Ok(0) -> return }
@@ -499,6 +524,7 @@ main {
     serverUpdate(x25519, record.Suite.ChaCha20Poly1305Sha256) -> check("follow server KeyUpdate with ChaCha20")
     requestedUpdate(x25519, aes) -> check("answer update_requested before the next data")
     requestedUpdate(share.Group.P256, record.Suite.Aes256GcmSha384) -> check("answer update_requested with SHA-384")
+    owedUpdate(x25519, aes) -> check("answer update_requested after an own request")
     clientUpdate(x25519, aes) -> check("send client KeyUpdate and switch write keys")
     closure(x25519, aes) -> check("close_notify ends reading and keeps writing open")
     userCanceled(x25519, aes) -> check("user_canceled alert is not fatal")
@@ -512,4 +538,6 @@ main {
     expect(x25519, aes, 7, 40, "surface fatal alert and stay failed")
     expect(x25519, aes, 8, 20, "fail permanently after a tampered record")
     expect(x25519, aes, 9, 20, "reject records under the replaced server key")
+    expect(x25519, aes, 10, 50, "reject alert of one byte")
+    expect(x25519, aes, 11, 50, "reject alert of three bytes")
 }

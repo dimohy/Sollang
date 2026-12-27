@@ -69,6 +69,12 @@ options: -> Result<Unit, Int> uses Console {
     key -> rejectName("127.0.0.1", protocols!, "refuse IP literal in SNI")
     key -> rejectName("bad-.test", protocols!, "refuse invalid DNS label")
     key -> rejectName("a..b", protocols!, "refuse empty DNS label")
+    key -> rejectName("127.0.0.1.", protocols!, "refuse IP literal with a trailing dot")
+    key -> rejectName("a.test..", protocols!, "refuse a second trailing dot")
+    key -> rejectName(".", protocols!, "refuse the root name")
+    key -> clientHello([1; 32], "a_b.test.", protocols!)? => rooted
+    has(rooted, 0, [0, 11, 0, 0, 8, 97, 95, 98, 46, 116, 101, 115, 116])
+        -> show("encode name with underscore and without trailing dot")
     protocols! -> add([104, 50])?
     protocols! -> add([0, 255])?
     key -> clientHello([1; 32], "A.test", protocols!)? => named

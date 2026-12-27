@@ -55,6 +55,12 @@ rejectRetry reply: hello.ServerHello, offer: hello.ClientHello, expected: Int, l
     }
 }
 
+withUnknown reply: move hello.ServerHello -> hello.ServerHello {
+    reply => changed!
+    changed!.extensions -> push(extension(4_660, []))
+    changed!
+}
+
 rejectFinal reply: hello.ServerHello, offer: hello.ClientHello, retry: hello.RetrySelection, label: Text -> Unit uses Console {
     reply -> validateTcpAfterRetry(offer, retry) -> when {
         Ok(selection) { false -> show(label) }
@@ -143,6 +149,9 @@ run: -> Result<Unit, Int> uses Console {
     server(marker, 4_865, [0, 24], cookie) -> rejectRetry(initial, 47, "reject a group absent from supported groups")
     server(marker, 4_865, [], [0, 2, 1]) -> rejectRetry(initial, 50, "reject malformed retry cookie")
     server(marker, 4_865, [], [0, 0]) -> rejectRetry(initial, 50, "reject empty retry cookie")
+    server(marker, 4_865, [0, 23], cookie) => usual
+    withUnknown(usual) => unknown
+    unknown -> rejectRetry(initial, 110, "reject retry with an unrequested extension")
     final -> rejectRetry(initial, 10, "reject ordinary server hello on retry path")
     checkRebuild(firstShare, secondShare, cookie, selection, cookieOnly)?
     Result<Unit, Int>.Ok

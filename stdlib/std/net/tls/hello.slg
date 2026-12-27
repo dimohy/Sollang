@@ -75,16 +75,19 @@ findExtension extensions: [Extension], kind: UInt16 -> Int {
     -1
 }
 
-# The next extension that a client may not change after a HelloRetryRequest.
-nextStable extensions: [Extension], start: Int -> Int {
-    start => index!
-    index! < (extensions -> len) -> while {
-        extensions[index!].kind => kind
-        kind == 21 or kind == 41 or kind == 42 or kind == 44 or kind == 51
-            -> unless { index! -> return }
-        index! + 1 => index!
-    }
-    index!
+# The extensions that decide what a server answers. A client repeats them
+# unchanged after a HelloRetryRequest (RFC 8446 section 4.1.2). Others have no
+# meaning here or their own rules, such as Encrypted Client Hello, which changes
+# its extension.
+repeatedKinds: -> [UInt16; 8] => [0, 5, 10, 13, 16, 18, 43, 45]
+
+# Whether both hellos carry an extension with the same data, or both omit it.
+sameExtension left: [Extension], right: [Extension], kind: UInt16 -> Bool {
+    findExtension(left, kind) => leftAt
+    findExtension(right, kind) => rightAt
+    leftAt < 0 or rightAt < 0 -> if { leftAt == rightAt -> return }
+    left[leftAt].data -> len => size
+    size == (right[rightAt].data -> len) and equalRange(left[leftAt].data, 0, right[rightAt].data, 0, size)
 }
 
 public retryRandom: -> [UInt8; 32] => [
@@ -92,6 +95,10 @@ public retryRandom: -> [UInt8; 32] => [
 190, 29, 140, 2, 30, 101, 184, 145,
 194, 162, 17, 22, 122, 187, 140, 94,
 7, 158, 9, 226, 200, 168, 51, 156]
+
+# The seven bytes before the last one in the random value of a server that
+# supports TLS 1.3 and agreed to an older version (RFC 8446 section 4.1.3).
+downgradeMark: -> [UInt8; 7] => [68, 79, 87, 78, 71, 82, 68]
 
 copyRange bytes: [UInt8], offset: Int, length: Int -> [UInt8; ~] {
     [UInt8; ~] => output!
@@ -131,6 +138,12 @@ public decodeExtensions bytes: [UInt8], offset: Int, end: Int -> Result<[Extensi
         cursor! + 4 + Int(size) => cursor!
     }
     Result<[Extension; ~], Int>.Ok(extensions!)
+}
+
+# The extensions of a hello, which one from before TLS 1.3 may end without.
+helloExtensions bytes: [UInt8], offset: Int -> Result<[Extension; ~], Int> {
+    offset == (bytes -> len) -> if { Result<[Extension; ~], Int>.Ok([Extension; ~]) -> return }
+    decodeExtensions(bytes, offset, bytes -> len)
 }
 
 public encodeExtensions extensions: [Extension] -> Result<[UInt8; ~], Int> {
@@ -184,17 +197,12 @@ validateAlpnSelection offer: [UInt8], selection: [UInt8] -> Result<Unit, Int> {
     Result<Unit, Int>.Ok
 }
 
+# Checks the framing of a group list. A repeated group has no meaning.
 validateGroups data: [UInt8] -> Result<Unit, Int> {
     data -> len => size
     size >= 4 and size <= 65_535 and size % 2 == 0
         -> unless { Result<Unit, Int>.Err(50) -> return }
     Int(read16(data, 0)) == size - 2 -> unless { Result<Unit, Int>.Err(50) -> return }
-    [UInt32(0); 2_048] => seen!
-    2 => offset!
-    offset! < size -> while {
-        seen! -> unique(read16(data, offset!)) -> unless { Result<Unit, Int>.Err(47) -> return }
-        offset! + 2 => offset!
-    }
     Result<Unit, Int>.Ok
 }
 
@@ -299,6 +307,8 @@ impl KeyShare {
 }
 
 impl Protocols {
+    public isEmpty: self -> Bool => (self.names -> len) == 0
+
     public add: mut self, name: [UInt8] -> Result<Unit, Int> {
         name -> len => size
         size >= 1 and size <= 255 and size <= 65_532 - (self.names -> len)
@@ -313,10 +323,14 @@ extension kind: UInt16, bytes: [UInt8] -> Extension {
     Extension { kind: kind, data: copyRange(bytes, 0, bytes -> len) }
 }
 
+# Accepts the names that resolvers look up, which may have underscores. The dot
+# that may end a fully qualified name is left out (RFC 6066 section 3).
 serverNameExtension name: Text -> Result<Extension, Int> {
-    name -> len => size
+    name -> len => length
+    length >= 2 and (name -> byte(length - 1)) == '.'
+        -> if { length - 1 } else { length } => size
     size >= 1 and size <= 253 -> unless { Result<Extension, Int>.Err(47) -> return }
-    net.parseIpv4(name) -> when {
+    net.parseIpv4(name -> slice(0, size)) -> when {
         Ok(address) { Result<Extension, Int>.Err(47) -> return }
         Err(error) {}
     }
@@ -334,7 +348,7 @@ serverNameExtension name: Text -> Result<Extension, Int> {
             0 => labelSize!
         } else {
             byte >= 'A' and byte <= 'Z' or (byte >= 'a' and byte <= 'z')
-                or (byte >= '0' and byte <= '9') or (byte == '-' and labelSize! > 0)
+                or (byte >= '0' and byte <= '9') or byte == '_' or (byte == '-' and labelSize! > 0)
                 -> unless { Result<Extension, Int>.Err(47) -> return }
             labelSize! + 1 => labelSize!
             labelSize! <= 63 -> unless { Result<Extension, Int>.Err(47) -> return }
@@ -370,22 +384,23 @@ impl [UInt8] {
         Result<EncryptedExtensions, Int>.Ok(EncryptedExtensions { extensions: extensions })
     }
 
+    # Decodes a hello of any version, so that `offersTls13` can tell an older
+    # client apart. TLS 1.3 fixes the compression methods of its own hellos and
+    # forbids SSL 3.0 as their legacy version; other values are ignored.
     public decodeClientHello: self -> Result<ClientHello, Int> {
         (self -> len) >= 35 -> unless { Result<ClientHello, Int>.Err(50) -> return }
-        read16(self, 0) == 771 -> unless { Result<ClientHello, Int>.Err(47) -> return }
         Int(self[34]) => sessionLength
-        sessionLength <= 32 -> unless { Result<ClientHello, Int>.Err(47) -> return }
+        sessionLength <= 32 -> unless { Result<ClientHello, Int>.Err(50) -> return }
         35 + sessionLength => suiteOffset
         (self -> len) - suiteOffset >= 2 -> unless { Result<ClientHello, Int>.Err(50) -> return }
         Int(read16(self, suiteOffset)) => suiteBytes
         suiteBytes >= 2 and suiteBytes % 2 == 0 -> unless { Result<ClientHello, Int>.Err(50) -> return }
         suiteOffset + 2 + suiteBytes => compressionOffset
         (self -> len) - compressionOffset >= 2 -> unless { Result<ClientHello, Int>.Err(50) -> return }
-        self[compressionOffset] == 1 and self[compressionOffset + 1] == 0
-            -> unless {
-                Result<ClientHello, Int>.Err(47) -> return
-            }
-        decodeExtensions(self, compressionOffset + 2, self -> len)? => extensions
+        Int(self[compressionOffset]) => methods
+        methods >= 1 and methods < (self -> len) - compressionOffset
+            -> unless { Result<ClientHello, Int>.Err(50) -> return }
+        helloExtensions(self, compressionOffset + 1 + methods)? => extensions
         [UInt16; ~] => suites!
         suiteOffset + 2 => position!
         position! < compressionOffset -> while {
@@ -393,23 +408,38 @@ impl [UInt8] {
             position! + 2 => position!
         }
         copyRange(self, 35, sessionLength) => sessionId
-        Result<ClientHello, Int>.Ok(ClientHello {
+        ClientHello {
             random: readRandom(self)
             sessionId: sessionId
             suites: suites!
             extensions: extensions
-        })
+        } => offer
+        offer -> offersTls13 -> when {
+            Ok(value) { value }
+            Err(_) { false }
+        } => modern
+        modern -> if {
+            read16(self, 0) > 768 -> unless { Result<ClientHello, Int>.Err(70) -> return }
+            methods == 1 and self[compressionOffset + 1] == 0
+                -> unless { Result<ClientHello, Int>.Err(47) -> return }
+        }
+        Result<ClientHello, Int>.Ok(offer)
     }
 
+    # Decodes a hello of any version, so that `requireTls13` can judge it. The
+    # rules for the legacy fields apply once the server selects a version in
+    # an extension, which only TLS 1.3 and later do.
     public decodeServerHello: self -> Result<ServerHello, Int> {
         (self -> len) >= 35 -> unless { Result<ServerHello, Int>.Err(50) -> return }
-        read16(self, 0) == 771 -> unless { Result<ServerHello, Int>.Err(47) -> return }
         Int(self[34]) => sessionLength
-        sessionLength <= 32 -> unless { Result<ServerHello, Int>.Err(47) -> return }
+        sessionLength <= 32 -> unless { Result<ServerHello, Int>.Err(50) -> return }
         35 + sessionLength => suiteOffset
         (self -> len) - suiteOffset >= 3 -> unless { Result<ServerHello, Int>.Err(50) -> return }
-        self[suiteOffset + 2] == 0 -> unless { Result<ServerHello, Int>.Err(47) -> return }
-        decodeExtensions(self, suiteOffset + 3, self -> len)? => extensions
+        helloExtensions(self, suiteOffset + 3)? => extensions
+        findExtension(extensions, 43) >= 0 -> if {
+            read16(self, 0) > 768 -> unless { Result<ServerHello, Int>.Err(70) -> return }
+            self[suiteOffset + 2] == 0 -> unless { Result<ServerHello, Int>.Err(47) -> return }
+        }
         copyRange(self, 35, sessionLength) => sessionId
         Result<ServerHello, Int>.Ok(ServerHello {
             random: readRandom(self)
@@ -430,6 +460,21 @@ impl EncryptedExtensions {
     }
 
     public validateTcp: self, client: ClientHello -> Result<Option<[UInt8; ~]>, Int> {
+        self -> selection(client, false)
+    }
+
+    # Both transports check for unsolicited extensions and validate the ALPN
+    # selection against the offer. QUIC also requires transport parameters.
+    public validateQuic: self, client: ClientHello -> Result<[UInt8; ~], Int> {
+        self -> selection(client, true)? => protocol
+        findExtension(self.extensions, 57) >= 0 -> unless { Result<[UInt8; ~], Int>.Err(109) -> return }
+        protocol -> when {
+            Some(name) { Result<[UInt8; ~], Int>.Ok(name) }
+            None { Result<[UInt8; ~], Int>.Err(120) }
+        }
+    }
+
+    selection: self, client: ClientHello, quic: Bool -> Result<Option<[UInt8; ~]>, Int> {
         [UInt32(0); 2_048] => seen!
         -1 => selected!
         0 => index!
@@ -450,6 +495,7 @@ impl EncryptedExtensions {
                     validateAlpnSelection(client.extensions[offered].data, self.extensions[index!].data)?
                     index! => selected!
                 }
+                == 57 { quic -> unless { Result<Option<[UInt8; ~]>, Int>.Err(47) -> return } }
                 else { Result<Option<[UInt8; ~]>, Int>.Err(47) -> return }
             }
             index! + 1 => index!
@@ -505,14 +551,22 @@ impl ClientHello {
 
     public offersEarlyData: self -> Bool => findExtension(self.extensions, 42) >= 0
 
+    # Whether the hello belongs to a QUIC connection (RFC 9001 8.2).
+    public offersQuic: self -> Bool => findExtension(self.extensions, 57) >= 0
+
     # The rules of RFC 8446 for a hello that a server accepts: a pre-shared key
-    # comes last, and early data needs one. Servers here never select either.
+    # comes last and with its key exchange modes, and early data needs one.
+    # Servers here never select either.
     public validateOffer: self -> Result<Unit, Int> {
         findExtension(self.extensions, 41) => preshared
-        preshared < 0 or preshared == (self.extensions -> len) - 1
+        preshared < 0 -> if {
+            self -> offersEarlyData -> if { Result<Unit, Int>.Err(47) -> return }
+            Result<Unit, Int>.Ok -> return
+        }
+        preshared == (self.extensions -> len) - 1
             -> unless { Result<Unit, Int>.Err(47) -> return }
-        preshared < 0 and self -> offersEarlyData
-            -> if { Result<Unit, Int>.Err(47) -> return }
+        findExtension(self.extensions, 45) >= 0
+            -> unless { Result<Unit, Int>.Err(109) -> return }
         Result<Unit, Int>.Ok
     }
 
@@ -544,8 +598,9 @@ impl ClientHello {
     }
 
     # Checks a second ClientHello against the first after a HelloRetryRequest
-    # that named `group` and carried no cookie. Only the key share, padding and
-    # pre-shared key may change, and early data must be gone.
+    # that named `group` and carried no cookie. It must repeat everything that
+    # `select` reads except for one new key share, and early data must be gone.
+    # The pre-shared key, padding and unknown extensions may change.
     public validateRetried: self, first: ClientHello, group: UInt16 -> Result<Unit, Int> {
         self.sessionId -> len => sessionSize
         self.suites -> len => suiteCount
@@ -561,25 +616,12 @@ impl ClientHello {
         }
         findExtension(self.extensions, 42) < 0 and findExtension(self.extensions, 44) < 0
             -> unless { Result<Unit, Int>.Err(47) -> return }
-        0 => left!
-        0 => right!
-        true => comparing!
-        comparing! -> while {
-            nextStable(self.extensions, left!) => left!
-            nextStable(first.extensions, right!) => right!
-            left! < (self.extensions -> len) => more
-            right! < (first.extensions -> len) => expected
-            more and expected or (not more and not expected)
+        repeatedKinds() => repeated
+        0 => index!
+        index! < (repeated -> len) -> while {
+            sameExtension(self.extensions, first.extensions, repeated[index!])
                 -> unless { Result<Unit, Int>.Err(47) -> return }
-            more -> if {
-                self.extensions[left!].data -> len => size
-                self.extensions[left!].kind == first.extensions[right!].kind
-                    and size == (first.extensions[right!].data -> len)
-                    and equalRange(self.extensions[left!].data, 0, first.extensions[right!].data, 0, size)
-                    -> unless { Result<Unit, Int>.Err(47) -> return }
-                left! + 1 => left!
-                right! + 1 => right!
-            } else { false => comparing! }
+            index! + 1 => index!
         }
         self -> keyShares? => shares
         (shares -> len) == 1 and (shares -> containsGroup(group))
@@ -645,24 +687,26 @@ impl ClientHello {
 }
 
 impl ServerHello {
+    # Checks what a final ServerHello and a HelloRetryRequest have in common.
     validateTcpParameters: self, client: ClientHello, retry: Bool -> Result<record.Suite, Int> {
-        client -> offersTls13? => tls13
-        tls13 -> unless { Result<record.Suite, Int>.Err(70) -> return }
         self -> requireTls13?
+        client -> offersTls13? => tls13
+        tls13 -> unless { Result<record.Suite, Int>.Err(47) -> return }
         self.sessionId -> len => sessionSize
         sessionSize <= 32 and sessionSize == (client.sessionId -> len)
             and equalRange(self.sessionId, 0, client.sessionId, 0, sessionSize)
             -> unless { Result<record.Suite, Int>.Err(47) -> return }
         client -> offersSuite(self.suite)
             -> unless { Result<record.Suite, Int>.Err(47) -> return }
-        self.extensions -> len => count
-        count <= 3 -> unless { Result<record.Suite, Int>.Err(47) -> return }
         0 => extension!
-        extension! < count -> while {
+        extension! < (self.extensions -> len) -> while {
             self.extensions[extension!].kind => kind
-            kind == 43 or kind == 51 or (retry and kind == 44)
-                -> unless { Result<record.Suite, Int>.Err(47) -> return }
             findExtension(self.extensions, kind) == extension!
+                -> unless { Result<record.Suite, Int>.Err(47) -> return }
+            retry and kind == 44 => cookie
+            cookie or findExtension(client.extensions, kind) >= 0
+                -> unless { Result<record.Suite, Int>.Err(110) -> return }
+            cookie or kind == 43 or kind == 51
                 -> unless { Result<record.Suite, Int>.Err(47) -> return }
             extension! + 1 => extension!
         }
@@ -741,12 +785,22 @@ impl ServerHello {
         true
     }
 
+    # The last byte is 1 for TLS 1.2 and 0 for older versions.
+    marksDowngrade: self -> Bool => equalRange(self.random, 24, downgradeMark(), 0, 7) and self.random[31] <= 1
+
+    # An older server sends no version extension, which gives alert 70. The
+    # downgrade mark tells that the server supports TLS 1.3 and got another offer
+    # than the one that was sent, which gives alert 47. So does another version
+    # in the extension.
     public requireTls13: self -> Result<Unit, Int> {
         findExtension(self.extensions, 43) => version
-        version >= 0 -> unless { Result<Unit, Int>.Err(109) -> return }
+        version >= 0 -> unless {
+            self -> marksDowngrade -> if { 47 } else { 70 } => alert
+            Result<Unit, Int>.Err(alert) -> return
+        }
         (self.extensions[version].data -> len) == 2 -> unless { Result<Unit, Int>.Err(50) -> return }
         read16(self.extensions[version].data, 0) == 772
-            -> unless { Result<Unit, Int>.Err(70) -> return }
+            -> unless { Result<Unit, Int>.Err(47) -> return }
         Result<Unit, Int>.Ok
     }
 
